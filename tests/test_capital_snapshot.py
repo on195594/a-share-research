@@ -166,7 +166,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['candidates'] == [
         dict(code='600995', name='候选600995', card=material['holding_cards']['600991'],
              reason='收盘价 7 已不高于研究立场的等待价 7.00（有效至 2026-12-31）'),
-        dict(code='600996', name='机械前列', card=None),
+        dict(code='600996', name='机械前列', card=None, screen=dict(group='S10', rank=1)),
         dict(code='600998', name='分批候选', reason='研究立场为现在分批（报告 7 日内）',
              card=material['holding_cards']['600991'] | dict(stance_action='现在分批', stance_price=None, stance_valid_until=None))]
     assert snapshot.evidence_refs == dict(report_ids=[5, 4], monitor_evaluation_ids=[1], candidate_report_ids=[6, 9],

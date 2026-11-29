@@ -46,9 +46,11 @@ def account(tmp_path, bind_account, monkeypatch):
                                    drawdown_halt_amount=15000, slippage_bps=10)
         manifest = registry.register(conn, owner, params)
         registry.activate(conn, owner, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
-        conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20)
-            VALUES ('frozen',?,'20261127','{}','["600991.SH"]','[{"code":"600991.SH","name":"候选"}]')""",
-                     (CLOSE.isoformat(),))
+        # Q5 and SQ3 are subsets; the decision reads both whole pools.
+        conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
+            VALUES ('frozen',?,'20261127','{}','["600991.SH"]',
+                    '[{"code":"600991.SH","name":"候选"},{"code":"600993.SH","name":"次席"}]',
+                    '["000994.SZ"]','[{"code":"000994.SZ","name":"小盘"}]')""", (CLOSE.isoformat(),))
         monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date()})
@@ -131,6 +133,8 @@ def test_research_error_is_returned_for_correction(account, monkeypatch, code, p
     calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
     material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
     assert material['active_research'] == ['600991', '600992']
+    assert [(c['code'], c['screen']) for c in material['candidates']] == [
+        ('000994', dict(group='S10', rank=1)), ('600991', dict(group='Q20', rank=1)), ('600993', dict(group='Q20', rank=2))]
 
 
 @pytest.mark.parametrize('initial,corrected,problem,last_status', [
@@ -218,11 +222,14 @@ def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(ac
 
     class Quotes:
         def query(self, api, **params):
-            frames = dict(daily=[dict(ts_code='600991.SH', open=10, high=11, close=close)],
+            # 600993 is the other frozen Q20 seat that the bought stock is compared with.
+            frames = dict(daily=[dict(ts_code='600991.SH', open=10, high=11, close=close),
+                                 dict(ts_code='600993.SH', open=20, high=21, close=21)],
                           fund_daily=[dict(ts_code='515800.SH', open=1, high=1, close=1)],
-                          stk_limit=[dict(ts_code='600991.SH', up_limit=12, down_limit=8)],
+                          stk_limit=[dict(ts_code='600991.SH', up_limit=12, down_limit=8),
+                                     dict(ts_code='600993.SH', up_limit=24, down_limit=16)],
                           etf_limit=[dict(ts_code='515800.SH', up_limit=1.1, down_limit=.9)],
-                          adj_factor=[dict(ts_code='600991.SH', adj_factor=1)],
+                          adj_factor=[dict(ts_code='600991.SH', adj_factor=1), dict(ts_code='600993.SH', adj_factor=1)],
                           fund_adj=[dict(ts_code='515800.SH', adj_factor=1)])
             if api == 'suspend_d':
                 return pd.DataFrame(columns=['ts_code', 'suspend_timing'])
@@ -246,6 +253,9 @@ def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(ac
         return json.loads(saved)
     original = result()
     assert original['first_fill'] == '2026-11-30' and original['legs'][0]['price'] == '10.010'
+    leg, = original['legs']
+    assert (leg['peers']['group'], leg['peers']['pool'], leg['peers']['top']) == ('Q20', ['600991', '600993'], ['600991'])
+    assert leg['selection']['mark'] == dict(date='2026-11-30', stock='0.1000', pool='0.0750', top='0.1000', excess='0.0250')
     writes = conn.total_changes
     capital_scoring.advance_all(conn, '2026-11-30')
     assert conn.total_changes == writes

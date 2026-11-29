@@ -61,7 +61,8 @@ def _mark(day: str, adopt: Decimal, hold: Decimal) -> dict:
     return dict(date=day, adopt_assets=str(adopt), hold_assets=str(hold), difference=str(adopt - hold))
 
 
-def start(record: dict, close_day: str) -> dict:
+def start(record: dict, close_day: str, peers: dict[str, dict] | None = None) -> dict:
+    """peers maps a bought code to its frozen screening pool and top seats for the selection comparison."""
     snapshot = record['snapshot']
     positions = {c: Position(h['shares'], Decimal(h['shares']), Decimal(h['close']),
                              None if c == BENCHMARK else Decimal(h['stop_loss_20']), 'clear')
@@ -82,15 +83,58 @@ def start(record: dict, close_day: str) -> dict:
                          framework=frameworks[code] if side == 'buy' and code != BENCHMARK else None,
                          committed_cash=str(-Decimal(str(ruling['cash_delta']))) if side == 'buy' else '0',
                          valid_until=until, status='pending', reason=None))
+        if side == 'buy' and peers and code in peers:
+            legs[-1]['peers'] = peers[code]
     assets = Decimal(snapshot['total_assets']).quantize(CENT)
     return dict(paths={name: _PATH.dump_python(path, mode='json') for name in ('adopt', 'hold')},
                 result=dict(legs=legs, trades=[], first_fill=None, finished=False,
                             mark=_mark(close_day, assets, assets), checkpoints={}))
 
 
+def _compared(leg: dict, day: str) -> bool:
+    return 'peers' in leg and (leg['status'] == 'filled' or leg['status'] == 'pending' and day <= leg['valid_until'])
+
+
 def needed_codes(state: dict, day: str) -> set[str]:
+    legs = state['result']['legs']
     return ({BENCHMARK} | {c for p in state['paths'].values() for c in p['positions']}
-            | {leg['code'] for leg in state['result']['legs'] if leg['status'] == 'pending' and day <= leg['valid_until']})
+            | {leg['code'] for leg in legs if leg['status'] == 'pending' and day <= leg['valid_until']}
+            | {c for leg in legs if _compared(leg, day) for c in leg['peers']['pool'] + leg['peers']['top']})
+
+
+RATIO = Decimal('0.0001')
+
+
+def _selection(leg: dict, day: str, quotes: dict[str, Quote]) -> None:
+    """Gross total return of a bought stock against equal-weight frozen screening seats from its fill open."""
+    peers = leg['peers']
+    if 'selection' not in leg:
+        if leg['status'] != 'filled' or leg['date'] != day:
+            return
+        # Seats that could not be bought at that open stay in cash, as in the batch simulation.
+        base = {c: None if quotes[c].blocked('buy') else str(quotes[c].open * quotes[c].adj)
+                for c in dict.fromkeys([leg['code'], *peers['pool'], *peers['top']])}
+        leg['selection'] = dict(date=day, base=base, ratios={}, checkpoints={})
+    selection = leg['selection']
+    ratios = selection['ratios']
+    for code, base in selection['base'].items():
+        q = quotes[code]
+        if base is None:
+            ratios[code] = '1'
+        elif q.close is not None:  # A halted seat keeps its last valuation.
+            ratios[code] = str(q.close * q.adj / Decimal(base))
+
+    def mean(codes):
+        return (sum(Decimal(ratios[c]) for c in codes) / len(codes) - 1).quantize(RATIO)
+
+    stock, pool = mean([leg['code']]), mean(peers['pool'])
+    selection['mark'] = dict(date=day, stock=str(stock), pool=str(pool), top=str(mean(peers['top'])),
+                             excess=str(stock - pool))
+    for months in (3, 6, 12):
+        key = f'{months}m'
+        if key not in selection['checkpoints'] and day.replace('-', '') >= _months_after(
+                selection['date'].replace('-', ''), months):
+            selection['checkpoints'][key] = selection['mark']
 
 
 def _signal(p: Position, q: Quote, limit_down_count: int | None):
@@ -269,6 +313,9 @@ def advance(state: dict, day: str, quotes: dict[str, Quote], flow_at_open: Decim
         for code, p in path.positions.items():
             _signal(p, quotes[code], limit_down_count)
 
+    for leg in result['legs']:
+        if 'peers' in leg:
+            _selection(leg, day, quotes)
     mark = _mark(day, paths['adopt'].assets(), paths['hold'].assets())
     result['mark'] = mark
     if result['first_fill'] is None:

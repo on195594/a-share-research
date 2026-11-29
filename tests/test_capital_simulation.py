@@ -17,7 +17,7 @@ def quote(opened, close, *, upper=100, lower=1, adj=1, locked=False):
                      D(str(adj)), D(str(upper)), D(str(lower)), D(1), locked)
 
 
-def rotation(orders, *, cash=0, stop='5'):
+def rotation(orders, *, cash=0, stop='5', peers=None):
     shares = 400
     labelled = [dict(code=c, side=s, shares=n, framework='A') for c, s, n in orders]
     legs = [dict(code=c, side=s, index=i, executed_shares=n, cash_delta=float(cash_delta(s, n, D(10))))
@@ -26,7 +26,7 @@ def rotation(orders, *, cash=0, stop='5'):
                              holdings={A: dict(shares=shares, close='10', framework='A', stop_loss_20=stop)}),
                proposal=dict(decision='change', changes=[dict(valid_until=SECOND, legs=labelled)]),
                ruling=dict(legs=sorted(legs, key=lambda leg: leg['side'] == 'buy')))
-    return sim.start(rec, BASE)
+    return sim.start(rec, BASE, peers)
 
 
 def step(state, day, a, *, b=None, before=0, after=0, bps=0, down_count=0):
@@ -163,3 +163,17 @@ def test_buy_expiring_during_closure_needs_no_quote_on_reopening():
     assert sim.needed_codes(state, FIRST) == {A, sim.BENCHMARK}
     out = step(state, FIRST, quote(10, 10))
     assert out['result']['finished'] and out['result']['legs'][0]['reason'] == '有效期内无交易日'
+
+
+def test_bought_stock_is_compared_with_frozen_seats_from_its_fill_open():
+    C = '600993'
+    state = rotation([(B, 'buy', 100)], cash=5000, peers={B: dict(batch_id=3, group='Q20', pool=[B, C], top=[B])})
+    assert {B, C} <= sim.needed_codes(state, FIRST)
+    # C cannot be bought at the fill open, so its seat stays in cash for the whole comparison.
+    out = sim.advance(state, FIRST, {A: quote(10, 10), B: quote(10, 11, adj=2), C: quote(None, None),
+                                     sim.BENCHMARK: quote(10, 10)}, D(0), D(0), D(0), 0)
+    out = sim.advance(out, SECOND, {A: quote(10, 10), B: quote(11, 12, adj=2), C: quote(9, 9),
+                                    sim.BENCHMARK: quote(10, 10)}, D(0), D(0), D(0), 0)
+    leg, = out['result']['legs']
+    assert leg['selection']['date'] == FIRST and leg['selection']['base'][C] is None
+    assert leg['selection']['mark'] == dict(date=SECOND, stock='0.2000', pool='0.1000', top='0.2000', excess='0.1000')

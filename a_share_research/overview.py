@@ -100,26 +100,59 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     return result
 
 
+def _origin(legs, reductions) -> str:
+    # A sale within the host's own over-budget reduction measures the v0 risk policy, not AI judgment.
+    executed = [leg for leg in legs if leg['executed_shares']]
+    if executed and all(leg['side'] == 'sell' and leg['code'] in reductions
+                        and leg['executed_shares'] <= reductions[leg['code']]['required_shares'] for leg in executed):
+        return 'host'
+    return 'ai'
+
+
 def capital_scores(conn: sqlite3.Connection, account_scope: str | None) -> dict:
-    rows = []
-    totals = defaultdict(Decimal)
+    """Score each distinct change once: a repeat of an unexecuted change on unchanged shares is shown but not summed."""
+    rows, seen = [], {}
+    totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     for row in conn.execute("""
-        SELECT substr(r.request_id,-10) AS close_day, r.ruling -> '$.legs' AS legs, s.result, s.error
+        SELECT substr(r.request_id,-10) AS close_day, r.ruling -> '$.legs' AS legs, r.ruling -> '$.reductions' AS reductions,
+               r.snapshot -> '$.holdings' AS holdings, r.snapshot ->> '$.total_assets' AS total_assets, s.result, s.error
         FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
-        WHERE r.account_scope=? AND r.proposal ->> '$.decision'='change' ORDER BY close_day DESC, r.id DESC
+        WHERE r.account_scope=? AND r.proposal ->> '$.decision'='change' ORDER BY close_day, r.id
     """, (account_scope,)):
         legs = json.loads(row['legs'])
+        holdings = json.loads(row['holdings'])
+        origin = _origin(legs, json.loads(row['reductions'] or '{}'))
+        key = tuple(sorted((leg['side'], leg['code'], holdings.get(leg['code'], {}).get('shares', 0))
+                           for leg in legs if leg['executed_shares']))
+        repeat_of = seen.get(key) if key else None
+        if key and repeat_of is None:
+            seen[key] = row['close_day']
         simulation = json.loads(row['result']) if row['result'] is not None else None
+        selection = []
         if simulation is None:
             status = '待计值' if any(leg['executed_shares'] for leg in legs) else '无可执行交易'
         else:
             counts = Counter(leg['status'] for leg in simulation['legs'])
             status = '、'.join(f'{counts[key]} 笔{label}' for key, label in (
                 ('filled', '已成交'), ('pending', '待成交'), ('unfilled', '未成交')) if counts[key])
-            for key, mark in (simulation['checkpoints'] | {'latest': simulation['mark']}).items():
-                totals[key] += Decimal(mark['difference'])
-        rows.append(dict(close_day=row['close_day'], legs=legs, status=status, simulation=simulation, error=row['error']))
-    return dict(rows=rows, totals=dict(totals))
+            if repeat_of is None:
+                for horizon, mark in (simulation['checkpoints'] | {'latest': simulation['mark']}).items():
+                    totals[origin][horizon] += Decimal(mark['difference'])
+            for leg in simulation['legs'] if repeat_of is None else []:
+                if 'selection' not in leg:
+                    continue
+                points = leg['selection']['checkpoints']
+                horizon, mark = ('6 个月', points['6m']) if '6m' in points else ('至今', leg['selection']['mark'])
+                selection.append(dict(code=leg['code'], date=leg['selection']['date'], batch_id=leg['peers']['batch_id'],
+                                      group=leg['peers']['group'], horizon=horizon, mark_date=mark['date'],
+                                      pct={k: Decimal(mark[k]) * 100 for k in ('stock', 'pool', 'top', 'excess')}))
+        share = (Decimal(simulation['mark']['difference']) / Decimal(row['total_assets']) * 100) if simulation else None
+        rows.append(dict(close_day=row['close_day'], legs=legs, status=status, simulation=simulation, error=row['error'],
+                         origin=origin, repeat_of=repeat_of, share=share, selection=selection))
+    rows.reverse()
+    return dict(rows=rows, totals={k: dict(v) for k, v in totals.items() if v},
+                horizons=sorted({h for v in totals.values() for h in v} - {'latest'}),
+                selection=[item for row in rows for item in row['selection']])
 
 
 def _positions(conn, source, code: str | None = None):

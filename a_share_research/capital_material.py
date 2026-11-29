@@ -16,17 +16,17 @@ def rule(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scenario.Leg
         risk_policy=parameters, trial_principal=snapshot.trial_principal, pool_drawdown=snapshot.pool_drawdown)
 
 
-def _mechanical(conn) -> tuple[list[int], dict[str, str]]:
-    batch = conn.execute('SELECT id,q20,q5,s10,sq3 FROM batches WHERE q5 IS NOT NULL '
+def _mechanical(conn) -> tuple[list[int], dict[str, dict]]:
+    # Whole frozen pools: backtested Q5 trailed Q20 (6m -1.05, 12m -2.06 points).
+    batch = conn.execute('SELECT id,q20,s10 FROM batches WHERE q20 IS NOT NULL '
                          'ORDER BY as_of DESC,id DESC LIMIT 1').fetchone()
     if batch is None:
         return [], {}
     companies = {}
-    for group, top in [('q20', 'q5'), ('s10', 'sq3')]:
-        for row in conn.execute("SELECT value ->> '$.code',value ->> '$.name' FROM json_each(?) "
-                                "WHERE value ->> '$.code' IN (SELECT value FROM json_each(?))",
-                                (batch[group], batch[top])):
-            companies[stock_codes.normalize_key(row[0])] = row[1]
+    for group in ('q20', 's10'):
+        for rank, row in enumerate(json.loads(batch[group] or '[]'), 1):
+            companies[stock_codes.normalize_key(row['code'])] = dict(
+                name=row['name'], screen=dict(group=group.upper(), rank=rank))
     return [batch['id']], companies
 
 
@@ -83,7 +83,9 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             if code in held or not boards.advisable(code, parameters.get('untradable_boards')):
                 continue
             card = scans.card_or_none(conn, code, history=history)
-            candidate = dict(code=code, name=card['name'] if card else mechanical[code], card=_summary(card))
+            candidate = dict(code=code, name=card['name'] if card else mechanical[code]['name'], card=_summary(card))
+            if code in mechanical:
+                candidate['screen'] = mechanical[code]['screen']
             if code in snapshot.candidate_closes and (reason := monitor_research._opportunity(
                     monitor_research._row(code, card), snapshot.as_of.date())) is not None:
                 candidate['reason'] = reason
