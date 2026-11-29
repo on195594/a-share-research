@@ -32,6 +32,13 @@ python3 ops/hermes/install.py --check
 
 `--apply` 检查任务锁和旧版待查记录，空闲时复制脚本。`--check` 比较内容与可执行位。两者都可用 `--target <目录>` 指定安装位置。应用镜像发布与宿主脚本安装分别执行。
 
+启用收盘资金决定前，先发布服务端、登记并激活含资金裁决参数的政策，再按上述步骤安装脚本。在宿主创建一次定时任务，上海时间每个工作日 16:47 触发。
+
+```sh
+hermes cron create '47 16 * * 1-5' --timezone Asia/Shanghai --no-agent --catch-up off \
+  --name '收盘资金决定' --script cron/a-share-capital-decide.sh
+```
+
 ## 定时运行与确认
 
 定时脚本按上海时间计算时段，以原 assistant 凭据调用 [`schedule_run`](../../a_share_research/tools/README.md#定时运行与确认) 受理或查回本时段（时段格式见工具手册），服务端按 `(principal_key_id, job, slot)` 保存运行行与最终正文；评估记录可按 `evaluation_id` 查当时政策与采集证据。
@@ -42,6 +49,7 @@ python3 ops/hermes/install.py --check
 | 日报 `daily_brief` | 输出持仓与分红核查（失败项见评估回执 `dividends.failures`）；跨日未就绪返回 `expired` 和一行说明。 |
 | 月度对比 `benchmark` | 截止日取首次受理日与请求月末较早者，比较两个全收益基准。 |
 | 扫描 `advisor_scan` | 按 `scan_id` 跟踪扫描；跨日先补回待送披露（失败时保存部分披露与原因），再处理当天扫描及新增建仓机会。 |
+| 资金决定 `capital_decide` | 记录串行 worker 的任务编号并静默确认。同一账户范围与收盘日复用任务，跨日未受理的时段过期。 |
 | 周报 `advisor_weekly` | 展示研究状态、披露缺口及换仓复核，重试复用本周摘要；扫描与周报分别按最近确认机会去重。 |
 | 月批发起 `monthly_submit` | 沿用按上海月份受理的批次；已有批次返回原编号，失败批次由所有者决定是否重开。 |
 | 月批状态 `monthly_status` | 失败、待确认、冻结完成、带缺口完成及创建超 48 小时未完成时提示；同月已确认事件键由下次运行继承。 |
@@ -50,7 +58,7 @@ python3 ops/hermes/install.py --check
 
 本轮输出业务正文后遇到错误，脚本在正文末尾追加失败说明，以 0 退出，让 Hermes 发送全文；尚未输出业务正文就失败时以 1 退出，由 Hermes 发送失败摘要。运行行保存 `error_code` 和脱敏 `error`；`acked` 表示脚本已处理回执，最终投递查 Hermes 执行记录。
 
-`ashare` 退出码处理见[客户端手册](../clients/README.md#cli-与本机-cron)。退出码 21、22、本地调用超时或被信号中断时，脚本每 20 秒按原时段或运行编号查回，每个请求重试窗口最多 240 秒。顾问整轮限 540 秒，其他五类定时运行限 270 秒；单次 CLI 调用最多 40 秒，调用、重试和轮询共用本轮剩余时间（止损还按当前五分钟时段裁剪预算并留出释放锁时间）。宿主配置 `cron.script_timeout_seconds=600`，排查提前超时时核对 `HERMES_CRON_SCRIPT_TIMEOUT`。
+`ashare` 退出码处理见[客户端手册](../clients/README.md#cli-与本机-cron)。退出码 21、22、本地调用超时或被信号中断时，脚本每 20 秒按原时段或运行编号查回，每个请求重试窗口最多 240 秒。顾问整轮限 540 秒，其余定时运行限 270 秒。单次 CLI 调用最多 40 秒，调用、重试和轮询共用本轮剩余时间（止损还按当前五分钟时段裁剪预算并留出释放锁时间）。宿主配置 `cron.script_timeout_seconds=600`，排查提前超时时核对 `HERMES_CRON_SCRIPT_TIMEOUT`。
 
 ## 定时任务状态段 3 回退
 

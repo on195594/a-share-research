@@ -1,0 +1,106 @@
+"""Freeze the decision author's evidence and the host's corresponding feasibility inputs."""
+from dataclasses import replace
+from datetime import date
+import json
+import sqlite3
+
+from a_share_research import capital_recommendations, capital_snapshot, db, scans, stock_codes
+from a_share_research.capital_recommendations import Snapshot
+from a_share_research.policy.v0 import boards, monitor_research, portfolio_scenario, risk_policy
+
+
+def rule(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scenario.Leg]) -> dict:
+    closes = {code: holding.close for code, holding in snapshot.holdings.items()} | snapshot.candidate_closes
+    return portfolio_scenario.adjudicate(
+        snapshot.holdings, closes, legs, cash=snapshot.cash, total_assets=snapshot.total_assets,
+        risk_policy=parameters, trial_principal=snapshot.trial_principal, pool_drawdown=snapshot.pool_drawdown)
+
+
+def _mechanical(conn) -> tuple[list[int], dict[str, str]]:
+    batch = conn.execute('SELECT id,q20,q5,s10,sq3 FROM batches WHERE q5 IS NOT NULL '
+                         'ORDER BY as_of DESC,id DESC LIMIT 1').fetchone()
+    if batch is None:
+        return [], {}
+    companies = {}
+    for group, top in [('q20', 'q5'), ('s10', 'sq3')]:
+        for row in conn.execute("SELECT value ->> '$.code',value ->> '$.name' FROM json_each(?) "
+                                "WHERE value ->> '$.code' IN (SELECT value FROM json_each(?))",
+                                (batch[group], batch[top])):
+            companies[stock_codes.normalize_key(row[0])] = row[1]
+    return [batch['id']], companies
+
+
+def _monitor(conn, ids):
+    row = conn.execute('SELECT result FROM policy_evaluations WHERE id IN (SELECT value FROM json_each(?))',
+                       (json.dumps(ids),)).fetchone()
+    if row is None:
+        return None
+    result = json.loads(row['result'])
+    day = date.fromisoformat(result['as_of'][:10])
+    prompts = {p['code'] for p in result['review_prompts'] if p['kind'] == 'research_opportunity'}
+    account = result['account']
+    risk_pct = {h['code']: h['stop_risk_pct'] for h in result['holdings']} | {None: account['total_stop_risk_pct']}
+    over_budget = []
+    for e in result['escalations']:
+        if e['reason_code'] == 'risk_budget_exceeded':
+            code = e['code']
+            limit = 'max_portfolio_risk_pct' if code is None else 'max_position_risk_pct'
+            over_budget.append(dict(code=code, risk_pct=risk_pct[code], limit_pct=account['risk_policy'][limit]))
+    return dict(as_of=result['as_of'], over_budget=over_budget,
+        at_wait_price=[{k: c[k] for k in ('code', 'close_date', 'close', 'stance_price', 'stance_valid_until')}
+                       for c in result['research']['candidates'] if c['code'] in prompts
+                       and monitor_research.at_wait_price(c, day)],
+        alerts=[dict(code=h['code'], **{k: a[k] for k in ('level', 'category', 'reason_code', 'status', 'review_due')})
+                for h in result['holdings'] for a in h['alerts']])
+
+
+def _summary(card):
+    if card is None:
+        return None
+    row = monitor_research._row(card['code'], card)
+    return {k: row[k] for k in ('card_status', 'verdict', 'stance_action', 'stance_price', 'stance_valid_until')} | {
+        'summary': card['summary'], 'first_risk': next(iter(card['risks']), None),
+        'hurdle_price': card['valuation_calc']['v2']['support_below']
+        if card['valuation_calc'] is not None and 'v2' in card['valuation_calc'] else None}
+
+
+def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
+    with db.transaction(conn, immediate=False):
+        batch_ids, mechanical = _mechanical(conn)
+        researched = {row[0] for row in conn.execute(
+            f'SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id=r.run_id WHERE {db.BLIND_FORMAL_REPORT}')}
+        codes = sorted(researched | mechanical.keys())
+    snapshot = capital_snapshot.freeze(conn, candidate_codes=tuple(codes))
+    with db.transaction(conn, immediate=False):
+        parameters = capital_snapshot.decision_parameters(conn, snapshot)
+        history = scans.ScanHistory(conn)
+        close_day = snapshot.close_day.isoformat()
+        history.closes.update({code: dict(last_close=float(close), last_close_date=close_day)
+                               for code, close in snapshot.candidate_closes.items()})
+        held = {c: _summary(scans.card_or_none(conn, c, history=history)) for c in snapshot.holdings}
+        candidates, report_ids = [], []
+        for code in codes:
+            if code in held or not boards.advisable(code, parameters.get('untradable_boards')):
+                continue
+            card = scans.card_or_none(conn, code, history=history)
+            candidate = dict(code=code, name=card['name'] if card else mechanical[code], card=_summary(card))
+            if code in snapshot.candidate_closes and (reason := monitor_research._opportunity(
+                    monitor_research._row(code, card), snapshot.as_of.date())) is not None:
+                candidate['reason'] = reason
+            elif code not in mechanical:
+                continue
+            candidates.append(candidate)
+            if card is not None:
+                report_ids.append(card['report_id'])
+        selected = {c['code'] for c in candidates}
+        snapshot = replace(snapshot, candidate_closes={c: v for c, v in snapshot.candidate_closes.items() if c in selected},
+                           evidence_refs=snapshot.evidence_refs | dict(candidate_report_ids=report_ids,
+                                                                        screening_batch_ids=batch_ids))
+        public = capital_recommendations._SNAPSHOT.dump_python(snapshot, mode='json', include={
+            'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'trial_principal',
+            'pool_high_water', 'pool_drawdown'})
+        limits = {'max_position_risk_pct', 'max_portfolio_risk_pct', 'untradable_boards'} | risk_policy.DECISION_FIELDS
+        material = dict(close_day=close_day, snapshot=public, limits={k: parameters[k] for k in limits & parameters.keys()},
+                        holding_cards=held, monitor=_monitor(conn, snapshot.evidence_refs['monitor_evaluation_ids']),
+                        reductions=rule(snapshot, parameters, [])['reductions'], candidates=candidates)
+        return snapshot, parameters, material

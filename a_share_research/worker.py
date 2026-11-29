@@ -3,7 +3,7 @@
 import logging
 import time
 
-from a_share_research import consensus_backfill, db, price, research, runner_process, screening, scans, service
+from a_share_research import capital_decide, consensus_backfill, db, price, research, runner_process, screening, scans, service
 
 log = logging.getLogger(__name__)
 
@@ -14,6 +14,8 @@ AUTO_RESUME_ERROR = "服务重启后自动恢复"
 def recover(conn) -> None:
     """Requeue an interrupted worker run once; CLI runs belong to their own process."""
     with db.transaction(conn):
+        conn.execute("UPDATE capital_decision_tasks SET status='failed',error='服务重启，资金决定中断' "
+                     "WHERE status='running'")
         rows = conn.execute("SELECT id, error FROM runs WHERE status='running' "
                             "AND request_id IS NOT NULL").fetchall()
         for row in rows:
@@ -58,6 +60,8 @@ def main() -> None:
     scans.recover(conn)
     log.info("worker ready")
     while True:
+        if capital_decide.tick(conn):
+            continue
         row = next_run(conn)
         if row is None:
             scan = conn.execute("SELECT id FROM scans WHERE status='queued' ORDER BY id LIMIT 1").fetchone()

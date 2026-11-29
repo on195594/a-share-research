@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from a_share_research import api_keys, capital_snapshot, db, gate
+from a_share_research import api_keys, capital_material, capital_snapshot, db, gate
 from a_share_research.account import evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
 from a_share_research.policy import capture, registry
@@ -62,18 +62,28 @@ def account(tmp_path, bind_account, monkeypatch):
         source = dict(mode='ledger', watermark=binding, source_sha256='a'*64, state_sha256='b'*64,
                       account_version=1, updated_at=AS_OF.isoformat(), asset=None)
         context = dict(schema_version=2, request=dict(action='policy.monitor', expected_activation_id=1), source=source)
+        opportunity = dict(code='600995', close=7, close_date='2026-12-01', verdict='值得继续研究', card_status='有效',
+                           stance_action='等价格', stance_price=7, stance_valid_until='2026-12-31')
+        result = dict(as_of=AS_OF.isoformat(), account=dict(total_stop_risk_pct=5, risk_policy=PARAMETERS),
+                      escalations=[dict(code='600991', reason_code='risk_budget_exceeded', detail='private scope')],
+                      holdings=[dict(code='600991', stop_risk_pct=3, alerts=[
+                          dict(level='red', category='holding_deterioration', reason_code='margin', status='active',
+                               review_due='2026-12-04', evidence='private broker receipt')])],
+                      review_prompts=[dict(code='600995', kind='research_opportunity', detail='long alert text')],
+                      research=dict(candidates=[opportunity]))
         conn.execute("""INSERT INTO policy_evaluations
             (identity,activation_id,created_at,created_by,request_id,input_hash,result_hash,input,result,
-             capture_context,capture_context_hash) VALUES (?,1,?,?,'monitor',?,?,'{}','{}',?,?)""",
-            (manifest['identity'], AS_OF.isoformat(), owner.key_id, gate.digest({}), gate.digest({}),
-             gate.canonical(context), gate.digest(context)))
+             capture_context,capture_context_hash) VALUES (?,1,?,?,'monitor',?,?,'{}',?,?,?)""",
+            (manifest['identity'], AS_OF.isoformat(), owner.key_id, gate.digest({}), gate.digest(result),
+             gate.canonical(result), gate.canonical(context), gate.digest(context)))
 
         history = {'600991': ['10.02', '15', '14'], '600992': [None, '12', '11'], '600993': [None, None, '9']}
         monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
         monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {
             day: Decimal(price) for day, price in zip(DAYS, history[code]) if price is not None})
         quotes = {code: PriceQuote(price, '2026-12-01', '15:00:00', 'fixture')
-                  for code, price in [('600991', 10), ('600993', 8.5), ('600994', 6), ('600995', 7)]}
+                  for code, price in [('600991', 10), ('600993', 8.5), ('600994', 6), ('600995', 7),
+                                      ('600996', 12), ('600997', 10), ('600998', 10)]}
         quotes['600992'] = None
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
                             lambda codes: ({code: quotes[code] for code in codes}, None))
@@ -118,3 +128,51 @@ def test_missing_suspended_close_prevents_freeze(account, monkeypatch):
     monkeypatch.setattr(capture, 'last_close', lambda code, current: None)
     with pytest.raises(ValueError, match='600992.*收盘价'):
         capital_snapshot.freeze(account[0])
+
+
+def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields(account, monkeypatch):
+    conn, _ = account
+    # Freeze on a non-session day to distinguish the last close from the preparation date.
+    monkeypatch.setattr(capital_snapshot.domain, 'cst_now',
+                        lambda: datetime.fromisoformat('2026-12-02T08:00:00+08:00'))
+    body = dict(verdict='值得继续研究', summary='检验回款', stance_calc=dict(action='等价格', price=7, valid_until='2026-12-31'),
+                risks=[dict(text='应收款逾期'), dict(text='second risk')], business=[dict(text='long report body')])
+    for code in ('600991', '600995', '600997'):
+        run = db.create_run(conn, code, status='done')
+        db.save_report(conn, run, code, '候选' + code, '2026Q3', True, body['verdict'], body)
+    run = db.create_run(conn, '600991', status='done', request=dict(holdings_context=True))
+    db.save_report(conn, run, '600991', '敏感报告', '2026Q3', True, body['verdict'], body | dict(summary='other account'))
+    conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3)
+        VALUES ('researching',?,'20261201','{}',?,'["600991.SH"]',?,'["600996.SH"]')""",
+        (AS_OF.isoformat(), '[{"code":"600991.SH","name":"持仓"}]', '[{"code":"600996.SH","name":"机械前列"}]'))
+
+    monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
+    run = db.create_run(conn, '600998', status='done')
+    fresh = body | dict(stance_calc=dict(action='现在分批'))
+    db.save_report(conn, run, '600998', '分批候选', '2026Q3', True, fresh['verdict'], fresh)
+
+    snapshot, _, material = capital_material.prepare(conn)
+    assert material['close_day'] == '2026-12-01' and material['snapshot']['as_of'].startswith('2026-12-02')
+    assert set(material['snapshot']) == {
+        'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'trial_principal', 'pool_high_water', 'pool_drawdown'}
+    assert material['snapshot']['candidate_closes'] == {'600995': '7', '600996': '12', '600998': '10'}
+    assert material['holding_cards']['600991'] == {
+        'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'first_risk': '应收款逾期',
+        'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31', 'hurdle_price': None}
+    assert material['holding_cards']['600992'] is None
+    assert material['candidates'] == [
+        dict(code='600995', name='候选600995', card=material['holding_cards']['600991'],
+             reason='收盘价 7 已不高于研究立场的等待价 7.00（有效至 2026-12-31）'),
+        dict(code='600996', name='机械前列', card=None),
+        dict(code='600998', name='分批候选', reason='研究立场为现在分批（报告 7 日内）',
+             card=material['holding_cards']['600991'] | dict(stance_action='现在分批', stance_price=None, stance_valid_until=None))]
+    assert snapshot.evidence_refs == dict(report_ids=[5, 4], monitor_evaluation_ids=[1], candidate_report_ids=[6, 9],
+                                         screening_batch_ids=[1])
+    assert material['monitor'] == dict(as_of=AS_OF.isoformat(), over_budget=[dict(code='600991', risk_pct=3, limit_pct=2)],
+        at_wait_price=[dict(code='600995', close_date='2026-12-01', close=7, stance_price=7, stance_valid_until='2026-12-31')],
+        alerts=[dict(code='600991', level='red', category='holding_deterioration', reason_code='margin',
+                     status='active', review_due='2026-12-04')])
+    assert material['reductions'] == capital_material.rule(snapshot, PARAMETERS, [])['reductions']
+    for private in ('account_id', 'structural-scope', 'other account', 'long report body', 'second risk',
+                    'private broker receipt', 'private scope', 'long alert text'):
+        assert private not in gate.canonical(material)

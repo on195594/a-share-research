@@ -5,7 +5,7 @@
   },
   "role_for": {
     "explore": "author", "compose": "author", "repair": "author", "review": "reviewer",
-    "q20_select": "author", "q20_rank": "author", "s10_select": "author"
+    "q20_select": "author", "q20_rank": "author", "s10_select": "author", "capital_decide": "author"
   },
   "limits": {
     "model_calls": 30,
@@ -23,6 +23,7 @@
     "review_format_corrections": 1,
     "full_rewrites_per_invalid_patch": 1,
     "comparison_attempts_per_task": 2,
+    "capital_decision_attempts": 2,
     "monthly_batch_model_calls": 636
   },
   "rationale": {
@@ -41,6 +42,7 @@
     "review_format_corrections": "Each independent review allowed one correction of a malformed decision.",
     "full_rewrites_per_invalid_patch": "An invalid repair patch allowed one full replacement draft.",
     "comparison_attempts_per_task": "Each batch comparison allowed an initial response and one correction.",
+    "capital_decision_attempts": "Allow one correction for field errors or infeasible legs before freezing the final validated proposal with its ruling.",
     "monthly_batch_model_calls": "Thirty companies at 21 calls plus three comparisons at two attempts total 636 calls."
   }
 }

@@ -699,8 +699,17 @@ def _migrate_v27(conn: sqlite3.Connection) -> None:
         BEGIN SELECT RAISE(ABORT, 'capital recommendations are append-only'); END""")
 
 
+def _migrate_v28(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS capital_decision_tasks (
+        id INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE,
+        created_by INTEGER NOT NULL REFERENCES api_keys(id), created_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('queued','running','done','failed')),
+        recommendation_id INTEGER REFERENCES capital_recommendations(id), error TEXT,
+        calls TEXT NOT NULL)""")
+
+
 MIGRATIONS = (_migrate_v1, _migrate_v2, _migrate_v3, _migrate_v4, _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8,
-              _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14, _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20, _migrate_v21, _migrate_v22, _migrate_v23, _migrate_v24, _migrate_v25, _migrate_v26, _migrate_v27)
+              _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14, _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20, _migrate_v21, _migrate_v22, _migrate_v23, _migrate_v24, _migrate_v25, _migrate_v26, _migrate_v27, _migrate_v28)
 
 
 def now() -> str:

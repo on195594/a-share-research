@@ -6,7 +6,7 @@ import { createRuntime, loadPi, resolveModels } from "./runtime.ts";
 import type { Pi, ResolvedRole } from "./runtime.ts";
 import { readProfile, RunnerError } from "./profile.ts";
 import { runResearch } from "./research.ts";
-import { runBatch } from "./batch.ts";
+import { runComparisons } from "./batch.ts";
 
 export async function withWorker(pi: Pi, input: Readable, output: Writable, work: (client: McpClient) => Promise<void>,
                                  requestTimeoutMs: number) {
@@ -45,14 +45,15 @@ function roleInfo(role: ResolvedRole) {
 async function main() {
   const [mode, ...argv] = process.argv.slice(2);
   const { values } = parseArgs({ args: argv, options: {
-    profile: { type: "string" }, "run-id": { type: "string" }, "batch-id": { type: "string" }, replay: { type: "string" },
+    profile: { type: "string" }, "run-id": { type: "string" }, "batch-id": { type: "string" }, "task-id": { type: "string" }, replay: { type: "string" },
   } });
   const check = mode === "--check";
   const positiveId = (value?: string) => /^\d+$/.test(value ?? "") && Number.isSafeInteger(Number(value)) && Number(value) > 0;
-  if (!values.profile || (!check && mode !== "batch" && mode !== "run")
+  if (!values.profile || (!check && mode !== "batch" && mode !== "run" && mode !== "capital")
       || (mode === "batch" && !positiveId(values["batch-id"])) || (mode === "run" && !positiveId(values["run-id"]))
+      || (mode === "capital" && !positiveId(values["task-id"]))
       || (values.replay !== undefined && (mode !== "run" || !positiveId(values.replay)))) {
-    throw new RunnerError(2, "Expected run --run-id N [--replay N], batch --batch-id B or --check, with --profile PATH");
+    throw new RunnerError(2, "Expected run --run-id N [--replay N], batch --batch-id B, capital --task-id N or --check, with --profile PATH");
   }
   const pi = await loadPi();
   const profile = await readProfile(values.profile, pi.schema);
@@ -66,8 +67,9 @@ async function main() {
         try {
           if (mode === "run") {
             await runResearch(client, pi, models, profile, stream, Number(values["run-id"]));
-          } else {
-            await runBatch(client, pi, models, profile, stream, Number(values["batch-id"]));
+          } else if (mode === "capital" || mode === "batch") {
+            await runComparisons(client, pi, models, profile, stream, mode,
+              Number(values[mode === "capital" ? "task-id" : "batch-id"]));
           }
         } catch (error) {
           if (error instanceof RunnerError) throw error;
@@ -83,9 +85,9 @@ async function main() {
     }
     if (readiness) process.stdout.write(JSON.stringify(readiness) + "\n");
   }
-  if (mode === "run" || mode === "batch") {
+  if (!check) {
     const { run_seconds, comparison_attempts_per_task, model_call_seconds } = profile.limits;
-    const timeoutMs = (mode === "run" ? run_seconds : 3 * comparison_attempts_per_task * (model_call_seconds + 30)) * 1000;
+    const timeoutMs = (mode === "batch" ? 3 * comparison_attempts_per_task * (model_call_seconds + 30) : run_seconds) * 1000;
     await withWorker(pi, process.stdin, process.stdout, work, timeoutMs);
   } else {
     await work();

@@ -34,8 +34,12 @@ def idle(database: Path) -> None:
         busy = conn.execute("SELECT id FROM batches WHERE status NOT IN ('failed','done','closed')"
                             " AND (status != 'tracking' OR step IS NOT NULL)").fetchall()
         scans = conn.execute("SELECT id FROM scans WHERE status IN ('queued','running')").fetchall()
-    if active or busy or scans:
-        raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy} 或扫描 {scans} 尚未空闲")
+        # The initial release checks the predecessor database before migration.
+        capital = []
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= 28:
+            capital = conn.execute("SELECT id FROM capital_decision_tasks WHERE status IN ('queued','running')").fetchall()
+    if active or busy or scans or capital:
+        raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans} 或资金决定 {capital} 尚未空闲")
 
 
 KEEP_BACKUPS = 3

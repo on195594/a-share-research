@@ -102,7 +102,7 @@ def apply(target: Path) -> None:
     legacy = [policy_state_path(job) for job in ('stop_alert', 'daily_brief', 'benchmark')]
     legacy.extend(advisor / filename for filename in ('scan.json', 'opportunities.json', 'weekly-opportunities.json'))
     with ExitStack() as locks:
-        for path in [advisor / 'weekly.lock', lock_path('monthly_submit'), lock_path('monthly_status'),
+        for path in [advisor / 'weekly.lock', lock_path('monthly_submit'), lock_path('monthly_status'), lock_path('capital_decide'),
                      *(state.with_suffix('.lock') for state in legacy)]:
             if not locks.enter_context(task_lock(path)):
                 raise ValueError(f'{path} 的任务正在运行，请等任务完成后再安装。')

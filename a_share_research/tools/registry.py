@@ -102,7 +102,8 @@ class SubscriptionCodes(Arguments):
 
 
 class ScheduleRun(Arguments):
-    job: Literal['stop_alert', 'daily_brief', 'benchmark', 'advisor_scan', 'advisor_weekly', 'monthly_submit', 'monthly_status']
+    job: Literal['stop_alert', 'daily_brief', 'benchmark', 'advisor_scan', 'advisor_weekly', 'capital_decide',
+                 'monthly_submit', 'monthly_status']
     slot: str = Field(min_length=1, max_length=16)
 
 
@@ -443,6 +444,10 @@ _TOOLS = (
          lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump(), library=True))),
     Tool('research_cards', '读取论点卡', _READERS, Arguments, Payload,
          lambda c, a: Payload(data=service.company_cards(c.connection))),
+    Tool('capital_decision_request', '为绑定资金范围的最近收盘日发起资金决定，重复发起返回同一任务和状态',
+         frozenset({'owner', 'assistant'}), Arguments, Payload,
+         lambda c, a: Payload(data=service.request_capital_decision(c.connection, c.principal)),
+         access='write', account=True, collects=True),
     Tool('research_request', '提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照（仅限启用账户工具的助手）', _READERS,
          service.ResearchRequest, Payload, _queue_research, access='write', collects=True),
     Tool('research_status', '按任务编号或原凭据的请求编号查询研究状态，compact=false 展开诊断与预算', _READERS,

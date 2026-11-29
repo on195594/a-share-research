@@ -114,6 +114,10 @@ def run_batch(session, *, batch_id: int) -> None:
     _serve_process(["batch", "--batch-id", str(batch_id)], session, session.deadline)
 
 
+def run_capital(session) -> None:
+    _serve_process(["capital", "--task-id", str(session.task_id)], session, session.deadline)
+
+
 def preflight() -> dict:
     """Check both configured roles offline before opening the research queue."""
     try:

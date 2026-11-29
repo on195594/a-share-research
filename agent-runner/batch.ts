@@ -8,12 +8,14 @@ import type { Models, Pi } from "./runtime.ts";
 // The worker hands out one comparison at a time and owns its wording, checks and stored result.
 const submitTools = ["submit_selection", "submit_ranking"] as const;
 
-function receipts(s: Pi["schema"], batchId: number, profileSha256: string) {
+function receipts(s: Pi["schema"], mode: "batch" | "capital", id: number, profileSha256: string) {
   return {
     next: s.compile(s.union([
       s.obj({ status: s.lit("done") }, { open: true }),
       s.obj({
-        status: s.lit("task"), batch_id: s.lit(batchId), task: s.oneOf(comparisons), tool: s.oneOf(submitTools),
+        status: s.lit("task"), ...(mode === "batch" ? { batch_id: s.lit(id) } : { task_id: s.lit(id) }),
+        task: mode === "batch" ? s.oneOf(comparisons) : s.lit("capital_decide"),
+        tool: mode === "batch" ? s.oneOf(submitTools) : s.lit("submit_proposal"),
         max_attempts: safeInt(s, 1), system_prompt: s.str({ minLength: 1 }), prompt: s.str({ minLength: 1 }),
         profile_sha256: s.lit(profileSha256), remaining_ms: s.num(),
       }, { open: true }),
@@ -22,9 +24,9 @@ function receipts(s: Pi["schema"], batchId: number, profileSha256: string) {
   };
 }
 
-export async function runBatch(client: McpClient, pi: Pi, models: Models, profile: Profile, stream: StreamFn,
-                               batchId: number) {
-  const valid = receipts(pi.schema, batchId, profile.sha256);
+export async function runComparisons(client: McpClient, pi: Pi, models: Models, profile: Profile, stream: StreamFn,
+                                     mode: "batch" | "capital", id: number) {
+  const valid = receipts(pi.schema, mode, id, profile.sha256);
   const limits = profile.limits;
   const catalog = await client.listTools();
   for (;;) {
@@ -34,7 +36,7 @@ export async function runBatch(client: McpClient, pi: Pi, models: Models, profil
     if (task.status === "done") return;
     const declared = catalog.find(tool => tool.name === task.tool);
     if (!declared) throw new RunnerError(1, `Missing ${task.tool}`);
-    if (task.max_attempts > limits.comparison_attempts_per_task) {
+    if (task.max_attempts > (mode === "batch" ? limits.comparison_attempts_per_task : limits.capital_decision_attempts)) {
       throw new RunnerError(4, "Comparison attempt limit reached");
     }
     const role = models[profile.role_for[task.task]];
@@ -110,7 +112,7 @@ export async function runBatch(client: McpClient, pi: Pi, models: Models, profil
     agent.sessionId = sessionId(task.system_prompt, declaredTools);
     await agent.prompt(task.prompt);
     // An audited model error ends this task only; the worker decides whether the batch goes on.
-    if (fatal?.code === 3) continue;
+    if (mode === "batch" && fatal?.code === 3) continue;
     if (fatal) throw fatal;
     const last = agent.state.messages.findLast(m => m.role === "assistant");
     if (!last || last.stopReason === "error" || last.stopReason === "aborted") throw new RunnerError(3, "pi_runtime");

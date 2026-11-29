@@ -27,6 +27,7 @@ SCRIPTS = {
     'benchmark': ['a-share-benchmark.py'],
     'advisor_scan': ['a-share-advisor.py', 'scan'],
     'advisor_weekly': ['a-share-advisor.py', 'weekly'],
+    'capital_decide': ['a-share-capital-decide.py'],
 }
 
 

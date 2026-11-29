@@ -19,7 +19,7 @@ from a_share_research.tools.registry import Context, ToolError, domain_error
 log = logging.getLogger(__name__)
 _SLOT_FORMAT = {
     'stop_alert': 'YYYY-MM-DDTHH:MM（5 分钟整点）', 'daily_brief': 'YYYY-MM-DD',
-    'advisor_scan': 'YYYY-MM-DD', 'benchmark': 'YYYY-MM', 'advisor_weekly': 'YYYY-Www',
+    'advisor_scan': 'YYYY-MM-DD', 'capital_decide': 'YYYY-MM-DD', 'benchmark': 'YYYY-MM', 'advisor_weekly': 'YYYY-Www',
     'monthly_submit': 'YYYY-MM', 'monthly_status': 'YYYY-MM-DDTHH',
 }
 
@@ -61,7 +61,7 @@ def _expired(row, start, now):
     if job == 'monthly_submit':
         # Admission is only for the current Shanghai month; a past month can never be admitted.
         return (start.year, start.month) != (now.year, now.month)
-    return job in ('daily_brief', 'advisor_scan') and start.date() != now.date()
+    return job in ('daily_brief', 'advisor_scan', 'capital_decide') and start.date() != now.date()
 
 
 def _expire(conn, row):
@@ -276,6 +276,8 @@ def _complete(ctx, row, start):
         elif job in ('monthly_submit', 'monthly_status'):
             previous = _previous(conn, row) if job == 'monthly_status' else {}
             text, state = scheduled_monthly.run(conn, job, row['slot'], previous)
+        elif job == 'capital_decide':
+            result = service.request_capital_decision(conn, ctx.principal)
         else:
             receipt = _evaluate(ctx, row)
             evaluation_id = receipt['id']

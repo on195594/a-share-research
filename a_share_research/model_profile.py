@@ -15,7 +15,7 @@ from a_share_research.contract import JUDGMENT_CONTRACT
 
 PROFILE_PATH = Path(__file__).with_name("model_profile.json")
 Role = Literal["author", "reviewer"]
-Stage = Literal["explore", "compose", "repair", "review", "q20_select", "q20_rank", "s10_select"]
+Stage = Literal["explore", "compose", "repair", "review", "q20_select", "q20_rank", "s10_select", "capital_decide"]
 Text = Annotated[str, Field(min_length=1)]
 
 
@@ -46,6 +46,7 @@ class Limits(ProfileFields):
     review_format_corrections: int = Field(ge=0)
     full_rewrites_per_invalid_patch: int = Field(ge=0)
     comparison_attempts_per_task: PositiveInt
+    capital_decision_attempts: PositiveInt
     monthly_batch_model_calls: PositiveInt
 
 

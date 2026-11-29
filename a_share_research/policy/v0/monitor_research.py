@@ -76,6 +76,20 @@ def _stance(card: dict | None, valuation: dict) -> dict:
     }
 
 
+def at_wait_price(row: dict, snapshot_date: date) -> bool:
+    return (
+        row["card_status"] == "有效"
+        and row["verdict"] == "值得继续研究"
+        and row["stance_action"] == "等价格"
+        and row["stance_price"] is not None
+        and row["close"] is not None
+        and row["close"] <= row["stance_price"]
+        and bool(row["close_date"] and row["stance_valid_until"])
+        and row["close_date"] <= row["stance_valid_until"]
+        and snapshot_date.isoformat() <= row["stance_valid_until"]
+    )
+
+
 def _opportunity(row: dict, snapshot_date: date) -> str | None:
     """Why a researched candidate is worth acting on now, or None. Research owns every number."""
     if (
@@ -86,16 +100,7 @@ def _opportunity(row: dict, snapshot_date: date) -> str | None:
         return None
     if row["v2_zone"] == "测算支持区" and row["expected_return"] is not None:
         return f"按情景概率加权的期望年化 {row['expected_return']:.2%}，处于测算支持区（≥10%）"
-    if (
-        row["stance_action"] == "等价格"
-        and row["stance_price"] is not None
-        and row["close"] is not None
-        and row["close"] <= row["stance_price"]
-        and row["close_date"]
-        and row["stance_valid_until"]
-        and row["close_date"] <= row["stance_valid_until"]
-        and snapshot_date.isoformat() <= row["stance_valid_until"]
-    ):
+    if at_wait_price(row, snapshot_date):
         return f"收盘价 {row['close']:g} 已不高于研究立场的等待价 {row['stance_price']:.2f}（有效至 {row['stance_valid_until']}）"
     if row["stance_action"] in {"现在分批", "等证据"} and _fresh(
         row["completed_at"], snapshot_date

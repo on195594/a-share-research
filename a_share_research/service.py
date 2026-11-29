@@ -118,6 +118,34 @@ def run_link(run_id: int) -> dict:
     return {"run_id": run_id, "path": f"/runs/{run_id}"}
 
 
+def capital_request_id(scope: str, close_day: str) -> str:
+    return f'capital:{scope}:{close_day}'
+
+
+def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Principal) -> dict:
+    """Queue the bound pool once per exchange close, shared by manual and scheduled admissions."""
+    from a_share_research import capital_snapshot
+    from a_share_research.account import nav
+    from a_share_research.policy import account_view, registry
+    from a_share_research.policy.v0 import domain
+
+    registry._authorize(conn, principal)
+    account = account_view.bound_account_id(conn)
+    opened, = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account,)).fetchone()
+    close_day = max(capital_snapshot.trading_days(opened, domain.cst_now(), nav.CloseHistory())).isoformat()
+    with db.transaction(conn):
+        registry._authorize(conn, principal)
+        if account_view.bound_account_id(conn) != account:
+            raise RequestError('取得交易日历期间账户绑定已变化，请重新发起', 409)
+        scope, = conn.execute("SELECT watermark ->> '$.account_scope' FROM account_source WHERE id=1").fetchone()
+        key = capital_request_id(scope, close_day)
+        conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
+                        VALUES(?,?,?,'queued','[]') ON CONFLICT(request_id) DO NOTHING""",
+                     (key, principal.key_id, db.now()))
+        return dict(conn.execute('SELECT id AS task_id,status,recommendation_id,error FROM capital_decision_tasks '
+                                 'WHERE request_id=?', (key,)).fetchone())
+
+
 def request_research(conn, requester: str, request_id: str, code: str, *, question: str = "",
                      parent_report_id: int | None = None, holdings_context: bool = False,
                      form: bool = False, again: bool = False) -> dict:

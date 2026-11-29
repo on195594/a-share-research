@@ -73,7 +73,7 @@ def test_existing_scripts_import(name, monkeypatch):
 @pytest.fixture
 def installer_repo(tmp_path, monkeypatch):
     monkeypatch.setenv("A_SHARE_ADVISOR_STATE", str(tmp_path / "advisor"))
-    for job in ("stop-alert", "daily-brief", "benchmark", "monthly-submit", "monthly-status"):
+    for job in ("stop-alert", "daily-brief", "benchmark", "monthly-submit", "monthly-status", "capital-decide"):
         monkeypatch.setenv("ASHARE_" + job.upper().replace("-", "_") + "_STATE", str(tmp_path / job / "state.json"))
     repo = tmp_path / "repo"
     shutil.copytree(SOURCE, repo / "ops/hermes", ignore=shutil.ignore_patterns("__pycache__"))

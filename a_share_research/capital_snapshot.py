@@ -1,10 +1,11 @@
 """Freeze the bound account for the host's after-close capital decision."""
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 import sqlite3
 
-from a_share_research import db, overview
+from a_share_research import db, overview, service
 from a_share_research.account import nav
 from a_share_research.account.reconciliation import Projection
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
@@ -13,6 +14,18 @@ from a_share_research.policy.v0 import account_store, commands_holdings, domain,
 
 
 TRIAL_START = '2026-11-29'
+
+
+@dataclass(frozen=True, kw_only=True)
+class FrozenSnapshot(Snapshot):
+    close_day: date
+
+
+def trading_days(opened: str, now: datetime, history: nav.CloseHistory) -> set[date]:
+    days = history.trading_days(date.fromisoformat(opened[:10]), now.date())
+    if not days or (now.date() in days and now.time() < time(15)):
+        raise registry.PolicyError('资金快照需要开户后的交易日收盘行情')
+    return days
 
 
 def _trial_cost(holding: dict, events: list[dict]) -> Decimal:
@@ -51,7 +64,7 @@ def decision_parameters(conn: sqlite3.Connection, snapshot: Snapshot) -> dict:
     return parameters
 
 
-def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -> Snapshot:
+def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -> FrozenSnapshot:
     """Read one ledger revision and one closing quote batch; only the host calls this function."""
     with db.transaction(conn, immediate=False):
         account_id = account_view.bound_account_id(conn)
@@ -74,9 +87,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             events[event['holding_id']].append(event)
 
         history = nav.CloseHistory()
-        days = history.trading_days(date.fromisoformat(opened[:10]), now.date())
-        if not days or (now.date() in days and now.time() < time(15)):
-            raise ValueError('资金快照需要开户后的交易日收盘行情')
+        days = trading_days(opened, now, history)
         close_day = max(days)
         close_time = now if close_day == now.date() else datetime.combine(close_day, time.max, db.SHANGHAI)
         codes = sorted(book.positions.keys() | set(candidate_codes))
@@ -108,12 +119,11 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
                 candidates[code] = Decimal(str(quote.price))
         assets = book.cash + sum(h.shares * h.close for h in holdings.values())
         high = nav.pool_high_water(conn, account_id, trading_days=days, total_assets=assets, history=history)
-        reports = [row[0] for code in sorted(holdings) for row in conn.execute(
-            f'SELECT r.id FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.company_key=? AND {db.FORMAL_REPORT} '
-            'ORDER BY r.created_at DESC,r.id DESC LIMIT 1', (code,))]
+        reports = [row[0] for code in sorted(holdings) for row in conn.execute(service.LATEST_FORMAL_REPORT_ID, (code,))]
         monitor = overview._saved_monitor(conn)
         refs = dict(report_ids=reports, monitor_evaluation_ids=[monitor['id']] if monitor is not None else [])
-        return Snapshot(as_of=now, account_scope=scope, cash=book.cash, total_assets=assets, holdings=holdings,
-                        candidate_closes=candidates, trial_principal=trial.quantize(Decimal('0.01')),
-                        pool_high_water=high, pool_drawdown=high - assets, identity=activation['identity'],
-                        activation_id=activation['id'], evidence_refs=refs)
+        return FrozenSnapshot(close_day=close_day, as_of=now, account_scope=scope, cash=book.cash,
+                              total_assets=assets, holdings=holdings, candidate_closes=candidates,
+                              trial_principal=trial.quantize(Decimal('0.01')), pool_high_water=high,
+                              pool_drawdown=high - assets, identity=activation['identity'],
+                              activation_id=activation['id'], evidence_refs=refs)

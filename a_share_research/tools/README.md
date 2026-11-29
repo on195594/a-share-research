@@ -23,6 +23,7 @@ ASHARE_PUBLIC_MCP_URL=http://127.0.0.1:8610/mcp DATA_DIR=/absolute/private/copy 
 |---|---|
 | `research_search`、`research_methods` | 前者用 `q` 搜公司或报告，可选 `code`、`section`、`history`、`page`。后者用 `query` 搜已审核方法卡，返回适用条件、来源和目录哈希。 |
 | `research_cards`、`research_card`、`research_report` | 读取卡片列表、单公司卡片或按 `report_id` 取报告。报告默认为精简视图，`compact=false` 展开证据。 |
+| `capital_decision_request` | 启用账户工具后可空参发起收盘资金决定。按绑定资金范围和实际收盘日复用任务，完成后回执含建议编号。 |
 | `research_request`、`research_feedback` | 研究提交六位 `code`、`request_id`，可附 `question`、`parent_report_id`、`holdings_context`。反馈提交 `report_id`、`location`、`text` 和 `request_id`。 |
 | `research_status` | 按 `run_id` 或原凭据的 `request_id` 二选一找回任务；`compact=false` 展开诊断与预算。 |
 | `research_batch_monthly_request`、`research_batch_monthly_status` | 以 `month`（YYYY-MM）提交上海当月批次或查询指定月状态；查询可用 `compact=false` 展开名单与缺口。 |
@@ -77,10 +78,12 @@ python -m a_share_research.policy.registry activate policy:IDENTITY \
 
 | 工具 | 输入与回执 |
 |---|---|
-| `schedule_run` | 传 `job`、`slot` 受理或查回本时段。上海时间格式为止损 `stop_alert` 用 5 分钟整点 `YYYY-MM-DDTHH:MM`，日报 `daily_brief` 与扫描 `advisor_scan` 用日期，周报 `advisor_weekly` 用 ISO 周 `YYYY-Www`，月度对比 `benchmark` 与月批发起 `monthly_submit` 用月份 `YYYY-MM`，月批状态 `monthly_status` 用整点 `YYYY-MM-DDTHH`。 |
+| `schedule_run` | 传 `job`、`slot` 受理或查回本时段。上海时间格式为止损 `stop_alert` 用 5 分钟整点 `YYYY-MM-DDTHH:MM`，日报 `daily_brief`、扫描 `advisor_scan` 与资金决定 `capital_decide` 用日期，周报 `advisor_weekly` 用 ISO 周 `YYYY-Www`，月度对比 `benchmark` 与月批发起 `monthly_submit` 用月份 `YYYY-MM`，月批状态 `monthly_status` 用整点 `YYYY-MM-DDTHH`。 |
 | `schedule_ack` | 传 `run_id` 确认本 grant 已输出的 `ready` 回执。成功返回 `acked`，同一编号可重复确认。 |
 
 顾问扫描返回 `running` 与 `scan_id` 时，按原时段轮询。就绪行的 `text` 是最终推送正文，空串表示本时段静默。扫描或周报的政策评估失败时，`text` 保留已取得的披露或周报内容。采集失败返回 `failed`、`error_code` 与脱敏的 `error`，重试原时段会重新评估。服务用当时的生效激活编号保存政策评估和关联编号。过期与送达语义见 [Hermes 手册](../../ops/hermes/README.md)。
+
+资金决定的 `ready` 表示服务已受理，`result.task_id` 指向 worker 任务。脚本静默确认受理回执，worker 串行完成建议冻结。
 
 ## 服务端监控与测算
 

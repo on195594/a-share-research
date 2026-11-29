@@ -12,7 +12,7 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, JsonObject, Message } from "@earendil-works/pi-ai";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
-import { runBatch } from "../batch.ts";
+import { runComparisons } from "../batch.ts";
 import { withWorker } from "../main.ts";
 import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";
@@ -29,11 +29,11 @@ const limits = { model_calls: 30, monthly_model_calls: 21, run_seconds: 60, mode
   acquisition_seconds: 45, acquisition_rounds: 24, fetch_calls: 48, explore_tool_calls: 120,
   repair_extra_tool_calls: 48, draft_call_reserve: 4, no_progress_rounds: 2, review_rounds: 3,
   review_format_corrections: 1, full_rewrites_per_invalid_patch: 1, comparison_attempts_per_task: 2,
-  monthly_batch_model_calls: 636 };
+  capital_decision_attempts: 2, monthly_batch_model_calls: 636 };
 await writeFile(profilePath, JSON.stringify({
   roles: { author: config, reviewer: { ...config, model: "gpt-4o-mini" } },
   role_for: { explore: "author", compose: "author", repair: "author", review: "reviewer",
-    q20_select: "author", q20_rank: "author", s10_select: "author" },
+    q20_select: "author", q20_rank: "author", s10_select: "author", capital_decide: "author" },
   limits, rationale: Object.fromEntries(Object.keys(limits).map(key => [key, "test limit"])),
 }));
 const profile = await readProfile(profilePath, pi.schema);
@@ -437,8 +437,10 @@ const comparisonTasks = ["q20_select", "q20_rank", "s10_select"].map(task => ({
   max_attempts: 2, remaining_ms: 60_000,
 }));
 
-function batchWorker(turns: Turn[], { tasks = comparisonTasks as object[], rejectFirstSubmit = false, auditError = false } = {}) {
+function batchWorker(turns: Turn[], { tasks = comparisonTasks as object[], rejectFirstSubmit = false, auditError = false,
+                                    mode = "batch" as "batch" | "capital" } = {}) {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
+  const tools = mode === "batch" ? comparisonTools : ["next_comparison", "record_call", "submit_proposal"];
   let taskIndex = 0, attempt = 0, submissions = 0;
   async function respond({ id, method, params }: RpcRequest) {
     if (id === undefined) return;
@@ -447,7 +449,7 @@ function batchWorker(turns: Turn[], { tasks = comparisonTasks as object[], rejec
       result = { protocolVersion: params.protocolVersion, capabilities: { tools: {} },
         serverInfo: { name: "test-batch-worker", version: "1" } };
     } else if (method === "tools/list") {
-      result = { tools: comparisonTools.map(name => ({ name, description: name,
+      result = { tools: tools.map(name => ({ name, description: name,
         inputSchema: { type: "object", properties: {}, additionalProperties: false } })) };
     } else {
       assert.equal(method, "tools/call");
@@ -463,14 +465,14 @@ function batchWorker(turns: Turn[], { tasks = comparisonTasks as object[], rejec
         events.push("audit settled");
         data = auditError ? rejected : { attempt: ++attempt };
       } else {
-        assert.ok(comparisonTools.includes(name));
+        assert.ok(tools.includes(name));
         data = ++submissions === 1 && rejectFirstSubmit ? rejected : { status: "accepted" };
       }
       result = { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: "error" in data };
     }
     return { jsonrpc: "2.0", id, result };
   }
-  const work = (client: McpClient) => runBatch(client, pi, models, profile, fakeStream(turns, requests), 1);
+  const work = (client: McpClient) => runComparisons(client, pi, models, profile, fakeStream(turns, requests), mode, 1);
   return { events, requests, audits, run: () => overPipe(respond, work, events) };
 }
 
@@ -502,6 +504,16 @@ test("batch runs each task with a fresh prefix, audits submissions and retries w
   assert.equal(steering.role, "user");
   assert.equal(steering.content, `请用 ${comparisonTasks[1].tool} 提交本轮结果。`);
   assert.deepEqual(w.audits.map(audit => audit.step), ["q20_select", "q20_select", "q20_rank", "q20_rank", "s10_select"]);
+});
+
+test("capital corrections keep the frozen materials and expose only the proposal tool", async () => {
+  const task = { ...comparisonTasks[0], task_id: 1, task: "capital_decide", tool: "submit_proposal" };
+  const w = batchWorker([[task.tool], [task.tool]], { mode: "capital", tasks: [task], rejectFirstSubmit: true });
+  await w.run();
+  assert.deepEqual(w.requests.map(r => r.tools), [[task.tool], [task.tool]]);
+  assert.deepEqual(w.requests[1].messages.slice(0, 2), w.requests[0].messages);
+  assert.equal(w.requests[1].messages.at(-1)!.role, "toolResult");
+  assert.deepEqual(w.audits.map(a => a.step), [task.task, task.task]);
 });
 
 test("batch session identity follows the initial system instructions and tools across tasks", async () => {

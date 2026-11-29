@@ -44,6 +44,15 @@ def _tool(name, description, fields):
         "type": "object", "properties": fields, "required": list(fields), "additionalProperties": False})
 
 
+def record_call_tool(stages):
+    return _tool("record_call", "runner-only：记录一次实际模型请求；仅供 runner 使用。", {
+        "step": {"enum": list(stages)},
+        "messages": {"type": "array"}, "tools": {"type": "array"},
+        "response": {"type": ["object", "string", "null"]}, "usage": {"type": ["object", "null"]},
+        "seconds": {"type": "number", "minimum": 0}, "error_kind": {"enum": [None, *ERROR_KINDS]},
+        "identity": {"type": "object"}, "stop_reason": {"type": ["string", "null"]}})
+
+
 CONTROL_TOOLS = [
     _tool("submit_draft", "提交完整研究稿，由程序核查并绑定本次材料。", {"draft": {"type": "object"}}),
     _tool("review_decide", PROTOCOL, {
@@ -52,12 +61,7 @@ CONTROL_TOOLS = [
                                                   for k in ("issues", "resolutions", "risk_resolutions")}}),
     _tool("submit_patch", "按原稿索引提交原子补丁，可含 ops/verdict/summary/gaps/valuation/stance/rebuttals。", {
         "patch": {"type": "object"}}),
-    _tool("record_call", "runner-only：记录一次实际模型请求；仅供 runner 使用。", {
-        "step": {"enum": ["explore", "compose", "review", "repair"]},
-        "messages": {"type": "array"}, "tools": {"type": "array"},
-        "response": {"type": ["object", "string", "null"]}, "usage": {"type": ["object", "null"]},
-        "seconds": {"type": "number", "minimum": 0}, "error_kind": {"enum": [None, *ERROR_KINDS]},
-        "identity": {"type": "object"}, "stop_reason": {"type": ["string", "null"]}}),
+    record_call_tool(("explore", "compose", "review", "repair")),
 ]
 VALIDATORS = {tool.name: Draft202012Validator(tool.input_schema) for tool in CONTROL_TOOLS} | TOOL_VALIDATORS
 

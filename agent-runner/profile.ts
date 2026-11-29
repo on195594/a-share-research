@@ -4,14 +4,14 @@ import type * as Schema from "@earendil-works/pi-schema";
 
 export const comparisons = ["q20_select", "q20_rank", "s10_select"] as const;
 export type Comparison = typeof comparisons[number];
-export type Stage = "explore" | "compose" | "repair" | "review";
+export type Stage = "explore" | "compose" | "repair" | "review" | "capital_decide";
 export type Role = "author" | "reviewer";
-const steps = ["explore", "compose", "repair", "review", ...comparisons] as const;
+const steps = ["explore", "compose", "repair", "review", "capital_decide", ...comparisons] as const;
 const countLimits = [
   "model_calls", "monthly_model_calls", "run_seconds", "model_call_seconds",
   "acquisition_seconds", "acquisition_rounds", "fetch_calls", "explore_tool_calls",
   "repair_extra_tool_calls", "draft_call_reserve", "no_progress_rounds", "review_rounds",
-  "comparison_attempts_per_task", "monthly_batch_model_calls",
+  "comparison_attempts_per_task", "capital_decision_attempts", "monthly_batch_model_calls",
 ] as const;
 const optionalLimits = ["review_format_corrections", "full_rewrites_per_invalid_patch"] as const;
 

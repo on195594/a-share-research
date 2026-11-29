@@ -147,7 +147,8 @@ def test_invalid_or_future_slots_write_nothing(context, job, slot):
 
 
 @pytest.mark.parametrize(('job', 'slot'), [('stop_alert', DAY + 'T10:20'),
-                                          ('daily_brief', '2026-10-21'), ('advisor_scan', '2026-10-21')])
+                                          ('daily_brief', '2026-10-21'), ('advisor_scan', '2026-10-21'),
+                                          ('capital_decide', '2026-10-21')])
 def test_expired_before_collection(context, job, slot):
     ctx, _ = context
     stale = run(ctx, job, slot)
