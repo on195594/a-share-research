@@ -23,11 +23,11 @@ CLOSE = datetime.fromisoformat('2026-11-27T16:47:00+08:00')
 KEEP = dict(decision='keep', holdings={}, changes=[], keep_reason='等待下份订单披露')
 
 
-def buy(shares):
+def buy(shares, valid_until='2026-12-07'):
     return dict(decision='change', holdings={}, changes=[dict(
         legs=[dict(side='buy', code='600991', shares=shares, framework='A')],
         funding_source='账户现金', destination='买入候选公司', reason_vs_keep='订单回款改善',
-        invalidating_evidence='下季应收款增幅超过营收', valid_until='2026-12-07')])
+        invalidating_evidence='下季应收款增幅超过营收', valid_until=valid_until)])
 
 
 @pytest.fixture
@@ -92,7 +92,7 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
     ctx, owner = account
     conn = ctx.connection
     db.create_run(conn, '600991', status='running', request=dict(holdings_context=True))
-    question = '新签订单的回款条件有何变化？请核对公告。'
+    question = '利润是否转化为现金流？'
     proposal = KEEP | dict(research=[dict(code='600991', question=question)])
     first = invoke(ctx, 'capital_decision_request', {})['data']
     scheduled = invoke(ctx, 'schedule_run', dict(job='capital_decide', slot='2026-11-27'))['data']
@@ -122,7 +122,7 @@ def test_research_error_is_returned_for_correction(account, monkeypatch, code, p
     db.create_run(conn, '600991', status='running')
     db.create_run(conn, '600992', status='queued')
     invoke(ctx, 'capital_decision_request', {})
-    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(code=code, question='订单是否续签？')]), KEEP])
+    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(code=code, question='订单与收入增长能否持续？')]), KEEP])
     assert capital_decide.tick(conn)
     rejected, accepted = replies
     assert rejected.is_error and not accepted.is_error
@@ -137,6 +137,8 @@ def test_research_error_is_returned_for_correction(account, monkeypatch, code, p
     (buy(700), buy(100), 'insufficient_cash', 'executable'),
     (buy(700), buy(600), 'insufficient_cash', 'rejected'),
     (buy(101), buy(100), 'rounded_to_lot', 'executable'),
+    (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research.0.question', 'executable'),
+    (buy(100, valid_until='2026-11-27'), buy(100), 'valid_until', 'executable'),
     (buy('bad'), buy(100), 'changes.0.legs.0.shares', 'executable'),
 ])
 def test_submission_correction_and_final_ruling(account, monkeypatch, initial, corrected, problem, last_status):
@@ -160,6 +162,21 @@ def test_submission_correction_and_final_ruling(account, monkeypatch, initial, c
         assert final['ruling']['cash_after'] == 5000
     calls, = ctx.connection.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (first['task_id'],)).fetchone()
     assert json.loads(calls)[1]['messages'][-1]['content'] == feedback
+
+
+def test_failed_decision_requeues_only_on_request_and_keeps_calls(account, monkeypatch):
+    ctx, _ = account
+    conn = ctx.connection
+    first = invoke(ctx, 'capital_decision_request', {})['data']
+    conn.execute("""UPDATE capital_decision_tasks SET status='failed', error='服务重启',
+                    calls='[{"step":"capital_decide"}]' WHERE id=?""", (first['task_id'],))
+    assert not capital_decide.tick(conn)
+    assert invoke(ctx, 'capital_decision_request', {})['data'] == first
+    scripted(monkeypatch, [KEEP])
+    assert capital_decide.tick(conn)
+    row, = conn.execute('SELECT status,calls FROM capital_decision_tasks')
+    calls = json.loads(row['calls'])
+    assert row['status'] == 'done' and len(calls) == 2 and calls[0] == {'step': 'capital_decide'}
 
 
 def test_pending_capital_task_blocks_release_after_migration(account, monkeypatch):

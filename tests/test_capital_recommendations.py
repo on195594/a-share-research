@@ -59,7 +59,7 @@ def ruling(snapshot, proposal):
 
 def test_frozen_record_idempotency_and_immutability(account):
     conn, creator, snapshot = account
-    proposal = rotation() | dict(research=[dict(code='600981', question='应收款是否回笼？')])
+    proposal = rotation() | dict(research=[dict(code='600981', question='利润是否转化为现金流？')])
     result = ruling(snapshot, proposal)
     args = dict(request_id='rotation', created_by=creator, snapshot=snapshot, proposal=proposal, ruling=result,
                 candidate_codes=snapshot.candidate_closes)
@@ -67,7 +67,7 @@ def test_frozen_record_idempotency_and_immutability(account):
     assert first['proposal'] == proposal and first['ruling'] == result
     assert first['snapshot'] == dict(
         as_of='2026-11-27T15:00:00+08:00', account_scope='fixture-pool', cash='5000', total_assets='13000',
-        holdings={'600981': dict(shares=400, sellable_shares=300, stop_loss_20='18', framework='A', close='20')},
+        holdings={'600981': dict(shares=400, sellable_shares=300, stop_loss_20='18', framework='A', suspended=False, close='20')},
         candidate_closes={'000982': '10.25'}, trial_principal='500', pool_high_water='13150', pool_drawdown='150',
         identity=snapshot.identity, activation_id=snapshot.activation_id, evidence_refs=snapshot.evidence_refs)
     assert first['content_hash'] == gate.digest({k: first[k] for k in ('snapshot', 'proposal', 'ruling')})

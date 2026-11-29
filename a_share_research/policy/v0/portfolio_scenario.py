@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 import json
 import math
@@ -23,6 +23,7 @@ class Holding:
     sellable_shares: int
     stop_loss_20: Decimal
     framework: str
+    suspended: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,8 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
         if leg.side == "sell" and leg.shares > (available := sellable.get(code, 0)):
             return 0, "insufficient_sellable", f"{code} 申请卖出 {leg.shares} 股，T+1 剩余可卖 {available} 股。"
         if leg.side == "buy":
+            if code in holdings and holdings[code].suspended:
+                return 0, "suspended", f"{code} 停牌，估值价格不能用于买入。"
             if not boards.advisable(code, risk_policy.get("untradable_boards")):
                 return 0, "untradable_board", f"{code} 属于{boards.LABELS[boards.board(code)]}，账户无买入权限，请更换标的。"
             if pool_drawdown >= drawdown_limit:

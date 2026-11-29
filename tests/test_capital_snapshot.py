@@ -11,7 +11,7 @@ from a_share_research.account.reconciliation import Event, Opening, Snapshot
 from a_share_research.policy import capture, registry
 from a_share_research.policy.v0 import account_store, commands_holdings
 from a_share_research.policy.v0.market_quotes import PriceQuote
-from a_share_research.policy.v0.portfolio_scenario import adjudicate
+from a_share_research.policy.v0.portfolio_scenario import Leg, adjudicate
 from support.policy import scoped_parameters
 
 
@@ -101,6 +101,7 @@ def test_frozen_capital_and_ruling_inputs(account):
     assert {c: (h.shares, h.sellable_shares, h.close) for c, h in frozen.holdings.items()} == {
         '600991': (300, 200, 10), '600992': (100, 0, 11), '600993': (100, 100, Decimal('8.5')),
         '600994': (100, 0, 6)}
+    assert frozen.holdings['600992'].suspended and not frozen.holdings['600994'].suspended
     assert frozen.candidate_closes == {'600995': 7}
     assert (frozen.holdings['600994'].framework, frozen.holdings['600994'].stop_loss_20) == ('A通用', Decimal('4.8'))
     # The legacy addition retained 2/3 of its cost at the sale; the subsequent buy retains its full cost.
@@ -116,9 +117,11 @@ def test_frozen_capital_and_ruling_inputs(account):
     registry.activate(conn, owner, legacy['identity'], expected_id=1, request_id='switch', reason='fixture')
     policy = capital_snapshot.decision_parameters(conn, frozen)
     assert policy == PARAMETERS
-    ruling = adjudicate(frozen.holdings, {c: h.close for c, h in frozen.holdings.items()}, [], cash=frozen.cash,
+    ruling = adjudicate(frozen.holdings, {c: h.close for c, h in frozen.holdings.items()},
+                        [Leg('buy', '600992', 100)], cash=frozen.cash,
                         total_assets=frozen.total_assets, risk_policy=policy, trial_principal=frozen.trial_principal,
                         pool_drawdown=frozen.pool_drawdown)
+    assert ruling['legs'][0]['reason_code'] == 'suspended'
     assert ruling['total_assets_after'] == 21925
     with pytest.raises(registry.PolicyError, match='drawdown_halt_amount.*max_trial_principal.*slippage_bps'):
         capital_snapshot.decision_parameters(conn, capital_snapshot.freeze(conn))

@@ -74,7 +74,9 @@ class Change(_Fields):
 
 class ResearchAsk(_Fields):
     code: Code
-    question: Annotated[Text, Field(max_length=4000)]  # Same bound as research requests.
+    # Only host-owned public text may cross from an account-aware author into blind research.
+    question: Literal['订单与收入增长能否持续？', '利润是否转化为现金流？', '估值依赖哪些关键假设？',
+                      '资产负债表有哪些风险？', '近期披露是否改变原有论点？']
 
 
 class Proposal(_Fields):
@@ -122,6 +124,8 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
                 raise ProposalError(f'proposal.holdings.{code}.action 在 keep 时须为 keep')
     opened = set(held)
     for i, change in enumerate(parsed.changes):
+        if date.fromisoformat(change.valid_until) <= snapshot.as_of.date():
+            raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
         for j, leg in enumerate(change.legs):
             if leg.side == 'buy' and leg.code not in opened:
                 if leg.framework is None:

@@ -140,7 +140,8 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
         scope, = conn.execute("SELECT watermark ->> '$.account_scope' FROM account_source WHERE id=1").fetchone()
         key = capital_request_id(scope, close_day)
         conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
-                        VALUES(?,?,?,'queued','[]') ON CONFLICT(request_id) DO NOTHING""",
+                        VALUES(?,?,?,'queued','[]') ON CONFLICT(request_id) DO UPDATE SET status='queued',error=NULL
+                        WHERE capital_decision_tasks.status='failed'""",
                      (key, principal.key_id, db.now()))
         return dict(conn.execute('SELECT id AS task_id,status,recommendation_id,error FROM capital_decision_tasks '
                                  'WHERE request_id=?', (key,)).fetchone())

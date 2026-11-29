@@ -112,7 +112,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             if row['framework'] is None or row['stop_loss_20'] is None:
                 raise ValueError(f'{code} 的持仓投影缺少框架或第二档参考止损线')
             holdings[code] = PricedHolding(shares=shares, sellable_shares=0 if locked else max(0, shares - bought),
-                                           close=Decimal(str(quote.price)), framework=row['framework'],
+                                           suspended=bool(quote.suspended), close=Decimal(str(quote.price)), framework=row['framework'],
                                            stop_loss_20=Decimal(str(row['stop_loss_20'])))
             trial += _trial_cost(row, movements)
         candidates = {}
