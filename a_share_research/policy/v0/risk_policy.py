@@ -10,6 +10,9 @@ from a_share_research import gate
 from a_share_research.policy.v0 import boards, paths, risk_budget
 
 
+DECISION_FIELDS = frozenset({"max_trial_principal", "drawdown_halt_amount", "slippage_bps"})
+
+
 class RiskPolicyError(ValueError):
     """Selected policy or explicit risk parameters cannot be used safely."""
 
@@ -80,6 +83,19 @@ def _limit(value: object, field: str) -> float:
     return float(value)
 
 
+def validate_decision_parameters(parameters: dict) -> None:
+    """A policy for fund decisions must specify all three execution parameters."""
+    present = DECISION_FIELDS.intersection(parameters)
+    if present and present != DECISION_FIELDS:
+        raise RiskPolicyError(f"missing fund decision parameters: {', '.join(sorted(DECISION_FIELDS - present))}")
+    for field in present:
+        value = parameters[field]
+        if not risk_budget.finite_number(value) or value < 0:
+            raise RiskPolicyError(f"{field} must be a finite nonnegative number")
+        if field == "slippage_bps" and value >= 10000:
+            raise RiskPolicyError("slippage_bps must be below 10000 for a positive sale price")
+
+
 def loads_json(raw: str | bytes):
     try:
         return gate.loads_strict(raw)
@@ -136,6 +152,7 @@ def _load_policy(
         raise RiskPolicyError("risk policy is not currently effective and confirmed")
     for field in ("max_position_risk_pct", "max_portfolio_risk_pct"):
         value[field] = _limit(value.get(field), field)
+    validate_decision_parameters(value)
     if "drawdown_observation_target_pct" in value:
         value["drawdown_observation_target_pct"] = _limit(
             value["drawdown_observation_target_pct"], "drawdown_observation_target_pct"
@@ -295,6 +312,9 @@ def resolve_risk_parameters(
                 "off_account_strategy_cash"
             ]
             effective["field_sources"]["off_account_strategy_cash"] = "policy_file"
+        for field in DECISION_FIELDS.intersection(file_policy):
+            effective[field] = file_policy[field]
+            effective["field_sources"][field] = "policy_file"
         for field, override in (
             ("max_position_risk_pct", max_position_risk_pct),
             ("max_portfolio_risk_pct", max_portfolio_risk_pct),

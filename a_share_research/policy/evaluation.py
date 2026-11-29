@@ -53,8 +53,9 @@ def validate_parameters(parameters: dict) -> None:
     """Validate effective v0 parameters without consulting files, time or defaults."""
     _json(parameters, 'parameters')
     required = {'policy_id', 'source', 'max_position_risk_pct', 'max_portfolio_risk_pct', 'field_sources'}
-    optional = {'status', 'account_scope', 'currency', 'effective_from', 'effective_to', 'confirmed_at',
-                'confirmation_ref', 'drawdown_observation_target_pct', 'off_account_strategy_cash', 'untradable_boards'}
+    optional = risk_policy.DECISION_FIELDS | {
+        'status', 'account_scope', 'currency', 'effective_from', 'effective_to', 'confirmed_at',
+        'confirmation_ref', 'drawdown_observation_target_pct', 'off_account_strategy_cash', 'untradable_boards'}
     if not isinstance(parameters, dict) or not required <= parameters.keys() or parameters.keys() - required - optional:
         raise EvaluationError('parameters must contain the effective v0 risk policy fields only')
     if not isinstance(parameters['policy_id'], str) or not parameters['policy_id'].strip():
@@ -75,7 +76,7 @@ def validate_parameters(parameters: dict) -> None:
             risk_policy._limit(parameters[field], field)
     sources_by_field = parameters['field_sources']
     allowed_fields = {'max_position_risk_pct', 'max_portfolio_risk_pct', 'drawdown_observation_target_pct',
-                      'off_account_strategy_cash', 'untradable_boards'}
+                      'off_account_strategy_cash', 'untradable_boards'} | risk_policy.DECISION_FIELDS
     if (not isinstance(sources_by_field, dict) or not {'max_position_risk_pct', 'max_portfolio_risk_pct'} <= sources_by_field.keys()
             or sources_by_field.keys() - allowed_fields
             or any(not isinstance(value, str) or value not in {'compatibility_default', 'cli', 'policy_file', 'not_applied_account_scope_required'}
@@ -84,6 +85,7 @@ def validate_parameters(parameters: dict) -> None:
     for field in ('max_position_risk_pct', 'max_portfolio_risk_pct'):
         if (sources_by_field[field] == 'not_applied_account_scope_required') != unapplied:
             raise EvaluationError('risk limit provenance conflicts with application status')
+    risk_policy.validate_decision_parameters(parameters)
     if 'drawdown_observation_target_pct' in parameters:
         risk_policy._limit(parameters['drawdown_observation_target_pct'], 'drawdown_observation_target_pct')
     if 'off_account_strategy_cash' in parameters:

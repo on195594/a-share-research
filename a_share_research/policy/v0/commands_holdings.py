@@ -1016,6 +1016,10 @@ def cmd_position_return(args: list[str]) -> None:
         )
 
 
+def stop_risk_per_share(price, stop):
+    return max(price - stop, 0)
+
+
 def calculate_position_risk(
     shares: int | None,
     current_price: float | None,
@@ -1038,7 +1042,7 @@ def calculate_position_risk(
         else None
     )
     stop_risk = (
-        max(current_price - stop_loss_20, 0) * shares
+        stop_risk_per_share(current_price, stop_loss_20) * shares
         if current_price is not None and stop_loss_20 is not None and shares is not None
         else None
     )

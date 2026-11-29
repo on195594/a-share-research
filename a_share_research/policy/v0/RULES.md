@@ -33,6 +33,7 @@
 | 财报检查点作为首批参考、保留后续确认条件 | [11-04 参考证据][reference] | [monitor_contract.py](monitor_contract.py) 的 `stance_add_trigger`、[monitor_research.py](monitor_research.py) 的 `_checkpoint_detail`、旧报告合同（已退役）。旧“等证据”保留兼容，不能以日期到期自动认定后续披露达标。 |
 | 治理红线：官方证实占款或违规担保即不新增仓位 | 所有者 2026-11-15 决定保留（原载旧首次研究指南第五步） | [组合风险指南](guide/a-stock-monitor/references/portfolio-risk.md) 的“治理红线”条。指南条款，由执行买入或加仓判断的 Agent 核对官方披露；没有程序门。 |
 | 不可交易板块：保留研究、排除建议 | [11-04 板块权限][boards] | [boards.py](boards.py)、[risk_policy.py](risk_policy.py) 的 `untradable_boards`、[position_size.py](position_size.py)、[monitor_research.py](monitor_research.py)、[monitor_contract.py](monitor_contract.py)。权限限制同时作用于定仓、机会与换仓候选，不删除研究。 |
+| 资金变动建议的宿主裁决 | [资金决定回路第 3、4 步](../../../ARCHITECTURE.md#资金决定回路) | [portfolio_scenario.py](portfolio_scenario.py) 的纯函数 `adjudicate` 按冻结快照试算各腿。[账户风险政策](risk_policy.py) 与单股、组合预算一并提供 `max_trial_principal`（在途试错本金上限，元）、`drawdown_halt_amount`（停止新增风险的回落金额，元）和 `slippage_bps`（每边不利滑点，基点）。 |
 
 ## 合仓时保留与替换的边界
 

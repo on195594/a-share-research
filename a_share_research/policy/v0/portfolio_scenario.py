@@ -1,15 +1,153 @@
-"""Static, user-sized sell scenarios. No quotes, database, candidate sizing or orders."""
+"""Static sale comparisons and host feasibility decisions on frozen account inputs."""
 
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
+from dataclasses import dataclass
+from decimal import Decimal
 import json
 import math
 from pathlib import Path
 import re
 import sys
 
-from a_share_research.policy.v0 import commands_holdings, monitor_contract, risk_budget
+from a_share_research.policy.v0 import (
+    boards, commands_holdings, domain, lifecycle_projection, monitor_contract, position_size, risk_budget, trading_costs,
+)
+
+
+@dataclass(frozen=True)
+class Holding:
+    shares: int
+    sellable_shares: int
+    stop_loss_20: Decimal
+    framework: str
+
+
+@dataclass(frozen=True)
+class Leg:
+    side: trading_costs.Side
+    code: str
+    shares: int
+    framework: str | None = None  # Required only for an opening buy.
+
+
+def _reduction(code: str, holding: Holding, close: Decimal, risk_per_share: Decimal,
+               total_assets: Decimal, single_fraction: Decimal, slippage: Decimal) -> dict:
+    """Find the first whole-lot sale that fits, including the cost of the sale itself."""
+    _, minimum = commands_holdings._a_share_board(code)
+    sell_price = trading_costs.fill_price("sell", close, slippage)
+
+    def within_budget(lots: int) -> bool:
+        sold = lots * 100
+        proceeds = trading_costs.cash_delta("sell", sold, sell_price)
+        return (holding.shares - sold) * risk_per_share <= (total_assets - sold * close + proceeds) * single_fraction
+
+    lots = range(minimum // 100, holding.shares // 100 + 1)
+    index = bisect_left(lots, True, key=within_budget)
+    available = position_size._valid_quantity(code, holding.sellable_shares // 100 * 100)
+    if index == len(lots):
+        return dict(required_shares=None, executable_shares=available)
+    required = lots[index] * 100
+    return dict(required_shares=required, executable_shares=min(required, available))
+
+
+def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: list[Leg], *,
+               cash: Decimal, total_assets: Decimal, risk_policy: dict,
+               trial_principal: Decimal, pool_drawdown: Decimal) -> dict:
+    """Apply sales then buys, retaining proposal order within each side and the original leg index.
+
+    Callers must supply closes for every holding, using the last valid close and sellable_shares=0 for suspended holdings.
+    Mark at the frozen closes. The supplied total assets lose only fees and slippage on accepted
+    legs. Existing shares retain their frozen stops. Added shares use the framework's second stop
+    from the assumed fill, as in position_size.
+    Each proposed stock purchase commits its cash outlay to active trials. Sales free cash, but
+    an aggregate outstanding principal contains no cost basis attributable to a particular sale.
+    """
+    single_fraction = Decimal(str(risk_policy["max_position_risk_pct"])) / 100
+    portfolio_fraction = Decimal(str(risk_policy["max_portfolio_risk_pct"])) / 100
+    trial_limit = Decimal(str(risk_policy["max_trial_principal"]))
+    drawdown_limit = Decimal(str(risk_policy["drawdown_halt_amount"]))
+    slippage = Decimal(str(risk_policy["slippage_bps"]))
+    sellable = {code: h.sellable_shares for code, h in holdings.items()}
+    frameworks = {code: h.framework for code, h in holdings.items()}
+    per_share = {code: commands_holdings.stop_risk_per_share(closes[code], h.stop_loss_20)
+                 for code, h in holdings.items()}
+    risks = {code: h.shares * per_share[code] for code, h in holdings.items()}
+    reductions = {code: _reduction(code, holdings[code], closes[code], per_share[code], total_assets,
+                                   single_fraction, slippage)
+                  for code, risk in risks.items() if risk > total_assets * single_fraction}
+
+    def apply(leg: Leg) -> tuple[int, str | None, str]:
+        nonlocal cash, total_assets, trial_principal
+        code = leg.code
+        if not risk_budget.valid_shares(leg.shares):
+            return 0, "invalid_shares", f"{code} 股数须为正整数，请按 100 股整手提交。"
+        if leg.side == "sell" and leg.shares > (available := sellable.get(code, 0)):
+            return 0, "insufficient_sellable", f"{code} 申请卖出 {leg.shares} 股，T+1 剩余可卖 {available} 股。"
+        if leg.side == "buy":
+            if not boards.advisable(code, risk_policy.get("untradable_boards")):
+                return 0, "untradable_board", f"{code} 属于{boards.LABELS[boards.board(code)]}，账户无买入权限，请更换标的。"
+            if pool_drawdown >= drawdown_limit:
+                return 0, "drawdown_halt", f"资金池回落 {pool_drawdown:.2f} 元，已达 {drawdown_limit:g} 元停买线，请移除买入腿。"
+        shares = position_size._valid_quantity(code, leg.shares // 100 * 100)
+        if shares == 0:
+            _, minimum = commands_holdings._a_share_board(code)
+            return 0, "below_lot", f"{code} 至少申报 {minimum} 股，且须为 100 股整手。"
+        if code not in closes:
+            return 0, "missing_close", f"{code} 缺冻结时点收盘价，请补齐该价格后重算。"
+        fill = trading_costs.fill_price(leg.side, closes[code], slippage)
+        delta = trading_costs.cash_delta(leg.side, shares, fill)
+        if cash + delta < 0:
+            return 0, "insufficient_cash", f"{code} 该腿含滑点和税费需 {-delta:.2f} 元，可用 {cash:.2f} 元，缺 {-delta-cash:.2f} 元。"
+        market_value = closes[code] * shares
+        assets_after = total_assets + delta + (market_value if leg.side == "buy" else -market_value)
+        if leg.side == "sell":
+            sellable[code] -= shares
+            risks[code] -= shares * per_share[code]
+        else:
+            framework = frameworks.get(code, leg.framework)
+            if framework not in domain.FRAMEWORK_ALIASES:
+                return 0, "missing_framework", f"{code} 新开仓须指定 A/B/C/D/E/F 框架，以计算第二档参考止损线。"
+            if trial_principal - delta > trial_limit:
+                return 0, "trial_principal_limit", (f"试错在途 {trial_principal:.2f} 元，本腿需 {-delta:.2f} 元，"
+                                                    f"合计超过 {trial_limit:g} 元，请减少买入本金。")
+            stop = lifecycle_projection.current_stops(domain.FRAMEWORK_ALIASES[framework], fill)["stop_loss_20"]
+            added_risk = shares * commands_holdings.stop_risk_per_share(closes[code], Decimal(str(stop)))
+            projected = risks | {code: risks.get(code, 0) + added_risk}
+            single_limit = assets_after * single_fraction
+            for stock, amount in projected.items():
+                if amount > single_limit:
+                    return 0, "position_risk_limit", (f"{stock} 执行后止损风险 {amount:.2f} 元，单股上限 "
+                                                      f"{single_limit:.2f} 元，请减少买量或先减持 {stock}。")
+            combined = sum(projected.values())
+            portfolio_limit = assets_after * portfolio_fraction
+            if combined > portfolio_limit:
+                return 0, "portfolio_risk_limit", (f"执行后组合止损风险 {combined:.2f} 元，"
+                                                    f"上限 {portfolio_limit:.2f} 元，请先减仓或减少买量。")
+            risks[code] = projected[code]
+            frameworks[code] = framework
+            trial_principal -= delta
+        cash += delta
+        total_assets = assets_after
+        if shares != leg.shares:
+            return shares, "rounded_to_lot", f"{code} 已从 {leg.shares} 股向下调整到 {shares} 股整手。"
+        return shares, None, f"{code} 可执行 {shares} 股。"
+
+    results = []
+    for index, leg in sorted(enumerate(legs), key=lambda pair: pair[1].side == "buy"):
+        before_cash = cash
+        executed, reason, detail = apply(leg)
+        status = "rejected" if not executed else "adjusted" if executed != leg.shares else "executable"
+        results.append(dict(index=index, side=leg.side, code=leg.code, requested_shares=leg.shares,
+                            executed_shares=executed, status=status, reason_code=reason, detail=detail,
+                            cash_delta=float(cash - before_cash), cash_after=float(cash), total_assets_after=float(total_assets),
+                            position_stop_risk_pct=float(risks.get(leg.code, 0) * 100 / total_assets),
+                            total_stop_risk_pct=float(sum(risks.values()) * 100 / total_assets)))
+    return dict(legs=results, reductions=reductions, cash_after=float(cash), total_assets_after=float(total_assets),
+                trial_principal_after=float(trial_principal),
+                total_stop_risk_pct=float(sum(risks.values()) * 100 / total_assets))
 
 
 def configure_parser(parser: argparse.ArgumentParser) -> None:
