@@ -1,4 +1,5 @@
 """Pre-trade records for an inline fictional account."""
+import asyncio
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
@@ -224,3 +225,33 @@ def test_home_empty_failed_newer_task_and_keep(bound_snapshot, web):
     assert response.context['task'] == dict(status='failed', error='收盘价缺失', close_day='2026-11-27')
     task(snapshot.account_scope, '2026-11-30', 'done', None)
     assert overview.capital_recommendation(conn, snapshot.account_scope)['task'] is None
+
+
+def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_snapshot, web, owner_request, mcp_http):
+    conn, creator, snapshot, token, _ = bound_snapshot
+    proposal = rotation()
+    proposal['holdings']['000980'] = dict(action='keep', reason='订单稳定')
+    proposal['changes'][0]['legs'] = proposal['changes'][0]['legs'][:1]
+    first_fill = '2026-05-29'
+    mark = dict(date='2026-11-30', adopt_assets='14020.30', hold_assets='14000.00', difference='20.30')
+    checkpoints = {'3m': dict(date='2026-08-31', adopt_assets='14005.20', hold_assets='14000.00', difference='5.20'),
+                   '6m': mark}
+    fill = dict(index=0, code='600981', shares=100, side='sell', valid_until='2026-12-01', status='filled',
+                reason=None, date=first_fill, price='20.00', cash_delta='1993.98')
+    result = dict(legs=[fill], trades=[dict(path='adopt', source='recommendation', **fill)], mark=mark,
+                  checkpoints=checkpoints, finished=False, first_fill=first_fill)
+    for day, scope in [('2026-05-27', snapshot.account_scope), ('2026-05-28', snapshot.account_scope),
+                       ('2026-05-26', 'other-pool')]:
+        frozen = replace(snapshot, account_scope=scope, as_of=snapshot.as_of.replace(month=5, day=int(day[-2:])))
+        saved = save_for_close(conn, creator, frozen, day, proposal)
+        conn.execute('INSERT INTO capital_simulations(recommendation_id,state) VALUES(?,?)',
+                     (saved['id'], gate.canonical(dict(result=result))))
+    data = tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation']
+    assert data['simulation'] == result | {'error': None}
+    assert '建议增值' not in web.home_page(page_request('/'), 'owner').body.decode()
+    page = asyncio.run(web.account_nav(owner_request('/account/nav')))
+    table = BeautifulSoup(page.body, 'html.parser').find(attrs={'aria-label': '建议增值'}).table
+    assert [r.th.get_text(strip=True) for r in table.tbody.find_all('tr')] == ['2026-05-28', '2026-05-27']
+    assert '卖出 600981 100 股' in table.tbody.get_text() and '1 笔已成交' in table.tbody.get_text()
+    assert '6 个月（主期限）' in table.thead.get_text() and '12 个月' not in table.thead.get_text()
+    assert [td.get_text(strip=True) for td in table.tfoot.find_all('td')] == ['+40.60', '+10.40', '+40.60']

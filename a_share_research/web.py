@@ -700,7 +700,10 @@ async def account_nav(request: Request, start: str = "", end: str = ""):
             context["view"] = await client.call("account_nav", arguments, read_only=True)
         except ToolCallError as exc:
             context["error"] = str(exc)
-    return render(request, "nav.html", session, **context)
+    overview = _overview()
+    with db.transaction(conn, immediate=False):
+        scores = overview.capital_scores(conn, overview.bound_scope(conn))
+    return render(request, "nav.html", session, scores=scores, **context)
 
 
 @app.get("/policy")

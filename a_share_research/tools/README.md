@@ -24,7 +24,7 @@ ASHARE_PUBLIC_MCP_URL=http://127.0.0.1:8610/mcp DATA_DIR=/absolute/private/copy 
 | `research_search`、`research_methods` | 前者用 `q` 搜公司或报告，可选 `code`、`section`、`history`、`page`。后者用 `query` 搜已审核方法卡，返回适用条件、来源和目录哈希。 |
 | `research_cards`、`research_card`、`research_report` | 读取卡片列表、单公司卡片或按 `report_id` 取报告。报告默认为精简视图，`compact=false` 展开证据。 |
 | `capital_decision_request` | 启用账户工具后可空参发起收盘资金决定。按绑定资金范围和实际收盘日复用任务，完成后回执含建议编号。 |
-| `capital_recommendation` | 只读查询绑定账户范围的最新收盘建议，可传 `recommendation_id` 读取指定建议。与 Web 首页共用建议、可执行股数、裁决及有效期口径；较新的未完成任务附状态与失败原因。 |
+| `capital_recommendation` | 只读查询绑定账户范围的最新收盘建议，可传 `recommendation_id` 读取指定建议。与 Web 首页共用建议、可执行股数、裁决及有效期口径。改变建议的 `simulation` 提供交易腿状态、成交明细、最近收盘资产差额与已冻结的检查点。较新的未完成任务附状态与失败原因。 |
 | `research_request`、`research_feedback` | 研究提交六位 `code`、`request_id`，可附 `question`、`parent_report_id`、`holdings_context`。反馈提交 `report_id`、`location`、`text` 和 `request_id`。 |
 | `research_status` | 按 `run_id` 或原凭据的 `request_id` 二选一找回任务；`compact=false` 展开诊断与预算。 |
 | `research_batch_monthly_request`、`research_batch_monthly_status` | 以 `month`（YYYY-MM）提交上海当月批次或查询指定月状态；查询可用 `compact=false` 展开 Q20、Q5、S10、SQ3 名单。 |

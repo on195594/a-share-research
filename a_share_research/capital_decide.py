@@ -9,7 +9,7 @@ from mcp.server import Server
 from mcp.shared.exceptions import MCPError
 from pydantic import ValidationError
 
-from a_share_research import capital_material, capital_recommendations, gate, market, model_profile, runner_process, service
+from a_share_research import capital_material, capital_recommendations, capital_scoring, gate, market, model_profile, runner_process, service
 from a_share_research.policy.v0.portfolio_scenario import Leg
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import _receipt, record_call_tool
@@ -122,6 +122,7 @@ def tick(conn) -> bool:
         runner_process.run_capital(session)
         if not session.finished:
             raise ValueError(session.problem)
+        capital_scoring.advance_all(conn, material['close_day'])
     except Exception as exc:
         log.exception('Capital decision %s failed', task['id'])
         conn.execute("UPDATE capital_decision_tasks SET status='failed',error=? WHERE id=? AND status='running'",

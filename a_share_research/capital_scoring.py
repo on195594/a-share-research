@@ -1,0 +1,118 @@
+"""Advance independent capital counterfactuals after the worker freezes its decision."""
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from functools import cache, lru_cache
+import json
+import logging
+
+from a_share_research import capital_quotes, capital_recommendations, capital_simulation, db, gate, market
+from a_share_research.account import nav
+from a_share_research.account.reconciliation import Event
+from a_share_research.policy import registry
+
+log = logging.getLogger(__name__)
+
+
+def _transfers(conn, account_id, frozen_at):
+    rows = conn.execute("""SELECT j.id,j.event FROM account_journal j
+        WHERE j.account_id=? AND j.event ->> '$.kind' IN ('deposit','withdrawal')
+          AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id=j.id)
+        ORDER BY j.id""", (account_id,))
+    events = [(row['id'], Event.model_validate_json(row['event'])) for row in rows]
+    return [(i, e.occurred_at, nav._flow(e)) for i, e in events if e.occurred_at > frozen_at]
+
+
+def _save(conn, key, account_id, state):
+    conn.execute("""INSERT INTO capital_simulations(recommendation_id,account_id,state) VALUES(?,?,?)
+        ON CONFLICT(recommendation_id) DO UPDATE SET state=excluded.state,account_id=excluded.account_id,error=NULL""",
+                 (key, account_id, gate.canonical(state)))
+
+
+def _advance(conn, row, through, trading_days, session):
+    key = row['id']
+    record = capital_recommendations.get(conn, key)
+    snap = record['snapshot']
+    account_id = row['account_id']
+    if account_id is None:
+        raise ValueError('冻结建议的资金范围未绑定可读账本，无法归属后续出入金')
+    origin = date.fromisoformat(record['request_id'][-10:])
+    frozen_at = datetime.fromisoformat(snap['as_of'])
+    if row['state'] is None:
+        state = capital_simulation.start(record, origin.isoformat())
+        state['transfer_ids'] = []
+        _save(conn, key, account_id, state)
+    else:
+        state = json.loads(row['state'])
+    last = date.fromisoformat(state['result']['mark']['date'])
+    publish_from = last
+    previous = max(datetime.combine(last, time(15), db.SHANGHAI), frozen_at)
+    transfers = _transfers(conn, account_id, frozen_at)
+    checkpoints = state['result']['checkpoints'].copy()
+    # Backdated or voided transfers change buying power on their original session.
+    # Rebuild the open measurement while retaining already published checkpoints.
+    if state['transfer_ids'] != [i for i, at, _ in transfers if at <= previous]:
+        state = capital_simulation.start(record, origin.isoformat())
+        last, previous = origin, frozen_at
+    if through <= last:
+        return
+    slippage = Decimal(str(registry._version(conn, snap['identity'])['parameters']['slippage_bps']))
+    days = trading_days(last + timedelta(days=1), through)
+    if last == origin:
+        holdings = snap['holdings']
+        baseline = session(origin)
+        state['factors'] = {code: str(baseline.factor(code)) for code in holdings}
+        breached = {c for c, h in holdings.items() if c != capital_simulation.BENCHMARK
+                    and Decimal(h['close']) <= Decimal(h['stop_loss_20'])}
+        if breached:
+            state = capital_simulation.seed_stops(state, baseline.quotes(breached, state['factors']),
+                                                  baseline.limit_down_count)
+    for day in days:
+        prices = session(day)
+        quotes = prices.quotes(capital_simulation.needed_codes(state, day.isoformat()), state['factors'])
+        opening = datetime.combine(day, time(9, 30), db.SHANGHAI)
+        closing = datetime.combine(day, time(15), db.SHANGHAI)
+        early = sum((v for _, at, v in transfers if previous < at <= opening), Decimal(0))
+        intraday = sum((v for _, at, v in transfers if max(previous, opening) < at <= closing), Decimal(0))
+        state = capital_simulation.advance(state, day.isoformat(), quotes, early, intraday, slippage,
+                                           prices.limit_down_count)
+        state['factors'].update((c, str(q.adj)) for c, q in quotes.items() if q.adj is not None)
+        state['transfer_ids'] = [i for i, at, _ in transfers if at <= closing]
+        # A replay is published atomically when it catches up with the previous valuation.
+        if day >= publish_from or state['result']['finished']:
+            state['result']['checkpoints'].update(checkpoints)
+            _save(conn, key, account_id, state)
+        if state['result']['finished']:
+            break
+        previous = closing
+
+
+def advance_all(conn, close_day: str) -> None:
+    through = date.fromisoformat(close_day)
+    rows = conn.execute("""SELECT r.id, s.state,
+        coalesce(s.account_id, a.watermark ->> '$.account_id') AS account_id
+        FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
+        LEFT JOIN account_source a ON a.id=1 AND a.mode='ledger' AND a.watermark ->> '$.account_scope'=r.account_scope
+        WHERE r.proposal ->> '$.decision'='change' AND s.finished IS NOT 1
+          AND substr(r.request_id,-10)<=?
+          AND EXISTS (SELECT 1 FROM json_each(r.ruling,'$.legs') WHERE value ->> '$.executed_shares'>0)
+        ORDER BY r.id""", (close_day,)).fetchall()
+
+    client = cache(market.client)
+
+    @lru_cache(maxsize=2)
+    def session(day):
+        return capital_quotes.Session(client(), day.isoformat())
+
+    @cache
+    def trading_days(start, end):
+        return sorted(nav.CloseHistory().trading_days(start, end))
+
+    for row in rows:
+        try:
+            _advance(conn, row, through, trading_days, session)
+        except Exception as exc:
+            # Each recommendation is its own retry boundary. Keep the last successfully valued day.
+            message = market.redact_error(exc)
+            log.error('Capital simulation %s through %s: %s', row['id'], close_day, message)
+            conn.execute("""INSERT INTO capital_simulations(recommendation_id,error) VALUES(?,?)
+                ON CONFLICT(recommendation_id) DO UPDATE SET error=excluded.error""", (row['id'], message))

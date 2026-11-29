@@ -1,4 +1,5 @@
 """Compact read models shared by authenticated owner and assistant entry points."""
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -45,9 +46,11 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     """Project a frozen recommendation and later ledger activity in the caller's read transaction."""
     row = conn.execute("""
         SELECT r.id, substr(r.request_id,-10) AS close_day, r.created_at, r.snapshot, r.proposal, r.ruling,
+               s.result AS simulation, s.error AS simulation_error,
                (SELECT watermark ->> '$.account_id' FROM account_source
                 WHERE id=1 AND mode='ledger' AND watermark ->> '$.account_scope'=r.account_scope) AS account_id
-        FROM capital_recommendations r WHERE r.account_scope=? AND (? IS NULL OR r.id=?)
+        FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
+        WHERE r.account_scope=? AND (? IS NULL OR r.id=?)
         ORDER BY r.id DESC LIMIT 1
     """, (account_scope, recommendation_id, recommendation_id)).fetchone()
     # The request key ends in the exchange close day, which can precede the snapshot date.
@@ -79,6 +82,10 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         changes.append(change | dict(legs=[legs[i] for i in range(index, end)], expired=change['valid_until'] < today))
         index = end
     holdings = [dict(code=code, name=names.get(code), **h) for code, h in proposal['holdings'].items()]
+    if row['simulation'] is not None:
+        simulation = json.loads(row['simulation']) | dict(error=row['simulation_error'])
+    else:
+        simulation = dict(error=row['simulation_error']) if row['simulation_error'] is not None else None
     count, = conn.execute("""
         SELECT count(*) FROM account_journal j JOIN account_batches b ON b.id=j.batch_id
         WHERE j.account_id=? AND b.created_at > ? AND j.event ->> '$.kind' IN ('buy','sell')
@@ -86,11 +93,33 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     """, (row['account_id'], datetime.fromisoformat(snapshot['as_of']).astimezone(db.SHANGHAI).isoformat())).fetchone()
     result['recommendation'] = dict(
         id=row['id'], close_day=row['close_day'], created_at=row['created_at'], decision=proposal['decision'],
-        keep_reason=proposal.get('keep_reason'), changes=changes,
+        keep_reason=proposal.get('keep_reason'), changes=changes, simulation=simulation,
         holdings=sorted(holdings, key=lambda h: h['action'] == 'keep'),
         cash_after=ruling['cash_after'], total_stop_risk_pct=ruling['total_stop_risk_pct'],
         trade_notice=f'快照后已入账 {count} 笔成交，本建议未计入，下一收盘日重算' if count else None)
     return result
+
+
+def capital_scores(conn: sqlite3.Connection, account_scope: str | None) -> dict:
+    rows = []
+    totals = defaultdict(Decimal)
+    for row in conn.execute("""
+        SELECT substr(r.request_id,-10) AS close_day, r.ruling -> '$.legs' AS legs, s.result, s.error
+        FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
+        WHERE r.account_scope=? AND r.proposal ->> '$.decision'='change' ORDER BY close_day DESC, r.id DESC
+    """, (account_scope,)):
+        legs = json.loads(row['legs'])
+        simulation = json.loads(row['result']) if row['result'] is not None else None
+        if simulation is None:
+            status = '待计值' if any(leg['executed_shares'] for leg in legs) else '无可执行交易'
+        else:
+            counts = Counter(leg['status'] for leg in simulation['legs'])
+            status = '、'.join(f'{counts[key]} 笔{label}' for key, label in (
+                ('filled', '已成交'), ('pending', '待成交'), ('unfilled', '未成交')) if counts[key])
+            for key, mark in (simulation['checkpoints'] | {'latest': simulation['mark']}).items():
+                totals[key] += Decimal(mark['difference'])
+        rows.append(dict(close_day=row['close_day'], legs=legs, status=status, simulation=simulation, error=row['error']))
+    return dict(rows=rows, totals=dict(totals))
 
 
 def _positions(conn, source, code: str | None = None):

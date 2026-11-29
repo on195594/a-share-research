@@ -93,7 +93,7 @@ def create_app(database: Path, *, account_shadow_enabled: bool = False,
                                      'account_analysis_history','account_position_books','account_projection_ids',
                                      'policy_v0_profiles','policy_v0_account_openings',
                                      'policy_versions','policy_activations','policy_evaluations',
-                                     'capital_recommendations','capital_decision_tasks'))
+                                     'capital_recommendations','capital_decision_tasks','capital_simulations'))
                     conn.execute('SELECT account_id,cycle_id FROM account_analysis_history LIMIT 0')
                     conn.execute('SELECT capture_context,capture_context_hash FROM policy_evaluations LIMIT 0')
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}

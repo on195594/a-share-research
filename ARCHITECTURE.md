@@ -15,6 +15,8 @@ Web、tools 和 worker 共用一个 SQLite 账本。worker 负责材料与发布
 
 手动发起和收盘后定时受理共用 `capital_decision_tasks`，按绑定账户范围和实际交易收盘日去重。串行 worker 先读取候选代码，再独立冻结账户与收盘行情，并按冻结行情评估研究机会，通过 `agent-runner` 的 `capital_decide` 步骤比较资金去向。模型只拿到 `submit_proposal`。宿主按建议字段与交易腿回传问题，轮数取模型配置档。最后一轮通过字段校验后，宿主先保存建议与完整裁决，再单独更新任务完成状态。进程中断的在途任务保留已记录的调用并标记失败。
 
+每次资金决定落库后，worker 按交易日推进 `capital_simulations` 中未结束的建议，包括当天维持原状时仍在观察的旧建议。每条改变建议独立从冻结账户起算，采纳路径按宿主裁决股数成交。两边按[基准仓政策](a_share_research/policy/v0/guide/a-stock-monitor/references/portfolio-risk.md)处理闲置现金，执行[第二档价格止损](a_share_research/policy/v0/guide/a-stock-monitor/references/daily-monitoring-and-l3.md)，按各自的股数扣除滑点与税费。外部出入金按账本时点计入，开盘后到账的资金从该次收盘起计值。收盘估值沿用月批的复权因子。以第一笔建议成交为起点，在满 3、6、12 个月的首个交易日冻结两边资产与差额，6 个月为主期限。单条模拟遇到行情缺口时保存错误和上次计值，后续任务接续。MCP 读取建议的模拟明细，Web 在账户收益页汇总差额。
+
 ## 能力与状态归属
 
 包内依赖方向为 `policy → account → core`，研究模块也从 `core/` 取数和计算。

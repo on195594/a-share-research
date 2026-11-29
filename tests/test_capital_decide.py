@@ -154,3 +154,66 @@ def test_request_before_close_reports_conflict_without_queuing(account, monkeypa
         invoke(ctx, 'capital_decision_request', {})
     assert exc.value.code == 'conflict'
     assert not capital_decide.tick(ctx.connection)
+
+
+def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(account, monkeypatch, caplog):
+    import pandas as pd
+    from a_share_research import capital_scoring, market
+
+    ctx, _ = account
+    conn = ctx.connection
+    invoke(ctx, 'capital_decision_request', {})
+    scripted(monkeypatch, [buy(100)])
+    assert capital_decide.tick(conn)
+    second = CLOSE + timedelta(days=3)
+    monkeypatch.setattr(domain, 'cst_now', lambda: second)
+    monkeypatch.setattr(nav.CloseHistory, 'trading_days',
+                        lambda self, start, end: {d.date() for d in (CLOSE, second) if start <= d.date() <= end})
+    close = None
+
+    class Quotes:
+        def query(self, api, **params):
+            frames = dict(daily=[dict(ts_code='600991.SH', open=10, high=11, close=close)],
+                          fund_daily=[dict(ts_code='515800.SH', open=1, high=1, close=1)],
+                          stk_limit=[dict(ts_code='600991.SH', up_limit=12, down_limit=8)],
+                          etf_limit=[dict(ts_code='515800.SH', up_limit=1.1, down_limit=.9)],
+                          adj_factor=[dict(ts_code='600991.SH', adj_factor=1)],
+                          fund_adj=[dict(ts_code='515800.SH', adj_factor=1)])
+            if api == 'suspend_d':
+                return pd.DataFrame(columns=['ts_code', 'suspend_timing'])
+            return pd.DataFrame(frames[api])
+
+    monkeypatch.setattr(market, 'client', Quotes)
+    invoke(ctx, 'capital_decision_request', {})
+    scripted(monkeypatch, [KEEP])
+    assert capital_decide.tick(conn)
+    assert [tuple(r) for r in conn.execute('SELECT status,recommendation_id FROM capital_decision_tasks ORDER BY id')] == [
+        ('done', 1), ('done', 2)]
+    last, error = conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()
+    assert last == '2026-11-27' and 'close' in error and error in caplog.text
+    assert conn.execute('SELECT count(*) FROM capital_simulations').fetchone()[0] == 1
+
+    close = 11
+    capital_scoring.advance_all(conn, '2026-11-30')
+    def result():
+        saved, error = conn.execute('SELECT result,error FROM capital_simulations').fetchone()
+        assert error is None
+        return json.loads(saved)
+    original = result()
+    assert original['first_fill'] == '2026-11-30' and original['legs'][0]['price'] == '10.010'
+    writes = conn.total_changes
+    capital_scoring.advance_all(conn, '2026-11-30')
+    assert conn.total_changes == writes
+
+    # An afternoon transfer posted after scoring belongs to that close, after the opening trades.
+    sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
+    posted = ledger.submit(conn, ctx.principal, 'fictional-asset-book', dict(
+        expected_version=0, evidence_hashes=[sha], events=[dict(kind='deposit', cash=123, occurred_at=second.replace(hour=14))],
+        snapshot=dict(positions={}, market_values={}, cash=5123, total_assets=5123)), ctx.database.parent / 'evidence')
+    assert posted['status'] == 'posted'
+    capital_scoring.advance_all(conn, '2026-11-30')
+    updated = result()
+    assert updated['trades'] == original['trades']
+    assert updated['mark']['difference'] == original['mark']['difference']
+    for field in ('adopt_assets', 'hold_assets'):
+        assert Decimal(updated['mark'][field]) == Decimal(original['mark'][field]) + 123

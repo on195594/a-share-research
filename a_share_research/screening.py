@@ -200,21 +200,16 @@ def entry_codes(batch: dict) -> list[str]:
     return list(dict.fromkeys(codes))
 
 
-def entry_prices(pro, day: str, codes: list[str]) -> dict:
-    """Entry-day opens and adjustment factors; a seat stays cash when suspended or limit-up at the open.
-
-    Missing data that is not a confirmed suspension means the day is not fully published: raise.
-    """
-    daily = _query(pro, "daily", trade_date=day, fields="ts_code,open,close").set_index("ts_code")
-    factor = _query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
-    limit = _query(pro, "stk_limit", trade_date=day).set_index("ts_code")["up_limit"]
-    suspensions = _query(pro, "suspend_d", trade_date=day, suspend_type="S")
+def opening_halts(suspensions, codes, day: str) -> tuple[set[str], set[str]]:
+    """Separate an untradeable open from a full-day halt with no closing bar."""
     suspended = set()
+    full_day = set()
     opening = datetime.strptime("09:30", "%H:%M").time()
     for row in suspensions[suspensions["ts_code"].isin(codes)].itertuples(index=False):
         timing = getattr(row, "suspend_timing", None)
         if timing is None or pd.isna(timing) or timing == "":  # no interval means a full-day suspension
             suspended.add(row.ts_code)
+            full_day.add(row.ts_code)
             continue
         try:
             start, end = [datetime.strptime(t, "%H:%M").time() for t in timing.split("-")]
@@ -224,6 +219,19 @@ def entry_prices(pro, day: str, codes: list[str]) -> dict:
             raise ScreenError(f"{day} {row.ts_code} 停牌时段无效：{timing}") from exc
         if start <= opening < end:
             suspended.add(row.ts_code)
+    return suspended, full_day
+
+
+def entry_prices(pro, day: str, codes: list[str]) -> dict:
+    """Entry-day opens and adjustment factors; a seat stays cash when suspended or limit-up at the open.
+
+    Missing data that is not a confirmed suspension means the day is not fully published: raise.
+    """
+    daily = _query(pro, "daily", trade_date=day, fields="ts_code,open,close").set_index("ts_code")
+    factor = _query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
+    limit = _query(pro, "stk_limit", trade_date=day).set_index("ts_code")["up_limit"]
+    suspensions = _query(pro, "suspend_d", trade_date=day, suspend_type="S")
+    suspended, _ = opening_halts(suspensions, codes, day)
     prices = {}
     for code in codes:
         if code in suspended:

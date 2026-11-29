@@ -33,7 +33,8 @@ def redact_error(exc: Exception) -> str:
 
 
 FINANCIAL_APIS = {"fina_indicator", "income", "cashflow", "fina_audit", "balancesheet"}
-HISTORICAL_APIS = {"daily", "daily_basic", "adj_factor", "index_daily", "stk_limit", "suspend_d", "trade_cal", "report_rc"}
+HISTORICAL_APIS = {"daily", "daily_basic", "adj_factor", "fund_daily", "fund_adj", "etf_limit", "index_daily",
+                   "stk_limit", "suspend_d", "trade_cal", "report_rc"}
 CONDITION_APIS = {"index_member_all", "fut_basic", "fut_mapping", "fut_daily", "cn_pmi", "cn_m", "sf_month",
                   "shibor", "shibor_lpr", "cn_cpi", "cn_ppi"}
 _condition_last_call = 0.0

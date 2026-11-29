@@ -47,6 +47,32 @@
   <div class="actions"><button class="btn secondary" type="submit">计算指定区间</button>
     {% if error %}<a class="link" href="/account/nav">查看默认区间</a>{% endif %}</div>
 </form>
+<section class="policy-section" aria-labelledby="score-title">
+  <h2 id="score-title">建议增值</h2>
+  {% if scores.rows %}
+  <p class="small muted">每条建议独立比较采纳与维持的扣费后资产。合计为已计值差额之和，单位为元。</p>
+  {% set horizons = [('3m', '3 个月'), ('6m', '6 个月（主期限）'), ('12m', '12 个月')] %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="建议增值">
+  <table>
+    <thead><tr><th scope="col">收盘日</th><th scope="col">改变</th><th scope="col">成交状态</th><th scope="col" class="num">至今差额</th>
+      {% for key, label in horizons if key in scores.totals %}<th scope="col" class="num">{{ label }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for row in scores.rows %}
+      <tr><th scope="row"><span class="date">{{ row.close_day }}</span></th>
+        <td>{% for leg in row.legs %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.code }} {{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }} 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
+        <td>{{ row.status }}{% if row.error %}<br><span class="small">推进失败 · {{ row.error }}</span>{% endif %}</td>
+        <td class="num">{% if row.simulation %}{{ row.simulation.mark.difference|decimal_format('+,.2f') }}<br><span class="small muted date">{{ row.simulation.mark.date }}</span>{% else %}—{% endif %}</td>
+        {% for key, label in horizons if key in scores.totals %}
+        <td class="num">{% if row.simulation and key in row.simulation.checkpoints %}{% set point = row.simulation.checkpoints[key] %}{{ point.difference|decimal_format('+,.2f') }}<br><span class="small muted date">{{ point.date }}</span>{% else %}—{% endif %}</td>
+        {% endfor %}</tr>
+    {% endfor %}
+    </tbody>
+    <tfoot><tr><th scope="row" colspan="3">合计</th><td class="num">{% if 'latest' in scores.totals %}{{ scores.totals.latest|decimal_format('+,.2f') }}{% else %}—{% endif %}</td>
+      {% for key, label in horizons if key in scores.totals %}<td class="num">{{ scores.totals[key]|decimal_format('+,.2f') }}</td>{% endfor %}</tr></tfoot>
+  </table>
+  </div>
+  {% else %}<p class="muted">尚无改变建议。</p>{% endif %}
+</section>
 <p class="actions"><a class="link" href="/portfolio/overview">返回组合总览</a></p>
 </div>
 {% endblock %}
