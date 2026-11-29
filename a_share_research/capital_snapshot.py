@@ -19,6 +19,7 @@ TRIAL_START = '2026-11-29'
 @dataclass(frozen=True, kw_only=True)
 class FrozenSnapshot(Snapshot):
     close_day: date
+    holding_names: dict[str, str | None]
 
 
 def trading_days(opened: str, now: datetime, history: nav.CloseHistory) -> set[date]:
@@ -93,11 +94,13 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         codes = sorted(book.positions.keys() | set(candidate_codes))
         quotes, _ = commands_holdings.fetch_monitor_price_quotes(codes)
         holdings = {}
+        holding_names = {}
         trial = Decimal(0)
         for row in policy_book['holdings']:
             if row['exit_date'] is not None:
                 continue
             code = row['code']
+            holding_names[code] = row['name']
             quote = capture.holding_quote(code, quotes[code], close_time)
             if quote is None:
                 raise ValueError(f'{code} 缺少有效收盘价，无法冻结资金快照')
@@ -122,7 +125,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         reports = [row[0] for code in sorted(holdings) for row in conn.execute(service.LATEST_FORMAL_REPORT_ID, (code,))]
         monitor = overview._saved_monitor(conn)
         refs = dict(report_ids=reports, monitor_evaluation_ids=[monitor['id']] if monitor is not None else [])
-        return FrozenSnapshot(close_day=close_day, as_of=now, account_scope=scope, cash=book.cash,
+        return FrozenSnapshot(close_day=close_day, holding_names=holding_names, as_of=now, account_scope=scope, cash=book.cash,
                               total_assets=assets, holdings=holdings, candidate_closes=candidates,
                               trial_principal=trial.quantize(Decimal('0.01')), pool_high_water=high,
                               pool_drawdown=high - assets, identity=activation['identity'],

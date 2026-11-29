@@ -9,7 +9,7 @@ from mcp.server import Server
 from mcp.shared.exceptions import MCPError
 from pydantic import ValidationError
 
-from a_share_research import capital_material, capital_recommendations, capital_scoring, gate, market, model_profile, runner_process, service
+from a_share_research import capital_material, capital_recommendations, capital_scoring, db, gate, market, model_profile, runner_process, service
 from a_share_research.policy.v0.portfolio_scenario import Leg
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import _receipt, record_call_tool
@@ -28,6 +28,7 @@ class CapitalSession:
         self.conn, self.task_id = conn, task['id']
         self.request_id, self.created_by = task['request_id'], task['created_by']
         self.snapshot, self.parameters, self.material = snapshot, parameters, material
+        self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
         self.limit = model_profile.PROFILE.limits.capital_decision_attempts
         self.deadline = time.monotonic() + model_profile.PROFILE.limits.run_seconds
         self.attempt = 0
@@ -61,13 +62,17 @@ class CapitalSession:
         if self.finished or not self.attempt:
             raise ValueError('资金提议须对应本任务尚未冻结的模型调用')
         try:
-            parsed = capital_recommendations.validate_proposal(proposal, self.snapshot)
+            parsed = capital_recommendations.validate_proposal(proposal, self.snapshot, self.candidate_names,
+                                                               self.material['active_research'])
+            return self._freeze(proposal, parsed)
         except ValidationError as exc:
             self.problem = validation_message(exc.errors(include_input=False))
             return _receipt({'error': self.problem}, error=True)
-        except ValueError as exc:
+        except capital_recommendations.ProposalError as exc:
             self.problem = str(exc)
             return _receipt({'error': self.problem}, error=True)
+
+    def _freeze(self, proposal, parsed):
         legs = [Leg(**leg.model_dump()) for change in parsed.changes for leg in change.legs]
         ruling = capital_material.rule(self.snapshot, self.parameters, legs)
         problems = [{k: leg[k] for k in ('index', 'code', 'reason_code', 'detail')}
@@ -75,11 +80,16 @@ class CapitalSession:
         if problems and self.attempt < self.limit:
             self.problem = '；'.join(p['detail'] for p in problems)
             return _receipt({'legs': problems}, error=True)
-        record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
-                                              snapshot=self.snapshot, proposal=proposal, ruling=ruling)
-        # A restart marks an interrupted task failed; replaying the same request and content reuses the record.
-        self.conn.execute("UPDATE capital_decision_tasks SET status='done',recommendation_id=? WHERE id=?",
-                          (record['id'], self.task_id))
+        with db.transaction(self.conn):
+            record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
+                                                  snapshot=self.snapshot, proposal=proposal, ruling=ruling,
+                                                  candidate_codes=self.candidate_names)
+            names = self.material['holding_names'] | self.candidate_names
+            for ask in parsed.research:
+                service.submit(self.conn, ask.code, f"{record['id']}:{ask.code}", requester='capital-decision',
+                               name=names[ask.code], question=ask.question)
+            self.conn.execute("UPDATE capital_decision_tasks SET status='done',recommendation_id=? WHERE id=?",
+                              (record['id'], self.task_id))
         self.finished = True
         return _receipt({'status': 'frozen', 'recommendation_id': record['id']})
 

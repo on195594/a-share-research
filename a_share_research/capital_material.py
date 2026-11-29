@@ -101,6 +101,7 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             'pool_high_water', 'pool_drawdown'})
         limits = {'max_position_risk_pct', 'max_portfolio_risk_pct', 'untradable_boards'} | risk_policy.DECISION_FIELDS
         material = dict(close_day=close_day, snapshot=public, limits={k: parameters[k] for k in limits & parameters.keys()},
+                        active_research=capital_recommendations.active_research(conn), holding_names=snapshot.holding_names,
                         holding_cards=held, monitor=_monitor(conn, snapshot.evidence_refs['monitor_evaluation_ids']),
                         reductions=rule(snapshot, parameters, [])['reductions'], candidates=candidates)
         return snapshot, parameters, material

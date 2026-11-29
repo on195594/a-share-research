@@ -9,7 +9,7 @@ const countLimits = [
   "model_calls", "run_seconds", "model_call_seconds",
   "acquisition_seconds", "acquisition_rounds", "fetch_calls", "explore_tool_calls",
   "repair_extra_tool_calls", "draft_call_reserve", "no_progress_rounds", "review_rounds",
-  "capital_decision_attempts",
+  "capital_decision_attempts", "capital_research_requests",
 ] as const;
 const optionalLimits = ["review_format_corrections", "full_rewrites_per_invalid_patch"] as const;
 

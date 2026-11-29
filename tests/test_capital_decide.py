@@ -10,7 +10,7 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
-from a_share_research import api_keys, capital_decide, capital_recommendations, db, deploy
+from a_share_research import api_keys, capital_decide, capital_recommendations, db, deploy, service
 from a_share_research.account import evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Opening
 from a_share_research.policy import registry
@@ -90,19 +90,47 @@ def scripted(monkeypatch, proposals):
 
 def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeypatch):
     ctx, owner = account
+    conn = ctx.connection
+    db.create_run(conn, '600991', status='running', request=dict(holdings_context=True))
+    question = '新签订单的回款条件有何变化？请核对公告。'
+    proposal = KEEP | dict(research=[dict(code='600991', question=question)])
     first = invoke(ctx, 'capital_decision_request', {})['data']
     scheduled = invoke(ctx, 'schedule_run', dict(job='capital_decide', slot='2026-11-27'))['data']
     assert scheduled['status'] == 'ready' and scheduled['text'] == '' and scheduled['result'] == first
-    replies = scripted(monkeypatch, [KEEP])
+    replies = scripted(monkeypatch, [proposal])
     assert capital_decide.tick(ctx.connection) and not replies[0].is_error
     monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE + timedelta(days=1))
     replay = invoke(replace(ctx, principal=owner), 'capital_decision_request', {})['data']
     assert replay == first | dict(status='done', recommendation_id=1)
     assert not capital_decide.tick(ctx.connection)
     record = capital_recommendations.get(ctx.connection, replay['recommendation_id'])
-    assert record['proposal'] == KEEP and record['ruling']['legs'] == []
+    assert record['proposal'] == proposal and record['ruling']['legs'] == []
     assert record['request_id'] == 'capital:structural-scope:2026-11-27'
     assert ctx.connection.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 1
+    run, = conn.execute("SELECT * FROM runs WHERE status='queued'")
+    assert (run['kind'], run['code'], run['name']) == ('research', '600991', '候选')
+    assert service.run_input_mode(conn, run['id']) == 'blind'
+    assert json.loads(run['request']) == dict(question=question, parent_report_id=None, feedback=None)
+    assert service.submit(conn, '600991', f"{record['id']}:600991", requester='capital-decision',
+                          name='候选', question=question) == run['id']
+
+
+@pytest.mark.parametrize('code,problem', [('600999', '候选或持仓'), ('600991', '排队或运行中')])
+def test_research_error_is_returned_for_correction(account, monkeypatch, code, problem):
+    ctx, _ = account
+    conn = ctx.connection
+    db.create_run(conn, '600991', status='running')
+    db.create_run(conn, '600992', status='queued')
+    invoke(ctx, 'capital_decision_request', {})
+    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(code=code, question='订单是否续签？')]), KEEP])
+    assert capital_decide.tick(conn)
+    rejected, accepted = replies
+    assert rejected.is_error and not accepted.is_error
+    error = rejected.structured_content['error']
+    assert 'research[0].code' in error and problem in error
+    calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
+    material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
+    assert material['active_research'] == ['600991', '600992']
 
 
 @pytest.mark.parametrize('initial,corrected,problem,last_status', [

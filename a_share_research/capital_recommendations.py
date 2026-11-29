@@ -1,4 +1,6 @@
 """Pre-trade capital recommendations and their frozen host inputs and ruling."""
+from collections.abc import Collection
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -8,7 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
-from a_share_research import db, gate
+from a_share_research import db, gate, model_profile
 from a_share_research.policy.scenario_request import Code, Quantity
 from a_share_research.policy.v0.portfolio_scenario import Holding
 from a_share_research.policy.v0.trading_costs import Side
@@ -70,33 +72,60 @@ class Change(_Fields):
         return value
 
 
+class ResearchAsk(_Fields):
+    code: Code
+    question: Annotated[Text, Field(max_length=4000)]  # Same bound as research requests.
+
+
 class Proposal(_Fields):
     decision: Literal['keep', 'change']
     holdings: dict[Code, HoldingDecision]
     changes: list[Change]
     keep_reason: Text | None = None
+    research: list[ResearchAsk] = Field(default_factory=list, max_length=model_profile.PROFILE.limits.capital_research_requests)
 
 
-def validate_proposal(proposal: dict, snapshot: Snapshot) -> Proposal:
+def active_research(conn: sqlite3.Connection) -> list[str]:
+    return [row[0] for row in conn.execute(
+        "SELECT DISTINCT company_key FROM runs u WHERE kind='research' AND status IN ('queued','running') "
+        f"AND NOT ({db.HOLDINGS_AWARE}) ORDER BY company_key")]
+
+
+class ProposalError(ValueError):
+    """A decision author can correct this field and resubmit."""
+
+
+def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
+                      active_codes: Collection[str]) -> Proposal:
     parsed = Proposal.model_validate(proposal)
     held = snapshot.holdings.keys()
+    requested = set()
+    for i, ask in enumerate(parsed.research):
+        path = f'proposal.research[{i}].code'
+        if ask.code not in held and ask.code not in candidate_codes:
+            raise ProposalError(f'{path} 须为本次材料中的候选或持仓代码')
+        if ask.code in active_codes:
+            raise ProposalError(f'{path} 已有排队或运行中的盲深研')
+        if ask.code in requested:
+            raise ProposalError(f'{path} 重复请求同一家公司')
+        requested.add(ask.code)
     if parsed.holdings.keys() != held:
-        raise ValueError(f'proposal.holdings 缺少 {sorted(held - parsed.holdings.keys())}，'
-                         f'多出 {sorted(parsed.holdings.keys() - held)}')
+        raise ProposalError(f'proposal.holdings 缺少 {sorted(held - parsed.holdings.keys())}，'
+                            f'多出 {sorted(parsed.holdings.keys() - held)}')
     if (parsed.decision == 'change') != bool(parsed.changes):
-        raise ValueError('proposal.changes 在 change 时须列出改变，在 keep 时须为空列表')
+        raise ProposalError('proposal.changes 在 change 时须列出改变，在 keep 时须为空列表')
     if parsed.decision == 'keep':
         if parsed.keep_reason is None:
-            raise ValueError('proposal.keep_reason 须说明维持理由')
+            raise ProposalError('proposal.keep_reason 须说明维持理由')
         for code, holding in parsed.holdings.items():
             if holding.action != 'keep':
-                raise ValueError(f'proposal.holdings.{code}.action 在 keep 时须为 keep')
+                raise ProposalError(f'proposal.holdings.{code}.action 在 keep 时须为 keep')
     opened = set(held)
     for i, change in enumerate(parsed.changes):
         for j, leg in enumerate(change.legs):
             if leg.side == 'buy' and leg.code not in opened:
                 if leg.framework is None:
-                    raise ValueError(f'proposal.changes[{i}].legs[{j}].framework 是新开仓必填字段')
+                    raise ProposalError(f'proposal.changes[{i}].legs[{j}].framework 是新开仓必填字段')
                 opened.add(leg.code)
     return parsed
 
@@ -117,13 +146,13 @@ def latest(conn: sqlite3.Connection, account_scope: str) -> dict | None:
 
 
 def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
-         snapshot: Snapshot, proposal: dict, ruling: dict) -> dict:
-    validate_proposal(proposal, snapshot)
+         snapshot: Snapshot, proposal: dict, ruling: dict, candidate_codes: Collection[str]) -> dict:
     frozen = _SNAPSHOT.dump_python(snapshot, mode='json')
     content_hash = gate.digest(dict(snapshot=frozen, proposal=proposal, ruling=ruling))
-    with db.transaction(conn):
+    with nullcontext() if conn.in_transaction else db.transaction(conn):
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()
         if row is None:
+            validate_proposal(proposal, snapshot, candidate_codes, active_research(conn))
             row = conn.execute("""INSERT INTO capital_recommendations
                 (request_id, created_at, created_by, content_hash, snapshot, proposal, ruling)
                 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *""",

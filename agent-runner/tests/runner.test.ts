@@ -29,7 +29,7 @@ const limits = { model_calls: 30, run_seconds: 60, model_call_seconds: 10,
   acquisition_seconds: 45, acquisition_rounds: 24, fetch_calls: 48, explore_tool_calls: 120,
   repair_extra_tool_calls: 48, draft_call_reserve: 4, no_progress_rounds: 2, review_rounds: 3,
   review_format_corrections: 1, full_rewrites_per_invalid_patch: 1,
-  capital_decision_attempts: 2 };
+  capital_decision_attempts: 2, capital_research_requests: 2 };
 await writeFile(profilePath, JSON.stringify({
   roles: { author: config, reviewer: { ...config, model: "gpt-4o-mini" } },
   role_for: { explore: "author", compose: "author", repair: "author", review: "reviewer",

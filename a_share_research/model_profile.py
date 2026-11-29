@@ -45,6 +45,7 @@ class Limits(ProfileFields):
     review_format_corrections: int = Field(ge=0)
     full_rewrites_per_invalid_patch: int = Field(ge=0)
     capital_decision_attempts: PositiveInt
+    capital_research_requests: PositiveInt
 
 
 class ModelProfile(ProfileFields):

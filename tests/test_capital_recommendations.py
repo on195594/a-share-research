@@ -59,9 +59,10 @@ def ruling(snapshot, proposal):
 
 def test_frozen_record_idempotency_and_immutability(account):
     conn, creator, snapshot = account
-    proposal = rotation()
+    proposal = rotation() | dict(research=[dict(code='600981', question='应收款是否回笼？')])
     result = ruling(snapshot, proposal)
-    args = dict(request_id='rotation', created_by=creator, snapshot=snapshot, proposal=proposal, ruling=result)
+    args = dict(request_id='rotation', created_by=creator, snapshot=snapshot, proposal=proposal, ruling=result,
+                candidate_codes=snapshot.candidate_closes)
     first = ledger.save(conn, **args)
     assert first['proposal'] == proposal and first['ruling'] == result
     assert first['snapshot'] == dict(
@@ -96,7 +97,7 @@ def test_latest_keep_is_scoped_and_uses_append_order(account):
                                         ('third', 'other-pool', keep)]:
         frozen = replace(snapshot, account_scope=scope)
         ledger.save(conn, request_id=request_id, created_by=creator, snapshot=frozen, proposal=proposal,
-                    ruling=ruling(frozen, proposal))
+                    ruling=ruling(frozen, proposal), candidate_codes=frozen.candidate_closes)
     latest = ledger.latest(conn, 'fixture-pool')
     assert latest['request_id'] == 'second' and latest['proposal'] == keep
     assert ledger.latest(conn, 'other-pool')['request_id'] == 'third'
@@ -111,19 +112,20 @@ def test_proposal_reports_field_paths_before_writing(account):
     change['legs'][0]['shares'] = True
     change['valid_until'] = '2026-02-30'
     with pytest.raises(ValidationError) as error:
-        ledger.save(conn, request_id='fixable', created_by=creator, snapshot=snapshot, proposal=proposal, ruling=result)
+        ledger.save(conn, request_id='fixable', created_by=creator, snapshot=snapshot, proposal=proposal, ruling=result,
+                    candidate_codes=snapshot.candidate_closes)
     assert {e['loc'] for e in error.value.errors()} == {
         ('changes', 0, 'funding_source'), ('changes', 0, 'legs', 0, 'shares'), ('changes', 0, 'valid_until')}
     assert ledger.latest(conn, snapshot.account_scope) is None
     proposal = rotation()
     del proposal['changes'][0]['legs'][1]['framework']
     with pytest.raises(ValueError, match=r'changes\[0\]\.legs\[1\]\.framework'):
-        ledger.validate_proposal(proposal, snapshot)
+        ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, [])
     with pytest.raises(ValueError, match='holdings.*600981'):
-        ledger.validate_proposal(proposal | dict(holdings={}), snapshot)
+        ledger.validate_proposal(proposal | dict(holdings={}), snapshot, snapshot.candidate_closes, [])
     with pytest.raises(ValueError, match='keep_reason'):
         ledger.validate_proposal(dict(decision='keep', holdings={'600981': dict(action='keep', reason='等待订单')},
-                                      changes=[]), snapshot)
+                                      changes=[]), snapshot, snapshot.candidate_closes, [])
 
 
 @pytest.fixture
@@ -148,7 +150,7 @@ def bound_snapshot(account, bind_account, monkeypatch, tmp_path):
 
 def save_for_close(conn, creator, snapshot, day, proposal):
     return ledger.save(conn, request_id=service.capital_request_id(snapshot.account_scope, day), created_by=creator,
-                       snapshot=snapshot, proposal=proposal, ruling=ruling(snapshot, proposal))
+                       snapshot=snapshot, proposal=proposal, ruling=ruling(snapshot, proposal), candidate_codes=snapshot.candidate_closes)
 
 
 def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, web, mcp_http, tmp_path):
