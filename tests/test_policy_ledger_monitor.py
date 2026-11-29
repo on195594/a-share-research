@@ -1,4 +1,5 @@
 """Ledger collector/persistence contracts use invented structural accounts, never broker evidence."""
+from datetime import timedelta
 import json
 import sqlite3
 
@@ -6,7 +7,8 @@ import pytest
 
 from a_share_research import overview
 from a_share_research.policy import account_input, capture, monitor, registry
-from support.policy import observe, scoped_parameters
+from a_share_research.policy.v0.market_quotes import PriceQuote
+from support.policy import NOW, observe, scoped_parameters
 from support.policy import run_monitor as run
 
 
@@ -30,14 +32,15 @@ def test_ledger_collection_reads_scoped_projection_and_never_legacy_asset_file(l
     assert 'POLICY_V0_ANALYSIS_SHADOW' not in capture.os.environ
 
 
-def test_ledger_asset_observation_is_not_a_valuation_timestamp(ledger_monitor):
+def test_total_only_observation_cannot_value_an_unpriced_holding(ledger_monitor):
     configured = ledger_monitor
     book,_,_,_=configured
     observe(book)
     receipt=run(configured)
-    assert receipt['input']['portfolio_value']==11200.
+    assert receipt['capture_context']['source']['asset']['portfolio_value']=='11200'
+    assert receipt['input']['portfolio_value'] is None
     denominator=receipt['input']['denominator_evidence']
-    assert denominator['portfolio_value_source']=='account_observation'
+    assert denominator['ledger_cash']==10000.
     assert denominator['portfolio_value_as_of'] is None
     assert denominator['denominator_freshness_status']=='unknown'
 
@@ -132,7 +135,7 @@ def test_saved_ledger_context_remains_valid_after_later_observation(ledger_monit
     assert run(configured)==receipt
 
 
-def test_recorded_valuation_time_reaches_collector_and_saved_evaluation(ledger_monitor):
+def test_recorded_valuation_time_is_preserved_only_on_the_original_source(ledger_monitor):
     configured = ledger_monitor
     from a_share_research.account import ledger
     book,_,_,_=configured
@@ -142,7 +145,28 @@ def test_recorded_valuation_time_reaches_collector_and_saved_evaluation(ledger_m
         total_assets='11200',portfolio_value_as_of=stamp),directory,sha)
     receipt=run(configured)
     assert receipt['capture_context']['source']['asset']['portfolio_value_as_of']==stamp
-    assert receipt['input']['denominator_evidence']['portfolio_value_as_of']==stamp
-    assert receipt['input']['denominator_evidence']['denominator_freshness_status']=='as_of_provided'
+    assert receipt['input']['denominator_evidence']['portfolio_value_as_of'] is None
+    assert receipt['input']['denominator_evidence']['denominator_freshness_status']=='unknown'
     assert registry.evaluation(conn,principal,receipt['id'])==receipt
     assert registry.inspect(conn)==[]
+
+
+def test_ledger_valuation_uses_same_batch_closing_quotes(ledger_monitor, monkeypatch):
+    book, *_ = ledger_monitor
+    observe(book, total='11200')
+    close = NOW.replace(hour=15)
+    monkeypatch.setattr(capture.domain, 'cst_now', lambda: close + timedelta(hours=1))
+
+    def account_at(stamp, request_id):
+        quote = PriceQuote(120., stamp.date().isoformat(), stamp.time().isoformat(), source='sina')
+        monkeypatch.setattr(capture.commands_holdings, 'fetch_monitor_price_quotes',
+                            lambda codes: ({'600001': quote}, None))
+        return run(ledger_monitor, request_id)['result']['account']
+
+    account = account_at(close, 'closing-quote')
+    assert account['portfolio_value'] == 10000 + 100 * 120
+    assert account['stock_weight_pct'] <= 100
+    assert account['portfolio_value_as_of'] == close.isoformat()
+
+    assert account_at(close - timedelta(days=1), 'previous-close')['portfolio_value'] is None
+    assert account_at(close - timedelta(seconds=1), 'before-close')['portfolio_value'] is None
