@@ -80,6 +80,13 @@ HEADER_UNIT = re.compile(rf"(?:人民币|[（(](?:单位[：:])?|^)[ \t]*({FIGUR
 UNIT_SPACE = r"[ \t]*(?:\n[ \t]*)?"
 TRAILING_UNIT = re.compile(rf"(?:{UNIT_SPACE}[-−－–—～~至到]{UNIT_SPACE}\d[\d,.]*)?"
                            rf"{UNIT_SPACE}(?:[（(][ \t]*)?({FIGURE_UNIT})")
+# 亿 alone is a scale, not a currency. Only recognize it with explicit RMB or an amount label,
+# at a boundary that does not cut off a compound suffix (including wrapped units in the samples).
+BILLION_SUFFIX = re.compile(rf"{UNIT_SPACE}亿(?P<rmb>[ \t]*人民币)?"
+                            r"(?=[ \t]*(?:[，。；、！？,;!?）)]|$|\n(?![ \t]*(?:股|吨|桶|部|公里|千瓦|立方英尺|日元|雷亚尔))))")
+# A threshold may wrap after 金额 with the table's left-hand label beside 大于.
+BILLION_AMOUNT = re.compile(r"(?:人民币|收入|净利润|金额(?:[ \t]*(?:大于|共计))?"
+                            r"|金额[ \t]*\n(?:[ \t]*\S+[ \t]{2,})?[ \t]*大于)[ \t]*\Z")
 # A document-wide default stated once before the notes, e.g. "除有特别说明外，均以人民币千元为单位表示".
 DEFAULT_UNIT = re.compile(r"除(?:另有|有)?(?:特别)?(?:说明|注明)外[ \t]*[，,]?[^\n。]{0,16}?以(?:人民币)?(百万元|千元|万元|亿元|元)(?:为单位|列示)")
 UNIT_LOOKBACK_PAGES = 5
@@ -318,11 +325,15 @@ def _check_unit(unit: str, cite: dict, registry: dict, value: Decimal) -> None:
     layer, positions = located
     # Every quoted occurrence must carry the unit: an excerpt joining two tables cannot lend one to the other.
     for page, index, rest in positions:
-        if trailing := TRAILING_UNIT.match(rest):
-            if trailing[1].replace("％", "%") != unit:
-                raise ValueError(f"引文中该数值后紧邻单位为 {trailing[1]}，不能按 {unit} 输入")
-            continue
         text = source[layer][page]
+        adjacent = trailing[1] if (trailing := TRAILING_UNIT.match(rest)) else None
+        if adjacent is None and (short := BILLION_SUFFIX.match(rest)):
+            if short["rmb"] or BILLION_AMOUNT.search(text, 0, index):
+                adjacent = "亿元"
+        if adjacent is not None:
+            if adjacent.replace("％", "%") != unit:
+                raise ValueError(f"引文中该数值后紧邻单位为 {adjacent}，不能按 {unit} 输入")
+            continue
         scope = unit_scope(source["pages"] | {page: text}, page, index)
         column = _column_unit(scope["region"], text[index:].partition("\n")[0])
         if column:
@@ -401,7 +412,7 @@ def _operand(side: dict, rows: dict, material) -> dict:
         unit = str(side["unit"]).strip()
         if not unit:
             raise ValueError("计算输入须注明单位")
-        unit = unit.replace("％", "%")
+        unit = "亿元" if unit == "亿" else unit.replace("％", "%")
         _check_unit(unit, side, material.source_registry(), num)
         loc = f"{source}第{page}页"
         return {"source": source, "page": page, "quote": side["quote"],

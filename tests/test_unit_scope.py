@@ -229,6 +229,44 @@ def test_multiple_units_on_one_header_line_need_a_matching_column():
 
 # 比亚迪半年报：第81页“除有特别说明外，均以人民币千元为单位表示”；第167页“八、研发支出”表无单位声明（运行 229 被误拒）。
 RD_CAPITALIZED = operand(167, "资本化研发支出                                        5,553,806", "5,553,806", "千元")
+WRITE_OFF_THRESHOLD = operand(81, "单项核销金额占应收款项坏账准备总额的10%以上且金额大于3亿", "3", "亿元")
+
+
+@pytest.mark.parametrize("unit", ["亿元", "亿"])
+def test_explicit_billion_amount_overrides_the_document_default(unit):
+    held = material("byd_half", 81, 167)
+    tools = ResearchTools(held, None)
+    args = {"label": "阈值与资本化研发支出相加验证换算", "operation": "sum",
+            "left": WRITE_OFF_THRESHOLD | {"unit": unit}, "right": RD_CAPITALIZED}
+    row = tools.run("calculate", args)
+    assert isinstance(row, dict)
+    assert row["unit"] == "亿元"
+    assert row["calculation"]["inputs"][0]["unit"] == "亿元"
+    assert Decimal(row["exact_values"]["result"]) == Decimal("58.53806")
+    with pytest.raises(ValueError, match="紧邻单位为 亿元，不能按 千元 输入"):
+        tools.run("calculate", args | {"left": WRITE_OFF_THRESHOLD | {"unit": "千元"}})
+    assert held.table == [row]
+
+
+def test_wrapped_billion_threshold_uses_its_amount_label():
+    # The 10% on the preceding line is a different number from the 10 亿 threshold.
+    held = material("byd_half", 81)
+    side = operand(81, "以上且金额\n大于10亿", "10", "亿元")
+    assert compute(held, side)["unit"] == "亿元"
+    with pytest.raises(ValueError, match="紧邻单位为 亿元，不能按 千元 输入"):
+        compute(held, side | {"unit": "千元"})
+
+
+def test_billion_shares_never_use_the_currency_shorthand():
+    held = material("byd_half", 81)
+    pages = held.extra["sources"]["D1"]["pages"]
+    # Minimal non-monetary suffix variant, keeping the same default and local prefix.
+    quote = WRITE_OFF_THRESHOLD["quote"]
+    pages["81"] = pages["81"].replace(quote, quote + "股")
+    for unit in ("亿元", "亿", "千元"):
+        with pytest.raises(ValueError, match="紧邻单位为 亿股"):
+            compute(held, WRITE_OFF_THRESHOLD | {"unit": unit})  # even if the quote omits 股
+    assert compute(held, WRITE_OFF_THRESHOLD | {"quote": quote + "股", "unit": "亿股"})["unit"] == "亿股"
 
 
 def test_document_default_unit_applies_where_no_table_declaration_reaches():
