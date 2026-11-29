@@ -404,6 +404,7 @@ def test_scheduled_runs_migration_preserves_v25_and_is_reentrant(v24, monkeypatc
             before = list(conn.iterdump())
             assert conn.execute('PRAGMA user_version').fetchone()[0] == 25
 
+    monkeypatch.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:26])
     with closing(db.connect(path)) as conn:
         assert conn.execute('PRAGMA user_version').fetchone()[0] == 26
         assert [line for line in conn.iterdump() if 'scheduled_runs' not in line] == before
@@ -488,3 +489,26 @@ def test_wal_startup_retries_a_concurrent_lock_upgrade(tmp_path, monkeypatch):
             assert not other.in_transaction
             assert conn.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
             assert conn.execute('PRAGMA synchronous').fetchone()[0] == 2
+
+
+def test_capital_recommendations_migration_preserves_v26_and_is_reentrant(v24, monkeypatch):
+    path, _, key_id, _, scan_id = v24
+    with monkeypatch.context() as old:
+        old.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:26])
+        with closing(db.connect(path)) as conn:
+            conn.execute("""INSERT INTO scheduled_runs(principal_key_id,job,slot,scan_id,status,created_at)
+                            VALUES (?,'advisor_scan','2026-11-27',?,'running',?)""", (key_id, scan_id, db.now()))
+            assert conn.execute('PRAGMA user_version').fetchone()[0] == 26
+            before = list(conn.iterdump())
+    monkeypatch.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:27])
+    with closing(db.connect(path)) as conn:
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == 27
+        after = list(conn.iterdump())
+        assert [line for line in after if 'capital_recommendations' not in line] == before
+        assert [r['name'] for r in conn.execute('PRAGMA table_xinfo(capital_recommendations)') if r['hidden']] == [
+            'account_scope', 'identity', 'activation_id']
+        with db.transaction(conn):
+            db._migrate_v27(conn)
+        assert list(conn.iterdump()) == after
+        assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
+        assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'

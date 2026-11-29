@@ -678,8 +678,29 @@ def _migrate_v26(conn: sqlite3.Connection) -> None:
                     ON scheduled_runs(principal_key_id, job, slot) WHERE status = 'acked'""")
 
 
+def _migrate_v27(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS capital_recommendations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL, created_by INTEGER NOT NULL, content_hash TEXT NOT NULL,
+        account_scope TEXT GENERATED ALWAYS AS (json_extract(snapshot, '$.account_scope')) VIRTUAL NOT NULL,
+        identity TEXT GENERATED ALWAYS AS (json_extract(snapshot, '$.identity')) VIRTUAL NOT NULL
+            REFERENCES policy_versions(identity),
+        activation_id INTEGER GENERATED ALWAYS AS (json_extract(snapshot, '$.activation_id')) VIRTUAL NOT NULL
+            REFERENCES policy_activations(id),
+        snapshot TEXT NOT NULL, proposal TEXT NOT NULL, ruling TEXT NOT NULL)""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS capital_recommendations_by_scope
+                    ON capital_recommendations(account_scope, id)""")
+    for event in ('UPDATE', 'DELETE'):
+        conn.execute(f'CREATE TRIGGER IF NOT EXISTS capital_recommendations_no_{event.lower()} BEFORE {event}'
+                     " ON capital_recommendations BEGIN SELECT RAISE(ABORT, 'capital recommendations are append-only'); END")
+    # SQLite REPLACE can remove a conflicting row without firing its DELETE trigger.
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS capital_recommendations_no_replace BEFORE INSERT ON capital_recommendations
+        WHEN EXISTS (SELECT 1 FROM capital_recommendations WHERE id=NEW.id OR request_id=NEW.request_id)
+        BEGIN SELECT RAISE(ABORT, 'capital recommendations are append-only'); END""")
+
+
 MIGRATIONS = (_migrate_v1, _migrate_v2, _migrate_v3, _migrate_v4, _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8,
-              _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14, _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20, _migrate_v21, _migrate_v22, _migrate_v23, _migrate_v24, _migrate_v25, _migrate_v26)
+              _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14, _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20, _migrate_v21, _migrate_v22, _migrate_v23, _migrate_v24, _migrate_v25, _migrate_v26, _migrate_v27)
 
 
 def now() -> str:
