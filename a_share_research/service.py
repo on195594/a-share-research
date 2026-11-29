@@ -14,7 +14,7 @@ from requests import RequestException
 from a_share_research import report as report_body
 from a_share_research import api_keys, batches, companies, db, stance as stances
 from a_share_research import stock_codes
-from a_share_research.model_profile import PROFILE, PROFILE_SHA256, judgment_identity
+from a_share_research.model_profile import PROFILE, PROFILE_SHA256
 from a_share_research.evidence import report_source_view, projection
 from a_share_research.reviewing import legacy_issue_view, audit_view, issue_view, binding_view
 
@@ -543,18 +543,6 @@ def _company_cards(conn, holdings):
     return result | {'cards': cards, 'missing': missing}
 
 
-def is_monthly_research(conn, run_id: int | None) -> bool:
-    # Queued/gathering runs have six digits; gathered runs include the exchange suffix.
-    return conn.execute(
-        "SELECT 1 FROM runs r JOIN batches b ON r.batch_id = b.id "
-        "WHERE r.id = ? AND b.request_id LIKE 'monthly:%'", (run_id,)).fetchone() is not None
-
-
-def research_call_limit(conn, run_id: int | None = None, *, max_calls: int | None = None) -> int:
-    limit = PROFILE.limits.monthly_model_calls if is_monthly_research(conn, run_id) else PROFILE.limits.model_calls
-    return min(max_calls, limit) if max_calls is not None else limit
-
-
 def run_budget(conn, run_id: int | None = None) -> dict:
     limit, count, profile = None, None, PROFILE_SHA256
     if run_id is not None:
@@ -563,7 +551,7 @@ def run_budget(conn, run_id: int | None = None) -> dict:
             "json_extract(r.identity, '$.profile_sha256'), count(c.id) "
             "FROM runs r LEFT JOIN calls c ON c.run_id = r.id WHERE r.id = ?", (run_id,),
         ).fetchone()
-    return {"model_call_limit": limit if limit is not None else research_call_limit(conn, run_id),
+    return {"model_call_limit": limit if limit is not None else PROFILE.limits.model_calls,
             "profile_sha256": profile or "未记录", "model_calls_recorded": count, "run_id": run_id,
             "scope": "run" if run_id is not None else "configuration",
             "limit_kind": "loop_guard_not_money_cap", "cost": None, "cost_status": "unavailable",
@@ -688,18 +676,14 @@ def research_status(conn, *, requester: str | None = None, request_id: str | Non
 
 
 def create_batch(conn, request_id: str, *, created_at: str | None = None) -> int:
-    """Queue a batch; one live batch per calendar month (failed ones do not count).
-
-    The judgment identity is frozen in the same insert, so the batch keeps the configuration it was accepted under.
-    """
+    """Queue one live batch per calendar month, freezing the screening rule at admission."""
     created_at = created_at or db.now()
     month = datetime.fromisoformat(created_at).astimezone(db.SHANGHAI).strftime("%Y-%m")
     row = conn.execute(
-        "INSERT INTO batches (request_id, status, created_at, rule, marks) SELECT ?, 'queued', ?, ?, ?"
+        "INSERT INTO batches (request_id, status, created_at, rule) SELECT ?, 'queued', ?, ?"
         " WHERE NOT EXISTS (SELECT 1 FROM batches WHERE strftime('%Y-%m', created_at, '+8 hours') = ? AND status != 'failed')"
         " ON CONFLICT(request_id) DO NOTHING RETURNING id",
-        (request_id, created_at, json.dumps(batches.NEW_RULE, ensure_ascii=False),
-         json.dumps({"judgment": judgment_identity()}), month),
+        (request_id, created_at, json.dumps(batches.NEW_RULE, ensure_ascii=False), month),
     ).fetchone()
     if row:
         return row["id"]
@@ -755,8 +739,7 @@ def monthly_batch(conn, month: str, *, submit: bool = False) -> dict:
     """Automatic admission only: any existing month's batch, including failure, is final."""
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
         raise RequestError("月份须为 YYYY-MM", 422)
-    fields = ("id, status, error, created_at, frozen_at, as_of, l5, sl3, q20, s10, "
-              "json_extract(NULLIF(selection, ''), '$.ranking.error') AS ranking_error")
+    fields = "id, status, error, created_at, frozen_at, as_of, q20, q5, s10, sq3"
     query = f"SELECT {fields} FROM batches WHERE strftime('%Y-%m', created_at, '+8 hours') = ? ORDER BY id LIMIT 1"
     if not submit:
         row, created = conn.execute(query, (month,)).fetchone(), False
@@ -773,68 +756,12 @@ def monthly_batch(conn, month: str, *, submit: bool = False) -> dict:
                 row = conn.execute(f"SELECT {fields} FROM batches WHERE id = ?", (ident,)).fetchone()
     if row is None:
         return {"version": VERSION, "month": month, "batch": None, "created": False}
-    summary = {key: row[key] for key in ("id", "status", "error", "created_at", "frozen_at", "as_of", "ranking_error")}
-    for key in ("l5", "sl3"):
-        summary[key] = json.loads(row[key]) if row[key] else None
-    # Gather failures keep a six-digit run code; the frozen run links do not change.
-    summary["failed_research"] = [dict(r) for r in conn.execute(
-        "SELECT code, error FROM runs WHERE status='failed' AND id IN ("
-        "SELECT json_extract(value, '$.run_id') FROM json_each(?) "
-        "UNION SELECT json_extract(value, '$.run_id') FROM json_each(?)) ORDER BY id",
-        (row["q20"] or "[]", row["s10"] or "[]"))]
+    summary = dict(row)
+    for key in ("q20", "q5", "s10", "sq3"):
+        if row[key] is not None:
+            members = json.loads(row[key])
+            summary[key] = [r["code"] for r in members] if key in ("q20", "s10") else members
     return {"version": VERSION, "month": month, "created": created, "batch": summary}
-
-
-def freeze_batch(conn, batch_id: int, codes: list[str], note: str, by: str = "owner", *,
-                 small_codes: list[str] | None = None, coverage: dict | None = None) -> None:
-    """Final picks; validated against the batch and frozen once. `by` is a FROZEN_BY key."""
-    row = conn.execute("SELECT * FROM batches WHERE id = ?", (batch_id,)).fetchone()
-    if row is None:
-        raise RequestError("批次不存在", 404)
-    batch = batches.load(row)
-    if batch["status"] != "proposed":
-        raise RequestError("批次不在待确认状态", 409)
-    rule = batch["rule"]
-    allowed = {r["code"]: r for r in batch["q20"] if r.get("verdict") and r["verdict"] != "暂不值得"}
-    codes = list(dict.fromkeys(codes))
-    if (allowed and not codes) or len(codes) > rule["picks"] or any(c not in allowed for c in codes):
-        raise RequestError(f"请从研究通过的候选中选择 1–{rule['picks']} 家")
-    counts: dict[str, int] = {}
-    for code in codes:
-        counts[allowed[code]["industry"]] = counts.get(allowed[code]["industry"], 0) + 1
-    if max(counts.values(), default=0) > rule["picks_per_industry"]:
-        raise RequestError(f"同一行业最多 {rule['picks_per_industry']} 家")
-    if len(note) > 2000:
-        raise RequestError("说明不超过 2000 字")
-    draft = [p["code"] for p in ((batch["selection"] or {}).get("draft") or {}).get("picks", [])]
-    l5 = {"codes": codes, "note": note.strip(), "changed_from_draft": codes != draft, "draft": draft,
-          "frozen_by": by}
-    small_fields = {}
-    if rule["version"] in {"screen-v1.2", "screen-v1.3"}:
-        small_draft = [p["code"] for p in ((batch.get("small_selection") or {}).get("draft") or {}).get("picks", [])]
-        chosen = list(dict.fromkeys(small_draft if small_codes is None else small_codes))
-        allowed_small = {r["code"]: r for r in (batch.get("s10") or [])
-                         if r.get("verdict") and r["verdict"] != "暂不值得"}
-        small_rule = batches.small_rule(rule)
-        if len(chosen) > small_rule["picks"] or any(c not in allowed_small for c in chosen):
-            raise RequestError(f"请从小市值研究通过的候选中选择至多 {small_rule['picks']} 家，可留空")
-        industries = [allowed_small[c]["industry"] for c in chosen]
-        if any(industries.count(i) > small_rule["picks_per_industry"] for i in industries):
-            raise RequestError(f"小市值组同一行业最多 {small_rule['picks_per_industry']} 家")
-        from a_share_research.sources import batch_coverage
-        small_fields = {
-            "sl3": {"codes": chosen, "note": "", "changed_from_draft": chosen != small_draft,
-                    "draft": small_draft, "frozen_by": by},
-            "coverage": batch_coverage(batch) if coverage is None else coverage,
-        }
-    # RETURNING, not rowcount: keeps the update and atomic id retrieval within one statement.
-    extras = "".join(f", {key} = ?" for key in small_fields)
-    updated = conn.execute("UPDATE batches SET l5 = ?, frozen_at = ?, status = 'frozen', updated_at = ?" + extras +
-                           " WHERE id = ? AND status = 'proposed' RETURNING id",
-                           (json.dumps(l5, ensure_ascii=False), db.now(), db.now(),
-                            *(json.dumps(v, ensure_ascii=False) for v in small_fields.values()), batch_id)).fetchone()
-    if updated is None:
-        raise RequestError("批次已被冻结", 409)
 
 
 def submit_price(conn, code: str, request_id: str) -> int:

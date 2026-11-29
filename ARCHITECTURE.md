@@ -41,9 +41,9 @@ Web、tools 和 worker 共用一个 SQLite 账本。worker 负责材料与发布
 ## 研究与模型调用
 
 1. **采集与子进程边界**：`research.execute` 在采集前冻结判断契约、模型配置档哈希和生效上限，采集完成后保存材料快照并启动独立 `node agent-runner/main.ts run` 子进程（Node 24 直接运行 TypeScript，加载宿主 pi 的 `ModelRuntime`）。总时限从采集前起算。runner 通过 stdio MCP 读取 `research://run/context` 与当前角色可用工具，不开端口也不发单次令牌。运行时随宿主 pi 升级，升级后首跑核对 `calls.identity` 中的 `$.pi_version`（报告投影为 `model_calls[].pi_version`）。
-2. **提示词缓存与预算**：六个 `*_system.j2` 保持零动态变量，静态指令与工具声明构成 `SystemMessage` 前缀；`output_schema`、`cards`、`acquire` 与名单规则进用户消息。`sessionId` 仅按 `{ system, tools }` 生成缓存键，使跨公司同阶段共享服务端提示缓存而不共享对话上下文。
+2. **提示词缓存与预算**：研究阶段的 `*_system.j2` 保持零动态变量，静态指令与工具声明构成 `SystemMessage` 前缀；`output_schema`、`cards` 与 `acquire`进用户消息。`sessionId` 仅按 `{ system, tools }` 生成缓存键，使跨公司同阶段共享服务端提示缓存而不共享对话上下文。
 3. **取证、复核与修补**：worker 在内存中累积工具证据与轨迹，在提交稿件/补丁/决议及阶段切换或退出前批量写入 `runs.material`。来源身份或已读页冲突时由 worker 结束运行。机械检查通过后由独立复核员提交整轮决议；需要修补时 runner 另开新对话，只传索引化原稿、刷新材料与问题。每次模型尝试都经 `record_call` 记账；取证瞬时错误重试在扣除 `draft_call_reserve` 后的预算内执行，退避期间超时经 `research/model_error` 上报并记为 `timeout`。
-4. **交付、重放与批次比较**：终稿在同一事务内保存报告、估值、冻结立场、事件证据与任务终态。`--replay` 按来源任务哈希复用冻结材料并仅注册试稿/复核/修补/审计工具。普通带请求编号任务中断最多重跑一次，自动月批研究中断记为失败。批次比较统一经 `batch` stdio MCP 与 `json_schema` 约束的 `submit_selection`、`submit_ranking` 结构化提交，worker 即时记账并校验草案，根据通过结果冻结名单。角色、模型与上限见[模型配置档](a_share_research/model_profile.json)。
+4. **交付与重放**：终稿在同一事务内保存报告、估值、冻结立场、事件证据与任务终态。`--replay` 按来源任务哈希复用冻结材料并仅注册试稿/复核/修补/审计工具。普通带请求编号任务中断最多重跑一次。角色、模型与上限见[模型配置档](a_share_research/model_profile.json)。
 
 ## 状态与定时运行边界
 
@@ -56,7 +56,7 @@ Web、tools 和 worker 共用一个 SQLite 账本。worker 负责材料与发布
 
 - **公司标识与查询**：`company_key` 是六位 ASCII 数字生成列，从 `code` 生成（接受六位或 `.SH`/`.SZ`/`.BJ` 九位代码，非空约束拒绝全角与无效后缀；原始 `code` 留作存证）。SQL 查询前统一调用 `stock_codes.normalize_key` 归一化入参，数据源层自行处理如 `T00018.SH` 等特殊标识。
 - **表布局与关联**：大字段置表尾（`runs` 的 `request`/`identity`/`material`、`reports.body`、`calls` 的 `response`/`prompt`）避免小列读取遍历溢出页。`runs.parent_report_id`、`runs.is_feedback`、`runs.batch_id` 为生成列，供关联父报告、纠错和月批（断链或孤立任务由完整性巡检列入 `dangling_parent_reports` / `orphan_batch_runs`）。`runs.id`、`reports.id` 使用 `AUTOINCREMENT`。
-- **记分样本常量**：`db.RESEARCH_ORIGINAL` 选 `kind='research'`、`replay_of IS NULL`、非纠错任务；`db.FORMAL_REPORT` 另要求 `passed=1` 与任务状态 `done`（批次复用正式报告另按时效过滤并排除围绕原报告作答的接续报告）。冻结记分按各自定义选样：`validation.source()` 按请求中 `feedback` 真值排除纠错、按问题是否等于批次问题区分批次与主动研究，且按通过报告取样的冻结查询不额外要求任务状态为 `done`；统一这些条件须另开记分版本（见[判断验证](docs/judgment-validation.md)）。
+- **记分样本常量**：`db.RESEARCH_ORIGINAL` 选 `kind='research'`、`replay_of IS NULL`、非纠错任务；`db.FORMAL_REPORT` 另要求 `passed=1` 与任务状态 `done`。冻结记分按各自定义选样：`validation.source()` 按请求中 `feedback` 真值排除纠错、按问题是否等于批次问题区分批次与主动研究，且按通过报告取样的冻结查询不额外要求任务状态为 `done`；统一这些条件须另开记分版本（见[判断验证](docs/judgment-validation.md)）。
 - **验收与治理规则**：
   1. 带公司代码的新表须有 `company_key` 且跨表只用其比较；表间关系用列表示；大字段置表尾，其后追加高频读取列须配索引或重建表。
   2. 涉及选样的变更须在同一生产数据副本比对新旧样本编号，并用通过报告的失败、运行中和纠错变体验证冻结语义。

@@ -264,9 +264,6 @@ th small { display: block; margin-left: 0; }
 .candidates p { margin: 2px 0 0; }
 .candidate-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .candidate-head strong { font-size: 18px; }
-.candidate-head input[type="checkbox"] { width: 24px; height: 24px; margin: 0; accent-color: var(--accent); }
-.candidate-head input:disabled + label { color: var(--muted); }
-.candidate-head label { cursor: pointer; min-height: 44px; display: inline-flex; align-items: center; }
 .badge { font-size: 13px; padding: 1px 8px; border-radius: var(--radius); background: var(--accent); color: var(--accent-ink); }
 .badge.quiet { background: var(--band); color: var(--ink); }
 .prior-old { font-size: 14px; color: var(--muted); margin-bottom: 4px; }
@@ -280,7 +277,6 @@ th small { display: block; margin-left: 0; }
 .funnel { list-style: none; padding: 0; margin: 0 0 8px; }
 .funnel li { display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 14px; }
 .funnel li:last-child { border-bottom: 1px solid var(--line); font-weight: 600; }
-.freeze .search textarea { margin-top: 4px; }
 .picks .tag { display: block; margin: 8px 0 0; }
 
 /* report section index */

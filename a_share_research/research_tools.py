@@ -165,13 +165,9 @@ def method_cards(root) -> list[dict]:
     return cards
 
 
-def run_method_catalog(conn, *, before, batch: bool, cards_dir=None) -> list[dict]:
-    """Catalog frozen for one run: correction methods, plus method cards for non-batch single-stock runs.
-
-    Batch deep dives keep the correction-only catalog so cross-company comparison inputs stay comparable.
-    """
+def run_method_catalog(conn, *, before, cards_dir=None) -> list[dict]:
     catalog = method_catalog(conn, before=before)
-    return catalog if batch or not cards_dir else catalog + method_cards(cards_dir)
+    return catalog if not cards_dir else catalog + method_cards(cards_dir)
 
 
 def active_methods_digest(conn, *, catalog=None) -> str:

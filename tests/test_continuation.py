@@ -1,4 +1,4 @@
-"""Same-company continuation, batch reuse and report pages on real runs and reports.
+"""Same-company continuation and report pages on real runs and reports.
 
 Records come from the production database and the isolated K2 validation copies (see the data file).
 """
@@ -12,7 +12,7 @@ from pathlib import Path
 from markupsafe import escape
 
 import a_share_research
-from a_share_research import db, screening, reading
+from a_share_research import db, reading
 from a_share_research.research import _prior_report, _research_context, _verified_facts, prior_question
 from a_share_research.reading import since_prior
 from support.reports import report
@@ -63,16 +63,6 @@ def test_continuation_window_preserves_scoped_search_dates_for_the_subject(tmp_p
             ("", "2026-10-27", False), ("中标", "2026-10-27", True)]
         question = prior_question(baseline)
         assert "财报期为 2026-06-30" in question and "公告检索最晚至 2026-10-27" in question
-    conn.close()
-
-
-def test_batches_never_reuse_a_continuation(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
-    load(conn)
-    assert screening.reusable_report(conn, "603606.SH", "2026-10-20")["id"] == 37
-    assert screening.reusable_report(conn, "000651.SZ", "2026-10-20")["id"] == 25  # the replay 148 is skipped
-    # 茅台: correction 12 has no valuation or stance, and replay 143 is skipped, so the follow-up 11 is reused.
-    assert screening.reusable_report(conn, "600519.SH", "2026-10-20")["id"] == 11
     conn.close()
 
 

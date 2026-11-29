@@ -248,7 +248,7 @@ def test_frozen_budget_and_models_survive_a_failed_run(tmp_path, monkeypatch):
     monkeypatch.delenv("GIT_COMMIT", raising=False)
     assert run_identity(12)["code_commit"] is None
     monkeypatch.setenv("GIT_COMMIT", "c" * 40)
-    identity = run_identity(service.research_call_limit(conn, run, max_calls=12))
+    identity = run_identity(12)
     db.update_run(conn, run, identity=json.dumps(identity))
     full = service.report_view(conn, report_id)
     assert full["identity"]["profile_sha256"] == hashlib.sha256(PROFILE_PATH.read_bytes()).hexdigest()

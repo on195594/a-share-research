@@ -239,6 +239,9 @@ def test_closed_batch_stays_in_h1_sample(conn, tmp_path):
     original = hypotheses.score(str(database), Replay(), date(2026, 11, 2))
     with sqlite3.connect(database) as saved:
         saved.execute("UPDATE batches SET status='closed'")
+        # A tracked mechanical batch contributes no forced ranking.
+        saved.execute("INSERT INTO batches (id,status,rule,entry) VALUES (?,?,?,?)",
+                      (3, "tracking", json.dumps(batches.NEW_RULE), json.dumps(batch["entry"])))
     closed = hypotheses.score(str(database), Replay(), date(2026, 11, 2))
     assert len(closed['rows']['h1']) == 1
     assert closed == original

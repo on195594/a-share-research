@@ -25,15 +25,15 @@ const dir = await mkdtemp(join(tmpdir(), "agent-runner-"));
 after(() => rm(dir, { recursive: true, force: true }));
 const profilePath = join(dir, "profile.json");
 const config = { provider: "openai", model: "gpt-4o", reasoning: "medium", max_tokens: 4000 };
-const limits = { model_calls: 30, monthly_model_calls: 21, run_seconds: 60, model_call_seconds: 10,
+const limits = { model_calls: 30, run_seconds: 60, model_call_seconds: 10,
   acquisition_seconds: 45, acquisition_rounds: 24, fetch_calls: 48, explore_tool_calls: 120,
   repair_extra_tool_calls: 48, draft_call_reserve: 4, no_progress_rounds: 2, review_rounds: 3,
-  review_format_corrections: 1, full_rewrites_per_invalid_patch: 1, comparison_attempts_per_task: 2,
-  capital_decision_attempts: 2, monthly_batch_model_calls: 636 };
+  review_format_corrections: 1, full_rewrites_per_invalid_patch: 1,
+  capital_decision_attempts: 2 };
 await writeFile(profilePath, JSON.stringify({
   roles: { author: config, reviewer: { ...config, model: "gpt-4o-mini" } },
   role_for: { explore: "author", compose: "author", repair: "author", review: "reviewer",
-    q20_select: "author", q20_rank: "author", s10_select: "author", capital_decide: "author" },
+    capital_decide: "author" },
   limits, rationale: Object.fromEntries(Object.keys(limits).map(key => [key, "test limit"])),
 }));
 const profile = await readProfile(profilePath, pi.schema);
@@ -430,24 +430,20 @@ test("every worker prompt must carry non-empty instructions", async () => {
   assert.deepEqual(receipt.events, ["record_call", "audit settled", "submit_draft", "closed"]);
 });
 
-const comparisonTools = ["next_comparison", "record_call", "submit_selection", "submit_ranking"];
-const comparisonTasks = ["q20_select", "q20_rank", "s10_select"].map(task => ({
-  status: "task", batch_id: 1, task, tool: task === "q20_rank" ? "submit_ranking" : "submit_selection",
-  system_prompt: `${task} instructions`, prompt: `${task} candidates`, profile_sha256: profile.sha256,
-  max_attempts: 2, remaining_ms: 60_000,
-}));
+const task = { status: "task", task_id: 1, task: "capital_decide", tool: "submit_proposal",
+  system_prompt: "capital instructions", prompt: "frozen materials", profile_sha256: profile.sha256,
+  max_attempts: 2, remaining_ms: 60_000 };
 
-function batchWorker(turns: Turn[], { tasks = comparisonTasks as object[], rejectFirstSubmit = false, auditError = false,
-                                    mode = "batch" as "batch" | "capital" } = {}) {
+function capitalWorker(turns: Turn[], { tasks = [task] as object[], rejectFirstSubmit = false, auditError = false } = {}) {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
-  const tools = mode === "batch" ? comparisonTools : ["next_comparison", "record_call", "submit_proposal"];
+  const tools = ["next_comparison", "record_call", "submit_proposal"];
   let taskIndex = 0, attempt = 0, submissions = 0;
   async function respond({ id, method, params }: RpcRequest) {
     if (id === undefined) return;
     let result;
     if (method === "initialize") {
       result = { protocolVersion: params.protocolVersion, capabilities: { tools: {} },
-        serverInfo: { name: "test-batch-worker", version: "1" } };
+        serverInfo: { name: "test-capital-worker", version: "1" } };
     } else if (method === "tools/list") {
       result = { tools: tools.map(name => ({ name, description: name,
         inputSchema: { type: "object", properties: {}, additionalProperties: false } })) };
@@ -472,43 +468,12 @@ function batchWorker(turns: Turn[], { tasks = comparisonTasks as object[], rejec
     }
     return { jsonrpc: "2.0", id, result };
   }
-  const work = (client: McpClient) => runComparisons(client, pi, models, profile, fakeStream(turns, requests), mode, 1);
+  const work = (client: McpClient) => runComparisons(client, pi, models, profile, fakeStream(turns, requests), 1);
   return { events, requests, audits, run: () => overPipe(respond, work, events) };
 }
 
-test("batch runs each task with a fresh prefix, audits submissions and retries with feedback", async () => {
-  const w = batchWorker([["submit_selection"], ["submit_selection"], { text: "ranking analysis" },
-    ["submit_ranking"], ["submit_selection"]], { rejectFirstSubmit: true });
-  await w.run();
-  assert.deepEqual(w.events, [
-    "next_comparison", "record_call", "audit settled", "submit_selection", "record_call", "audit settled", "submit_selection",
-    "next_comparison", "record_call", "audit settled", "record_call", "audit settled", "submit_ranking",
-    "next_comparison", "record_call", "audit settled", "submit_selection", "next_comparison", "closed",
-  ]);
-  for (const [i, task] of comparisonTasks.entries()) {
-    const request = w.requests[[0, 2, 4][i]];
-    assert.deepEqual(request.messages.map(message => message.role), ["system", "user"]);
-    const [system, user] = request.messages;
-    assert.equal(system.role, "system");
-    assert.equal(system.content, task.system_prompt);
-    assert.deepEqual(system.toolsAdded?.map(tool => [tool.name, tool.constrainedSampling]),
-      [[task.tool, { type: "json_schema", strict: "prefer" }]]);
-    assert.deepEqual(request.tools, [task.tool]);
-    assert.deepEqual(user.content, [{ type: "text", text: task.prompt }]);
-  }
-  const feedback = w.requests[1].messages.at(-1)!;
-  assert.equal(feedback.role, "toolResult");
-  assert.equal(feedback.isError, true);
-  assert.deepEqual(feedback.content, [{ type: "text", text: JSON.stringify(rejected) }]);
-  const steering = w.requests[3].messages.at(-1)!;
-  assert.equal(steering.role, "user");
-  assert.equal(steering.content, `请用 ${comparisonTasks[1].tool} 提交本轮结果。`);
-  assert.deepEqual(w.audits.map(audit => audit.step), ["q20_select", "q20_select", "q20_rank", "q20_rank", "s10_select"]);
-});
-
 test("capital corrections keep the frozen materials and expose only the proposal tool", async () => {
-  const task = { ...comparisonTasks[0], task_id: 1, task: "capital_decide", tool: "submit_proposal" };
-  const w = batchWorker([[task.tool], [task.tool]], { mode: "capital", tasks: [task], rejectFirstSubmit: true });
+  const w = capitalWorker([[task.tool], [task.tool]], { rejectFirstSubmit: true });
   await w.run();
   assert.deepEqual(w.requests.map(r => r.tools), [[task.tool], [task.tool]]);
   assert.deepEqual(w.requests[1].messages.slice(0, 2), w.requests[0].messages);
@@ -516,39 +481,12 @@ test("capital corrections keep the frozen materials and expose only the proposal
   assert.deepEqual(w.audits.map(a => a.step), [task.task, task.task]);
 });
 
-test("batch session identity follows the initial system instructions and tools across tasks", async () => {
-  const [select, rank, small] = comparisonTasks;
-  const tasks = [select, { ...small, system_prompt: select.system_prompt },
-    { ...select, system_prompt: "different selection instructions" },
-    { ...rank, system_prompt: select.system_prompt, prompt: select.prompt }];
-  const w = batchWorker(tasks.map(task => [task.tool]), { tasks });
-  await w.run();
-  const [first, differentPrompt, differentSystem, differentTool] = w.audits.map(auditedSessionId);
-  assert.match(first, /^[a-f0-9]{32}$/);
-  assert.equal(first, differentPrompt);
-  assert.notEqual(first, differentSystem);
-  assert.notEqual(first, differentTool);
-});
-
-test("batch audits a provider error and continues to the next task", async () => {
-  const w = batchWorker([["submit_selection"], { error: "upstream failure" }, ["submit_selection"]]);
-  await w.run();
-  assert.deepEqual(w.events, [
-    "next_comparison", "record_call", "audit settled", "submit_selection",
-    "next_comparison", "record_call", "audit settled",
-    "next_comparison", "record_call", "audit settled", "submit_selection", "next_comparison", "closed",
-  ]);
-  const rank = w.audits[1];
-  assert.deepEqual([rank.step, rank.error_kind, rank.stop_reason, rank.response], ["q20_rank", "provider_error", "error", null]);
-  assert.doesNotMatch(JSON.stringify(rank), /upstream failure/);
-});
-
-test("batch stops with a protocol error on audit rejection or an invalid task", async () => {
-  const rejected = batchWorker([["submit_selection"]], { auditError: true });
+test("capital stops with a protocol error on audit rejection or an invalid task", async () => {
+  const rejected = capitalWorker([[task.tool]], { auditError: true });
   await assert.rejects(rejected.run, { code: 1, message: "record_call failed" });
   assert.deepEqual(rejected.events, ["next_comparison", "record_call", "audit settled", "closed"]);
 
-  const invalid = batchWorker([], { tasks: [{ ...comparisonTasks[0], system_prompt: "" }] });
+  const invalid = capitalWorker([], { tasks: [{ ...task, system_prompt: "" }] });
   await assert.rejects(invalid.run, { code: 1, message: "Invalid comparison task" });
   assert.deepEqual(invalid.events, ["next_comparison", "closed"]);
 });

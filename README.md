@@ -8,7 +8,7 @@
 |---|---|
 | `a_share_research/` | 网页与鉴权（`web.py`、`web_*.py`、`oauth*.py`、`api_keys.py`）、业务受理与账本基础（`service.py`、`reading.py`、`overview.py`、`db.py`、`gate.py`）、研究与复核（`research.py`、`research_mcp.py`、`research_tools.py`、`runner_process.py`、`drafts.py`、`checking.py`、`reviewing.py`、`prompts/`）、初筛与验证（`screening.py`、`batches.py`、`backtest.py`、`validation.py`）、扫描与运维（`scans.py`、`worker.py`、`deploy.py`、`backup.py`、`integrity.py`）。 |
 | `a_share_research/core/`、`account/`、`policy/`、`tools/` | 依赖方向 `policy → account → core`：数据提供方与确定性计算、账户账本与对账、版本化政策、受控工具与远程 MCP。见 [Provider 手册](a_share_research/core/PROVIDERS.md)和[工具手册](a_share_research/tools/README.md)。 |
-| `agent-runner/` | worker 的 Node 24 TypeScript 子进程，通过宿主 pi 执行研究、复核、修补及批次比较。 |
+| `agent-runner/` | worker 的 Node 24 TypeScript 子进程，通过宿主 pi 执行研究、复核、修补及资金决定。 |
 | `skill/`、`scripts/` | 统一外部 Agent Skill（`skill/a-share/SKILL.md`）、本机标准库 MCP 客户端（`scripts/ashare.py`）与同材料稳定性脚本（`scripts/stability.py`）。 |
 | `compose.yaml`、`ops/` | Web、worker、tools 容器部署，以及[宿主客户端](ops/clients/README.md)和 [Hermes 调度](ops/hermes/README.md)。 |
 | `docs/`、`tests/` | [研究规范](docs/research.md)、[初筛实验](docs/screening-experiment.md)、[判断验证](docs/judgment-validation.md)与[实施计划](docs/implementation-plan.md)；回归用例、真实样本与公共支撑（见[测试说明](tests/README.md)）。 |
@@ -32,7 +32,7 @@ uv run --env-file .env python -m a_share_research.research 600519 --question '�
 
 Web 的账户表单与账户收益页另需 `ASHARE_TOOLS_URL`（例如 `http://a-share-research-tools:8621`）和 `ASHARE_TOOLS_TOKEN`（专属 `assistant` PAT，名为 `web-owner-proxy`），两者均放在网页环境文件中。Web 按 `PUBLIC_BASE_URL` 的 Host 请求 tools 的 `/mcp`。本地启动 tools 的命令见[工具手册](a_share_research/tools/README.md)。
 
-模型配置档随代码发布。`roles` 指定作者与复核员的提供方、模型、思考强度与输出 token 上限，`role_for` 分配研究阶段与批次比较的角色，`limits` 与 `rationale` 记录运行上限及依据。[模型配置档](a_share_research/model_profile.json)
+模型配置档随代码发布。`roles` 指定作者与复核员的提供方、模型、思考强度与输出 token 上限，`role_for` 分配研究阶段与资金决定的角色，`limits` 与 `rationale` 记录运行上限及依据。[模型配置档](a_share_research/model_profile.json)
 
 worker 在打开队列前离线预检一次，检查 Node、pi 安装、两个角色的模型和已有凭据。可在相同环境中单独执行以下命令。预检只在内存中读取模型目录与凭据。预检失败时按日志修复后重启。
 
@@ -108,7 +108,7 @@ uv run python -m a_share_research.backup restore /absolute/private/new-backup /a
 
 ## 候选初筛
 
-从网页“候选初筛”创建月度批次，自动月批经 `research_batch_monthly_request` 提交；选样、复用与月批规则见[初筛实验](docs/screening-experiment.md)。
+从网页“候选初筛”创建月度批次，自动月批经 `research_batch_monthly_request` 提交；机械选样、入场与跟踪规则见[初筛实验](docs/screening-experiment.md)。
 
 仅运行初筛或执行确定性 Q20/Q5 历史回测：
 

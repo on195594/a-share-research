@@ -287,7 +287,7 @@ def test_member_returns_reuse_group_return_and_portfolio_matches():
     prices = json.loads((ROOT / "tests/data/screen-prices.json").read_text())
     codes = list(prices["entry"]["prices"])
     batch = {"entry": prices["entry"], "marks": {"latest": prices["mark"]},
-             "rule": {"cost": 0.002, "picks": 5, "benchmarks": {"H00906.CSI": "中证800全收益"}},
+             "rule": {"version": "screen-v1.1", "cost": 0.002, "picks": 5, "benchmarks": {"H00906.CSI": "中证800全收益"}},
              "l5": {"codes": codes}, "q5": codes, "q20": [{"code": c, "name": c} for c in codes]}
     results = screening.returns(batch)
     performance = charts.batch_returns(batch, results, {})
@@ -305,7 +305,7 @@ def test_batch_return_summary_keeps_each_selected_group_with_its_benchmarks():
     codes = list(prices["entry"]["prices"])
     benchmarks = {"H00906.CSI": "中证800全收益", "H00300.CSI": "沪深300全收益"}
     batch = {"id": 2, "status": "tracking", "created_at": "2026-11-01", "entry": prices["entry"],
-             "marks": {"latest": prices["mark"]}, "rule": {"cost": 0.002, "picks": 5, "benchmarks": benchmarks},
+             "marks": {"latest": prices["mark"]}, "rule": {"version": "screen-v1.1", "cost": 0.002, "picks": 5, "benchmarks": benchmarks},
              "l5": {"codes": codes}, "q5": codes, "q20": [{"code": c, "name": c} for c in codes]}
     results = screening.returns(batch)
     performance = charts.batch_returns(batch, results, {})

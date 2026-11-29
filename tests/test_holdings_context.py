@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import (agenda, api_keys, db, material as materials, overview, reading, research, screening,
+from a_share_research import (agenda, api_keys, db, material as materials, overview, reading, research,
                               service, validation, zones)
 from a_share_research.research_tools import research_methods
 from a_share_research.tools.registry import Context, ToolError, invoke
@@ -321,13 +321,11 @@ def test_replay_cli_records_mode_at_insert_and_releases_batch_pages(conn, monkey
 
 def test_blind_inputs_and_readers_never_use_a_holdings_report(conn):
     blind = _latest_blind(conn, '603606')
-    reusable = screening.reusable_report(conn, '603606.SH', '2026-10-20')['id']
     text = reading.report(conn, blind)['body']
     aware = _aware_copy(conn, blind, '2026-11-26T10:00:00+08:00')
 
     assert _latest_blind(conn, '603606') == blind
     assert service.company_card(conn, '603606')['report_id'] == blind
-    assert screening.reusable_report(conn, '603606.SH', '2026-10-20')['id'] == reusable
     assert research._prior_report(conn, '603606', 10 ** 6)['report_id'] == blind
     assert research._prior_report(conn, '603606', 10 ** 6, holdings=True)['report_id'] == aware
     assert reading.latest_reports(conn, codes=['603606'])[0]['id'] == blind

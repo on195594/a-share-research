@@ -47,7 +47,7 @@ def account(tmp_path, bind_account, monkeypatch):
         manifest = registry.register(conn, owner, params)
         registry.activate(conn, owner, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
         conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20)
-            VALUES ('researching',?,'20261127','{}','["600991.SH"]','[{"code":"600991.SH","name":"候选"}]')""",
+            VALUES ('frozen',?,'20261127','{}','["600991.SH"]','[{"code":"600991.SH","name":"候选"}]')""",
                      (CLOSE.isoformat(),))
         monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())

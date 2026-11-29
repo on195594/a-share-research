@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from a_share_research import companies, db, integrity, reading, research, research_tools, scans, screening, service, stock_codes
+from a_share_research import companies, db, integrity, reading, research, research_tools, scans, service, stock_codes
 from support.continuation import BODY, load
 from support.valuation import BODY as VALUATION_BODY, RECORD
 
@@ -286,7 +286,6 @@ def test_content_search_normalizes_company_input(conn):
 @pytest.mark.parametrize('query', [
     lambda conn, code: research._research_context(conn, code, 37),
     lambda conn, code: research._prior_report(conn, code, 999),
-    lambda conn, code: screening.reusable_report(conn, code, '2026-10-20'),
 ])
 def test_research_queries_normalize_both_code_forms(conn, query):
     bare = query(conn, '603606')

@@ -15,7 +15,7 @@ from a_share_research.contract import JUDGMENT_CONTRACT
 
 PROFILE_PATH = Path(__file__).with_name("model_profile.json")
 Role = Literal["author", "reviewer"]
-Stage = Literal["explore", "compose", "repair", "review", "q20_select", "q20_rank", "s10_select", "capital_decide"]
+Stage = Literal["explore", "compose", "repair", "review", "capital_decide"]
 Text = Annotated[str, Field(min_length=1)]
 
 
@@ -32,7 +32,6 @@ class Model(ProfileFields):
 
 class Limits(ProfileFields):
     model_calls: PositiveInt
-    monthly_model_calls: PositiveInt
     run_seconds: PositiveInt
     model_call_seconds: PositiveInt
     acquisition_seconds: PositiveInt
@@ -45,9 +44,7 @@ class Limits(ProfileFields):
     review_rounds: PositiveInt
     review_format_corrections: int = Field(ge=0)
     full_rewrites_per_invalid_patch: int = Field(ge=0)
-    comparison_attempts_per_task: PositiveInt
     capital_decision_attempts: PositiveInt
-    monthly_batch_model_calls: PositiveInt
 
 
 class ModelProfile(ProfileFields):
@@ -80,7 +77,7 @@ def model_for(stage: Stage) -> Model:
 
 
 def judgment_identity(frozen: dict | None = None) -> dict:
-    """Project the original run/batch identity when publishing or resuming a batch."""
+    """Project the frozen judgment identity when publishing a report."""
     if frozen is not None:
         return {key: frozen[key] for key in ("contract", "profile_sha256", "author", "reviewer")}
     return {"contract": JUDGMENT_CONTRACT, "profile_sha256": PROFILE_SHA256,

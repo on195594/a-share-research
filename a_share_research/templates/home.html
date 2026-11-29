@@ -13,7 +13,6 @@
 {% endmacro %}
 {% block body_attrs %} class="page-wide"{% endblock %}
 {% block main %}
-{% import "_batch.html" as b with context %}
 <div class="home-top">
 <section aria-labelledby="decision-title">
   <h1 id="decision-title">资金决定</h1>
@@ -86,16 +85,9 @@
   {% endif %}
 </section>
 
-{% if proposed or active or pending or stale %}
+{% if active or pending or stale %}
 <section aria-labelledby="attention">
   <h2 id="attention" tabindex="-1">待处理事项</h2>
-{% if proposed %}
-<ul class="list">
-  {% for p in proposed %}
-  <li><a href="/batches/{{ p.id }}">{{ b.month(p) }} · <span class="flag">{{ b.batch_status.proposed }}</span></a></li>
-  {% endfor %}
-</ul>
-{% endif %}
 {% if active %}
 <div class="active-runs">
   <h3>进行中与近期未完成任务</h3>

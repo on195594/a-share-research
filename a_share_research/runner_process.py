@@ -109,11 +109,6 @@ def run_research(session: ResearchSession, *, replay_of: int | None = None) -> N
     _serve_process(args, session, session.deadline)
 
 
-def run_batch(session, *, batch_id: int) -> None:
-    """One runner serves every model comparison the batch session hands out."""
-    _serve_process(["batch", "--batch-id", str(batch_id)], session, session.deadline)
-
-
 def run_capital(session) -> None:
     _serve_process(["capital", "--task-id", str(session.task_id)], session, session.deadline)
 

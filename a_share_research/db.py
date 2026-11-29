@@ -91,7 +91,7 @@ CREATE INDEX IF NOT EXISTS prices_by_code ON prices(code, id);
 CREATE TABLE IF NOT EXISTS batches (
     id INTEGER PRIMARY KEY,
     request_id TEXT UNIQUE,
-    status TEXT NOT NULL,  -- queued / screening / researching / selecting / proposed / frozen / tracking / closed / failed
+    status TEXT NOT NULL,  -- queued / screening / frozen / tracking / closed / failed
     step TEXT,
     error TEXT,
     created_at TEXT NOT NULL,
@@ -99,10 +99,10 @@ CREATE TABLE IF NOT EXISTS batches (
     as_of TEXT,  -- screened trading day, YYYYMMDD
     rule TEXT NOT NULL,  -- JSON: frozen rule parameters
     universe TEXT,  -- JSON: funnel, gaps and every screened company's factors
-    q20 TEXT,  -- JSON: ranked candidates with linked run/report ids
+    q20 TEXT,  -- JSON: ranked candidates; historical batches may link runs and reports
     q5 TEXT,  -- JSON: mechanical top five codes
-    selection TEXT,  -- JSON: model comparison draft and its identity
-    l5 TEXT,  -- JSON: owner's frozen picks
+    selection TEXT,  -- historical model comparison draft and identity
+    l5 TEXT,  -- historical frozen researcher picks
     frozen_at TEXT,
     entry TEXT,  -- JSON: entry day prices and benchmarks
     marks TEXT  -- JSON: latest valuation and horizon returns

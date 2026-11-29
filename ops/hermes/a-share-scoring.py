@@ -181,7 +181,7 @@ def digest(data, previous, day):
         g = next((g for g in data['H1']['summary']['h1'] if g['horizon'] == '6m'), None)
         k = current['H1']['6m']
         b = g['mean'] if g else None
-        label = '描述读数'
+        label = '未完成检验（仅描述已冻结批次）'
         if k == 12:
             label = '正式检验（第12批，仅一次）'
         elif k > 12:

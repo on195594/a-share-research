@@ -1,21 +1,18 @@
 import type { AgentTool, StreamFn } from "@earendil-works/pi-agent-core";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import { auditedStream, sessionId } from "./calls.ts";
-import { comparisons, RunnerError, safeInt } from "./profile.ts";
+import { RunnerError, safeInt } from "./profile.ts";
 import type { Profile } from "./profile.ts";
 import type { Models, Pi } from "./runtime.ts";
 
-// The worker hands out one comparison at a time and owns its wording, checks and stored result.
-const submitTools = ["submit_selection", "submit_ranking"] as const;
-
-function receipts(s: Pi["schema"], mode: "batch" | "capital", id: number, profileSha256: string) {
+function receipts(s: Pi["schema"], id: number, profileSha256: string) {
   return {
     next: s.compile(s.union([
       s.obj({ status: s.lit("done") }, { open: true }),
       s.obj({
-        status: s.lit("task"), ...(mode === "batch" ? { batch_id: s.lit(id) } : { task_id: s.lit(id) }),
-        task: mode === "batch" ? s.oneOf(comparisons) : s.lit("capital_decide"),
-        tool: mode === "batch" ? s.oneOf(submitTools) : s.lit("submit_proposal"),
+        status: s.lit("task"), task_id: s.lit(id),
+        task: s.lit("capital_decide"),
+        tool: s.lit("submit_proposal"),
         max_attempts: safeInt(s, 1), system_prompt: s.str({ minLength: 1 }), prompt: s.str({ minLength: 1 }),
         profile_sha256: s.lit(profileSha256), remaining_ms: s.num(),
       }, { open: true }),
@@ -25,8 +22,8 @@ function receipts(s: Pi["schema"], mode: "batch" | "capital", id: number, profil
 }
 
 export async function runComparisons(client: McpClient, pi: Pi, models: Models, profile: Profile, stream: StreamFn,
-                                     mode: "batch" | "capital", id: number) {
-  const valid = receipts(pi.schema, mode, id, profile.sha256);
+                                     id: number) {
+  const valid = receipts(pi.schema, id, profile.sha256);
   const limits = profile.limits;
   const catalog = await client.listTools();
   for (;;) {
@@ -36,12 +33,12 @@ export async function runComparisons(client: McpClient, pi: Pi, models: Models, 
     if (task.status === "done") return;
     const declared = catalog.find(tool => tool.name === task.tool);
     if (!declared) throw new RunnerError(1, `Missing ${task.tool}`);
-    if (task.max_attempts > (mode === "batch" ? limits.comparison_attempts_per_task : limits.capital_decision_attempts)) {
+    if (task.max_attempts > limits.capital_decision_attempts) {
       throw new RunnerError(4, "Comparison attempt limit reached");
     }
     const role = models[profile.role_for[task.task]];
     const deadline = performance.now() + task.remaining_ms;
-    // Each attempt is exactly one provider request, so the worker's per-task and batch budgets count attempts.
+    // Each attempt is exactly one provider request, so the worker's attempt limit counts requests.
     let callsLeft = task.max_attempts;
     let sealed = false, tried = false;
     let fatal: RunnerError | undefined;
@@ -111,8 +108,6 @@ export async function runComparisons(client: McpClient, pi: Pi, models: Models, 
     agent.state.messages = system ? [system] : [];
     agent.sessionId = sessionId(task.system_prompt, declaredTools);
     await agent.prompt(task.prompt);
-    // An audited model error ends this task only; the worker decides whether the batch goes on.
-    if (mode === "batch" && fatal?.code === 3) continue;
     if (fatal) throw fatal;
     const last = agent.state.messages.findLast(m => m.role === "assistant");
     if (!last || last.stopReason === "error" || last.stopReason === "aborted") throw new RunnerError(3, "pi_runtime");

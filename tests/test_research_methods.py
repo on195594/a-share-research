@@ -84,9 +84,8 @@ def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_iden
     assert not {"report_id", "sources", "table", "code"} & set(card)
 
     conn = db.connect(tmp_path / "app.db")
-    assert run_method_catalog(conn, before=None, batch=False, cards_dir=CARDS) == cards
-    assert run_method_catalog(conn, before=None, batch=True, cards_dir=CARDS) == []
-    assert run_method_catalog(conn, before=None, batch=False, cards_dir=None) == []
+    assert run_method_catalog(conn, before=None, cards_dir=CARDS) == cards
+    assert run_method_catalog(conn, before=None, cards_dir=None) == []
     conn.close()
 
     # Retrieval, the returned-record trail and the digest reuse the existing frozen-catalog path.

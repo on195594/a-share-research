@@ -733,43 +733,6 @@ def since_prior(old: list[dict], new: list[dict]) -> dict:
     }
 
 
-def research_state(conn, q20: list[dict]) -> tuple[bool, list[dict]]:
-    """Current linked-run state; candidates not linked yet remain pending."""
-    def _run_id(value):
-        if type(value) is int:
-            return value
-        if isinstance(value, str) and value.isascii() and value.isdigit():
-            return int(value)
-        return value
-
-    run_ids = [_run_id(row["run_id"]) for row in q20 if row.get("run_id")]
-    runs = {}
-    if run_ids:
-        marks = ",".join("?" for _ in run_ids)
-        runs = {
-            r["id"]: r for r in conn.execute(
-                "SELECT u.id, u.status, u.error, r.id AS report_id, r.passed, r.verdict"
-                f" FROM runs u LEFT JOIN reports r ON r.run_id = u.id WHERE u.id IN ({marks})",
-                run_ids,
-            )
-        }
-    done = True
-    for row in q20:
-        run_id = _run_id(row.get("run_id"))
-        if not run_id:
-            row["research_status"] = "pending"
-            done = False
-            continue
-        run = runs[run_id]
-        row["research_status"] = run["status"]
-        row["report_id"] = run["report_id"]
-        row["verdict"] = run["verdict"] if run["passed"] else None
-        row["research_error"] = run["error"]
-        if run["status"] in ("queued", "running"):
-            done = False
-    return done, q20
-
-
 def existing_run_ids(conn, run_ids: list[int]) -> set[int]:
     marks = ",".join("?" * len(run_ids))
     return {r[0] for r in conn.execute(f"SELECT id FROM runs WHERE id IN ({marks})", run_ids)} if run_ids else set()
@@ -821,11 +784,10 @@ def report_for_run(conn, run_id: int):
 
 def queue_ahead(conn, run_id: int):
     return conn.execute(
-        "SELECT COUNT(*) FROM runs u, (SELECT kind = 'diagnostic' AS diagnostic,"
-        " batch_id IS NOT NULL AS batch FROM runs WHERE id = ?) me"
+        "SELECT COUNT(*) FROM runs u, (SELECT kind = 'diagnostic' AS diagnostic FROM runs WHERE id = ?) me"
         " WHERE u.request_id IS NOT NULL AND u.id != ? AND (u.status = 'running' OR (u.status = 'queued' AND"
-        " (u.kind = 'diagnostic', u.batch_id IS NOT NULL, u.id)"
-        " < (me.diagnostic, me.batch, ?)))",
+        " (u.kind = 'diagnostic', u.id)"
+        " < (me.diagnostic, ?)))",
         (run_id, run_id, run_id)).fetchone()
 
 
@@ -895,11 +857,6 @@ def stock_reports(conn, code: str, *, summaries: bool = False):
 
 def batch_list(conn):
     return conn.execute("SELECT id, status, error, created_at, as_of, l5, sl3, frozen_at FROM batches ORDER BY id DESC").fetchall()
-
-
-def proposed_batches(conn):
-    # By status, not the latest batch: a later month's batch must not hide one still awaiting the owner.
-    return conn.execute("SELECT id, created_at FROM batches WHERE status = 'proposed' ORDER BY id DESC").fetchall()
 
 
 def batch(conn, batch_id: int):

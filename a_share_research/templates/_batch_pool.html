@@ -31,7 +31,7 @@
   {% endif %}
   {% if draft.gaps %}<p class="small muted">证据缺口：{{ draft.gaps | join("；") }}</p>{% endif %}
   {% else %}
-  <p class="notice caution" role="status">{% if batch.selection.error %}模型没有给出合格草案（{{ batch.selection.error }}）。{% else %}草案未选公司，空位按现金计。{% endif %}{% if batch.status == "proposed" %}可以在下方按研究结论自行勾选。{% endif %}</p>
+  <p class="notice caution" role="status">{% if batch.selection.error %}模型没有给出合格草案（{{ batch.selection.error }}）。{% else %}草案未选公司，空位按现金计。{% endif %}</p>
   {% if draft.gaps %}<p class="small muted">证据缺口：{{ draft.gaps | join("；") }}</p>{% endif %}
   {% endif %}
   {% set ranking = batch.selection.ranking %}
@@ -58,7 +58,7 @@
   <table class="matrix">
     <caption>格内为因子原值，底色为行业内分位（市盈率越低分位越高）：
       <span class="heat-key"><i class="h0"></i>&lt;0.6<i class="h1"></i>0.6<i class="h2"></i>0.75<i class="h3"></i>0.85<i class="h4"></i>≥0.95</span></caption>
-    <thead><tr><th scope="col">公司 · 总分</th>{% for _, _, label in heat.cells %}<th scope="col" class="num">{{ label }}</th>{% endfor %}<th scope="col"><span class="visually-hidden">研究判断</span></th></tr></thead>
+    <thead><tr><th scope="col">公司 · 总分</th>{% for _, _, label in heat.cells %}<th scope="col" class="num">{{ label }}</th>{% endfor %}{% if not mechanical %}<th scope="col"><span class="visually-hidden">研究判断</span></th>{% endif %}</tr></thead>
     <tbody>
     {% for r in batch.q20 %}
       <tr class="{{ 'picked' if r.code in l5 }}">
@@ -70,50 +70,44 @@
         {% set v = r[key] %}
         {% set q = r[pct] %}<td class="num h{{ 4 if q >= 0.95 else 3 if q >= 0.85 else 2 if q >= 0.75 else 1 if q >= 0.6 else 0 }}" title="{{ label }}分位 {{ '%.2f' | format(r[pct]) }}">{% if key == "roe" %}{{ "%.1f" | format(v) }}%{% elif key == "cash" %}{{ "%.2f" | format(v) }}{% elif key == "growth" %}{{ "%+.0f" | format(v * 100) }}%{% else %}{{ "%.1f" | format(v) }}{% endif %}</td>
         {% endfor %}
-        <td class="verdict-cell">{% if r.verdict %}{{ verdict_pips(r.verdict) }}<span class="visually-hidden">{{ r.verdict }}</span>{% elif r.research_status in ("pending", "queued", "running") %}<span class="muted">…</span>{% else %}<span class="flag" title="未通过复核或研究失败">×</span>{% endif %}</td>
+        {% if not mechanical %}<td class="verdict-cell">{% if r.verdict %}{{ verdict_pips(r.verdict) }}<span class="visually-hidden">{{ r.verdict }}</span>{% else %}<span class="flag" title="未通过复核或研究失败">×</span>{% endif %}</td>{% endif %}
       </tr>
     {% endfor %}
     </tbody>
   </table>
   </div>
-  <p class="legend-row small muted"><span class="pips" aria-hidden="true"><i></i><i></i><i class="on"></i></span>三格依次为暂不值得、需要谨慎、值得继续研究；× 为未通过复核或研究失败。</p>
+  {% if not mechanical %}<p class="legend-row small muted"><span class="pips" aria-hidden="true"><i></i><i></i><i class="on"></i></span>三格依次为暂不值得、需要谨慎、值得继续研究；× 为未通过复核或研究失败。</p>{% endif %}
   {% if overview is defined and overview and (overview.industries or overview.momentum) %}
   <div class="figures">
     {% if overview.industries %}
     <figure class="figure" data-chart>
-      <figcaption><strong>候选行业分布</strong><span class="readout" aria-live="polite">{{ batch.q20 | length }} 家候选所属申万一级行业（深色含选定公司）</span></figcaption>
+      <figcaption><strong>候选行业分布</strong><span class="readout" aria-live="polite">{{ batch.q20 | length }} 家候选所属申万一级行业{% if not mechanical %}（深色含选定公司）{% endif %}</span></figcaption>
       {{ bars(overview.industries, "候选所属行业分布", emphasis=true) }}
       {{ data_list(overview.industries) }}
     </figure>
     {% endif %}
     {% if overview.momentum %}
     <figure class="figure" data-chart>
-      <figcaption><strong>初筛前 60 日股价表现</strong><span class="readout" aria-live="polite">候选入围前近 60 个交易日涨跌幅（深色为选定）</span></figcaption>
+      <figcaption><strong>初筛前 60 日股价表现</strong><span class="readout" aria-live="polite">候选入围前近 60 个交易日涨跌幅{% if not mechanical %}（深色为选定）{% endif %}</span></figcaption>
       {{ bars(overview.momentum, "候选初筛前近 60 个交易日涨跌幅", emphasis=true) }}
       {{ data_list(overview.momentum) }}
     </figure>
     {% endif %}
   </div>
   {% endif %}
-  {% if batch.status == "proposed" and not dual %}<form method="post" action="/batches/{{ batch.id }}/freeze" class="freeze">
-  <input type="hidden" name="csrf" value="{{ csrf }}">{% endif %}
-  <details class="block" id="{{ prefix }}candidate-details" {% if batch.status == "proposed" %}open{% endif %}>
-  <summary>逐家因子、口径与研究结论</summary>
+  <details class="block" id="{{ prefix }}candidate-details">
+  <summary>逐家因子、口径{% if not mechanical %}与研究结论{% endif %}</summary>
   <ol class="candidates">
   {% for r in batch.q20 %}
     <li id="{{ prefix }}cand-{{ r.code }}" tabindex="-1">
       <div class="candidate-head">
-        {% if batch.status == "proposed" %}
-        <input type="checkbox" name="{{ codes_field }}" value="{{ r.code }}" id="{{ prefix }}c{{ loop.index }}"
-               {% if r.code in draft_codes %}checked{% endif %} {% if not r.verdict or r.verdict == "暂不值得" %}disabled{% endif %}>
-        <label for="{{ prefix }}c{{ loop.index }}"><strong>{{ r.name }}</strong></label>
-        {% else %}<strong>{{ r.name }}</strong>{% endif %}
+        <strong>{{ r.name }}</strong>
         <span class="code">{{ r.code }}</span>
         {% if r.code in l5 %}<span class="badge">选定</span>{% endif %}
         {% if r.code in q5 %}<span class="badge quiet">{{ mechanical_label }}</span>{% endif %}
       </div>
-      {% if dual %}
-      {% set cov = coverage.get(r.code) %}
+      {% if not mechanical %}
+      {% set cov = coverage[r.code] %}
       <p class="small muted">近 90 日卖方覆盖：{% if cov %}{{ cov.organizations }} 家机构 · 缓存覆盖 {{ cov.covered_days }} / {{ cov.trading_days }} 个交易日（{{ cov.start }}–{{ cov.end }}）{% if cov.get("missing_days") %} · {{ cov.missing_days | length }} 日无缓存{% endif %}{% if cov.get("truncated_days") %} · {{ cov.truncated_days | length }} 日缓存可能截断{% endif %}{% if cov.get("reason") %} · {{ cov.reason }}{% endif %}{% else %}尚未记录（冻结时保存）{% endif %}</p>
       {% endif %}
       <p class="muted small">{{ r.industry }}{% if r.small_group %} · <span class="flag">行业样本不足 {{ r.group_size }} 家</span>{% endif %} · 总分 {{ "%.2f" | format(r.score) }}</p>
@@ -141,29 +135,18 @@
         {{ spark_cols(sp.spark) }}
       </div>
       {% endif %}
-      {% if r.return_60d is defined %}<p class="small">近 60 个交易日 {{ b.pct(r.return_60d) }}{% if r.drawdown %} · <span class="flag">跌幅超过 30%，冻结前核对原因</span>{% endif %}</p>{% endif %}
+      {% if r.return_60d is defined %}<p class="small">近 60 个交易日 {{ b.pct(r.return_60d) }}{% if r.drawdown %} · <span class="flag">跌幅超过 30%，核对原因</span>{% endif %}</p>{% endif %}
       {% if r.windfall %}<p class="small"><span class="flag">利润跳升且市盈率低</span> <span class="muted">· 三年扣非增速 ≥{{ "%.0f" | format(r.windfall.min_growth * 100) }}%、市盈率 &lt; {{ r.windfall.max_pe }}，核对是否为一次性或周期高点利润</span></p>{% endif %}
-      <p class="small">
-        {% if r.research_status == "pending" %}<span class="muted">等待大市值组研究完成后排队</span>
-        {% elif r.research_status in ("queued", "running") %}<span class="muted">研究{{ "排队中" if r.research_status == "queued" else "进行中" }}</span>
-        {% elif r.report_id and r.verdict %}<a href="/reports/{{ r.report_id }}">{{ r.name }}：{{ r.verdict }}</a>{% if r.reused %} <span class="muted">· 沿用近期报告</span>{% endif %}
+      {% if not mechanical %}<p class="small">
+        {% if r.report_id and r.verdict %}<a href="/reports/{{ r.report_id }}">{{ r.name }}：{{ r.verdict }}</a>{% if r.reused %} <span class="muted">· 沿用近期报告</span>{% endif %}
         {% elif r.report_id %}<a href="/reports/{{ r.report_id }}">{{ r.name }}：复核未通过</a> <span class="muted">· 不可选</span>
         {% elif r.research_status == "failed" %}<span class="flag">研究失败</span> <span class="muted">{{ r.research_error }} · 不可选</span>{% if r.run_id %} <a href="/runs/{{ r.run_id }}">查看失败详情</a>{% endif %}
         {% elif r.run_id %}<a href="/runs/{{ r.run_id }}">查看 {{ r.name }} 的研究</a>{% endif %}
-      </p>
+      </p>{% endif %}
     </li>
   {% endfor %}
   </ol>
   </details>
-  {% if batch.status == "proposed" and not dual %}
-    <div class="search">
-      <label for="note">说明<span class="muted">（选填，例如排除已持有的股票）</span></label>
-      <textarea id="note" name="note" rows="3" maxlength="2000"></textarea>
-    </div>
-    <p class="hint">最多 {{ batch.rule.picks }} 家，同一行业最多 {{ batch.rule.picks_per_industry }} 家；研究结论为“暂不值得”或未通过复核的不可选；不足 5 家时空位按现金计。</p>
-    <div class="actions"><button class="btn" type="submit">冻结所选</button></div>
-  </form>
-  {% endif %}
 </section>
 {% endif %}
 

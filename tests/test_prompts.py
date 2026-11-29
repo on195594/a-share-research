@@ -1,9 +1,9 @@
-"""Render every research and comparison prompt with captured company data."""
+"""Render every research prompt with captured company data."""
 
 import json
 from copy import deepcopy
 
-from a_share_research import batches, drafts, model_profile, research, research_mcp, screening, valuation
+from a_share_research import drafts, model_profile, research, research_mcp, valuation
 from a_share_research.prompts import output_schema
 from a_share_research.research_tools import method_cards
 from a_share_research.reviewing import ReviewLedger
@@ -54,16 +54,6 @@ def test_render_prompts_from_captured_material():
     for stage in (explore, compose):
         assert output_schema(mat) in stage["prompt"] and output_schema(mat) not in stage["system_prompt"]
 
-    candidates = [{"code": mat.code, "name": mat.name, "report": draft}]
-    for comparison, tool in ((screening.selection_prompt, "submit_selection"),
-                             (screening.ranking_prompt, "submit_ranking")):
-        stage = comparison(candidates, batches.RULE)
-        assert stage.keys() == {"system_prompt", "prompt"}
-        assert f"请调用 {tool} 提交" in stage["system_prompt"] and mat.code not in stage["system_prompt"]
-        assert tool not in stage["prompt"]
-        assert json.loads(stage["prompt"].split("# 候选", 1)[1].split("\n", 1)[1]) == candidates
-    assert screening.QUESTION
-
 
 def test_research_system_prompts_are_invariant_to_run_inputs():
     mat = material()
@@ -108,21 +98,6 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
     assert replay["prompt"].startswith("# 问题\n")
     assert baseline[3]["prompt"].startswith("# 补证与引用\n")
     assert baseline[3]["prompt"].split("\n\n# 问题", 1)[1] == replay["prompt"].removeprefix("# 问题")
-
-
-def test_comparison_system_prompts_are_invariant_to_candidates_and_rules():
-    candidates = [{"code": draft["code"], "name": draft["name"], "report": draft} for draft in (BODY[39], BODY[25])]
-    small = batches.small_rule(batches.NEW_RULE)
-    for compare in (screening.selection_prompt, screening.ranking_prompt):
-        baseline = compare(candidates[:1], batches.RULE)
-        changed_candidates = compare(candidates, batches.RULE)
-        assert baseline["system_prompt"] == changed_candidates["system_prompt"] == compare(candidates, small)["system_prompt"]
-        assert baseline["prompt"] != changed_candidates["prompt"]
-    assert "最多选 3 家，同一行业最多 1 家" in screening.selection_prompt(candidates, small)["prompt"]
-    changed_benchmark = small | {"benchmarks": {"H00852.CSI": small["benchmarks"]["H00852.CSI"]}}
-    rank = screening.ranking_prompt(candidates, changed_benchmark)
-    assert rank["system_prompt"] == screening.ranking_prompt(candidates, batches.RULE)["system_prompt"]
-    assert "2 家，相对中证1000全收益" in rank["prompt"]
 
 
 def test_material_block_boundaries():

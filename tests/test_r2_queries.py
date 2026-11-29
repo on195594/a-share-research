@@ -5,7 +5,6 @@ import json
 import pytest
 
 from a_share_research import db, reading, scans, service, validation, worker
-from a_share_research.model_profile import PROFILE
 from support.continuation import load
 from support.valuation import BODY, RECORD
 
@@ -41,27 +40,12 @@ def test_formal_queries_require_done_but_frozen_validation_does_not(conn, tmp_pa
     ('batch-1-603606', True), ('batch-1-603606.SH', True),
     ('batch-1-600519.SH', False), ('batch-1oops-603606.SH', False),
 ])
-def test_batch_membership_drives_queue_and_retry(conn, request_id, member):
+def test_batch_membership_drives_retry_note(conn, request_id, member):
     batch = service.create_batch(conn, 'monthly:2026-11')
     assert batch == 1
     # All company/report evidence is captured; only request identity and queue state vary.
     candidate = db.create_run(conn, '603606.SH', request_id)
-    ordinary = db.create_run(conn, '603606.SH', 'r2-ordinary')
-    assert service.is_monthly_research(conn, candidate) is member
-    assert worker.next_run(conn)['id'] == (ordinary if member else candidate)
-    assert reading.queue_ahead(conn, candidate)[0] == int(member)
     assert bool(service.retry_view(reading.run(conn, candidate))['note']) is member
-    db.update_run(conn, candidate, status='running')
-    worker.recover(conn)
-    assert reading.run(conn, candidate)['status'] == ('failed' if member else 'queued')
-
-
-def test_orphan_batch_stays_out_of_monthly_budget(conn):
-    candidate = db.create_run(conn, '603606.SH', 'batch-999-603606.SH', status='running')
-    assert not service.is_monthly_research(conn, candidate)
-    assert service.research_call_limit(conn, candidate) == PROFILE.limits.model_calls
-    worker.recover(conn)
-    assert reading.run(conn, candidate)['status'] == 'queued'
 
 
 def test_queue_keeps_null_request_id_priority(conn):

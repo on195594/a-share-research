@@ -189,7 +189,8 @@ def summarize_h3(rows: list[dict]) -> list[dict]:
 def score(database: str, pro, today: date, contract: int | None = None) -> dict:
     with closing(sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        selected = [b for r in conn.execute("SELECT * FROM batches WHERE status IN (?, ?)", batches.ENTERED)
+        selected = [b for r in conn.execute("SELECT id,rule,entry,selection FROM batches "
+                                            "WHERE status IN (?, ?) AND selection IS NOT NULL", batches.ENTERED)
                     if (b := batches.load(r)).get('entry') and batches.ranking_halves(b)]
         selected = [b | validation.scoring_identity((b.get('selection') or {}).get('ranking') or {})
                     for b in selected]

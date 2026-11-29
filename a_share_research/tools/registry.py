@@ -277,9 +277,7 @@ def _monthly_batch(ctx: Context, month: str, *, submit: bool = False, compact: b
     if batch is None:
         return Payload(data=data | {'batch_id': None, 'status': 'absent', 'path': '/batches',
                                     'gaps': ['该月尚无批次']})
-    gaps = [error[:240] for error in (batch['error'], batch['ranking_error']) if error]
-    if batch['failed_research']:
-        gaps.append('候选研究失败：' + '、'.join(row['code'] for row in batch['failed_research']))
+    gaps = [batch['error'][:240]] if batch['error'] else []
     data.update(batch_id=batch['id'], status=batch['status'], path=f"/batches/{batch['id']}", gaps=gaps,
                 created_at=batch['created_at'], frozen_at=batch['frozen_at'], as_of=batch['as_of'])
     return Payload(data=data)
@@ -490,7 +488,7 @@ _TOOLS = (
          access='write', collects=True, account=True, destructive=True),
     Tool('research_batch_monthly_request', '受理上海当月的候选批次，已有批次返回原编号和状态',
          _READERS, MonthlyBatch, Payload, lambda c, a: _monthly_batch(c, a.month, submit=True), access='write'),
-    Tool('research_batch_monthly_status', '按月查询候选批次状态和缺口，可展开冻结名单与失败详情',
+    Tool('research_batch_monthly_status', '按月查询机械初筛批次状态，可展开冻结的候选和机械组合名单',
          _READERS, MonthlyBatchStatus, Payload, lambda c, a: _monthly_batch(c, a.month, compact=a.compact)),
     Tool('account_research_coverage', '分开读取成交明确采用的报告与成交时可查的报告',
          frozenset({'assistant'}), Arguments, TradeRows, _research_coverage, account=True),

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import db, reading, research, screening, service, validation, worker, zones
+from a_share_research import db, reading, research, service, validation, worker, zones
 from a_share_research.research_tools import active_methods_digest, research_methods
 
 CAPTURED = json.loads((Path(__file__).parent / "data/research-methods.json").read_text())["reports"]
@@ -38,7 +38,6 @@ def consumers(conn, path):
         "latest": [r["id"] for r in reading.latest_reports(conn)],
         "api_reports": [r["id"] for r in reading.api_reports(conn, CODE[:6])],
         "stock_reports": [r["id"] for r in reading.stock_reports(conn, CODE)],
-        "batch_reuse": (lambda r: r and r["id"])(screening.reusable_report(conn, CODE, "2000-01-01")),
         "prior": (lambda r: r and r["report_id"])(research._prior_report(conn, CODE, 10_000)),
         "context": [c["report_id"] for c in research._research_context(conn, CODE, None)],
         "methods": [m["report_id"] for m in research_methods(conn, "现金流 口径")],
@@ -113,12 +112,10 @@ def test_queue_count_excludes_queued_diagnostics_and_counts_running_work(stored)
     conn, _ = stored
     diagnostic = conn.execute("INSERT INTO runs(request_id,kind,code,status,created_at)"
                               " VALUES ('diag-queue','diagnostic',?,'queued',?) RETURNING id", (CODE, db.now())).fetchone()[0]
-    batch = service.submit(conn, CODE[:6], f"batch-1-{CODE[:6]}", question="现金流")
     formal = service.submit(conn, CODE[:6], "owner-queue", question="现金流")
     assert worker.next_run(conn)["id"] == formal
     assert reading.queue_ahead(conn, formal)[0] == 0
-    assert reading.queue_ahead(conn, batch)[0] == 1
-    assert reading.queue_ahead(conn, diagnostic)[0] == 2
+    assert reading.queue_ahead(conn, diagnostic)[0] == 1
     db.update_run(conn, diagnostic, status="running")
     assert reading.queue_ahead(conn, formal)[0] == 1
 

@@ -134,7 +134,8 @@ def test_all_five_notification_keys_survive(scoring, monkeypatch, capsys):
     scoring.main()
     state = json.loads(scoring.STATE.read_text())
     assert set(state) == {'V0', 'V1', 'H1', 'H3', 'A3'}
-    assert '判断记分周报' in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert '判断记分周报' in output and '未完成检验' in output
     before = scoring.STATE.read_bytes(), scoring.STATE.stat().st_mtime_ns
     scoring.main()
     assert capsys.readouterr().out == ''

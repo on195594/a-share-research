@@ -92,6 +92,9 @@ def contract_line(rows: list[dict]) -> str:
     return "按判断契约的入样数：" + ("，".join(f"{g['label']} {g['count']}" for g in contract_counts(rows)) or "无")
 
 
+BATCH_QUESTION = "候选初筛深挖：从 6–12 个月持有角度，回报来源是什么？利润、现金与估值的改善是否依赖同一行业景气；是否存在周期高点低市盈率、低基数增长或杠杆推高 ROE；哪些证据会使判断失效？"
+
+
 def source(request: dict) -> str | None:
     """'batch' for screening deep dives, 'active' for owner/agent blind research, 'holdings_context' for
     research that saw a frozen position snapshot, None for feedback checks.
@@ -103,7 +106,7 @@ def source(request: dict) -> str | None:
         return None
     if input_mode(request) == "holdings_context":
         return "holdings_context"
-    return "batch" if request.get("question") == screening.QUESTION else "active"
+    return "batch" if request.get("question") == BATCH_QUESTION else "active"
 
 
 def entry_day(completed: datetime, trade_days: list[str]) -> str | None:

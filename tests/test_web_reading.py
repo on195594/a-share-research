@@ -127,9 +127,9 @@ def test_batch_navigation_only_links_to_present_focusable_sections():
 
 def test_candidate_links_include_the_real_company_name():
     template = (TEMPLATES / 'batch.html').read_text()
-    start = template.index('{% elif r.report_id and r.verdict %}')
+    start = template.index('{% if r.report_id and r.verdict %}')
     end = template.index('{% elif r.research_status == "failed" %}', start)
-    fragment = template[start:end].replace('{% elif r.report_id and r.verdict %}', '{% if r.report_id and r.verdict %}', 1) + '{% endif %}'
+    fragment = template[start:end] + '{% endif %}'
     # On-line observation: 紫金矿业 report 35 is marked 需要谨慎.
     html = ENV.from_string(fragment).render(r={'report_id': 35, 'name': '紫金矿业', 'verdict': '需要谨慎'})
     assert '>紫金矿业：需要谨慎</a>' in html
@@ -227,13 +227,8 @@ def test_home_cards_only_the_shortlist_and_states_stale_coverage_once(tmp_path):
     assert 'id="attention"' in html
 
 
-def test_home_shows_pending_batch_and_limits_last_passed_scope(web, monkeypatch):
-    from a_share_research import batches, reading
-    captured = json.loads((ROOT / 'tests/data/batch-candidate-matrix.json').read_text())
-    batch_id = web.conn.execute(
-        "INSERT INTO batches(status, created_at, rule, q20, universe) VALUES ('proposed', ?, ?, ?, ?)",
-        ('2026-10-23', json.dumps(batches.RULE), json.dumps(captured['rows']), json.dumps(captured['markets'])),
-    ).lastrowid
+def test_home_limits_last_passed_scope(web, monkeypatch):
+    from a_share_research import reading
     passed_queries = []
     latest_reports = reading.latest_reports
 
@@ -244,15 +239,10 @@ def test_home_shows_pending_batch_and_limits_last_passed_scope(web, monkeypatch)
 
     monkeypatch.setattr(reading, 'latest_reports', record_scope)
     response = web.home_page(page_request('/'), 'owner')
-    assert f'href="/batches/{batch_id}"' in response.body.decode()
-    assert '2026 年 10 月批次' in response.body.decode()
     assert response.context['companies'] and not passed_queries
 
-    # Status-only variants of the captured batch and continuation expose the other home branches.
-    web.conn.execute("UPDATE batches SET status='tracking' WHERE id=?", (batch_id,))
     web.conn.execute("UPDATE reports SET passed=0 WHERE id=39")
     response = web.home_page(page_request('/'), 'owner')
-    assert f'href="/batches/{batch_id}"' not in response.body.decode()
     failed = next(c for c in response.context['companies'] if c['id'] == 39)
     # A failed review is never carded on home, so its last passed report is not looked up there.
     assert f'id="card-{failed["code"]}"' not in response.body.decode() and not passed_queries
@@ -378,3 +368,23 @@ def test_batch_page_drops_deleted_run_links_and_device_lookup_stays_on_connectio
     assert reading.existing_run_ids(conn, [999999]) == set()
     batch_html = client.get(url + f'/batches/{cursor.lastrowid}').text
     assert '模型超时' in batch_html and '/runs/999999' not in batch_html
+
+
+def test_mechanical_batch_page_shows_candidates_without_research_failures(web, monkeypatch):
+    from a_share_research import batches, service
+
+    monkeypatch.setattr(web, 'current_session', lambda request: 'offline-owner')
+    ident = service.create_batch(web.conn, 'mechanical-page')
+    captured = json.loads((ROOT / 'tests/data/batch-candidate-matrix.json').read_text())
+    row = dict(captured['rows'][0])
+    for field in ('report_id', 'verdict', 'research_status'):
+        del row[field]
+    prices = json.loads((ROOT / 'tests/data/screen-prices.json').read_text())
+    web.conn.execute(
+        "UPDATE batches SET status='tracking',q20=?,q5=?,s10='[]',sq3='[]',entry=?,marks=? WHERE id=?",
+        (json.dumps([row]), json.dumps([row['code']]), json.dumps(prices['entry']),
+         json.dumps({'latest': prices['mark']}), ident))
+    html = web.batch_page(page_request(f'/batches/{ident}'), ident).body.decode()
+    for label in (batches.NEW_RULE['version'], row['name'], '大市值候选 Q20', '小市值候选 S10', '大市值机械 Q5', '小市值机械 SQ3'):
+        assert label in html
+    assert '未通过复核或研究失败' not in html and '选定公司各自表现' not in html and '/freeze' not in html

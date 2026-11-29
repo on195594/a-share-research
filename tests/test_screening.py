@@ -95,91 +95,6 @@ def test_horizon_dates_clamp_to_month_end():
     assert screening._months_after("20261023", -36) == "20231023"
 
 
-def test_selection_output_must_be_renderable():
-    candidates = [{"code": r["code"], "industry": r["industry"], "report": {"verdict": "需要谨慎"}} for r in ROWS["rows"][:6]]
-    pick = {"code": candidates[0]["code"], "return_source": "利润修复", "why_over_higher_ranked": "现金更好", "invalidation": "毛利率下滑"}
-    assert screening.selection_problems({"picks": [pick], "rejected": [], "gaps": []}, candidates, screening.RULE) == []
-    assert screening.selection_problems({"picks": [pick | {"code": []}]}, candidates, screening.RULE)
-    assert screening.selection_problems({"picks": [pick], "rejected": [{"code": []}]}, candidates, screening.RULE)
-    same = [c for c in candidates if c["industry"] == candidates[0]["industry"]][:3]
-    three = [pick | {"code": c["code"]} for c in same]
-    assert any("超过" in p for p in screening.selection_problems({"picks": three}, candidates, screening.RULE))
-
-
-def test_freeze_records_who_froze_and_validates(tmp_path):
-    from a_share_research import db, service
-    conn = db.connect(tmp_path / "app.db")
-    rows = [r | {"verdict": "需要谨慎"} for r in ROWS["rows"][:6]]
-    draft = {"picks": [{"code": rows[0]["code"]}]}
-    conn.execute("INSERT INTO batches (status, created_at, rule, q20, q5, selection) VALUES ('proposed', ?, ?, ?, ?, ?)",
-                 (db.now(), json.dumps(screening.RULE), json.dumps(rows), "[]", json.dumps({"draft": draft})))
-    with pytest.raises(service.RequestError):
-        screening.freeze(conn, 1, ["000000.SZ"], "", by="auto")
-    screening.freeze(conn, 1, [rows[0]["code"]], "", by="auto")
-    l5 = json.loads(conn.execute("SELECT l5 FROM batches").fetchone()["l5"])
-    assert l5["frozen_by"] == "auto" and l5["changed_from_draft"] is False
-    with pytest.raises(service.RequestError):
-        screening.freeze(conn, 1, [rows[0]["code"]], "")
-
-
-def _proposed_batch(conn, draft_codes):
-    from a_share_research import db
-    rows = [r | {"verdict": "需要谨慎", "return_60d": 0.0, "drawdown": False} for r in ROWS["rows"][:6]]
-    conn.execute("INSERT INTO batches (status, created_at, rule, q20, q5, selection) VALUES ('selecting', ?, ?, ?, ?, NULL)",
-                 (db.now(), json.dumps(screening.RULE), json.dumps(rows), "[]"))
-    return {"draft": {"picks": [{"code": c} for c in draft_codes]}}
-
-
-def test_draft_is_saved_and_frozen_together(tmp_path):
-    from a_share_research import db
-    conn = db.connect(tmp_path / "app.db")
-    code = ROWS["rows"][0]["code"]
-    screening._auto_freeze(conn, 1, _proposed_batch(conn, [code]))
-    row = conn.execute("SELECT status, l5 FROM batches").fetchone()
-    assert row["status"] == "frozen" and json.loads(row["l5"])["frozen_by"] == "auto"
-    # An unfreezable draft is kept, with the reason, for the owner.
-    conn.execute("INSERT INTO batches (status, created_at, rule, q20, q5) SELECT 'selecting', created_at, rule, q20, q5 FROM batches")
-    screening._auto_freeze(conn, 2, {"draft": {"picks": [{"code": "000000.SZ"}]}})
-    row = conn.execute("SELECT status, selection, l5 FROM batches WHERE id = 2").fetchone()
-    assert row["status"] == "proposed" and row["l5"] is None and "freeze_error" in json.loads(row["selection"])
-
-
-def test_a_proposed_draft_left_by_a_restart_is_frozen_by_the_worker(tmp_path):
-    from a_share_research import db
-    conn = db.connect(tmp_path / "app.db")
-    selection = _proposed_batch(conn, [ROWS["rows"][0]["code"]])
-    conn.execute("UPDATE batches SET status = 'proposed', selection = ?", (json.dumps(selection),))
-    assert screening.tick(conn) is True
-    assert conn.execute("SELECT status FROM batches").fetchone()["status"] == "frozen"
-
-
-@pytest.mark.parametrize("auto", [True, False], ids=["auto", "owner"])
-def test_dual_pool_freeze_reads_coverage_once(tmp_path, monkeypatch, auto):
-    from support.screening import cache_partial_window, proposed
-
-    from a_share_research import db, sources
-
-    cache_partial_window(monkeypatch)
-    with db.connect(tmp_path / "batches.db") as conn:
-        q20, _ = proposed(conn, status="selecting" if auto else "proposed")
-        selection = batches.load(conn.execute("SELECT * FROM batches").fetchone())["selection"]
-        in_transaction = []
-        batch_coverage = sources.batch_coverage
-
-        def record_read(batch):
-            in_transaction.append(conn.in_transaction)
-            return batch_coverage(batch)
-
-        monkeypatch.setattr(sources, "batch_coverage", record_read)
-        if auto:
-            assert screening._auto_freeze(conn, 1, selection)
-        else:
-            with db.transaction(conn):
-                screening.freeze(conn, 1, [q20[0]["code"]], "")
-        assert in_transaction == [not auto]
-        coverage = json.loads(conn.execute("SELECT coverage FROM batches").fetchone()["coverage"])
-        assert coverage[q20[0]["code"]]["covered_days"] == 1
-
 
 # TuShare income for 002102.SZ FY2023, captured 2026-10-25: the restatement keeps the original ann_date,
 # both rows carry update_flag 1, and only f_ann_date tells them apart.
@@ -202,44 +117,6 @@ def test_windfall_flag_needs_both_a_profit_jump_and_a_low_multiple():
     assert screening.windfall({"growth": 1.5721894490314785, "pe": 8.3101}) == {"min_growth": 0.5, "max_pe": 10}  # 株冶集团
     assert screening.windfall({"growth": 0.27378284819584753, "pe": 7.9025}) is None  # 卫星化学: low PE, modest growth
     assert screening.windfall({"growth": 0.7764, "pe": 16.2376}) is None  # 燕京啤酒: jump at a normal multiple
-
-
-def test_comparison_keeps_real_calculations_and_marks_legacy_gaps(tmp_path):
-    from a_share_research import db
-    from a_share_research.research_tools import calculate
-    from support.reports import MATERIAL, report
-
-    conn = db.connect(tmp_path / 'app.db')
-    calculation = calculate(MATERIAL.table, '经营现金流差额', 'difference',
-                            {'ref': 'T.op_cash', 'period': '2025-12-31'},
-                            {'ref': 'T.op_cash', 'period': '2024-12-31'})
-    body = report() | {'table': MATERIAL.table + [calculation]}
-    run = db.create_run(conn, MATERIAL.code)
-    db.save_report(conn, run, MATERIAL.code, MATERIAL.name, MATERIAL.doc.period, True, body['verdict'], body)
-    report_id = conn.execute('SELECT id FROM reports').fetchone()[0]
-    digest = screening._report_digest(conn, report_id)
-    assert digest['business'] == [r['text'] for r in body['business']]
-    assert digest['checkpoints'] == [r['text'] for r in body['checkpoints']]
-    assert next(r for r in digest['metrics'] if r['id'] == calculation['id']) == calculation
-    assert digest['missing_metrics']['T.capex'] == ['2024-12-31', '2025-12-31']
-    conn.close()
-
-
-def test_forced_ranking_must_cover_every_reviewed_candidate_once():
-    candidates = [{"code": r["code"], "report": {"verdict": "需要谨慎"}} for r in ROWS["rows"][:5]]
-    candidates[4]["report"] = {"verdict": "暂不值得"}  # still ranked: spotting losers is the point
-    candidates.append({"code": ROWS["rows"][5]["code"], "report": None})  # failed review: nothing to judge
-    codes = [c["code"] for c in candidates[:5]]
-    assert screening.rankable(candidates) == codes
-    assert screening.ranking_problems({"order": codes[::-1], "basis": "估值与现金流"}, candidates) == []
-    assert screening.ranking_problems({"order": codes[:4], "basis": "x"}, candidates) == [f"order 缺少：{codes[4]}"]
-    assert screening.ranking_problems({"order": codes + [codes[0]], "basis": "x"}, candidates) == ["order 中代码不能重复"]
-    assert screening.ranking_problems({"order": codes + [candidates[5]["code"]], "basis": "x"}, candidates)
-    assert screening.ranking_problems({"order": codes, "basis": ""}, candidates) == ["basis 必须是非空字符串"]
-    assert screening.ranking_problems(None, candidates) == ["order 必须是候选代码字符串数组"]
-    prompt = screening.ranking_prompt(candidates, screening.RULE)
-    assert (candidates[5]["code"] not in prompt["prompt"] and candidates[5]["code"] not in prompt["system_prompt"]
-            and "中证800全收益" in prompt["prompt"])
 
 
 def test_returns_add_ranking_halves_and_skip_the_middle_of_an_odd_count():
@@ -344,7 +221,7 @@ def test_saved_v12_rule_retains_its_original_sq3_and_s10():
     rows = CAPTURED_SMALL["small_companies"]
     old_ranked, old_s10, old_sq3 = rank_candidates(rows, small_rule(legacy))
     ranked, s10, _ = rank_candidates(rows, SMALL_RULE_OBJ)
-    assert NEW_RULE["version"] == "screen-v1.3"
+    assert NEW_RULE["version"] == "screen-v1.4"
     assert ranked == old_ranked and s10 == old_s10
     assert old_sq3 == _codes(pick(old_s10, 3, 2))
     two_industries = [r for r in rows if r["industry"] in {"食品饮料", "家用电器"}]

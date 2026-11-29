@@ -345,16 +345,13 @@ def pe_quantiles(frame: pd.DataFrame, code: str, market_date: str) -> dict:
 
 
 def report_rc_window(as_of: str, *, days: int = 90, code: str | None = None,
-                     cache_only: bool = False, max_calls: int | None = None, include_rows: bool = True) -> dict:
-    """Read daily market-wide reports; optionally backfill within the shared daily budget.
-
-    Batch freeze uses cache_only: missing report days remain missing, never trigger upstream calls.
-    """
+                     max_calls: int | None = None, include_rows: bool = True) -> dict:
+    """Read daily market-wide reports within the shared daily budget."""
     cutoff = date.fromisoformat(as_of)
     end = min(cutoff, datetime.now(SHANGHAI).date() - timedelta(days=1))
     start = cutoff - timedelta(days=days)
     result = {"rows": [], "trading_days": 0, "covered_days": 0, "missing_days": [], "empty_days": [], "truncated_days": []}
-    used_before = market.report_rc_status()["used"] if not cache_only else 0
+    used_before = market.report_rc_status()["used"]
 
     def failure(exc):
         reason = market.redact_error(exc)
@@ -364,12 +361,9 @@ def report_rc_window(as_of: str, *, days: int = 90, code: str | None = None,
     try:
         calendar_params = {"exchange": "SSE", "is_open": "1", "start_date": start.strftime("%Y%m%d"),
                            "end_date": end.strftime("%Y%m%d")}
-        calendar = market.cached_response("trade_cal", calendar_params) if cache_only else None
         pro = None
         if start > end:
             trading_days = []
-        elif calendar is not None:
-            trading_days = sorted(set(calendar["cal_date"]), reverse=True)
         else:
             pro = market.client()
             trading_days = sorted(set(market.trade_days(
@@ -385,7 +379,7 @@ def report_rc_window(as_of: str, *, days: int = 90, code: str | None = None,
         try:
             frame = market.cached_response("report_rc", params)
             if frame is None:
-                if stopped or cache_only or (max_calls is not None and calls >= max_calls):
+                if stopped or (max_calls is not None and calls >= max_calls):
                     result["missing_days"].append(day)
                     continue
                 calls += 1
@@ -407,27 +401,7 @@ def report_rc_window(as_of: str, *, days: int = 90, code: str | None = None,
             result["missing_days"].append(day)
             # Never retry the next missing day after an upstream failure.
             stopped = True
-    if not cache_only:
-        pacing = market.report_rc_status()
-        result["upstream_attempts"] = max(0, pacing["used"] - used_before)
-        result["retry_at"] = pacing["retry_at"]
+    pacing = market.report_rc_status()
+    result["upstream_attempts"] = max(0, pacing["used"] - used_before)
+    result["retry_at"] = pacing["retry_at"]
     return result
-
-
-def coverage_counts(window: dict, codes: list[str], as_of: str) -> dict:
-    """Count distinct organizations, retaining partial daily coverage without extrapolating."""
-    end = date.fromisoformat(as_of)
-    metadata = {key: value for key, value in window.items() if key != "rows"}
-    organizations = {code: set() for code in codes}
-    for row in window["rows"]:
-        code, org = row["ts_code"], row.get("org_name")
-        if code in organizations and isinstance(org, str) and org.strip():
-            organizations[code].add(org.strip())
-    return {code: metadata | {"organizations": len(orgs), "start": str(end - timedelta(days=90)), "end": str(end)}
-            for code, orgs in organizations.items()}
-
-
-def batch_coverage(batch: dict) -> dict:
-    as_of = date.fromisoformat(batch["as_of"]).isoformat()
-    window = report_rc_window(as_of, days=90, cache_only=True)
-    return coverage_counts(window, [r["code"] for r in batch["q20"] + (batch.get("s10") or [])], as_of)

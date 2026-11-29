@@ -4,7 +4,6 @@ import argparse
 import json
 import logging
 import os
-import re
 import time
 from copy import deepcopy
 from datetime import date
@@ -15,7 +14,6 @@ from a_share_research import db, disclosure_checks, evidence, market, model_prof
 from a_share_research.core.providers.tushare_common import TushareHTTPError
 from a_share_research.prompts import prompts_sha256, render_prompt
 from a_share_research.research_mcp import ResearchSession
-from a_share_research.service import research_call_limit
 from a_share_research.reviewing import ReviewLedger, digest
 from a_share_research.material import (Material, ResearchError, ScopeError, estimate_rows, estimate_source, gather,
                                         replay_material)
@@ -268,7 +266,7 @@ def _causes(exc: BaseException | None):
 
 
 def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
-    run = conn.execute("SELECT code, company_key, request, request_id, started_at, batch_id FROM runs WHERE id = ?", (run_id,)).fetchone()
+    run = conn.execute("SELECT code, company_key, request, started_at FROM runs WHERE id = ?", (run_id,)).fetchone()
     code, request = run["code"], json.loads(run["request"] or "{}")
     deadline = time.monotonic() + model_profile.PROFILE.limits.run_seconds
     identity = {}
@@ -276,7 +274,7 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
     material = None
 
     try:
-        limit = research_call_limit(conn, run_id)
+        limit = model_profile.PROFILE.limits.model_calls
         identity = model_profile.run_identity(limit) | {
             "prompts_sha256": prompts_sha256(), "replay_of": replay_of, "material_sha256": None}
         db.update_run(conn, run_id, status="running", step="gather", started_at=run["started_at"] or db.now(),
@@ -302,9 +300,7 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
             material.extra["feedback"] = request.get("feedback")
             material.extra["context"] = _research_context(conn, material.code, request.get("parent_report_id"),
                                                           holdings=holdings)
-            # Batch deep dives stay independent so cross-company comparison inputs keep their meaning.
-            if not (request.get("parent_report_id") or request.get("feedback")
-                    or run["batch_id"] is not None):
+            if not (request.get("parent_report_id") or request.get("feedback")):
                 if prior := _prior_report(conn, material.code, run_id, holdings=holdings):
                     material.extra["prior"] = prior
                     if not material.extra["question"]:
@@ -316,12 +312,8 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                     if not material.extra["question"]:
                         material.extra["question"] = EVENT_QUESTION
             cutoff = run["started_at"] or conn.execute("SELECT started_at FROM runs WHERE id=?", (run_id,)).fetchone()[0]
-            if batch := re.fullmatch(r"batch-(\d+)-.+", run["request_id"] or ""):
-                batch_row = conn.execute("SELECT created_at FROM batches WHERE id=?", (int(batch[1]),)).fetchone()
-                if batch_row:
-                    cutoff = batch_row["created_at"]
             material.extra["method_catalog"] = run_method_catalog(
-                conn, before=cutoff, batch=bool(batch) or run["batch_id"] is not None,
+                conn, before=cutoff,
                 cards_dir=os.environ.get("METHOD_CARDS_DIR"))
         identity["methods_sha256"] = active_methods_digest(conn, catalog=material.extra.get("method_catalog", []))
         db.update_run(conn, run_id, identity=json.dumps(identity))

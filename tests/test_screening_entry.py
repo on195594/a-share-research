@@ -26,6 +26,47 @@ def market():
     return Replay()
 
 
+def test_monthly_mechanical_screen_enters_without_research(market, tmp_path, monkeypatch):
+    from a_share_research import batches, service
+
+    class Clock(datetime):
+        value = datetime.fromisoformat("2026-10-22T18:00:00+08:00")
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz)
+
+    # The replay contains published CSI800 and CSI300 rows only.
+    monkeypatch.setitem(batches.NEW_RULE, "benchmarks", batches.RULE["benchmarks"])
+    # Add an immediately due checkpoint to verify its stored groups using the same real session.
+    monkeypatch.setitem(batches.NEW_RULE, "horizons_months", [0, 3, 6, 12])
+    monkeypatch.setattr(db, "now", lambda: Clock.value.isoformat())
+    monkeypatch.setattr(s, "datetime", Clock)
+    monkeypatch.setattr(s.market, "client", lambda: market)
+    stock = {"code": CODE}
+    pools = {"as_of": "20261022", "universe": {"rows": [stock], "small": {"rows": []}},
+             "q20": [stock], "q5": [CODE], "s10": [], "sq3": []}
+    monkeypatch.setattr(s, "screen", lambda rule: pools)
+    conn = db.connect(tmp_path / "monthly.db")
+    ident = service.monthly_batch(conn, "2026-10", submit=True)["batch"]["id"]
+    assert s.tick(conn)
+    row = s.load(conn.execute("SELECT * FROM batches WHERE id=?", (ident,)).fetchone())
+    assert row["status"] == "frozen" and row["entry"] is None and row["frozen_at"] == db.now()
+    assert all(row[field] == value for field, value in pools.items())
+    assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
+    Clock.value = datetime.fromisoformat("2026-10-23T18:00:00+08:00")
+    assert s.tick(conn)
+    entered = s.load(conn.execute("SELECT * FROM batches WHERE id=?", (ident,)).fetchone())
+    assert entered["entry"]["date"] == DAY and entered["status"] == "tracking"
+    assert entered["entry"]["prices"] == {CODE: {"filled": True, "open": 24.42, "adj": 13.2697}}
+    assert entered["marks"]["horizons"] == {"0m": s.returns(entered)}
+    assert set(s.returns(entered)["values"]) == {"Q5", "Q20", "SQ3", "S10", *batches.RULE["benchmarks"]}
+    assert all(entered[key] is None for key in ("selection", "l5", "small_selection", "sl3"))
+    for table in ("runs", "calls"):
+        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    conn.close()
+
+
 def test_published_entry_and_benchmarks_keep_original_formula(market):
     assert s.entry_prices(market, DAY, [CODE])[CODE] == {"filled": True, "open": 24.42, "adj": 13.2697}
     entry = s.benchmark_prices(market, DAY, DAY, "open", s.RULE["benchmarks"])

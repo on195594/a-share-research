@@ -1,12 +1,12 @@
 """Isolated synthetic regression tests for batch freeze and rule snapshots."""
 import copy
 import json
-import sqlite3
+from datetime import datetime
 
 import pandas as pd
 import pytest
 
-from a_share_research import db, screening as s
+from a_share_research import db, screening as s, service
 
 
 @pytest.fixture(autouse=True)
@@ -15,179 +15,15 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket.socket, 'connect', lambda *a, **k: pytest.fail('network forbidden'))
 
 
-@pytest.fixture
-def connections(tmp_path):
-    path = tmp_path / 'batches.db'
-    worker = db.connect(path)
-    web = sqlite3.connect(path, isolation_level=None)
-    web.row_factory = sqlite3.Row
-    yield worker, web
-    web.close()
-    worker.close()
-
-
-def proposed(conn):
-    candidates = [{'code': f'{i:06d}.SZ', 'name': str(i), 'industry': str(i), 'verdict': '需要谨慎',
-                   'return_60d': 0.0, 'drawdown': False} for i in (1, 2)]
-    selection = {'draft': {'picks': [{'code': candidates[0]['code']}]}}
-    conn.execute('INSERT INTO batches (status,created_at,rule,q20,q5,selection) VALUES (?,?,?,?,?,?)',
-                 ('proposed', db.now(), json.dumps(s.RULE), json.dumps(candidates), '[]', json.dumps(selection)))
-    return candidates, selection
-
-
-def snapshot(conn):
-    return dict(conn.execute('SELECT * FROM batches WHERE id=1').fetchone())
-
-
-def test_stale_auto_freeze_cannot_replace_owner_or_tracking(connections, monkeypatch):
-    worker, web = connections
-    candidates, _ = proposed(worker)
-    auto = s._auto_freeze
-    after_owner = []
-
-    def freeze_first(conn, batch_id, selection, **kwargs):
-        s.freeze(web, batch_id, [candidates[1]['code']], 'owner')
-        after_owner.append(snapshot(web))
-        return auto(conn, batch_id, selection, **kwargs)
-
-    monkeypatch.setattr(s, '_auto_freeze', freeze_first)
-    assert s.tick(worker) is False
-    assert snapshot(worker) == after_owner[0]
-    worker.execute("UPDATE batches SET status='tracking', entry=?, marks=? WHERE id=1",
-                   (json.dumps({'date': '20261104'}), json.dumps({'latest': {'date': '20261104'}})))
-    tracking = snapshot(worker)
-    assert auto(worker, 1, {'draft': {'picks': [{'code': candidates[0]['code']}]}}, 'proposed') is False
-    assert snapshot(worker) == tracking
-
-
-def test_owner_waits_for_auto_freeze_transaction(connections, monkeypatch):
-    import threading
-    worker, web = connections
-    candidates, selection = proposed(worker)
-    real_freeze = s.freeze
-    started, write_attempt, finished = threading.Event(), threading.Event(), threading.Event()
-    outcomes = []
-    path = web.execute('PRAGMA database_list').fetchone()['file']
-
-    def owner():
-        conn = sqlite3.connect(path, timeout=5, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.set_trace_callback(lambda sql: write_attempt.set() if sql.startswith('UPDATE batches SET l5') else None)
-        try:
-            started.set()
-            real_freeze(conn, 1, [candidates[1]['code']], 'owner')
-            outcomes.append('owner-froze')
-        except s.service.RequestError:
-            outcomes.append('owner-rejected')
-        finally:
-            conn.close()
-            finished.set()
-
-    thread = threading.Thread(target=owner)
-    def auto_with_competitor(*args, **kwargs):
-        thread.start()
-        assert started.wait(2)
-        assert write_attempt.wait(2)
-        assert not finished.wait(.1)
-        return real_freeze(*args, **kwargs)
-    monkeypatch.setattr(s, 'freeze', auto_with_competitor)
-    assert s._auto_freeze(worker, 1, selection, 'proposed')
-    thread.join(5)
-    assert not thread.is_alive() and outcomes == ['owner-rejected']
-    b = s.load(worker.execute('SELECT * FROM batches').fetchone())
-    assert b['l5']['codes'] == [candidates[0]['code']] and b['l5']['frozen_by'] == 'auto'
-
-
-def test_stale_proposed_selection_cannot_overwrite_new_selection(connections):
-    worker, web = connections
-    candidates, stale = proposed(worker)
-    replacement = {'draft': {'picks': [{'code': candidates[1]['code']}]}}
-    web.execute('UPDATE batches SET selection=? WHERE id=1', (json.dumps(replacement),))
-    before = snapshot(web)
-    assert s._auto_freeze(worker, 1, stale, 'proposed') is False
-    assert snapshot(worker) == before
-
-
-def test_auto_freeze_exception_is_transactional(connections, monkeypatch):
-    worker, _ = connections
-    _, selection = proposed(worker)
-    worker.execute("UPDATE batches SET status='selecting', selection=NULL WHERE id=1")
-    before = snapshot(worker)
-    def unexpected(*args, **kwargs):
-        raise RuntimeError('synthetic storage failure')
-    monkeypatch.setattr(s, 'freeze', unexpected)
-    with pytest.raises(RuntimeError, match='synthetic storage failure'):
-        s._auto_freeze(worker, 1, selection)
-    assert snapshot(worker) == before
-
-
-def test_stale_exception_after_owner_freeze_cannot_overwrite_marks(connections, monkeypatch):
-    worker, web = connections
-    candidates, _ = proposed(worker)
-    after_owner = []
-    def lose_race(*args, **kwargs):
-        s.freeze(web, 1, [candidates[1]['code']], 'owner')
-        after_owner.append(snapshot(web))
-        raise RuntimeError('synthetic stale worker')
-    monkeypatch.setattr(s, '_auto_freeze', lose_race)
-    assert s.tick(worker) is False
-    assert snapshot(worker) == after_owner[0]
-
-
-@pytest.mark.parametrize("reply", ["success", "failure"])
-def test_stale_comparison_cannot_overwrite_winning_freeze(connections, monkeypatch, reply):
-    from support.screening import completed_pools
-
-    worker, web = connections
-    candidates, _ = completed_pools(worker, large_passed=True, small_passed=False, rule=s.RULE)
-    after_owner = []
-
-    def run_batch(session, *, batch_id):
-        task = session._next()
-        assert task['task'] == 'q20_select'
-        web.execute("UPDATE batches SET status='proposed' WHERE id=?", (batch_id,))
-        s.freeze(web, batch_id, [candidates[0]['code']], 'owner')
-        after_owner.append(snapshot(web))
-        error_kind = None if reply == 'success' else 'provider_error'
-        with pytest.raises(s._BatchChanged) as changed:
-            session._record({'step': task['task'], 'messages': [], 'tools': [], 'identity': {},
-                             'seconds': 0, 'usage': None, 'error_kind': error_kind,
-                             'stop_reason': 'toolUse' if error_kind is None else 'error',
-                             'response': {} if error_kind is None else None})
-        raise changed.value
-
-    monkeypatch.setattr(s.runner_process, 'run_batch', run_batch)
-    assert s.tick(worker) is False
-    assert snapshot(worker) == after_owner[0]
-
-
-def test_comparison_failure_still_retries_then_fails(connections, monkeypatch):
-    from support.screening import completed_pools
-
-    worker, _ = connections
-    completed_pools(worker, large_passed=True, small_passed=False, rule=s.RULE)
-    monkeypatch.setattr(s, '_waiting', lambda *args: False)
-    def fail(session, *, batch_id):
-        raise RuntimeError('synthetic comparison failure')
-    monkeypatch.setattr(s.runner_process, 'run_batch', fail)
-    for count in (1, 2):
-        assert s.tick(worker)
-        b = s.load(worker.execute('SELECT * FROM batches').fetchone())
-        assert b['status'] == 'researching' and b['selection']['failures'] == count
-        assert b['marks']['attempted']
-    assert s.tick(worker)
-    b = s.load(worker.execute('SELECT * FROM batches').fetchone())
-    assert b['status'] == 'failed' and '连续 3 次失败' in b['error']
-
-
-def test_queued_batch_uses_saved_rule_through_screen(connections, monkeypatch):
+def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
     from a_share_research.batches import NEW_RULE
-    worker, _ = connections
-    codes = [f'{i:06d}.SZ' for i in (1, 2, 3)]
+    worker = db.connect(tmp_path / 'app.db')
+    codes = [f'{i:06d}.SZ' for i in (1, 2, 3, 4)]
     monkeypatch.setitem(NEW_RULE, 'weights', {'roe': 1.0, 'cash': 0.0, 'growth': 0.0, 'pe': 0.0})
     monkeypatch.setitem(NEW_RULE, 'momentum_days', 2)
-    s.service.create_batch(worker, 'synthetic-batch')
-    saved = json.loads(snapshot(worker)['rule'])
+    month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
+    assert service.monthly_batch(worker, month, submit=True)['created']
+    saved = json.loads(worker.execute('SELECT rule FROM batches').fetchone()[0])
     monkeypatch.setitem(s.RULE, 'min_total_mv_yi', 200)
     monkeypatch.setitem(s.RULE, 'q20_per_industry', 1)
     monkeypatch.setitem(s.RULE, 'picks', 1)
@@ -202,7 +38,7 @@ def test_queued_batch_uses_saved_rule_through_screen(connections, monkeypatch):
                                       'list_date': '20100101'} for c in codes])
             if api == 'daily_basic':
                 return pd.DataFrame([{'ts_code': c, 'close': 10, 'pe_ttm': 7 + i,
-                                      'total_mv': 150 * 10000} for i, c in enumerate(codes)])
+                                      'total_mv': (50 if c == codes[-1] else 150) * 10000} for i, c in enumerate(codes)])
             if api == 'suspend_d':
                 return pd.DataFrame(columns=['ts_code'])
             if api == 'index_member_all':
@@ -226,14 +62,19 @@ def test_queued_batch_uses_saved_rule_through_screen(connections, monkeypatch):
         seen.append(copy.deepcopy(rule if rule is not None else s.RULE))
         return {c: {'return_60d': 0.0, 'drawdown': False} for c in selected}
     monkeypatch.setattr(s, 'momentum', momentum)
-    monkeypatch.setattr(s, 'link_research', lambda conn, batch_id, q20: q20)
     assert s.tick(worker)
     batch = s.load(worker.execute('SELECT * FROM batches').fetchone())
-    assert batch['status'] == 'researching' and batch['rule'] == saved == seen[0]
-    assert batch['marks']['judgment'] == s.model_profile.judgment_identity() and batch['selection'] is None
-    assert [r['code'] for r in batch['q20']] == list(reversed(codes))
-    assert batch['q5'] == list(reversed(codes))[:2]
+    assert batch['status'] == 'frozen' and batch['rule'] == saved == seen[0]
+    assert batch['marks'] is None and batch['selection'] is None and batch['l5'] is None
+    assert batch['small_selection'] is None and batch['sl3'] is None
+    assert [r['code'] for r in batch['s10']] == batch['sq3'] == codes[-1:]
+    assert batch['universe']['small']['rows'][0]['code'] == codes[-1]
+    assert worker.execute('SELECT count(*) FROM runs').fetchone()[0] == 0
+    assert [r['code'] for r in batch['q20']] == list(reversed(codes[:-1]))
+    assert batch['q5'] == list(reversed(codes[:-1]))[:2]
     assert all(r['windfall'] == saved['windfall_flag'] for r in batch['q20'])
+
+    worker.close()
 
 
 @pytest.mark.parametrize('change', [

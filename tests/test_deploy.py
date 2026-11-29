@@ -94,8 +94,6 @@ def test_closed_batch_is_idle_even_with_old_step(tmp_path):
 
 
 @pytest.mark.parametrize('status, step', [('queued', None), ('screening', 'screen'),
-                                          # Q20 finished and S10 not yet linked: the batch stays researching.
-                                          ('researching', None), ('selecting', None), ('proposed', None),
                                           ('frozen', None)])
 def test_batch_blocks_release_from_acceptance_until_entry(tmp_path, status, step):
     database = tmp_path / 'app.db'

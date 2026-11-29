@@ -3,7 +3,7 @@
 import logging
 import time
 
-from a_share_research import capital_decide, consensus_backfill, db, price, research, runner_process, screening, scans, service
+from a_share_research import capital_decide, consensus_backfill, db, price, research, runner_process, screening, scans
 
 log = logging.getLogger(__name__)
 
@@ -19,10 +19,7 @@ def recover(conn) -> None:
         rows = conn.execute("SELECT id, error FROM runs WHERE status='running' "
                             "AND request_id IS NOT NULL").fetchall()
         for row in rows:
-            if service.is_monthly_research(conn, row["id"]):
-                db.update_run(conn, row["id"], status="failed", step=None, finished_at=db.now(),
-                              error="自动月批研究中断，不自动重跑；请检查已记录调用")
-            elif row["error"] == AUTO_RESUME_ERROR:
+            if row["error"] == AUTO_RESUME_ERROR:
                 db.update_run(conn, row["id"], status="failed", step=None, finished_at=db.now(),
                               error="研究中断（已自动恢复仍未完成，请重新开始）")
             else:
@@ -31,9 +28,8 @@ def recover(conn) -> None:
 
 
 def next_run(conn):
-    """Owner submissions precede batch research."""
     return conn.execute("SELECT id, kind FROM runs WHERE status='queued' AND kind IN ('research','price')"
-                        " ORDER BY request_id IS NOT NULL, batch_id IS NOT NULL, id LIMIT 1").fetchone()
+                        " ORDER BY request_id IS NOT NULL, id LIMIT 1").fetchone()
 
 
 def execute_run(conn, row):

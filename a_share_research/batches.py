@@ -6,7 +6,7 @@ import json
 ENTERED = ("tracking", "closed")
 # Worker projection: retain raw JSON for CAS, omit detail-only universe and coverage.
 POLL_COLUMNS = ("id", "request_id", "status", "rule", "q20", "q5", "selection", "l5",
-                "entry", "marks", "s10", "sq3", "sl3", "small_selection", "frozen_at")
+                "entry", "marks", "s10", "sq3", "sl3", "frozen_at")
 
 
 def horizons_complete(rule: dict, marks: dict) -> bool:
@@ -50,12 +50,17 @@ def returns(batch: dict) -> dict | None:
     if not entry or not mark:
         return None
     q20 = [r["code"] for r in batch["q20"]]
-    groups = {"L5": (batch["l5"]["codes"], rule["picks"]), "Q5": (batch["q5"], rule["picks"]), "Q20": (q20, len(q20))}
-    if halves := ranking_halves(batch):
-        groups |= {"TOP": (halves[0], len(halves[0])), "BOTTOM": (halves[1], len(halves[1]))}
-    if rule.get("version") in {"screen-v1.2", "screen-v1.3"}:
-        for name, codes in (("SQ3", batch.get("sq3") or []), ("SL3", (batch.get("sl3") or {}).get("codes", []))):
-            groups[name] = (codes, rule["small"]["picks"])
+    groups = {"Q5": (batch["q5"], rule["picks"]), "Q20": (q20, len(q20))}
+    if rule["version"] == "screen-v1.4":
+        s10 = [r["code"] for r in batch["s10"]]
+        groups.update(SQ3=(batch["sq3"], rule["small"]["picks"]), S10=(s10, len(s10)))
+    else:
+        groups = {"L5": (batch["l5"]["codes"], rule["picks"])} | groups
+        if halves := ranking_halves(batch):
+            groups |= {"TOP": (halves[0], len(halves[0])), "BOTTOM": (halves[1], len(halves[1]))}
+        if rule["version"] in {"screen-v1.2", "screen-v1.3"}:
+            seats = rule["small"]["picks"]
+            groups.update(SQ3=(batch["sq3"], seats), SL3=(batch["sl3"]["codes"], seats))
     out = {name: group_return(entry, mark, codes, seats, rule["cost"]) for name, (codes, seats) in groups.items()}
     for code, b in mark["benchmarks"].items():
         out[code] = b["value"] / entry["benchmarks"][code]["value"] - 1
@@ -87,7 +92,7 @@ RULE = {
 
 # Keep RULE as the historical default for backtests and existing callers. Only creation opts in.
 NEW_RULE = RULE | {
-    "version": "screen-v1.3",  # SQ3 now shares SL3's one-per-industry constraint
+    "version": "screen-v1.4",  # Mechanical portfolios only.
     "small": {"min_total_mv_yi": 30, "max_total_mv_yi": 100, "min_avg_amount_yi": 0.3,
               "q20": 10, "q20_per_industry": 2, "picks": 3, "picks_per_industry": 1,
               "mechanical_per_industry": 1},
