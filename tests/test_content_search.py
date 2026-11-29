@@ -224,6 +224,9 @@ def test_tool_search_recognizes_the_same_company_and_links_to_its_matching_claim
     for item, hit in zip(library["items"], hits, strict=True):
         assert item["path"] == reading.item_link(hit["report_id"], hit["location"])
         assert hit["text"].startswith(item["excerpt"].removesuffix("…"))
+    assert library["path"] == "/research-library?q=%E4%B8%9C%E6%96%B9%E7%94%B5%E7%BC%86+%E7%8E%B0%E9%87%91%E6%B5%81&page=1"
+    filtered = service.research_search(conn, "现金流", code="603606", library=True)
+    assert filtered["items"] and "path" not in filtered
 
 
 def test_library_next_page_follows_content_hits_when_companies_run_out(conn):

@@ -158,4 +158,5 @@ def test_mismatched_or_ambiguous_membership_is_rejected():
 def test_nonstandard_live_member_does_not_break_the_peer_list():
     odd = pd.concat([PEER_MEMBERS, PEER_MEMBERS.iloc[[0]].assign(ts_code="T00018.SH")], ignore_index=True)
     result = peer_members(PEER_SUBJECT, odd, "l3")
-    assert "T00018" in {member["code"] for member in result["members"]}
+    assert "T00018" not in {member["code"] for member in result["members"]}
+    assert result["members"] == peer_members(PEER_SUBJECT, PEER_MEMBERS, "l3")["members"]

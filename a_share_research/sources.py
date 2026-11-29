@@ -61,9 +61,10 @@ def peer_members(subject: pd.DataFrame, members: pd.DataFrame, level: str) -> di
         "retrieved_at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
         "industry": {lv: row[f"{lv}_name"] for lv in SW_LEVELS},
         "members": sorted(
-            # Live membership includes nonstandard identifiers such as T00018.SH; do not parse them.
+            # Live membership includes nonstandard identifiers such as T00018.SH that are not listed stocks.
             ({"code": str(m.ts_code)[:6], "name": str(m.name), "l3": str(m.l3_name)}
-             for m in members.drop_duplicates("ts_code").itertuples() if m.ts_code != row.ts_code),
+             for m in members.drop_duplicates("ts_code").itertuples()
+             if m.ts_code != row.ts_code and stock_codes.CODE_RE.fullmatch(m.ts_code)),
             key=lambda m: m["code"]),
     }
 

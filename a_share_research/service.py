@@ -726,13 +726,14 @@ def research_search(conn, q: str, *, code: str | None = None, section: str | Non
         if latest and latest["id"] != hit["report_id"]:
             item.update(latest_report_id=latest["id"], latest_passed=bool(latest["passed"]))
         hits.append(item)
-    params = {"q": q, "page": page}
-    if history:
-        params["history"] = "true"
-    return result | {"companies": matched_companies, "items": hits, "queried_at": db.now(),
-                     "status": "found" if matched_companies or hits else "empty",
-                     "gaps": [] if matched_companies or hits else ["本页没有匹配的已有研究"],
-                     "path": "/research-library?" + urlencode(params)}
+    result |= {"companies": matched_companies, "items": hits, "queried_at": db.now(),
+               "status": "found" if matched_companies or hits else "empty",
+               "gaps": [] if matched_companies or hits else ["本页没有匹配的已有研究"]}
+    if code is None and section is None:
+        # The library page has no company or section filter, so a filtered list keeps only its item links.
+        params = {"q": q, "page": page} | ({"history": "true"} if history else {})
+        result["path"] = "/research-library?" + urlencode(params)
+    return result
 
 
 def monthly_batch(conn, month: str, *, submit: bool = False) -> dict:
