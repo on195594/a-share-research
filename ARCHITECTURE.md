@@ -13,7 +13,7 @@ Web、tools 和 worker 共用一个 SQLite 账本。worker 负责材料与发布
 5. 宿主在下单前将脱敏账户快照（含政策身份、激活编号与证据引用）、符合[首屏要求](PRODUCT.md#收盘后决定资金去向)的建议及宿主裁决原样追加到[资金变动建议账本](a_share_research/capital_recommendations.py)，相同 `request_id` 和内容返回原记录，同号异内容拒绝写入。Web 与 MCP 读取同一建议，真钱仅由所有者下单，实际成交经凭证核对入账。
 6. 按[产品评价口径](PRODUCT.md#目标与成功标准)推进两条模拟路径。维持路径延续原持仓并依既定政策处理闲置股票资金。两边执行同一硬风控，各按自己的股数与现金，以次一交易日可成交的开盘价及预定滑点记账，保留未成交原因。到期按冻结建议归因两条路径的扣费差额。
 
-手动发起和收盘后定时受理共用 `capital_decision_tasks`，按绑定账户范围和实际交易收盘日去重。串行 worker 先读取候选代码，再独立冻结账户与收盘行情，并按冻结行情评估研究机会，通过 `agent-runner` 的 `capital_decide` 步骤比较资金去向。模型只拿到 `submit_proposal`。宿主按建议字段与交易腿回传问题，轮数取模型配置档。最后一轮通过字段校验后，宿主先保存建议与完整裁决，再单独更新任务完成状态。进程中断的在途任务保留已记录的调用并标记失败。
+手动发起和收盘后定时受理共用 `capital_decision_tasks`，按绑定账户范围和实际交易收盘日去重。串行 worker 先读取候选代码，再独立冻结账户与收盘行情，并按冻结行情评估研究机会，通过 `agent-runner` 的 `capital_decide` 步骤比较资金去向。模型只拿到 `submit_proposal`。宿主按建议字段与交易腿回传问题，轮数取模型配置档。通过字段校验后，若各腿均可执行或已到最后一轮，宿主在同一事务内保存建议与完整裁决、受理补证研究并将任务标记为完成；任一步失败都会回滚。进程中断的在途任务保留已记录的调用并标记失败。
 
 每次资金决定落库后，worker 按交易日推进 `capital_simulations` 中未结束的建议，包括当天维持原状时仍在观察的旧建议。每条改变建议独立从冻结账户起算，采纳路径按宿主裁决股数成交。两边按[基准仓政策](a_share_research/policy/v0/guide/a-stock-monitor/references/portfolio-risk.md)处理闲置现金，执行[第二档价格止损](a_share_research/policy/v0/guide/a-stock-monitor/references/daily-monitoring-and-l3.md)，按各自的股数扣除滑点与税费。外部出入金按账本时点计入，开盘后到账的资金从该次收盘起计值。收盘估值沿用月批的复权因子。以第一笔建议成交为起点，在满 3、6、12 个月的首个交易日冻结两边资产与差额，6 个月为主期限。单条模拟遇到行情缺口时保存错误和上次计值，后续任务接续。MCP 读取建议的模拟明细，Web 在账户收益页汇总差额。
 
@@ -38,7 +38,7 @@ Web、tools 和 worker 共用一个 SQLite 账本。worker 负责材料与发布
 
 - **web**：提供 HTML 页面、GitHub 所有者会话（8 小时到期；可在 `/connections` 启用“记住此设备 30 天”恢复登录，设备截止日固定不顺延，过期会话上的表单写请求须先刷新重提，退出撤销当前设备及派生会话）、OAuth 发现与 PKCE S256 授权管理。账户表单校验会话、同源与 CSRF 后，以专属 `web-owner-proxy` grant 经内网调用 tools 的 `/mcp`；页面读取共用只读视图。
 - **tools**：接收 nginx `location = /mcp` 转发的 Streamable HTTP MCP 请求，按公网地址校验 Host、Origin（若提供）与非 owner PAT 或绑定本资源的 OAuth access token（`owner` 凭据仅限本机策略工具）。成功回执同时返回文本和结构化数据，参数错误给出字段路径。写入与采集共享 2 个并发名额；读取只登记在途。发布暂停标记（`DATA_DIR/.tools-paused`）跨重启保留，暂停时拒收新请求并等待在途结束。
-- **worker**：领取任务前调用 runner `--check` 离线解析作者与复核员模型和凭据。一次执行一个单股任务，单股和扫描队列空闲时推进批次及 `report_rc` 补取。worker 持有研究行情凭据与宿主 `~/.pi`；tools 行情凭据来自独立 `.env.tools`；web 不持模型与行情凭据。
+- **worker**：领取任务前调用 runner `--check` 离线解析作者与复核员模型和凭据。每轮优先领取资金决定，其次处理单股任务、扫描；前三者均空闲时推进批次，无批次步骤可执行时才补取 `report_rc`。worker 持有研究行情凭据与宿主 `~/.pi`；tools 行情凭据来自独立 `.env.tools`；web 不持模型与行情凭据。
 
 ## 研究与模型调用
 
