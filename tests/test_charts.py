@@ -300,7 +300,7 @@ def test_member_returns_reuse_group_return_and_portfolio_matches():
     assert (performance["entry"], performance["date"]) == (prices["entry"]["date"], prices["mark"]["date"])
 
 
-def test_home_screening_shows_comparison_and_valuation_window():
+def test_batch_return_summary_keeps_each_selected_group_with_its_benchmarks():
     prices = json.loads((ROOT / "tests/data/screen-prices.json").read_text())
     codes = list(prices["entry"]["prices"])
     benchmarks = {"H00906.CSI": "中证800全收益", "H00300.CSI": "沪深300全收益"}
@@ -317,17 +317,6 @@ def test_home_screening_shows_comparison_and_valuation_window():
                                              "benchmarks": benchmarks | {"H00852.CSI": "中证1000全收益"}}}
     assert [r["label"] for r in charts.batch_returns(dual, results, {})["summary"]] == [
         "大市值选定 L5", "大市值机械 Q5", "小市值选定 SL3", "小市值机械 SQ3", "中证800全收益", "中证1000全收益"]
-
-    page = ENV.get_template("home.html")
-    context = dict(steps={}, request_id="r", companies=[], pending=[], pending_more=False, active=[])
-    html = page.render(csrf="token", batch=batch, performance=performance, **context)
-    assert f'href="/batches/{batch["id"]}"' in html
-    assert performance["summary"][1]["text"] in html
-    for day in (prices["entry"]["date"], prices["mark"]["date"]):
-        assert f"{day[:4]}-{day[4:6]}-{day[6:]}" in html
-    for status, label in (("proposed", "待你确认"), ("failed", "没有完成")):
-        assert label in page.render(csrf="token", batch=batch | {"status": status}, performance=None, **context)
-    assert 'id="screening"' not in page.render(csrf="", batch=None, performance=None, **context)
 
 
 def test_verdict_track_uses_reviewed_original_reports_with_their_questions():

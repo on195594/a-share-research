@@ -116,7 +116,8 @@ def test_discovery_and_call_enforce_same_scope(setup, account_enabled):
         names = set(list_tools(client, token))
         for name in ('research_cards', 'research_methods'):
             assert name in names
-        for name in ('account_research_coverage', 'account_portfolio_overview', 'research_company_overview'):
+        for name in ('account_research_coverage', 'account_portfolio_overview', 'research_company_overview',
+                     'capital_recommendation'):
             assert (name in names) == (account_enabled and role == 'assistant')
         for name in ('research_scan_request', 'research_scan_read', 'research_scan_weekly',
                      'research_subscriptions', 'research_subscriptions_replace', 'schedule_run', 'schedule_ack'):

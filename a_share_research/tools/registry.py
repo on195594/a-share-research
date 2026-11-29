@@ -55,6 +55,10 @@ class Report(Arguments):
     compact: bool = True
 
 
+class CapitalRecommendation(Arguments):
+    recommendation_id: int | None = Field(default=None, gt=0)
+
+
 class MethodQuery(Arguments):
     query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 
@@ -355,6 +359,14 @@ def _research_coverage(ctx: Context, args: Arguments) -> TradeRows:
         return TradeRows(rows=trades.research_available_at_trade(conn, account_id))
 
 
+def _capital_recommendation(ctx: Context, args: CapitalRecommendation) -> Payload:
+    from a_share_research import overview
+    conn = ctx.connection
+    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
+        scope = overview.bound_scope(conn)
+        return Payload(data=overview.capital_recommendation(conn, scope, args.recommendation_id))
+
+
 def _research_methods(ctx: Context, args: MethodQuery) -> Payload:
     from a_share_research.research_tools import active_methods_digest, method_cards, research_methods
 
@@ -448,6 +460,8 @@ _TOOLS = (
          frozenset({'owner', 'assistant'}), Arguments, Payload,
          lambda c, a: Payload(data=service.request_capital_decision(c.connection, c.principal)),
          access='write', account=True, collects=True),
+    Tool('capital_recommendation', '查询绑定账户范围的收盘资金建议与宿主裁决，省略建议编号取最新一条',
+         frozenset({'owner', 'assistant'}), CapitalRecommendation, Payload, _capital_recommendation, account=True),
     Tool('research_request', '提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照（仅限启用账户工具的助手）', _READERS,
          service.ResearchRequest, Payload, _queue_research, access='write', collects=True),
     Tool('research_status', '按任务编号或原凭据的请求编号查询研究状态，compact=false 展开诊断与预算', _READERS,

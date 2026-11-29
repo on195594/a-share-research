@@ -6,12 +6,16 @@ from decimal import Decimal
 import sqlite3
 
 import pytest
+from bs4 import BeautifulSoup
 from pydantic import ValidationError
 
-from a_share_research import api_keys, capital_recommendations as ledger, db, gate
+from a_share_research import api_keys, capital_recommendations as ledger, db, gate, overview, service
+from a_share_research.account import evidence, ledger as account_ledger
 from a_share_research.policy import registry
 from a_share_research.policy.v0.portfolio_scenario import Leg, adjudicate
 from a_share_research.policy.v0.risk_budget import policy
+from support.mcp import tool_data
+from support.web import page_request
 
 
 PARAMETERS = policy(6, 18) | dict(max_trial_principal=20000, drawdown_halt_amount=15000, slippage_bps=10)
@@ -119,3 +123,104 @@ def test_proposal_reports_field_paths_before_writing(account):
     with pytest.raises(ValueError, match='keep_reason'):
         ledger.validate_proposal(dict(decision='keep', holdings={'600981': dict(action='keep', reason='等待订单')},
                                       changes=[]), snapshot)
+
+
+@pytest.fixture
+def bound_snapshot(account, bind_account, monkeypatch, tmp_path):
+    conn, creator, snapshot = account
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-30T00:01:00+08:00')
+    token = api_keys.create(conn, 'fixture assistant', role='assistant')
+    assistant = api_keys.authenticate(conn, token)
+    sha = evidence.store(tmp_path, b'fictional opening and trade')
+    account_ledger.initialize(conn, assistant, 'book', dict(positions={'600981': 400, '000980': 100}, cash=5000),
+                              snapshot.as_of.replace(hour=9), tmp_path, sha, tolerance=Decimal(0))
+    bind_account(conn, 'book')
+    batch, = conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,s10)
+        VALUES ('researching',?,'20261127','{}',?,?) RETURNING id""",
+        (db.now(), gate.canonical([dict(code='600981.SH', name='甲公司'), dict(code='000980.SZ', name='乙公司')]),
+         gate.canonical([dict(code='000982.SZ', name='丙公司')]))).fetchone()
+    frozen = replace(snapshot, account_scope='structural-scope', total_assets=Decimal('14000'),
+                     holdings=snapshot.holdings | {'000980': ledger.PricedHolding(100, 100, Decimal('10'), 'A', Decimal('10'))},
+                     evidence_refs={'screening_batch_ids': [batch], 'report_ids': [], 'candidate_report_ids': []})
+    return conn, creator, frozen, token, sha
+
+
+def save_for_close(conn, creator, snapshot, day, proposal):
+    return ledger.save(conn, request_id=service.capital_request_id(snapshot.account_scope, day), created_by=creator,
+                       snapshot=snapshot, proposal=proposal, ruling=ruling(snapshot, proposal))
+
+
+def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, web, mcp_http, tmp_path):
+    conn, creator, snapshot, token, sha = bound_snapshot
+    proposal = rotation()
+    proposal['holdings']['000980'] = dict(action='keep', reason='订单仍按期交付')
+    change, = proposal['changes']
+    change['valid_until'] = '2026-11-29'
+    sell, buy = change['legs']
+    change['legs'] = [buy | dict(shares=10000), sell | dict(shares=101)]
+    proposal['changes'].append(change | dict(legs=[sell], valid_until='2026-11-30'))
+    saved = save_for_close(conn, creator, snapshot, '2026-11-26', proposal)
+    # The sale occurred before the snapshot but was posted afterwards, alongside a non-trade.
+    trade_time = '2026-11-27T14:00:00+08:00'
+    posted = account_ledger.submit(conn, api_keys.authenticate(conn, token), 'book', dict(
+        expected_version=0, evidence_hashes=[sha],
+        events=[dict(kind='sell', occurred_at=trade_time, code='600981', shares=100, price=20),
+                dict(kind='deposit', occurred_at=trade_time, cash=1)],
+        snapshot=dict(positions={'600981': 300, '000980': 100}, cash=7001, market_values={'600981': 6000, '000980': 1000},
+                      total_assets=14001)), tmp_path)
+    assert posted['status'] == 'posted'
+    read = overview.capital_recommendation(conn, snapshot.account_scope)
+    assert read['task'] is None
+    rec = read['recommendation']
+    assert (rec['id'], rec['close_day'], rec['created_at']) == (saved['id'], '2026-11-26', db.now())
+    assert (rec['cash_after'], rec['total_stop_risk_pct']) == (saved['ruling']['cash_after'], saved['ruling']['total_stop_risk_pct'])
+    first, second = rec['changes']
+    rejected, adjusted = first['legs']
+    assert (rejected['name'], rejected['executed_shares'], rejected['status']) == ('丙公司', 0, 'rejected')
+    assert (adjusted['name'], adjusted['requested_shares'], adjusted['executed_shares'], adjusted['status']) == ('甲公司', 101, 100, 'adjusted')
+    assert first['expired'] and not second['expired'] and 'detail' not in second['legs'][0]
+    assert [h['code'] for h in rec['holdings']] == ['600981', '000980']
+
+    response = web.home_page(page_request('/'), 'owner')
+    assert response.context['recommendation'] == rec
+    html = BeautifulSoup(response.body, 'html.parser')
+    panel = html.find('h1', string='资金决定').parent
+    text = panel.get_text(' ', strip=True)
+    assert '卖出 甲公司 100 股' in text and '已调整' in text and '已拒绝' in text
+    assert adjusted['detail'] in text and rejected['detail'] in text and text.count('已过有效期') == 1
+    assert '快照后已入账 1 笔成交，本建议未计入，下一收盘日重算' in text
+    assert all(change[field] in text for field in ('funding_source', 'destination', 'reason_vs_keep', 'invalidating_evidence'))
+    fold = panel.find('details')
+    assert not fold.has_attr('open') and fold.summary.get_text(strip=True) == '维持 1 只'
+    assert fold.find('a')['href'] == '/stock/000980/overview' and '订单仍按期交付' in fold.get_text()
+
+    client, _ = mcp_http
+    foreign = save_for_close(conn, creator, replace(snapshot, account_scope=snapshot.account_scope + ':secondary'),
+                             '2026-11-27', proposal)
+    assert tool_data(client, token, 'capital_recommendation')['data'] == read
+    assert tool_data(client, token, 'capital_recommendation', {'recommendation_id': saved['id']})['data'] == read
+    missing = tool_data(client, token, 'capital_recommendation', {'recommendation_id': 999})['data']
+    assert tool_data(client, token, 'capital_recommendation', {'recommendation_id': foreign['id']})['data'] == missing
+    assert missing['recommendation'] is None
+
+
+def test_home_empty_failed_newer_task_and_keep(bound_snapshot, web):
+    conn, creator, snapshot, _, _ = bound_snapshot
+    assert '尚未生成' in web.home_page(page_request('/'), 'owner').body.decode()
+    def task(scope, day, status, error):
+        conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls,error)
+                        VALUES (?,?,?,?,'[]',?)""", (service.capital_request_id(scope, day), creator, db.now(), status, error))
+
+    task(snapshot.account_scope, '2026-11-27', 'failed', '收盘价缺失')
+    task(snapshot.account_scope + ':secondary', '2026-11-30', 'failed', '其他账户的失败')
+    response = web.home_page(page_request('/'), 'owner')
+    assert '收盘价缺失' in response.body.decode() and '其他账户的失败' not in response.body.decode()
+    keep = dict(decision='keep', changes=[], keep_reason='等待订单数据披露',
+                holdings={code: dict(action='keep', reason='逐股维持理由') for code in snapshot.holdings})
+    save_for_close(conn, creator, snapshot, '2026-11-26', keep)
+    response = web.home_page(page_request('/'), 'owner')
+    html = response.body.decode()
+    assert '维持现状' in html and keep['keep_reason'] in html and '逐股维持理由' not in html
+    assert response.context['task'] == dict(status='failed', error='收盘价缺失', close_day='2026-11-27')
+    task(snapshot.account_scope, '2026-11-30', 'done', None)
+    assert overview.capital_recommendation(conn, snapshot.account_scope)['task'] is None

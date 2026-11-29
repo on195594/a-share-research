@@ -11,6 +11,88 @@ from a_share_research.evidence import safe_url
 from a_share_research.policy import account_view, registry as policies
 
 
+def bound_scope(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute("SELECT watermark ->> '$.account_scope' FROM account_source WHERE id=1 AND mode='ledger'").fetchone()
+    return row[0] if row else None
+
+
+def _capital_names(conn, account_id, refs):
+    # Seeded positions and later openings keep their names in different ledger records.
+    names = dict(conn.execute("""
+        SELECT h.value ->> '$.code', h.value ->> '$.name'
+        FROM policy_v0_account_openings o, json_each(o.snapshot, '$.holdings') h
+        WHERE o.account_id=? AND h.value ->> '$.name' IS NOT NULL
+        UNION ALL
+        SELECT c.value ->> '$.code', c.value ->> '$.name'
+        FROM account_position_books p, json_each(p.projection, '$.cycles') c
+        WHERE p.account_id=? AND c.value ->> '$.name' IS NOT NULL
+    """, (account_id, account_id)))
+    refs_json = json.dumps(refs)
+    candidates = conn.execute("""
+        SELECT c.value ->> '$.code', c.value ->> '$.name'
+        FROM json_each(?, '$.screening_batch_ids') ref JOIN batches b ON b.id=ref.value,
+             json_each(json_array(b.q20,b.s10)) pool, json_each(pool.value) c
+    """, (refs_json,))
+    names.update((stock_codes.normalize_key(code), name) for code, name in candidates)
+    names.update(conn.execute("""
+        SELECT company_key,name FROM reports WHERE id IN (
+            SELECT value FROM json_each(?1, '$.report_ids') UNION ALL SELECT value FROM json_each(?1, '$.candidate_report_ids'))
+    """, (refs_json,)))
+    return names
+
+
+def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, recommendation_id: int | None = None) -> dict:
+    """Project a frozen recommendation and later ledger activity in the caller's read transaction."""
+    row = conn.execute("""
+        SELECT r.id, substr(r.request_id,-10) AS close_day, r.created_at, r.snapshot, r.proposal, r.ruling,
+               (SELECT watermark ->> '$.account_id' FROM account_source
+                WHERE id=1 AND mode='ledger' AND watermark ->> '$.account_scope'=r.account_scope) AS account_id
+        FROM capital_recommendations r WHERE r.account_scope=? AND (? IS NULL OR r.id=?)
+        ORDER BY r.id DESC LIMIT 1
+    """, (account_scope, recommendation_id, recommendation_id)).fetchone()
+    # The request key ends in the exchange close day, which can precede the snapshot date.
+    task = conn.execute("""
+        SELECT close_day, status, error FROM (
+            SELECT substr(request_id,-10) AS close_day, status, error FROM capital_decision_tasks
+            WHERE request_id='capital:' || ? || ':' || substr(request_id,-10) ORDER BY id DESC LIMIT 1
+        ) WHERE status!='done' AND close_day > ?
+    """, (account_scope, row['close_day'] if row else '')).fetchone()
+    result = dict(recommendation=None, task=dict(task) if task else None)
+    if row is None:
+        return result
+
+    snapshot, proposal, ruling = (json.loads(row[k]) for k in ('snapshot', 'proposal', 'ruling'))
+    names = _capital_names(conn, row['account_id'], snapshot['evidence_refs'])
+    # The host applies sales before buys. Its index addresses the original flattened proposal.
+    legs = {}
+    for leg in ruling['legs']:
+        item = {k: leg[k] for k in ('side', 'code', 'requested_shares', 'executed_shares', 'status')}
+        item['name'] = names.get(leg['code'])
+        if leg['status'] != 'executable':
+            item['detail'] = leg['detail']
+        legs[leg['index']] = item
+    today = db.now()[:10]
+    changes = []
+    index = 0
+    for change in proposal['changes']:
+        end = index + len(change['legs'])
+        changes.append(change | dict(legs=[legs[i] for i in range(index, end)], expired=change['valid_until'] < today))
+        index = end
+    holdings = [dict(code=code, name=names.get(code), **h) for code, h in proposal['holdings'].items()]
+    count, = conn.execute("""
+        SELECT count(*) FROM account_journal j JOIN account_batches b ON b.id=j.batch_id
+        WHERE j.account_id=? AND b.created_at > ? AND j.event ->> '$.kind' IN ('buy','sell')
+          AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id=j.id)
+    """, (row['account_id'], datetime.fromisoformat(snapshot['as_of']).astimezone(db.SHANGHAI).isoformat())).fetchone()
+    result['recommendation'] = dict(
+        id=row['id'], close_day=row['close_day'], created_at=row['created_at'], decision=proposal['decision'],
+        keep_reason=proposal.get('keep_reason'), changes=changes,
+        holdings=sorted(holdings, key=lambda h: h['action'] == 'keep'),
+        cash_after=ruling['cash_after'], total_stop_risk_pct=ruling['total_stop_risk_pct'],
+        trade_notice=f'快照后已入账 {count} 笔成交，本建议未计入，下一收盘日重算' if count else None)
+    return result
+
+
 def _positions(conn, source, code: str | None = None):
     account_id = source['watermark']['account_id']
     row = conn.execute('SELECT projection FROM account_position_books WHERE account_id=?', (account_id,)).fetchone()

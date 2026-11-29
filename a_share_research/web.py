@@ -738,37 +738,10 @@ def research_library(request: Request, q: str = "", content: str = "", history: 
                   next_url="/research-library?" + urlencode(current | {"page": page + 1}))
 
 
-def _holdings_attention() -> dict | None:
-    """The portfolio overview reduced to holdings that ask the owner to look; None when all are quiet."""
-    from a_share_research.policy import registry as policies
-    try:
-        view = _overview().portfolio_overview(conn)
-    except policies.PolicyError as exc:
-        logging.getLogger(__name__).exception("Home holdings read failed")
-        return {"policy": None, "general": [f"持仓状态暂时无法读取：{exc}"], "companies": []}
-    policy, account = view["policy"], view["account"]
-    companies = []
-    for c in view["holdings"] or []:
-        notes = [text for _, text in template_filters.monitor_lines(c["policy"], c["code"])] if c["policy"] else []
-        notes += c["gaps"] + [f"公告待复核：{a['title']}" for a in c["announcements"] if a["unresolved"]]
-        if notes:
-            companies.append({"code": c["code"], "name": c["name"] or c["code"], "notes": notes})
-    general = view["gaps"] + ([text for _, text in template_filters.monitor_lines(policy)] if policy else [])
-    # Same staleness test as the portfolio page: escalations from an older ledger version may be moot.
-    if policy and account and account.get("mode") == "ledger" and account.get("version") != policy["account_version"]:
-        general.insert(0, f"监控评估基于账户版本 {policy['account_version']}，账本已更新到版本 {account['version']}，以下提醒可能已过时")
-    if not (companies or general or (policy and policy["action_status"] != "no_action")):
-        return None
-    return {"policy": policy, "general": general, "companies": companies}
-
-
 def home_page(request: Request, session: str, status: int = 200, **context) -> HTMLResponse:
-    batch = reading.latest_batch(conn, summary=True)
-    performance = None
-    if batch and batch["status"] in batches.ENTERED:
-        loaded = batches.load(batch)
-        performance = charts.batch_returns(loaded, batches.returns(loaded),
-                                           {r["code"]: r["name"] for r in (loaded["q20"] or []) + (loaded.get("s10") or [])})
+    overview = _overview()
+    with db.transaction(conn, immediate=False):
+        capital = overview.capital_recommendation(conn, overview.bound_scope(conn))
     latest = reading.latest_reports(conn, include_checkpoint=False)
     companies = [r for r in latest if r["own"]]
     pending, pending_more = reading.pending_reviews(conn)
@@ -776,11 +749,11 @@ def home_page(request: Request, session: str, status: int = 200, **context) -> H
     cards = reading.report_cards(conn, companies, {})
     listed = {r['id'] for r in pending}
     due = company_data.due_report(datetime.now(db.SHANGHAI).date())
-    return render(request, "home.html", session, status, companies=cards, holdings=_holdings_attention(),
+    return render(request, "home.html", session, status, companies=cards, **capital,
                   stale=[c for c in cards if c["coverage"] and c["coverage"] < due[0]], due=due,
                   pending=pending, pending_more=pending_more,
-                  active=[r for r in reading.active_runs(conn) if r['id'] not in listed], batch=batch,
-                  proposed=reading.proposed_batches(conn), performance=performance, **context)
+                  active=[r for r in reading.active_runs(conn) if r['id'] not in listed],
+                  proposed=reading.proposed_batches(conn), **context)
 
 
 @app.get("/")

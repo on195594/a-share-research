@@ -27,6 +27,7 @@ description: 通过统一 A 股服务读取研究报告与论点卡、处理账�
 - 扫描和月批先看状态、时点与缺口，需要明细时仅在 `research_scan_read`、`research_scan_weekly`、`research_batch_monthly_status` 查询中传 `compact=false`。用 `research_subscriptions` 查看订阅，替换时传期望保留的完整外部订阅列表。
 
 **总览、监控与生效政策**
+- 查看收盘资金去向时用 `capital_recommendation` 读取最新建议，查历史时传 `recommendation_id`。按宿主可执行股数说明改变，并核对有效期和快照后成交提示。
 - 组合待办先读 `account_portfolio_overview`（顶层 `gaps` 为账户缺口），单公司先读 `research_company_overview`（公司缺口见 `gaps`，账户缺口见 `account_gaps`，持仓监控见 `policy.data_gaps`、`policy.escalations`，未闭环公告见 `announcements[].unresolved` 与 `evidence_path`），并将报告、监控评估与最近对账回执（`account.latest_receipt`）的相对路径拼成 Web 链接。
 - 开展持仓监控或政策复核前，先查 `policy_current` 确认生效身份，再用 `policy_guide` 列出并仅加载当前任务需要的指南；无生效身份或实装不一致时直接指出缺口，不猜测默认政策。阅读监控与评估结果时同步核对 `as_of`、`data_status` 与逐项缺口。
 

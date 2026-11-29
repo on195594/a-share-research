@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, DecimalException, ROUND_HALF_UP
 
 from a_share_research import report as report_body
-from a_share_research import batches, charts, db, service, stance as stances
+from a_share_research import charts, db, service, stance as stances
 from a_share_research import disclosure_checks, stock_codes
 
 PAGE_SIZE = 20
@@ -806,15 +806,6 @@ def latest_price(conn, code: str) -> dict | None:
     body["expired"] = datetime.now(db.SHANGHAI).date().isoformat() > body["expires"]
     body["ladder"] = charts.price_ladder(body["levels"])
     return body
-
-
-def latest_batch(conn, *, summary: bool = False):
-    if summary:
-        # Skip the bulky universe and coverage JSON; only entered batches read the returns columns.
-        columns = ", ".join(batches.PERFORMANCE_COLUMNS)
-        return conn.execute(
-            f"SELECT id, created_at, status, {columns} FROM batches ORDER BY id DESC LIMIT 1").fetchone()
-    return conn.execute("SELECT * FROM batches ORDER BY id DESC LIMIT 1").fetchone()
 
 
 def run(conn, run_id: int):

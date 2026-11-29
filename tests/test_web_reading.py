@@ -220,14 +220,14 @@ def test_home_cards_only_the_shortlist_and_states_stale_coverage_once(tmp_path):
     due = ('2026-09-30', '2026 年三季报')
     stale = [c for c in cards if c['coverage'] < due[0]]
     assert stale
-    html = render('home.html', companies=cards, stale=stale, due=due, pending=[], pending_more=False, active=[], batch=None)
+    html = render('home.html', companies=cards, stale=stale, due=due, pending=[], pending_more=False, active=[])
     assert re.findall(r'id="card-([^"]+)"', html) == [cards[0]['code']]
     assert 'href="/research-library">在研究库查看全部公司与历史判断' in html
     assert html.count('未覆盖 2026 年三季报') == 1 and f'{len(stale)} 家公司的研究资料未覆盖' in html
     assert 'id="attention"' in html
 
 
-def test_home_batch_projection_and_last_passed_scope(web, monkeypatch):
+def test_home_shows_pending_batch_and_limits_last_passed_scope(web, monkeypatch):
     from a_share_research import batches, reading
     captured = json.loads((ROOT / 'tests/data/batch-candidate-matrix.json').read_text())
     batch_id = web.conn.execute(
@@ -244,9 +244,7 @@ def test_home_batch_projection_and_last_passed_scope(web, monkeypatch):
 
     monkeypatch.setattr(reading, 'latest_reports', record_scope)
     response = web.home_page(page_request('/'), 'owner')
-    batch = response.context['batch']
-    assert batch['id'] == batch_id and batch['created_at'] == '2026-10-23' and batch['status'] == 'proposed'
-    assert 'universe' not in batch.keys() and 'coverage' not in batch.keys()
+    assert f'href="/batches/{batch_id}"' in response.body.decode()
     assert '2026 年 10 月批次' in response.body.decode()
     assert response.context['companies'] and not passed_queries
 
@@ -254,7 +252,7 @@ def test_home_batch_projection_and_last_passed_scope(web, monkeypatch):
     web.conn.execute("UPDATE batches SET status='tracking' WHERE id=?", (batch_id,))
     web.conn.execute("UPDATE reports SET passed=0 WHERE id=39")
     response = web.home_page(page_request('/'), 'owner')
-    assert response.context['batch']['q20'] == reading.latest_batch(web.conn)['q20']
+    assert f'href="/batches/{batch_id}"' not in response.body.decode()
     failed = next(c for c in response.context['companies'] if c['id'] == 39)
     # A failed review is never carded on home, so its last passed report is not looked up there.
     assert f'id="card-{failed["code"]}"' not in response.body.decode() and not passed_queries

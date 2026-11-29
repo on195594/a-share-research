@@ -1,7 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros.html" import research_form %}
 {% from "_card.html" import summary_card %}
-{% from "_overview.html" import monitor_status %}
 {% macro review_items(rows) %}
 <ul class="list">
 {% for r in rows %}
@@ -15,9 +14,44 @@
 {% block body_attrs %} class="page-wide"{% endblock %}
 {% block main %}
 {% import "_batch.html" as b with context %}
-<h1 class="visually-hidden">研究首页</h1>
 <div class="home-top">
-<div class="home-main">
+<section aria-labelledby="decision-title">
+  <h1 id="decision-title">资金决定</h1>
+  {% if task %}
+  <p class="hint"><span class="date">{{ task.close_day }} 收盘</span>建议{{ {'queued': '排队中', 'running': '生成中', 'failed': '生成失败'}[task.status] }}{% if task.status == 'failed' %} · {{ task.error }}{% endif %}</p>
+  {% endif %}
+  {% if recommendation %}
+    <p class="card-meta"><span class="date">{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
+    {% if recommendation.trade_notice %}<p class="notice caution">{{ recommendation.trade_notice }}</p>{% endif %}
+    {% if recommendation.decision == 'keep' %}
+    <p class="card-thesis"><strong>维持现状</strong> · {{ recommendation.keep_reason }}</p>
+    {% else %}
+    {% for change in recommendation.changes %}
+    <div class="capital-change">
+      {% for leg in change.legs %}
+      <h2>{{ '买入' if leg.side == 'buy' else '卖出' }} {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股 <a class="code" href="/stock/{{ leg.code }}/overview">{{ leg.code }}</a></h2>
+      {% if leg.status != 'executable' %}<p class="flag">{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endif %}
+      {% endfor %}
+      <p><strong>资金去向</strong> · {{ change.funding_source }} → {{ change.destination }}</p>
+      <p><strong>相对维持的理由</strong> · {{ change.reason_vs_keep }}</p>
+      <p><strong class="flag">推翻证据</strong> · {{ change.invalidating_evidence }}</p>
+      <p class="small muted"><span class="date">有效至 {{ change.valid_until }}</span>{% if change.expired %} · <strong class="flag">已过有效期</strong>{% endif %}</p>
+    </div>
+    {% endfor %}
+    <p class="small muted">裁决后现金 <span class="num">{{ recommendation.cash_after | decimal_format(',.2f') }}</span> 元 · 组合止损风险 <span class="num">{{ recommendation.total_stop_risk_pct | decimal_format('.2f') }}%</span></p>
+    {% set kept = recommendation.holdings | selectattr('action', 'equalto', 'keep') | list %}
+    {% if kept %}
+    <details class="card-fold">
+      <summary>维持 {{ kept | length }} 只</summary>
+      <ul class="list">{% for holding in kept %}<li>{% if holding.name %}{{ holding.name }} {% endif %}<a class="code" href="/stock/{{ holding.code }}/overview">{{ holding.code }}</a> · {{ holding.reason }}</li>{% endfor %}</ul>
+    </details>
+    {% endif %}
+    {% endif %}
+  {% elif not task %}
+  <p class="muted">收盘建议尚未生成。</p>
+  {% endif %}
+</section>
+<div>
 <section class="start" aria-labelledby="start-title">
   <h2 class="visually-hidden" id="start-title">开始新的研究</h2>
   <form method="post" action="/research" class="search">
@@ -52,22 +86,9 @@
   {% endif %}
 </section>
 
-{% set attention = holdings or proposed or active or pending or stale %}
-{% if attention %}
+{% if proposed or active or pending or stale %}
 <section aria-labelledby="attention">
   <h2 id="attention" tabindex="-1">待处理事项</h2>
-{% if holdings %}
-<div class="attention-group">
-  <h3><a href="/portfolio/overview">持仓</a>{% if holdings.policy %} <span class="muted">· {{ monitor_status(holdings.policy) }}</span>{% endif %}</h3>
-  {% if holdings.general %}<ul class="facts">{% for text in holdings.general %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
-  {% if holdings.companies %}<ul class="list">
-  {% for c in holdings.companies %}
-    <li><a href="/stock/{{ c.code }}/overview">{{ c.name }}</a>
-      <ul class="facts">{% for note in c.notes %}<li>{{ note }}</li>{% endfor %}</ul></li>
-  {% endfor %}
-  </ul>{% endif %}
-</div>
-{% endif %}
 {% if proposed %}
 <ul class="list">
   {% for p in proposed %}
@@ -101,19 +122,6 @@
 </section>
 {% endif %}
 </div>
-
-{% if batch %}
-<section class="home-screening" aria-labelledby="screening">
-  <h2 id="screening" tabindex="-1">候选初筛</h2>
-  <a class="batch-line" href="/batches/{{ batch.id }}">
-    <span class="batch-head"><span class="batch-month">{{ b.month(batch) }}</span> <span class="{{ 'flag' if batch.status in ('proposed', 'failed') else 'muted' }}">· {{ b.batch_status[batch.status] }}</span></span>
-    {% if performance %}
-    <span class="batch-returns">{% for r in performance.summary %}<span{% if r.emphasis %} class="lead"{% endif %}>{{ r.label }} <span class="num">{{ r.text }}</span></span>{% endfor %}</span>
-    <span class="hint"><span class="date">{{ b.day(performance.entry) }}</span> 开盘入场至 <span class="date">{{ b.day(performance.date) }}</span> 收盘累计，扣往返费用</span>
-    {% endif %}
-  </a>
-</section>
-{% endif %}
 </div>
 
 {% set worth = companies | selectattr("bucket", "equalto", "值得继续研究") | list %}
