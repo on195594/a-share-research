@@ -299,6 +299,7 @@ def ledger_monitor(bound_book, monkeypatch):
     active=registry.activate(conn,owner,manifest['identity'],expected_id=0,
         request_id='ledger-monitor-activate',reason='structural ledger collector')
     monkeypatch.setenv('POLICY_V0_DB',str(path))
+    monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
     monkeypatch.delenv('POLICY_V0_ACCOUNT_SHADOW',raising=False)
     monkeypatch.delenv('POLICY_V0_ANALYSIS_SHADOW',raising=False)
     monkeypatch.setattr(capture.domain,'cst_now',lambda:NOW)

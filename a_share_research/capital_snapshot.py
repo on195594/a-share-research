@@ -1,0 +1,119 @@
+"""Freeze the bound account for the host's after-close capital decision."""
+from collections import defaultdict
+from datetime import date, datetime, time
+from decimal import Decimal
+import sqlite3
+
+from a_share_research import db, overview
+from a_share_research.account import nav
+from a_share_research.account.reconciliation import Projection
+from a_share_research.capital_recommendations import PricedHolding, Snapshot
+from a_share_research.policy import account_view, capture, identity, registry
+from a_share_research.policy.v0 import account_store, commands_holdings, domain, risk_policy
+
+
+TRIAL_START = '2026-11-29'
+
+
+def _trial_cost(holding: dict, events: list[dict]) -> Decimal:
+    if holding['buy_date'] >= TRIAL_START:
+        return Decimal(str(holding['cost_price'])) * holding['shares']
+
+    # Undo quantity changes to find the surviving fraction of each post-cutover purchase.
+    # Sales release average cost pro rata; share adjustments conserve the outstanding cost.
+    shares = holding['shares']
+    retained = Decimal(1)
+    cost = Decimal(0)
+    for event in reversed(sorted(events, key=lambda e: e['event_date'])):
+        if event['event_date'] < TRIAL_START:
+            break
+        quantity = event['shares']
+        if event['event_type'] == 'sell':
+            retained *= Decimal(shares) / (shares + quantity)
+            shares += quantity
+        elif event['event_type'] == 'buy':
+            cost += retained * (quantity * Decimal(str(event['price']))
+                                + Decimal(str(event['fees'])) + Decimal(str(event['tax'])))
+            shares -= quantity
+        elif event['event_type'] == 'adjustment':
+            shares -= quantity
+    return cost
+
+
+def decision_parameters(conn: sqlite3.Connection, snapshot: Snapshot) -> dict:
+    """Resolve adjudication limits from the frozen identity, including after a policy switch."""
+    manifest = registry._version(conn, snapshot.identity)
+    parameters = manifest['parameters']
+    if missing := risk_policy.DECISION_FIELDS - parameters.keys():
+        raise registry.PolicyError(f'冻结政策缺少资金裁决参数：{", ".join(sorted(missing))}')
+    if not identity.installed(manifest):
+        raise registry.PolicyError('冻结政策的规则或指南与宿主版本不一致')
+    return parameters
+
+
+def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -> Snapshot:
+    """Read one ledger revision and one closing quote batch; only the host calls this function."""
+    with db.transaction(conn, immediate=False):
+        account_id = account_view.bound_account_id(conn)
+        now = domain.cst_now()
+        scope, = conn.execute("SELECT json_extract(watermark,'$.account_scope') FROM account_source WHERE id=1").fetchone()
+        activation = registry._current(conn)
+        if activation is None:
+            raise registry.PolicyError('资金快照需要当前生效政策')
+        parameters = registry._version(conn, activation['identity'])['parameters']
+        capture._current_policy(parameters, now)
+        if 'account_scope' not in parameters or parameters['account_scope'] != scope:
+            raise registry.PolicyError('生效政策与绑定账本的资金范围不一致')
+
+        opened, projection = conn.execute('SELECT opened_at,projection FROM account_books WHERE account_id=?',
+                                          (account_id,)).fetchone()
+        book = Projection.model_validate_json(projection)
+        policy_book = account_store.project(conn, account_id)
+        events = defaultdict(list)
+        for event in policy_book['holding_events']:
+            events[event['holding_id']].append(event)
+
+        history = nav.CloseHistory()
+        days = history.trading_days(date.fromisoformat(opened[:10]), now.date())
+        if not days or (now.date() in days and now.time() < time(15)):
+            raise ValueError('资金快照需要开户后的交易日收盘行情')
+        close_day = max(days)
+        close_time = now if close_day == now.date() else datetime.combine(close_day, time.max, db.SHANGHAI)
+        codes = sorted(book.positions.keys() | set(candidate_codes))
+        quotes, _ = commands_holdings.fetch_monitor_price_quotes(codes)
+        holdings = {}
+        trial = Decimal(0)
+        for row in policy_book['holdings']:
+            if row['exit_date'] is not None:
+                continue
+            code = row['code']
+            quote = capture.holding_quote(code, quotes[code], close_time)
+            if quote is None:
+                raise ValueError(f'{code} 缺少有效收盘价，无法冻结资金快照')
+            movements = events[row['id']]
+            bought = sum(e['shares'] for e in movements if e['event_type'] == 'buy'
+                         and e['event_date'] == close_day.isoformat())
+            shares = book.positions[code]
+            locked = quote.suspended or row['buy_date'] == close_day.isoformat()
+            if row['framework'] is None or row['stop_loss_20'] is None:
+                raise ValueError(f'{code} 的持仓投影缺少框架或第二档参考止损线')
+            holdings[code] = PricedHolding(shares=shares, sellable_shares=0 if locked else max(0, shares - bought),
+                                           close=Decimal(str(quote.price)), framework=row['framework'],
+                                           stop_loss_20=Decimal(str(row['stop_loss_20'])))
+            trial += _trial_cost(row, movements)
+        candidates = {}
+        for code in sorted(set(candidate_codes) - holdings.keys()):
+            quote = quotes[code]
+            if quote is not None and not quote.suspended and capture.holding_quote(code, quote, close_time):
+                candidates[code] = Decimal(str(quote.price))
+        assets = book.cash + sum(h.shares * h.close for h in holdings.values())
+        high = nav.pool_high_water(conn, account_id, trading_days=days, total_assets=assets, history=history)
+        reports = [row[0] for code in sorted(holdings) for row in conn.execute(
+            f'SELECT r.id FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.company_key=? AND {db.FORMAL_REPORT} '
+            'ORDER BY r.created_at DESC,r.id DESC LIMIT 1', (code,))]
+        monitor = overview._saved_monitor(conn)
+        refs = dict(report_ids=reports, monitor_evaluation_ids=[monitor['id']] if monitor is not None else [])
+        return Snapshot(as_of=now, account_scope=scope, cash=book.cash, total_assets=assets, holdings=holdings,
+                        candidate_closes=candidates, trial_principal=trial.quantize(Decimal('0.01')),
+                        pool_high_water=high, pool_drawdown=high - assets, identity=activation['identity'],
+                        activation_id=activation['id'], evidence_refs=refs)

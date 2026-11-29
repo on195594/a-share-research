@@ -3,9 +3,11 @@ from datetime import timedelta
 import json
 import sqlite3
 
+import pandas as pd
 import pytest
 
 from a_share_research import overview
+from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import account_input, capture, monitor, registry
 from a_share_research.policy.v0.market_quotes import PriceQuote
 from support.policy import NOW, observe, scoped_parameters
@@ -170,3 +172,16 @@ def test_ledger_valuation_uses_same_batch_closing_quotes(ledger_monitor, monkeyp
 
     assert account_at(close - timedelta(days=1), 'previous-close')['portfolio_value'] is None
     assert account_at(close - timedelta(seconds=1), 'before-close')['portfolio_value'] is None
+
+
+def test_suspended_holding_uses_last_daily_close_in_denominator(ledger_monitor, monkeypatch):
+    def daily_bars(self, code, start, end):
+        assert code == '600001' and start < '2026-09-30' and end == '2026-11-10'
+        frame = pd.DataFrame({'date': ['2026-09-29', '2026-09-30'], 'close': [9.0, 10.0]})
+        return MarketDataResult(frame, 'ok', 'tushare.daily', NOW.isoformat(), source_as_of='2026-09-30')
+
+    monkeypatch.setattr(capture.TushareMarketDataProvider, 'fetch_daily_bars', daily_bars)
+    bundle = run(ledger_monitor)['input']
+    assert bundle['portfolio_value'] == 10000 + 100 * 10
+    assert bundle['denominator_evidence']['portfolio_value_as_of'] == '2026-09-30T15:00:00+08:00'
+    assert bundle['quotes']['600001'] is None

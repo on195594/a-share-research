@@ -10,6 +10,8 @@ import os
 import sqlite3
 
 from a_share_research import gate
+from a_share_research.account.nav import latest_close_day
+from a_share_research.core.providers import TushareMarketDataProvider
 from a_share_research.policy import evaluation, monitor
 from a_share_research.policy.v0 import commands_holdings, commands_monitor, db, domain, monitor_research, paths, risk_budget, risk_policy
 
@@ -54,15 +56,33 @@ def _denominator(parameters: dict, current: datetime) -> risk_policy.RiskParamet
         portfolio_value_recorded_at=stored['recorded_at'])
 
 
+def last_close(code: str, current: datetime) -> commands_holdings.PriceQuote | None:
+    """Use unadjusted daily bars through the latest completed session, including long suspensions."""
+    bars = TushareMarketDataProvider().fetch_daily_bars(code, '1990-12-01', latest_close_day(current).isoformat())
+    if bars.value is None:
+        return None
+    return commands_holdings.PriceQuote(float(bars.value.iloc[-1]['close']), bars.source_as_of, '15:00:00',
+                                        source=bars.source, suspended=True)
+
+
+def holding_quote(code: str, quote: commands_holdings.PriceQuote | None,
+                  current: datetime) -> commands_holdings.PriceQuote | None:
+    if quote is None:
+        return last_close(code, current)
+    if risk_budget.valid_quote(quote, current.date().isoformat()) and (current.hour < 15 or quote.quote_time >= '15:00:00'):
+        return quote
+    return None
+
+
 def _ledger_denominator(parameters: dict, current: datetime, source: dict, cash: float, holdings: list[dict],
                         quotes: dict[str, commands_holdings.PriceQuote | None]) -> risk_policy.RiskParameters:
     scope = source['watermark']['account_scope']
-    day = current.date().isoformat()
     stock_value = 0.0
     quote_times = []
     for holding in holdings:
-        quote = quotes[holding['code']]
-        if not risk_budget.valid_quote(quote, day) or (current.hour >= 15 and quote.quote_time < '15:00:00'):
+        code = holding['code']
+        quote = holding_quote(code, quotes[code], current)
+        if quote is None:
             return risk_policy.RiskParameters(None, parameters, account_scope=scope)
         stock_value += holding['shares'] * quote.price
         quote_times.append(datetime.fromisoformat(quote.quote_as_of).replace(tzinfo=current.tzinfo))

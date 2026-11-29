@@ -1,0 +1,120 @@
+"""Freeze a fictional ledger through the same projections used by monitoring."""
+from contextlib import closing
+from datetime import date, datetime
+from decimal import Decimal
+
+import pytest
+
+from a_share_research import api_keys, capital_snapshot, db, gate
+from a_share_research.account import evidence, ledger, nav, position_store
+from a_share_research.account.reconciliation import Event, Opening, Snapshot
+from a_share_research.policy import capture, registry
+from a_share_research.policy.v0 import account_store, commands_holdings
+from a_share_research.policy.v0.market_quotes import PriceQuote
+from a_share_research.policy.v0.portfolio_scenario import adjudicate
+from support.policy import scoped_parameters
+
+
+AS_OF = datetime.fromisoformat('2026-12-01T17:00:00+08:00')
+DAYS = [date.fromisoformat(d) for d in ('2026-11-26', '2026-11-27', '2026-11-30', '2026-12-01')]
+PARAMETERS = scoped_parameters(max_trial_principal=20000, drawdown_halt_amount=15000, slippage_bps=10)
+
+
+@pytest.fixture
+def account(tmp_path, bind_account, monkeypatch):
+    with closing(db.connect(tmp_path / 'app.db')) as conn:
+        owner = api_keys.authenticate(conn, api_keys.create(conn, 'fixture', role='owner'))
+        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fixture ledger', role='assistant'))
+        directory = tmp_path / 'evidence'
+        sha = evidence.store(directory, b'fictional cash opening and trades')
+        ledger.initialize(conn, assistant, 'fixture', Opening(positions={}, cash=20000),
+                          datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
+        position_store.initialize(conn, assistant, 'fixture', [], directory, [sha])
+        profile = account_store.initialize(conn, assistant, 'fixture', directory, [sha])['profile_identity']
+        bind_account(conn, 'fixture')
+        manifest = registry.register(conn, owner, PARAMETERS)
+        registry.activate(conn, owner, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
+
+        events = [Event(kind=side, code=code, shares=shares, price=price, fees=fees,
+                        occurred_at=f'{day}T{hour}:00:00+08:00')
+                  for day, hour, side, code, shares, price, fees in (
+                      ('2026-11-26', 10, 'buy', '600991', 200, 10, 4),
+                      ('2026-11-27', 10, 'buy', '600992', 100, 12, 2),
+                      ('2026-11-30', 10, 'buy', '600993', 100, 8, 2),
+                      ('2026-11-30', 11, 'buy', '600991', 100, 9, 5),
+                      ('2026-12-01', 10, 'sell', '600991', 100, 10, 4),
+                      ('2026-12-01', 11, 'buy', '600994', 100, 6, 5),
+                      ('2026-12-01', 13, 'buy', '600991', 100, 11, 3))]
+        events.append(Event(kind='deposit', cash=2000, occurred_at='2026-12-01T16:00:00+08:00'))
+        positions = {'600991': 300, '600992': 100, '600993': 100, '600994': 100}
+        close = Snapshot(positions=positions, market_values={'600991': 3000, '600992': 1100, '600993': 850,
+                                                            '600994': 600}, cash=16375, total_assets=21925)
+        batch = ledger.Batch(expected_version=0, events=events, evidence_hashes=[sha], snapshot=close,
+                             position_entries={str(i): dict(framework='A通用', policy_identity=profile) for i in (0, 1, 2, 5)})
+        assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
+
+        for code, passed in [('600991', True), ('600991', True), ('600991', False), ('600993', True)]:
+            run = db.create_run(conn, code)
+            db.update_run(conn, run, status='done')
+            db.save_report(conn, run, code, 'fixture', '2026Q3', passed, None, {})
+
+        binding = dict(schema_version=1, account_scope='structural-scope', account_id='fixture', mirror_watermark={})
+        source = dict(mode='ledger', watermark=binding, source_sha256='a'*64, state_sha256='b'*64,
+                      account_version=1, updated_at=AS_OF.isoformat(), asset=None)
+        context = dict(schema_version=2, request=dict(action='policy.monitor', expected_activation_id=1), source=source)
+        conn.execute("""INSERT INTO policy_evaluations
+            (identity,activation_id,created_at,created_by,request_id,input_hash,result_hash,input,result,
+             capture_context,capture_context_hash) VALUES (?,1,?,?,'monitor',?,?,'{}','{}',?,?)""",
+            (manifest['identity'], AS_OF.isoformat(), owner.key_id, gate.digest({}), gate.digest({}),
+             gate.canonical(context), gate.digest(context)))
+
+        history = {'600991': ['10.02', '15', '14'], '600992': [None, '12', '11'], '600993': [None, None, '9']}
+        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
+        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {
+            day: Decimal(price) for day, price in zip(DAYS, history[code]) if price is not None})
+        quotes = {code: PriceQuote(price, '2026-12-01', '15:00:00', 'fixture')
+                  for code, price in [('600991', 10), ('600993', 8.5), ('600994', 6), ('600995', 7)]}
+        quotes['600992'] = None
+        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
+                            lambda codes: ({code: quotes[code] for code in codes}, None))
+        monkeypatch.setattr(capture, 'last_close', lambda code, current: PriceQuote(
+            11, '2026-11-30', '15:00:00', 'daily', suspended=True))
+        monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
+        yield conn, owner
+
+
+def test_frozen_capital_and_ruling_inputs(account):
+    conn, owner = account
+    frozen = capital_snapshot.freeze(conn, candidate_codes=('600995',))
+    assert (frozen.as_of, frozen.account_scope, frozen.cash, frozen.total_assets) == (
+        AS_OF, 'structural-scope', 16375, 21925)
+    assert {c: (h.shares, h.sellable_shares, h.close) for c, h in frozen.holdings.items()} == {
+        '600991': (300, 200, 10), '600992': (100, 0, 11), '600993': (100, 100, Decimal('8.5')),
+        '600994': (100, 0, 6)}
+    assert frozen.candidate_closes == {'600995': 7}
+    assert (frozen.holdings['600994'].framework, frozen.holdings['600994'].stop_loss_20) == ('A通用', Decimal('4.8'))
+    # The legacy addition retained 2/3 of its cost at the sale; the subsequent buy retains its full cost.
+    assert frozen.trial_principal == Decimal('3113.33')
+    # The peak was 21,287 before the 2,000 transfer. External cash cannot change the yuan drawdown.
+    assert frozen.pool_high_water == 23287
+    assert frozen.pool_drawdown == 1362
+    assert frozen.pool_drawdown == frozen.pool_high_water - frozen.total_assets
+    assert frozen.evidence_refs == dict(report_ids=[2, 4], monitor_evaluation_ids=[1])
+    assert frozen.activation_id == 1
+
+    legacy = registry.register(conn, owner, scoped_parameters())
+    registry.activate(conn, owner, legacy['identity'], expected_id=1, request_id='switch', reason='fixture')
+    policy = capital_snapshot.decision_parameters(conn, frozen)
+    assert policy == PARAMETERS
+    ruling = adjudicate(frozen.holdings, {c: h.close for c, h in frozen.holdings.items()}, [], cash=frozen.cash,
+                        total_assets=frozen.total_assets, risk_policy=policy, trial_principal=frozen.trial_principal,
+                        pool_drawdown=frozen.pool_drawdown)
+    assert ruling['total_assets_after'] == 21925
+    with pytest.raises(registry.PolicyError, match='drawdown_halt_amount.*max_trial_principal.*slippage_bps'):
+        capital_snapshot.decision_parameters(conn, capital_snapshot.freeze(conn))
+
+
+def test_missing_suspended_close_prevents_freeze(account, monkeypatch):
+    monkeypatch.setattr(capture, 'last_close', lambda code, current: None)
+    with pytest.raises(ValueError, match='600992.*收盘价'):
+        capital_snapshot.freeze(account[0])

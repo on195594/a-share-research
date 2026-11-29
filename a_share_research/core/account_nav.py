@@ -11,13 +11,20 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field
 
 
-class Day(BaseModel):
+class Valuation(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
     date: date
     total_assets: Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
     flow: Annotated[Decimal, Field(allow_inf_nan=False)] = Decimal(0)
     # Sum of each flow times the fraction of the session after it (1 before the open, 0 at the close).
     weighted_flow: Annotated[Decimal, Field(allow_inf_nan=False)] = Decimal(0)
+
+    def gain_since(self, previous: "Valuation") -> Decimal:
+        """The daily Modified Dietz numerator, in account currency."""
+        return self.total_assets - previous.total_assets - self.flow
+
+
+class Day(Valuation):
     benchmark: Annotated[Decimal, Field(gt=0, allow_inf_nan=False)]
 
 
@@ -46,7 +53,7 @@ def series(days: list[Day]) -> list[dict]:
         rows = [dict(date=days[0].date, total_assets=days[0].total_assets, flow=days[0].flow,
                      nav=nav, benchmark=days[0].benchmark)]
         for previous, day in zip(days, days[1:]):
-            gain = day.total_assets - previous.total_assets - day.flow
+            gain = day.gain_since(previous)
             base = previous.total_assets + day.weighted_flow
             if base <= 0:
                 # An emptied account keeps its NAV until money comes back in.

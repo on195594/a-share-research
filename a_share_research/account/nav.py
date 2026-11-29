@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from itertools import pairwise
 
 from a_share_research import db
 from a_share_research.account import ledger
@@ -23,6 +24,45 @@ BASIS = ('账本持仓×不复权收盘价+账本现金；分红与送转按账�
 PRICE_LOOKBACK = timedelta(days=30)
 
 Closes = dict[date, Decimal]
+
+
+class CloseHistory:
+    """TuShare inputs shared by daily NAV and the capital snapshot."""
+
+    def __init__(self):
+        from a_share_research import market
+        from a_share_research.core.providers import TushareMarketDataProvider
+
+        self.provider = TushareMarketDataProvider(query_cache=market.cached_query)
+
+    @staticmethod
+    def _closes(result, label) -> Closes:
+        from a_share_research.core.market_data import EMPTY_RESPONSE
+
+        if result.status == 'failed' and result.error_code == EMPTY_RESPONSE:
+            return {}
+        if result.status != 'ok' or result.value is None:
+            raise ledger.LedgerError(f'{label} 行情暂不可用（{result.error_code or result.status}），稍后重试', 503)
+        return {date.fromisoformat(str(row['date'])[:10]): Decimal(str(row['close']))
+                for row in result.value.to_dict('records')}
+
+    def index(self, start: date, end: date) -> Closes:
+        return self._closes(self.provider.fetch_index_bars(BENCHMARK, start.isoformat(), end.isoformat()), BENCHMARK)
+
+    def closes(self, code: str, start: date, end: date) -> Closes:
+        return self._closes(self.provider.fetch_daily_bars(code, start.isoformat(), end.isoformat()), code)
+
+    def trading_days(self, start: date, end: date) -> set[date]:
+        result = self.provider.fetch_trading_calendar(start.isoformat(), end.isoformat())
+        if result.status != 'ok' or result.value is None:
+            raise ledger.LedgerError(f'交易日历暂不可用（{result.error_code or result.status}），稍后重试', 503)
+        return set(result.value.loc[result.value['is_open'].eq('1'), 'cal_date'])
+
+    def suspended(self, code: str, start: date, end: date) -> set[date]:
+        result = self.provider.fetch_suspended_days(code, start.isoformat(), end.isoformat())
+        if result.status != 'ok' or result.value is None:
+            raise ledger.LedgerError(f'{code} 停牌记录暂不可用（{result.error_code or result.status}），稍后重试', 503)
+        return {date.fromisoformat(str(day)) for day in result.value['trade_date']}
 
 
 def _book(conn, account_id):
@@ -90,34 +130,16 @@ def _period(rows, label, start, end):
                 excess_percentage_points=_text(result['excess_percentage_points'], '1e-4'))
 
 
-def daily(conn, principal, account_id: str, *, today: date,
-          fetch_index: Callable[[date, date], Closes], fetch_closes: Callable[[str, date, date], Closes],
-          fetch_trading_days: Callable[[date, date], set[date]],
-          fetch_suspended: Callable[[str, date, date], set[date]],
-          start: date | None = None, end: date | None = None) -> dict:
-    """Return the NAV series from the opening close and the standard comparison periods."""
-    with db.transaction(conn, immediate=False):
-        ledger.authorize(conn, principal)
-        opened_at, opening, events = _book(conn, account_id)
-    first_day = opened_at.astimezone(db.SHANGHAI).date()
-    no_close = f'开户日 {first_day} 及之后尚无可用收盘估值，收盘数据发布后再查'
-    if today < first_day:
-        raise ledger.LedgerError(no_close, 422)
-    trading_days = fetch_trading_days(first_day, today)
+def _closing_stamps(opened_at: datetime, trading_days: set[date]):
     stamps = [(day, datetime.combine(day, time(15), db.SHANGHAI)) for day in sorted(trading_days)]
     stamps = [(day, stamp) for day, stamp in stamps if stamp >= opened_at]
     if not stamps:
-        raise ledger.LedgerError(no_close, 422)
-    index = fetch_index(stamps[0][0], today)
-    gaps = []
-    missing_index = next((day for day, _ in stamps if day not in index), None)
-    if missing_index is not None:
-        message = f'{BENCHMARK} 的 {missing_index} 收盘值缺失'
-        stamps = [(day, stamp) for day, stamp in stamps if day < missing_index]
-        if not stamps:
-            raise ledger.LedgerError(f'{message}，尚无法计算净值', 422)
-        gaps.append(f'{message}，净值最晚截至此前一个交易日')
+        first_day = opened_at.astimezone(db.SHANGHAI).date()
+        raise ledger.LedgerError(f'开户日 {first_day} 及之后尚无可用收盘估值，收盘数据发布后再查', 422)
+    return stamps
 
+
+def _closing_positions(stamps, opening, events):
     holdings, previous = [], None
     for day, stamp in stamps:
         position = project(opening, [e for e in events if _counts_on(e, day, stamp)])
@@ -126,6 +148,10 @@ def daily(conn, principal, account_id: str, *, today: date,
         holdings.append((day, position, sum((_flow(e) for e in flows), Decimal(0)),
                          sum((_flow(e) * _session_left(e.occurred_at, day) for e in flows), Decimal(0))))
         previous = stamp
+    return holdings
+
+
+def _valuations(holdings, first_day, today, fetch_closes, fetch_suspended, gaps):
     codes = sorted({code for _, position, *_ in holdings for code in position.positions})
     closes = {code: fetch_closes(code, first_day - PRICE_LOOKBACK, today) for code in codes}
 
@@ -151,13 +177,68 @@ def daily(conn, principal, account_id: str, *, today: date,
             if price is None:
                 raise ledger.LedgerError(f'{code} 在 {day} 及之前 30 天没有收盘价，无法估值', 503)
             assets += price * shares
-        days.append(account_nav.Day(date=day, total_assets=assets, flow=flow, weighted_flow=weighted_flow,
-                                    benchmark=index[day]))
+        days.append(account_nav.Valuation(date=day, total_assets=assets, flow=flow, weighted_flow=weighted_flow))
+    return days
+
+
+def _first_funded(days):
     if not days:
         raise ledger.LedgerError('持仓股票尚无开户日及之后的收盘价，收盘数据发布后再查', 422)
     first_funded = next((i for i, day in enumerate(days) if day.total_assets > 0), None)
     if first_funded is None:
         raise ledger.LedgerError('尚无总资产为正的收盘估值，无法建立净值基期', 422)
+    return first_funded
+
+
+def pool_high_water(conn, account_id: str, *, trading_days: set[date], total_assets: Decimal,
+                    history: CloseHistory) -> Decimal:
+    """Measure the peak on today's funding basis using daily Modified Dietz gains in yuan."""
+    opened_at, opening, events = _book(conn, account_id)
+    stamps = _closing_stamps(opened_at, trading_days)
+    holdings = _closing_positions(stamps, opening, events)
+    day, stamp = stamps[-1]
+    gaps = []
+    days = _valuations(holdings[:-1], opened_at.astimezone(db.SHANGHAI).date(), day - timedelta(days=1),
+                       history.closes, history.suspended, gaps)
+    if gaps:
+        raise ledger.LedgerError('；'.join(gaps), 503)
+    # Exclude transfers booked after the final close from its gain.
+    later_flow = sum((_flow(event) for event in events if event.occurred_at > stamp), Decimal(0))
+    _, _, flow, weighted_flow = holdings[-1]
+    days.append(account_nav.Valuation(date=day, total_assets=total_assets - later_flow,
+                                      flow=flow, weighted_flow=weighted_flow))
+    drawdown = Decimal(0)
+    for previous, point in pairwise(days[_first_funded(days):]):
+        drawdown = max(Decimal(0), drawdown - point.gain_since(previous))
+    return total_assets + drawdown.quantize(Decimal('0.01'))
+
+
+def daily(conn, principal, account_id: str, *, today: date,
+          fetch_index: Callable[[date, date], Closes], fetch_closes: Callable[[str, date, date], Closes],
+          fetch_trading_days: Callable[[date, date], set[date]],
+          fetch_suspended: Callable[[str, date, date], set[date]],
+          start: date | None = None, end: date | None = None) -> dict:
+    """Return the NAV series from the opening close and the standard comparison periods."""
+    with db.transaction(conn, immediate=False):
+        ledger.authorize(conn, principal)
+        opened_at, opening, events = _book(conn, account_id)
+    first_day = opened_at.astimezone(db.SHANGHAI).date()
+    trading_days = fetch_trading_days(first_day, today) if first_day <= today else set()
+    stamps = _closing_stamps(opened_at, trading_days)
+    index = fetch_index(stamps[0][0], today)
+    gaps = []
+    missing_index = next((day for day, _ in stamps if day not in index), None)
+    if missing_index is not None:
+        message = f'{BENCHMARK} 的 {missing_index} 收盘值缺失'
+        stamps = [(day, stamp) for day, stamp in stamps if day < missing_index]
+        if not stamps:
+            raise ledger.LedgerError(f'{message}，尚无法计算净值', 422)
+        gaps.append(f'{message}，净值最晚截至此前一个交易日')
+
+    holdings = _closing_positions(stamps, opening, events)
+    values = _valuations(holdings, first_day, today, fetch_closes, fetch_suspended, gaps)
+    days = [account_nav.Day(**point.model_dump(), benchmark=index[point.date]) for point in values]
+    first_funded = _first_funded(days)
     label_since_start = '开户以来'
     if first_funded:
         days = days[first_funded:]
