@@ -112,21 +112,6 @@ def test_install_copies_dependencies_before_entries(tmp_path, monkeypatch):
     installer.copy_scripts(tmp_path / "installed")
 
 
-def test_rollback_runbook_lists_all_unconfirmed_runs(policy_setup):
-    _, conn, principals, *_ = policy_setup
-    for day, status in enumerate(("running", "ready", "failed", "acked", "expired"), 1):
-        slot = f"2026-11-{day:02}"
-        conn.execute("INSERT INTO scheduled_runs(principal_key_id,job,slot,status,created_at) "
-                     "VALUES (?, 'advisor_scan', ?, ?, ?)", (principals["assistant"].key_id, slot, status, slot))
-
-    runbook = (SOURCE / "README.md").read_text().split("## 定时任务状态段 3 回退", 1)[1]
-    sql = runbook.split("```sql\n", 1)[1].split("```", 1)[0]
-    rows = conn.execute(sql, {'grant_id': principals['assistant'].key_id}).fetchall()
-    assert rows[0].keys() == ["id", "job", "slot", "status", "scan_id"]
-    assert {row["status"] for row in rows} == {"running", "ready", "failed"}
-    assert '9e77a07' in runbook and 'install.py --apply' in runbook
-
-
 def test_install_lifecycle(installer_repo, tmp_path):
     repo, _ = installer_repo
     target = tmp_path / "target"

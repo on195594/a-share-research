@@ -8,6 +8,7 @@ Hermes 以 `no_agent` 模式运行下列脚本，时间均为上海时间。入�
 | 持仓日报 | `7ab0ded3121c` | `a-stock-daily-brief.sh` | 周一至周五 15:37 |
 | 账本月度对比 | `93c4f5a4d0fc` | `a-stock-benchmark-monthly.sh` | 每月 1 日 09:02 |
 | 披露扫描 | `fbb0cbf6ee60` | `a-share-advisor.sh` | 周一至周五 16:37 |
+| 收盘资金决定 | `a4330a913b63` | `a-share-capital-decide.sh` | 周一至周五 16:47（本地静默受理，无正文投递） |
 | 顾问周报 | `7845e96f4184` | `a-share-advisor-weekly.sh` | 周日 18:07 |
 | 月批发起 | `3d8b860808e4` | `a-share-monthly-submit.sh` | 每月 1 日 20:00 |
 | 月批状态 | `112633a18054` | `a-share-monthly-status.sh` | 每月 1–3 日每小时 :30 |
@@ -32,13 +33,6 @@ python3 ops/hermes/install.py --check
 
 `--apply` 检查任务锁和旧版待查记录，空闲时复制脚本。`--check` 比较内容与可执行位。两者都可用 `--target <目录>` 指定安装位置。应用镜像发布与宿主脚本安装分别执行。
 
-启用收盘资金决定前，先发布服务端、登记并激活含资金裁决参数的政策，再按上述步骤安装脚本。在宿主创建一次定时任务，上海时间每个工作日 16:47 触发。
-
-```sh
-hermes cron create '47 16 * * 1-5' --timezone Asia/Shanghai --no-agent --catch-up off \
-  --name '收盘资金决定' --script cron/a-share-capital-decide.sh
-```
-
 ## 定时运行与确认
 
 定时脚本按上海时间计算时段，以原 assistant 凭据调用 [`schedule_run`](../../a_share_research/tools/README.md#定时运行与确认) 受理或查回本时段（时段格式见工具手册），服务端按 `(principal_key_id, job, slot)` 保存运行行与最终正文；评估记录可按 `evaluation_id` 查当时政策与采集证据。
@@ -59,18 +53,6 @@ hermes cron create '47 16 * * 1-5' --timezone Asia/Shanghai --no-agent --catch-u
 本轮输出业务正文后遇到错误，脚本在正文末尾追加失败说明，以 0 退出，让 Hermes 发送全文；尚未输出业务正文就失败时以 1 退出，由 Hermes 发送失败摘要。运行行保存 `error_code` 和脱敏 `error`；`acked` 表示脚本已处理回执，最终投递查 Hermes 执行记录。
 
 `ashare` 退出码处理见[客户端手册](../clients/README.md#cli-与本机-cron)。退出码 21、22、本地调用超时或被信号中断时，脚本每 20 秒按原时段或运行编号查回，每个请求重试窗口最多 240 秒。顾问整轮限 540 秒，其余定时运行限 270 秒。单次 CLI 调用最多 40 秒，调用、重试和轮询共用本轮剩余时间（止损还按当前五分钟时段裁剪预算并留出释放锁时间）。宿主配置 `cron.script_timeout_seconds=600`，排查提前超时时核对 `HERMES_CRON_SCRIPT_TIMEOUT`。
-
-## 定时任务状态段 3 回退
-
-若需回退，先暂停受影响的 Hermes 任务，等本轮退出。在 v26 账本的只读连接上将 `:grant_id` 绑定为正在使用的 Hermes grant 编号，查回所有未确认运行，包括尚未写入 `scan_id` 的扫描。
-
-```sql
-SELECT id,job,slot,status,scan_id FROM scheduled_runs
-WHERE principal_key_id=:grant_id AND status NOT IN ('acked','expired')
-ORDER BY job,slot;
-```
-
-用段 3 客户端和原凭据查回、输出并确认待交付正文，再次查询核实交接。回退越过段 3 时，先按仓库部署流程恢复含旧工具的段 3 前镜像，确认服务可用，再在 `9e77a07` 的干净检出中运行上面的 `install.py --apply` 和 `--check`，最后恢复 Hermes 调度。若当前镜像已具备旧工具，可直接装回这版脚本。该版本沿用 v26 账本，月批恢复宿主收据，已由段 3 确认的月批事件可能再次提示。v26 之前已无可用的发布前备份，不再回退到 v25。[部署回退入口](../../README.md#回退) · [当前部署](../../docs/implementation-plan.md#当前部署)
 
 ## 记分执行预算
 

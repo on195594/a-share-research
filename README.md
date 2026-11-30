@@ -6,7 +6,7 @@
 
 | 路径 | 职责 |
 |---|---|
-| `a_share_research/` | 网页与鉴权（`web.py`、`web_*.py`、`oauth*.py`、`api_keys.py`）、业务受理与账本基础（`service.py`、`reading.py`、`overview.py`、`db.py`、`gate.py`）、研究与复核（`research.py`、`research_mcp.py`、`research_tools.py`、`runner_process.py`、`drafts.py`、`checking.py`、`reviewing.py`、`prompts/`）、初筛与验证（`screening.py`、`batches.py`、`backtest.py`、`validation.py`）、扫描与运维（`scans.py`、`worker.py`、`deploy.py`、`backup.py`、`integrity.py`）。 |
+| `a_share_research/` | 网页与鉴权（`web.py`、`web_*.py`、`oauth*.py`、`api_keys.py`）、业务受理与账本基础（`service.py`、`reading.py`、`overview.py`、`db.py`、`gate.py`）、资金决定与模拟（`capital_*.py`）、研究与复核（`research.py`、`research_mcp.py`、`research_tools.py`、`runner_process.py`、`drafts.py`、`checking.py`、`reviewing.py`、`prompts/`）、初筛与验证（`screening.py`、`batches.py`、`backtest.py`、`validation.py`）、扫描与运维（`scans.py`、`worker.py`、`deploy.py`、`backup.py`、`integrity.py`）。 |
 | `a_share_research/core/`、`account/`、`policy/`、`tools/` | 依赖方向 `policy → account → core`：数据提供方与确定性计算、账户账本与对账、版本化政策、受控工具与远程 MCP。见 [Provider 手册](a_share_research/core/PROVIDERS.md)和[工具手册](a_share_research/tools/README.md)。 |
 | `agent-runner/` | worker 的 Node 24 TypeScript 子进程，通过宿主 pi 执行研究、复核、修补及资金决定。 |
 | `skill/`、`scripts/` | 统一外部 Agent Skill（`skill/a-share/SKILL.md`）、本机标准库 MCP 客户端（`scripts/ashare.py`）与同材料稳定性脚本（`scripts/stability.py`）。 |
@@ -178,8 +178,6 @@ uv run python -m a_share_research.deploy "$release_code" "<新的私有计划目
 完整就绪后，工具保留最近三份发布备份及配套证据包，镜像保留当前与两级回退。发布暂停期间，Hermes 保留待查请求，错过的定时任务不会自动补发。
 
 ### 回退
-
-首次从宿主挂载切换为镜像内方法卡时，发布须加 `--allow-config`。回退到已内置方法卡的镜像无需切换目录。旧镜像本身不含方法卡：回退契约 14/15 时，先用 `git worktree add --detach <新目录> <目标提交>` 取出该提交的目录，再给发布命令设置 `COMPOSE_FILE=compose.yaml:ops/compose.legacy-cards.yaml` 和 `METHOD_CARDS_SOURCE=<新目录的绝对路径>/method-cards`，追加 `--allow-config`。保持该目录不变，直到旧服务退出。契约 13 使用原 Wiki 目录作为 `METHOD_CARDS_SOURCE`。重新发布内置卡版本时不设这两个变量，并加 `--allow-config` 移除旧挂载。
 
 用上一个提交的镜像重新发布，将其提交号作为发布命令的第一个参数。发布带库迁移时，先停服并恢复发布前备份，再重新发布，补回备份之后的新增写入。若回退前 tools 已暂停，发布保留该暂停；确认政策门禁通过后，用 tools 的 `resume` 恢复受理。
 

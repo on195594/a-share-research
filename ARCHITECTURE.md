@@ -1,10 +1,8 @@
 # 系统架构
 
-Web、tools 和 worker 共用一个 SQLite 账本。worker 负责材料与发布，按任务启动 `agent-runner` 执行模型调用；Web 账户表单写入与监控评估经 `tools` 落账，研究申请、反馈和价格任务可由 Web 或 `tools` 经共享 `service` 受理。产品目标见 [PRODUCT.md](PRODUCT.md)，研究规范见[研究与主动跟踪规范](docs/research.md)，开发授权见 [AGENTS.md](AGENTS.md#授权)。
+Web、tools 和 worker 共用一个 SQLite 账本。worker 负责材料与发布，按任务启动 `agent-runner` 执行模型调用；Web 账户表单写入与监控评估经 `tools` 落账，研究申请、反馈和价格任务可由 Web 或 `tools` 经共享 `service` 受理。产品目标见 [PRODUCT.md](PRODUCT.md)，研究规范见[研究与主动跟踪规范](docs/research.md)，开发授权见 [AGENTS.md](AGENTS.md#授权)。架构收敛目标见[架构减负与调度解耦](#架构减负与调度解耦)。
 
 ## 资金决定回路
-
-目标设计，建设进度见[实施计划](docs/implementation-plan.md#资金决定回路)。
 
 1. 收盘行情、披露和成交凭证进入现有账本与证据库。宿主按同一时点冻结持仓（含可卖股数）、现金、板块权限与可用证据，以当时收盘价重估持仓，加现金得到风险预算分母。
 2. AI 拥有投资判断权。资金决定步只读脱敏账户快照，比较维持现状与替代用途。建议冻结后，宿主按建议中的补证请求将公司与宿主预设的公开问题排入盲深研队列，正式报告的研究卡供后续资金决定读取。模型无权更改风险预算、改写历史或给自己增加本金。
@@ -24,6 +22,8 @@ Web、tools 和 worker 共用一个 SQLite 账本。worker 负责材料与发布
 | 模块 | 职责与状态 |
 |---|---|
 | `core/`、`market.py`、`sources.py` | 数据提供方、公告与卖方覆盖采集、来源与时点、行情接入和确定性计算。 |
+| `capital_*.py` | 冻结同刻账户与行情快照，组装候选与研究卡材料，驱动 `capital_decide` 裁决循环，追加资金变动建议账本并推进双路径模拟与来源归因。 |
+| `screening*.py`、`batches.py`、`backtest.py`、`validation.py`、`hypotheses.py`、`forecasts.py`、`stance.py`、`agenda.py`、`zones.py` | 确定性双组初筛、机械月批入场跟踪、历史回测与前瞻判断记分。 |
 | `research.py`、`research_mcp.py`、`research_tools.py`、`runner_process.py`、`prompts.py` | 冻结研究身份与材料，执行取证和计算，启动 runner 子进程，用 `prompts/` 模板渲染全部提示词并裁决复核、修补或结束，持久化工具轨迹与模型调用，判定终稿能否发布。 |
 | `drafts.py`、`checking.py`、`reviewing.py` | 按原稿索引原子合并补丁，核对事实与计算，绑定材料、稿件、历次问题及决议。 |
 | `agent-runner/` | 按角色和阶段调度模型、切换工具、判定停止和执行调用上限；不持有阶段提示词模板（仅在格式或补丁无效、未提交工具时发送单句工具纠正提示），对话只在子进程内存中保存。 |
@@ -36,9 +36,30 @@ Web、tools 和 worker 共用一个 SQLite 账本。worker 负责材料与发布
 
 ## 进程、双入口与鉴权
 
+现行生产运行拓扑如下；向“单镜像多进程（合一 `web` 应用进程 + `fast`/`slow` 双 `worker` 进程）+ 内部单层授信”的收敛方案见[架构减负与调度解耦](#架构减负与调度解耦)。
+
 - **web**：提供 HTML 页面、GitHub 所有者会话（8 小时到期；可在 `/connections` 启用“记住此设备 30 天”恢复登录，设备截止日固定不顺延，过期会话上的表单写请求须先刷新重提，退出撤销当前设备及派生会话）、OAuth 发现与 PKCE S256 授权管理。账户表单校验会话、同源与 CSRF 后，以专属 `web-owner-proxy` grant 经内网调用 tools 的 `/mcp`；页面读取共用只读视图。
 - **tools**：接收 nginx `location = /mcp` 转发的 Streamable HTTP MCP 请求，按公网地址校验 Host、Origin（若提供）与非 owner PAT 或绑定本资源的 OAuth access token（`owner` 凭据仅限本机策略工具）。成功回执同时返回文本和结构化数据，参数错误给出字段路径。写入与采集共享 2 个并发名额；读取只登记在途。发布暂停标记（`DATA_DIR/.tools-paused`）跨重启保留，暂停时拒收新请求并等待在途结束。
-- **worker**：领取任务前调用 runner `--check` 离线解析作者与复核员模型和凭据。每轮优先领取资金决定，其次处理单股任务、扫描；前三者均空闲时推进批次，无批次步骤可执行时才补取 `report_rc`。worker 持有研究行情凭据与宿主 `~/.pi`；tools 行情凭据来自独立 `.env.tools`；web 不持模型与行情凭据。
+- **worker**：启动时调用 runner `--check` 离线解析作者与复核员模型和凭据。每轮优先领取资金决定，其次处理单股任务、扫描；前三者均空闲时推进批次，无批次步骤可执行时才补取 `report_rc`。worker 持有研究行情凭据与宿主 `~/.pi`；tools 行情凭据来自独立 `.env.tools`；web 不持模型与行情凭据。
+
+## 架构减负与调度解耦
+
+目标设计，建设进度见[实施计划](docs/implementation-plan.md#架构减负与调度解耦)。
+
+面向单一所有者与 2 vCPU / 11 GiB 单机，严格区分**模型认知隔离**与**系统权限隔离**：盲深研（仅公司与公开问题）、知仓研究（仅冻结的目标公司持仓，不含账户编号与总资产）与资金决定（脱敏账户快照）的输入边界由服务端纯函数投影强制执行，真钱仅由所有者下单，SQLite WAL 单库跨表原子事务与内容寻址原件备份保持不变；撤除内部多角色拦截、本机跨容器 RPC 代理与暂停控制面，不引入外部消息代理或重前端框架。
+
+1. **单镜像三进程（合一 `web` 应用进程 + `fast`/`slow` 双 `worker` 进程）与单一 `.env`**：
+   - **合一 `web` 应用进程**：沿用容器名 `a-share-research-web` 并同时映射 `127.0.0.1:8620:8620` 与 `127.0.0.1:8621:8620`（保持宿主 cron 与里程碑脚本零改动），在同一端口承载 HTML 页面、OAuth 2.1 授权端点与 `/mcp`（接入 `remote_mcp` lifespan）。`web.py` 的 `guard` 豁免 `/mcp` 同源检查，MCP 资源地址直接取 `PUBLIC_BASE_URL + "/mcp"`（移除 `ASHARE_PUBLIC_MCP_URL`）。保留每个 MCP 请求独立的 `mode=ro`/`rw` SQLite 连接与 `Gate` 2 个写入/采集并发名额限制；账户凭证经 Multipart 流式校验落盘，入账与净值计算直接调用进程内函数，移除独立 `tools` 容器、`tools_client.py`、凭证 Base64 网页中转、`control.sock` 与 `.tools-paused` 暂停控制面。消除本机二次 HTTP 代理超时带来的额外 `unknown` 态（公网至应用层超时仍保留原 `request_id` 幂等重试兜底）；保留 `api_keys` 中 `web-owner-proxy` 记录行作为网页会话进程内审计主体（满足 `account_evidence_uploads.key_id` 与 `capital_decision_tasks.created_by` 外键约束，仅撤销其外部令牌并核对 `service.requester()` 重放兼容）。重启 `web` 不中断 `worker` 在途任务。
+   - **双 `worker` 进程按任务种类固定归属（不引入租约/代次列）**：因 `SIGALRM`/`ITIMER_REAL` 为进程全局信号，采用同镜像双进程（`--lane fast` 与 `--lane slow`，重分配 `compose.yaml` CPU 配额）：`fast` 槽独占收盘资金决定、历史模拟记分与价格参考；`slow` 槽独占单股深研、披露扫描（16:37 扫描含 PDF 下载解析，放入慢槽防堵 16:47 收盘决定）、月批初筛与空闲卖方补取。普通任务领取改为 `UPDATE … WHERE status='queued' RETURNING`（不触碰 `request_id IS NULL` 的 CLI 任务），各进程 `recover()` 仅回收本 lane 归属任务种类；跨进程 PDF/CPU 重作业以 `DATA_DIR` 下 `fcntl.flock` 限为全机 1 槽；不调用模型的任务不因离线模型预检失败而阻断。
+   - **模型运行时**：保留 `agent-runner`（Node 24 + TypeScript）执行工具循环与调用审计，保持宿主 `~/.pi` 挂载以兼容 `auth.json` 令牌刷新协议，支持通过 `PI_RUNTIME` 固定指向宿主具体版本目录（切换前核实旧版本目录留存，版本变更按 D 类验证）。
+2. **保留外部双入口鉴权，代码侧拍平内部角色，政策激活维持本机专属**：
+   - 保留浏览器 GitHub 所有者会话（含设备恢复与同源/CSRF 校验）、面向远程网页客户端（Gemini、Claude.ai 等）的 OAuth 2.1 + PKCE S256 端点，以及面向本机宿主与 `ashare` CLI 的 Bearer PAT，保留独立 `key_id`/`grant_id` 供调用审计、单客户端撤销及 `scheduled_runs` 去重。
+   - 上线前核实生产库无有效 `research` key 后，仅在代码层移除 `research`/`assistant`/`owner` 权限拦截与 `ASHARE_TOOLS_ACCOUNT_SHADOW_ENABLED` 开关；数据库保留 `api_keys.role` 列、`CHECK` 约束与触发器（新建 PAT 默认填 `assistant`），免表重建并保持旧镜像 `/ready` 兼容。
+   - 政策登记与激活**不提供远程 MCP 工具**，保持仅限本机 CLI 与 `deploy.py` 入口，信任宿主本机权限并去除 `owner.json` 令牌校验，激活主体记为 `local:deploy`。
+3. **记分独立容错、快照复核与显式迁移**：
+   - **记分独立推进**：在 `fast` 槽每轮 `tick` 中以独立异常捕获推进 `capital_scoring.advance_all()`，不以当日 `capital_decide` 成功生成建议或模型可用为前提，也不另建重复调度源。
+   - **快照冻结与复核**：`capital_snapshot.freeze()` 在事务外拉取行情后，于第二段短事务内复核 `account_books.version`、政策激活编号与代码集合未变（变化则重取或中止），并在组卡事务中以实际读取的持仓卡 `report_id` 写入 `evidence_refs.report_ids`（不新增低收益的 `close_day` 迁移列）。
+   - **短事务、显式迁移与旧适配评估**：将不可变凭证哈希与内容校验移出 `BEGIN IMMEDIATE` 写事务；数据库连接拆为 `db.open()`（启动校验 `user_version == len(MIGRATIONS)`，不自动迁移）与显式 `db.migrate()`（由发布工具备份后执行，测试夹具与 CLI 显式调用）；`policy/v0/account_store.py` 临时表适配待实测子进程耗时后再决定是否退休。
 
 ## 研究与模型调用
 
