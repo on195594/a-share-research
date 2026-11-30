@@ -10,7 +10,7 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
-from a_share_research import api_keys, capital_decide, capital_recommendations, db, deploy, service
+from a_share_research import api_keys, capital_decide, capital_recommendations, capital_scoring, db, deploy, market, service
 from a_share_research.account import evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Opening
 from a_share_research.policy import registry
@@ -20,6 +20,7 @@ from a_share_research.tools.registry import Context, ToolError, invoke
 from support.policy import scoped_parameters
 
 CLOSE = datetime.fromisoformat('2026-11-27T16:47:00+08:00')
+MONDAY = CLOSE + timedelta(days=3)
 KEEP = dict(decision='keep', holdings={}, changes=[], keep_reason='等待下份订单披露')
 
 
@@ -104,7 +105,7 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
     monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE + timedelta(days=1))
     replay = invoke(replace(ctx, principal=owner), 'capital_decision_request', {})['data']
     assert replay == first | dict(status='done', recommendation_id=1)
-    assert not capital_decide.tick(ctx.connection)
+    assert_idle_fast_path(ctx.connection, monkeypatch)
     record = capital_recommendations.get(ctx.connection, replay['recommendation_id'])
     assert record['proposal'] == proposal and record['ruling']['legs'] == []
     assert record['request_id'] == 'capital:structural-scope:2026-11-27'
@@ -205,25 +206,22 @@ def test_request_before_close_reports_conflict_without_queuing(account, monkeypa
     assert not capital_decide.tick(ctx.connection)
 
 
-def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(account, monkeypatch, caplog):
+@pytest.fixture
+def pending_change(account, monkeypatch):
     import pandas as pd
-    from a_share_research import capital_scoring, market
 
     ctx, _ = account
     conn = ctx.connection
     invoke(ctx, 'capital_decision_request', {})
     scripted(monkeypatch, [buy(100)])
     assert capital_decide.tick(conn)
-    second = CLOSE + timedelta(days=3)
-    monkeypatch.setattr(domain, 'cst_now', lambda: second)
-    monkeypatch.setattr(nav.CloseHistory, 'trading_days',
-                        lambda self, start, end: {d.date() for d in (CLOSE, second) if start <= d.date() <= end})
-    close = None
 
     class Quotes:
+        close = 11
+
         def query(self, api, **params):
             # 600993 is the other frozen Q20 seat that the bought stock is compared with.
-            frames = dict(daily=[dict(ts_code='600991.SH', open=10, high=11, close=close),
+            frames = dict(daily=[dict(ts_code='600991.SH', open=10, high=11, close=self.close),
                                  dict(ts_code='600993.SH', open=20, high=21, close=21)],
                           fund_daily=[dict(ts_code='515800.SH', open=1, high=1, close=1)],
                           stk_limit=[dict(ts_code='600991.SH', up_limit=12, down_limit=8),
@@ -235,7 +233,26 @@ def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(ac
                 return pd.DataFrame(columns=['ts_code', 'suspend_timing'])
             return pd.DataFrame(frames[api])
 
-    monkeypatch.setattr(market, 'client', Quotes)
+    quotes = Quotes()
+    monkeypatch.setattr(market, 'client', lambda: quotes)
+    monkeypatch.setattr(domain, 'cst_now', lambda: MONDAY)
+    monkeypatch.setattr(nav.CloseHistory, 'trading_days',
+                        lambda self, start, end: {d.date() for d in (CLOSE, MONDAY) if start <= d.date() <= end})
+    return ctx, quotes
+
+
+def post_transfer(ctx, version, events, void_ids, cash):
+    sha, = ctx.connection.execute('SELECT opening_evidence FROM account_books').fetchone()
+    posted = ledger.submit(ctx.connection, ctx.principal, 'fictional-asset-book', dict(
+        expected_version=version, evidence_hashes=[sha], events=events, void_event_ids=void_ids,
+        snapshot=dict(positions={}, market_values={}, cash=cash, total_assets=cash)), ctx.database.parent / 'evidence')
+    assert posted['status'] == 'posted'
+
+
+def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(pending_change, monkeypatch, caplog):
+    ctx, quotes = pending_change
+    conn = ctx.connection
+    quotes.close = None
     invoke(ctx, 'capital_decision_request', {})
     scripted(monkeypatch, [KEEP])
     assert capital_decide.tick(conn)
@@ -245,7 +262,7 @@ def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(ac
     assert last == '2026-11-27' and 'close' in error and error in caplog.text
     assert conn.execute('SELECT count(*) FROM capital_simulations').fetchone()[0] == 1
 
-    close = 11
+    quotes.close = 11
     capital_scoring.advance_all(conn, '2026-11-30')
     def result():
         saved, error = conn.execute('SELECT result,error FROM capital_simulations').fetchone()
@@ -261,14 +278,153 @@ def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(ac
     assert conn.total_changes == writes
 
     # An afternoon transfer posted after scoring belongs to that close, after the opening trades.
-    sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
-    posted = ledger.submit(conn, ctx.principal, 'fictional-asset-book', dict(
-        expected_version=0, evidence_hashes=[sha], events=[dict(kind='deposit', cash=123, occurred_at=second.replace(hour=14))],
-        snapshot=dict(positions={}, market_values={}, cash=5123, total_assets=5123)), ctx.database.parent / 'evidence')
-    assert posted['status'] == 'posted'
+    post_transfer(ctx, 0, [dict(kind='deposit', cash=123, occurred_at=MONDAY.replace(hour=14))], [], 5123)
     capital_scoring.advance_all(conn, '2026-11-30')
     updated = result()
     assert updated['trades'] == original['trades']
     assert updated['mark']['difference'] == original['mark']['difference']
     for field in ('adopt_assets', 'hold_assets'):
         assert Decimal(updated['mark'][field]) == Decimal(original['mark'][field]) + 123
+
+
+def assert_idle_fast_path(conn, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail('空闲快路径调用了记分回放或行情')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(market, 'client', unexpected)
+        patch.setattr(nav.CloseHistory, 'trading_days', unexpected)
+        patch.setattr(capital_scoring, 'advance_all', unexpected)
+        for _ in range(3):
+            assert capital_decide.tick(conn) is False
+
+
+def test_idle_scoring_retries_missing_close_after_cooldown(pending_change, monkeypatch):
+    ctx, quotes = pending_change
+    conn = ctx.connection
+    clock = 1000
+    monkeypatch.setattr(capital_scoring, 'monotonic', lambda: clock)
+    quotes.close = None
+    assert capital_decide.tick(conn) is False
+    last, error = conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()
+    assert last == '2026-11-27' and 'close' in error
+    quotes.close = 11
+    clock += 899
+    assert_idle_fast_path(conn, monkeypatch)
+    clock += 1
+    assert capital_decide.tick(conn) is False
+    assert tuple(conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == ('2026-11-30', None)
+    clock += 900
+    assert_idle_fast_path(conn, monkeypatch)
+    capital_scoring.reset_cooldown()
+    assert_idle_fast_path(conn, monkeypatch)
+
+
+def test_failed_score_cooldown_is_per_database(pending_change, monkeypatch, tmp_path):
+    ctx, quotes = pending_change
+    conn = ctx.connection
+    quotes.close = None
+    assert capital_decide.tick(conn) is False
+    assert 'close' in conn.execute('SELECT error FROM capital_simulations').fetchone()[0]
+    quotes.close = 11
+    with closing(db.connect(tmp_path / 'copy.db')) as copy:
+        conn.backup(copy)
+        assert capital_decide.tick(copy) is False
+        assert tuple(copy.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == ('2026-11-30', None)
+    with closing(db.connect(ctx.database)) as reopened:
+        assert_idle_fast_path(reopened, monkeypatch)
+        assert 'close' in reopened.execute('SELECT error FROM capital_simulations').fetchone()[0]
+
+
+def test_runner_failure_still_forces_prior_score_through_close(pending_change, monkeypatch):
+    ctx, quotes = pending_change
+    conn = ctx.connection
+    quotes.close = None
+    assert capital_decide.tick(conn) is False
+    assert 'close' in conn.execute('SELECT error FROM capital_simulations').fetchone()[0]
+
+    def fail(session):
+        raise RuntimeError('模型不可用')
+
+    quotes.close = 11
+    monkeypatch.setattr(capital_decide.runner_process, 'run_capital', fail)
+    task = invoke(ctx, 'capital_decision_request', {})['data']
+    assert capital_decide.tick(conn) is True
+    assert tuple(conn.execute('SELECT status,error FROM capital_decision_tasks WHERE id=?',
+                              (task['task_id'],)).fetchone()) == ('failed', '模型不可用')
+    assert tuple(conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == ('2026-11-30', None)
+
+
+@pytest.mark.parametrize('days_after_friday', [2, 3], ids=['sunday', 'monday'])
+def test_idle_scoring_cutoff_uses_yesterday_then_today(pending_change, monkeypatch, days_after_friday):
+    ctx, quotes = pending_change
+    conn = ctx.connection
+    now = (CLOSE + timedelta(days=days_after_friday)).replace(hour=15, minute=30)
+    monkeypatch.setattr(domain, 'cst_now', lambda: now)
+    ends = []
+
+    def trading_days(self, start, end):
+        ends.append(end)
+        return {MONDAY.date()} if start <= MONDAY.date() <= end else set()
+
+    monkeypatch.setattr(nav.CloseHistory, 'trading_days', trading_days)
+    quotes.close = None
+    assert capital_decide.tick(conn) is False
+    yesterday = now.date() - timedelta(days=1)
+    assert ends == [yesterday]
+    assert tuple(conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == ('2026-11-27', None)
+    now = now.replace(hour=16, minute=34, second=59)
+    assert_idle_fast_path(conn, monkeypatch)
+
+    quotes.close = 11
+    now = now.replace(minute=35, second=0)
+    assert capital_decide.tick(conn) is False
+    assert ends == [yesterday, now.date()]
+    expected = '2026-11-30' if now.date() == MONDAY.date() else '2026-11-27'
+    assert tuple(conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == (expected, None)
+    assert_idle_fast_path(conn, monkeypatch)
+
+
+@pytest.mark.parametrize('restart', [False, True], ids=['in-cooldown', 'cold-start'])
+def test_idle_scoring_replays_backdated_and_voided_transfer(pending_change, monkeypatch, restart):
+    ctx, _ = pending_change
+    conn = ctx.connection
+
+    def score():
+        if restart:
+            capital_scoring.reset_cooldown()
+        assert capital_decide.tick(conn) is False
+        state, error = conn.execute('SELECT state,error FROM capital_simulations').fetchone()
+        assert error is None
+        return json.loads(state)
+
+    original = score()
+    assert original['result']['mark']['date'] == '2026-11-30'
+    post_transfer(ctx, 0, [dict(kind='deposit', cash=123, occurred_at=MONDAY.replace(hour=14))], [], 5123)
+    event_id, = conn.execute('SELECT id FROM account_journal').fetchone()
+    updated = score()
+    assert updated['transfer_ids'] == [event_id]
+    for field in ('adopt_assets', 'hold_assets'):
+        assert Decimal(updated['result']['mark'][field]) == Decimal(original['result']['mark'][field]) + 123
+    assert_idle_fast_path(conn, monkeypatch)
+    post_transfer(ctx, 1, [], [event_id], 5000)
+    assert score() == original
+
+
+def test_scoring_failure_preserves_decision_and_idle_return(account, monkeypatch, caplog):
+    ctx, _ = account
+    conn = ctx.connection
+    attempts = []
+
+    def fail(conn, *, close_day=None, force=False):
+        attempts.append((close_day, force))
+        raise RuntimeError('记分失败')
+
+    monkeypatch.setattr(capital_scoring, 'tick', fail)
+    invoke(ctx, 'capital_decision_request', {})
+    scripted(monkeypatch, [KEEP])
+    assert capital_decide.tick(conn) is True
+    assert capital_decide.tick(conn) is False
+    assert attempts == [('2026-11-27', True), (None, False)]
+    assert tuple(conn.execute('SELECT status,error FROM capital_decision_tasks').fetchone()) == ('done', None)
+    assert caplog.text.count('Capital scoring tick failed') == 2

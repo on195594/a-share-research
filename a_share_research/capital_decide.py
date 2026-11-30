@@ -123,18 +123,27 @@ def tick(conn) -> bool:
         SELECT id FROM capital_decision_tasks WHERE status='queued' ORDER BY id LIMIT 1)
         RETURNING id,request_id,created_by""").fetchone()
     if task is None:
+        try:
+            capital_scoring.tick(conn, force=False)
+        except Exception:
+            log.exception('Capital scoring tick failed')
         return False
+    resolved_close_day = task['request_id'][-10:]
     try:
         snapshot, parameters, material = capital_material.prepare(conn)
-        if task['request_id'] != service.capital_request_id(snapshot.account_scope, material['close_day']):
+        resolved_close_day = material['close_day']
+        if task['request_id'] != service.capital_request_id(snapshot.account_scope, resolved_close_day):
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
         session = CapitalSession(conn, task, snapshot, parameters, material)
         runner_process.run_capital(session)
         if not session.finished:
             raise ValueError(session.problem)
-        capital_scoring.advance_all(conn, material['close_day'])
     except Exception as exc:
         log.exception('Capital decision %s failed', task['id'])
         conn.execute("UPDATE capital_decision_tasks SET status='failed',error=? WHERE id=? AND status='running'",
                      (market.redact_error(exc), task['id']))
+    try:
+        capital_scoring.tick(conn, close_day=resolved_close_day, force=True)
+    except Exception:
+        log.exception('Capital scoring tick failed')
     return True

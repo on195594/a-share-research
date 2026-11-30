@@ -65,24 +65,49 @@ def decision_parameters(conn: sqlite3.Connection, snapshot: Snapshot) -> dict:
     return parameters
 
 
-def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -> FrozenSnapshot:
-    """Read one ledger revision and one closing quote batch; only the host calls this function."""
-    with db.transaction(conn, immediate=False):
-        account_id = account_view.bound_account_id(conn)
-        now = domain.cst_now()
-        scope, = conn.execute("SELECT json_extract(watermark,'$.account_scope') FROM account_source WHERE id=1").fetchone()
-        activation = registry._current(conn)
-        if activation is None:
-            raise registry.PolicyError('资金快照需要当前生效政策')
-        parameters = registry._version(conn, activation['identity'])['parameters']
-        capture._current_policy(parameters, now)
-        if 'account_scope' not in parameters or parameters['account_scope'] != scope:
-            raise registry.PolicyError('生效政策与绑定账本的资金范围不一致')
+def _account_scope(conn):
+    scope, = conn.execute("SELECT json_extract(watermark,'$.account_scope') FROM account_source WHERE id=1").fetchone()
+    return scope
 
-        opened, projection = conn.execute('SELECT opened_at,projection FROM account_books WHERE account_id=?',
-                                          (account_id,)).fetchone()
-        book = Projection.model_validate_json(projection)
-        policy_book = account_store.project(conn, account_id)
+
+def _still_current(conn, account_id, scope, activation_id, version, held_codes):
+    try:
+        bound_id = account_view.bound_account_id(conn)
+    except registry.PolicyError:
+        return False
+    if bound_id != account_id or _account_scope(conn) != scope:
+        return False
+    current = registry._current(conn)
+    if current is None or current['id'] != activation_id:
+        return False
+    current_version, projection = conn.execute('SELECT version,projection FROM account_books WHERE account_id=?',
+                                               (account_id,)).fetchone()
+    return current_version == version and Projection.model_validate_json(projection).positions.keys() == held_codes
+
+
+def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -> FrozenSnapshot:
+    """Price a ledger revision outside the read transactions, then verify it before returning."""
+    for attempt in range(2):
+        with db.transaction(conn, immediate=False):
+            account_id = account_view.bound_account_id(conn)
+            now = domain.cst_now()
+            scope = _account_scope(conn)
+            activation = registry._current(conn)
+            if activation is None:
+                raise registry.PolicyError('资金快照需要当前生效政策')
+            parameters = registry._version(conn, activation['identity'])['parameters']
+            capture._current_policy(parameters, now)
+            if parameters.get('account_scope') != scope:
+                raise registry.PolicyError('生效政策与绑定账本的资金范围不一致')
+
+            opened, version, projection = conn.execute('SELECT opened_at,version,projection FROM account_books '
+                                                       'WHERE account_id=?', (account_id,)).fetchone()
+            book = Projection.model_validate_json(projection)
+            policy_book = account_store.project(conn, account_id)
+            book_snapshot = nav._book(conn, account_id)
+            held_codes = set(book.positions)
+            codes = sorted(held_codes | set(candidate_codes))
+
         events = defaultdict(list)
         for event in policy_book['holding_events']:
             events[event['holding_id']].append(event)
@@ -91,7 +116,6 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         days = trading_days(opened, now, history)
         close_day = max(days)
         close_time = now if close_day == now.date() else datetime.combine(close_day, time.max, db.SHANGHAI)
-        codes = sorted(book.positions.keys() | set(candidate_codes))
         quotes, _ = commands_holdings.fetch_monitor_price_quotes(codes)
         holdings = {}
         holding_names = {}
@@ -121,9 +145,16 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             if quote is not None and not quote.suspended and capture.holding_quote(code, quote, close_time):
                 candidates[code] = Decimal(str(quote.price))
         assets = book.cash + sum(h.shares * h.close for h in holdings.values())
-        high = nav.pool_high_water(conn, account_id, trading_days=days, total_assets=assets, history=history)
-        reports = [row[0] for code in sorted(holdings) for row in conn.execute(service.LATEST_FORMAL_REPORT_ID, (code,))]
-        monitor = overview._saved_monitor(conn)
+        high = nav.pool_high_water(*book_snapshot, trading_days=days, total_assets=assets, history=history)
+
+        with db.transaction(conn, immediate=False):
+            if not _still_current(conn, account_id, scope, activation['id'], version, held_codes):
+                if attempt == 0:
+                    continue
+                raise ValueError('冻结资金快照期间账户账本、持仓或生效政策发生变化，已中止')
+            reports = [row[0] for code in sorted(holdings)
+                       for row in conn.execute(service.LATEST_FORMAL_REPORT_ID, (code,))]
+            monitor = overview._saved_monitor(conn)
         refs = dict(report_ids=reports, monitor_evaluation_ids=[monitor['id']] if monitor is not None else [])
         return FrozenSnapshot(close_day=close_day, holding_names=holding_names, as_of=now, account_scope=scope, cash=book.cash,
                               total_assets=assets, holdings=holdings, candidate_closes=candidates,

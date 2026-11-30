@@ -190,10 +190,9 @@ def _first_funded(days):
     return first_funded
 
 
-def pool_high_water(conn, account_id: str, *, trading_days: set[date], total_assets: Decimal,
-                    history: CloseHistory) -> Decimal:
+def pool_high_water(opened_at: datetime, opening: Opening, events: list[Event], *,
+                    trading_days: set[date], total_assets: Decimal, history: CloseHistory) -> Decimal:
     """Measure the peak on today's funding basis using daily Modified Dietz gains in yuan."""
-    opened_at, opening, events = _book(conn, account_id)
     stamps = _closing_stamps(opened_at, trading_days)
     holdings = _closing_positions(stamps, opening, events)
     day, stamp = stamps[-1]

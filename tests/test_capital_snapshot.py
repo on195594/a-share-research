@@ -133,6 +133,110 @@ def test_missing_suspended_close_prevents_freeze(account, monkeypatch):
         capital_snapshot.freeze(account[0])
 
 
+def test_market_reads_outside_transactions(account, monkeypatch):
+    conn, _ = account
+    called = set()
+
+    def check(target, name):
+        original = getattr(target, name)
+
+        def checked(*args):
+            assert not conn.in_transaction
+            called.add(name)
+            return original(*args)
+
+        monkeypatch.setattr(target, name, checked)
+
+    check(nav.CloseHistory, 'trading_days')
+    check(commands_holdings, 'fetch_monitor_price_quotes')
+    check(capture, 'last_close')
+    check(nav.CloseHistory, 'closes')
+    capital_snapshot.freeze(conn)
+    assert called == {'trading_days', 'fetch_monitor_price_quotes', 'last_close', 'closes'}
+
+
+def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatch):
+    conn, _ = account
+    fetch = commands_holdings.fetch_monitor_price_quotes
+    batches = []
+    with closing(db.connect(tmp_path / 'app.db')) as writer:
+        assistant = api_keys.authenticate(writer, api_keys.create(writer, 'concurrent ledger', role='assistant'))
+        profile, = writer.execute('SELECT profile_identity FROM policy_v0_account_openings').fetchone()
+        directory = tmp_path / 'evidence'
+        sha = evidence.store(directory, b'fictional purchase and closing balance')
+        batch = ledger.Batch(expected_version=1, evidence_hashes=[sha],
+            events=[Event(kind='buy', code='600995', shares=100, price=7, fees=2,
+                          occurred_at='2026-12-01T14:00:00+08:00')],
+            position_entries={'0': dict(framework='A通用', policy_identity=profile)},
+            snapshot=Snapshot(positions={'600991': 300, '600992': 100, '600993': 100, '600994': 100, '600995': 100},
+                              market_values={'600991': 3000, '600992': 1100, '600993': 850, '600994': 600, '600995': 700},
+                              cash=15673, total_assets=21923))
+
+        def fetch_and_buy(codes):
+            batches.append(codes)
+            if len(batches) == 1:
+                receipt = ledger.submit(writer, assistant, 'fixture', batch, directory)
+                assert (receipt['status'], receipt['version']) == ('posted', 2)
+            return fetch(codes)
+
+        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', fetch_and_buy)
+        frozen = capital_snapshot.freeze(conn)
+
+    before = ['600991', '600992', '600993', '600994']
+    assert batches == [before, before + ['600995']]
+    assert (frozen.holdings['600995'].shares, frozen.cash, frozen.total_assets) == (100, 15673, 21923)
+
+
+@pytest.mark.parametrize('switches', [1, 2])
+def test_policy_switch_during_quotes(account, tmp_path, monkeypatch, switches):
+    conn, owner = account
+    parameters = PARAMETERS | dict(slippage_bps=20)
+    original_fetch = commands_holdings.fetch_monitor_price_quotes
+    calls = 0
+    with closing(db.connect(tmp_path / 'app.db')) as writer:
+        new_policy = registry.register(writer, owner, parameters)
+        old_policy = registry._current(writer)
+
+        def fetch_and_switch(codes):
+            nonlocal calls
+            calls += 1
+            if calls <= switches:
+                policy = new_policy if calls == 1 else old_policy
+                registry.activate(writer, owner, policy['identity'], expected_id=calls,
+                                  request_id=f'switch-{calls}', reason='fixture')
+            return original_fetch(codes)
+
+        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', fetch_and_switch)
+        if switches == 1:
+            frozen = capital_snapshot.freeze(conn)
+            assert (frozen.activation_id, frozen.identity) == (2, new_policy['identity'])
+            assert capital_snapshot.decision_parameters(conn, frozen) == parameters
+        else:
+            with pytest.raises(ValueError, match='生效政策发生变化，已中止'):
+                capital_snapshot.freeze(conn)
+    assert calls == 2
+
+
+def test_prepare_uses_report_published_after_freeze(account, tmp_path, monkeypatch):
+    conn, _ = account
+    freeze = capital_snapshot.freeze
+    with closing(db.connect(tmp_path / 'app.db')) as writer:
+        def freeze_then_publish(conn, *, candidate_codes):
+            frozen = freeze(conn, candidate_codes=candidate_codes)
+            assert frozen.evidence_refs['report_ids'] == [2, 4]
+            with db.transaction(writer):
+                run = db.create_run(writer, '600991', status='done')
+                db.save_report(writer, run, '600991', '持仓公司', '2026Q3', True, '值得继续研究',
+                               dict(summary='新报告核实回款改善'))
+            return frozen
+
+        monkeypatch.setattr(capital_snapshot, 'freeze', freeze_then_publish)
+        snapshot, _, material = capital_material.prepare(conn)
+
+    assert snapshot.evidence_refs['report_ids'] == [5, 4]
+    assert material['holding_cards']['600991']['summary'] == '新报告核实回款改善'
+
+
 def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields(account, monkeypatch):
     conn, _ = account
     # Freeze on a non-session day to distinguish the last close from the preparation date.

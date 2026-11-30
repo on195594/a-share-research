@@ -77,7 +77,9 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
         close_day = snapshot.close_day.isoformat()
         history.closes.update({code: dict(last_close=float(close), last_close_date=close_day)
                                for code, close in snapshot.candidate_closes.items()})
-        held = {c: _summary(scans.card_or_none(conn, c, history=history)) for c in snapshot.holdings}
+        held_cards = {c: scans.card_or_none(conn, c, history=history) for c in sorted(snapshot.holdings)}
+        held = {c: _summary(card) for c, card in held_cards.items()}
+        holding_report_ids = [card['report_id'] for card in held_cards.values() if card is not None]
         candidates, report_ids = [], []
         for code in codes:
             if code in held or not boards.advisable(code, parameters.get('untradable_boards')):
@@ -96,8 +98,8 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
                 report_ids.append(card['report_id'])
         selected = {c['code'] for c in candidates}
         snapshot = replace(snapshot, candidate_closes={c: v for c, v in snapshot.candidate_closes.items() if c in selected},
-                           evidence_refs=snapshot.evidence_refs | dict(candidate_report_ids=report_ids,
-                                                                        screening_batch_ids=batch_ids))
+                           evidence_refs=snapshot.evidence_refs | dict(report_ids=holding_report_ids,
+                               candidate_report_ids=report_ids, screening_batch_ids=batch_ids))
         public = capital_recommendations._SNAPSHOT.dump_python(snapshot, mode='json', include={
             'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'trial_principal',
             'pool_high_water', 'pool_drawdown'})
