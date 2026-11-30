@@ -150,6 +150,25 @@ def method_catalog(conn, *, before=None) -> list[dict]:
     return found
 
 
+def _frontmatter(block: str) -> dict[str, str]:
+    """Parse top-level YAML-like key/value pairs, merging indented continuation/list lines."""
+    meta: dict[str, str] = {}
+    key: str | None = None
+    for line in block.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line[:1].isspace():
+            if key is not None:
+                meta[key] = f"{meta[key]}\n{line.strip()}".strip()
+        elif ":" in line:
+            raw_key, value = line.split(":", 1)
+            key = raw_key.strip()
+            meta[key] = value.strip()
+        else:
+            key = None
+    return meta
+
+
 def method_cards(root) -> list[dict]:
     """Load reviewed wiki method cards as catalog entries: analysis guidance, never company evidence.
 
@@ -160,11 +179,11 @@ def method_cards(root) -> list[dict]:
     for path in sorted(Path(root).glob("*.md")):
         raw = path.read_text(encoding="utf-8")
         page = re.fullmatch(r"---\n(.*?)\n---\n(.*)", raw, re.S)
-        meta = dict(line.split(": ", 1) for line in page[1].splitlines() if ": " in line) if page else {}
+        meta = _frontmatter(page[1]) if page else {}
         if meta.get("status") != "stable" or not meta.get("title"):
             log.warning("方法卡未载入（需 frontmatter 含 title 且 status: stable）：%s", path.name)
             continue
-        cards.append({"card": path.stem, "title": meta["title"], "verified_at": meta.get("verified_at"),
+        cards.append({"card": path.stem, "title": meta["title"], "verified_at": meta.get("verified_at") or None,
                       "source_urls": re.findall(r"https?://[^\s,\]]+", meta.get("sources", "")),
                       "sha256": hashlib.sha256(raw.encode()).hexdigest(), "method": {"text": page[2].strip()}})
     if not cards:

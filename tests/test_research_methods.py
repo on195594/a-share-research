@@ -170,3 +170,23 @@ def test_retrieved_methods_page_label_is_not_adoption():
                   comparison={"old": None}, retry={"label": "重试原研究问题", "note": ""})
     assert "检索到的方法" in html and cards[0]["title"] in html
     assert cards[0]["source_urls"][0] in html
+
+
+def test_release_method_cards_parse_multiline_sources_via_mcp(tmp_path, monkeypatch):
+    root_cards = Path(__file__).resolve().parents[1] / "method-cards"
+    cards = method_cards(root_cards)
+    assert len(cards) == 6 and all(card["source_urls"] for card in cards)
+    solvency = next(card for card in cards if card["card"] == "balance-sheet-solvency-and-distress-risk")
+    assert len(solvency["source_urls"]) == 8
+    assert solvency["source_urls"][0].endswith("/NewDistress.pdf")
+    assert solvency["source_urls"][-1].endswith("/disclosure-of-supplier-finance-program-obligations")
+
+    path = tmp_path / "app.db"
+    with closing(db.connect(path)) as conn:
+        token = api_keys.create(conn, "release-card-reader", role="research")
+        conn.execute("PRAGMA query_only=ON")
+        ctx = Context(conn, path, api_keys.authenticate(conn, token))
+        monkeypatch.setenv("METHOD_CARDS_DIR", str(root_cards))
+        found = invoke(ctx, "research_methods", {"query": "债务到期墙"})["data"]["cards"]
+        assert [card["card"] for card in found] == ["balance-sheet-solvency-and-distress-risk"]
+        assert found[0]["source_urls"] == solvency["source_urls"]
