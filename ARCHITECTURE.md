@@ -48,18 +48,18 @@ Web、tools 和 worker 共用一个 SQLite 账本。worker 负责材料与发布
 
 面向单一所有者与 2 vCPU / 11 GiB 单机，严格区分**模型认知隔离**与**系统权限隔离**：盲深研（仅公司与公开问题）、知仓研究（仅冻结的目标公司持仓，不含账户编号与总资产）与资金决定（脱敏账户快照）的输入边界由服务端纯函数投影强制执行，真钱仅由所有者下单，SQLite WAL 单库跨表原子事务与内容寻址原件备份保持不变；撤除内部多角色拦截、本机跨容器 RPC 代理与暂停控制面，不引入外部消息代理或重前端框架。
 
-1. **单镜像三进程（合一 `web` 应用进程 + `fast`/`slow` 双 `worker` 进程）与单一 `.env`**：
-   - **合一 `web` 应用进程**：沿用容器名 `a-share-research-web` 并同时映射 `127.0.0.1:8620:8620` 与 `127.0.0.1:8621:8620`（保持宿主 cron 与里程碑脚本零改动），在同一端口承载 HTML 页面、OAuth 2.1 授权端点与 `/mcp`（接入 `remote_mcp` lifespan）。`web.py` 的 `guard` 豁免 `/mcp` 同源检查，MCP 资源地址直接取 `PUBLIC_BASE_URL + "/mcp"`（移除 `ASHARE_PUBLIC_MCP_URL`）。保留每个 MCP 请求独立的 `mode=ro`/`rw` SQLite 连接与 `Gate` 2 个写入/采集并发名额限制；账户凭证经 Multipart 流式校验落盘，入账与净值计算直接调用进程内函数，移除独立 `tools` 容器、`tools_client.py`、凭证 Base64 网页中转、`control.sock` 与 `.tools-paused` 暂停控制面。消除本机二次 HTTP 代理超时带来的额外 `unknown` 态（公网至应用层超时仍保留原 `request_id` 幂等重试兜底）；保留 `api_keys` 中 `web-owner-proxy` 记录行作为网页会话进程内审计主体（满足 `account_evidence_uploads.key_id` 与 `capital_decision_tasks.created_by` 外键约束，仅撤销其外部令牌并核对 `service.requester()` 重放兼容）。重启 `web` 不中断 `worker` 在途任务。
-   - **双 `worker` 进程按任务种类固定归属（不引入租约/代次列）**：因 `SIGALRM`/`ITIMER_REAL` 为进程全局信号，采用同镜像双进程（`--lane fast` 与 `--lane slow`，重分配 `compose.yaml` CPU 配额）：`fast` 槽独占收盘资金决定、历史模拟记分与价格参考；`slow` 槽独占单股深研、披露扫描（16:37 扫描含 PDF 下载解析，放入慢槽防堵 16:47 收盘决定）、月批初筛与空闲卖方补取。普通任务领取改为 `UPDATE … WHERE status='queued' RETURNING`（不触碰 `request_id IS NULL` 的 CLI 任务），各进程 `recover()` 仅回收本 lane 归属任务种类；跨进程 PDF/CPU 重作业以 `DATA_DIR` 下 `fcntl.flock` 限为全机 1 槽；不调用模型的任务不因离线模型预检失败而阻断。
-   - **模型运行时**：保留 `agent-runner`（Node 24 + TypeScript）执行工具循环与调用审计，保持宿主 `~/.pi` 挂载以兼容 `auth.json` 令牌刷新协议，支持通过 `PI_RUNTIME` 固定指向宿主具体版本目录（切换前核实旧版本目录留存，版本变更按 D 类验证）。
-2. **保留外部双入口鉴权，代码侧拍平内部角色，政策激活维持本机专属**：
-   - 保留浏览器 GitHub 所有者会话（含设备恢复与同源/CSRF 校验）、面向远程网页客户端（Gemini、Claude.ai 等）的 OAuth 2.1 + PKCE S256 端点，以及面向本机宿主与 `ashare` CLI 的 Bearer PAT，保留独立 `key_id`/`grant_id` 供调用审计、单客户端撤销及 `scheduled_runs` 去重。
-   - 上线前核实生产库无有效 `research` key 后，仅在代码层移除 `research`/`assistant`/`owner` 权限拦截与 `ASHARE_TOOLS_ACCOUNT_SHADOW_ENABLED` 开关；数据库保留 `api_keys.role` 列、`CHECK` 约束与触发器（新建 PAT 默认填 `assistant`），免表重建并保持旧镜像 `/ready` 兼容。
-   - 政策登记与激活**不提供远程 MCP 工具**，保持仅限本机 CLI 与 `deploy.py` 入口，信任宿主本机权限并去除 `owner.json` 令牌校验，激活主体记为 `local:deploy`。
-3. **记分独立容错、快照复核与显式迁移**：
-   - **记分独立推进**：在 `fast` 槽每轮 `tick` 中以独立异常捕获推进 `capital_scoring.advance_all()`，不以当日 `capital_decide` 成功生成建议或模型可用为前提，也不另建重复调度源。
-   - **快照冻结与复核**：`capital_snapshot.freeze()` 在事务外拉取行情后，于第二段短事务内复核 `account_books.version`、政策激活编号与代码集合未变（变化则重取或中止），并在组卡事务中以实际读取的持仓卡 `report_id` 写入 `evidence_refs.report_ids`（不新增低收益的 `close_day` 迁移列）。
-   - **短事务、显式迁移与旧适配评估**：将不可变凭证哈希与内容校验移出 `BEGIN IMMEDIATE` 写事务；数据库连接拆为 `db.open()`（启动校验 `user_version == len(MIGRATIONS)`，不自动迁移）与显式 `db.migrate()`（由发布工具备份后执行，测试夹具与 CLI 显式调用）；`policy/v0/account_store.py` 临时表适配待实测子进程耗时后再决定是否退休。
+1. **单镜像三进程与单一 `.env`**
+   - **合一 `web`**在同一端口提供 HTML 页面、OAuth 授权与 `/mcp`，宿主本机 `ashare` cron 继续使用 8621 兼容端口。账户凭证经 Multipart 流式校验落盘，入账与净值计算直接调用进程内函数。每个 MCP 请求独立使用 `ro` 或 `rw` SQLite 连接，`Gate` 提供 2 个写入/采集并发名额。公网 502 或超时按原 `request_id` 幂等重试，重启 `web` 时 worker 在途任务继续运行。
+   - **快慢双 worker**按任务种类固定归属，各进程拥有独立的 `SIGALRM`/`ITIMER_REAL` 定时器。快槽 `worker-fast` 运行资金决定、记分和价格任务。慢槽 `worker` 运行深研、披露扫描、批次与卖方一致预期补采，将 16:37 披露扫描的 PDF 下载和解析与 16:47 收盘决定隔离。模型未就绪时模型任务留队，非模型任务继续运行，复探成功后恢复模型任务消费。模型调用继续由 `agent-runner` 执行工具循环和审计。
+   - **任务与并发**。普通后台任务仅从 `queued` 状态原子领取，worker 只恢复本槽的任务，CLI 自管任务留给原进程处理。PDF 提取在缓存未命中时全机最多并发一个，持锁后再次检查缓存。队位按槽计算，计入同槽各任务表的阻塞。
+2. **外部鉴权与本机权限**
+   - 浏览器使用 GitHub 所有者会话及同源和 CSRF 校验。外部 MCP 客户端使用 OAuth 2.1 + PKCE S256 或 Bearer PAT，独立的 `key_id`/`grant_id` 用于调用审计、单客户端撤销与 `scheduled_runs` 去重。内部服务统一按已认证主体执行，远程入口拒绝 `owner` 角色凭据。
+   - 网页账户写入使用进程内 `web-owner-proxy` 审计主体，保留凭证上传与资金决定任务的外键引用。该主体无外部 Bearer 令牌，写入时检查其启用状态。政策登记与激活仅限宿主本机 CLI 和发布工具，由本机权限控制并记录激活主体。
+3. **记分独立容错、快照与凭证短事务**
+   - **记分独立推进与容错**。决策队列为空或模型调用失败时，存量建议仍可推进；未追平或失败的记分按退避冷却重试，避免行情尚未就绪时反复请求上游或误报失败，相关输入变化可提前触发复算。记分故障与冷却均不阻塞调度主循环。
+   - **快照冻结与复核**。行情在事务外获取，短事务复核账户与生效政策身份、账本版本和持仓代码集合。输入变化时重取，避免混用快照版本。建议引用与模型实际读取的报告版本一致。
+   - **显式迁移**。数据库结构由显式迁移变更，开库仅以只读方式校验 schema 版本。
+   - **凭证与旧政策投影**。凭证内容读取与哈希计算在写事务外完成，短事务按原校验顺序复核文件身份及权限，全程禁止跟随符号链接，保留缺失凭证的持久化回执。旧政策投影以缩短写锁持有时间为目标，保留投影和状态摘要的一致性。
 
 ## 研究与模型调用
 
