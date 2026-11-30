@@ -305,15 +305,17 @@ def test_management_revokes_client_with_slash_in_id(web, browser):
 
 
 def test_management_only_revokes_mcp_grants_and_checks_registration(web, browser):
-    mcp = api_keys.create(web.conn, "MCP assistant", role="assistant")
+    mcp = api_keys.create(web.conn, "MCP assistant")
     owner = api_keys.create(web.conn, "Local owner", role="owner")
     browser.post("/auth/dev")
     page = browser.get("/connections")
     csrf = hidden(page, "csrf")
     assert "MCP assistant" in page.text and "Local owner" not in page.text and mcp not in page.text
     url = "/connections/grants/{}/revoke"
-    browser.post(url.format(api_keys.authenticate(web.conn, owner).key_id), data={"csrf": csrf})
-    assert api_keys.authenticate(web.conn, owner) is not None
+    owner_key = api_keys.authenticate(web.conn, owner)
+    assert browser.post(url.format(owner_key.key_id), data={"csrf": csrf}).status_code == 303
+    assert api_keys.authenticate(web.conn, owner) == owner_key
+    assert api_keys.is_active(web.conn, owner_key.key_id, "owner")
     action = url.format(api_keys.authenticate(web.conn, mcp).key_id)
     assert browser.post(action).status_code == 403
     assert browser.post(action, data={"csrf": csrf}).status_code == 303

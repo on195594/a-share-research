@@ -24,7 +24,7 @@ PARAMETERS = scoped_parameters(max_trial_principal=20000, drawdown_halt_amount=1
 def account(tmp_path, bind_account, monkeypatch):
     with closing(db.connect(tmp_path / 'app.db')) as conn:
         owner = api_keys.authenticate(conn, api_keys.create(conn, 'fixture', role='owner'))
-        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fixture ledger', role='assistant'))
+        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fixture ledger'))
         directory = tmp_path / 'evidence'
         sha = evidence.store(directory, b'fictional cash opening and trades')
         ledger.initialize(conn, assistant, 'fixture', Opening(positions={}, cash=20000),
@@ -160,7 +160,7 @@ def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatc
     fetch = commands_holdings.fetch_monitor_price_quotes
     batches = []
     with closing(db.connect(tmp_path / 'app.db')) as writer:
-        assistant = api_keys.authenticate(writer, api_keys.create(writer, 'concurrent ledger', role='assistant'))
+        assistant = api_keys.authenticate(writer, api_keys.create(writer, 'concurrent ledger'))
         profile, = writer.execute('SELECT profile_identity FROM policy_v0_account_openings').fetchone()
         directory = tmp_path / 'evidence'
         sha = evidence.store(directory, b'fictional purchase and closing balance')

@@ -205,7 +205,6 @@ class Context:
     connection: sqlite3.Connection
     database: Path
     principal: api_keys.Principal
-    account_shadow_enabled: bool = False
     nonblocking_schedule_lock: bool = False
 
 
@@ -213,13 +212,11 @@ class Context:
 class Tool:
     name: str
     description: str
-    roles: frozenset[str]
     arguments: type[BaseModel]
     result: type[BaseModel]
     handler: Callable[[Context, BaseModel], BaseModel]
 
     access: Literal['read', 'write'] = 'read'
-    account: bool = False
     collects: bool = False
     destructive: bool = False
     idempotent: bool = True
@@ -238,31 +235,18 @@ def _request_scan(ctx: Context, args: ScanRequest) -> Payload:
     return Payload(data=receipt | {'request_id': args.request_id, 'scan_id': scan_id})
 
 
-def _holdings_access(ctx: Context, mode: str | None) -> None:
-    """Holdings-aware runs and reports are account data: only an account-enabled assistant reaches them."""
-    if mode == 'holdings_context' and not (ctx.account_shadow_enabled and ctx.principal.role == 'assistant'):
-        raise ToolError('forbidden', '知仓研究仅限启用账户工具的助手凭据', 403)
-
-
 def _research_status(ctx: Context, args: ResearchStatus) -> Payload:
     requester = service.requester(ctx.connection, ctx.principal) if args.request_id is not None else None
-    view = service.research_status(ctx.connection, requester=requester, **args.model_dump(),
-                                   blind_only=not (ctx.account_shadow_enabled and ctx.principal.role == 'assistant'))
+    view = service.research_status(ctx.connection, requester=requester, **args.model_dump())
     return Payload(data=view | service.run_link(view['id']))
 
 
 def _research_report(ctx: Context, args: Report) -> Payload:
-    _holdings_access(ctx, service.report_input_mode(ctx.connection, args.report_id))
     return Payload(data=service.report_view(ctx.connection, args.report_id, compact=args.compact))
 
 
 def _queue_research(ctx: Context, args: service.ResearchRequest | ReportFeedback) -> Payload:
-    if isinstance(args, ReportFeedback):
-        submit = service.request_feedback
-        _holdings_access(ctx, service.report_input_mode(ctx.connection, args.report_id))
-    else:
-        submit = service.request_research
-        _holdings_access(ctx, db.input_mode(args.model_dump()))
+    submit = service.request_feedback if isinstance(args, ReportFeedback) else service.request_research
     receipt = submit(ctx.connection, service.requester(ctx.connection, ctx.principal), **args.model_dump())
     summary = service.run_summary(ctx.connection, receipt['run_id'], include_gaps=True)
     return Payload(data=summary | receipt | {'request_id': args.request_id})
@@ -390,108 +374,106 @@ def _portfolio_overview(ctx: Context, args: Arguments) -> Payload:
     return Payload(data=portfolio_overview(ctx.connection))
 
 
-_READERS = frozenset({'research', 'assistant'})
 _TOOLS = (
     Tool('schedule_run', '按上海时段受理或查回定时任务；扫描运行中可按原时段轮询',
-         frozenset({'assistant'}), ScheduleRun, Payload, _schedule_run, access='write', account=True, collects=True),
+         ScheduleRun, Payload, _schedule_run, access='write', collects=True),
     Tool('schedule_ack', '打印正文后确认本凭据的定时运行；重复确认返回原记录',
-         frozenset({'assistant'}), ScheduleAck, Payload, _schedule_ack, access='write', account=True),
+         ScheduleAck, Payload, _schedule_ack, access='write'),
     Tool('research_company_overview', '读取公司研究、公告复核、本次持仓周期与已保存的监控判断',
-         frozenset({'assistant'}), Company, Payload, _company_overview, account=True),
+         Company, Payload, _company_overview),
     Tool('account_portfolio_overview', '读取已核实持仓的研究、在仓论点、监控判断与待补资料',
-         frozenset({'assistant'}), Arguments, Payload, _portfolio_overview, account=True),
+         Arguments, Payload, _portfolio_overview),
     Tool('account_nav', '按绑定账本与收盘价逐日计算单位净值，对照 H00906 全收益给出开户以来、近1月、今年以来及可选区间的收益与超额',
-         frozenset({'assistant'}), AccountNav, Payload, _account_nav, account=True, collects=True),
+         AccountNav, Payload, _account_nav, collects=True),
     Tool('policy_holdings_check', '采集并保存持仓检查与流动性延迟复核证据，保留市场数据缺口',
-         frozenset({'assistant'}), PolicyMonitor, Payload, _holdings_check, access='write', account=True, collects=True),
+         PolicyMonitor, Payload, _holdings_check, access='write', collects=True),
     Tool('policy_portfolio_scenario', '基于已保存监控评估，按指定卖出股数和费用试算并保存静态风险情景',
-         frozenset({'assistant'}), PolicyPortfolioScenario, Payload, _portfolio_scenario, access='write', account=True),
+         PolicyPortfolioScenario, Payload, _portfolio_scenario, access='write'),
     Tool('policy_position_size', '基于已保存监控评估，按拟买入条件试算并保存风险预算定仓',
-         frozenset({'assistant'}), PolicyPositionSize, Payload, _position_size, access='write', account=True),
+         PolicyPositionSize, Payload, _position_size, access='write'),
     Tool('policy_monitor', '从已核对的账户镜像或绑定账本采集行情，按生效政策保存评估与原始输入；来源与时点随回执返回',
-         frozenset({'assistant'}), PolicyMonitor, Payload, _monitor, access='write', account=True, collects=True),
+         PolicyMonitor, Payload, _monitor, access='write', collects=True),
     Tool('policy_current', '读取生效政策身份、参数与实装状态',
-         frozenset({'assistant','owner'}), Arguments, Payload,
-         lambda c,a: Payload(data=policies.current(c.connection,c.principal)), account=True),
+         Arguments, Payload,
+         lambda c,a: Payload(data=policies.current(c.connection,c.principal))),
     Tool('policy_guide', '列出或读取当前生效政策绑定的指南文档',
-         frozenset({'assistant','owner'}), PolicyGuide, Payload,
-         lambda c,a: Payload(data=policies.guide(c.connection,c.principal,a.path)), account=True),
+         PolicyGuide, Payload,
+         lambda c,a: Payload(data=policies.guide(c.connection,c.principal,a.path))),
     Tool('policy_evaluation', '读取已保存的政策重放输入、结果与身份',
-         frozenset({'assistant','owner'}), PolicyEvaluation, Payload,
-         lambda c,a: Payload(data=policies.evaluation(c.connection,c.principal,a.evaluation_id)), account=True),
-    Tool('account_cycle_analysis_initialize', '以证据建立账户周期分析分支；旧周期须明确来源版本', frozenset({'assistant'}), CycleAnalysisInitialize, Payload,
+         PolicyEvaluation, Payload,
+         lambda c,a: Payload(data=policies.evaluation(c.connection,c.principal,a.evaluation_id))),
+    Tool('account_cycle_analysis_initialize', '以证据建立账户周期分析分支；旧周期须明确来源版本', CycleAnalysisInitialize, Payload,
          lambda c,a: Payload(data=cycle_analysis.initialize(c.connection,c.principal,a.account_id,a.cycle_id,a.initialize,_evidence_directory(c))),
-         access='write', account=True),
-    Tool('account_cycle_analysis_current', '读取指定账户与周期的最新分析状态', frozenset({'assistant'}), CycleAnalysis, Payload,
-         lambda c,a: Payload(data=cycle_analysis.current(c.connection,c.principal,a.account_id,a.cycle_id)), account=True),
-    Tool('account_cycle_analysis_history', '读取指定账户周期的不可变分析历史，保留已作废周期', frozenset({'assistant'}), CycleAnalysisHistory, Payload,
-         lambda c,a: Payload(data=cycle_analysis.history(c.connection,c.principal,a.account_id,a.cycle_id,after_id=a.after_id,limit=a.limit)), account=True),
-    Tool('account_cycle_analysis_update', '追加指定账户周期的论点、L3、预警与Tier状态', frozenset({'assistant'}), CycleAnalysisUpdate, Payload,
+         access='write'),
+    Tool('account_cycle_analysis_current', '读取指定账户与周期的最新分析状态', CycleAnalysis, Payload,
+         lambda c,a: Payload(data=cycle_analysis.current(c.connection,c.principal,a.account_id,a.cycle_id))),
+    Tool('account_cycle_analysis_history', '读取指定账户周期的不可变分析历史，保留已作废周期', CycleAnalysisHistory, Payload,
+         lambda c,a: Payload(data=cycle_analysis.history(c.connection,c.principal,a.account_id,a.cycle_id,after_id=a.after_id,limit=a.limit))),
+    Tool('account_cycle_analysis_update', '追加指定账户周期的论点、L3、预警与Tier状态', CycleAnalysisUpdate, Payload,
          lambda c,a: Payload(data=cycle_analysis.update(c.connection,c.principal,a.account_id,a.cycle_id,a.update,_evidence_directory(c))),
-         access='write', account=True),
-    Tool('account_positions', '读取新账本成本和周期投影；现金流仅自期初累计', frozenset({'assistant'}), Account, Payload,
-         lambda c, a: Payload(data=position_store.state(c.connection, c.principal, a.account_id)), account=True),
+         access='write'),
+    Tool('account_positions', '读取新账本成本和周期投影；现金流仅自期初累计', Account, Payload,
+         lambda c, a: Payload(data=position_store.state(c.connection, c.principal, a.account_id))),
     Tool('account_current', '读取已核对镜像或绑定账本的在仓公司代码与来源',
-         frozenset({'assistant'}), Arguments, Payload, _current_account, account=True),
+         Arguments, Payload, _current_account),
     Tool('account_evidence', '上传截图或交割单，可带文件名和标签；每次记录上传并返回内容 SHA-256',
-         frozenset({'assistant'}), EvidenceUpload, Payload, _store_evidence, access='write', account=True, idempotent=False),
+         EvidenceUpload, Payload, _store_evidence, access='write', idempotent=False),
     Tool('account_evidence_recent', '按上传时间倒序列出凭证的 SHA-256、上传时间、文件名、标签、来源和字节数，同一哈希只列最近一次',
-         frozenset({'assistant'}), RecentEvidence, Payload, _recent_evidence, account=True),
-    Tool('account_state', '查询账户账本版本、股数与现金余额', frozenset({'assistant'}), Account, Payload,
-         lambda c,a: Payload(data=ledger.state(c.connection,c.principal,a.account_id)), account=True),
-    Tool('account_submit', '完整对账后追加账户流水与回执，支持作废并提交更正流水', frozenset({'assistant'}), AccountSubmit, Payload,
+         RecentEvidence, Payload, _recent_evidence),
+    Tool('account_state', '查询账户账本版本、股数与现金余额', Account, Payload,
+         lambda c,a: Payload(data=ledger.state(c.connection,c.principal,a.account_id))),
+    Tool('account_submit', '完整对账后追加账户流水与回执，支持作废并提交更正流水', AccountSubmit, Payload,
          lambda c,a: Payload(data=ledger.submit(c.connection, c.principal, a.account_id, a.batch,
              _evidence_directory(c))),
-         access='write', account=True, destructive=True),
-    Tool('account_events', '分页读取原事件与作废状态，按事件编号更正', frozenset({'assistant'}), AccountEvents, Payload,
-         lambda c,a: Payload(data=ledger.events(c.connection,c.principal,a.account_id,after_id=a.after_id,limit=a.limit)), account=True),
-    Tool('account_receipt', '查阅对账回执', frozenset({'assistant'}), AccountReceipt, Payload,
-         lambda c,a: Payload(data=ledger.receipt(c.connection,c.principal,a.account_id,a.receipt_id)), account=True),
-    Tool('account_observe', '按凭证记录账户资产观察快照', frozenset({'assistant'}), AccountObserve, Payload,
+         access='write', destructive=True),
+    Tool('account_events', '分页读取原事件与作废状态，按事件编号更正', AccountEvents, Payload,
+         lambda c,a: Payload(data=ledger.events(c.connection,c.principal,a.account_id,after_id=a.after_id,limit=a.limit))),
+    Tool('account_receipt', '查阅对账回执', AccountReceipt, Payload,
+         lambda c,a: Payload(data=ledger.receipt(c.connection,c.principal,a.account_id,a.receipt_id))),
+    Tool('account_observe', '按凭证记录账户资产观察快照', AccountObserve, Payload,
          lambda c,a: Payload(data=ledger.observe(c.connection,c.principal,a.account_id,a.observation,
-                                                _evidence_directory(c),a.evidence_hash)), access='write', account=True),
-    Tool('research_search', '按公司或内容检索已有报告，返回匹配段落摘要和链接', _READERS, ResearchSearch, Payload,
+                                                _evidence_directory(c),a.evidence_hash)), access='write'),
+    Tool('research_search', '按公司或内容检索已有报告，返回匹配段落摘要和链接', ResearchSearch, Payload,
          lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump(), library=True))),
-    Tool('research_cards', '读取论点卡', _READERS, Arguments, Payload,
+    Tool('research_cards', '读取论点卡', Arguments, Payload,
          lambda c, a: Payload(data=service.company_cards(c.connection))),
     Tool('capital_decision_request', '为绑定资金范围的最近收盘日发起资金决定，重复发起返回同一任务和状态',
-         frozenset({'owner', 'assistant'}), Arguments, Payload,
+         Arguments, Payload,
          lambda c, a: Payload(data=service.request_capital_decision(c.connection, c.principal)),
-         access='write', account=True, collects=True),
+         access='write', collects=True),
     Tool('capital_recommendation', '查询绑定账户范围的收盘资金建议与宿主裁决，省略建议编号取最新一条',
-         frozenset({'owner', 'assistant'}), CapitalRecommendation, Payload, _capital_recommendation, account=True),
-    Tool('research_request', '提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照（仅限启用账户工具的助手）', _READERS,
+         CapitalRecommendation, Payload, _capital_recommendation),
+    Tool('research_request', '提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照',
          service.ResearchRequest, Payload, _queue_research, access='write', collects=True),
-    Tool('research_status', '按任务编号或原凭据的请求编号查询研究状态，compact=false 展开诊断与预算', _READERS,
+    Tool('research_status', '按任务编号或原凭据的请求编号查询研究状态，compact=false 展开诊断与预算',
          ResearchStatus, Payload, _research_status),
-    Tool('research_feedback', '按报告段落提交纠错，返回核查任务编号、状态和进度页', _READERS,
+    Tool('research_feedback', '按报告段落提交纠错，返回核查任务编号、状态和进度页',
          ReportFeedback, Payload, _queue_research, access='write'),
-    Tool('research_card', '读取指定公司论点卡', _READERS, Company, Payload,
+    Tool('research_card', '读取指定公司论点卡', Company, Payload,
          lambda c, a: Payload(data=service.company_card(c.connection, a.code))),
     Tool('research_methods', '按空格分隔的关键词检索最多五张已审核方法卡，返回标题、含适用条件的正文、来源链接与目录哈希',
-         _READERS, MethodQuery, Payload, _research_methods),
-    Tool('research_report', '读取报告及证据', _READERS, Report, Payload, _research_report),
-    Tool('research_scan_request', '按原凭据与请求编号提交或找回扫描，采集由 worker 执行', frozenset({'assistant'}),
-         ScanRequest, Payload, _request_scan, access='write', account=True),
-    Tool('research_scan_read', '读取扫描状态、事件数和缺口，compact=false 展开事件及通知', frozenset({'assistant'}),
-         ScanRead, Payload, lambda c, a: Payload(data=scans.view(c.connection, a.scan_id, compact=a.compact)), account=True),
-    Tool('research_scan_weekly', '读取近七日扫描分布和覆盖缺口，compact=false 展开周报', frozenset({'assistant'}),
-         ScanView, Payload, lambda c, a: Payload(data=scans.weekly(c.connection, compact=a.compact, account_sources=True)),
-         account=True),
-    Tool('research_subscriptions', '读取显式订阅和冻结候选及最近收盘时点', frozenset({'assistant'}), Arguments, Payload,
-         lambda c, a: Payload(data=scans.subscription_view(scans.subscriptions(c.connection))), account=True),
-    Tool('research_subscriptions_replace', '按公司代码完整替换外部订阅，提交空列表清空外部订阅', frozenset({'assistant'}),
+         MethodQuery, Payload, _research_methods),
+    Tool('research_report', '读取报告及证据', Report, Payload, _research_report),
+    Tool('research_scan_request', '按原凭据与请求编号提交或找回扫描，采集由 worker 执行',
+         ScanRequest, Payload, _request_scan, access='write'),
+    Tool('research_scan_read', '读取扫描状态、事件数和缺口，compact=false 展开事件及通知',
+         ScanRead, Payload, lambda c, a: Payload(data=scans.view(c.connection, a.scan_id, compact=a.compact))),
+    Tool('research_scan_weekly', '读取近七日扫描分布和覆盖缺口，compact=false 展开周报',
+         ScanView, Payload, lambda c, a: Payload(data=scans.weekly(c.connection, compact=a.compact, account_sources=True))),
+    Tool('research_subscriptions', '读取显式订阅和冻结候选及最近收盘时点', Arguments, Payload,
+         lambda c, a: Payload(data=scans.subscription_view(scans.subscriptions(c.connection)))),
+    Tool('research_subscriptions_replace', '按公司代码完整替换外部订阅，提交空列表清空外部订阅',
          SubscriptionCodes, Payload, lambda c, a: Payload(data=scans.subscription_view(
              scans.replace_subscriptions(c.connection, a.codes,
                                          authorize=lambda conn: authorize_tool(replace(c, connection=conn),
                                                                                TOOLS['research_subscriptions_replace'])))),
-         access='write', collects=True, account=True, destructive=True),
+         access='write', collects=True, destructive=True),
     Tool('research_batch_monthly_request', '受理上海当月的候选批次，已有批次返回原编号和状态',
-         _READERS, MonthlyBatch, Payload, lambda c, a: _monthly_batch(c, a.month, submit=True), access='write'),
+         MonthlyBatch, Payload, lambda c, a: _monthly_batch(c, a.month, submit=True), access='write'),
     Tool('research_batch_monthly_status', '按月查询机械初筛批次状态，可展开冻结的候选和机械组合名单',
-         _READERS, MonthlyBatchStatus, Payload, lambda c, a: _monthly_batch(c, a.month, compact=a.compact)),
+         MonthlyBatchStatus, Payload, lambda c, a: _monthly_batch(c, a.month, compact=a.compact)),
     Tool('account_research_coverage', '分开读取成交明确采用的报告与成交时可查的报告',
-         frozenset({'assistant'}), Arguments, TradeRows, _research_coverage, account=True),
+         Arguments, TradeRows, _research_coverage),
 )
 TOOLS = {tool.name: tool for tool in _TOOLS}
 assert len(TOOLS) == len(_TOOLS), 'Duplicate tool names in registry'
@@ -499,32 +481,29 @@ for _name in TOOLS:
     assert re.fullmatch(r'[a-z][a-z0-9_]*', _name), f'Invalid tool name: {_name!r}'
 
 
-def visible_tools(principal: api_keys.Principal, *, account_shadow_enabled: bool = False) -> list[Tool]:
-    return [tool for tool in TOOLS.values()
-            if principal.role in tool.roles and (not tool.account or account_shadow_enabled)]
+def visible_tools(principal: api_keys.Principal) -> list[Tool]:
+    return list(TOOLS.values())
 
 
-def discover(principal: api_keys.Principal, *, account_shadow_enabled: bool = False) -> list[dict]:
-    return [tool.describe() for tool in visible_tools(principal, account_shadow_enabled=account_shadow_enabled)]
+def discover(principal: api_keys.Principal) -> list[dict]:
+    return [tool.describe() for tool in visible_tools(principal)]
 
 
-def check_scope(principal: api_keys.Principal, account_shadow_enabled: bool, tool: Tool | None) -> Tool:
-    if tool is None or (tool.account and not account_shadow_enabled):
+def check_scope(principal: api_keys.Principal, tool: Tool | None) -> Tool:
+    if tool is None:
         raise UnknownTool('not_found', '工具不存在', 404)
-    if principal.role not in tool.roles:
-        raise ToolError('forbidden', '此凭据不能调用该工具', 403)
     return tool
 
 
 def check_tool_scope(ctx: Context, tool: Tool | None) -> Tool:
-    return check_scope(ctx.principal, ctx.account_shadow_enabled, tool)
+    return check_scope(ctx.principal, tool)
 
 
 def authorize_tool(ctx: Context, tool: Tool | None) -> Tool:
     tool = check_tool_scope(ctx, tool)
     # Recheck the grant on the connection that will perform the operation.
-    if not api_keys.is_active(ctx.connection, ctx.principal.key_id, ctx.principal.role):
-        raise ToolError('forbidden', '凭据已撤销或角色已变更', 403)
+    if not api_keys.is_active(ctx.connection, ctx.principal.key_id):
+        raise ToolError('forbidden', '凭据无效或已撤销', 403)
     return tool
 
 

@@ -12,12 +12,10 @@ ROOT=Path(__file__).resolve().parents[2]
 HOSTS=('claude','codex','hermes','pi','agy')
 
 
-def prepare(output: Path, home: Path, mcp_url: str, role: str='assistant') -> dict:
+def prepare(output: Path, home: Path, mcp_url: str) -> dict:
     if (not re.fullmatch(r'https://(?:[A-Za-z0-9.-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]+)?/mcp', mcp_url)
             or urlsplit(mcp_url).port == 0):
         raise ValueError('--mcp-url 须为完整的 HTTPS /mcp 地址')
-    if role not in ('research','assistant'):
-        raise ValueError('宿主客户端只准备 research 或 assistant，不分发 owner 凭据')
     if not home.is_absolute() or not output.is_absolute():
         raise ValueError('home 与 output 须为绝对路径')
     output=output.resolve()
@@ -37,7 +35,7 @@ def prepare(output: Path, home: Path, mcp_url: str, role: str='assistant') -> di
         hashes[relative]=hashlib.sha256(data).hexdigest()
     def dump(relative,value):
         write(relative,json.dumps(value,ensure_ascii=False,indent=2)+'\n')
-    token_vars = {host: f'ASHARE_{host.upper()}_{role.upper()}_TOKEN' for host in HOSTS}
+    token_vars = {host: f'ASHARE_{host.upper()}_ASSISTANT_TOKEN' for host in HOSTS}
 
     def http(host, **options):
         return dict(url=mcp_url, headers={'Authorization': 'Bearer ${' + token_vars[host] + '}'}, **options)
@@ -50,9 +48,7 @@ def prepare(output: Path, home: Path, mcp_url: str, role: str='assistant') -> di
           f'bearer_token_env_var = "{token_vars["codex"]}"\n'
           'enabled = false\nstartup_timeout_sec = 10\ntool_timeout_sec = 40\n')
     dump('configs/hermes.config.json', {'mcp_servers': {'ashare': http('hermes', enabled=False, connect_timeout=10, timeout=40)}})
-    # Pi declares only the role's entry tools to the model; the rest stay reachable through codemode.
-    direct = (('research_card', 'research_company_overview', 'account_portfolio_overview', 'policy_current')
-              if role == 'assistant' else ('research_card', 'research_search'))
+    direct = ('research_card', 'research_company_overview', 'account_portfolio_overview', 'policy_current')
     dump('configs/pi.mcp.json', {'mcpServers': {'ashare': http(
         'pi', enabled=False, timeout=40, exposure='codemode', toolExposure=dict.fromkeys(direct, 'direct'))}})
     # AGY substitutes plugin setup variables in headers, not process environment variables.
@@ -63,8 +59,8 @@ def prepare(output: Path, home: Path, mcp_url: str, role: str='assistant') -> di
         'name': token_vars['agy'], 'title': 'A 股研究 PAT', 'description': '为 AGY 单独签发的访问令牌。',
     }])}})
     dump('credentials.example.json', {'url': mcp_url, 'token': ''})
-    manifest=dict(schema_version=1,status='prepared-only',role=role,client_destination=str(client),
-        cli_config_destination=str(home/f'.config/ashare/hermes-{role}.json'),
+    manifest=dict(schema_version=1,status='prepared-only',client_destination=str(client),
+        cli_config_destination=str(home/'.config/ashare/hermes-assistant.json'),
         skill_destinations={
             'claude':str(home/'.claude/skills/a-share'),
             'codex':str(home/'.agents/skills/a-share'),
@@ -81,13 +77,12 @@ def main():
     parser.add_argument('--mcp-url',required=True)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--home',type=Path,default=Path.home())
-    parser.add_argument('--role',choices=('assistant','research'),default='assistant')
     args=parser.parse_args()
     try:
-        result=prepare(args.output,args.home,args.mcp_url,args.role)
+        result=prepare(args.output,args.home,args.mcp_url)
     except (OSError,ValueError) as exc:
         parser.exit(1,f'准备失败：{exc}\n')
-    print(json.dumps(dict(status=result['status'],output=str(args.output),role=args.role),ensure_ascii=False))
+    print(json.dumps(dict(status=result['status'],output=str(args.output)),ensure_ascii=False))
 
 
 if __name__=='__main__':

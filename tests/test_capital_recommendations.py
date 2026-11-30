@@ -132,7 +132,7 @@ def test_proposal_reports_field_paths_before_writing(account):
 def bound_snapshot(account, bind_account, monkeypatch, tmp_path):
     conn, creator, snapshot = account
     monkeypatch.setattr(db, 'now', lambda: '2026-11-30T00:01:00+08:00')
-    token = api_keys.create(conn, 'fixture assistant', role='assistant')
+    token = api_keys.create(conn, 'fixture assistant')
     assistant = api_keys.authenticate(conn, token)
     sha = evidence.store(tmp_path, b'fictional opening and trade')
     account_ledger.initialize(conn, assistant, 'book', dict(positions={'600981': 400, '000980': 100}, cash=5000),

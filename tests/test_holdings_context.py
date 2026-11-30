@@ -11,7 +11,7 @@ import pytest
 from a_share_research import (agenda, api_keys, db, material as materials, overview, reading, research,
                               service, validation, zones)
 from a_share_research.research_tools import research_methods
-from a_share_research.tools.registry import Context, ToolError, invoke
+from a_share_research.tools.registry import Context, invoke
 
 DATA = Path(__file__).with_name('data')
 SNAPSHOT = {'code': '603606', 'frozen_at': '2026-11-26T10:00:00+08:00', 'status': 'unheld',
@@ -42,65 +42,51 @@ def _latest_blind(conn, code):
 
 # ---------- permission gates ----------
 
-def test_only_an_account_enabled_assistant_reaches_holdings_research(conn, monkeypatch):
+def test_tool_research_uses_the_requested_holdings_context(conn, monkeypatch):
     blind = _latest_blind(conn, '603606')
     aware = _aware_copy(conn, blind, '2026-11-26T10:00:00+08:00')
     aware_run = conn.execute('SELECT run_id FROM reports WHERE id=?', (aware,)).fetchone()[0]
     monkeypatch.setattr(service.companies, 'company', lambda code: {'code': code, 'zwjc': '东方电缆'})
-    contexts = {}
-    for role in ('research', 'assistant'):
-        api_keys.create(conn, role, role=role)
-        key_id = conn.execute('SELECT id FROM api_keys WHERE name=?', (role,)).fetchone()[0]
-        principal = api_keys.Principal(key_id, role)
-        for enabled in (False, True):
-            contexts[role, enabled] = Context(conn, Path('unused'), principal, account_shadow_enabled=enabled)
+    token = api_keys.create(conn, 'holdings-research')
+    context = Context(conn, Path('unused'), api_keys.authenticate(conn, token))
     calls = {
         'research_request': {'code': '603606', 'request_id': 'aware-1', 'holdings_context': True},
         'research_status': {'run_id': aware_run},
         'research_report': {'report_id': aware},
         'research_feedback': {'report_id': aware, 'location': 'summary', 'text': '核对结论', 'request_id': 'fb-1'},
     }
-    for key in (('research', False), ('research', True), ('assistant', False)):
-        for name, args in calls.items():
-            with pytest.raises(ToolError) as error:
-                invoke(contexts[key], name, args)
-            assert (error.value.status, error.value.code) == (403, 'forbidden'), (key, name)
-    # Blind research and blind reports stay open to every research credential.
-    assert invoke(contexts['research', False], 'research_report', {'report_id': blind})['data']['input_mode'] == 'blind'
-    allowed = contexts['assistant', True]
-    assert invoke(allowed, 'research_report', {'report_id': aware})['data']['input_mode'] == 'holdings_context'
-    assert invoke(allowed, 'research_status', {'run_id': aware_run})['data']['input_mode'] == 'holdings_context'
-    queued = invoke(allowed, 'research_request', calls['research_request'])['data']
+    assert invoke(context, 'research_report', {'report_id': blind})['data']['input_mode'] == 'blind'
+    assert invoke(context, 'research_report', {'report_id': aware})['data']['input_mode'] == 'holdings_context'
+    assert invoke(context, 'research_status', {'run_id': aware_run})['data']['input_mode'] == 'holdings_context'
+    queued = invoke(context, 'research_request', calls['research_request'])['data']
     request = json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (queued['run_id'],)).fetchone()[0])
     # No ledger is bound in this database: the position is unknown, never presumed unheld.
     assert request['holdings_context'] is True and request['holdings_snapshot']['status'] == 'unverified'
-    checked = invoke(allowed, 'research_feedback', calls['research_feedback'])['data']
+    checked = invoke(context, 'research_feedback', calls['research_feedback'])['data']
     feedback = json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (checked['run_id'],)).fetchone()[0])
     assert feedback['holdings_context'] is True and feedback['holdings_snapshot']['status'] == 'unverified'
 
 
-def test_account_disabled_mcp_refuses_the_same_assistant_pat_before_reading_the_view(conn, tmp_path, monkeypatch):
+def test_mcp_status_reads_blind_and_holdings_runs(conn, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
     from a_share_research.tools.server import create_app
     from support.mcp import ORIGIN, RESOURCE, tool_data, tool_error
 
-    token = api_keys.create(conn, 'holdings-http', role='assistant')
+    token = api_keys.create(conn, 'holdings-http')
     principal = api_keys.authenticate(conn, token)
-    ctx = Context(conn, Path('unused'), principal, account_shadow_enabled=True)
+    ctx = Context(conn, Path('unused'), principal)
     monkeypatch.setattr(service.companies, 'company', lambda code: {'code': code, 'zwjc': '东方电缆'})
     run = invoke(ctx, 'research_request', {'code': '603606', 'request_id': 'aware',
                                            'holdings_context': True})['data']['run_id']
     invoke(ctx, 'research_request', {'code': '603606', 'request_id': 'blind'})
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
-    with TestClient(create_app(tmp_path / 'scans.db', account_shadow_enabled=False), base_url=ORIGIN) as client:
+    with TestClient(create_app(tmp_path / 'scans.db'), base_url=ORIGIN) as client:
         assert tool_data(client, token, 'research_status', {'request_id': 'blind', 'compact': False})['data']['input_mode'] == 'blind'
-        for name in ('run_view', 'run_summary'):
-            monkeypatch.setattr(service, name, lambda *a, **kw: pytest.fail('知仓门禁前不能构造视图'))
         for selector in ({'request_id': 'aware'}, {'run_id': run}):
             for compact in (False, True):
-                refused = tool_error(client, token, 'research_status', selector | {'compact': compact})
-                assert refused['code'] == 'forbidden'
+                status = tool_data(client, token, 'research_status', selector | {'compact': compact})['data']
+                assert (status['id'], status['input_mode']) == (run, 'holdings_context')
         assert tool_error(client, token, 'research_status', {'request_id': 'missing'})['code'] == 'not_found'
 
 
@@ -116,7 +102,7 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
     feedback = service.request_feedback(web.conn, 'web-owner', aware, 'feedback', 'summary', '核对结论')['run_id']
     for task in (run, feedback):
         db.update_run(web.conn, task, status='failed')
-    token = api_keys.create(conn, 'web-owner-proxy', role='assistant')
+    token = api_keys.create(conn, 'web-owner-proxy')
     enabled = replace(web.settings, tools_url='http://localhost', tools_token=token)
     monkeypatch.setattr(web, 'settings', enabled)
     conn.execute("UPDATE account_source SET mode='mirror' WHERE id=1")
@@ -130,10 +116,12 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == initial
     html = web.report_page(request, aware).body.decode()
     assert 'name="parent_report_id"' not in html and f'action="/reports/{aware}/feedback"' not in html
+    assert "通过 MCP 发起" in html and "通过 MCP 提交知仓报告的核查" in html
     html = web.run_page(request, run).body.decode()
     assert '受理时冻结持仓快照（未持有）' in html
     assert '受理时冻结持仓快照' not in web.report_page(request, blind).body.decode()  # blind is the unstated default
     assert '输入模式 · 知仓研究' in html and f'action="/runs/{run}/retry"' not in html
+    assert "网页重试需要已配置的账户代理和绑定账本" in html
     assert not web._holdings_actions()  # A bound ledger alone cannot enable the proxy.
     monkeypatch.setattr(web, 'settings', enabled)
     assert web._holdings_actions()
@@ -145,7 +133,7 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
         assert service.run_input_mode(conn, int(response.headers['location'].split('/')[-1])) == 'holdings_context'
 
     assert api_keys.revoke(conn, api_keys.authenticate(conn, token).key_id)
-    for denied in (token, api_keys.create(conn, 'web-research', role='research'), 'invalid-token'):
+    for denied in (token, 'invalid-token'):
         monkeypatch.setattr(web, 'settings', replace(enabled, tools_token=denied))
         count = conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
         for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, 'again', csrf),

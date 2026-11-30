@@ -364,7 +364,8 @@ def test_grant_migration_preserves_old_columns_audit_and_pending_request(v24, mo
             assert row['id'] == key_id and row['revoked_at']
         replacement = api_keys.create(conn, 'replacement')
         sequence = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='api_keys'").fetchone()[0]
-        assert api_keys.authenticate(conn, replacement).key_id == sequence == 4
+        assert sequence == 4
+        assert api_keys.authenticate(conn, replacement) == api_keys.Principal(sequence, 'assistant')
         migrated = list(conn.iterdump())
         with db.transaction(conn):
             db._migrate_v25(conn)

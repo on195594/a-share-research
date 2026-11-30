@@ -17,17 +17,12 @@ def public_mcp(monkeypatch):
 
 
 @pytest.fixture
-def account_enabled():
-    return False
-
-
-@pytest.fixture
-def setup(tmp_path, account_enabled):
+def setup(tmp_path):
     path = tmp_path / 'app.db'
     conn = db.connect(path)
-    tokens = {role: api_keys.create(conn, role, role=role) for role in ('research', 'assistant', 'owner')}
+    tokens = {'assistant': api_keys.create(conn, 'tool-caller')}
     conn.close()
-    with TestClient(create_app(path, account_shadow_enabled=account_enabled), base_url=ORIGIN) as client:
+    with TestClient(create_app(path), base_url=ORIGIN) as client:
         yield path, tokens, client
 
 
@@ -35,7 +30,7 @@ def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tm
     company = dict(web.conn.execute("SELECT company_key AS code, name AS zwjc FROM reports WHERE id=39").fetchone())
     monkeypatch.setattr(companies, 'stock_list', lambda: {company['code']: company})
     first = api_keys.create(web.conn, 'first-caller')
-    second = api_keys.create(web.conn, 'second-caller', role='assistant')
+    second = api_keys.create(web.conn, 'second-caller')
     args = {'code': company['code'], 'request_id': 'x' * 128, 'question': '现金流'}
     # Accepted before request IDs were scoped by caller; any caller may still recover it.
     legacy = args | {'request_id': 'before-caller-scoping'}
@@ -104,50 +99,20 @@ def test_owner_form_replays_the_accepted_short_name_during_directory_outage(web,
         assert browser.post('/research', headers=origin, data=args | {'question': '现金流'}).status_code == 409
 
 
-@pytest.mark.parametrize('account_enabled', [False, True])
-def test_discovery_and_call_enforce_same_scope(setup, account_enabled):
+def test_discovery_and_call_use_the_same_catalog(setup):
     path, tokens, client = setup
     assert rpc(client, None, 'tools/list').status_code == 401
-    # Owner credentials stay on the host's policy commands and never reach /mcp.
-    assert rpc(client, tokens['owner'], 'tools/list').status_code == 401
-    assert rpc(client, tokens['owner'], 'tools/call', {'name': 'research_cards', 'arguments': {}}).status_code == 401
-    for role in ('research', 'assistant'):
-        token = tokens[role]
-        names = set(list_tools(client, token))
-        for name in ('research_cards', 'research_methods'):
-            assert name in names
-        for name in ('account_research_coverage', 'account_portfolio_overview', 'research_company_overview',
-                     'capital_recommendation'):
-            assert (name in names) == (account_enabled and role == 'assistant')
-        for name in ('research_scan_request', 'research_scan_read', 'research_scan_weekly',
-                     'research_subscriptions', 'research_subscriptions_replace', 'schedule_run', 'schedule_ack'):
-            assert (name in names) == (account_enabled and role == 'assistant')
-            if name not in names:
-                if account_enabled:
-                    assert tool_error(client, token, name)['code'] == 'forbidden'
-                else:
-                    unknown = protocol_error(client, token, name)
-                    assert unknown['code'] == -32602 and '工具不存在' in unknown['message']
-        if not account_enabled:
-            unknown = protocol_error(client, token, 'account_research_coverage')
-            assert unknown['code'] == -32602 and '工具不存在' in unknown['message']
-        else:
-            expected = 'conflict' if role == 'assistant' else 'forbidden'
-            assert tool_error(client, token, 'account_research_coverage')['code'] == expected
-    conn = db.connect(path)
-    conn.execute('DELETE FROM api_keys WHERE role=?', ('research',))
-    conn.close()
-    assert rpc(client, tokens['research'], 'tools/list').status_code == 401
-
-
-def test_method_search_refuses_owner_and_blank_query(setup):
-    path, tokens, client = setup
+    token = tokens['assistant']
+    assert set(list_tools(client, token)) == set(TOOLS)
+    assert tool_error(client, token, 'account_research_coverage')['code'] == 'conflict'
     with db.connect(path) as conn:
-        owner = Context(conn, path, api_keys.authenticate(conn, tokens['owner']))
-        with pytest.raises(ToolError) as refused:
-            invoke(owner, 'research_methods', {'query': '低PE'})
-        assert (refused.value.code, refused.value.status) == ('forbidden', 403)
-    invalid = tool_error(client, tokens['research'], 'research_methods', {'query': '  '})
+        assert api_keys.revoke(conn, api_keys.authenticate(conn, token).key_id)
+    assert rpc(client, token, 'tools/list').status_code == 401
+
+
+def test_method_search_refuses_blank_query(setup):
+    _, tokens, client = setup
+    invalid = tool_error(client, tokens['assistant'], 'research_methods', {'query': '  '})
     assert invalid['code'] == 'invalid_arguments' and 'query' in invalid['message']
 
 
@@ -164,7 +129,7 @@ def test_validation_errors_identify_field_and_reason(setup):
     assert tool_error(client, token, 'research_report', {'report_id': 999})['code'] == 'not_found'
 
 
-def test_service_connection_enforces_declared_access_with_account_disabled(setup, monkeypatch):
+def test_service_connection_enforces_declared_access(setup, monkeypatch):
     _, tokens, client = setup
     class Submission(Arguments):
         question: str
@@ -175,7 +140,7 @@ def test_service_connection_enforces_declared_access_with_account_disabled(setup
 
     tool = replace(TOOLS['research_cards'], name='test_submit', arguments=Submission, handler=submit)
     monkeypatch.setitem(TOOLS, tool.name, tool)
-    token = tokens['research']
+    token = tokens['assistant']
     args = {'question': '现金流'}
     assert tool_error(client, token, 'test_submit', args)['code'] == 'unavailable'
     monkeypatch.setitem(TOOLS, tool.name, replace(tool, access='write'))
@@ -184,17 +149,14 @@ def test_service_connection_enforces_declared_access_with_account_disabled(setup
     assert tool_error(client, token, 'test_submit', {'question': '估值'})['code'] == 'conflict'
 
 
-def test_in_process_dispatch_cannot_bypass_permissions(setup):
+def test_in_process_account_dispatch_rechecks_revocation(setup):
     path, tokens, _ = setup
     conn = db.connect(path)
     try:
-        ctx = Context(conn, path, api_keys.authenticate(conn, tokens['research']), account_shadow_enabled=True)
-        with pytest.raises(ToolError, match='凭据'):
-            invoke(ctx, 'account_research_coverage', {})
         revoked = api_keys.authenticate(conn, tokens['assistant'])
-        conn.execute('DELETE FROM api_keys WHERE id=?', (revoked.key_id,))
+        assert api_keys.revoke(conn, revoked.key_id)
         with pytest.raises(ToolError, match='撤销') as error:
-            invoke(Context(conn, path, revoked, account_shadow_enabled=True), 'account_research_coverage', {})
+            invoke(Context(conn, path, revoked), 'account_research_coverage', {})
         assert error.value.status == 403
     finally:
         conn.close()
@@ -209,7 +171,7 @@ def test_upstream_failure_is_retryable(setup, monkeypatch, error):
         raise error
 
     monkeypatch.setattr(service, 'company_cards', unavailable)
-    failure = tool_error(client, tokens['research'], 'research_cards')
+    failure = tool_error(client, tokens['assistant'], 'research_cards')
     assert failure['code'] == 'unavailable' and '重试' in failure['message']
 
 
@@ -217,7 +179,7 @@ def test_invoke_rechecks_grant_revoked_after_authentication(setup):
     path, tokens, _ = setup
     conn = db.connect(path)
     try:
-        principal = api_keys.authenticate(conn, tokens['research'])
+        principal = api_keys.authenticate(conn, tokens['assistant'])
         api_keys.revoke(conn, principal.key_id)
         with pytest.raises(ToolError, match='撤销') as error:
             invoke(Context(conn, path, principal), 'research_cards', {})
@@ -231,7 +193,7 @@ def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx
 
     path = tmp_path / 'app.db'
     with closing(db.connect(path)) as conn:
-        token = api_keys.create(conn, 'assistant', role='assistant')
+        token = api_keys.create(conn, 'assistant')
         principal = api_keys.authenticate(conn, token)
         conn.execute("INSERT INTO subscriptions(code, origin, added_at) VALUES ('600519', 'external', '2026-11-24T00:00:00+08:00')")
 
@@ -248,7 +210,7 @@ def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx
         return {'000858': {'code': '000858', 'zwjc': '五粮液'}}
 
     monkeypatch.setattr(companies, 'stock_list', revoke_during_catalog)
-    with TestClient(create_app(path, account_shadow_enabled=True), base_url=ORIGIN) as client:
+    with TestClient(create_app(path), base_url=ORIGIN) as client:
         tool_data(client, token, 'test_sync')
         assert sync_levels == [2]
         # Grant is revoked while fetching stock_list; the write transaction must still reject.

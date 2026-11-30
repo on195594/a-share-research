@@ -32,7 +32,7 @@ TODAY = date(2026, 11, 24)
 @pytest.fixture
 def book(tmp_path, request):
     conn = db.connect(tmp_path / 'app.db')
-    principal = api_keys.authenticate(conn, api_keys.create(conn, 'NAV structural', role='assistant'))
+    principal = api_keys.authenticate(conn, api_keys.create(conn, 'NAV structural'))
     directory = tmp_path / 'account-evidence'
     sha = evidence.store(directory, b'Structural NAV fixture, NOT broker evidence or actual performance')
     opening = Opening(positions={}, cash=0) if getattr(request, 'param', False) else Opening(positions={'601600': 1000}, cash='10000')
@@ -306,7 +306,7 @@ def nav_market(monkeypatch):
 @pytest.fixture
 def tool(book, bind_account, nav_market):
     bind_account(book['conn'], 'a')
-    ctx = Context(book['conn'], book['path'], book['principal'], account_shadow_enabled=True)
+    ctx = Context(book['conn'], book['path'], book['principal'])
     return lambda arguments: invoke(ctx, 'account_nav', arguments)['data']
 
 def test_tool_returns_series_and_rejects_ranges_before_the_opening(tool):

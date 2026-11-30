@@ -45,7 +45,7 @@ class FeedbackRequest(BaseModel):
 
 def requester(conn: sqlite3.Connection, principal: api_keys.Principal) -> str:
     """The existing web/scan identity for a persistent credential."""
-    if not api_keys.is_active(conn, principal.key_id, principal.role):
+    if not api_keys.is_active(conn, principal.key_id):
         raise RequestError("研究凭据无效或已撤销", 403)
     token_hash = conn.execute("SELECT token_hash FROM api_keys WHERE id=?", (principal.key_id,)).fetchone()[0]
     # PATs keep the pre-v25 digest identity so earlier requests still replay; OAuth grants hold no PAT.
@@ -62,7 +62,7 @@ def _request_key(requester: str, request_id: str) -> str:
 
 def _previous_request(conn, requester: str, request_id: str, *, status_only: bool = False):
     key = _request_key(requester, request_id)
-    fields = f"id, {db.INPUT_MODE} AS input_mode" if status_only else "id, kind, company_key, name, request"
+    fields = "id" if status_only else "id, kind, company_key, name, request"
     # Legacy web research and feedback shared bare IDs with system-generated tasks.
     return conn.execute(
         f"SELECT {fields} FROM runs u WHERE request_id=? "
@@ -655,7 +655,7 @@ def run_summary(conn, run_id: int, *, include_gaps: bool = False) -> dict:
 
 
 def research_status(conn, *, requester: str | None = None, request_id: str | None = None,
-                    run_id: int | None = None, compact: bool = True, blind_only: bool = False) -> dict:
+                    run_id: int | None = None, compact: bool = True) -> dict:
     if (run_id is None) == (request_id is None):
         raise RequestError("run_id 与 request_id 须提供且仅提供一个")
     if request_id is not None:
@@ -663,11 +663,6 @@ def research_status(conn, *, requester: str | None = None, request_id: str | Non
         if previous is None:
             raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
         run_id = previous["id"]
-        mode = previous["input_mode"]
-    else:
-        mode = run_input_mode(conn, run_id) if blind_only else None
-    if blind_only and mode == "holdings_context":
-        raise RequestError("知仓研究仅限启用账户工具的助手凭据", 403)
     if not compact:
         return run_view(conn, run_id=run_id)
     summary = run_summary(conn, run_id, include_gaps=True)

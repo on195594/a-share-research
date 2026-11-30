@@ -10,14 +10,14 @@ from a_share_research.policy import identity, registry
 from a_share_research.policy.v0 import risk_budget
 from a_share_research.tools.registry import Context, invoke
 from a_share_research.tools.server import create_app
-from support.mcp import ORIGIN, RESOURCE, list_tools, protocol_error, rpc, tool_data, tool_error
+from support.mcp import ORIGIN, RESOURCE, list_tools, protocol_error, rpc, tool_data
 
 
 @pytest.fixture
 def setup(tmp_path):
     path = tmp_path/'app.db'
     conn = db.connect(path)
-    tokens = {role:api_keys.create(conn,role,role=role) for role in ('owner','assistant','research')}
+    tokens = {role:api_keys.create(conn,role,role=role) for role in ('owner','assistant')}
     principals = {role:api_keys.authenticate(conn,token) for role,token in tokens.items()}
     parameters = risk_budget.policy()
     manifest = registry.register(conn,principals['owner'],parameters)
@@ -83,14 +83,12 @@ def test_rule_change_blocks_new_activation_but_keeps_saved_guide(setup, tmp_path
 
 def test_owner_gate_and_revocation(setup):
     _,conn,_,principals,manifest = setup
-    for role in ('assistant','research'):
-        with pytest.raises(registry.PolicyError) as error:
-            registry.register(conn,principals[role],manifest['parameters'])
-        assert error.value.status==403
-        with pytest.raises(registry.PolicyError):
-            registry.activate(conn,principals[role],manifest['identity'],expected_id=0,request_id=role,reason='no')
-    with pytest.raises(registry.PolicyError):
-        registry.current(conn,principals['research'])
+    with pytest.raises(registry.PolicyError) as error:
+        registry.register(conn,principals['assistant'],manifest['parameters'])
+    assert error.value.status==403
+    with pytest.raises(registry.PolicyError) as error:
+        registry.activate(conn,principals['assistant'],manifest['identity'],expected_id=0,request_id='assistant',reason='no')
+    assert error.value.status==403
     api_keys.revoke(conn, principals['owner'].key_id)
     with pytest.raises(registry.PolicyError) as error:
         activate(setup)
@@ -98,25 +96,20 @@ def test_owner_gate_and_revocation(setup):
     assert conn.execute('SELECT COUNT(*) FROM policy_activations').fetchone()[0] == 0
 
 
-def test_no_remote_activation_and_read_tools_require_explicit_shadow_enable(setup,monkeypatch):
+def test_mcp_reads_policy_but_cannot_activate_it(setup,monkeypatch):
     path,conn,tokens,principals,_ = setup
     activate(setup)
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL',RESOURCE)
     # The owner reads policy only through local commands; /mcp refuses its credential outright.
-    owner=Context(conn,path,principals['owner'],account_shadow_enabled=True)
+    owner=Context(conn,path,principals['owner'])
     assert invoke(owner,'policy_current',{})['data']['installed'] is True
-    with TestClient(create_app(path,account_shadow_enabled=True),base_url=ORIGIN) as client:
-        assert rpc(client,tokens['owner'],'tools/list').status_code==401
-        for role in ('assistant','research'):
-            names=set(list_tools(client,tokens[role]))
-            assert 'policy_activate' not in names and 'policy_register' not in names
-            if role=='research':
-                assert tool_error(client,tokens[role],'policy_current')['code']=='forbidden'
-            else:
-                assert tool_data(client,tokens[role],'policy_current')['data']['installed'] is True
-            assert protocol_error(client,tokens[role],'policy_activate')['code']==-32602
     with TestClient(create_app(path),base_url=ORIGIN) as client:
-        assert protocol_error(client,tokens['assistant'],'policy_current')['code']==-32602
+        assert rpc(client,tokens['owner'],'tools/list').status_code==401
+        token = tokens['assistant']
+        names = set(list_tools(client, token))
+        assert 'policy_activate' not in names and 'policy_register' not in names
+        assert tool_data(client, token, 'policy_current')['data']['installed'] is True
+        assert protocol_error(client, token, 'policy_activate')['code'] == -32602
 
 
 def test_migration_preserves_legacy_pointer_and_is_reentrant(tmp_path):

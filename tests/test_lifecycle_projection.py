@@ -69,7 +69,7 @@ def test_unknown_or_noncanonical_adjustment_metadata_is_rejected(note):
 def account(tmp_path):
     path = tmp_path / 'app.db'
     conn = db.connect(path)
-    principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural-lifecycle', role='assistant'))
+    principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural-lifecycle'))
     conn.execute("""INSERT INTO holdings
         (id,code,name,cost_price,shares,buy_date,initial_shares,main_entry_date,main_entry_basis,
          additions_since_main,reference_cost,framework,framework_confident,stop_loss_15,stop_loss_20)
@@ -143,10 +143,9 @@ def test_same_day_dividend_records_remain_separate_and_cash_gap_is_diagnostic(ac
     assert stored(conn) == before
 
 
-@pytest.mark.parametrize('role',['research','owner'])
-def test_non_assistant_cannot_read_lifecycle(account, role):
-    conn, _, _ = account
-    principal = api_keys.authenticate(conn, api_keys.create(conn, role, role=role))
+def test_revoked_key_cannot_read_lifecycle(account):
+    conn, principal, _ = account
+    assert api_keys.revoke(conn, principal.key_id)
     before = stored(conn)
     with pytest.raises(ledger.LedgerError) as caught:
         lifecycle.read(conn, principal, 1)

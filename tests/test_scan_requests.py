@@ -125,10 +125,10 @@ def tools(tmp_path, monkeypatch):
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
     path = tmp_path / 'app.db'
     connection = db.connect(path)
-    token = api_keys.create(connection, 'hermes-resume-test', role='assistant')
+    token = api_keys.create(connection, 'hermes-resume-test')
 
     def open_client():
-        return TestClient(create_app(path, account_shadow_enabled=True), base_url=ORIGIN)
+        return TestClient(create_app(path), base_url=ORIGIN)
 
     try:
         yield connection, token, open_client

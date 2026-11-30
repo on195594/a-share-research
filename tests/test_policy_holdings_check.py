@@ -62,9 +62,9 @@ def test_saved_receipt_hashes_replay_retry_and_no_account_write(configured):
 def test_mcp_validates_holdings_check_arguments(configured, monkeypatch):
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
     path, conn, _, _, active, _, _ = configured[0]
-    token = api_keys.create(conn, 'holdings_check-http', role='assistant')
+    token = api_keys.create(conn, 'holdings_check-http')
     args = dict(request_id='holdings-check-http', expected_activation_id=active['id'])
-    with TestClient(create_app(path, account_shadow_enabled=True), base_url=ORIGIN) as client:
+    with TestClient(create_app(path), base_url=ORIGIN) as client:
         name = 'policy_holdings_check'
         assert tool_error(client, token, name, args | {'expected_activation_id': True})['code'] == 'invalid_arguments'
         tool_data(client, token, name, args)

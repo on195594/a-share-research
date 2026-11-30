@@ -82,7 +82,7 @@ def test_missing_evidence_can_be_supplied_and_same_payload_retried(book):
     assert submit(book,value)['status']=='posted'
 
 
-def test_stale_version_and_research_credential_rejected(book):
+def test_stale_version_rejected(book):
     other=db.connect(Path(book[0].execute('PRAGMA database_list').fetchone()[2]))
     stale_version=ledger.state(other,book[1],'a')['version']
     submit(book,batch(book))
@@ -91,10 +91,6 @@ def test_stale_version_and_research_credential_rejected(book):
         assert ledger.submit(other,book[1],'a',stale,book[2])['status']=='conflict'
     finally:
         other.close()
-    principal=api_keys.authenticate(book[0],api_keys.create(book[0],'research'))
-    with pytest.raises(ledger.LedgerError) as error:
-        ledger.state(book[0],principal,'a')
-    assert error.value.status==403
 
 
 def test_explicit_basis_rejects_other_company_future_and_failed_reports(book):
@@ -108,15 +104,13 @@ def test_explicit_basis_rejects_other_company_future_and_failed_reports(book):
     assert conn.execute('SELECT count(*) FROM account_journal').fetchone()[0]==0
 
 
-def test_revoked_or_mismatched_grant_cannot_append_a_batch(book):
+def test_revoked_grant_cannot_append_a_batch(book):
     conn, principal, _, _ = book
     value = batch(book)
-    research = api_keys.authenticate(conn, api_keys.create(conn, 'research'))
     assert api_keys.revoke(conn, principal.key_id)
-    for stale in (principal, api_keys.Principal(research.key_id, 'assistant')):
-        with pytest.raises(ledger.LedgerError) as error:
-            ledger.submit(conn, stale, 'a', value, book[2])
-        assert error.value.status == 403
+    with pytest.raises(ledger.LedgerError) as error:
+        ledger.submit(conn, principal, 'a', value, book[2])
+    assert error.value.status == 403
     assert conn.execute('SELECT COUNT(*) FROM account_batches').fetchone()[0] == 0
 
 

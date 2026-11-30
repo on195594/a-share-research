@@ -16,9 +16,9 @@ from a_share_research.policy.v0 import risk_budget
 from support.policy import historical_replay
 
 
-def run(setup, request_id='monitor-once', expected=None, role='assistant'):
+def run(setup, request_id='monitor-once', expected=None):
     path,conn,principals,_,activation,_,_=setup
-    return monitor.run(conn,principals[role],path,request_id,activation['id'] if expected is None else expected)
+    return monitor.run(conn,principals['assistant'],path,request_id,activation['id'] if expected is None else expected)
 
 
 def test_capture_receipt_binds_identity_source_inputs_and_is_idempotent(policy_setup):
@@ -62,15 +62,16 @@ def test_request_id_cannot_cross_replay_and_service_capture(policy_setup):
 @pytest.mark.parametrize('case',['missing','ledger','hash','asset-file','wrong-pointer','unauthorized'])
 def test_invalid_source_or_access_fails_before_collection(policy_setup,case):
     setup = policy_setup
-    path,conn,_,_,_,_,captured=setup
+    path,conn,principals,_,_,_,captured=setup
     if case=='missing': conn.execute('DELETE FROM account_source')
     if case=='ledger': conn.execute("UPDATE account_source SET mode='ledger'")
     if case=='hash': conn.execute("UPDATE account_source SET source_sha256='tampered'")
     if case=='asset-file':
         # Explicitly malformed transport input; it is never used as financial evidence.
         (path.parent/'account-snapshot.json').write_text('{}')
+    if case=='unauthorized': assert api_keys.revoke(conn, principals['assistant'].key_id)
     with pytest.raises(registry.PolicyError) as error:
-        run(setup,expected=999 if case=='wrong-pointer' else None,role='research' if case=='unauthorized' else 'assistant')
+        run(setup,expected=999 if case=='wrong-pointer' else None)
     assert error.value.code is None
     assert captured==[]
     assert conn.execute('SELECT COUNT(*) FROM policy_evaluations').fetchone()[0]==0
@@ -279,7 +280,7 @@ def test_changed_machine_code_survives_tools_mapping_but_no_other_conflict(polic
     path, conn, principals, manifest, activation, _, _ = setup
     registry.activate(conn, principals['owner'], manifest['identity'], expected_id=activation['id'],
                       request_id='new-pointer', reason='test exact machine rejection')
-    ctx = Context(conn, path, principals['assistant'], account_shadow_enabled=True)
+    ctx = Context(conn, path, principals['assistant'])
     with pytest.raises(ToolError) as caught:
         invoke(ctx, 'policy_monitor', dict(request_id='no-receipt', expected_activation_id=activation['id']))
     assert caught.value.status == 409 and caught.value.code == 'policy_activation_changed'

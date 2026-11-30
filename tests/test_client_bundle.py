@@ -14,8 +14,7 @@ spec.loader.exec_module(prepare)
 MCP_URL = 'https://research.example:8443/mcp'
 
 
-@pytest.mark.parametrize('role',['assistant','research'])
-def test_bundle_is_parseable_disabled_and_keeps_host_state_untouched(tmp_path,role):
+def test_bundle_is_parseable_disabled_and_keeps_host_state_untouched(tmp_path):
     home=tmp_path/'home with spaces'
     home.mkdir()
     existing=home/'.codex'
@@ -23,14 +22,14 @@ def test_bundle_is_parseable_disabled_and_keeps_host_state_untouched(tmp_path,ro
     config=existing/'config.toml'
     config.write_text('model = "existing"\n')
     output=tmp_path/'prepared'
-    manifest=prepare.prepare(output,home,MCP_URL,role)
+    manifest=prepare.prepare(output,home,MCP_URL)
     assert config.read_text()=='model = "existing"\n'
     assert not (home/'.local').exists() and not (home/'.config').exists()
-    assert manifest['status']=='prepared-only' and manifest['role']==role
+    assert manifest['status']=='prepared-only' and 'role' not in manifest
     assert (output/'bin/ashare').stat().st_mode&0o777==0o700
     for relative,digest in manifest['files'].items():
         assert hashlib.sha256((output/relative).read_bytes()).hexdigest()==digest
-    assert manifest['cli_config_destination'] == str(home/f'.config/ashare/hermes-{role}.json')
+    assert manifest['cli_config_destination'] == str(home/'.config/ashare/hermes-assistant.json')
     assert json.loads((output/'credentials.example.json').read_text()) == {'url': MCP_URL, 'token': ''}
     codex=tomllib.loads((output/'configs/codex.config.toml').read_text())['mcp_servers']['ashare']
     records={'codex':codex}
@@ -40,7 +39,7 @@ def test_bundle_is_parseable_disabled_and_keeps_host_state_untouched(tmp_path,ro
     for host, value in records.items():
         assert value['url'] == MCP_URL
         assert not {'command', 'args', 'env'} & value.keys()
-        token_var = f'ASHARE_{host.upper()}_{role.upper()}_TOKEN'
+        token_var = f'ASHARE_{host.upper()}_ASSISTANT_TOKEN'
         if host == 'codex':
             assert value['bearer_token_env_var'] == token_var
         else:
@@ -53,8 +52,7 @@ def test_bundle_is_parseable_disabled_and_keeps_host_state_untouched(tmp_path,ro
     assert records['hermes']['timeout']==40 and 'tool_timeout' not in records['hermes']
     assert records['pi']['exposure']=='codemode'
     assert records['pi']['toolExposure']==dict.fromkeys(
-        {'assistant': ['research_card','research_company_overview','account_portfolio_overview','policy_current'],
-         'research': ['research_card','research_search']}[role], 'direct')
+        ('research_card', 'research_company_overview', 'account_portfolio_overview', 'policy_current'), 'direct')
 
 
 def test_existing_review_bundle_is_never_overwritten(tmp_path):
@@ -74,10 +72,9 @@ def test_prepare_refuses_auto_loaded_or_install_locations(tmp_path,directory):
     assert list(home.iterdir())==[]
 
 
-def test_owner_distribution_and_relative_paths_refused(tmp_path):
-    for output,home,role in [(tmp_path/'out',tmp_path/'home','owner'),(Path('relative'),tmp_path,'assistant'),
-                             (tmp_path/'out',Path('relative'),'assistant')]:
-        with pytest.raises(ValueError):prepare.prepare(output,home,MCP_URL,role)
+def test_relative_paths_refused(tmp_path):
+    for output,home in [(Path('relative'),tmp_path), (tmp_path/'out',Path('relative'))]:
+        with pytest.raises(ValueError):prepare.prepare(output,home,MCP_URL)
 
 
 @pytest.mark.parametrize('url', ['http://research.example/mcp', 'https://research.example/tools',

@@ -46,7 +46,7 @@ def opening():
 
 def cost_book(tmp_path):
     conn = db.connect(tmp_path / 'app.db')
-    principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural-cost', role='assistant'))
+    principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural-cost'))
     directory = tmp_path / 'evidence'
     sha = evidence.store(directory, b'Structural opening evidence; no investment or broker assertion')
     ledger.initialize(conn, principal, 'a', Opening(positions={'600001':100},cash='10000'),

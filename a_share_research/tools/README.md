@@ -2,18 +2,18 @@
 
 `/mcp` 按调用授权开放工具。用 `ashare tools` 或 MCP 的 `tools/list` 获取实际可见的名称、输入输出 schema、读写属性与错误分类。[接入与授权](../../README.md#web-与-mcp-接入) · [CLI 配置与退出码](../../ops/clients/README.md#cli-与本机-cron)
 
-`research` 和 `assistant` 均可读取、提交研究与操作月批。启用账户工具的实例另向 `assistant` 开放资金决定、扫描、订阅、公司与组合总览、账户和政策工具。远程 MCP 拒绝 `owner` 凭据。调用的业务权限、参数与结果类型由[注册表](registry.py)定义，进程内可用 `registry.invoke(context, name, arguments)` 走同一套校验。
+已授权的 OAuth 凭据和 PAT 均可使用研究、月批、资金决定、扫描、订阅、公司与组合总览、账户和政策工具。远程 MCP 拒绝 `owner` 凭据。调用的业务权限、参数与结果类型由[注册表](registry.py)定义，进程内可用 `registry.invoke(context, name, arguments)` 走同一套校验。
 
 ## 服务与控制
 
-开发服务使用已迁移至当前 schema 的数据库副本。默认监听 `127.0.0.1:8621`。指定 `ASHARE_PUBLIC_MCP_URL` 启用 MCP，指定 `ASHARE_TOOLS_ACCOUNT_SHADOW_ENABLED=1` 启用账户工具（默认 0）。Web 请求的 Host 取自 `PUBLIC_BASE_URL`，与 tools 地址不匹配时返回 421。
+开发服务使用已迁移至当前 schema 的数据库副本。默认监听 `127.0.0.1:8621`。指定 `ASHARE_PUBLIC_MCP_URL` 启用 MCP。Web 请求的 Host 取自 `PUBLIC_BASE_URL`，与 tools 地址不匹配时返回 421。
 
 ```sh
 ASHARE_PUBLIC_MCP_URL=http://127.0.0.1:8610/mcp DATA_DIR=/absolute/private/copy \
   uv run python -m a_share_research.tools.server --control-socket /absolute/private/control/control.sock
 ```
 
-控制目录须由当前用户持有，权限为 0700，socket 为 0600。进程退出且 socket 文件残留时，清理该文件后再启动。`/health` 查询进程存活状态；`/ready` 核对数据库版本、所需表及暂停状态，返回 `database_ready`、`schema_version`、`paused`、`in_flight`。暂停或数据库未就绪时返回 503；启动与检查均不创建或迁移数据库。
+控制目录须由当前用户持有，权限为 0700，socket 为 0600。进程退出且 socket 文件残留时，清理该文件后再启动。`/health` 查询进程存活状态；`/ready` 核对数据库版本、所需表列、旧凭据撤销状态及暂停状态，返回 `database_ready`、`schema_version`、`paused`、`in_flight`。暂停或数据库未就绪时返回 503。发现未撤销的旧 `research` 凭据时拒绝启动。tools 启动与就绪检查均不创建或迁移数据库。
 
 读操作用只读连接。写入和采集共用两个并发名额；名额用尽返回 `busy`。运维经本地 socket 执行 `python -m a_share_research.tools.control status|pause|resume --socket 路径 --timeout 30`。`pause` 停止受理并等待在途操作结束，超时后仍保持暂停。`DATA_DIR/.tools-paused` 使暂停状态跨重启生效。生产发布由[发布工具](../../README.md#发布与政策激活)在政策门禁通过后恢复受理。
 
@@ -23,7 +23,7 @@ ASHARE_PUBLIC_MCP_URL=http://127.0.0.1:8610/mcp DATA_DIR=/absolute/private/copy 
 |---|---|
 | `research_search`、`research_methods` | 前者用 `q` 搜公司或报告，可选 `code`、`section`、`history`、`page`。后者用 `query` 搜已审核方法卡，返回适用条件、来源和目录哈希。 |
 | `research_cards`、`research_card`、`research_report` | 读取卡片列表、单公司卡片或按 `report_id` 取报告。报告默认为精简视图，`compact=false` 展开证据。 |
-| `capital_decision_request` | 启用账户工具后可空参发起收盘资金决定。按绑定资金范围和实际收盘日复用任务，完成后回执含建议编号。 |
+| `capital_decision_request` | 可空参发起收盘资金决定。按绑定资金范围和实际收盘日复用任务，完成后回执含建议编号。 |
 | `capital_recommendation` | 只读查询绑定账户范围的最新收盘建议，可传 `recommendation_id` 读取指定建议。与 Web 首页共用建议、可执行股数、裁决及有效期口径。改变建议的 `simulation` 提供交易腿状态、成交明细、最近收盘资产差额与已冻结的检查点。较新的未完成任务附状态与失败原因。 |
 | `research_request`、`research_feedback` | 研究提交六位 `code`、`request_id`，可附 `question`、`parent_report_id`、`holdings_context`。反馈提交 `report_id`、`location`、`text` 和 `request_id`。 |
 | `research_status` | 按 `run_id` 或原凭据的 `request_id` 二选一找回任务；`compact=false` 展开诊断与预算。 |
@@ -31,7 +31,7 @@ ASHARE_PUBLIC_MCP_URL=http://127.0.0.1:8610/mcp DATA_DIR=/absolute/private/copy 
 | `research_subscriptions`、`research_subscriptions_replace` | 读取订阅及来源；传 `codes` 完整替换外部订阅，空列表清空外部订阅。 |
 | `research_scan_request`、`research_scan_read`、`research_scan_weekly` | 按原凭据与 `request_id` 提交或找回扫描；按 `scan_id` 读结果或取近七日汇总，可用 `compact=false` 展开。 |
 
-`holdings_context=true` 提交知仓研究：受理时冻结目标公司持仓快照，规则见[知仓研究](../../docs/research.md#知仓研究)。仅启用账户工具实例的 `assistant` 可提交、查询、读取或纠错知仓任务与报告，其他调用返回 `forbidden`（403）；纠错沿用原报告的输入模式。卡片和检索只读盲研究。
+`holdings_context=true` 提交知仓研究：受理时冻结目标公司持仓快照，规则见[知仓研究](../../docs/research.md#知仓研究)。纠错沿用原报告的输入模式。卡片和检索只读盲研究。
 
 提交研究或反馈后，立即给用户任务编号与进度页（Web 站点加回执的 `path`）。任务由 worker 执行，用户再次询问时查询进度。响应丢失先以原身份和原编号找回；同号改内容会冲突。
 
@@ -75,7 +75,7 @@ python -m a_share_research.policy.registry activate policy:IDENTITY \
 
 ## 定时运行与确认
 
-启用账户工具的实例向 `assistant` 开放以下两个工具。服务端按 grant 编号保存运行记录。
+定时任务使用以下两个工具。服务端按 grant 编号保存运行记录。
 
 | 工具 | 输入与回执 |
 |---|---|

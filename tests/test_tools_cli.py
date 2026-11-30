@@ -44,10 +44,10 @@ def asgi(tmp_path, monkeypatch):
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
     database = tmp_path / 'app.db'
     with closing(db.connect(database)) as conn:
-        token = api_keys.create(conn, 'cli-test', role='assistant')
+        token = api_keys.create(conn, 'cli-test')
     gate = Gate(limit=1)
     requests = []
-    with TestClient(create_app(database, gate=gate, account_shadow_enabled=True), base_url=ORIGIN) as client:
+    with TestClient(create_app(database, gate=gate), base_url=ORIGIN) as client:
         class Opener:
             def open(self, req, timeout):
                 assert timeout == 30 and req.get_method() == 'POST'
@@ -80,7 +80,7 @@ def test_modern_list_and_call_use_public_identity(asgi, tmp_path, connect, capsy
     catalog = json.loads(capsys.readouterr().out)
     with closing(db.connect(tmp_path / 'app.db')) as conn:
         principal = api_keys.authenticate(conn, token)
-        assert catalog == {'tools': discover(principal, account_shadow_enabled=True)}
+        assert catalog == {'tools': discover(principal)}
         load(conn)
     assert command(config, 'call', 'research_report', '--json', '{"report_id":39}') == 0
     receipt = json.loads(capsys.readouterr().out)
@@ -205,19 +205,6 @@ def test_real_rpc_and_tool_argument_errors(asgi, tmp_path, capsys):
         assert not output.out and '参数错误' in output.err and token not in output.err
         field = 'report_id' if name == 'research_report' else 'name'
         assert field in output.err
-
-
-def test_research_cli_visibility_and_account_denial(asgi, tmp_path, capsys):
-    with closing(db.connect(tmp_path / 'app.db')) as conn:
-        token = api_keys.create(conn, 'research-cli', role='research')
-    config = private_config(tmp_path, token=token)
-    assert command(config, 'tools') == 0
-    names = [tool['name'] for tool in json.loads(capsys.readouterr().out)['tools']]
-    assert 'research_report' in names
-    assert not any(name.startswith(('account_', 'policy_')) for name in names)
-    assert command(config, 'call', 'account_current') == 1
-    output = capsys.readouterr()
-    assert not output.out and '权限' in output.err
 
 
 @pytest.mark.parametrize('status', [503, 502])

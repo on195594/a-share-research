@@ -33,7 +33,7 @@ def context(policy_setup, monkeypatch):
     path, conn, principals, *_ = policy_setup
     clock = [DAY + 'T10:40:00+08:00']
     monkeypatch.setattr(db, 'now', lambda: clock[0])
-    return Context(conn, path, principals['assistant'], True), clock
+    return Context(conn, path, principals['assistant']), clock
 
 
 @pytest.fixture
@@ -93,8 +93,8 @@ def test_stop_state_is_private_even_with_same_job_and_slot(context, stop_capture
     ctx, _ = context
     slot = DAY + 'T10:35'
     ack(ctx, run(ctx, 'stop_alert', slot))
-    principal = api_keys.authenticate(ctx.connection, api_keys.create(ctx.connection, 'other', role='assistant'))
-    other = Context(ctx.connection, ctx.database, principal, True)
+    principal = api_keys.authenticate(ctx.connection, api_keys.create(ctx.connection, 'other'))
+    other = Context(ctx.connection, ctx.database, principal)
     assert run(other, 'stop_alert', slot)['text'] and stop_capture == [{}, {}]
 
 
@@ -115,7 +115,7 @@ def test_concurrent_duplicate_collects_once(context, stop_capture, monkeypatch):
             conn.row_factory = sqlite3.Row
             if mark:
                 mark.set()
-            return run(Context(conn, ctx.database, ctx.principal, True), 'stop_alert', DAY + 'T10:35')
+            return run(Context(conn, ctx.database, ctx.principal), 'stop_alert', DAY + 'T10:35')
 
     with ThreadPoolExecutor(2) as pool:
         one = pool.submit(on_connection)
@@ -253,8 +253,8 @@ def test_ack_ownership_and_running_conflict(context):
     with pytest.raises(ToolError) as exc:
         ack(ctx, scan)
     assert exc.value.code == 'conflict'
-    token = api_keys.create(ctx.connection, 'different assistant', role='assistant')
-    other = Context(ctx.connection, ctx.database, api_keys.authenticate(ctx.connection, token), True)
+    token = api_keys.create(ctx.connection, 'different assistant')
+    other = Context(ctx.connection, ctx.database, api_keys.authenticate(ctx.connection, token))
     with pytest.raises(ToolError) as exc:
         ack(other, scan)
     assert exc.value.code == 'not_found'
@@ -356,8 +356,8 @@ def test_weekly_filters_current_comparisons_separately(context, policy_setup, mo
 def test_daily_real_capture_over_mcp_then_next_day_lookup(context, monkeypatch):
     ctx, clock = context
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
-    token = api_keys.create(ctx.connection, 'scheduled-mcp', role='assistant')
-    app = create_app(ctx.database, account_shadow_enabled=True)
+    token = api_keys.create(ctx.connection, 'scheduled-mcp')
+    app = create_app(ctx.database)
     with TestClient(app, base_url=ORIGIN) as client:
         def call(name, **args):
             body = rpc(client, token, 'tools/call', {'name': name, 'arguments': args}).json()
@@ -790,7 +790,7 @@ def test_collector_keeps_all_history_and_skips_stocks_without_valuation(tmp_path
 
 def test_http_concurrent_duplicate_returns_busy_without_starving_gate(policy_setup, monkeypatch):
     path, conn, *_ = policy_setup
-    token = api_keys.create(conn, 'concurrent-http-assistant', role='assistant')
+    token = api_keys.create(conn, 'concurrent-http-assistant')
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
     monkeypatch.setattr(db, 'now', lambda: DAY + 'T10:40:00+08:00')
     entered, release = Event(), Event()
@@ -801,7 +801,7 @@ def test_http_concurrent_duplicate_returns_busy_without_starving_gate(policy_set
         return stop_bundle(state=payload['previous_state']) | {'risk_policy': payload['parameters']}
 
     monkeypatch.setattr(monitor, '_capture', slow_capture)
-    app = create_app(path, account_shadow_enabled=True)
+    app = create_app(path)
     with TestClient(app, base_url=ORIGIN) as client, ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(rpc, client, token, 'tools/call',
                             {'name': 'schedule_run', 'arguments': {'job': 'stop_alert', 'slot': DAY + 'T10:35'}})

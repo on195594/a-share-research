@@ -103,11 +103,11 @@ def test_persistent_roles_cannot_use_owner_token_for_research(server, mcp):
     from a_share_research import api_keys
     conn, *_ = server
     client, _ = mcp
-    for role in api_keys.ROLES:
+    for role in ('assistant', 'owner'):
         token = api_keys.create(conn, 'role-' + role, role=role)
         assert rpc(client, token, 'tools/list').status_code == (401 if role == 'owner' else 200)
         key = api_keys.authenticate(conn, token)
-        conn.execute('DELETE FROM api_keys WHERE id=?', (key.key_id,))
+        assert api_keys.revoke(conn, key.key_id)
         assert rpc(client, token, 'tools/list').status_code == 401
 
 

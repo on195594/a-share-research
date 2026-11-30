@@ -19,9 +19,11 @@ class PolicyError(ValueError):
 
 
 def _authorize(conn, principal, *, owner=False):
-    roles = ('owner',) if owner else ('assistant', 'owner')
-    if principal.role not in roles or not api_keys.is_active(conn, principal.key_id, principal.role):
-        raise PolicyError('需要有效的 owner 凭据' if owner else '此凭据不能读取政策与账户评估',403)
+    if owner:
+        if principal.role != 'owner' or not api_keys.is_active(conn, principal.key_id, 'owner'):
+            raise PolicyError('需要有效的 owner 凭据', 403)
+    elif not api_keys.is_active(conn, principal.key_id):
+        raise PolicyError('此凭据不能读取政策与账户评估', 403)
 
 
 def _text(value, name, limit=128):

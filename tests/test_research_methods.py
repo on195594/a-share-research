@@ -105,11 +105,10 @@ def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_iden
     assert "draft.md" in caplog.text and "plain.md" in caplog.text
 
 
-@pytest.mark.parametrize("role", ["research", "assistant"])
-def test_registry_method_search_returns_the_catalog_or_directory_gap(tmp_path, monkeypatch, role):
+def test_registry_method_search_returns_the_catalog_or_directory_gap(tmp_path, monkeypatch):
     path = tmp_path / "app.db"
     with closing(db.connect(path)) as conn:
-        token = api_keys.create(conn, "method-reader", role=role)
+        token = api_keys.create(conn, "method-reader")
         conn.execute("PRAGMA query_only=ON")
         ctx = Context(conn, path, api_keys.authenticate(conn, token))
         assert next(tool for tool in discover(ctx.principal) if tool["name"] == "research_methods")["access"] == "read"
@@ -183,7 +182,7 @@ def test_release_method_cards_parse_multiline_sources_via_mcp(tmp_path, monkeypa
 
     path = tmp_path / "app.db"
     with closing(db.connect(path)) as conn:
-        token = api_keys.create(conn, "release-card-reader", role="research")
+        token = api_keys.create(conn, "release-card-reader")
         conn.execute("PRAGMA query_only=ON")
         ctx = Context(conn, path, api_keys.authenticate(conn, token))
         monkeypatch.setenv("METHOD_CARDS_DIR", str(root_cards))

@@ -1,7 +1,11 @@
 """Structural operations/HTTP contracts only; not broker or investment evidence."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
+import os
 import sqlite3
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -16,75 +20,97 @@ from support.mcp import ORIGIN, RESOURCE, call_tool, list_tools, rpc, tool_data,
 def database(tmp_path, monkeypatch):
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
     path = tmp_path / 'app.db'
-    conn = db.connect(path)
-    tokens = {role: api_keys.create(conn, 'structural-lifecycle-' + role, role=role)
-              for role in ('research', 'assistant')}
-    conn.close()
-    return path, tokens
+    with closing(db.connect(path)) as conn:
+        token = api_keys.create(conn, 'structural-lifecycle')
+    return path, token
 
 
-@pytest.mark.parametrize('options,mode', [({}, 'read-only'),
-    ({'account_shadow_enabled': True}, 'account-shadow')])
-def test_ready_checks_schema_without_writing_or_migrating(database, options, mode):
+def insert_legacy_key(path):
+    with closing(db.connect(path)) as conn:
+        return conn.execute(
+            "INSERT INTO api_keys(name,created_at,role) VALUES (?,?,'research')",
+            ('legacy-lifecycle', db.now()),
+        ).lastrowid
+
+
+@pytest.mark.parametrize('revoked_legacy_key', [False, True])
+def test_ready_checks_schema_without_writing_or_migrating(database, revoked_legacy_key):
     path, _ = database
+    if revoked_legacy_key:
+        key_id = insert_legacy_key(path)
+        with closing(db.connect(path)) as conn:
+            assert api_keys.revoke(conn, key_id)
     before = path.read_bytes()
-    with TestClient(server.create_app(path, **options)) as client:
+    with TestClient(server.create_app(path)) as client:
         response = client.get('/ready')
         assert response.status_code == 200
-        assert response.json() == dict(status='ready', mode=mode,
+        assert response.json() == dict(status='ready', mode='account-shadow',
             schema_version=len(db.MIGRATIONS), paused=False, in_flight=0, database_ready=True)
         assert client.get('/health').status_code == 200
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize('damage', ['missing', 'version', 'api_keys', 'account_journal', 'account_analysis_history',
-                                    'scan_requests', 'oauth_tokens', 'account_nav_refs', 'scheduled_runs'])
+@pytest.mark.parametrize('damage', [
+    'missing', 'version', 'active-research-key',
+    'api_keys', 'scan_requests', 'oauth_tokens', 'account_nav_refs', 'scheduled_runs',
+    'account_books', 'account_batches', 'account_journal', 'account_voids', 'account_observations',
+    'account_analysis_history', 'account_position_books', 'account_projection_ids',
+    'policy_v0_profiles', 'policy_v0_account_openings', 'policy_versions', 'policy_activations',
+    'policy_evaluations', 'capital_recommendations', 'capital_decision_tasks', 'capital_simulations',
+    'account_analysis_history.account_id', 'account_analysis_history.cycle_id',
+    'policy_evaluations.capture_context', 'policy_evaluations.capture_context_hash',
+])
 def test_not_ready_never_creates_or_repairs_database(database, damage):
     path, _ = database
     if damage == 'missing':
         path.unlink()
+    elif damage == 'active-research-key':
+        insert_legacy_key(path)
     else:
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn:
             if damage == 'version':
                 conn.execute(f'PRAGMA user_version={len(db.MIGRATIONS)-1}')
+            elif '.' in damage:
+                table, column = damage.split('.')
+                conn.execute(f'ALTER TABLE {table} RENAME COLUMN {column} TO missing_{column}')
             else:
                 conn.execute(f'DROP TABLE {damage}')
     before = path.read_bytes() if path.exists() else None
-    with TestClient(server.create_app(path, account_shadow_enabled=True)) as client:
+    with TestClient(server.create_app(path)) as client:
         response = client.get('/ready')
         assert response.status_code == 503
         assert response.json()['status'] == 'not-ready'
+        assert response.json()['database_ready'] is False
         assert client.get('/health').status_code == 200
     assert (path.read_bytes() if path.exists() else None) == before
 
 
 def test_errors_release_gate_and_capacity_slots(database, monkeypatch):
-    path, tokens = database
+    path, token = database
     app = server.create_app(path)
     def fail(ctx, name, arguments):
         raise sqlite3.OperationalError('Injected structural failure')
     monkeypatch.setattr(remote_mcp, 'invoke', fail)
     with TestClient(app, base_url=ORIGIN) as client:
         for _ in range(4):
-            assert tool_error(client, tokens['research'], 'research_cards')['code'] == 'unavailable'
+            assert tool_error(client, token, 'research_cards')['code'] == 'unavailable'
             assert client.get('/ready').json()['in_flight'] == 0
-            assert list_tools(client, tokens['research'])
+            assert list_tools(client, token)
         assert rpc(client, 'invalid', 'tools/list').status_code == 401
         assert client.get('/ready').json()['in_flight'] == 0
 
 
-def test_research_key_has_no_http_lifecycle_control_routes(database):
-    path, tokens = database
+def test_mcp_key_has_no_http_lifecycle_control_routes(database):
+    path, token = database
     with TestClient(server.create_app(path), base_url=ORIGIN) as client:
         for endpoint in ('/pause', '/resume', '/drain', '/control', '/control/pause', '/control/resume'):
-            assert client.post(endpoint, json={}, headers={'Authorization': 'Bearer ' + tokens['research']}).status_code == 404
+            assert client.post(endpoint, json={}, headers={'Authorization': 'Bearer ' + token}).status_code == 404
         assert client.get('/ready').status_code == 200
 
 
 def test_full_gate_admits_reads_and_discovery_but_rejects_writes_and_collectors(database, monkeypatch):
-    path, tokens = database
-    app = server.create_app(path, account_shadow_enabled=True)
-    token = tokens['assistant']
+    path, token = database
+    app = server.create_app(path)
     writing, release = threading.Barrier(3), threading.Event()
     evidence = server.TOOLS['account_evidence']
 
@@ -102,7 +128,6 @@ def test_full_gate_admits_reads_and_discovery_but_rejects_writes_and_collectors(
             assert app.state.gate.status()['in_flight'] == 2
             arguments = {'content_base64': 'Yw=='}
             assert rpc(client, 'invalid', 'tools/call', {'name': evidence.name, 'arguments': arguments}).status_code == 401
-            assert tool_error(client, tokens['research'], evidence.name, arguments)['code'] == 'forbidden'
             assert list_tools(client, token)
             tool_data(client, token, 'research_cards')
             collecting = replace(server.TOOLS['research_cards'], collects=True)
@@ -117,8 +142,7 @@ def test_full_gate_admits_reads_and_discovery_but_rejects_writes_and_collectors(
 @pytest.mark.parametrize('request_kind', ['discovery', 'call'])
 def test_pause_rejects_new_work_and_drain_waits_for_inflight_completion(database, monkeypatch, request_kind):
     from a_share_research.tools.control import Gate, ControlError
-    path, tokens = database
-    token = tokens['research']
+    path, token = database
     gate = Gate()
     app = server.create_app(path, gate=gate)
     assert app.state.gate is gate
@@ -164,28 +188,27 @@ def test_pause_rejects_new_work_and_drain_waits_for_inflight_completion(database
 
 
 def test_unhandled_tool_failure_also_releases_gate(database, monkeypatch, caplog):
-    path, tokens = database
+    path, token = database
     app = server.create_app(path)
     def fail(*args, **kwargs):
         raise RuntimeError('Injected structural unexpected failure')
     monkeypatch.setattr(remote_mcp, 'invoke', fail)
     with TestClient(app, base_url=ORIGIN) as client:
-        error = tool_error(client, tokens['research'], 'research_cards')
+        error = tool_error(client, token, 'research_cards')
         assert error['code'] == 'service_failure' and 'structural' not in error['message']
         assert any(r.name == remote_mcp.__name__ and r.exc_info for r in caplog.records)
         assert app.state.gate.status()['in_flight'] == 0
         assert client.get('/ready').status_code == 200
 
 
-def test_main_rejects_invalid_account_flag_before_opening_control_socket(tmp_path):
-    import os
-    import subprocess
-    import sys
-    flag = 'ASHARE_TOOLS_ACCOUNT_SHADOW_ENABLED'
-    environment = {k: v for k, v in os.environ.items() if not k.startswith('ASHARE_TOOLS_')}
-    environment.update(DATA_DIR=str(tmp_path), **{flag: 'true'})
-    socket_path = tmp_path / 'control.sock'
+def test_main_rejects_active_research_key_before_opening_control_socket(database):
+    path, _ = database
+    insert_legacy_key(path)
+    before = path.read_bytes()
+    socket_path = path.parent / 'control.sock'
     result = subprocess.run([sys.executable, '-m', 'a_share_research.tools.server',
-        '--control-socket', str(socket_path)], env=environment, capture_output=True, text=True, timeout=10)
-    assert result.returncode != 0 and flag in result.stderr
-    assert not socket_path.exists() and not (tmp_path / 'app.db').exists()
+        '--control-socket', str(socket_path)], env=os.environ | {'DATA_DIR': str(path.parent)},
+        capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0 and '存在未撤销的 research 凭据' in result.stderr
+    assert not socket_path.exists()
+    assert path.read_bytes() == before

@@ -34,19 +34,14 @@ def database(tmp_path, monkeypatch):
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
     path = tmp_path / 'app.db'
     with closing(db.connect(path)) as conn:
-        tokens = {role: api_keys.create(conn, role, role=role) for role in ('research', 'assistant', 'owner')}
+        tokens = {role: api_keys.create(conn, role, role=role) for role in ('assistant', 'owner')}
     return path, tokens
 
 
 @pytest.fixture
-def account_enabled():
-    return True
-
-
-@pytest.fixture
-def remote(database, account_enabled):
+def remote(database):
     path, tokens = database
-    app = create_app(path, gate=Gate(limit=1), account_shadow_enabled=account_enabled)
+    app = create_app(path, gate=Gate(limit=1))
     with TestClient(app, base_url=ORIGIN) as client:
         yield client, tokens
 
@@ -78,6 +73,7 @@ def test_public_auth_rechecks_each_credential_and_its_audience(remote, database)
 
         for token in [None, 'refresh', 'wrong', 'expired', tokens['owner']]:
             assert_unauthorized(rpc(client, token, 'tools/call', params))
+        assert_unauthorized(rpc(client, tokens['owner'], 'tools/list'))
         assert_unauthorized(rpc(client, None, 'tools/list', headers={'Cookie': 'session=browser-cookie'}))
 
         for token in [tokens['assistant'], 'access']:
@@ -98,41 +94,34 @@ def test_public_auth_rechecks_each_credential_and_its_audience(remote, database)
         assert_unauthorized(rpc(client, 'next-access', 'tools/list'))
 
 
-@pytest.mark.parametrize('account_enabled', [False, True])
-def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(remote, database, account_enabled):
+def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(remote, database):
     client, tokens = remote
-    for role in ('research', 'assistant'):
-        token = tokens[role]
-        with closing(db.connect(database[0])) as conn:
-            principal = api_keys.authenticate(conn, token)
-        registered = discover(principal, account_shadow_enabled=account_enabled)
-        response = rpc(client, token, 'tools/list')
-        assert response.status_code == 200
-        catalog = {tool['name']: tool for tool in response.json()['result']['tools']}
-        assert set(catalog) == {tool['name'] for tool in registered}
-        for tool in registered:
-            actual = catalog[tool['name']]
-            assert actual['description'] == tool['description']
-            assert actual['inputSchema'] == tool['input_schema'] and actual['outputSchema'] == tool['output_schema']
-            assert actual['annotations']['readOnlyHint'] == (tool['access'] == 'read')
-            assert actual['annotations']['idempotentHint'] == tool['idempotent']
-        visible = account_enabled and role == 'assistant'
-        assert ('account_evidence_recent' in catalog) == visible
-        if visible:
-            assert catalog['research_subscriptions_replace']['annotations']['destructiveHint'] is True
-            assert catalog['account_submit']['annotations']['destructiveHint'] is True
-            assert catalog['account_evidence']['annotations']['destructiveHint'] is False
-            assert catalog['account_evidence']['annotations']['idempotentHint'] is False
-        else:
-            denied = rpc(client, token, 'tools/call', {'name': 'account_evidence_recent', 'arguments': {}}).json()
-            assert denied.get('error') or denied['result']['isError']
+    token = tokens['assistant']
+    with closing(db.connect(database[0])) as conn:
+        principal = api_keys.authenticate(conn, token)
+    registered = discover(principal)
+    response = rpc(client, token, 'tools/list')
+    assert response.status_code == 200
+    catalog = {tool['name']: tool for tool in response.json()['result']['tools']}
+    assert set(catalog) == {tool['name'] for tool in registered}
+    for tool in registered:
+        actual = catalog[tool['name']]
+        assert actual['description'] == tool['description']
+        assert actual['inputSchema'] == tool['input_schema'] and actual['outputSchema'] == tool['output_schema']
+        assert actual['annotations']['readOnlyHint'] == (tool['access'] == 'read')
+        assert actual['annotations']['idempotentHint'] == tool['idempotent']
+    assert 'account_evidence_recent' in catalog
+    assert catalog['research_subscriptions_replace']['annotations']['destructiveHint'] is True
+    assert catalog['account_submit']['annotations']['destructiveHint'] is True
+    assert catalog['account_evidence']['annotations']['destructiveHint'] is False
+    assert catalog['account_evidence']['annotations']['idempotentHint'] is False
 
 
 def test_legacy_initialize_and_call_share_the_registry_result(remote, database):
     client, tokens = remote
     with closing(db.connect(database[0])) as conn:
         load(conn)
-    token = tokens['research']
+    token = tokens['assistant']
     instructions = rpc(client, token, 'server/discover').json()['result']['instructions']
     skill = Path(__file__).resolve().parents[1] / 'skill/a-share/SKILL.md'
     assert hashlib.sha256(skill.read_bytes()).hexdigest()[:12] in instructions
@@ -188,7 +177,7 @@ def test_invalid_json_never_records_an_account_observation(remote, database, bin
 
 def test_gate_preserves_reads_and_replays_original_write_after_resume(remote, database, monkeypatch):
     client, tokens = remote
-    token = tokens['research']
+    token = tokens['assistant']
     gate = client.app.state.gate
     with closing(db.connect(database[0])) as conn:
         load(conn)
@@ -230,7 +219,7 @@ def test_gate_preserves_reads_and_replays_original_write_after_resume(remote, da
 def test_chunked_json_over_limit_is_rejected_and_rest_transport_is_retired(remote, monkeypatch):
     client, tokens = remote
     monkeypatch.setattr(http_json, 'MAX_BODY_SIZE', 256)
-    headers = {'Authorization': 'Bearer ' + tokens['research'], 'Content-Type': 'application/json'}
+    headers = {'Authorization': 'Bearer ' + tokens['assistant'], 'Content-Type': 'application/json'}
     response = client.post('/mcp', headers=headers, content=iter([b'{}', b' ' * 255]))
     assert response.status_code == 413 and response.json()['error']['code'] == -32700
     assert client.get('/tools', headers=headers).status_code == 404
@@ -255,7 +244,7 @@ def test_pause_cannot_finish_while_authentication_is_reading(remote, monkeypatch
 
 def test_tool_errors_keep_field_paths_and_hide_upstream_exceptions(remote, monkeypatch):
     client, tokens = remote
-    token = tokens['research']
+    token = tokens['assistant']
     for name in ['missing', 'research.cards']:
         error = rpc(client, token, 'tools/call', {'name': name, 'arguments': {}}).json()['error']
         assert error['code'] == -32602
@@ -326,7 +315,7 @@ def test_endpoint_disabled_without_public_url(database, monkeypatch):
     path, tokens = database
     monkeypatch.delenv('ASHARE_PUBLIC_MCP_URL')
     with TestClient(create_app(path), base_url=ORIGIN) as client:
-        assert rpc(client, tokens['research'], 'tools/list').status_code == 404
+        assert rpc(client, tokens['assistant'], 'tools/list').status_code == 404
         assert client.get('/ready').status_code == 200
 
 
@@ -370,9 +359,9 @@ def test_collecting_read_requires_gate_slot(remote, monkeypatch):
     tool = TOOLS['research_cards']
     monkeypatch.setitem(TOOLS, tool.name, replace(tool, collects=True))
     with client.app.state.gate.slot():
-        busy = call(client, tokens['research'], 'research_cards')
+        busy = call(client, tokens['assistant'], 'research_cards')
         assert busy['isError'] and json.loads(busy['content'][0]['text'])['error']['code'] == 'busy'
-    assert not call(client, tokens['research'], 'research_cards').get('isError')
+    assert not call(client, tokens['assistant'], 'research_cards').get('isError')
 
 
 def test_preauthenticated_mcp_read_tool_uses_physical_read_only_connection(remote, database, monkeypatch):
@@ -385,7 +374,7 @@ def test_preauthenticated_mcp_read_tool_uses_physical_read_only_connection(remot
         return {'data': {}}
 
     monkeypatch.setitem(TOOLS, tool.name, replace(tool, handler=attempt_write))
-    result = call(client, tokens['research'], 'research_cards')
+    result = call(client, tokens['assistant'], 'research_cards')
     assert result['isError'] is True
     with closing(db.connect(path)) as conn:
         assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == 0

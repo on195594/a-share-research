@@ -30,7 +30,7 @@ uv run --env-file .env python -m a_share_research.worker
 uv run --env-file .env python -m a_share_research.research 600519 --question '最新财报改变了什么？'
 ```
 
-Web 的账户表单与账户收益页另需 `ASHARE_TOOLS_URL`（例如 `http://a-share-research-tools:8621`）和 `ASHARE_TOOLS_TOKEN`（专属 `assistant` PAT，名为 `web-owner-proxy`），两者均放在网页环境文件中。Web 按 `PUBLIC_BASE_URL` 的 Host 请求 tools 的 `/mcp`。本地启动 tools 的命令见[工具手册](a_share_research/tools/README.md)。
+Web 的账户表单与账户收益页另需 `ASHARE_TOOLS_URL`（例如 `http://a-share-research-tools:8621`）和 `ASHARE_TOOLS_TOKEN`（专属 PAT，名为 `web-owner-proxy`），两者均放在网页环境文件中。Web 按 `PUBLIC_BASE_URL` 的 Host 请求 tools 的 `/mcp`。本地启动 tools 的命令见[工具手册](a_share_research/tools/README.md)。
 
 模型配置档随代码发布。`roles` 指定作者与复核员的提供方、模型、思考强度与输出 token 上限，`role_for` 分配研究阶段与资金决定的角色，`limits` 与 `rationale` 记录运行上限及依据。[模型配置档](a_share_research/model_profile.json)
 
@@ -64,10 +64,10 @@ DATA_DIR=/home/lin/a-share-research-data uv run --env-file .env.web python -m a_
 
 从 `/portfolio/overview` 进入账户操作。先在 `/account/evidence` 上传原图或交割单（每份最多 20 MiB），再到 `/account/ledger/new` 填写已发生成交，选择凭证，核对现金、持仓和市值。提交后检查业务回执；结果未知时，先查最近回执，再用原编号和原内容恢复。`/account/nav` 按账本与收盘价自动显示账户逐日净值及相对中证800全收益的超额。
 
-本机宿主使用原生 HTTP MCP。为每个 CLI 或脚本签发独立的 `assistant` PAT。以下命令在持有实例数据目录的宿主运行，签发时仅显示一次明文。
+本机宿主使用原生 HTTP MCP。为每个 CLI 或脚本签发独立的 PAT。以下命令在持有实例数据目录的宿主运行，签发时仅显示一次明文。
 
 ```bash
-DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys create CLIENT --role assistant
+DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys create CLIENT
 DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys list
 DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys revoke 授权编号
 ```
@@ -146,7 +146,7 @@ DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --
 Web、worker 与 tools 共用 `DATA_DIR`（默认 `/home/lin/a-share-research-data`），均从镜像内的 `/method-cards` 读取构建提交的 `method-cards/`，不读取宿主工作树。生产基线和可用回退范围见[当前部署](docs/implementation-plan.md#当前部署)。
 
 - Web 监听宿主 `127.0.0.1:8620`，从 `.env.web` 读取配置。worker 从 `.env` 读取配置，挂载 `~/.pi`。留空 `PI_RUNTIME` 时使用 pi 托管安装的 `current-version`。
-- tools 复用 worker 镜像，使用 Compose 的 `tools` profile，宿主映射 `127.0.0.1:8621`。行情凭据来自独立的 `.env.tools`（0600，模板为 `.env.tools.example`）。账户工具开关见[工具手册](a_share_research/tools/README.md)。发布自动纳入现有 tools 容器。
+- tools 复用 worker 镜像，使用 Compose 的 `tools` profile，宿主映射 `127.0.0.1:8621`。行情凭据来自独立的 `.env.tools`（0600，模板为 `.env.tools.example`）。发布自动纳入现有 tools 容器。
 - 在根目录 `.env` 或发布命令的环境设置 `ASHARE_PUBLIC_MCP_URL=https://stock.keyi.win/mcp`。tools 用它启用端点并校验 Host、Origin 与 OAuth 资源。Web 的 `PUBLIC_BASE_URL` 须对应同一站点。
 - nginx 经 `nginx-network` 将 `location = /mcp` 转发到 `http://a-share-research-tools:8621`，保留路径、公网 Host（含非默认端口）和 Authorization，请求体上限为 28m。网页、OAuth 端点和发现文档转给 Web。由应用设置响应 CSP，确保 OAuth 同意页的 `form-action` 允许已登记的客户端来源。
 

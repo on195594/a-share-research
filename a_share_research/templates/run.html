@@ -47,7 +47,7 @@
     {% set holdings_blocked = mode is defined and mode.input_mode == 'holdings_context' and not holdings_actions %}
     {% if feedback_retry and not holdings_blocked %}<p>重试会沿用原报告和原核查问题，创建新的核查任务。</p>{% endif %}
     {% if retry.note and not holdings_blocked %}<p class="hint">{{ retry.note }}</p>{% endif %}
-    {% if holdings_blocked %}<p class="hint">知仓任务的重试须通过启用账户权限的助手入口发起。</p>{% endif %}
+    {% if holdings_blocked %}<p class="hint">网页重试需要已配置的账户代理和绑定账本。也可通过 MCP 发起知仓研究。</p>{% endif %}
     <div class="actions">
       {% if holdings_blocked %}{% elif feedback_retry %}{{ feedback_retry_form(run.id, csrf, request_id) }}
       {% elif run.kind in ('research', 'price') and not run.replay_of %}

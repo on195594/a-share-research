@@ -156,7 +156,7 @@ def test_research_coverage_uses_only_effective_bound_trades_at_their_execution_t
     binding = dict(schema_version=1, account_id='a', account_scope='structural-scope', mirror_watermark={})
     conn.execute('INSERT INTO account_source VALUES (1,?,?,?,?)',
                  ('ledger', 'a' * 64, db.now(), gate.canonical(binding)))
-    ctx = Context(conn, directory.parent / 'app.db', principal, account_shadow_enabled=True)
+    ctx = Context(conn, directory.parent / 'app.db', principal)
     assert invoke(ctx, 'account_research_coverage', {})['rows'] == []
     with monkeypatch.context() as published:
         published.setattr(db, 'now', lambda: SUCCESS['created_at'])
@@ -198,7 +198,7 @@ def test_research_coverage_uses_only_effective_bound_trades_at_their_execution_t
 def test_research_coverage_refuses_an_unbound_source(book, mode, watermark):  # noqa: F811
     conn = book[0]
     conn.execute('INSERT INTO account_source VALUES (1,?,?,?,?)', (mode, 'a' * 64, db.now(), watermark))
-    ctx = Context(conn, book[2].parent / 'app.db', book[1], account_shadow_enabled=True)
+    ctx = Context(conn, book[2].parent / 'app.db', book[1])
     with pytest.raises(ToolError, match='绑定') as error:
         invoke(ctx, 'account_research_coverage', {})
     assert error.value.status == 409

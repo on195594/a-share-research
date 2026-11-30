@@ -117,7 +117,7 @@ def test_account_submit_opens_without_framework_rejects_backfill_then_void_repos
     profile = initialize(book)['profile_identity']
     directory.rename(tmp_path / 'account-evidence')
     bind_account(conn, 'a')
-    ctx = registry.Context(conn, tmp_path / 'app.db', principal, account_shadow_enabled=True)
+    ctx = registry.Context(conn, tmp_path / 'app.db', principal)
     close = event('sell')
     reopen = event(price='10', broker_id='structural-reopen', occurred_at='2026-11-03T10:00:00+08:00')
     def post(version, entries=None, voids=()):
@@ -163,10 +163,10 @@ def test_policy_opening_rejects_unbound_or_inconsistent_sources(policy_book, inv
     assert book[0].execute('SELECT count(*) FROM policy_v0_account_openings').fetchone()[0] == 0
 
 
-@pytest.mark.parametrize('role', ['research', 'owner'])
-def test_policy_reads_and_initialization_require_account_role(policy_book, role):
+def test_revoked_key_cannot_initialize_or_read_policy_account(policy_book):
     book = policy_book
-    denied = api_keys.authenticate(book[0], api_keys.create(book[0], 'structural-denied-' + role, role=role))
+    denied = api_keys.authenticate(book[0], api_keys.create(book[0], 'structural-revoked'))
+    assert api_keys.revoke(book[0], denied.key_id)
     with pytest.raises(ledger.LedgerError) as caught:
         account_store.initialize(book[0], denied, 'a', book[2], [book[3]])
     assert caught.value.status == 403

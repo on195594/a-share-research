@@ -46,7 +46,7 @@ def account(book, bind_account):  # noqa: F811
     bind_account(conn, 'a')
     evidence.record_upload(conn, sha, principal.key_id, filename='成交凭证.pdf', label='资产')
     assert submit(book, batch(book))['status'] == 'posted'
-    ctx = registry.Context(conn, directory.parent / 'app.db', principal, account_shadow_enabled=True)
+    ctx = registry.Context(conn, directory.parent / 'app.db', principal)
 
     return BoundTools(ctx), book
 
@@ -114,7 +114,7 @@ def test_trade_field_error_and_disabled_form(web, account):
 def test_reopened_position_uses_selected_registered_profile(web, bound_book):
     policy_book = bound_book
     path, conn, principal, directory, sha = policy_book
-    client = BoundTools(registry.Context(conn, path, principal, account_shadow_enabled=True))
+    client = BoundTools(registry.Context(conn, path, principal))
     closing_trade = position_batch((conn, principal, directory, sha), [position_event('sell')], shares=0, cash='11200')
     assert ledger.submit(conn, principal, 'a', closing_trade, directory)['status'] == 'posted'
     page = show(web, client)
@@ -137,7 +137,7 @@ def test_reopened_position_uses_selected_registered_profile(web, bound_book):
 
 def test_new_position_without_policy_context_posts_without_an_empty_entry(web, bound_book):
     path, conn, principal, directory, sha = bound_book
-    client = BoundTools(registry.Context(conn, path, principal, account_shadow_enabled=True))
+    client = BoundTools(registry.Context(conn, path, principal))
     closing_trade = position_batch((conn, principal, directory, sha), [position_event('sell')], shares=0, cash='11200')
     assert ledger.submit(conn, principal, 'a', closing_trade, directory)['status'] == 'posted'
     page = show(web, client)

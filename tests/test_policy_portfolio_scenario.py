@@ -131,9 +131,9 @@ def test_sql_failure_rolls_back_without_partial_receipt(policy_setup, parent):
 def test_mcp_validates_portfolio_scenario_arguments(policy_setup, parent, monkeypatch):
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
     path, conn, _, _, active, _, _ = policy_setup
-    token = api_keys.create(conn, 'portfolio_scenario-http', role='assistant')
+    token = api_keys.create(conn, 'portfolio_scenario-http')
     args = dict(request_id='scenario-http', expected_activation_id=active['id'], monitor_evaluation_id=parent['id'], proposal=PROPOSAL)
-    with TestClient(create_app(path, account_shadow_enabled=True), base_url=ORIGIN) as client:
+    with TestClient(create_app(path), base_url=ORIGIN) as client:
         name = 'policy_portfolio_scenario'
         invalid = args | {'proposal': PROPOSAL | {'sales': {'600000': True}}}
         assert tool_error(client, token, name, invalid)['code'] == 'invalid_arguments'

@@ -10,8 +10,8 @@ from a_share_research.tools.registry import Context, ToolError, invoke
 def monthly(tmp_path, monkeypatch):
     database = tmp_path / 'monthly.db'
     with closing(db.connect(database)) as conn:
-        token = api_keys.create(conn, 'monthly-schedule', role='assistant')
-        ctx = Context(conn, database, api_keys.authenticate(conn, token), True)
+        token = api_keys.create(conn, 'monthly-schedule')
+        ctx = Context(conn, database, api_keys.authenticate(conn, token))
         clock = ['2026-11-01T10:00:00+08:00']
         monkeypatch.setattr(db, 'now', lambda: clock[0])
         yield ctx, clock
@@ -35,8 +35,8 @@ def test_scheduled_submit_reuses_admission_and_final_text(monthly):
     assert run(ctx, 'monthly_submit', month) == row
     assert ack(ctx, row) == run(ctx, 'monthly_submit', month)
     ctx.connection.execute("UPDATE batches SET status='failed' WHERE id=?", (batch_id,))
-    token = api_keys.create(ctx.connection, 'other-schedule', role='assistant')
-    other = Context(ctx.connection, ctx.database, api_keys.authenticate(ctx.connection, token), True)
+    token = api_keys.create(ctx.connection, 'other-schedule')
+    other = Context(ctx.connection, ctx.database, api_keys.authenticate(ctx.connection, token))
     existing = run(other, 'monthly_submit', month)
     assert existing['text'] == f'【月批】{month} 已有批次 #{batch_id}（失败），按规则不再新建（失败批次也不自动重开）。\n'
     assert ctx.connection.execute('SELECT COUNT(*) FROM batches').fetchone()[0] == 1
@@ -75,8 +75,8 @@ def test_hourly_status_repeats_until_ack_and_delivers_new_events(monthly):
     assert ack(ctx, hourly('2026-11-01T17'))['text'] == ''
 
     # A different assistant still gets its first notification, and the next month starts fresh.
-    token = api_keys.create(conn, 'other-assistant', role='assistant')
-    other = Context(conn, ctx.database, api_keys.authenticate(conn, token), True)
+    token = api_keys.create(conn, 'other-assistant')
+    other = Context(conn, ctx.database, api_keys.authenticate(conn, token))
     assert run(other, 'monthly_status', '2026-11-01T17')['text'] == completed['text']
     next_month = hourly('2026-12-01T00')
     assert next_month['text'] == '' and not next_month['state'].get('seen')

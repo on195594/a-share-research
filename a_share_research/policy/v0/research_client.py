@@ -50,7 +50,7 @@ class ResearchNotConfigured(ValueError):
 
 def _require_blind(mode: str | None) -> None:
     if mode == "holdings_context":
-        raise service.RequestError("知仓研究仅限启用账户工具的助手凭据", 403)
+        raise service.RequestError("本地研究客户端只读盲研究，知仓记录请通过 MCP 读取。", 403)
 
 
 def _report(conn, report_id: int, compact: bool) -> dict:

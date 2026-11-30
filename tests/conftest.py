@@ -211,7 +211,7 @@ def mcp_http(tmp_path, monkeypatch):
     monkeypatch.setattr(remote_mcp, "run_in_threadpool", inline)
 
     async def request(url, *, headers, content):
-        app = create_app(tmp_path / "app.db", gate=gate, account_shadow_enabled=True)
+        app = create_app(tmp_path / "app.db", gate=gate)
         async with app.router.lifespan_context(app), httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url=ORIGIN
         ) as server:
@@ -267,7 +267,7 @@ def policy_setup(tmp_path, monkeypatch):
     path=tmp_path/'app.db'
     conn=db.connect(path)
     principals={role:api_keys.authenticate(conn,api_keys.create(conn,role,role=role))
-                for role in ('owner','assistant','research')}
+                for role in ('owner','assistant')}
     parameters=risk_budget.policy()
     manifest=registry.register(conn,principals['owner'],parameters)
     activation=registry.activate(conn,principals['owner'],manifest['identity'],expected_id=0,
@@ -508,7 +508,7 @@ def backup_source(tmp_path):
     directory = tmp_path / 'source'
     directory.mkdir(mode=0o700)
     conn, run = research_db(directory)
-    token = api_keys.create(conn, 'invented-backup-account', role='assistant')
+    token = api_keys.create(conn, 'invented-backup-account')
     principal = api_keys.authenticate(conn, token)
     sha = evidence.store(directory / 'account-evidence', b'INVENTED ACCOUNT OPENING; NOT BROKER OR INVESTMENT EVIDENCE')
     ledger.initialize(conn, principal, 'structural', dict(positions={}, cash='10000'),
@@ -530,7 +530,7 @@ def book(tmp_path):
     from a_share_research.account.reconciliation import Opening
 
     conn = db.connect(tmp_path / 'app.db')
-    principal = api_keys.authenticate(conn, api_keys.create(conn, 'account', role='assistant'))
+    principal = api_keys.authenticate(conn, api_keys.create(conn, 'account'))
     directory = tmp_path / 'evidence'
     sha = evidence.store(directory, b'Structural account test evidence, not a broker statement')
     ledger.initialize(conn, principal, 'a', Opening(positions={}, cash='200000'),
@@ -550,7 +550,7 @@ def branch(tmp_path):
 
     conn = db.connect(tmp_path / 'app.db')
     analysis.migrate(conn)
-    principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural', role='assistant'))
+    principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural'))
     directory = tmp_path / 'evidence'
     sha = evidence.store(directory, b'Structural analysis evidence; no broker or investment assertion')
     conn.execute("INSERT INTO holdings(id,code,name) VALUES (1,'600001','Structural fixture')")

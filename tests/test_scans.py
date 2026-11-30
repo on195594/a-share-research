@@ -568,8 +568,8 @@ def _assistant_mcp(conn, path, monkeypatch):
     from a_share_research.tools.server import create_app
 
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
-    token = api_keys.create(conn, 'hermes-scans', role='assistant')
-    return TestClient(create_app(path, account_shadow_enabled=True), base_url=ORIGIN), token
+    token = api_keys.create(conn, 'hermes-scans')
+    return TestClient(create_app(path), base_url=ORIGIN), token
 
 
 def test_mcp_auth_single_active_and_weekly_tool(tmp_path, monkeypatch):
@@ -940,7 +940,7 @@ def test_wide_scope_adds_tracking_l5_and_card_companies_but_cards_api_keeps_poli
 @pytest.mark.wide_scan_scope
 def test_bound_holding_and_public_scan_sources_merge_without_changing_subscriptions(bound_book):  # noqa: F811
     path, conn, principal, _, _ = bound_book
-    ctx = Context(conn, path, principal, account_shadow_enabled=True)
+    ctx = Context(conn, path, principal)
     code = '600001'  # The existing bound-ledger fixture.
     assert [(s['code'], s['origins']) for s in scans.scan_scope(conn)] == [(code, ['holding'])]
     assert scans.weekly(conn, account_sources=False)['scan_scope'] == []

@@ -35,7 +35,7 @@ python3 ops/hermes/install.py --check
 
 ## 定时运行与确认
 
-定时脚本按上海时间计算时段，以原 assistant 凭据调用 [`schedule_run`](../../a_share_research/tools/README.md#定时运行与确认) 受理或查回本时段（时段格式见工具手册），服务端按 `(principal_key_id, job, slot)` 保存运行行与最终正文；评估记录可按 `evaluation_id` 查当时政策与采集证据。
+定时脚本按上海时间计算时段，以原 MCP 凭据调用 [`schedule_run`](../../a_share_research/tools/README.md#定时运行与确认) 受理或查回本时段（时段格式见工具手册），服务端按 `(principal_key_id, job, slot)` 保存运行行与最终正文；评估记录可按 `evaluation_id` 查当时政策与采集证据。
 
 | 任务 | 查回与输出 |
 |---|---|

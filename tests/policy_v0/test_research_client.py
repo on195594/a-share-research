@@ -54,7 +54,7 @@ def test_verified_holdings_expand_only_monitor_cards(research, isolated_cache_da
     conn, _, report = research
     (tmp_path / "old").mkdir()
     mirror.mirror(conn, source_database(tmp_path / "old" / "cache.db"))
-    principal = api_keys.authenticate(conn, api_keys.create(conn, "cards-test", role="research"))
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "cards-test"))
     public = invoke(Context(conn, isolated_cache_database, principal), "research_cards", {})["data"]
     assert public == {"version": service.VERSION, "cards": [], "missing": []}
 
@@ -100,7 +100,7 @@ def test_ledger_holding_card_is_only_visible_to_monitor(book, web, bind_account,
     assert monitored["status"] == "ok"
     assert [(card["code"], card["origin"]) for card in monitored["cards"]] == [(code, "external")]
 
-    token = api_keys.create(conn, "cards-test", role="research")
+    token = api_keys.create(conn, "cards-test")
     principal = api_keys.authenticate(conn, token)
     public = invoke(Context(conn, database, principal), "research_cards", {})["data"]
     assert public == {"version": service.VERSION, "cards": [], "missing": []}
@@ -125,7 +125,7 @@ def test_unknown_ids_fail_with_the_service_error(research, capsys, args, message
 def test_local_resume_directs_scoped_request_to_authenticated_status(research, capsys):
     conn, _, _ = research
     request_id = "interrupted-request"
-    principal = api_keys.authenticate(conn, api_keys.create(conn, "resume-test", role="research"))
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "resume-test"))
     requester = service.requester(conn, principal)
     run = service.submit(conn, SUCCESS["code"], request_id, requester=requester)
     assert service.research_status(conn, requester=requester, request_id=request_id)["id"] == run

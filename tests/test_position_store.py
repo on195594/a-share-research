@@ -112,11 +112,10 @@ def test_projection_sql_failure_rolls_back_financial_events_and_records_failure(
     assert position_store.inspect(book[0])==[]
 
 
-@pytest.mark.parametrize('role',['research','owner'])
-def test_other_roles_cannot_initialize_or_read_costs(position_book,role):
+def test_revoked_key_cannot_initialize_or_read_costs(position_book):
     book = position_book
-    conn,_,directory,sha=book
-    denied=api_keys.authenticate(conn,api_keys.create(conn,'denied-'+role,role=role))
+    conn,denied,directory,sha=book
+    assert api_keys.revoke(conn, denied.key_id)
     for action in (lambda:position_store.initialize(conn,denied,'a',[seed()],directory,[sha]),
                    lambda:position_store.state(conn,denied,'a')):
         with pytest.raises(ledger.LedgerError) as caught:

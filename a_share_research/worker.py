@@ -3,7 +3,7 @@
 import logging
 import time
 
-from a_share_research import capital_decide, consensus_backfill, db, price, research, runner_process, screening, scans
+from a_share_research import api_keys, capital_decide, consensus_backfill, db, price, research, runner_process, screening, scans
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +51,7 @@ def main() -> None:
     log.info("review model: provider=%s model=%s reasoning=%s",
              reviewer["provider"], reviewer["model"], reviewer["reasoning"])
     conn = db.connect()
+    api_keys.assert_no_active_research_keys(conn)
     recover(conn)
     screening.recover(conn)
     scans.recover(conn)

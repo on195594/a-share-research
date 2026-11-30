@@ -83,7 +83,7 @@ def test_web_grant_and_gate_against_mcp(book, bind_account, tmp_path, monkeypatc
     conn, _, directory, _ = book
     directory.rename(tmp_path / "account-evidence")
     bind_account(conn, "a")
-    token = api_keys.create(conn, "web-owner-proxy", role="assistant")
+    token = api_keys.create(conn, "web-owner-proxy")
     key_id = api_keys.authenticate(conn, token).key_id
     endpoint = "http://a-share-research-tools:8621"
     proxy = ToolsClient.from_settings(SimpleNamespace(tools_url=endpoint, base_url=ORIGIN, tools_token=token))

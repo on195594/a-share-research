@@ -18,11 +18,11 @@ from support.web import page_request
 
 @pytest.fixture
 def upload(web, monkeypatch, tmp_path):
-    token = api_keys.create(web.conn, "web-owner-proxy", role="assistant")
+    token = api_keys.create(web.conn, "web-owner-proxy")
     settings = replace(web.settings, tools_url="http://tools:8621", tools_token=token)
     monkeypatch.setattr(web, "settings", settings)
     principal = api_keys.authenticate(web.conn, token)
-    ctx = registry.Context(web.conn, tmp_path / "app.db", principal, account_shadow_enabled=True)
+    ctx = registry.Context(web.conn, tmp_path / "app.db", principal)
 
     async def call(client, name, arguments, *, request_id=None, read_only=False):
         assert api_keys.authenticate(web.conn, client.token) == principal
@@ -103,6 +103,6 @@ def test_skill_download_matches_the_mcp_version_and_repository_contents(web, own
     assert reply.media_type == "application/zip"
     assert reply.headers["content-disposition"] == f'attachment; filename="a-share-{version}.zip"'
     server, _ = mcp_http
-    token = api_keys.create(web.conn, "web-owner-proxy", role="assistant")
+    token = api_keys.create(web.conn, "web-owner-proxy")
     instructions = rpc(server, token, "server/discover").json()["result"]["instructions"]
     assert f"a-share Skill 版本 {version}。" in instructions

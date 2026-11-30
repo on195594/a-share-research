@@ -120,7 +120,7 @@ def test_reopening_detaches_thesis_and_monitor_from_the_closed_cycle(ledger_moni
     book = (conn, principal, directory, sha)
     cycle_analysis.update(conn, principal, 'a', 'legacy:1', request(book, [rewrite(retire_l3_ids=[])]), directory)
     receipt = save_monitor(configured)
-    ctx = Context(conn, path, principal, account_shadow_enabled=True)
+    ctx = Context(conn, path, principal)
     old = invoke(ctx, 'account_portfolio_overview', {})['data']['holdings'][0]
     assert old['research'] is None
     assert old['position']['theses'][0]['l1'] == rewrite()['l1']
@@ -164,7 +164,7 @@ def test_reopening_without_v0_framework_keeps_positions_readable_until_void_and_
     configured = ledger_monitor
     (path, conn, principal, directory, sha), _, _, _ = configured
     book = (conn, principal, directory, sha)
-    ctx = Context(conn, path, principal, account_shadow_enabled=True)
+    ctx = Context(conn, path, principal)
     assert submit(book, batch(book, [event('sell')], shares=0, cash='11200'))['status'] == 'posted'
     buy = event(price='10', broker_id='structural-reopen', occurred_at='2026-11-03T10:00:00+08:00')
     bare = batch(book, [buy], version=1, shares=100, cash='10200')
@@ -212,7 +212,7 @@ def test_reopening_without_v0_framework_keeps_positions_readable_until_void_and_
 def test_new_cycle_without_analysis_names_the_initialization_tool(ledger_monitor):
     (path, conn, principal, directory, sha), _, _, calls = ledger_monitor
     book = (conn, principal, directory, sha)
-    ctx = Context(conn, path, principal, account_shadow_enabled=True)
+    ctx = Context(conn, path, principal)
     assert submit(book, batch(book, [event('sell')], shares=0, cash='11200'))['status'] == 'posted'
     profile = conn.execute("SELECT profile_identity FROM policy_v0_account_openings WHERE account_id='a'").fetchone()[0]
     buy = event(price='10', broker_id='structural-reopen', occurred_at='2026-11-03T10:00:00+08:00')
@@ -332,7 +332,7 @@ def test_public_research_and_open_disclosures_survive_an_unavailable_account(web
 
 def test_account_gaps_do_not_flag_an_unheld_company_or_its_missing_report(bound_book, web, owner_request):
     database, conn, principal, _, _ = bound_book
-    ctx = Context(conn, database, principal, account_shadow_enabled=True)
+    ctx = Context(conn, database, principal)
     for code, status in (('603606', 200), ('000963', 404)):
         data = invoke(ctx, 'research_company_overview', {'code': code})['data']
         assert data['held'] is False and data['gaps'] == []
@@ -358,7 +358,7 @@ def test_held_company_without_research_links_to_saved_records_and_evidence(ledge
     assert rejected['status'] == 'conflict'
     evaluation = save_monitor(configured)
     web.conn.execute('PRAGMA query_only=ON')
-    ctx = Context(conn, database, principal, account_shadow_enabled=True)
+    ctx = Context(conn, database, principal)
     view = invoke(ctx, 'account_portfolio_overview', {})['data']
     holding, = view['holdings']
     code = holding['code']

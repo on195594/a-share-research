@@ -35,7 +35,7 @@ def buy(shares, valid_until='2026-12-07'):
 def account(tmp_path, bind_account, monkeypatch):
     with closing(db.connect(tmp_path / 'app.db')) as conn:
         owner = api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
-        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant', role='assistant'))
+        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
         directory = tmp_path / 'evidence'
         sha = evidence.store(directory, b'fictional opening')
         ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=5000),
@@ -58,7 +58,7 @@ def account(tmp_path, bind_account, monkeypatch):
         quote = PriceQuote(10, '2026-11-27', '15:00:00', 'fixture')
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
                             lambda codes: ({code: quote for code in codes}, None))
-        yield Context(conn, tmp_path / 'app.db', assistant, account_shadow_enabled=True), owner
+        yield Context(conn, tmp_path / 'app.db', assistant), owner
 
 
 def scripted(monkeypatch, proposals):

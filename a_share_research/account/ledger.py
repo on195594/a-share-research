@@ -116,8 +116,8 @@ def migrate(conn):
 
 
 def authorize(conn, principal):
-    if principal.role != 'assistant' or not api_keys.is_active(conn, principal.key_id, principal.role):
-        raise LedgerError('此凭据没有账户权限或已撤销', 403)
+    if not api_keys.is_active(conn, principal.key_id):
+        raise LedgerError('研究凭据无效或已撤销', 403)
 
 
 def _account(account_id):

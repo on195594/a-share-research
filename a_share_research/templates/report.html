@@ -253,7 +253,7 @@
   {% if purpose != 'diagnostic' %}<section id="more">
     <h2>继续研究</h2>
     {% if holdings_aware %}
-    <p class="hint">知仓报告的追问须通过启用账户权限的助手入口发起（<code>research_request</code> 带 <code>holdings_context=true</code>）。</p>
+    <p class="hint">知仓报告的追问请通过 MCP 发起（<code>research_request</code> 带 <code>holdings_context=true</code>）。</p>
     {% else %}
     <form method="post" action="/research" class="search">
       <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -267,7 +267,7 @@
     </form>
     {% endif %}
     {% if holdings_blocked %}
-    <p class="hint">本页面未启用账户工具或未绑定账本，知仓报告的核查请通过启用账户权限的助手入口提交。</p>
+    <p class="hint">网页核查需要已配置的账户代理和绑定账本。也可通过 MCP 提交知仓报告的核查。</p>
     {% else %}
     <details>
       <summary>请求核查</summary>

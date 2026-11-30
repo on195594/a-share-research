@@ -180,12 +180,12 @@ def test_snapshot_row_cannot_claim_another_holding_even_with_recomputed_hash(pol
         update(book, cycle=cycle)
 
 
-@pytest.mark.parametrize('role', ['research', 'owner'])
-def test_scoped_read_and_write_require_assistant(policy_book, role):
+def test_revoked_key_cannot_read_or_write_cycle_analysis(policy_book):
     book = policy_book
     cycle = reopened(book)
     initialize(book, cycle, version=2)
-    denied = api_keys.authenticate(book[0], api_keys.create(book[0], 'structural-denied-' + role, role=role))
+    denied = api_keys.authenticate(book[0], api_keys.create(book[0], 'structural-revoked'))
+    assert api_keys.revoke(book[0], denied.key_id)
     for action in (
         lambda: cycle_analysis.current(book[0], denied, 'a', cycle),
         lambda: cycle_analysis.history(book[0], denied, 'a', cycle),
@@ -280,27 +280,20 @@ def test_combined_seed_without_scoped_baseline_uses_legacy_analysis(policy_book,
         assert projected.execute('SELECT tier3_status FROM holding_tier_state WHERE holding_id=1').fetchone()[0] == 'completed'
 
 
-def test_mcp_scope_opt_in_permissions_and_idempotent_analysis_lifecycle(policy_book, tmp_path, bind_account, monkeypatch):
+def test_mcp_idempotent_analysis_lifecycle(policy_book, tmp_path, bind_account, monkeypatch):
     book = policy_book
     from fastapi.testclient import TestClient
     from a_share_research.tools.server import create_app
-    from support.mcp import ORIGIN, RESOURCE, protocol_error, tool_data, tool_error
+    from support.mcp import ORIGIN, RESOURCE, tool_data
     monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
     cycle = reopened(book)
     bind_account(book[0], 'a')
-    token = api_keys.create(book[0], 'structural-http-assistant', role='assistant')
-    research = api_keys.create(book[0], 'structural-http-research', role='research')
+    token = api_keys.create(book[0], 'structural-http-assistant')
     sha = evidence.store(tmp_path / 'account-evidence', b'Invented HTTP cycle analysis evidence only')
     scope = dict(account_id='a', cycle_id=cycle)
     initial = scope | dict(initialize=dict(expected_account_version=2, evidence_hashes=[sha]))
     prefix = 'account_cycle_analysis_'
     with TestClient(create_app(tmp_path / 'app.db'), base_url=ORIGIN) as client:
-        assert protocol_error(client, token, prefix + 'initialize', initial)['code'] == -32602
-        assert protocol_error(client, token, prefix + 'current', scope)['code'] == -32602
-    with TestClient(create_app(tmp_path / 'app.db', account_shadow_enabled=True), base_url=ORIGIN) as client:
-        for name, payload in [('initialize', initial), ('current', scope), ('history', scope),
-            ('update', scope | dict(update=request(book, [open_alert()]).model_dump(mode='json')))]:
-            assert tool_error(client, research, prefix + name, payload)['code'] == 'forbidden'
         def call(name, payload):
             return tool_data(client, token, prefix + name, payload)['data']
         base = call('initialize', initial)

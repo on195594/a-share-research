@@ -72,15 +72,18 @@ def migrate_grants(conn: sqlite3.Connection) -> None:
         raise ValueError('api_keys 旧列哈希不一致，迁移已停止')
 
 
-def is_active(conn: sqlite3.Connection, key_id: int, role: Role) -> bool:
+def is_active(conn: sqlite3.Connection, key_id: int, role: Role | None = None) -> bool:
     """Recheck the grant against the caller's database snapshot, including during a write."""
-    if role not in ROLES:
-        return False
     return conn.execute("""
-        SELECT 1 FROM api_keys k WHERE k.id=? AND k.role=? AND k.revoked_at IS NULL
+        SELECT 1 FROM api_keys k WHERE k.id=? AND (? IS NULL OR k.role=?) AND k.revoked_at IS NULL
         AND (k.kind='pat' OR EXISTS (
             SELECT 1 FROM oauth_clients c WHERE c.client_id=k.client AND c.revoked_at IS NULL))
-        """, (key_id, role)).fetchone() is not None
+        """, (key_id, role, role)).fetchone() is not None
+
+
+def assert_no_active_research_keys(conn: sqlite3.Connection) -> None:
+    if conn.execute("SELECT 1 FROM api_keys WHERE role='research' AND revoked_at IS NULL LIMIT 1").fetchone():
+        raise RuntimeError("存在未撤销的 research 凭据；请先撤销后再启动")
 
 
 def authenticate(conn: sqlite3.Connection, token: str) -> Principal | None:
@@ -92,7 +95,9 @@ def authenticate(conn: sqlite3.Connection, token: str) -> Principal | None:
     return Principal(key_id=row[0], role=row[1])
 
 
-def create(conn, name: str, *, role: Role = "research") -> str:
+def create(conn, name: str, *, role: Role = "assistant") -> str:
+    if role == "research":
+        raise ValueError("不再支持创建 research 角色 Key")
     if role not in ROLES:
         raise ValueError("未知 Key 类型")
     name = name.strip()
@@ -114,7 +119,7 @@ def main() -> None:
     actions = parser.add_subparsers(dest="action", required=True)
     create_parser = actions.add_parser("create", help="创建 Key，只输出一次明文")
     create_parser.add_argument("name")
-    create_parser.add_argument("--role", choices=ROLES, default="research")
+    create_parser.add_argument("--role", choices=("assistant", "owner"), default="assistant")
     actions.add_parser("list", help="列出有效 Key 的编号、名称与创建时间")
     actions.add_parser("revoke", help="按编号撤销 Key").add_argument("id", type=int)
     args = parser.parse_args()

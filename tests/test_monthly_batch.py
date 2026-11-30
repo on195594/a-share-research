@@ -75,7 +75,7 @@ def test_monthly_tool_replays_web_batch_and_preserves_conflict(tmp_path):
     path = tmp_path / 'monthly.db'
     conn = db.connect(path)
     try:
-        token = api_keys.create(conn, 'monthly-test', role='assistant')
+        token = api_keys.create(conn, 'monthly-test')
         ctx = Context(conn, path, api_keys.authenticate(conn, token))
         month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
         original = service.monthly_batch(conn, month, submit=True)['batch']['id']

@@ -113,12 +113,21 @@ class ThreadLocalConnectionProxy:
         self._path = db.DATA / "app.db"
         self._local = threading.local()
         # Keep startup schema initialization and migration failures eager.
-        self._local.conn = db.connect(self._path)
+        self._local.conn = self._connect()
+
+    def _connect(self):
+        connection = db.connect(self._path)
+        try:
+            api_keys.assert_no_active_research_keys(connection)
+        except (sqlite3.Error, RuntimeError):
+            connection.close()
+            raise
+        return connection
 
     def __getattr__(self, name):
         connection = getattr(self._local, "conn", None)
         if connection is None:
-            connection = self._local.conn = db.connect(self._path)
+            connection = self._local.conn = self._connect()
         return getattr(connection, name)
 
 
@@ -789,7 +798,7 @@ def _holdings_actions() -> bool:
     if not (settings.tools_url and settings.tools_token):
         return False
     principal = api_keys.authenticate(conn, settings.tools_token)
-    if principal is None or principal.role != "assistant" or not api_keys.is_active(conn, principal.key_id, principal.role):
+    if principal is None or not api_keys.is_active(conn, principal.key_id):
         return False
     from a_share_research.policy import account_view, registry as policies
     try:
@@ -803,7 +812,7 @@ def _holdings_refusal(request: Request, session: str, mode: str | None):
     if mode != "holdings_context" or _holdings_actions():
         return None
     return message(request, session, "无法提交知仓任务",
-                   "本页面未启用账户工具或未绑定账本；知仓研究的追问、核查与重试须通过启用账户权限的助手入口发起。", 403)
+                   "网页核查与重试需要已配置的账户代理和绑定账本；知仓研究也可通过 MCP 发起。", 403)
 
 
 @app.get("/runs/{run_id}")

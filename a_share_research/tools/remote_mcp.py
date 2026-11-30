@@ -151,7 +151,7 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
 
     def listed(request: Request) -> types.ListToolsResult:
         with context(request, principal=request.state.mcp_principal) as ctx:
-            tools = visible_tools(ctx.principal, account_shadow_enabled=ctx.account_shadow_enabled)
+            tools = visible_tools(ctx.principal)
             return types.ListToolsResult(tools=[catalog[tool.name] for tool in tools])
 
     async def list_tools(ctx, params):
