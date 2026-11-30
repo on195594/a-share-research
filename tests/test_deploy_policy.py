@@ -38,6 +38,18 @@ def test_exact_approval_and_matched_gate_are_idempotent(local_policy):
     assert local.count() == 2
 
 
+def test_gate_rejects_fast_worker_on_the_previous_image(local_policy, monkeypatch):
+    local = local_policy()
+    frozen = freeze(local)
+    images = {'web': 'new-web', 'worker': 'new-worker', 'worker-fast': 'new-worker'}
+    actual = images | {'worker-fast': 'old-worker'}
+    monkeypatch.setattr(deploy, 'describe', lambda service: dict(image=actual[service], running=True))
+    local.current = 'new-worker'
+    with pytest.raises(RuntimeError, match='实际镜像不匹配'):
+        deploy.policy_gate(images, frozen, approval=local.approval)
+    assert local.count() == 1
+
+
 @pytest.mark.parametrize('case', ['absent', 'wrong-identity', 'wrong-expected', 'bad-owner', 'private-mode'])
 def test_unapproved_or_bad_owner_refuses_before_switch(local_policy, case):
     local = local_policy()

@@ -48,10 +48,12 @@ def test_batch_membership_drives_retry_note(conn, request_id, member):
     assert bool(service.retry_view(reading.run(conn, candidate))['note']) is member
 
 
-def test_queue_keeps_null_request_id_priority(conn):
-    db.create_run(conn, '603606.SH', 'r2-web')
+def test_worker_leaves_null_request_id_to_cli(conn):
     cli = db.create_run(conn, '603606.SH')
-    assert worker.next_run(conn)['id'] == cli
+    web = db.create_run(conn, '603606.SH', 'r2-web')
+    assert worker.claim_run(conn, "research")["id"] == web
+    assert worker.claim_run(conn, "research") is None
+    assert reading.run(conn, cli)["status"] == "queued"
 
 
 def test_report_metadata_does_not_expose_generated_columns(conn):

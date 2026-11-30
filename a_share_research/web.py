@@ -827,10 +827,23 @@ def run_page(request: Request, run_id: int):
     report = reading.report_for_run(conn, run_id)
     if report and run["status"] in ("done", "failed"):
         return RedirectResponse(f"/reports/{report['id']}", status_code=303)
-    # Only web runs share the worker queue; command-line runs execute in their own process.
-    # Same order as the worker: running first, then owner submissions, then batch research.
-    ahead = reading.queue_ahead(conn, run_id)[0]
+    ahead, blocker_key, blocker_text = 0, "", ""
+    if run["status"] == "queued":
+        ahead = reading.queue_ahead(conn, run_id)[0]
+        blocker = reading.queue_blockers(conn, run["kind"])
+        if run["kind"] == "price":
+            running, queued = blocker["running"], blocker["queued"]
+            blocker_key = f"cap:{running}:{queued}"
+            if total := running + queued:
+                blocker_text = f"前面有 {total} 项资金决定正在执行或排队"
+        elif blocker:
+            blocker_key = ",".join(f"{key}:{count}" for key, count in blocker.items())
+            state = "正在执行或排队" if run["kind"] == "diagnostic" else "正在执行"
+            blocker_text = "、".join(f"当前有{label}{state}" for key, label in (
+                ("research", "正式研究"), ("scan", "披露扫描"), ("batch", "候选初筛")
+            ) if blocker.get(key))
     return render(request, "run.html", session, run=run, ahead=ahead, elapsed=_elapsed(run),
+                  blocker_text=blocker_text, blocker_key=blocker_key,
                   diagnostics=service.run_view(conn, run_id=run_id)["diagnostics"]
                   if run["kind"] in ("research", "diagnostic") and run["status"] == "failed" else None,
                   feedback_retry=service.feedback_retry_payload(run) is not None,

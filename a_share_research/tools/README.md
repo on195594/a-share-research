@@ -15,6 +15,8 @@ ASHARE_PUBLIC_MCP_URL=http://127.0.0.1:8610/mcp DATA_DIR=/absolute/private/copy 
 
 控制目录须由当前用户持有，权限为 0700，socket 为 0600。进程退出且 socket 文件残留时，清理该文件后再启动。`/health` 查询进程存活状态；`/ready` 核对数据库版本、所需表列、旧凭据撤销状态及暂停状态，返回 `database_ready`、`schema_version`、`paused`、`in_flight`。暂停或数据库未就绪时返回 503。发现未撤销的旧 `research` 凭据时拒绝启动。tools 启动与就绪检查均不创建或迁移数据库。
 
+本机联调在同一数据目录分别启动 `--lane slow` 和 `--lane fast` 两个 worker。Compose 中慢槽容器为 `a-share-research-worker`，快槽容器为 `a-share-research-worker-fast`。[本机启动命令](../../README.md#运行)
+
 读操作用只读连接。写入和采集共用两个并发名额；名额用尽返回 `busy`。运维经本地 socket 执行 `python -m a_share_research.tools.control status|pause|resume --socket 路径 --timeout 30`。`pause` 停止受理并等待在途操作结束，超时后仍保持暂停。`DATA_DIR/.tools-paused` 使暂停状态跨重启生效。生产发布由[发布工具](../../README.md#发布与政策激活)在政策门禁通过后恢复受理。
 
 ## 研究、订阅与扫描
@@ -33,7 +35,7 @@ ASHARE_PUBLIC_MCP_URL=http://127.0.0.1:8610/mcp DATA_DIR=/absolute/private/copy 
 
 `holdings_context=true` 提交知仓研究：受理时冻结目标公司持仓快照，规则见[知仓研究](../../docs/research.md#知仓研究)。纠错沿用原报告的输入模式。卡片和检索只读盲研究。
 
-提交研究或反馈后，立即给用户任务编号与进度页（Web 站点加回执的 `path`）。任务由 worker 执行，用户再次询问时查询进度。响应丢失先以原身份和原编号找回；同号改内容会冲突。
+提交研究或反馈后，立即给用户任务编号与进度页（Web 站点加回执的 `path`）。任务由慢槽执行，用户再次询问时查询进度。响应丢失先以原身份和原编号找回；同号改内容会冲突。
 
 ## 账户凭证与对账
 
@@ -84,7 +86,7 @@ python -m a_share_research.policy.registry activate policy:IDENTITY \
 
 顾问扫描返回 `running` 与 `scan_id` 时，按原时段轮询。就绪行的 `text` 是最终推送正文，空串表示本时段静默。扫描或周报的政策评估失败时，`text` 保留已取得的披露或周报内容。采集失败返回 `failed`、`error_code` 与脱敏的 `error`，重试原时段会重新评估。服务用当时的生效激活编号保存政策评估和关联编号。过期与送达语义见 [Hermes 手册](../../ops/hermes/README.md)。
 
-资金决定的 `ready` 表示服务已受理，`result.task_id` 指向 worker 任务。脚本静默确认受理回执，worker 串行完成建议冻结。
+资金决定的 `ready` 表示服务已受理，`result.task_id` 指向快槽任务。脚本静默确认受理回执，快槽串行完成建议冻结。
 
 ## 服务端监控与测算
 

@@ -783,12 +783,41 @@ def report_for_run(conn, run_id: int):
 
 
 def queue_ahead(conn, run_id: int):
-    return conn.execute(
-        "SELECT COUNT(*) FROM runs u, (SELECT kind = 'diagnostic' AS diagnostic FROM runs WHERE id = ?) me"
-        " WHERE u.request_id IS NOT NULL AND u.id != ? AND (u.status = 'running' OR (u.status = 'queued' AND"
-        " (u.kind = 'diagnostic', u.id)"
-        " < (me.diagnostic, ?)))",
-        (run_id, run_id, run_id)).fetchone()
+    return conn.execute("""
+        SELECT COUNT(*) FROM runs me JOIN runs u ON (
+            (me.kind = 'price' AND u.kind = 'price') OR
+            (me.kind IN ('research', 'diagnostic') AND u.kind IN ('research', 'diagnostic'))
+        )
+        WHERE me.id = ? AND u.id != me.id AND u.request_id IS NOT NULL AND (
+            u.status = 'running' OR
+            (u.status = 'queued' AND (u.kind = 'diagnostic', u.id) < (me.kind = 'diagnostic', me.id))
+        )
+    """, (run_id,)).fetchone()
+
+
+def queue_blockers(conn, kind: str) -> dict[str, int]:
+    if kind == "price":
+        row = conn.execute("""
+            SELECT COUNT(*) FILTER (WHERE status = 'running') AS running,
+                   COUNT(*) FILTER (WHERE status = 'queued') AS queued
+            FROM capital_decision_tasks WHERE status IN ('queued', 'running')
+        """).fetchone()
+        return dict(row)
+    if kind == "research":
+        row = conn.execute("""
+            SELECT (SELECT COUNT(*) FROM scans WHERE status = 'running') AS scan,
+                   (SELECT COUNT(*) FROM batches WHERE status = 'screening') AS batch
+        """).fetchone()
+        return dict(row)
+    if kind == "diagnostic":
+        row = conn.execute("""
+            SELECT (SELECT COUNT(*) FROM scans WHERE status IN ('queued', 'running')) AS scan,
+                   (SELECT COUNT(*) FROM batches WHERE status IN ('queued', 'screening')) AS batch,
+                   (SELECT COUNT(*) FROM runs WHERE kind = 'research' AND request_id IS NOT NULL
+                    AND status IN ('queued', 'running')) AS research
+        """).fetchone()
+        return dict(row)
+    return {}
 
 
 def report(conn, report_id: int):

@@ -19,18 +19,36 @@ services:
       - nginx-network
     ports: ["127.0.0.1:8620:8620"]
 
-  # 后端服务：异步任务 Worker，执行行情获取、PDF 财报抽取与模型推理
+  # 慢槽：深研、披露扫描、候选初筛和一致预期补采
   worker:
     image: a-share-research-worker
     build:
       context: .
       target: worker
     container_name: a-share-research-worker
+    command: ["python", "-m", "a_share_research.worker", "--lane", "slow"]
     restart: unless-stopped
-    cpus: 0.6  # 2-core host shared with other services; model calls dominate research time
+    cpus: 0.5
     labels:
       com.centurylinklabs.watchtower.enable: "false"  # locally built image; no registry to pull from
     env_file: .env  # Market credentials and pi runtime configuration
+    environment:
+      DATA_DIR: /data
+      METHOD_CARDS_DIR: /method-cards
+    volumes:
+      - ${DATA_DIR:-/home/lin/a-share-research-data}:/data
+      - /home/lin/.pi:/home/lin/.pi
+
+  # 快槽：资金决定、记分和价格参考
+  worker-fast:
+    image: a-share-research-worker
+    container_name: a-share-research-worker-fast
+    command: ["python", "-m", "a_share_research.worker", "--lane", "fast"]
+    restart: unless-stopped
+    cpus: 0.3
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    env_file: .env
     environment:
       DATA_DIR: /data
       METHOD_CARDS_DIR: /method-cards

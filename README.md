@@ -21,10 +21,11 @@
 
 ```bash
 uv run --env-file .env.web.dev uvicorn a_share_research.web:app --port 8610
-uv run --env-file .env python -m a_share_research.worker
+uv run --env-file .env python -m a_share_research.worker --lane slow
+uv run --env-file .env python -m a_share_research.worker --lane fast
 ```
 
-分别在两个终端运行 Web 和 worker。也可直接在命令行发起研究。
+分别在三个终端运行 Web、慢槽和快槽，共用同一数据目录。也可直接在命令行发起研究。
 
 ```bash
 uv run --env-file .env python -m a_share_research.research 600519 --question '最新财报改变了什么？'
@@ -34,7 +35,7 @@ Web 的账户表单与账户收益页另需 `ASHARE_TOOLS_URL`（例如 `http://
 
 模型配置档随代码发布。`roles` 指定作者与复核员的提供方、模型、思考强度与输出 token 上限，`role_for` 分配研究阶段与资金决定的角色，`limits` 与 `rationale` 记录运行上限及依据。[模型配置档](a_share_research/model_profile.json)
 
-worker 在打开队列前离线预检一次，检查 Node、pi 安装、两个角色的模型和已有凭据。可在相同环境中单独执行以下命令。预检只在内存中读取模型目录与凭据。预检失败时按日志修复后重启。
+两个 worker 在启动时分别离线预检 Node、pi 安装、两个角色的模型和已有凭据。预检失败时，模型任务留队，非模型任务继续运行。worker 每 5 分钟复探，成功后自动恢复模型任务消费。也可在同一环境单独执行以下预检命令。
 
 ```bash
 uv run --env-file .env node agent-runner/main.ts --check --profile a_share_research/model_profile.json
@@ -134,7 +135,7 @@ uv run python scripts/stability.py --db /path/to/app.db
 
 ### 卖方覆盖补取与区间诊断
 
-论点卡与扫描工具见[工具手册](a_share_research/tools/README.md#研究订阅与扫描)，设计见[研究与主动跟踪规范](docs/research.md#论点卡披露扫描与买卖复核)。worker 空闲时补取缺少的卖方覆盖数据。以下命令分别查看补取进度和计算区间条件收益诊断。
+论点卡与扫描工具见[工具手册](a_share_research/tools/README.md#研究订阅与扫描)，设计见[研究与主动跟踪规范](docs/research.md#论点卡披露扫描与买卖复核)。慢槽空闲时补取缺少的卖方覆盖数据。以下命令分别查看补取进度和计算区间条件收益诊断。
 
 ```bash
 docker exec a-share-research-worker python -m a_share_research.consensus_backfill
@@ -145,7 +146,8 @@ DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --
 
 Web、worker 与 tools 共用 `DATA_DIR`（默认 `/home/lin/a-share-research-data`），均从镜像内的 `/method-cards` 读取构建提交的 `method-cards/`，不读取宿主工作树。生产基线和可用回退范围见[当前部署](docs/implementation-plan.md#当前部署)。
 
-- Web 监听宿主 `127.0.0.1:8620`，从 `.env.web` 读取配置。worker 从 `.env` 读取配置，挂载 `~/.pi`。留空 `PI_RUNTIME` 时使用 pi 托管安装的 `current-version`。
+- Web 监听宿主 `127.0.0.1:8620`，从 `.env.web` 读取配置。
+- 慢槽容器 `a-share-research-worker` 与快槽容器 `a-share-research-worker-fast` 共用 worker 镜像，从 `.env` 读取配置并挂载 `~/.pi`。留空 `PI_RUNTIME` 时使用 pi 托管安装的 `current-version`。
 - tools 复用 worker 镜像，使用 Compose 的 `tools` profile，宿主映射 `127.0.0.1:8621`。行情凭据来自独立的 `.env.tools`（0600，模板为 `.env.tools.example`）。发布自动纳入现有 tools 容器。
 - 在根目录 `.env` 或发布命令的环境设置 `ASHARE_PUBLIC_MCP_URL=https://stock.keyi.win/mcp`。tools 用它启用端点并校验 Host、Origin 与 OAuth 资源。Web 的 `PUBLIC_BASE_URL` 须对应同一站点。
 - nginx 经 `nginx-network` 将 `location = /mcp` 转发到 `http://a-share-research-tools:8621`，保留路径、公网 Host（含非默认端口）和 Authorization，请求体上限为 28m。网页、OAuth 端点和发现文档转给 Web。由应用设置响应 CSP，确保 OAuth 同意页的 `form-action` 允许已登记的客户端来源。
@@ -163,9 +165,9 @@ uv run python -m a_share_research.deploy "$release_code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$release_code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-已获授权的配置变更追加 `--allow-config`。生产政策门禁要求有可核对的有效激活；只有从未启用政策的纯研究实例可用 `--policy-not-applicable`。
+已获授权的配置变更追加 `--allow-config`，包括首次新增快槽容器。生产政策门禁要求有可核对的有效激活；只有从未启用政策的纯研究实例可用 `--policy-not-applicable`。
 
-发布工具核对空闲状态，暂停并排空 tools，停服后备份数据库和原始证据，再切换镜像。工具检查网页、tools 的 `/ready` 和 worker 中两个角色的离线预检，将预检结果保存到 `worker-preflight.json`。核对政策身份、激活编号、参数有效期和账户范围后恢复受理，再检查 tools 就绪。过程与差异写入私有证据目录的 `manifest.json`、`release-state.json` 和 `policy-*.json`。
+发布工具核对空闲状态，暂停并排空 tools，停服后备份数据库和原始证据，再切换镜像。工具核对网页、tools 的 `/ready`、两槽容器的运行状态和目标镜像，将慢槽模型离线预检结果保存到 `worker-preflight.json`。模型预检失败时由 worker 定期复探。核对政策身份、激活编号、参数有效期和账户范围后恢复受理，再检查 tools 就绪。过程与差异写入私有证据目录的 `manifest.json`、`release-state.json` 和 `policy-*.json`。
 
 政策身份变化时，工具使用常设 owner 凭据 `~/.config/a-share-research/owner.json`（当前用户持有的 0600 JSON，字段 `owner_token`），按原参数和预期激活编号登记并激活目标身份。凭据缺失或无效时在暂停前拒绝。需要预览时，可用新目录生成只读计划并核对 `policy-plan.json` 中的镜像、前驱、目标身份、参数与差异。
 
@@ -179,7 +181,7 @@ uv run python -m a_share_research.deploy "$release_code" "<新的私有计划目
 
 ### 回退
 
-用上一个提交的镜像重新发布，将其提交号作为发布命令的第一个参数。发布带库迁移时，先停服并恢复发布前备份，再重新发布，补回备份之后的新增写入。若回退前 tools 已暂停，发布保留该暂停；确认政策门禁通过后，用 tools 的 `resume` 恢复受理。
+用上一个提交的镜像重新发布，将其提交号作为发布命令的第一个参数。跨 S3 回退前先停止并移除 `a-share-research-worker-fast`，以前向提交恢复单 Worker（去掉 `--lane` 与 `worker-fast`）的 `compose.yaml` 和 `deploy.py`，并带 `--allow-config` 重新发布。发布带库迁移时，先停服并恢复发布前备份，再重新发布，补回备份之后的新增写入。若回退前 tools 已暂停，发布保留该暂停；确认政策门禁通过后，用 tools 的 `resume` 恢复受理。
 
 ### 服务端与宿主客户端同步顺序
 

@@ -20,7 +20,8 @@ from urllib.request import Request, urlopen, build_opener, ProxyHandler
 from a_share_research import backup as recovery, db, gate
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVICES = ("web", "worker")
+IMAGE_SERVICES = ("web", "worker")
+COMPOSE_SERVICES = ("web", "worker", "worker-fast")
 log = logging.getLogger(__name__)
 
 
@@ -111,7 +112,7 @@ def prune_images(current: dict[str, str], keep: int = KEEP_ROLLBACK_IMAGES) -> d
     refuses to remove is reported, not retried: the release itself has already been verified.
     """
     result = {}
-    for service in SERVICES:
+    for service in IMAGE_SERVICES:
         repository = f"a-share-research-{service}"
         removed, failed = [], {}
         try:
@@ -423,9 +424,13 @@ def describe(service: str) -> dict:
             "config_hash": container["Config"]["Labels"].get("com.docker.compose.config-hash")}
 
 
+def container_exists(service: str) -> bool:
+    return bool(run('docker', 'ps', '-a', '--filter', f'name=^/a-share-research-{service}$', '--format', '{{.ID}}'))
+
+
 def release_images(code: str) -> dict:
     return {service: run("docker", "image", "inspect", f"a-share-research-{service}:{code}",
-                         "--format", "{{.Id}}") for service in SERVICES}
+                         "--format", "{{.Id}}") for service in IMAGE_SERVICES}
 
 
 def wait_ready() -> None:
@@ -503,13 +508,17 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
         if run('git', 'status', '--porcelain', '--', 'a_share_research', 'agent-runner', 'Dockerfile', 'compose.yaml', 'method-cards',
                'pyproject.toml', 'uv.lock'):
             raise RuntimeError('应用或部署文件有未提交修改')
-        has_tools = bool(run('docker', 'ps', '-a', '--filter', 'name=^/a-share-research-tools$', '--format', '{{.ID}}'))
-        services = (*SERVICES, 'tools') if has_tools else SERVICES
-        images = release_images(code)
+        has_tools = container_exists('tools')
+        target_services = (*COMPOSE_SERVICES, 'tools') if has_tools else COMPOSE_SERVICES
+        existing_services = tuple(s for s in target_services if s == 'tools' or container_exists(s))
+        if not set(IMAGE_SERVICES).issubset(existing_services):
+            raise RuntimeError('发布需要现有 web 与 worker 容器')
+        repository_images = release_images(code)
+        images = repository_images | {'worker-fast': repository_images['worker']}
         if has_tools:
             _tools_config()
             images['tools'] = images['worker']
-        before = {service: describe(service) for service in services}
+        before = {service: describe(service) for service in existing_services}
         # A database restore leaves all services stopped. The previous worker must be
         # the first one to open that database, so the failed image cannot migrate it again.
         offline = not any(info['running'] for info in before.values())
@@ -520,7 +529,8 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
             profile = ('--profile', 'tools') if has_tools else ()
             return run('docker', 'compose', *profile, *args)
 
-        config_changed = any(compose('config', '--hash', s).split() != [s, before[s]['config_hash']] for s in services)
+        config_changed = set(existing_services) != set(target_services) or any(
+            compose('config', '--hash', s).split() != [s, before[s]['config_hash']] for s in existing_services)
         if config_changed and not allow_config:
             raise RuntimeError('Compose 或环境配置发生变化；须指定 --allow-config')
         if has_tools and not offline and before['tools']['image'] != before['worker']['image']:
@@ -552,20 +562,28 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
             save('policy-plan.json', state | dict(status='planned'))
             return
 
-        def check_ready(paused, *, candidate=False):
+        def check_ready(paused, services, *, candidate=False):
             wait_ready()
+            if 'worker-fast' in services and not describe('worker-fast')['running']:
+                raise RuntimeError('快槽 worker 未运行')
             if has_tools:
                 save('tools-ready-paused.json' if paused else 'tools-ready.json', wait_tools_ready(paused=paused))
             # A rollback can target a commit from before the runner was introduced.
             if candidate and run('git', 'ls-tree', '--name-only', revision, 'a_share_research/runner_process.py'):
-                result = run('docker', 'exec', 'a-share-research-worker', 'python', '-c',
-                             'import json, sys; from a_share_research.runner_process import preflight; '
-                             'json.dump(preflight(), sys.stdout)')
-                save('worker-preflight.json', json.loads(result))
+                try:
+                    result = run('docker', 'exec', 'a-share-research-worker', 'python', '-c',
+                                 'import json, sys; from a_share_research.runner_process import preflight; '
+                                 'json.dump(preflight(), sys.stdout)')
+                except subprocess.CalledProcessError as exc:
+                    log.warning('慢槽模型预检失败（退出码 %s）；模型就绪状态由 worker 定期复查', exc.returncode)
+                    preflight = dict(ready=False, returncode=exc.returncode)
+                else:
+                    preflight = json.loads(result)
+                save('worker-preflight.json', preflight)
 
-        same_images = all(before[s]['image'] == images[s] for s in services)
-        if not offline and same_images and not config_changed and not frozen.get('intent'):
-            check_ready(already_paused, candidate=True)
+        if (not offline and not config_changed and not frozen.get('intent')
+                and all(before[s]['image'] == images[s] for s in target_services)):
+            check_ready(already_paused, target_services, candidate=True)
             current = policy_gate(images, frozen, approval=approval, save=save)
             save('release-state.json', state | dict(status='succeeded', tools_paused=already_paused, actual_policy=policy_summary(current)))
             return
@@ -580,20 +598,20 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
         try:
             compose('stop', '-t', '30', 'web')
             idle(database)
-            compose('stop', '-t', '30', 'worker')
+            compose('stop', '-t', '30', *(s for s in existing_services if s in ('worker', 'worker-fast')))
             if has_tools:
                 compose('stop', '-t', '60', 'tools')
             idle(database)
             manifest['backup_counts'] = create_release_backup(database, backup)
-            for service in SERVICES:
+            for service in IMAGE_SERVICES:
                 run('docker', 'tag', before[service]['image'], f'a-share-research-{service}:rollback-{code}')
-            for service in SERVICES:
-                run('docker', 'tag', images[service], f'a-share-research-{service}:latest')
+            for service in IMAGE_SERVICES:
+                run('docker', 'tag', repository_images[service], f'a-share-research-{service}:latest')
         except BaseException:
             # No replacement container has started. Restart only the original containers.
             if not offline:
-                compose('start', *services)
-                check_ready(has_tools)
+                compose('start', *existing_services)
+                check_ready(has_tools, existing_services)
                 if has_tools and not already_paused:
                     tools_control('resume')
             raise
@@ -606,8 +624,8 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
             frozen = freeze()
             state['policy'] = frozen
             save('release-state.json', state | dict(status='switching'))
-        compose('up', '-d', '--no-build', '--no-deps', *services)
-        check_ready(has_tools, candidate=True)
+        compose('up', '-d', '--no-build', '--no-deps', *target_services)
+        check_ready(has_tools, target_services, candidate=True)
         current = policy_gate(images, frozen, approval=approval, save=save)
         resume = has_tools and not already_paused
         try:
@@ -621,7 +639,7 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
             if resume:
                 tools_control('pause')
             raise
-        manifest.update(pruned_backups=prune_backups(data), pruned_images=prune_images(images))
+        manifest.update(pruned_backups=prune_backups(data), pruned_images=prune_images(repository_images))
         save('manifest.json', manifest)
         log.info('切换完成，发布前备份 %s', backup)
 

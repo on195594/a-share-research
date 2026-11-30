@@ -101,8 +101,8 @@ def publish(conn, run_id: int, code: str, name: str | None, body: dict) -> None:
 
 
 def execute(conn, run_id: int) -> None:
-    run = conn.execute("SELECT code, name FROM runs WHERE id = ?", (run_id,)).fetchone()
-    db.update_run(conn, run_id, status="running", step="price", started_at=db.now())
+    run = conn.execute("SELECT code, name, started_at FROM runs WHERE id = ?", (run_id,)).fetchone()
+    db.update_run(conn, run_id, status="running", step="price", started_at=run["started_at"] or db.now())
     try:
         publish(conn, run_id, run["code"], run["name"], reference(run["code"], run["name"] or ""))
     except Exception as exc:

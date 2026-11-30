@@ -22,7 +22,9 @@ Hermes 以 `no_agent` 模式运行下列脚本，时间均为上海时间。入�
 
 ## 安装与凭据
 
-账户、顾问和月批脚本通过 `ashare_tools.py` 调用 `~/.local/bin/ashare`，使用 `~/.config/ashare/hermes-assistant.json`（0600）。`ASHARE_HERMES_CONFIG` 可指定另一绝对路径。配置使用公网 MCP 地址，本机 cron 通过 `connect` 直连 tools 回环端口。记分任务直接运行 worker 容器内的命令。[CLI 配置与退出码](../clients/README.md#cli-与本机-cron)
+账户、顾问和月批脚本通过 `ashare_tools.py` 调用 `~/.local/bin/ashare`，使用 `~/.config/ashare/hermes-assistant.json`（0600）。`ASHARE_HERMES_CONFIG` 可指定另一绝对路径。配置使用公网 MCP 地址，本机 cron 通过 `connect` 直连 tools 回环端口。[CLI 配置与退出码](../clients/README.md#cli-与本机-cron)
+
+本机联调分别启动 `--lane slow` 与 `--lane fast`。Compose 中慢槽容器为 `a-share-research-worker`，快槽容器为 `a-share-research-worker-fast`。`a-share-scoring.py` 继续在慢槽容器内执行记分命令。[本机启动命令](../../README.md#运行)
 
 先部署服务，再同步同版本 CLI。提交本目录的脚本改动后，从仓库根目录安装。
 
@@ -43,7 +45,7 @@ python3 ops/hermes/install.py --check
 | 日报 `daily_brief` | 输出持仓与分红核查（失败项见评估回执 `dividends.failures`）；跨日未就绪返回 `expired` 和一行说明。 |
 | 月度对比 `benchmark` | 截止日取首次受理日与请求月末较早者，比较两个全收益基准。 |
 | 扫描 `advisor_scan` | 按 `scan_id` 跟踪扫描；跨日先补回待送披露（失败时保存部分披露与原因），再处理当天扫描及新增建仓机会。 |
-| 资金决定 `capital_decide` | 记录串行 worker 的任务编号并静默确认。同一账户范围与收盘日复用任务，跨日未受理的时段过期。 |
+| 资金决定 `capital_decide` | 记录快槽任务编号并静默确认。同一账户范围与收盘日复用任务，跨日未受理的时段过期。 |
 | 周报 `advisor_weekly` | 展示研究状态、披露缺口及换仓复核，重试复用本周摘要；扫描与周报分别按最近确认机会去重。 |
 | 月批发起 `monthly_submit` | 沿用按上海月份受理的批次；已有批次返回原编号，失败批次由所有者决定是否重开。 |
 | 月批状态 `monthly_status` | 初筛失败、机械名单冻结、带缺口完成及创建超 48 小时未完成时提示；同月已确认事件键由下次运行继承。 |
@@ -56,4 +58,4 @@ python3 ops/hermes/install.py --check
 
 ## 记分执行预算
 
-V0、V1、H1/H3、A3 四组在 worker 容器内共用 540 秒截止时间，最多两组并行。容器内监督进程负责超时回收，宿主命令另留 10 秒清理。同目录任务锁保护缓存与 `~/.local/state/a-share-scoring/state.json`。只有四组均成功且成熟样本计数变化时才保存新的通知状态并输出摘要；失败或超时保留原状态，按输出的记分组排查。
+V0、V1、H1/H3、A3 四组在慢槽容器内共用 540 秒截止时间，最多两组并行。容器内监督进程负责超时回收，宿主命令另留 10 秒清理。同目录任务锁保护缓存与 `~/.local/state/a-share-scoring/state.json`。只有四组均成功且成熟样本计数变化时才保存新的通知状态并输出摘要；失败或超时保留原状态，按输出的记分组排查。

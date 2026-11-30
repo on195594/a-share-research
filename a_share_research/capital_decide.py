@@ -118,10 +118,12 @@ class CapitalSession:
             raise self.failure
 
 
-def tick(conn) -> bool:
-    task = conn.execute("""UPDATE capital_decision_tasks SET status='running' WHERE id=(
-        SELECT id FROM capital_decision_tasks WHERE status='queued' ORDER BY id LIMIT 1)
-        RETURNING id,request_id,created_by""").fetchone()
+def tick(conn, *, run_models: bool = True) -> bool:
+    task = None
+    if run_models:
+        task = conn.execute("""UPDATE capital_decision_tasks SET status='running' WHERE id=(
+            SELECT id FROM capital_decision_tasks WHERE status='queued' ORDER BY id LIMIT 1)
+            RETURNING id,request_id,created_by""").fetchone()
     if task is None:
         try:
             capital_scoring.tick(conn, force=False)

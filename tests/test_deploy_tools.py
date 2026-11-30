@@ -2,6 +2,7 @@
 import io
 import json
 import sqlite3
+import subprocess
 from contextlib import closing, nullcontext
 from types import SimpleNamespace
 
@@ -10,25 +11,31 @@ import pytest
 from a_share_research import deploy
 
 
+REAL_PRUNE_IMAGES = deploy.prune_images
+
+
 @pytest.fixture
 def operations(monkeypatch, tmp_path):
     """Model only host commands, container state and readiness."""
-    def setup(*, existing=True, failure=None, paused=False, previous_config=False):
+    def setup(*, existing=True, fast_exists=True, failure=None, paused=False, previous_config=False):
         data = tmp_path / 'data'
         data.mkdir()
         state = SimpleNamespace(data=data, evidence=tmp_path / 'release-evidence', events=[], paused=paused,
                                 in_flight=0, env={'METHOD_CARDS_DIR': '/method-cards'},
                                 tags={'web': 'old-web', 'worker': 'old-worker'})
         state.containers = dict(state.tags)
+        if fast_exists:
+            state.containers['worker-fast'] = 'old-worker'
         if existing:
             state.containers['tools'] = 'old-worker'
         state.running = dict.fromkeys(state.containers, True)
-        state.declared_hashes = {s: f'config-{s}' for s in state.containers}
-        running_hashes = state.declared_hashes.copy()
+        state.declared_hashes = {s: f'config-{s}' for s in (*deploy.COMPOSE_SERVICES, 'tools')}
+        running_hashes = {s: state.declared_hashes[s] for s in state.containers}
         if previous_config:
             running_hashes['web'] = 'previous-web-config'
 
         def describe(service):
+            state.events.append(('describe', service))
             return dict(image=state.containers[service], running=state.running[service],
                         config_hash=running_hashes[service])
 
@@ -45,11 +52,19 @@ def operations(monkeypatch, tmp_path):
             if args[:2] == ('git', 'ls-tree'):
                 return args[-1] if args[-2] == 'revision' else ''
             if args[:3] == ('docker', 'exec', 'a-share-research-worker'):
+                if failure == 'preflight':
+                    raise subprocess.CalledProcessError(1, args)
                 return json.dumps({'ready': True})
             if args[:2] == ('docker', 'ps'):
-                return 'tools' if existing else ''
+                service = args[4].removeprefix('name=^/a-share-research-').removesuffix('$')
+                return service if service in state.containers else ''
             if args[:2] == ('docker', 'inspect'):
                 return str(data)
+            if args[:3] == ('docker', 'image', 'ls'):
+                service = args[-1].removeprefix('a-share-research-')
+                return f'{state.tags[service]} latest'
+            if args[:3] == ('docker', 'image', 'inspect'):
+                return '2026-11-30T12:00:00+08:00'
             if args[:3] == ('docker', 'compose', 'config'):
                 if '--hash' in args:
                     return f'{args[-1]} {state.declared_hashes[args[-1]]}'
@@ -61,16 +76,18 @@ def operations(monkeypatch, tmp_path):
                 return ''
             if args[:3] == ('docker', 'compose', 'stop'):
                 for service in args[5:]:
+                    assert service in state.containers
                     state.running[service] = False
                 return ''
             if args[:3] == ('docker', 'compose', 'start'):
                 for service in args[3:]:
+                    assert service in state.containers
                     state.running[service] = True
                 return ''
             if args[:3] == ('docker', 'compose', 'up'):
                 for service in args[args.index('--no-deps') + 1:]:
-                    state.containers[service] = state.tags['worker' if service == 'tools' else service]
-                    state.running[service] = True
+                    state.containers[service] = state.tags['web' if service == 'web' else 'worker']
+                    state.running[service] = not (service == 'worker-fast' and failure == 'fast_stopped')
                     running_hashes[service] = state.declared_hashes[service]
                 if 'tools' in args and (data / '.tools-paused').exists():
                     state.paused = True
@@ -107,7 +124,7 @@ def operations(monkeypatch, tmp_path):
         monkeypatch.setattr(deploy, 'describe', describe)
         def release_images(code):
             version = 'old' if code == 'previous' else 'new'
-            return {service: f'{version}-{service}' for service in deploy.SERVICES}
+            return {service: f'{version}-{service}' for service in deploy.IMAGE_SERVICES}
         monkeypatch.setattr(deploy, 'release_images', release_images)
         monkeypatch.setattr(deploy, 'tools_control', control)
         monkeypatch.setattr(deploy, 'wait_tools_ready', ready)
@@ -130,17 +147,58 @@ def index(state,prefix):
     return next(i for i,event in enumerate(state.events) if event[:len(prefix)]==prefix)
 
 
-def test_existing_tools_is_automatically_included_and_not_resumed_before_verification(operations):
+def test_dual_worker_release_uses_two_image_repositories_and_includes_existing_tools(operations, monkeypatch):
     state=operations()
+    monkeypatch.setattr(deploy, 'prune_images', REAL_PRUNE_IMAGES)
     deploy.deploy('revision',state.evidence)
-    assert state.containers=={'web':'new-web','worker':'new-worker','tools':'new-worker'}
+    assert state.containers == {'web': 'new-web', 'worker': 'new-worker', 'worker-fast': 'new-worker', 'tools': 'new-worker'}
     assert not state.paused
     assert index(state,('control','pause')) < index(state,('run','docker','compose','stop'))
     assert index(state,('backup',)) < index(state,('run','docker','tag','new-web'))
     assert index(state,('tools_ready',True))<index(state,('control','resume'))
     assert json.loads((state.evidence / 'worker-preflight.json').read_text())['ready']
-    tags=[event for event in state.events if event[:3]==('run','docker','tag')]
-    assert not any('a-share-research-tools:' in event[-1] for event in tags)
+    tags = [event[-1] for event in state.events if event[:3] == ('run', 'docker', 'tag')]
+    assert tags == ['a-share-research-web:rollback-revision', 'a-share-research-worker:rollback-revision',
+                    'a-share-research-web:latest', 'a-share-research-worker:latest']
+    assert [event[-1] for event in state.events if event[:4] == ('run', 'docker', 'image', 'ls')] == [
+        'a-share-research-web', 'a-share-research-worker']
+
+
+@pytest.mark.parametrize('with_tools', [False, True])
+def test_first_fast_worker_switch_requires_config_authorization(operations, with_tools):
+    state = operations(existing=with_tools, fast_exists=False)
+    with pytest.raises(RuntimeError, match='--allow-config'):
+        deploy.deploy('revision', state.evidence)
+    assert not commands(state, 'stop') and not commands(state, 'up')
+    assert ('describe', 'worker-fast') not in state.events
+
+    deploy.deploy('revision', state.evidence, allow_config=True)
+    targets = ('web', 'worker', 'worker-fast', 'tools') if with_tools else ('web', 'worker', 'worker-fast')
+    assert commands(state, 'up') == [('run', 'docker', 'compose', 'up', '-d', '--no-build', '--no-deps', *targets)]
+    assert all('worker-fast' not in event for event in commands(state, 'stop'))
+    assert index(state, commands(state, 'up')[0]) < index(state, ('describe', 'worker-fast'))
+    assert state.containers == {s: 'new-web' if s == 'web' else 'new-worker' for s in targets}
+    release = json.loads((state.evidence / 'release-state.json').read_text())
+    assert release['status'] == 'succeeded' and release['images'] == state.containers
+
+
+@pytest.mark.parametrize('offline', [False, True])
+def test_release_requires_running_fast_worker(operations, offline):
+    state = operations(failure='fast_stopped')
+    if offline:
+        state.running = dict.fromkeys(state.running, False)
+    with pytest.raises(RuntimeError, match='快槽 worker 未运行'):
+        deploy.deploy('previous' if offline else 'revision', state.evidence)
+    assert state.paused
+    assert ('control', 'resume') not in state.events
+
+
+def test_model_preflight_failure_is_recorded_without_blocking_release(operations):
+    state = operations(failure='preflight')
+    deploy.deploy('revision', state.evidence)
+    preflight = json.loads((state.evidence / 'worker-preflight.json').read_text())
+    assert preflight == {'ready': False, 'returncode': 1}
+    assert ('control', 'resume') in state.events and not state.paused
 
 
 @pytest.mark.parametrize('failure',['drain_timeout','not_drained'])
@@ -152,7 +210,7 @@ def test_failed_drain_never_stops_services_or_resumes_unverified_work(operations
     assert ('backup',) not in state.events
     assert state.paused
     assert ('control','resume') not in state.events
-    assert state.containers=={'web':'old-web','worker':'old-worker','tools':'old-worker'}
+    assert state.containers == {'web': 'old-web', 'worker': 'old-worker', 'worker-fast': 'old-worker', 'tools': 'old-worker'}
     assert all(state.running.values())
 
 
@@ -214,24 +272,31 @@ def test_republish_previous_commit_uses_the_restored_database_or_keeps_existing_
         state.paused = True
         local.approval.update(identity=local.old['identity'], expected_id=2, request_id='republish-previous')
     deploy.deploy('previous', state.evidence.parent / 'republished', approval_path=local.approve())
-    assert state.containers == {'web': 'old-web', 'worker': 'old-worker', 'tools': 'old-worker'}
+    assert state.containers == {'web': 'old-web', 'worker': 'old-worker', 'worker-fast': 'old-worker', 'tools': 'old-worker'}
     assert state.paused is (not offline)
     assert local.count() == (1 if offline else 3)
 
 
-def test_backup_failure_restarts_existing_services_without_retagging(operations):
-    state=operations(failure='backup', previous_config=True)
+@pytest.mark.parametrize('fast_exists', [False, True])
+def test_backup_failure_restarts_existing_services_without_retagging(operations, fast_exists):
+    state=operations(failure='backup', previous_config=True, fast_exists=fast_exists)
+    previous = state.containers.copy()
     with pytest.raises(RuntimeError,match='backup failure'):
         deploy.deploy('revision',state.evidence,allow_config=True)
-    assert state.containers == {'web':'old-web','worker':'old-worker','tools':'old-worker'}
+    assert state.containers == previous
+    assert commands(state, 'start') == [('run', 'docker', 'compose', 'start', *previous)]
+    assert not commands(state, 'up')
+    if not fast_exists:
+        assert ('describe', 'worker-fast') not in state.events
+        assert all('worker-fast' not in event for event in commands(state, 'stop'))
     assert all(state.running.values()) and not state.paused
     assert state.tags=={'web':'old-web','worker':'old-worker'}
 
 
-def test_without_tools_container_ordinary_release_keeps_two_services(operations):
+def test_without_tools_container_ordinary_release_includes_both_workers(operations):
     state=operations(existing=False)
     deploy.deploy('revision',state.evidence)
-    assert state.containers=={'web':'new-web','worker':'new-worker'}
+    assert state.containers == {'web': 'new-web', 'worker': 'new-worker', 'worker-fast': 'new-worker'}
     assert not any(event[0]=='control' for event in state.events)
 
 
@@ -395,7 +460,7 @@ def test_batch_accepted_after_first_idle_check_aborts_release_and_keeps_its_iden
         assert state.events.count(('idle',)) == 2
         assert ('backup',) not in state.events
         assert not any(e[:3] == ('run', 'docker', 'tag') for e in state.events)
-        assert state.containers == {'web': 'old-web', 'worker': 'old-worker', 'tools': 'old-worker'}
+        assert state.containers == {'web': 'old-web', 'worker': 'old-worker', 'worker-fast': 'old-worker', 'tools': 'old-worker'}
         assert all(state.running.values()) and not state.paused
         assert index(state, ('tools_ready', True)) < index(state, ('control', 'resume'))
         batch = accepted[0]['batch']

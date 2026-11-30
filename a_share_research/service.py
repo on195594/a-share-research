@@ -762,6 +762,8 @@ def monthly_batch(conn, month: str, *, submit: bool = False) -> dict:
 
 
 def submit_price(conn, code: str, request_id: str) -> int:
+    if not request_id or not request_id.strip():
+        raise RequestError("价格参考请求编号不能为空", 400)
     try:
         key = stock_codes.normalize_key(code)
     except ValueError as exc:
@@ -773,4 +775,4 @@ def submit_price(conn, code: str, request_id: str) -> int:
     if report is None:
         raise RequestError("请先研究这家公司。", 404)
     run_code = report["code"] if "." in report["code"] else stock_codes.infer_ts_code(code)
-    return db.create_run(conn, run_code, request_id or None, kind="price", name=report["name"])
+    return db.create_run(conn, run_code, request_id, kind="price", name=report["name"])

@@ -88,11 +88,12 @@ def test_formal_submission_cannot_reuse_a_diagnostic_request(stored):
 
 def test_worker_never_selects_legacy_diagnostics(stored):
     conn, _ = stored
-    conn.execute("INSERT INTO runs(kind,code,status,created_at) VALUES ('diagnostic',?,'queued',?)",
+    conn.execute("INSERT INTO runs(request_id,kind,code,status,created_at) VALUES ('legacy','diagnostic',?,'queued',?)",
                  (CODE, db.now()))
-    assert worker.next_run(conn) is None
+    assert worker.claim_run(conn, "diagnostic") is None
+    assert worker.claim_run(conn, "research") is None
     formal = service.submit(conn, CODE[:6], "formal-1", question="现金流")
-    assert worker.next_run(conn)["id"] == formal
+    assert worker.claim_run(conn, "research")["id"] == formal
 
 
 def test_diagnostic_is_hidden_from_home_and_formal_followups(stored):
@@ -110,14 +111,29 @@ def test_diagnostic_is_hidden_from_home_and_formal_followups(stored):
 
 def test_queue_count_excludes_queued_diagnostics_and_counts_running_work(stored):
     conn, _ = stored
+    db.create_run(conn, CODE, "price-running", kind="price", status="running")
     diagnostic = conn.execute("INSERT INTO runs(request_id,kind,code,status,created_at)"
                               " VALUES ('diag-queue','diagnostic',?,'queued',?) RETURNING id", (CODE, db.now())).fetchone()[0]
     formal = service.submit(conn, CODE[:6], "owner-queue", question="现金流")
-    assert worker.next_run(conn)["id"] == formal
     assert reading.queue_ahead(conn, formal)[0] == 0
     assert reading.queue_ahead(conn, diagnostic)[0] == 1
+    assert worker.claim_run(conn, "research")["id"] == formal
     db.update_run(conn, diagnostic, status="running")
     assert reading.queue_ahead(conn, formal)[0] == 1
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_queue_count_only_includes_worker_tasks_in_the_same_lane(stored, status):
+    conn, _ = stored
+    db.create_run(conn, CODE, "research-ahead", status=status)
+    db.create_run(conn, CODE, "price-ahead", kind="price", status=status)
+    db.create_run(conn, CODE, kind="price", status="running")  # Command-line run.
+    price = db.create_run(conn, CODE, "price-target", kind="price")
+    research = db.create_run(conn, CODE, "research-target")
+    db.create_run(conn, CODE, "price-later", kind="price")
+    db.create_run(conn, CODE, "research-later")
+    assert reading.queue_ahead(conn, price)[0] == 1
+    assert reading.queue_ahead(conn, research)[0] == 1
 
 
 @pytest.mark.parametrize("kind", ["research", "diagnostic"])

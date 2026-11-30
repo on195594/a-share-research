@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% from "_macros.html" import holdings_summary, feedback_retry_form %}
 {% set refresh = 4 if run.status in ("queued", "running") else none %}
-{% set refresh_key = [run.status, run.step, ahead] | join("|") %}
+{% set refresh_key = [run.status, run.step, ahead, blocker_key | default('')] | join("|") %}
 {% block title %}{{ run.name or run.code }} · {{ {'queued':'排队中','failed':'未完成'}.get(run.status, '计算价格参考' if run.kind == 'price' else '研究中') }}{% endblock %}
 {% block main %}
 <section class="narrow">
@@ -10,7 +10,7 @@
   {% if run.kind == 'research' and mode is defined %}<p class="muted">输入模式 · {{ '知仓研究' if mode.input_mode == 'holdings_context' else '盲研究' }}{% if mode.holdings_snapshot %} · 受理时冻结持仓快照（{{ holdings_summary(mode.holdings_snapshot) }}）{% endif %}</p>{% endif %}
   {% if run.kind == 'diagnostic' %}<p class="notice" role="status">研究诊断 · 正式研究、扫描与候选批次空闲后执行。</p>{% endif %}
   {% if run.status == "queued" %}
-    <p class="notice" role="status">排队中{% if ahead %}，前面还有 {{ ahead }} 家{% endif %}。页面会自动刷新。</p>
+    <p class="notice" role="status">排队中{% if ahead %}，同一队列前面还有 {{ ahead }} 项任务{% endif %}{% if blocker_text %}（{{ blocker_text }}）{% endif %}。页面会自动刷新。</p>
   {% elif run.status == "running" %}
     {% if run.kind == 'price' %}<p class="notice" role="status">正在获取行情并计算价格参考，不调用研究模型。</p>{% else %}
     <ol class="steps" aria-label="研究进度">

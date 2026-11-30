@@ -1,5 +1,6 @@
 """Official disclosures from cninfo and structured financials from TuShare."""
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -17,7 +18,7 @@ from a_share_research.core.providers.tushare_quotes import to_tushare_stock_code
 from a_share_research.core.providers.tushare_valuation import TushareValuationProvider
 
 from a_share_research.db import DATA, SHANGHAI
-from a_share_research import market, stock_codes
+from a_share_research import db, market, stock_codes
 from a_share_research.companies import CNINFO, SESSION, SourceError, company
 
 log = logging.getLogger(__name__)
@@ -213,24 +214,37 @@ def _pages(pdf: Path, sha: str, mode: str) -> list[str]:
     """Per-page text of a PDF the caller has verified to hash to sha."""
     cache = pdf.with_suffix(f".{mode.lstrip('-')}.json")
     identity = {"pdf_sha256": sha, "extractor": extractor(), "mode": mode}
-    if cache.exists():
-        try:
-            saved = json.loads(cache.read_text(encoding="utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            saved = None
-        if isinstance(saved, dict) and isinstance(saved.get("pages"), list) and \
-                {key: saved.get(key) for key in identity} == identity and \
-                saved.get("pages_sha256") == _pages_hash(saved["pages"]):
-            return saved["pages"]
-        log.warning("re-extracting %s: cached text is damaged or from another PDF/extractor", cache.name)
-    text = subprocess.run(
-        ["pdftotext", mode, "-enc", "UTF-8", str(pdf), "-"],
-        capture_output=True, text=True, check=True, timeout=120,
-    ).stdout
-    pages = text.split("\f")[:-1] if text.endswith("\f") else text.split("\f")
-    saved = identity | {"pages_sha256": _pages_hash(pages), "pages": pages}
-    _write_atomic(cache, json.dumps(saved, ensure_ascii=False).encode())
-    return pages
+    pages = _read_cached_pages(cache, identity)
+    if pages is not None:
+        return pages
+    db.DATA.mkdir(parents=True, exist_ok=True)
+    with open(db.DATA / ".pdf-extract.lock", "a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        pages = _read_cached_pages(cache, identity)
+        if pages is not None:
+            return pages
+        if cache.exists():
+            log.warning("re-extracting %s: cached text is damaged or from another PDF/extractor", cache.name)
+        text = subprocess.run(
+            ["pdftotext", mode, "-enc", "UTF-8", str(pdf), "-"],
+            capture_output=True, text=True, check=True, timeout=120,
+        ).stdout
+        pages = text.split("\f")[:-1] if text.endswith("\f") else text.split("\f")
+        saved = identity | {"pages_sha256": _pages_hash(pages), "pages": pages}
+        _write_atomic(cache, json.dumps(saved, ensure_ascii=False).encode())
+        return pages
+
+
+def _read_cached_pages(cache: Path, identity: dict) -> list[str] | None:
+    try:
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if (isinstance(saved, dict) and isinstance(saved.get("pages"), list)
+            and all(saved.get(key) == value for key, value in identity.items())
+            and saved.get("pages_sha256") == _pages_hash(saved["pages"])):
+        return saved["pages"]
+    return None
 
 
 def _pages_hash(pages: list) -> str:

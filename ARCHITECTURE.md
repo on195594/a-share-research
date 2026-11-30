@@ -36,11 +36,12 @@ Web、tools 和 worker 共用一个 SQLite 账本。worker 负责材料与发布
 
 ## 进程、双入口与鉴权
 
-现行生产运行拓扑如下；向“单镜像多进程（合一 `web` 应用进程 + `fast`/`slow` 双 `worker` 进程）+ 内部单层授信”的收敛方案见[架构减负与调度解耦](#架构减负与调度解耦)。
+现行 Compose 拓扑由 `web`、`tools`、慢槽 `worker`（`--lane slow`）与快槽 `worker-fast`（`--lane fast`）组成。单镜像多进程与内部单层授信的收敛方案见[架构减负与调度解耦](#架构减负与调度解耦)。
 
 - **web**：提供 HTML 页面、GitHub 所有者会话（8 小时到期；可在 `/connections` 启用“记住此设备 30 天”恢复登录，设备截止日固定不顺延，过期会话上的表单写请求须先刷新重提，退出撤销当前设备及派生会话）、OAuth 发现与 PKCE S256 授权管理。账户表单校验会话、同源与 CSRF 后，以专属 `web-owner-proxy` grant 经内网调用 tools 的 `/mcp`；页面读取共用只读视图。
 - **tools**：接收 nginx `location = /mcp` 转发的 Streamable HTTP MCP 请求，按公网地址校验 Host、Origin（若提供）与非 owner PAT 或绑定本资源的 OAuth access token（`owner` 凭据仅限本机策略工具）。成功回执同时返回文本和结构化数据，参数错误给出字段路径。写入与采集共享 2 个并发名额；读取只登记在途。发布暂停标记（`DATA_DIR/.tools-paused`）跨重启保留，暂停时拒收新请求并等待在途结束。
-- **worker**：启动时调用 runner `--check` 离线解析作者与复核员模型和凭据。每轮优先领取资金决定，其次处理单股任务、扫描；前三者均空闲时推进批次，无批次步骤可执行时才补取 `report_rc`。worker 持有研究行情凭据与宿主 `~/.pi`；tools 行情凭据来自独立 `.env.tools`；web 不持模型与行情凭据。
+- **慢槽 `worker`**（`a-share-research-worker`）：依次处理深研、披露扫描和批次，空闲时补取 `report_rc`。
+- **快槽 `worker-fast`**（`a-share-research-worker-fast`）：推进资金决定、资金模拟记分与价格参考。两槽共用 worker 镜像、行情凭据和宿主 `~/.pi`，启动时分别离线预检作者与复核员模型和凭据。未就绪时保留模型任务队位，继续处理非模型任务并定期复探。tools 的行情凭据来自独立的 `.env.tools`，web 不持模型与行情凭据。
 
 ## 架构减负与调度解耦
 

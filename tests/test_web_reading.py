@@ -51,6 +51,78 @@ def test_session_expires_with_its_device(web, monkeypatch):
     assert web.current_session(request) is None
 
 
+def run_progress(web, run_id):
+    request = page_request(f'/runs/{run_id}')
+    web.start_session(request)
+    response = web.run_page(request, run_id)
+    assert response.status_code == 200
+    html = response.body.decode()
+    return html, re.search(r'data-refresh="4" data-key="([^"]+)"', html).group(1)
+
+
+def test_price_queue_reports_capital_blockers_without_counting_research(web):
+    from a_share_research import api_keys, db, service
+
+    conn = web.conn
+    db.create_run(conn, '603606.SH', 'running-research', status='running')
+    price = service.submit_price(conn, '603606', 'queued-price')
+    html, idle_key = run_progress(web, price)
+    assert '同一队列前面还有' not in html and idle_key.endswith('|0|cap:0:0')
+
+    caller = api_keys.authenticate(conn, api_keys.create(conn, 'queue-status-test'))
+    conn.execute("INSERT INTO capital_decision_tasks(request_id, created_by, created_at, status, calls)"
+                 " VALUES ('queue-status-test', ?, ?, 'queued', '[]')", (caller.key_id, db.now()))
+    html, queued_key = run_progress(web, price)
+    assert '前面有 1 项资金决定正在执行或排队' in html and queued_key.endswith('|0|cap:0:1')
+    conn.execute("UPDATE capital_decision_tasks SET status='running'")
+    html, running_key = run_progress(web, price)
+    assert '前面有 1 项资金决定正在执行或排队' in html and running_key.endswith('|0|cap:1:0')
+    conn.execute("UPDATE capital_decision_tasks SET status='done'")
+    html, cleared_key = run_progress(web, price)
+    assert '资金决定正在执行或排队' not in html and cleared_key == idle_key
+
+
+def test_research_queue_reports_scan_and_batch_blockers_without_counting_price(web):
+    from a_share_research import db, scans, service
+
+    conn = web.conn
+    price = service.submit_price(conn, '603606', 'price-ahead')
+    db.update_run(conn, price, status='running')
+    research = service.submit(conn, '603606', 'queued-research')
+    html, idle_key = run_progress(web, research)
+    assert '同一队列前面还有' not in html and idle_key.endswith('|0|scan:0,batch:0')
+
+    scan = scans.submit(conn)
+    batch = service.create_batch(conn, 'queue-status-test', created_at='2026-11-30T12:00:00+08:00')
+    assert run_progress(web, research)[1] == idle_key
+    conn.execute("UPDATE scans SET status='running' WHERE id=?", (scan,))
+    html, scan_key = run_progress(web, research)
+    assert '当前有披露扫描正在执行' in html and scan_key.endswith('|0|scan:1,batch:0')
+    conn.execute("UPDATE scans SET status='done' WHERE id=?", (scan,))
+    conn.execute("UPDATE batches SET status='screening' WHERE id=?", (batch,))
+    html, batch_key = run_progress(web, research)
+    assert '当前有候选初筛正在执行' in html and batch_key.endswith('|0|scan:0,batch:1')
+    assert '当前有披露扫描正在执行' not in html
+    conn.execute("UPDATE batches SET status='frozen' WHERE id=?", (batch,))
+    html, cleared_key = run_progress(web, research)
+    assert '当前有候选初筛正在执行' not in html and cleared_key == idle_key
+
+
+def test_diagnostic_queue_reports_formal_research_and_background_work(web):
+    from a_share_research import db, scans, service
+
+    conn = web.conn
+    diagnostic = db.create_run(conn, '603606.SH', 'queued-diagnostic', kind='diagnostic')
+    _, idle_key = run_progress(web, diagnostic)
+    service.submit(conn, '603606', 'diagnostic-blocker-research')
+    scans.submit(conn)
+    service.create_batch(conn, 'diagnostic-blocker-batch', created_at='2026-11-30T12:00:00+08:00')
+    html, blocked_key = run_progress(web, diagnostic)
+    assert '同一队列前面还有 1 项任务' in html
+    assert '当前有正式研究正在执行或排队、当前有披露扫描正在执行或排队、当前有候选初筛正在执行或排队' in html
+    assert blocked_key != idle_key
+
+
 @pytest.mark.parametrize('source_kind', ['base', 'supplement'])
 @pytest.mark.parametrize('page_state', ['recorded', 'missing'])
 def test_report_scope_distinguishes_unrecorded_pages_and_keeps_source_links(source_kind, page_state):
