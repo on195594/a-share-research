@@ -76,6 +76,10 @@ body {
 .policy-json { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--text-aux); line-height: 1.6; }
 .overview, .record-detail { overflow-wrap: anywhere; }
 .overview .policy-section { padding-top: 16px; border-top: 1px solid var(--line); }
+.overview-status { margin-bottom: 4px; }
+/* Account source and receipt are reference lines under the status, not peers of it. */
+.overview-account { margin-top: 12px; font-size: var(--text-aux); color: var(--muted); }
+.overview-account p { margin: 2px 0; }
 .oauth-consent h1 { overflow-wrap: anywhere; margin-bottom: 16px; }
 .connections-list > li { display: flex; flex-wrap: wrap; gap: 0 16px; align-items: start; justify-content: space-between; }
 .connections-list > li > div { flex: 1 1 190px; min-width: 0; overflow-wrap: anywhere; }

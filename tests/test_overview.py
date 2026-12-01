@@ -424,3 +424,31 @@ def test_overview_uses_ledger_projection_while_policy_capture_verifies_evidence(
     conn.execute("UPDATE account_position_books SET version=version+1 WHERE account_id='a'")
     stale = overview.company_overview(conn, holding['code'])
     assert stale['held'] is None and stale['account_gaps']
+
+
+def test_portfolio_status_names_the_holdings_behind_it():
+    # Shape of evaluation 1054: the account is partial only through a holding-level L3 item, and
+    # holding-level items are listed under each holding, so the status line must point to them.
+    from support.templates import render as render_template
+    policy = {'path': '/policy/evaluations/1054', 'as_of': '2026-11-30T16:39:23+08:00', 'account_version': 5,
+              'action_status': 'review_candidate', 'review_status': 'review_required', 'data_status': 'partial',
+              'escalations': [], 'data_gaps': []}
+    held = {'policy': None, 'research': None, 'held': True, 'position': None, 'gaps': [], 'announcements': [],
+            'evidence_path': '/stock/x/overview'}
+    escalations = [{'candidate': 'review', 'code': '601899', 'reason_code': 'l3_candidate',
+                    'detail': 'L3 state requires verification (versioned)'},
+                   {'candidate': 'review', 'code': '601899', 'reason_code': 'relative_underperformance',
+                    'detail': 'relative change -3.06pts is at or below -2pts'}]
+    view = {'holdings': [held | {'code': '002050', 'name': '三花智控'},
+                         held | {'code': '601899', 'name': '紫金矿业',
+                                 'policy': policy | {'escalations': escalations, 'stop_risk_pct': None}}],
+            'policy': policy, 'account': None, 'gaps': []}
+    page = re.sub(r'\s+', ' ', unescape(render_template('overview.html', view=view, session=None)))
+    status = page.index('待复核 · 资料不完整')
+    reason = re.search(r'待复核项在 (.*?)。', page[status:]).group(1)
+    assert re.sub(r'<[^>]+>', '', reason) == '紫金矿业 2 项'
+    assert 'href="#evidence-601899"' in reason and 'id="evidence-601899"' in page
+    assert status < page.index('已核实持仓 2 家') < page.index('上传账户凭证')
+    view['policy'] = policy | {'action_status': 'no_action', 'review_status': 'cleared', 'data_status': 'complete'}
+    view['holdings'] = view['holdings'][:1]
+    assert '待复核项在' not in render_template('overview.html', view=view, session=None)
