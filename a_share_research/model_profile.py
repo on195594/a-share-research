@@ -8,11 +8,11 @@ import platform
 import sys
 from functools import cache
 from pathlib import Path
-from typing import Annotated, Literal, get_args
+from typing import Annotated, Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
-from a_share_research import core
+from a_share_research import core, db
 from a_share_research.contract import JUDGMENT_CONTRACT
 
 PROFILE_PATH = Path(__file__).with_name("model_profile.json")
@@ -79,18 +79,25 @@ class ModelProfile(ProfileFields):
         return self
 
 
+class ActiveProfile(NamedTuple):
+    profile: ModelProfile
+    sha256: str
+    raw: bytes
+    override_used: bool
+
+
 def override_path() -> Path:
-    return Path(os.environ.get("DATA_DIR", "data")) / "models.json"
+    return db.DATA / "models.json"
 
 
-def override_bytes(path: Path | None = None) -> bytes | None:
+def override_state(path: Path | None = None) -> tuple[str, bytes | str]:
     target = override_path() if path is None else path
     try:
-        return target.read_bytes()
+        return ("file", target.read_bytes())
     except FileNotFoundError:
-        return None
+        return ("absent", b"")
     except OSError as exc:
-        return f"error:{exc}".encode("utf-8")
+        return ("error", f"{type(exc).__name__}:{exc}")
 
 
 def load_profile(path: Path = PROFILE_PATH) -> tuple[ModelProfile, str]:
@@ -98,31 +105,33 @@ def load_profile(path: Path = PROFILE_PATH) -> tuple[ModelProfile, str]:
     return ModelProfile.model_validate_json(raw), hashlib.sha256(raw).hexdigest()
 
 
-def load_active(path: Path = PROFILE_PATH, *, override: Path | None = None) -> tuple[ModelProfile, str, bytes]:
+def load_active(path: Path = PROFILE_PATH, *, override: Path | None = None) -> ActiveProfile:
     raw = path.read_bytes()
     base = ModelProfile.model_validate_json(raw)
     base_sha = hashlib.sha256(raw).hexdigest()
     target = override_path() if override is None else override
-    if not target.exists():
-        return base, base_sha, raw
-    patch = RolesOverride.model_validate_json(target.read_bytes())
+    try:
+        override_raw = target.read_bytes()
+    except FileNotFoundError:
+        return ActiveProfile(base, base_sha, raw, False)
+    patch = RolesOverride.model_validate_json(override_raw)
     roles = dict(base.roles)
     if patch.author is not None:
         roles["author"] = patch.author
     if patch.reviewer is not None:
         roles["reviewer"] = patch.reviewer
     if roles == base.roles:
-        return base, base_sha, raw
+        return ActiveProfile(base, base_sha, raw, False)
     merged = base.model_copy(update={"roles": roles})
     canonical = json.dumps(merged.model_dump(), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return merged, hashlib.sha256(canonical).hexdigest(), canonical
+    return ActiveProfile(merged, hashlib.sha256(canonical).hexdigest(), canonical, True)
 
 
 PROFILE, PROFILE_SHA256 = load_profile()
 
 
 def model_for(stage: Stage, profile: ModelProfile | None = None) -> Model:
-    active = load_active()[0] if profile is None else profile
+    active = load_active().profile if profile is None else profile
     return active.roles[active.role_for[stage]]
 
 
@@ -132,7 +141,8 @@ def judgment_identity(frozen: dict | None = None, *, profile: ModelProfile | Non
     if frozen is not None:
         return {key: frozen[key] for key in ("contract", "profile_sha256", "author", "reviewer")}
     if profile is None or profile_sha256 is None:
-        profile, profile_sha256, _ = load_active()
+        active = load_active()
+        profile, profile_sha256 = active.profile, active.sha256
     return {"contract": JUDGMENT_CONTRACT, "profile_sha256": profile_sha256,
             "author": model_for("explore", profile).model_dump(), "reviewer": model_for("review", profile).model_dump()}
 
@@ -164,28 +174,40 @@ def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | Non
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Inspect active model configuration or run offline pi preflight.")
-    parser.add_argument("--check", action="store_true", help="run offline pi preflight with the active configuration")
+    parser.add_argument("--check", action="store_true", help="run offline pi preflight with the active or candidate configuration")
+    parser.add_argument("--file", type=Path, help="candidate models.json override file to inspect or preflight before activating")
     args = parser.parse_args(argv)
+    if args.file is not None and not args.file.exists():
+        message = f"候选模型配置文件不存在：{args.file}"
+        if args.check:
+            print(json.dumps({"ready": False, "error": message}, ensure_ascii=False))
+        else:
+            print(message, file=sys.stderr)
+        sys.exit(1)
+    try:
+        active = load_active(override=args.file)
+    except (OSError, ValueError) as exc:
+        if args.check:
+            print(json.dumps({"ready": False, "error": f"模型配置无效：{exc}"}, ensure_ascii=False))
+        else:
+            print(f"模型配置无效：{exc}", file=sys.stderr)
+        sys.exit(1)
     if args.check:
         from a_share_research import runner_process
         try:
-            result = runner_process.preflight()
+            result = runner_process.preflight(active)
         except RuntimeError as exc:
             print(json.dumps({"ready": False, "error": str(exc)}, ensure_ascii=False))
             sys.exit(1)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
-    try:
-        profile, profile_sha256, _ = load_active()
-    except (OSError, ValueError) as exc:
-        print(f"模型配置无效：{exc}", file=sys.stderr)
-        sys.exit(1)
-    override = override_path()
+    target = args.file if args.file is not None else override_path()
     summary = {
-        "source": str(override) if override.exists() else str(PROFILE_PATH),
-        "profile_sha256": profile_sha256,
-        "author": profile.roles["author"].model_dump(),
-        "reviewer": profile.roles["reviewer"].model_dump(),
+        "source": str(target) if active.override_used else str(PROFILE_PATH),
+        "override_active": active.override_used,
+        "profile_sha256": active.sha256,
+        "author": active.profile.roles["author"].model_dump(),
+        "reviewer": active.profile.roles["reviewer"].model_dump(),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 

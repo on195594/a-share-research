@@ -34,20 +34,25 @@ uv run --env-file .env python -m a_share_research.research 600519 --question '�
 
 内置默认配置档随代码发布：`roles` 指定作者与复核员的提供方、模型、思考强度与输出 token 上限，`role_for` 分配研究阶段与资金决定的角色，`limits` 与 `rationale` 记录运行上限及依据。[模型配置档](a_share_research/model_profile.json)
 
-运行期可直接编辑 `DATA_DIR/models.json` 覆写 `author` 和/或 `reviewer`（至少填一个角色，删除文件即恢复默认），无需重建镜像或重启服务。两槽 worker 在主循环感知该文件增删改后立即重新离线预检：通过即对下一条任务生效（在途任务沿用启动时冻结配置），写错或缺少凭据时模型任务自动留队、非模型任务照常执行，修正后自动恢复（失败期间仍每 5 分钟复探）。查看当前生效配置与执行离线预检：
+运行期可直接用 `DATA_DIR/models.json` 覆写 `author` 和/或 `reviewer`（至少填一个角色，删除文件即恢复默认），无需重建镜像或重启服务。两槽 worker 在主循环感知该文件增删改后立即重新离线预检：通过即以该预检快照对下一条任务生效（在途任务沿用启动时冻结配置），写错或缺少凭据时模型任务自动留队、非模型任务照常执行，修正后自动恢复（失败期间仍每 5 分钟复探）。
+
+例如仅将作者思考强度调为 `high` 的候选覆写文件（建议先写临时候选文件、预检通过后再 `mv` 原子替换 `DATA_DIR/models.json`，避免非原子半写）：
 
 ```json
 {
-  "author": {"provider": "openai-codex", "model": "gpt-6.2-sol", "reasoning": "medium", "max_tokens": 48000},
-  "reviewer": {"provider": "openai-codex", "model": "gpt-6.1-sol", "reasoning": "high", "max_tokens": 48000}
+  "author": {"provider": "openai-codex", "model": "gpt-6.2-sol", "reasoning": "high", "max_tokens": 48000}
 }
 ```
 
+查看当前生效配置、预检候选文件并原子切换：
+
 ```bash
 uv run --env-file .env python -m a_share_research.model_profile
-uv run --env-file .env python -m a_share_research.model_profile --check
-# 线上容器内直接复核：
-docker exec a-share-research-worker python -m a_share_research.model_profile --check
+uv run --env-file .env python -m a_share_research.model_profile --check --file /tmp/models.next.json
+mv /tmp/models.next.json "$DATA_DIR/models.json"
+# 线上容器内预检候选文件（放在挂载的 /data 目录下）或复核已生效配置：
+docker exec a-share-research-worker python -m a_share_research.model_profile --check --file /data/models.next.json
+mv /home/lin/a-share-research-data/models.next.json /home/lin/a-share-research-data/models.json
 ```
 
 初筛的历史行情与财报查询可复用 `DATA_DIR/tushare_cache.db` 中的响应。需要向上游重查数据时，`TUSHARE_CACHE=0` 可旁路该库，不会刷新已有条目。

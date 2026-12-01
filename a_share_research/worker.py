@@ -50,16 +50,19 @@ def claim_run(conn, kind: str):
     """, (db.now(), kind)).fetchone()
 
 
-def execute_run(conn, row):
-    handlers = {'research': research.execute, 'price': price.execute}
+def execute_run(conn, row, *, active_profile: model_profile.ActiveProfile | None = None):
     log.info("run %s started", row["id"])
-    handlers[row['kind']](conn, row['id'])
+    if row["kind"] == "research":
+        research.execute(conn, row["id"], active_profile=active_profile)
+    else:
+        price.execute(conn, row["id"])
     log.info("run %s finished", row["id"])
 
 
-def run_once(conn, lane: str, *, run_models: bool = True) -> bool:
+def run_once(conn, lane: str, *, run_models: bool = True,
+             active_profile: model_profile.ActiveProfile | None = None) -> bool:
     if lane == "fast":
-        if capital_decide.tick(conn, run_models=run_models):
+        if capital_decide.tick(conn, run_models=run_models, active_profile=active_profile):
             return True
         row = claim_run(conn, "price")
         if row is None:
@@ -71,7 +74,7 @@ def run_once(conn, lane: str, *, run_models: bool = True) -> bool:
     if run_models:
         row = claim_run(conn, "research")
         if row is not None:
-            execute_run(conn, row)
+            execute_run(conn, row, active_profile=active_profile)
             return True
     scan = conn.execute("SELECT id FROM scans WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
     if scan is not None:
@@ -86,19 +89,20 @@ def run_once(conn, lane: str, *, run_models: bool = True) -> bool:
     return False
 
 
-def _preflight(lane: str) -> bool:
+def _probe(lane: str) -> tuple[model_profile.ActiveProfile | None, bool]:
     try:
-        runtime = runner_process.preflight()
-    except RuntimeError:
+        active = model_profile.load_active()
+        runtime = runner_process.preflight(active)
+    except (OSError, ValueError, RuntimeError):
         log.exception("worker[%s] 模型预检失败；仅执行非模型任务并定期复探，模型任务保持 queued", lane)
-        return False
+        return None, False
     log.info("pi ready: version=%s node=%s provider=%s model=%s reasoning=%s source=%s",
              runtime["pi_version"], runtime["node_version"], runtime["provider"],
              runtime["model"], runtime["reasoning"], runtime["model_source"])
     reviewer = runtime["review"]
     log.info("review model: provider=%s model=%s reasoning=%s",
              reviewer["provider"], reviewer["model"], reviewer["reasoning"])
-    return True
+    return active, True
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -106,20 +110,20 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--lane", choices=LANES, default="slow")
     lane = parser.parse_args(argv).lane
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    checked_override = model_profile.override_bytes()
-    model_ready = _preflight(lane)
+    checked_override = model_profile.override_state()
+    active_profile, model_ready = _probe(lane)
     next_probe = time.monotonic() + PREFLIGHT_RETRY_SECONDS
     with closing(db.open()) as conn:
         api_keys.assert_no_active_research_keys(conn)
         recover(conn, lane)
         log.info("worker[%s] ready", lane)
         while True:
-            current_override = model_profile.override_bytes()
+            current_override = model_profile.override_state()
             if current_override != checked_override or (not model_ready and time.monotonic() >= next_probe):
                 checked_override = current_override
-                model_ready = _preflight(lane)
+                active_profile, model_ready = _probe(lane)
                 next_probe = time.monotonic() + PREFLIGHT_RETRY_SECONDS
-            if not run_once(conn, lane, run_models=model_ready):
+            if not run_once(conn, lane, run_models=model_ready, active_profile=active_profile):
                 time.sleep(2)
 
 

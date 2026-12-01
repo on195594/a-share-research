@@ -24,14 +24,15 @@ TOOLS = [types.Tool(name='next_comparison', input_schema={'type': 'object', 'pro
 
 
 class CapitalSession:
-    def __init__(self, conn, task, snapshot, parameters, material):
+    def __init__(self, conn, task, snapshot, parameters, material, *,
+                 active_profile: model_profile.ActiveProfile | None = None):
         self.conn, self.task_id = conn, task['id']
         self.request_id, self.created_by = task['request_id'], task['created_by']
         self.snapshot, self.parameters, self.material = snapshot, parameters, material
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
-        self.profile, self.profile_sha256, self.profile_bytes = model_profile.load_active()
-        self.limit = self.profile.limits.capital_decision_attempts
-        self.deadline = time.monotonic() + self.profile.limits.run_seconds
+        self.active_profile = model_profile.load_active() if active_profile is None else active_profile
+        self.limit = self.active_profile.profile.limits.capital_decision_attempts
+        self.deadline = time.monotonic() + self.active_profile.profile.limits.run_seconds
         self.attempt = 0
         self.issued = False
         self.finished = False
@@ -44,7 +45,7 @@ class CapitalSession:
             return _receipt({'status': 'done'})
         self.issued = True
         return _receipt(dict(status='task', task_id=self.task_id, task=STAGE, tool='submit_proposal',
-                             max_attempts=self.limit, profile_sha256=self.profile_sha256,
+                             max_attempts=self.limit, profile_sha256=self.active_profile.sha256,
                              remaining_ms=int((self.deadline - time.monotonic()) * 1000),
                              system_prompt=render_prompt('capital_decide_system.j2'),
                              prompt=render_prompt('capital_decide.j2', material=gate.canonical(self.material))))
@@ -119,7 +120,8 @@ class CapitalSession:
             raise self.failure
 
 
-def tick(conn, *, run_models: bool = True) -> bool:
+def tick(conn, *, run_models: bool = True,
+         active_profile: model_profile.ActiveProfile | None = None) -> bool:
     task = None
     if run_models:
         task = conn.execute("""UPDATE capital_decision_tasks SET status='running' WHERE id=(
@@ -137,7 +139,7 @@ def tick(conn, *, run_models: bool = True) -> bool:
         resolved_close_day = material['close_day']
         if task['request_id'] != service.capital_request_id(snapshot.account_scope, resolved_close_day):
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
-        session = CapitalSession(conn, task, snapshot, parameters, material)
+        session = CapitalSession(conn, task, snapshot, parameters, material, active_profile=active_profile)
         runner_process.run_capital(session)
         if not session.finished:
             raise ValueError(session.problem)

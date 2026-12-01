@@ -265,18 +265,30 @@ def _causes(exc: BaseException | None):
         exc = exc.__cause__ or exc.__context__
 
 
-def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
-    run = conn.execute("SELECT code, company_key, request, started_at FROM runs WHERE id = ?", (run_id,)).fetchone()
+def execute(conn, run_id: int, *, replay_of: int | None = None,
+            active_profile: model_profile.ActiveProfile | None = None) -> None:
+    run = conn.execute("SELECT code, company_key, request, started_at, identity FROM runs WHERE id = ?",
+                       (run_id,)).fetchone()
     code, request = run["code"], json.loads(run["request"] or "{}")
-    identity = {}
+    prior_identity = json.loads(run["identity"]) if run["identity"] else {}
+    identity = dict(prior_identity)
     session = None
     material = None
 
     try:
-        profile, profile_sha256, profile_bytes = model_profile.load_active()
-        deadline = time.monotonic() + profile.limits.run_seconds
-        limit = profile.limits.model_calls
-        identity = model_profile.run_identity(limit, profile=profile, profile_sha256=profile_sha256) | {
+        if active_profile is None:
+            try:
+                active = model_profile.load_active()
+            except (OSError, ValueError) as exc:
+                raise runner_process.RunnerError("pipeline_error", f"模型配置无效：{exc}") from exc
+        else:
+            active = active_profile
+        prior_sha = prior_identity.get("profile_sha256")
+        if prior_sha and prior_sha != active.sha256:
+            raise runner_process.RunnerError("pipeline_error", "研究中断期间模型配置已变更，为避免混用模型请重新发起。")
+        deadline = time.monotonic() + active.profile.limits.run_seconds
+        limit = active.profile.limits.model_calls
+        identity = model_profile.run_identity(limit, profile=active.profile, profile_sha256=active.sha256) | {
             "prompts_sha256": prompts_sha256(), "replay_of": replay_of, "material_sha256": None}
         db.update_run(conn, run_id, status="running", step="gather", started_at=run["started_at"] or db.now(),
                       identity=json.dumps(identity))
@@ -330,7 +342,7 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                                   replay_sha256=source_sha,
                                   effective_model_call_limit=max(0, limit - recorded),
                                   profile_sha256=identity["profile_sha256"],
-                                  profile=profile, profile_bytes=profile_bytes)
+                                  active_profile=active)
         runner_process.run_research(session, replay_of=replay_of)
         state = session.result()
         report, problems, reviewed = state["draft"], state["problems"], state["reviewed"]

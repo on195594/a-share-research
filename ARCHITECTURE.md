@@ -66,7 +66,7 @@ Compose 从同一镜像启动 `web`、慢槽 `worker` 和快槽 `worker-fast`，
 1. **采集与子进程边界**：`research.execute` 与 `capital_decide` 在启动时读取并冻结判断契约、生效模型配置（合并内置[模型配置档](a_share_research/model_profile.json)与可选 `DATA_DIR/models.json` 角色覆写）及对应 `profile_sha256`、生效上限；采集完成后保存材料快照并启动独立 `node agent-runner/main.ts` 子进程（Node 24 直接运行 TypeScript，加载宿主 pi 的 `ModelRuntime`，接收同一冻结配置字节以保证 `profile_sha256` 一致，不受中途改配置影响）。总时限从采集前起算。runner 通过 stdio MCP 读取 `research://run/context` 与当前角色可用工具，不开端口也不发单次令牌。运行时从 `PI_RUNTIME` 指定的版本加载，留空时跟随宿主 pi。切换后首跑核对 `calls.identity` 中的 `$.pi_version`（报告投影为 `model_calls[].pi_version`）。
 2. **提示词缓存与预算**：研究阶段的 `*_system.j2` 保持零动态变量，静态指令与工具声明构成 `SystemMessage` 前缀；`output_schema`、`cards` 与 `acquire`进用户消息。`sessionId` 仅按 `{ system, tools }` 生成缓存键，使跨公司同阶段共享服务端提示缓存而不共享对话上下文。
 3. **取证、复核与修补**：worker 在内存中累积工具证据与轨迹，在提交稿件/补丁/决议及阶段切换或退出前批量写入 `runs.material`。来源身份或已读页冲突时由 worker 结束运行。机械检查通过后由独立复核员提交整轮决议；需要修补时 runner 另开新对话，只传索引化原稿、刷新材料与问题。每次模型尝试都经 `record_call` 记账；取证瞬时错误重试在扣除 `draft_call_reserve` 后的预算内执行，退避期间超时经 `research/model_error` 上报并记为 `timeout`。
-4. **交付与重放**：终稿在同一事务内保存报告、估值、冻结立场、事件证据与任务终态。`--replay` 按来源任务哈希复用冻结材料并仅注册试稿/复核/修补/审计工具。普通带请求编号任务中断最多重跑一次。角色、模型与上限见[模型配置档](a_share_research/model_profile.json)。
+4. **交付与重放**：终稿在同一事务内保存报告、估值、冻结立场、事件证据与任务终态。`--replay` 按来源任务哈希复用冻结材料并仅注册试稿/复核/修补/审计工具。普通带请求编号任务中断最多重跑一次（若中断期间生效模型配置已变更则直接失败，不混用模型）。默认角色、阶段映射与上限见[模型配置档](a_share_research/model_profile.json)，运行期角色模型可经 `DATA_DIR/models.json` 热覆写。
 
 ## 状态与定时运行边界
 

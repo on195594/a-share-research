@@ -300,10 +300,10 @@ def test_offline_worker_recovers_its_lane_and_reprobes_until_models_run(conn, la
     monkeypatch.setenv("PI_RUNTIME", str(tmp_path / "absent-pi"))
     monkeypatch.setenv("PI_AGENT_DIR", str(tmp_path))
 
-    def probe():
+    def probe(active=None):
         probes.append(now)
         if now < 600:
-            return offline_probe()
+            return offline_probe(active)
         role = {"provider": "test", "model": "test", "reasoning": "low"}
         return role | {"pi_version": "test", "node_version": "test", "model_source": "test", "review": role}
 
@@ -335,23 +335,22 @@ def test_offline_worker_recovers_its_lane_and_reprobes_until_models_run(conn, la
     assert decision == ("running" if lane == "fast" else "queued")
 
 
-def test_worker_hot_reloads_preflight_on_models_override_change(conn, tmp_path, monkeypatch):
-    monkeypatch.setenv("DATA_DIR", str(tmp_path))
-    override_file = tmp_path / "models.json"
-    pending = db.create_run(conn, MATERIAL.code, "hot-reload")
+@pytest.mark.parametrize("lane", worker.LANES)
+def test_worker_hot_reloads_preflight_on_models_override_change(conn, lane, monkeypatch):
+    db.DATA.mkdir(parents=True, exist_ok=True)
+    override_file = db.DATA / "models.json"
     now = 0
     step = 0
     probes = []
+    seen_capital_profile = []
 
-    def probe():
+    def probe(active=None):
         probes.append(now)
-        if override_file.exists() and override_file.read_text(encoding="utf-8").strip() == "{}":
-            raise RuntimeError("模型配置无效")
-        active, sha, _ = worker.model_profile.load_active()
-        author = active.roles["author"].model_dump()
-        reviewer = active.roles["reviewer"].model_dump()
+        assert active is not None
+        author = active.profile.roles["author"].model_dump()
+        reviewer = active.profile.roles["reviewer"].model_dump()
         return author | {"pi_version": "test", "node_version": "test", "model_source": "test",
-                         "review": reviewer, "profile_sha256": sha}
+                         "review": reviewer, "profile_sha256": active.sha256}
 
     def idle(seconds):
         nonlocal now, step
@@ -359,30 +358,48 @@ def test_worker_hot_reloads_preflight_on_models_override_change(conn, tmp_path, 
         now += 2
         step += 1
         if step == 1:
-            # First write a broken override; worker should immediately reprobe and pause models.
+            # Corrupt models.json and enqueue work; real load_active() fails in _probe(), pausing models.
             override_file.write_text("{}", encoding="utf-8")
+            if lane == "slow":
+                db.create_run(conn, MATERIAL.code, "hot-reload")
+            else:
+                capital_task(conn, "queued")
         elif step == 2:
-            # Fix the override; worker should immediately reprobe and resume without waiting 300s.
-            assert row(conn, pending)["status"] == "queued"
+            # Queued work must still be waiting while models.json is broken.
+            if lane == "slow":
+                assert conn.execute("SELECT status FROM runs WHERE request_id='hot-reload'").fetchone()[0] == "queued"
+            else:
+                assert conn.execute("SELECT status FROM capital_decision_tasks").fetchone()[0] == "queued"
             new_author = worker.model_profile.PROFILE.roles["author"].model_dump() | {"reasoning": "high"}
             override_file.write_text(json.dumps({"author": new_author}), encoding="utf-8")
 
-    # Queue starts empty on step 0 so worker hits idle(), then we enqueue before broken override takes effect.
-    conn.execute("UPDATE runs SET status='done' WHERE id=?", (pending,))
-    original_idle = idle
+    def stop_research(_code):
+        raise PowerLoss
 
-    def stepped_idle(seconds):
-        original_idle(seconds)
-        if step == 1:
-            conn.execute("UPDATE runs SET status='queued' WHERE id=?", (pending,))
+    def stop_capital(connection, *, run_models=True, active_profile=None):
+        if not run_models:
+            return False
+        if conn.execute("SELECT 1 FROM capital_decision_tasks WHERE status='queued'").fetchone() is None:
+            return False
+        seen_capital_profile.append(active_profile)
+        raise PowerLoss
 
     monkeypatch.setattr(worker.runner_process, "preflight", probe)
-    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now, sleep=stepped_idle))
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now, sleep=idle))
     monkeypatch.setattr(worker.consensus_backfill, "tick", Mock(return_value=False))
-    monkeypatch.setattr(research, "gather", lambda code: (_ for _ in ()).throw(PowerLoss()))
+    monkeypatch.setattr(research, "gather", stop_research)
+    if lane == "fast":
+        monkeypatch.setattr(worker.capital_decide, "tick", stop_capital)
 
     with pytest.raises(PowerLoss):
-        worker.main([])
+        worker.main([] if lane == "slow" else ["--lane", "fast"])
 
-    assert probes == [0, 2, 4]
-    assert row(conn, pending)["status"] == "running"
+    # Startup (t=0) + valid recovery after fix (t=4); t=2 failed inside real load_active() before preflight().
+    assert probes == [0, 4]
+    if lane == "slow":
+        run = conn.execute("SELECT status, identity FROM runs WHERE request_id='hot-reload'").fetchone()
+        assert run["status"] == "running"
+        assert json.loads(run["identity"])["author"]["reasoning"] == "high"
+    else:
+        assert len(seen_capital_profile) == 1
+        assert seen_capital_profile[0].profile.roles["author"].reasoning == "high"
