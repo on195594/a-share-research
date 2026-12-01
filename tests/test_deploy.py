@@ -93,9 +93,9 @@ def test_closed_batch_is_idle_even_with_old_step(tmp_path):
         conn.close()
 
 
-@pytest.mark.parametrize('status, step', [('queued', None), ('screening', 'screen'),
-                                          ('frozen', None)])
-def test_batch_blocks_release_from_acceptance_until_entry(tmp_path, status, step):
+@pytest.mark.parametrize('status, step, passes_when_entry_unchanged', [
+    ('queued', None, False), ('screening', 'screen', False), ('frozen', 'entry', False), ('frozen', None, True)])
+def test_batch_blocks_release_from_acceptance_until_entry(tmp_path, status, step, passes_when_entry_unchanged):
     database = tmp_path / 'app.db'
     conn = db.migrate_database(database)
     try:
@@ -103,8 +103,22 @@ def test_batch_blocks_release_from_acceptance_until_entry(tmp_path, status, step
         conn.execute('UPDATE batches SET status=?, step=? WHERE id=?', (status, step, ident))
         with pytest.raises(RuntimeError, match='尚未空闲'):
             deploy.idle(database)
+        # Only a frozen batch merely awaiting its entry may wait out a release that leaves entry code alone.
+        if passes_when_entry_unchanged:
+            deploy.idle(database, hold_frozen=False)
+        else:
+            with pytest.raises(RuntimeError, match='尚未空闲'):
+                deploy.idle(database, hold_frozen=False)
     finally:
         conn.close()
+
+
+def test_entry_code_change_is_read_from_git_and_fails_closed():
+    # e5d2a90..c066aae: model override and web pages only; 02530fe edits screening.py.
+    assert deploy.entry_code_changed('e5d2a901a8a44deb4bae4e2d4b78e86fb1d102cf', 'c066aae') is False
+    assert deploy.entry_code_changed('02530fe^', '02530fe') is True
+    assert deploy.entry_code_changed(None, 'c066aae') is True
+    assert deploy.entry_code_changed('0' * 40, 'c066aae') is True
 
 
 @pytest.mark.parametrize('port', [8620, 8621])

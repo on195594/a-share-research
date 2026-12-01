@@ -184,7 +184,7 @@ uv run python -m a_share_research.deploy "$release_code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$release_code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-1. 发布工具先查空闲并冻结政策计划，并用目标镜像和 `.env` 预检必填 Web 配置。
+1. 发布工具先查空闲并冻结政策计划，并用目标镜像和 `.env` 预检必填 Web 配置。已冻结、只待入场的批次只在生产提交到目标提交之间改动 `deploy.ENTRY_PATHS`（初筛、批次、行情、数据层与 `core/`）时视为忙碌，取不到生产提交或比对失败时同样视为忙碌；结果记入 `release-state.json` 的 `frozen_batches_held`。
 2. 发布工具停下现有 Web 与 worker，复查空闲后备份 SQLite 和原始证据，给旧镜像打 `rollback-<code>` 标签。停服、复查或备份失败时，工具重启原先运行的容器。
 3. 工具用目标镜像显式执行 `python -m a_share_research.db migrate`，随后启动 `web`、`worker`、`worker-fast`。切换前已撤销的网页主体继续停用。
 4. 工具核对宿主 8620 和 8621 的 `/ready`、两槽运行状态和实际镜像，记录慢槽离线模型预检。模型预检失败时两槽按运行规则降级并定期复探。政策门禁核对当前激活编号、实装身份、参数、有效期及账户范围。两个端口的回执见 `web-ready.json`，模型预检见 `worker-preflight.json`，最终状态及政策差异见 `release-state.json`。全部就绪后轮替备份和镜像，保留最近三份发布备份、相应证据及当前与两级回退镜像，明细见 `manifest.json`。

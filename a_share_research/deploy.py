@@ -29,11 +29,30 @@ def run(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-def idle(database: Path) -> None:
+# A frozen batch only waits for the worker to price its entry; a release can change that result only
+# through these paths (entry prices, trading days, benchmarks, marks or the stored batch). worker.py
+# merely schedules the tick and is left out on purpose.
+ENTRY_PATHS = ('a_share_research/screening*.py', 'a_share_research/batches.py', 'a_share_research/market.py',
+               'a_share_research/db.py', 'a_share_research/core')
+
+
+def entry_code_changed(running: str | None, revision: str) -> bool:
+    """True unless git proves the release leaves every entry path untouched."""
+    if not running:
+        return True
+    try:
+        return bool(run('git', 'diff', '--name-only', running, revision, '--', *ENTRY_PATHS))
+    except subprocess.CalledProcessError:
+        return True
+
+
+def idle(database: Path, hold_frozen: bool = True) -> None:
+    """`hold_frozen=False` lets a frozen batch awaiting entry through; every other batch step still blocks."""
+    waiting = "" if hold_frozen else " AND NOT (status = 'frozen' AND step IS NULL)"
     with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
         active = conn.execute("SELECT id FROM runs WHERE status IN ('queued','running')").fetchall()
         busy = conn.execute("SELECT id FROM batches WHERE status NOT IN ('failed','done','closed')"
-                            " AND (status != 'tracking' OR step IS NOT NULL)").fetchall()
+                            " AND (status != 'tracking' OR step IS NOT NULL)" + waiting).fetchall()
         scans = conn.execute("SELECT id FROM scans WHERE status IN ('queued','running')").fetchall()
         # The initial release checks the predecessor database before migration.
         capital = []
@@ -373,8 +392,10 @@ def _our_activation(activation, intent):
 
 def describe(service: str) -> dict:
     container = json.loads(run("docker", "inspect", f"a-share-research-{service}"))[0]
+    env = dict(item.split("=", 1) for item in container["Config"].get("Env") or [] if "=" in item)
     return {"image": container["Image"], "running": container["State"]["Running"],
-            "config_hash": container["Config"]["Labels"].get("com.docker.compose.config-hash")}
+            "config_hash": container["Config"]["Labels"].get("com.docker.compose.config-hash"),
+            "commit": env.get("GIT_COMMIT") or None}
 
 
 def container_exists(service: str) -> bool:
@@ -455,7 +476,8 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
                         '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}',
                         'a-share-research-web'))
         database = data / 'app.db'
-        idle(database)
+        hold_frozen = entry_code_changed(before['web'].get('commit'), revision)
+        idle(database, hold_frozen)
         approval = private_json(approval_path) if approval_path else None
         frozen = freeze_policy(images, approval=approval, not_applicable=policy_not_applicable, preview=plan_policy,
                                standing=code, offline_data=data if offline else None)
@@ -464,7 +486,8 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
         def save(name, value):
             save_evidence(evidence, name, value)
 
-        state = dict(code=revision, before=before, images=images, policy=frozen, at=db.now())
+        state = dict(code=revision, before=before, images=images, policy=frozen, at=db.now(),
+                     frozen_batches_held=hold_frozen)
         if plan_policy:
             save('policy-plan.json', state | dict(status='planned'))
             return
@@ -490,9 +513,9 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
         try:
             if not offline:
                 compose('stop', '-t', '65', 'web')
-                idle(database)  # Catch requests accepted before shutdown while workers can still finish.
+                idle(database, hold_frozen)  # Catch requests accepted before shutdown while workers can still finish.
                 compose('stop', '-t', '30', *(s for s in existing_services if s != 'web'))
-            idle(database)
+            idle(database, hold_frozen)
             manifest['backup_counts'] = create_release_backup(database, backup)
             run('docker', 'tag', before['web']['image'], f'{IMAGE_REPOSITORY}:rollback-{code}')
             run('docker', 'tag', images['web'], f'{IMAGE_REPOSITORY}:latest')
