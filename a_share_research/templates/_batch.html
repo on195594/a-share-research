@@ -6,3 +6,29 @@
 {% macro pct(v) %}{% if v is none %}—{% else %}{{ "%+.2f" | format(v * 100) }}%{% endif %}{% endmacro %}
 {# Percentile 0–1 as a thin meter; the number beside it stays the readable value. #}
 {% macro meter(v) %}<svg class="meter" width="100%" height="4" aria-hidden="true"><rect class="track" x="0" y="0" width="100%" height="4" rx="2"/><rect class="fill" x="0" y="0" width="{{ (v * 100) | round(1) }}%" height="4" rx="2"/></svg>{% endmacro %}
+
+{% macro cycle_seats(rows, industries, seats) %}
+  <p class="small">周期行业 {{ rows | selectattr("industry", "in", industries) | list | length }}/{{ seats }} 席</p>
+{% endmacro %}
+
+{% macro matrix_notes(r, prefix) %}
+  {% set notes = (["行业样本少"] if r.small_group else []) + (["60日跌超30%"] if r.drawdown else [])
+               + (["利润跳升且低PE"] if r.windfall else []) + (["周期高位"] if r.cycle_peak else [])
+               + (["现金含量偏低"] if r.cash_pct < 0.34 else []) %}
+  {% if notes %}<a class="matrix-flag" href="#{{ prefix }}cand-{{ r.code }}">{{ notes | join(" · ") }}</a>{% endif %}
+{% endmacro %}
+
+{% macro factor_hints(r) %}
+  {% if r.return_60d is defined %}
+    <p class="small">近 60 个交易日 {{ pct(r.return_60d) }}{% if r.drawdown %} · <span class="flag">跌幅超过 30%</span> · <a href="/methods/price-implied-expectations-analysis">核对价格隐含预期</a>{% endif %}</p>
+  {% endif %}
+  {% if r.windfall %}
+    <p class="small"><span class="flag">利润跳升且市盈率低</span> · 三年扣非增速 ≥{{ "%.0f" | format(r.windfall.min_growth * 100) }}%、市盈率 &lt; {{ r.windfall.max_pe }} · <a href="/methods/cyclical-earnings-normalization">核对利润可持续性</a></p>
+  {% endif %}
+  {% if r.cycle_peak %}
+    <p class="small"><span class="flag">周期高位</span> · 最新完整年度扣非净利润达四年最高，低市盈率分位高于 0.5 · <a href="/methods/cyclical-earnings-normalization">核对跨周期利润</a></p>
+  {% endif %}
+  {% if r.cash_pct < 0.34 %}
+    <p class="small"><span class="flag">现金含量分位低于 0.34</span> · <a href="/methods/earnings-quality-and-cash-conversion">核对盈利质量与现金转化</a></p>
+  {% endif %}
+{% endmacro %}

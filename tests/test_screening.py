@@ -17,7 +17,7 @@ import pytest
 from a_share_research import batches, screening
 from a_share_research.batches import NEW_RULE, RULE, small_rule
 from a_share_research.screening_factors import (
-    liquidity_mask, market_cap_mask, market_filters, pick, rank_candidates,
+    cycle_peak, liquidity_mask, market_cap_mask, market_filters, pick, rank_candidates,
 )
 
 DATA = Path(__file__).parent / "data"
@@ -191,12 +191,11 @@ def test_small_ranks_are_local_and_do_not_change_large_ranks():
     large_rows = copy.deepcopy(CAPTURED_SMALL["large_companies"])
     small, _, _ = rank_candidates(small_rows, SMALL_RULE_OBJ)
     large, _, _ = rank_candidates(large_rows, NEW_RULE)
-    assert [{"code": r["code"], "score": r["score"]} for r in small] == CAPTURED_SMALL["frozen_small_ranked"]
     assert [{"code": r["code"], "score": r["score"]} for r in large] == CAPTURED_SMALL["frozen_large_ranked"]
     counts = Counter(r["industry"] for r in small_rows)
     assert all(r["group_size"] == counts[r["industry"]] for r in small)
     assert all(r["small_group"] == (counts[r["industry"]] < 10) for r in small)
-    combined = {r["code"]: r for r in screening.score(small_rows + large_rows, RULE)}
+    combined = {r["code"]: r for r in screening.score(small_rows + large_rows, NEW_RULE)}
     assert any(r["score"] != combined[r["code"]]["score"] for r in small)
 
 
@@ -220,10 +219,42 @@ def test_saved_v12_rule_retains_its_original_sq3_and_s10():
     legacy = NEW_RULE | {"version": "screen-v1.2", "small": NEW_RULE["small"] | {"mechanical_per_industry": 2}}
     rows = CAPTURED_SMALL["small_companies"]
     old_ranked, old_s10, old_sq3 = rank_candidates(rows, small_rule(legacy))
-    ranked, s10, _ = rank_candidates(rows, SMALL_RULE_OBJ)
-    assert NEW_RULE["version"] == "screen-v1.4"
-    assert ranked == old_ranked and s10 == old_s10
+    assert [{"code": r["code"], "score": r["score"]} for r in old_ranked] == CAPTURED_SMALL["frozen_small_ranked"]
+    assert old_s10 == pick(old_ranked, 10, 2)
     assert old_sq3 == _codes(pick(old_s10, 3, 2))
     two_industries = [r for r in rows if r["industry"] in {"食品饮料", "家用电器"}]
     assert len(rank_candidates(two_industries, small_rule(legacy))[2]) == 3
     assert len(rank_candidates(two_industries, SMALL_RULE_OBJ)[2]) == 2
+
+
+def test_two_member_industry_uses_all_rankable_rows_in_its_pool():
+    # Fictional two-company industry. Its leader lags all ten members of the second industry.
+    companies = [dict(code=f"{i:06d}", industry="煤炭" if i < 2 else "交通运输",
+                      roe=4 + i, cash=0.2 + i, growth=-0.486 + i * 0.01, pe=27 - i,
+                      status="ok") for i in range(12)]
+    companies.append(dict(code="999999", industry="煤炭", status="gap"))
+    legacy = SMALL_RULE_OBJ | {"version": "screen-v1.4"}
+    old, _, _ = rank_candidates(companies, legacy)
+    assert next(r for r in old if r["code"] == "000001")["score"] == 1.0
+    ranked, _, sq3 = rank_candidates(companies, SMALL_RULE_OBJ)
+    rows = {r["code"]: r for r in ranked}
+    leader = rows["000001"]
+    assert leader["small_group"] and leader["group_size"] == 2
+    assert [leader[f"{k}_pct"] for k in ("roe", "cash", "growth", "pe")] == [1 / 11] * 4
+    assert leader["score"] == pytest.approx(1 / 11)
+    assert ranked[0]["code"] == sq3[0] == "000011"
+    # Exactly min_group members keep industry percentiles: the weakest is 0, not 2/11.
+    assert rows["000002"]["group_size"] == 10 and not rows["000002"]["small_group"]
+    assert rows["000002"]["score"] == 0
+
+
+@pytest.mark.parametrize(("industry", "profits", "pe_pct", "expected"), [
+    ("煤炭", [1, 3, 2, 4], math.nextafter(.5, 1), True),
+    ("建筑材料", [1, 4, 2, 4], 1, True),
+    ("钢铁", [5, 2, 3, 4], 1, False),
+    ("基础化工", [1, 2, 3, 4], .5, False),
+    ("有色金属", [1, 2, 3, 4], .4, False),
+    ("家用电器", [1, 2, 3, 4], 1, False),
+])
+def test_cycle_peak_requires_cyclical_industry_four_year_high_and_cheap_pe(industry, profits, pe_pct, expected):
+    assert cycle_peak(dict(industry=industry, profit_dedt=profits, pe_pct=pe_pct), NEW_RULE) is expected

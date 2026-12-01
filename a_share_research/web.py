@@ -1089,6 +1089,19 @@ def start_price(request: Request, code: str = Form(""), request_id: str = Form("
     return RedirectResponse(f"/runs/{run_id}", status_code=303)
 
 
+@pages.get("/methods/{slug}")
+def method_page(request: Request, slug: str):
+    if not (session := current_session(request)):
+        return login_required()
+    from a_share_research.research_tools import method_cards
+
+    root = os.environ.get("METHOD_CARDS_DIR", HERE.parent / "method-cards")
+    card = next((item for item in method_cards(root) if item["card"] == slug), None)
+    if card is None:
+        return not_found(request, session, "没有找到这张方法卡。")
+    return render(request, "method.html", session, card=card)
+
+
 # ---------- candidate batches ----------
 
 @pages.get("/batches")
@@ -1156,7 +1169,8 @@ def batch_page(request: Request, batch_id: int):
     return render(request, "batch_v12.html" if dual else "batch.html", session, batch=batch, draft=draft, pools=pools,
                   overview=pools[0]["overview"], sparks=pools[0]["sparks"], market_strip=pools[0]["market_strip"],
                   results=results, names=names, performance=charts.batch_returns(batch, results, names),
-                  frozen_by=batches.FROZEN_BY)
+                  frozen_by=batches.FROZEN_BY,
+                  cyclical_industries=batch["rule"].get("cyclical_industries", batches.NEW_RULE["cyclical_industries"]))
 
 
 def create_app(database: Path | None = None, *, gate: Gate | None = None,

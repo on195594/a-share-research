@@ -1,11 +1,14 @@
 """Monthly admission and mechanical screening recovery."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import json
 from threading import Barrier
 
 import pytest
 
-from a_share_research import batches, db, service
+from a_share_research import batches, db, screening, service
+from a_share_research.policy import registry
+from support.policy import scoped_parameters
 
 
 def test_concurrent_monthly_requests_are_one_batch(tmp_path):
@@ -116,4 +119,67 @@ def test_queued_monthly_batch_cannot_start_in_a_later_month(tmp_path):
     assert row['status'] == 'failed' and '不使用后来数据补跑' in row['error']
     assert not screening.tick(conn)
     assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == 0
+    conn.close()
+
+
+def test_freeze_queues_blind_research_for_eligible_candidates_once(tmp_path, monkeypatch, caplog):
+    conn = db.migrate_database(tmp_path / 'candidates.db')
+    manifest = registry.register(conn, scoped_parameters(untradable_boards=['STAR']))
+    registry.activate(conn, manifest['identity'], expected_id=0, request_id='test', reason='板块测试')
+    batch_id = service.create_batch(conn, 'candidate-test')
+    codes = ['601001', '601002', '688001', '601003', '601004']
+    rows = [dict(code=f'{code}.SH', name=f'虚构公司{i}') for i, code in enumerate(codes)]
+    result = dict(as_of='20261130', universe={}, q20=rows[:3], q5=[], s10=rows[3:], sq3=[])
+    monkeypatch.setattr(screening, 'screen', lambda rule: result)
+
+    # A blind report is usable. The same formal report in holdings mode cannot supply a blind card.
+    for code, request in [(codes[1], {}), (codes[4], {'holdings_context': True})]:
+        ident = db.create_run(conn, code, f'report-{code}', status='done', request=request)
+        db.save_report(conn, ident, code, '虚构公司', '2025', True, None, {})
+    replay_id = service.submit(conn, codes[0], f'batch{batch_id}:{codes[0]}', requester='screening-batch')
+    # Exercise the real submission error for an idempotency key bound to conflicting contents.
+    failure_key = f'batch{batch_id}:{codes[3]}'
+    service.submit(conn, codes[3], failure_key, requester='screening-batch', question='冲突请求')
+
+    assert screening.tick(conn)
+    batch = batches.load(conn.execute('SELECT * FROM batches').fetchone())
+    assert (batch['status'], batch['step'], batch['q20'], batch['s10']) == ('frozen', None, rows[:3], rows[3:])
+    assert batch['universe']['research_gaps'] == ['601003.SH：请求编号已用于不同内容，请换一个编号']
+    assert 'cannot submit research for 601003.SH' in caplog.text
+    queued = conn.execute("SELECT * FROM runs WHERE status='queued' ORDER BY id").fetchall()
+    assert [r['code'] for r in queued] == [codes[0], codes[3], codes[4]]
+    assert queued[0]['id'] == replay_id
+    for row in (queued[0], queued[-1]):
+        request = json.loads(row['request'])
+        assert row['kind'] == 'research' and request['question'] == '' and db.input_mode(request) == 'blind'
+    conn.close()
+
+
+def test_interrupted_candidate_submission_resumes_the_committed_freeze(tmp_path, monkeypatch):
+    path = tmp_path / 'interrupted-freeze.db'
+    conn = db.migrate_database(path)
+    manifest = registry.register(conn, scoped_parameters())
+    registry.activate(conn, manifest['identity'], expected_id=0, request_id='test', reason='中断测试')
+    service.create_batch(conn, 'interrupted')
+    rows = [{'code': '601001.SH', 'name': '虚构公司'}]
+    monkeypatch.setattr(screening, 'screen', lambda rule: dict(as_of='20261130', universe={},
+                        q20=[], q5=[], s10=rows, sq3=[]))
+    submit = service.submit
+
+    def interrupt(*args, **kwargs):
+        reader = db.open(path, read_only=True)
+        try:
+            assert reader.execute('SELECT status,step FROM batches').fetchone()[:] == ('frozen', 'research')
+        finally:
+            reader.close()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(service, 'submit', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        screening.tick(conn)
+    monkeypatch.setattr(service, 'submit', submit)
+    screening.recover(conn)
+    assert screening.tick(conn)
+    assert conn.execute('SELECT status,step FROM batches').fetchone()[:] == ('frozen', None)
+    assert conn.execute('SELECT code,status FROM runs').fetchone()[:] == ('601001', 'queued')
     conn.close()

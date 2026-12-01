@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}{{ card.title }} · 方法卡{% endblock %}
+{% block main %}
+<article class="overview">
+  <h1>{{ card.title }}</h1>
+  {% for paragraph in card.method.text.split("\n\n") %}
+    <p>{% for line in paragraph.splitlines() %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}</p>
+  {% endfor %}
+  {% if card.source_urls %}
+    <h2>来源</h2>
+    <ul class="source">{% for url in card.source_urls %}<li><a href="{{ url }}">{{ url }}</a></li>{% endfor %}</ul>
+  {% endif %}
+</article>
+{% endblock %}

@@ -4,8 +4,9 @@ import json
 
 
 ENTERED = ("tracking", "closed")
+MECHANICAL_VERSIONS = {"screen-v1.4", "screen-v1.5"}
 # Worker projection: retain raw JSON for CAS, omit detail-only universe and coverage.
-POLL_COLUMNS = ("id", "request_id", "status", "rule", "q20", "q5", "selection", "l5",
+POLL_COLUMNS = ("id", "request_id", "status", "step", "rule", "q20", "q5", "selection", "l5",
                 "entry", "marks", "s10", "sq3", "sl3", "frozen_at")
 
 
@@ -51,7 +52,7 @@ def returns(batch: dict) -> dict | None:
         return None
     q20 = [r["code"] for r in batch["q20"]]
     groups = {"Q5": (batch["q5"], rule["picks"]), "Q20": (q20, len(q20))}
-    if rule["version"] == "screen-v1.4":
+    if rule["version"] in MECHANICAL_VERSIONS:
         s10 = [r["code"] for r in batch["s10"]]
         groups.update(SQ3=(batch["sq3"], rule["small"]["picks"]), S10=(s10, len(s10)))
     else:
@@ -90,9 +91,10 @@ RULE = {
     "horizons_months": [3, 6, 12],
 }
 
-# Keep RULE as the historical default for backtests and existing callers. Only creation opts in.
+# RULE contains the original large-cap parameters; NEW_RULE is the rule frozen for new batches.
 NEW_RULE = RULE | {
-    "version": "screen-v1.4",  # Mechanical portfolios only.
+    "version": "screen-v1.5",
+    "cyclical_industries": ["有色金属", "基础化工", "煤炭", "钢铁", "石油石化", "建筑材料"],
     "small": {"min_total_mv_yi": 30, "max_total_mv_yi": 100, "min_avg_amount_yi": 0.3,
               "q20": 10, "q20_per_industry": 2, "picks": 3, "picks_per_industry": 1,
               "mechanical_per_industry": 1},

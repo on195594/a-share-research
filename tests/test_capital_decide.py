@@ -50,8 +50,8 @@ def account(tmp_path, bind_account, monkeypatch):
         # Q5 and SQ3 are subsets; the decision reads both whole pools.
         conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
             VALUES ('frozen',?,'20261127','{}','["600991.SH"]',
-                    '[{"code":"600991.SH","name":"候选"},{"code":"600993.SH","name":"次席"}]',
-                    '["000994.SZ"]','[{"code":"000994.SZ","name":"小盘"}]')""", (CLOSE.isoformat(),))
+                    '[{"code":"600991.SH","name":"候选","cycle_peak":false},{"code":"600993.SH","name":"次席"}]',
+                    '["000994.SZ"]','[{"code":"000994.SZ","name":"小盘","cycle_peak":true}]')""", (CLOSE.isoformat(),))
         monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date()})
@@ -135,7 +135,8 @@ def test_research_error_is_returned_for_correction(account, monkeypatch, code, p
     material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
     assert material['active_research'] == ['600991', '600992']
     assert [(c['code'], c['screen']) for c in material['candidates']] == [
-        ('000994', dict(group='S10', rank=1)), ('600991', dict(group='Q20', rank=1)), ('600993', dict(group='Q20', rank=2))]
+        ('000994', dict(group='S10', rank=1, cycle_peak=True)), ('600991', dict(group='Q20', rank=1, cycle_peak=False)),
+        ('600993', dict(group='Q20', rank=2))]
 
 
 @pytest.mark.parametrize('initial,corrected,problem,last_status', [

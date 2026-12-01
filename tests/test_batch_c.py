@@ -32,11 +32,12 @@ def test_small_simulation_shares_entry_prices_fees_and_cash_accounting(rule):
     assert all(result[g] == legacy[g] for g in ('Q20', 'Q5', 'L5'))
 
 
-def test_all_s10_members_enter_and_score_even_outside_sq3():
+@pytest.mark.parametrize('version', ['screen-v1.4', 'screen-v1.5'])
+def test_all_s10_members_enter_and_score_even_outside_sq3(version):
     # Pool membership is an inline batch fixture; every simulated price is from the captured session.
     codes = list(PRICES['entry']['prices'])
     rows = [{'code': code} for code in codes]
-    batch = {'rule': batches.NEW_RULE, 'entry': PRICES['entry'], 'marks': {'latest': PRICES['mark']},
+    batch = {'rule': batches.NEW_RULE | {'version': version}, 'entry': PRICES['entry'], 'marks': {'latest': PRICES['mark']},
              'q20': rows[:1], 'q5': codes[:1], 's10': rows[1:], 'sq3': codes[1:2]}
     assert screening.entry_codes(batch) == codes
     values = batches.returns(batch)['values']

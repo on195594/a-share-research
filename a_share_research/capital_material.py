@@ -28,8 +28,11 @@ def _mechanical(conn) -> tuple[list[int], dict[str, dict]]:
     companies = {}
     for group in ('q20', 's10'):
         for rank, row in enumerate(json.loads(batch[group] or '[]'), 1):
+            screen = dict(group=group.upper(), rank=rank)
+            if 'cycle_peak' in row:
+                screen['cycle_peak'] = row['cycle_peak']
             companies[stock_codes.normalize_key(row['code'])] = dict(
-                name=row['name'], industry=row.get('industry'), screen=dict(group=group.upper(), rank=rank))
+                name=row['name'], industry=row.get('industry'), screen=screen)
     return [batch['id']], companies
 
 

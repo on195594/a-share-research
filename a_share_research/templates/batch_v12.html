@@ -6,7 +6,7 @@
 {% set refresh_key = batch.updated_at %}
 {% block title %}{{ b.month(batch) }} · 候选初筛{% endblock %}
 {% block main %}
-{% set mechanical = batch.rule.version == "screen-v1.4" %}
+{% set mechanical = batch.rule.version in ("screen-v1.4", "screen-v1.5") %}
 {% set coverage = batch.coverage %}
 <section>
   <h1>{{ b.month(batch) }}</h1>
@@ -25,6 +25,12 @@
     <p class="notice" role="status">已于 <span class="date">{{ b.day(batch.entry.date) }}</span> 开盘入场。基准全收益指数的行情晚于个股发布，发布后自动计算首次收益。</p>
   {% endif %}
   {% if batch.error and batch.status in ("frozen", "tracking") %}<p class="notice caution" role="status">最近一次更新失败：{{ batch.error }}。约 30 分钟后自动重试。</p>{% endif %}
+  {% if batch.universe and batch.universe.research_gaps %}
+    <details class="block" open>
+      <summary>候选盲研究提交缺口</summary>
+      <ul>{% for gap in batch.universe.research_gaps %}<li>{{ gap }}</li>{% endfor %}</ul>
+    </details>
+  {% endif %}
 </section>
 
 {% if results or batch.l5 or batch.selection or batch.q20 or batch.universe %}
@@ -85,7 +91,10 @@
 
 {% for pool in pools %}
   {% with batch=pool.batch, draft=pool.draft, q5=pool.batch.q5 or [], l5=(pool.batch.l5 or {}).get("codes", []), prefix=pool.prefix, overview=pool.overview, sparks=pool.sparks, market_strip=pool.market_strip, mechanical_label=pool.mechanical_label, mechanical_short=pool.mechanical_short %}
-    <section><h2 id="{{ prefix }}pool" tabindex="-1">{{ pool.label }}</h2><p class="muted small">{{ pool.description }}</p></section>
+    <section>
+      <h2 id="{{ prefix }}pool" tabindex="-1">{{ pool.label }}</h2><p class="muted small">{{ pool.description }}</p>
+      {% if batch.status in ("frozen", "tracking", "closed") %}{{ b.cycle_seats(batch.q20 or [], cyclical_industries, 10 if prefix else 20) }}{% endif %}
+    </section>
     {% include "_batch_pool.html" %}
   {% endwith %}
 {% endfor %}

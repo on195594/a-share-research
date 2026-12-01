@@ -60,11 +60,13 @@ def test_only_completed_months_with_entry_bars_are_selected():
         backtest.batch(m, "20260930", 4)
 
 
-def test_saved_batch_is_recomputed_only_when_a_missing_horizon_is_due():
+def test_saved_batch_is_recomputed_when_rule_changes_or_a_missing_horizon_is_due():
     captured = json.loads((Path(__file__).parent / "data/backtest-dates.json").read_text())
     m = Market.__new__(Market)
     complete, partial = captured["batches"]
     m.days = captured["days"]
+    assert not backtest.batch_is_current(m, complete)  # Historical results predate pool fallback.
+    complete, partial = [r | {"rule_version": backtest.NEW_RULE["version"]} for r in (complete, partial)]
     assert backtest.batch_is_current(m, complete)
     assert backtest.batch_is_current(m, partial)  # 2025-10's 12m is not due yet.
     # Replay the earlier observation cutoff with an actual later batch result.

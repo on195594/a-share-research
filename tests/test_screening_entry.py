@@ -26,8 +26,11 @@ def market():
     return Replay()
 
 
-def test_monthly_mechanical_screen_enters_without_research(market, tmp_path, monkeypatch):
+@pytest.mark.parametrize('version', ['screen-v1.4', 'screen-v1.5'])
+def test_saved_mechanical_rule_controls_research_and_enters_independently(version, market, tmp_path, monkeypatch):
     from a_share_research import batches, service
+    from a_share_research.policy import registry
+    from support.policy import scoped_parameters
 
     class Clock(datetime):
         value = datetime.fromisoformat("2026-10-22T18:00:00+08:00")
@@ -38,6 +41,9 @@ def test_monthly_mechanical_screen_enters_without_research(market, tmp_path, mon
 
     # The replay contains published CSI800 and CSI300 rows only.
     monkeypatch.setitem(batches.NEW_RULE, "benchmarks", batches.RULE["benchmarks"])
+    monkeypatch.setitem(batches.NEW_RULE, "version", version)
+    if version == 'screen-v1.4':
+        monkeypatch.delitem(batches.NEW_RULE, 'cyclical_industries')
     # Add an immediately due checkpoint to verify its stored groups using the same real session.
     monkeypatch.setitem(batches.NEW_RULE, "horizons_months", [0, 3, 6, 12])
     monkeypatch.setattr(db, "now", lambda: Clock.value.isoformat())
@@ -48,12 +54,15 @@ def test_monthly_mechanical_screen_enters_without_research(market, tmp_path, mon
              "q20": [stock], "q5": [CODE], "s10": [], "sq3": []}
     monkeypatch.setattr(s, "screen", lambda rule: pools)
     conn = db.migrate_database(tmp_path / "monthly.db")
+    manifest = registry.register(conn, scoped_parameters())
+    registry.activate(conn, manifest['identity'], expected_id=0, request_id='test', reason='机械入场测试')
     ident = service.monthly_batch(conn, "2026-10", submit=True)["batch"]["id"]
     assert s.tick(conn)
     row = s.load(conn.execute("SELECT * FROM batches WHERE id=?", (ident,)).fetchone())
     assert row["status"] == "frozen" and row["entry"] is None and row["frozen_at"] == db.now()
     assert all(row[field] == value for field, value in pools.items())
-    assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
+    expected_runs = [(CODE[:6], 'queued')] if version == 'screen-v1.5' else []
+    assert [tuple(r) for r in conn.execute("SELECT code,status FROM runs")] == expected_runs
     Clock.value = datetime.fromisoformat("2026-10-23T18:00:00+08:00")
     assert s.tick(conn)
     entered = s.load(conn.execute("SELECT * FROM batches WHERE id=?", (ident,)).fetchone())
@@ -62,8 +71,7 @@ def test_monthly_mechanical_screen_enters_without_research(market, tmp_path, mon
     assert entered["marks"]["horizons"] == {"0m": s.returns(entered)}
     assert set(s.returns(entered)["values"]) == {"Q5", "Q20", "SQ3", "S10", *batches.RULE["benchmarks"]}
     assert all(entered[key] is None for key in ("selection", "l5", "small_selection", "sl3"))
-    for table in ("runs", "calls"):
-        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
     conn.close()
 
 

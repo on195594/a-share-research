@@ -9,14 +9,16 @@ from datetime import date, datetime, timedelta
 
 import pandas as pd
 
-from a_share_research import db, market
+from a_share_research import db, market, scans, service, stock_codes
 from a_share_research.db import SHANGHAI
 from a_share_research.market import ScreenError
-from a_share_research.batches import POLL_COLUMNS, horizons_complete, load, group_return, returns, small_rule
+from a_share_research.policy import registry
+from a_share_research.policy.v0 import boards
+from a_share_research.batches import MECHANICAL_VERSIONS, NEW_RULE, POLL_COLUMNS, horizons_complete, load, group_return, returns, small_rule
 # Keep the existing import surface for callers and frozen backtest experiments.
 from a_share_research.screening_factors import (
     RULE, _months_after, announced_by, annual_rows,
-    indicator_check, factors, market_filters, windfall, percentiles, score, pick, rank_candidates,
+    indicator_check, factors, market_filters, windfall, cycle_peak, percentiles, score, pick, rank_candidates,
 )
 
 __all__ = [
@@ -101,14 +103,17 @@ def momentum(pro, as_of: str, codes: list[str], rule: dict = RULE) -> dict:
     return out
 
 
-def screen(as_of: str | None = None, workers: int = 4, rule: dict = RULE) -> dict:
+def screen(as_of: str | None = None, workers: int = 4, rule: dict = NEW_RULE) -> dict:
     """Whole-market screen on the latest published session; returns universe, ranked rows and Q20/Q5."""
-    if rule.get("version") not in {"screen-v1", "screen-v1.1", "screen-v1.2", "screen-v1.3", "screen-v1.4"} or rule.get("industry") != "SW2021 L1":
+    dual_versions = {"screen-v1.2", "screen-v1.3"} | MECHANICAL_VERSIONS
+    if rule.get("version") not in {"screen-v1", "screen-v1.1"} | dual_versions or rule.get("industry") != "SW2021 L1":
         raise ScreenError("不支持的初筛规则版本或行业分类")
-    if rule["version"] in {"screen-v1.1", "screen-v1.2", "screen-v1.3", "screen-v1.4"} and "windfall_flag" not in rule:
+    if rule["version"] != "screen-v1" and "windfall_flag" not in rule:
         raise ScreenError("screen-v1.1 缺少利润跳升提示规则")
-    if rule["version"] in {"screen-v1.2", "screen-v1.3", "screen-v1.4"} and not isinstance(rule.get("small"), dict):
+    if rule["version"] in dual_versions and not isinstance(rule.get("small"), dict):
         raise ScreenError(f"{rule['version']} 缺少小市值组规则")
+    if rule["version"] == "screen-v1.5" and not isinstance(rule.get("cyclical_industries"), list):
+        raise ScreenError("screen-v1.5 缺少周期行业列表")
     pro = market.client()
     as_of = as_of or latest_session(pro)
     start = _compact(datetime.strptime(as_of, "%Y%m%d").date() - timedelta(days=60))
@@ -178,6 +183,8 @@ def screen(as_of: str | None = None, workers: int = 4, rule: dict = RULE) -> dic
         moves = {r["code"]: {"return_60d": None, "drawdown": False} for r in candidates}
     for row in candidates:
         row |= moves[row["code"]] | {"windfall": windfall(row, rule)}
+        if rule["version"] == "screen-v1.5":
+            row["cycle_peak"] = cycle_peak(row, rule)
     result = {"as_of": as_of} | results[0]
     if len(results) > 1:
         result["universe"]["small"] = results[1]["universe"]
@@ -192,7 +199,7 @@ def _positive(value) -> bool:
 
 
 def entry_codes(batch: dict) -> list[str]:
-    if batch["rule"]["version"] == "screen-v1.4":
+    if batch["rule"]["version"] in MECHANICAL_VERSIONS:
         return [r["code"] for r in batch["q20"] + batch["s10"]]
     codes = [r["code"] for r in batch["q20"]] + batch["l5"]["codes"]
     if batch["rule"]["version"] in {"screen-v1.2", "screen-v1.3"}:
@@ -388,6 +395,31 @@ def _marks_through(pro, batch: dict, day: str, stamp: str) -> dict:
     return marks | {"attempted": db.now()}
 
 
+def _submit_candidate_research(conn, batch: dict) -> list[str]:
+    try:
+        _, manifest = registry._active_policy(conn)
+        blocked = manifest["parameters"].get("untradable_boards")
+        history = scans.ScanHistory(conn)
+    except Exception as exc:
+        log.exception("batch %s: cannot prepare candidate research", batch["id"])
+        return [str(exc) or type(exc).__name__]
+
+    gaps = []
+    for row in batch["q20"] + batch["s10"]:
+        try:
+            code = stock_codes.normalize_key(row["code"])
+            if not boards.advisable(code, blocked):
+                continue
+            card = scans.card_or_none(conn, code, history=history)
+            if card is None or card["status"] != "有效":
+                service.submit(conn, code, f"batch{batch['id']}:{code}", name=row.get("name"),
+                               requester="screening-batch")
+        except Exception as exc:
+            log.exception("batch %s: cannot submit research for %s", batch["id"], row["code"])
+            gaps.append(f"{row['code']}：{str(exc) or type(exc).__name__}")
+    return gaps
+
+
 def tick(conn) -> bool:
     """Advance at most one batch by one step; returns True when it did work."""
     rows = conn.execute(f"SELECT {', '.join(POLL_COLUMNS)} FROM batches WHERE status IN ('queued', 'frozen', 'tracking')"
@@ -406,9 +438,22 @@ def tick(conn) -> bool:
                 if started is None:
                     return False
                 result = screen(rule=batch["rule"])
-                if not result["q20"] and not result["s10"]:
+                if not result["q20"] and not result.get("s10"):
                     raise ScreenError("没有合格候选")
-                _save(conn, batch["id"], status="frozen", step=None, frozen_at=db.now(), **result)
+                step = "research" if batch["rule"]["version"] == "screen-v1.5" else None
+                _save(conn, batch["id"], status="frozen", step=step, frozen_at=db.now(), **result)
+                if step is None:
+                    return True
+                batch.update(result, status="frozen", step="research")
+            if batch["step"] == "research":
+                # The freeze has committed. A restart can finish this step without screening again.
+                with db.transaction(conn):
+                    claimed = conn.execute("UPDATE batches SET step=NULL, updated_at=? WHERE id=? "
+                                           "AND status='frozen' AND step='research' RETURNING id",
+                                           (db.now(), batch["id"])).fetchone()
+                    if claimed and (gaps := _submit_candidate_research(conn, batch)):
+                        conn.execute("UPDATE batches SET universe=json_set(universe, '$.research_gaps', json(?)) "
+                                     "WHERE id=?", (json.dumps(gaps, ensure_ascii=False), batch["id"]))
                 return True
             stamp = now.strftime("%Y%m%d")
             if now.hour < MARK_HOUR or (batch.get("marks") or {}).get("checked") == stamp or _waiting(batch, now):

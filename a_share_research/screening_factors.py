@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 
 
-from a_share_research.batches import RULE
+from a_share_research.batches import NEW_RULE, RULE
 
 
 FINANCIAL_INDUSTRIES = {"银行", "保险", "证券", "多元金融", "非银金融"}
@@ -125,6 +125,11 @@ def windfall(row: dict, rule: dict = RULE) -> dict | None:
     return dict(flag) if flag and row["growth"] >= flag["min_growth"] and row["pe"] < flag["max_pe"] else None
 
 
+def cycle_peak(row: dict, rule: dict) -> bool:
+    return (row["industry"] in rule["cyclical_industries"] and row["pe_pct"] > 0.5
+            and row["profit_dedt"][-1] == max(row["profit_dedt"]))
+
+
 def percentiles(values: list[float]) -> list[float]:
     """Average-rank percentile in [0, 1], higher value → higher percentile; one value → 0.5."""
     n = len(values)
@@ -143,18 +148,27 @@ def percentiles(values: list[float]) -> list[float]:
     return [r / (n - 1) for r in ranks]
 
 
-def score(rows: list[dict], rule: dict = RULE) -> list[dict]:
-    """Industry-relative percentiles and weighted score for ranked rows (status ok, all factors)."""
+def _assign_percentiles(members: list[dict]) -> None:
+    for key, sign in (("roe", 1), ("cash", 1), ("growth", 1), ("pe", -1)):
+        for row, pct in zip(members, percentiles([sign * m[key] for m in members])):
+            row[f"{key}_pct"] = pct
+
+
+def score(rows: list[dict], rule: dict = NEW_RULE) -> list[dict]:
+    """Rank eligible rows in one cap pool, with pool percentiles for undersized v1.5 industries."""
     by_industry: dict[str, list[dict]] = {}
     for row in rows:
         by_industry.setdefault(row["industry"], []).append(row)
+    pool_fallback = rule["version"] == "screen-v1.5"
+    if pool_fallback and any(len(members) < rule["min_group"] for members in by_industry.values()):
+        _assign_percentiles(rows)
     for members in by_industry.values():
-        for key, sign in (("roe", 1), ("cash", 1), ("growth", 1), ("pe", -1)):
-            for row, pct in zip(members, percentiles([sign * m[key] for m in members])):
-                row[f"{key}_pct"] = pct
+        small = len(members) < rule["min_group"]
+        if not (small and pool_fallback):
+            _assign_percentiles(members)
         for row in members:
             row["group_size"] = len(members)
-            row["small_group"] = len(members) < rule["min_group"]
+            row["small_group"] = small
             row["score"] = sum(rule["weights"][k] * row[f"{k}_pct"] for k in rule["weights"])
     return sorted(rows, key=lambda r: (-r["score"], r["code"]))
 
@@ -171,7 +185,7 @@ def pick(rows: list[dict], n: int, per_industry: int) -> list[dict]:
     return chosen
 
 
-def rank_candidates(companies: list[dict], rule: dict = RULE) -> tuple[list[dict], list[dict], list[str]]:
+def rank_candidates(companies: list[dict], rule: dict = NEW_RULE) -> tuple[list[dict], list[dict], list[str]]:
     """Rank one eligible pool independently; preserve the source rows for other pools."""
     ranked = score([dict(c) for c in companies if c["status"] == "ok"], rule)
     candidates = pick(ranked, rule["q20"], rule["q20_per_industry"])

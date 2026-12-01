@@ -269,8 +269,9 @@ def test_candidate_matrix_links_flags_to_details():
     template = (TEMPLATES / 'batch.html').read_text()
     start = template.index('{% set heat =')
     end = template.index('<p class="legend-row', start)
-    matrix = ENV.from_string('{% from "_charts.html" import verdict_pips %}' + template[start:end])
-    html = matrix.render(batch={'q20': captured['rows']}, l5=captured['l5'], q5=captured['q5'])
+    matrix = ENV.from_string('{% import "_batch.html" as b %}{% from "_charts.html" import verdict_pips %}'
+                             + template[start:end])
+    html = matrix.render(batch={'q20': captured['rows'], 'rule': {'version': 'screen-v1.1'}}, l5=captured['l5'], q5=captured['q5'])
     flagged = next(r for r in captured['rows'] if r.get('drawdown'))
     assert f'href="#cand-{flagged["code"]}"' in html and '60日跌超30%' in html
 
@@ -460,3 +461,53 @@ def test_mechanical_batch_page_shows_candidates_without_research_failures(web, m
     for label in (batches.NEW_RULE['version'], row['name'], '大市值候选 Q20', '小市值候选 S10', '大市值机械 Q5', '小市值机械 SQ3'):
         assert label in html
     assert '未通过复核或研究失败' not in html and '选定公司各自表现' not in html and '/freeze' not in html
+
+
+def test_batch_hints_link_to_methods_and_count_cyclical_seats(reading_server):
+    from a_share_research import batches, service
+
+    conn, client, url, *_ = reading_server
+    client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
+    batch_id = service.create_batch(conn, 'candidate-hints')
+    row = dict(code='600001.SH', name='甲公司', industry='煤炭', pe=8, roe=5, cash=0.4, growth=0.6,
+               score=0.6, cash_pct=0.33, roe_pct=0.4, growth_pct=0.6, pe_pct=0.8, small_group=True,
+               group_size=2, cycle_peak=True, windfall={'min_growth': 0.5, 'max_pe': 10},
+               return_60d=-0.33, drawdown=True)
+    second = row | dict(code='600002.SH', name='乙公司', industry='钢铁', cash_pct=0.34, cycle_peak=False)
+    universe = dict(funnel={}, rows=[], research_gaps=['600002.SH：提交失败'])
+    conn.execute("UPDATE batches SET status='frozen',q20=?,s10=?,sq3='[]',q5='[]',universe=? WHERE id=?",
+                 (json.dumps([row]), json.dumps([second]), json.dumps(universe), batch_id))
+    html = client.get(f'/batches/{batch_id}').text
+    assert '候选盲研究提交缺口' in html and '600002.SH：提交失败' in html
+    assert '周期行业 1/20 席' in html and '周期行业 1/10 席' in html
+    assert '行业样本少，按全池分位（2 家）' in html
+    assert html.count('href="/methods/cyclical-earnings-normalization"') == 3
+    assert html.count('href="/methods/earnings-quality-and-cash-conversion"') == 1
+    assert html.count('href="/methods/price-implied-expectations-analysis"') == 2
+    # A frozen v1.4 row has no peak flag and used its original industry percentiles.
+    historic_rule = {k: v for k, v in batches.NEW_RULE.items() if k != 'cyclical_industries'}
+    historic_row = {k: v for k, v in row.items() if k != 'cycle_peak'}
+    conn.execute("UPDATE batches SET rule=?,q20=?,s10='[]',universe=NULL WHERE id=?",
+                 (json.dumps(historic_rule | {'version': 'screen-v1.4'}), json.dumps([historic_row]), batch_id))
+    html = client.get(f'/batches/{batch_id}').text
+    assert '周期行业 1/20 席' in html and '周期行业 0/10 席' in html
+    assert '行业样本少（2 家）' in html and '按全池分位' not in html and '周期高位' not in html
+
+
+def test_method_page_requires_login_and_serves_reviewed_cards(reading_server, monkeypatch):
+    from a_share_research.research_tools import method_cards
+
+    _, client, url, *_ = reading_server
+    root = ROOT / 'method-cards'
+    monkeypatch.setenv('METHOD_CARDS_DIR', str(root))
+    cards = method_cards(root)
+    path = '/methods/cyclical-earnings-normalization'
+    login = client.get(path, follow_redirects=False)
+    assert login.status_code == 303 and login.headers['location'] == '/login'
+    client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
+    for card in cards:
+        page = client.get(f'/methods/{card["card"]}')
+        assert page.status_code == 200 and f'<h1>{card["title"]}</h1>' in page.text
+        assert str(escape(card['method']['text'].splitlines()[0])) in page.text
+        assert all(f'href="{source}"' in page.text for source in card['source_urls'])
+    assert client.get('/methods/unknown-slug').status_code == 404

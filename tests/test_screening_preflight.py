@@ -42,7 +42,7 @@ def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
             if api == 'suspend_d':
                 return pd.DataFrame(columns=['ts_code'])
             if api == 'index_member_all':
-                return pd.DataFrame([{'ts_code': c, 'l1_name': 'industrial'} for c in codes])
+                return pd.DataFrame([{'ts_code': c, 'l1_name': '煤炭'} for c in codes])
             if api == 'daily':
                 return pd.DataFrame([{'ts_code': c, 'amount': 200000} for c in codes])
             if api == 'fina_indicator':
@@ -56,7 +56,7 @@ def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
     monkeypatch.setattr(s.market, 'trade_days', lambda *a: ['20261102', '20261103'])
     monkeypatch.setattr(s, 'indicator_check', lambda *a: {'status': 'ok'})
     monkeypatch.setattr(s, 'evaluate', lambda base, *a: base | {'status': 'ok', 'roe': float(codes.index(base['code'])),
-                                                                 'cash': 1., 'growth': .5})
+                                                                 'cash': 1., 'growth': .5, 'profit_dedt': [1., 2., 3., 4.]})
     seen = []
     def momentum(pro, as_of, selected, rule=None):
         seen.append(copy.deepcopy(rule if rule is not None else s.RULE))
@@ -70,9 +70,12 @@ def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
     assert [r['code'] for r in batch['s10']] == batch['sq3'] == codes[-1:]
     assert batch['universe']['small']['rows'][0]['code'] == codes[-1]
     assert worker.execute('SELECT count(*) FROM runs').fetchone()[0] == 0
+    assert '生效政策尚未启用' in batch['universe']['research_gaps'][0]
     assert [r['code'] for r in batch['q20']] == list(reversed(codes[:-1]))
     assert batch['q5'] == list(reversed(codes[:-1]))[:2]
     assert all(r['windfall'] == saved['windfall_flag'] for r in batch['q20'])
+    assert {r['code'] for r in batch['q20'] if r['cycle_peak']} == {codes[0]}
+    assert batch['s10'][0]['cycle_peak'] is False
 
     worker.close()
 
