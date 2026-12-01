@@ -71,6 +71,11 @@ class Snapshot(Opening):
 
 
 class Event(Value):
+    """一条账本事件，字段按 kind 组合：
+    buy/sell 填 code、正 shares 与 price，佣金填 fees、印花税填 tax，不填 cash（现金变动由程序按股数×价格及费税计算）；
+    dividend 填 code 与到账 cash；adjustment 填 code 与非零 shares（送转）；
+    deposit/withdrawal/fee/cash_income 只填正 cash、不带 code，fee 只记不属于某笔成交的扣款。"""
+
     kind: Literal['buy', 'sell', 'dividend', 'adjustment', 'deposit', 'withdrawal', 'fee', 'cash_income']
     code: Code | None = None
     occurred_at: datetime
@@ -106,10 +111,10 @@ class Event(Value):
     def shape(self):
         stock = self.kind in ('buy', 'sell', 'dividend', 'adjustment')
         if stock != (self.code is not None):
-            raise ValueError('股票事件须有代码，现金事件不能有代码')
+            raise ValueError('buy/sell/dividend/adjustment 须填 code；deposit/withdrawal/fee/cash_income 不能填 code，成交佣金与税费填在对应买卖事件的 fees/tax')
         if self.kind in ('buy', 'sell'):
             if self.shares <= 0 or self.price <= 0 or self.cash:
-                raise ValueError('买卖须有正股数和价格，不接受另填现金净额')
+                raise ValueError('买卖须有正股数和价格；成交金额由程序计算，cash 留空，佣金填 fees、印花税填 tax')
         elif self.kind == 'adjustment':
             if not self.shares or self.price or self.cash or self.fees or self.tax:
                 raise ValueError('送转调整仅允许非零股数变动')
