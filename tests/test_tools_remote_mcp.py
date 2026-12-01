@@ -1,6 +1,7 @@
 """Public MCP contracts over ASGI, with local grants and captured research only."""
 import hashlib
 import json
+import logging
 import sqlite3
 import time
 from contextlib import closing
@@ -206,6 +207,21 @@ def test_chunked_json_over_limit_is_rejected_and_rest_transport_is_retired(remot
     assert response.status_code == 413 and response.json()['error']['code'] == -32700
     assert client.get('/tools', headers=headers).status_code == 404
     assert client.post('/tools/research_cards', headers=headers | {'Origin': ORIGIN}, content=b'{}').status_code == 404
+
+
+def test_each_tool_call_logs_caller_tool_code_and_field_path(remote, caplog):
+    client, tokens = remote
+    token = tokens['assistant']
+    caplog.set_level(logging.INFO, logger='a_share_research.tools.remote_mcp.calls')
+    assert not call(client, token, 'research_cards').get('isError')
+    call(client, token, 'research_report', {'report_id': 'wrong-type'})
+    rpc(client, token, 'tools/call', {'name': 'missing', 'arguments': {}})
+    lines = [json.loads(r.getMessage().removeprefix('mcp_call ')) for r in caplog.records
+             if r.name == 'a_share_research.tools.remote_mcp.calls']
+    assert [(line['tool'], line['code']) for line in lines] == [
+        ('research_cards', 'ok'), ('research_report', 'invalid_arguments'), ('missing', 'unknown_tool')]
+    assert len({line['key_id'] for line in lines}) == 1 and lines[0]['bytes'] > 0
+    assert 'report_id' in lines[1]['detail'] and token not in caplog.text
 
 
 def test_tool_errors_keep_field_paths_and_hide_upstream_exceptions(remote, monkeypatch):

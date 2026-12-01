@@ -83,3 +83,13 @@ def test_invalid_endpoint_is_rejected_before_writing_bundle(tmp_path, url):
     with pytest.raises(ValueError, match='mcp-url'):
         prepare.prepare(tmp_path/'out', tmp_path/'home', url)
     assert not (tmp_path/'out').exists()
+
+
+def test_stale_copies_reports_only_installed_copies_that_differ_from_the_checkout(tmp_path):
+    from a_share_research import skill_bundle
+
+    current=(skill_bundle.SKILL_DIR/'SKILL.md').read_bytes()
+    for relative,content in [('.claude/skills/a-share',current),('.agents/skills/a-share',current+b'\nStale variant.\n')]:
+        (tmp_path/relative).mkdir(parents=True)
+        (tmp_path/relative/'SKILL.md').write_bytes(content)
+    assert skill_bundle.stale_copies(tmp_path)==[tmp_path/'.agents/skills/a-share/SKILL.md']

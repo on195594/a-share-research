@@ -1250,4 +1250,10 @@ def _check_startup_grants(database: Path):
 
 
 _check_startup_grants(db.DATA / "app.db")
+# uvicorn configures only its own loggers; send the one-line MCP call audit to stderr (docker logs).
+_call_log = logging.getLogger("a_share_research.tools.remote_mcp.calls")
+_call_log.setLevel(logging.INFO)
+_call_handler = logging.StreamHandler()
+_call_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+_call_log.addHandler(_call_handler)
 app = create_app()

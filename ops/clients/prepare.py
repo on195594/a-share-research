@@ -5,10 +5,13 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 from urllib.parse import urlsplit
 
 
 ROOT=Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(ROOT))
+from a_share_research.skill_bundle import DESTINATIONS  # noqa: E402
 HOSTS=('claude','codex','hermes','pi','agy')
 
 
@@ -61,12 +64,7 @@ def prepare(output: Path, home: Path, mcp_url: str) -> dict:
     dump('credentials.example.json', {'url': mcp_url, 'token': ''})
     manifest=dict(schema_version=1,status='prepared-only',client_destination=str(client),
         cli_config_destination=str(home/'.config/ashare/hermes-assistant.json'),
-        skill_destinations={
-            'claude':str(home/'.claude/skills/a-share'),
-            'codex':str(home/'.agents/skills/a-share'),
-            'hermes':str(home/'.hermes/skills/a-share'),
-            'pi':str(home/'.agents/skills/a-share'),
-            'agy':str(home/'.gemini/config/skills/a-share')},
+        skill_destinations={host:str(home/relative) for host,relative in DESTINATIONS.items()},
         files=hashes.copy())
     dump('manifest.json',manifest)
     return manifest

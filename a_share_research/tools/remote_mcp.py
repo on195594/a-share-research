@@ -2,6 +2,7 @@
 import json
 import logging
 import sqlite3
+import time
 import tomllib
 from functools import cache
 from pathlib import Path
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
     from a_share_research.tools.registry import Tool
 
 logger = logging.getLogger(__name__)
+# One line per tool call: host routing and recurring argument errors are otherwise unmeasurable.
+call_log = logging.getLogger(__name__ + '.calls')
 _BUSY = '写入或采集名额已满，请稍后用原请求重试'
 
 
@@ -149,13 +152,24 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
             logger.exception('Unexpected MCP tools/list failure')
             raise MCPError(types.INTERNAL_ERROR, '工具目录暂不可用，请稍后重试') from None
 
+    def audit(request: Request, name: str, started: float, code: str, result: types.CallToolResult | None = None,
+              detail: str = '') -> None:
+        call_log.info('mcp_call %s', json.dumps(dict(
+            key_id=request.state.mcp_principal.key_id, tool=name, code=code,
+            ms=round((time.monotonic() - started) * 1000),
+            bytes=len(result.content[0].text.encode()) if result else 0, detail=detail[:200]), ensure_ascii=False))
+
     def called(request: Request, name: str, arguments: dict) -> types.CallToolResult:
         from a_share_research.tools.registry import ToolError, UnknownTool, invoke
 
+        started = time.monotonic()
         try:
             with context(request.state.mcp_principal, name) as ctx:
-                return _result(invoke(ctx, name, arguments))
+                result = _result(invoke(ctx, name, arguments))
+            audit(request, name, started, 'ok', result)
+            return result
         except UnknownTool:
+            audit(request, name, started, 'unknown_tool')
             raise MCPError(types.INVALID_PARAMS, 'name: 工具不存在，请用 tools/list 查询可用名称') from None
         except ControlError as exc:
             code, message = exc.code, _BUSY
@@ -166,7 +180,9 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
         except Exception:
             logger.exception('Unexpected MCP tool failure for %s', name)
             code, message = 'service_failure', '未取得成功回执，请先查询状态，再用原身份和原请求重试'
-        return _result({'error': {'code': code, 'message': message}}, error=True)
+        result = _result({'error': {'code': code, 'message': message}}, error=True)
+        audit(request, name, started, code, result, message)
+        return result
 
     async def call_tool(ctx, params):
         return await run_in_threadpool(called, ctx.request, params.name, params.arguments or {})

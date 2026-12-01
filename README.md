@@ -187,7 +187,7 @@ uv run python -m a_share_research.deploy "$release_code" \
 1. 发布工具先查空闲并冻结政策计划，并用目标镜像和 `.env` 预检必填 Web 配置。已冻结、只待入场的批次只在生产提交到目标提交之间改动 `deploy.ENTRY_PATHS`（初筛、批次、行情、数据层与 `core/`，不含文档）或 Compose/环境配置变化时视为忙碌，取不到生产提交或比对失败时同样视为忙碌；慢槽正在取入场价时批次标记为 `step='entry'`，与其余在途任务一律视为忙碌（中断重启后由 worker 恢复释放）。所有者当次明确授权跳过待入场拦截时可追加 `--allow-frozen-entry`（仅放行 `step` 为空的冻结批次），结果记入 `release-state.json` 的 `frozen_batches_held` 与 `allow_frozen_entry`。
 2. 发布工具停下现有 Web 与 worker，复查空闲后备份 SQLite 和原始证据，给旧镜像打 `rollback-<code>` 标签。停服、复查或备份失败时，工具重启原先运行的容器。
 3. 工具用目标镜像显式执行 `python -m a_share_research.db migrate`，随后启动 `web`、`worker`、`worker-fast`。切换前已撤销的网页主体继续停用。
-4. 工具核对宿主 8620 和 8621 的 `/ready`、两槽运行状态和实际镜像，记录慢槽离线模型预检。模型预检失败时两槽按运行规则降级并定期复探。政策门禁核对当前激活编号、实装身份、参数、有效期及账户范围。两个端口的回执见 `web-ready.json`，模型预检见 `worker-preflight.json`，最终状态及政策差异见 `release-state.json`。全部就绪后轮替备份和镜像，保留最近三份发布备份、相应证据及当前与两级回退镜像，明细见 `manifest.json`。
+4. 工具核对宿主 8620 和 8621 的 `/ready`、两槽运行状态和实际镜像，记录慢槽离线模型预检。模型预检失败时两槽按运行规则降级并定期复探。政策门禁核对当前激活编号、实装身份、参数、有效期及账户范围。两个端口的回执见 `web-ready.json`，模型预检见 `worker-preflight.json`，最终状态及政策差异见 `release-state.json`。全部就绪后轮替备份和镜像，保留最近三份发布备份、相应证据及当前与两级回退镜像，明细见 `manifest.json`。最后比对各宿主已安装的 Skill 副本，与仓库不一致时警告并列出路径，按[宿主客户端手册](ops/clients/README.md)重装。
 
 政策身份变化时，发布工具按常设授权从目标身份、原参数和前驱激活编号生成激活意图，记录主体 `local:deploy`。也可用 `--approval <文件>` 指定当前用户持有的 0600 JSON，四个字段为 `identity`、`expected_id`、`request_id`、`reason`。本机政策操作无须令牌。激活回执丢失时，沿用原 `request_id` 与 `expected_id`。生产政策门禁要求已有可核对的有效激活，仅从未启用政策的纯研究实例可指定 `--policy-not-applicable`。预览目标镜像、前驱、参数与身份差异用以下只读计划，配置变更时同样追加 `--allow-config`。
 
