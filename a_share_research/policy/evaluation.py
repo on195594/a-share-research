@@ -53,9 +53,8 @@ def validate_parameters(parameters: dict) -> None:
     """Validate effective v0 parameters without consulting files, time or defaults."""
     _json(parameters, 'parameters')
     required = {'policy_id', 'source', 'max_position_risk_pct', 'max_portfolio_risk_pct', 'field_sources'}
-    # Transition only: the active version still carries the retired trial cap until it is re-registered.
     optional = risk_policy.DECISION_FIELDS | {
-        'max_trial_principal', 'status', 'account_scope', 'currency', 'effective_from', 'effective_to', 'confirmed_at',
+        'status', 'account_scope', 'currency', 'effective_from', 'effective_to', 'confirmed_at',
         'confirmation_ref', 'drawdown_observation_target_pct', 'off_account_strategy_cash', 'untradable_boards'}
     if not isinstance(parameters, dict) or not required <= parameters.keys() or parameters.keys() - required - optional:
         raise EvaluationError('parameters must contain the effective v0 risk policy fields only')
@@ -77,7 +76,7 @@ def validate_parameters(parameters: dict) -> None:
             risk_policy._limit(parameters[field], field)
     sources_by_field = parameters['field_sources']
     allowed_fields = {'max_position_risk_pct', 'max_portfolio_risk_pct', 'drawdown_observation_target_pct',
-                      'off_account_strategy_cash', 'untradable_boards', 'max_trial_principal'} | risk_policy.DECISION_FIELDS
+                      'off_account_strategy_cash', 'untradable_boards'} | risk_policy.DECISION_FIELDS
     if (not isinstance(sources_by_field, dict) or not {'max_position_risk_pct', 'max_portfolio_risk_pct'} <= sources_by_field.keys()
             or sources_by_field.keys() - allowed_fields
             or any(not isinstance(value, str) or value not in {'compatibility_default', 'cli', 'policy_file', 'not_applied_account_scope_required'}
