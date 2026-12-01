@@ -58,7 +58,9 @@ def _summary(card):
     if card is None:
         return None
     row = monitor_research._row(card['code'], card)
-    return {k: row[k] for k in ('card_status', 'verdict', 'stance_action', 'stance_price', 'stance_valid_until')} | {
+    # Holding and buying share one yardstick: returns rolled to the frozen close, not the cost basis.
+    returns = {k: None if row[k] is None else round(row[k], 4) for k in ('expected_return', 'conservative_return')}
+    return {k: row[k] for k in ('card_status', 'verdict', 'stance_action', 'stance_price', 'stance_valid_until')} | returns | {
         'summary': card['summary'], 'first_risk': next(iter(card['risks']), None),
         'hurdle_price': card['valuation_calc']['v2']['support_below']
         if card['valuation_calc'] is not None and 'v2' in card['valuation_calc'] else None}
@@ -75,8 +77,9 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
         parameters = capital_snapshot.decision_parameters(conn, snapshot)
         history = scans.ScanHistory(conn)
         close_day = snapshot.close_day.isoformat()
+        closes = snapshot.candidate_closes | {code: h.close for code, h in snapshot.holdings.items()}
         history.closes.update({code: dict(last_close=float(close), last_close_date=close_day)
-                               for code, close in snapshot.candidate_closes.items()})
+                               for code, close in closes.items()})
         held_cards = {c: scans.card_or_none(conn, c, history=history) for c in sorted(snapshot.holdings)}
         held = {c: _summary(card) for c, card in held_cards.items()}
         holding_report_ids = [card['report_id'] for card in held_cards.values() if card is not None]

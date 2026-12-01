@@ -265,7 +265,8 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['snapshot']['candidate_closes'] == {'600995': '7', '600996': '12', '600998': '10'}
     assert material['holding_cards']['600991'] == {
         'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'first_risk': '应收款逾期',
-        'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31', 'hurdle_price': None}
+        'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31', 'hurdle_price': None,
+        'expected_return': None, 'conservative_return': None}
     assert material['holding_cards']['600992'] is None
     assert material['candidates'] == [
         dict(code='600995', name='候选600995', card=material['holding_cards']['600991'],
