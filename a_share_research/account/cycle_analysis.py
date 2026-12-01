@@ -56,6 +56,7 @@ def initialize(conn, principal, account_id: str, cycle_id: str, request: Initial
     request = Initialize.model_validate(request)
     data = request.model_dump(mode='json')
     account_id = ledger._account(account_id)
+    checked = evidence.precheck_all(evidence_directory, request.evidence_hashes)
     with db.transaction(conn):
         ledger.authorize(conn, principal)
         hid = mapped_id(conn, account_id, cycle_id)
@@ -70,7 +71,7 @@ def initialize(conn, principal, account_id: str, cycle_id: str, request: Initial
         if request.expected_account_version != version:
             raise ledger.LedgerError(f'账户版本冲突，当前版本 {version}')
         for sha in request.evidence_hashes:
-            evidence.verify(evidence_directory, sha)
+            evidence.verify_checked(evidence_directory, sha, checked)
         snapshot = {table: [] for table in analysis.TABLES}
         legacy_id = subject['legacy_holding_id']
         if legacy_id is not None:
@@ -113,6 +114,7 @@ def update(conn, principal, account_id, cycle_id, request: analysis.Update, evid
     account_id = ledger._account(account_id)
     request = analysis.Update.model_validate(request)
     data = request.model_dump(mode='json')
+    checked = evidence.precheck_all(evidence_directory, request.evidence_hashes)
     with db.transaction(conn):
         ledger.authorize(conn, principal)
         hid = mapped_id(conn, account_id, cycle_id)
@@ -130,7 +132,7 @@ def update(conn, principal, account_id, cycle_id, request: analysis.Update, evid
             raise ledger.LedgerError(f"分析状态版本冲突，当前版本 {latest['version']}")
         snapshot = projected_snapshot(conn, account_id, cycle_id, hid, subject['company_key'])
         for sha in request.evidence_hashes:
-            evidence.verify(evidence_directory, sha)
+            evidence.verify_checked(evidence_directory, sha, checked)
         analysis.apply_changes(conn, subject, snapshot, request.changes)
         return analysis.insert_revision(conn, subject, latest['version']+1, latest['id'], 'assistant', principal,
                                 data, request.evidence_hashes, snapshot, account_id=account_id, cycle_id=cycle_id)

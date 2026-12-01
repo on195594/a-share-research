@@ -38,6 +38,8 @@
 2. 用 `account_state` 读取版本、现金、股数和容差。有完整原件时用 `account_submit` 提交预期版本、事件、证据哈希和期末券商快照。更正时用 `account_events` 查原事件编号，提交作废与替代事件。已并入现金的活期产品自动申赎不另记；实际派发的收益用无证券代码的 `cash_income`，增加现金和净值，不计外部入金，也不关联持仓周期。仅有不完整截图时用 `account_observe` 保存资产观察。
 3. 读取 `data.status`。只有 `posted` 表示成功入账；`missing_material`、`conflict` 或 `service_failure` 保留原交易投影。通过 `account_receipt` 按回执编号核查。成功批次的相同输入返回原回执。Web 表单写入也记录实际授权的 `key_id`。
 
+入账、期初、资产观察和周期分析写入前，`precheck_all` 在事务外逐个校验去重后的凭证哈希，从读取原件的同一文件描述符记录设备、inode、大小、修改时间、状态变更时间和模式。预检错误保留到原有校验位置。写事务内 `verify_checked` 逐级安全打开凭证目录，禁止跟随符号链接，复核文件类型、属主、权限、大小及上述六项身份。身份一致时免读原件，身份变化且仍合规时重新计算 SHA-256。批次先鉴权、确认已开账并查找原成功回执，再核对材料。凭证缺失或损坏时保存 `missing_material` 回执，材料齐全才检查版本。
+
 观察和快照只有在原件给出估值时点时才填 `portfolio_value_as_of`（完整、带时区的时间）。观察须有总资产，`observed_at` 不早于估值时点。快照的估值时点不得早于期初或本次有效事件，不得在未来。
 
 `account_nav` 按绑定账本逐日计算单位净值，无需选择估值或声明资金流水。每个交易日收盘的总资产为账本持仓乘以 TuShare 不复权收盘价再加账本现金；分红与送转记在交易日当天的，即使晚于 15:00 也计入当日收盘。单日收益按修正 Dietz：转入转出计入上一收盘之后、本收盘及之前（15:00:00 及之前算当日，之后算下一交易日），并按发生时刻之后剩余的交易时段占比（09:30–11:30、13:00–15:00，开盘前为 1、收盘为 0）计入收益分母，同一时刻的流水按入账顺序重放。账户清零期间净值保持不变。基准为服务端采集的 H00906.CSI 全收益。返回逐日 `days`，以及开户以来（首日零资产时为“首个正资产收盘以来”）、近1月、今年以来的 `periods`；传 `start`/`end`（`YYYY-MM-DD`）另加“指定区间”，取各自当日或之前最近的收盘，起点早于开户时截到开户日（结果的 `start` 为实际起点，起点相同的标准窗口只列一次），终点早于开户或起点晚于终点时报错。持仓某日没有收盘价时，按 TuShare `suspend_d` 区分：全天停牌沿用前收盘，否则视为未发布，序列截至此前一个交易日并在 `gaps` 说明。收益率为小数，超额为百分点。
@@ -50,6 +52,8 @@
 
 - `account_cycle_analysis_initialize` 接收 `cycle_id` 及 `initialize` 对象。对象内提供 `expected_account_version` 与 `evidence_hashes`，期初导入的旧周期还须提供当前的 `legacy_revision_id`。新周期从空论点、待查状态开始。
 - `account_cycle_analysis_current`、`account_cycle_analysis_history` 按账户和周期读取最新分析及分页历史。`account_cycle_analysis_update` 以分析版本 `expected_version`、证据、原因和 `changes` 追加论点、L3、预警或 Tier 变更。论点重写须覆盖原活动条件，并与条件状态更新分批提交。已关闭或失效的周期保留历史。
+
+采集子进程的 `read_only_db_session()` 以 `mode=ro` 打开主库，按需调用 `account_store.install()` 生成连接内的持仓与事件临时表，启用周期分析时再加载 `analysis_projection.py`。全程以只读连接执行，不持有主库写锁（实测耗时见[实施计划](../../docs/implementation-plan.md#架构减负与调度解耦)）。
 
 开发副本中，`account.position_store.initialize` 与 `policy.v0.account_store.initialize` 分别在首笔金融事件前绑定成本期初与 v0 政策期初。用 `POLICY_V0_ACCOUNT_SHADOW=账户编号` 在只读连接内读取 v0 形状的持仓、事件投影，可联用 `POLICY_V0_ANALYSIS_SHADOW=1` 读取周期分析。`a_share_research.tools.lifecycle.read(conn, principal, holding_id)` 是本机历史诊断函数，按原始日期和事件编号重放，返回成本、盈亏差异或资料缺口。
 

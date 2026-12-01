@@ -137,9 +137,10 @@ def initialize(conn: sqlite3.Connection, principal: api_keys.Principal, account_
     if opened_at.tzinfo is None:
         opened_at = opened_at.replace(tzinfo=db.SHANGHAI)
     stamp = opened_at.astimezone(db.SHANGHAI).isoformat()
+    checked = evidence.precheck_all(evidence_directory, [evidence_hash])
     with db.transaction(conn):
         authorize(conn, principal)
-        evidence.verify(evidence_directory, evidence_hash)
+        evidence.verify_checked(evidence_directory, evidence_hash, checked)
         text = gate.canonical(opening.model_dump(mode='json'))
         row = conn.execute('SELECT * FROM account_books WHERE account_id=?', (account_id,)).fetchone()
         if row:
@@ -238,6 +239,7 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
     account_id = _account(account_id)
     batch = Batch.model_validate(batch)
     request_hash = gate.digest(batch.model_dump(mode='json'))
+    checked = evidence.precheck_all(evidence_directory, batch.evidence_hashes)
     with db.transaction(conn):
         authorize(conn, principal)
         book = conn.execute('SELECT * FROM account_books WHERE account_id=?', (account_id,)).fetchone()
@@ -259,7 +261,7 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
             missing.append({'field': 'evidence_hashes', 'expected': '已存储的成交及快照材料'})
         for sha in batch.evidence_hashes:
             try:
-                evidence.verify(evidence_directory, sha)
+                evidence.verify_checked(evidence_directory, sha, checked)
             except evidence.EvidenceError as exc:
                 missing.append({'field': 'evidence_hashes', 'actual': sha, 'expected': str(exc)})
         if missing:
@@ -374,9 +376,10 @@ def observe(conn, principal, account_id: str, observation: Observation, evidence
         raise LedgerError('资产观察至少提供一项金额', 422)
     data = observation.model_dump(mode='json')
     request_hash = gate.digest({'observation': data, 'evidence_hash': evidence_hash})
+    checked = evidence.precheck_all(evidence_directory, [evidence_hash])
     with db.transaction(conn):
         authorize(conn, principal)
-        evidence.verify(evidence_directory, evidence_hash)
+        evidence.verify_checked(evidence_directory, evidence_hash, checked)
         now=datetime.now(db.SHANGHAI)
         if observation.portfolio_value_as_of is not None and observation.portfolio_value_as_of>now:
             raise LedgerError('资产估值时点不能晚于当前时间',422)

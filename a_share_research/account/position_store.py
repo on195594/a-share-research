@@ -27,10 +27,11 @@ def initialize(conn, principal, account_id: str, seeds: list[positions.PositionS
     if not evidence_hashes:
         raise ledger.LedgerError('成本期初须有明确证据', 422)
     basis = [s.model_dump(mode='json') for s in seeds]
+    checked = evidence.precheck_all(evidence_directory, evidence_hashes)
     with db.transaction(conn):
         ledger.authorize(conn, principal)
         for sha in evidence_hashes:
-            evidence.verify(evidence_directory, sha)
+            evidence.verify_checked(evidence_directory, sha, checked)
         old = conn.execute('SELECT * FROM account_position_books WHERE account_id=?',(account_id,)).fetchone()
         if old:
             if json.loads(old['basis']) != basis or json.loads(old['evidence_hashes']) != evidence_hashes:

@@ -90,3 +90,85 @@ def test_failed_install_removes_temporary_file(tmp_path, monkeypatch):
     with pytest.raises(evidence.EvidenceError):
         evidence.store(directory, b'input')
     assert not list(directory.iterdir())
+
+
+def test_precheck_all_hashes_once_and_defers_each_error(tmp_path, monkeypatch):
+    directory = tmp_path / 'evidence'
+    good = evidence.store(directory, b'original' * (256 * 1024))
+    corrupt = evidence.store(directory, b'second')
+    (directory / corrupt).write_bytes(b'broken')
+    missing = '0' * 64
+    calls = []
+    hash_file = evidence._hash_file
+
+    def track_hash(fd, sha, content=None):
+        calls.append(sha)
+        return hash_file(fd, sha, content)
+
+    monkeypatch.setattr(evidence, '_hash_file', track_hash)
+    checked = evidence.precheck_all(directory, iter([missing, corrupt, good, good, missing]))
+    assert isinstance(checked[good], evidence.FileIdentity)
+    assert evidence.verify_checked(directory, good, checked) is True
+    for sha, reason in [(missing, '缺失'), (corrupt, '哈希不符')]:
+        with pytest.raises(evidence.EvidenceError, match=reason) as error:
+            evidence.verify_checked(directory, sha, checked)
+        assert error.value is checked[sha]
+    assert calls == [missing, corrupt, good]
+    for cache in (None, {}):
+        assert evidence.verify_checked(directory, good, cache) is True
+    assert calls[-2:] == [good, good]
+
+
+def test_precheck_binds_identity_to_open_file_during_replacement(tmp_path, monkeypatch):
+    directory = tmp_path / 'evidence'
+    sha = evidence.store(directory, b'original')
+    target = directory / sha
+    original = target.stat()
+    other = directory / evidence.store(directory, b'tampered')
+    fdopen = os.fdopen
+
+    def replace_after_open(fd, mode):
+        other.replace(target)
+        return fdopen(fd, mode)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'fdopen', replace_after_open)
+        identity = evidence.precheck(directory, sha)
+    assert identity.st_ino == original.st_ino
+    with pytest.raises(evidence.EvidenceError, match='哈希不符'):
+        evidence.verify_checked(directory, sha, {sha: identity})
+
+
+def test_checked_rehashes_changed_files_and_rejects_unsafe_metadata(tmp_path):
+    directory = tmp_path / 'evidence'
+    content = b'original'
+    sha = evidence.store(directory, content)
+    target = directory / sha
+    checked = evidence.precheck_all(directory, [sha])
+    replacement = tmp_path / 'replacement'
+    replacement.write_bytes(content)
+    replacement.chmod(0o600)
+    replacement.replace(target)
+    assert evidence.verify_checked(directory, sha, checked) is True
+
+    checked = evidence.precheck_all(directory, [sha])
+    import time
+    time.sleep(0.01)
+    target.write_bytes(b'tampered')
+    os.utime(target, ns=(0, checked[sha].st_mtime_ns))
+    assert target.stat().st_mtime_ns == checked[sha].st_mtime_ns
+    with pytest.raises(evidence.EvidenceError, match='哈希不符'):
+        evidence.verify_checked(directory, sha, checked)
+
+    target.write_bytes(content)
+    target.chmod(0o644)
+    with pytest.raises(evidence.EvidenceError, match='权限'):
+        evidence.verify_checked(directory, sha, checked)
+    target.chmod(0o600)
+    target.rename(replacement)
+    target.symlink_to(replacement)
+    with pytest.raises(evidence.EvidenceError, match='文件类型'):
+        evidence.verify_checked(directory, sha, checked)
+    target.unlink()
+    with pytest.raises(evidence.EvidenceError, match='缺失'):
+        evidence.verify_checked(directory, sha, checked)

@@ -4,7 +4,11 @@ from __future__ import annotations
 import hashlib
 import ntpath
 import os
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 import re
 import secrets
@@ -18,6 +22,21 @@ _SHA = re.compile(r'[0-9a-f]{64}')
 
 class EvidenceError(ValueError):
     """Missing, unsafe or corrupted account evidence."""
+
+
+@dataclass(frozen=True, slots=True)
+class FileIdentity:
+    st_dev: int
+    st_ino: int
+    st_size: int
+    st_mtime_ns: int
+    st_ctime_ns: int
+    st_mode: int
+
+    @classmethod
+    def from_stat(cls, metadata: os.stat_result) -> FileIdentity:
+        return cls(metadata.st_dev, metadata.st_ino, metadata.st_size,
+                   metadata.st_mtime_ns, metadata.st_ctime_ns, metadata.st_mode)
 
 
 def _directory(directory: Path, *, create: bool = False) -> int:
@@ -63,32 +82,85 @@ def _check_file(metadata: os.stat_result) -> None:
         raise EvidenceError('凭证文件类型、权限或大小不合规')
 
 
-def _read(fd: int, sha: str) -> bytes:
+def _hash_file(fd: int, sha: str, content: BytesIO | None = None) -> FileIdentity:
     handle = os.open(sha, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     with os.fdopen(handle, 'rb') as stream:
-        _check_file(os.fstat(stream.fileno()))
-        content = stream.read(MAX_BYTES + 1)
-    if len(content) > MAX_BYTES or hashlib.sha256(content).hexdigest() != sha:
+        metadata = os.fstat(stream.fileno())
+        _check_file(metadata)
+        digest = hashlib.sha256()
+        size = 0
+        while chunk := stream.read(min(1024 * 1024, MAX_BYTES + 1 - size)):
+            size += len(chunk)
+            if size > MAX_BYTES:
+                raise EvidenceError('凭证内容与哈希不符')
+            digest.update(chunk)
+            if content is not None:
+                content.write(chunk)
+    if digest.hexdigest() != sha:
         raise EvidenceError('凭证内容与哈希不符')
-    return content
+    return FileIdentity.from_stat(metadata)
 
 
-def read(directory: Path, sha: str) -> bytes:
-    """Read verified evidence; missing files and unsafe paths fail closed."""
-    sha = _name(sha)
+def _read(fd: int, sha: str) -> bytes:
+    with BytesIO() as content:
+        _hash_file(fd, sha, content)
+        return content.getvalue()
+
+
+@contextmanager
+def _read_directory(directory: Path) -> Iterator[int]:
     try:
         fd = _directory(directory)
         try:
-            return _read(fd, sha)
+            yield fd
         finally:
             os.close(fd)
     except OSError as exc:
         raise EvidenceError('凭证缺失或路径不可安全访问') from exc
 
 
+def read(directory: Path, sha: str) -> bytes:
+    """Read verified evidence; missing files and unsafe paths fail closed."""
+    sha = _name(sha)
+    with _read_directory(directory) as fd:
+        return _read(fd, sha)
+
+
 def verify(directory: Path, sha: str) -> bool:
     read(directory, sha)
     return True
+
+
+def precheck(directory: Path, sha256: str) -> FileIdentity:
+    sha = _name(sha256)
+    with _read_directory(directory) as fd:
+        return _hash_file(fd, sha)
+
+
+def precheck_all(directory: Path, sha256s: Iterable[str]) -> dict[str, FileIdentity | EvidenceError]:
+    checked = {}
+    for sha in dict.fromkeys(sha256s):
+        try:
+            checked[sha] = precheck(directory, sha)
+        except EvidenceError as exc:
+            checked[sha] = exc
+    return checked
+
+
+def verify_checked(directory: Path, sha256: str,
+                   checked: Mapping[str, FileIdentity | EvidenceError] | None = None) -> bool:
+    if checked is None or sha256 not in checked:
+        return verify(directory, sha256)
+    identity = checked[sha256]
+    if isinstance(identity, EvidenceError):
+        raise identity
+    sha = _name(sha256)
+    with _read_directory(directory) as fd:
+        metadata = os.stat(sha, dir_fd=fd, follow_symlinks=False)
+        _check_file(metadata)
+    if FileIdentity.from_stat(metadata) == identity:
+        return True
+    return verify(directory, sha)
 
 
 def create_upload_table(conn) -> None:
@@ -124,17 +196,11 @@ def recent_uploads(conn: sqlite3.Connection, directory: Path, limit: int) -> lis
     if not rows:
         return []
     items = []
-    try:
-        fd = _directory(directory)
-        try:
-            for row in rows:
-                metadata = os.stat(_name(row['sha256']), dir_fd=fd, follow_symlinks=False)
-                _check_file(metadata)
-                items.append(dict(row) | {'size_bytes': metadata.st_size})
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        raise EvidenceError('凭证缺失或路径不可安全访问') from exc
+    with _read_directory(directory) as fd:
+        for row in rows:
+            metadata = os.stat(_name(row['sha256']), dir_fd=fd, follow_symlinks=False)
+            _check_file(metadata)
+            items.append(dict(row) | {'size_bytes': metadata.st_size})
     return items
 
 
@@ -149,7 +215,7 @@ def store(directory: Path, content: bytes) -> str:
         created = False
         try:
             try:
-                _read(fd, sha)
+                _hash_file(fd, sha)
                 return sha
             except FileNotFoundError:
                 pass
@@ -163,7 +229,7 @@ def store(directory: Path, content: bytes) -> str:
             try:
                 os.link(temporary, sha, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
             except FileExistsError:
-                _read(fd, sha)
+                _hash_file(fd, sha)
             os.fsync(fd)
             return sha
         finally:

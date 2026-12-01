@@ -35,10 +35,11 @@ def initialize(conn, principal, account_id, evidence_directory: Path, evidence_h
     account_id = ledger._account(account_id)
     if not evidence_hashes:
         raise ledger.LedgerError('政策期初须有证据',422)
+    checked = evidence.precheck_all(evidence_directory,evidence_hashes)
     with db.transaction(conn):
         ledger.authorize(conn,principal)
         for sha in evidence_hashes:
-            evidence.verify(evidence_directory,sha)
+            evidence.verify_checked(evidence_directory,sha,checked)
         cost = _rows(conn,'SELECT * FROM account_position_books WHERE account_id=?',(account_id,))
         if not cost:
             raise ledger.LedgerError('须先建立成本期初',404)
