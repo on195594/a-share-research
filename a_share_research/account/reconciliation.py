@@ -70,10 +70,22 @@ class Snapshot(Opening):
         return values
 
 
+# Statutory ceilings on one trade's charges: commission at most 3‰ with the customary 5 yuan minimum, transfer and
+# exchange fees within 0.1‰, and stamp duty on sells only (0.5‰ from 2023-08-28, 1‰ before).
+COMMISSION_CAP, MINIMUM_COMMISSION, VENUE_FEES = Decimal('0.003'), Decimal(5), Decimal('0.0001')
+STAMP_DUTY_CUT = datetime(2023, 8, 28, tzinfo=ZoneInfo('Asia/Shanghai'))
+
+
+def charge_ceiling(kind: str, amount: Decimal, occurred_at: datetime) -> Decimal:
+    stamp = 0 if kind == 'buy' else Decimal('0.0005') if occurred_at >= STAMP_DUTY_CUT else Decimal('0.001')
+    return max(MINIMUM_COMMISSION, amount * COMMISSION_CAP) + amount * (VENUE_FEES + stamp) + Decimal('0.01')
+
+
 class Event(Value):
     """一条账本事件，字段按 kind 组合：
-    buy/sell 填 code、正 shares 与 price，佣金填 fees、印花税填 tax，不填 cash（现金变动由程序按股数×价格及费税计算）；
-    dividend 填 code 与到账 cash；adjustment 填 code 与非零 shares（送转）；
+    buy/sell 填 code、正 shares 与 price，佣金与过户费填 fees、卖出印花税填 tax，省略 cash（现金变动由程序按股数×价格及费税计算）；
+    fees+tax 不超过成交额的法定上限（佣金≤3‰且最低5元、过户与经手费≤0.1‰、卖出印花税）；
+    dividend 填 code 与税后到账 cash；adjustment 填 code 与非零 shares（送转）；
     deposit/withdrawal/fee/cash_income 只填正 cash、不带 code，fee 只记不属于某笔成交的扣款。"""
 
     kind: Literal['buy', 'sell', 'dividend', 'adjustment', 'deposit', 'withdrawal', 'fee', 'cash_income']
@@ -114,12 +126,21 @@ class Event(Value):
             raise ValueError('buy/sell/dividend/adjustment 须填 code；deposit/withdrawal/fee/cash_income 不能填 code，成交佣金与税费填在对应买卖事件的 fees/tax')
         if self.kind in ('buy', 'sell'):
             if self.shares <= 0 or self.price <= 0 or self.cash:
-                raise ValueError('买卖须有正股数和价格；成交金额由程序计算，cash 留空，佣金填 fees、印花税填 tax')
+                raise ValueError('买卖须有正股数和价格；成交金额由程序计算，省略 cash，佣金与过户费填 fees、卖出印花税填 tax')
+            if self.kind == 'buy' and self.tax:
+                raise ValueError('买入不征印花税，tax 须省略；过户费等其他扣费填 fees')
+            ceiling = charge_ceiling(self.kind, self.shares * self.price, self.occurred_at)
+            if self.fees + self.tax > ceiling:
+                raise ValueError(f'fees+tax 超过该笔成交的法定费用上限 {ceiling:.2f} 元；超出部分多为漏记的出入金、分红或利息，'
+                                 '按对应现金事件单独入账，无法确定时向用户核实')
         elif self.kind == 'adjustment':
             if not self.shares or self.price or self.cash or self.fees or self.tax:
                 raise ValueError('送转调整仅允许非零股数变动')
+        elif self.kind == 'dividend':
+            if self.shares or self.price or self.fees or self.tax or self.cash <= 0:
+                raise ValueError('dividend 只填 code 与税后到账 cash；红利税已从到账金额扣除，省略 shares/price/fees/tax')
         elif self.shares or self.price or self.fees or self.tax or self.cash <= 0:
-            raise ValueError('现金事件仅允许明确正金额')
+            raise ValueError(f'{self.kind} 只填正 cash，省略 shares/price/fees/tax')
         if self.kind not in ('buy', 'sell') and (self.report_id is not None or self.purpose != 'investment'):
             raise ValueError('只有成交可填写研究依据和动作类型')
         return self

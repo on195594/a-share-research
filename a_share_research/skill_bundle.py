@@ -9,6 +9,8 @@ SKILL_DIR = Path(__file__).resolve().parents[1] / "skill" / "a-share"
 DESTINATIONS = {
     "claude": ".claude/skills/a-share", "codex": ".agents/skills/a-share", "hermes": ".hermes/skills/a-share",
     "pi": ".agents/skills/a-share", "agy": ".gemini/config/skills/a-share"}
+# Further copies a host loads that the client manifest does not install; the AGY CLI keeps its own.
+SYNCED_COPIES = (".gemini/antigravity-cli/skills/a-share",)
 
 
 def version() -> str:
@@ -27,5 +29,5 @@ def archive() -> bytes:
 def stale_copies(home: Path) -> list[Path]:
     """Installed copies that differ from this checkout; hosts without a copy are not reported."""
     current = (SKILL_DIR / "SKILL.md").read_bytes()
-    copies = (home / relative / "SKILL.md" for relative in sorted(set(DESTINATIONS.values())))
+    copies = (home / relative / "SKILL.md" for relative in sorted(set(DESTINATIONS.values()) | set(SYNCED_COPIES)))
     return [path for path in copies if path.is_file() and path.read_bytes() != current]

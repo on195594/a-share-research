@@ -556,7 +556,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     deploy(args.code, args.evidence, allow_config=args.allow_config, allow_frozen_entry=args.allow_frozen_entry,
            approval_path=args.approval, policy_not_applicable=args.policy_not_applicable, plan_policy=args.plan_policy)
-    if stale := skill_bundle.stale_copies(Path.home()):
+    if not args.plan_policy and (stale := skill_bundle.stale_copies(Path.home())):
         log.warning('宿主 Skill 副本与本次发布的 %s 不一致，按 ops/clients/README.md 重装：%s',
                     skill_bundle.version(), '、'.join(map(str, stale)))
 

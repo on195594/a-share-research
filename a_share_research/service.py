@@ -30,7 +30,8 @@ class ResearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     code: str = Field(pattern=stock_codes.KEY_PATTERN)
     request_id: str = Field(min_length=1, max_length=128)
-    question: str = Field(default="", max_length=4000)
+    question: str = Field(default="", max_length=4000,
+                          description="公开研究问题，不写股数、成本等账户信息；需结合持仓时设 holdings_context=true，由服务冻结持仓快照")
     parent_report_id: int | None = Field(default=None, gt=0)
     holdings_context: bool = False
 
@@ -39,7 +40,7 @@ class FeedbackRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     request_id: str = Field(min_length=1, max_length=128)
     location: str = Field(min_length=1, max_length=80)
-    text: str = Field(min_length=1, max_length=4000)
+    text: str = Field(min_length=1, max_length=4000, description="纠错内容与公开证据，不写股数、成本等账户信息")
 
 
 def requester(conn: sqlite3.Connection, principal: api_keys.Principal) -> str:

@@ -89,7 +89,10 @@ def test_stale_copies_reports_only_installed_copies_that_differ_from_the_checkou
     from a_share_research import skill_bundle
 
     current=(skill_bundle.SKILL_DIR/'SKILL.md').read_bytes()
-    for relative,content in [('.claude/skills/a-share',current),('.agents/skills/a-share',current+b'\nStale variant.\n')]:
+    stale=current+b'\nStale variant.\n'
+    for relative,content in [('.claude/skills/a-share',current),('.agents/skills/a-share',stale),
+                             ('.gemini/antigravity-cli/skills/a-share',stale)]:
         (tmp_path/relative).mkdir(parents=True)
         (tmp_path/relative/'SKILL.md').write_bytes(content)
-    assert skill_bundle.stale_copies(tmp_path)==[tmp_path/'.agents/skills/a-share/SKILL.md']
+    assert skill_bundle.stale_copies(tmp_path)==[tmp_path/'.agents/skills/a-share/SKILL.md',
+                                                 tmp_path/'.gemini/antigravity-cli/skills/a-share/SKILL.md']

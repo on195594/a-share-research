@@ -37,13 +37,13 @@ def test_seed_keeps_explicit_cost_and_does_not_invent_historical_cashflows():
 
 def test_seeded_partial_sale_buy_dividend_split_preserves_economic_cost():
     result = replay([seed()],[('sell',event('sell',shares=20,price='12',fees='1',tax='1')),
-        ('buy',event('buy',shares=20,price='20',fees='10',tax='2')),
+        ('buy',event('buy',shares=20,price='20',fees='5')),
         ('dividend',event('dividend',cash='30')),('split',event('adjustment',shares=100))],{})
     cycle = result['cycles'][0]
     assert result['positions'] == {'600001':200}
-    assert cycle['cost_price'] == '6.06'
+    assert cycle['cost_price'] == '6.025'
     assert cycle['realized_pnl_since_opening'] == '38'
-    assert cycle['invested_since_opening'] == '412'
+    assert cycle['invested_since_opening'] == '405'
     assert cycle['sale_cash_since_opening'] == '238'
     assert cycle['dividends_since_opening'] == '30'
     assert result['events'][0]['realized_pnl'] == '38'

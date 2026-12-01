@@ -32,7 +32,7 @@ description: 通过统一 A 股服务读取研究报告与论点卡、处理账�
 
 **账户凭证、入账与净值**
 - 带 `account_id` 的工具默认操作唯一绑定账本，可省略该字段；显式指定时须与绑定一致。
-- 先用 `account_evidence` 上传原图或交割单（可附文件名和标签），再用 `account_evidence_recent` 取 SHA-256。凭证能确定成交时，展示一次拟入账事件与期末券商快照，用户确认后调用 `account_submit` 并按回执报告结果。券商未单列的佣金和税费，按费率算出或以对账现金差额填入对应成交的 `fees`/`tax` 并注明来源，无需为此向用户追要材料。仅有资产汇总截图时，核对时点后用 `account_observe` 记录观察。成交本身缺材料或冲突时列出缺项，不补造成交。
+- 先用 `account_evidence` 上传原图或交割单（可附文件名和标签），再用 `account_evidence_recent` 取 SHA-256。凭证能确定成交时，展示一次拟入账事件与期末券商快照，用户确认后调用 `account_submit` 并按回执报告结果。券商未单列的佣金和税费，以对账现金差额填入对应成交的 `fees`（卖出印花税按成交额 0.5‰ 填 `tax`），在拟入账事件中注明为推算，无需为此向用户追要材料；超出法定费用上限的差额会被拒绝，按报错核实漏记的现金事件。仅有资产汇总截图时，核对时点后用 `account_observe` 记录观察。成交本身缺材料或冲突时列出缺项，不补造成交。
 - 账户收益与基准对比调用 `account_nav`，由账本和收盘价自动计算，开户以来、近1月、今年以来直接读 `periods`；任意区间传 `start`/`end`。有 `gaps` 时说明净值截至日。Web 页面为 `/account/nav`。
 - 周期分析用 `account_cycle_analysis_current/history` 读取，确认后按版本号与证据用 `account_cycle_analysis_initialize/update` 追加。
 
