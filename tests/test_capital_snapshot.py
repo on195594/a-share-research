@@ -19,7 +19,7 @@ from support.policy import scoped_parameters
 
 AS_OF = datetime.fromisoformat('2026-12-01T17:00:00+08:00')
 DAYS = [date.fromisoformat(d) for d in ('2026-11-26', '2026-11-27', '2026-11-30', '2026-12-01')]
-PARAMETERS = scoped_parameters(max_trial_principal=20000, drawdown_halt_amount=15000, slippage_bps=10)
+PARAMETERS = scoped_parameters(drawdown_halt_amount=15000, slippage_bps=10)
 
 
 @pytest.fixture
@@ -106,8 +106,6 @@ def test_frozen_capital_and_ruling_inputs(account):
     assert frozen.holdings['600992'].suspended and not frozen.holdings['600994'].suspended
     assert frozen.candidate_closes == {'600995': 7}
     assert (frozen.holdings['600994'].framework, frozen.holdings['600994'].stop_loss_20) == ('A通用', Decimal('4.8'))
-    # The legacy addition retained 2/3 of its cost at the sale; the subsequent buy retains its full cost.
-    assert frozen.trial_principal == Decimal('3113.33')
     # The peak was 21,287 before the 2,000 transfer. External cash cannot change the yuan drawdown.
     assert frozen.pool_high_water == 23287
     assert frozen.pool_drawdown == 1362
@@ -121,11 +119,11 @@ def test_frozen_capital_and_ruling_inputs(account):
     assert policy == PARAMETERS
     ruling = adjudicate(frozen.holdings, {c: h.close for c, h in frozen.holdings.items()},
                         [Leg('buy', '600992', 100)], cash=frozen.cash,
-                        total_assets=frozen.total_assets, risk_policy=policy, trial_principal=frozen.trial_principal,
+                        total_assets=frozen.total_assets, risk_policy=policy,
                         pool_drawdown=frozen.pool_drawdown)
     assert ruling['legs'][0]['reason_code'] == 'suspended'
     assert ruling['total_assets_after'] == 21925
-    with pytest.raises(registry.PolicyError, match='drawdown_halt_amount.*max_trial_principal.*slippage_bps'):
+    with pytest.raises(registry.PolicyError, match='drawdown_halt_amount.*slippage_bps'):
         capital_snapshot.decision_parameters(conn, capital_snapshot.freeze(conn))
 
 
@@ -263,7 +261,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     snapshot, _, material = capital_material.prepare(conn)
     assert material['close_day'] == '2026-12-01' and material['snapshot']['as_of'].startswith('2026-12-02')
     assert set(material['snapshot']) == {
-        'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'trial_principal', 'pool_high_water', 'pool_drawdown'}
+        'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'pool_high_water', 'pool_drawdown'}
     assert material['snapshot']['candidate_closes'] == {'600995': '7', '600996': '12', '600998': '10'}
     assert material['holding_cards']['600991'] == {
         'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'first_risk': '应收款逾期',

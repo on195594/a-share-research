@@ -56,19 +56,16 @@ def _reduction(code: str, holding: Holding, close: Decimal, risk_per_share: Deci
 
 def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: list[Leg], *,
                cash: Decimal, total_assets: Decimal, risk_policy: dict,
-               trial_principal: Decimal, pool_drawdown: Decimal) -> dict:
+               pool_drawdown: Decimal) -> dict:
     """Apply sales then buys, retaining proposal order within each side and the original leg index.
 
     Callers must supply closes for every holding, using the last valid close and sellable_shares=0 for suspended holdings.
     Mark at the frozen closes. The supplied total assets lose only fees and slippage on accepted
     legs. Existing shares retain their frozen stops. Added shares use the framework's second stop
     from the assumed fill, as in position_size.
-    Each proposed stock purchase commits its cash outlay to active trials. Sales free cash, but
-    an aggregate outstanding principal contains no cost basis attributable to a particular sale.
     """
     single_fraction = Decimal(str(risk_policy["max_position_risk_pct"])) / 100
     portfolio_fraction = Decimal(str(risk_policy["max_portfolio_risk_pct"])) / 100
-    trial_limit = Decimal(str(risk_policy["max_trial_principal"]))
     drawdown_limit = Decimal(str(risk_policy["drawdown_halt_amount"]))
     slippage = Decimal(str(risk_policy["slippage_bps"]))
     sellable = {code: h.sellable_shares for code, h in holdings.items()}
@@ -81,7 +78,7 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
                   for code, risk in risks.items() if risk > total_assets * single_fraction}
 
     def apply(leg: Leg) -> tuple[int, str | None, str]:
-        nonlocal cash, total_assets, trial_principal
+        nonlocal cash, total_assets
         code = leg.code
         if not risk_budget.valid_shares(leg.shares):
             return 0, "invalid_shares", f"{code} 股数须为正整数，请按 100 股整手提交。"
@@ -113,9 +110,6 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
             framework = frameworks.get(code, leg.framework)
             if framework not in domain.FRAMEWORK_ALIASES:
                 return 0, "missing_framework", f"{code} 新开仓须指定 A/B/C/D/E/F 框架，以计算第二档参考止损线。"
-            if trial_principal - delta > trial_limit:
-                return 0, "trial_principal_limit", (f"试错在途 {trial_principal:.2f} 元，本腿需 {-delta:.2f} 元，"
-                                                    f"合计超过 {trial_limit:g} 元，请减少买入本金。")
             stop = lifecycle_projection.current_stops(domain.FRAMEWORK_ALIASES[framework], fill)["stop_loss_20"]
             added_risk = shares * commands_holdings.stop_risk_per_share(closes[code], Decimal(str(stop)))
             projected = risks | {code: risks.get(code, 0) + added_risk}
@@ -131,7 +125,6 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
                                                     f"上限 {portfolio_limit:.2f} 元，请先减仓或减少买量。")
             risks[code] = projected[code]
             frameworks[code] = framework
-            trial_principal -= delta
         cash += delta
         total_assets = assets_after
         if shares != leg.shares:
@@ -149,7 +142,6 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
                             position_stop_risk_pct=float(risks.get(leg.code, 0) * 100 / total_assets),
                             total_stop_risk_pct=float(sum(risks.values()) * 100 / total_assets)))
     return dict(legs=results, reductions=reductions, cash_after=float(cash), total_assets_after=float(total_assets),
-                trial_principal_after=float(trial_principal),
                 total_stop_risk_pct=float(sum(risks.values()) * 100 / total_assets))
 
 

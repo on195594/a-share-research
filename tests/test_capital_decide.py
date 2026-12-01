@@ -43,7 +43,7 @@ def account(tmp_path, bind_account, monkeypatch):
         position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
         account_store.initialize(conn, assistant, 'fictional-asset-book', directory, [sha])
         bind_account(conn, 'fictional-asset-book')
-        params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18, max_trial_principal=20000,
+        params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
                                    drawdown_halt_amount=15000, slippage_bps=10)
         manifest = registry.register(conn, params)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')

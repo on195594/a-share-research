@@ -13,7 +13,7 @@ def rule(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scenario.Leg
     closes = {code: holding.close for code, holding in snapshot.holdings.items()} | snapshot.candidate_closes
     return portfolio_scenario.adjudicate(
         snapshot.holdings, closes, legs, cash=snapshot.cash, total_assets=snapshot.total_assets,
-        risk_policy=parameters, trial_principal=snapshot.trial_principal, pool_drawdown=snapshot.pool_drawdown)
+        risk_policy=parameters, pool_drawdown=snapshot.pool_drawdown)
 
 
 def _mechanical(conn) -> tuple[list[int], dict[str, dict]]:
@@ -107,7 +107,7 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
                            evidence_refs=snapshot.evidence_refs | dict(report_ids=holding_report_ids,
                                candidate_report_ids=report_ids, screening_batch_ids=batch_ids))
         public = capital_recommendations._SNAPSHOT.dump_python(snapshot, mode='json', include={
-            'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'trial_principal',
+            'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes',
             'pool_high_water', 'pool_drawdown'})
         limits = {'max_position_risk_pct', 'max_portfolio_risk_pct', 'untradable_boards'} | risk_policy.DECISION_FIELDS
         material = dict(close_day=close_day, snapshot=public, limits={k: parameters[k] for k in limits & parameters.keys()},

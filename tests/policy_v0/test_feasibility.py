@@ -30,7 +30,7 @@ def frozen(tmp_path):
         schema_version=1, policy_id="fixture-policy", account_scope="fixture-account", currency="CNY",
         effective_from="2026-01-01T00:00:00+08:00", confirmed_at="2026-01-01T00:00:00+08:00",
         confirmation_ref="fixture", max_position_risk_pct=6, max_portfolio_risk_pct=18,
-        max_trial_principal=20000, drawdown_halt_amount=15000, slippage_bps=10, untradable_boards=["STAR"],
+        drawdown_halt_amount=15000, slippage_bps=10, untradable_boards=["STAR"],
     )
     policy_file = tmp_path / "risk-policy.json"
     policy_file.touch(mode=0o600)
@@ -41,7 +41,7 @@ def frozen(tmp_path):
     )
     evaluation.validate_parameters(policy.risk_policy)
     return dict(holdings=holdings, closes=closes, cash=Decimal("1500"), total_assets=Decimal("91000"),
-                risk_policy=policy.risk_policy, trial_principal=Decimal(0), pool_drawdown=Decimal(0))
+                risk_policy=policy.risk_policy, pool_drawdown=Decimal(0))
 
 
 def test_minimum_reduction_and_partial_sale(frozen):
@@ -102,18 +102,11 @@ def test_drawdown_at_threshold_blocks_only_the_buy(frozen):
     assert buy["executed_shares"] == 0 and "15000" in buy["detail"]
 
 
-@pytest.mark.parametrize(("opening_principal", "last_status"), [("15235.20", "executable"), ("15235.21", "rejected")])
-def test_two_buy_legs_at_trial_cap_and_one_cent_over(frozen, opening_principal, last_status):
-    # Each 100-share buy commits 2,382.40 including costs. Sale proceeds do not release trial basis.
-    frozen["trial_principal"] = Decimal(opening_principal)
+def test_swap_buys_are_bounded_by_cash_and_risk_only(frozen):
+    # The owner retired the trial-principal cap on 2026-12-01: sale proceeds fund any number of buy legs.
     result = adjudicate(**frozen, legs=[Leg("sell", "600981", 200), Leg("buy", "000981", 100), Leg("buy", "000981", 100)])
-    _, first, last = result["legs"]
-    assert first["status"] == "executable" and last["status"] == last_status
-    if last_status == "executable":
-        assert result["trial_principal_after"] == 20000
-    else:
-        assert last["reason_code"] == "trial_principal_limit" and last["cash_after"] == first["cash_after"]
-        assert result["trial_principal_after"] == 17617.61
+    assert [leg["status"] for leg in result["legs"]] == ["executable"] * 3
+    assert "trial_principal_after" not in result
 
 
 @pytest.mark.parametrize(("legs", "reason"), [

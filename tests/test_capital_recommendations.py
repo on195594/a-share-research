@@ -19,7 +19,7 @@ from support.mcp import tool_data
 from support.web import page_request
 
 
-PARAMETERS = policy(6, 18) | dict(max_trial_principal=20000, drawdown_halt_amount=15000, slippage_bps=10)
+PARAMETERS = policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
 
 
 @pytest.fixture
@@ -33,7 +33,7 @@ def account(tmp_path):
             as_of=datetime.fromisoformat('2026-11-27T15:00:00+08:00'), account_scope='fixture-pool',
             cash=Decimal('5000'), total_assets=Decimal('13000'),
             holdings={'600981': ledger.PricedHolding(400, 300, Decimal('18'), 'A', Decimal('20'))},
-            candidate_closes={'000982': Decimal('10.25')}, trial_principal=Decimal('500'),
+            candidate_closes={'000982': Decimal('10.25')},
             pool_high_water=Decimal('13150'), pool_drawdown=Decimal('150'),
             identity=manifest['identity'], activation_id=active['id'],
             evidence_refs={'report_ids': [11], 'monitor_evaluation_ids': [23]},
@@ -54,7 +54,7 @@ def ruling(snapshot, proposal):
     closes = {code: holding.close for code, holding in snapshot.holdings.items()} | snapshot.candidate_closes
     legs = [Leg(**leg) for change in proposal['changes'] for leg in change['legs']]
     return adjudicate(snapshot.holdings, closes, legs, cash=snapshot.cash, total_assets=snapshot.total_assets,
-                      risk_policy=PARAMETERS, trial_principal=snapshot.trial_principal, pool_drawdown=snapshot.pool_drawdown)
+                      risk_policy=PARAMETERS, pool_drawdown=snapshot.pool_drawdown)
 
 
 def test_frozen_record_idempotency_and_immutability(account):
@@ -68,7 +68,7 @@ def test_frozen_record_idempotency_and_immutability(account):
     assert first['snapshot'] == dict(
         as_of='2026-11-27T15:00:00+08:00', account_scope='fixture-pool', cash='5000', total_assets='13000',
         holdings={'600981': dict(shares=400, sellable_shares=300, stop_loss_20='18', framework='A', suspended=False, close='20')},
-        candidate_closes={'000982': '10.25'}, trial_principal='500', pool_high_water='13150', pool_drawdown='150',
+        candidate_closes={'000982': '10.25'}, pool_high_water='13150', pool_drawdown='150',
         identity=snapshot.identity, activation_id=snapshot.activation_id, evidence_refs=snapshot.evidence_refs)
     assert first['content_hash'] == gate.digest({k: first[k] for k in ('snapshot', 'proposal', 'ruling')})
     assert (first['request_id'], first['created_by']) == ('rotation', creator)

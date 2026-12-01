@@ -10,7 +10,7 @@ from a_share_research import gate
 from a_share_research.policy.v0 import boards, paths, risk_budget
 
 
-DECISION_FIELDS = frozenset({"max_trial_principal", "drawdown_halt_amount", "slippage_bps"})
+DECISION_FIELDS = frozenset({"drawdown_halt_amount", "slippage_bps"})
 
 
 class RiskPolicyError(ValueError):
@@ -84,7 +84,7 @@ def _limit(value: object, field: str) -> float:
 
 
 def validate_decision_parameters(parameters: dict) -> None:
-    """A policy for fund decisions must specify all three execution parameters."""
+    """A policy for fund decisions must specify both execution parameters."""
     present = DECISION_FIELDS.intersection(parameters)
     if present and present != DECISION_FIELDS:
         raise RiskPolicyError(f"missing fund decision parameters: {', '.join(sorted(DECISION_FIELDS - present))}")

@@ -29,7 +29,6 @@ class Snapshot:
     total_assets: Decimal
     holdings: dict[str, PricedHolding]
     candidate_closes: dict[str, Decimal]
-    trial_principal: Decimal
     pool_high_water: Decimal
     pool_drawdown: Decimal
     identity: str

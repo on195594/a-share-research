@@ -13,9 +13,6 @@ from a_share_research.policy import account_view, capture, identity, registry
 from a_share_research.policy.v0 import account_store, commands_holdings, domain, risk_policy
 
 
-TRIAL_START = '2026-11-29'
-
-
 @dataclass(frozen=True, kw_only=True)
 class FrozenSnapshot(Snapshot):
     close_day: date
@@ -27,31 +24,6 @@ def trading_days(opened: str, now: datetime, history: nav.CloseHistory) -> set[d
     if not days or (now.date() in days and now.time() < time(15)):
         raise registry.PolicyError('资金快照需要开户后的交易日收盘行情')
     return days
-
-
-def _trial_cost(holding: dict, events: list[dict]) -> Decimal:
-    if holding['buy_date'] >= TRIAL_START:
-        return Decimal(str(holding['cost_price'])) * holding['shares']
-
-    # Undo quantity changes to find the surviving fraction of each post-cutover purchase.
-    # Sales release average cost pro rata; share adjustments conserve the outstanding cost.
-    shares = holding['shares']
-    retained = Decimal(1)
-    cost = Decimal(0)
-    for event in reversed(sorted(events, key=lambda e: e['event_date'])):
-        if event['event_date'] < TRIAL_START:
-            break
-        quantity = event['shares']
-        if event['event_type'] == 'sell':
-            retained *= Decimal(shares) / (shares + quantity)
-            shares += quantity
-        elif event['event_type'] == 'buy':
-            cost += retained * (quantity * Decimal(str(event['price']))
-                                + Decimal(str(event['fees'])) + Decimal(str(event['tax'])))
-            shares -= quantity
-        elif event['event_type'] == 'adjustment':
-            shares -= quantity
-    return cost
 
 
 def decision_parameters(conn: sqlite3.Connection, snapshot: Snapshot) -> dict:
@@ -119,7 +91,6 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         quotes, _ = commands_holdings.fetch_monitor_price_quotes(codes)
         holdings = {}
         holding_names = {}
-        trial = Decimal(0)
         for row in policy_book['holdings']:
             if row['exit_date'] is not None:
                 continue
@@ -138,7 +109,6 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             holdings[code] = PricedHolding(shares=shares, sellable_shares=0 if locked else max(0, shares - bought),
                                            suspended=bool(quote.suspended), close=Decimal(str(quote.price)), framework=row['framework'],
                                            stop_loss_20=Decimal(str(row['stop_loss_20'])))
-            trial += _trial_cost(row, movements)
         candidates = {}
         for code in sorted(set(candidate_codes) - holdings.keys()):
             quote = quotes[code]
@@ -158,6 +128,6 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         refs = dict(report_ids=reports, monitor_evaluation_ids=[monitor['id']] if monitor is not None else [])
         return FrozenSnapshot(close_day=close_day, holding_names=holding_names, as_of=now, account_scope=scope, cash=book.cash,
                               total_assets=assets, holdings=holdings, candidate_closes=candidates,
-                              trial_principal=trial.quantize(Decimal('0.01')), pool_high_water=high,
+                              pool_high_water=high,
                               pool_drawdown=high - assets, identity=activation['identity'],
                               activation_id=activation['id'], evidence_refs=refs)
