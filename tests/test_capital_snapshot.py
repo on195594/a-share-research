@@ -1,5 +1,6 @@
 """Freeze a fictional ledger through the same projections used by monitoring."""
 from contextlib import closing
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 import json
@@ -251,7 +252,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     db.save_report(conn, run, '600991', '敏感报告', '2026Q3', True, body['verdict'], body | dict(summary='other account'))
     conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3)
         VALUES ('researching',?,'20261201','{}',?,'["600991.SH"]',?,'["600996.SH"]')""",
-        (AS_OF.isoformat(), '[{"code":"600991.SH","name":"持仓"}]', '[{"code":"600996.SH","name":"机械前列"}]'))
+        (AS_OF.isoformat(), '[{"code":"600991.SH","name":"持仓"}]', '[{"code":"600996.SH","name":"机械前列","industry":"有色金属"}]'))
 
     monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
     run = db.create_run(conn, '600998', status='done')
@@ -268,6 +269,16 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31', 'hurdle_price': None,
         'expected_return': None, 'conservative_return': None}
     assert material['holding_cards']['600992'] is None
+    openings = {c['code']: c.pop('opening') for c in material['candidates']}
+    assert {c: o['framework'] for c, o in openings.items()} == {'600995': 'A通用', '600996': 'C资源', '600998': 'A通用'}
+    for code, opening in openings.items():
+        # The material quotes the ruling's own arithmetic for the smallest buy, whatever cash and budgets allow today.
+        roomy = PARAMETERS | dict(max_position_risk_pct=100, max_portfolio_risk_pct=100)
+        leg, = capital_material.rule(replace(snapshot, cash=Decimal(10**6)), roomy, [
+            Leg('buy', code, opening['shares'], opening['framework'])])['legs']
+        assert (leg['status'], -leg['cash_delta']) == ('executable', opening['cash_needed'])
+        assert round(leg['position_stop_risk_pct'], 2) == opening['position_risk_pct'] > 0
+    assert material['portfolio_risk_pct'] == round(capital_material.rule(snapshot, PARAMETERS, [])['total_stop_risk_pct'], 2)
     assert material['candidates'] == [
         dict(code='600995', name='候选600995', card=material['holding_cards']['600991'],
              reason='收盘价 7 已不高于研究立场的等待价 7.00（有效至 2026-12-31）'),

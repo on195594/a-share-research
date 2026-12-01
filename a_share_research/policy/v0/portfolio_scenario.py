@@ -54,6 +54,12 @@ def _reduction(code: str, holding: Holding, close: Decimal, risk_per_share: Deci
     return dict(required_shares=required, executable_shares=min(required, available))
 
 
+def opening_risk(framework: str, close: Decimal, fill: Decimal, shares: int) -> tuple[Decimal, Decimal]:
+    """Second stop from the assumed fill, and the loss to it marked from the close."""
+    stop = Decimal(str(lifecycle_projection.current_stops(domain.FRAMEWORK_ALIASES[framework], fill)["stop_loss_20"]))
+    return stop, shares * commands_holdings.stop_risk_per_share(close, stop)
+
+
 def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: list[Leg], *,
                cash: Decimal, total_assets: Decimal, risk_policy: dict,
                pool_drawdown: Decimal) -> dict:
@@ -110,8 +116,7 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
             framework = frameworks.get(code, leg.framework)
             if framework not in domain.FRAMEWORK_ALIASES:
                 return 0, "missing_framework", f"{code} 新开仓须指定 A/B/C/D/E/F 框架，以计算第二档参考止损线。"
-            stop = lifecycle_projection.current_stops(domain.FRAMEWORK_ALIASES[framework], fill)["stop_loss_20"]
-            added_risk = shares * commands_holdings.stop_risk_per_share(closes[code], Decimal(str(stop)))
+            _, added_risk = opening_risk(framework, closes[code], fill, shares)
             projected = risks | {code: risks.get(code, 0) + added_risk}
             single_limit = assets_after * single_fraction
             for stock, amount in projected.items():

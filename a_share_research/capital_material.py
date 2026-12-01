@@ -1,12 +1,15 @@
 """Freeze the decision author's evidence and the host's corresponding feasibility inputs."""
 from dataclasses import replace
 from datetime import date
+from decimal import Decimal
 import json
 import sqlite3
 
 from a_share_research import capital_recommendations, capital_snapshot, db, scans, stock_codes
 from a_share_research.capital_recommendations import Snapshot
-from a_share_research.policy.v0 import boards, monitor_research, portfolio_scenario, risk_policy
+from a_share_research.policy.v0 import (
+    boards, commands_holdings, domain, monitor_research, portfolio_scenario, risk_policy, trading_costs,
+)
 
 
 def rule(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scenario.Leg]) -> dict:
@@ -26,7 +29,7 @@ def _mechanical(conn) -> tuple[list[int], dict[str, dict]]:
     for group in ('q20', 's10'):
         for rank, row in enumerate(json.loads(batch[group] or '[]'), 1):
             companies[stock_codes.normalize_key(row['code'])] = dict(
-                name=row['name'], screen=dict(group=group.upper(), rank=rank))
+                name=row['name'], industry=row.get('industry'), screen=dict(group=group.upper(), rank=rank))
     return [batch['id']], companies
 
 
@@ -52,6 +55,17 @@ def _monitor(conn, ids):
                        and monitor_research.at_wait_price(c, day)],
         alerts=[dict(code=h['code'], **{k: a[k] for k in ('level', 'category', 'reason_code', 'status', 'review_due')})
                 for h in result['holdings'] for a in h['alerts']])
+
+
+def _opening(code, close, industry, total_assets, parameters):
+    # The ruling's own arithmetic for the smallest buy, so a candidate's risk is read, not re-derived.
+    framework, _ = domain.infer_framework(industry)
+    _, shares = commands_holdings._a_share_board(code)
+    fill = trading_costs.fill_price('buy', close, Decimal(str(parameters['slippage_bps'])))
+    delta = trading_costs.cash_delta('buy', shares, fill)
+    stop, risk = portfolio_scenario.opening_risk(framework, close, fill, shares)
+    return dict(framework=framework, shares=shares, cash_needed=float(-delta), stop_loss_20=float(stop),
+                position_risk_pct=round(float(risk * 100 / (total_assets + delta + close * shares)), 2))
 
 
 def _summary(card):
@@ -94,6 +108,9 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             candidate = dict(code=code, name=card['name'] if card else mechanical[code]['name'], card=_summary(card))
             if code in mechanical:
                 candidate['screen'] = mechanical[code]['screen']
+            if code in snapshot.candidate_closes:
+                candidate['opening'] = _opening(code, snapshot.candidate_closes[code], mechanical.get(code, {}).get('industry'),
+                                                snapshot.total_assets, parameters)
             if code in snapshot.candidate_closes and (reason := monitor_research._opportunity(
                     monitor_research._row(code, card), snapshot.as_of.date())) is not None:
                 candidate['reason'] = reason
@@ -110,8 +127,10 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes',
             'pool_high_water', 'pool_drawdown'})
         limits = {'max_position_risk_pct', 'max_portfolio_risk_pct', 'untradable_boards'} | risk_policy.DECISION_FIELDS
+        current = rule(snapshot, parameters, [])
         material = dict(close_day=close_day, snapshot=public, limits={k: parameters[k] for k in limits & parameters.keys()},
                         active_research=capital_recommendations.active_research(conn), holding_names=snapshot.holding_names,
                         holding_cards=held, monitor=_monitor(conn, snapshot.evidence_refs['monitor_evaluation_ids']),
-                        reductions=rule(snapshot, parameters, [])['reductions'], candidates=candidates)
+                        portfolio_risk_pct=round(current['total_stop_risk_pct'], 2),
+                        reductions=current['reductions'], candidates=candidates)
         return snapshot, parameters, material
