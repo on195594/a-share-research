@@ -96,6 +96,24 @@ class ProposalError(ValueError):
     """A decision author can correct this field and resubmit."""
 
 
+def resolve_sell(proposal: dict, snapshot: Snapshot) -> dict:
+    """Read a holding's 'sell' by its legs: every share sold is exit, fewer is reduce, none stays invalid."""
+    holdings = proposal.get('holdings')
+    if not isinstance(holdings, dict):
+        return proposal
+    sold = {}
+    for change in proposal.get('changes') or []:
+        for leg in (change.get('legs') or []) if isinstance(change, dict) else []:
+            if isinstance(leg, dict) and leg.get('side') == 'sell' and type(leg.get('shares')) is int:
+                sold[leg.get('code')] = sold.get(leg.get('code'), 0) + leg['shares']
+    resolved = {}
+    for code, holding in holdings.items():
+        if isinstance(holding, dict) and holding.get('action') == 'sell' and code in snapshot.holdings and sold.get(code):
+            holding = holding | {'action': 'exit' if sold[code] >= snapshot.holdings[code].shares else 'reduce'}
+        resolved[code] = holding
+    return proposal | {'holdings': resolved}
+
+
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
                       active_codes: Collection[str]) -> Proposal:
     parsed = Proposal.model_validate(proposal)

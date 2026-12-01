@@ -128,6 +128,25 @@ def test_proposal_reports_field_paths_before_writing(account):
                                       changes=[]), snapshot, snapshot.candidate_closes, [])
 
 
+def test_sell_action_is_read_from_the_legs(account):
+    _, _, snapshot = account
+    # Recommendation #3 (close 2026-12-01) first wrote action 'sell' for a holding its legs sold in full.
+    partial = rotation()
+    partial['holdings']['600981']['action'] = 'sell'
+    resolved = ledger.resolve_sell(partial, snapshot)
+    assert resolved['holdings']['600981']['action'] == 'reduce' and partial['holdings']['600981']['action'] == 'sell'
+    ledger.validate_proposal(resolved, snapshot, snapshot.candidate_closes, [])
+    full = rotation()
+    full['holdings']['600981']['action'] = 'sell'
+    full['changes'][0]['legs'][0]['shares'] = 400
+    assert ledger.resolve_sell(full, snapshot)['holdings']['600981']['action'] == 'exit'
+    unsold = dict(decision='keep', holdings={'600981': dict(action='sell', reason='没有卖出腿')}, changes=[],
+                  keep_reason='等待订单')
+    assert ledger.resolve_sell(unsold, snapshot) == unsold
+    with pytest.raises(ValidationError, match='holdings.600981.action'):
+        ledger.validate_proposal(unsold, snapshot, snapshot.candidate_closes, [])
+
+
 @pytest.fixture
 def bound_snapshot(account, bind_account, monkeypatch, tmp_path):
     conn, creator, snapshot = account

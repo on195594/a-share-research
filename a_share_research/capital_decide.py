@@ -64,6 +64,8 @@ class CapitalSession:
         if self.finished or not self.attempt:
             raise ValueError('资金提议须对应本任务尚未冻结的模型调用')
         try:
+            # Legs say sell, so authors carry the word over to a holding; the legs settle which action it means.
+            proposal = capital_recommendations.resolve_sell(proposal, self.snapshot)
             parsed = capital_recommendations.validate_proposal(proposal, self.snapshot, self.candidate_names,
                                                                self.material['active_research'])
             return self._freeze(proposal, parsed)
