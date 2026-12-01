@@ -53,7 +53,7 @@
 - `account_cycle_analysis_initialize` 接收 `cycle_id` 及 `initialize` 对象。对象内提供 `expected_account_version` 与 `evidence_hashes`，期初导入的旧周期还须提供当前的 `legacy_revision_id`。新周期从空论点、待查状态开始。
 - `account_cycle_analysis_current`、`account_cycle_analysis_history` 按账户和周期读取最新分析及分页历史。`account_cycle_analysis_update` 以分析版本 `expected_version`、证据、原因和 `changes` 追加论点、L3、预警或 Tier 变更。论点重写须覆盖原活动条件，并与条件状态更新分批提交。已关闭或失效的周期保留历史。
 
-采集子进程的 `read_only_db_session()` 以 `mode=ro` 打开主库，按需调用 `account_store.install()` 生成连接内的持仓与事件临时表，启用周期分析时再加载 `analysis_projection.py`。全程以只读连接执行，不持有主库写锁（实测耗时见[实施计划](../../docs/implementation-plan.md#架构减负与调度解耦)）。
+采集子进程的 `read_only_db_session()` 以 `mode=ro` 打开主库，按需调用 `account_store.install()` 生成连接内的持仓与事件临时表，启用周期分析时再加载 `analysis_projection.py`。全程以只读连接执行，不持有主库写锁（实测耗时见[实施计划](../../docs/implementation-plan.md#固定里程碑)）。
 
 开发副本中，`account.position_store.initialize` 与 `policy.v0.account_store.initialize` 分别在首笔金融事件前绑定成本期初与 v0 政策期初。用 `POLICY_V0_ACCOUNT_SHADOW=账户编号` 在只读连接内读取 v0 形状的持仓、事件投影，可联用 `POLICY_V0_ANALYSIS_SHADOW=1` 读取周期分析。`a_share_research.tools.lifecycle.read(conn, principal, holding_id)` 是本机历史诊断函数，按原始日期和事件编号重放，返回成本、盈亏差异或资料缺口。
 

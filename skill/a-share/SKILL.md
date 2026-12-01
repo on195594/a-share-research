@@ -34,12 +34,12 @@ description: 通过统一 A 股服务读取研究报告与论点卡、处理账�
 **账户凭证、入账与净值**
 - 带 `account_id` 的工具默认操作唯一绑定账本，可省略该字段；显式指定时须与绑定一致。
 - 先用 `account_evidence` 上传原图或交割单（可附文件名和标签），再用 `account_evidence_recent` 取 SHA-256。凭证完整时先展示拟入账事件与期末券商快照，经用户明确确认后调用 `account_submit`，按回执报告结果；仅有资产汇总截图时，核对其时点后用 `account_observe` 记录当前观察；缺材料或冲突时列出具体缺项，不反推或补造成交与现金流水。
-- 保持来源模式边界：影子入账、用户输入重放、历史行情重放与生产账户更新及当前市场事实严格区分；工具可发现本身不代表已完成账户切换。
+- 保持来源模式边界：用户输入重放、历史行情重放或模拟测算与生产账户账本写入及当前市场事实严格区分。
 - 账户收益与基准对比调用 `account_nav`，由账本和收盘价自动计算，开户以来、近1月、今年以来直接读 `periods`；任意区间传 `start`/`end`。有 `gaps` 时说明净值截至日。Web 页面为 `/account/nav`。
 - 周期分析用 `account_cycle_analysis_current/history` 读取，确认后按版本号与证据用 `account_cycle_analysis_initialize/update` 追加。
 
 **错误与重试**
-- `invalid_arguments` 按提示的字段路径修正后重提；`conflict` 核对原请求与绑定状态；`unavailable` 或发布暂停稍后原样重试；超时或断连时结果未知，先查回执再决定是否原号重试。需要新观察时再生成新的 `request_id`。
+- `invalid_arguments` 按提示的字段路径修正后重提；`conflict` 核对原请求与绑定状态；`busy`、`unavailable`、`auth_unavailable` 或 `service_failure` 稍后原样重试；502、超时或断连时结果未知，先查回执再决定是否原号重试。需要新观察时再生成新的 `request_id`。
 
 ## 凭据与研究身份
 

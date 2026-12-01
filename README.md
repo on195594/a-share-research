@@ -159,7 +159,7 @@ DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --
 
 ### 发布与政策激活
 
-按[开发规则](AGENTS.md#验证与交付)完成验证，纯文档无须发布。首次从 S3 切换前，以私有权限备份原 `.env`、`.env.web`、`.env.tools`、宿主 `stock.conf` 与 `~/.config/a-share-research/owner.json`（保留至跨边界回退不再需要后清理），核对可回退的 pi 版本目录，再将登录、行情和 pi 配置合入 `.env`。在与 `origin/main` 同步的 `HEAD` 上从仓库根目录执行固定入口。配置变更（含首次合并 `.env` 与服务）在最后一条命令追加 `--allow-config`。
+按[开发规则](AGENTS.md#验证与交付)完成验证，纯文档无须发布。在与 `origin/main` 同步的 `HEAD` 上从仓库根目录执行固定入口；更改 `compose.yaml`、`.env` 等配置或门禁参数时，在最后一条命令追加 `--allow-config`。
 
 ```bash
 set -o pipefail
@@ -169,11 +169,10 @@ uv run python -m a_share_research.deploy "$release_code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$release_code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-1. 发布工具先查空闲并冻结政策计划，并用目标镜像和 `.env` 预检必填 Web 配置。仅当旧 `a-share-research-tools` 正在运行时，由发布工具通过该容器的控制接口排空，再执行 `docker stop -t 60 a-share-research-tools`，释放 8621 并保留容器。
+1. 发布工具先查空闲并冻结政策计划，并用目标镜像和 `.env` 预检必填 Web 配置。若宿主仍残留运行中的旧 `a-share-research-tools`，发布工具会先排空并停止该容器以释放 8621。
 2. 发布工具停下现有 Web 与 worker，复查空闲后备份 SQLite 和原始证据，给旧镜像打 `rollback-<code>` 标签。排空、停服、复查或备份失败时，工具重启原先运行的容器，并恢复此前由它排空的旧 tools。
 3. 工具用目标镜像显式执行 `python -m a_share_research.db migrate`，再幂等执行 `python -m a_share_research.api_keys web-proxy strip-token`，随后启动 `web`、`worker`、`worker-fast`。切换前已撤销的网页主体继续停用。
 4. 工具核对宿主 8620 和 8621 的 `/ready`、两槽运行状态和实际镜像，记录慢槽离线模型预检。模型预检失败时两槽按运行规则降级并定期复探。政策门禁核对当前激活编号、实装身份、参数、有效期及账户范围。两个端口的回执见 `web-ready.json`，模型预检见 `worker-preflight.json`，最终状态及政策差异见 `release-state.json`。全部就绪后轮替备份和镜像，保留最近三份发布备份、相应证据及当前与两级回退镜像，明细见 `manifest.json`。
-5. 首次切换待发布门禁全过，再按上述配置更改宿主 `stock.conf`，运行 `nginx -t`，通过后 reload。确认公网 `/mcp`、登录和 `/account/evidence` 的上传正常后，可以手动运行 `docker rm a-share-research-tools` 并清理残留的 `DATA_DIR/.tools-paused`。发布工具仅提示这项清理。
 
 政策身份变化时，发布工具按常设授权从目标身份、原参数和前驱激活编号生成激活意图，记录主体 `local:deploy`。也可用 `--approval <文件>` 指定当前用户持有的 0600 JSON，四个字段为 `identity`、`expected_id`、`request_id`、`reason`。本机政策操作无须令牌。激活回执丢失时，沿用原 `request_id` 与 `expected_id`。生产政策门禁要求已有可核对的有效激活，仅从未启用政策的纯研究实例可指定 `--policy-not-applicable`。预览目标镜像、前驱、参数与身份差异用以下只读计划，配置变更时同样追加 `--allow-config`。
 
@@ -185,7 +184,7 @@ uv run python -m a_share_research.deploy "$release_code" "<新的私有计划目
 
 同一拓扑用固定发布入口重新发布目标提交的镜像。迁移或清除代理令牌已开始时，须先核对库版本和代理授权再恢复旧服务。新容器启动、就绪或政策门禁失败时，发布工具停止已切换的新服务，保留发布前备份和旧 tools 容器。
 
-跨 S4 回退按以下顺序恢复。
+跨 S4 回退按以下顺序恢复（在 S3 移出两级回退窗口前，保留 `.env.pre-s4`、`.env.web`、`.env.tools`、`owner.json`、`stock.conf.pre-s4.bak` 及原 pi 版本目录）。
 
 1. 先停止已启动的新 Web 和两槽 worker，释放 8621 并停止写入。以前向提交恢复 S3 的 `compose.yaml`、`deploy.py` 和旧环境文件。若容器已替换，以旧 `web`、`worker` 的 `rollback-<code>` 镜像及原 pi 版本重建 Web 和两个 worker，暂缓启动。
 2. 若 schema 仍为原版本且仅清除了代理摘要，对原先有效的 `web-owner-proxy` 使用旧 `.env.web` 中 `ASHARE_TOOLS_TOKEN` 的 SHA-256 定向恢复原 grant 的 `token_hash`，保留其 `revoked_at` 和其他账本写入。如数据库升级导致旧镜像不兼容，由所有者确认备份后写入的处理，再恢复发布前备份、恢复 WAL 并核对序列与引用。[恢复规则](ARCHITECTURE.md#数据层与迁移治理)
