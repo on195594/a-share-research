@@ -2,6 +2,8 @@
 from contextlib import closing
 from datetime import date, datetime
 from decimal import Decimal
+import json
+from pathlib import Path
 
 import pytest
 
@@ -284,3 +286,35 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     for private in ('account_id', 'structural-scope', 'other account', 'long report body', 'second risk',
                     'private broker receipt', 'private scope', 'long alert text'):
         assert private not in gate.canonical(material)
+
+
+# Real 601899 report: frozen at close 29.25 on 2026-11-04 with 10.81% expected / -4.29% conservative returns.
+REAL_REPORT = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
+    'reports'] if r['code'] == '601899.SH')
+
+
+def test_returns_roll_to_frozen_closes_and_stay_empty_without_one_or_under_review(account, monkeypatch):
+    conn, _ = account
+    # The real valuation is reattached to fixture codes: holdings 600991 (close 10) and 600993 (8.5, review pending),
+    # mechanical 600996 (31.5) and 600999, which has no frozen close but an older subscription close.
+    for code in ('600991', '600993', '600996', '600999'):
+        run = db.create_run(conn, code, status='done')
+        db.save_report(conn, run, code, '样本' + code, REAL_REPORT['period'], True, REAL_REPORT['verdict'], REAL_REPORT['body'])
+    conn.execute("INSERT INTO subscriptions (code, added_at, last_close, last_close_date) VALUES (?,?,?,?)",
+                 ('600999', AS_OF.isoformat(), 29.25, '2026-11-04'))
+    conn.execute("INSERT INTO scans (status, requested_at, finished_at, summary) VALUES ('done', ?, ?, ?)",
+                 (AS_OF.isoformat(), AS_OF.isoformat(), json.dumps(dict(failures=[dict(stage='announcements', code='600993')]))))
+    conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3) VALUES ('frozen',?,'20261201','{}',?,'[]','[]','[]')""",
+                 (AS_OF.isoformat(), '[{"code":"600996.SH","name":"有价"},{"code":"600999.SH","name":"缺价"}]'))
+    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes: (
+        {code: PriceQuote(price, '2026-12-01', '15:00:00', 'fixture') if price else None
+         for code, price in (dict.fromkeys(codes) | {'600991': 10, '600993': 8.5, '600994': 6, '600996': 31.5}).items()}, None))
+
+    _, _, material = capital_material.prepare(conn)
+    returns = lambda card: (card['expected_return'], card['conservative_return'])
+    assert returns(material['holding_cards']['600991']) == (0.7346, 0.4915)
+    paused = material['holding_cards']['600993']
+    assert (paused['card_status'], returns(paused), paused['note']) == ('待复核', (None, None), '公告扫描未完成，区间暂停解读')
+    cards = {c['code']: c['card'] for c in material['candidates']}
+    assert returns(cards['600996']) == (0.078, -0.0731)
+    assert returns(cards['600999']) == (None, None)
