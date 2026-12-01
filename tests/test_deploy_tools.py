@@ -28,7 +28,7 @@ def operations(tmp_path, monkeypatch):
             del containers['worker-fast']
         state = SimpleNamespace(data=data, evidence=tmp_path / 'release', events=[], containers=containers,
                                 running=dict.fromkeys(containers, True), latest='old-web',
-                                hashes=dict.fromkeys(containers, 'original'))
+                                hashes=dict.fromkeys(containers, 'original'), commit=None, entry_diff='')
 
         def run(*args):
             state.events.append(args)
@@ -38,6 +38,9 @@ def operations(tmp_path, monkeypatch):
                 return args[2]
             if args[:2] == ('git', 'status'):
                 return ''
+            if args[:3] == ('git', 'diff', '--name-only'):
+                assert args[3:6] == (state.commit, 'revision', '--')
+                return state.entry_diff
             if args[:2] == ('docker', 'ps'):
                 name = args[4].removeprefix('name=^/a-share-research-').removesuffix('$')
                 return name if name in containers else ''
@@ -46,7 +49,8 @@ def operations(tmp_path, monkeypatch):
             if args[:2] == ('docker', 'inspect'):
                 name = args[-1].removeprefix('a-share-research-')
                 return json.dumps([{'State': {'Running': state.running[name]}, 'Image': containers[name],
-                                    'Config': {'Labels': {'com.docker.compose.config-hash': state.hashes[name]}}}])
+                                    'Config': {'Labels': {'com.docker.compose.config-hash': state.hashes[name]},
+                                               'Env': [f'GIT_COMMIT={state.commit}'] if state.commit else []}}])
             if args[:3] == ('docker', 'image', 'inspect'):
                 if args[3] == 'a-share-research-web:revision': return 'new-web'
                 if args[3] == 'a-share-research-web:previous': return 'old-web'
@@ -158,6 +162,25 @@ def test_config_changes_need_explicit_flag_before_switch(operations, change):
     assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
     release(state, allow_config=True)
     assert UP in state.events
+
+
+@pytest.mark.parametrize('config, entry_diff, held', [
+    (False, '', False), (False, 'a_share_research/screening.py', True), (True, '', True)])
+def test_frozen_batch_passes_only_when_entry_code_and_config_are_unchanged(operations, config, entry_diff, held):
+    state = operations()
+    state.commit, state.entry_diff = 'running', entry_diff
+    if config:  # e.g. the slow worker's --lane in compose.yaml
+        state.hashes['worker'] = 'changed'
+    with closing(db.open(state.data / 'app.db')) as conn:
+        ident = service.create_batch(conn, 'monthly:release-guard')
+        conn.execute("UPDATE batches SET status='frozen', step=NULL WHERE id=?", (ident,))
+    if held:
+        with pytest.raises(RuntimeError, match='尚未空闲'):
+            release(state, allow_config=config)
+        assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
+    else:
+        release(state)
+        assert json.loads((state.evidence / 'release-state.json').read_text())['frozen_batches_held'] is False
 
 
 @pytest.mark.parametrize('failure,error', [('stop', KeyboardInterrupt), ('backup', RuntimeError)])

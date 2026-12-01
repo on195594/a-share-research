@@ -117,6 +117,8 @@ def test_entry_code_change_is_read_from_git_and_fails_closed():
     # e5d2a90..c066aae: model override and web pages only; 02530fe edits screening.py.
     assert deploy.entry_code_changed('e5d2a901a8a44deb4bae4e2d4b78e86fb1d102cf', 'c066aae') is False
     assert deploy.entry_code_changed('02530fe^', '02530fe') is True
+    # db455cb only rewrites docs, including a_share_research/core/PROVIDERS.md.
+    assert deploy.entry_code_changed('db455cb^', 'db455cb') is False
     assert deploy.entry_code_changed(None, 'c066aae') is True
     assert deploy.entry_code_changed('0' * 40, 'c066aae') is True
 

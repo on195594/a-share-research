@@ -29,11 +29,12 @@ def run(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-# A frozen batch only waits for the worker to price its entry; a release can change that result only
-# through these paths (entry prices, trading days, benchmarks, marks or the stored batch). worker.py
-# merely schedules the tick and is left out on purpose.
+# A frozen batch only waits for the slow worker to price its entry; a release can change that result only
+# through these paths (entry prices, trading days, benchmarks, marks or the stored batch). worker.py merely
+# schedules the tick: a late tick still prices the first session after freezing. Compose and environment
+# changes (e.g. the slow lane's command) are held through the config hash instead.
 ENTRY_PATHS = ('a_share_research/screening*.py', 'a_share_research/batches.py', 'a_share_research/market.py',
-               'a_share_research/db.py', 'a_share_research/core')
+               'a_share_research/db.py', 'a_share_research/core', ':(exclude)*.md')
 
 
 def entry_code_changed(running: str | None, revision: str) -> bool:
@@ -47,7 +48,8 @@ def entry_code_changed(running: str | None, revision: str) -> bool:
 
 
 def idle(database: Path, hold_frozen: bool = True) -> None:
-    """`hold_frozen=False` lets a frozen batch awaiting entry through; every other batch step still blocks."""
+    """`hold_frozen=False` lets a frozen batch awaiting entry through; one whose entry is being priced
+    (step 'entry') and every other batch step still block."""
     waiting = "" if hold_frozen else " AND NOT (status = 'frozen' AND step IS NULL)"
     with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
         active = conn.execute("SELECT id FROM runs WHERE status IN ('queued','running')").fetchall()
@@ -476,7 +478,7 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
                         '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}',
                         'a-share-research-web'))
         database = data / 'app.db'
-        hold_frozen = entry_code_changed(before['web'].get('commit'), revision)
+        hold_frozen = config_changed or entry_code_changed(before['web'].get('commit'), revision)
         idle(database, hold_frozen)
         approval = private_json(approval_path) if approval_path else None
         frozen = freeze_policy(images, approval=approval, not_applicable=policy_not_applicable, preview=plan_policy,

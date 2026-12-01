@@ -370,9 +370,10 @@ def _waiting(batch: dict, now: datetime) -> bool:
 
 
 def recover(conn) -> None:
-    """Interrupted screens must be started again explicitly."""
+    """Interrupted screens must be started again explicitly; an interrupted entry is retried."""
     conn.execute("UPDATE batches SET status = 'failed', step = NULL, error = '初筛中断（服务重启），请重新开始',"
                  " updated_at = ? WHERE status = 'screening'", (db.now(),))
+    conn.execute("UPDATE batches SET step = NULL, updated_at = ? WHERE status = 'frozen' AND step = 'entry'", (db.now(),))
 
 
 def _marks_through(pro, batch: dict, day: str, stamp: str) -> dict:
@@ -419,13 +420,17 @@ def tick(conn) -> bool:
                 if not days:
                     _save(conn, batch["id"], marks=(batch.get("marks") or {}) | {"checked": stamp, "attempted": None})
                     continue
+                # Claim the entry so a release check sees it in progress; recover() releases a stale claim.
+                if conn.execute("UPDATE batches SET step = 'entry', updated_at = ? WHERE id = ? AND status = 'frozen'"
+                                " AND step IS NULL RETURNING id", (db.now(), batch["id"])).fetchone() is None:
+                    continue
                 codes = entry_codes(batch)
                 entry = {"date": days[0], "prices": entry_prices(pro, days[0], codes),
                          "benchmarks": benchmark_prices(pro, days[0], days[0], "open", batch["rule"]["benchmarks"])}
                 batch = batch | {"entry": entry}
                 marks = _marks_through(pro, batch, days[-1], stamp)
                 _save(conn, batch["id"], status="closed" if horizons_complete(batch["rule"], marks) else "tracking",
-                      entry=entry, error=None, marks=marks)
+                      step=None, entry=entry, error=None, marks=marks)
                 return True
             day = market.trade_days(pro, batch["entry"]["date"], stamp)[-1]
             marks = _marks_through(pro, batch, day, stamp)
@@ -441,7 +446,7 @@ def tick(conn) -> bool:
                                        (str(exc) or type(exc).__name__, db.now(), batch["id"])).fetchone()
             else:  # frozen/tracking keep going; retried after RETRY_MINUTES
                 marks = (batch.get("marks") or {}) | {"attempted": db.now()}
-                updated = conn.execute("UPDATE batches SET error = ?, marks = ?, updated_at = ?"
+                updated = conn.execute("UPDATE batches SET step = NULL, error = ?, marks = ?, updated_at = ?"
                                        " WHERE id = ? AND status = ? AND marks IS ? RETURNING id",
                                        (str(exc) or type(exc).__name__, json.dumps(marks, ensure_ascii=False), db.now(),
                                         batch["id"], batch["status"], r["marks"])).fetchone()

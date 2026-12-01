@@ -138,6 +138,7 @@ def test_invalid_benchmark_keeps_frozen_then_retries_with_frozen_rules(market, t
         assert s.tick(conn) is True
         failed = s.load(conn.execute("SELECT * FROM batches").fetchone())
         assert failed["status"] == "frozen" and failed["entry"] is None and failed["error"]
+        assert conn.execute("SELECT step FROM batches").fetchone()[0] is None
         market.data = copy.deepcopy(CAPTURE)
         monkeypatch.setitem(s.RULE, "benchmarks", {"H00300.CSI": "changed default"})
         assert s.tick(conn) is False
@@ -150,6 +151,48 @@ def test_invalid_benchmark_keeps_frozen_then_retries_with_frozen_rules(market, t
         assert set(tracked["entry"]["benchmarks"]) == set(json.loads(rule)["benchmarks"])
         assert set(tracked["marks"]["latest"]["benchmarks"]) == set(json.loads(rule)["benchmarks"])
         assert s.returns(tracked)["date"] == DAY
+    finally:
+        conn.close()
+
+
+def test_release_check_sees_entry_in_progress_and_restart_releases_it(market, tmp_path, monkeypatch):
+    from a_share_research import deploy
+
+    class Clock(datetime):
+        value = datetime.fromisoformat("2026-10-23T17:00:00+08:00")
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz)
+
+    monkeypatch.setattr(s, "datetime", Clock)
+    monkeypatch.setattr(db, "now", lambda: Clock.value.isoformat())
+    monkeypatch.setattr(s.market, "client", lambda: market)
+    database = tmp_path / "entry-claim.db"
+    conn = db.migrate_database(database)
+    try:
+        conn.execute("INSERT INTO batches (status,created_at,rule,q20,q5,l5,frozen_at) VALUES (?,?,?,?,?,?,?)",
+                     ("frozen", db.now(), json.dumps(s.RULE), json.dumps([{"code": CODE}]), json.dumps([CODE]),
+                      json.dumps({"codes": [CODE]}), "2026-10-22T18:00:00+08:00"))
+        deploy.idle(database, hold_frozen=False)  # merely awaiting entry
+        priced = s.entry_prices
+
+        def interrupted(*args):
+            # The slow worker is fetching opens: a release must not stop it now.
+            with pytest.raises(RuntimeError, match="尚未空闲"):
+                deploy.idle(database, hold_frozen=False)
+            raise KeyboardInterrupt("worker stopped mid-entry")
+
+        monkeypatch.setattr(s, "entry_prices", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            s.tick(conn)
+        assert conn.execute("SELECT status, step FROM batches").fetchone()[:] == ("frozen", "entry")
+        s.recover(conn)
+        deploy.idle(database, hold_frozen=False)
+        monkeypatch.setattr(s, "entry_prices", priced)
+        assert s.tick(conn) is True
+        row = conn.execute("SELECT status, step FROM batches").fetchone()
+        assert row[:] == ("tracking", None)
     finally:
         conn.close()
 
