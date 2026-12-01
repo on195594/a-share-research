@@ -1,5 +1,5 @@
 """Pre-trade capital recommendations and their frozen host inputs and ruling."""
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
 from a_share_research import db, gate, model_profile
 from a_share_research.policy.scenario_request import Code, Quantity
+from a_share_research.policy.v0 import domain
 from a_share_research.policy.v0.portfolio_scenario import Holding
 from a_share_research.policy.v0.trading_costs import Side
 
@@ -45,7 +46,8 @@ class _Fields(BaseModel, strict=True, extra='forbid'):
 
 
 class HoldingDecision(_Fields):
-    action: Literal['keep', 'reduce', 'exit', 'add']
+    # Legs say sell, so authors carry the word over; validation resolves it to exit or reduce by the legs.
+    action: Literal['keep', 'reduce', 'exit', 'add', 'sell']
     reason: Text  # Rationale or a named evidence gap.
 
 
@@ -96,26 +98,12 @@ class ProposalError(ValueError):
     """A decision author can correct this field and resubmit."""
 
 
-def resolve_sell(proposal: dict, snapshot: Snapshot) -> dict:
-    """Read a holding's 'sell' by its legs: every share sold is exit, fewer is reduce, none stays invalid."""
-    holdings = proposal.get('holdings')
-    if not isinstance(holdings, dict):
-        return proposal
-    sold = {}
-    for change in proposal.get('changes') or []:
-        for leg in (change.get('legs') or []) if isinstance(change, dict) else []:
-            if isinstance(leg, dict) and leg.get('side') == 'sell' and type(leg.get('shares')) is int:
-                sold[leg.get('code')] = sold.get(leg.get('code'), 0) + leg['shares']
-    resolved = {}
-    for code, holding in holdings.items():
-        if isinstance(holding, dict) and holding.get('action') == 'sell' and code in snapshot.holdings and sold.get(code):
-            holding = holding | {'action': 'exit' if sold[code] >= snapshot.holdings[code].shares else 'reduce'}
-        resolved[code] = holding
-    return proposal | {'holdings': resolved}
-
-
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
-                      active_codes: Collection[str]) -> Proposal:
+                      active_codes: Collection[str], frameworks: Mapping[str, str] | None = None) -> Proposal:
+    """Check a proposal and resolve each holding's 'sell' by its net sold shares.
+
+    frameworks maps a candidate to the framework its material opening used; a new position must use it.
+    """
     parsed = Proposal.model_validate(proposal)
     held = snapshot.holdings.keys()
     requested = set()
@@ -140,15 +128,33 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
             if holding.action != 'keep':
                 raise ProposalError(f'proposal.holdings.{code}.action 在 keep 时须为 keep')
     opened = set(held)
+    net_sold = {}
     for i, change in enumerate(parsed.changes):
         if date.fromisoformat(change.valid_until) <= snapshot.as_of.date():
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
         for j, leg in enumerate(change.legs):
+            net_sold[leg.code] = net_sold.get(leg.code, 0) + (leg.shares if leg.side == 'sell' else -leg.shares)
             if leg.side == 'buy' and leg.code not in opened:
+                path = f'proposal.changes[{i}].legs[{j}].framework'
                 if leg.framework is None:
-                    raise ProposalError(f'proposal.changes[{i}].legs[{j}].framework 是新开仓必填字段')
+                    raise ProposalError(f'{path} 是新开仓必填字段')
+                expected = (frameworks or {}).get(leg.code)
+                if expected is not None and domain.FRAMEWORK_ALIASES.get(leg.framework) != expected:
+                    raise ProposalError(f'{path} 须为 {expected}，即材料中该候选 opening 按行业给出的框架')
                 opened.add(leg.code)
+    for code, holding in parsed.holdings.items():
+        if holding.action == 'sell':
+            sold = net_sold.get(code, 0)
+            if sold <= 0:
+                raise ProposalError(f'proposal.holdings.{code}.action 为 sell 时须有该股的净卖出腿；不卖出请用 keep 或 add')
+            holding.action = 'exit' if sold >= snapshot.holdings[code].shares else 'reduce'
     return parsed
+
+
+def resolved(proposal: dict, parsed: Proposal) -> dict:
+    """The submitted proposal with each holding action as validation resolved it."""
+    return proposal | {'holdings': {code: holding | {'action': parsed.holdings[code].action}
+                                    for code, holding in proposal['holdings'].items()}}
 
 
 def _record(row: sqlite3.Row) -> dict:
@@ -173,7 +179,9 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()
         if row is None:
-            validate_proposal(proposal, snapshot, candidate_codes, active_research(conn))
+            parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn))
+            if resolved(proposal, parsed) != proposal:
+                raise ValueError('proposal.holdings 中的 sell 须先按卖出腿解析为 exit 或 reduce 再入账')
             row = conn.execute("""INSERT INTO capital_recommendations
                 (request_id, created_at, created_by, content_hash, snapshot, proposal, ruling)
                 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *""",

@@ -30,6 +30,7 @@ class CapitalSession:
         self.request_id, self.created_by = task['request_id'], task['created_by']
         self.snapshot, self.parameters, self.material = snapshot, parameters, material
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
+        self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
         self.active_profile = model_profile.load_active() if active_profile is None else active_profile
         self.limit = self.active_profile.profile.limits.capital_decision_attempts
         self.deadline = time.monotonic() + self.active_profile.profile.limits.run_seconds
@@ -64,11 +65,9 @@ class CapitalSession:
         if self.finished or not self.attempt:
             raise ValueError('资金提议须对应本任务尚未冻结的模型调用')
         try:
-            # Legs say sell, so authors carry the word over to a holding; the legs settle which action it means.
-            proposal = capital_recommendations.resolve_sell(proposal, self.snapshot)
             parsed = capital_recommendations.validate_proposal(proposal, self.snapshot, self.candidate_names,
-                                                               self.material['active_research'])
-            return self._freeze(proposal, parsed)
+                                                               self.material['active_research'], self.frameworks)
+            return self._freeze(capital_recommendations.resolved(proposal, parsed), parsed)
         except ValidationError as exc:
             self.problem = validation_message(exc.errors(include_input=False))
             return _receipt({'error': self.problem}, error=True)

@@ -6,6 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 import sqlite3
 
+import jsonschema
 import pytest
 from bs4 import BeautifulSoup
 from pydantic import ValidationError
@@ -128,23 +129,41 @@ def test_proposal_reports_field_paths_before_writing(account):
                                       changes=[]), snapshot, snapshot.candidate_closes, [])
 
 
-def test_sell_action_is_read_from_the_legs(account):
-    _, _, snapshot = account
-    # Recommendation #3 (close 2026-12-01) first wrote action 'sell' for a holding its legs sold in full.
+def test_sell_action_resolves_by_net_sold_shares_and_new_positions_keep_the_material_framework(account):
+    conn, creator, snapshot = account
+    # Recommendation #3 (close 2026-12-01) first wrote action 'sell'; pi rejects arguments outside the declared schema.
     partial = rotation()
     partial['holdings']['600981']['action'] = 'sell'
-    resolved = ledger.resolve_sell(partial, snapshot)
-    assert resolved['holdings']['600981']['action'] == 'reduce' and partial['holdings']['600981']['action'] == 'sell'
-    ledger.validate_proposal(resolved, snapshot, snapshot.candidate_closes, [])
-    full = rotation()
-    full['holdings']['600981']['action'] = 'sell'
-    full['changes'][0]['legs'][0]['shares'] = 400
-    assert ledger.resolve_sell(full, snapshot)['holdings']['600981']['action'] == 'exit'
-    unsold = dict(decision='keep', holdings={'600981': dict(action='sell', reason='没有卖出腿')}, changes=[],
-                  keep_reason='等待订单')
-    assert ledger.resolve_sell(unsold, snapshot) == unsold
-    with pytest.raises(ValidationError, match='holdings.600981.action'):
-        ledger.validate_proposal(unsold, snapshot, snapshot.candidate_closes, [])
+    jsonschema.validate(partial, ledger.Proposal.model_json_schema())
+    parsed = ledger.validate_proposal(partial, snapshot, snapshot.candidate_closes, [])
+    assert parsed.holdings['600981'].action == 'reduce'
+    with pytest.raises(ValueError, match='sell 须先按卖出腿解析'):
+        ledger.save(conn, request_id='unresolved', created_by=creator, snapshot=snapshot, proposal=partial,
+                    ruling=ruling(snapshot, partial), candidate_codes=snapshot.candidate_closes)
+    stored = ledger.resolved(partial, parsed)
+    assert stored['holdings']['600981'] == dict(action='reduce', reason='降低单股止损风险')
+    record = ledger.save(conn, request_id='resolved', created_by=creator, snapshot=snapshot, proposal=stored,
+                         ruling=ruling(snapshot, stored), candidate_codes=snapshot.candidate_closes)
+    assert record['proposal']['holdings']['600981']['action'] == 'reduce'
+
+    def action(*legs):
+        proposal = rotation()
+        proposal['holdings']['600981']['action'] = 'sell'
+        proposal['changes'] = [proposal['changes'][0] | dict(legs=[dict(side=side, code='600981', shares=n)])
+                               for side, n in legs]
+        return ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, []).holdings['600981'].action
+
+    assert action(('sell', 300), ('sell', 100)) == 'exit'
+    assert action(('sell', 400), ('buy', 100)) == 'reduce'
+    with pytest.raises(ValueError, match='净卖出腿'):
+        action(('sell', 100), ('buy', 100))
+
+    # A new position takes the framework its material opening priced; aliases of it are accepted.
+    with pytest.raises(ValueError, match=r'legs\[1\]\.framework 须为 C资源'):
+        ledger.validate_proposal(rotation(), snapshot, snapshot.candidate_closes, [], {'000982': 'C资源'})
+    swapped = rotation()
+    swapped['changes'][0]['legs'][1]['framework'] = 'C'
+    ledger.validate_proposal(swapped, snapshot, snapshot.candidate_closes, [], {'000982': 'C资源'})
 
 
 @pytest.fixture

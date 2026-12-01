@@ -270,12 +270,13 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         'expected_return': None, 'conservative_return': None}
     assert material['holding_cards']['600992'] is None
     openings = {c['code']: c.pop('opening') for c in material['candidates']}
-    assert {c: o['framework'] for c, o in openings.items()} == {'600995': 'A通用', '600996': 'C资源', '600998': 'A通用'}
+    assert {c: (o['framework'], o['shares'], o['stop_loss_20']) for c, o in openings.items()} == {
+        '600995': ('A通用', 100, 5.606), '600996': ('C资源', 100, 9.009), '600998': ('A通用', 100, 8.008)}
     for code, opening in openings.items():
         # The material quotes the ruling's own arithmetic for the smallest buy, whatever cash and budgets allow today.
         roomy = PARAMETERS | dict(max_position_risk_pct=100, max_portfolio_risk_pct=100)
         leg, = capital_material.rule(replace(snapshot, cash=Decimal(10**6)), roomy, [
-            Leg('buy', code, opening['shares'], opening['framework'])])['legs']
+            Leg('buy', code, 100, opening['framework'])])['legs']
         assert (leg['status'], -leg['cash_delta']) == ('executable', opening['cash_needed'])
         assert round(leg['position_stop_risk_pct'], 2) == opening['position_risk_pct'] > 0
     assert material['portfolio_risk_pct'] == round(capital_material.rule(snapshot, PARAMETERS, [])['total_stop_risk_pct'], 2)
@@ -295,6 +296,15 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     for private in ('account_id', 'structural-scope', 'other account', 'long report body', 'second risk',
                     'private broker receipt', 'private scope', 'long alert text'):
         assert private not in gate.canonical(material)
+
+
+def test_opening_prices_the_real_catl_lot_of_the_2026_12_01_decision():
+    # Recommendation #3 material: 300750 closed at 220.00 on 2026-12-01, total assets 99,553.53, industry 电气设备.
+    assert capital_material._opening('300750', Decimal('220.0'), '电气设备', Decimal('99553.53'), dict(slippage_bps=10)) == dict(
+        framework='A通用', shares=100, cash_needed=22027.73, stop_loss_20=176.176, position_risk_pct=4.4)
+    # A STAR lot is 200 shares; a resource industry routes to the 25% second stop.
+    star = capital_material._opening('688981', Decimal('100'), '有色金属', Decimal('99553.53'), dict(slippage_bps=10))
+    assert (star['framework'], star['shares'], star['stop_loss_20']) == ('C资源', 200, 75.075)
 
 
 # Real 601899 report: frozen at close 29.25 on 2026-11-04 with 10.81% expected / -4.29% conservative returns.

@@ -142,6 +142,8 @@ def test_research_error_is_returned_for_correction(account, monkeypatch, code, p
     (buy(700), buy(100), 'insufficient_cash', 'executable'),
     (buy(700), buy(600), 'insufficient_cash', 'rejected'),
     (buy(101), buy(100), 'rounded_to_lot', 'executable'),
+    (dict(buy(100), changes=[dict(buy(100)['changes'][0], legs=[dict(side='buy', code='600991', shares=100, framework='C')])]),
+     buy(100), 'framework 须为 A通用', 'executable'),
     (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research.0.question', 'executable'),
     (buy(100, valid_until='2026-11-27'), buy(100), 'valid_until', 'executable'),
     (buy('bad'), buy(100), 'changes.0.legs.0.shares', 'executable'),
