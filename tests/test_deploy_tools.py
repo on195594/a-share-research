@@ -183,6 +183,25 @@ def test_frozen_batch_passes_only_when_entry_code_and_config_are_unchanged(opera
         assert json.loads((state.evidence / 'release-state.json').read_text())['frozen_batches_held'] is False
 
 
+def test_allow_frozen_entry_releases_waiting_batch_but_still_blocks_active_entry(operations):
+    state = operations()
+    state.commit, state.entry_diff = 'running', 'a_share_research/screening.py'
+    with closing(db.open(state.data / 'app.db')) as conn:
+        ident = service.create_batch(conn, 'monthly:release-override')
+        conn.execute("UPDATE batches SET status='frozen', step='entry' WHERE id=?", (ident,))
+    with pytest.raises(RuntimeError, match='尚未空闲'):
+        release(state, allow_frozen_entry=True)
+    assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
+
+    with closing(db.open(state.data / 'app.db')) as conn:
+        conn.execute("UPDATE batches SET step=NULL WHERE id=?", (ident,))
+    release(state, allow_frozen_entry=True)
+    released = json.loads((state.evidence / 'release-state.json').read_text())
+    assert released['frozen_batches_held'] is False
+    assert released['allow_frozen_entry'] is True
+    assert UP in state.events
+
+
 @pytest.mark.parametrize('failure,error', [('stop', KeyboardInterrupt), ('backup', RuntimeError)])
 def test_interrupted_stop_or_backup_restores_running_containers(operations, failure, error):
     state = operations(failure=failure, missing_fast=True)

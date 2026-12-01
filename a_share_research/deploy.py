@@ -451,8 +451,8 @@ def compose(*args):
     return run('docker', 'compose', *args)
 
 
-def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path: Path | None = None,
-           policy_not_applicable: bool = False, plan_policy: bool = False) -> None:
+def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_entry: bool = False,
+           approval_path: Path | None = None, policy_not_applicable: bool = False, plan_policy: bool = False) -> None:
     with release_lock():
         revision = run('git', 'rev-parse', f'{code}^{{commit}}')
         head = run('git', 'rev-parse', 'HEAD')
@@ -478,7 +478,7 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
                         '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}',
                         'a-share-research-web'))
         database = data / 'app.db'
-        hold_frozen = config_changed or entry_code_changed(before['web'].get('commit'), revision)
+        hold_frozen = (not allow_frozen_entry) and (config_changed or entry_code_changed(before['web'].get('commit'), revision))
         idle(database, hold_frozen)
         approval = private_json(approval_path) if approval_path else None
         frozen = freeze_policy(images, approval=approval, not_applicable=policy_not_applicable, preview=plan_policy,
@@ -489,7 +489,7 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
             save_evidence(evidence, name, value)
 
         state = dict(code=revision, before=before, images=images, policy=frozen, at=db.now(),
-                     frozen_batches_held=hold_frozen)
+                     frozen_batches_held=hold_frozen, allow_frozen_entry=allow_frozen_entry)
         if plan_policy:
             save('policy-plan.json', state | dict(status='planned'))
             return
@@ -549,11 +549,13 @@ def main() -> None:
     parser.add_argument('--plan-policy', action='store_true', help='read-only exact candidate and diff; no pause/switch/activation')
     parser.add_argument("--allow-config", action="store_true",
                         help="allow authorized Compose or environment configuration changes")
+    parser.add_argument("--allow-frozen-entry", action="store_true",
+                        help="allow authorized release across entry-path or config changes while a frozen batch awaits entry")
     args = parser.parse_args()
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    deploy(args.code, args.evidence, allow_config=args.allow_config, approval_path=args.approval,
-           policy_not_applicable=args.policy_not_applicable, plan_policy=args.plan_policy)
+    deploy(args.code, args.evidence, allow_config=args.allow_config, allow_frozen_entry=args.allow_frozen_entry,
+           approval_path=args.approval, policy_not_applicable=args.policy_not_applicable, plan_policy=args.plan_policy)
 
 
 if __name__ == "__main__":
