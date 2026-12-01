@@ -268,14 +268,15 @@ def _causes(exc: BaseException | None):
 def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
     run = conn.execute("SELECT code, company_key, request, started_at FROM runs WHERE id = ?", (run_id,)).fetchone()
     code, request = run["code"], json.loads(run["request"] or "{}")
-    deadline = time.monotonic() + model_profile.PROFILE.limits.run_seconds
     identity = {}
     session = None
     material = None
 
     try:
-        limit = model_profile.PROFILE.limits.model_calls
-        identity = model_profile.run_identity(limit) | {
+        profile, profile_sha256, profile_bytes = model_profile.load_active()
+        deadline = time.monotonic() + profile.limits.run_seconds
+        limit = profile.limits.model_calls
+        identity = model_profile.run_identity(limit, profile=profile, profile_sha256=profile_sha256) | {
             "prompts_sha256": prompts_sha256(), "replay_of": replay_of, "material_sha256": None}
         db.update_run(conn, run_id, status="running", step="gather", started_at=run["started_at"] or db.now(),
                       identity=json.dumps(identity))
@@ -328,7 +329,8 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
         session = ResearchSession(conn, run_id, material, ledger, deadline=deadline,
                                   replay_sha256=source_sha,
                                   effective_model_call_limit=max(0, limit - recorded),
-                                  profile_sha256=identity["profile_sha256"])
+                                  profile_sha256=identity["profile_sha256"],
+                                  profile=profile, profile_bytes=profile_bytes)
         runner_process.run_research(session, replay_of=replay_of)
         state = session.result()
         report, problems, reviewed = state["draft"], state["problems"], state["reviewed"]

@@ -333,3 +333,56 @@ def test_offline_worker_recovers_its_lane_and_reprobes_until_models_run(conn, la
     assert row(conn, pending)["status"] == ("running" if lane == "slow" else "queued")
     decision = conn.execute("SELECT status FROM capital_decision_tasks").fetchone()[0]
     assert decision == ("running" if lane == "fast" else "queued")
+
+
+def test_worker_hot_reloads_preflight_on_models_override_change(conn, tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    override_file = tmp_path / "models.json"
+    pending = db.create_run(conn, MATERIAL.code, "hot-reload")
+    now = 0
+    step = 0
+    probes = []
+
+    def probe():
+        probes.append(now)
+        if override_file.exists() and override_file.read_text(encoding="utf-8").strip() == "{}":
+            raise RuntimeError("模型配置无效")
+        active, sha, _ = worker.model_profile.load_active()
+        author = active.roles["author"].model_dump()
+        reviewer = active.roles["reviewer"].model_dump()
+        return author | {"pi_version": "test", "node_version": "test", "model_source": "test",
+                         "review": reviewer, "profile_sha256": sha}
+
+    def idle(seconds):
+        nonlocal now, step
+        assert seconds == 2
+        now += 2
+        step += 1
+        if step == 1:
+            # First write a broken override; worker should immediately reprobe and pause models.
+            override_file.write_text("{}", encoding="utf-8")
+        elif step == 2:
+            # Fix the override; worker should immediately reprobe and resume without waiting 300s.
+            assert row(conn, pending)["status"] == "queued"
+            new_author = worker.model_profile.PROFILE.roles["author"].model_dump() | {"reasoning": "high"}
+            override_file.write_text(json.dumps({"author": new_author}), encoding="utf-8")
+
+    # Queue starts empty on step 0 so worker hits idle(), then we enqueue before broken override takes effect.
+    conn.execute("UPDATE runs SET status='done' WHERE id=?", (pending,))
+    original_idle = idle
+
+    def stepped_idle(seconds):
+        original_idle(seconds)
+        if step == 1:
+            conn.execute("UPDATE runs SET status='queued' WHERE id=?", (pending,))
+
+    monkeypatch.setattr(worker.runner_process, "preflight", probe)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now, sleep=stepped_idle))
+    monkeypatch.setattr(worker.consensus_backfill, "tick", Mock(return_value=False))
+    monkeypatch.setattr(research, "gather", lambda code: (_ for _ in ()).throw(PowerLoss()))
+
+    with pytest.raises(PowerLoss):
+        worker.main([])
+
+    assert probes == [0, 2, 4]
+    assert row(conn, pending)["status"] == "running"

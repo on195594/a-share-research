@@ -13,8 +13,7 @@ from requests import RequestException
 
 from a_share_research import report as report_body
 from a_share_research import api_keys, batches, companies, db, stance as stances
-from a_share_research import stock_codes
-from a_share_research.model_profile import PROFILE, PROFILE_SHA256
+from a_share_research import model_profile, stock_codes
 from a_share_research.evidence import report_source_view, projection
 from a_share_research.reviewing import legacy_issue_view, audit_view, issue_view, binding_view
 
@@ -545,14 +544,18 @@ def _company_cards(conn, holdings):
 
 
 def run_budget(conn, run_id: int | None = None) -> dict:
-    limit, count, profile = None, None, PROFILE_SHA256
     if run_id is not None:
         limit, profile, count = conn.execute(
             "SELECT json_extract(r.identity, '$.effective_model_call_limit'), "
             "json_extract(r.identity, '$.profile_sha256'), count(c.id) "
             "FROM runs r LEFT JOIN calls c ON c.run_id = r.id WHERE r.id = ?", (run_id,),
         ).fetchone()
-    return {"model_call_limit": limit if limit is not None else PROFILE.limits.model_calls,
+        fallback_limit = model_profile.PROFILE.limits.model_calls
+    else:
+        active_profile, profile, _ = model_profile.load_active()
+        limit, count = active_profile.limits.model_calls, None
+        fallback_limit = active_profile.limits.model_calls
+    return {"model_call_limit": limit if limit is not None else fallback_limit,
             "profile_sha256": profile or "未记录", "model_calls_recorded": count, "run_id": run_id,
             "scope": "run" if run_id is not None else "configuration",
             "limit_kind": "loop_guard_not_money_cap", "cost": None, "cost_status": "unavailable",

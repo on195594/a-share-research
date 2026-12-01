@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import anyio
 
-from a_share_research.model_profile import PROFILE, PROFILE_PATH
+from a_share_research.model_profile import ModelProfile, PROFILE_PATH, load_active
 from a_share_research.research_mcp import ResearchSession, serve_stdio
 
 MAIN = Path(__file__).resolve().parents[1] / "agent-runner" / "main.ts"
@@ -22,17 +23,31 @@ class RunnerError(RuntimeError):
         self.category, self.kind = category, kind
 
 
-def _command(*args: str) -> list[str]:
-    return ["node", str(MAIN), *args, "--profile", str(PROFILE_PATH)]
+def _command(*args: str, profile_path: Path = PROFILE_PATH) -> list[str]:
+    return ["node", str(MAIN), *args, "--profile", str(profile_path)]
 
 
-def _env() -> dict[str, str]:
+def _env(profile: ModelProfile) -> dict[str, str]:
     # The worker also has market and service credentials. Pass only pi's environment.
     names = {"PATH", "HOME", "PI_AGENT_DIR", "PI_RUNTIME", "PI_EXTENSION",
              "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
-    for role in PROFILE.roles.values():
+    for role in profile.roles.values():
         names.add(role.provider.upper().replace("-", "_") + "_API_KEY")
     return {key: os.environ[key] for key in names if key in os.environ} | {"PI_OFFLINE": "1"}
+
+
+@contextmanager
+def _profile_file(profile_bytes: bytes | None):
+    if profile_bytes is None or profile_bytes == PROFILE_PATH.read_bytes():
+        yield PROFILE_PATH
+        return
+    with tempfile.NamedTemporaryFile(prefix="a-share-profile-", suffix=".json", delete=False) as tmp:
+        tmp.write(profile_bytes)
+        path = Path(tmp.name)
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -77,50 +92,70 @@ def _check_exit(code: int, model_error: str | None = None):
     raise RunnerError("pipeline_error", f"runner 通信中断（退出码 {code}）；请核对阶段记录。")
 
 
-def _serve_process(args: list[str], session, deadline: float) -> None:
+def _serve_process(args: list[str], session, deadline: float, *, profile: ModelProfile, profile_bytes: bytes) -> None:
     """Serve `session` over the runner's stdio MCP until it exits; the session's own failure outranks the exit code."""
-    with subprocess.Popen(_command(*args), stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_env()) as proc:
-        async def serve():
-            await serve_stdio(session, proc.stdout, proc.stdin, terminate=proc.kill)
+    with _profile_file(profile_bytes) as profile_path:
+        with subprocess.Popen(_command(*args, profile_path=profile_path), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env=_env(profile)) as proc:
+            async def serve():
+                await serve_stdio(session, proc.stdout, proc.stdin, terminate=proc.kill)
 
-        try:
-            with time_left(deadline, terminate=proc.kill):
-                try:
-                    anyio.run(serve)
-                except Exception:
-                    if session.failure:
+            try:
+                with time_left(deadline, terminate=proc.kill):
+                    try:
+                        anyio.run(serve)
+                    except Exception:
+                        if session.failure:
+                            raise
+                        # The runner left first, e.g. broken pipe; its exit code names the failure.
+                        if proc.poll() is None:
+                            proc.kill()
+                        _check_exit(proc.wait(), session.last_error_kind)
                         raise
-                    # The runner left first, e.g. broken pipe; its exit code names the failure.
-                    if proc.poll() is None:
-                        proc.kill()
                     _check_exit(proc.wait(), session.last_error_kind)
-                    raise
-                _check_exit(proc.wait(), session.last_error_kind)
-        finally:
-            # Popen.__exit__ closes both pipes and waits, including after protocol failure.
-            if proc.poll() is None:
-                proc.kill()
+            finally:
+                # Popen.__exit__ closes both pipes and waits, including after protocol failure.
+                if proc.poll() is None:
+                    proc.kill()
+
+
+def _session_profile(session) -> tuple[ModelProfile, bytes]:
+    profile = getattr(session, "profile", None)
+    profile_bytes = getattr(session, "profile_bytes", None)
+    if profile is not None and profile_bytes is not None:
+        return profile, profile_bytes
+    active, _, active_bytes = load_active()
+    return active, active_bytes
 
 
 def run_research(session: ResearchSession, *, replay_of: int | None = None) -> None:
     args = ["run", "--run-id", str(session.run_id)]
     if replay_of is not None:
         args.extend(["--replay", str(replay_of)])
-    _serve_process(args, session, session.deadline)
+    profile, profile_bytes = _session_profile(session)
+    _serve_process(args, session, session.deadline, profile=profile, profile_bytes=profile_bytes)
 
 
 def run_capital(session) -> None:
-    _serve_process(["capital", "--task-id", str(session.task_id)], session, session.deadline)
+    profile, profile_bytes = _session_profile(session)
+    _serve_process(["capital", "--task-id", str(session.task_id)], session, session.deadline,
+                   profile=profile, profile_bytes=profile_bytes)
 
 
 def preflight() -> dict:
     """Check both configured roles offline before opening the research queue."""
     try:
-        proc = subprocess.run(_command("--check"), env=_env(), stdout=subprocess.PIPE, timeout=60)
+        profile, profile_sha256, profile_bytes = load_active()
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Pi 启动预检失败：模型配置无效（{exc}）") from exc
+    try:
+        with _profile_file(profile_bytes) as profile_path:
+            proc = subprocess.run(_command("--check", profile_path=profile_path), env=_env(profile),
+                                  stdout=subprocess.PIPE, timeout=60)
         result = json.loads(proc.stdout)
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         raise RuntimeError("Pi 启动预检未完成，请检查 Node、pi 安装与模型配置档。") from exc
     if not isinstance(result, dict) or proc.returncode or result.get("ready") is not True:
         reason = result.get("error") if isinstance(result, dict) else None
         raise RuntimeError(f"Pi 启动预检失败：{reason or '运行时未就绪'}")
-    return result
+    return result | {"profile_sha256": profile_sha256}

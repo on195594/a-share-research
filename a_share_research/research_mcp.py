@@ -22,6 +22,7 @@ from a_share_research.checking import check
 from a_share_research.drafts import RepairFormatError, indexed_draft, merge_repair_patch, program_valuation
 from a_share_research.evidence import EvidenceError
 from a_share_research.material import Material, replay_material
+from a_share_research.model_profile import ModelProfile
 from a_share_research.prompts import output_schema, render_prompt, schema_facts
 from a_share_research.research_tools import TOOLS, TOOL_VALIDATORS, EvidenceSession
 from a_share_research.reviewing import PROTOCOL, ReviewFormatError, ReviewLedger, digest
@@ -114,13 +115,16 @@ class ResearchSession:
 
     def __init__(self, conn: sqlite3.Connection, run_id: int, material: Material, ledger: ReviewLedger, *,
                  replay_sha256: str | None = None, effective_model_call_limit: int | None = None,
-                 deadline: float | None = None, profile_sha256: str | None = None, standalone: bool = False):
+                 deadline: float | None = None, profile_sha256: str | None = None,
+                 profile: ModelProfile | None = None, profile_bytes: bytes | None = None,
+                 standalone: bool = False):
         self.conn, self.run_id, self.material, self.ledger = conn, run_id, material, ledger
         self.replay_sha256 = replay_sha256
         if standalone and replay_sha256 is None:
             raise ValueError("独立会话需要来源 run 的冻结材料哈希")
         self.standalone = standalone
         self.effective_model_call_limit, self.deadline, self.profile_sha256 = effective_model_call_limit, deadline, profile_sha256
+        self.profile, self.profile_bytes = profile, profile_bytes
         self.evidence = None if self.replay_sha256 is not None else EvidenceSession(conn, run_id, material)
         self.stage = "compose" if self.evidence is None else "explore"
         self.draft: dict | None = None

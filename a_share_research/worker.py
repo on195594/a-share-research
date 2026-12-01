@@ -5,7 +5,7 @@ from contextlib import closing
 import logging
 import time
 
-from a_share_research import api_keys, capital_decide, consensus_backfill, db, price, research, runner_process, screening, scans
+from a_share_research import api_keys, capital_decide, consensus_backfill, db, model_profile, price, research, runner_process, screening, scans
 
 log = logging.getLogger(__name__)
 
@@ -106,6 +106,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--lane", choices=LANES, default="slow")
     lane = parser.parse_args(argv).lane
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    checked_override = model_profile.override_bytes()
     model_ready = _preflight(lane)
     next_probe = time.monotonic() + PREFLIGHT_RETRY_SECONDS
     with closing(db.open()) as conn:
@@ -113,7 +114,9 @@ def main(argv: list[str] | None = None) -> None:
         recover(conn, lane)
         log.info("worker[%s] ready", lane)
         while True:
-            if not model_ready and time.monotonic() >= next_probe:
+            current_override = model_profile.override_bytes()
+            if current_override != checked_override or (not model_ready and time.monotonic() >= next_probe):
+                checked_override = current_override
                 model_ready = _preflight(lane)
                 next_probe = time.monotonic() + PREFLIGHT_RETRY_SECONDS
             if not run_once(conn, lane, run_models=model_ready):

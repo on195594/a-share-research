@@ -1,9 +1,11 @@
-"""The checked-in pi model configuration and the identity frozen at research start."""
+"""The checked-in pi model configuration, optional DATA_DIR/models.json override, and frozen run identity."""
 
+import argparse
 import hashlib
 import json
 import os
 import platform
+import sys
 from functools import cache
 from pathlib import Path
 from typing import Annotated, Literal, get_args
@@ -16,6 +18,7 @@ from a_share_research.contract import JUDGMENT_CONTRACT
 PROFILE_PATH = Path(__file__).with_name("model_profile.json")
 Role = Literal["author", "reviewer"]
 Stage = Literal["explore", "compose", "repair", "review", "capital_decide"]
+Reasoning = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 Text = Annotated[str, Field(min_length=1)]
 
 
@@ -26,8 +29,19 @@ class ProfileFields(BaseModel):
 class Model(ProfileFields):
     provider: Text
     model: Text
-    reasoning: Text
+    reasoning: Reasoning
     max_tokens: PositiveInt
+
+
+class RolesOverride(ProfileFields):
+    author: Model | None = None
+    reviewer: Model | None = None
+
+    @model_validator(mode="after")
+    def check_non_empty(self):
+        if self.author is None and self.reviewer is None:
+            raise ValueError("models.json must specify at least one of author or reviewer")
+        return self
 
 
 class Limits(ProfileFields):
@@ -65,24 +79,62 @@ class ModelProfile(ProfileFields):
         return self
 
 
+def override_path() -> Path:
+    return Path(os.environ.get("DATA_DIR", "data")) / "models.json"
+
+
+def override_bytes(path: Path | None = None) -> bytes | None:
+    target = override_path() if path is None else path
+    try:
+        return target.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"error:{exc}".encode("utf-8")
+
+
 def load_profile(path: Path = PROFILE_PATH) -> tuple[ModelProfile, str]:
     raw = path.read_bytes()
     return ModelProfile.model_validate_json(raw), hashlib.sha256(raw).hexdigest()
 
 
+def load_active(path: Path = PROFILE_PATH, *, override: Path | None = None) -> tuple[ModelProfile, str, bytes]:
+    raw = path.read_bytes()
+    base = ModelProfile.model_validate_json(raw)
+    base_sha = hashlib.sha256(raw).hexdigest()
+    target = override_path() if override is None else override
+    if not target.exists():
+        return base, base_sha, raw
+    patch = RolesOverride.model_validate_json(target.read_bytes())
+    roles = dict(base.roles)
+    if patch.author is not None:
+        roles["author"] = patch.author
+    if patch.reviewer is not None:
+        roles["reviewer"] = patch.reviewer
+    if roles == base.roles:
+        return base, base_sha, raw
+    merged = base.model_copy(update={"roles": roles})
+    canonical = json.dumps(merged.model_dump(), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return merged, hashlib.sha256(canonical).hexdigest(), canonical
+
+
 PROFILE, PROFILE_SHA256 = load_profile()
 
 
-def model_for(stage: Stage) -> Model:
-    return PROFILE.roles[PROFILE.role_for[stage]]
+def model_for(stage: Stage, profile: ModelProfile | None = None) -> Model:
+    active = load_active()[0] if profile is None else profile
+    return active.roles[active.role_for[stage]]
 
 
-def judgment_identity(frozen: dict | None = None) -> dict:
+def judgment_identity(frozen: dict | None = None, *, profile: ModelProfile | None = None,
+                      profile_sha256: str | None = None) -> dict:
     """Project the frozen judgment identity when publishing a report."""
     if frozen is not None:
         return {key: frozen[key] for key in ("contract", "profile_sha256", "author", "reviewer")}
-    return {"contract": JUDGMENT_CONTRACT, "profile_sha256": PROFILE_SHA256,
-            "author": model_for("explore").model_dump(), "reviewer": model_for("review").model_dump()}
+    if profile is None or profile_sha256 is None:
+        profile, profile_sha256, _ = load_active()
+    return {"contract": JUDGMENT_CONTRACT, "profile_sha256": profile_sha256,
+            "author": model_for("explore", profile).model_dump(), "reviewer": model_for("review", profile).model_dump()}
 
 
 @cache
@@ -98,11 +150,45 @@ def _application_sha256() -> str:
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
-def application_identity() -> dict:
+def application_identity(*, profile: ModelProfile | None = None, profile_sha256: str | None = None) -> dict:
     return {"application_sha256": _application_sha256(), "a_stock_lib_version": core.__version__,
             "python_version": platform.python_version(), "code_commit": os.environ.get("GIT_COMMIT") or None,
-            **judgment_identity()}
+            **judgment_identity(profile=profile, profile_sha256=profile_sha256)}
 
 
-def run_identity(effective_model_call_limit: int) -> dict:
-    return application_identity() | {"effective_model_call_limit": effective_model_call_limit}
+def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | None = None,
+                 profile_sha256: str | None = None) -> dict:
+    return application_identity(profile=profile, profile_sha256=profile_sha256) | {
+        "effective_model_call_limit": effective_model_call_limit}
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Inspect active model configuration or run offline pi preflight.")
+    parser.add_argument("--check", action="store_true", help="run offline pi preflight with the active configuration")
+    args = parser.parse_args(argv)
+    if args.check:
+        from a_share_research import runner_process
+        try:
+            result = runner_process.preflight()
+        except RuntimeError as exc:
+            print(json.dumps({"ready": False, "error": str(exc)}, ensure_ascii=False))
+            sys.exit(1)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    try:
+        profile, profile_sha256, _ = load_active()
+    except (OSError, ValueError) as exc:
+        print(f"模型配置无效：{exc}", file=sys.stderr)
+        sys.exit(1)
+    override = override_path()
+    summary = {
+        "source": str(override) if override.exists() else str(PROFILE_PATH),
+        "profile_sha256": profile_sha256,
+        "author": profile.roles["author"].model_dump(),
+        "reviewer": profile.roles["reviewer"].model_dump(),
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

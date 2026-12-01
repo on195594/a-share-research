@@ -32,12 +32,22 @@ uv run --env-file .env python -m a_share_research.worker --lane fast
 uv run --env-file .env python -m a_share_research.research 600519 --question '最新财报改变了什么？'
 ```
 
-模型配置档随代码发布。`roles` 指定作者与复核员的提供方、模型、思考强度与输出 token 上限，`role_for` 分配研究阶段与资金决定的角色，`limits` 与 `rationale` 记录运行上限及依据。[模型配置档](a_share_research/model_profile.json)
+内置默认配置档随代码发布：`roles` 指定作者与复核员的提供方、模型、思考强度与输出 token 上限，`role_for` 分配研究阶段与资金决定的角色，`limits` 与 `rationale` 记录运行上限及依据。[模型配置档](a_share_research/model_profile.json)
 
-两个 worker 在启动时分别离线预检 Node、pi 安装、两个角色的模型和已有凭据。预检失败时，模型任务留队，非模型任务继续运行。worker 每 5 分钟复探，成功后自动恢复模型任务消费。也可在同一环境单独执行以下预检命令。
+运行期可直接编辑 `DATA_DIR/models.json` 覆写 `author` 和/或 `reviewer`（至少填一个角色，删除文件即恢复默认），无需重建镜像或重启服务。两槽 worker 在主循环感知该文件增删改后立即重新离线预检：通过即对下一条任务生效（在途任务沿用启动时冻结配置），写错或缺少凭据时模型任务自动留队、非模型任务照常执行，修正后自动恢复（失败期间仍每 5 分钟复探）。查看当前生效配置与执行离线预检：
+
+```json
+{
+  "author": {"provider": "openai-codex", "model": "gpt-6.2-sol", "reasoning": "medium", "max_tokens": 48000},
+  "reviewer": {"provider": "openai-codex", "model": "gpt-6.1-sol", "reasoning": "high", "max_tokens": 48000}
+}
+```
 
 ```bash
-uv run --env-file .env node agent-runner/main.ts --check --profile a_share_research/model_profile.json
+uv run --env-file .env python -m a_share_research.model_profile
+uv run --env-file .env python -m a_share_research.model_profile --check
+# 线上容器内直接复核：
+docker exec a-share-research-worker python -m a_share_research.model_profile --check
 ```
 
 初筛的历史行情与财报查询可复用 `DATA_DIR/tushare_cache.db` 中的响应。需要向上游重查数据时，`TUSHARE_CACHE=0` 可旁路该库，不会刷新已有条目。
@@ -154,7 +164,7 @@ DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --
 三个 Compose 服务使用同一镜像 `a-share-research-web:<commit>`、`.env` 和 `DATA_DIR`（默认 `/home/lin/a-share-research-data`）。镜像内的 `/method-cards` 来自构建提交。生产基线见[当前部署](docs/implementation-plan.md#当前部署)。
 
 - `web` 在容器内监听 8620，提供网页、OAuth 和 `/mcp`。宿主映射 `127.0.0.1:8620:8620` 与 `127.0.0.1:8621:8620`，两端口的 `/ready` 查同一 Web 进程的数据库就绪状态。使用 8621 的本机 cron 沿用原地址。
-- `worker` 是慢槽（`a-share-research-worker`），`worker-fast` 是快槽（`a-share-research-worker-fast`）。只有两个 worker 挂载宿主 `~/.pi`。Compose 的 `.env` 设置 `PI_AGENT_DIR=/home/lin/.pi/agent` 以使用该目录。`PI_RUNTIME` 可指向固定版本根目录或该版本的 `@earendil-works/pi-coding-agent` 包目录，留空时跟随 `current-version`。切换 pi 前保存可回退的版本路径并确认目录仍在。
+- `worker` 是慢槽（`a-share-research-worker`），`worker-fast` 是快槽（`a-share-research-worker-fast`）。只有两个 worker 挂载宿主 `~/.pi`。Compose 的 `.env` 设置 `PI_AGENT_DIR=/home/lin/.pi/agent` 以使用该目录。`PI_RUNTIME` 平时留空跟随 `current-version`，仅排查回归或跨版本回退时临时指向固定版本根目录（或该版本的 `@earendil-works/pi-coding-agent` 包目录）；升级 pi 前保留可回退版本目录。
 - 设置 `PUBLIC_BASE_URL=https://stock.keyi.win`。Nginx 经 `nginx-network` 将精确 `location = /mcp` 转给 `http://a-share-research-web:8620`，保留路径、公网 Host（含非默认端口）、Authorization 与 `28m` 请求体上限。精确 `location = /account/evidence` 沿用 `location /` 的 `proxy_pass`、`Host`、`Early-Data` 和 `proxy.conf`，该路径的 `client_max_body_size` 设为 `28m`。页面、OAuth 和发现文档均由 Web 提供。
 
 ### 发布与政策激活

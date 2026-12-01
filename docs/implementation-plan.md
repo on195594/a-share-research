@@ -35,9 +35,9 @@
 
 ## 当前部署
 
-单镜像架构由 S4（`b85b61d`）确立、S5（`e2c9f2f`）延续：`web`、`worker` 与 `worker-fast` 使用同一镜像和私有 `.env`，以 `PI_RUNTIME=/home/lin/.pi/agent/install/releases/1.7.0` 锁定 worker 的 Pi 运行时。宿主 Nginx 的 `/mcp` 指向 `a-share-research-web:8620`，8621 保留给本机客户端。
+单镜像架构由 S4（`b85b61d`）确立、S5（`e2c9f2f`）延续：`web`、`worker` 与 `worker-fast` 使用同一镜像和私有 `.env`，`PI_RUNTIME` 留空跟随宿主 `current-version`（当前 `1.7.0`，保留 `releases/1.7.0` 目录供回退）。宿主 Nginx 的 `/mcp` 指向 `a-share-research-web:8620`，8621 保留给本机客户端。
 
-生产数据库为 **v29**（11-29 由 `02530fe` 发布，新增逐建议模拟表 `capital_simulations`；v27 资金建议账本、v28 资金决定任务由 `9d3a3b7` 发布；前驱 v26 为 `51b1c61`，新增 `scheduled_runs`）。判断契约 **17** 于 11-29 随 `b1f3573` 发布：明确金额简写“亿”按亿元核对，不沿用全文金额单位；`c30d80f` 为直接前驱（契约 16）。各契约的判断口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录下的 `release-state.json`。模型只经 `agent-runner/` 调用，配置在[模型配置档](../a_share_research/model_profile.json)：作者 `openai-codex / gpt-6.2-sol / medium`，复核 `openai-codex / gpt-6.1-sol / high`。12-01 起月批不调用模型。11-18 主模型切换前后的报告分开记分。
+生产数据库为 **v29**（11-29 由 `02530fe` 发布，新增逐建议模拟表 `capital_simulations`；v27 资金建议账本、v28 资金决定任务由 `9d3a3b7` 发布；前驱 v26 为 `51b1c61`，新增 `scheduled_runs`）。判断契约 **17** 于 11-29 随 `b1f3573` 发布：明确金额简写“亿”按亿元核对，不沿用全文金额单位；`c30d80f` 为直接前驱（契约 16）。各契约的判断口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录下的 `release-state.json`。模型只经 `agent-runner/` 调用，默认配置在[模型配置档](../a_share_research/model_profile.json)，线上可通过 `DATA_DIR/models.json` 热覆写角色模型；实际生效模型与记分分组以 `runs.identity` 和 `python -m a_share_research.model_profile --check` 输出为准，12-01 起月批不调用模型。
 
 生效政策以生产服务的只读查询 [`policy_current`](../a_share_research/tools/README.md#政策登记与切换) 为准。用[本宿主的客户端配置](../ops/clients/README.md#cli-与本机-cron)运行 `ashare --config <client.json> call policy_current`，读取 `activation.id`（当前编号）和 `installed`（实装身份是否一致）。核对某次发布时的状态则看该次 `release-state.json`。
 

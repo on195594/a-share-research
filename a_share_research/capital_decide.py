@@ -29,8 +29,9 @@ class CapitalSession:
         self.request_id, self.created_by = task['request_id'], task['created_by']
         self.snapshot, self.parameters, self.material = snapshot, parameters, material
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
-        self.limit = model_profile.PROFILE.limits.capital_decision_attempts
-        self.deadline = time.monotonic() + model_profile.PROFILE.limits.run_seconds
+        self.profile, self.profile_sha256, self.profile_bytes = model_profile.load_active()
+        self.limit = self.profile.limits.capital_decision_attempts
+        self.deadline = time.monotonic() + self.profile.limits.run_seconds
         self.attempt = 0
         self.issued = False
         self.finished = False
@@ -43,7 +44,7 @@ class CapitalSession:
             return _receipt({'status': 'done'})
         self.issued = True
         return _receipt(dict(status='task', task_id=self.task_id, task=STAGE, tool='submit_proposal',
-                             max_attempts=self.limit, profile_sha256=model_profile.PROFILE_SHA256,
+                             max_attempts=self.limit, profile_sha256=self.profile_sha256,
                              remaining_ms=int((self.deadline - time.monotonic()) * 1000),
                              system_prompt=render_prompt('capital_decide_system.j2'),
                              prompt=render_prompt('capital_decide.j2', material=gate.canonical(self.material))))

@@ -41,7 +41,7 @@ Compose 从同一镜像启动 `web`、慢槽 `worker` 和快槽 `worker-fast`，
 - **网页与 OAuth** 由 `web` 提供。GitHub 所有者会话 8 小时到期，可在 `/connections` 启用“记住此设备 30 天”恢复登录，设备截止日固定。过期会话的表单须刷新后重提，退出会撤销当前设备及派生会话。账户表单校验会话、同源和 CSRF，检查账本绑定，以进程内 `web-owner-proxy` 的 `key_id` 记录来源。该主体的 `token_hash` 为空，保留 `revoked_at` 作为启停开关。凭证从 Multipart 文件分块读取、限长并核对哈希，直接保存原件和上传记录。
 - **`/mcp`** 在同一 `web` 进程接受 Streamable HTTP MCP，通过 `PUBLIC_BASE_URL` 导出的资源地址校验 Host 和可选 Origin，认证非 owner PAT 或绑定本资源的 OAuth access token（PKCE S256）。每次调用按工具读写属性开独立 `ro` 或 `rw` 连接，账户表单与 MCP 的写入和采集共用两个并发名额。成功回执返回文本与结构化数据，参数错误给出字段路径。Nginx 与宿主 8620、8621 端口均转到 Web 的 8620。
 - **慢槽 `worker`**（`--lane slow`）依次处理深研、披露扫描和批次，空闲时补取 `report_rc`。
-- **快槽 `worker-fast`**（`--lane fast`）推进资金决定、资金模拟记分与价格参考。两个 worker 挂载宿主 `~/.pi`，分别离线预检作者与复核员模型和凭据。模型未就绪时保留模型任务队位，继续处理非模型任务并定期复探。
+- **快槽 `worker-fast`**（`--lane fast`）推进资金决定、资金模拟记分与价格参考。两个 worker 挂载宿主 `~/.pi`，分别离线预检作者与复核员模型和凭据，并在检测到 `DATA_DIR/models.json` 增删改时即时重检热切换。模型未就绪时保留模型任务队位，继续处理非模型任务并定期复探。
 
 ## 进程边界与调度取舍
 
@@ -63,7 +63,7 @@ Compose 从同一镜像启动 `web`、慢槽 `worker` 和快槽 `worker-fast`，
 
 ## 研究与模型调用
 
-1. **采集与子进程边界**：`research.execute` 在采集前冻结判断契约、模型配置档哈希和生效上限，采集完成后保存材料快照并启动独立 `node agent-runner/main.ts run` 子进程（Node 24 直接运行 TypeScript，加载宿主 pi 的 `ModelRuntime`）。总时限从采集前起算。runner 通过 stdio MCP 读取 `research://run/context` 与当前角色可用工具，不开端口也不发单次令牌。运行时从 `PI_RUNTIME` 指定的版本加载，未指定时跟随宿主 pi。切换后首跑核对 `calls.identity` 中的 `$.pi_version`（报告投影为 `model_calls[].pi_version`）。
+1. **采集与子进程边界**：`research.execute` 与 `capital_decide` 在启动时读取并冻结判断契约、生效模型配置（合并内置[模型配置档](a_share_research/model_profile.json)与可选 `DATA_DIR/models.json` 角色覆写）及对应 `profile_sha256`、生效上限；采集完成后保存材料快照并启动独立 `node agent-runner/main.ts` 子进程（Node 24 直接运行 TypeScript，加载宿主 pi 的 `ModelRuntime`，接收同一冻结配置字节以保证 `profile_sha256` 一致，不受中途改配置影响）。总时限从采集前起算。runner 通过 stdio MCP 读取 `research://run/context` 与当前角色可用工具，不开端口也不发单次令牌。运行时从 `PI_RUNTIME` 指定的版本加载，留空时跟随宿主 pi。切换后首跑核对 `calls.identity` 中的 `$.pi_version`（报告投影为 `model_calls[].pi_version`）。
 2. **提示词缓存与预算**：研究阶段的 `*_system.j2` 保持零动态变量，静态指令与工具声明构成 `SystemMessage` 前缀；`output_schema`、`cards` 与 `acquire`进用户消息。`sessionId` 仅按 `{ system, tools }` 生成缓存键，使跨公司同阶段共享服务端提示缓存而不共享对话上下文。
 3. **取证、复核与修补**：worker 在内存中累积工具证据与轨迹，在提交稿件/补丁/决议及阶段切换或退出前批量写入 `runs.material`。来源身份或已读页冲突时由 worker 结束运行。机械检查通过后由独立复核员提交整轮决议；需要修补时 runner 另开新对话，只传索引化原稿、刷新材料与问题。每次模型尝试都经 `record_call` 记账；取证瞬时错误重试在扣除 `draft_call_reserve` 后的预算内执行，退避期间超时经 `research/model_error` 上报并记为 `timeout`。
 4. **交付与重放**：终稿在同一事务内保存报告、估值、冻结立场、事件证据与任务终态。`--replay` 按来源任务哈希复用冻结材料并仅注册试稿/复核/修补/审计工具。普通带请求编号任务中断最多重跑一次。角色、模型与上限见[模型配置档](a_share_research/model_profile.json)。
