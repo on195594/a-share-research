@@ -148,7 +148,9 @@ if (tocLinks.length && "IntersectionObserver" in window) {
       // Keep the highlighted chapter inside a sideways-scrolling index.
       if (on && toc && toc.scrollWidth > toc.clientWidth) {
         const left = a.offsetLeft - toc.offsetLeft;
-        if (left < toc.scrollLeft || left + a.offsetWidth > toc.scrollLeft + toc.clientWidth) toc.scrollLeft = Math.max(0, left - 20);
+        // The right-edge fade (32px, see .toc.more-right) hides what sits under it.
+        const fade = left + a.offsetWidth < toc.scrollWidth - 2 ? 32 : 0;
+        if (left < toc.scrollLeft || left + a.offsetWidth > toc.scrollLeft + toc.clientWidth - fade) toc.scrollLeft = Math.max(0, left - 20);
       }
     });
   };

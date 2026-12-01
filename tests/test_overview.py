@@ -439,16 +439,24 @@ def test_portfolio_status_names_the_holdings_behind_it():
                     'detail': 'L3 state requires verification (versioned)'},
                    {'candidate': 'review', 'code': '601899', 'reason_code': 'relative_underperformance',
                     'detail': 'relative change -3.06pts is at or below -2pts'}]
-    view = {'holdings': [held | {'code': '002050', 'name': '三花智控'},
+    # A holding evaluated with nothing to review must not be named with "0 项".
+    view = {'holdings': [held | {'code': '002050', 'name': '三花智控', 'policy': policy | {'stop_risk_pct': None}},
                          held | {'code': '601899', 'name': '紫金矿业',
                                  'policy': policy | {'escalations': escalations, 'stop_risk_pct': None}}],
             'policy': policy, 'account': None, 'gaps': []}
     page = re.sub(r'\s+', ' ', unescape(render_template('overview.html', view=view, session=None)))
     status = page.index('待复核 · 资料不完整')
-    reason = re.search(r'待复核项在 (.*?)。', page[status:]).group(1)
+    # The reason belongs to the status: between it and the evaluation link, not anywhere on the page.
+    segment = page[status:page.index('>监控评估</a>')]
+    reason = re.search(r'待复核项在 (.*?)。', segment).group(1)
     assert re.sub(r'<[^>]+>', '', reason) == '紫金矿业 2 项'
     assert 'href="#evidence-601899"' in reason and 'id="evidence-601899"' in page
     assert status < page.index('已核实持仓 2 家') < page.index('上传账户凭证')
+    # A ledger newer than the evaluation: current holdings no longer match it, so no names.
+    ledger = {'mode': 'ledger', 'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
+              'latest_receipt': None}
+    newer = render_template('overview.html', view=view | {'account': ledger}, session=None)
+    assert '待复核项在' not in newer and '账本已更新到版本 6' in newer
     view['policy'] = policy | {'action_status': 'no_action', 'review_status': 'cleared', 'data_status': 'complete'}
     view['holdings'] = view['holdings'][:1]
     assert '待复核项在' not in render_template('overview.html', view=view, session=None)

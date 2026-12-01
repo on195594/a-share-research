@@ -12,9 +12,11 @@
 {{ monitor_items(view.policy) }}
 {# Holding-level items drive the account status but are listed under each holding; name them here
    so the status line carries its reason without repeating every item. #}
+{# A ledger newer than the evaluation means current holdings no longer match it; the version line below says so instead. #}
+{% set evaluated_current = not (view.account and view.account.mode == 'ledger' and view.account.version != view.policy.account_version) %}
 {% set ns = namespace(flagged=[]) %}
 {% for company in view.holdings or [] %}{% set n = company.policy | monitor_lines(company.code) | length if company.policy else 0 %}{% if n %}{% set ns.flagged = ns.flagged + [(company, n)] %}{% endif %}{% endfor %}
-{% if ns.flagged %}<p>待复核项在 {% for company, n in ns.flagged %}<a href="#evidence-{{ company.code }}">{{ company.name or company.code }} {{ n }} 项</a>{{ '、' if not loop.last }}{% endfor %}。</p>{% endif %}
+{% if evaluated_current and ns.flagged %}<p>待复核项在 {% for company, n in ns.flagged %}<a href="#evidence-{{ company.code }}">{{ company.name or company.code }} {{ n }} 项</a>{{ '、' if not loop.last }}{% endfor %}。</p>{% endif %}
 {{ policy_link(view.policy, view.account) }}
 {% endif %}
 {% if view.gaps %}<ul class="facts">{% for gap in view.gaps %}<li>{{ gap }}</li>{% endfor %}</ul>{% endif %}

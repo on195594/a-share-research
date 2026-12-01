@@ -43,7 +43,7 @@
 {# Report limitations stay visible in both card shapes, not inside the ordinary risk fold. #}
 {% macro cautions(c) %}
 {% if c.check_failure %}
-<p class="card-note"><strong class="flag">披露机械核对未完成</strong>：{{ c.check_failure.reason }}。下次扫描重试，此前沿用既有判定。公司 {{ c.code }} · <a href="/reports/{{ c.check_failure.report_id }}">报告 #{{ c.check_failure.report_id }}</a> · 扫描 #{{ c.check_failure.scan_id }}。</p>
+<p class="card-note"><strong class="flag">披露机械核对未完成</strong>：{{ c.check_failure.reason }}。下次扫描重试。公司 {{ c.code }} · <a href="/reports/{{ c.check_failure.report_id }}">报告 #{{ c.check_failure.report_id }}</a> · 扫描 #{{ c.check_failure.scan_id }}。</p>
 {% endif %}
 {% if c.boundary %}<p class="card-note"><strong class="flag">边界立场（报告时点）</strong>：报告收盘价接近期望回报门槛，同样材料重跑可能得出相反立场。</p>{% endif %}
 {% if c.open_questions %}
@@ -72,7 +72,7 @@
   </dl>
   <p class="card-note">{% if c.period %}增速 {{ c.period }}累计 · {% endif %}{% if c.market_date %}估值 <span class="date">{{ c.market_date }}</span> 收盘{% endif %}</p>
   {% endif %}
-  {% if c.risks %}<p class="card-label risk">首要反证</p>{{ listing(c.risks[:1], 'risks', c.id, 'risk') }}{% endif %}
+  {% if c.risks %}<p class="card-label risk">首要反证</p>{{ listing(c.risks[:1], 'risks', c.id, 'risk lead') }}{% endif %}
   {% if c.risks[1:] or c.checkpoints %}
   <details class="card-fold">
     <summary>{% if c.risks[1:] %}其余 {{ c.risks | length - 1 }} 条风险与反证{% endif %}{% if c.risks[1:] and c.checkpoints %} · {% endif %}{% if c.checkpoints %}{{ c.checkpoints | length }} 个检查点{% endif %}</summary>
