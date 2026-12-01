@@ -30,10 +30,6 @@ typography:
     fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: 19px
     fontWeight: 700
-  section:
-    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif'
-    fontSize: 18px
-    fontWeight: 700
   body:
     fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: 16px
@@ -46,6 +42,10 @@ typography:
   caption:
     fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: 13px
+    fontWeight: 400
+  unit:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif'
+    fontSize: 11px
     fontWeight: 400
   chart:
     fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif'
@@ -70,7 +70,7 @@ components:
   button-navigation:
     textColor: "{colors.accent}"
     rounded: "{rounded.action}"
-    padding: 10px 4px
+    padding: 10px 0
 ---
 
 # Design System: 窗口索引
@@ -97,7 +97,7 @@ components:
 
 ## Typography
 
-系统中文字体栈，不加载网页字体；数字用 `tabular-nums`。正文 16px、行高 1.6，卡片结论与清单 1.65–1.7；辅助 14px、注释 12–13px（图表轴字 11px、标签数值 12px）；页面标题 26px、二级标题 19px；报告结论与摘要卡公司名 18px，档案卡公司名 26px。摘要卡/完整卡结论分别为 16px/17px，500 字重。层级靠字号、字重（400 / 500 / 600 / 650 / 700）与留白；关键数字 16–17px、650 字重，单位 11px 紧随其后。
+系统中文字体栈，不加载网页字体；数字用 `tabular-nums`。HTML 文字只用 `app.css` `:root` 的六档字号变量：标题 26px（页面标题、档案卡公司名）、章节 19px（二级标题、品牌、报告结论、摘要卡公司名）、正文 16px（行高 1.6，卡片结论与清单 1.65–1.7）、辅助 14px（导航、折叠摘要、次要说明）、注释 13px（元信息、卡片标签与小字，裸 `<small>` 也取此档）、单位 11px（紧随数字的单位）。不新增中间档；层级靠字重（400 / 500 / 600 / 650 / 700）与留白。卡片结论 16px、500 字重；关键数字 16px、650 字重，手机数字格 14px。SVG 图表另用轴字 11px、标签数值 12px。
 
 公司名与代码分开；标题、结论与反证完整换行，不截断。日期和“研究于 / 资料至 / 基准日”等前缀不拆行。
 
@@ -123,10 +123,10 @@ components:
 
 历史报告有更新的正式研究时提示日期与复核状态，保持原文不跳转。风险与检查点可带入追问草稿，保留原报告关联；不自动提交、不覆盖已有输入。研究库修改关键词保留明确选择的历史/全库范围，清空时重置。
 
-- 登录后顶栏依次提供我的组合、候选初筛、研究库、投资政策和授权管理，触控高度至少 44px；主要动作至少 48px。“记住此设备”在授权管理页，不占各页首屏。勾选框 20px、标签至少 44px。
+- 登录后顶栏依次提供我的组合、候选初筛、研究库、投资政策和授权管理，与“退出”同为不加下划线的导航链接，仅当前页加下划线，触控高度至少 44px；主要动作至少 48px。正文、清单与卡片中的链接上下各留 0.3em 点击余量，不改变行距。“记住此设备”在授权管理页，不占各页首屏。勾选框 20px、标签至少 44px。
 - 公司档案首屏提供完整报告入口，章节导航直达判断与风险、财务走势、研究记录及价格参考。研究库提交与分页定位结果标题，无脚本时也可用；返回时保留原滚动位置。
-- 报告与批次页用吸顶章节导航，只列实际章节及条目数，随滚动高亮；条目数只在导航出现一次，报告头不另设计数条。报告头只放判断、结论、与上一份关联报告的判断对照（链到前后变化，原报告未就绪时不链接）、立场与核对状态；行情估值格放在“财务与走势”章首。
-- 出处用 `<details>`，摘要显示“原文 N · 计算 N · 表值 N”，章节支持统一展开/收起；折角指示开合，悬停加下划线。风险与检查点的“追问”与出处同行。
+- 报告与批次页用吸顶章节导航，只列实际章节及条目数，随滚动高亮；≥760px 换行完整显示，手机单行横滑，右侧仍有内容时末端渐隐，高亮项滚入可见区；条目数只在导航出现一次，报告头不另设计数条。报告头只放判断、结论、与上一份关联报告的判断对照（链到前后变化，原报告未就绪时不链接）、立场与核对状态；行情估值格放在“财务与走势”章首，格标签用短名，长口径（如每股分红的税前、除权日与股本折算）写进格下注释。
+- 出处用 `<details>`，摘要显示“原文 N · 计算 N · 表值 N”，章节支持统一展开/收起；折角指示开合，悬停加下划线。风险与检查点的“追问”与出处同行，同为悬停才加下划线。整段链接（卡片清单条目、研究库公司名）平时不加下划线，悬停变 accent 加下划线。
 - 正常状态不占行：卖方预测全覆盖、报告状态有效、盲研究模式、未附研究问题等默认情况不写出，只在不足或异常时说明；内部编号与哈希只放详情页。修订或变动指标用对照小格。同一数字在一页只出现一次：报告有立场价格格时，行情格与立场行不再重复收盘价和门槛价；近 5 年 PE 分位合为一格。
 - 判断刻度三档同色：暂不值得 / 需要谨慎 / 值得继续研究，仅当前档填 accent；列表用三格小刻度配文字，未选格为 control 空心框。
 - 资金决定先列方向、公司和裁决后的可执行股数，调整或拒绝写明原因，再列资金来源与去向、相对维持的理由、推翻证据及有效期。维持的持仓按只数折叠，能从代码查看公司总览；整份建议为维持时只展示维持理由。
@@ -139,10 +139,10 @@ components:
 
 | 形态 | 数字 | 反证与后续 |
 |---|---|---|
-| 首页摘要卡 | 营收同比、扣非同比、市盈率、股息率四格，注明累计期与估值收盘日 | 首条反证全文与结论同等醒目，其余风险与检查点合并折叠并标条数；卡脚进入报告或档案 |
+| 首页摘要卡 | 营收同比、扣非同比、市盈率、股息率四格，注明累计期与估值收盘日 | 首条反证全文与结论同等醒目、不加序号，其余风险与检查点合并折叠并标条数（续编序号）；卡脚进入报告或档案 |
 | 公司档案完整卡 | 财务概览按成长、盈利、现金、健康、估值五维，每行三格；最新保存值附上年同期值与单位，不推导变化或评分 | 风险与检查点全部展开；下方“财务体征”默认折叠，注明来源报告与单季/历年口径，与累计概览区分 |
 
-首页常驻搜索、研究问题选填折叠；待处理按进行中任务 → 待核查追问 → 资料过期汇总排列，全部为空时整块不显示。资料过期按法定披露截止日汇总为一行，展开列公司，卡片不再逐张提示。公司区只放“值得继续研究”摘要卡，组内最新在前，其余判断经研究库查看；同行卡片等高、数字格对齐。
+首页常驻搜索、研究问题选填折叠；待处理按进行中任务 → 待核查追问 → 资料过期汇总排列，全部为空时整块不显示。资料过期按法定披露截止日汇总为一行，展开列公司，卡片不再逐张提示。公司区只放“值得继续研究”摘要卡，组标题已写明判断，卡内不再重复判断徽标（复核未通过仍标出），组内最新在前，其余判断经研究库查看；同行卡片等高、数字格对齐。
 
 清单条目链接到报告原位置。复核未通过的卡只显示失败状态和上次通过报告的判断与日期，不展示本次判断、结论、数字与清单。
 

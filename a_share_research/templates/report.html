@@ -40,12 +40,13 @@
         <dl class="snapshot stance-snapshot" aria-label="立场价格与门槛对照">
           <div><dt>报告收盘价</dt><dd class="num">{{ '%.2f' | format(sd.close) }}<small>元</small></dd></div>
           <div><dt>期望回报门槛价</dt><dd class="num">{{ '%.2f' | format(sd.hurdle) }}<small>元</small></dd></div>
-          <div><dt>测算位置</dt><dd>{{ sd.zone or '区间倒置' }}{% if sd.annual_return is number %}<small class="num">· 年化 {{ sd.annual_return }}%</small>{% endif %}</dd></div>
+          <div><dt>测算位置</dt><dd>{{ sd.zone or '区间倒置' }}{% if sd.annual_return is number %}<small class="num">年化 {{ sd.annual_return }}%</small>{% endif %}</dd></div>
         </dl>
         {% if sd.boundary %}<p class="small stance-boundary"><strong>边界立场</strong>：现价与期望回报门槛价相差不足 5%，同样材料重跑可能得出相反立场；记分单列，不作判断力证据。</p>{% endif %}
         {% if sd.flip_distance is number %}
         <details class="block stance-sensitivity"{% if sd.flip_distance | abs <= 0.02 %} open{% endif %}>
-          <summary>假设敏感度（距立场切换约 <span class="num">{{ '%.1f' | format(sd.flip_distance | abs * 100) }}%</span>）</summary>
+          {# One flex item, so the summary gap does not split the sentence around the number. #}
+          <summary><span>假设敏感度（距立场切换约 <span class="num">{{ '%.1f' | format(sd.flip_distance | abs * 100) }}%</span>）</span></summary>
           {{ flip_sensitivity(sd) }}
         </details>
         {% else %}{{ flip_sensitivity(sd) }}{% endif %}
@@ -139,10 +140,11 @@
     {% endfor %}
     {% if grid.cells or grid.pe_bands %}
     <dl class="snapshot" aria-label="估值快照，{{ body.market_date }} 收盘">
-      {% for r in grid.cells %}<div><dt>{{ r.label }}</dt><dd class="num">{{ r["values"].values() | first }}<small>{{ r.unit }}</small></dd></div>{% endfor %}
+      {# The dividend row's long material label breaks the grid; its basis moves to the note below. #}
+      {% for r in grid.cells %}<div><dt>{{ '近 12 月每股分红' if r.id == 'M.dps_ttm' else r.label }}</dt><dd class="num">{{ r["values"].values() | first }}<small>{{ r.unit }}</small></dd></div>{% endfor %}
       {% if grid.pe_bands %}<div class="pe-bands"><dt>近 5 年 PE TTM {{ grid.pe_bands | map(attribute='id') | map('replace', 'M.pe_ttm_5y_p', '') | join('/') }} 分位</dt><dd class="num">{% for r in grid.pe_bands %}{{ r["values"].values() | first }}{{ ' / ' if not loop.last }}{% endfor %}<small>{{ grid.pe_bands[0].unit }}</small></dd></div>{% endif %}
     </dl>
-    <p class="muted small">行情为 {{ body.market_date }} 收盘。</p>
+    <p class="muted small">行情为 {{ body.market_date }} 收盘。{% if grid.cells | selectattr('id', 'equalto', 'M.dps_ttm') | first %}每股分红为近 12 个月已实施的税前现金分红，按除权日计，折算到当前股本。{% endif %}</p>
     {% endif %}
     {% if report.passed %}{{ snapshot_date_notice(body.market_date, price) }}{% endif %}
     {% endif %}

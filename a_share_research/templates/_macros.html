@@ -91,7 +91,7 @@
 
 {% macro price_block(p, code, csrf, request_id) %}
 <section id="price" class="price">
-  <h2>价格参考 <span class="muted small">程序计算，不调用模型</span></h2>
+  <h2>价格参考</h2>
   {% if p and not p.expired %}
     {% set l = p.levels %}
     <p class="window num">依据 {{ p.as_of }} 收盘 ━━ 后续 5 个交易日 ━━ 有效至 {{ p.expires }}</p>

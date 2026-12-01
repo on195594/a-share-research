@@ -124,6 +124,15 @@ for (const section of document.querySelectorAll("article > section[id]")) {
   head.append(btn);
 }
 
+// Phones scroll the chapter index sideways: fade its right edge while more chapters sit past it.
+const tocLists = [...document.querySelectorAll(".toc")];
+const markTocOverflow = (toc) => toc.classList.toggle("more-right", toc.scrollLeft + toc.clientWidth < toc.scrollWidth - 2);
+tocLists.forEach((toc) => {
+  markTocOverflow(toc);
+  toc.addEventListener("scroll", () => markTocOverflow(toc), { passive: true });
+});
+window.addEventListener("resize", () => tocLists.forEach(markTocOverflow));
+
 // Sticky chapter index: highlight the chapter currently in view.
 const tocLinks = [...document.querySelectorAll(".toc a[href^='#']")];
 if (tocLinks.length && "IntersectionObserver" in window) {
@@ -132,7 +141,16 @@ if (tocLinks.length && "IntersectionObserver" in window) {
   const idOf = new Map(targets.map((el) => [el.closest("section") || el, el.id]));
   const activate = (id) => {
     if (!id) return;
-    tocLinks.forEach((a) => a.classList.toggle("active", a.getAttribute("href") === `#${id}`));
+    tocLinks.forEach((a) => {
+      const on = a.getAttribute("href") === `#${id}`;
+      a.classList.toggle("active", on);
+      const toc = a.closest(".toc");
+      // Keep the highlighted chapter inside a sideways-scrolling index.
+      if (on && toc && toc.scrollWidth > toc.clientWidth) {
+        const left = a.offsetLeft - toc.offsetLeft;
+        if (left < toc.scrollLeft || left + a.offsetWidth > toc.scrollLeft + toc.clientWidth) toc.scrollLeft = Math.max(0, left - 20);
+      }
+    });
   };
   tocLinks.forEach((a) => {
     a.addEventListener("click", () => activate(a.getAttribute("href").slice(1)));
