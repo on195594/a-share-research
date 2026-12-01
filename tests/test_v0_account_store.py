@@ -217,3 +217,24 @@ def test_opt_in_temp_projection_is_sealed_and_default_off_stays_legacy(policy_bo
     with policy_db.read_only_db_session() as normal:
         assert rows(normal) == before
         assert normal.execute('SELECT count(*) FROM sqlite_temp_master').fetchone()[0] == 0
+
+
+def test_account_store_initialize_hashes_evidence_before_transaction_and_checks_auth_first(policy_book, monkeypatch):
+    conn, principal, directory, sha = policy_book
+    hash_file = evidence._hash_file
+    reads = []
+
+    def track_hash(fd, digest, content=None):
+        reads.append((digest, conn.in_transaction))
+        return hash_file(fd, digest, content)
+
+    monkeypatch.setattr(evidence, '_hash_file', track_hash)
+    account_store.initialize(conn, principal, 'a', directory, [sha])
+    assert reads == [(sha, False)]
+
+    (directory / sha).unlink()
+    revoked = api_keys.authenticate(conn, api_keys.create(conn, 'revoked-store'))
+    assert api_keys.revoke(conn, revoked.key_id)
+    with pytest.raises(ledger.LedgerError) as denied:
+        account_store.initialize(conn, revoked, 'a', directory, [sha])
+    assert denied.value.status == 403

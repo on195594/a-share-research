@@ -1,10 +1,7 @@
-"""Exercise the release sequence on temporary SQLite files. Docker and Git calls stay local doubles."""
-import hashlib
+"""Release sequence tests on temporary SQLite files; Docker and Git stay local doubles."""
 import json
-import logging
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 from contextlib import closing, nullcontext
@@ -14,37 +11,27 @@ from types import SimpleNamespace
 
 import pytest
 
-from a_share_research import api_keys, db, deploy, service
+from a_share_research import db, deploy, service
 
 
-TOOLS = 'a-share-research-tools'
-CONTROL = ('docker', 'exec', TOOLS, 'python', '-m', 'a_share_research.tools.control')
 UP = ('docker', 'compose', 'up', '-d', '--no-build', '--no-deps', *deploy.COMPOSE_SERVICES)
 
 
 @pytest.fixture
 def operations(tmp_path, monkeypatch):
-    def setup(*, legacy=None, missing_fast=False, failure=None):
+    def setup(*, missing_fast=False, failure=None):
         data = tmp_path / 'data'
         data.mkdir(mode=0o700)
         db.migrate_database(data / 'app.db').close()
         containers = dict.fromkeys(deploy.COMPOSE_SERVICES, 'old-web')
         if missing_fast:
             del containers['worker-fast']
-        if legacy is not None:
-            containers.update(worker='old-worker', tools='old-worker')
-            if not missing_fast:
-                containers['worker-fast'] = 'old-worker'
         state = SimpleNamespace(data=data, evidence=tmp_path / 'release', events=[], containers=containers,
-                                running=dict.fromkeys(containers, True), paused=False, latest='old-web',
+                                running=dict.fromkeys(containers, True), latest='old-web',
                                 hashes=dict.fromkeys(containers, 'original'))
-        if legacy is not None:
-            state.running['tools'] = legacy
 
-        def run(*args, env=None):
+        def run(*args):
             state.events.append(args)
-            if args[:2] == ('docker', 'compose'):
-                assert env['COMPOSE_REMOVE_ORPHANS'] == 'false'
             if args[:2] == ('git', 'rev-parse'):
                 return 'previous' if args[-1] == 'previous^{commit}' else 'revision'
             if args[:2] == ('git', 'merge-base'):
@@ -73,25 +60,6 @@ def operations(tmp_path, monkeypatch):
             if args[:2] == ('docker', 'tag'):
                 if args[3] == 'a-share-research-web:latest': state.latest = args[2]
                 return ''
-            if args[:len(CONTROL)] == CONTROL:
-                assert state.running['tools']
-                action = args[len(CONTROL)]
-                if action == 'pause':
-                    state.paused = True
-                    if failure == 'pause_timeout':
-                        raise subprocess.CalledProcessError(1, args)
-                if action == 'resume':
-                    if failure == 'backup' and state.events.count(args) == 1:
-                        raise subprocess.CalledProcessError(1, args)
-                    state.paused = False
-                return json.dumps(dict(paused=state.paused, in_flight=int(failure == 'drain')))
-            if args == ('docker', 'stop', '-t', '60', TOOLS):
-                assert state.paused
-                state.running['tools'] = False
-                return ''
-            if args == ('docker', 'start', TOOLS):
-                state.running['tools'] = True
-                return ''
             if args[:3] == ('docker', 'compose', 'stop'):
                 for name in args[5:]:
                     state.running[name] = False
@@ -116,7 +84,7 @@ def operations(tmp_path, monkeypatch):
                                                env=os.environ | {'DATA_DIR': str(data)})
             if args == UP:
                 for name in deploy.COMPOSE_SERVICES:
-                    containers[name] = 'old-worker' if failure == 'fast_image' and name == 'worker-fast' else state.latest
+                    containers[name] = 'old-web' if failure == 'fast_image' and name == 'worker-fast' else state.latest
                     state.running[name] = not (failure == 'slow_stopped' and name == 'worker')
                     state.hashes[name] = 'original'
                 return ''
@@ -151,62 +119,38 @@ def release(state, **kwargs):
     deploy.deploy('revision', state.evidence, policy_not_applicable=True, **kwargs)
 
 
-def test_first_release_retains_legacy_tools_and_strips_only_its_web_bearer(operations, caplog):
-    state = operations(legacy=True)
-    database = state.data / 'app.db'
-    with closing(db.open(database)) as conn:
-        # Represent the actual pre-S4 PAT shape while keeping current creation rules in force.
-        key = conn.execute('INSERT INTO api_keys(name,token_hash,created_at,role) VALUES (?,?,?,?) RETURNING id',
-                           (api_keys.WEB_PROXY_NAME, hashlib.sha256(b'old-test-pat').hexdigest(),
-                            db.now(), 'assistant')).fetchone()[0]
-        other = api_keys.create(conn, 'unrelated-test-pat')
-
-    with caplog.at_level(logging.INFO, logger=deploy.__name__):
-        release(state, allow_config=True)
+def test_release_sequence_checks_env_stops_backs_up_migrates_and_verifies(operations):
+    state = operations()
+    release(state)
     steps = [*state.events]
-    ordered = [CONTROL + ('pause', '--timeout', '30'), ('docker', 'stop', '-t', '60', TOOLS),
-               ('docker', 'compose', 'stop', '-t', '65', 'web'),
-               ('docker', 'compose', 'stop', '-t', '30', 'worker', 'worker-fast'), ('backup',),
-               ('docker', 'tag', 'old-web', 'a-share-research-web:rollback-revision'),
-               ('docker', 'tag', 'old-worker', 'a-share-research-worker:rollback-revision'),
-               ('docker', 'tag', 'new-web', 'a-share-research-web:latest')]
-    env_check, migration, strip = [args for args in steps if args[:2] == ('docker', 'run')]
+    env_check, migration = [args for args in steps if args[:2] == ('docker', 'run')]
     assert env_check == ('docker', 'run', '--rm', '--network', 'none', '--env-file', '.env', 'new-web',
                          'python', '-c', 'from a_share_research.web import Settings; Settings.from_env()')
     assert migration[-2:] == ('a_share_research.db', 'migrate')
-    assert strip[-3:] == ('a_share_research.api_keys', 'web-proxy', 'strip-token')
-    ordered = [env_check, *ordered, migration, strip, UP, ('ready', 8620), ('ready', 8621)]
+    ordered = [
+        env_check,
+        ('docker', 'compose', 'stop', '-t', '65', 'web'),
+        ('docker', 'compose', 'stop', '-t', '30', 'worker', 'worker-fast'),
+        ('backup',),
+        ('docker', 'tag', 'old-web', 'a-share-research-web:rollback-revision'),
+        ('docker', 'tag', 'new-web', 'a-share-research-web:latest'),
+        migration,
+        UP,
+        ('ready', 8620),
+        ('ready', 8621),
+    ]
     assert [steps.index(s) for s in ordered] == sorted(steps.index(s) for s in ordered)
-    assert not state.running['tools'] and state.containers['tools'] == 'old-worker'
     assert all(state.containers[s] == 'new-web' and state.running[s] for s in deploy.COMPOSE_SERVICES)
-    assert '可手动 docker rm a-share-research-tools' in caplog.text
     receipts = json.loads((state.evidence / 'web-ready.json').read_text())
     assert set(receipts) == {'8620', '8621'} and all(r['database_ready'] for r in receipts.values())
     assert json.loads((state.evidence / 'release-state.json').read_text())['status'] == 'succeeded'
     manifest = json.loads((state.evidence / 'manifest.json').read_text())
-    with closing(sqlite3.connect(Path(manifest['backup']))) as before, closing(db.open(database)) as after:
-        assert api_keys.authenticate(before, 'old-test-pat').key_id == key
-        assert api_keys.authenticate(after, 'old-test-pat') is None
-        assert api_keys.web_proxy_principal(after).key_id == key
-        assert api_keys.authenticate(after, other)
-        assert before.execute('PRAGMA user_version').fetchone()[0] == after.execute('PRAGMA user_version').fetchone()[0]
+    assert Path(manifest['backup']).exists()
 
 
-@pytest.mark.parametrize('legacy', [None, False])
-def test_normal_release_does_not_start_or_drain_a_retained_container(operations, legacy):
-    state = operations(legacy=legacy)
-    release(state)
-    assert not any(args[:len(CONTROL)] == CONTROL for args in state.events)
-    if legacy is None:
-        assert ('docker', 'tag', 'old-web', 'a-share-research-worker:rollback-revision') not in state.events
-    else:
-        assert not state.running['tools']
-    assert ('docker', 'start', TOOLS) not in state.events
-
-
-@pytest.mark.parametrize('change', ['legacy', 'service', 'hash'])
+@pytest.mark.parametrize('change', ['service', 'hash'])
 def test_config_changes_need_explicit_flag_before_switch(operations, change):
-    state = operations(legacy=True if change == 'legacy' else None, missing_fast=change == 'service')
+    state = operations(missing_fast=change == 'service')
     if change == 'hash':
         state.hashes['worker-fast'] = 'changed'
     with pytest.raises(RuntimeError, match='--allow-config'):
@@ -218,38 +162,28 @@ def test_config_changes_need_explicit_flag_before_switch(operations, change):
 
 @pytest.mark.parametrize('failure,error', [('stop', KeyboardInterrupt), ('backup', RuntimeError)])
 def test_interrupted_stop_or_backup_restores_running_containers(operations, failure, error):
-    state = operations(legacy=True, failure=failure, missing_fast=True)
+    state = operations(failure=failure, missing_fast=True)
     with pytest.raises(error):
         release(state, allow_config=True)
     assert ('docker', 'compose', 'start', 'web', 'worker') in state.events
-    assert state.events.index(('docker', 'start', TOOLS)) < state.events.index(CONTROL + ('resume', '--timeout', '30'))
-    assert all(state.running.values()) and not state.paused
+    assert all(state.running.values())
     assert not any(e[:2] == ('docker', 'tag') for e in state.events)
 
 
-@pytest.mark.parametrize('failure', ['prepaused', 'drain', 'pause_timeout', 'previous_image', 'env'])
-def test_first_release_requires_legacy_drain_before_stopping(operations, failure):
-    state = operations(legacy=True, failure=failure)
-    state.paused = failure == 'prepaused'
-    if failure == 'previous_image': state.containers['tools'] = 'other'
-    with pytest.raises((RuntimeError, subprocess.CalledProcessError)):
-        release(state, allow_config=True)
+def test_env_precheck_failure_aborts_before_stopping_containers(operations):
+    state = operations(failure='env')
+    with pytest.raises(subprocess.CalledProcessError):
+        release(state)
     assert all(state.running.values())
     assert ('backup',) not in state.events
-    assert not any(e[:2] == ('docker', 'stop') for e in state.events)
-    if failure in ('drain', 'pause_timeout'):
-        assert not state.paused
-        assert CONTROL + ('resume', '--timeout', '30') in state.events
-    else:
-        assert CONTROL + ('resume', '--timeout', '30') not in state.events
-        assert ('docker', 'start', TOOLS) not in state.events
+    assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
 
 
 @pytest.mark.parametrize('failure', ['migration', 'fast_image', 'slow_stopped'])
 def test_wrong_schema_or_worker_does_not_pass_release_gates(operations, failure):
-    state = operations(legacy=True, failure=failure)
+    state = operations(failure=failure)
     with pytest.raises(RuntimeError):
-        release(state, allow_config=True)
+        release(state)
     assert not any(state.running.values())
     assert (UP not in state.events) == (failure == 'migration')
     assert json.loads((state.evidence / 'release-state.json').read_text())['status'] != 'succeeded'
@@ -264,22 +198,22 @@ def test_offline_preflight_failure_records_model_ready_false(operations):
     assert all(state.running.values())
 
 
-@pytest.mark.parametrize('entry', ['mcp_before_drain', 'web_before_shutdown'])
-def test_new_batch_in_shutdown_window_is_preserved(operations, monkeypatch, entry):
-    state = operations(legacy=True)
+def test_new_batch_in_shutdown_window_is_preserved(operations, monkeypatch):
+    state = operations()
     original = deploy.run
     month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
     accepted = []
-    def run(*args, **kwargs):
-        when = CONTROL + ('pause', '--timeout', '30') if entry == 'mcp_before_drain' else ('docker', 'compose', 'stop', '-t', '65', 'web')
-        if args == when:
+
+    def run(*args):
+        if args == ('docker', 'compose', 'stop', '-t', '65', 'web'):
             with closing(db.open(state.data / 'app.db')) as conn:
                 accepted.append(service.monthly_batch(conn, month, submit=True)['batch']['id'])
-        return original(*args, **kwargs)
+        return original(*args)
+
     monkeypatch.setattr(deploy, 'run', run)
     with pytest.raises(RuntimeError, match='尚未空闲'):
-        release(state, allow_config=True)
-    assert all(state.running.values()) and not state.paused
+        release(state)
+    assert all(state.running.values())
     assert ('backup',) not in state.events
     with closing(db.open(state.data / 'app.db')) as conn:
         replay = service.monthly_batch(conn, month, submit=True)
@@ -322,10 +256,10 @@ def test_rollback_uses_restored_or_current_policy(operations, local_policy, offl
 
 
 def test_post_switch_activation_failure_stops_new_containers(operations, local_policy):
-    state = operations(legacy=True)
+    state = operations()
     local = local_policy(state)
     local.failed_writes = True
     with pytest.raises(RuntimeError, match='activation failure'):
-        deploy.deploy('revision', state.evidence, allow_config=True)
+        deploy.deploy('revision', state.evidence)
     assert local.count() == 1 and not any(state.running.values())
     assert not (state.evidence / 'policy-gate.json').exists()

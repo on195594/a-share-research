@@ -118,9 +118,18 @@ def test_unavailable_evidence_preserves_submit_receipt_priority(book, corrupt):
 
     revoked = api_keys.authenticate(conn, api_keys.create(conn, 'revoked'))
     assert api_keys.revoke(conn, revoked.key_id)
-    with pytest.raises(ledger.LedgerError) as denied:
-        ledger.submit(conn, revoked, 'unopened', value, directory)
-    assert denied.value.status == 403
+    opened_at = datetime.fromisoformat('2026-10-01T00:00:00+08:00')
+    for call in (
+        lambda: ledger.submit(conn, revoked, 'unopened', value, directory),
+        lambda: ledger.initialize(conn, revoked, 'unopened', Opening(positions={}, cash='200000'),
+                                  opened_at, directory, sha, tolerance=Decimal('0')),
+        lambda: ledger.observe(conn, revoked, 'a', ledger.Observation(observed_at=opened_at, cash='200000'),
+                               directory, sha),
+        lambda: position_store.initialize(conn, revoked, 'a', [], directory, [sha]),
+    ):
+        with pytest.raises(ledger.LedgerError) as denied:
+            call()
+        assert denied.value.status == 403
     with pytest.raises(ledger.LedgerError) as unopened:
         ledger.submit(conn, principal, 'unopened', value, directory)
     assert unopened.value.status == 404

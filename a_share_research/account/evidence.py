@@ -148,9 +148,7 @@ def precheck_all(directory: Path, sha256s: Iterable[str]) -> dict[str, FileIdent
 
 
 def verify_checked(directory: Path, sha256: str,
-                   checked: Mapping[str, FileIdentity | EvidenceError] | None = None) -> bool:
-    if checked is None or sha256 not in checked:
-        return verify(directory, sha256)
+                   checked: Mapping[str, FileIdentity | EvidenceError]) -> bool:
     identity = checked[sha256]
     if isinstance(identity, EvidenceError):
         raise identity

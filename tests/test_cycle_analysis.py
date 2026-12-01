@@ -311,3 +311,33 @@ def test_mcp_idempotent_analysis_lifecycle(policy_book, tmp_path, bind_account, 
         assert call('history', scope)['revisions'] == [base, first, second]
         assert call('history', scope | dict(after_id=first['revision_id']))['revisions'] == [second]
     assert analysis.inspect(book[0]) == []
+
+
+def test_cycle_analysis_writes_hash_evidence_before_transaction_and_check_auth_first(policy_book, monkeypatch):
+    conn, principal, directory, sha = policy_book
+    cycle = reopened(policy_book)
+    hash_file = evidence._hash_file
+    reads = []
+
+    def track_hash(fd, digest, content=None):
+        reads.append((digest, conn.in_transaction))
+        return hash_file(fd, digest, content)
+
+    monkeypatch.setattr(evidence, '_hash_file', track_hash)
+    initialize(policy_book, cycle, version=2)
+    value = request(policy_book, [rewrite(retire_l3_ids=[]), open_alert()])
+    update(policy_book, value, cycle)
+    assert reads == [(sha, False), (sha, False)]
+
+    (directory / sha).unlink()
+    revoked = api_keys.authenticate(conn, api_keys.create(conn, 'revoked-cycle'))
+    assert api_keys.revoke(conn, revoked.key_id)
+    for fn in (
+        lambda: cycle_analysis.initialize(
+            conn, revoked, 'a', cycle,
+            cycle_analysis.Initialize(expected_account_version=2, evidence_hashes=[sha]), directory),
+        lambda: cycle_analysis.update(conn, revoked, 'a', cycle, value, directory),
+    ):
+        with pytest.raises(ledger.LedgerError) as denied:
+            fn()
+        assert denied.value.status == 403

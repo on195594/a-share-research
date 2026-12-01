@@ -25,8 +25,8 @@ COMPOSE_SERVICES = ("web", "worker", "worker-fast")
 log = logging.getLogger(__name__)
 
 
-def run(*args, env=None):
-    return subprocess.check_output(args, cwd=ROOT, text=True, env=env).strip()
+def run(*args):
+    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
 def idle(database: Path) -> None:
@@ -425,25 +425,7 @@ def check_ready(images, save) -> bool:
 
 
 def compose(*args):
-    # The S3 tools container is deliberately an orphan until the owner removes it.
-    return run('docker', 'compose', *args, env=os.environ | {'COMPOSE_REMOVE_ORPHANS': 'false'})
-
-
-def resume_legacy_tools(container, cli):
-    run('docker', 'start', container)
-    deadline = time.monotonic() + 30
-    while True:
-        try:
-            result = json.loads(run(*cli, 'resume', '--timeout', '30'))
-        except subprocess.CalledProcessError:
-            # Docker can report "started" before the old process accepts control commands.
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(.5)
-        else:
-            if result.get('paused') is not False:
-                raise RuntimeError('旧 tools 未恢复受理')
-            return
+    return run('docker', 'compose', *args)
 
 
 def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path: Path | None = None,
@@ -462,12 +444,10 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
             raise RuntimeError('发布需要现有 web 与 worker 容器')
         images = release_images(code)
         before = {s: describe(s) for s in existing_services}
-        legacy = describe('tools') if container_exists('tools') else None
-        legacy_running = bool(legacy and legacy['running'])
-        offline = not any(info['running'] for info in before.values()) and not legacy_running
+        offline = not any(info['running'] for info in before.values())
         if not all(info['running'] for info in before.values()) and not (offline and revision != head and not plan_policy):
             raise RuntimeError('现有服务未同时运行；恢复发布前备份后，可在全部停服时重新发布上一个提交的镜像')
-        config_changed = legacy_running or existing_services != COMPOSE_SERVICES or any(
+        config_changed = existing_services != COMPOSE_SERVICES or any(
             compose('config', '--hash', s).split() != [s, before[s]['config_hash']] for s in existing_services)
         if config_changed and not allow_config:
             raise RuntimeError('Compose 或环境配置发生变化；须指定 --allow-config')
@@ -485,8 +465,6 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
             save_evidence(evidence, name, value)
 
         state = dict(code=revision, before=before, images=images, policy=frozen, at=db.now())
-        if legacy:
-            state['before'] = before | {'tools': legacy}
         if plan_policy:
             save('policy-plan.json', state | dict(status='planned'))
             return
@@ -502,27 +480,14 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
             verify_release()
             return
 
-        legacy_container = 'a-share-research-tools'
-        legacy_cli = ('docker', 'exec', legacy_container, 'python', '-m', 'a_share_research.tools.control')
-        if legacy_running:
-            if legacy['image'] != before['worker']['image']:
-                raise RuntimeError('旧 tools 与 worker 镜像不同，须先核对部分发布状态')
-            if json.loads(run(*legacy_cli, 'status', '--timeout', '30')).get('paused') is not False:
-                raise RuntimeError('旧 tools 已暂停；本次发布不接管已有暂停状态')
         run('docker', 'run', '--rm', '--network', 'none', '--env-file', '.env', images['web'],
             'python', '-c', 'from a_share_research.web import Settings; Settings.from_env()')
         backup = data / f"backup-pre-{code}-{datetime.now(db.SHANGHAI):%Y%m%d-%H%M%S}.db"
-        manifest = dict(code=revision, before=state['before'], new=images, backup=str(backup),
+        manifest = dict(code=revision, before=before, new=images, backup=str(backup),
                         backup_bundle=str(backup.with_suffix('.bundle')))
         save('manifest.json', manifest)
         save('release-state.json', state | dict(status='switching'))
         try:
-            if legacy_running:
-                drained = json.loads(run(*legacy_cli, 'pause', '--timeout', '30'))
-                if (drained.get('paused') is not True or type(drained.get('in_flight')) is not int
-                        or drained['in_flight'] != 0):
-                    raise RuntimeError('旧 tools 尚未排空，不得停服')
-                run('docker', 'stop', '-t', '60', legacy_container)
             if not offline:
                 compose('stop', '-t', '65', 'web')
                 idle(database)  # Catch requests accepted before shutdown while workers can still finish.
@@ -530,23 +495,15 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
             idle(database)
             manifest['backup_counts'] = create_release_backup(database, backup)
             run('docker', 'tag', before['web']['image'], f'{IMAGE_REPOSITORY}:rollback-{code}')
-            if before['worker']['image'] != before['web']['image']:
-                run('docker', 'tag', before['worker']['image'], f'a-share-research-worker:rollback-{code}')
             run('docker', 'tag', images['web'], f'{IMAGE_REPOSITORY}:latest')
         except BaseException:
             # Before migration the retained containers can reopen their original database.
-            try:
-                if not offline:
-                    compose('start', *existing_services)
-            finally:
-                if legacy_running:
-                    resume_legacy_tools(legacy_container, legacy_cli)
+            if not offline:
+                compose('start', *existing_services)
             raise
 
-        image_python = ('docker', 'run', '--rm', '--user', '1000:1000', '-v', f'{data}:/data', '-e', 'DATA_DIR=/data',
-                   images['web'], 'python', '-m')
-        run(*image_python, 'a_share_research.db', 'migrate')
-        run(*image_python, 'a_share_research.api_keys', 'web-proxy', 'strip-token')
+        run('docker', 'run', '--rm', '--user', '1000:1000', '-v', f'{data}:/data', '-e', 'DATA_DIR=/data',
+            images['web'], 'python', '-m', 'a_share_research.db', 'migrate')
         try:
             compose('up', '-d', '--no-build', '--no-deps', *COMPOSE_SERVICES)
             verify_release()
@@ -556,8 +513,6 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
         manifest.update(pruned_backups=prune_backups(data), pruned_images=prune_images(images))
         save('manifest.json', manifest)
         log.info('切换完成，发布前备份 %s', backup)
-        if legacy:
-            log.info('旧 a-share-research-tools 已停止保留；确认 Nginx 切换与公网稳定后可手动 docker rm a-share-research-tools')
 
 
 def main() -> None:

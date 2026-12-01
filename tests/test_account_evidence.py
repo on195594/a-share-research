@@ -114,9 +114,8 @@ def test_precheck_all_hashes_once_and_defers_each_error(tmp_path, monkeypatch):
             evidence.verify_checked(directory, sha, checked)
         assert error.value is checked[sha]
     assert calls == [missing, corrupt, good]
-    for cache in (None, {}):
-        assert evidence.verify_checked(directory, good, cache) is True
-    assert calls[-2:] == [good, good]
+    with pytest.raises(KeyError):
+        evidence.verify_checked(directory, good, {})
 
 
 def test_precheck_binds_identity_to_open_file_during_replacement(tmp_path, monkeypatch):

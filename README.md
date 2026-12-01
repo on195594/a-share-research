@@ -169,9 +169,9 @@ uv run python -m a_share_research.deploy "$release_code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$release_code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-1. 发布工具先查空闲并冻结政策计划，并用目标镜像和 `.env` 预检必填 Web 配置。若宿主仍残留运行中的旧 `a-share-research-tools`，发布工具会先排空并停止该容器以释放 8621。
-2. 发布工具停下现有 Web 与 worker，复查空闲后备份 SQLite 和原始证据，给旧镜像打 `rollback-<code>` 标签。排空、停服、复查或备份失败时，工具重启原先运行的容器，并恢复此前由它排空的旧 tools。
-3. 工具用目标镜像显式执行 `python -m a_share_research.db migrate`，再幂等执行 `python -m a_share_research.api_keys web-proxy strip-token`，随后启动 `web`、`worker`、`worker-fast`。切换前已撤销的网页主体继续停用。
+1. 发布工具先查空闲并冻结政策计划，并用目标镜像和 `.env` 预检必填 Web 配置。
+2. 发布工具停下现有 Web 与 worker，复查空闲后备份 SQLite 和原始证据，给旧镜像打 `rollback-<code>` 标签。停服、复查或备份失败时，工具重启原先运行的容器。
+3. 工具用目标镜像显式执行 `python -m a_share_research.db migrate`，随后启动 `web`、`worker`、`worker-fast`。切换前已撤销的网页主体继续停用。
 4. 工具核对宿主 8620 和 8621 的 `/ready`、两槽运行状态和实际镜像，记录慢槽离线模型预检。模型预检失败时两槽按运行规则降级并定期复探。政策门禁核对当前激活编号、实装身份、参数、有效期及账户范围。两个端口的回执见 `web-ready.json`，模型预检见 `worker-preflight.json`，最终状态及政策差异见 `release-state.json`。全部就绪后轮替备份和镜像，保留最近三份发布备份、相应证据及当前与两级回退镜像，明细见 `manifest.json`。
 
 政策身份变化时，发布工具按常设授权从目标身份、原参数和前驱激活编号生成激活意图，记录主体 `local:deploy`。也可用 `--approval <文件>` 指定当前用户持有的 0600 JSON，四个字段为 `identity`、`expected_id`、`request_id`、`reason`。本机政策操作无须令牌。激活回执丢失时，沿用原 `request_id` 与 `expected_id`。生产政策门禁要求已有可核对的有效激活，仅从未启用政策的纯研究实例可指定 `--policy-not-applicable`。预览目标镜像、前驱、参数与身份差异用以下只读计划，配置变更时同样追加 `--allow-config`。
@@ -182,7 +182,7 @@ uv run python -m a_share_research.deploy "$release_code" "<新的私有计划目
 
 ### 回退
 
-同一拓扑用固定发布入口重新发布目标提交的镜像。迁移或清除代理令牌已开始时，须先核对库版本和代理授权再恢复旧服务。新容器启动、就绪或政策门禁失败时，发布工具停止已切换的新服务，保留发布前备份和旧 tools 容器。
+同一拓扑用固定发布入口重新发布目标提交的镜像。迁移已开始时，须先核对库版本再恢复旧服务。新容器启动、就绪或政策门禁失败时，发布工具停止已切换的新服务，保留发布前备份。
 
 跨 S4 回退按以下顺序恢复（在 S3 移出两级回退窗口前，保留 `.env.pre-s4`、`.env.web`、`.env.tools`、`owner.json`、`stock.conf.pre-s4.bak` 及原 pi 版本目录）。
 
