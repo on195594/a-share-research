@@ -168,7 +168,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="old account database (opened read-only)")
     args = parser.parse_args()
-    conn = db.connect()
+    conn = db.open()
     try:
         print(json.dumps(mirror(conn, args.source), ensure_ascii=False, indent=2))
     finally:

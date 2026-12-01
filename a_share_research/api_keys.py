@@ -13,6 +13,7 @@ from a_share_research import db
 
 Role = Literal["research", "assistant", "owner"]
 ROLES = ("research", "assistant", "owner")
+WEB_PROXY_NAME = "web-owner-proxy"
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,37 @@ def authenticate(conn: sqlite3.Connection, token: str) -> Principal | None:
     return Principal(key_id=row[0], role=row[1])
 
 
+def web_proxy_principal(conn: sqlite3.Connection) -> Principal | None:
+    row = conn.execute("SELECT id,role FROM api_keys WHERE name=? AND kind='pat' AND token_hash IS NULL AND revoked_at IS NULL "
+                       "ORDER BY id LIMIT 1", (WEB_PROXY_NAME,)).fetchone()
+    return Principal(*row) if row else None
+
+
+def strip_token(conn: sqlite3.Connection, key_id: int) -> bool:
+    """Retire a PAT bearer while retaining its audit identity and revocation state."""
+    return conn.execute("UPDATE api_keys SET token_hash=NULL WHERE id=? AND kind='pat' AND token_hash IS NOT NULL",
+                        (key_id,)).rowcount == 1
+
+
+def _web_proxy_ids(conn: sqlite3.Connection) -> list[int]:
+    return [row[0] for row in conn.execute("SELECT id FROM api_keys WHERE name=? AND kind='pat' ORDER BY id",
+                                           (WEB_PROXY_NAME,))]
+
+
+def enable_web_proxy(conn: sqlite3.Connection) -> int:
+    """Retain the earliest web audit identity and retire duplicate web PATs."""
+    with db.transaction(conn):
+        if ids := _web_proxy_ids(conn):
+            primary, *duplicates = ids
+            for key_id in duplicates:
+                if not revoke(conn, key_id):
+                    strip_token(conn, key_id)
+            conn.execute("UPDATE api_keys SET revoked_at=NULL,token_hash=NULL WHERE id=?", (primary,))
+            return primary
+        return conn.execute("INSERT INTO api_keys(name,created_at,role) VALUES (?,?,'assistant')",
+                            (WEB_PROXY_NAME, db.now())).lastrowid
+
+
 def create(conn, name: str, *, role: Role = "assistant") -> str:
     if role == "research":
         raise ValueError("不再支持创建 research 角色 Key")
@@ -103,6 +135,8 @@ def create(conn, name: str, *, role: Role = "assistant") -> str:
     name = name.strip()
     if not 1 <= len(name) <= 80 or not name.isprintable():
         raise ValueError("Key 名称须为 1–80 个可打印字符")
+    if name == WEB_PROXY_NAME:
+        raise ValueError("web-owner-proxy 为系统保留审计主体，请用 web-proxy enable")
     token = "asr_" + secrets.token_urlsafe(32)
     conn.execute("INSERT INTO api_keys (name, token_hash, created_at, role) VALUES (?, ?, ?, ?)",
                  (name, hashlib.sha256(token.encode()).hexdigest(), db.now(), role))
@@ -122,8 +156,10 @@ def main() -> None:
     create_parser.add_argument("--role", choices=("assistant", "owner"), default="assistant")
     actions.add_parser("list", help="列出有效 Key 的编号、名称与创建时间")
     actions.add_parser("revoke", help="按编号撤销 Key").add_argument("id", type=int)
+    actions.add_parser("web-proxy", help="管理网页账户审计主体").add_argument(
+        "operation", choices=("strip-token", "enable", "disable"))
     args = parser.parse_args()
-    conn = db.connect()
+    conn = db.open()
     try:
         if args.action == "create":
             try:
@@ -135,10 +171,17 @@ def main() -> None:
             rows = conn.execute("SELECT id, name, created_at, role FROM api_keys WHERE kind='pat' "
                                 "AND revoked_at IS NULL ORDER BY id").fetchall()
             print(json.dumps([dict(row) for row in rows], ensure_ascii=False))
-        else:
+        elif args.action == "revoke":
             if not revoke(conn, args.id):
                 parser.error("Key 不存在或已撤销")
             print(json.dumps({"id": args.id, "revoked": True}))
+        elif args.operation == "enable":
+            print(json.dumps({"id": enable_web_proxy(conn), "enabled": True}))
+        else:
+            with db.transaction(conn):
+                operation, field = (strip_token, "stripped") if args.operation == "strip-token" else (revoke, "revoked")
+                changed_ids = [key_id for key_id in _web_proxy_ids(conn) if operation(conn, key_id)]
+            print(json.dumps({field: changed_ids}))
     finally:
         conn.close()
 

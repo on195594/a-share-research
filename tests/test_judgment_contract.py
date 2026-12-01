@@ -75,7 +75,7 @@ def test_contract_filter_runs_before_first_report_dedup(tmp_path):
     body = row['body'] | {'prior': {'report_id': 1, 'period': '2026-06-30'}, 'prior_status': [],
                           'table': forecast['body']['table'], 'checkpoints': forecast['body']['checkpoints']}
     request = json.dumps({'question': '现金流', 'feedback': None})
-    conn = db.connect(tmp_path / 'app.db')
+    conn = db.migrate_database(tmp_path / 'app.db')
     # Marked variant: report 701 is a later same-month rerun of 700 that carries contract 1.
     later = row['created_at'][:11] + '23:59:00+08:00'  # same day, so same month and same agenda period
     for report_id, created, judgment in ((700, row['created_at'], None), (701, later, {'contract': 1})):

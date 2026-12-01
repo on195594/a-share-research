@@ -290,14 +290,16 @@ def test_text_distinguishes_breach_and_unknown_and_broken_stop(
 
 
 @pytest.mark.parametrize("empty", [False, True])
-def test_portfolio_risk_refuses_unavailable_database(empty, isolated_cache_database, capsys):
+def test_portfolio_risk_refuses_unavailable_database(empty, uninitialized_cache_database, capsys):
+    database = uninitialized_cache_database
     if empty:
-        sqlite3.connect(isolated_cache_database).close()
+        database.parent.mkdir()
+        sqlite3.connect(database).close()
     assert cache.main(["portfolio-risk"]) == 1
     assert "不可用" in capsys.readouterr().err
-    assert isolated_cache_database.exists() is empty
+    assert database.exists() is empty
     if empty:
-        with sqlite3.connect(isolated_cache_database) as conn:
+        with sqlite3.connect(database) as conn:
             assert conn.execute("SELECT name FROM sqlite_master").fetchall() == []
 
 

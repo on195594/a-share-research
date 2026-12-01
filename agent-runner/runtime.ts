@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -15,13 +15,21 @@ const load = (path: string) => import(pathToFileURL(path).href);
 export async function loadPi(agentDir = process.env.PI_AGENT_DIR || join(homedir(), ".pi/agent")) {
   process.env.PI_OFFLINE = "1";
   let base = process.env.PI_RUNTIME;
-  if (!base) {
+  if (base) {
+    base = resolve(base);
+    const packageDir = join(base, "node_modules/@earendil-works/pi-coding-agent");
+    try {
+      if ((await stat(join(packageDir, "dist/index.js"))).isFile()) base = packageDir;
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    }
+  } else {
     const install = join(agentDir, "install");
     const version = (await readFile(join(install, "current-version"), "utf8")).trim();
     if (!version || /[/\\]/.test(version) || version === "..") throw new RunnerError(2, "Invalid pi current-version");
-    base = join(install, "releases", version, "node_modules/@earendil-works/pi-coding-agent");
+    base = resolve(install, "releases", version, "node_modules/@earendil-works/pi-coding-agent");
   }
-  base = resolve(base);
   const sibling = (name: string) => load(join(dirname(base), name, "dist/index.js"));
   const codingAgent = await load(join(base, "dist/index.js")) as typeof CodingAgent;
   return {

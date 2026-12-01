@@ -57,7 +57,7 @@ def test_spread_ignores_non_positive_and_non_finite_values():
 def test_observed_excludes_unpassed_and_replay_reports(tmp_path):
     stability = _load()
     database = tmp_path / 'app.db'
-    conn = db.connect(database)
+    conn = db.migrate_database(database)
     _insert(conn, 1, '601600.SH', passed=1, action='现在分批', hurdle=8.5)
     _insert(conn, 2, '601600.SH', passed=0, action='回避', hurdle=1.0)
     _insert(conn, 3, '601600.SH', passed=1, action='回避', hurdle=2.0, replay_of=1)
@@ -78,7 +78,7 @@ def test_observed_excludes_unpassed_and_replay_reports(tmp_path):
 def test_observed_counts_independent_companies_across_suffixes_and_periods(tmp_path):
     stability = _load()
     database = tmp_path / 'app.db'
-    conn = db.connect(database)
+    conn = db.migrate_database(database)
     _insert(conn, 1, '601600.SH', action='现在分批', hurdle=8.5)
     _insert(conn, 2, '601600', action='等价格', hurdle=7.5)  # Suffix-free code of the same company.
     _insert(conn, 3, '601600.SH', hurdle=7.0)
@@ -130,7 +130,7 @@ def _trial(conn, run_id: int, sample: dict, *, status='done', passed=1, body=Non
 def test_experiment_counts_only_listed_runs_with_every_outcome(tmp_path):
     stability = _load()
     database = tmp_path / 'copy.db'
-    conn = db.connect(database)
+    conn = db.migrate_database(database)
     for report_id in (116, 125, 132, 118, 127, 134):
         _trial(conn, report_id, SAMPLES[report_id])
     _trial(conn, 117, SAMPLES[117])  # A real rerun of the same day that is not part of this group.
@@ -169,7 +169,7 @@ def test_experiment_counts_only_listed_runs_with_every_outcome(tmp_path):
 def test_experiment_flags_chained_priors_and_reads_one_copy_per_repeat(tmp_path):
     stability = _load()
     chained = tmp_path / 'one-copy.db'
-    conn = db.connect(chained)
+    conn = db.migrate_database(chained)
     # Repeats in one copy: each run takes the previous repeat as its prior; the last also ran a day later.
     _trial(conn, 124, SAMPLES[124], prior=116)
     _trial(conn, 133, SAMPLES[133], prior=124, market_date='2026-11-06')
@@ -181,7 +181,7 @@ def test_experiment_flags_chained_priors_and_reads_one_copy_per_repeat(tmp_path)
     copies = []
     for name, report_id in (('a', 124), ('b', 133)):
         copies.append(tmp_path / f'{name}.db')
-        conn = db.connect(copies[-1])
+        conn = db.migrate_database(copies[-1])
         _trial(conn, 500, SAMPLES[report_id], app='b' * 64)  # Same run id in each production copy.
         conn.commit()
         conn.close()
@@ -201,7 +201,7 @@ def test_experiment_flags_chained_priors_and_reads_one_copy_per_repeat(tmp_path)
 def test_cli_keeps_modes_apart(tmp_path, capsys):
     stability = _load()
     database = tmp_path / 'copy.db'
-    conn = db.connect(database)
+    conn = db.migrate_database(database)
     _trial(conn, 116, SAMPLES[116])
     conn.commit()
     conn.close()
@@ -217,7 +217,7 @@ def test_profiles_separate_same_company_trials_including_failed_runs(tmp_path):
     from a_share_research.model_profile import PROFILE_SHA256, run_identity
 
     database = tmp_path / 'profiles.db'
-    conn = db.connect(database)
+    conn = db.migrate_database(database)
     for run in (116, 125, 132):
         _trial(conn, run, SAMPLES[run])
     _trial(conn, 9001, SAMPLES[116], status='failed')
@@ -266,7 +266,7 @@ def test_stability_uses_visible_snapshot_and_forecast_express_anchors():
 
 def test_stability_partitions_contract_mode_and_period_for_the_same_profile(tmp_path):
     path = tmp_path / 'trials.db'
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     # Marked variants of the same real repeat. Only grouping identities differ.
     groups = ((11, 'blind', '2026-09-30'), (12, 'blind', '2026-09-30'),
               (12, 'holdings_context', '2026-09-30'), (12, 'blind', '2026-06-30'))

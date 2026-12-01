@@ -254,7 +254,7 @@ def test_context_queries_execute_against_current_schema_without_writing_research
     from a_share_research import db, reading
     from support.continuation import load
 
-    conn = db.connect(tmp_path / 'reading.db')
+    conn = db.migrate_database(tmp_path / 'reading.db')
     load(conn)
     before = conn.total_changes
     for rows in (reading.followups(conn, '603606.SH', 37), reading.stock_reports(conn, '603606.SH')):
@@ -279,7 +279,7 @@ def test_home_cards_only_the_shortlist_and_states_stale_coverage_once(tmp_path):
     from a_share_research import db, reading
     from support.continuation import load
     from support.templates import render
-    conn = db.connect(tmp_path / 'home.db')
+    conn = db.migrate_database(tmp_path / 'home.db')
     try:
         load(conn)
         reports = reading.latest_reports(conn, include_checkpoint=False)

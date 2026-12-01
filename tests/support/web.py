@@ -1,8 +1,18 @@
 """Browser request builders for local web tests."""
 
+import hashlib
+
 from starlette.requests import Request
 
+from a_share_research import api_keys, db
 from a_share_research.login_token import mint
+
+
+def legacy_web_proxy(conn, token):
+    """Reproduce a pre-S4 web proxy PAT to exercise its retirement."""
+    key_id = conn.execute("INSERT INTO api_keys(name, token_hash, created_at, role) VALUES (?, ?, ?, 'assistant')",
+                          (api_keys.WEB_PROXY_NAME, hashlib.sha256(token.encode()).hexdigest(), db.now())).lastrowid
+    return api_keys.Principal(key_id, 'assistant')
 
 
 def page_request(path, *, cookie="", accept="text/html"):

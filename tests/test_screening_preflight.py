@@ -17,7 +17,7 @@ def no_network(monkeypatch):
 
 def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
     from a_share_research.batches import NEW_RULE
-    worker = db.connect(tmp_path / 'app.db')
+    worker = db.migrate_database(tmp_path / 'app.db')
     codes = [f'{i:06d}.SZ' for i in (1, 2, 3, 4)]
     monkeypatch.setitem(NEW_RULE, 'weights', {'roe': 1.0, 'cash': 0.0, 'growth': 0.0, 'pe': 0.0})
     monkeypatch.setitem(NEW_RULE, 'momentum_days', 2)

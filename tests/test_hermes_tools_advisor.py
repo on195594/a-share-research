@@ -128,7 +128,7 @@ def test_schedule_text_matches_captured_hermes_output(policy_setup, monkeypatch,
     database, conn, principals, _, _, bundle, _ = policy_setup
     stamp = '2026-11-04T16:37:00+08:00'
     monkeypatch.setattr(db, 'now', lambda: stamp)
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', 'https://stock.test/mcp')
+    monkeypatch.setenv('PUBLIC_BASE_URL', 'https://stock.test')
     _, _, source = replay_disclosure(conn)
     ctx = Context(conn, database, principals['assistant'])
     card = json.loads((ROOT / 'tests/policy_v0/fixtures/monitor/research-card-stance.json').read_text())['card']
@@ -166,7 +166,7 @@ def test_failed_scan_delivers_disclosures_before_the_catchup_error(policy_setup,
     ctx = Context(conn, database, principals['assistant'])
     stamp = '2026-11-04T16:37:00+08:00'
     monkeypatch.setattr(db, 'now', lambda: stamp)
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', 'http://127.0.0.1:8621/mcp')
+    monkeypatch.setenv('PUBLIC_BASE_URL', 'http://127.0.0.1:8620')
     _, _, source = replay_disclosure(conn)
 
     def lookup():

@@ -22,7 +22,7 @@ PARAMETERS = scoped_parameters(max_trial_principal=20000, drawdown_halt_amount=1
 
 @pytest.fixture
 def account(tmp_path, bind_account, monkeypatch):
-    with closing(db.connect(tmp_path / 'app.db')) as conn:
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         owner = api_keys.authenticate(conn, api_keys.create(conn, 'fixture', role='owner'))
         assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fixture ledger'))
         directory = tmp_path / 'evidence'
@@ -32,8 +32,8 @@ def account(tmp_path, bind_account, monkeypatch):
         position_store.initialize(conn, assistant, 'fixture', [], directory, [sha])
         profile = account_store.initialize(conn, assistant, 'fixture', directory, [sha])['profile_identity']
         bind_account(conn, 'fixture')
-        manifest = registry.register(conn, owner, PARAMETERS)
-        registry.activate(conn, owner, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
+        manifest = registry.register(conn, PARAMETERS)
+        registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
 
         events = [Event(kind=side, code=code, shares=shares, price=price, fees=fees,
                         occurred_at=f'{day}T{hour}:00:00+08:00')
@@ -94,7 +94,7 @@ def account(tmp_path, bind_account, monkeypatch):
 
 
 def test_frozen_capital_and_ruling_inputs(account):
-    conn, owner = account
+    conn, _ = account
     frozen = capital_snapshot.freeze(conn, candidate_codes=('600995',))
     assert (frozen.as_of, frozen.account_scope, frozen.cash, frozen.total_assets) == (
         AS_OF, 'structural-scope', 16375, 21925)
@@ -113,8 +113,8 @@ def test_frozen_capital_and_ruling_inputs(account):
     assert frozen.evidence_refs == dict(report_ids=[2, 4], monitor_evaluation_ids=[1])
     assert frozen.activation_id == 1
 
-    legacy = registry.register(conn, owner, scoped_parameters())
-    registry.activate(conn, owner, legacy['identity'], expected_id=1, request_id='switch', reason='fixture')
+    legacy = registry.register(conn, scoped_parameters())
+    registry.activate(conn, legacy['identity'], expected_id=1, request_id='switch', reason='fixture')
     policy = capital_snapshot.decision_parameters(conn, frozen)
     assert policy == PARAMETERS
     ruling = adjudicate(frozen.holdings, {c: h.close for c, h in frozen.holdings.items()},
@@ -159,7 +159,7 @@ def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatc
     conn, _ = account
     fetch = commands_holdings.fetch_monitor_price_quotes
     batches = []
-    with closing(db.connect(tmp_path / 'app.db')) as writer:
+    with closing(db.migrate_database(tmp_path / 'app.db')) as writer:
         assistant = api_keys.authenticate(writer, api_keys.create(writer, 'concurrent ledger'))
         profile, = writer.execute('SELECT profile_identity FROM policy_v0_account_openings').fetchone()
         directory = tmp_path / 'evidence'
@@ -189,12 +189,12 @@ def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatc
 
 @pytest.mark.parametrize('switches', [1, 2])
 def test_policy_switch_during_quotes(account, tmp_path, monkeypatch, switches):
-    conn, owner = account
+    conn, _ = account
     parameters = PARAMETERS | dict(slippage_bps=20)
     original_fetch = commands_holdings.fetch_monitor_price_quotes
     calls = 0
-    with closing(db.connect(tmp_path / 'app.db')) as writer:
-        new_policy = registry.register(writer, owner, parameters)
+    with closing(db.migrate_database(tmp_path / 'app.db')) as writer:
+        new_policy = registry.register(writer, parameters)
         old_policy = registry._current(writer)
 
         def fetch_and_switch(codes):
@@ -202,7 +202,7 @@ def test_policy_switch_during_quotes(account, tmp_path, monkeypatch, switches):
             calls += 1
             if calls <= switches:
                 policy = new_policy if calls == 1 else old_policy
-                registry.activate(writer, owner, policy['identity'], expected_id=calls,
+                registry.activate(writer, policy['identity'], expected_id=calls,
                                   request_id=f'switch-{calls}', reason='fixture')
             return original_fetch(codes)
 
@@ -220,7 +220,7 @@ def test_policy_switch_during_quotes(account, tmp_path, monkeypatch, switches):
 def test_prepare_uses_report_published_after_freeze(account, tmp_path, monkeypatch):
     conn, _ = account
     freeze = capital_snapshot.freeze
-    with closing(db.connect(tmp_path / 'app.db')) as writer:
+    with closing(db.migrate_database(tmp_path / 'app.db')) as writer:
         def freeze_then_publish(conn, *, candidate_codes):
             frozen = freeze(conn, candidate_codes=candidate_codes)
             assert frozen.evidence_refs['report_ids'] == [2, 4]

@@ -10,8 +10,7 @@ import pytest
 from a_share_research import api_keys, gate
 from a_share_research.policy import evaluation, monitor, portfolio_scenario, position_sizing, registry
 from a_share_research.policy.v0.portfolio_scenario import compare
-from a_share_research.tools.server import create_app
-from support.mcp import ORIGIN, RESOURCE, tool_data, tool_error
+from support.mcp import ORIGIN, tool_data, tool_error
 from support.policy import historical_replay
 
 PROPOSAL = dict(sales={'600000': 100}, fees=5.0)
@@ -105,7 +104,7 @@ def test_source_and_policy_drift_preserve_saved_retry(policy_setup, parent):
     conn.execute("UPDATE account_source SET updated_at='scenario-drift'")
     with pytest.raises(registry.PolicyError, match='来源'):
         run(setup, parent, 'new-source')
-    new = registry.activate(conn, principals['owner'], manifest['identity'], expected_id=active['id'],
+    new = registry.activate(conn, manifest['identity'], expected_id=active['id'],
                             request_id='scenario-reactivate', reason='transport fixture')
     assert run(setup, parent) == saved
     assert registry.evaluation(conn, principals['assistant'], saved['id']) == saved
@@ -128,12 +127,11 @@ def test_sql_failure_rolls_back_without_partial_receipt(policy_setup, parent):
     assert run(setup, parent)['mode'] == 'derived_portfolio_scenario'
 
 
-def test_mcp_validates_portfolio_scenario_arguments(policy_setup, parent, monkeypatch):
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
+def test_mcp_validates_portfolio_scenario_arguments(policy_setup, parent, mcp_app):
     path, conn, _, _, active, _, _ = policy_setup
     token = api_keys.create(conn, 'portfolio_scenario-http')
     args = dict(request_id='scenario-http', expected_activation_id=active['id'], monitor_evaluation_id=parent['id'], proposal=PROPOSAL)
-    with TestClient(create_app(path), base_url=ORIGIN) as client:
+    with TestClient(mcp_app(path), base_url=ORIGIN) as client:
         name = 'policy_portfolio_scenario'
         invalid = args | {'proposal': PROPOSAL | {'sales': {'600000': True}}}
         assert tool_error(client, token, name, invalid)['code'] == 'invalid_arguments'

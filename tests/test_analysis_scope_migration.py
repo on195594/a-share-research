@@ -130,7 +130,7 @@ def test_corrupt_original_parent_fails_without_changing_original(legacy):
 
 
 def test_migration_registration_and_default_legacy_insert_compatibility(tmp_path):
-    conn=db.connect(tmp_path/'app.db')
+    conn=db.migrate_database(tmp_path/'app.db')
     try:
         assert conn.execute('PRAGMA user_version').fetchone()[0]>=18
         insert(conn,10,1)
@@ -154,7 +154,7 @@ def test_v17_database_upgrades_nonempty_history_without_changing_ids(tmp_path):
         before=rows(old)
     finally:
         old.close()
-    upgraded=db.connect(path)
+    upgraded=db.migrate_database(path)
     try:
         assert rows(upgraded)==before
         assert upgraded.execute('PRAGMA foreign_key_check').fetchall()==[]

@@ -54,13 +54,12 @@ def _read_only_connection(timeout: float) -> sqlite3.Connection:
 
 
 def _ensure_schema(database_path: Path) -> None:
-    """Create the application database, refusing an old a-stock-agent account database."""
+    """Validate the application database and refuse an old a-stock-agent account database."""
     database_path = database_path.resolve()
-    try:
-        paths.ensure_db_parent(database_path)
-    except PermissionError as exc:
-        raise sqlite3.OperationalError(str(exc)) from exc
-    if database_path.exists() and database_path.stat().st_size:
+    parent = database_path.parent
+    if parent.exists() and parent.stat().st_mode & 0o077:
+        raise sqlite3.OperationalError(f"database parent must be private (0700): {parent}")
+    if database_path.is_file() and database_path.stat().st_size:
         probe = sqlite3.connect(database_path.as_uri() + "?mode=ro", uri=True)
         try:
             legacy = probe.execute(
@@ -69,20 +68,19 @@ def _ensure_schema(database_path: Path) -> None:
         finally:
             probe.close()
         if legacy:
-            # Migrating it would add the research tables to the old runtime's live database.
             raise sqlite3.OperationalError(
                 f"{database_path} is an old a-stock-agent account database; "
                 "policy v0 here only opens the application database"
             )
-    app_db.connect(database_path).close()
+    app_db.open(database_path).close()
 
 
 def get_db(timeout: float = 30.0) -> sqlite3.Connection:
     if is_read_only():
         return _read_only_connection(timeout)
-    database_path = paths.cache_db_path()
+    database_path = paths.cache_db_path().resolve()
     _ensure_schema(database_path)
-    connection = sqlite3.connect(str(database_path), timeout=timeout)
+    connection = sqlite3.connect(database_path.as_uri() + "?mode=rw", uri=True, timeout=timeout)
     connection.execute(f"PRAGMA busy_timeout={max(1, round(timeout * 1000))}")
     return connection
 

@@ -9,7 +9,7 @@ from a_share_research.tools.registry import Context, ToolError, invoke
 @pytest.fixture
 def monthly(tmp_path, monkeypatch):
     database = tmp_path / 'monthly.db'
-    with closing(db.connect(database)) as conn:
+    with closing(db.migrate_database(database)) as conn:
         token = api_keys.create(conn, 'monthly-schedule')
         ctx = Context(conn, database, api_keys.authenticate(conn, token))
         clock = ['2026-11-01T10:00:00+08:00']

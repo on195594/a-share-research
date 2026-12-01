@@ -22,7 +22,7 @@ Hermes 以 `no_agent` 模式运行下列脚本，时间均为上海时间。入�
 
 ## 安装与凭据
 
-账户、顾问和月批脚本通过 `ashare_tools.py` 调用 `~/.local/bin/ashare`，使用 `~/.config/ashare/hermes-assistant.json`（0600）。`ASHARE_HERMES_CONFIG` 可指定另一绝对路径。配置使用公网 MCP 地址，本机 cron 通过 `connect` 直连 tools 回环端口。[CLI 配置与退出码](../clients/README.md#cli-与本机-cron)
+账户、顾问和月批脚本通过 `ashare_tools.py` 调用 `~/.local/bin/ashare`，使用 `~/.config/ashare/hermes-assistant.json`（0600）。`ASHARE_HERMES_CONFIG` 可指定另一绝对路径。配置使用公网 MCP 地址，本机 cron 通过 `connect` 直连 `127.0.0.1:8621`，该端口映射到 Web 容器的 8620。`/mcp` 与宿主 8620 共用同一 Web 进程。[CLI 配置与退出码](../clients/README.md#cli-与本机-cron)
 
 本机联调分别启动 `--lane slow` 与 `--lane fast`。Compose 中慢槽容器为 `a-share-research-worker`，快槽容器为 `a-share-research-worker-fast`。`a-share-scoring.py` 继续在慢槽容器内执行记分命令。[本机启动命令](../../README.md#运行)
 
@@ -50,7 +50,7 @@ python3 ops/hermes/install.py --check
 | 月批发起 `monthly_submit` | 沿用按上海月份受理的批次；已有批次返回原编号，失败批次由所有者决定是否重开。 |
 | 月批状态 `monthly_status` | 初筛失败、机械名单冻结、带缺口完成及创建超 48 小时未完成时提示；同月已确认事件键由下次运行继承。 |
 
-脚本读取服务端返回的 `text`，将非空正文写入标准输出，随后用 `schedule_ack(run_id)` 确认 `ready` 行。重查已确认行时静默结束。未确认的止损档位、机会或月批事件可能重推。顾问正文中的研究链接取自 tools 的 `ASHARE_PUBLIC_MCP_URL`。停用月批时用 `hermes cron pause` 分别暂停发起与状态任务。
+脚本读取服务端返回的 `text`，将非空正文写入标准输出，随后用 `schedule_ack(run_id)` 确认 `ready` 行。重查已确认行时静默结束。未确认的止损档位、机会或月批事件可能重推。顾问正文中的研究链接使用 Web 的 `PUBLIC_BASE_URL`。停用月批时用 `hermes cron pause` 分别暂停发起与状态任务。
 
 本轮输出业务正文后遇到错误，脚本在正文末尾追加失败说明，以 0 退出，让 Hermes 发送全文；尚未输出业务正文就失败时以 1 退出，由 Hermes 发送失败摘要。运行行保存 `error_code` 和脱敏 `error`；`acked` 表示脚本已处理回执，最终投递查 Hermes 执行记录。
 

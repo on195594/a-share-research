@@ -281,7 +281,7 @@ def test_corrections_are_dropped_before_first_forecast_marking(tmp_path, request
 
     def stored(name, correction_request):
         path = tmp_path / f'{name}.db'
-        conn = db.connect(path)
+        conn = db.migrate_database(path)
         # Marked variant: a correction finished an hour before report 103 and carries its captured checkpoints.
         earlier = '2026-11-05T08:13:05+08:00'
         for run_id, created, request in ((90, earlier, json.dumps(correction_request, ensure_ascii=False)),

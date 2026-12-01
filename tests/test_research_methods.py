@@ -22,7 +22,7 @@ CAPTURED = json.loads((Path(__file__).parent / "data/research-methods.json").rea
 
 
 def test_only_completed_revision_replaces_the_target_method(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     for row in CAPTURED:
         conn.execute("INSERT INTO runs(id,code,status,created_at,request) VALUES (?,?,?,?,?)",
                      (row["run_id"], row["code"], "done", row["created_at"], json.dumps(row["request"])))
@@ -83,7 +83,7 @@ def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_iden
     # A card is guidance only: it has no report, evidence source or table row a report could cite.
     assert not {"report_id", "sources", "table", "code"} & set(card)
 
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     assert run_method_catalog(conn, before=None, cards_dir=CARDS) == cards
     assert run_method_catalog(conn, before=None, cards_dir=None) == []
     conn.close()
@@ -107,7 +107,7 @@ def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_iden
 
 def test_registry_method_search_returns_the_catalog_or_directory_gap(tmp_path, monkeypatch):
     path = tmp_path / "app.db"
-    with closing(db.connect(path)) as conn:
+    with closing(db.migrate_database(path)) as conn:
         token = api_keys.create(conn, "method-reader")
         conn.execute("PRAGMA query_only=ON")
         ctx = Context(conn, path, api_keys.authenticate(conn, token))
@@ -181,7 +181,7 @@ def test_release_method_cards_parse_multiline_sources_via_mcp(tmp_path, monkeypa
     assert solvency["source_urls"][-1].endswith("/disclosure-of-supplier-finance-program-obligations")
 
     path = tmp_path / "app.db"
-    with closing(db.connect(path)) as conn:
+    with closing(db.migrate_database(path)) as conn:
         token = api_keys.create(conn, "release-card-reader")
         conn.execute("PRAGMA query_only=ON")
         ctx = Context(conn, path, api_keys.authenticate(conn, token))

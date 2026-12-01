@@ -280,12 +280,10 @@ def test_combined_seed_without_scoped_baseline_uses_legacy_analysis(policy_book,
         assert projected.execute('SELECT tier3_status FROM holding_tier_state WHERE holding_id=1').fetchone()[0] == 'completed'
 
 
-def test_mcp_idempotent_analysis_lifecycle(policy_book, tmp_path, bind_account, monkeypatch):
+def test_mcp_idempotent_analysis_lifecycle(policy_book, tmp_path, bind_account, mcp_app):
     book = policy_book
     from fastapi.testclient import TestClient
-    from a_share_research.tools.server import create_app
-    from support.mcp import ORIGIN, RESOURCE, tool_data
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
+    from support.mcp import ORIGIN, tool_data
     cycle = reopened(book)
     bind_account(book[0], 'a')
     token = api_keys.create(book[0], 'structural-http-assistant')
@@ -293,7 +291,7 @@ def test_mcp_idempotent_analysis_lifecycle(policy_book, tmp_path, bind_account, 
     scope = dict(account_id='a', cycle_id=cycle)
     initial = scope | dict(initialize=dict(expected_account_version=2, evidence_hashes=[sha]))
     prefix = 'account_cycle_analysis_'
-    with TestClient(create_app(tmp_path / 'app.db'), base_url=ORIGIN) as client:
+    with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as client:
         def call(name, payload):
             return tool_data(client, token, prefix + name, payload)['data']
         base = call('initialize', initial)

@@ -13,14 +13,14 @@ from a_share_research.login_token import mint
 
 def test_anonymous_login_skips_write_transaction(web, monkeypatch):
     statements = []
-    connect = db.connect
+    open_database = db.open
 
     def traced(path):
-        conn = connect(path)
+        conn = open_database(path)
         conn.set_trace_callback(statements.append)
         return conn
 
-    monkeypatch.setattr(db, "connect", traced)
+    monkeypatch.setattr(db, "open", traced)
     with TestClient(web.app, base_url=web.settings.base_url) as browser:
         for headers in ({}, {"Cookie": "remember_device="}, {"Cookie": "remember_device=" + "a" * 42 + "."}):
             response = browser.get("/login", headers=headers)
@@ -34,6 +34,7 @@ def test_minted_session_is_accepted_until_it_expires(tmp_path, monkeypatch, caps
     monkeypatch.setenv("PUBLIC_BASE_URL", "http://127.0.0.1:8617")
     monkeypatch.setenv("SESSION_SECRET", "local-login-token-" * 3)
     monkeypatch.setattr(sys, "argv", ["login_token", "--minutes", "1"])
+    db.migrate_database().close()
     login_token.main()
     token = capsys.readouterr().out.strip()
 
@@ -61,7 +62,7 @@ def test_minted_session_is_accepted_until_it_expires(tmp_path, monkeypatch, caps
         # Browser login clears expired sessions but must not clear persistent credentials.
         web.start_session()
         web.conn.close()
-        web.conn = db.connect()
+        web.conn = db.migrate_database()
         assert web.conn.execute("SELECT COUNT(*) FROM sessions WHERE expires_at < ?", (time.time(),)).fetchone()[0] == 0
         key_id = api_keys.authenticate(web.conn, persistent).key_id
         assert api_keys.revoke(web.conn, key_id)
@@ -78,6 +79,7 @@ def test_storage_state_is_private_and_does_not_overwrite_or_print_credentials(tm
     monkeypatch.setenv("PUBLIC_BASE_URL", origin)
     destination = tmp_path / "browser.json"
     monkeypatch.setattr(sys, "argv", ["login_token", "--minutes", "1", "--storage-state", str(destination)])
+    db.migrate_database().close()
     login_token.main()
     assert capsys.readouterr().out == ""
     state = json.loads(destination.read_text())
@@ -86,7 +88,7 @@ def test_storage_state_is_private_and_does_not_overwrite_or_print_credentials(tm
     assert cookie["domain"] == ("stock.keyi.win" if secure else "127.0.0.1")
     assert cookie["secure"] is secure and cookie["httpOnly"] and cookie["sameSite"] == "Lax"
     assert destination.stat().st_mode & 0o777 == 0o600
-    conn = db.connect()
+    conn = db.migrate_database()
     try:
         hashed, expires = conn.execute("SELECT token_hash, expires_at FROM sessions").fetchone()
         assert hashed == hashlib.sha256(cookie["value"].encode()).hexdigest()

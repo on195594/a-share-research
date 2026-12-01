@@ -10,7 +10,7 @@ from support.delivery import FAILURE, SUCCESS, saved
 
 
 def test_read_only_request_recovery_does_not_duplicate_or_restart(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     run = service.submit(conn, "600519", "lost response", question="现金流")
     before = conn.total_changes
     view = service.run_view(conn, request_id="lost response")
@@ -30,7 +30,7 @@ def test_read_only_request_recovery_does_not_duplicate_or_restart(tmp_path):
 
 
 def test_compact_success_keeps_citations_and_drops_page_text(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     _, report = saved(conn)
     before = conn.total_changes
     small = service.report_view(conn, report, compact=True)
@@ -44,7 +44,7 @@ def test_compact_success_keeps_citations_and_drops_page_text(tmp_path):
 
 
 def test_failed_result_exposes_problems_not_unreviewed_conclusions(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     run, report = saved(conn, passed=False)
     # Inject a real summary into a failed record to verify that unreviewed prose cannot leak.
     failed_body = json.loads(row(conn, report)["body"])
@@ -65,7 +65,7 @@ def test_failed_result_exposes_problems_not_unreviewed_conclusions(tmp_path):
 
 
 def test_continuation_keeps_old_questions_separate_from_new_evidence(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     _, parent = saved(conn)
     _, child = saved(conn, parent=parent)
     view = service.report_view(conn, child, compact=True)["continuation"]
@@ -80,7 +80,7 @@ def test_continuation_keeps_old_questions_separate_from_new_evidence(tmp_path):
 
 @pytest.fixture
 def records(tmp_path):
-    conn = db.connect(tmp_path / "records.db")
+    conn = db.migrate_database(tmp_path / "records.db")
     load(conn)  # Captured production/K2 records, not a synthetic investment report.
     yield conn
     conn.close()
@@ -243,7 +243,7 @@ def test_configuration_budget_does_not_claim_zero_observed_calls(records):
 def test_frozen_budget_and_models_survive_a_failed_run(tmp_path, monkeypatch):
     import hashlib
 
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     run, report_id = saved(conn, passed=False)
     monkeypatch.delenv("GIT_COMMIT", raising=False)
     assert run_identity(12)["code_commit"] is None

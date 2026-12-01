@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 from starlette.datastructures import FormData
 from starlette.responses import RedirectResponse
 
-from a_share_research.tools_client import ToolCallError
+from a_share_research import web_account_tools
 
 
 def _integer(value):
@@ -48,48 +48,58 @@ def _initial(state):
     return FormData(fields)
 
 
-async def page(request, session, client, render, form=None, *, connection):
+async def page(request, session, enabled: bool, render, form=None, *, connection):
+    from a_share_research.tools.registry import ToolError
+
     fields = form if form is not None else FormData()
     restored = fields.get('intent') == 'restore'
     errors, recent = [], []
     receipt = None
     fresh_version = None
-    retry_only = restored and fields.get('awaiting_reply') == '1'
-    enabled = client is not None
+    awaiting_reply = fields.get('awaiting_reply') == '1'
+    retry_only = (restored or not enabled) and awaiting_reply
+    configured = enabled
     if enabled and (form is None or restored):
         try:
-            state = await client.call('account_state', {'account_id': fields.get('account_id', '')} if restored else {},
-                                      read_only=True)
+            arguments = {'account_id': fields.get('account_id', '')} if restored else {}
+            state = await web_account_tools.invoke(request, 'account_state', arguments)
             fresh_version = str(state['version'])
             if form is None:
                 fields = _initial(state)
-        except ToolCallError as exc:
+        except ToolError as exc:
             errors.append(str(exc))
             enabled = False
+            if exc.code == 'forbidden':
+                configured = False
     elif enabled:
         request_id = fields.get('request_id', '')
         if not re.fullmatch(r'[a-f0-9]{32}', request_id):
             errors.append('请求编号无效，请重新打开记账表单。')
         else:
             try:
-                result = await client.call('account_submit', _arguments(fields), request_id=request_id)
+                result = await web_account_tools.invoke(request, 'account_submit', _arguments(fields), request_id=request_id)
                 receipt_id = result.get('receipt_id')
                 if (type(receipt_id) is not int or receipt_id <= 0 or
                         result.get('status') not in ('posted', 'conflict', 'missing_material', 'service_failure')):
-                    raise ToolCallError('unknown', '未收到完整对账回执，结果未知。请用原编号和原内容重试。')
+                    raise ToolError('service_failure', '未收到完整对账回执，结果未知。请用原编号和原内容重试。', 503)
                 receipt = result
-            except ToolCallError as exc:
+            except ToolError as exc:
                 errors.append(str(exc))
-                retry_only = exc.kind == 'unknown' or (exc.kind == 'unavailable' and fields.get('awaiting_reply') == '1')
+                if exc.code == 'forbidden':
+                    enabled = configured = False
+                retry_only = (exc.code in ('service_failure', 'timeout', 'unavailable')
+                              or (awaiting_reply and exc.code in ('busy', 'forbidden')))
             else:
                 if receipt['status'] == 'posted':
                     url = f"/account/receipts/{receipt['receipt_id']}?" + urlencode({'request': request_id})
                     return RedirectResponse(url, status_code=303)
     if enabled and not retry_only:
         try:
-            recent = (await client.call('account_evidence_recent', {}, read_only=True))['evidence']
-        except ToolCallError as exc:
+            recent = (await web_account_tools.invoke(request, 'account_evidence_recent', {}))['evidence']
+        except ToolError as exc:
             errors.append(str(exc))
+            if exc.code == 'forbidden':
+                enabled = configured = False
     selected = fields.getlist('evidence_hashes')
     recent_shas = {item['sha256'] for item in recent}
     recent.extend({'sha256': sha} for sha in selected if sha not in recent_shas)
@@ -99,7 +109,7 @@ async def page(request, session, client, render, form=None, *, connection):
         from a_share_research.policy import presentation
 
         profiles = presentation.registered_profiles(connection)
-    return render(request, 'ledger_new.html', session, profiles=profiles, enabled=enabled, configured=client is not None,
+    return render(request, 'ledger_new.html', session, profiles=profiles, enabled=enabled, configured=configured,
                   fields=fields, holdings=holdings, selected=selected, recent=recent, errors=errors,
                   receipt=receipt, fresh_version=fresh_version, restored=restored, fresh=form is None,
                   retry_only=retry_only)

@@ -18,9 +18,8 @@ from a_share_research.policy import (benchmark, benchmark_evaluation, daily_brie
                                      stop_alert, stop_evaluation)
 from a_share_research.policy.v0 import commands_monitor
 from a_share_research.tools.registry import Context, ToolError, invoke
-from a_share_research.tools.server import create_app
 from support.evaluations import benchmark_bundle, stop_bundle
-from support.mcp import RESOURCE, ORIGIN, rpc
+from support.mcp import ORIGIN, rpc
 from support.policy import policy_input_book as ledger_book, scoped_parameters
 from support.scans import CapturedSources
 
@@ -188,7 +187,7 @@ def test_failed_receipt_and_retry(context, stop_capture, monkeypatch, exception,
 @pytest.mark.parametrize('switch', [False, True])
 def test_failed_evaluation_retries_on_new_activation(context, policy_setup, monkeypatch, switch):
     ctx, clock = context
-    _, conn, principals, manifest, active, *_ = policy_setup
+    _, conn, _, manifest, active, *_ = policy_setup
     calls = []
 
     def capture(database, module, payload, *, market_token):
@@ -207,7 +206,7 @@ def test_failed_evaluation_retries_on_new_activation(context, policy_setup, monk
     assert failed['activation_id'] == active['id'] and receipt(ctx, failed)['result']['exit_code'] == 1
     new = active
     if switch:
-        new = registry.activate(conn, principals['owner'], manifest['identity'], expected_id=active['id'],
+        new = registry.activate(conn, manifest['identity'], expected_id=active['id'],
                                 request_id='switch', reason='retry a failed schedule with a new activation')
     clock[0] = '2026-11-01T09:00:00+08:00'
     ready = run(ctx, 'benchmark', '2026-10')
@@ -223,7 +222,7 @@ def test_failed_evaluation_retries_on_new_activation(context, policy_setup, monk
 @pytest.mark.parametrize('switch', [True, False])
 def test_interrupted_after_evaluation_recovers_on_current_activation(context, policy_setup, stop_capture, monkeypatch, switch):
     ctx, _ = context
-    _, conn, principals, manifest, active, *_ = policy_setup
+    _, conn, _, manifest, active, *_ = policy_setup
     original = stop_alert.run
 
     def interrupt(*args):
@@ -235,7 +234,7 @@ def test_interrupted_after_evaluation_recovers_on_current_activation(context, po
         run(ctx, 'stop_alert', DAY + 'T10:35')
     assert conn.execute('SELECT status FROM scheduled_runs').fetchone()[0] == 'running'
     if switch:
-        active = registry.activate(conn, principals['owner'], manifest['identity'], expected_id=active['id'],
+        active = registry.activate(conn, manifest['identity'], expected_id=active['id'],
                                    request_id='interrupt-switch', reason='change before recovery')
     else:
         monkeypatch.setattr(stop_alert, 'run', original)
@@ -353,11 +352,11 @@ def test_weekly_filters_current_comparisons_separately(context, policy_setup, mo
     assert second['result']['opportunity_costs'] == [] and second['state'] == first['state']
 
 
-def test_daily_real_capture_over_mcp_then_next_day_lookup(context, monkeypatch):
+def test_daily_real_capture_over_mcp_then_next_day_lookup(context, monkeypatch, mcp_app):
     ctx, clock = context
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
+    monkeypatch.setenv('PUBLIC_BASE_URL', ORIGIN)
     token = api_keys.create(ctx.connection, 'scheduled-mcp')
-    app = create_app(ctx.database)
+    app = mcp_app(ctx.database)
     with TestClient(app, base_url=ORIGIN) as client:
         def call(name, **args):
             body = rpc(client, token, 'tools/call', {'name': name, 'arguments': args}).json()
@@ -619,7 +618,7 @@ def test_historical_benchmark_ends_in_requested_month(context, monkeypatch, inte
 @pytest.mark.parametrize('switch_again', [False, True])
 def test_activation_change_during_capture_rebinds_once(context, policy_setup, stop_capture, monkeypatch, switch_again):
     ctx, _ = context
-    _, conn, principals, manifest, active, *_ = policy_setup
+    _, conn, _, manifest, active, *_ = policy_setup
     requests = []
     evaluate = stop_alert.run
     def record(conn, principal, database, request_id, *args):
@@ -629,7 +628,7 @@ def test_activation_change_during_capture_rebinds_once(context, policy_setup, st
     def switch(*args):
         nonlocal active
         if len(requests) == 1 or switch_again:
-            active = registry.activate(conn, principals['owner'], manifest['identity'], expected_id=active['id'],
+            active = registry.activate(conn, manifest['identity'], expected_id=active['id'],
                                        request_id=f'switch-{len(requests)}', reason='switch during capture')
         return capture(*args)
     monkeypatch.setattr(stop_alert, 'run', record)
@@ -733,7 +732,7 @@ def test_response_preserves_precision_nulls_and_sanitizes_exception():
 
 def test_only_allowed_collector_receives_market_credential(tmp_path, monkeypatch):
     monkeypatch.setenv('TUSHARE_TOKEN', 'structural-market-token')
-    monkeypatch.setenv('ASHARE_OWNER_TOKEN', 'must-not-inherit')
+    monkeypatch.setenv('GITHUB_CLIENT_SECRET', 'must-not-inherit')
     monkeypatch.setenv('MODEL_API_KEY', 'must-not-inherit')
     envs = []
     class Process:
@@ -750,7 +749,7 @@ def test_only_allowed_collector_receives_market_credential(tmp_path, monkeypatch
     assert envs[-1]['TUSHARE_TOKEN'] == 'structural-market-token'
     monitor._capture(tmp_path / 'app.db', 'a_share_research.policy.stop_alert', {})
     assert 'TUSHARE_TOKEN' not in envs[-1]
-    assert all('ASHARE_OWNER_TOKEN' not in e and 'MODEL_API_KEY' not in e for e in envs)
+    assert all('GITHUB_CLIENT_SECRET' not in e and 'MODEL_API_KEY' not in e for e in envs)
     with pytest.raises(ValueError):
         monitor._capture(tmp_path / 'app.db', 'a_share_research.policy.stop_alert', {}, market_token=True)
 
@@ -788,10 +787,10 @@ def test_collector_keeps_all_history_and_skips_stocks_without_valuation(tmp_path
         assert list(conn.iterdump()) == before
 
 
-def test_http_concurrent_duplicate_returns_busy_without_starving_gate(policy_setup, monkeypatch):
+def test_http_concurrent_duplicate_returns_busy_without_starving_gate(policy_setup, monkeypatch, mcp_app):
     path, conn, *_ = policy_setup
     token = api_keys.create(conn, 'concurrent-http-assistant')
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
+    monkeypatch.setenv('PUBLIC_BASE_URL', ORIGIN)
     monkeypatch.setattr(db, 'now', lambda: DAY + 'T10:40:00+08:00')
     entered, release = Event(), Event()
 
@@ -801,7 +800,7 @@ def test_http_concurrent_duplicate_returns_busy_without_starving_gate(policy_set
         return stop_bundle(state=payload['previous_state']) | {'risk_policy': payload['parameters']}
 
     monkeypatch.setattr(monitor, '_capture', slow_capture)
-    app = create_app(path)
+    app = mcp_app(path)
     with TestClient(app, base_url=ORIGIN) as client, ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(rpc, client, token, 'tools/call',
                             {'name': 'schedule_run', 'arguments': {'job': 'stop_alert', 'slot': DAY + 'T10:35'}})

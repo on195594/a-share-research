@@ -1,473 +1,331 @@
-"""Release-order simulations only: no Docker, live service or production acceptance."""
-import io
+"""Exercise the release sequence on temporary SQLite files. Docker and Git calls stay local doubles."""
+import hashlib
 import json
+import logging
+import os
+import shutil
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing, nullcontext
+from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from a_share_research import deploy
+from a_share_research import api_keys, db, deploy, service
 
 
-REAL_PRUNE_IMAGES = deploy.prune_images
+TOOLS = 'a-share-research-tools'
+CONTROL = ('docker', 'exec', TOOLS, 'python', '-m', 'a_share_research.tools.control')
+UP = ('docker', 'compose', 'up', '-d', '--no-build', '--no-deps', *deploy.COMPOSE_SERVICES)
 
 
 @pytest.fixture
-def operations(monkeypatch, tmp_path):
-    """Model only host commands, container state and readiness."""
-    def setup(*, existing=True, fast_exists=True, failure=None, paused=False, previous_config=False):
+def operations(tmp_path, monkeypatch):
+    def setup(*, legacy=None, missing_fast=False, failure=None):
         data = tmp_path / 'data'
-        data.mkdir()
-        state = SimpleNamespace(data=data, evidence=tmp_path / 'release-evidence', events=[], paused=paused,
-                                in_flight=0, env={'METHOD_CARDS_DIR': '/method-cards'},
-                                tags={'web': 'old-web', 'worker': 'old-worker'})
-        state.containers = dict(state.tags)
-        if fast_exists:
-            state.containers['worker-fast'] = 'old-worker'
-        if existing:
-            state.containers['tools'] = 'old-worker'
-        state.running = dict.fromkeys(state.containers, True)
-        state.declared_hashes = {s: f'config-{s}' for s in (*deploy.COMPOSE_SERVICES, 'tools')}
-        running_hashes = {s: state.declared_hashes[s] for s in state.containers}
-        if previous_config:
-            running_hashes['web'] = 'previous-web-config'
+        data.mkdir(mode=0o700)
+        db.migrate_database(data / 'app.db').close()
+        containers = dict.fromkeys(deploy.COMPOSE_SERVICES, 'old-web')
+        if missing_fast:
+            del containers['worker-fast']
+        if legacy is not None:
+            containers.update(worker='old-worker', tools='old-worker')
+            if not missing_fast:
+                containers['worker-fast'] = 'old-worker'
+        state = SimpleNamespace(data=data, evidence=tmp_path / 'release', events=[], containers=containers,
+                                running=dict.fromkeys(containers, True), paused=False, latest='old-web',
+                                hashes=dict.fromkeys(containers, 'original'))
+        if legacy is not None:
+            state.running['tools'] = legacy
 
-        def describe(service):
-            state.events.append(('describe', service))
-            return dict(image=state.containers[service], running=state.running[service],
-                        config_hash=running_hashes[service])
-
-        def run(*args):
-            if args[:4] == ('docker', 'compose', '--profile', 'tools'):
-                args = (*args[:2], *args[4:])
-            state.events.append(('run', *args))
+        def run(*args, env=None):
+            state.events.append(args)
+            if args[:2] == ('docker', 'compose'):
+                assert env['COMPOSE_REMOVE_ORPHANS'] == 'false'
             if args[:2] == ('git', 'rev-parse'):
                 return 'previous' if args[-1] == 'previous^{commit}' else 'revision'
             if args[:2] == ('git', 'merge-base'):
                 return args[2]
             if args[:2] == ('git', 'status'):
                 return ''
-            if args[:2] == ('git', 'ls-tree'):
-                return args[-1] if args[-2] == 'revision' else ''
-            if args[:3] == ('docker', 'exec', 'a-share-research-worker'):
-                if failure == 'preflight':
-                    raise subprocess.CalledProcessError(1, args)
-                return json.dumps({'ready': True})
             if args[:2] == ('docker', 'ps'):
-                service = args[4].removeprefix('name=^/a-share-research-').removesuffix('$')
-                return service if service in state.containers else ''
-            if args[:2] == ('docker', 'inspect'):
+                name = args[4].removeprefix('name=^/a-share-research-').removesuffix('$')
+                return name if name in containers else ''
+            if args[:3] == ('docker', 'inspect', '--format'):
                 return str(data)
-            if args[:3] == ('docker', 'image', 'ls'):
-                service = args[-1].removeprefix('a-share-research-')
-                return f'{state.tags[service]} latest'
+            if args[:2] == ('docker', 'inspect'):
+                name = args[-1].removeprefix('a-share-research-')
+                return json.dumps([{'State': {'Running': state.running[name]}, 'Image': containers[name],
+                                    'Config': {'Labels': {'com.docker.compose.config-hash': state.hashes[name]}}}])
             if args[:3] == ('docker', 'image', 'inspect'):
+                if args[3] == 'a-share-research-web:revision': return 'new-web'
+                if args[3] == 'a-share-research-web:previous': return 'old-web'
+                assert args[3:5] == ('--format', '{{.Created}}')
                 return '2026-11-30T12:00:00+08:00'
-            if args[:3] == ('docker', 'compose', 'config'):
-                if '--hash' in args:
-                    return f'{args[-1]} {state.declared_hashes[args[-1]]}'
-                return json.dumps({'services': {'tools': {'environment': state.env}}})
+            if args[:3] == ('docker', 'image', 'ls'):
+                assert args[-1] == deploy.IMAGE_REPOSITORY
+                return f'{state.latest} latest'
+            if args[:4] == ('docker', 'compose', 'config', '--hash'):
+                return f'{args[-1]} original'
             if args[:2] == ('docker', 'tag'):
-                if args[-1].endswith(':latest'):
-                    service = args[-1].removeprefix('a-share-research-').removesuffix(':latest')
-                    state.tags[service] = args[2]
+                if args[3] == 'a-share-research-web:latest': state.latest = args[2]
+                return ''
+            if args[:len(CONTROL)] == CONTROL:
+                assert state.running['tools']
+                action = args[len(CONTROL)]
+                if action == 'pause':
+                    state.paused = True
+                    if failure == 'pause_timeout':
+                        raise subprocess.CalledProcessError(1, args)
+                if action == 'resume':
+                    if failure == 'backup' and state.events.count(args) == 1:
+                        raise subprocess.CalledProcessError(1, args)
+                    state.paused = False
+                return json.dumps(dict(paused=state.paused, in_flight=int(failure == 'drain')))
+            if args == ('docker', 'stop', '-t', '60', TOOLS):
+                assert state.paused
+                state.running['tools'] = False
+                return ''
+            if args == ('docker', 'start', TOOLS):
+                state.running['tools'] = True
                 return ''
             if args[:3] == ('docker', 'compose', 'stop'):
-                for service in args[5:]:
-                    assert service in state.containers
-                    state.running[service] = False
+                for name in args[5:]:
+                    state.running[name] = False
+                if failure == 'stop':
+                    raise KeyboardInterrupt('stop interrupted')
                 return ''
             if args[:3] == ('docker', 'compose', 'start'):
-                for service in args[3:]:
-                    assert service in state.containers
-                    state.running[service] = True
+                for name in args[3:]:
+                    state.running[name] = True
                 return ''
-            if args[:3] == ('docker', 'compose', 'up'):
-                for service in args[args.index('--no-deps') + 1:]:
-                    state.containers[service] = state.tags['web' if service == 'web' else 'worker']
-                    state.running[service] = not (service == 'worker-fast' and failure == 'fast_stopped')
-                    running_hashes[service] = state.declared_hashes[service]
-                if 'tools' in args and (data / '.tools-paused').exists():
-                    state.paused = True
+            if args[:4] == ('docker', 'run', '--rm', '--network'):
+                if failure == 'env':
+                    raise subprocess.CalledProcessError(1, args)
                 return ''
-            raise AssertionError(f'unexpected operation: {args!r}')
+            if args[:2] == ('docker', 'run'):
+                assert args[:12] == ('docker', 'run', '--rm', '--user', '1000:1000', '-v', f'{data}:/data',
+                                     '-e', 'DATA_DIR=/data', state.latest, 'python', '-m')
+                assert not any(state.running.values())
+                if failure == 'migration':
+                    raise RuntimeError('migration failure')
+                return subprocess.check_output([sys.executable, '-m', *args[12:]], text=True,
+                                               env=os.environ | {'DATA_DIR': str(data)})
+            if args == UP:
+                for name in deploy.COMPOSE_SERVICES:
+                    containers[name] = 'old-worker' if failure == 'fast_image' and name == 'worker-fast' else state.latest
+                    state.running[name] = not (failure == 'slow_stopped' and name == 'worker')
+                    state.hashes[name] = 'original'
+                return ''
+            if args[:3] == ('docker', 'exec', 'a-share-research-worker'):
+                if failure == 'preflight': raise subprocess.CalledProcessError(1, args)
+                return '{"ready":true}'
+            raise AssertionError(f'unexpected command: {args}')
 
-        def control(action):
-            state.events.append(('control', action))
-            if action == 'pause':
-                state.paused = True
-                if failure == 'drain_timeout':
-                    raise RuntimeError('injected drain timeout')
-                state.in_flight = int(failure == 'not_drained')
-            if action == 'resume':
-                state.paused = False
-                if failure == 'resume_lost':
-                    raise RuntimeError('injected lost resume reply')
-            return dict(paused=state.paused, in_flight=state.in_flight)
+        backup = deploy.create_release_backup
 
-        def ready(*, paused=False):
-            state.events.append(('tools_ready', paused))
-            assert state.paused == paused
-            return dict(paused=paused, in_flight=state.in_flight, database_ready=True)
-
-        def backup(*args):
+        def create_backup(database, destination):
             state.events.append(('backup',))
             assert not any(state.running.values())
             if failure == 'backup':
-                raise RuntimeError('injected backup failure')
-            return {'files': 1}
+                raise RuntimeError('backup failure')
+            return backup(database, destination)
+
+        def ready(port):
+            state.events.append(('ready', port))
+            return dict(status='ready', schema_version=len(db.MIGRATIONS), database_ready=True)
 
         monkeypatch.setattr(deploy, 'release_lock', nullcontext)
         monkeypatch.setattr(deploy, 'run', run)
-        monkeypatch.setattr(deploy, 'describe', describe)
-        def release_images(code):
-            version = 'old' if code == 'previous' else 'new'
-            return {service: f'{version}-{service}' for service in deploy.IMAGE_SERVICES}
-        monkeypatch.setattr(deploy, 'release_images', release_images)
-        monkeypatch.setattr(deploy, 'tools_control', control)
-        monkeypatch.setattr(deploy, 'wait_tools_ready', ready)
-        monkeypatch.setattr(deploy, 'wait_ready', lambda: state.events.append(('web_ready',)))
-        monkeypatch.setattr(deploy, 'idle', lambda database: state.events.append(('idle',)))
-        monkeypatch.setattr(deploy, 'freeze_policy', lambda *a, **k: dict(required=False))
-        monkeypatch.setattr(deploy, 'policy_probe', lambda **k: dict(applicable=False))
-        monkeypatch.setattr(deploy, 'create_release_backup', backup)
-        monkeypatch.setattr(deploy, 'prune_backups', lambda data: [])
-        monkeypatch.setattr(deploy, 'prune_images', lambda images: {})
+        monkeypatch.setattr(deploy, 'wait_ready', ready)
+        monkeypatch.setattr(deploy, 'create_release_backup', create_backup)
+        monkeypatch.setattr(deploy, 'policy_probe', lambda **_: {'applicable': False})
         return state
     return setup
 
 
-def commands(state,verb):
-    return [event for event in state.events if event[:4]==('run','docker','compose',verb)]
+def release(state, **kwargs):
+    deploy.deploy('revision', state.evidence, policy_not_applicable=True, **kwargs)
 
 
-def index(state,prefix):
-    return next(i for i,event in enumerate(state.events) if event[:len(prefix)]==prefix)
+def test_first_release_retains_legacy_tools_and_strips_only_its_web_bearer(operations, caplog):
+    state = operations(legacy=True)
+    database = state.data / 'app.db'
+    with closing(db.open(database)) as conn:
+        # Represent the actual pre-S4 PAT shape while keeping current creation rules in force.
+        key = conn.execute('INSERT INTO api_keys(name,token_hash,created_at,role) VALUES (?,?,?,?) RETURNING id',
+                           (api_keys.WEB_PROXY_NAME, hashlib.sha256(b'old-test-pat').hexdigest(),
+                            db.now(), 'assistant')).fetchone()[0]
+        other = api_keys.create(conn, 'unrelated-test-pat')
+
+    with caplog.at_level(logging.INFO, logger=deploy.__name__):
+        release(state, allow_config=True)
+    steps = [*state.events]
+    ordered = [CONTROL + ('pause', '--timeout', '30'), ('docker', 'stop', '-t', '60', TOOLS),
+               ('docker', 'compose', 'stop', '-t', '65', 'web'),
+               ('docker', 'compose', 'stop', '-t', '30', 'worker', 'worker-fast'), ('backup',),
+               ('docker', 'tag', 'old-web', 'a-share-research-web:rollback-revision'),
+               ('docker', 'tag', 'old-worker', 'a-share-research-worker:rollback-revision'),
+               ('docker', 'tag', 'new-web', 'a-share-research-web:latest')]
+    env_check, migration, strip = [args for args in steps if args[:2] == ('docker', 'run')]
+    assert env_check == ('docker', 'run', '--rm', '--network', 'none', '--env-file', '.env', 'new-web',
+                         'python', '-c', 'from a_share_research.web import Settings; Settings.from_env()')
+    assert migration[-2:] == ('a_share_research.db', 'migrate')
+    assert strip[-3:] == ('a_share_research.api_keys', 'web-proxy', 'strip-token')
+    ordered = [env_check, *ordered, migration, strip, UP, ('ready', 8620), ('ready', 8621)]
+    assert [steps.index(s) for s in ordered] == sorted(steps.index(s) for s in ordered)
+    assert not state.running['tools'] and state.containers['tools'] == 'old-worker'
+    assert all(state.containers[s] == 'new-web' and state.running[s] for s in deploy.COMPOSE_SERVICES)
+    assert '可手动 docker rm a-share-research-tools' in caplog.text
+    receipts = json.loads((state.evidence / 'web-ready.json').read_text())
+    assert set(receipts) == {'8620', '8621'} and all(r['database_ready'] for r in receipts.values())
+    assert json.loads((state.evidence / 'release-state.json').read_text())['status'] == 'succeeded'
+    manifest = json.loads((state.evidence / 'manifest.json').read_text())
+    with closing(sqlite3.connect(Path(manifest['backup']))) as before, closing(db.open(database)) as after:
+        assert api_keys.authenticate(before, 'old-test-pat').key_id == key
+        assert api_keys.authenticate(after, 'old-test-pat') is None
+        assert api_keys.web_proxy_principal(after).key_id == key
+        assert api_keys.authenticate(after, other)
+        assert before.execute('PRAGMA user_version').fetchone()[0] == after.execute('PRAGMA user_version').fetchone()[0]
 
 
-def test_dual_worker_release_uses_two_image_repositories_and_includes_existing_tools(operations, monkeypatch):
-    state=operations()
-    monkeypatch.setattr(deploy, 'prune_images', REAL_PRUNE_IMAGES)
-    deploy.deploy('revision',state.evidence)
-    assert state.containers == {'web': 'new-web', 'worker': 'new-worker', 'worker-fast': 'new-worker', 'tools': 'new-worker'}
-    assert not state.paused
-    assert index(state,('control','pause')) < index(state,('run','docker','compose','stop'))
-    assert index(state,('backup',)) < index(state,('run','docker','tag','new-web'))
-    assert index(state,('tools_ready',True))<index(state,('control','resume'))
-    assert json.loads((state.evidence / 'worker-preflight.json').read_text())['ready']
-    tags = [event[-1] for event in state.events if event[:3] == ('run', 'docker', 'tag')]
-    assert tags == ['a-share-research-web:rollback-revision', 'a-share-research-worker:rollback-revision',
-                    'a-share-research-web:latest', 'a-share-research-worker:latest']
-    assert [event[-1] for event in state.events if event[:4] == ('run', 'docker', 'image', 'ls')] == [
-        'a-share-research-web', 'a-share-research-worker']
+@pytest.mark.parametrize('legacy', [None, False])
+def test_normal_release_does_not_start_or_drain_a_retained_container(operations, legacy):
+    state = operations(legacy=legacy)
+    release(state)
+    assert not any(args[:len(CONTROL)] == CONTROL for args in state.events)
+    if legacy is None:
+        assert ('docker', 'tag', 'old-web', 'a-share-research-worker:rollback-revision') not in state.events
+    else:
+        assert not state.running['tools']
+    assert ('docker', 'start', TOOLS) not in state.events
 
 
-@pytest.mark.parametrize('with_tools', [False, True])
-def test_first_fast_worker_switch_requires_config_authorization(operations, with_tools):
-    state = operations(existing=with_tools, fast_exists=False)
+@pytest.mark.parametrize('change', ['legacy', 'service', 'hash'])
+def test_config_changes_need_explicit_flag_before_switch(operations, change):
+    state = operations(legacy=True if change == 'legacy' else None, missing_fast=change == 'service')
+    if change == 'hash':
+        state.hashes['worker-fast'] = 'changed'
     with pytest.raises(RuntimeError, match='--allow-config'):
-        deploy.deploy('revision', state.evidence)
-    assert not commands(state, 'stop') and not commands(state, 'up')
-    assert ('describe', 'worker-fast') not in state.events
-
-    deploy.deploy('revision', state.evidence, allow_config=True)
-    targets = ('web', 'worker', 'worker-fast', 'tools') if with_tools else ('web', 'worker', 'worker-fast')
-    assert commands(state, 'up') == [('run', 'docker', 'compose', 'up', '-d', '--no-build', '--no-deps', *targets)]
-    assert all('worker-fast' not in event for event in commands(state, 'stop'))
-    assert index(state, commands(state, 'up')[0]) < index(state, ('describe', 'worker-fast'))
-    assert state.containers == {s: 'new-web' if s == 'web' else 'new-worker' for s in targets}
-    release = json.loads((state.evidence / 'release-state.json').read_text())
-    assert release['status'] == 'succeeded' and release['images'] == state.containers
+        release(state)
+    assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
+    release(state, allow_config=True)
+    assert UP in state.events
 
 
-@pytest.mark.parametrize('offline', [False, True])
-def test_release_requires_running_fast_worker(operations, offline):
-    state = operations(failure='fast_stopped')
-    if offline:
-        state.running = dict.fromkeys(state.running, False)
-    with pytest.raises(RuntimeError, match='快槽 worker 未运行'):
-        deploy.deploy('previous' if offline else 'revision', state.evidence)
-    assert state.paused
-    assert ('control', 'resume') not in state.events
+@pytest.mark.parametrize('failure,error', [('stop', KeyboardInterrupt), ('backup', RuntimeError)])
+def test_interrupted_stop_or_backup_restores_running_containers(operations, failure, error):
+    state = operations(legacy=True, failure=failure, missing_fast=True)
+    with pytest.raises(error):
+        release(state, allow_config=True)
+    assert ('docker', 'compose', 'start', 'web', 'worker') in state.events
+    assert state.events.index(('docker', 'start', TOOLS)) < state.events.index(CONTROL + ('resume', '--timeout', '30'))
+    assert all(state.running.values()) and not state.paused
+    assert not any(e[:2] == ('docker', 'tag') for e in state.events)
 
 
-def test_model_preflight_failure_is_recorded_without_blocking_release(operations):
-    state = operations(failure='preflight')
-    deploy.deploy('revision', state.evidence)
-    preflight = json.loads((state.evidence / 'worker-preflight.json').read_text())
-    assert preflight == {'ready': False, 'returncode': 1}
-    assert ('control', 'resume') in state.events and not state.paused
-
-
-@pytest.mark.parametrize('failure',['drain_timeout','not_drained'])
-def test_failed_drain_never_stops_services_or_resumes_unverified_work(operations,failure):
-    state=operations(failure=failure)
-    with pytest.raises(RuntimeError):
-        deploy.deploy('revision',state.evidence)
-    assert not commands(state,'stop')
+@pytest.mark.parametrize('failure', ['prepaused', 'drain', 'pause_timeout', 'previous_image', 'env'])
+def test_first_release_requires_legacy_drain_before_stopping(operations, failure):
+    state = operations(legacy=True, failure=failure)
+    state.paused = failure == 'prepaused'
+    if failure == 'previous_image': state.containers['tools'] = 'other'
+    with pytest.raises((RuntimeError, subprocess.CalledProcessError)):
+        release(state, allow_config=True)
+    assert all(state.running.values())
     assert ('backup',) not in state.events
-    assert state.paused
-    assert ('control','resume') not in state.events
-    assert state.containers == {'web': 'old-web', 'worker': 'old-worker', 'worker-fast': 'old-worker', 'tools': 'old-worker'}
+    assert not any(e[:2] == ('docker', 'stop') for e in state.events)
+    if failure in ('drain', 'pause_timeout'):
+        assert not state.paused
+        assert CONTROL + ('resume', '--timeout', '30') in state.events
+    else:
+        assert CONTROL + ('resume', '--timeout', '30') not in state.events
+        assert ('docker', 'start', TOOLS) not in state.events
+
+
+@pytest.mark.parametrize('failure', ['migration', 'fast_image', 'slow_stopped'])
+def test_wrong_schema_or_worker_does_not_pass_release_gates(operations, failure):
+    state = operations(legacy=True, failure=failure)
+    with pytest.raises(RuntimeError):
+        release(state, allow_config=True)
+    assert not any(state.running.values())
+    assert (UP not in state.events) == (failure == 'migration')
+    assert json.loads((state.evidence / 'release-state.json').read_text())['status'] != 'succeeded'
+    assert not (state.evidence / 'policy-gate.json').exists()
+
+
+def test_offline_preflight_failure_records_model_ready_false(operations):
+    state = operations(failure='preflight')
+    release(state)
+    assert json.loads((state.evidence / 'worker-preflight.json').read_text()) == {'ready': False, 'returncode': 1}
+    assert json.loads((state.evidence / 'release-state.json').read_text())['model_ready'] is False
     assert all(state.running.values())
 
 
-def test_preexisting_pause_is_not_owned_by_release(operations):
-    state=operations(paused=True)
-    with pytest.raises(RuntimeError):
-        deploy.deploy('revision',state.evidence)
-    assert state.paused
-    assert not commands(state,'stop')
-    assert ('control','pause') not in state.events
-    assert ('control','resume') not in state.events
+@pytest.mark.parametrize('entry', ['mcp_before_drain', 'web_before_shutdown'])
+def test_new_batch_in_shutdown_window_is_preserved(operations, monkeypatch, entry):
+    state = operations(legacy=True)
+    original = deploy.run
+    month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
+    accepted = []
+    def run(*args, **kwargs):
+        when = CONTROL + ('pause', '--timeout', '30') if entry == 'mcp_before_drain' else ('docker', 'compose', 'stop', '-t', '65', 'web')
+        if args == when:
+            with closing(db.open(state.data / 'app.db')) as conn:
+                accepted.append(service.monthly_batch(conn, month, submit=True)['batch']['id'])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(deploy, 'run', run)
+    with pytest.raises(RuntimeError, match='尚未空闲'):
+        release(state, allow_config=True)
+    assert all(state.running.values()) and not state.paused
+    assert ('backup',) not in state.events
+    with closing(db.open(state.data / 'app.db')) as conn:
+        replay = service.monthly_batch(conn, month, submit=True)
+        assert not replay['created'] and accepted == [replay['batch']['id']]
 
 
-def test_existing_tools_must_share_old_worker_image(operations):
-    state=operations()
-    state.containers['tools']='unrelated-old-image'
-    with pytest.raises(RuntimeError):
-        deploy.deploy('revision',state.evidence)
-    assert not commands(state,'stop')
-    assert ('control','pause') not in state.events
-
-
-@pytest.mark.parametrize('allow_config', [False, True])
-def test_tools_configuration_refuses_model_credentials_without_printing_values(operations,caplog,capsys,allow_config):
-    state=operations()
-    state.env['MODEL_API_KEY']='do-not-expose-private-value'
-    with pytest.raises(RuntimeError) as error:
-        deploy.deploy('revision',state.evidence,allow_config=allow_config)
-    assert not commands(state,'stop')
-    assert 'do-not-expose-private-value' not in str(error.value)+caplog.text+capsys.readouterr().out
-
-
-@pytest.mark.parametrize('environment', [None, {'METHOD_CARDS_DIR': '/wrong-directory'}])
-def test_tools_requires_the_configured_method_cards_directory_before_pause(operations, environment):
-    state = operations()
-    state.env = environment
-    with pytest.raises(RuntimeError, match='METHOD_CARDS_DIR'):
-        deploy.deploy('revision', state.evidence, allow_config=True)
-    assert ('control', 'pause') not in state.events
-    assert not commands(state, 'stop')
-
-
-@pytest.mark.parametrize('offline', [False, True])
-def test_republish_previous_commit_uses_the_restored_database_or_keeps_existing_pause(operations, local_policy, offline):
+def test_plan_then_release_with_standing_authorization(operations, local_policy):
     state = operations()
     local = local_policy(state)
-    backup = state.data / 'pre-release.db'
-    if offline:
-        with closing(sqlite3.connect(local.database)) as source, closing(sqlite3.connect(backup)) as copy:
-            source.backup(copy)
+    deploy.deploy('revision', state.evidence.parent / 'plan', plan_policy=True)
+    plan = json.loads((state.evidence.parent / 'plan' / 'policy-plan.json').read_text())
+    assert plan['policy']['target_identity'] == local.target['identity'] and local.count() == 1
+    assert ('backup',) not in state.events and UP not in state.events
+    deploy.deploy('revision', state.evidence)
+    actual = json.loads((state.evidence / 'release-state.json').read_text())['actual_policy']
+    assert actual['activation']['activated_by'] == 'local:deploy' and actual['installed']
+    assert local.count() == 2
+    state.events.clear()
+    deploy.deploy('revision', state.evidence.parent / 'repeat')
+    assert ('backup',) not in state.events and UP not in state.events
+    assert local.count() == 2
+
+
+@pytest.mark.parametrize('offline', [True, False])
+def test_rollback_uses_restored_or_current_policy(operations, local_policy, offline):
+    state = operations()
+    local = local_policy(state)
     deploy.deploy('revision', state.evidence, approval_path=local.approve())
     if offline:
-        # The pre-release backup contains the predecessor activation. The failed
-        # worker must never open it before the previous image is started.
-        with closing(sqlite3.connect(backup)) as copy, closing(sqlite3.connect(local.database)) as restored:
-            copy.backup(restored)
         state.running = dict.fromkeys(state.running, False)
-    else:
-        state.paused = True
-        local.approval.update(identity=local.old['identity'], expected_id=2, request_id='republish-previous')
-    deploy.deploy('previous', state.evidence.parent / 'republished', approval_path=local.approve())
-    assert state.containers == {'web': 'old-web', 'worker': 'old-worker', 'worker-fast': 'old-worker', 'tools': 'old-worker'}
-    assert state.paused is (not offline)
+        backup = json.loads((state.evidence / 'manifest.json').read_text())['backup']
+        shutil.copyfile(backup, local.database)
+        with pytest.raises(RuntimeError, match='wal'):
+            db.open(local.database)
+    rollback = state.evidence.parent / 'rollback'
+    deploy.deploy('previous', rollback)
+    assert all(state.running.values()) and set(state.containers.values()) == {'old-web'}
     assert local.count() == (1 if offline else 3)
+    assert json.loads((rollback / 'policy-gate.json').read_text())['installed']
 
 
-@pytest.mark.parametrize('fast_exists', [False, True])
-def test_backup_failure_restarts_existing_services_without_retagging(operations, fast_exists):
-    state=operations(failure='backup', previous_config=True, fast_exists=fast_exists)
-    previous = state.containers.copy()
-    with pytest.raises(RuntimeError,match='backup failure'):
-        deploy.deploy('revision',state.evidence,allow_config=True)
-    assert state.containers == previous
-    assert commands(state, 'start') == [('run', 'docker', 'compose', 'start', *previous)]
-    assert not commands(state, 'up')
-    if not fast_exists:
-        assert ('describe', 'worker-fast') not in state.events
-        assert all('worker-fast' not in event for event in commands(state, 'stop'))
-    assert all(state.running.values()) and not state.paused
-    assert state.tags=={'web':'old-web','worker':'old-worker'}
-
-
-def test_without_tools_container_ordinary_release_includes_both_workers(operations):
-    state=operations(existing=False)
-    deploy.deploy('revision',state.evidence)
-    assert state.containers == {'web': 'new-web', 'worker': 'new-worker', 'worker-fast': 'new-worker'}
-    assert not any(event[0]=='control' for event in state.events)
-
-
-@pytest.mark.parametrize('allow_config', [False, True])
-def test_changed_configuration_requires_authorization(operations, allow_config):
-    state = operations(previous_config=True)
-    if allow_config:
-        deploy.deploy('revision', state.evidence, allow_config=True)
-        assert not state.paused and state.containers['tools'] == 'new-worker'
-    else:
-        with pytest.raises(RuntimeError, match='Compose 或环境配置发生变化'):
-            deploy.deploy('revision', state.evidence)
-        assert not commands(state, 'stop')
-
-
-def test_same_image_with_only_a_changed_service_hash_recreates_before_resuming(operations, monkeypatch):
-    state = operations()
-    monkeypatch.setattr(deploy, 'release_images', lambda _: dict(state.tags))
-    state.declared_hashes['tools'] = 'changed-env'
-    deploy.deploy('revision', state.evidence, allow_config=True)
-    assert index(state, ('control', 'pause')) < index(state, ('run', 'docker', 'compose', 'up'))
-    assert index(state, ('run', 'docker', 'compose', 'up')) < index(state, ('control', 'resume'))
-    checkpoint = json.loads((state.evidence/'release-state.json').read_text())
-    assert checkpoint['status'] == 'succeeded' and not state.paused
-
-
-@pytest.mark.parametrize('approved', [False, 'standing', True])
-def test_real_policy_release_approval_precedes_pause_and_gate_precedes_resume(operations, local_policy, approved, tmp_path, monkeypatch):
-    state = operations()
-    local = local_policy(state)
-    if not approved:
-        with pytest.raises(RuntimeError, match='常设 owner 凭据'):
-            deploy.deploy('revision', state.evidence)
-        assert not commands(state, 'stop') and ('control', 'pause') not in state.events
-        assert local.count() == 1
-        return
-    if approved == 'standing':
-        credential = tmp_path / 'owner.json'
-        credential.write_text(json.dumps({'owner_token': local.token}))
-        credential.chmod(0o600)
-        monkeypatch.setattr(deploy, 'OWNER_CREDENTIAL', credential)
-    deploy.deploy('revision', state.evidence, approval_path=local.approve() if approved is True else None)
-    assert local.count() == 2 and not state.paused
-    checkpoint = json.loads((state.evidence/'release-state.json').read_text())
-    assert checkpoint['status'] == 'succeeded' and checkpoint['actual_policy']['installed'] is True
-    assert checkpoint['actual_policy']['activation']['id'] == 2
-    assert index(state, ('tools_ready', True)) < index(state, ('control', 'resume'))
-    assert (state.evidence/'policy-gate.json').exists()
-    assert local.token not in ''.join(p.read_text() for p in state.evidence.glob('*.json'))
-
-
-def test_failed_policy_activation_keeps_tools_paused(operations, local_policy):
-    state = operations()
+def test_post_switch_activation_failure_stops_new_containers(operations, local_policy):
+    state = operations(legacy=True)
     local = local_policy(state)
     local.failed_writes = True
     with pytest.raises(RuntimeError, match='activation failure'):
-        deploy.deploy('revision', state.evidence, approval_path=local.approve())
-    assert local.count() == 1 and state.paused
-    assert ('control', 'resume') not in state.events
-
-
-@pytest.mark.parametrize("failure,error,message", [
-    ("resume_lost", RuntimeError, "lost resume reply"),
-    ("evidence", OSError, "evidence failure"),
-])
-def test_release_failure_after_resume_pauses_tools_again(operations, monkeypatch, failure, error, message):
-    state = operations(failure=failure)
-    write = deploy.save_evidence
-
-    def save(directory, name, value):
-        if failure == "evidence" and name == 'release-state.json' and value['status'] == 'succeeded':
-            raise OSError('injected evidence failure')
-        return write(directory, name, value)
-
-    monkeypatch.setattr(deploy, 'save_evidence', save)
-    with pytest.raises(error, match=message):
-        deploy.deploy('revision', state.evidence)
-    assert ('control', 'resume') in state.events and state.paused
-    assert state.containers['tools'] == 'new-worker'
-
-
-def test_real_matched_same_image_never_adds_activation_or_pauses(operations, local_policy, monkeypatch):
-    state = operations()
-    local = local_policy(state)
-    monkeypatch.setattr(deploy, 'release_images', lambda _: dict(web='old-web', worker='old-worker'))
-    deploy.deploy('revision', state.evidence)
-    assert local.count() == 1 and ('control', 'pause') not in state.events
-    assert json.loads((state.evidence/'release-state.json').read_text())['status'] == 'succeeded'
-
-
-def test_same_image_still_refuses_invalid_policy(operations, local_policy, monkeypatch):
-    state = operations()
-    local_policy(state)
-    monkeypatch.setattr(deploy, 'release_images', lambda _: dict(web='old-web', worker='old-worker'))
-    original = deploy.policy_probe
-    monkeypatch.setattr(deploy, 'policy_probe', lambda **k: original(**k) | dict(valid=False))
-    with pytest.raises(RuntimeError): deploy.deploy('revision', state.evidence)
-    assert ('control', 'resume') not in state.events
-
-
-def test_plan_is_read_only(operations, local_policy):
-    state = operations()
-    local = local_policy(state)
-    deploy.deploy('revision', state.evidence, plan_policy=True)
-    plan = json.loads((state.evidence/'policy-plan.json').read_text())
-    assert plan['status'] == 'planned' and plan['policy']['target_identity'] == local.target['identity']
-    assert not commands(state, 'stop') and ('control', 'pause') not in state.events
-    assert not (state.evidence/'release-state.json').exists() and local.count() == 1
-
-
-def test_tools_ready_trusts_the_running_image_schema_check(monkeypatch):
-    # The running tools image checks its own database schema.
-    answers = [dict(database_ready=False, schema_version=24, paused=True, in_flight=0),
-               dict(database_ready=True, schema_version=24, paused=True, in_flight=0)]
-
-    class Opener:
-        def open(self, url, timeout):
-            return io.BytesIO(json.dumps(answers.pop(0)).encode())
-    monkeypatch.setattr(deploy, 'build_opener', lambda *a: Opener())
-    monkeypatch.setattr(deploy.time, 'sleep', lambda s: None)
-    assert deploy.wait_tools_ready(paused=True)['schema_version'] == 24
-    assert not answers
-
-
-REAL_IDLE = deploy.idle
-
-
-@pytest.mark.parametrize('entry', ['mcp_before_drain', 'web_after_pause'])
-def test_batch_accepted_after_first_idle_check_aborts_release_and_keeps_its_identity(operations, monkeypatch, entry):
-    from datetime import datetime
-    from a_share_research import db, service
-
-    state = operations()
-    database = state.data / 'app.db'
-    conn = db.connect(database)
-    month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
-    accepted = []
-    control, run = deploy.tools_control, deploy.run
-
-    def idle(path):
-        state.events.append(('idle',))
-        REAL_IDLE(path)
-
-    def accept_then_control(action):
-        if action == 'pause' and entry == 'mcp_before_drain':  # admitted after the first idle check
-            accepted.append(service.monthly_batch(conn, month, submit=True))
-        return control(action)
-
-    def accept_then_run(*args):
-        if args[-1] == 'web' and 'stop' in args and entry == 'web_after_pause':  # MCP paused, web still serving
-            ident = service.create_batch(conn, 'web-manual')
-            accepted.append({'batch': {'id': ident}})
-        return run(*args)
-
-    monkeypatch.setattr(deploy, 'idle', idle)
-    monkeypatch.setattr(deploy, 'tools_control', accept_then_control)
-    monkeypatch.setattr(deploy, 'run', accept_then_run)
-    try:
-        with pytest.raises(RuntimeError, match='尚未空闲'):
-            deploy.deploy('revision', state.evidence)
-        assert state.events.count(('idle',)) == 2
-        assert ('backup',) not in state.events
-        assert not any(e[:3] == ('run', 'docker', 'tag') for e in state.events)
-        assert state.containers == {'web': 'old-web', 'worker': 'old-worker', 'worker-fast': 'old-worker', 'tools': 'old-worker'}
-        assert all(state.running.values()) and not state.paused
-        assert index(state, ('tools_ready', True)) < index(state, ('control', 'resume'))
-        batch = accepted[0]['batch']
-        row = conn.execute('SELECT id, status, request_id FROM batches').fetchall()
-        request = f'monthly:{month}' if entry == 'mcp_before_drain' else 'web-manual'
-        assert [tuple(r) for r in row] == [(batch['id'], 'queued', request)]
-        again = service.monthly_batch(conn, month, submit=True)
-        assert not again['created'] and again['batch']['id'] == batch['id']
-    finally:
-        conn.close()
+        deploy.deploy('revision', state.evidence, allow_config=True)
+    assert local.count() == 1 and not any(state.running.values())
+    assert not (state.evidence / 'policy-gate.json').exists()

@@ -442,7 +442,7 @@ def test_pending_research_does_not_unblock_existing_monitor_failure(
     )
 
 
-def test_unavailable_database_still_reports_optional_research(http, capsys):
+def test_unavailable_database_still_reports_optional_research(http, uninitialized_cache_database, capsys):
     assert cache.main(["monitor-snapshot", "--json"]) == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["data_status"] == "unavailable"

@@ -19,7 +19,7 @@ def _seed_holding(
     l3_action: str = "review",
     next_review: str = "2999-01-01",
 ) -> int:
-    app_db.connect(Path(database)).close()
+    app_db.migrate_database(Path(database)).close()
     with sqlite3.connect(database) as conn:
         cursor = conn.execute(
             """INSERT INTO holdings

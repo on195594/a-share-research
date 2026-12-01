@@ -44,7 +44,7 @@ def test_mechanical_failures_without_review_still_block():
 def _execute(tmp_path, monkeypatch, problems):
     from a_share_research import db, research
     from support.reports import MATERIAL, report
-    conn = db.connect(tmp_path / "isolated.db")
+    conn = db.migrate_database(tmp_path / "isolated.db")
     run = db.create_run(conn, MATERIAL.code)
     draft = report()
     monkeypatch.setattr(research, "gather", lambda code: research.Material.from_snapshot(deepcopy(MATERIAL.snapshot())))
@@ -74,7 +74,7 @@ def test_open_questions_publish_the_report_with_named_gaps(tmp_path, monkeypatch
     assert [q["id"] for q in body["open_questions"]] == [p["id"] for p in problems]
     assert body["gaps"][-len(problems):] == [f"复核认为尚未完成：{p['problem']}" for p in problems]
     from a_share_research import db, service
-    conn = db.connect(tmp_path / "isolated.db")
+    conn = db.migrate_database(tmp_path / "isolated.db")
     conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}',?,?)",
                  (db.now(), json.dumps({"codes": [body["code"]]}), db.now()))
     conn.execute('PRAGMA query_only=ON')

@@ -4,20 +4,13 @@
 
 已授权的 OAuth 凭据和 PAT 均可使用研究、月批、资金决定、扫描、订阅、公司与组合总览、账户和政策工具。远程 MCP 拒绝 `owner` 凭据。调用的业务权限、参数与结果类型由[注册表](registry.py)定义，进程内可用 `registry.invoke(context, name, arguments)` 走同一套校验。
 
-## 服务与控制
+## Web 服务与就绪检查
 
-开发服务使用已迁移至当前 schema 的数据库副本。默认监听 `127.0.0.1:8621`。指定 `ASHARE_PUBLIC_MCP_URL` 启用 MCP。Web 请求的 Host 取自 `PUBLIC_BASE_URL`，与 tools 地址不匹配时返回 421。
+`web` 在同一进程提供 `/mcp` 与网页，MCP 资源地址为 `PUBLIC_BASE_URL` 加 `/mcp`。公网 Host 和可选 Origin 须与资源地址相符，不匹配时 `/mcp` 返回 421。生产宿主的 `127.0.0.1:8620` 和兼容端口 `127.0.0.1:8621` 都映射到 Web 的 8620。本机开发设置 `PUBLIC_BASE_URL=http://127.0.0.1:8610`，从同一端口联调各入口。[运行命令](../../README.md#运行)
 
-```sh
-ASHARE_PUBLIC_MCP_URL=http://127.0.0.1:8610/mcp DATA_DIR=/absolute/private/copy \
-  uv run python -m a_share_research.tools.server --control-socket /absolute/private/control/control.sock
-```
+`/health` 检查进程存活，`/ready` 以只读方式核对 schema 版本、WAL、所需表列以及旧 `research` 凭据是否均已撤销，返回 `database_ready`、`schema_version` 和 `in_flight`。缺库或其他检查失败返回 503。空库和恢复副本须先运行 `python -m a_share_research.db migrate`。
 
-控制目录须由当前用户持有，权限为 0700，socket 为 0600。进程退出且 socket 文件残留时，清理该文件后再启动。`/health` 查询进程存活状态；`/ready` 核对数据库版本、所需表列、旧凭据撤销状态及暂停状态，返回 `database_ready`、`schema_version`、`paused`、`in_flight`。暂停或数据库未就绪时返回 503。发现未撤销的旧 `research` 凭据时拒绝启动。tools 启动与就绪检查均不创建或迁移数据库。
-
-本机联调在同一数据目录分别启动 `--lane slow` 和 `--lane fast` 两个 worker。Compose 中慢槽容器为 `a-share-research-worker`，快槽容器为 `a-share-research-worker-fast`。[本机启动命令](../../README.md#运行)
-
-读操作用只读连接。写入和采集共用两个并发名额；名额用尽返回 `busy`。运维经本地 socket 执行 `python -m a_share_research.tools.control status|pause|resume --socket 路径 --timeout 30`。`pause` 停止受理并等待在途操作结束，超时后仍保持暂停。`DATA_DIR/.tools-paused` 使暂停状态跨重启生效。生产发布由[发布工具](../../README.md#发布与政策激活)在政策门禁通过后恢复受理。
+每个工具请求按需独立打开只读或可写连接，写入和采集共用两个并发名额，名额用尽返回 `busy`。重启期间遇到公网 502、超时或回执丢失，按原身份和请求编号查回结果。同一数据目录中的慢槽 `worker` 和快槽 `worker-fast` 执行后台任务。[发布与恢复](../../README.md#发布与政策激活)
 
 ## 研究、订阅与扫描
 
@@ -41,7 +34,7 @@ ASHARE_PUBLIC_MCP_URL=http://127.0.0.1:8610/mcp DATA_DIR=/absolute/private/copy 
 
 带 `account_id` 的工具默认使用 `account_source` 唯一绑定的账本；显式传入须与绑定一致。`account_current` 读取已核对的在仓代码、来源及 `policy_gaps`（待补 v0 政策框架或尚未初始化周期分析的新周期），`account_positions` 读取成本和持仓周期，现金流只从期初累计。
 
-1. 上传原件。向 `account_evidence` 提交 `content_base64`（解码后最多 20 MiB），可带 `filename` 和 `label`。服务按 SHA-256 保存内容，每次上传都记录来源。`account_evidence_recent` 倒序返回近期凭证，每个哈希取最近一次上传记录，`limit` 为 1–100，默认 10。
+1. 上传原件。网页 `/account/evidence` 接收 Multipart 文件，分块核对长度和 SHA-256 并在 Web 进程内存证，使用 `web-owner-proxy` 的 `key_id` 记录来源。MCP 的 `account_evidence` 接受 `content_base64`，可带 `filename` 和 `label`。两入口的原件均限每份 20 MiB。服务按 SHA-256 保存内容，每次上传都记录来源。`account_evidence_recent` 倒序返回近期凭证，每个哈希取最近一次上传记录，`limit` 为 1–100，默认 10。
 2. 用 `account_state` 读取版本、现金、股数和容差。有完整原件时用 `account_submit` 提交预期版本、事件、证据哈希和期末券商快照。更正时用 `account_events` 查原事件编号，提交作废与替代事件。已并入现金的活期产品自动申赎不另记；实际派发的收益用无证券代码的 `cash_income`，增加现金和净值，不计外部入金，也不关联持仓周期。仅有不完整截图时用 `account_observe` 保存资产观察。
 3. 读取 `data.status`。只有 `posted` 表示成功入账；`missing_material`、`conflict` 或 `service_failure` 保留原交易投影。通过 `account_receipt` 按回执编号核查。成功批次的相同输入返回原回执。Web 表单写入也记录实际授权的 `key_id`。
 
@@ -64,13 +57,13 @@ ASHARE_PUBLIC_MCP_URL=http://127.0.0.1:8610/mcp DATA_DIR=/absolute/private/copy 
 
 `policy_current` 读取激活编号、身份、参数和 `installed` 状态。`policy_guide` 省略 `path` 可列出指南，再按返回路径读取该版本。`policy_evaluation` 按 `evaluation_id` 查询留存的输入、结果和身份。
 
-只有本机 owner 可登记与切换。用 `DATA_DIR` 指向已迁移实例，以私有环境变量 `ASHARE_OWNER_TOKEN` 提供凭据。登记使用已解析的实际参数 `risk_policy`，输入文件须属当前用户且无组和其他用户权限。
+登记与切换仅经本机 CLI 或发布工具。用 `DATA_DIR` 指向已迁移实例，本机数据库访问权限即为授权，激活主体记为 `local:deploy`，命令无须令牌。登记使用已解析的实际参数 `risk_policy`，输入文件须属当前用户且无组和其他用户权限。
 
 ```sh
 python -m a_share_research.policy.registry register --parameters /private/effective-parameters.json
 python -m a_share_research.policy.registry current
 python -m a_share_research.policy.registry activate policy:IDENTITY \
-  --expected-id 0 --request-id unique-owner-decision --reason '切换依据'
+  --expected-id 0 --request-id unique-local-decision --reason '切换依据'
 ```
 
 `register` 保存身份。`activate` 首次用 `--expected-id 0`，此后使用当前激活编号。实装版本、参数有效期和账户范围须匹配；同一请求编号与内容复用原激活记录，同号改内容或预期编号过时会被拒绝。
@@ -90,7 +83,7 @@ python -m a_share_research.policy.registry activate policy:IDENTITY \
 
 ## 服务端监控与测算
 
-先用 `policy_current` 取得 `expected_activation_id`，每次新观察提供新的 `request_id`。服务从核实的来源采集并保存输入，采集后重新核对凭据、政策和账户来源，再原子追加评估。生产来源为明确绑定的账本。采集子进程限时 25 秒；监控、日报和基准可使用 tools 的行情凭据。阅读评估时须同时查看实际时点和缺口。
+先用 `policy_current` 取得 `expected_activation_id`，每次新观察提供新的 `request_id`。服务从核实的来源采集并保存输入，采集后重新核对凭据、政策和账户来源，再原子追加评估。生产来源为明确绑定的账本。采集子进程限时 25 秒；监控、日报和基准使用 Web 进程从 `.env` 读取的行情配置。阅读评估时须同时查看实际时点和缺口。
 
 | 工具 | 输入或结果 |
 |---|---|

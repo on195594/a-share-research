@@ -1,4 +1,5 @@
 """Real localhost HTTP, isolated database and disposable web process; no worker or provider calls."""
+import httpx
 import pytest
 import requests
 
@@ -7,9 +8,10 @@ from support.mcp import rpc, tool_data, tool_error
 
 
 @pytest.fixture
-def mcp(server, mcp_tools):
-    """The tools /mcp endpoint on the same database, with the web server's research PAT."""
-    return mcp_tools, server[1].headers['Authorization'].removeprefix('Bearer ')
+def mcp(server):
+    _, browser, url, *_ = server
+    with httpx.Client(base_url=url, trust_env=False) as client:
+        yield client, browser.headers['Authorization'].removeprefix('Bearer ')
 
 
 def test_request_recovery_and_report_compaction_without_writes(server, mcp):
@@ -128,9 +130,8 @@ def test_retired_json_entries_are_gone(server, mcp):
     tools, token = mcp
     headers = {'Authorization': 'Bearer ' + token}
     assert tools.get('/tools', headers=headers).status_code == 404
-    assert tools.post('/tools/research_cards', headers=headers, json={}).status_code == 404
-    assert not any(getattr(r, 'path', '').startswith('/tools') for r in tools.app.routes)
+    assert tools.post('/tools/research_cards', headers=headers | same_origin, json={}).status_code == 404
 
 
 def test_web_app_declares_no_legacy_api_routes(web):
-    assert not any(getattr(r, 'path', '').startswith('/api/') for r in web.app.routes)
+    assert not any(getattr(r, 'path', '').startswith(('/api/', '/tools')) for r in web.app.routes)

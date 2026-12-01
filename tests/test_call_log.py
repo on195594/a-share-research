@@ -32,7 +32,7 @@ def test_changed_history_or_plain_prompt_is_stored_in_full():
 
 
 def chained(path, *, base=True):
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     run = db.create_run(conn, "600309.SH", status="running")
     previous = None
     for prompt in PROMPTS:
@@ -57,7 +57,7 @@ def test_integrity_reports_a_round_that_no_longer_rebuilds(tmp_path):
     chained(path).close()
     problems, counts = integrity.check(path, tmp_path / "pdf")
     assert problems == [] and counts["calls"] == 3
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     middle = conn.execute("SELECT id, prompt FROM calls ORDER BY id LIMIT 1 OFFSET 1").fetchone()
     delta = json.loads(middle["prompt"])
     delta["append"][-1]["content"][0]["text"] += " "
@@ -72,7 +72,7 @@ def test_integrity_reports_a_round_that_no_longer_rebuilds(tmp_path):
 def test_integrity_reports_a_broken_chain(tmp_path):
     path = tmp_path / "app.db"
     chained(path).close()
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     conn.execute("PRAGMA foreign_keys=OFF")
     first = conn.execute("SELECT min(id) FROM calls").fetchone()[0]
     conn.execute("DELETE FROM calls WHERE id = ?", (first,))
@@ -88,7 +88,7 @@ COMPOSE = f"你是 A 股财报研究员，为普通投资者写一份研究报�
 
 def test_material_block_is_cut_once_from_plain_and_tool_loop_prompts(tmp_path):
     assert len(BLOCK) > 30000 and db._escaped(BLOCK) in PROMPTS[0]
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     run = db.create_run(conn, "600309.SH", status="running")
     ids = [db.log_call(conn, run, "explore", PROMPTS[0], block=BLOCK),
            db.log_call(conn, run, "compose", COMPOSE, block=BLOCK),
@@ -103,7 +103,7 @@ def test_material_block_is_cut_once_from_plain_and_tool_loop_prompts(tmp_path):
 
 def test_integrity_reports_calls_built_on_a_damaged_block(tmp_path):
     path = tmp_path / "app.db"
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     run = db.create_run(conn, "600309.SH", status="running")
     sha = hashlib.sha256(COMPOSE.encode()).hexdigest()
     first = db.log_call(conn, run, "compose", COMPOSE, block=BLOCK, identity={"prompt_sha256": sha})

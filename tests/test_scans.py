@@ -154,7 +154,7 @@ def test_v7_empty_and_v6_migration_preserves_all_old_records(tmp_path):
         return ordered, connection.execute(f"SELECT {', '.join(ordered)} FROM {table} ORDER BY 1").fetchall()
     before = {table: rows(old, table) for table in tables}
     old.close()
-    upgraded = db.connect(path)
+    upgraded = db.migrate_database(path)
     assert upgraded.execute('PRAGMA user_version').fetchone()[0] == len(db.MIGRATIONS)
     for table in tables:
         names, stored = before[table]
@@ -164,7 +164,7 @@ def test_v7_empty_and_v6_migration_preserves_all_old_records(tmp_path):
     dump = list(upgraded.iterdump())
     upgraded.close()
     for database in (path, tmp_path / 'empty.db'):
-        connection = db.connect(database)
+        connection = db.migrate_database(database)
         assert connection.execute('PRAGMA user_version').fetchone()[0] == len(db.MIGRATIONS)
         with db.transaction(connection):
             db._migrate_v7(connection)
@@ -563,21 +563,19 @@ def test_scan_failure_recovery_and_unknown_scan(conn):
     assert scans.view(conn, scan_id)['error']
 
 
-def _assistant_mcp(conn, path, monkeypatch):
-    from support.mcp import ORIGIN, RESOURCE
-    from a_share_research.tools.server import create_app
+def _assistant_mcp(conn, path, mcp_app):
+    from support.mcp import ORIGIN
 
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
     token = api_keys.create(conn, 'hermes-scans')
-    return TestClient(create_app(path), base_url=ORIGIN), token
+    return TestClient(mcp_app(path), base_url=ORIGIN), token
 
 
-def test_mcp_auth_single_active_and_weekly_tool(tmp_path, monkeypatch):
+def test_mcp_auth_single_active_and_weekly_tool(tmp_path, mcp_app):
     from support.mcp import rpc, tool_data, tool_error
 
     path = tmp_path / 'app.db'
-    conn = db.connect(path)
-    client, token = _assistant_mcp(conn, path, monkeypatch)
+    conn = db.migrate_database(path)
+    client, token = _assistant_mcp(conn, path, mcp_app)
     with client:
         for name, args in (('research_subscriptions', {}), ('research_scan_weekly', {}), ('research_scan_read', {'scan_id': 1})):
             assert rpc(client, 'invalid', 'tools/call', {'name': name, 'arguments': args}).status_code == 401
@@ -601,14 +599,14 @@ def test_mcp_auth_single_active_and_weekly_tool(tmp_path, monkeypatch):
 
 @pytest.mark.wide_scan_scope
 def test_owner_and_assistant_weekly_read_holdings_and_blind_scope_excludes_them(web, bound_book, tmp_path,  # noqa: F811
-                                                                                monkeypatch):
+                                                                                monkeypatch, mcp_app):
     from support.mcp import tool_data
 
     blind = scans.weekly(web.conn, account_sources=False)
     with TestClient(web.app, base_url=web.settings.base_url) as client:
         assert client.post('/auth/dev', headers={'Origin': web.settings.base_url}, follow_redirects=False).status_code == 303
         owner = client.get('/scans/weekly').json()
-    tools, token = _assistant_mcp(web.conn, tmp_path / 'app.db', monkeypatch)
+    tools, token = _assistant_mcp(web.conn, tmp_path / 'app.db', mcp_app)
     with tools:
         assistant = tool_data(tools, token, 'research_scan_weekly', {'compact': False})['data']
     assert all('holding' not in item['origins'] for item in blind['scan_scope'])
@@ -741,10 +739,10 @@ def test_queue_concurrency_and_release_idle_guard(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from a_share_research import deploy
     path = tmp_path / 'queue.db'
-    connection = db.connect(path)
+    connection = db.migrate_database(path)
 
     def enqueue(_):
-        other = db.connect(path)
+        other = db.migrate_database(path)
         try:
             return scans.submit(other)
         finally:

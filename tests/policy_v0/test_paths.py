@@ -65,8 +65,9 @@ def test_relative_data_directory_is_refused_instead_of_starting_a_second_ledger(
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("POLICY_V0_DB", raising=False)
     monkeypatch.setattr(app_db, "DATA", Path("data"))
+    before = set(tmp_path.iterdir())
     with pytest.raises(RuntimeError, match="absolute"):
         paths.cache_db_path()
     assert cache.main(["holdings"]) == 1
     assert "运行配置不可用" in capsys.readouterr().err
-    assert list(tmp_path.iterdir()) == []
+    assert set(tmp_path.iterdir()) == before

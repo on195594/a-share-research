@@ -5,15 +5,16 @@ import sys
 
 import pytest
 
-from a_share_research import api_keys, db
+from a_share_research import api_keys, db, oauth_store
+from support.web import legacy_web_proxy
 
 
 def test_key_cli_lists_only_metadata_and_revokes_by_stable_id(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(db, "DATA", tmp_path)
     monkeypatch.setattr(sys, "argv", ["api_keys", "create", "skills-runtime"])
+    conn = db.migrate_database()
     api_keys.main()
     token = capsys.readouterr().out.strip()
-    conn = db.connect()
     row = conn.execute("SELECT * FROM api_keys").fetchone()
     assert row["token_hash"] == hashlib.sha256(token.encode()).hexdigest()
     assert token not in tuple(row)
@@ -40,6 +41,8 @@ def test_key_cli_lists_only_metadata_and_revokes_by_stable_id(tmp_path, monkeypa
     for name in ("", "  ", "x" * 81, "line\nbreak"):
         with pytest.raises(ValueError):
             api_keys.create(conn, name)
+    with pytest.raises(ValueError, match="web-owner-proxy 为系统保留审计主体，请用 web-proxy enable"):
+        api_keys.create(conn, f" {api_keys.WEB_PROXY_NAME} ")
     conn.close()
 
 
@@ -47,11 +50,11 @@ def test_roles_migrate_existing_keys_and_cannot_be_changed(tmp_path, monkeypatch
     path = tmp_path / "app.db"
     with monkeypatch.context() as old:
         old.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:10])
-        conn = db.connect(path)
+        conn = db.migrate_database(path)
         conn.execute("INSERT INTO api_keys VALUES (7, 'legacy', ?, '2026-11-11')",
                      (hashlib.sha256(b'legacy-token').hexdigest(),))
         conn.close()
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     assert api_keys.authenticate(conn, 'legacy-token') == api_keys.Principal(7, 'research')
     assert api_keys.authenticate(conn, 'unknown') is None
     for role, token in [
@@ -91,3 +94,57 @@ def test_startup_precheck_requires_every_legacy_research_key_to_be_revoked(conn)
     assert api_keys.revoke(conn, legacy_keys[1])
     api_keys.assert_no_active_research_keys(conn)
     assert api_keys.is_active(conn, assistant.key_id) and api_keys.is_active(conn, owner.key_id)
+
+
+def test_web_proxy_cli_keeps_audit_id_and_retires_only_its_bearer(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(db, "DATA", tmp_path)
+    conn = db.migrate_database()
+    unrelated = api_keys.create(conn, "another PAT")
+    oauth_store.register_client(conn, "browser", api_keys.WEB_PROXY_NAME, [])
+    oauth_id = oauth_store.create_grant(conn, "browser")
+    assert not api_keys.strip_token(conn, oauth_id)
+    assert api_keys.web_proxy_principal(conn) is None
+
+    def command(operation):
+        monkeypatch.setattr(sys, "argv", ["api_keys", "web-proxy", operation])
+        api_keys.main()
+        return json.loads(capsys.readouterr().out)
+
+    legacy, duplicate = "old-web-pat", "duplicate-web-pat"
+    proxy = legacy_web_proxy(conn, legacy)
+    other_proxy = legacy_web_proxy(conn, duplicate)
+    assert api_keys.web_proxy_principal(conn) is None
+    ids = [proxy.key_id, other_proxy.key_id]
+    assert command("strip-token") == {"stripped": ids}
+    assert command("strip-token") == {"stripped": []}
+    assert all(api_keys.authenticate(conn, token) is None for token in (legacy, duplicate))
+    assert api_keys.web_proxy_principal(conn) == proxy
+    assert all(api_keys.is_active(conn, key_id) for key_id in ids)
+    assert command("disable") == {"revoked": ids}
+    assert command("disable") == {"revoked": []}
+    assert api_keys.web_proxy_principal(conn) is None
+    assert all(not api_keys.is_active(conn, key_id) for key_id in ids)
+    for _ in range(2):
+        assert command("enable") == {"id": proxy.key_id, "enabled": True}
+    assert api_keys.authenticate(conn, legacy) is None
+    assert api_keys.web_proxy_principal(conn) == proxy
+    assert api_keys.is_active(conn, oauth_id) and api_keys.authenticate(conn, unrelated)
+    assert conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0] == 4
+    conn.close()
+
+
+def test_enable_web_proxy_creates_one_tokenless_assistant_and_retires_duplicates(conn):
+    assert api_keys.web_proxy_principal(conn) is None
+    key_id = api_keys.enable_web_proxy(conn)
+    assert api_keys.web_proxy_principal(conn) == api_keys.Principal(key_id, "assistant")
+    row = conn.execute("SELECT kind,token_hash FROM api_keys WHERE id=?", (key_id,)).fetchone()
+    assert tuple(row) == ("pat", None)
+    assert api_keys.revoke(conn, key_id)
+    replacement = "replacement-web-pat"
+    active = legacy_web_proxy(conn, replacement)
+    assert api_keys.enable_web_proxy(conn) == key_id
+    assert api_keys.web_proxy_principal(conn) == api_keys.Principal(key_id, "assistant")
+    assert not api_keys.is_active(conn, active.key_id) and api_keys.authenticate(conn, replacement) is None
+    assert api_keys.revoke(conn, key_id)
+    assert api_keys.web_proxy_principal(conn) is None
+    assert api_keys.enable_web_proxy(conn) == key_id

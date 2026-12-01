@@ -1,4 +1,4 @@
-"""Release prebuilt local images for a commit on origin/main."""
+"""Release a prebuilt local image for a commit on origin/main."""
 
 import argparse
 import fcntl
@@ -15,18 +15,18 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen, build_opener, ProxyHandler
+from urllib.request import ProxyHandler, build_opener
 
 from a_share_research import backup as recovery, db, gate
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE_SERVICES = ("web", "worker")
+IMAGE_REPOSITORY = "a-share-research-web"
 COMPOSE_SERVICES = ("web", "worker", "worker-fast")
 log = logging.getLogger(__name__)
 
 
-def run(*args):
-    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+def run(*args, env=None):
+    return subprocess.check_output(args, cwd=ROOT, text=True, env=env).strip()
 
 
 def idle(database: Path) -> None:
@@ -111,47 +111,40 @@ def prune_images(current: dict[str, str], keep: int = KEEP_ROLLBACK_IMAGES) -> d
     Docker deletes an image once its last tag is gone and no container uses it. A tag Docker
     refuses to remove is reported, not retried: the release itself has already been verified.
     """
-    result = {}
-    for service in IMAGE_SERVICES:
-        repository = f"a-share-research-{service}"
-        removed, failed = [], {}
+    removed, failed = [], {}
+    try:
+        images = {}
+        for line in run("docker", "image", "ls", "--no-trunc", "--format", "{{.ID}} {{.Tag}}", IMAGE_REPOSITORY).splitlines():
+            image, tag = line.split()
+            images.setdefault(image, {"tags": []})["tags"].append(tag)
+        for image in images:
+            images[image]["created"] = run("docker", "image", "inspect", "--format", "{{.Created}}", image)
+        tags = images_to_prune(images, current["web"], keep)
+    except subprocess.CalledProcessError as exc:
+        log.warning("镜像列表读取失败，本次不清理：%s", exc)
+        return {"web": {"removed": [], "failed": {"list": str(exc)}}}
+    for tag in tags:
         try:
-            images = {}
-            for line in run("docker", "image", "ls", "--no-trunc", "--format", "{{.ID}} {{.Tag}}", repository).splitlines():
-                image, tag = line.split()
-                images.setdefault(image, {"tags": []})["tags"].append(tag)
-            for image in images:
-                images[image]["created"] = run("docker", "image", "inspect", "--format", "{{.Created}}", image)
-            tags = images_to_prune(images, current[service], keep)
+            run("docker", "image", "rm", f"{IMAGE_REPOSITORY}:{tag}")
+            removed.append(tag)
         except subprocess.CalledProcessError as exc:
-            log.warning("%s 镜像列表读取失败，本次不清理：%s", repository, exc)
-            result[service] = {"removed": [], "failed": {"list": str(exc)}}
-            continue
-        for tag in tags:
-            try:
-                run("docker", "image", "rm", f"{repository}:{tag}")
-                removed.append(tag)
-            except subprocess.CalledProcessError as exc:
-                log.warning("%s:%s 未能删除：%s", repository, tag, exc)
-                failed[tag] = str(exc)
-        result[service] = {"removed": removed, "failed": failed}
-    return result
-
+            log.warning("%s:%s 未能删除：%s", IMAGE_REPOSITORY, tag, exc)
+            failed[tag] = str(exc)
+    return {"web": {"removed": removed, "failed": failed}}
 
 
 # Injected, bounded stdin protocol uses only APIs already present in policy-capable
 # images. It cannot import a new release helper from the host into an old image.
 POLICY_PROBE = '''
 import json, sqlite3, sys
-from pathlib import Path
 from datetime import datetime
-from a_share_research import db, api_keys
+from a_share_research import db
 p = json.load(sys.stdin)
 if p['action'] == 'candidate':
     from a_share_research.policy import identity
     print(json.dumps(identity.build(p['parameters'])))
 else:
-    database = Path('/data/app.db')
+    database = db.DATA.absolute() / 'app.db'
     conn = sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute('BEGIN')
@@ -182,25 +175,18 @@ else:
         elif source[0] != 'mirror': valid = False
         result = dict(applicable=True, activation=state['activation'], manifest=manifest,
                       identity=manifest['identity'], installed=state['installed'], valid=bool(valid))
-        if p.get('owner_token'):
-            principal = api_keys.authenticate(conn, p['owner_token'])
-            registry._authorize(conn, principal, owner=True)
-            result['owner_key_id'] = principal.key_id
         print(json.dumps(result))
 '''
 
 POLICY_ACTIVATE = '''
-import json, sqlite3, sys
-from a_share_research import api_keys
+import json, sys
+from a_share_research import db
 from a_share_research.policy import registry
 p = json.load(sys.stdin)
-conn = sqlite3.connect('/data/app.db', isolation_level=None, timeout=5)
-conn.row_factory = sqlite3.Row
-conn.execute('PRAGMA foreign_keys=ON')
-principal = api_keys.authenticate(conn, p.pop('owner_token'))
-manifest = registry.register(conn, principal, p.pop('parameters'))
+conn = db.open()
+manifest = registry.register(conn, p.pop('parameters'))
 if manifest['identity'] != p.pop('identity'): raise ValueError('unapproved identity')
-print(json.dumps(registry.activate(conn, principal, manifest['identity'], **p)))
+print(json.dumps(registry.activate(conn, manifest['identity'], **p)))
 '''
 
 
@@ -234,23 +220,12 @@ def private_json(path):
         raise RuntimeError('批准输入无效') from None
 
 
-# Owner's standing rule (11-19, personal use): releases activate the new policy identity without a
-# per-release approval file; the tool signs with this 0600 owner credential ({"owner_token": "..."}).
-OWNER_CREDENTIAL = Path.home() / '.config/a-share-research/owner.json'
-
-
-def owner_token():
-    """Read only once an activation is known to be needed; never logged or saved."""
-    try:
-        return private_json(OWNER_CREDENTIAL).get('owner_token')
-    except FileNotFoundError:
-        raise RuntimeError(f'需要激活新政策身份，但缺少常设 owner 凭据 {OWNER_CREDENTIAL}'
-                           '（0600 JSON，含 owner_token）；或用 --approval 指定') from None
-
-
-def policy_command(script, payload, *, image=None):
-    args = (['docker', 'run', '--rm', '-i', '--network', 'none', '--entrypoint', 'python', image]
-            if image else ['docker', 'exec', '-i', 'a-share-research-worker', 'python'])
+def policy_command(script, payload, *, image=None, data=None):
+    if image:
+        mount = ['-v', f'{data}:/data'] if data else []
+        args = ['docker', 'run', '--rm', '-i', '--network', 'none', *mount, '--entrypoint', 'python', image]
+    else:
+        args = ['docker', 'exec', '-i', 'a-share-research-worker', 'python']
     try:
         result = subprocess.run([*args, '-c', script], input=json.dumps(payload), text=True,
                                 capture_output=True, timeout=40, cwd=ROOT)
@@ -264,8 +239,8 @@ def policy_command(script, payload, *, image=None):
         raise RuntimeError('镜像内政策操作失败、输出无效或超时；保持 fail-closed') from None
 
 
-def policy_probe(*, owner_token=None):
-    value = policy_command(POLICY_PROBE, dict(action='probe', owner_token=owner_token))
+def policy_probe(*, image=None, data=None):
+    value = policy_command(POLICY_PROBE, dict(action='probe'), image=image, data=data)
     if not isinstance(value, dict):
         raise RuntimeError('镜像内政策状态未知')
     if value.get('applicable') is False and set(value) == {'applicable'}:
@@ -310,22 +285,21 @@ def identity_diff(old, new):
 
 def approval_for(approval, manifest, predecessor):
     try:
-        allowed = {'identity', 'expected_id', 'request_id', 'reason', 'owner_token'}
-        if (set(approval) - allowed or approval['identity'] != manifest['identity']
-                or type(approval['expected_id']) is not int or approval['expected_id'] != predecessor
-                or not isinstance(approval['owner_token'], str) or not approval['owner_token']):
+        allowed = {'identity', 'expected_id', 'request_id', 'reason'}
+        if (set(approval) != allowed or approval['identity'] != manifest['identity']
+                or type(approval['expected_id']) is not int or approval['expected_id'] != predecessor):
             raise ValueError
         from a_share_research.policy.registry import _text
         for key, limit in (('request_id', 128), ('reason', 1000)):
             _text(approval[key], key, limit)
-        return {k: approval[k] for k in ('identity', 'expected_id', 'request_id', 'reason')}
+        return dict(approval)
     except (KeyError, ValueError, TypeError):
         raise RuntimeError('缺少本次精确 identity/expected_id/request_id/reason 的明确批准') from None
 
 
-def freeze_policy(images, *, approval, not_applicable, preview=False, standing=None):
-    """``standing`` (release code) fills the empty ``approval`` dict from this plan with the owner credential."""
-    current = policy_probe(owner_token=approval.get('owner_token') if approval else None)
+def freeze_policy(images, *, approval, not_applicable, preview=False, standing=None, offline_data=None):
+    """Bind the release to the observed activation and its unchanged parameters."""
+    current = policy_probe(image=images['web'], data=offline_data) if offline_data else policy_probe()
     if current.get('applicable') is False:
         if not not_applicable or approval:
             raise RuntimeError('required 政策缺失；不得发布')
@@ -334,37 +308,26 @@ def freeze_policy(images, *, approval, not_applicable, preview=False, standing=N
     if not current['valid']:
         raise RuntimeError('原政策参数无效、过期或不适用账户')
     old = current['manifest']
-    candidate = policy_command(POLICY_PROBE, dict(action='candidate', parameters=old['parameters']), image=images['worker'])
+    candidate = policy_command(POLICY_PROBE, dict(action='candidate', parameters=old['parameters']), image=images['web'])
     from a_share_research.policy.identity import verify
     verify(candidate)
     if candidate['parameters'] != old['parameters']:
         raise RuntimeError('候选政策更改了原参数')
     intent = None
     if candidate['identity'] != current['identity'] and not preview:
-        if standing is not None and approval == {}:
-            # Authenticate before any pause; the CAS id comes from this authenticated read.
-            approval['owner_token'] = owner_token()
-            authenticated = policy_probe(owner_token=approval['owner_token'])
-            if authenticated.get('identity') != current['identity']:
-                raise RuntimeError('冻结期间生效政策已变化；请重新发布')
-            current, pred = authenticated, authenticated['activation']['id']
-            approval.update(identity=candidate['identity'], expected_id=pred, request_id=f'release-{standing}-after-{pred}',
-                            reason=f'所有者常设授权（2026-11-19）：发布 {standing} 时激活新政策身份，原参数不变')
-        elif not approval:
-            raise RuntimeError(f'需要激活新政策身份：缺少常设 owner 凭据 {OWNER_CREDENTIAL} 或 --approval 批准')
-        intent = approval_for(approval, candidate, current['activation']['id'])
+        pred = current['activation']['id']
+        if approval is None and standing is not None:
+            approval = dict(identity=candidate['identity'], expected_id=pred, request_id=f'release-{standing}-after-{pred}',
+                            reason=f'所有者常设授权：发布 {standing} 时激活新政策身份，原参数不变')
+        intent = approval_for(approval, candidate, pred)
     return dict(required=True, predecessor=current['activation'], parameters=old['parameters'],
                 target_identity=candidate['identity'], target_manifest=candidate,
-                intent=intent, owner_key_id=current.get('owner_key_id'),
+                intent=intent,
                 diff=identity_diff(old, candidate))
 
 
-def policy_gate(images, frozen, *, approval=None, save=lambda *_: None):
-    """Every admission path uses actual-container state and rereads latest after idempotency."""
-    for service, image in images.items():
-        actual = describe(service)
-        if not actual['running'] or actual['image'] != image:
-            raise RuntimeError('政策门禁：实际镜像不匹配')
+def policy_gate(frozen, *, save=lambda *_: None):
+    """Verify the latest active policy even after a successful idempotent replay."""
     current = policy_probe()
     save('policy-observed.json', policy_summary(current) | dict(at=db.now()))
     if not frozen['required']:
@@ -378,44 +341,34 @@ def policy_gate(images, frozen, *, approval=None, save=lambda *_: None):
     intent = frozen['intent']
     expected = predecessor
     if intent is not None:
-        expected = None
-        if not _our_activation(current['activation'], intent, frozen):
+        if _our_activation(current['activation'], intent):
+            expected = current['activation']
+        else:
             if current['activation']['id'] != intent['expected_id']:
                 raise RuntimeError('政策门禁 CAS 冲突；不改 expected_id')
-        else:
-            expected = current['activation']
-        if expected is None:
-            if not approval:
-                raise RuntimeError('需要重新提供本次临时 owner 批准输入')
-            if approval_for(approval, frozen['target_manifest'], predecessor['id']) != intent:
-                raise RuntimeError('激活批准与冻结目标不符')
-            owner_state = policy_probe(owner_token=approval.get('owner_token'))
-            if owner_state.get('owner_key_id') != frozen['owner_key_id']:
-                raise RuntimeError('临时 owner 与冻结批准不符；未写激活')
-            payload = intent | dict(parameters=frozen['parameters'], owner_token=approval.get('owner_token'))
-            # Lost receipt: retry the SAME request once. Even an old successful receipt
-            # is not proof of latest; the following read and comparison are mandatory.
+            payload = intent | dict(parameters=frozen['parameters'])
+            # A lost reply can follow a committed write. Retry the identical CAS.
             for attempt in range(2):
                 try:
                     expected = policy_command(POLICY_ACTIVATE, payload)
                     break
                 except RuntimeError:
-                    if attempt: raise
-            current = policy_probe()
-        if not isinstance(expected, dict) or not _our_activation(expected, intent, frozen):
+                    if attempt:
+                        raise
+        if not isinstance(expected, dict) or not _our_activation(expected, intent):
             raise RuntimeError('激活回执与本次冻结批准不符')
         # Also reread if an earlier process committed and lost its reply.
         current = policy_probe()
-    if (current['identity'] != frozen['target_identity'] or current['installed'] is not True or current['valid'] is not True
+    if (not current.get('applicable') or current['identity'] != frozen['target_identity'] or current['installed'] is not True or current['valid'] is not True
             or current['manifest']['parameters'] != frozen['parameters'] or current['activation'] != expected):
         raise RuntimeError('政策门禁未通过：latest activation/identity/installed 不匹配')
     save('policy-gate.json', policy_summary(current) | dict(at=db.now()))
     return current
 
 
-def _our_activation(activation, intent, frozen):
+def _our_activation(activation, intent):
     return (all(activation.get(k) == intent[k] for k in ('identity', 'expected_id', 'request_id', 'reason'))
-            and activation.get('activated_by') == f"key:{frozen['owner_key_id']}")
+            and activation.get('activated_by') == 'local:deploy')
 
 
 def describe(service: str) -> dict:
@@ -429,72 +382,68 @@ def container_exists(service: str) -> bool:
 
 
 def release_images(code: str) -> dict:
-    return {service: run("docker", "image", "inspect", f"a-share-research-{service}:{code}",
-                         "--format", "{{.Id}}") for service in IMAGE_SERVICES}
+    image = run("docker", "image", "inspect", f"{IMAGE_REPOSITORY}:{code}", "--format", "{{.Id}}")
+    return dict.fromkeys(COMPOSE_SERVICES, image)
 
 
-def wait_ready() -> None:
+def wait_ready(port: int) -> dict:
     deadline = time.monotonic() + 30
-    request = Request("http://127.0.0.1:8620/login", headers={"Host": "stock.keyi.win"})
-    while True:
-        try:
-            with urlopen(request, timeout=2) as response:
-                if response.status != 200:
-                    raise RuntimeError(f"本机健康检查返回 {response.status}")
-                return
-        except HTTPError:
-            raise  # An application error is not startup connection refusal.
-        except (URLError, TimeoutError, ConnectionError) as exc:  # a starting server may refuse or reset
-            if time.monotonic() >= deadline:
-                raise RuntimeError("本机健康检查未就绪") from exc
-            log.debug("等待本机服务启动：%s", exc)
-            time.sleep(0.5)
-
-
-def tools_control(action: str) -> dict:
-    result = json.loads(run('docker','exec','a-share-research-tools','python','-m',
-                           'a_share_research.tools.control',action,'--timeout','30'))
-    if (set(result) != {'paused','in_flight'} or type(result['paused']) is not bool
-            or type(result['in_flight']) is not int or result['in_flight'] < 0):
-        raise RuntimeError('tools 控制回执无效')
-    return result
-
-
-def wait_tools_ready(*, paused=False) -> dict:
-    deadline = time.monotonic()+30
     opener = build_opener(ProxyHandler({}))
     while True:
         try:
-            try:
-                response = opener.open('http://127.0.0.1:8621/ready',timeout=2)
-            except HTTPError as exc:
-                if exc.code != 503:
-                    raise
-                response = exc
-            with response:
+            with opener.open(f'http://127.0.0.1:{port}/ready', timeout=2) as response:
                 result = json.load(response)
-            # tools itself reports ready only when the database matches its own image's migrations,
-            # so a pre-migration restart of the previous image passes without pinning this tool's version.
-            if (result.get('database_ready') is True
-                    and result.get('paused') is paused and (not paused or result.get('in_flight') == 0)):
-                return result
-        except HTTPError:
-            raise
-        except (URLError,TimeoutError,ConnectionError,ValueError):
-            pass  # Startup readiness may lag worker migration; the same endpoint is bounded below.
+                if (result.get('status') == 'ready' and result.get('database_ready') is True
+                        and result.get('schema_version') == len(db.MIGRATIONS)):
+                    return result
+        except HTTPError as exc:
+            exc.close()
+            if exc.code != 503:
+                raise
+        except (URLError, TimeoutError, ConnectionError, ValueError):
+            pass  # The listener can start before the database is ready.
         if time.monotonic() >= deadline:
-            raise RuntimeError('tools 数据库或暂停状态未就绪')
+            raise RuntimeError(f'本机端口 {port} 的数据库或 schema 版本未就绪')
         time.sleep(.5)
 
 
-def _tools_config():
-    configured = json.loads(run('docker', 'compose', '--profile', 'tools', 'config', '--format', 'json'))['services']['tools']
-    environment = configured.get('environment') or {}
-    allowed = {'DATA_DIR', 'METHOD_CARDS_DIR', 'TUSHARE_TOKEN', 'ASHARE_PUBLIC_MCP_URL'}
-    if environment.keys() - allowed:
-        raise RuntimeError('tools 环境含非许可配置；仅允许行情凭据、数据目录、方法卡目录和公网 MCP 地址')
-    if environment.get('METHOD_CARDS_DIR') != '/method-cards':
-        raise RuntimeError('tools 的 METHOD_CARDS_DIR 须指向 /method-cards')
+def check_ready(images, save) -> bool:
+    save('web-ready.json', {str(port): wait_ready(port) for port in (8620, 8621)})
+    for service in COMPOSE_SERVICES:
+        actual = describe(service)
+        if not actual['running'] or actual['image'] != images['web']:
+            raise RuntimeError(f'{service} 未运行或实际镜像不匹配')
+    try:
+        result = run('docker', 'exec', 'a-share-research-worker', 'python', '-c',
+                     'import json; from a_share_research.runner_process import preflight; print(json.dumps(preflight()))')
+        preflight = json.loads(result)
+    except subprocess.CalledProcessError as exc:
+        log.warning('慢槽模型预检失败（退出码 %s）；worker 将定期复查', exc.returncode)
+        preflight = dict(ready=False, returncode=exc.returncode)
+    save('worker-preflight.json', preflight)
+    return bool(preflight.get('ready'))
+
+
+def compose(*args):
+    # The S3 tools container is deliberately an orphan until the owner removes it.
+    return run('docker', 'compose', *args, env=os.environ | {'COMPOSE_REMOVE_ORPHANS': 'false'})
+
+
+def resume_legacy_tools(container, cli):
+    run('docker', 'start', container)
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            result = json.loads(run(*cli, 'resume', '--timeout', '30'))
+        except subprocess.CalledProcessError:
+            # Docker can report "started" before the old process accepts control commands.
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.5)
+        else:
+            if result.get('paused') is not False:
+                raise RuntimeError('旧 tools 未恢复受理')
+            return
 
 
 def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path: Path | None = None,
@@ -508,147 +457,114 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, approval_path:
         if run('git', 'status', '--porcelain', '--', 'a_share_research', 'agent-runner', 'Dockerfile', 'compose.yaml', 'method-cards',
                'pyproject.toml', 'uv.lock'):
             raise RuntimeError('应用或部署文件有未提交修改')
-        has_tools = container_exists('tools')
-        target_services = (*COMPOSE_SERVICES, 'tools') if has_tools else COMPOSE_SERVICES
-        existing_services = tuple(s for s in target_services if s == 'tools' or container_exists(s))
-        if not set(IMAGE_SERVICES).issubset(existing_services):
+        existing_services = tuple(s for s in COMPOSE_SERVICES if container_exists(s))
+        if not {'web', 'worker'}.issubset(existing_services):
             raise RuntimeError('发布需要现有 web 与 worker 容器')
-        repository_images = release_images(code)
-        images = repository_images | {'worker-fast': repository_images['worker']}
-        if has_tools:
-            _tools_config()
-            images['tools'] = images['worker']
-        before = {service: describe(service) for service in existing_services}
-        # A database restore leaves all services stopped. The previous worker must be
-        # the first one to open that database, so the failed image cannot migrate it again.
-        offline = not any(info['running'] for info in before.values())
+        images = release_images(code)
+        before = {s: describe(s) for s in existing_services}
+        legacy = describe('tools') if container_exists('tools') else None
+        legacy_running = bool(legacy and legacy['running'])
+        offline = not any(info['running'] for info in before.values()) and not legacy_running
         if not all(info['running'] for info in before.values()) and not (offline and revision != head and not plan_policy):
             raise RuntimeError('现有服务未同时运行；恢复发布前备份后，可在全部停服时重新发布上一个提交的镜像')
-
-        def compose(*args):
-            profile = ('--profile', 'tools') if has_tools else ()
-            return run('docker', 'compose', *profile, *args)
-
-        config_changed = set(existing_services) != set(target_services) or any(
+        config_changed = legacy_running or existing_services != COMPOSE_SERVICES or any(
             compose('config', '--hash', s).split() != [s, before[s]['config_hash']] for s in existing_services)
         if config_changed and not allow_config:
             raise RuntimeError('Compose 或环境配置发生变化；须指定 --allow-config')
-        if has_tools and not offline and before['tools']['image'] != before['worker']['image']:
-            raise RuntimeError('现有 tools 与 worker 不同镜像，须先核对部分发布状态')
         data = Path(run('docker', 'inspect', '--format',
                         '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}',
                         'a-share-research-web'))
-        already_paused = False
-        if has_tools:
-            already_paused = (data / '.tools-paused').exists() if offline else tools_control('status')['paused']
-        if already_paused and revision == head:
-            raise RuntimeError('tools 已被暂停；本次发布不接管已有暂停状态')
         database = data / 'app.db'
         idle(database)
-        approval = private_json(approval_path) if approval_path else None if plan_policy or policy_not_applicable else {}
-
-        def freeze():
-            return freeze_policy(images, approval=approval, not_applicable=policy_not_applicable,
-                                 preview=plan_policy, standing=None if approval_path else code)
-
-        frozen = None if offline else freeze()
+        approval = private_json(approval_path) if approval_path else None
+        frozen = freeze_policy(images, approval=approval, not_applicable=policy_not_applicable, preview=plan_policy,
+                               standing=code, offline_data=data if offline else None)
         evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
 
         def save(name, value):
             save_evidence(evidence, name, value)
 
         state = dict(code=revision, before=before, images=images, policy=frozen, at=db.now())
+        if legacy:
+            state['before'] = before | {'tools': legacy}
         if plan_policy:
             save('policy-plan.json', state | dict(status='planned'))
             return
 
-        def check_ready(paused, services, *, candidate=False):
-            wait_ready()
-            if 'worker-fast' in services and not describe('worker-fast')['running']:
-                raise RuntimeError('快槽 worker 未运行')
-            if has_tools:
-                save('tools-ready-paused.json' if paused else 'tools-ready.json', wait_tools_ready(paused=paused))
-            # A rollback can target a commit from before the runner was introduced.
-            if candidate and run('git', 'ls-tree', '--name-only', revision, 'a_share_research/runner_process.py'):
-                try:
-                    result = run('docker', 'exec', 'a-share-research-worker', 'python', '-c',
-                                 'import json, sys; from a_share_research.runner_process import preflight; '
-                                 'json.dump(preflight(), sys.stdout)')
-                except subprocess.CalledProcessError as exc:
-                    log.warning('慢槽模型预检失败（退出码 %s）；模型就绪状态由 worker 定期复查', exc.returncode)
-                    preflight = dict(ready=False, returncode=exc.returncode)
-                else:
-                    preflight = json.loads(result)
-                save('worker-preflight.json', preflight)
+        def verify_release():
+            model_ready = check_ready(images, save)
+            current = policy_gate(frozen, save=save)
+            save('release-state.json', state | dict(status='succeeded', model_ready=model_ready,
+                                                    actual_policy=policy_summary(current)))
 
         if (not offline and not config_changed and not frozen.get('intent')
-                and all(before[s]['image'] == images[s] for s in target_services)):
-            check_ready(already_paused, target_services, candidate=True)
-            current = policy_gate(images, frozen, approval=approval, save=save)
-            save('release-state.json', state | dict(status='succeeded', tools_paused=already_paused, actual_policy=policy_summary(current)))
+                and all(before[s]['image'] == images[s] for s in COMPOSE_SERVICES)):
+            verify_release()
             return
 
+        legacy_container = 'a-share-research-tools'
+        legacy_cli = ('docker', 'exec', legacy_container, 'python', '-m', 'a_share_research.tools.control')
+        if legacy_running:
+            if legacy['image'] != before['worker']['image']:
+                raise RuntimeError('旧 tools 与 worker 镜像不同，须先核对部分发布状态')
+            if json.loads(run(*legacy_cli, 'status', '--timeout', '30')).get('paused') is not False:
+                raise RuntimeError('旧 tools 已暂停；本次发布不接管已有暂停状态')
+        run('docker', 'run', '--rm', '--network', 'none', '--env-file', '.env', images['web'],
+            'python', '-c', 'from a_share_research.web import Settings; Settings.from_env()')
         backup = data / f"backup-pre-{code}-{datetime.now(db.SHANGHAI):%Y%m%d-%H%M%S}.db"
-        manifest = dict(code=revision, before=before, new=images, backup=str(backup),
+        manifest = dict(code=revision, before=state['before'], new=images, backup=str(backup),
                         backup_bundle=str(backup.with_suffix('.bundle')))
         save('manifest.json', manifest)
         save('release-state.json', state | dict(status='switching'))
-        if has_tools and not offline and tools_control('pause') != {'paused': True, 'in_flight': 0}:
-            raise RuntimeError('tools 尚未排空，不得停服')
         try:
-            compose('stop', '-t', '30', 'web')
-            idle(database)
-            compose('stop', '-t', '30', *(s for s in existing_services if s in ('worker', 'worker-fast')))
-            if has_tools:
-                compose('stop', '-t', '60', 'tools')
+            if legacy_running:
+                drained = json.loads(run(*legacy_cli, 'pause', '--timeout', '30'))
+                if (drained.get('paused') is not True or type(drained.get('in_flight')) is not int
+                        or drained['in_flight'] != 0):
+                    raise RuntimeError('旧 tools 尚未排空，不得停服')
+                run('docker', 'stop', '-t', '60', legacy_container)
+            if not offline:
+                compose('stop', '-t', '65', 'web')
+                idle(database)  # Catch requests accepted before shutdown while workers can still finish.
+                compose('stop', '-t', '30', *(s for s in existing_services if s != 'web'))
             idle(database)
             manifest['backup_counts'] = create_release_backup(database, backup)
-            for service in IMAGE_SERVICES:
-                run('docker', 'tag', before[service]['image'], f'a-share-research-{service}:rollback-{code}')
-            for service in IMAGE_SERVICES:
-                run('docker', 'tag', repository_images[service], f'a-share-research-{service}:latest')
+            run('docker', 'tag', before['web']['image'], f'{IMAGE_REPOSITORY}:rollback-{code}')
+            if before['worker']['image'] != before['web']['image']:
+                run('docker', 'tag', before['worker']['image'], f'a-share-research-worker:rollback-{code}')
+            run('docker', 'tag', images['web'], f'{IMAGE_REPOSITORY}:latest')
         except BaseException:
-            # No replacement container has started. Restart only the original containers.
-            if not offline:
-                compose('start', *existing_services)
-                check_ready(has_tools, existing_services)
-                if has_tools and not already_paused:
-                    tools_control('resume')
+            # Before migration the retained containers can reopen their original database.
+            try:
+                if not offline:
+                    compose('start', *existing_services)
+            finally:
+                if legacy_running:
+                    resume_legacy_tools(legacy_container, legacy_cli)
             raise
 
-        if offline:
-            if has_tools:
-                from a_share_research.tools.control import pause_offline
-                pause_offline(data / '.tools-paused')
-            compose('up', '-d', '--no-build', '--no-deps', 'worker')
-            frozen = freeze()
-            state['policy'] = frozen
-            save('release-state.json', state | dict(status='switching'))
-        compose('up', '-d', '--no-build', '--no-deps', *target_services)
-        check_ready(has_tools, target_services, candidate=True)
-        current = policy_gate(images, frozen, approval=approval, save=save)
-        resume = has_tools and not already_paused
+        image_python = ('docker', 'run', '--rm', '--user', '1000:1000', '-v', f'{data}:/data', '-e', 'DATA_DIR=/data',
+                   images['web'], 'python', '-m')
+        run(*image_python, 'a_share_research.db', 'migrate')
+        run(*image_python, 'a_share_research.api_keys', 'web-proxy', 'strip-token')
         try:
-            if resume:
-                if tools_control('resume')['paused']:
-                    raise RuntimeError('tools 未恢复受理')
-                save('tools-ready.json', wait_tools_ready())
-            save('release-state.json', state | dict(status='succeeded', tools_paused=already_paused,
-                                                    actual_policy=policy_summary(current)))
+            compose('up', '-d', '--no-build', '--no-deps', *COMPOSE_SERVICES)
+            verify_release()
         except BaseException:
-            if resume:
-                tools_control('pause')
+            compose('stop', '-t', '65', *COMPOSE_SERVICES)
             raise
-        manifest.update(pruned_backups=prune_backups(data), pruned_images=prune_images(repository_images))
+        manifest.update(pruned_backups=prune_backups(data), pruned_images=prune_images(images))
         save('manifest.json', manifest)
         log.info('切换完成，发布前备份 %s', backup)
+        if legacy:
+            log.info('旧 a-share-research-tools 已停止保留；确认 Nginx 切换与公网稳定后可手动 docker rm a-share-research-tools')
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('code', help='short commit used as the prebuilt image tag')
     parser.add_argument('evidence', type=Path, help='new private directory for release evidence')
-    parser.add_argument('--approval', type=Path, help='override: 0600 one-release approval instead of the standing owner credential')
+    parser.add_argument('--approval', type=Path, help='0600 JSON confirming the exact identity, predecessor, request ID and reason')
     parser.add_argument('--policy-not-applicable', action='store_true', help='explicit policy-free research instance only')
     parser.add_argument('--plan-policy', action='store_true', help='read-only exact candidate and diff; no pause/switch/activation')
     parser.add_argument("--allow-config", action="store_true",

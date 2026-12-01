@@ -1,9 +1,10 @@
-"""Immutable policy identities, owner-local activation and saved evaluation receipts."""
+"""Immutable policy identities, local activation and saved evaluation receipts."""
 import argparse
 import json
 import os
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -18,11 +19,8 @@ class PolicyError(ValueError):
         self.code = code
 
 
-def _authorize(conn, principal, *, owner=False):
-    if owner:
-        if principal.role != 'owner' or not api_keys.is_active(conn, principal.key_id, 'owner'):
-            raise PolicyError('需要有效的 owner 凭据', 403)
-    elif not api_keys.is_active(conn, principal.key_id):
+def _authorize(conn, principal):
+    if not api_keys.is_active(conn, principal.key_id):
         raise PolicyError('此凭据不能读取政策与账户评估', 403)
 
 
@@ -47,16 +45,14 @@ def _version(conn, selected):
     return manifest
 
 
-def register(conn, principal, parameters):
-    """Owner-only local preparation; registration never switches a policy pointer."""
+def register(conn, parameters: dict):
+    """Prepare the installed policy locally without switching the active pointer."""
     from a_share_research.policy.evaluation import validate_parameters
-    _authorize(conn,principal,owner=True)
     validate_parameters(parameters)
     manifest = identity.build(parameters)
     with db.transaction(conn):
-        _authorize(conn,principal,owner=True)
         conn.execute('INSERT OR IGNORE INTO policy_versions VALUES (?,?,?,?,?)',
-                     (manifest['identity'],manifest['policy'],db.now(),principal.key_id,gate.canonical(manifest)))
+                     (manifest['identity'],manifest['policy'],db.now(),0,gate.canonical(manifest)))
         if _version(conn,manifest['identity']) != manifest:
             raise PolicyError('政策身份已存在但内容不同')
     return manifest
@@ -93,23 +89,24 @@ def _state(conn, principal):
         return _read_state(conn)
 
 
-def current(conn, principal):
-    state = _state(conn,principal)
+def _current_summary(state):
     if state['manifest']:
         state['manifest'] = {k:v for k,v in state['manifest'].items() if k not in ('files','guides')}
     return state
 
 
-def activate(conn, principal, selected, *, expected_id, request_id, reason):
+def current(conn, principal):
+    return _current_summary(_state(conn,principal))
+
+
+def activate(conn, selected, *, expected_id, request_id, reason, activated_by='local:deploy'):
     """Append a compare-and-swap pointer locally; this function has no HTTP tool."""
     request_id = _text(request_id,'request_id')
     reason = _text(reason,'reason',1000)
     if type(expected_id) is not int or expected_id < 0:
         raise PolicyError('expected_id 须为当前指针编号，首次为 0',422)
     with db.transaction(conn):
-        _authorize(conn,principal,owner=True)
-        actor = f'key:{principal.key_id}'
-        cursor = conn.execute('SELECT * FROM policy_activations WHERE activated_by=? AND request_id=?',(actor,request_id))
+        cursor = conn.execute('SELECT * FROM policy_activations WHERE activated_by=? AND request_id=?',(activated_by,request_id))
         row = cursor.fetchone()
         if row:
             saved = dict(zip([c[0] for c in cursor.description],row))
@@ -136,7 +133,7 @@ def activate(conn, principal, selected, *, expected_id, request_id, reason):
             raise PolicyError('生效指针已变化，请重新读取后决定')
         conn.execute('INSERT INTO policy_activations (policy,activated_at,activated_by,identity,request_id,expected_id,reason)'
                      ' VALUES (?,?,?,?,?,?,?)',
-                     (manifest['policy'],stamp,actor,selected,request_id,expected_id,reason))
+                     (manifest['policy'],stamp,activated_by,selected,request_id,expected_id,reason))
         return _current(conn)
 
 
@@ -296,32 +293,21 @@ def main():
     switch.add_argument('--reason',required=True)
     args = parser.parse_args()
     path = Path(os.environ.get('DATA_DIR',str(db.DATA))).absolute()/'app.db'
-    # A local policy command does not own migrations and cannot silently create a database.
-    conn = sqlite3.connect(path.as_uri()+'?mode='+('ro' if args.action=='current' else 'rw'),uri=True,
-                           isolation_level=None,timeout=30)
-    conn.execute('PRAGMA foreign_keys=ON')
     try:
-        principal = api_keys.authenticate(conn,os.environ.get('ASHARE_OWNER_TOKEN',''))
-        if principal is None:
-            raise PolicyError('请提供有效的 ASHARE_OWNER_TOKEN',403)
-        _authorize(conn,principal,owner=True)
-        fields = ('identity', 'policy', 'rules_hash', 'guide_version')
-        if args.action == 'register':
-            from a_share_research.policy.v0 import paths, risk_policy
-            parameters = risk_policy.loads_json(paths.read_private_config(args.parameters,label='policy parameters'))
-            result = register(conn,principal,parameters)
-            result = {k:result[k] for k in fields}
-        elif args.action == 'activate':
-            result = activate(conn,principal,args.identity,expected_id=args.expected_id,request_id=args.request_id,reason=args.reason)
-        else:
-            result = current(conn,principal)
-            if result['manifest']:
-                result['manifest'] = {k:result['manifest'][k] for k in fields}
+        with closing(db.open(path, read_only=(args.action == 'current'))) as conn:
+            if args.action == 'register':
+                from a_share_research.policy.v0 import paths, risk_policy
+                parameters = risk_policy.loads_json(paths.read_private_config(args.parameters,label='policy parameters'))
+                manifest = register(conn, parameters)
+                result = {k:manifest[k] for k in ('identity', 'policy', 'rules_hash', 'guide_version')}
+            elif args.action == 'activate':
+                result = activate(conn, args.identity, expected_id=args.expected_id, request_id=args.request_id, reason=args.reason)
+            else:
+                with db.transaction(conn, immediate=False):
+                    result = _current_summary(_read_state(conn))
         sys.stdout.write(gate.canonical(result) + '\n')
-    except (ValueError,sqlite3.Error,OSError) as exc:
+    except (ValueError,sqlite3.Error,OSError,RuntimeError) as exc:
         parser.exit(1,f'{type(exc).__name__}: {exc}\n')
-    finally:
-        conn.close()
 
 
 if __name__ == '__main__':

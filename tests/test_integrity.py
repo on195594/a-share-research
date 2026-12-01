@@ -166,7 +166,7 @@ def test_legacy_diagnostic_metadata_survives_snapshot_reading_and_integrity(tmp_
     snapshot['data']['extra']['experimental_method']['text'] += '篡改'
     with pytest.raises(ResearchError, match='材料快照哈希不匹配'):
         Material.from_snapshot(snapshot)
-    with db.connect(tmp_path / 'app.db') as conn:
+    with db.migrate_database(tmp_path / 'app.db') as conn:
         conn.execute('UPDATE runs SET material=? WHERE id=?', (json.dumps(snapshot), run_id))
     assert integrity.check(tmp_path / 'app.db', tmp_path / 'pdf')[0] == [f'任务 {run_id}：材料快照内容与其哈希不符']
 
@@ -194,7 +194,7 @@ def test_database_without_the_body_hash_column_is_checked_read_only(tmp_path):
 
 
 def test_price_reference_and_run_status_commit_together(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     run_id = db.create_run(conn, "600900.SH", kind="price", name="长江电力", status="running")
     body = price.compute(PRICES["stock"], PRICES["benchmark"]) | {"as_of": "2026-10-20", "expires": "2026-10-27"}
     conn.execute("CREATE TRIGGER fail_finish BEFORE UPDATE OF status ON runs"
@@ -264,7 +264,7 @@ def test_material_save_deduplicates_full_snapshot_but_repairs_identity_and_keeps
 
 @pytest.mark.parametrize("column", ["replay_of", "coverage"])
 def test_derived_column_mismatch_is_reported_read_only(tmp_path, column):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     record = next(record for record in RECORDS if record["report"]["id"] == 143)
     report = record["report"]
     run = db.create_run(conn, report["code"])
@@ -287,7 +287,7 @@ def test_derived_column_mismatch_is_reported_read_only(tmp_path, column):
 def test_coverage_check_reports_all_mismatches_in_one_query(tmp_path):
     from support.continuation import load
 
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     conn.execute("UPDATE reports SET coverage = NULL")
     statements = []

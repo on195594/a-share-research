@@ -7,26 +7,20 @@ from requests import ConnectionError as UpstreamConnectionError
 
 from a_share_research import api_keys, companies, db, service
 from a_share_research.tools.registry import Arguments, Context, Payload, TOOLS, ToolError, invoke
-from a_share_research.tools.server import create_app
-from support.mcp import ORIGIN, RESOURCE, list_tools, protocol_error, rpc, tool_data, tool_error
-
-
-@pytest.fixture(autouse=True)
-def public_mcp(monkeypatch):
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
+from support.mcp import ORIGIN, list_tools, protocol_error, rpc, tool_data, tool_error
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path, mcp_app):
     path = tmp_path / 'app.db'
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     tokens = {'assistant': api_keys.create(conn, 'tool-caller')}
     conn.close()
-    with TestClient(create_app(path), base_url=ORIGIN) as client:
+    with TestClient(mcp_app(path), base_url=ORIGIN) as client:
         yield path, tokens, client
 
 
-def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tmp_path, monkeypatch):
+def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tmp_path, monkeypatch, mcp_app):
     company = dict(web.conn.execute("SELECT company_key AS code, name AS zwjc FROM reports WHERE id=39").fetchone())
     monkeypatch.setattr(companies, 'stock_list', lambda: {company['code']: company})
     first = api_keys.create(web.conn, 'first-caller')
@@ -37,7 +31,7 @@ def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tm
     old_run = service.submit(web.conn, **legacy)
     before = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
 
-    with TestClient(create_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
+    with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
         accepted = tool_data(tools, first, 'research_request', args)['data']
         run_id = accepted['run_id']
         assert (accepted['status'], accepted['path']) == ('queued', f'/runs/{run_id}')
@@ -66,11 +60,11 @@ def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tm
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before + 2
 
 
-def test_feedback_replays_original_run_and_rejects_changed_text(web, tmp_path):
+def test_feedback_replays_original_run_and_rejects_changed_text(web, tmp_path, mcp_app):
     token = api_keys.create(web.conn, 'feedback')
     args = {'report_id': 39, 'request_id': 'check-claim', 'location': 'summary', 'text': '请核对原文依据。'}
     before = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
-    with TestClient(create_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
+    with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
         original = tool_data(tools, token, 'research_feedback', args)['data']
         assert original['path'] == f"/runs/{original['run_id']}"
         replay = tool_data(tools, token, 'research_feedback', args)['data']
@@ -105,7 +99,7 @@ def test_discovery_and_call_use_the_same_catalog(setup):
     token = tokens['assistant']
     assert set(list_tools(client, token)) == set(TOOLS)
     assert tool_error(client, token, 'account_research_coverage')['code'] == 'conflict'
-    with db.connect(path) as conn:
+    with db.migrate_database(path) as conn:
         assert api_keys.revoke(conn, api_keys.authenticate(conn, token).key_id)
     assert rpc(client, token, 'tools/list').status_code == 401
 
@@ -151,7 +145,7 @@ def test_service_connection_enforces_declared_access(setup, monkeypatch):
 
 def test_in_process_account_dispatch_rechecks_revocation(setup):
     path, tokens, _ = setup
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     try:
         revoked = api_keys.authenticate(conn, tokens['assistant'])
         assert api_keys.revoke(conn, revoked.key_id)
@@ -177,7 +171,7 @@ def test_upstream_failure_is_retryable(setup, monkeypatch, error):
 
 def test_invoke_rechecks_grant_revoked_after_authentication(setup):
     path, tokens, _ = setup
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     try:
         principal = api_keys.authenticate(conn, tokens['assistant'])
         api_keys.revoke(conn, principal.key_id)
@@ -188,11 +182,11 @@ def test_invoke_rechecks_grant_revoked_after_authentication(setup):
         conn.close()
 
 
-def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx(tmp_path, monkeypatch):
+def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx(tmp_path, monkeypatch, mcp_app):
     from contextlib import closing
 
     path = tmp_path / 'app.db'
-    with closing(db.connect(path)) as conn:
+    with closing(db.migrate_database(path)) as conn:
         token = api_keys.create(conn, 'assistant')
         principal = api_keys.authenticate(conn, token)
         conn.execute("INSERT INTO subscriptions(code, origin, added_at) VALUES ('600519', 'external', '2026-11-24T00:00:00+08:00')")
@@ -205,15 +199,15 @@ def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx
     ))
 
     def revoke_during_catalog():
-        with closing(db.connect(path)) as other:
+        with closing(db.migrate_database(path)) as other:
             api_keys.revoke(other, principal.key_id)
         return {'000858': {'code': '000858', 'zwjc': '五粮液'}}
 
     monkeypatch.setattr(companies, 'stock_list', revoke_during_catalog)
-    with TestClient(create_app(path), base_url=ORIGIN) as client:
+    with TestClient(mcp_app(path), base_url=ORIGIN) as client:
         tool_data(client, token, 'test_sync')
         assert sync_levels == [2]
         # Grant is revoked while fetching stock_list; the write transaction must still reject.
         assert tool_error(client, token, 'research_subscriptions_replace', {'codes': ['000858']})['code'] == 'forbidden'
-    with closing(db.connect(path)) as check:
+    with closing(db.migrate_database(path)) as check:
         assert [r[0] for r in check.execute('SELECT code FROM subscriptions').fetchall()] == ['600519']

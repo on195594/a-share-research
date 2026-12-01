@@ -177,7 +177,7 @@ def test_multisource_and_calculation_replay_keeps_real_evidence():
 
 
 def test_idempotency_and_feedback_reference_real_report(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     with ThreadPoolExecutor(max_workers=2) as pool:
         ids = list(pool.map(lambda _: service.submit(conn, MATERIAL.code, "same", question="现金流为何减少？"), range(2)))
     assert ids[0] == ids[1]
@@ -221,7 +221,7 @@ def test_idempotency_and_feedback_reference_real_report(tmp_path):
 def test_failed_report_feedback_uses_the_visible_fact_positions(tmp_path):
     captured = json.loads((Path(__file__).parent / "data/603606-review.json").read_text())
     facts = _verified_facts(captured["report"], captured["problems"], reviewed=True)
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     run_id = db.create_run(conn, "603606.SH", status="failed")
     db.save_report(conn, run_id, "603606.SH", "东方电缆", "2026-06-30", False, None,
                    {"facts": facts, "facts_reviewed": True, "problems": captured["problems"]})
@@ -249,7 +249,7 @@ def test_failed_review_does_not_endorse_unreviewed_claims():
 
 def test_failed_report_api_preserves_review_status_without_inference(tmp_path):
     captured = json.loads((Path(__file__).parent / "data/603606-review.json").read_text())
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     for reviewed in (None, False, True):
         run_id = db.create_run(conn, "603606.SH", status="failed")
         body = {"facts": captured["report"], "problems": captured["problems"]}
@@ -298,7 +298,7 @@ def test_evidence_session_flush_batches_real_calculations_and_errors(tmp_path):
     reject = ("CREATE TEMP TRIGGER reject_material BEFORE UPDATE OF material ON runs "
               "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
     material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
-    with closing(db.connect(tmp_path / 'app.db')) as conn:
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         run_id = db.create_run(conn, material.code)
         db.save_material(conn, run_id, material.snapshot())
         session = EvidenceSession(conn, run_id, material)
@@ -340,7 +340,7 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
     from a_share_research.material import replay_material
 
     material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
-    with closing(db.connect(tmp_path / 'app.db')) as conn:
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         run_id = db.create_run(conn, material.code)
         session = research_mcp.ResearchSession(conn, run_id, material, ReviewLedger())
         initial = session._context()

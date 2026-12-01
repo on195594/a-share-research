@@ -12,7 +12,7 @@ from support.mcp import OAUTH_RESOURCE as RESOURCE
 
 @pytest.fixture
 def grant(tmp_path):
-    with closing(db.connect(tmp_path / "app.db")) as conn:
+    with closing(db.migrate_database(tmp_path / "app.db")) as conn:
         oauth_store.register_client(conn, "browser", "Browser", [REDIRECT, "https://client.example/other"])
         oauth_store.register_client(conn, "other", "Other", [REDIRECT])
         grant_id = oauth_store.create_grant(conn, "browser")
@@ -43,6 +43,7 @@ def test_credentials_expire_and_revocation_covers_existing_and_new_credentials(g
     expiry = time.time() + 300
     assert conn.execute("SELECT token_hash FROM api_keys WHERE id=?", (grant_id,)).fetchone()[0] is None
     assert api_keys.is_active(conn, grant_id, "assistant")
+    assert grant_id in {row["id"] for row in oauth_store.mcp_grants(conn)}
     assert not api_keys.is_active(conn, grant_id, "owner")
     oauth_store.save_code(conn, "unused", grant_id=grant_id, expires_at=expiry, **BINDING)
     for kind in ("access", "refresh"):
@@ -68,6 +69,7 @@ def test_credentials_expire_and_revocation_covers_existing_and_new_credentials(g
         api_keys.revoke(conn, grant_id)
     assert oauth_store.token_grant(conn, "refresh", kind="refresh", resource=RESOURCE) is None
     assert not api_keys.is_active(conn, grant_id, "assistant")
+    assert grant_id not in {row["id"] for row in oauth_store.mcp_grants(conn)}
     assert oauth_store.consume_code(conn, "unused", **BINDING) is None
     with pytest.raises(ValueError, match="授权无效"):
         oauth_store.save_token(conn, "new", grant_id=grant_id, kind="access", resource=RESOURCE, expires_at=expiry)

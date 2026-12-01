@@ -55,7 +55,7 @@ def listed(tmp_path, monkeypatch, code, rows=ROWS, announced="2026-01-23", title
     client = Replay(rows)
     monkeypatch.setattr(market, "client", lambda: client)
     held = material(code)
-    with closing(db.connect(tmp_path / "app.db")) as conn:
+    with closing(db.migrate_database(tmp_path / "app.db")) as conn:
         # Scan verdicts must never feed the research material: reading that table fails the test.
         conn.set_authorizer(lambda action, table, *_: sqlite3.SQLITE_DENY
                             if action == sqlite3.SQLITE_READ and table == "disclosure_checks" else sqlite3.SQLITE_OK)

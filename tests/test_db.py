@@ -3,8 +3,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from threading import Barrier
 
 import pytest
@@ -56,6 +59,88 @@ def assert_derived(conn):
     assert conn.execute(f"SELECT count(*) FROM reports r WHERE coverage IS NOT {db.COVERAGE}").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("read_only", [False, True])
+def test_open_missing_database_does_not_create_parent(tmp_path, read_only):
+    path = tmp_path / "missing" / "app.db"
+    with pytest.raises(RuntimeError, match="请先执行显式迁移 python -m a_share_research.db migrate") as error:
+        db.open(path, read_only=read_only)
+    assert str(path) in str(error.value)
+    assert not path.parent.exists()
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_open_rejects_old_version_without_changing_database(tmp_path, read_only):
+    path = tmp_path / "app.db"
+    legacy_database(path)
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match=f"数据库 schema 版本为 0，需要 {len(db.MIGRATIONS)}"):
+        db.open(path, read_only=read_only)
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_open_rejects_non_wal_current_version_until_migrated(tmp_path, read_only):
+    path = tmp_path / "restored.db"
+    with closing(db.migrate_database(path)) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower() == "delete"
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="需要 wal.*python -m a_share_research.db migrate"):
+        db.open(path, read_only=read_only)
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+    result = subprocess.run(
+        [sys.executable, "-m", "a_share_research.db", "migrate", "--database", str(path)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    with closing(db.open(path, read_only=read_only)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+
+def test_migrate_database_rejects_future_schema_version_before_writes(tmp_path):
+    path = tmp_path / "future.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"PRAGMA user_version = {len(db.MIGRATIONS) + 1}")
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="高于当前支持版本"):
+        db.migrate_database(path)
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_open_read_only_uses_literal_path_and_sets_connection_pragmas(tmp_path):
+    path = tmp_path / "应用库#版本?%23.db"
+    db.migrate_database(path).close()
+    with closing(db.open(path, read_only=True)) as conn:
+        assert conn.isolation_level is None
+        assert conn.execute("PRAGMA busy_timeout").fetchone()["timeout"] == 30000
+        assert conn.execute("PRAGMA temp_store").fetchone()["temp_store"] == 2
+        assert conn.execute("PRAGMA foreign_keys").fetchone()["foreign_keys"] == 1
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("DELETE FROM runs")
+
+
+@pytest.mark.parametrize("explicit_path", [False, True])
+def test_migrate_cli_upgrades_legacy_database(tmp_path, explicit_path):
+    data = tmp_path / "data"
+    path = tmp_path / "legacy.db" if explicit_path else data / "app.db"
+    path.parent.mkdir(exist_ok=True)
+    legacy_database(path)
+    args = ["--database", str(path)] if explicit_path else []
+    result = subprocess.run(
+        [sys.executable, "-m", "a_share_research.db", "migrate", *args],
+        env={**os.environ, "DATA_DIR": str(data)}, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"database": str(path), "schema_version": len(db.MIGRATIONS)}
+    with closing(db.open(path)) as conn:
+        assert_derived(conn)
+        assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == len(RECORDS)
+    if explicit_path:
+        assert not data.exists()
+
+
 @pytest.mark.parametrize("columns", ["missing", "partial", "present", "v2_rollback"])
 def test_migrations_preserve_old_values_and_reconnect_is_idempotent(tmp_path, columns):
     path = tmp_path / "app.db"
@@ -70,7 +155,7 @@ def test_migrations_preserve_old_values_and_reconnect_is_idempotent(tmp_path, co
         old.row_factory = sqlite3.Row
         before = {table: [dict(row) for row in old.execute(f"SELECT * FROM {table} ORDER BY id")]
                   for table in ("runs", "reports")}
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     assert_derived(conn)
     for table, rows in before.items():
         for row in rows:
@@ -83,7 +168,7 @@ def test_migrations_preserve_old_values_and_reconnect_is_idempotent(tmp_path, co
         assert [row["name"] for row in conn.execute(f"PRAGMA index_info({index})")] == expected
     after = list(conn.iterdump())
     conn.close()
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     assert_derived(conn)
     assert conn.total_changes == 0
     assert list(conn.iterdump()) == after
@@ -97,13 +182,13 @@ def test_failed_migration_rolls_back_columns_backfill_and_version(tmp_path):
         conn.execute("CREATE TRIGGER fail_backfill BEFORE UPDATE ON reports"
                      " BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END")
     with pytest.raises(sqlite3.IntegrityError, match="injected migration failure"):
-        db.connect(path)
+        db.migrate_database(path)
     with sqlite3.connect(path) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
         assert "replay_of" not in {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
         assert "coverage" not in {row[1] for row in conn.execute("PRAGMA table_info(reports)")}
         conn.execute("DROP TRIGGER fail_backfill")
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     assert_derived(conn)
     conn.close()
 
@@ -113,7 +198,7 @@ def test_concurrent_connections_migrate_once(tmp_path):
     legacy_database(path)
 
     def connect():
-        conn = db.connect(path)
+        conn = db.migrate_database(path)
         try:
             assert_derived(conn)
         finally:
@@ -125,14 +210,14 @@ def test_concurrent_connections_migrate_once(tmp_path):
 
 def test_in_memory_connections_each_start_with_a_fresh_schema(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    with closing(db.connect(Path(":memory:"))) as first, closing(db.connect(Path(":memory:"))) as second:
+    with closing(db.migrate_database(Path(":memory:"))) as first, closing(db.migrate_database(Path(":memory:"))) as second:
         db.create_run(first, "603606")
         assert second.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
     assert not (tmp_path / ":memory:").exists()
 
 
 def test_identity_updates_and_material_writes_keep_replay_in_step(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     replay = next(record for record in RECORDS if record["report"]["id"] == 143)["run"]
     normal = RECORDS[0]["run"]
@@ -149,7 +234,7 @@ def test_identity_updates_and_material_writes_keep_replay_in_step(tmp_path):
 
 @pytest.mark.parametrize("report_id", [5, 37, 143])
 def test_save_report_writes_coverage_with_the_backfill_expression(tmp_path, report_id):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     report = next(record["report"] for record in RECORDS if record["report"]["id"] == report_id)
     changes = conn.total_changes
     run = db.create_run(conn, report["code"])
@@ -162,7 +247,7 @@ def test_save_report_writes_coverage_with_the_backfill_expression(tmp_path, repo
 
 
 def test_save_report_rolls_back_insert_if_coverage_update_fails(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     report = RECORDS[0]["report"]
     run = db.create_run(conn, report["code"])
     conn.execute("CREATE TRIGGER fail_coverage BEFORE UPDATE OF coverage ON reports"
@@ -174,16 +259,24 @@ def test_save_report_rolls_back_insert_if_coverage_update_fails(tmp_path):
     conn.close()
 
 
-def test_future_additive_version_remains_usable(tmp_path):
+def test_future_schema_is_preserved_by_migration_and_rejected_at_startup(tmp_path, capsys):
     path = tmp_path / "app.db"
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     future = len(db.MIGRATIONS) + 1
     conn.execute(f"PRAGMA user_version = {future}")
     conn.close()
-    conn = db.connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == future
-    assert conn.total_changes == 0
-    conn.close()
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match=f"数据库 schema 版本为 {future}，高于当前支持版本 {len(db.MIGRATIONS)}"):
+        db.migrate_database(path)
+    assert path.read_bytes() == before
+    with pytest.raises(RuntimeError, match=f"数据库 schema 版本为 {future}，需要 {len(db.MIGRATIONS)}"):
+        db.open(path)
+    with pytest.raises(SystemExit) as error:
+        db.main(["migrate", "--database", str(path)])
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert f"数据库 schema 版本为 {future}" in output.err
 
 
 def test_scan_request_migration_preserves_v20_data_and_is_reentrant(tmp_path, monkeypatch):
@@ -191,13 +284,13 @@ def test_scan_request_migration_preserves_v20_data_and_is_reentrant(tmp_path, mo
     migrations = db.MIGRATIONS
     with monkeypatch.context() as old:
         old.setattr(db, 'MIGRATIONS', migrations[:20])
-        conn = db.connect(path)
+        conn = db.migrate_database(path)
         load(conn)
         conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,'{}')", (db.now(),))
         before = list(conn.iterdump())
         conn.close()
     monkeypatch.setattr(db, 'MIGRATIONS', migrations[:21])
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     after = list(conn.iterdump())
     # The additive table/index must not rewrite any captured research or scan row.
     assert all(line in after for line in before)
@@ -206,7 +299,7 @@ def test_scan_request_migration_preserves_v20_data_and_is_reentrant(tmp_path, mo
     with pytest.raises(sqlite3.IntegrityError, match='FOREIGN KEY'):
         conn.execute('INSERT INTO scan_requests VALUES (?,?,?,?)', ('key:'+'a'*64, 'structural', 999, db.now()))
     conn.close()
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     assert list(conn.iterdump()) == after and conn.total_changes == 0
     conn.close()
 
@@ -215,21 +308,21 @@ def test_scan_request_migration_failure_preserves_version_and_no_partial_table(t
     path = tmp_path / 'app.db'
     with monkeypatch.context() as old:
         old.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:20])
-        conn = db.connect(path)
+        conn = db.migrate_database(path)
         load(conn)
         # Structural naming collision makes the index statement fail after CREATE TABLE.
         conn.execute('CREATE TABLE scan_requests_by_scan(unused TEXT)')
         before = list(conn.iterdump())
         conn.close()
     with pytest.raises(sqlite3.OperationalError, match='already a table'):
-        db.connect(path)
+        db.migrate_database(path)
     with sqlite3.connect(path) as conn:
         assert conn.execute('PRAGMA user_version').fetchone()[0] == 20
         assert list(conn.iterdump()) == before
 
 
 def test_legacy_sql_inserts_and_updates_maintain_derived_columns(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     assert_derived(conn)
     report = RECORDS[0]["report"]
@@ -253,14 +346,14 @@ def test_disclosure_checks_migrations_preserve_evidence_and_rollback_compatibili
     path = tmp_path / 'v22.db'
     with monkeypatch.context() as old:
         old.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:22])
-        conn = db.connect(path)
+        conn = db.migrate_database(path)
         load(conn)
         before = list(conn.iterdump())
         assert conn.execute('PRAGMA user_version').fetchone()[0] == 22
         conn.close()
     with monkeypatch.context() as v23:
         v23.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:23])
-        conn = db.connect(path)
+        conn = db.migrate_database(path)
     assert conn.execute('PRAGMA user_version').fetchone()[0] == 23
     assert all(line in list(conn.iterdump()) for line in before)
     assert conn.execute('PRAGMA foreign_key_list(disclosure_checks)').fetchall() == []
@@ -288,7 +381,7 @@ def test_disclosure_checks_migrations_preserve_evidence_and_rollback_compatibili
     assert list(conn.iterdump()) == after
     legacy = dict(conn.execute('SELECT * FROM disclosure_checks').fetchone())
     conn.close()
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     assert conn.execute('PRAGMA user_version').fetchone()[0] == len(db.MIGRATIONS)
     upgraded = dict(conn.execute('SELECT * FROM disclosure_checks').fetchone())
     assert upgraded == legacy | {'version': 1, 'evidence': None}
@@ -303,7 +396,7 @@ def test_disclosure_checks_migrations_preserve_evidence_and_rollback_compatibili
         db._migrate_v24(conn)
     assert list(conn.iterdump()) == after
     conn.close()
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     assert conn.total_changes == 0 and list(conn.iterdump()) == after
     for statement in ('UPDATE disclosure_checks SET outcome=outcome', 'DELETE FROM disclosure_checks'):
         with pytest.raises(sqlite3.IntegrityError, match='append-only'):
@@ -322,7 +415,7 @@ def v24(tmp_path, monkeypatch):
     path = tmp_path / 'app.db'
     with monkeypatch.context() as old:
         old.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:24])
-        with closing(db.connect(path)) as conn:
+        with closing(db.migrate_database(path)) as conn:
             load(conn)
             token = api_keys.create(conn, 'legacy assistant', role='assistant')
             key_id, token_hash = conn.execute('SELECT id,token_hash FROM api_keys').fetchone()
@@ -347,7 +440,7 @@ def test_grant_migration_preserves_old_columns_audit_and_pending_request(v24, mo
     before = database_rows(path)
     assert before.pop('__user_version__') == 24
     keys = before.pop('api_keys')
-    with closing(db.connect(path)) as conn:
+    with closing(db.migrate_database(path)) as conn:
         after = database_rows(path)
         assert after['__user_version__'] == 25
         assert after['api_keys'] == [(*row, 'pat', None, None) for row in keys]
@@ -372,7 +465,7 @@ def test_grant_migration_preserves_old_columns_audit_and_pending_request(v24, mo
         assert list(conn.iterdump()) == migrated
         assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
         assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
-    with closing(db.connect(path)) as reopened:
+    with closing(db.migrate_database(path)) as reopened:
         assert list(reopened.iterdump()) == migrated and reopened.total_changes == 0
 
 
@@ -389,7 +482,7 @@ def test_grant_copy_hash_mismatch_rolls_back_the_entire_migration(v24, monkeypat
 
     monkeypatch.setattr(api_keys, '_column_hashes', corrupt_copy)
     with pytest.raises(ValueError, match='旧列哈希不一致'):
-        db.connect(path)
+        db.migrate_database(path)
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute('PRAGMA user_version').fetchone()[0] == 24
         assert list(conn.iterdump()) == before
@@ -401,12 +494,12 @@ def test_scheduled_runs_migration_preserves_v25_and_is_reentrant(v24, monkeypatc
     path, _, key_id, _, scan_id = v24
     with monkeypatch.context() as old:
         old.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:25])
-        with closing(db.connect(path)) as conn:
+        with closing(db.migrate_database(path)) as conn:
             before = list(conn.iterdump())
             assert conn.execute('PRAGMA user_version').fetchone()[0] == 25
 
     monkeypatch.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:26])
-    with closing(db.connect(path)) as conn:
+    with closing(db.migrate_database(path)) as conn:
         assert conn.execute('PRAGMA user_version').fetchone()[0] == 26
         assert [line for line in conn.iterdump() if 'scheduled_runs' not in line] == before
         columns = [r['name'] for r in conn.execute('PRAGMA table_xinfo(scheduled_runs)')]
@@ -432,7 +525,7 @@ def test_scheduled_runs_migration_preserves_v25_and_is_reentrant(v24, monkeypatc
         assert list(conn.iterdump()) == after
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()
         assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
-    with closing(db.connect(path)) as reopened:
+    with closing(db.migrate_database(path)) as reopened:
         assert list(reopened.iterdump()) == after and reopened.total_changes == 0
 
 
@@ -440,12 +533,12 @@ def test_scheduled_runs_partial_migration_rolls_back(tmp_path, monkeypatch):
     path = tmp_path / 'app.db'
     with monkeypatch.context() as old:
         old.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:25])
-        with closing(db.connect(path)) as conn:
+        with closing(db.migrate_database(path)) as conn:
             # Make CREATE INDEX fail after the table has been created.
             conn.execute('CREATE TABLE scheduled_runs_acked(unused INTEGER)')
             before = list(conn.iterdump())
     with pytest.raises(sqlite3.OperationalError, match='already a table'):
-        db.connect(path)
+        db.migrate_database(path)
     with closing(sqlite3.connect(path)) as conn:
         assert list(conn.iterdump()) == before
         assert conn.execute('PRAGMA user_version').fetchone()[0] == 25
@@ -464,7 +557,7 @@ def test_two_connections_migrate_empty_database_to_v26_once(tmp_path, monkeypatc
 
     def connect():
         start.wait()
-        with closing(db.connect(path)) as conn:
+        with closing(db.migrate_database(path)) as conn:
             assert conn.execute('PRAGMA user_version').fetchone()[0] == 26
             assert not conn.execute('SELECT * FROM scheduled_runs').fetchall()
 
@@ -486,7 +579,7 @@ def test_wal_startup_retries_a_concurrent_lock_upgrade(tmp_path, monkeypatch):
             other.commit()
 
         monkeypatch.setattr(db, 'sleep', finish_writer)
-        with closing(db.connect(path)) as conn:
+        with closing(db.migrate_database(path)) as conn:
             assert not other.in_transaction
             assert conn.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
             assert conn.execute('PRAGMA synchronous').fetchone()[0] == 2
@@ -496,13 +589,13 @@ def test_capital_recommendations_migration_preserves_v26_and_is_reentrant(v24, m
     path, _, key_id, _, scan_id = v24
     with monkeypatch.context() as old:
         old.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:26])
-        with closing(db.connect(path)) as conn:
+        with closing(db.migrate_database(path)) as conn:
             conn.execute("""INSERT INTO scheduled_runs(principal_key_id,job,slot,scan_id,status,created_at)
                             VALUES (?,'advisor_scan','2026-11-27',?,'running',?)""", (key_id, scan_id, db.now()))
             assert conn.execute('PRAGMA user_version').fetchone()[0] == 26
             before = list(conn.iterdump())
     monkeypatch.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:27])
-    with closing(db.connect(path)) as conn:
+    with closing(db.migrate_database(path)) as conn:
         assert conn.execute('PRAGMA user_version').fetchone()[0] == 27
         after = list(conn.iterdump())
         assert [line for line in after if 'capital_recommendations' not in line] == before

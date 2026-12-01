@@ -18,7 +18,7 @@ NOW=datetime.fromisoformat('2026-11-11T12:00:00+08:00')
 @pytest.fixture
 def book(tmp_path):
     path=tmp_path/'app.db'
-    conn=db.connect(path)
+    conn=db.migrate_database(path)
     principal=api_keys.authenticate(conn,api_keys.create(conn,'structural-owner',role='owner'))
     yield path,conn,principal
     conn.close()

@@ -1,85 +1,39 @@
+x-service: &service
+  image: a-share-research-web
+  restart: unless-stopped
+  env_file: .env
+  environment:
+    DATA_DIR: /data
+    METHOD_CARDS_DIR: /method-cards
+  labels:
+    com.centurylinklabs.watchtower.enable: "false"
+
 services:
-  # 前端服务：FastAPI + Jinja 服务端 HTML、OAuth 认证、查询与任务提交
   web:
-    image: a-share-research-web
-    build:
-      context: .
-      target: web
+    <<: *service
+    build: .
     container_name: a-share-research-web
-    restart: unless-stopped
-    labels:
-      com.centurylinklabs.watchtower.enable: "false"  # locally built image; no registry to pull from
-    env_file: .env.web  # Web login and optional grant for internal tools calls
-    environment:
-      DATA_DIR: /data
-      METHOD_CARDS_DIR: /method-cards
+    stop_grace_period: 65s
     volumes:
       - ${DATA_DIR:-/home/lin/a-share-research-data}:/data
-    networks:
-      - nginx-network
-    ports: ["127.0.0.1:8620:8620"]
+    networks: [nginx-network]
+    ports: ["127.0.0.1:8620:8620", "127.0.0.1:8621:8620"]
 
-  # 慢槽：深研、披露扫描、候选初筛和一致预期补采
   worker:
-    image: a-share-research-worker
-    build:
-      context: .
-      target: worker
+    <<: *service
     container_name: a-share-research-worker
     command: ["python", "-m", "a_share_research.worker", "--lane", "slow"]
-    restart: unless-stopped
     cpus: 0.5
-    labels:
-      com.centurylinklabs.watchtower.enable: "false"  # locally built image; no registry to pull from
-    env_file: .env  # Market credentials and pi runtime configuration
-    environment:
-      DATA_DIR: /data
-      METHOD_CARDS_DIR: /method-cards
-    volumes:
+    volumes: &worker-volumes
       - ${DATA_DIR:-/home/lin/a-share-research-data}:/data
       - /home/lin/.pi:/home/lin/.pi
 
-  # 快槽：资金决定、记分和价格参考
   worker-fast:
-    image: a-share-research-worker
+    <<: *service
     container_name: a-share-research-worker-fast
     command: ["python", "-m", "a_share_research.worker", "--lane", "fast"]
-    restart: unless-stopped
     cpus: 0.3
-    labels:
-      com.centurylinklabs.watchtower.enable: "false"
-    env_file: .env
-    environment:
-      DATA_DIR: /data
-      METHOD_CARDS_DIR: /method-cards
-    volumes:
-      - ${DATA_DIR:-/home/lin/a-share-research-data}:/data
-      - /home/lin/.pi:/home/lin/.pi
-
-  # Deploy includes tools when its container is present.
-  tools:
-    profiles: ["tools"]
-    image: a-share-research-worker
-    container_name: a-share-research-tools
-    command: ["python", "-m", "a_share_research.tools.server", "--host", "0.0.0.0"]
-    restart: unless-stopped
-    cpus: 0.4
-    labels:
-      com.centurylinklabs.watchtower.enable: "false"
-    env_file:
-      - path: .env.tools
-        required: false
-    environment:
-      DATA_DIR: /data
-      METHOD_CARDS_DIR: /method-cards
-      ASHARE_PUBLIC_MCP_URL: ${ASHARE_PUBLIC_MCP_URL:-}
-    volumes:
-      - ${DATA_DIR:-/home/lin/a-share-research-data}:/data
-    networks:
-      - nginx-network
-    tmpfs:
-      - /run/ashare-tools:uid=1000,gid=1000,mode=0700
-    ports: ["127.0.0.1:8621:8621"]
+    volumes: *worker-volumes
 
 networks:
   nginx-network:

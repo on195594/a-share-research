@@ -22,7 +22,7 @@ def insert(conn, row, *, run_id, report_id, kind="research", request=None):
 @pytest.fixture
 def stored(tmp_path):
     path = tmp_path / "app.db"
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     insert(conn, CAPTURED[0], run_id=CAPTURED[0]["run_id"], report_id=CAPTURED[0]["id"])
     yield conn, path
     conn.close()
@@ -171,7 +171,7 @@ def test_plain_research_shaped_run_is_scored_only_when_formal(tmp_path, kind, co
     row = REAL[0]
     body = row["body"] | {"prior": {"report_id": 1, "period": "2026-06-30"}, "prior_status": {"risks": [], "checkpoints": []},
                           "table": FORECAST["body"]["table"], "checkpoints": FORECAST["body"]["checkpoints"]}
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     insert(conn, {**row, "body": body, "passed": 1, "request": {"question": "现金流", "feedback": None}},
            run_id=700, report_id=700, kind=kind)
     conn.commit()

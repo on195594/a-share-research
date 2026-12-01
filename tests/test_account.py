@@ -26,7 +26,7 @@ def target_digest(conn):
 
 @pytest.fixture
 def conn(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     yield conn
     conn.close()
 

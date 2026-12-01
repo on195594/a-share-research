@@ -70,7 +70,7 @@ def test_current_account_rejects_revoked_key(bound_book):
 
 def test_verified_empty_mirror_is_distinct_from_missing_source(tmp_path):
     path = tmp_path / 'app.db'
-    with db.connect(path) as conn:
+    with db.migrate_database(path) as conn:
         principal = api_keys.authenticate(conn, api_keys.create(conn, 'empty'))
         conn.execute('INSERT INTO account_source VALUES(1,?,?,?,?)',
                      ('mirror', mirror.digest(mirror._read(conn, tmp_path)), db.now(), '{}'))

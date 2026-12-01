@@ -65,7 +65,7 @@ def client_grant(conn: sqlite3.Connection, client_id: str) -> int | None:
 def mcp_grants(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return conn.execute(f"""
         SELECT id,kind,client,name,created_at FROM api_keys WHERE role='assistant' AND revoked_at IS NULL
-        AND (kind='pat' OR id IN (SELECT id FROM ({_ACTIVE_GRANTS}))) ORDER BY id DESC""").fetchall()
+        AND (token_hash IS NOT NULL OR id IN (SELECT id FROM ({_ACTIVE_GRANTS}))) ORDER BY id DESC""").fetchall()
 
 
 def create_grant(conn: sqlite3.Connection, client_id: str) -> int:

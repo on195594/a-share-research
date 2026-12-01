@@ -12,7 +12,7 @@ from support.continuation import load
 
 def test_idle_guard_on_captured_records(tmp_path):
     database = tmp_path / "app.db"
-    conn = db.connect(database)
+    conn = db.migrate_database(database)
     try:
         load(conn)
         deploy.idle(database)
@@ -77,7 +77,7 @@ def test_prune_images_never_selects_an_unreleased_build_or_a_dangling_layer():
 def test_closed_batch_is_idle_even_with_old_step(tmp_path):
     captured = json.loads((Path(__file__).parent / 'data/hypotheses_v3.json').read_text())['batch']
     database = tmp_path / 'closed.db'
-    conn = db.connect(database)
+    conn = db.migrate_database(database)
     try:
         # Lifecycle-only variant of a captured batch; closed never resumes its saved step.
         conn.execute('INSERT INTO batches(status,created_at,rule,entry,marks,step) VALUES (?,?,?,?,?,?)',
@@ -97,7 +97,7 @@ def test_closed_batch_is_idle_even_with_old_step(tmp_path):
                                           ('frozen', None)])
 def test_batch_blocks_release_from_acceptance_until_entry(tmp_path, status, step):
     database = tmp_path / 'app.db'
-    conn = db.connect(database)
+    conn = db.migrate_database(database)
     try:
         ident = service.create_batch(conn, 'monthly:release-guard')
         conn.execute('UPDATE batches SET status=?, step=? WHERE id=?', (status, step, ident))
@@ -105,3 +105,26 @@ def test_batch_blocks_release_from_acceptance_until_entry(tmp_path, status, step
             deploy.idle(database)
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize('port', [8620, 8621])
+def test_ready_retries_until_the_endpoint_confirms_its_current_schema(monkeypatch, port):
+    import io
+    from urllib.error import HTTPError
+
+    ready = dict(status='ready', schema_version=len(db.MIGRATIONS), database_ready=True)
+    replies = iter([HTTPError('', 503, 'starting', {}, None), ready | {'status': 'not-ready'},
+                    ready | {'schema_version': len(db.MIGRATIONS) - 1}, ready | {'database_ready': False}, ready])
+
+    class Opener:
+        def open(self, url, timeout):
+            assert url == f'http://127.0.0.1:{port}/ready'
+            reply = next(replies)
+            if isinstance(reply, HTTPError):
+                raise reply
+            return io.BytesIO(json.dumps(reply).encode())
+
+    monkeypatch.setattr(deploy, 'build_opener', lambda *_: Opener())
+    monkeypatch.setattr(deploy.time, 'sleep', lambda _: None)
+    assert deploy.wait_ready(port) == ready
+    assert list(replies) == []

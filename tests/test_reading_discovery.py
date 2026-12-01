@@ -10,7 +10,7 @@ from support.continuation import load
 
 @pytest.fixture
 def conn(tmp_path):
-    connection = db.connect(tmp_path / 'reading.db')
+    connection = db.migrate_database(tmp_path / 'reading.db')
     load(connection)
     yield connection
     connection.close()

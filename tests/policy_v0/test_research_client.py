@@ -18,7 +18,7 @@ from support.delivery import SUCCESS, saved
 @pytest.fixture
 def research(isolated_cache_database):
     """The isolated database holding one real captured report that passed review and one that failed."""
-    conn = app_db.connect(isolated_cache_database)
+    conn = app_db.migrate_database(isolated_cache_database)
     run, report = saved(conn)
     saved(conn, passed=False)
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -106,10 +106,10 @@ def test_ledger_holding_card_is_only_visible_to_monitor(book, web, bind_account,
     assert public == {"version": service.VERSION, "cards": [], "missing": []}
 
 
-def test_missing_database_is_reported_and_not_created(isolated_cache_database, capsys):
+def test_missing_database_is_reported_and_not_created(uninitialized_cache_database, capsys):
     assert cache.main(["research", "reports", "600519"]) == 1
     assert "研究库不存在" in capsys.readouterr().err
-    assert not isolated_cache_database.exists()
+    assert not uninitialized_cache_database.exists()
 
 
 @pytest.mark.parametrize("args, message", [

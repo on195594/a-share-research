@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from a_share_research import db as app_db
 from a_share_research.policy.v0 import paths
 
 
@@ -22,4 +23,12 @@ def isolated_cache_database(tmp_path, monkeypatch):
     database = tmp_path / "cache.db"
     monkeypatch.setenv("POLICY_V0_DB", str(database))
     assert paths.cache_db_path() == database
+    app_db.migrate_database(database).close()
     yield database
+
+
+@pytest.fixture
+def uninitialized_cache_database(tmp_path, monkeypatch):
+    database = tmp_path / "uninitialized" / "cache.db"
+    monkeypatch.setenv("POLICY_V0_DB", str(database))
+    return database

@@ -110,7 +110,7 @@ def insert_company(conn, table, code):
     ('disclosure_checks', '603606', '603606'),
 ])
 def test_storage_uses_canonical_company_key(tmp_path, table, code, key):
-    conn = db.connect(tmp_path / 'app.db')
+    conn = db.migrate_database(tmp_path / 'app.db')
     insert_company(conn, table, code)
     assert conn.execute(f'SELECT company_key FROM {table} WHERE code=?', (code,)).fetchone()[0] == key
     for invalid in (' ' + code, '603606.SS'):
@@ -136,7 +136,7 @@ def test_storage_uses_canonical_company_key(tmp_path, table, code, key):
     (None, "603606", None),
 ])
 def test_batch_id_only_accepts_the_exact_request_shape(tmp_path, request_id, code, expected):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     run = db.create_run(conn, code, request_id)
     assert conn.execute("SELECT batch_id FROM runs WHERE id = ?", (run,)).fetchone()[0] == expected
 
@@ -149,7 +149,7 @@ def test_migration_keeps_rows_triggers_and_sequence_and_reruns_as_a_noop(tmp_pat
     triggers = {row[0] for row in old.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
     old.close()
 
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     assert conn.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
     assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
@@ -166,7 +166,7 @@ def test_migration_keeps_rows_triggers_and_sequence_and_reruns_as_a_noop(tmp_pat
     final = schema(conn)
     conn.execute("PRAGMA user_version = 8")
     conn.close()
-    again = db.connect(path)
+    again = db.migrate_database(path)
     assert schema(again) == final and again.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
 
 
@@ -184,7 +184,7 @@ def test_failure_after_a_table_is_dropped_rolls_back_everything(tmp_path, monkey
 
     monkeypatch.setattr(db, "MIGRATIONS", (*db.MIGRATIONS[:8], fail_at_rename))
     with pytest.raises(sqlite3.DatabaseError):
-        db.connect(path)
+        db.migrate_database(path)
     check = sqlite3.connect(path)
     assert check.execute("PRAGMA user_version").fetchone()[0] == 8
     assert schema(check) == before and stored(check, "runs") == rows
@@ -197,7 +197,7 @@ def test_two_starts_at_once_migrate_once_and_both_open(tmp_path):
     def start():
         try:
             gate.wait()
-            conn = db.connect(path)
+            conn = db.migrate_database(path)
             assert conn.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
             conn.close()
         except BaseException as exc:  # surfaced by the assertion below
@@ -212,7 +212,7 @@ def test_two_starts_at_once_migrate_once_and_both_open(tmp_path):
 
 
 def test_integrity_reports_relations_and_skips_them_on_a_v8_backup(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     parent_run = db.create_run(conn, "603606.SH")
     db.save_report(conn, parent_run, "603606.SH", "东方电缆", "2026", True, None, {"table": []})
     parent = conn.execute("SELECT id FROM reports").fetchone()[0]
@@ -232,7 +232,7 @@ def test_integrity_reports_relations_and_skips_them_on_a_v8_backup(tmp_path):
 
 
 def test_scan_api_rows_keep_their_published_fields(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     conn.execute("INSERT INTO subscriptions(code, origin, added_at) VALUES ('603606', 'external', 'x')")
     scan = scans.submit(conn)
     conn.execute("INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at, action)"
@@ -243,7 +243,7 @@ def test_scan_api_rows_keep_their_published_fields(tmp_path):
 
 @pytest.fixture
 def conn(tmp_path):
-    connection = db.connect(tmp_path / 'foundation.db')
+    connection = db.migrate_database(tmp_path / 'foundation.db')
     load(connection)
     yield connection
     connection.close()

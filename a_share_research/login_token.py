@@ -36,7 +36,7 @@ def main() -> None:
     if args.storage_state and (origin.scheme not in ("http", "https") or not origin.hostname
                                or origin.username or origin.password):
         parser.error("--storage-state requires a valid PUBLIC_BASE_URL")
-    conn = db.connect()
+    conn = db.open()
     try:
         if args.storage_state:
             # Exclusive creation keeps an existing credential file intact.

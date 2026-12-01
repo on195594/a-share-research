@@ -36,7 +36,7 @@ def test_capture_receipt_binds_identity_source_inputs_and_is_idempotent(policy_s
     assert context['capture_finished_at']>=context['capture_started_at']
     assert run(setup)==result
     assert len(captured)==1
-    registry.activate(conn,principals['owner'],manifest['identity'],expected_id=activation['id'],
+    registry.activate(conn,manifest['identity'],expected_id=activation['id'],
                       request_id='next-after-receipt',reason='receipt lookup must precede pointer check')
     assert run(setup)==result and len(captured)==1
     with pytest.raises(registry.PolicyError) as changed: run(setup, 'no-original-receipt')
@@ -96,7 +96,7 @@ def test_changes_during_capture_reject_without_receipt(policy_setup,monkeypatch,
         other=sqlite3.connect(path,isolation_level=None)
         try:
             if change in ('policy', 'both'):
-                registry.activate(other,principals['owner'],manifest['identity'],expected_id=activation['id'],
+                registry.activate(other,manifest['identity'],expected_id=activation['id'],
                                   request_id='during-capture',reason='concurrent owner choice')
             if change in ('mirror', 'both'):
                 other.execute("UPDATE account_source SET updated_at='changed-during-capture'")
@@ -186,7 +186,7 @@ def test_v20_additive_columns_preserve_prior_replay_and_rerun(policy_setup):
 
 @pytest.mark.parametrize('source',[None,{'mode':'ledger','watermark':{'account_id':'structural-transport-only'}}])
 def test_fixed_child_transport_drops_inherited_credentials_and_config(tmp_path,monkeypatch,source):
-    for key in ('ASHARE_OWNER_TOKEN','OPENAI_API_KEY','TUSHARE_TOKEN','POLICY_V0_ACCOUNT_SHADOW','A_STOCK_CONFIG_FILE'):
+    for key in ('SESSION_SECRET','OPENAI_API_KEY','TUSHARE_TOKEN','POLICY_V0_ACCOUNT_SHADOW','A_STOCK_CONFIG_FILE'):
         monkeypatch.setenv(key,'must-not-propagate')
     database=tmp_path/'app.db'
     parameters=risk_budget.policy()
@@ -211,7 +211,7 @@ def test_fixed_child_transport_drops_inherited_credentials_and_config(tmp_path,m
     assert env['POLICY_V0_DB']==str(database.resolve())
     assert env['HOME']==str(database.resolve().parent)
     assert env['TUSHARE_TOKEN']=='must-not-propagate'
-    assert 'ASHARE_OWNER_TOKEN' not in env and 'OPENAI_API_KEY' not in env
+    assert 'SESSION_SECRET' not in env and 'OPENAI_API_KEY' not in env
     assert seen['kwargs']['start_new_session'] is True
     assert not Path(env['A_STOCK_CONFIG_FILE']).exists()
 
@@ -264,7 +264,7 @@ def test_real_capture_process_with_explicit_empty_account_needs_no_market_reques
     # Structural transport proof only: zero securities means the shipping quote
     # function returns before any network access. It is not financial evidence.
     path=tmp_path/'app.db'
-    conn=db.connect(path)
+    conn=db.migrate_database(path)
     conn.close()
     before=path.read_bytes()
     bundle=monitor.capture(path,risk_budget.policy())
@@ -278,7 +278,7 @@ def test_changed_machine_code_survives_tools_mapping_but_no_other_conflict(polic
     setup = policy_setup
     from a_share_research.tools.registry import Context, ToolError, invoke
     path, conn, principals, manifest, activation, _, _ = setup
-    registry.activate(conn, principals['owner'], manifest['identity'], expected_id=activation['id'],
+    registry.activate(conn, manifest['identity'], expected_id=activation['id'],
                       request_id='new-pointer', reason='test exact machine rejection')
     ctx = Context(conn, path, principals['assistant'])
     with pytest.raises(ToolError) as caught:

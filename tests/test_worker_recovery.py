@@ -21,7 +21,7 @@ from support.scans import CapturedSources
 
 @pytest.fixture
 def conn():
-    with closing(db.connect()) as connection:
+    with closing(db.migrate_database()) as connection:
         yield connection
 
 
@@ -232,7 +232,7 @@ def test_concurrent_claims_are_unique_and_kind_specific(conn):
     start = Barrier(4)
 
     def claim(kind):
-        with closing(db.connect()) as other:
+        with closing(db.migrate_database()) as other:
             start.wait(timeout=10)
             claimed = worker.claim_run(other, kind)
             return tuple(claimed) if claimed else None

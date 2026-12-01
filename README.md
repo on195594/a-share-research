@@ -10,28 +10,27 @@
 | `a_share_research/core/`、`account/`、`policy/`、`tools/` | 依赖方向 `policy → account → core`：数据提供方与确定性计算、账户账本与对账、版本化政策、受控工具与远程 MCP。见 [Provider 手册](a_share_research/core/PROVIDERS.md)和[工具手册](a_share_research/tools/README.md)。 |
 | `agent-runner/` | worker 的 Node 24 TypeScript 子进程，通过宿主 pi 执行研究、复核、修补及资金决定。 |
 | `skill/`、`scripts/` | 统一外部 Agent Skill（`skill/a-share/SKILL.md`）、本机标准库 MCP 客户端（`scripts/ashare.py`）与同材料稳定性脚本（`scripts/stability.py`）。 |
-| `compose.yaml`、`ops/` | Web、worker、tools 容器部署，以及[宿主客户端](ops/clients/README.md)和 [Hermes 调度](ops/hermes/README.md)。 |
+| `compose.yaml`、`ops/` | `web`、`worker`、`worker-fast` 三服务的单镜像部署，以及[宿主客户端](ops/clients/README.md)和 [Hermes 调度](ops/hermes/README.md)。 |
 | `docs/`、`tests/` | [研究规范](docs/research.md)、[初筛实验](docs/screening-experiment.md)、[判断验证](docs/judgment-validation.md)与[实施计划](docs/implementation-plan.md)；回归用例、真实样本与公共支撑（见[测试说明](tests/README.md)）。 |
 
 ## 运行
 
-准备 Python ≥3.13、uv、Node.js 24、本机 pi、`pdftotext` 和 `poppler-data`。从仓库根目录执行 `uv sync`。按 `.env.example` 创建权限为 0600 的 `.env`，供 worker 读取行情凭据、pi 目录和可选的模型提供方扩展。数据默认写入 `./data`，也可用 `DATA_DIR` 指定目录。
+准备 Python ≥3.13、uv、Node.js 24、本机 pi、`pdftotext` 和 `poppler-data`，从仓库根目录执行 `uv sync`。按 [.env.example](.env.example) 准备一份权限为 0600 的 `.env`，供 Web 和两个 worker 共用。填写行情凭据、pi 配置、`PUBLIC_BASE_URL`、至少 32 字符的 `SESSION_SECRET` 和 GitHub 登录配置（`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`GITHUB_USER_ID`）。本机开发可设 `PUBLIC_BASE_URL=http://127.0.0.1:8610` 和 `DEV_LOGIN=1`，用回环地址登录。`DATA_DIR` 默认为 `./data`，开发和验收使用独立数据目录。
 
-网页使用独立的 `.env.web`，本机开发可用 `.env.web.dev`。设置 `PUBLIC_BASE_URL`、至少 32 字符的 `SESSION_SECRET` 以及 `GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`GITHUB_USER_ID`。仅在本机回环地址开发时可用 `DEV_LOGIN=1` 代替 GitHub 登录。tools 服务使用独立的 `.env.tools`（模板见 `.env.tools.example`）。
+空库、旧库或从备份恢复的副本先显式迁移，再分别在三个终端运行 Web、慢槽和快槽。Web 在同一端口提供页面、OAuth 和 `/mcp`。
 
 ```bash
-uv run --env-file .env.web.dev uvicorn a_share_research.web:app --port 8610
+uv run --env-file .env python -m a_share_research.db migrate
+uv run --env-file .env uvicorn a_share_research.web:app --port 8610
 uv run --env-file .env python -m a_share_research.worker --lane slow
 uv run --env-file .env python -m a_share_research.worker --lane fast
 ```
 
-分别在三个终端运行 Web、慢槽和快槽，共用同一数据目录。也可直接在命令行发起研究。
+也可直接在同一数据目录发起研究。
 
 ```bash
 uv run --env-file .env python -m a_share_research.research 600519 --question '最新财报改变了什么？'
 ```
-
-Web 的账户表单与账户收益页另需 `ASHARE_TOOLS_URL`（例如 `http://a-share-research-tools:8621`）和 `ASHARE_TOOLS_TOKEN`（专属 PAT，名为 `web-owner-proxy`），两者均放在网页环境文件中。Web 按 `PUBLIC_BASE_URL` 的 Host 请求 tools 的 `/mcp`。本地启动 tools 的命令见[工具手册](a_share_research/tools/README.md)。
 
 模型配置档随代码发布。`roles` 指定作者与复核员的提供方、模型、思考强度与输出 token 上限，`role_for` 分配研究阶段与资金决定的角色，`limits` 与 `rationale` 记录运行上限及依据。[模型配置档](a_share_research/model_profile.json)
 
@@ -45,15 +44,15 @@ uv run --env-file .env node agent-runner/main.ts --check --profile a_share_resea
 
 ### 浏览器验收会话
 
-浏览器验收可在能读取实例数据目录的宿主签发短期会话，直接把生成的文件传给 Playwright 的 `storageState`。本机开发使用开发数据库与 `.env.web.dev`。
+开发验收使用本机实例的 `.env`、`PUBLIC_BASE_URL` 和开发数据副本。需要直接进入登录后的页面时，在同一数据目录签发短期会话，将输出文件传给 Playwright 的 `storageState`。
 
 ```bash
 release_browser_dir=$(mktemp -d /tmp/a-share-browser.XXXXXX)
-DATA_DIR=/home/lin/a-share-research-data uv run --env-file .env.web python -m a_share_research.login_token \
+uv run --env-file .env python -m a_share_research.login_token \
   --minutes 15 --storage-state "$release_browser_dir/state.json"
 ```
 
-`--storage-state` 独占创建 0600 文件。验收后在页面退出，再删除本次临时文件。
+`--storage-state` 独占创建 0600 文件。用桌面和手机尺寸核对登录、首屏和报告阅读，再用开发副本中已绑定的账本核对凭证上传、入账回执与 `/account/nav`。验收后在页面退出并删除本次临时会话文件。
 
 ## 投资政策
 
@@ -73,6 +72,12 @@ DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys list
 DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys revoke 授权编号
 ```
 
+网页账户操作用 `web-owner-proxy` 记录 `key_id`，以账本绑定及该主体的启用状态控制访问。首次为开发账本启用或应急恢复时运行 `enable`，停用时运行 `disable`（也可用 `revoke 授权编号` 撤销指定 grant）。`strip-token` 用于升级，清除旧 Bearer 摘要，保留当前启停状态。`enable` 复用原审计主体或在缺失时创建。按需要选择一项操作，例如启用开发账本的网页账户操作。
+
+```bash
+uv run --env-file .env python -m a_share_research.api_keys web-proxy enable
+```
+
 `ashare` 读取私有配置 `~/.config/ashare/client.json`（可用 `--config` 指定），先发现工具与参数再调用；安装与退出码见[客户端手册](ops/clients/README.md#cli-与本机-cron)，业务参数见[工具手册](a_share_research/tools/README.md)。
 
 ```bash
@@ -87,6 +92,7 @@ ashare call research_card --json '{"code":"600519"}'
 `--replay` 按原任务编号复用已保存且哈希匹配的材料，重新成文、核验与复核，生成独立任务。以下命令分别建立评估集基线并重放指定任务。
 
 ```bash
+DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.db migrate
 DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.research
 DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.research --replay 1
 ```
@@ -103,9 +109,10 @@ docker exec a-share-research-worker python -m a_share_research.integrity
 uv run python -m a_share_research.backup create /absolute/data/app.db /absolute/private/new-backup
 uv run python -m a_share_research.backup verify /absolute/private/new-backup
 uv run python -m a_share_research.backup restore /absolute/private/new-backup /absolute/private/new-recovery
+uv run python -m a_share_research.db migrate --database /absolute/private/new-recovery/app.db
 ```
 
-备份默认读取数据库同目录的 `pdf/`、`account-evidence/`，也可用 `--pdf-directory`、`--evidence-directory` 指定原件。备份与恢复均使用尚不存在的目标目录。恢复生成独立副本；切换数据前须核对序列高水位、引用和备份后的写入。[数据层治理](ARCHITECTURE.md#数据层与迁移治理)
+备份默认读取数据库同目录的 `pdf/`、`account-evidence/`，也可用 `--pdf-directory`、`--evidence-directory` 指定原件。备份与恢复均使用尚不存在的目标目录。备份快照使用 DELETE 日志模式。恢复到独立目录后，用将要启动的版本执行上面的 `migrate`，将副本切回 WAL 并迁移至所需版本。同版本恢复也须切回 WAL。切换数据前核对序列高水位、引用和备份后的写入。[数据层治理](ARCHITECTURE.md#数据层与迁移治理)
 
 ## 候选初筛
 
@@ -144,44 +151,47 @@ DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --
 
 ## 部署
 
-Web、worker 与 tools 共用 `DATA_DIR`（默认 `/home/lin/a-share-research-data`），均从镜像内的 `/method-cards` 读取构建提交的 `method-cards/`，不读取宿主工作树。生产基线和可用回退范围见[当前部署](docs/implementation-plan.md#当前部署)。
+三个 Compose 服务使用同一镜像 `a-share-research-web:<commit>`、`.env` 和 `DATA_DIR`（默认 `/home/lin/a-share-research-data`）。镜像内的 `/method-cards` 来自构建提交。生产基线见[当前部署](docs/implementation-plan.md#当前部署)。
 
-- Web 监听宿主 `127.0.0.1:8620`，从 `.env.web` 读取配置。
-- 慢槽容器 `a-share-research-worker` 与快槽容器 `a-share-research-worker-fast` 共用 worker 镜像，从 `.env` 读取配置并挂载 `~/.pi`。留空 `PI_RUNTIME` 时使用 pi 托管安装的 `current-version`。
-- tools 复用 worker 镜像，使用 Compose 的 `tools` profile，宿主映射 `127.0.0.1:8621`。行情凭据来自独立的 `.env.tools`（0600，模板为 `.env.tools.example`）。发布自动纳入现有 tools 容器。
-- 在根目录 `.env` 或发布命令的环境设置 `ASHARE_PUBLIC_MCP_URL=https://stock.keyi.win/mcp`。tools 用它启用端点并校验 Host、Origin 与 OAuth 资源。Web 的 `PUBLIC_BASE_URL` 须对应同一站点。
-- nginx 经 `nginx-network` 将 `location = /mcp` 转发到 `http://a-share-research-tools:8621`，保留路径、公网 Host（含非默认端口）和 Authorization，请求体上限为 28m。网页、OAuth 端点和发现文档转给 Web。由应用设置响应 CSP，确保 OAuth 同意页的 `form-action` 允许已登记的客户端来源。
+- `web` 在容器内监听 8620，提供网页、OAuth 和 `/mcp`。宿主映射 `127.0.0.1:8620:8620` 与 `127.0.0.1:8621:8620`，两端口的 `/ready` 查同一 Web 进程的数据库就绪状态。使用 8621 的本机 cron 沿用原地址。
+- `worker` 是慢槽（`a-share-research-worker`），`worker-fast` 是快槽（`a-share-research-worker-fast`）。只有两个 worker 挂载宿主 `~/.pi`。Compose 的 `.env` 设置 `PI_AGENT_DIR=/home/lin/.pi/agent` 以使用该目录。`PI_RUNTIME` 可指向固定版本根目录或该版本的 `@earendil-works/pi-coding-agent` 包目录，留空时跟随 `current-version`。切换 pi 前保存可回退的版本路径并确认目录仍在。
+- 设置 `PUBLIC_BASE_URL=https://stock.keyi.win`。Nginx 经 `nginx-network` 将精确 `location = /mcp` 转给 `http://a-share-research-web:8620`，保留路径、公网 Host（含非默认端口）、Authorization 与 `28m` 请求体上限。精确 `location = /account/evidence` 沿用 `location /` 的 `proxy_pass`、`Host`、`Early-Data` 和 `proxy.conf`，该路径的 `client_max_body_size` 设为 `28m`。页面、OAuth 和发现文档均由 Web 提供。
 
 ### 发布与政策激活
 
-按[开发规则](AGENTS.md#验证与交付)完成对应验证，纯文档无须发布。在与 `origin/main` 同步的 `HEAD` 上运行发布工具，使用目标提交号作为镜像标签。在仓库根目录运行固定入口：
+按[开发规则](AGENTS.md#验证与交付)完成验证，纯文档无须发布。首次从 S3 切换前，以私有权限备份原 `.env`、`.env.web`、`.env.tools`、宿主 `stock.conf` 与 `~/.config/a-share-research/owner.json`（保留至跨边界回退不再需要后清理），核对可回退的 pi 版本目录，再将登录、行情和 pi 配置合入 `.env`。在与 `origin/main` 同步的 `HEAD` 上从仓库根目录执行固定入口。配置变更（含首次合并 `.env` 与服务）在最后一条命令追加 `--allow-config`。
 
 ```bash
 set -o pipefail
 release_code=$(git rev-parse --short HEAD)
-git archive "$release_code" | docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) --target web -t "a-share-research-web:$release_code" -
-git archive "$release_code" | docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) --target worker -t "a-share-research-worker:$release_code" -
+git archive "$release_code" | docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t "a-share-research-web:$release_code" -
 uv run python -m a_share_research.deploy "$release_code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$release_code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-已获授权的配置变更追加 `--allow-config`，包括首次新增快槽容器。生产政策门禁要求有可核对的有效激活；只有从未启用政策的纯研究实例可用 `--policy-not-applicable`。
+1. 发布工具先查空闲并冻结政策计划，并用目标镜像和 `.env` 预检必填 Web 配置。仅当旧 `a-share-research-tools` 正在运行时，由发布工具通过该容器的控制接口排空，再执行 `docker stop -t 60 a-share-research-tools`，释放 8621 并保留容器。
+2. 发布工具停下现有 Web 与 worker，复查空闲后备份 SQLite 和原始证据，给旧镜像打 `rollback-<code>` 标签。排空、停服、复查或备份失败时，工具重启原先运行的容器，并恢复此前由它排空的旧 tools。
+3. 工具用目标镜像显式执行 `python -m a_share_research.db migrate`，再幂等执行 `python -m a_share_research.api_keys web-proxy strip-token`，随后启动 `web`、`worker`、`worker-fast`。切换前已撤销的网页主体继续停用。
+4. 工具核对宿主 8620 和 8621 的 `/ready`、两槽运行状态和实际镜像，记录慢槽离线模型预检。模型预检失败时两槽按运行规则降级并定期复探。政策门禁核对当前激活编号、实装身份、参数、有效期及账户范围。两个端口的回执见 `web-ready.json`，模型预检见 `worker-preflight.json`，最终状态及政策差异见 `release-state.json`。全部就绪后轮替备份和镜像，保留最近三份发布备份、相应证据及当前与两级回退镜像，明细见 `manifest.json`。
+5. 首次切换待发布门禁全过，再按上述配置更改宿主 `stock.conf`，运行 `nginx -t`，通过后 reload。确认公网 `/mcp`、登录和 `/account/evidence` 的上传正常后，可以手动运行 `docker rm a-share-research-tools` 并清理残留的 `DATA_DIR/.tools-paused`。发布工具仅提示这项清理。
 
-发布工具核对空闲状态，暂停并排空 tools，停服后备份数据库和原始证据，再切换镜像。工具核对网页、tools 的 `/ready`、两槽容器的运行状态和目标镜像，将慢槽模型离线预检结果保存到 `worker-preflight.json`。模型预检失败时由 worker 定期复探。核对政策身份、激活编号、参数有效期和账户范围后恢复受理，再检查 tools 就绪。过程与差异写入私有证据目录的 `manifest.json`、`release-state.json` 和 `policy-*.json`。
-
-政策身份变化时，工具使用常设 owner 凭据 `~/.config/a-share-research/owner.json`（当前用户持有的 0600 JSON，字段 `owner_token`），按原参数和预期激活编号登记并激活目标身份。凭据缺失或无效时在暂停前拒绝。需要预览时，可用新目录生成只读计划并核对 `policy-plan.json` 中的镜像、前驱、目标身份、参数与差异。
+政策身份变化时，发布工具按常设授权从目标身份、原参数和前驱激活编号生成激活意图，记录主体 `local:deploy`。也可用 `--approval <文件>` 指定当前用户持有的 0600 JSON，四个字段为 `identity`、`expected_id`、`request_id`、`reason`。本机政策操作无须令牌。激活回执丢失时，沿用原 `request_id` 与 `expected_id`。生产政策门禁要求已有可核对的有效激活，仅从未启用政策的纯研究实例可指定 `--policy-not-applicable`。预览目标镜像、前驱、参数与身份差异用以下只读计划，配置变更时同样追加 `--allow-config`。
 
 ```bash
 uv run python -m a_share_research.deploy "$release_code" "<新的私有计划目录>" --plan-policy
 ```
 
-显式批准文件通过 `--approval "<0600 文件>"` 指定，字段为 `identity`、`expected_id`、`request_id`、`reason`、`owner_token`。激活回执丢失时沿用原 `request_id` 与 `expected_id`。
-
-完整就绪后，工具保留最近三份发布备份及配套证据包，镜像保留当前与两级回退。发布暂停期间，Hermes 保留待查请求，错过的定时任务不会自动补发。
-
 ### 回退
 
-用上一个提交的镜像重新发布，将其提交号作为发布命令的第一个参数。跨 S3 回退前先停止并移除 `a-share-research-worker-fast`，以前向提交恢复单 Worker（去掉 `--lane` 与 `worker-fast`）的 `compose.yaml` 和 `deploy.py`，并带 `--allow-config` 重新发布。发布带库迁移时，先停服并恢复发布前备份，再重新发布，补回备份之后的新增写入。若回退前 tools 已暂停，发布保留该暂停；确认政策门禁通过后，用 tools 的 `resume` 恢复受理。
+同一拓扑用固定发布入口重新发布目标提交的镜像。迁移或清除代理令牌已开始时，须先核对库版本和代理授权再恢复旧服务。新容器启动、就绪或政策门禁失败时，发布工具停止已切换的新服务，保留发布前备份和旧 tools 容器。
+
+跨 S4 回退按以下顺序恢复。
+
+1. 先停止已启动的新 Web 和两槽 worker，释放 8621 并停止写入。以前向提交恢复 S3 的 `compose.yaml`、`deploy.py` 和旧环境文件。若容器已替换，以旧 `web`、`worker` 的 `rollback-<code>` 镜像及原 pi 版本重建 Web 和两个 worker，暂缓启动。
+2. 若 schema 仍为原版本且仅清除了代理摘要，对原先有效的 `web-owner-proxy` 使用旧 `.env.web` 中 `ASHARE_TOOLS_TOKEN` 的 SHA-256 定向恢复原 grant 的 `token_hash`，保留其 `revoked_at` 和其他账本写入。如数据库升级导致旧镜像不兼容，由所有者确认备份后写入的处理，再恢复发布前备份、恢复 WAL 并核对序列与引用。[恢复规则](ARCHITECTURE.md#数据层与迁移治理)
+3. 若已切换宿主 Nginx，恢复原 `stock.conf` 的 `/mcp` 上游与上传上限，`nginx -t` 通过后 reload。启动原服务，并 `docker start a-share-research-tools` 后用旧容器的 `resume` 恢复受理。若已移除旧 tools，由恢复后的旧配置重建。核对旧 `/ready` 及网页账户写入。
+
+跨 S3 进一步回退时先停止并移除 `a-share-research-worker-fast`，以前向提交恢复单 worker 的 `compose.yaml` 与 `deploy.py`（去掉 `--lane` 和 `worker-fast`），带 `--allow-config` 重新发布。
 
 ### 服务端与宿主客户端同步顺序
 

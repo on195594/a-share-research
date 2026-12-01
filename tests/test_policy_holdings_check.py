@@ -9,10 +9,9 @@ import pytest
 from a_share_research import api_keys, gate
 from a_share_research.account import analysis, cycle_analysis
 from a_share_research.policy import holdings_check, holdings_check_evaluation, monitor, registry
-from a_share_research.tools.server import create_app
 from support.policy import policy_input_book as ledger_book
 from support.policy import scoped_parameters
-from support.mcp import ORIGIN, RESOURCE, tool_data, tool_error
+from support.mcp import ORIGIN, tool_data, tool_error
 
 
 @pytest.fixture
@@ -59,12 +58,11 @@ def test_saved_receipt_hashes_replay_retry_and_no_account_write(configured):
         monitor.run(conn, principals['assistant'], path, saved['request_id'], active['id'])
 
 
-def test_mcp_validates_holdings_check_arguments(configured, monkeypatch):
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
+def test_mcp_validates_holdings_check_arguments(configured, mcp_app):
     path, conn, _, _, active, _, _ = configured[0]
     token = api_keys.create(conn, 'holdings_check-http')
     args = dict(request_id='holdings-check-http', expected_activation_id=active['id'])
-    with TestClient(create_app(path), base_url=ORIGIN) as client:
+    with TestClient(mcp_app(path), base_url=ORIGIN) as client:
         name = 'policy_holdings_check'
         assert tool_error(client, token, name, args | {'expected_activation_id': True})['code'] == 'invalid_arguments'
         tool_data(client, token, name, args)
@@ -87,7 +85,7 @@ def test_tampered_holdings_check_action_is_rejected(configured):
 def test_fixed_collector_drops_credentials_and_uses_only_own_module(policy_setup, monkeypatch):
     setup = policy_setup
     path, conn, principals, _, active, bundle, _ = setup
-    for key in ('TUSHARE_TOKEN', 'ASHARE_OWNER_TOKEN', 'MODEL_API_KEY'):
+    for key in ('TUSHARE_TOKEN', 'SESSION_SECRET', 'MODEL_API_KEY'):
         monkeypatch.setenv(key, 'must-not-inherit')
     seen = []
     class Process:
@@ -99,7 +97,7 @@ def test_fixed_collector_drops_credentials_and_uses_only_own_module(policy_setup
                                        defers=[], quotes={}, market_snapshot=None)).encode(), b''
     def popen(argv, **kwargs):
         assert argv[-1] == 'a_share_research.policy.holdings_check'
-        assert not {'TUSHARE_TOKEN', 'ASHARE_OWNER_TOKEN', 'MODEL_API_KEY'} & set(kwargs['env'])
+        assert not {'TUSHARE_TOKEN', 'SESSION_SECRET', 'MODEL_API_KEY'} & set(kwargs['env'])
         seen.append(argv)
         return Process()
     monkeypatch.setattr(monitor.subprocess, 'Popen', popen)

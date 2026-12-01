@@ -21,6 +21,7 @@ from a_share_research.account import nav
 from a_share_research.policy import account_view, registry as policies
 from a_share_research.policy.position_request import Proposal
 from a_share_research.policy.scenario_request import Proposal as ScenarioProposal
+from a_share_research.tools import validation_message
 
 
 class ToolError(Exception):
@@ -31,15 +32,6 @@ class ToolError(Exception):
 
 class UnknownTool(ToolError):
     """Dispatch failed to find a tool, before any lookup of business data."""
-
-
-def validation_message(errors) -> str:
-    fields = []
-    for error in errors[:8]:
-        path = '.'.join(str(part) for part in error['loc']) or 'arguments'
-        reason = error['msg'].removeprefix('Value error, ')
-        fields.append(f'{path[:160]}: {reason[:240]}')
-    return '；'.join(fields)[:1000]
 
 
 class Arguments(BaseModel):
@@ -182,10 +174,13 @@ class CycleAnalysisHistory(CycleAnalysis):
     limit: int = Field(default=100, ge=1, le=1000)
 
 
-class EvidenceUpload(Arguments):
-    content_base64: str = Field(max_length=28 * 1024 * 1024)
+class EvidenceMetadata(Arguments):
     filename: str | None = Field(default=None, min_length=1, max_length=200)
     label: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class EvidenceUpload(EvidenceMetadata):
+    content_base64: str = Field(max_length=28 * 1024 * 1024)
 
 
 class RecentEvidence(Arguments):

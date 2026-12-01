@@ -1,10 +1,11 @@
 """SQLite storage: runs, model calls, reports and candidate batches."""
 
+import argparse
 import hashlib
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from time import monotonic, sleep
@@ -523,7 +524,7 @@ def _migrate_v21(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_v22(conn: sqlite3.Connection) -> None:
-    """Rebuild with enforcement off (db.connect migration convention), preserving old identities."""
+    """Rebuild with enforcement off, preserving old identities."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='external_materials'").fetchone():
         expected = {'external_materials': {'external_id','revision','parent_revision','operation_id','material'},
                     'external_operations': {'parameters_sha256','parameters','base_revision','deadline'},
@@ -727,7 +728,7 @@ def now() -> str:
 
 
 def _enable_wal(conn: sqlite3.Connection, timeout: float) -> None:
-    # Two first openers can both take a read lock. SQLite returns BUSY immediately
+    # Two concurrent migrations can both take a read lock. SQLite returns BUSY immediately
     # on the lock upgrade, without invoking the connection's busy timeout.
     deadline = monotonic() + timeout
     while True:
@@ -740,16 +741,37 @@ def _enable_wal(conn: sqlite3.Connection, timeout: float) -> None:
             sleep(0.05)
 
 
-# Paths this process has initialized. A file replaced underneath is re-migrated only when its user_version is
-# older; restoring a same-version backup happens with services stopped, so a new process initializes it.
-_INITIALIZED: set[Path] = set()
+def open(path: Path | None = None, *, read_only: bool = False) -> sqlite3.Connection:
+    """Open an existing database at the schema version used by this code."""
+    path = (path or DATA / "app.db").resolve()
+    if not path.is_file():
+        raise RuntimeError(f"数据库不存在：{path}；请先执行显式迁移 python -m a_share_research.db migrate")
+    mode = "ro" if read_only else "rw"
+    conn = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=30, isolation_level=None,
+                           check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version != len(MIGRATIONS):
+            raise RuntimeError(f"数据库 schema 版本为 {version}，需要 {len(MIGRATIONS)}；请先执行显式迁移 python -m a_share_research.db migrate")
+        journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        if journal_mode.lower() != "wal":
+            raise RuntimeError(f"数据库日志模式为 {journal_mode}，需要 wal；请先执行显式迁移 python -m a_share_research.db migrate")
+        conn.execute("PRAGMA foreign_keys=ON")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 
 def migrate(conn: sqlite3.Connection) -> None:
     """Initialize the schema on an autocommit connection with foreign keys off for table rebuilds."""
-    conn.executescript(SCHEMA)
-    migrated = False
     version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version >= len(MIGRATIONS):
+        return
+    conn.executescript(SCHEMA)
     for target, upgrade in enumerate(MIGRATIONS, start=1):
         if version < target:
             # Another process may finish the migration while we wait for the write lock.
@@ -759,30 +781,31 @@ def migrate(conn: sqlite3.Connection) -> None:
                     upgrade(conn)
                     conn.execute(f"PRAGMA user_version = {target}")
                     version = target
-                    migrated = True
-    if migrated:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()  # a rebuild leaves a WAL as large as the tables
 
 
-def connect(path: Path | None = None) -> sqlite3.Connection:
+def migrate_database(path: Path | None = None) -> sqlite3.Connection:
+    """Initialize or upgrade the database and return an application connection."""
     path = path or DATA / "app.db"
     in_memory = path == Path(":memory:")
     if not in_memory:
         path = path.resolve()
-        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file():
+            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=30)) as probe:
+                version = probe.execute("PRAGMA user_version").fetchone()[0]
+            if version > len(MIGRATIONS):
+                raise RuntimeError(f"数据库 schema 版本为 {version}，高于当前支持版本 {len(MIGRATIONS)}；拒绝降级或覆写")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     timeout = 30
     conn = sqlite3.connect(path, timeout=timeout, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA temp_store=MEMORY")
-        if in_memory:
-            migrate(conn)
-        elif path not in _INITIALIZED or conn.execute("PRAGMA user_version").fetchone()[0] < len(MIGRATIONS):
-            _INITIALIZED.discard(path)
+        if not in_memory:
             _enable_wal(conn, timeout)
-            migrate(conn)
-            _INITIALIZED.add(path)
+        migrate(conn)
+        if not in_memory:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()  # table rebuilds can leave a large WAL
         conn.execute("PRAGMA foreign_keys=ON")
     except BaseException:
         conn.close()
@@ -933,3 +956,23 @@ def save_report(conn, run_id: int, code: str, name: str, period: str, passed: bo
 def update_batch(conn: sqlite3.Connection, batch_id: int, **fields) -> None:
     sets = ", ".join(f"{k} = ?" for k in fields)
     conn.execute(f"UPDATE batches SET {sets} WHERE id = ?", (*fields.values(), batch_id))
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="管理应用数据库")
+    commands = parser.add_subparsers(dest="command", required=True)
+    migration = commands.add_parser("migrate", help="显式创建或升级数据库")
+    migration.add_argument("--database", type=Path, default=DATA / "app.db")
+    path = parser.parse_args(argv).database
+    try:
+        with closing(migrate_database(path)) as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+    except RuntimeError as exc:
+        migration.error(str(exc))
+    if version != len(MIGRATIONS):
+        migration.error(f"数据库 schema 版本为 {version}，当前代码支持到 {len(MIGRATIONS)}")
+    print(json.dumps({"database": str(path), "schema_version": len(MIGRATIONS)}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

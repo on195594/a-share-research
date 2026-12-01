@@ -264,7 +264,7 @@ def test_interrupted_repair_keeps_unresolved_opinion_and_safe_stage_in_api_and_p
 
 def test_interrupted_task_metadata_does_not_rehash_or_modify_evidence(tmp_path):
     ledger = pending_ledger()
-    conn = db.connect(tmp_path / "isolated.db")
+    conn = db.migrate_database(tmp_path / "isolated.db")
     run = db.create_run(conn, BODY["code"], status="failed")
     material = MATERIAL.snapshot()
     # Lifecycle-only field mutation over captured material, not a real model failure or a report43 replay.
@@ -372,7 +372,7 @@ def test_stop_is_deduplicated_separate_from_review_failure():
 
 
 def test_full_api_keeps_report_sources_when_old_material_has_no_supplements(tmp_path):
-    conn = db.connect(tmp_path / "sources.db")
+    conn = db.migrate_database(tmp_path / "sources.db")
     load(conn)
     row = conn.execute("SELECT run_id, body FROM reports WHERE id=37").fetchone()
     body = json.loads(row["body"])
@@ -432,7 +432,7 @@ def test_omission_needs_a_new_target_regardless_of_its_original_location(where):
 
 def test_own_failure_reason_reaches_the_run_instead_of_a_generic_notice(tmp_path):
     from a_share_research.research import execute
-    conn = db.connect(tmp_path / "isolated.db")
+    conn = db.migrate_database(tmp_path / "isolated.db")
     source = db.create_run(conn, BODY["code"], status="failed")  # No material snapshot was ever saved.
     run = db.create_run(conn, BODY["code"])
     execute(conn, run, replay_of=source)
@@ -445,7 +445,7 @@ def test_own_failure_reason_reaches_the_run_instead_of_a_generic_notice(tmp_path
 
 def test_provider_text_wrapped_in_source_error_stays_out_of_the_run(tmp_path, monkeypatch):
     from a_share_research import research, sources
-    conn = db.connect(tmp_path / "isolated.db")
+    conn = db.migrate_database(tmp_path / "isolated.db")
     run = db.create_run(conn, BODY["code"])
     provider = "TuShare fina_indicator: upstream detail"  # The wrapping format sources.py uses for provider errors.
 
@@ -523,7 +523,7 @@ def test_tushare_http_error_names_the_status_instead_of_an_empty_frame(tmp_path,
     # The unchecked SDK client is why the failure used to read as "返回数据缺少必要列".
     assert DataApi("captured-response-only").fina_indicator(ts_code="601600.SH").shape == (0, 0)
 
-    conn = db.connect(tmp_path / "isolated.db")
+    conn = db.migrate_database(tmp_path / "isolated.db")
     run = db.create_run(conn, "601600")
     research.execute(conn, run)
     row = conn.execute("SELECT error, identity FROM runs WHERE id=?", (run,)).fetchone()

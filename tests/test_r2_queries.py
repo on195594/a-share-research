@@ -11,7 +11,7 @@ from support.valuation import BODY, RECORD
 
 @pytest.fixture
 def conn(tmp_path):
-    connection = db.connect(tmp_path / 'r2.db')
+    connection = db.migrate_database(tmp_path / 'r2.db')
     load(connection)
     yield connection
     connection.close()
@@ -91,7 +91,7 @@ def test_dispatch_normalizes_both_scope_forms(conn, scan_event, tmp_path):
     conn.execute("UPDATE reports SET created_at='2026-01-01T00:00:00+08:00'")
     outputs = []
     for code in ('603606', '603606.SH'):
-        variant = db.connect(tmp_path / f'{code}.db')
+        variant = db.migrate_database(tmp_path / f'{code}.db')
         conn.backup(variant)
         try:
             outputs.append(scans._dispatch(variant, scan_event, '2026-10-30T18:00:00+08:00', {code}))

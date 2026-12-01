@@ -3,8 +3,10 @@
 Reports are the captured continuation records; a holdings-aware report is a marked copy of a real one
 (only its run request gains holdings_context and a snapshot), never invented company data.
 """
+from contextlib import closing
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -67,11 +69,10 @@ def test_tool_research_uses_the_requested_holdings_context(conn, monkeypatch):
     assert feedback['holdings_context'] is True and feedback['holdings_snapshot']['status'] == 'unverified'
 
 
-def test_mcp_status_reads_blind_and_holdings_runs(conn, tmp_path, monkeypatch):
+def test_mcp_status_reads_blind_and_holdings_runs(conn, tmp_path, monkeypatch, mcp_app):
     from fastapi.testclient import TestClient
 
-    from a_share_research.tools.server import create_app
-    from support.mcp import ORIGIN, RESOURCE, tool_data, tool_error
+    from support.mcp import ORIGIN, tool_data, tool_error
 
     token = api_keys.create(conn, 'holdings-http')
     principal = api_keys.authenticate(conn, token)
@@ -80,8 +81,7 @@ def test_mcp_status_reads_blind_and_holdings_runs(conn, tmp_path, monkeypatch):
     run = invoke(ctx, 'research_request', {'code': '603606', 'request_id': 'aware',
                                            'holdings_context': True})['data']['run_id']
     invoke(ctx, 'research_request', {'code': '603606', 'request_id': 'blind'})
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
-    with TestClient(create_app(tmp_path / 'scans.db'), base_url=ORIGIN) as client:
+    with TestClient(mcp_app(tmp_path / 'scans.db'), base_url=ORIGIN) as client:
         assert tool_data(client, token, 'research_status', {'request_id': 'blind', 'compact': False})['data']['input_mode'] == 'blind'
         for selector in ({'request_id': 'aware'}, {'run_id': run}):
             for compact in (False, True):
@@ -90,8 +90,7 @@ def test_mcp_status_reads_blind_and_holdings_runs(conn, tmp_path, monkeypatch):
         assert tool_error(client, token, 'research_status', {'request_id': 'missing'})['code'] == 'not_found'
 
 
-def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_request, bound_book, monkeypatch):
-    from dataclasses import replace
+def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_request, bound_book):
 
     _, conn, *_ = bound_book
     request = owner_request('/')
@@ -102,13 +101,11 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
     feedback = service.request_feedback(web.conn, 'web-owner', aware, 'feedback', 'summary', '核对结论')['run_id']
     for task in (run, feedback):
         db.update_run(web.conn, task, status='failed')
-    token = api_keys.create(conn, 'web-owner-proxy')
-    enabled = replace(web.settings, tools_url='http://localhost', tools_token=token)
-    monkeypatch.setattr(web, 'settings', enabled)
+    proxy_id = api_keys.enable_web_proxy(conn)
     conn.execute("UPDATE account_source SET mode='mirror' WHERE id=1")
     assert not web._holdings_actions()  # Proxy configured without a bound ledger.
     conn.execute("UPDATE account_source SET mode='ledger' WHERE id=1")
-    monkeypatch.setattr(web, 'settings', replace(enabled, tools_url='', tools_token=''))
+    assert api_keys.revoke(conn, proxy_id)
     initial = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
     for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, 'again', csrf),
                      web.submit_feedback(request, aware, 'summary', '核对', 'new-feedback', csrf)):
@@ -123,7 +120,7 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
     assert '输入模式 · 知仓研究' in html and f'action="/runs/{run}/retry"' not in html
     assert "网页重试需要已配置的账户代理和绑定账本" in html
     assert not web._holdings_actions()  # A bound ledger alone cannot enable the proxy.
-    monkeypatch.setattr(web, 'settings', enabled)
+    assert api_keys.enable_web_proxy(conn) == proxy_id
     assert web._holdings_actions()
     html = web.report_page(request, aware).body.decode()
     assert 'name="parent_report_id"' not in html and f'action="/reports/{aware}/feedback"' in html
@@ -132,14 +129,12 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
         assert response.status_code == 303
         assert service.run_input_mode(conn, int(response.headers['location'].split('/')[-1])) == 'holdings_context'
 
-    assert api_keys.revoke(conn, api_keys.authenticate(conn, token).key_id)
-    for denied in (token, 'invalid-token'):
-        monkeypatch.setattr(web, 'settings', replace(enabled, tools_token=denied))
-        count = conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
-        for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, 'again', csrf),
-                         web.submit_feedback(request, aware, 'summary', '核对', 'new-feedback', csrf)):
-            assert response.status_code == 403
-        assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == count
+    assert api_keys.revoke(conn, proxy_id)
+    count = conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
+    for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, 'again', csrf),
+                     web.submit_feedback(request, aware, 'summary', '核对', 'new-feedback', csrf)):
+        assert response.status_code == 403
+    assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == count
 
 
 def test_progress_shows_public_held_snapshot(web, owner_request, bound_book):
@@ -264,8 +259,46 @@ def test_snapshot_renders_for_research_without_account_identity_and_survives_rep
     assert failure['status'] == 'failed' and '输入模式' in failure['error'] and failure['material'] is None
 
 
+def test_eval_cli_initializes_fresh_database(tmp_path, monkeypatch):
+    class EvaluationStarted(Exception):
+        pass
+
+    def first_run(conn, run_id, *, replay_of):
+        run = conn.execute("SELECT code, status FROM runs WHERE id=?", (run_id,)).fetchone()
+        assert tuple(run) == (research.EVAL_SET[0], "running")
+        assert replay_of is None
+        raise EvaluationStarted
+
+    data = tmp_path / "eval"
+    monkeypatch.setattr(db, "DATA", data)
+    monkeypatch.setattr(sys, "argv", ["research"])
+    monkeypatch.setattr(research, "execute", first_run)
+    with pytest.raises(EvaluationStarted):
+        research.main()
+    with closing(db.open()) as conn:
+        assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("has_old_database", [False, True])
+def test_replay_cli_refuses_missing_or_old_database(tmp_path, monkeypatch, has_old_database):
+    data = tmp_path / "replay"
+    path = data / "app.db"
+    monkeypatch.setattr(db, "DATA", data)
+    monkeypatch.setattr(sys, "argv", ["research", "--replay", "1"])
+    if has_old_database:
+        with monkeypatch.context() as old:
+            old.setattr(db, "MIGRATIONS", db.MIGRATIONS[:-1])
+            db.migrate_database().close()
+        before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="请先执行显式迁移"):
+        research.main()
+    if has_old_database:
+        assert path.read_bytes() == before
+    else:
+        assert not data.exists()
+
+
 def test_replay_cli_records_mode_at_insert_and_releases_batch_pages(conn, monkeypatch):
-    import sys
     import weakref
     from copy import deepcopy
     from support.reports import MATERIAL
@@ -296,7 +329,7 @@ def test_replay_cli_records_mode_at_insert_and_releases_batch_pages(conn, monkey
 
     monkeypatch.setattr(research, 'replay_material', read_one)
     monkeypatch.setattr(research, 'execute', check_target)
-    monkeypatch.setattr(db, 'connect', lambda: conn)
+    monkeypatch.setattr(db, 'open', lambda path: conn)
     monkeypatch.setattr(research.eval_report, 'report_runs', lambda ids: None)
     monkeypatch.setattr(sys, 'argv', ['research', '--replay', *map(str, sources)])
     research.main()
@@ -349,7 +382,7 @@ def test_feedback_follows_the_parent_mode_and_blind_never_descends_from_holdings
 
 def test_holdings_corrections_neither_join_nor_retire_blind_methods(tmp_path):
     captured = json.loads((DATA / 'research-methods.json').read_text())['reports']
-    conn = db.connect(tmp_path / 'app.db')
+    conn = db.migrate_database(tmp_path / 'app.db')
     for row in captured:
         conn.execute('INSERT INTO runs(id,code,status,created_at,request) VALUES (?,?,?,?,?)',
                      (row['run_id'], row['code'], 'done', row['created_at'], json.dumps(row['request'])))
@@ -376,7 +409,7 @@ def test_blind_and_holdings_first_samples_do_not_displace_each_other(tmp_path, m
                           'table': forecast['body']['table'], 'checkpoints': forecast['body']['checkpoints']}
     body['judgment'] = (body.get('judgment') or {}) | {'contract': 12}
     blind = {'question': '现金流', 'feedback': None}
-    conn = db.connect(tmp_path / 'app.db')
+    conn = db.migrate_database(tmp_path / 'app.db')
     # Marked variant: holdings-aware 700 lands first, the blind rerun 701 later the same day.
     later = row['created_at'][:11] + '23:59:00+08:00'
     for report_id, created, request in ((700, row['created_at'], blind | {'holdings_context': True}),

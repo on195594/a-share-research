@@ -24,7 +24,7 @@ from support.scans import (
 
 
 def test_card_latest_passed_non_feedback_and_read_only(tmp_path):
-    conn = db.connect(tmp_path / 'card.db')
+    conn = db.migrate_database(tmp_path / 'card.db')
     load(conn)
     body = deepcopy(BODY)
     body['valuation'] = assumptions()
@@ -74,7 +74,7 @@ def test_card_latest_passed_non_feedback_and_read_only(tmp_path):
 
 
 def test_legacy_card_and_no_report(tmp_path):
-    conn = db.connect(tmp_path / 'legacy.db')
+    conn = db.migrate_database(tmp_path / 'legacy.db')
     with pytest.raises(service.RequestError) as error:
         service.company_card(conn, '603606')
     assert error.value.status == 404
@@ -90,7 +90,7 @@ def test_legacy_card_and_no_report(tmp_path):
 
 
 def test_card_completion_uses_run_finished_at(tmp_path):
-    conn = db.connect(tmp_path / 'completed.db')
+    conn = db.migrate_database(tmp_path / 'completed.db')
     load(conn)
     card = service.company_card(conn, '603606')
     # Explicitly adjust the captured run's finish time to distinguish it from report creation.
@@ -105,7 +105,7 @@ def test_card_completion_uses_run_finished_at(tmp_path):
 
 
 def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
-    conn = db.connect(tmp_path / 'cards.db')
+    conn = db.migrate_database(tmp_path / 'cards.db')
     assert service.company_cards(conn) == {'version': 'research-v1', 'cards': [], 'missing': []}
     for record in STORED:
         code = record['code'][:6]
@@ -143,7 +143,7 @@ def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
 
 
 def test_card_close_without_valuation_returns_reason(tmp_path):
-    conn = db.connect(tmp_path / 'legacy-close.db')
+    conn = db.migrate_database(tmp_path / 'legacy-close.db')
     load(conn)
     scans.replace_subscriptions(conn, ['600519'], catalog=CATALOG)
     calc = STORED[0]['valuation_calc']
@@ -163,7 +163,7 @@ def test_card_close_without_valuation_returns_reason(tmp_path):
     ('2026-11-01T01:59:59+00:00', False, True),
 ])
 def test_manual_passed_card_supersedes_old_failed_scan_review(tmp_path, failed_at, cites, pending):
-    conn = db.connect(tmp_path / 'manual-card.db')
+    conn = db.migrate_database(tmp_path / 'manual-card.db')
     load(conn)
     complete_cards_at(conn)
     scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
@@ -195,7 +195,7 @@ def test_manual_passed_card_supersedes_old_failed_scan_review(tmp_path, failed_a
 
 @pytest.mark.parametrize('valuation_fails', [False, True])
 def test_announcement_failure_pauses_card_until_same_code_recovers(tmp_path, valuation_fails):
-    conn = db.connect(tmp_path / 'scan-failure.db')
+    conn = db.migrate_database(tmp_path / 'scan-failure.db')
     load(conn)
     complete_cards_at(conn, at=AT)
     priced(conn)
@@ -288,7 +288,7 @@ def _saved_caution_card(conn, record, *, day=None):
 
 @pytest.mark.parametrize('record', CAUTION_CAPTURED, ids=lambda r: str(r['id']))
 def test_captured_report_and_current_boundary_reach_both_card_endpoints_unchanged(tmp_path, record):
-    conn = db.connect(tmp_path / 'isolated.db')
+    conn = db.migrate_database(tmp_path / 'isolated.db')
     card = _saved_caution_card(conn, record)
     calc = record['body']['valuation_calc']
     frozen = card['valuation_calc']
@@ -315,7 +315,7 @@ def test_captured_report_and_current_boundary_reach_both_card_endpoints_unchange
 ])
 def test_rolling_date_cannot_erase_or_replace_the_report_time_classification(tmp_path, index, day, report_boundary, current_boundary):
     record = CAUTION_CAPTURED[index]
-    conn = db.connect(tmp_path / 'isolated.db')
+    conn = db.migrate_database(tmp_path / 'isolated.db')
     card = _saved_caution_card(conn, record, day=day)
     assert card['valuation_calc']['boundary'] is report_boundary
     rolled = valuation.at(record['body']['valuation_calc'], record['body']['valuation_calc']['close'], day)
@@ -329,7 +329,7 @@ def test_rolling_date_cannot_erase_or_replace_the_report_time_classification(tmp
 def test_unpriced_or_missing_frozen_basis_is_unknown_not_false(tmp_path, calc):
     record = deepcopy(CAUTION_CAPTURED[1])
     record['body']['valuation_calc'] = calc
-    conn = db.connect(tmp_path / 'isolated.db')
+    conn = db.migrate_database(tmp_path / 'isolated.db')
     card = _saved_caution_card(conn, record)
     assert card['valuation_calc'] is None if calc is None else card['valuation_calc']['boundary'] is None
     current = card['current']['valuation']

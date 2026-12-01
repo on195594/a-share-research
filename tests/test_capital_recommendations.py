@@ -24,10 +24,10 @@ PARAMETERS = policy(6, 18) | dict(max_trial_principal=20000, drawdown_halt_amoun
 
 @pytest.fixture
 def account(tmp_path):
-    with closing(db.connect(tmp_path / 'app.db')) as conn:
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         owner = api_keys.authenticate(conn, api_keys.create(conn, 'fixture', role='owner'))
-        manifest = registry.register(conn, owner, PARAMETERS)
-        active = registry.activate(conn, owner, manifest['identity'], expected_id=0, request_id='fixture-policy',
+        manifest = registry.register(conn, PARAMETERS)
+        active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='fixture-policy',
                                    reason='fictional account')
         snapshot = ledger.Snapshot(
             as_of=datetime.fromisoformat('2026-11-27T15:00:00+08:00'), account_scope='fixture-pool',

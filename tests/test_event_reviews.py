@@ -212,7 +212,7 @@ def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):  
 
 def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, monkeypatch):
     from support.reports import MATERIAL, report
-    connection = db.connect(tmp_path / 'event-run.db')
+    connection = db.migrate_database(tmp_path / 'event-run.db')
     raw = next(i['raw'] for i in CapturedSources().items if i['code'] == '600519')
     # Real announcement identity; the classifier skips this title, so the kind is a marked variant.
     event = {'id': 1, 'code': '600519', 'title': raw['announcementTitle'], 'kind': 'major_risk',

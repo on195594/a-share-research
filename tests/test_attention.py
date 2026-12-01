@@ -11,7 +11,7 @@ from support.templates import render
 
 @pytest.fixture
 def conn(tmp_path):
-    connection = db.connect(tmp_path / 'attention.db')
+    connection = db.migrate_database(tmp_path / 'attention.db')
     load(connection)
     yield connection
     connection.close()

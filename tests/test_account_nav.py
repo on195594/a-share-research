@@ -20,7 +20,6 @@ from a_share_research.core import account_nav
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.core.providers import TushareMarketDataProvider
 from a_share_research.tools.registry import Context, ToolError, invoke
-from a_share_research.tools_client import ToolCallError
 
 CAPTURE = json.loads((Path(__file__).parent / 'data/account-nav-closes-202611.json').read_text())
 INDEX = {date.fromisoformat(k): Decimal(str(v)) for k, v in CAPTURE['index'].items()}
@@ -31,7 +30,7 @@ TODAY = date(2026, 11, 24)
 
 @pytest.fixture
 def book(tmp_path, request):
-    conn = db.connect(tmp_path / 'app.db')
+    conn = db.migrate_database(tmp_path / 'app.db')
     principal = api_keys.authenticate(conn, api_keys.create(conn, 'NAV structural'))
     directory = tmp_path / 'account-evidence'
     sha = evidence.store(directory, b'Structural NAV fixture, NOT broker evidence or actual performance')
@@ -347,16 +346,9 @@ def test_tool_reports_missing_benchmark_or_a_calendar_failure(tool, nav_market, 
     assert tool({}) == result  # The incomplete calendar did not poison the same historical key.
 
 
-def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, tool, owner_request, monkeypatch):
-    class BoundTools:
-        async def call(self, name, arguments, *, request_id=None, read_only=False):
-            assert name == 'account_nav' and read_only
-            try:
-                return tool(arguments)
-            except ToolError as exc:
-                raise ToolCallError('business', str(exc), exc.code) from exc
-
-    monkeypatch.setattr(web.ToolsClient, 'from_settings', lambda settings: BoundTools())
+def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bind_account, nav_market, owner_request):  # noqa: F811
+    bind_account(book['conn'], 'a')
+    api_keys.enable_web_proxy(book['conn'])
 
     async def visit():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.app), base_url=web.settings.base_url,

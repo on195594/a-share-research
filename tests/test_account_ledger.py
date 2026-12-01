@@ -83,7 +83,7 @@ def test_missing_evidence_can_be_supplied_and_same_payload_retried(book):
 
 
 def test_stale_version_rejected(book):
-    other=db.connect(Path(book[0].execute('PRAGMA database_list').fetchone()[2]))
+    other=db.migrate_database(Path(book[0].execute('PRAGMA database_list').fetchone()[2]))
     stale_version=ledger.state(other,book[1],'a')['version']
     submit(book,batch(book))
     stale=batch(book,version=stale_version,events=[])

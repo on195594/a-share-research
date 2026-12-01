@@ -13,7 +13,7 @@ SHA = hashlib.sha256(PDF.read_bytes()).hexdigest()
 
 
 def research_db(tmp_path: Path) -> tuple[sqlite3.Connection, int]:
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     run_id = db.create_run(conn, MATERIAL.code, status="running")
     snapshot = MATERIAL.snapshot()
     db.update_run(conn, run_id, material=json.dumps(snapshot, ensure_ascii=False),

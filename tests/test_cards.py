@@ -81,7 +81,7 @@ def test_card_renders_standalone_with_report_dates():
 
 
 def test_report_cards_match_cards_and_link_last_passed_report(tmp_path):
-    conn = db.connect(tmp_path / 'cards.db')
+    conn = db.migrate_database(tmp_path / 'cards.db')
     try:
         load(conn)
         reports = reading.latest_reports(conn, include_checkpoint=False)

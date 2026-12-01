@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -489,6 +489,26 @@ test("capital stops with a protocol error on audit rejection or an invalid task"
   const invalid = capitalWorker([], { tasks: [{ ...task, system_prompt: "" }] });
   await assert.rejects(invalid.run, { code: 1, message: "Invalid comparison task" });
   assert.deepEqual(invalid.events, ["next_comparison", "closed"]);
+});
+
+test("PI_RUNTIME accepts a release root and loads all sibling packages", async (t) => {
+  const release = await mkdtemp(join(tmpdir(), "pi-release-"));
+  t.after(() => rm(release, { recursive: true, force: true }));
+  const modules = join(release, "node_modules");
+  await mkdir(modules);
+  await symlink(dirname(pi.base), join(modules, "@earendil-works"), "dir");
+  const previous = process.env.PI_RUNTIME;
+  process.env.PI_RUNTIME = release;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_RUNTIME;
+    else process.env.PI_RUNTIME = previous;
+  });
+
+  const loaded = await loadPi();
+  assert.equal(loaded.base, join(modules, "@earendil-works/pi-coding-agent"));
+  for (const name of ["codingAgent", "core", "ai", "mcp", "schema"] as const) {
+    assert.equal(loaded[name], pi[name]);
+  }
 });
 
 test("offline CLI preflights both roles without writing the auth or model store", async () => {

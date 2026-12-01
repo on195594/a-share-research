@@ -262,7 +262,7 @@ def test_critical_sensitivity_boundary_note():
 def test_service_projects_report_and_current_basis_without_writing(tmp_path, price_factor, day):
     sample = FLIP_SAMPLES[0]
     calc = sample['valuation_calc']
-    conn = db.connect(tmp_path / 'flip.db')
+    conn = db.migrate_database(tmp_path / 'flip.db')
     code = sample['code'][:6]
     run = service.submit(conn, code, 'flip-sample')
     body = {'valuation_calc': calc, 'stance': {'action': sample['action']}}

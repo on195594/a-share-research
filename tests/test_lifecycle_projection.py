@@ -68,7 +68,7 @@ def test_unknown_or_noncanonical_adjustment_metadata_is_rejected(note):
 @pytest.fixture
 def account(tmp_path):
     path = tmp_path / 'app.db'
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural-lifecycle'))
     conn.execute("""INSERT INTO holdings
         (id,code,name,cost_price,shares,buy_date,initial_shares,main_entry_date,main_entry_basis,

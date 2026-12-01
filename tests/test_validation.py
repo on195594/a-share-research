@@ -312,7 +312,7 @@ def test_frozen_add_checkpoint_and_legacy_wait_share_disclosure_scoring():
 def test_load_legacy_wait_and_new_frozen_add_without_migration():
     from a_share_research import db
     captured = json.loads(Path(__file__).with_name('data').joinpath('legacy-stance-20261104.json').read_text())
-    with db.connect() as conn:
+    with db.migrate_database() as conn:
         run = db.create_run(conn, captured['code'], status='done')
         db.save_report(conn, run, captured['code'], captured['name'], captured['body']['document']['period'],
                        True, captured['verdict'], captured['body'])
@@ -346,7 +346,7 @@ def test_stance_dedup_ignores_earlier_same_month_unrecorded_report(tmp_path, mon
     unrecorded_body = {k: v for k, v in recorded_body.items() if k not in ('stance', 'stance_calc')}
     request = json.dumps({'question': '现金流变化', 'feedback': None})
     path = tmp_path / 'stance-dedup.db'
-    with db.connect(path) as conn:
+    with db.migrate_database(path) as conn:
         for report_id, created, body in (
             (1, '2026-11-01T10:00:00+08:00', unrecorded_body),
             (2, '2026-11-05T10:00:00+08:00', recorded_body),

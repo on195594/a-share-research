@@ -74,8 +74,14 @@ def test_writable_session_refuses_public_parent_without_changing_it(tmp_path, mo
     assert list(parent.iterdir()) == []
 
 
+def test_writable_session_requires_explicit_migration(uninitialized_cache_database):
+    with pytest.raises(RuntimeError, match="请先执行显式迁移"):
+        db.get_db()
+    assert not uninitialized_cache_database.parent.exists()
+
+
 def test_r0_command_never_bootstraps_or_changes_database(tmp_path, monkeypatch) -> None:
-    database = tmp_path / "cache.db"
+    database = tmp_path / "empty.db"
     sqlite3.connect(database).close()
     monkeypatch.setenv("POLICY_V0_DB", str(database))
     before = hashlib.sha256(database.read_bytes()).hexdigest()

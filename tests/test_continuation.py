@@ -22,7 +22,7 @@ from support.templates import render
 ROOT = Path(__file__).resolve().parents[1]
 
 def test_prior_report_skips_real_feedback_and_replays_and_carries_only_the_agenda(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     # 茅台: report 12 is a correction and 143 a replay, so 11 (a follow-up) is the latest judgment.
     prior = _prior_report(conn, "600519.SH", 999)
@@ -41,7 +41,7 @@ def test_prior_report_skips_real_feedback_and_replays_and_carries_only_the_agend
 
 
 def test_followups_on_a_report_see_its_checkpoints_with_citations(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     claims = _research_context(conn, "603606.SH", 39)[0]["claims_to_recheck"]
     assert claims["checkpoints"] == BODY[39]["checkpoints"] and all(c["cites"] for c in claims["checkpoints"])
@@ -49,7 +49,7 @@ def test_followups_on_a_report_see_its_checkpoints_with_citations(tmp_path):
 
 
 def test_continuation_window_preserves_scoped_search_dates_for_the_subject(tmp_path):
-    conn = db.connect(tmp_path / "window.db")
+    conn = db.migrate_database(tmp_path / "window.db")
     load(conn)
     searches = BODY[39]["announcement_searches"]
     # Marked variant: the keyword search was truncated and a peer had a later cutoff.
@@ -74,6 +74,7 @@ def test_home_lists_own_research_and_counts_batch_only_companies(tmp_path, monke
     # Import a fresh web module on the temp database without leaking it to later tests.
     monkeypatch.setattr(a_share_research, "web", None, raising=False)
     monkeypatch.delitem(sys.modules, "a_share_research.web", raising=False)
+    db.migrate_database().close()
     web = importlib.import_module("a_share_research.web")
     try:
         load(web.conn)
@@ -89,7 +90,7 @@ def test_home_lists_own_research_and_counts_batch_only_companies(tmp_path, monke
 
 
 def test_report_pages_render_for_reports_before_and_after_checkpoints(tmp_path):
-    conn = db.connect(tmp_path / "render.db")
+    conn = db.migrate_database(tmp_path / "render.db")
     load(conn)
     for report_id in (37, 39):
         record = next(r["report"] for r in RECORDS if r["report"]["id"] == report_id)
@@ -188,7 +189,7 @@ def test_table_comparison_counts_only_compared_rows_on_real_continuations():
 
 
 def test_comparison_page_does_not_announce_valuation_moves_as_changes(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     for report_id in (9, 11, 39):
         comparison = reading.comparison(conn, conn.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone())
@@ -201,7 +202,7 @@ def test_comparison_page_does_not_announce_valuation_moves_as_changes(tmp_path):
 
 
 def test_continuation_answer_is_never_folded_and_company_card_links_to_it(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     record = next(r["report"] for r in RECORDS if r["report"]["id"] == 39)
     comparison = reading.comparison(conn, conn.execute("SELECT * FROM reports WHERE id=39").fetchone())

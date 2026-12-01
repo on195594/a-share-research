@@ -98,7 +98,7 @@ def test_same_day_trade_has_no_invented_gap_from_its_trade_price(monkeypatch, ca
     ],
 )
 def test_ledger_cli_rejects_noncanonical_dates_before_io(
-    monkeypatch, capsys, isolated_cache_database, command, arguments, day
+    monkeypatch, capsys, uninitialized_cache_database, command, arguments, day
 ):
     def forbidden(*args, **kwargs):
         pytest.fail("invalid dates must be rejected before database or Research access")
@@ -108,7 +108,7 @@ def test_ledger_cli_rejects_noncanonical_dates_before_io(
     monkeypatch.setattr(research_client, "_read", forbidden)
     assert cache.main([command, *arguments, day]) == 1
     assert "日期必须为 YYYY-MM-DD" in capsys.readouterr().err
-    assert not isolated_cache_database.exists()
+    assert not uninitialized_cache_database.exists()
 
 
 @pytest.mark.parametrize("day", ["2024-02-29", "2026-11-05"])

@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     model_ready = _preflight(lane)
     next_probe = time.monotonic() + PREFLIGHT_RETRY_SECONDS
-    with closing(db.connect()) as conn:
+    with closing(db.open()) as conn:
         api_keys.assert_no_active_research_keys(conn)
         recover(conn, lane)
         log.info("worker[%s] ready", lane)

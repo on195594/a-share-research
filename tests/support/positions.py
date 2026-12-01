@@ -45,7 +45,7 @@ def opening():
 
 
 def cost_book(tmp_path):
-    conn = db.connect(tmp_path / 'app.db')
+    conn = db.migrate_database(tmp_path / 'app.db')
     principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural-cost'))
     directory = tmp_path / 'evidence'
     sha = evidence.store(directory, b'Structural opening evidence; no investment or broker assertion')

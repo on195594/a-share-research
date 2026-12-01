@@ -145,7 +145,7 @@ def continuation_body(entries):
 
 
 def test_status_entries_resolve_the_old_wording_against_the_prior_report(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     last = len(BODY[37]["risks"]) - 1
     resolved = reading.prior_agenda(conn, continuation_body([
@@ -159,7 +159,7 @@ def test_status_entries_resolve_the_old_wording_against_the_prior_report(tmp_pat
 
 
 def test_status_entries_can_be_corrected_and_compact_readers_can_explain_them(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     body = continuation_body([{"ref": "risks[0]", "status": "仍存在", "text": "风险条件还在。", "cites": []}])
     conn.execute("UPDATE reports SET body = ? WHERE id = 39", (json.dumps(body, ensure_ascii=False),))
@@ -194,7 +194,7 @@ def test_a_malformed_status_is_a_repairable_problem_not_a_crash(status):
 
 
 def test_the_report_page_shows_old_wording_status_and_sources_and_older_reports_keep_their_answer(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     row = dict(conn.execute("SELECT * FROM reports WHERE id = 39").fetchone())
     rows = {r["id"]: r for r in BODY[39]["table"]}
@@ -249,7 +249,7 @@ def test_tally_keeps_undecided_out_of_the_shares_and_names_each_reports_unknowns
 
 
 def test_agenda_cli_reads_real_history_without_market_data(tmp_path):
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     conn.close()
     loaded = validation.load_agenda(str(tmp_path / "app.db"))

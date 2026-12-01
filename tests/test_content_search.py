@@ -10,7 +10,7 @@ from support.templates import ENV
 
 @pytest.fixture
 def conn(tmp_path):
-    connection = db.connect(tmp_path / "app.db")
+    connection = db.migrate_database(tmp_path / "app.db")
     load(connection)
     yield connection
     connection.close()

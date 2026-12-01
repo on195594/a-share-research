@@ -5,9 +5,8 @@ from support.policy import scoped_parameters
 
 
 def activate(conn,**changes):
-    owner=api_keys.authenticate(conn,api_keys.create(conn,'web-policy-owner',role='owner'))
-    manifest=registry.register(conn,owner,scoped_parameters(**changes))
-    registry.activate(conn,owner,manifest['identity'],expected_id=0,request_id='web-policy',reason='page contract fixture')
+    manifest=registry.register(conn,scoped_parameters(**changes))
+    registry.activate(conn,manifest['identity'],expected_id=0,request_id='web-policy',reason='page contract fixture')
     conn.execute('INSERT INTO account_source VALUES(1,?,?,?,?)',('mirror','0'*64,db.now(),'{}'))
     return manifest
 

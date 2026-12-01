@@ -615,6 +615,7 @@ def test_monitor_industry_unavailable_stays_within_bounded_requests(
 
 
 def test_failed_cached_industry_states_never_network_or_write(tmp_path, monkeypatch) -> None:
+    before = set(tmp_path.iterdir())
     class FakeProvider:
         def read_cached_industry_map(self):
             return SimpleNamespace(status="failed", value=None, error_code="CACHE_MISSING")
@@ -629,7 +630,7 @@ def test_failed_cached_industry_states_never_network_or_write(tmp_path, monkeypa
 
     assert result.status == "failed"
     assert result.error_code == "CACHE_MISSING"
-    assert list(tmp_path.iterdir()) == []
+    assert set(tmp_path.iterdir()) == before
 
 
 @pytest.mark.parametrize(

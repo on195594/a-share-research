@@ -10,8 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from a_share_research import api_keys, db, scans, service
-from a_share_research.tools.server import create_app
-from support.mcp import ORIGIN, RESOURCE, rpc, tool_data, tool_error
+from support.mcp import ORIGIN, rpc, tool_data, tool_error
 
 
 REQUESTER = 'key:' + 'a' * 64
@@ -20,7 +19,7 @@ OTHER_REQUESTER = 'agent:' + 'b' * 64
 
 @pytest.fixture
 def conn(tmp_path):
-    connection = db.connect(tmp_path / 'scan-requests.db')
+    connection = db.migrate_database(tmp_path / 'scan-requests.db')
     try:
         yield connection
     finally:
@@ -66,12 +65,12 @@ def test_mapping_failure_rolls_back_without_orphaning_a_scan(conn, active):
 
 def test_concurrent_requests_and_restart_recover_a_completed_scan(tmp_path):
     path = tmp_path / 'concurrent.db'
-    initial = db.connect(path)
+    initial = db.migrate_database(path)
     initial.close()
     barrier = threading.Barrier(2)
 
     def submit(_):
-        connection = db.connect(path)
+        connection = db.migrate_database(path)
         try:
             barrier.wait(timeout=10)
             return scans.submit_request(connection, REQUESTER, 'lost-response')
@@ -81,11 +80,11 @@ def test_concurrent_requests_and_restart_recover_a_completed_scan(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         ids = list(pool.map(submit, range(2)))
     assert ids[0] == ids[1]
-    connection = db.connect(path)
+    connection = db.migrate_database(path)
     connection.execute("UPDATE scans SET status='done',finished_at=? WHERE id=?", (db.now(), ids[0]))
     connection.close()
     # A new connection represents the next client invocation after the response was lost.
-    recovered = db.connect(path)
+    recovered = db.migrate_database(path)
     try:
         assert scans.submit_request(recovered, REQUESTER, 'lost-response') == ids[0]
         assert recovered.execute('SELECT count(*) FROM scans').fetchone()[0] == 1
@@ -120,15 +119,14 @@ def test_request_key_boundary_and_punctuation(conn):
 
 
 @pytest.fixture
-def tools(tmp_path, monkeypatch):
+def tools(tmp_path, mcp_app):
     """Account-enabled /mcp on a fresh database; each `open_client()` is a new process-level client."""
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
     path = tmp_path / 'app.db'
-    connection = db.connect(path)
+    connection = db.migrate_database(path)
     token = api_keys.create(connection, 'hermes-resume-test')
 
     def open_client():
-        return TestClient(create_app(path), base_url=ORIGIN)
+        return TestClient(mcp_app(path), base_url=ORIGIN)
 
     try:
         yield connection, token, open_client

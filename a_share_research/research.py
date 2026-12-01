@@ -441,7 +441,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.replay and (args.codes or args.question):
         parser.error("codes/question and --replay cannot be combined")
-    conn = db.connect()
+    database = db.DATA / "app.db"
+    conn = db.open(database) if args.replay or database.exists() else db.migrate_database(database)
     if args.replay:
         try:
             # Every source is validated before the first run is created.

@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+from a_share_research import db
+
 PACKAGE = Path(__file__).resolve().parents[1] / "a_share_research"
 PURE_MODULES = (
     "valuation", "stance", "forecasts", "agenda", "screening_factors",
@@ -54,11 +56,13 @@ def test_layer_import_direction(path):
 
 
 def test_web_does_not_load_market_dependencies(tmp_path):
+    db.migrate_database(tmp_path / "app.db").close()
     result = subprocess.run(
         [sys.executable, "-c", """
 import sys
 import a_share_research.web
-for name in ("pandas", "tushare", "akshare", "a_share_research.core.providers", "a_share_research.policy", "numpy"):
+for name in ("pandas", "tushare", "akshare", "numpy", "a_share_research.core.providers",
+             "a_share_research.policy", "a_share_research.tools.registry"):
     assert name not in sys.modules, f"web loaded {name}"
 """],
         cwd=PACKAGE.parent,
@@ -74,6 +78,7 @@ for name in ("pandas", "tushare", "akshare", "a_share_research.core.providers", 
 
 
 def test_policy_page_read_loads_metadata_without_policy_runtime_or_market(tmp_path):
+    db.migrate_database(tmp_path / "app.db").close()
     result=subprocess.run([sys.executable,'-c','''
 import sys
 import a_share_research.web as web

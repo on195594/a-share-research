@@ -33,7 +33,7 @@ def buy(shares, valid_until='2026-12-07'):
 
 @pytest.fixture
 def account(tmp_path, bind_account, monkeypatch):
-    with closing(db.connect(tmp_path / 'app.db')) as conn:
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         owner = api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
         assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
         directory = tmp_path / 'evidence'
@@ -45,8 +45,8 @@ def account(tmp_path, bind_account, monkeypatch):
         bind_account(conn, 'fictional-asset-book')
         params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18, max_trial_principal=20000,
                                    drawdown_halt_amount=15000, slippage_bps=10)
-        manifest = registry.register(conn, owner, params)
-        registry.activate(conn, owner, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
+        manifest = registry.register(conn, params)
+        registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
         # Q5 and SQ3 are subsets; the decision reads both whole pools.
         conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
             VALUES ('frozen',?,'20261127','{}','["600991.SH"]',
@@ -327,11 +327,11 @@ def test_failed_score_cooldown_is_per_database(pending_change, monkeypatch, tmp_
     assert capital_decide.tick(conn) is False
     assert 'close' in conn.execute('SELECT error FROM capital_simulations').fetchone()[0]
     quotes.close = 11
-    with closing(db.connect(tmp_path / 'copy.db')) as copy:
+    with closing(db.migrate_database(tmp_path / 'copy.db')) as copy:
         conn.backup(copy)
         assert capital_decide.tick(copy) is False
         assert tuple(copy.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == ('2026-11-30', None)
-    with closing(db.connect(ctx.database)) as reopened:
+    with closing(db.migrate_database(ctx.database)) as reopened:
         assert_idle_fast_path(reopened, monkeypatch)
         assert 'close' in reopened.execute('SELECT error FROM capital_simulations').fetchone()[0]
 

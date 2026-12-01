@@ -250,7 +250,7 @@ def _advisor_opportunities(ctx, row, result):
 
 def _advisor_body(job, result):
     if job == 'advisor_scan':
-        url = urlsplit(os.environ.get('ASHARE_PUBLIC_MCP_URL', ''))
+        url = urlsplit(os.environ.get('PUBLIC_BASE_URL', ''))
         origin = f'https://{url.netloc}' if url.scheme == 'https' and url.hostname and url.username is None else ''
         body = advisor_text.scan_text(result, origin, date.fromisoformat(db.now()[:10]))
     else:

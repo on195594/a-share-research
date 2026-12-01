@@ -12,23 +12,18 @@ from fastapi.testclient import TestClient
 from a_share_research import api_keys, db
 from a_share_research.account import evidence, ledger
 from a_share_research.account.reconciliation import Opening
-from a_share_research.tools.server import create_app
-from support.mcp import ORIGIN, RESOURCE, rpc, tool_data, tool_error
+from support.mcp import ORIGIN, rpc, tool_data, tool_error
 
 
-@pytest.fixture(autouse=True)
-def public_mcp(monkeypatch):
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
-
-
-def mcp(path):
-    return TestClient(create_app(path), base_url=ORIGIN)
+@pytest.fixture
+def mcp(mcp_app):
+    return lambda path: TestClient(mcp_app(path), base_url=ORIGIN)
 
 
 @pytest.mark.parametrize('damage', ['missing', 'unsafe'])
-def test_recent_evidence_distinguishes_invalid_limit_from_storage_failure(tmp_path, damage):
+def test_recent_evidence_distinguishes_invalid_limit_from_storage_failure(tmp_path, damage, mcp):
     path = tmp_path / 'app.db'
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     token = api_keys.create(conn, 'test')
     conn.close()
     directory = tmp_path / 'account-evidence'
@@ -44,12 +39,12 @@ def test_recent_evidence_distinguishes_invalid_limit_from_storage_failure(tmp_pa
         assert unavailable['code'] == 'unavailable' and '核对证据目录' in unavailable['message']
 
 
-def test_recent_uses_latest_upload_metadata_and_excludes_internal_evidence(tmp_path):
+def test_recent_uses_latest_upload_metadata_and_excludes_internal_evidence(tmp_path, mcp):
     path = tmp_path / 'app.db'
     directory = tmp_path / 'account-evidence'
     index_capture = (Path(__file__).parent / 'data/account-nav-h00906.json').read_bytes()
     evidence.store(directory, index_capture)
-    with closing(db.connect(path)) as conn, mcp(path) as client:
+    with closing(db.migrate_database(path)) as conn, mcp(path) as client:
         token = api_keys.create(conn, 'uploads')
         key_id = api_keys.authenticate(conn, token).key_id
         payload = {'content_base64': 'YQ==', 'filename': 'original.png', 'label': '第一张'}
@@ -72,16 +67,16 @@ def test_recent_uses_latest_upload_metadata_and_excludes_internal_evidence(tmp_p
         assert (second['sha256'], second['filename'], second['label']) == (other, None, None)
 
 
-def test_account_observation_and_duplicate_json_rejection(tmp_path, bind_account):
+def test_account_observation_and_duplicate_json_rejection(tmp_path, bind_account, mcp):
     path = tmp_path / 'app.db'
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     token = api_keys.create(conn, 'observation')
     conn.close()
     payload = {'content_base64': base64.b64encode(b'Structural transport evidence, no financial assertions').decode()}
     with mcp(path) as client:
         sha = tool_data(client, token, 'account_evidence', payload)['data']['sha256']
         assert evidence.verify(tmp_path / 'account-evidence', sha)
-        with db.connect(path) as conn:
+        with db.migrate_database(path) as conn:
             principal = api_keys.authenticate(conn, token)
             ledger.initialize(conn, principal, 'test', Opening(positions={}, cash='100'), datetime(2026, 11, 1),
                               tmp_path / 'account-evidence', sha, tolerance=Decimal(0))
@@ -102,14 +97,14 @@ def test_account_observation_and_duplicate_json_rejection(tmp_path, bind_account
             rejected = rpc(client, token, 'tools/call', {'name': 'account_observe', 'arguments': {}},
                            serialize=raw)
             assert rejected.status_code == 400 and rejected.json()['error']['code'] == -32700
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     assert conn.execute('SELECT count(*) FROM account_journal').fetchone()[0] == 0
     conn.close()
 
 
-def test_account_state_requires_a_unique_binding_even_with_explicit_id(tmp_path, bind_account):
+def test_account_state_requires_a_unique_binding_even_with_explicit_id(tmp_path, bind_account, mcp):
     path = tmp_path / 'app.db'
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     token = api_keys.create(conn, 'binding')
     principal = api_keys.authenticate(conn, token)
     directory = tmp_path / 'account-evidence'
@@ -129,9 +124,9 @@ def test_account_state_requires_a_unique_binding_even_with_explicit_id(tmp_path,
     conn.close()
 
 
-def test_database_failure_returns_service_failure_and_original_request_can_retry(tmp_path, bind_account):
+def test_database_failure_returns_service_failure_and_original_request_can_retry(tmp_path, bind_account, mcp):
     path = tmp_path / 'app.db'
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     token = api_keys.create(conn, 'test')
     principal = api_keys.authenticate(conn, token)
     sha = evidence.store(tmp_path / 'account-evidence', b'Structural database rollback evidence')

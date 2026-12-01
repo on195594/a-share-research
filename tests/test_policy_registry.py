@@ -1,6 +1,8 @@
 """Policy persistence/authorization contracts; empty account inputs are structural fixtures."""
+import json
 import shutil
 import sqlite3
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,32 +10,30 @@ from fastapi.testclient import TestClient
 from a_share_research import api_keys, db, gate
 from a_share_research.policy import identity, registry
 from a_share_research.policy.v0 import risk_budget
-from a_share_research.tools.registry import Context, invoke
-from a_share_research.tools.server import create_app
-from support.mcp import ORIGIN, RESOURCE, list_tools, protocol_error, rpc, tool_data
+from support.mcp import ORIGIN, list_tools, protocol_error, rpc, tool_data
 
 
 @pytest.fixture
 def setup(tmp_path):
     path = tmp_path/'app.db'
-    conn = db.connect(path)
+    conn = db.migrate_database(path)
     tokens = {role:api_keys.create(conn,role,role=role) for role in ('owner','assistant')}
     principals = {role:api_keys.authenticate(conn,token) for role,token in tokens.items()}
     parameters = risk_budget.policy()
-    manifest = registry.register(conn,principals['owner'],parameters)
+    manifest = registry.register(conn,parameters)
     yield path,conn,tokens,principals,manifest
     conn.close()
 
 
 def activate(setup, **overrides):
-    _,conn,_,principals,manifest = setup
+    _,conn,_,_,manifest = setup
     args = dict(expected_id=0,request_id='first',reason='explicit test activation') | overrides
-    return registry.activate(conn,principals['owner'],manifest['identity'],**args)
+    return registry.activate(conn,manifest['identity'],**args)
 
 
 def test_register_is_immutable_idempotent_and_does_not_activate(setup):
     _,conn,_,principals,manifest = setup
-    assert registry.register(conn,principals['owner'],manifest['parameters']) == manifest
+    assert registry.register(conn,manifest['parameters']) == manifest
     assert registry.current(conn,principals['assistant']) == dict(activation=None,manifest=None,installed=False)
     assert conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0] == 1
     for sql in ('UPDATE policy_versions SET policy="v1"','DELETE FROM policy_versions'):
@@ -41,10 +41,12 @@ def test_register_is_immutable_idempotent_and_does_not_activate(setup):
             conn.execute(sql)
 
 
-def test_owner_activation_compare_swap_and_historical_retry(setup):
+def test_local_activation_compare_swap_and_historical_retry(setup):
     _,conn,_,principals,manifest = setup
     first = activate(setup)
-    second = activate(setup,expected_id=first['id'],request_id='second')
+    assert first['activated_by'] == 'local:deploy'
+    second = activate(setup,expected_id=first['id'],activated_by='local:test')
+    assert second['activated_by'] == 'local:test'
     assert second['id'] > first['id']
     assert activate(setup) == first  # Replay must not move the pointer back.
     assert registry.current(conn,principals['assistant'])['activation'] == second
@@ -81,40 +83,60 @@ def test_rule_change_blocks_new_activation_but_keeps_saved_guide(setup, tmp_path
     assert registry.inspect(conn)==[]
 
 
-def test_owner_gate_and_revocation(setup):
-    _,conn,_,principals,manifest = setup
-    with pytest.raises(registry.PolicyError) as error:
-        registry.register(conn,principals['assistant'],manifest['parameters'])
-    assert error.value.status==403
-    with pytest.raises(registry.PolicyError) as error:
-        registry.activate(conn,principals['assistant'],manifest['identity'],expected_id=0,request_id='assistant',reason='no')
-    assert error.value.status==403
-    api_keys.revoke(conn, principals['owner'].key_id)
-    with pytest.raises(registry.PolicyError) as error:
-        activate(setup)
-    assert error.value.status == 403
-    assert conn.execute('SELECT COUNT(*) FROM policy_activations').fetchone()[0] == 0
-
-
-def test_mcp_reads_policy_but_cannot_activate_it(setup,monkeypatch):
-    path,conn,tokens,principals,_ = setup
+def test_revoked_grant_cannot_read_policy(setup):
+    _,conn,_,principals,_ = setup
+    principal = principals['assistant']
     activate(setup)
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL',RESOURCE)
-    # The owner reads policy only through local commands; /mcp refuses its credential outright.
-    owner=Context(conn,path,principals['owner'])
-    assert invoke(owner,'policy_current',{})['data']['installed'] is True
-    with TestClient(create_app(path),base_url=ORIGIN) as client:
+    assert api_keys.revoke(conn, principal.key_id)
+    for read, args in ((registry.current, ()), (registry.guide, (None,)), (registry.evaluation, (1,))):
+        with pytest.raises(registry.PolicyError) as error:
+            read(conn, principal, *args)
+        assert error.value.status == 403
+
+
+def test_local_cli_registers_activates_and_reads_current_without_credentials(tmp_path, monkeypatch, capsys):
+    conn = db.migrate_database(tmp_path / 'app.db')
+    monkeypatch.setenv('DATA_DIR', str(tmp_path))
+    monkeypatch.delenv('ASHARE_OWNER_TOKEN', raising=False)
+    parameters = risk_budget.policy()
+    file = tmp_path / 'parameters.json'
+    file.touch(mode=0o600)
+    file.write_text(json.dumps(parameters))
+
+    def command(*args):
+        monkeypatch.setattr(sys, 'argv', ['policy', *args])
+        registry.main()
+        return json.loads(capsys.readouterr().out)
+
+    assert command('current') == dict(activation=None, manifest=None, installed=False)
+    registered = command('register', '--parameters', str(file))
+    receipt = command('activate', registered['identity'], '--expected-id', '0', '--request-id', 'local-first',
+                      '--reason', 'CLI regression')
+    assert receipt['activated_by'] == 'local:deploy'
+    assert conn.execute('SELECT created_by FROM policy_versions').fetchone()[0] == 0
+    assert conn.execute('SELECT count(*) FROM api_keys').fetchone()[0] == 0
+    manifest = identity.build(parameters)
+    assert command('current') == dict(activation=receipt, installed=True,
+                                      manifest={k:v for k,v in manifest.items() if k not in ('files','guides')})
+    conn.close()
+
+
+def test_mcp_reads_policy_but_cannot_register_or_activate_it(setup, mcp_app):
+    path,_,tokens,_,_ = setup
+    activate(setup)
+    with TestClient(mcp_app(path),base_url=ORIGIN) as client:
         assert rpc(client,tokens['owner'],'tools/list').status_code==401
         token = tokens['assistant']
         names = set(list_tools(client, token))
         assert 'policy_activate' not in names and 'policy_register' not in names
         assert tool_data(client, token, 'policy_current')['data']['installed'] is True
-        assert protocol_error(client, token, 'policy_activate')['code'] == -32602
+        for name in ('policy_register', 'policy_activate'):
+            assert protocol_error(client, token, name)['code'] == -32602
 
 
 def test_migration_preserves_legacy_pointer_and_is_reentrant(tmp_path):
     path=tmp_path/'old.db'
-    conn=db.connect(path)
+    conn=db.migrate_database(path)
     conn.execute('DROP TABLE policy_activations')
     conn.execute('CREATE TABLE policy_activations (id INTEGER PRIMARY KEY AUTOINCREMENT, policy TEXT NOT NULL,'
                  ' activated_at TEXT NOT NULL, activated_by TEXT NOT NULL, identity TEXT NOT NULL)')
@@ -143,19 +165,19 @@ def test_inspection_detects_corrupt_active_manifest(setup):
 
 
 def test_unapplied_parameters_can_be_archived_but_not_activated(setup):
-    _,conn,_,principals,_=setup
+    _,conn,_,_,_=setup
     marker='not_applied_account_scope_required'
     params=dict(policy_id='unconfirmed-scope',source=marker,status=marker,max_position_risk_pct=None,
                 max_portfolio_risk_pct=None,field_sources=dict(max_position_risk_pct=marker,max_portfolio_risk_pct=marker))
-    manifest=registry.register(conn,principals['owner'],params)
+    manifest=registry.register(conn,params)
     with pytest.raises(registry.PolicyError,match='不能启用'):
-        registry.activate(conn,principals['owner'],manifest['identity'],expected_id=0,request_id='unapplied',reason='test')
+        registry.activate(conn,manifest['identity'],expected_id=0,request_id='unapplied',reason='test')
 
 
-def test_concurrent_owner_switches_allow_only_one_expected_pointer(setup):
+def test_concurrent_local_switches_allow_only_one_expected_pointer(setup):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
-    path,conn,_,principals,manifest=setup
+    path,conn,_,_,manifest=setup
     barrier=Barrier(2)
     def switch(request_id):
         other=sqlite3.connect(path,isolation_level=None,timeout=5)
@@ -163,7 +185,7 @@ def test_concurrent_owner_switches_allow_only_one_expected_pointer(setup):
         try:
             barrier.wait(timeout=5)
             try:
-                return registry.activate(other,principals['owner'],manifest['identity'],expected_id=0,
+                return registry.activate(other,manifest['identity'],expected_id=0,
                                          request_id=request_id,reason='concurrent structural test')['id']
             except registry.PolicyError as exc:
                 assert exc.status==409
@@ -176,7 +198,7 @@ def test_concurrent_owner_switches_allow_only_one_expected_pointer(setup):
 
 
 def test_activation_checks_current_parameter_validity(setup,monkeypatch):
-    _,conn,_,principals,_=setup
+    _,conn,_,_,_=setup
     monkeypatch.setattr(db,'now',lambda:'2026-11-11T12:00:00+08:00')
     # Explicit parameter-only structural variant; no trade/market evidence is invented.
     parameters=dict(policy_id='expired-structural',source='policy_file',account_scope='fixture',currency='CNY',
@@ -184,7 +206,7 @@ def test_activation_checks_current_parameter_validity(setup,monkeypatch):
                     confirmed_at='2026-01-01T00:00:00+08:00',confirmation_ref='structural-only',
                     max_position_risk_pct=2.,max_portfolio_risk_pct=8.,
                     field_sources=dict(max_position_risk_pct='policy_file',max_portfolio_risk_pct='policy_file'))
-    manifest=registry.register(conn,principals['owner'],parameters)
+    manifest=registry.register(conn,parameters)
     with pytest.raises(registry.PolicyError,match='到期'):
-        registry.activate(conn,principals['owner'],manifest['identity'],expected_id=0,request_id='expired',reason='test')
+        registry.activate(conn,manifest['identity'],expected_id=0,request_id='expired',reason='test')
     assert conn.execute('SELECT COUNT(*) FROM policy_activations').fetchone()[0]==0

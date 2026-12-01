@@ -41,7 +41,7 @@ def anyio_backend():
 
 @pytest.fixture
 def conn(tmp_path):
-    with closing(db.connect(tmp_path / "app.db")) as connection:
+    with closing(db.migrate_database(tmp_path / "app.db")) as connection:
         yield connection
 
 

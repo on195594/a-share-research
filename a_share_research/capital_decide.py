@@ -13,7 +13,7 @@ from a_share_research import capital_material, capital_recommendations, capital_
 from a_share_research.policy.v0.portfolio_scenario import Leg
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import _receipt, record_call_tool
-from a_share_research.tools.registry import validation_message
+from a_share_research.tools import validation_message
 
 log = logging.getLogger(__name__)
 STAGE = 'capital_decide'

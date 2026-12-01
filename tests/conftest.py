@@ -33,19 +33,15 @@ def isolate_tushare_cache(monkeypatch, tmp_path):
     from a_share_research import db
     monkeypatch.setattr(db, "DATA", tmp_path / "data")
     monkeypatch.setenv("TUSHARE_CACHE", "0")
-    # Releases sign with the owner's standing credential; tests never read the real one.
-    from a_share_research import deploy
-    monkeypatch.setattr(deploy, "OWNER_CREDENTIAL", tmp_path / "absent-owner.json")
 
 
 @pytest.fixture
-def web(tmp_path, monkeypatch):
+def web_module(tmp_path, monkeypatch):
     import importlib
     import sys
 
     import a_share_research
     from a_share_research import db
-    from support.continuation import load
 
     monkeypatch.setattr(db, "DATA", tmp_path)
     monkeypatch.setenv("DEV_LOGIN", "1")
@@ -53,12 +49,31 @@ def web(tmp_path, monkeypatch):
     monkeypatch.setenv("SESSION_SECRET", "isolated-web-connection-" * 2)
     monkeypatch.setattr(a_share_research, "web", None, raising=False)
     monkeypatch.delitem(sys.modules, "a_share_research.web", raising=False)
+    db.migrate_database().close()
     module = importlib.import_module("a_share_research.web")
-    load(module.conn)
     try:
         yield module
     finally:
         module.conn.close()
+
+
+@pytest.fixture
+def web(web_module):
+    from support.continuation import load
+    load(web_module.conn)
+    return web_module
+
+
+@pytest.fixture
+def mcp_app(web_module):
+    from dataclasses import replace
+    from support.mcp import ORIGIN
+
+    def build(database, *, gate=None, base_url=ORIGIN):
+        settings = replace(web_module.settings, base_url=base_url, dev_login=False)
+        return web_module.create_app(database, gate=gate, settings_override=settings)
+
+    return build
 
 
 @pytest.fixture
@@ -74,7 +89,7 @@ def server(tmp_path):
     from a_share_research import api_keys, db, service
     from support.delivery import saved
 
-    conn = db.connect(tmp_path / "app.db")
+    conn = db.migrate_database(tmp_path / "app.db")
     run, report = saved(conn)
     _, failed = saved(conn, passed=False)
     queued = service.submit(conn, "600519", "lost-http-response", question="现金流")
@@ -122,15 +137,11 @@ def server(tmp_path):
 
 
 @pytest.fixture
-def mcp_tools(tmp_path, monkeypatch):
-    """The tools /mcp endpoint over tmp_path/app.db, the database of `server` and `reading_server`."""
+def mcp_tools(tmp_path, mcp_app):
     from fastapi.testclient import TestClient
+    from support.mcp import ORIGIN
 
-    from a_share_research.tools.server import create_app
-    from support.mcp import ORIGIN, RESOURCE
-
-    monkeypatch.setenv("ASHARE_PUBLIC_MCP_URL", RESOURCE)
-    with TestClient(create_app(tmp_path / "app.db"), base_url=ORIGIN) as client:
+    with TestClient(mcp_app(tmp_path / "app.db"), base_url=ORIGIN) as client:
         yield client
 
 
@@ -190,37 +201,14 @@ sys.exit(reply['code'])
 
 
 @pytest.fixture
-def mcp_http(tmp_path, monkeypatch):
-    import asyncio
-    from types import SimpleNamespace
-
-    import httpx
-
-    from a_share_research.tools import remote_mcp
+def mcp_http(tmp_path, mcp_app):
+    from fastapi.testclient import TestClient
     from a_share_research.tools.control import Gate
-    from a_share_research.tools.server import create_app
-    from support.mcp import ORIGIN, RESOURCE
+    from support.mcp import ORIGIN
 
-    monkeypatch.setenv("ASHARE_PUBLIC_MCP_URL", RESOURCE)
     gate = Gate(limit=1)
-
-    # Keep ASGI dispatch on the test thread; all handlers and database calls are real.
-    async def inline(function, *args):
-        return function(*args)
-
-    monkeypatch.setattr(remote_mcp, "run_in_threadpool", inline)
-
-    async def request(url, *, headers, content):
-        app = create_app(tmp_path / "app.db", gate=gate)
-        async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url=ORIGIN
-        ) as server:
-            return await server.post(url, headers=headers, content=content)
-
-    def post(url, *, headers, content):
-        return asyncio.run(request(url, headers=headers, content=content))
-
-    return SimpleNamespace(post=post), gate
+    with TestClient(mcp_app(tmp_path / "app.db", gate=gate), base_url=ORIGIN) as client:
+        yield client, gate
 
 
 @pytest.fixture
@@ -235,7 +223,7 @@ def conn(tmp_path):
     from a_share_research import db
     from support.continuation import load
 
-    connection = db.connect(tmp_path / 'scans.db')
+    connection = db.migrate_database(tmp_path / 'scans.db')
     load(connection)
     yield connection
     connection.close()
@@ -265,12 +253,12 @@ def policy_setup(tmp_path, monkeypatch):
     from a_share_research.policy.v0 import risk_budget
 
     path=tmp_path/'app.db'
-    conn=db.connect(path)
+    conn=db.migrate_database(path)
     principals={role:api_keys.authenticate(conn,api_keys.create(conn,role,role=role))
                 for role in ('owner','assistant')}
     parameters=risk_budget.policy()
-    manifest=registry.register(conn,principals['owner'],parameters)
-    activation=registry.activate(conn,principals['owner'],manifest['identity'],expected_id=0,
+    manifest=registry.register(conn,parameters)
+    activation=registry.activate(conn,manifest['identity'],expected_id=0,
                                  request_id='structural-activation',reason='empty-account transport fixture')
     sha=mirror.digest(mirror._read(conn,tmp_path))
     conn.execute('INSERT INTO account_source VALUES (1,?,?,?,?)',('mirror',sha,db.now(),'{}'))
@@ -295,8 +283,8 @@ def ledger_monitor(bound_book, monkeypatch):
 
     path,conn,principal,directory,sha=bound_book
     owner=api_keys.authenticate(conn,api_keys.create(conn,'ledger-monitor-owner',role='owner'))
-    manifest=registry.register(conn,owner,scoped_parameters())
-    active=registry.activate(conn,owner,manifest['identity'],expected_id=0,
+    manifest=registry.register(conn,scoped_parameters())
+    active=registry.activate(conn,manifest['identity'],expected_id=0,
         request_id='ledger-monitor-activate',reason='structural ledger collector')
     monkeypatch.setenv('POLICY_V0_DB',str(path))
     monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
@@ -344,6 +332,7 @@ def feedback_web(tmp_path, monkeypatch):
     monkeypatch.setenv('SESSION_SECRET', 'isolated-feedback-retry-' * 2)
     monkeypatch.setattr(a_share_research, 'web', None, raising=False)
     monkeypatch.delitem(sys.modules, 'a_share_research.web', raising=False)
+    db.migrate_database().close()
     module = importlib.import_module('a_share_research.web')
     load(module.conn)
     yield module
@@ -361,7 +350,7 @@ def local_policy(tmp_path, monkeypatch):
     from contextlib import closing
     from types import SimpleNamespace
 
-    from a_share_research import api_keys, db, deploy
+    from a_share_research import db, deploy
     from a_share_research.account import mirror
     from a_share_research.policy.v0 import risk_budget
 
@@ -381,27 +370,24 @@ def local_policy(tmp_path, monkeypatch):
         data = state.data if state else tmp_path / 'data'
         data.mkdir(exist_ok=True)
         database = data / 'app.db'
-        with closing(db.connect(database)) as conn:
-            token = api_keys.create(conn, 'isolated-owner', role='owner')
+        with closing(db.migrate_database(database)) as conn:
             conn.execute('INSERT INTO account_source VALUES (1,?,?,?,?)',
                          ('mirror', mirror.digest(mirror._read(conn, data)), db.now(), '{}'))
-        local = SimpleNamespace(current='old-worker', database=database,
-                                token=token, lose_reply=False, failed_writes=False, after_activate=None, probe_time=None)
-        def command(script, payload, *, image=None):
+        local = SimpleNamespace(current='old-web', database=database,
+                                lose_reply=False, failed_writes=False, after_activate=None, probe_time=None)
+        def command(script, payload, *, image=None, data=None):
             selected = image or (state.containers['worker'] if state else local.current)
-            root = old if selected == 'old-worker' else deploy.ROOT
+            root = old if selected in ('old-web', 'old-worker') else deploy.ROOT
             action = 'activate' if script == deploy.POLICY_ACTIVATE else payload['action']
             if action == 'activate' and local.failed_writes:
                 raise RuntimeError('injected activation failure')
-            script = script.replace("Path('/data/app.db')", f'Path({str(database)!r})')
-            script = script.replace("sqlite3.connect('/data/app.db',", f'sqlite3.connect({str(database)!r},')
             if local.probe_time is not None:
                 script = script.replace('now = datetime.fromisoformat(db.now())',
                                         f'now = datetime.fromisoformat({local.probe_time!r})')
             result = subprocess.run([sys.executable, '-c', script], input=json.dumps(payload), text=True,
                 capture_output=True, cwd=root, timeout=10,
                 env={'PATH': os.environ['PATH'], 'HOME': str(tmp_path), 'PYTHONPATH': str(root),
-                     'A_STOCK_CONFIG_FILE': str(config)})
+                     'A_STOCK_CONFIG_FILE': str(config), 'DATA_DIR': str(database.parent)})
             if result.returncode:
                 raise RuntimeError('local policy command failed')
             if action == 'activate' and local.lose_reply:
@@ -414,13 +400,13 @@ def local_policy(tmp_path, monkeypatch):
         monkeypatch.setattr(deploy, 'policy_command', command)
         local.command = command
         params = parameters or risk_budget.policy()
-        candidate = command(deploy.POLICY_PROBE, dict(action='candidate', parameters=params), image='old-worker')
+        candidate = command(deploy.POLICY_PROBE, dict(action='candidate', parameters=params), image='old-web')
         local.old = candidate
         local.activation = command(deploy.POLICY_ACTIVATE, dict(identity=candidate['identity'], parameters=params,
-            owner_token=token, expected_id=0, request_id='predecessor', reason='synthetic initial fixture'))
-        local.target = command(deploy.POLICY_PROBE, dict(action='candidate', parameters=params), image='new-worker')
+            expected_id=0, request_id='predecessor', reason='synthetic initial fixture'))
+        local.target = command(deploy.POLICY_PROBE, dict(action='candidate', parameters=params), image='new-web')
         local.approval = dict(identity=local.target['identity'], expected_id=local.activation['id'],
-                             request_id='approved-release-once', reason='isolated exact release approval', owner_token=token)
+                             request_id='approved-release-once', reason='isolated exact release approval')
         local.approval_path = tmp_path / 'approval.json'
         def approve():
             local.approval_path.write_text(json.dumps(local.approval))
@@ -481,15 +467,17 @@ def reading_server(tmp_path, monkeypatch):
     monkeypatch.setenv('PUBLIC_BASE_URL', 'http://localhost')
     monkeypatch.setenv('SESSION_SECRET', 'isolated-test-only-not-a-real-secret')
     monkeypatch.setenv('DEV_LOGIN', '1')
+    monkeypatch.setattr(db, 'DATA', tmp_path)
+    conn = db.migrate_database()
     from a_share_research import web
 
-    conn = db.connect(tmp_path / 'app.db')
     monkeypatch.setattr(web, 'conn', conn)
     monkeypatch.setattr(web, 'settings', web.Settings.from_env())
     run, report = saved(conn)
     _, failed = saved(conn, passed=False)
     queued = service.submit(conn, '600519', 'lost-http-response', question='现金流')
     token = api_keys.create(conn, 'isolated-http-test')
+    monkeypatch.setattr(web, 'app', web.create_app())
     with TestClient(web.app, base_url='http://localhost',
                     headers={'Authorization': 'Bearer ' + token}) as client:
         yield conn, client, 'http://localhost', run, report, failed, queued
@@ -529,7 +517,7 @@ def book(tmp_path):
     from a_share_research.account import evidence, ledger
     from a_share_research.account.reconciliation import Opening
 
-    conn = db.connect(tmp_path / 'app.db')
+    conn = db.migrate_database(tmp_path / 'app.db')
     principal = api_keys.authenticate(conn, api_keys.create(conn, 'account'))
     directory = tmp_path / 'evidence'
     sha = evidence.store(directory, b'Structural account test evidence, not a broker statement')
@@ -548,7 +536,7 @@ def branch(tmp_path):
     from a_share_research.account import analysis, evidence, ledger, position_store
     from support.positions import seed
 
-    conn = db.connect(tmp_path / 'app.db')
+    conn = db.migrate_database(tmp_path / 'app.db')
     analysis.migrate(conn)
     principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural'))
     directory = tmp_path / 'evidence'

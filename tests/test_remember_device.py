@@ -136,7 +136,7 @@ def test_additive_tables_reopen_without_changing_legacy_sessions(server):
     register(client, url)
     path = conn.execute('PRAGMA database_list').fetchone()['file']
     from pathlib import Path
-    reopened = db.connect(Path(path))
+    reopened = db.migrate_database(Path(path))
     assert reopened.execute('PRAGMA user_version').fetchone()[0] == len(db.MIGRATIONS)
     assert len(reopened.execute('PRAGMA table_info(sessions)').fetchall()) == 2
     reopened.execute('INSERT INTO sessions VALUES (?, ?)', ('legacy-token-hash', time.time() + 600))
@@ -149,6 +149,10 @@ def test_https_cookie_attributes(tmp_path):
     import os
     import subprocess
     import sys
+
+    from a_share_research import db
+
+    db.migrate_database(tmp_path / 'app.db').close()
     result = subprocess.run([sys.executable, '-c', '''
 import secrets, time
 from starlette.requests import Request

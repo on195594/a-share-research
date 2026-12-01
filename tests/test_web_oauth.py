@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from a_share_research import api_keys, oauth_store
 from support.mcp import BINDING, REDIRECT
+from support.web import legacy_web_proxy
 
 # RFC 7636 Appendix B verifier for the existing store fixture's S256 challenge.
 VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
@@ -307,11 +308,17 @@ def test_management_revokes_client_with_slash_in_id(web, browser):
 def test_management_only_revokes_mcp_grants_and_checks_registration(web, browser):
     mcp = api_keys.create(web.conn, "MCP assistant")
     owner = api_keys.create(web.conn, "Local owner", role="owner")
+    proxy = legacy_web_proxy(web.conn, 'legacy-connections-web-pat')
     browser.post("/auth/dev")
+    assert api_keys.WEB_PROXY_NAME in browser.get("/connections").text
+    assert api_keys.strip_token(web.conn, proxy.key_id)
     page = browser.get("/connections")
     csrf = hidden(page, "csrf")
     assert "MCP assistant" in page.text and "Local owner" not in page.text and mcp not in page.text
     url = "/connections/grants/{}/revoke"
+    assert api_keys.WEB_PROXY_NAME not in page.text and url.format(proxy.key_id) not in page.text
+    assert browser.post(url.format(proxy.key_id), data={"csrf": csrf}).status_code == 303
+    assert api_keys.web_proxy_principal(web.conn) == proxy
     owner_key = api_keys.authenticate(web.conn, owner)
     assert browser.post(url.format(owner_key.key_id), data={"csrf": csrf}).status_code == 303
     assert api_keys.authenticate(web.conn, owner) == owner_key

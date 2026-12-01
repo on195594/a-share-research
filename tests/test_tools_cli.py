@@ -20,7 +20,6 @@ from a_share_research import api_keys, db, gate, scans
 from a_share_research.policy import registry
 from a_share_research.tools.control import Gate
 from a_share_research.tools.registry import discover
-from a_share_research.tools.server import create_app
 from scripts import ashare as cli
 from support.continuation import load
 from support.mcp import MODERN, ORIGIN, RESOURCE
@@ -38,16 +37,15 @@ def command(path, *args):
 
 
 @pytest.fixture
-def asgi(tmp_path, monkeypatch):
+def asgi(tmp_path, monkeypatch, mcp_app):
     monkeypatch.setenv('DATA_DIR', str(tmp_path))
     monkeypatch.setenv('CACHE_DB_PATH', str(tmp_path / 'cache.db'))
-    monkeypatch.setenv('ASHARE_PUBLIC_MCP_URL', RESOURCE)
     database = tmp_path / 'app.db'
-    with closing(db.connect(database)) as conn:
+    with closing(db.migrate_database(database)) as conn:
         token = api_keys.create(conn, 'cli-test')
     gate = Gate(limit=1)
     requests = []
-    with TestClient(create_app(database, gate=gate), base_url=ORIGIN) as client:
+    with TestClient(mcp_app(database, gate=gate), base_url=ORIGIN) as client:
         class Opener:
             def open(self, req, timeout):
                 assert timeout == 30 and req.get_method() == 'POST'
@@ -78,7 +76,7 @@ def test_modern_list_and_call_use_public_identity(asgi, tmp_path, connect, capsy
     config = private_config(tmp_path, token=token, **({'connect': connect} if connect else {}))
     assert command(config, 'tools') == 0
     catalog = json.loads(capsys.readouterr().out)
-    with closing(db.connect(tmp_path / 'app.db')) as conn:
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         principal = api_keys.authenticate(conn, token)
         assert catalog == {'tools': discover(principal)}
         load(conn)
@@ -104,31 +102,25 @@ def test_modern_list_and_call_use_public_identity(asgi, tmp_path, connect, capsy
             assert message['params']['arguments'] == {'report_id': 39}
 
 
-def test_paused_busy_and_unauthorized_have_distinct_recovery(asgi, tmp_path, capsys):
+def test_busy_and_unauthorized_have_distinct_recovery(asgi, tmp_path, capsys):
     token, gate, requests = asgi
     config = private_config(tmp_path, token=token)
     with gate.slot():
         assert command(config, 'call', 'research_scan_request', '--json', '{"request_id":"cli-busy"}') == 21
     busy = capsys.readouterr()
     assert not busy.out and '原请求' in busy.err
-    gate.pause()
-    for args in [('tools',), ('call', 'research_cards')]:
-        assert command(config, *args) == 21
-        paused = capsys.readouterr()
-        assert not paused.out and '发布暂停' in paused.err
-    gate.resume()
     bad = 'asr_revoked-fixture'
     assert command(private_config(tmp_path, token=bad), 'tools') == 1
     auth = capsys.readouterr()
     assert not auth.out and '凭据失效' in auth.err and bad not in auth.err
-    assert len(requests) == 4
+    assert len(requests) == 2
 
 
 def test_only_verified_stale_activation_receives_exit_20(asgi, policy_setup, tmp_path, capsys):  # noqa: F811
     token, _, _ = asgi
     config = private_config(tmp_path, token=token)
-    _, conn, principals, manifest, previous, _, captured = policy_setup
-    registry.activate(conn, principals['owner'], manifest['identity'], expected_id=previous['id'],
+    _, conn, _, manifest, previous, _, captured = policy_setup
+    registry.activate(conn, manifest['identity'], expected_id=previous['id'],
                       request_id='activate-for-cli', reason='exercise stale activation recovery')
     for activation, expected in [(previous['id'], 20), (999, 1)]:
         args = {'expected_activation_id': activation, 'request_id': 'cli-stale-pointer'}
@@ -190,7 +182,7 @@ def test_missing_receipt_after_commit_requires_original_identity_and_request(asg
     output = capsys.readouterr()
     assert not output.out and '结果未知' in output.err and 'private upstream detail' not in output.err
     assert len(requests) == 1
-    with closing(db.connect(tmp_path / 'app.db')) as conn:
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         scan_id = conn.execute("SELECT scan_id FROM scan_requests WHERE request_id='cli-lost-receipt'").fetchone()[0]
     assert command(config, *args) == 0
     assert json.loads(capsys.readouterr().out)['result']['data']['scan_id'] == scan_id
@@ -225,7 +217,7 @@ def test_auth_database_failure_is_rejected_before_dispatch(asgi, tmp_path, monke
     assert command(config, 'call', 'research_scan_request', '--json', '{"request_id":"auth-unavailable"}') == 21
     output = capsys.readouterr()
     assert not output.out and '原请求重试' in output.err and 'private auth detail' not in output.err
-    with closing(db.connect(tmp_path / 'app.db')) as conn:
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         assert conn.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == 0
 
 

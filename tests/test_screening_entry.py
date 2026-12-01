@@ -47,7 +47,7 @@ def test_monthly_mechanical_screen_enters_without_research(market, tmp_path, mon
     pools = {"as_of": "20261022", "universe": {"rows": [stock], "small": {"rows": []}},
              "q20": [stock], "q5": [CODE], "s10": [], "sq3": []}
     monkeypatch.setattr(s, "screen", lambda rule: pools)
-    conn = db.connect(tmp_path / "monthly.db")
+    conn = db.migrate_database(tmp_path / "monthly.db")
     ident = service.monthly_batch(conn, "2026-10", submit=True)["batch"]["id"]
     assert s.tick(conn)
     row = s.load(conn.execute("SELECT * FROM batches WHERE id=?", (ident,)).fetchone())
@@ -128,7 +128,7 @@ def test_invalid_benchmark_keeps_frozen_then_retries_with_frozen_rules(market, t
     monkeypatch.setattr(s, "datetime", Clock)
     monkeypatch.setattr(db, "now", lambda: Clock.value.isoformat())
     monkeypatch.setattr(s.market, "client", lambda: market)
-    conn = db.connect(tmp_path / "synthetic-batch.db")
+    conn = db.migrate_database(tmp_path / "synthetic-batch.db")
     try:
         rule = json.dumps(s.RULE)
         conn.execute("INSERT INTO batches (status,created_at,rule,q20,q5,l5,frozen_at) VALUES (?,?,?,?,?,?,?)",
@@ -212,7 +212,7 @@ def test_lagging_benchmarks_enter_then_mark_once_both_are_published(tmp_path, mo
     monkeypatch.setattr(s.market, "client", lambda: market)
     code, day = LAGGED["stock"], LAGGED["trade_date"]
     later = LAGGED["published_later"]["index_daily"]
-    conn = db.connect(tmp_path / "lagged-batch.db")
+    conn = db.migrate_database(tmp_path / "lagged-batch.db")
 
     def batch():
         return s.load(conn.execute("SELECT * FROM batches").fetchone())
@@ -273,7 +273,7 @@ def test_horizon_write_closes_only_when_all_are_saved(market, tmp_path, monkeypa
 
     monkeypatch.setattr(s, 'datetime', Clock)
     monkeypatch.setattr(s.market, 'client', lambda: market)
-    conn = db.connect(tmp_path / 'terminal.db')
+    conn = db.migrate_database(tmp_path / 'terminal.db')
     try:
         # Zero-month horizon is a test-only clock parameter, not a new investment rule.
         # All entry/mark prices and benchmark inputs are the unmodified captured session.
