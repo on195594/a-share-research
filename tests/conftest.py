@@ -248,25 +248,23 @@ def policy_setup(tmp_path, monkeypatch):
     from copy import deepcopy
 
     from a_share_research import api_keys, db
-    from a_share_research.account import mirror
     from a_share_research.policy import monitor, registry
-    from a_share_research.policy.v0 import risk_budget
+    from support.policy import bind_empty_ledger, scoped_parameters
 
     path=tmp_path/'app.db'
     conn=db.migrate_database(path)
     principals={role:api_keys.authenticate(conn,api_keys.create(conn,role,role=role))
                 for role in ('owner','assistant')}
-    parameters=risk_budget.policy()
+    parameters=scoped_parameters()
     manifest=registry.register(conn,parameters)
     activation=registry.activate(conn,manifest['identity'],expected_id=0,
                                  request_id='structural-activation',reason='empty-account transport fixture')
-    sha=mirror.digest(mirror._read(conn,tmp_path))
-    conn.execute('INSERT INTO account_source VALUES (1,?,?,?,?)',('mirror',sha,db.now(),'{}'))
+    bind_empty_ledger(conn, principals['owner'], tmp_path)
     bundle=dict(local=dict(holdings=[],closed_count=0),quotes={},portfolio_value=None,industry_result=None,
                 now=db.now(),risk_policy=parameters,denominator_evidence={},account_scope_required=False,
                 research_result={'status':'not_configured','cards':[]})
     captured=[]
-    def capture(database, actual_parameters):
+    def capture(database, actual_parameters, *, source=None):
         captured.append((database,actual_parameters))
         assert not conn.in_transaction  # Network collection must not retain the caller's database lock.
         return deepcopy(bundle)
@@ -351,7 +349,6 @@ def local_policy(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from a_share_research import db, deploy
-    from a_share_research.account import mirror
     from a_share_research.policy.v0 import risk_budget
 
     original_freeze, original_probe = deploy.freeze_policy, deploy.policy_probe
@@ -372,7 +369,7 @@ def local_policy(tmp_path, monkeypatch):
         database = data / 'app.db'
         with closing(db.migrate_database(database)) as conn:
             conn.execute('INSERT INTO account_source VALUES (1,?,?,?,?)',
-                         ('mirror', mirror.digest(mirror._read(conn, data)), db.now(), '{}'))
+                         ('mirror', '0' * 64, db.now(), '{}'))
         local = SimpleNamespace(current='old-web', database=database,
                                 lose_reply=False, failed_writes=False, after_activate=None, probe_time=None)
         def command(script, payload, *, image=None, data=None):

@@ -7,7 +7,8 @@ from decimal import Decimal
 
 from pydantic import TypeAdapter
 
-from a_share_research.policy.v0 import boards, domain, lifecycle_projection, trading_costs
+from a_share_research.core import boards, trading_costs
+from a_share_research.policy.v0 import domain, lifecycle_projection
 from a_share_research.screening_factors import _months_after
 
 

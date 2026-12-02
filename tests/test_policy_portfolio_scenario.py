@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from a_share_research import api_keys, gate
-from a_share_research.policy import evaluation, monitor, portfolio_scenario, position_sizing, registry
+from a_share_research.policy import derived, evaluation, monitor, registry
 from a_share_research.policy.v0.portfolio_scenario import compare
 from support.mcp import ORIGIN, tool_data, tool_error
 from support.policy import historical_replay
@@ -25,7 +25,7 @@ def parent(policy_setup):
 
 def run(setup, parent, request='scenario', **kwargs):
     path, conn, principals, _, active, _, _ = setup
-    return portfolio_scenario.run(conn, principals['assistant'], path, request,
+    return derived.run_portfolio_scenario(conn, principals['assistant'], path, request,
                                   kwargs.pop('expected', active['id']), kwargs.pop('reference', parent['id']),
                                   kwargs.pop('proposal', PROPOSAL))
 
@@ -66,8 +66,8 @@ def test_ready_captured_snapshot_transport_matches_pure_comparison(policy_setup,
     # Transport injection only: saved no_action fixture remains unchanged; no live account claim.
     setup = policy_setup
     snapshot = json.loads((Path(__file__).parent / 'policy_v0/fixtures/monitor/agent-behavior-snapshots.json').read_text())['no_action']
+    snapshot['account']['risk_policy'] = deepcopy(setup[3]['parameters'])
     original = deepcopy(snapshot)
-    assert snapshot['account']['risk_policy'] == setup[3]['parameters']
     monkeypatch.setattr(evaluation, 'evaluate', lambda *a: deepcopy(snapshot))
     path, conn, principals, _, active, _, _ = setup
     before = account_rows(conn)
@@ -82,8 +82,8 @@ def test_ready_captured_snapshot_transport_matches_pure_comparison(policy_setup,
 def test_cross_operation_request_conflict_and_invalid_parent_kinds(policy_setup, parent):
     setup = policy_setup
     path, conn, principals, _, active, _, _ = setup
-    sizing = position_sizing.run(conn, principals['assistant'], path, 'sizing-request', active['id'], parent['id'],
-                                 dict(code='600900', price=29.5, framework='A'))
+    sizing = derived.run_position_size(conn, principals['assistant'], path, 'sizing-request', active['id'], parent['id'],
+                                       dict(code='600900', price=29.5, framework='A'))
     with pytest.raises(registry.PolicyError, match='不同'):
         run(setup, parent, 'sizing-request')
     with pytest.raises(registry.PolicyError, match='服务端监控'):
@@ -93,8 +93,8 @@ def test_cross_operation_request_conflict_and_invalid_parent_kinds(policy_setup,
         run(setup, replay, 'replay-parent')
     saved = run(setup, parent)
     with pytest.raises(registry.PolicyError, match='不同'):
-        position_sizing.run(conn, principals['assistant'], path, saved['request_id'], active['id'], parent['id'],
-                            dict(code='600900', price=29.5, framework='A'))
+        derived.run_position_size(conn, principals['assistant'], path, saved['request_id'], active['id'], parent['id'],
+                                  dict(code='600900', price=29.5, framework='A'))
 
 
 def test_source_and_policy_drift_preserve_saved_retry(policy_setup, parent):

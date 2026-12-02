@@ -6,7 +6,7 @@ from a_share_research.policy.stop_state import validate_state
 
 def collect(parameters: dict, previous_state: dict, *, source: dict | None = None) -> dict:
     """Capture canonical stop lines and current holding quotes; never write notification state."""
-    from a_share_research.policy import capture, evaluation, stop_evaluation
+    from a_share_research.policy import capture, evaluation
     from a_share_research.policy.v0 import db, domain, market_quotes
     previous_state = validate_state(previous_state)
     with db.read_only_scope(), capture._ledger_projection(source):
@@ -23,10 +23,8 @@ def collect(parameters: dict, previous_state: dict, *, source: dict | None = Non
             if holdings:
                 quotes = market_quotes.fetch_current_price_quotes([row['code'] for row in holdings])
         capture._current_policy(parameters, domain.cst_now())
-        bundle = evaluation.pack(dict(risk_policy=parameters, now=now, holdings=holdings,
-                                      quotes=quotes, previous_state=previous_state))
-        stop_evaluation.evaluate(bundle, parameters)
-        return bundle
+        return evaluation.pack(dict(risk_policy=parameters, now=now, holdings=holdings,
+                                    quotes=quotes, previous_state=previous_state))
 
 
 def run(conn, principal, database, request_id: str, expected_activation_id: int, previous_state: dict) -> dict:
@@ -35,8 +33,7 @@ def run(conn, principal, database, request_id: str, expected_activation_id: int,
     request = monitor._request(expected_activation_id) | dict(action='policy.stop_alert', previous_state=validate_state(previous_state))
     def collect_inputs(database, parameters, source):
         return monitor._capture(database, 'a_share_research.policy.stop_alert',
-            dict(parameters=parameters, previous_state=request['previous_state'],
-                 source=source if source['mode'] == 'ledger' else None))
+            dict(parameters=parameters, previous_state=request['previous_state'], source=source))
     def evaluate_inputs(bundle, parameters):
         if bundle.get('previous_state') != request['previous_state']:
             raise ValueError('captured notification state differs from the request')

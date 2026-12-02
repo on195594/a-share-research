@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from a_share_research.policy.v0 import (
-    cache,
     commands_monitor,
     domain,
     market_quotes,
@@ -116,10 +115,6 @@ def test_valid_empty_account_keeps_original_requirements():
     )
     assert payload["stop_reason"] == "clean_fast_gate"
     assert payload["account"]["total_stop_risk"] == 0
-    assert (
-        commands_monitor.unavailable_monitor_snapshot(100000)["review_status"]
-        == "blocked"
-    )
 
 
 @pytest.mark.parametrize(
@@ -217,11 +212,6 @@ def test_both_public_clis_consume_same_input_and_policy(
     assert payload["account"]["risk_policy"] == risk_budget.policy(
         max_position, max_portfolio
     )
-    assert cache.main(["portfolio-risk", *args]) == 0
-    text = capsys.readouterr().out
-    assert ("已知超预算" in text) == (status == "over_budget")
-    assert ("本次有效参数内：预算内" in text) == (status == "within_budget")
-    assert payload["account"]["risk_policy"]["source"] in text
 
 
 @pytest.mark.parametrize(
@@ -241,11 +231,6 @@ def test_text_unknown_risk_never_prints_normal(
     result, payload = _run(capsys, ["--portfolio-value", "100000"])
     assert result == 1
     assert payload["account"]["risk_budget_status"] is None
-    assert cache.main(["portfolio-risk", "--portfolio-value", "100000"]) == 0
-    text = capsys.readouterr().out
-    assert "不可完整判定" in text
-    assert "正常" not in text
-    assert "本次有效参数内：预算内" not in text
 
 
 @pytest.mark.parametrize("state,price", [
@@ -268,9 +253,6 @@ def test_text_and_json_share_quote_validation(state, price, isolated_cache_datab
     mock_price_quotes(monkeypatch, lambda codes: dict.fromkeys(codes, quote))
     _, payload = _run(capsys, ["--portfolio-value", "100000"])
     assert payload["account"]["risk_budget_status"] is None
-    assert cache.main(["portfolio-risk", "--portfolio-value", "100000"]) == 0
-    text = capsys.readouterr().out
-    assert "不可完整判定" in text and "正常" not in text
 
 
 def test_text_distinguishes_breach_and_unknown_and_broken_stop(
@@ -284,23 +266,6 @@ def test_text_distinguishes_breach_and_unknown_and_broken_stop(
     _, payload = _run(capsys, ["--portfolio-value", "100000"])
     assert payload["holdings"][2]["stop_risk"] == 0
     assert any(item["reason_code"] == "price_stop_2" for item in payload["escalations"])
-    assert cache.main(["portfolio-risk", "--portfolio-value", "100000"]) == 0
-    text = capsys.readouterr().out
-    assert all(marker in text for marker in ("已知超预算", "不可完整判定", "已破线"))
-
-
-@pytest.mark.parametrize("empty", [False, True])
-def test_portfolio_risk_refuses_unavailable_database(empty, uninitialized_cache_database, capsys):
-    database = uninitialized_cache_database
-    if empty:
-        database.parent.mkdir()
-        sqlite3.connect(database).close()
-    assert cache.main(["portfolio-risk"]) == 1
-    assert "不可用" in capsys.readouterr().err
-    assert database.exists() is empty
-    if empty:
-        with sqlite3.connect(database) as conn:
-            assert conn.execute("SELECT name FROM sqlite_master").fetchall() == []
 
 
 def test_risk_commands_do_not_write_migrate_or_network(
@@ -315,7 +280,6 @@ def test_risk_commands_do_not_write_migrate_or_network(
     )
     mock_price_quotes(monkeypatch, _quotes)
     assert _run(capsys, ["--portfolio-value", "100000"])[0] == 0
-    assert cache.main(["portfolio-risk", "--portfolio-value", "100000"]) == 0
     with sqlite3.connect(isolated_cache_database) as conn:
         assert list(conn.iterdump()) == before
 

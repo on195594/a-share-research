@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 from a_share_research.policy.v0 import (
-    cache,
     commands_holdings,
     commands_monitor,
     db,
@@ -123,7 +122,6 @@ def test_clean_five_holding_fast_gate_does_not_write(
     assert payload["quote_coverage"] == {"active": 5, "complete": True, "priced": 5}
     assert payload["manifest"]["research_subagents"] == 0
     assert hashlib.sha256(isolated_cache_database.read_bytes()).hexdigest() == before
-    assert cache.COMMAND_CLASSIFICATION["monitor-snapshot"] == "R1"
 
 
 def test_missing_industry_comparison_blocks_clean_fast_gate(
@@ -378,24 +376,6 @@ def test_closed_history_is_excluded_and_reopened_lifecycle_is_current(
     assert payload["manifest"]["closed_holdings"] == 1
     with sqlite3.connect(isolated_cache_database) as conn:
         assert conn.execute("SELECT COUNT(*) FROM holdings").fetchone() == (2,)
-
-
-def test_missing_database_returns_machine_readable_unavailable_without_creating_it(
-    tmp_path, monkeypatch, capsys
-) -> None:
-    database = tmp_path / "missing.db"
-    monkeypatch.setenv("POLICY_V0_DB", str(database))
-
-    first, first_payload = _run(capsys, ["--portfolio-value", "100000"])
-    second, second_payload = _run(capsys, ["--portfolio-value", "100000"])
-
-    assert (first, second) == (1, 1)
-    for payload in (first_payload, second_payload):
-        assert payload["data_status"] == "unavailable"
-        assert payload["valuation_status"] == "unavailable"
-        assert payload["review_status"] == "blocked"
-        assert payload["action_status"] == "review_candidate"
-    assert not database.exists()
 
 
 def test_frozen_five_holding_replay_freezes_new_risk_without_trade_candidate(

@@ -7,8 +7,9 @@ import sqlite3
 
 from a_share_research import capital_recommendations, capital_snapshot, db, scans, stock_codes
 from a_share_research.capital_recommendations import Snapshot
+from a_share_research.core import boards, trading_costs
 from a_share_research.policy.v0 import (
-    boards, commands_holdings, domain, monitor_research, portfolio_scenario, risk_policy, trading_costs,
+    commands_holdings, domain, monitor_research, portfolio_scenario, risk_policy,
 )
 
 

@@ -86,7 +86,7 @@ class CapitalSession:
         with db.transaction(self.conn):
             record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
                                                   snapshot=self.snapshot, proposal=proposal, ruling=ruling,
-                                                  candidate_codes=self.candidate_names)
+                                                  candidate_codes=self.candidate_names, parsed=parsed)
             names = self.material['holding_names'] | self.candidate_names
             for ask in parsed.research:
                 service.submit(self.conn, ask.code, f"{record['id']}:{ask.code}", requester='capital-decision',

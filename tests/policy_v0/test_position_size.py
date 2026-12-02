@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research.policy.v0 import cache, domain, position_size
+from a_share_research.policy.v0 import domain, position_size
 
 
 @pytest.fixture
@@ -75,13 +75,6 @@ def test_cash_limit_and_fail_closed_inputs(snapshot):
     with pytest.raises(ValueError):
         position_size.size(snapshot, "600900", 29.5, "A")
 
-
-def test_cli_reads_snapshot_file_only(snapshot, tmp_path, capsys):
-    path = tmp_path / "snapshot.json"
-    path.write_text(json.dumps(snapshot), encoding="utf-8")
-    assert cache.main(["position-size", "--snapshot", str(path), "--code", "600900", "--price", "29.5",
-                       "--framework", "a"]) == 0
-    assert json.loads(capsys.readouterr().out)["max_shares"] == 300
 
 
 def test_untradable_board_is_not_sized(snapshot):

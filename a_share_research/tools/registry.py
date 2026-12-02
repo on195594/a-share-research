@@ -16,11 +16,10 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from requests import RequestException
 
 from a_share_research import api_keys, db, scans, service
-from a_share_research.account import trades, ledger, evidence, analysis, position_store, cycle_analysis
+from a_share_research.account import ledger, evidence, analysis, position_store, cycle_analysis
 from a_share_research.account import nav
 from a_share_research.policy import account_view, registry as policies
-from a_share_research.policy.position_request import Proposal
-from a_share_research.policy.scenario_request import Proposal as ScenarioProposal
+from a_share_research.policy.derived import PositionProposal as Proposal, ScenarioProposal
 from a_share_research.tools import validation_message
 
 
@@ -287,15 +286,15 @@ def _holdings_check(ctx: Context, args: PolicyMonitor) -> Payload:
 
 
 def _position_size(ctx: Context, args: PolicyPositionSize) -> Payload:
-    from a_share_research.policy.position_sizing import run
-    return Payload(data=run(ctx.connection, ctx.principal, ctx.database, args.request_id, args.expected_activation_id,
-                           args.monitor_evaluation_id, args.proposal.model_dump(mode='json')))
+    from a_share_research.policy.derived import run_position_size
+    return Payload(data=run_position_size(ctx.connection, ctx.principal, ctx.database, args.request_id, args.expected_activation_id,
+                                          args.monitor_evaluation_id, args.proposal.model_dump(mode='json')))
 
 
 def _portfolio_scenario(ctx: Context, args: PolicyPortfolioScenario) -> Payload:
-    from a_share_research.policy.portfolio_scenario import run
-    return Payload(data=run(ctx.connection, ctx.principal, ctx.database, args.request_id, args.expected_activation_id,
-                           args.monitor_evaluation_id, args.proposal.model_dump(mode='json')))
+    from a_share_research.policy.derived import run_portfolio_scenario
+    return Payload(data=run_portfolio_scenario(ctx.connection, ctx.principal, ctx.database, args.request_id, args.expected_activation_id,
+                                               args.monitor_evaluation_id, args.proposal.model_dump(mode='json')))
 
 
 def _evidence_directory(ctx: Context) -> Path:
@@ -333,7 +332,7 @@ def _research_coverage(ctx: Context, args: Arguments) -> TradeRows:
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
         ledger.authorize(conn, ctx.principal)
         account_id = account_view.bound_account_id(conn)
-        return TradeRows(rows=trades.research_available_at_trade(conn, account_id))
+        return TradeRows(rows=ledger.research_available_at_trade(conn, account_id))
 
 
 def _capital_recommendation(ctx: Context, args: CapitalRecommendation) -> Payload:
@@ -484,18 +483,9 @@ def discover(principal: api_keys.Principal) -> list[dict]:
     return [tool.describe() for tool in visible_tools(principal)]
 
 
-def check_scope(principal: api_keys.Principal, tool: Tool | None) -> Tool:
+def authorize_tool(ctx: Context, tool: Tool | None) -> Tool:
     if tool is None:
         raise UnknownTool('not_found', '工具不存在', 404)
-    return tool
-
-
-def check_tool_scope(ctx: Context, tool: Tool | None) -> Tool:
-    return check_scope(ctx.principal, tool)
-
-
-def authorize_tool(ctx: Context, tool: Tool | None) -> Tool:
-    tool = check_tool_scope(ctx, tool)
     # Recheck the grant on the connection that will perform the operation.
     if not api_keys.is_active(ctx.connection, ctx.principal.key_id):
         raise ToolError('forbidden', '凭据无效或已撤销', 403)

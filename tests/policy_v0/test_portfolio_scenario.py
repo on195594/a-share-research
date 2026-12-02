@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research.policy.v0 import cache, portfolio_scenario
+from a_share_research.policy.v0 import portfolio_scenario
 
 
 @pytest.fixture
@@ -82,17 +82,3 @@ def test_snapshot_freshness_is_not_a_claim_about_today(snapshot):
     with pytest.raises(ValueError):
         portfolio_scenario.compare(snapshot, {"600000": 100}, fees=0)
 
-
-def test_cli_never_creates_account_database(snapshot, tmp_path, monkeypatch, capsys):
-    source = tmp_path / "snapshot.json"
-    source.write_text(json.dumps(snapshot))
-    database = tmp_path / "absent.db"
-    monkeypatch.setenv("POLICY_V0_DB", str(database))
-    monkeypatch.setenv("A_STOCK_CONFIG_FILE", str(tmp_path / "absent.env"))
-    args = ["portfolio-scenario", "--snapshot", str(source), "--sell", "600000:100", "--fees", "0"]
-    assert cache.main(args) == 0
-    assert json.loads(capsys.readouterr().out)["writes"] is False
-    assert not database.exists()
-    assert cache.COMMAND_CLASSIFICATION["portfolio-scenario"] == "R0"
-    assert cache.main(args + ["--sell", "600000:100"]) == 1
-    assert not database.exists()

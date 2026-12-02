@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 
 from a_share_research import gate
-from a_share_research.policy import position_evaluation, position_request
-from a_share_research.policy.v0 import monitor_research, position_size
+from a_share_research.policy import derived
+from a_share_research.policy.v0 import monitor_research
 
 FIXTURES = Path(__file__).parent / 'policy_v0/fixtures/monitor'
 
@@ -25,22 +25,18 @@ def bundle(snapshot, **proposal):
 
 
 def evaluate(value):
-    return position_evaluation.evaluate(value, value['risk_policy'])
+    return derived.evaluate_position(value, value['risk_policy'])
 
 
-def test_exact_original_cli_stdout_and_immutability(snapshot, tmp_path, capsys):
-    path = tmp_path / 'captured.json'
-    path.write_text(json.dumps(snapshot))
-    assert position_size.cmd_position_size(['--snapshot', str(path), '--code', '600900', '--price', '29.5', '--framework', 'A']) == 0
-    legacy = capsys.readouterr()
+def test_exact_stdout_and_immutability(snapshot):
     value = bundle(snapshot)
     original = deepcopy(value)
     result = evaluate(value)
     assert value == original
     assert result['status'] == 'ready' and result['exit_code'] == 0
-    assert result['stderr'] == legacy.err == ''
+    assert result['stderr'] == ''
     sizing = result['sizing']
-    assert sizing == json.loads(legacy.out)
+    assert json.loads(result['stdout']) == sizing
     assert sizing['max_shares'] == 300
     assert [t['cumulative_shares'] for t in sizing['tranches']] == [100, 200, 300]
     assert sizing['action_status'] == 'not_formed' and sizing['execution_status'] == 'not_checked'
@@ -63,7 +59,7 @@ def test_existing_risk_cash_and_board_lots(snapshot):
 
 
 @pytest.mark.parametrize('variant', ['denominator', 'permission', 'rounded_stop'])
-def test_valid_snapshot_unavailable_matches_cli(snapshot, tmp_path, capsys, variant):
+def test_valid_snapshot_unavailable(snapshot, variant):
     proposal = {}
     if variant == 'denominator':
         snapshot['account']['denominator_requires_review'] = True
@@ -73,14 +69,10 @@ def test_valid_snapshot_unavailable_matches_cli(snapshot, tmp_path, capsys, vari
         proposal = dict(code='688578', price=83.)
     else:
         proposal = dict(price=0.001)
-    value = bundle(snapshot, **proposal)
-    path = tmp_path / 'snapshot.json'
-    path.write_text(json.dumps(snapshot))
-    assert position_size.cmd_position_size(['--snapshot', str(path), '--code', value['proposal']['code'],
-                                           '--price', str(value['proposal']['price']), '--framework', 'A']) == 1
-    old = capsys.readouterr()
-    assert evaluate(value) == dict(status='unavailable', exit_code=1, stdout='', stderr=old.err, sizing=None)
-    assert old.out == '' and old.err.startswith('定仓不可计算：')
+    result = evaluate(bundle(snapshot, **proposal))
+    assert result['status'] == 'unavailable' and result['exit_code'] == 1
+    assert result['stdout'] == '' and result['sizing'] is None
+    assert result['stderr'].startswith('定仓不可计算：')
 
 
 @pytest.mark.parametrize('code', ['300750', '002946', '002648'])
@@ -104,7 +96,7 @@ def test_proposal_strict_boundary(snapshot, proposal):
 
 
 def test_proposal_canonical_null_default():
-    assert position_request.validate_proposal(dict(code='600900', price=29.5, framework='A')) == dict(code='600900', price=29.5, framework='A', cash=None)
+    assert derived.validate_position_proposal(dict(code='600900', price=29.5, framework='A')) == dict(code='600900', price=29.5, framework='A', cash=None)
 
 
 @pytest.mark.parametrize('mutation', [
@@ -125,4 +117,4 @@ def test_parameters_must_match_registered_policy(snapshot):
     parameters = deepcopy(value['risk_policy'])
     parameters['policy_id'] = 'other'
     with pytest.raises(ValueError, match='registered parameters'):
-        position_evaluation.evaluate(value, parameters)
+        derived.evaluate_position(value, parameters)

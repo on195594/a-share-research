@@ -92,7 +92,7 @@ def test_fixed_collector_drops_credentials_and_uses_only_own_module(policy_setup
         returncode = 0
         def communicate(self, payload, **kwargs):
             value = json.loads(payload)
-            assert set(value) == {'parameters', 'source'} and value['source'] is None
+            assert set(value) == {'parameters', 'source'} and value['source']['mode'] == 'ledger'
             return gate.canonical(dict(risk_policy=value['parameters'], now=bundle['now'], holdings=[],
                                        defers=[], quotes={}, market_snapshot=None)).encode(), b''
     def popen(argv, **kwargs):
@@ -164,6 +164,7 @@ def test_empty_collector_skips_all_providers(policy_setup, monkeypatch):
     monkeypatch.setattr(capture.monitor_research, 'fetch_cards', forbidden)
     monkeypatch.setattr(daily_brief, '_dividend_response', forbidden)
     before = list(conn.iterdump())
-    value = holdings_check.collect(manifest['parameters'])
+    source = monitor._source(conn, path.parent)
+    value = holdings_check.collect(manifest['parameters'], source=source)
     assert value['holdings'] == [] and value['quotes'] == {} and 'fundamentals' not in value
     assert value['market_snapshot'] is None and list(conn.iterdump()) == before

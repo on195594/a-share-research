@@ -68,10 +68,8 @@ def collect(parameters: dict, end: str, *, source: dict | None = None) -> dict:
                         prices[code] = _response(lambda: provider.fetch_close_price(code, prepared['valuation_day']),
                                                 kind='stock', source='tushare.daily')
         capture._current_policy(parameters, domain.cst_now())
-        bundle = evaluation.pack(dict(risk_policy=parameters, now=now, end=end,
-                                      events=[list(row) for row in events], indices=indices, prices=prices))
-        benchmark_evaluation.evaluate(bundle, parameters)
-        return bundle
+        return evaluation.pack(dict(risk_policy=parameters, now=now, end=end,
+                                    events=[list(row) for row in events], indices=indices, prices=prices))
 
 
 def run(conn, principal, database, request_id: str, expected_activation_id: int, end: str) -> dict:
@@ -79,7 +77,7 @@ def run(conn, principal, database, request_id: str, expected_activation_id: int,
     request = monitor._request(expected_activation_id) | dict(action='policy.benchmark', end=_end(end))
     def collect_inputs(database, parameters, source):
         return monitor._capture(database, 'a_share_research.policy.benchmark',
-            dict(parameters=parameters, end=request['end'], source=source if source['mode'] == 'ledger' else None), market_token=True)
+            dict(parameters=parameters, end=request['end'], source=source), market_token=True)
     def evaluate_inputs(bundle, parameters):
         if bundle.get('end') != request['end']:
             raise ValueError('captured end date differs from request')

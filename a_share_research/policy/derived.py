@@ -1,10 +1,102 @@
-"""Retain pure evaluations derived from verified monitor receipts, without network acquisition."""
+"""Pure evaluations and immutable receipts derived from verified saved monitor snapshots."""
+from copy import deepcopy
 from datetime import datetime
 import json
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from a_share_research import db, gate
-from a_share_research.policy import monitor, registry
-from a_share_research.policy.position_request import Reference
+from a_share_research.policy import evaluation, monitor, registry
+from a_share_research.policy.v0 import monitor_contract, portfolio_scenario, position_size
+
+Code = Annotated[str, Field(pattern=r'^[0-9]{6}$')]
+Quantity = Annotated[int, Field(strict=True, gt=0)]
+
+
+class PositionProposal(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid', allow_inf_nan=False)
+    code: str = Field(pattern=r'^[0-9]{6}$')
+    price: float = Field(gt=0)
+    framework: Literal['A', 'B', 'C', 'D', 'E', 'F']
+    cash: float | None = Field(default=None, ge=0)
+
+
+class ScenarioProposal(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid', allow_inf_nan=False)
+    sales: dict[Code, Quantity] = Field(min_length=1)
+    fees: float = Field(ge=0)
+    cash: float | None = Field(default=None, ge=0)
+
+
+class Reference(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid', allow_inf_nan=False)
+    id: int = Field(gt=0)
+    input_hash: str = Field(pattern=r'^[0-9a-f]{64}$')
+    result_hash: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+class PositionBundle(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid', allow_inf_nan=False)
+    risk_policy: dict
+    snapshot: dict
+    monitor_evaluation: Reference
+    proposal: PositionProposal
+
+
+class ScenarioBundle(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid', allow_inf_nan=False)
+    risk_policy: dict
+    snapshot: dict
+    monitor_evaluation: Reference
+    proposal: ScenarioProposal
+
+
+def validate_position_proposal(value: dict) -> dict:
+    return PositionProposal.model_validate(value).model_dump(mode='json')
+
+
+def validate_scenario_proposal(value: dict) -> dict:
+    return ScenarioProposal.model_validate(value).model_dump(mode='json')
+
+
+def _validate_derived_bundle(bundle: dict, parameters: dict, model: type[BaseModel]) -> tuple[BaseModel, dict]:
+    evaluation._json(bundle)
+    evaluation.validate_parameters(parameters)
+    parsed = model.model_validate(bundle)
+    if gate.canonical(parsed.risk_policy) != gate.canonical(parameters):
+        raise evaluation.EvaluationError('bundle.risk_policy does not match registered parameters')
+    snapshot = deepcopy(parsed.snapshot)
+    monitor_contract.validate_monitor_snapshot(snapshot)
+    if gate.canonical(snapshot['account']['risk_policy']) != gate.canonical(parameters):
+        raise evaluation.EvaluationError('snapshot risk policy does not match registered parameters')
+    if gate.digest(snapshot) != parsed.monitor_evaluation.result_hash:
+        raise evaluation.EvaluationError('snapshot does not match saved monitor result hash')
+    return parsed, snapshot
+
+
+def evaluate_position(bundle: dict, parameters: dict) -> dict:
+    """Reject invalid provenance; retain legacy sizing failures as unavailable results."""
+    parsed, snapshot = _validate_derived_bundle(bundle, parameters, PositionBundle)
+    proposal = parsed.proposal
+    try:
+        sizing = position_size.size(snapshot, proposal.code, proposal.price, proposal.framework, cash=proposal.cash)
+        stdout = json.dumps(sizing, ensure_ascii=False, allow_nan=False) + '\n'
+    except (ValueError, OverflowError) as exc:
+        return dict(status='unavailable', exit_code=1, stdout='', stderr=f'定仓不可计算：{exc}\n', sizing=None)
+    return dict(status='ready', exit_code=0, stdout=stdout, stderr='', sizing=sizing)
+
+
+def evaluate_scenario(bundle: dict, parameters: dict) -> dict:
+    """Reject invalid provenance; retain legacy scenario failures as unavailable results."""
+    parsed, snapshot = _validate_derived_bundle(bundle, parameters, ScenarioBundle)
+    proposal = parsed.proposal
+    try:
+        scenario = portfolio_scenario.compare(snapshot, proposal.sales, fees=proposal.fees, cash=proposal.cash)
+        stdout = json.dumps(scenario, ensure_ascii=False, allow_nan=False) + '\n'
+    except (ValueError, OverflowError) as exc:
+        return dict(status='unavailable', exit_code=1, stdout='', stderr=f'情景不可计算：{exc}\n', scenario=None)
+    return dict(status='ready', exit_code=0, stdout=stdout, stderr='', scenario=scenario)
 
 
 def _hashes(receipt):
@@ -81,3 +173,21 @@ def run(conn, principal, database, request_id, expected_activation_id, monitor_e
             (manifest['identity'], activation['id'], stamp, principal.key_id, request_id, gate.digest(bundle), gate.digest(result),
              gate.canonical(bundle), gate.canonical(result), gate.canonical(context), gate.digest(context)))
         return registry.evaluation(conn, principal, cursor.lastrowid)
+
+
+def run_position_size(conn, principal, database, request_id, expected_activation_id, monitor_evaluation_id, proposal):
+    try:
+        proposal = validate_position_proposal(proposal)
+    except ValueError:
+        raise registry.PolicyError('拟买入代码、价格、框架或可用资金不符合定仓参数要求', 422) from None
+    return run(conn, principal, database, request_id, expected_activation_id, monitor_evaluation_id, proposal,
+               action='policy.position_size', context_version=6, evaluate=evaluate_position)
+
+
+def run_portfolio_scenario(conn, principal, database, request_id, expected_activation_id, monitor_evaluation_id, proposal):
+    try:
+        proposal = validate_scenario_proposal(proposal)
+    except ValueError:
+        raise registry.PolicyError('须明确提供拟卖出代码、正整数股数和非负费用；可选现金须为非负数', 422) from None
+    return run(conn, principal, database, request_id, expected_activation_id, monitor_evaluation_id, proposal,
+               action='policy.portfolio_scenario', context_version=7, evaluate=evaluate_scenario)

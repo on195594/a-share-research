@@ -5,7 +5,15 @@ import sqlite3
 from pathlib import Path
 
 from a_share_research import db as app_db
-from a_share_research.policy.v0 import cache, domain, market_quotes
+from a_share_research.policy.v0 import (
+    commands_holdings,
+    commands_monitor,
+    domain,
+    market_quotes,
+    monitor_research,
+    risk_budget,
+)
+from a_share_research.policy.v0.risk_policy import RiskParameters
 
 
 def _seed_holding(
@@ -91,9 +99,46 @@ def _quotes(codes: list[str], *, price: float = 100) -> dict:
 
 
 def _run(capsys, argv: list[str]) -> tuple[int, dict]:
-    result = cache.main(["monitor-snapshot", *argv, "--json"])
-    captured = capsys.readouterr()
-    return result, json.loads(captured.out)
+    portfolio_value = max_position = max_portfolio = None
+    no_research = False
+    i = 0
+    while i < len(argv):
+        flag = argv[i]
+        if flag == "--no-research":
+            no_research = True
+            i += 1
+        elif flag == "--portfolio-value":
+            portfolio_value = float(argv[i + 1])
+            i += 2
+        elif flag == "--max-position-risk-pct":
+            max_position = float(argv[i + 1])
+            i += 2
+        elif flag == "--max-portfolio-risk-pct":
+            max_portfolio = float(argv[i + 1])
+            i += 2
+        elif flag == "--json":
+            i += 1
+        else:
+            raise AssertionError(f"Unsupported replay arg: {flag}")
+    limits = risk_budget.policy(max_position, max_portfolio)
+    params = RiskParameters(portfolio_value, limits)
+    local = commands_monitor._load_monitor_local_snapshot()
+    codes = list(dict.fromkeys(item["code"] for item in local["holdings"]))
+    quotes, industry_result = commands_holdings.fetch_monitor_price_quotes(codes)
+    research_result = monitor_research.fetch_cards(skip=no_research)
+    payload = commands_monitor.build_monitor_snapshot(
+        local,
+        quotes,
+        params.portfolio_value,
+        industry_result=industry_result,
+        risk_policy=params.risk_policy,
+        denominator_evidence=params.denominator_evidence(),
+        account_scope_required=params.account_scope_required,
+        research_result=research_result,
+        now=domain.cst_now(),
+    )
+    capsys.readouterr()
+    return (0 if payload["data_status"] == "complete" else 1), payload
 
 
 HUADONG_EVENTS = [

@@ -4,15 +4,13 @@ Golden stdout was captured by executing the original pre-extraction command with
 an in-memory ledger and these fixed index samples. They assert arithmetic/parity,
 not investment performance, trading calendar accuracy, or live provider acceptance.
 """
-from contextlib import contextmanager
 from copy import deepcopy
-import sqlite3
 
 import pytest
 
 from a_share_research.policy import benchmark_evaluation
-from a_share_research.policy.v0 import benchmark_input, commands_holdings
-from support.evaluations import CLOSES, EVENTS, GOLDEN, response
+from a_share_research.policy.v0 import benchmark_input
+from support.evaluations import CLOSES, GOLDEN, response
 from support.evaluations import benchmark_bundle as bundle
 
 
@@ -20,23 +18,7 @@ def evaluate(value):
     return benchmark_evaluation.evaluate(value, value['risk_policy'])
 
 
-def test_original_golden_and_current_command(monkeypatch, capsys):
-    @contextmanager
-    def local():
-        conn = sqlite3.connect(':memory:')
-        try:
-            conn.execute('CREATE TABLE holding_events(id INTEGER,code TEXT,event_type TEXT,event_date TEXT,shares INTEGER,price REAL,fees REAL,tax REAL,cash_amount REAL,inferred INTEGER)')
-            conn.executemany('INSERT INTO holding_events VALUES(?,?,?,?,?,?,?,?,?,?)', [(i,*r) for i,r in enumerate(EVENTS)])
-            yield conn
-        finally:
-            conn.close()
-    monkeypatch.setattr(commands_holdings.db, 'read_only_db_session', local)
-    monkeypatch.setattr(commands_holdings, '_index_closes', lambda *_: CLOSES)
-    seen = []
-    monkeypatch.setattr(commands_holdings, '_close_on', lambda c,d: seen.append((c,d)) or 130.)
-    commands_holdings.cmd_benchmark_report(['--end', '2026-10-22'])
-    assert capsys.readouterr().out == GOLDEN
-    assert seen == [('600900', '2026-10-21')]
+def test_original_golden_and_immutability():
     value = bundle()
     original = deepcopy(value)
     result = evaluate(value)

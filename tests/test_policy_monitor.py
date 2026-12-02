@@ -10,10 +10,8 @@ import sys
 import pytest
 
 from a_share_research import api_keys, db, gate
-from a_share_research.account import mirror
 from a_share_research.policy import monitor, registry
-from a_share_research.policy.v0 import risk_budget
-from support.policy import historical_replay
+from support.policy import bind_empty_ledger, historical_replay, scoped_parameters
 
 
 def run(setup, request_id='monitor-once', expected=None):
@@ -30,8 +28,8 @@ def test_capture_receipt_binds_identity_source_inputs_and_is_idempotent(policy_s
     assert result['input']==bundle and result['input_hash']==gate.digest(bundle)
     assert result['result_hash']==gate.digest(result['result'])
     context=result['capture_context']
-    assert context['source']['source_sha256']==mirror.digest(mirror._read(conn,path.parent))
-    assert context['source']['mode']=='mirror'
+    assert context['source']['mode']=='ledger'
+    assert context['source']['watermark']['account_id']=='a'
     assert context['request']=={'action':'policy.monitor','expected_activation_id':activation['id']}
     assert context['capture_finished_at']>=context['capture_started_at']
     assert run(setup)==result
@@ -59,16 +57,14 @@ def test_request_id_cannot_cross_replay_and_service_capture(policy_setup):
     assert len(captured)==1
 
 
-@pytest.mark.parametrize('case',['missing','ledger','hash','asset-file','wrong-pointer','unauthorized'])
+@pytest.mark.parametrize('case',['missing','mirror','bad-binding','hash','wrong-pointer','unauthorized'])
 def test_invalid_source_or_access_fails_before_collection(policy_setup,case):
     setup = policy_setup
     path,conn,principals,_,_,_,captured=setup
     if case=='missing': conn.execute('DELETE FROM account_source')
-    if case=='ledger': conn.execute("UPDATE account_source SET mode='ledger'")
+    if case=='mirror': conn.execute("UPDATE account_source SET mode='mirror'")
+    if case=='bad-binding': conn.execute("UPDATE account_source SET watermark='{}'")
     if case=='hash': conn.execute("UPDATE account_source SET source_sha256='tampered'")
-    if case=='asset-file':
-        # Explicitly malformed transport input; it is never used as financial evidence.
-        (path.parent/'account-snapshot.json').write_text('{}')
     if case=='unauthorized': assert api_keys.revoke(conn, principals['assistant'].key_id)
     with pytest.raises(registry.PolicyError) as error:
         run(setup,expected=999 if case=='wrong-pointer' else None)
@@ -88,18 +84,18 @@ def test_no_activation_never_collects(policy_setup):
     assert captured==[]
 
 
-@pytest.mark.parametrize('change',['policy','mirror','revocation','both'])
+@pytest.mark.parametrize('change',['policy','source','revocation','both'])
 def test_changes_during_capture_reject_without_receipt(policy_setup,monkeypatch,change):
     setup = policy_setup
     path,conn,principals,manifest,activation,bundle,_=setup
-    def capture(*_):
+    def capture(*a, **k):
         other=sqlite3.connect(path,isolation_level=None)
         try:
             if change in ('policy', 'both'):
                 registry.activate(other,manifest['identity'],expected_id=activation['id'],
                                   request_id='during-capture',reason='concurrent owner choice')
-            if change in ('mirror', 'both'):
-                other.execute("UPDATE account_source SET updated_at='changed-during-capture'")
+            if change in ('source', 'both'):
+                other.execute("UPDATE account_source SET updated_at='2026-11-11T12:00:00+08:00'")
             elif change == 'revocation':
                 api_keys.revoke(other, principals['assistant'].key_id)
         finally: other.close()
@@ -116,11 +112,11 @@ def test_changes_during_capture_reject_without_receipt(policy_setup,monkeypatch,
 def test_collection_failure_and_storage_fault_do_not_save_receipt(policy_setup,monkeypatch):
     setup = policy_setup
     _,conn,_,_,_,bundle,_=setup
-    def failed(*_): raise registry.PolicyError('structural timeout',504)
+    def failed(*a,**k): raise registry.PolicyError('structural timeout',504)
     monkeypatch.setattr(monitor,'capture',failed)
     with pytest.raises(registry.PolicyError): run(setup)
     assert not conn.in_transaction
-    monkeypatch.setattr(monitor,'capture',lambda *_:deepcopy(bundle))
+    monkeypatch.setattr(monitor,'capture',lambda *a,**k:deepcopy(bundle))
     conn.execute("CREATE TRIGGER fail_capture BEFORE INSERT ON policy_evaluations BEGIN SELECT RAISE(ABORT,'injected capture storage fault'); END")
     with pytest.raises(sqlite3.IntegrityError,match='injected capture storage fault'): run(setup)
     assert conn.execute('SELECT COUNT(*) FROM policy_evaluations').fetchone()[0]==0
@@ -130,7 +126,7 @@ def test_collection_failure_and_storage_fault_do_not_save_receipt(policy_setup,m
 def test_bad_collector_input_never_saves(policy_setup,monkeypatch):
     setup = policy_setup
     _,conn,_,_,_,bundle,_=setup
-    monkeypatch.setattr(monitor,'capture',lambda *_:bundle|{'risk_policy':risk_budget.policy(3,9)})
+    monkeypatch.setattr(monitor,'capture',lambda *a,**k:bundle|{'risk_policy':scoped_parameters(max_position_risk_pct=3.,max_portfolio_risk_pct=9.)})
     with pytest.raises(registry.PolicyError) as error: run(setup)
     assert error.value.status==422
     assert conn.execute('SELECT COUNT(*) FROM policy_evaluations').fetchone()[0]==0
@@ -153,7 +149,7 @@ def test_concurrent_same_request_returns_one_committed_receipt(policy_setup,monk
     from threading import Barrier
     path,conn,principals,_,activation,bundle,_=setup
     barrier=Barrier(2)
-    def capture(*_):
+    def capture(*a,**k):
         barrier.wait(timeout=5)
         return deepcopy(bundle)
     monkeypatch.setattr(monitor,'capture',capture)
@@ -184,12 +180,12 @@ def test_v20_additive_columns_preserve_prior_replay_and_rerun(policy_setup):
     assert registry.evaluation(conn,principals['assistant'],before[0])['mode']=='supplied_input_replay'
 
 
-@pytest.mark.parametrize('source',[None,{'mode':'ledger','watermark':{'account_id':'structural-transport-only'}}])
-def test_fixed_child_transport_drops_inherited_credentials_and_config(tmp_path,monkeypatch,source):
+def test_fixed_child_transport_drops_inherited_credentials_and_config(tmp_path,monkeypatch):
     for key in ('SESSION_SECRET','OPENAI_API_KEY','TUSHARE_TOKEN','POLICY_V0_ACCOUNT_SHADOW','A_STOCK_CONFIG_FILE'):
         monkeypatch.setenv(key,'must-not-propagate')
     database=tmp_path/'app.db'
-    parameters=risk_budget.policy()
+    parameters=scoped_parameters()
+    source={'mode':'ledger','watermark':{'account_id':'structural-transport-only'}}
     seen={}
     class Process:
         returncode=0
@@ -232,7 +228,7 @@ def test_timeout_kills_only_collector_process_group_and_waits(tmp_path,monkeypat
         if already_exited: raise ProcessLookupError('child finished at deadline')
     monkeypatch.setattr(monitor.os,'killpg',terminate)
     with pytest.raises(registry.PolicyError) as error:
-        monitor.capture(tmp_path/'app.db',risk_budget.policy())
+        monitor.capture(tmp_path/'app.db',scoped_parameters(),source={'mode':'ledger','watermark':{'account_id':'a'}})
     assert error.value.status==504
     assert killed==[(Process.pid,signal.SIGKILL)] and len(calls)==2 and calls[1]==(None,None)
 
@@ -244,7 +240,7 @@ def test_collector_invalid_json_never_returns_input(tmp_path,monkeypatch,output)
         def communicate(self,*a,**kw): return output,b'private-provider-detail'
     monkeypatch.setattr(monitor.subprocess,'Popen',lambda *a,**kw:Process())
     with pytest.raises(registry.PolicyError) as error:
-        monitor.capture(tmp_path/'app.db',risk_budget.policy())
+        monitor.capture(tmp_path/'app.db',scoped_parameters(),source={'mode':'ledger','watermark':{'account_id':'a'}})
     assert error.value.status==503
     assert 'private-provider-detail' not in str(error.value)
 
@@ -255,7 +251,7 @@ def test_collector_failure_does_not_echo_provider_output(tmp_path,monkeypatch):
         def communicate(self,*a,**kw): return b'private-response',b'private-token'
     monkeypatch.setattr(monitor.subprocess,'Popen',lambda *a,**kw:Process())
     with pytest.raises(registry.PolicyError) as error:
-        monitor.capture(tmp_path/'app.db',risk_budget.policy())
+        monitor.capture(tmp_path/'app.db',scoped_parameters(),source={'mode':'ledger','watermark':{'account_id':'a'}})
     assert error.value.status==503
     assert 'private' not in str(error.value)
 
@@ -264,13 +260,15 @@ def test_real_capture_process_with_explicit_empty_account_needs_no_market_reques
     # Structural transport proof only: zero securities means the shipping quote
     # function returns before any network access. It is not financial evidence.
     path=tmp_path/'app.db'
-    conn=db.migrate_database(path)
-    conn.close()
+    with db.migrate_database(path) as conn:
+        principal=api_keys.authenticate(conn,api_keys.create(conn,'empty-collector'))
+        bind_empty_ledger(conn,principal,tmp_path)
+        source=monitor._source(conn,tmp_path)
     before=path.read_bytes()
-    bundle=monitor.capture(path,risk_budget.policy())
+    bundle=monitor.capture(path,scoped_parameters(),source=source)
     assert bundle['local']=={'holdings':[],'closed_count':0}
     assert bundle['quotes']=={} and bundle['industry_result'] is None
-    assert bundle['portfolio_value'] is None
+    assert bundle['portfolio_value']==10000.0
     assert path.read_bytes()==before
 
 

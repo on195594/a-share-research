@@ -118,7 +118,5 @@ def test_evaluation_checks_captured_time_not_wall_clock(bundle, field, value):
         evaluation.evaluate(bundle, limits)
 
 
-def test_parameter_validation_does_not_read_host_configuration(monkeypatch):
-    monkeypatch.setattr(evaluation.risk_policy, '_load_policy', lambda *a, **k: pytest.fail('must not read files'))
-    monkeypatch.setattr(evaluation.risk_policy, '_load_account_snapshot', lambda: pytest.fail('must not read account'))
+def test_parameter_validation_accepts_file_parameters():
     evaluation.validate_parameters(file_parameters())

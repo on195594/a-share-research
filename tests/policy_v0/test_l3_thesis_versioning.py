@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from a_share_research.policy.v0 import commands_monitor, db
+from a_share_research.policy.v0 import db
 from policy_v0.helpers import seed_position
 
 
@@ -87,103 +87,6 @@ def test_partial_unique_index_allows_only_one_active_thesis() -> None:
                    VALUES (?, 2, ?, ?, ?, 'active', ?)""",
                 (holding_id, "L1b", "L2b", "reason", "now"),
             )
-
-
-def test_l3_list_rejects_duplicate_open_holdings(capsys) -> None:
-    _add_holding_with_l3("000963")
-    with db.db_session() as conn:
-        conn.execute(
-            """INSERT INTO holdings (code, cost_price, shares, buy_date, initial_shares)
-               VALUES ('000963', 11, 100, '2026-02-02', 100)"""
-        )
-        conn.commit()
-    with pytest.raises(SystemExit):
-        commands_monitor.cmd_l3_list(["000963"])
-    assert "有2条在仓记录" in capsys.readouterr().err
-
-
-def test_l3_list_freezes_incomplete_thesis_schema(capsys) -> None:
-    _add_holding_with_l3("000963")
-    with db.db_session() as conn:
-        conn.execute("DROP TABLE holding_thesis_versions")
-        conn.commit()
-    commands_monitor.cmd_l3_list(["000963"])
-    output = capsys.readouterr().out
-    assert "论文版本迁移不完整" in output
-    assert "冻结交易" in output
-
-
-def test_l3_list_freezes_without_active_thesis_unique_index(capsys) -> None:
-    _add_holding_with_l3("000963")
-    with db.db_session() as conn:
-        conn.execute("DROP INDEX idx_thesis_one_active_per_holding")
-        conn.commit()
-    commands_monitor.cmd_l3_list(["000963"])
-    output = capsys.readouterr().out
-    assert "论文版本迁移不完整" in output
-    assert "冻结交易" in output
-
-
-def test_l3_list_freezes_trigger_without_evidence(capsys, monkeypatch) -> None:
-    _add_versioned_holding("000963")
-    with db.db_session() as conn:
-        conn.execute(
-            """UPDATE holding_l3_conditions
-               SET status='triggered', as_of=NULL, evidence=NULL WHERE is_active=1"""
-        )
-        conn.commit()
-    commands_monitor.cmd_l3_list(["000963"])
-    output = capsys.readouterr().out
-    assert "交易契约无效" in output
-    assert "连续两个完整披露期核心利润恶化" not in output
-
-
-def test_legacy_holding_keeps_old_behavior_with_warning(capsys) -> None:
-    _add_holding_with_l3("000963", status="triggered", evidence="证据")
-    commands_monitor.cmd_l3_list(["000963"])
-    output = capsys.readouterr().out
-    assert "legacy contract" in output
-    assert "triggered" in output
-    assert "触发后清仓" in output
-
-
-def test_rewritten_holding_filters_active_legacy_unclassified(capsys) -> None:
-    seed_position("000963", 30, 800)
-    with db.db_session() as conn:
-        holding_id = conn.execute("SELECT id FROM holdings").fetchone()[0]
-        thesis_id = conn.execute(
-            """INSERT INTO holding_thesis_versions
-               (holding_id, version, l1, l2, rewrite_reason, status, created_at)
-               VALUES (?, 1, 'L1', 'L2', 'reason', 'active', 'now')""",
-            (holding_id,),
-        ).lastrowid
-        conn.execute(
-            """INSERT INTO holding_l3_conditions
-               (holding_id, thesis_version_id, condition_text, status,
-                temporary_exit_rule, created_at, updated_at)
-               VALUES (?, ?, '非法旧条件', 'triggered', '清仓', 'now', 'now')""",
-            (holding_id, thesis_id),
-        )
-        conn.commit()
-    commands_monitor.cmd_l3_list(["000963"])
-    output = capsys.readouterr().out
-    assert "非法旧条件" not in output
-    assert "交易契约无效" in output
-    assert "冻结交易" in output
-
-
-@pytest.mark.parametrize(
-    "cadence", ["quarterly", "semiannual", "annual", "event", "unspecified"]
-)
-def test_l3_evidence_cadence_is_shown_in_both_views(cadence, capsys) -> None:
-    _add_holding_with_l3("000963", cadence=cadence)
-    commands_monitor.cmd_l3_list(["000963", "--json"])
-    assert (
-        json.loads(capsys.readouterr().out)["conditions"][0]["evidence_cadence"]
-        == cadence
-    )
-    commands_monitor.cmd_l3_list(["000963"])
-    assert f"evidence_cadence:{cadence}" in capsys.readouterr().out
 
 
 def test_l3_cadence_database_constraint() -> None:

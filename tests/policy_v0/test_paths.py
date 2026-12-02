@@ -57,10 +57,9 @@ def test_db_parent_permissions_do_not_change_existing_directories(
 
 
 def test_relative_data_directory_is_refused_instead_of_starting_a_second_ledger(
-    monkeypatch, capsys, tmp_path
+    monkeypatch, tmp_path
 ) -> None:
     from a_share_research import db as app_db
-    from a_share_research.policy.v0 import cache
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("POLICY_V0_DB", raising=False)
@@ -68,6 +67,4 @@ def test_relative_data_directory_is_refused_instead_of_starting_a_second_ledger(
     before = set(tmp_path.iterdir())
     with pytest.raises(RuntimeError, match="absolute"):
         paths.cache_db_path()
-    assert cache.main(["holdings"]) == 1
-    assert "运行配置不可用" in capsys.readouterr().err
     assert set(tmp_path.iterdir()) == before

@@ -27,7 +27,7 @@ def _dividend_response(code: str) -> dict:
 
 
 def collect(parameters: dict, *, source: dict | None = None) -> dict:
-    from a_share_research.policy import capture, daily_evaluation, evaluation
+    from a_share_research.policy import capture, evaluation
     from a_share_research.policy.v0 import commands_holdings, db, domain
     # daily-brief never included the separate research-card opportunity feed.
     bundle = capture.collect(parameters, source=source, include_research=False)
@@ -47,7 +47,6 @@ def collect(parameters: dict, *, source: dict | None = None) -> dict:
         bundle.update(dividend_today=today, brief_today=domain.cst_today(), dividends=dividends)
         bundle = evaluation.pack(bundle)
         capture._current_policy(parameters, domain.cst_now())
-        daily_evaluation.evaluate(bundle, parameters)
         return bundle
 
 
@@ -56,7 +55,7 @@ def run(conn, principal, database, request_id: str, expected_activation_id: int)
     request = monitor._request(expected_activation_id) | {'action': 'policy.daily_brief'}
     def collect_inputs(database, parameters, source):
         return monitor._capture(database, 'a_share_research.policy.daily_brief',
-            dict(parameters=parameters, source=source if source['mode'] == 'ledger' else None), market_token=True)
+            dict(parameters=parameters, source=source), market_token=True)
     return monitor._run(conn, principal, database, request_id, request, collect_inputs,
                         daily_evaluation.evaluate, context_version=4)
 

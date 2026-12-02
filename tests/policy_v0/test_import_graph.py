@@ -6,17 +6,14 @@ import sys
 from pathlib import Path
 
 MODULES = (
-    "cache",
     "framework_catalog",
     "market_quotes",
     "position_ledger",
     "paths",
     "domain",
     "db",
-    "store",
     "commands_holdings",
     "commands_monitor",
-    "commands_admin",
 )
 
 
@@ -40,19 +37,3 @@ def test_domain_routing_is_independent_of_checklist_import_order() -> None:
         text=True,
     )
     assert result.returncode == 0, result.stderr
-
-
-def test_unused_cache_facade_does_not_return() -> None:
-    from a_share_research.policy.v0 import cache, db, domain, risk_gates
-
-    for owner, name in (
-        (db, "read_only_db_session"),
-        (domain, "parse_timestamp_utc"),
-        (risk_gates, "liquidity_shock_gate"),
-        (db, "get_db"),
-        (domain, "cst_today"),
-    ):
-        assert callable(getattr(owner, name))
-        assert not hasattr(cache, name)
-    for handler in cache.COMMANDS.values():
-        assert not hasattr(cache, handler.__name__)

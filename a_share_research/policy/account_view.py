@@ -4,7 +4,7 @@ from pathlib import Path
 import sqlite3
 
 from a_share_research import db
-from a_share_research.account import mirror
+from a_share_research.account.mirror import target_directory
 from a_share_research.policy import account_input, monitor, registry
 from a_share_research.stock_codes import normalize_key
 
@@ -34,12 +34,11 @@ def verified_current(conn: sqlite3.Connection, directory: Path, *, verify_eviden
     """
     source, policy_gaps = monitor._source(conn, directory, verify_evidence=verify_evidence,
                                           require_v0_projection=False, gap_code=gap_code)
-    if source['mode'] == 'mirror':
-        codes = [row[0] for row in conn.execute('SELECT code FROM holdings WHERE exit_date IS NULL')]
-    else:
-        row = conn.execute('SELECT projection FROM account_books WHERE account_id=?',
-                           (source['watermark']['account_id'],)).fetchone()
-        codes = [code for code, shares in json.loads(row[0])['positions'].items() if shares]
+    if source['mode'] != 'ledger':
+        raise registry.PolicyError('当前账户来源不是影子账本，不能按账本生成监控视图', 409)
+    row = conn.execute('SELECT projection FROM account_books WHERE account_id=?',
+                       (source['watermark']['account_id'],)).fetchone()
+    codes = [code for code, shares in json.loads(row[0])['positions'].items() if shares]
     try:
         codes = sorted({normalize_key(code) for code in codes})
     except (ValueError, TypeError):
@@ -51,7 +50,7 @@ def current_holding_codes(conn: sqlite3.Connection, *, allow_unconfigured: bool 
     """Read within the caller's snapshot. Scans can start before an account source is configured."""
     if allow_unconfigured and not conn.execute('SELECT 1 FROM account_source WHERE id=1').fetchone():
         return []
-    return verified_current(conn, mirror.target_directory(conn))['codes']
+    return verified_current(conn, target_directory(conn))['codes']
 
 
 def current(conn: sqlite3.Connection, principal, database: Path) -> dict:

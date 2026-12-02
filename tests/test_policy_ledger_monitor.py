@@ -19,8 +19,6 @@ def test_ledger_collection_reads_scoped_projection_and_never_legacy_asset_file(l
     book,_,_,calls=configured
     path,conn,principal,_,_=book
     (path.parent/'account-snapshot.json').write_text('deliberately invalid old asset file')
-    def forbidden():pytest.fail('ledger must not read legacy asset file')
-    monkeypatch.setattr(capture.risk_policy,'_load_account_snapshot',forbidden)
     receipt=run(configured)
     assert len(receipt['input']['local']['holdings'])==1
     assert receipt['input']['portfolio_value'] is None

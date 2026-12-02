@@ -13,10 +13,64 @@ from requests import RequestException
 from a_share_research import db, gate, scans, service
 from a_share_research.market import redact_error
 from a_share_research.policy import account_view, benchmark, daily_brief, monitor, registry, stop_alert
-from a_share_research.tools import advisor_text, scheduled_monthly
+from a_share_research.tools import advisor_text
 from a_share_research.tools.registry import Context, ToolError, domain_error
 
 log = logging.getLogger(__name__)
+_BATCH_LABELS = {'queued': '排队中', 'screening': '初筛中',
+                 'frozen': '已冻结', 'tracking': '跟踪中', 'closed': '已结束', 'failed': '失败'}
+
+
+def _describe_batch(batch):
+    status = batch['status']
+    return f"批次 #{batch['id']}（{_BATCH_LABELS.get(status, status)}）"
+
+
+def _batch_event(batch, now):
+    status = batch['status']
+    if status == 'failed':
+        return 'failed'
+    if status in ('frozen', 'tracking', 'closed'):
+        return 'completed_with_gaps' if batch['error'] else 'completed'
+    if now - datetime.fromisoformat(batch['created_at']) > timedelta(hours=48):
+        return 'stuck'
+    return None
+
+
+def _monthly_message(month, event, batch):
+    head = f"【月批】{month} {_describe_batch(batch)}"
+    if event == 'failed':
+        lines = [f"{head}失败：{batch['error'] or '未记录原因'}。自动月批不自动重跑，需你决定是否在网页手动重开。"]
+    elif event == 'stuck':
+        lines = [f"{head}创建超过 48 小时仍未完成，请查看 Research 服务。"]
+    else:
+        lines = [f"{head}已完成，冻结于 {batch['frozen_at'][:16]}，基准日 {batch['as_of']}。"]
+        if batch['error']:
+            lines.append(f"批次备注：{batch['error']}")
+    lines.append('详情见批次页。')
+    return '\n'.join(lines) + '\n'
+
+
+def _run_monthly(conn, job, slot, previous):
+    month = slot[:7]
+    submit = job == 'monthly_submit'
+    receipt = service.monthly_batch(conn, month, submit=submit)
+    batch = receipt['batch']
+    if submit:
+        label = _describe_batch(batch)
+        if receipt['created']:
+            return (f"【月批】已发起 {month} 月度候选{label}；机械初筛冻结或失败时另行通知。\n", {})
+        return f"【月批】{month} 已有{label}，按规则不再新建（失败批次也不自动重开）。\n", {}
+    if batch is None:
+        return '', previous
+    event = _batch_event(batch, datetime.fromisoformat(db.now()))
+    if event is None:
+        return '', previous
+    key = f"{batch['id']}:{event}"
+    seen = previous.get('seen', [])
+    if key in seen:
+        return '', previous
+    return _monthly_message(month, event, batch), {'seen': [*seen, key]}
 _SLOT_FORMAT = {
     'stop_alert': 'YYYY-MM-DDTHH:MM（5 分钟整点）', 'daily_brief': 'YYYY-MM-DD',
     'advisor_scan': 'YYYY-MM-DD', 'capital_decide': 'YYYY-MM-DD', 'benchmark': 'YYYY-MM', 'advisor_weekly': 'YYYY-Www',
@@ -275,7 +329,7 @@ def _complete(ctx, row, start):
                     text = _advisor_body(job, result)
         elif job in ('monthly_submit', 'monthly_status'):
             previous = _previous(conn, row) if job == 'monthly_status' else {}
-            text, state = scheduled_monthly.run(conn, job, row['slot'], previous)
+            text, state = _run_monthly(conn, job, row['slot'], previous)
         elif job == 'capital_decide':
             result = service.request_capital_decision(conn, ctx.principal)
         else:
@@ -289,9 +343,7 @@ def _complete(ctx, row, start):
                 if job == 'stop_alert':
                     state = evaluated['state']
                     text = text.replace('按 a-stock-monitor 复核止损与 L3；', '按 a-share 的生效政策复核止损与 L3；')
-                elif job == 'daily_brief':
-                    text = text.replace('（运行 dividend-check 核对）', '（通过 a-share 核对券商流水）')
-                else:
+                elif job == 'benchmark':
                     text = '📊 A股账本月度对比\n' + text
                 if evaluated['stderr']:
                     result['stderr'] = evaluated['stderr']

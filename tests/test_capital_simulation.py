@@ -5,7 +5,7 @@ from decimal import Decimal as D
 import pytest
 
 from a_share_research import capital_simulation as sim
-from a_share_research.policy.v0.trading_costs import cash_delta
+from a_share_research.core.trading_costs import cash_delta
 
 
 A, B = '600991', '000992'

@@ -173,12 +173,12 @@ def _capture_mode(context, activation_id, bundle):
         request = dict(action='policy.holdings_check', expected_activation_id=activation_id)
         mode = 'service_holdings_check_capture'
     elif version in (6, 7):
-        from a_share_research.policy.position_request import Reference
+        from a_share_research.policy.derived import Reference, validate_position_proposal, validate_scenario_proposal
         if version == 6:
-            from a_share_research.policy.position_request import validate_proposal
+            validate_proposal = validate_position_proposal
             action, mode = 'policy.position_size', 'derived_position_size'
         else:
-            from a_share_research.policy.scenario_request import validate_proposal
+            validate_proposal = validate_scenario_proposal
             action, mode = 'policy.portfolio_scenario', 'derived_portfolio_scenario'
         ref = Reference.model_validate(bundle.get('monitor_evaluation'))
         request = dict(action=action, expected_activation_id=activation_id,

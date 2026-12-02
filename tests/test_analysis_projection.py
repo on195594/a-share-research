@@ -92,13 +92,3 @@ def test_closed_holdings_keep_legacy_even_if_shadow_history_exists(branch, tmp_p
     configure(monkeypatch, tmp_path)
     with policy_db.read_only_db_session() as projected:
         assert rows(projected) == rows(conn)
-
-
-def test_l3_cli_contract_inspection_does_not_treat_projection_as_partial_migration(branch, tmp_path, monkeypatch, capsys):
-    initialize(branch)
-    monkeypatch.setenv('POLICY_V0_DB', str(tmp_path / 'app.db'))
-    commands_monitor.cmd_l3_list(['600001', '--json'])
-    original = json.loads(capsys.readouterr().out)
-    configure(monkeypatch, tmp_path)
-    commands_monitor.cmd_l3_list(['600001', '--json'])
-    assert json.loads(capsys.readouterr().out) == original

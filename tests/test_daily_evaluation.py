@@ -4,17 +4,12 @@ The surrounding monitor account uses an existing structural fixture; this is not
 new market, broker or investment evidence. No upstream calls are made.
 """
 from copy import deepcopy
-from datetime import datetime
-from types import SimpleNamespace
 
-import pandas as pd
 import pytest
 
-from a_share_research.core.market_data import MarketDataResult
-from a_share_research.core import providers
 from a_share_research.policy import daily_evaluation
-from a_share_research.policy.v0 import commands_holdings, commands_monitor, domain, market_quotes
-from a_share_research.policy.v0.dividend_input import implemented_rows
+from a_share_research.policy.daily_evaluation import implemented_rows
+from a_share_research.policy.v0 import commands_monitor
 from support.evaluations import provider
 from support.policy_replay import HUADONG_DIVIDENDS, _seed_holding
 
@@ -23,76 +18,49 @@ def evaluate(value):
     return daily_evaluation.evaluate(value, value['risk_policy'])
 
 
-def old_stdout(bundle, monkeypatch, capsys):
-    monkeypatch.setattr(commands_holdings, '_parse_portfolio_risk_args', lambda *a, **kw: SimpleNamespace(
-        portfolio_value=bundle['portfolio_value'], risk_policy=bundle['risk_policy'],
-        denominator_evidence=lambda: bundle['denominator_evidence'], account_scope_required=bundle['account_scope_required']))
-    monkeypatch.setattr(commands_monitor, '_load_monitor_local_snapshot', lambda: deepcopy(bundle['local']))
-    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes: (
-        {code: None if row is None else market_quotes.PriceQuote(**row) for code, row in bundle['quotes'].items()},
-        None if bundle['industry_result'] is None else MarketDataResult(**bundle['industry_result'])))
-    by_id = {row['holding_id']: row for row in bundle['dividends']}
-    by_code = {row['code']: row for row in bundle['dividends']}
-    monkeypatch.setattr(commands_holdings, '_load_lifecycle_events', lambda conn, hid: deepcopy(by_id[hid]['events']))
-    class CapturedProvider:
-        def __init__(self, **kwargs): pass
-        def fetch_dividend_history(self, code):
-            value = by_code[code]['provider']
-            return SimpleNamespace(value=None if value['rows'] is None else pd.DataFrame(value['rows']), status=value['status'])
-    monkeypatch.setattr(providers, 'TushareDividendProvider', CapturedProvider)
-    monkeypatch.setattr(commands_holdings.paths, 'tushare_token', lambda: '')
-    monkeypatch.setattr(domain, 'cst_now', lambda: datetime.fromisoformat(bundle['now']))
-    monkeypatch.setattr(domain, 'cst_today', lambda: bundle['dividend_today'])
-    commands_monitor.cmd_daily_brief([])
-    return capsys.readouterr()
-
-
-def test_recorded_entitlement_280_and_exact_old_command_output(daily_bundle, monkeypatch, capsys):
+def test_recorded_entitlement_280_and_stdout(daily_bundle):
     bundle = daily_bundle
     before = deepcopy(bundle)
     result = evaluate(bundle)
     assert bundle == before
-    old = old_stdout(bundle, monkeypatch, capsys)
-    assert result['stdout'] == old.out and result['stderr'] == old.err == ''
-    assert result['exit_code'] == 0 and result['status'] == 'ready'
+    assert result['stderr'] == '' and result['exit_code'] == 0 and result['status'] == 'ready'
     assert [(row['item']['shares'], row['item']['cash']) for row in result['dividends']['findings']] == [(800, 280.)]
-    assert '登记日2026-09-17 应收280.00元（运行 dividend-check 核对）' in result['stdout']
+    assert '登记日2026-09-17 应收280.00元（通过 a-share 核对券商流水）' in result['stdout']
     assert bundle == before
 
 
 @pytest.mark.parametrize('day', ['2026-09-17', '2026-09-18'])
-def test_existing_dividend_on_record_or_pay_day_suppresses_missing_claim(daily_bundle, monkeypatch, capsys, day):
+def test_existing_dividend_on_record_or_pay_day_suppresses_missing_claim(daily_bundle, day):
     bundle = daily_bundle
     bundle['dividends'][0]['events'].append(['dividend', day, None, None, 0., 0., 280., 0])
     result = evaluate(bundle)
     assert result['dividends']['findings'] == []
-    assert result['stdout'] == old_stdout(bundle, monkeypatch, capsys).out
+    assert '应收280.00元' not in result['stdout']
 
 
-def test_cash_plus_split_partial_entry_retains_old_cash_message(daily_bundle, monkeypatch, capsys):
+def test_cash_plus_split_partial_entry_retains_cash_message(daily_bundle):
     bundle = daily_bundle
     bundle['dividends'][0]['provider']['rows'][1]['stk_div'] = .3  # Explicit bonus-share boundary variant.
     bundle['dividends'][0]['events'].append(['dividend', '2026-09-17', None, None, 0., 0., 280., 0])
     result = evaluate(bundle)
     assert result['dividends']['findings'][0]['item']['partially_recorded'] is True
-    assert result['stdout'] == old_stdout(bundle, monkeypatch, capsys).out
+    assert '登记日2026-09-17 应收280.00元' in result['stdout']
 
 
-def test_empty_success_and_provider_failure_remain_distinct(daily_bundle, monkeypatch, capsys):
+def test_empty_success_and_provider_failure_remain_distinct(daily_bundle):
     bundle = daily_bundle
     bundle['dividends'][0]['provider'] = provider([])
     empty = evaluate(bundle)
     assert empty['dividends'] == dict(checked=1, findings=[], failures=[])
-    assert empty['stdout'] == old_stdout(bundle, monkeypatch, capsys).out
+    assert '分红未核对' not in empty['stdout'] and '应收' not in empty['stdout']
     bundle['dividends'][0]['provider'] = provider(None)
     failed = evaluate(bundle)
     assert len(failed['dividends']['failures']) == 1
     assert failed['dividends']['failures'][0]['error_code'] == 'TIMEOUT'
     assert '000963 分红未核对：数据获取失败' in failed['stdout']
-    assert failed['stdout'] == old_stdout(bundle, monkeypatch, capsys).out
 
 
-def test_failure_does_not_hide_other_holdings_findings(daily_bundle, tmp_path, monkeypatch, capsys):
+def test_failure_does_not_hide_other_holdings_findings(daily_bundle, tmp_path):
     bundle = daily_bundle
     second_id = _seed_holding(tmp_path / 'app.db', '600036', shares=500)
     bundle['local'] = commands_monitor._load_monitor_local_snapshot()
@@ -103,16 +71,14 @@ def test_failure_does_not_hide_other_holdings_findings(daily_bundle, tmp_path, m
     result = evaluate(bundle)
     assert len(result['dividends']['findings']) == len(result['dividends']['failures']) == 1
     assert '280.00元' in result['stdout'] and '600036 分红未核对' in result['stdout']
-    assert result['stdout'] == old_stdout(bundle, monkeypatch, capsys).out
 
 
-def test_no_today_quote_keeps_old_silence_but_retains_dividend_evidence(daily_bundle, monkeypatch, capsys):
+def test_no_today_quote_is_silent_but_retains_dividend_evidence(daily_bundle):
     bundle = daily_bundle
     bundle['quotes']['000963']['quote_date'] = '2026-10-21'
     result = evaluate(bundle)
     assert result['status'] == 'silent' and result['stdout'] == ''
     assert result['dividends']['findings'][0]['item']['cash'] == 280.
-    assert old_stdout(bundle, monkeypatch, capsys).out == ''
 
 
 @pytest.mark.parametrize('mutate', [

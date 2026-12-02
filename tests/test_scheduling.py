@@ -12,7 +12,6 @@ import pandas as pd
 import pytest
 
 from a_share_research import api_keys, db, gate, scans
-from a_share_research.account import mirror
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import (benchmark, benchmark_evaluation, daily_brief, daily_evaluation, monitor, registry,
                                      stop_alert, stop_evaluation)
@@ -334,8 +333,6 @@ def test_weekly_filters_current_comparisons_separately(context, policy_setup, mo
     name = next(c['name'] for c in payload['cards'] if c['code'] == position['code'])
     ctx.connection.execute("INSERT INTO holdings(code,name,shares,updated_at,framework) VALUES (:code,:name,:shares,:updated_at,'未核实')",
                            position | {'name': name, 'updated_at': db.now()})
-    ctx.connection.execute('UPDATE account_source SET source_sha256=?',
-                           (mirror.digest(mirror._read(ctx.connection, ctx.database.parent)),))
     monkeypatch.setenv('POLICY_V0_DB', str(ctx.database))
     bundle = policy_setup[-2]
     bundle.update(local=commands_monitor._load_monitor_local_snapshot(), now='2026-11-02T15:00:00+08:00',
@@ -393,7 +390,7 @@ def test_empty_account_real_capture_and_immutable_receipt(
     assert saved['identity'] == manifest['identity'] and saved['activation_id'] == active['id']
     assert saved['mode'] == f'service_{job}_capture'
     assert saved['capture_context']['schema_version'] == version
-    assert saved['capture_context']['source']['mode'] == 'mirror'
+    assert saved['capture_context']['source']['mode'] == 'ledger'
     assert saved['input_hash'] == gate.digest(saved['input'])
     assert saved['result_hash'] == gate.digest(saved['result'])
     evaluator = {'daily_brief': daily_evaluation, 'stop_alert': stop_evaluation, 'benchmark': benchmark_evaluation}[job]
@@ -432,13 +429,10 @@ def test_policy_capture_must_echo_scheduled_input(context, monkeypatch, job, slo
 
 def test_daily_text_uses_account_reconciliation_wording(context, daily_bundle, monkeypatch):
     ctx, _ = context
-    # The recorded dividend fixture adds its holding after the isolated mirror was registered.
-    ctx.connection.execute('UPDATE account_source SET source_sha256=?',
-                           (mirror.digest(mirror._read(ctx.connection, ctx.database.parent)),))
-    monkeypatch.setattr(monitor, '_capture', lambda database, module, payload, **kw: daily_bundle)
+    monkeypatch.setattr(monitor, '_capture', lambda database, module, payload, **kw: daily_bundle | {'risk_policy': payload['parameters']})
     ready = run(ctx, 'daily_brief', DAY)
     assert '登记日2026-09-17 应收280.00元（通过 a-share 核对券商流水）' in ready['text']
-    assert '运行 dividend-check 核对' in receipt(ctx, ready)['result']['stdout']
+    assert '通过 a-share 核对券商流水' in receipt(ctx, ready)['result']['stdout']
 
 
 def test_stop_text_replaces_legacy_policy_name(context, stop_capture, monkeypatch):
@@ -487,7 +481,7 @@ def test_late_acks_keep_highest_stop_level(context, monkeypatch, older_higher):
     prices = iter([22.0, 24.0, 22.0] if older_higher else [24.0, 22.0, 22.0])
 
     def capture(database, module, payload):
-        return stop_bundle(price=next(prices), state=payload['previous_state'])
+        return stop_bundle(price=next(prices), state=payload['previous_state']) | {'risk_policy': payload['parameters']}
 
     monkeypatch.setattr(monitor, '_capture', capture)
     older = run(ctx, 'stop_alert', DAY + 'T10:30')
@@ -545,7 +539,7 @@ def test_late_disclosures_keep_seen_until_todays_monitor(context, policy_setup, 
     clock[0] = '2026-11-06T16:37:00+08:00'
     scans.execute(ctx.connection, old['scan_id'], source=CapturedSources(), at=clock[0])
     with monkeypatch.context() as patch:
-        def unavailable(*args):
+        def unavailable(*args, **kwargs):
             raise registry.PolicyError('采集超时', 504)
         patch.setattr(monitor, 'capture', unavailable)
         late = run(ctx, 'advisor_scan', '2026-11-06')
@@ -578,7 +572,7 @@ def test_weekly_retry_reuses_digest_after_week_ends(context, monkeypatch):
     ctx, clock = context
     clock[0] = '2026-10-25T18:07:00+08:00'
     with monkeypatch.context() as patch:
-        def unavailable(*args):
+        def unavailable(*args, **kwargs):
             raise registry.PolicyError('采集超时', 504)
         patch.setattr(monitor, 'capture', unavailable)
         failed = run(ctx, 'advisor_weekly', '2026-W43')

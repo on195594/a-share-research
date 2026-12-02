@@ -1,18 +1,15 @@
 """Feasibility decisions for a fictional structured account."""
 from dataclasses import replace
-from datetime import datetime
 from decimal import Decimal
-import json
 
 import pytest
 
 from a_share_research.policy import evaluation
-from a_share_research.policy.v0 import risk_policy
 from a_share_research.policy.v0.portfolio_scenario import Holding, Leg, adjudicate
 
 
 @pytest.fixture
-def frozen(tmp_path):
+def frozen():
     holdings = {
         "600981": Holding(900, 900, Decimal("17.50"), "A"),
         "000981": Holding(800, 800, Decimal("22.75"), "A"),
@@ -26,22 +23,21 @@ def frozen(tmp_path):
         "002982": Decimal("20"), "603983": Decimal("24"), "001983": Decimal("30"),
         "688984": Decimal("42"), "605984": Decimal("16"),
     }
-    parameters = dict(
-        schema_version=1, policy_id="fixture-policy", account_scope="fixture-account", currency="CNY",
-        effective_from="2026-01-01T00:00:00+08:00", confirmed_at="2026-01-01T00:00:00+08:00",
-        confirmation_ref="fixture", max_position_risk_pct=6, max_portfolio_risk_pct=18,
-        drawdown_halt_amount=15000, slippage_bps=10, untradable_boards=["STAR"],
+    policy = dict(
+        policy_id="fixture-policy", source="policy_file", account_scope="fixture-account", currency="CNY",
+        effective_from="2026-01-01T00:00:00+08:00", effective_to=None,
+        confirmed_at="2026-01-01T00:00:00+08:00", confirmation_ref="fixture",
+        max_position_risk_pct=6.0, max_portfolio_risk_pct=18.0,
+        drawdown_halt_amount=15000.0, slippage_bps=10.0, untradable_boards=["STAR"],
+        field_sources={
+            "max_position_risk_pct": "policy_file", "max_portfolio_risk_pct": "policy_file",
+            "drawdown_halt_amount": "policy_file", "slippage_bps": "policy_file",
+            "untradable_boards": "policy_file",
+        },
     )
-    policy_file = tmp_path / "risk-policy.json"
-    policy_file.touch(mode=0o600)
-    policy_file.write_text(json.dumps(parameters))
-    policy = risk_policy.resolve_risk_parameters(
-        policy_file=str(policy_file), account_scope="fixture-account", portfolio_value=91000,
-        now=datetime.fromisoformat("2026-06-01T00:00:00+08:00"),
-    )
-    evaluation.validate_parameters(policy.risk_policy)
+    evaluation.validate_parameters(policy)
     return dict(holdings=holdings, closes=closes, cash=Decimal("1500"), total_assets=Decimal("91000"),
-                risk_policy=policy.risk_policy, pool_drawdown=Decimal(0))
+                risk_policy=policy, pool_drawdown=Decimal(0))
 
 
 def test_minimum_reduction_and_partial_sale(frozen):

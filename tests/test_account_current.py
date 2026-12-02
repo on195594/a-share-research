@@ -1,12 +1,12 @@
-"""Verified-source and authorization contracts; fixtures are structural accounts."""
+"""Verified-source and authorization contracts; fixtures are structural ledger accounts."""
 import json
 
 import pytest
 
-from a_share_research import api_keys, db
-from a_share_research.account import mirror
+from a_share_research import api_keys
 from a_share_research.policy import account_view, registry
 from a_share_research.tools.registry import Context, ToolError, invoke
+from support.policy import bind_empty_ledger
 from support.positions import batch, event, submit
 
 
@@ -20,21 +20,13 @@ def test_bound_account_reads_only_selected_ledger_and_is_read_only(bound_book):
     assert list(conn.iterdump()) == before
 
 
-def test_mirror_normalizes_open_codes_and_ignores_closed_history(bound_book):
-    path, conn, principal, _, _ = bound_book
-    conn.execute("UPDATE holdings SET code='600001.SH' WHERE id=1")
-    conn.execute('UPDATE account_source SET mode=?,source_sha256=?,watermark=?',
-                 ('mirror', mirror.digest(mirror._read(conn, path.parent)), '{}'))
-    assert account_view.current(conn, principal, path)['codes'] == ['600001']
-    conn.execute("UPDATE holdings SET code='600099' WHERE id=1")
-    with pytest.raises(registry.PolicyError, match='来源哈希'):
-        account_view.current(conn, principal, path)
-
-
-def test_missing_source_and_corrupt_projection_are_not_empty_accounts(bound_book):
+def test_missing_mirror_or_corrupt_projection_are_rejected(bound_book):
     path, conn, principal, _, _ = bound_book
     conn.execute("UPDATE account_books SET projection=?", (json.dumps({'positions': {}, 'cash': '10000'}),))
     with pytest.raises(registry.PolicyError, match='无法核对'):
+        account_view.current(conn, principal, path)
+    conn.execute("UPDATE account_source SET mode='mirror', watermark='{}' WHERE id=1")
+    with pytest.raises(registry.PolicyError, match='已核对'):
         account_view.current(conn, principal, path)
     conn.execute('DELETE FROM account_source')
     with pytest.raises(registry.PolicyError, match='已核对'):
@@ -49,13 +41,19 @@ def test_closed_ledger_does_not_resurrect_active_legacy_row(bound_book):
     assert account_view.current(conn, principal, path)['codes'] == []
 
 
-def test_unconvertible_mirror_code_is_explicit_failure(bound_book):
-    path, conn, principal, _, _ = bound_book
-    conn.execute("UPDATE holdings SET code='not-an-a-share' WHERE id=1")
-    conn.execute('UPDATE account_source SET mode=?,source_sha256=?,watermark=?',
-                 ('mirror', mirror.digest(mirror._read(conn, path.parent)), '{}'))
-    with pytest.raises(registry.PolicyError, match='代码不能转换'):
-        account_view.current(conn, principal, path)
+def test_unconvertible_ledger_code_is_explicit_failure(tmp_path):
+    from a_share_research import db, gate
+    path = tmp_path / 'app.db'
+    with db.migrate_database(path) as conn:
+        principal = api_keys.authenticate(conn, api_keys.create(conn, 'empty'))
+        bind_empty_ledger(conn, principal, tmp_path)
+        conn.execute(
+            "UPDATE account_books SET projection=? WHERE account_id='a'",
+            (json.dumps({'positions': {'not-an-a-share': 100}, 'cash': '10000'}),),
+        )
+        # Tamper-free empty ledger returns []; mismatched projection fails with 409.
+        with pytest.raises(registry.PolicyError, match='无法核对'):
+            account_view.current(conn, principal, path)
 
 
 def test_current_account_rejects_revoked_key(bound_book):
@@ -68,10 +66,13 @@ def test_current_account_rejects_revoked_key(bound_book):
     assert denied.value.status == 403
 
 
-def test_verified_empty_mirror_is_distinct_from_missing_source(tmp_path):
+def test_verified_empty_ledger_is_distinct_from_missing_source(tmp_path):
+    from a_share_research import db
     path = tmp_path / 'app.db'
     with db.migrate_database(path) as conn:
         principal = api_keys.authenticate(conn, api_keys.create(conn, 'empty'))
-        conn.execute('INSERT INTO account_source VALUES(1,?,?,?,?)',
-                     ('mirror', mirror.digest(mirror._read(conn, tmp_path)), db.now(), '{}'))
+        bind_empty_ledger(conn, principal, tmp_path)
         assert account_view.current(conn, principal, path)['codes'] == []
+        conn.execute('DELETE FROM account_source')
+        with pytest.raises(registry.PolicyError, match='已核对'):
+            account_view.current(conn, principal, path)

@@ -4,7 +4,6 @@ import json
 
 import pytest
 
-from a_share_research.policy.v0 import cache, commands_holdings, commands_monitor, paths
 from a_share_research.policy.v0.commands_monitor import format_daily_brief
 
 
@@ -195,51 +194,6 @@ def test_brief_uses_saved_denominator_without_repeated_screenshot_requests():
     snapshot["account"]["total_stop_risk_pct"] = None
     partial = format_daily_brief(snapshot, [], "2026-10-22")
     assert "已取价股票仓位（下限）" in partial and "风险不完整" in partial
-
-
-def test_daily_brief_command_passes_saved_assets_through_shared_resolver(
-    monkeypatch, capsys
-):
-    path = paths.cache_db_path().with_name("account-snapshot.json")
-    path.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "currency": "CNY",
-                "account_scope": "fixture-account",
-                "portfolio_value": 100000,
-                "portfolio_value_as_of": None,
-                "recorded_at": "2026-10-22T15:40:00+08:00",
-                "source": "user_screenshot",
-            }
-        )
-    )
-    path.chmod(0o600)
-    monkeypatch.setattr(
-        commands_monitor, "_load_monitor_local_snapshot", lambda: {"holdings": []}
-    )
-    monkeypatch.setattr(
-        commands_holdings, "fetch_monitor_price_quotes", lambda _: ({}, None)
-    )
-    monkeypatch.setattr(
-        commands_holdings, "scan_unrecorded_dividends", lambda: ([], [], [])
-    )
-    seen = []
-
-    def build(local, quotes, portfolio_value, **kwargs):
-        seen.append((portfolio_value, kwargs))
-        return _snapshot([_holding("000963", 26.21)])
-
-    monkeypatch.setattr(commands_monitor, "build_monitor_snapshot", build)
-    monkeypatch.setattr(commands_monitor.domain, "cst_today", lambda: "2026-10-22")
-    assert cache.main(["daily-brief"]) == 0
-    assert seen[0][0] == 100000
-    assert (
-        seen[0][1]["denominator_evidence"]["portfolio_value_source"]
-        == "account_snapshot"
-    )
-    assert seen[0][1]["denominator_evidence"]["account_scope"] == "fixture-account"
-    assert "发资金截图" not in capsys.readouterr().out
 
 
 def test_routine_l3_groups_by_date_without_hiding_due_or_unverified_items():

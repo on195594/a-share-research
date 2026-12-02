@@ -30,19 +30,6 @@ def read_private_config(path: Path, *, label: str = "runtime config") -> str:
         return stream.read()
 
 
-def risk_policy_path(explicit: str | None = None) -> tuple[Path, bool]:
-    """Return the selected path and whether absence must be treated as an error."""
-    if explicit is None:
-        explicit = os.environ.get("A_STOCK_RISK_POLICY_FILE")
-        if explicit is None:
-            explicit = _read_config().get("A_STOCK_RISK_POLICY_FILE")
-    if explicit is not None:
-        if not explicit.strip():
-            raise RuntimeError("risk policy path cannot be empty")
-        return Path(explicit).expanduser(), True
-    return _config_path().with_name("risk-policy.json"), False
-
-
 def _read_config() -> dict[str, str]:
     path = _config_path()
     if not path.exists():

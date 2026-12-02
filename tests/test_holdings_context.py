@@ -472,21 +472,3 @@ def test_size_cut_points_stay_with_the_contract_and_input_mode():
     earlier = blind[0] | {'contract': 11}
     validation.assign_size_buckets([*blind, aware, earlier])
     assert [r['size'] for r in blind] == ['小', '小', '中', '大']
-
-
-def test_policy_cli_rejects_aware_report_and_status_by_id(conn, tmp_path, monkeypatch, capsys):
-    from a_share_research.policy.v0 import research_client
-
-    blind = _latest_blind(conn, '603606')
-    aware = _aware_copy(conn, blind, '2026-11-26T10:00:00+08:00')
-    conn.commit()
-    monkeypatch.setattr(research_client.paths, 'cache_db_path', lambda: tmp_path / 'scans.db')
-    for report_id, expected in ((aware, 1), (blind, 0)):
-        run_id = conn.execute('SELECT run_id FROM reports WHERE id=?', (report_id,)).fetchone()[0]
-        for args in (['report', str(report_id)], ['report', str(report_id), '--compact'], ['status', str(run_id)]):
-            assert research_client.cmd_research(args) == expected
-            captured = capsys.readouterr()
-            if expected:
-                assert '403' in captured.err and not captured.out
-            else:
-                assert json.loads(captured.out)['version'] == 'research-v1'

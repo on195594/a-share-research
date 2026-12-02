@@ -6,8 +6,26 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 from a_share_research.policy import evaluation
-from a_share_research.policy.v0 import commands_holdings, commands_monitor, domain
-from a_share_research.policy.v0.dividend_input import implemented_rows
+from a_share_research.policy.v0 import commands_holdings, commands_monitor, domain, risk_budget
+
+
+def implemented_rows(rows: list[dict]) -> list[dict]:
+    """Preserve the implemented-dividend filter and per-share conversion."""
+    implemented = []
+    for row in rows:
+        cash = row.get('cash_div_tax')
+        if row.get('div_proc') != '实施' or not isinstance(row.get('record_date'), str):
+            continue
+        if not risk_budget.positive_number(cash) and not risk_budget.positive_number(row.get('stk_div')):
+            continue
+        implemented.append({
+            'record_date': row['record_date'],
+            'ex_date': row.get('ex_date') if isinstance(row.get('ex_date'), str) else None,
+            'pay_date': row.get('pay_date') if isinstance(row.get('pay_date'), str) else None,
+            'cash_div': float(cash) if risk_budget.positive_number(cash) else 0.0,
+            'split_ratio': float(row['stk_div']) if risk_budget.positive_number(row.get('stk_div')) else 0.0,
+        })
+    return implemented
 
 
 def _day(value: str) -> str:
@@ -123,7 +141,7 @@ def evaluate(bundle: dict, parameters: dict) -> dict:
             findings.append(dict(holding_id=holding.holding_id, code=holding.code, name=holding.name,
                                  current_shares=holding.current_shares, item=item))
     extra = [f"{row['code']} 疑似漏记分红：登记日{row['item']['record_date']} 应收{row['item']['cash']:.2f}元"
-             '（运行 dividend-check 核对）' for row in findings]
+             '（通过 a-share 核对券商流水）' for row in findings]
     extra += [f"{row['code']} 分红未核对：数据获取失败" for row in failures]
     brief = commands_monitor.format_daily_brief(snapshot, extra, parsed.brief_today)
     return dict(status='ready' if brief else 'silent', exit_code=0, stdout=brief + '\n' if brief else '', stderr='',

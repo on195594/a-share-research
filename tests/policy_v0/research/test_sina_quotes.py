@@ -7,8 +7,7 @@ minimal, named edits of a captured line, never new quote rows.
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from a_share_research.policy.v0 import commands_holdings, market_quotes
-from policy_v0.helpers import seed_position
+from a_share_research.policy.v0 import market_quotes
 
 CAPTURES = Path(__file__).parents[1] / "fixtures" / "sina"
 PREOPEN = (CAPTURES / "20261119-0904-preopen.txt").read_text(encoding="utf-8")
@@ -79,17 +78,6 @@ def test_pre_open_zero_price_is_no_quote(monkeypatch):
     request = _serve(monkeypatch, PREOPEN)
     assert market_quotes.fetch_current_price_quotes(CODES) == dict.fromkeys(CODES)
     assert "sh600036,sz000001,bj920189,sh600900" in request.call_args.args[0]
-
-
-def test_check_holdings_before_first_trade_reports_missing_price_not_a_stop(capsys, monkeypatch):
-    seed_position("600036", 45.0, 100)  # stop lines 38.25 / 36.00
-    _serve(monkeypatch, PREOPEN)
-    monkeypatch.setattr(commands_holdings.domain, "cst_today", lambda: "2026-11-19")
-    commands_holdings.cmd_check_holdings()
-    out = capsys.readouterr().out
-    assert "600036           ─ 无实时价格" in out
-    assert "无预警；1 只持仓无实时价格，未判定止损" in out
-    assert "止损线（" not in out and "所有持仓价格在止损线之上" not in out
 
 
 def test_empty_batch_does_not_fetch(monkeypatch):

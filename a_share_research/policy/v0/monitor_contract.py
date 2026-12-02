@@ -9,7 +9,7 @@ import math
 import re
 from typing import Any
 
-from a_share_research.policy.v0 import boards
+from a_share_research.core import boards
 
 
 class MonitorContractError(ValueError):

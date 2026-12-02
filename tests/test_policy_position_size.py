@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from a_share_research import api_keys, gate
-from a_share_research.policy import evaluation, monitor, position_evaluation, position_sizing, registry
+from a_share_research.policy import derived, evaluation, monitor, registry
 from support.mcp import ORIGIN, tool_data, tool_error
 
 PROPOSAL = dict(code='600900', price=29.5, framework='A')
@@ -22,7 +22,7 @@ def parent(policy_setup):
 
 def run(setup, parent, request='derived', **kwargs):
     path, conn, principals, _, active, _, _ = setup
-    return position_sizing.run(conn, principals[kwargs.pop('role', 'assistant')], path, request,
+    return derived.run_position_size(conn, principals[kwargs.pop('role', 'assistant')], path, request,
                                kwargs.pop('expected', active['id']), kwargs.pop('reference', parent['id']),
                                kwargs.pop('proposal', PROPOSAL))
 
@@ -40,7 +40,7 @@ def test_saved_reference_hashes_no_network_and_idempotence(policy_setup, parent,
     assert saved['input']['proposal'] == PROPOSAL | {'cash': None}
     assert saved['input_hash'] == gate.digest(saved['input'])
     assert saved['result_hash'] == gate.digest(saved['result'])
-    assert saved['result'] == position_evaluation.evaluate(saved['input'], manifest['parameters'])
+    assert saved['result'] == derived.evaluate_position(saved['input'], manifest['parameters'])
     assert saved['result']['status'] == 'unavailable'
     assert run(setup, parent) == saved
     assert registry.evaluation(conn, principals['assistant'], saved['id']) == saved
@@ -55,7 +55,7 @@ def test_ready_using_captured_snapshot_transport_injection(policy_setup, monkeyp
     # Only service transport is injected; sizing uses the existing captured no_action evidence unchanged.
     setup = policy_setup
     snapshot = json.loads((Path(__file__).parent / 'policy_v0/fixtures/monitor/agent-behavior-snapshots.json').read_text())['no_action']
-    assert snapshot['account']['risk_policy'] == setup[3]['parameters']
+    snapshot['account']['risk_policy'] = deepcopy(setup[3]['parameters'])
     monkeypatch.setattr(evaluation, 'evaluate', lambda *a: deepcopy(snapshot))
     path, conn, principals, _, active, _, _ = setup
     parent = monitor.run(conn, principals['assistant'], path, 'captured-transport', active['id'])
@@ -94,12 +94,12 @@ def test_source_mutation_during_calculation_rolls_back(policy_setup, parent, mon
     setup = policy_setup
     conn = setup[1]
     before = conn.execute('SELECT updated_at FROM account_source').fetchone()[0]
-    original = position_evaluation.evaluate
+    original = derived.evaluate_position
     def changed(*args):
         result = original(*args)
-        conn.execute("UPDATE account_source SET updated_at='changed-in-sizing'")
+        conn.execute("UPDATE account_source SET updated_at='2026-11-11T12:00:00+08:00'")
         return result
-    monkeypatch.setattr(position_evaluation, 'evaluate', changed)
+    monkeypatch.setattr(derived, 'evaluate_position', changed)
     with pytest.raises(registry.PolicyError, match='计算期间账户来源改变'):
         run(setup, parent)
     assert conn.execute('SELECT updated_at FROM account_source').fetchone()[0] == before

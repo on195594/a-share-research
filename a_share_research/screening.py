@@ -13,7 +13,7 @@ from a_share_research import db, market, scans, service, stock_codes
 from a_share_research.db import SHANGHAI
 from a_share_research.market import ScreenError
 from a_share_research.policy import registry
-from a_share_research.policy.v0 import boards
+from a_share_research.core import boards
 from a_share_research.batches import MECHANICAL_VERSIONS, NEW_RULE, POLL_COLUMNS, horizons_complete, load, group_return, returns, small_rule
 # Keep the existing import surface for callers and frozen backtest experiments.
 from a_share_research.screening_factors import (

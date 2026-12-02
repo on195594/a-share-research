@@ -9,24 +9,13 @@ See docs/specs/2026-11-04-proactive-decision-spec.md.
 
 from __future__ import annotations
 
-import argparse
-import json
 import math
-from pathlib import Path
 import re
-import sys
 
-from a_share_research.policy.v0 import boards, commands_holdings, domain, monitor_contract, risk_budget
+from a_share_research.core import boards
+from a_share_research.policy.v0 import commands_holdings, domain, monitor_contract, risk_budget
 
 TRANCHES = (("1/3", 1 / 3), ("2/3", 2 / 3), ("1", 1))
-
-
-def configure_parser(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--snapshot", required=True, help="已有 monitor-v1 JSON 文件；不自动刷新")
-    parser.add_argument("--code", required=True, help="拟买入的六位代码")
-    parser.add_argument("--price", type=float, required=True, help="拟买入价（用户或快照给出的价格）")
-    parser.add_argument("--framework", required=True, help="框架，如 A/B/C/D/E/F；决定第二档止损比例")
-    parser.add_argument("--cash", type=float, help="同一时点可动用资金（含可先卖出的基准 ETF）；不提供则不按资金约束")
 
 
 def _valid_quantity(code: str, shares: int) -> int:
@@ -100,17 +89,3 @@ def size(snapshot: dict, code: str, price: float, framework: str, *, cash: float
         "action_status": "not_formed", "execution_status": "not_checked",
         "note": note,
     }
-
-
-def cmd_position_size(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="a-stock-cache position-size")
-    configure_parser(parser)
-    args = parser.parse_args(argv)
-    try:
-        snapshot = monitor_contract.loads_monitor_snapshot(Path(args.snapshot).read_text(encoding="utf-8"))
-        result = size(snapshot, args.code, args.price, args.framework.upper(), cash=args.cash)
-    except (OSError, ValueError, TypeError, OverflowError) as exc:
-        print(f"定仓不可计算：{exc}", file=sys.stderr)
-        return 1
-    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
-    return 0

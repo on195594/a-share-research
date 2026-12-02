@@ -6,8 +6,7 @@ from pathlib import Path
 import pytest
 
 from a_share_research import gate
-from a_share_research.policy import scenario_evaluation, scenario_request
-from a_share_research.policy.v0 import portfolio_scenario
+from a_share_research.policy import derived
 
 
 @pytest.fixture
@@ -22,31 +21,18 @@ def bundle(snapshot, **proposal):
 
 
 def evaluate(value):
-    return scenario_evaluation.evaluate(value, value['risk_policy'])
+    return derived.evaluate_scenario(value, value['risk_policy'])
 
 
-def cli(snapshot, proposal, path, capsys):
-    path.write_text(json.dumps(snapshot))
-    args = ['--snapshot', str(path), '--fees', str(proposal['fees'])]
-    for code, shares in proposal['sales'].items():
-        args.extend(['--sell', f'{code}:{shares}'])
-    if proposal.get('cash') is not None:
-        args.extend(['--cash', str(proposal['cash'])])
-    code = portfolio_scenario.cmd_portfolio_scenario(args)
-    output = capsys.readouterr()
-    return code, output
-
-
-def test_exact_cli_and_no_double_counting(snapshot, tmp_path, capsys):
+def test_exact_output_and_no_double_counting(snapshot):
     value = bundle(snapshot, cash=500.)
     original = deepcopy(value)
-    code, output = cli(snapshot, value['proposal'], tmp_path / 'snapshot.json', capsys)
     result = evaluate(value)
-    assert code == result['exit_code'] == 0
-    assert result['stderr'] == output.err == ''
+    assert result['exit_code'] == 0
+    assert result['stderr'] == ''
     assert value == original
     scenario = result['scenario']
-    assert scenario == json.loads(output.out)
+    assert json.loads(result['stdout']) == scenario
     assert scenario['before']['portfolio_value'] == 100000
     assert scenario['after']['portfolio_value'] == 99995
     assert scenario['cash_delta'] == 1225 and scenario['cash_after'] == 1725
@@ -74,12 +60,11 @@ def test_full_exit_unknown_cash_preserves_source_gaps(snapshot):
 
 @pytest.mark.parametrize('proposal', [dict(sales={'600000': 1001}), dict(sales={'600001': 100}),
                                      dict(fees=1500.), dict(fees=100000.), dict(cash=100000.)])
-def test_semantic_failures_keep_old_cli_error(snapshot, tmp_path, capsys, proposal):
-    value = bundle(snapshot, **proposal)
-    code, output = cli(snapshot, value['proposal'], tmp_path / 'snapshot.json', capsys)
-    assert code == 1
-    assert evaluate(value) == dict(status='unavailable', exit_code=1, stdout='', stderr=output.err, scenario=None)
-    assert output.out == '' and output.err.startswith('情景不可计算：')
+def test_semantic_failures(snapshot, proposal):
+    result = evaluate(bundle(snapshot, **proposal))
+    assert result['status'] == 'unavailable' and result['exit_code'] == 1
+    assert result['stdout'] == '' and result['scenario'] is None
+    assert result['stderr'].startswith('情景不可计算：')
 
 
 def test_unconfirmed_denominator_and_inconsistent_totals_unavailable(snapshot):
@@ -109,8 +94,8 @@ def test_strict_proposal(snapshot, proposal):
 
 def test_fees_explicit_and_cash_default_null():
     with pytest.raises(ValueError):
-        scenario_request.validate_proposal(dict(sales={'600000': 100}))
-    assert scenario_request.validate_proposal(dict(sales={'600000': 100}, fees=0.)) == dict(sales={'600000': 100}, fees=0., cash=None)
+        derived.validate_scenario_proposal(dict(sales={'600000': 100}))
+    assert derived.validate_scenario_proposal(dict(sales={'600000': 100}, fees=0.)) == dict(sales={'600000': 100}, fees=0., cash=None)
 
 
 @pytest.mark.parametrize('mutation', [lambda b: b.update(extra=True),
@@ -131,4 +116,4 @@ def test_registered_parameters_must_match(snapshot):
     value = bundle(snapshot)
     parameters = deepcopy(value['risk_policy']) | {'policy_id': 'other'}
     with pytest.raises(ValueError, match='registered parameters'):
-        scenario_evaluation.evaluate(value, parameters)
+        derived.evaluate_scenario(value, parameters)

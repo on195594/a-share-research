@@ -4,7 +4,7 @@ from a_share_research.policy import monitor
 
 
 def collect(parameters: dict, *, source: dict | None = None) -> dict:
-    from a_share_research.policy import capture, evaluation, holdings_check_evaluation
+    from a_share_research.policy import capture, evaluation
     from a_share_research.policy.v0 import db, domain, market_quotes
     with db.read_only_scope(), capture._ledger_projection(source):
         capture._current_policy(parameters, domain.cst_now())
@@ -25,11 +25,9 @@ def collect(parameters: dict, *, source: dict | None = None) -> dict:
             # The v0 provider currently returns None. Retain that absence, never invent a market count.
             market_snapshot = market_quotes.fetch_market_limit_down_snapshot()
         capture._current_policy(parameters, domain.cst_now())
-        bundle = evaluation.pack(dict(risk_policy=parameters, now=now, holdings=[list(row) for row in holdings],
-                                      defers=[list(row) for row in defers], quotes=quotes,
-                                      market_snapshot=market_snapshot))
-        holdings_check_evaluation.evaluate(bundle, parameters)
-        return bundle
+        return evaluation.pack(dict(risk_policy=parameters, now=now, holdings=[list(row) for row in holdings],
+                                    defers=[list(row) for row in defers], quotes=quotes,
+                                    market_snapshot=market_snapshot))
 
 
 def run(conn, principal, database, request_id: str, expected_activation_id: int) -> dict:
@@ -37,7 +35,7 @@ def run(conn, principal, database, request_id: str, expected_activation_id: int)
     request = monitor._request(expected_activation_id) | dict(action='policy.holdings_check')
     def collect_inputs(database, parameters, source):
         return monitor._capture(database, 'a_share_research.policy.holdings_check',
-                                dict(parameters=parameters, source=source if source['mode'] == 'ledger' else None))
+                                dict(parameters=parameters, source=source))
     return monitor._run(conn, principal, database, request_id, request, collect_inputs,
                         holdings_check_evaluation.evaluate, context_version=8)
 

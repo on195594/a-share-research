@@ -1,4 +1,4 @@
-"""Acquire and retain a v0 evaluation from a verified mirror or explicitly bound ledger."""
+"""Acquire and retain a v0 evaluation from an explicitly bound ledger."""
 import json
 import os
 from pathlib import Path
@@ -9,33 +9,15 @@ import sys
 import tempfile
 
 from a_share_research import db, gate
-from a_share_research.account import mirror
 from a_share_research.policy import registry
-
-
-def _mirror(conn: sqlite3.Connection, directory: Path) -> dict:
-    row = conn.execute('SELECT mode,source_sha256,updated_at,watermark FROM account_source WHERE id=1').fetchone()
-    if not row or row[0] != 'mirror':
-        raise registry.PolicyError('此采集入口需要已核对的切换前账户镜像；不能读取未登记来源或替代新账本',409)
-    try:
-        content = mirror._read(conn,directory)
-        if mirror.digest(content) != row[1]:
-            raise registry.PolicyError('账户镜像或资产原件与来源哈希不一致，请先完成镜像核对',409)
-        watermark = json.loads(row[3])
-    except (OSError,ValueError) as exc:
-        if isinstance(exc,registry.PolicyError):
-            raise
-        raise registry.PolicyError('无法核对账户镜像与资产原件',409) from None
-    return dict(mode='mirror',source_sha256=row[1],updated_at=row[2],watermark=watermark)
 
 
 def _source(conn: sqlite3.Connection, directory: Path, *, verify_evidence: bool = True,
             require_v0_projection: bool = True, gap_code: str | None = None):
-    """Return the verified source; with require_v0_projection=False return (source, policy_gaps)."""
+    """Return the verified ledger source; with require_v0_projection=False return (source, policy_gaps)."""
     row=conn.execute('SELECT mode,source_sha256,updated_at,watermark FROM account_source WHERE id=1').fetchone()
-    if row is None or row[0]=='mirror':
-        source=_mirror(conn,directory)
-        return source if require_v0_projection else (source,[])
+    if row is None or row[0] != 'ledger':
+        raise registry.PolicyError('此采集入口需要已核对的绑定账户账本；不能读取未登记来源或切换前镜像', 409)
     from a_share_research.policy import account_input
     from a_share_research.policy.v0 import account_store
     try:
@@ -84,8 +66,8 @@ def collector_main(label: str, collect, *fields: str) -> int:
         if not isinstance(value, dict) or set(value) != {'parameters', 'source', *fields}:
             raise ValueError('invalid capture fields')
         source = value['source']
-        if source is not None and (not isinstance(source, dict) or source.get('mode') != 'ledger'):
-            raise ValueError('explicit source must be a ledger binding')
+        if not isinstance(source, dict) or source.get('mode') != 'ledger':
+            raise ValueError('ledger source is required')
         # Vendor/legacy diagnostics are not protocol messages and may contain private input.
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             bundle = collect(value['parameters'], *(value[field] for field in fields), source=source)
@@ -136,8 +118,7 @@ def _capture(database: Path, module: str, payload: dict, *, market_token: bool =
 def run(conn: sqlite3.Connection, principal, database: Path, request_id: str, expected_activation_id: int) -> dict:
     from a_share_research.policy.evaluation import evaluate
     def collect(database, parameters, source):
-        return (capture(database, parameters, source=source) if source['mode'] == 'ledger'
-                else capture(database, parameters))
+        return capture(database, parameters, source=source)
     return _run(conn, principal, database, request_id, _request(expected_activation_id), collect, evaluate)
 
 
@@ -154,7 +135,7 @@ def _run(conn, principal, database, request_id, request, collect, evaluate, *, c
         if saved is not None: return saved
         activation, manifest = registry._active_policy(conn)
         source=_source(conn,database.resolve().parent)
-        if source['mode']=='ledger' and manifest['parameters'].get('account_scope')!=source['watermark']['account_scope']:
+        if manifest['parameters'].get('account_scope')!=source['watermark']['account_scope']:
             raise registry.PolicyError('生效政策的账户范围与账本绑定不一致',409)
         if activation['id']!=request['expected_activation_id']:
             previous = conn.execute('SELECT id FROM policy_activations WHERE id=?',
@@ -169,7 +150,7 @@ def _run(conn, principal, database, request_id, request, collect, evaluate, *, c
     except ValueError as exc:
         raise registry.PolicyError(f'采集后的政策输入校验失败：{exc}',422) from None
     finished=db.now()
-    context=dict(schema_version=context_version or (2 if source['mode']=='ledger' else 1),request=request,source=source,
+    context=dict(schema_version=context_version or 2,request=request,source=source,
                  capture_started_at=started,capture_finished_at=finished)
     with db.transaction(conn):
         registry._authorize(conn,principal)
@@ -179,8 +160,7 @@ def _run(conn, principal, database, request_id, request, collect, evaluate, *, c
             raise registry.PolicyError('采集期间账户来源改变，未保存评估，请重新采集')
         latest, latest_manifest = registry._active_policy(conn)
         if latest != activation:
-            if (source['mode'] == 'ledger'
-                    and latest_manifest['parameters'].get('account_scope') != source['watermark']['account_scope']):
+            if latest_manifest['parameters'].get('account_scope') != source['watermark']['account_scope']:
                 raise registry.PolicyError('生效政策的账户范围与账本绑定不一致')
             raise registry.PolicyError('采集期间生效政策改变，未保存评估，请重新发现当前指针',
                                        code='policy_activation_changed')

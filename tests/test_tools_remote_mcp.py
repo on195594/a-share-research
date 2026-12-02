@@ -17,7 +17,7 @@ from requests import ConnectionError
 from a_share_research import api_keys, db, oauth_store, service
 from a_share_research.account import evidence, ledger
 from a_share_research.account.reconciliation import Opening
-from a_share_research.tools import http_json, registry, remote_mcp
+from a_share_research.tools import registry, remote_mcp
 from a_share_research.tools.control import Gate
 from a_share_research.tools.registry import TOOLS, discover
 from support.continuation import load
@@ -201,7 +201,7 @@ def test_gate_preserves_reads_and_replays_original_write_when_capacity_returns(r
 
 def test_chunked_json_over_limit_is_rejected_and_rest_transport_is_retired(remote, monkeypatch):
     client, tokens = remote
-    monkeypatch.setattr(http_json, 'MAX_BODY_SIZE', 256)
+    monkeypatch.setattr(remote_mcp, 'MAX_BODY_SIZE', 256)
     headers = {'Authorization': 'Bearer ' + tokens['assistant'], 'Content-Type': 'application/json'}
     response = client.post('/mcp', headers=headers, content=iter([b'{}', b' ' * 255]))
     assert response.status_code == 413 and response.json()['error']['code'] == -32700

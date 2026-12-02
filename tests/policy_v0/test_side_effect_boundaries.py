@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research.policy.v0 import cache, db, paths
+from a_share_research.policy.v0 import db, paths
 from policy_v0.helpers import seed_position
 
 
@@ -78,33 +78,6 @@ def test_writable_session_requires_explicit_migration(uninitialized_cache_databa
     with pytest.raises(RuntimeError, match="请先执行显式迁移"):
         db.get_db()
     assert not uninitialized_cache_database.parent.exists()
-
-
-def test_r0_command_never_bootstraps_or_changes_database(tmp_path, monkeypatch) -> None:
-    database = tmp_path / "empty.db"
-    sqlite3.connect(database).close()
-    monkeypatch.setenv("POLICY_V0_DB", str(database))
-    before = hashlib.sha256(database.read_bytes()).hexdigest()
-
-    assert cache.main(["holdings"]) == 1
-
-    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
-    with sqlite3.connect(database) as conn:
-        assert (
-            conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            == []
-        )
-
-
-def test_populated_r0_commands_keep_fixture_hash(tmp_path, monkeypatch) -> None:
-    database = tmp_path / "cache.db"
-    monkeypatch.setenv("POLICY_V0_DB", str(database))
-    seed_position("600036", 40, 100, notes="fixture")
-
-    for command in (["holdings"], ["retro-pending"], ["retro-outliers"]):
-        before = hashlib.sha256(database.read_bytes()).hexdigest()
-        assert cache.main(command) == 0
-        assert hashlib.sha256(database.read_bytes()).hexdigest() == before
 
 
 def test_tests_never_undo_the_autouse_database_isolation():

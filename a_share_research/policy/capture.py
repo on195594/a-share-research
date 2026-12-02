@@ -32,30 +32,6 @@ def _current_policy(parameters: dict, current: datetime) -> None:
             raise CaptureError('selected policy is not currently effective and confirmed')
 
 
-def _denominator(parameters: dict, current: datetime) -> risk_policy.RiskParameters:
-    """Apply the saved policy to the local asset observation without inventing its age or value."""
-    stored = risk_policy._load_account_snapshot()
-    scope = parameters.get('account_scope')
-    if stored is None:
-        return risk_policy.RiskParameters(None, parameters, account_scope=scope)
-    if scope is not None and scope != stored['account_scope']:
-        raise CaptureError('stored asset scope differs from selected policy scope')
-    scope = stored['account_scope']
-    as_of = stored.get('portfolio_value_as_of')
-    if as_of is not None:
-        timestamp = risk_policy._timestamp(as_of, 'portfolio_value_as_of')
-        if timestamp > current:
-            raise CaptureError('stored asset valuation time is in the future')
-        as_of = timestamp.isoformat()
-    off_account = parameters.get('off_account_strategy_cash', 0.0)
-    return risk_policy.RiskParameters(
-        float(stored['portfolio_value']) + off_account, parameters,
-        account_scope=scope, portfolio_value_as_of=as_of,
-        off_account_strategy_cash=off_account,
-        portfolio_value_source='account_snapshot',
-        portfolio_value_recorded_at=stored['recorded_at'])
-
-
 def last_close(code: str, current: datetime) -> commands_holdings.PriceQuote | None:
     """Use unadjusted daily bars through the latest completed session, including long suspensions."""
     bars = TushareMarketDataProvider().fetch_daily_bars(code, '1990-12-01', latest_close_day(current).isoformat())
@@ -107,10 +83,7 @@ def _verify_ledger(source: dict, *, verify_evidence: bool = True) -> float:
 
 
 @contextmanager
-def _ledger_projection(source: dict | None):
-    if source is None:
-        yield
-        return
+def _ledger_projection(source: dict):
     cash = _verify_ledger(source)
     selected={'POLICY_V0_ACCOUNT_SHADOW':source['watermark']['account_id'],'POLICY_V0_ANALYSIS_SHADOW':'1'}
     previous={key:os.environ.get(key) for key in selected}
@@ -126,16 +99,15 @@ def _ledger_projection(source: dict | None):
 
 def collect(parameters: dict, *, source: dict | None = None, include_research: bool = True) -> dict:
     """Capture verified account inputs, stored research and bounded quotes as a replayable JSON bundle."""
+    if source is None:
+        raise CaptureError('ledger source is required')
     with db.read_only_scope(), _ledger_projection(source) as cash:
         current = domain.cst_now()
         _current_policy(parameters, current)
-        if source is not None and parameters.get('account_scope')!=source['watermark']['account_scope']:
+        if parameters.get('account_scope') != source['watermark']['account_scope']:
             raise CaptureError('ledger binding differs from selected policy scope')
         # Own a JSON copy so collection cannot accidentally mutate the registered parameters.
         parameters = json.loads(gate.canonical(parameters))
-        if source is None:
-            denominator = _denominator(parameters, current)
-            denominator_evidence = denominator.denominator_evidence()
         local = commands_monitor._load_monitor_local_snapshot()
         research = monitor_research.fetch_cards() if include_research else {'status': 'not_configured'}
         codes = list(dict.fromkeys(item['code'] for item in local['holdings']))
@@ -146,17 +118,16 @@ def collect(parameters: dict, *, source: dict | None = None, include_research: b
             TushareFundamentalsProvider(cache_path=paths.industry_cache_path()).fetch_industry_map()
         quotes, industry = commands_holdings.fetch_monitor_price_quotes(codes)
         now = domain.cst_now()
-        if source is not None:
-            denominator = _ledger_denominator(parameters, now, source, cash, local['holdings'], quotes)
-            denominator_evidence = denominator.denominator_evidence() | dict(
-                portfolio_value_source='ledger_cash_and_quotes', ledger_cash=cash, portfolio_value_recorded_at=now.isoformat())
+        denominator = _ledger_denominator(parameters, now, source, cash, local['holdings'], quotes)
+        denominator_evidence = denominator.denominator_evidence() | dict(
+            portfolio_value_source='ledger_cash_and_quotes', ledger_cash=cash, portfolio_value_recorded_at=now.isoformat())
         bundle = evaluation.pack(dict(
             local=local, quotes=quotes, portfolio_value=denominator.portfolio_value,
             industry_result=industry, now=now, risk_policy=parameters,
             denominator_evidence=denominator_evidence,
             account_scope_required=denominator.account_scope_required, research_result=research))
-        # Validates the captured clock too, including a policy that expires during collection.
-        evaluation.evaluate(bundle, parameters)
+        # Reject policies that expire during collection without re-running full evaluation.
+        _current_policy(parameters, now)
         return bundle
 
 

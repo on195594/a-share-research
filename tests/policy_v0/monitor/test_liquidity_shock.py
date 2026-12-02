@@ -3,8 +3,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from a_share_research.policy.v0 import commands_holdings, db, domain, risk_gates
-from policy_v0.helpers import mock_price_quotes, seed_position
+from a_share_research.policy.v0 import commands_holdings, db, domain, holdings_check_input, risk_gates
+from policy_v0.helpers import seed_position
 
 CST = timezone(timedelta(hours=8))
 
@@ -152,7 +152,7 @@ def test_untradeable_never_becomes_a_sell_quantity():
     assert "shares" not in result
 
 
-def test_check_holdings_reuses_active_persisted_defer(capsys, monkeypatch):
+def test_check_holdings_reuses_active_persisted_defer(monkeypatch):
     started = datetime(2026, 9, 7, 10, 0, tzinfo=CST)
     seed_position("600036", 40, 100, notes="P3测试")
     with db.db_session() as conn:
@@ -182,6 +182,12 @@ def test_check_holdings_reuses_active_persisted_defer(capsys, monkeypatch):
             ),
         )
         conn.commit()
+        holdings = conn.execute(
+            "SELECT id, code, name, cost_price, stop_loss_15, stop_loss_20 FROM holdings WHERE exit_date IS NULL"
+        ).fetchall()
+        defers = conn.execute(
+            "SELECT holding_id, evidence, review_due FROM holding_alerts WHERE reason_code='price_stop2_liquidity_defer'"
+        ).fetchall()
     now = started + timedelta(hours=1)
     captured = []
     real_evaluate = risk_gates.liquidity_shock_gate
@@ -191,34 +197,15 @@ def test_check_holdings_reuses_active_persisted_defer(capsys, monkeypatch):
         captured.append((payload, result))
         return result
 
-    monkeypatch.setattr(domain, "cst_now", lambda: now)
     monkeypatch.setattr(risk_gates, "liquidity_shock_gate", capture)
-    mock_price_quotes(
-        monkeypatch,
-        lambda codes: {
-            _code: (
-                commands_holdings.PriceQuote(
-                    31,
-                    now.date().isoformat(),
-                    "11:00:00",
-                    "sina",
-                    False,
-                    False,
-                    "trading",
-                )
-            )
-            for _code in codes
-        },
-    )
-    monkeypatch.setattr(
-        commands_holdings.market_quotes,
-        "fetch_market_limit_down_snapshot",
-        lambda: None,
-    )
+    quotes = {
+        "600036": commands_holdings.PriceQuote(
+            31, now.date().isoformat(), "11:00:00", "sina", False, False, "trading",
+        )
+    }
 
-    capsys.readouterr()
-    commands_holdings.cmd_check_holdings()
-    output = capsys.readouterr().out
+    result = holdings_check_input.calculate(holdings, defers, quotes, None, now)
+    output = result["stdout"]
 
     assert captured[0][0]["existing_defer"]["defer_started_at"] == started.isoformat()
     assert captured[0][1]["defer_started_at"] == started.isoformat()

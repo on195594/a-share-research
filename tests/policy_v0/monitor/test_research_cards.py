@@ -13,15 +13,14 @@ import sqlite3
 import pytest
 
 from a_share_research.policy.v0 import (
-    cache,
     commands_monitor,
     monitor_contract,
     monitor_research,
     research_client,
 )
-from a_share_research.policy.v0.trading_costs import COMMISSION_RATE, STAMP_TAX_RATE
+from a_share_research.core.trading_costs import COMMISSION_RATE, STAMP_TAX_RATE
 from policy_v0.helpers import mock_price_quotes
-from support.policy_replay import _quotes, _seed_holding
+from support.policy_replay import _quotes, _run, _seed_holding
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/monitor/research-cards.json"
 UNCHANGED = (
@@ -89,11 +88,7 @@ def run_snapshot(isolated_cache_database, monkeypatch, capsys, cards, http):
     mock_price_quotes(monkeypatch, lambda codes: _quotes(codes, price=close))
 
     def run(*args):
-        status = cache.main(
-            ["monitor-snapshot", "--portfolio-value", "100000", "--json", *args]
-        )
-        captured = capsys.readouterr()
-        return status, json.loads(captured.out)
+        return _run(capsys, ["--portfolio-value", "100000", *args])
 
     return run
 
@@ -440,14 +435,6 @@ def test_pending_research_does_not_unblock_existing_monitor_failure(
     assert any(
         e["reason_code"] == "research_thesis_review" for e in actual["escalations"]
     )
-
-
-def test_unavailable_database_still_reports_optional_research(http, uninitialized_cache_database, capsys):
-    assert cache.main(["monitor-snapshot", "--json"]) == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["data_status"] == "unavailable"
-    assert payload["research"]["status"] == "ok" and len(http[1]) == 1
-    assert payload["research"]["holdings"] == []
 
 
 def test_opportunity_freshness_uses_snapshot_as_of(run_snapshot, monkeypatch):

@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import argparse
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from decimal import Decimal
 import json
 import math
-from pathlib import Path
 import re
-import sys
 
+from a_share_research.core import boards, trading_costs
 from a_share_research.policy.v0 import (
-    boards, commands_holdings, domain, lifecycle_projection, monitor_contract, position_size, risk_budget, trading_costs,
+    commands_holdings, domain, lifecycle_projection, monitor_contract, position_size, risk_budget,
 )
 
 
@@ -150,14 +148,6 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
                 total_stop_risk_pct=float(sum(risks.values()) * 100 / total_assets))
 
 
-def configure_parser(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--snapshot", required=True, help="已有 monitor-v1 JSON 文件；不自动刷新")
-    parser.add_argument("--sell", action="append", required=True, metavar="CODE:SHARES",
-                        help="用户明确指定的卖出股数；可重复，不自动生成数量")
-    parser.add_argument("--fees", type=float, required=True, help="用户提供的总费用估计，含税；零也须显式指定")
-    parser.add_argument("--cash", type=float, help="与快照同一时点的已确认现金；不提供则不推算现金总额")
-
-
 def compare(snapshot: dict, sales: dict[str, int], *, fees: float, cash: float | None = None) -> dict:
     monitor_contract.validate_monitor_snapshot(snapshot)
     if not sales or any(not re.fullmatch(r"[0-9]{6}", code) or not risk_budget.valid_shares(n)
@@ -245,24 +235,3 @@ def compare(snapshot: dict, sales: dict[str, int], *, fees: float, cash: float |
     # Reject overflow instead of serializing Infinity in a machine contract.
     json.dumps(result, allow_nan=False)
     return result
-
-
-def cmd_portfolio_scenario(argv: list[str]) -> int:
-    """Compare only user-specified sales against an existing snapshot; no state writes."""
-    parser = argparse.ArgumentParser(prog="a-stock-cache portfolio-scenario")
-    configure_parser(parser)
-    args = parser.parse_args(argv)
-    try:
-        sales = {}
-        for item in args.sell:
-            match = re.fullmatch(r"([0-9]{6}):([1-9][0-9]*)", item)
-            if not match or match[1] in sales:
-                raise ValueError("--sell 须为 CODE:SHARES，同一股票只指定一次")
-            sales[match[1]] = int(match[2])
-        snapshot = monitor_contract.loads_monitor_snapshot(Path(args.snapshot).read_text(encoding="utf-8"))
-        result = compare(snapshot, sales, fees=args.fees, cash=args.cash)
-    except (OSError, ValueError, TypeError, OverflowError) as exc:
-        print(f"情景不可计算：{exc}", file=sys.stderr)
-        return 1
-    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
-    return 0

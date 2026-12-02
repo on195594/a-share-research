@@ -1,9 +1,12 @@
 """Structural policy accounts, monitor inputs and replay helpers."""
 
 from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
 
 from a_share_research import db, gate
-from a_share_research.account import analysis, cycle_analysis, ledger
+from a_share_research.account import analysis, cycle_analysis, evidence, ledger, position_store
+from a_share_research.account.reconciliation import Opening
 from a_share_research.policy import evaluation, monitor, registry
 from a_share_research.policy.v0 import account_store
 from support.positions import policy_account_book as policy_book
@@ -38,6 +41,22 @@ def scoped_parameters(**changes):
                 confirmed_at='2026-01-01T00:00:00+08:00', confirmation_ref='structural-only',
                 max_position_risk_pct=2., max_portfolio_risk_pct=8.,
                 field_sources={'max_position_risk_pct':'policy_file','max_portfolio_risk_pct':'policy_file'}) | changes
+
+
+def bind_empty_ledger(conn, principal, directory: Path, *, account_id: str = 'a',
+                      account_scope: str = 'structural-scope', cash: str = '10000') -> dict:
+    """Bind an empty structural ledger + v0 opening rows for monitor fixtures."""
+    ev_dir = directory / 'account-evidence'
+    sha = evidence.store(ev_dir, b'Structural empty opening evidence; no investment or broker assertion')
+    opened_at = datetime.fromisoformat('2026-01-01T00:00:00+08:00')
+    ledger.initialize(conn, principal, account_id, Opening(positions={}, cash=cash), opened_at,
+                      ev_dir, sha, tolerance=Decimal(0))
+    position_store.initialize(conn, principal, account_id, [], ev_dir, [sha])
+    account_store.initialize(conn, principal, account_id, ev_dir, [sha])
+    binding = dict(schema_version=1, account_id=account_id, account_scope=account_scope, mirror_watermark={})
+    conn.execute('INSERT INTO account_source VALUES(1,?,?,?,?)',
+                 ('ledger', 'a' * 64, db.now(), gate.canonical(binding)))
+    return binding
 
 
 def policy_input_book(tmp_path):
