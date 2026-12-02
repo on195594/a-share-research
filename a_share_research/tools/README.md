@@ -14,16 +14,17 @@
 
 | 工具 | 用法 |
 |---|---|
-| `research_search`、`research_methods` | 前者用 `q` 搜公司或报告（可选 `code`、`section`、`history`、`page`）；后者用 `query` 搜已审核方法卡，返回适用条件、来源和目录哈希。 |
-| `research_cards`、`research_card`、`research_report` | 读卡片列表、单公司卡片或按 `report_id` 取报告（默认精简视图，`compact=false` 展开证据）。 |
-| `research_reports`、`research_method` | 按六位 `code` 列该公司盲研究报告（新报告在前）；按卡片编号 `card` 读一张方法卡全文。 |
+| `research_search`、`research_methods` | 前者用 `q` 搜公司或报告（可选 `code`、`section`、`history`、`page`；`whole_library=true` 不按查询中的公司名收窄）；后者用 `query` 搜已审核方法卡，返回适用条件、来源和目录哈希。 |
+| `research_cards`、`research_card`、`research_report` | 读卡片列表、单公司卡片或按 `report_id` 取报告（默认精简视图，`compact=false` 展开证据；报告附其追问与纠错任务 `followups`）。 |
+| `research_reports`、`research_method`、`research_company_lookup` | 按六位 `code` 分页列该公司研究报告（新报告在前，默认只列盲研究，`include_holdings=true` 加列知仓报告）；按卡片编号 `card` 读一张方法卡全文；按代码或简称片段在巨潮目录查公司，重名返回候选。 |
 | `capital_decision_request` | 可空参发起收盘资金决定；按绑定资金范围和实际收盘日复用任务，完成后回执含建议编号。 |
 | `capital_recommendation` | 只读查询绑定账户范围最新收盘建议（或传 `recommendation_id`），与 Web 首页共用建议、可执行股数、裁决及有效期口径；改变建议的 `simulation` 含交易腿状态、成交明细、最近收盘资产差额与冻结检查点，较新未完成任务附状态与失败原因。 |
 | `research_request`、`research_feedback` | 研究提交六位 `code`、`request_id`，可附 `question`、`parent_report_id`、`holdings_context`；反馈提交 `report_id`、`location`、`text` 和 `request_id`。 |
-| `research_status` | 按 `run_id` 或原凭据 `request_id` 二选一查回研究或价格参考任务；价格任务完成后附 `price`，`compact=false` 展开诊断与预算。 |
+| `research_status` | 按 `run_id` 或原凭据 `request_id` 二选一查回研究或价格参考任务；价格任务始终返回价格投影，完成后附 `price`；研究任务 `compact=false` 展开诊断与预算；排队中的任务附 `queue_ahead` 与 `queue_blockers`。 |
 | `research_price_request`、`research_price` | 对已有报告的公司以 `code`、`request_id` 发起价格参考（编号按凭据隔离，同号异公司报冲突）；按 `code` 读最新价格参考的价位、收盘日、有效期与 `expired`。 |
 | `research_queue`、`research_retry` | 读首页任务队列（排队、运行中、近期未重试失败及未闭环纠错核查）；按 `run_id` 重试已失败的研究、核查或价格参考，与网页重试共用同一新任务。 |
-| `research_batch_list` | 倒序列出全部批次的月份、状态、基准日与选定名单。 |
+| `research_batch_list`、`research_batch`、`research_batch_request` | 倒序列出全部批次的月份、状态、基准日与名单（`q5`/`sq3` 为机械选定，`l5`/`sl3` 为旧规则的模型选定）；按 `batch_id` 读单个批次与区间收益，`compact=false` 展开冻结记录；以 `request_id` 手动受理本月批次（编号按凭据隔离，本月已有未失败批次时报冲突）。 |
+| `capital_scores` | 读开户以来各资金决定的模拟记分明细与按期限累计的宿主及 AI 合计，与 Web 总览同一口径。 |
 | `research_batch_monthly_request`、`research_batch_monthly_status` | 以 `month`（`YYYY-MM`）提交上海当月批次或查询指定月状态；`compact=false` 展开 Q20、Q5、S10、SQ3 名单。 |
 | `research_subscriptions`、`research_subscriptions_replace` | 读订阅及来源；传 `codes` 完整替换外部订阅，空列表清空。 |
 | `research_scan_request`、`research_scan_read`、`research_scan_weekly` | 按原凭据与 `request_id` 提交或查回扫描；按 `scan_id` 读结果或近七日汇总，`compact=false` 展开。 |

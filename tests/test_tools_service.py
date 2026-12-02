@@ -47,7 +47,8 @@ def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tm
         monkeypatch.setattr(companies, 'stock_list', unavailable)
         assert tool_data(tools, first, 'research_request', legacy)['data']['run_id'] == old_run
         recovered = tool_data(tools, first, 'research_status', {'request_id': legacy['request_id'], 'compact': False})
-        assert recovered['data'] == service.run_view(web.conn, run_id=old_run) | service.run_link(old_run)
+        assert recovered['data'] == (service.run_view(web.conn, run_id=old_run) | service.run_link(old_run)
+                                     | {'queue_ahead': 0, 'queue_blockers': {'batch': 0, 'scan': 0}})
         replay = tool_data(tools, first, 'research_request', args)['data']
         assert (replay['run_id'], replay['status'], replay['path']) == (run_id, 'queued', f'/runs/{run_id}')
         assert replay['created_at'] and replay['gaps'] == []
@@ -229,7 +230,10 @@ def test_price_request_scopes_ids_and_price_tools_read_the_saved_reference(web, 
         assert tool_data(tools, second, 'research_price_request', args)['data']['run_id'] != run_id
         status = tool_data(tools, first, 'research_status', {'request_id': 'price-1'})['data']
         assert (status['id'], status['kind'], status['price']) == (run_id, 'price', None)
-        assert tool_data(tools, first, 'research_status', {'run_id': run_id, 'compact': False})['data']['kind'] == 'price'
+        assert status['queue_ahead'] == 0 and set(status['queue_blockers']) == {'running', 'queued'}
+        full = tool_data(tools, first, 'research_status', {'run_id': run_id, 'compact': False})['data']
+        assert full['kind'] == 'price' and 'price' in full and 'diagnostics' not in full
+        assert tool_error(tools, first, 'research_price_request', {'code': '600519', 'request_id': '  '})['code'] == 'invalid_arguments'
         assert tool_error(tools, first, 'research_price_request', {'code': '600900', 'request_id': 'p2'})['code'] == 'not_found'
 
         # Captured 长江电力 closes; only the expiry is pinned to the capture day.
@@ -241,6 +245,7 @@ def test_price_request_scopes_ids_and_price_tools_read_the_saved_reference(web, 
         done = db.create_run(web.conn, '600900.SH', kind='price', name=body['name'], status='done')
         price.publish(web.conn, done, '600900.SH', body['name'], body)
         assert tool_data(tools, first, 'research_status', {'run_id': done})['data']['price'] == body
+        assert tool_data(tools, first, 'research_status', {'run_id': done, 'compact': False})['data']['price'] == body
         latest = tool_data(tools, first, 'research_price', {'code': '600900'})['data']
         assert latest['price'] == body | {'expired': True} and latest['gaps'] == []
         missing = tool_data(tools, first, 'research_price', {'code': '600519'})['data']
@@ -249,17 +254,22 @@ def test_price_request_scopes_ids_and_price_tools_read_the_saved_reference(web, 
 
 def test_owner_price_form_uses_the_scoped_request(web):
     origin = {'Origin': web.settings.base_url}
+    # The stock page renders one request ID into both its research and price forms.
+    research = service.submit(web.conn, '600519', 'owner-price', requester='web-owner')
     with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as browser:
         assert browser.post('/auth/dev', headers=origin).status_code == 303
         args = {'csrf': browser.get('/').context['csrf'], 'request_id': 'owner-price', 'code': '600519'}
         accepted = browser.post('/price', headers=origin, data=args)
         assert accepted.status_code == 303
         assert browser.post('/price', headers=origin, data=args).headers['location'] == accepted.headers['location']
+        assert browser.post('/price', headers=origin, data=args | {'code': 'bad'}).status_code == 400
+    assert service.research_status(web.conn, requester='web-owner', request_id='owner-price')['id'] == research
     run_id = int(accepted.headers['location'].split('/')[-1])
     assert tuple(web.conn.execute('SELECT kind, company_key FROM runs WHERE id=?', (run_id,)).fetchone()) == ('price', '600519')
 
 
 def test_queue_retry_reports_batches_and_method_card_tools(web, tmp_path, mcp_app, monkeypatch):
+    import json
     from pathlib import Path
 
     token = api_keys.create(web.conn, 'parity')
@@ -275,14 +285,76 @@ def test_queue_retry_reports_batches_and_method_card_tools(web, tmp_path, mcp_ap
         assert tool_error(tools, token, 'research_retry', {'run_id': retried['run_id']})['code'] == 'conflict'
         assert failed not in [row['id'] for row in tool_data(tools, token, 'research_queue', {})['data']['active']]
 
-        reports = tool_data(tools, token, 'research_reports', {'code': '600519'})['data']['reports']
-        ids = [row['id'] for row in reports]
-        assert 11 in ids and ids == sorted(ids, reverse=True)
+        reports = tool_data(tools, token, 'research_reports', {'code': '600519'})['data']
+        ids = [row['id'] for row in reports['reports']]
+        assert 11 in ids and ids == sorted(ids, reverse=True) and reports['more'] is False
+        assert {row['input_mode'] for row in reports['reports']} == {'blind'}
+        assert tool_data(tools, token, 'research_reports', {'code': '600519', 'page': 2})['data']['reports'] == []
+        followups = tool_data(tools, token, 'research_report', {'report_id': 11})['data']['followups']
+        assert {(row['id'], row['status'], row['path']) for row in followups} >= {
+            (failed, 'failed', f'/runs/{failed}'), (retried['run_id'], 'queued', f"/runs/{retried['run_id']}")}
+
         listed = tool_data(tools, token, 'research_batch_list', {})['data']['batches']
         assert next(row for row in listed if row['batch_id'] == batch)['status'] == 'queued'
+        assert tool_error(tools, token, 'research_batch_request', {'request_id': 'month'})['code'] == 'conflict'
+        assert tool_error(tools, token, 'research_batch', {'batch_id': 999999})['code'] == 'not_found'
+        # A tracked v1.5 batch: mechanical Q5 picks and returns from the captured entry and mark prices.
+        captured = json.loads((Path(__file__).parent / 'data/batch-candidate-matrix.json').read_text())
+        row = {k: v for k, v in captured['rows'][0].items() if k not in ('report_id', 'verdict', 'research_status')}
+        prices = json.loads((Path(__file__).parent / 'data/screen-prices.json').read_text())
+        web.conn.execute("UPDATE batches SET status='tracking',q20=?,q5=?,s10='[]',sq3='[]',entry=?,marks=?,"
+                         "frozen_at=created_at WHERE id=?",
+                         (json.dumps([row]), json.dumps([row['code']]), json.dumps(prices['entry']),
+                          json.dumps({'latest': prices['mark']}), batch))
+        listed = tool_data(tools, token, 'research_batch_list', {})['data']['batches']
+        summary = next(item for item in listed if item['batch_id'] == batch)
+        assert (summary['q5'], summary['sq3'], summary['l5']) == ([row['code']], [], None)
+        detail = tool_data(tools, token, 'research_batch', {'batch_id': batch})['data']
+        assert detail['q5'] == [row['code']] and set(detail['returns']['values']) >= {'Q5', 'Q20', 'SQ3', 'S10'}
+        assert 'batch' not in detail
+        full = tool_data(tools, token, 'research_batch', {'batch_id': batch, 'compact': False})['data']['batch']
+        assert full['q20'][0]['code'] == row['code'] and 'request_id' not in full
 
+        monkeypatch.setenv('METHOD_CARDS_DIR', str(tmp_path / 'unmounted'))
         assert tool_data(tools, token, 'research_method', {'card': 'cyclical-earnings-normalization'})['data']['gaps']
         monkeypatch.setenv('METHOD_CARDS_DIR', str(Path(__file__).parent / 'data/method-cards'))
         card = tool_data(tools, token, 'research_method', {'card': 'cyclical-earnings-normalization'})['data']['card']
         assert card['card'] == 'cyclical-earnings-normalization' and card['method']['text']
         assert tool_error(tools, token, 'research_method', {'card': 'missing'})['code'] == 'not_found'
+
+
+def test_batch_request_replays_scoped_ids_and_owner_form_shares_the_admission(web, tmp_path, mcp_app):
+    token = api_keys.create(web.conn, 'batches')
+    with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
+        first = tool_data(tools, token, 'research_batch_request', {'request_id': 'month-1'})['data']
+        assert (first['status'], first['path']) == ('queued', f"/batches/{first['batch_id']}")
+        assert tool_data(tools, token, 'research_batch_request', {'request_id': 'month-1'})['data']['batch_id'] == first['batch_id']
+        assert tool_error(tools, token, 'research_batch_request', {'request_id': 'month-2'})['code'] == 'conflict'
+        assert tool_error(tools, token, 'research_batch_request', {'request_id': ' '})['code'] == 'invalid_arguments'
+    origin = {'Origin': web.settings.base_url}
+    with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as browser:
+        assert browser.post('/auth/dev', headers=origin).status_code == 303
+        csrf = browser.get('/').context['csrf']
+        assert browser.post('/batches', headers=origin, data={'csrf': csrf, 'request_id': 'month-1'}).status_code == 409
+
+
+def test_capital_scores_and_company_lookup_tools(web, tmp_path, mcp_app, monkeypatch):
+    from a_share_research import overview
+
+    token = api_keys.create(web.conn, 'scores')
+    company = dict(web.conn.execute('SELECT company_key AS code, name AS zwjc FROM reports WHERE id=11').fetchone())
+    with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
+        scores = tool_data(tools, token, 'capital_scores', {})['data']
+        with db.transaction(web.conn, immediate=False):
+            expected = overview.capital_scores(web.conn, overview.bound_scope(web.conn))
+        assert set(scores) == set(expected) and len(scores['rows']) == len(expected['rows'])
+
+        monkeypatch.setattr(companies, 'stock_list', lambda: {company['code']: company})
+        found = tool_data(tools, token, 'research_company_lookup', {'q': company['zwjc'][:2]})['data']
+        assert found['company'] == {'code': company['code'], 'name': company['zwjc']} and found['choices'] == []
+        assert tool_data(tools, token, 'research_company_lookup', {'q': '不存在'})['data']['gaps']
+
+        def offline():
+            raise UpstreamConnectionError('offline')
+        monkeypatch.setattr(companies, 'stock_list', offline)
+        assert tool_error(tools, token, 'research_company_lookup', {'q': '茅台'})['code'] == 'unavailable'

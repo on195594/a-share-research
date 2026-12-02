@@ -67,7 +67,7 @@
       <p class="notice caution" role="status">研究未通过完整核查，不展示结论。以下资料仅供核对。</p>
       {% endif %}
       {% if body.failure %}<p class="small">停止阶段：{{ {'check': '原文与计算检查', 'review': '独立复核'}.get(body.failure.stage, '研究处理') }}；{{ {'review_format': '复核响应无效，未接受解决声明', 'substantive_review': '实质问题仍未解决', 'citation_calculation': '引用、数字或报告结构检查未通过', 'source_input': '来源身份存在冲突', 'generation_format': '成文响应格式无效'}.get(body.failure.category, '流程未能完成') }}。<a href="?scope=1#research-scope">查看具体问题与已存原文</a>；不会自动重跑。</p>{% endif %}
-      {% if feedback_retry and not holdings_blocked %}<p>重试会沿用原报告和原核查问题，创建新的核查任务。</p>{{ feedback_retry_form(report.run_id, csrf, request_id) }}{% endif %}
+      {% if feedback_retry and not holdings_blocked %}<p>重试会沿用原报告和原核查问题，创建新的核查任务。</p>{{ feedback_retry_form(report.run_id, csrf) }}{% endif %}
     {% endif %}
     {% if body.question %}<p class="small">研究问题：{{ body.question | truncate(90, true, '…') }} <a href="#answer">完整问题与回答</a></p>{% endif %}
     <details id="evidence" tabindex="-1" {% if request and (request.query_params.get('evidence') == '1' or request.query_params.get('claim', '').startswith('gaps:')) %}open{% endif %}>

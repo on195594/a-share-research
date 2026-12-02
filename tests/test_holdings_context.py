@@ -107,7 +107,7 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
     conn.execute("UPDATE account_source SET mode='ledger' WHERE id=1")
     assert api_keys.revoke(conn, proxy_id)
     initial = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
-    for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, 'again', csrf),
+    for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, csrf),
                      web.submit_feedback(request, aware, 'summary', '核对', 'new-feedback', csrf)):
         assert response.status_code == 403
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == initial
@@ -124,14 +124,14 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
     assert web._holdings_actions()
     html = web.report_page(request, aware).body.decode()
     assert 'name="parent_report_id"' not in html and f'action="/reports/{aware}/feedback"' in html
-    for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, 'again', csrf),
+    for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, csrf),
                      web.submit_feedback(request, aware, 'summary', '核对', 'new-feedback', csrf)):
         assert response.status_code == 303
         assert service.run_input_mode(conn, int(response.headers['location'].split('/')[-1])) == 'holdings_context'
 
     assert api_keys.revoke(conn, proxy_id)
     count = conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
-    for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, 'again', csrf),
+    for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, csrf),
                      web.submit_feedback(request, aware, 'summary', '核对', 'new-feedback', csrf)):
         assert response.status_code == 403
     assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == count
@@ -350,7 +350,6 @@ def test_blind_inputs_and_readers_never_use_a_holdings_report(conn):
     assert research._prior_report(conn, '603606', 10 ** 6)['report_id'] == blind
     assert research._prior_report(conn, '603606', 10 ** 6, holdings=True)['report_id'] == aware
     assert reading.latest_reports(conn, codes=['603606'])[0]['id'] == blind
-    assert aware not in {row['id'] for row in reading.api_reports(conn, '603606')}
     phrase = json.loads(text)['risks'][0]['text'][:12]
     hits, _ = reading.search_items(conn, phrase, code='603606', history=True)
     assert hits and aware not in {hit['report_id'] for hit in hits}

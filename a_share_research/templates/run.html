@@ -49,7 +49,7 @@
     {% if retry.note and not holdings_blocked %}<p class="hint">{{ retry.note }}</p>{% endif %}
     {% if holdings_blocked %}<p class="hint">网页重试需要已配置的账户代理和绑定账本。也可通过 MCP 发起知仓研究。</p>{% endif %}
     <div class="actions">
-      {% if holdings_blocked %}{% elif feedback_retry %}{{ feedback_retry_form(run.id, csrf, request_id) }}
+      {% if holdings_blocked %}{% elif feedback_retry %}{{ feedback_retry_form(run.id, csrf) }}
       {% elif run.kind in ('research', 'price') and not run.replay_of %}
       <form method="post" action="/runs/{{ run.id }}/retry"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn" type="submit">{{ retry.label }}</button></form>{% endif %}
       <a class="link" href="/">返回首页</a>

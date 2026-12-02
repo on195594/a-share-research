@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import os
 import re
 import sqlite3
 from contextlib import nullcontext
@@ -71,7 +70,26 @@ class ResearchSearch(Arguments):
     code: str | None = Field(default=None, pattern=r'^[0-9]{6}$')
     section: Literal['risks', 'checkpoints', 'answer', 'business', 'financial', 'stance', 'prior_status'] | None = None
     history: bool = False
+    whole_library: bool = Field(default=False, description='true 时不按查询中的公司名收窄，检索全库')
     page: int = Field(default=1, ge=1, le=10000)
+
+
+class CompanyLookup(Arguments):
+    q: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20)]
+
+
+class CompanyReports(Company):
+    include_holdings: bool = Field(default=False, description='true 时同时列出知仓研究报告')
+    page: int = Field(default=1, ge=1, le=1000)
+
+
+class BatchRequest(Arguments):
+    request_id: str = Field(min_length=1, max_length=128)
+
+
+class BatchRead(Arguments):
+    batch_id: int = Field(gt=0)
+    compact: bool = True
 
 
 class MonthlyBatch(Arguments):
@@ -248,7 +266,11 @@ def _research_status(ctx: Context, args: ResearchStatus) -> Payload:
 
 
 def _research_report(ctx: Context, args: Report) -> Payload:
-    return Payload(data=service.report_view(ctx.connection, args.report_id, compact=args.compact))
+    from a_share_research import reading
+    view = service.report_view(ctx.connection, args.report_id, compact=args.compact)
+    view['followups'] = [dict(row) | service.run_link(row['id'])
+                         for row in reading.followups(ctx.connection, view['code'], args.report_id)]
+    return Payload(data=view)
 
 
 def _queue_research(ctx: Context, args: service.ResearchRequest | ReportFeedback) -> Payload:
@@ -291,24 +313,68 @@ def _research_queue(ctx: Context, args: Arguments) -> Payload:
     return Payload(data=dict(active=active, pending_reviews=reviews, pending_more=more, queried_at=db.now()))
 
 
-def _company_reports(ctx: Context, args: Company) -> Payload:
+REPORTS_PAGE = 50
+
+
+def _company_reports(ctx: Context, args: CompanyReports) -> Payload:
     from a_share_research import reading
-    reports = [dict(row) | {'path': f"/reports/{row['id']}"} for row in reading.api_reports(ctx.connection, args.code)]
-    return Payload(data=dict(code=args.code, reports=reports, path=f'/stock/{args.code}',
-                             gaps=[] if reports else ['该公司尚无盲研究报告']))
+    rows = [row for row in reading.stock_reports(ctx.connection, args.code, summaries=True)
+            if args.include_holdings or row['input_mode'] == 'blind']
+    start = (args.page - 1) * REPORTS_PAGE
+    reports = [{key: row[key] for key in row.keys() if key != 'operating_series'} | {'path': f"/reports/{row['id']}"}
+               for row in rows[start:start + REPORTS_PAGE]]
+    return Payload(data=dict(code=args.code, reports=reports, page=args.page, more=len(rows) > start + REPORTS_PAGE,
+                             path=f'/stock/{args.code}', gaps=[] if rows else ['该公司尚无研究报告']))
 
 
 def _batch_list(ctx: Context, args: Arguments) -> Payload:
     from a_share_research import batches, reading
-    items = []
-    for row in reading.batch_list(ctx.connection):
-        batch = batches.load(row)
-        items.append(dict(batch_id=batch['id'], status=batch['status'], error=(batch['error'] or '')[:240] or None,
-                          month=datetime.fromisoformat(batch['created_at']).astimezone(db.SHANGHAI).strftime('%Y-%m'),
-                          created_at=batch['created_at'], as_of=batch['as_of'], frozen_at=batch['frozen_at'],
-                          selected=(batch['l5'] or {}).get('codes'), small_selected=(batch['sl3'] or {}).get('codes'),
-                          path=f"/batches/{batch['id']}"))
+    items = [_batch_summary(batches.load(row)) for row in reading.batch_list(ctx.connection)]
     return Payload(data=dict(batches=items, queried_at=db.now()))
+
+
+def _batch_summary(batch: dict) -> dict:
+    """Q5/SQ3 are the mechanical picks; L5/SL3 are the model selections of earlier rule versions."""
+    return dict(batch_id=batch['id'], status=batch['status'], error=(batch['error'] or '')[:240] or None,
+                month=datetime.fromisoformat(batch['created_at']).astimezone(db.SHANGHAI).strftime('%Y-%m'),
+                created_at=batch['created_at'], as_of=batch['as_of'], frozen_at=batch['frozen_at'],
+                q5=batch['q5'], sq3=batch['sq3'], l5=(batch['l5'] or {}).get('codes'),
+                sl3=(batch['sl3'] or {}).get('codes'), path=f"/batches/{batch['id']}")
+
+
+def _batch(ctx: Context, args: BatchRead) -> Payload:
+    from a_share_research import batches, reading
+    row = reading.batch(ctx.connection, args.batch_id)
+    if row is None:
+        raise ToolError('not_found', '批次不存在；可用 research_batch_list 查看全部批次', 404)
+    batch = batches.load(row)
+    data = _batch_summary(batch) | {'returns': batches.returns(batch) if batch['entry'] else None}
+    if not args.compact:
+        data['batch'] = {key: value for key, value in batch.items() if key != 'request_id'}
+    return Payload(data=data)
+
+
+def _request_batch(ctx: Context, args: BatchRequest) -> Payload:
+    batch_id = service.request_batch(ctx.connection, service.requester(ctx.connection, ctx.principal), args.request_id)
+    return _batch(ctx, BatchRead(batch_id=batch_id))
+
+
+def _capital_scores(ctx: Context, args: Arguments) -> Payload:
+    from a_share_research import overview
+    conn = ctx.connection
+    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
+        return Payload(data=overview.capital_scores(conn, overview.bound_scope(conn)))
+
+
+def _company_lookup(ctx: Context, args: CompanyLookup) -> Payload:
+    from a_share_research import companies
+    try:
+        company, choices = companies.resolve(args.q)
+    except RequestException:
+        raise ToolError('unavailable', '暂时无法连接巨潮资讯，请稍后重试', 503) from None
+    identity = lambda row: {'code': row['code'], 'name': row['zwjc'].replace(' ', '')}
+    return Payload(data=dict(company=identity(company) if company else None, choices=[identity(c) for c in choices],
+                             gaps=[] if company or choices else ['没有找到这家公司，请输入 6 位代码或简称']))
 
 
 def _monthly_batch(ctx: Context, month: str, *, submit: bool = False, compact: bool = True) -> Payload:
@@ -409,10 +475,10 @@ def _capital_recommendation(ctx: Context, args: CapitalRecommendation) -> Payloa
 
 
 def _method_catalog() -> tuple[list[dict], list[str]]:
-    from a_share_research.research_tools import method_cards
+    from a_share_research.research_tools import method_cards, method_cards_dir
 
-    root = os.environ.get('METHOD_CARDS_DIR')
-    if not root or not Path(root).is_dir():
+    root = method_cards_dir()
+    if not root.is_dir():
         return [], ['方法卡目录未挂载，请检查 METHOD_CARDS_DIR']
     catalog = method_cards(root)
     return catalog, [] if catalog else ['方法卡目录没有可用卡片，请检查已审核卡的 stable 状态']
@@ -515,6 +581,8 @@ _TOOLS = (
          Arguments, Payload,
          lambda c, a: Payload(data=service.request_capital_decision(c.connection, c.principal)),
          access='write', collects=True),
+    Tool('capital_scores', '读取开户以来各资金决定的模拟记分明细与按期限累计的宿主及 AI 合计',
+         Arguments, Payload, _capital_scores),
     Tool('capital_recommendation', '查询绑定账户范围的收盘资金建议与宿主裁决，省略建议编号取最新一条',
          CapitalRecommendation, Payload, _capital_recommendation),
     Tool('research_request', '提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照',
@@ -528,13 +596,15 @@ _TOOLS = (
     Tool('research_methods', '按空格分隔的关键词检索最多五张已审核方法卡，返回标题、含适用条件的正文、来源链接与目录哈希',
          MethodQuery, Payload, _research_methods),
     Tool('research_report', '读取报告及证据', Report, Payload, _research_report),
-    Tool('research_reports', '列出指定公司的盲研究报告编号、期间、复核结果与任务状态，新报告在前',
-         Company, Payload, _company_reports),
+    Tool('research_reports', '分页列出指定公司的研究报告编号、期间、复核结果与结论，新报告在前；默认只列盲研究',
+         CompanyReports, Payload, _company_reports),
+    Tool('research_company_lookup', '按六位代码或简称片段在巨潮目录中查找公司，重名时返回候选',
+         CompanyLookup, Payload, _company_lookup, collects=True),
     Tool('research_method', '按卡片编号读取一张已审核方法卡全文与来源', MethodCard, Payload, _research_method),
     Tool('research_queue', '读取排队、运行中与近期未重试的失败任务，以及未闭环的报告纠错核查',
          Arguments, Payload, _research_queue),
     Tool('research_retry', '按原输入重试已失败的研究、纠错核查或价格参考；同一失败任务重复调用返回同一新任务',
-         RunRetry, Payload, _retry, access='write'),
+         RunRetry, Payload, _retry, access='write', destructive=True),
     Tool('research_price_request', '为已研究过的公司提交价格参考任务，返回任务编号与进度页；按 research_status 查询',
          PriceRequest, Payload, _request_price, access='write'),
     Tool('research_price', '读取指定公司最新价格参考的价位、依据收盘日、有效期与是否过期',
@@ -555,8 +625,12 @@ _TOOLS = (
          access='write', collects=True, destructive=True),
     Tool('research_batch_monthly_request', '受理上海当月的候选批次，已有批次返回原编号和状态',
          MonthlyBatch, Payload, lambda c, a: _monthly_batch(c, a.month, submit=True), access='write'),
-    Tool('research_batch_list', '按编号倒序列出全部候选批次的月份、状态、基准日与选定名单',
+    Tool('research_batch_list', '按编号倒序列出全部候选批次的月份、状态、基准日与机械或模型选定名单',
          Arguments, Payload, _batch_list),
+    Tool('research_batch', '按批次编号读取状态、名单与区间收益，compact=false 展开冻结候选、选择与行情记录',
+         BatchRead, Payload, _batch),
+    Tool('research_batch_request', '所有者手动受理本月候选批次；本月批次失败后可重开，同号重放返回原批次',
+         BatchRequest, Payload, _request_batch, access='write'),
     Tool('research_batch_monthly_status', '按月查询机械初筛批次状态，可展开冻结的候选和机械组合名单',
          MonthlyBatchStatus, Payload, lambda c, a: _monthly_batch(c, a.month, compact=a.compact)),
     Tool('account_research_coverage', '分开读取成交明确采用的报告与成交时可查的报告',

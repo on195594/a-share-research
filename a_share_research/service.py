@@ -312,18 +312,14 @@ def feedback_retry_payload(run) -> dict | None:
     return {'parent_report_id': parent, 'feedback': feedback}
 
 
-def retry_feedback(conn, run_id: int, request_id: str, *, requester: str) -> int:
+def retry_feedback(conn, run_id: int) -> int:
+    """Retry a failed feedback check once; every entry point lands on the same new task."""
     run = conn.execute('SELECT kind, company_key, status, request, replay_of FROM runs WHERE id=?', (run_id,)).fetchone()
     if run is None:
         raise RequestError('核查任务不存在', 404)
-    payload = feedback_retry_payload(run)
-    if payload is None:
+    if feedback_retry_payload(run) is None:
         raise RequestError('仅支持重试已失败且保留完整原反馈的核查任务', 409)
-    feedback = payload['feedback']
-    # A holdings-aware check retries on the snapshot it was accepted with.
-    return request_feedback(conn, requester, payload['parent_report_id'], request_id,
-                            feedback['location'], feedback['text'], code=run['company_key'],
-                            holdings_snapshot=(json.loads(run['request'] or '{}') or {}).get('holdings_snapshot'))['run_id']
+    return retry_run(conn, run_id)
 
 
 def retry_view(run) -> dict:
@@ -353,7 +349,8 @@ def retry_run(conn, run_id: int) -> int:
         payload = json.loads(run['request'] or '{}') or {}
         retried = submit(conn, run['code'], key, name=run['name'], question=payload.get('question') or '',
                          parent_report_id=payload.get('parent_report_id'), feedback=payload.get('feedback'),
-                         events=payload.get('events'), holdings_context=payload.get('holdings_context') is True,
+                         events=payload.get('events'),
+                         holdings_context=None if payload.get('feedback') else payload.get('holdings_context') is True,
                          holdings_snapshot=payload.get('holdings_snapshot'))
         # Scan events follow the retry, so their pending state tracks the task that can still finish.
         conn.execute('UPDATE scan_events SET run_id=? WHERE run_id=?', (retried, run_id))
@@ -630,7 +627,7 @@ def run_view(conn, *, run_id: int | None = None, request_id: str | None = None) 
     field, value = ("request_id", request_id) if request_id is not None else ("id", run_id)
     row = conn.execute("SELECT u.id, u.kind, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
                        " u.material, u.identity, u.request, r.id AS report_id, r.body AS report_body FROM runs u LEFT JOIN reports r ON r.run_id = u.id"
-                       f" WHERE u.{field} = ? AND u.kind IN ('research', 'diagnostic', 'price')", (value,)).fetchone()
+                       f" WHERE u.{field} = ? AND u.kind IN ('research', 'diagnostic')", (value,)).fetchone()
     if row is None:
         raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
     body = report_body.load(row["report_body"]) if row["report_body"] else {}
@@ -663,22 +660,29 @@ def run_summary(conn, run_id: int, *, include_gaps: bool = False) -> dict:
 
 def research_status(conn, *, requester: str | None = None, request_id: str | None = None,
                     run_id: int | None = None, compact: bool = True) -> dict:
+    from a_share_research import reading
     if (run_id is None) == (request_id is None):
         raise RequestError("run_id 与 request_id 须提供且仅提供一个")
-    if request_id is not None:
-        previous = _previous_request(conn, requester, request_id, status_only=True)
-        if previous is None:
-            raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
-        run_id = previous["id"]
-    if not compact:
-        return run_view(conn, run_id=run_id)
-    summary = run_summary(conn, run_id, include_gaps=True)
-    if summary["kind"] not in ("research", "diagnostic", "price"):
-        raise RequestError("研究任务不存在", 404)
-    if summary["kind"] == "price":
-        row = conn.execute("SELECT body FROM prices WHERE run_id=?", (run_id,)).fetchone()
-        summary["price"] = json.loads(row["body"]) if row else None
-    return summary
+    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
+        if request_id is not None:
+            previous = _previous_request(conn, requester, request_id, status_only=True)
+            if previous is None:
+                raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
+            run_id = previous["id"]
+        kind = conn.execute("SELECT kind FROM runs WHERE id=?", (run_id,)).fetchone()
+        if kind is None or kind[0] not in ("research", "diagnostic", "price"):
+            raise RequestError("研究任务不存在", 404)
+        if kind[0] != "price" and not compact:
+            view = run_view(conn, run_id=run_id)
+        else:
+            view = run_summary(conn, run_id, include_gaps=True)
+        if kind[0] == "price":
+            row = conn.execute("SELECT body FROM prices WHERE run_id=?", (run_id,)).fetchone()
+            view["price"] = json.loads(row["body"]) if row else None
+        if view["status"] == "queued":
+            view["queue_ahead"] = reading.queue_ahead(conn, run_id)[0]
+            view["queue_blockers"] = reading.queue_blockers(conn, kind[0])
+        return view
 
 
 def create_batch(conn, request_id: str, *, created_at: str | None = None) -> int:
@@ -700,7 +704,7 @@ def create_batch(conn, request_id: str, *, created_at: str | None = None) -> int
 
 
 def research_search(conn, q: str, *, code: str | None = None, section: str | None = None,
-                    history: bool = False, page: int = 1, library: bool = False) -> dict:
+                    history: bool = False, page: int = 1, library: bool = False, whole_library: bool = False) -> dict:
     """Search saved research. The library view also recognizes company names and codes."""
     from urllib.parse import urlencode
     from a_share_research import reading
@@ -709,7 +713,7 @@ def research_search(conn, q: str, *, code: str | None = None, section: str | Non
         raise RequestError("公司代码必须为六位数字")
     matched_companies = []
     if library and code is None and section is None:
-        found = reading.library_results(conn, q.strip(), history=history, page=page)
+        found = reading.library_results(conn, q.strip(), history=history, whole_library=whole_library, page=page)
         if found["error"]:
             raise RequestError(found["error"])
         for row in found["companies"]:
@@ -737,7 +741,8 @@ def research_search(conn, q: str, *, code: str | None = None, section: str | Non
                "gaps": [] if matched_companies or hits else ["本页没有匹配的已有研究"]}
     if code is None and section is None:
         # The library page has no company or section filter, so a filtered list keeps only its item links.
-        params = {"q": q, "page": page} | ({"history": "true"} if history else {})
+        params = ({"q": q, "page": page} | ({"history": "true"} if history else {})
+                  | ({"scope": "all"} if whole_library else {}))
         result["path"] = "/research-library?" + urlencode(params)
     return result
 
@@ -794,9 +799,19 @@ def request_price(conn, requester: str, request_id: str, code: str) -> dict:
         key = stock_codes.normalize_key(code)
     except ValueError as exc:
         raise RequestError("需要6位数字或带合法交易所后缀的股票代码", 400) from exc
-    previous = _previous_request(conn, requester, request_id)
-    if previous:
-        if previous["kind"] != "price" or previous["company_key"] != key:
-            raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
-        return run_link(previous["id"])
-    return run_link(submit_price(conn, code, _request_key(requester, request_id)))
+    if not request_id.strip():
+        raise RequestError("价格参考请求编号不能为空", 400)
+    with db.transaction(conn):
+        previous = _previous_request(conn, requester, request_id)
+        if previous:
+            if previous["kind"] != "price" or previous["company_key"] != key:
+                raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
+            return run_link(previous["id"])
+        return run_link(submit_price(conn, code, _request_key(requester, request_id)))
+
+
+def request_batch(conn, requester: str, request_id: str) -> int:
+    """Owner admission of this month's batch, allowed again after a failed one; replays by caller-scoped ID."""
+    if not request_id.strip():
+        raise RequestError("初筛请求编号不能为空", 400)
+    return create_batch(conn, _request_key(requester, request_id))

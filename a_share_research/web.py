@@ -908,7 +908,7 @@ def retry_run(request: Request, run_id: int, csrf: str = Form('')):
 
 
 @pages.post('/runs/{run_id}/retry-feedback')
-def retry_feedback(request: Request, run_id: int, request_id: str = Form(''), csrf: str = Form('')):
+def retry_feedback(request: Request, run_id: int, csrf: str = Form('')):
     conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
@@ -917,7 +917,7 @@ def retry_feedback(request: Request, run_id: int, request_id: str = Form(''), cs
     if refused := _holdings_refusal(request, session, service.run_input_mode(conn, run_id)):
         return refused
     try:
-        next_run = service.retry_feedback(conn, run_id, request_id, requester='web-owner')
+        next_run = service.retry_feedback(conn, run_id)
     except service.RequestError as exc:
         return message(request, session, '无法重试核查', str(exc), exc.status)
     return RedirectResponse(f'/runs/{next_run}', status_code=303)
@@ -1083,9 +1083,10 @@ def start_price(request: Request, code: str = Form(""), request_id: str = Form("
     if not csrf_ok(session, csrf, request):
         return message(request, session, "页面已过期", "请返回首页重新提交。", 403)
     try:
-        receipt = service.request_price(conn, "web-owner", request_id, code)
+        # The page shares one request ID between its price and research forms.
+        receipt = service.request_price(conn, "web-owner", f"price:{request_id}", code)
     except service.RequestError as exc:
-        return not_found(request, session, str(exc))
+        return message(request, session, "无法生成价格参考", str(exc), exc.status)
     return RedirectResponse(receipt["path"], status_code=303)
 
 
@@ -1093,10 +1094,9 @@ def start_price(request: Request, code: str = Form(""), request_id: str = Form("
 def method_page(request: Request, slug: str):
     if not (session := current_session(request)):
         return login_required()
-    from a_share_research.research_tools import method_cards
+    from a_share_research.research_tools import method_cards, method_cards_dir
 
-    root = os.environ.get("METHOD_CARDS_DIR", HERE.parent / "method-cards")
-    card = next((item for item in method_cards(root) if item["card"] == slug), None)
+    card = next((item for item in method_cards(method_cards_dir()) if item["card"] == slug), None)
     if card is None:
         return not_found(request, session, "没有找到这张方法卡。")
     return render(request, "method.html", session, card=card)
@@ -1124,7 +1124,7 @@ def start_batch(request: Request, request_id: str = Form(""), csrf: str = Form("
     if not 1 <= len(request_id) <= 128:
         return message(request, session, "无法开始初筛", "请求编号无效，请返回重试。", 422)
     try:
-        batch_id = service.create_batch(conn, request_id)
+        batch_id = service.request_batch(conn, "web-owner", request_id)
     except service.RequestError as exc:
         return message(request, session, "无法开始初筛", str(exc), exc.status)
     return RedirectResponse(f"/batches/{batch_id}", status_code=303)

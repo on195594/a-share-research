@@ -853,16 +853,6 @@ def api_run(conn, run_id: int, *, include_gaps: bool = False):
         f" r.id AS report_id{gaps} FROM runs u LEFT JOIN reports r ON r.run_id = u.id WHERE u.id = ?", (run_id,)).fetchone()
 
 
-def api_reports(conn, code: str):
-    try:
-        key = stock_codes.normalize_key(code)
-    except ValueError:
-        return []
-    return conn.execute("SELECT r.id, r.run_id, r.code, r.name, r.created_at, r.period, r.passed, u.status"
-        " FROM reports r JOIN runs u ON u.id = r.run_id WHERE r.company_key = ? AND u.kind = 'research'"
-        f" AND NOT ({db.HOLDINGS_AWARE}) ORDER BY r.id DESC LIMIT 100", (key,)).fetchall()
-
-
 def stock_reports(conn, code: str, *, summaries: bool = False):
     try:
         key = stock_codes.normalize_key(code)
@@ -885,7 +875,7 @@ def stock_reports(conn, code: str, *, summaries: bool = False):
 
 
 def batch_list(conn):
-    return conn.execute("SELECT id, status, error, created_at, as_of, l5, sl3, frozen_at FROM batches ORDER BY id DESC").fetchall()
+    return conn.execute("SELECT id, status, error, created_at, as_of, q5, sq3, l5, sl3, frozen_at FROM batches ORDER BY id DESC").fetchall()
 
 
 def batch(conn, batch_id: int):

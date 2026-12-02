@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from copy import deepcopy
@@ -167,6 +168,11 @@ def _frontmatter(block: str) -> dict[str, str]:
         else:
             key = None
     return meta
+
+
+def method_cards_dir() -> Path:
+    """The reviewed method-card directory: METHOD_CARDS_DIR, else the repository copy."""
+    return Path(os.environ.get("METHOD_CARDS_DIR") or Path(__file__).resolve().parent.parent / "method-cards")
 
 
 def method_cards(root) -> list[dict]:

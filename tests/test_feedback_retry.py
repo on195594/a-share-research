@@ -20,21 +20,19 @@ def test_failed_feedback_form_submission_retry_failure_then_success_closes_group
     web.conn.execute('DELETE FROM reports WHERE id=12')
     web.conn.execute("UPDATE runs SET status='failed' WHERE id=18")
     before = web.conn.total_changes
-    assert web.retry_feedback(request, 18, request_id='retry-a', csrf='invalid').status_code == 403
+    assert web.retry_feedback(request, 18, csrf='invalid').status_code == 403
     assert web.conn.total_changes == before
-    response = web.retry_feedback(request, 18, request_id='retry-a', csrf=csrf)
+    response = web.retry_feedback(request, 18, csrf=csrf)
     assert response.status_code == 303
     first = int(response.headers['location'].split('/')[-1])
     assert json.loads(web.conn.execute('SELECT request FROM runs WHERE id=?', (first,)).fetchone()[0]) == payload
-    assert service.research_status(web.conn, requester='web-owner', request_id='retry-a')['id'] == first
-    with pytest.raises(service.RequestError) as error:
-        service.research_status(web.conn, requester='another-caller', request_id='retry-a')
-    assert error.value.status == 404
-    assert web.retry_feedback(request, 18, request_id='retry-a', csrf=csrf).headers['location'] == response.headers['location']
+    # Web and MCP retries of one failed check share the task keyed by the failed run.
+    assert service.retry_run(web.conn, 18) == first
+    assert web.retry_feedback(request, 18, csrf=csrf).headers['location'] == response.headers['location']
     assert [r['id'] for r in reading.pending_reviews(web.conn)[0]] == [first]
     # Local result stub: the first retry fails, without a worker or model.
     web.conn.execute("UPDATE runs SET status='failed' WHERE id=?", (first,))
-    second = int(web.retry_feedback(request, first, request_id='retry-b', csrf=csrf).headers['location'].split('/')[-1])
+    second = int(web.retry_feedback(request, first, csrf=csrf).headers['location'].split('/')[-1])
     # A successful ordinary study cannot close the explicitly different request.
     ordinary = service.submit(web.conn, '600519', 'ordinary-again')
     web.conn.execute('UPDATE reports SET run_id=? WHERE id=5', (ordinary,))
@@ -59,7 +57,7 @@ def test_failed_feedback_with_report_also_has_retry_and_revalidates_parent(feedb
     assert 'action="/runs/18/retry-feedback"' in web.report_page(request, 12).body.decode()
     before = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
     web.conn.execute('DELETE FROM reports WHERE id=11')
-    assert web.retry_feedback(request, 18, request_id='missing-parent', csrf=csrf).status_code == 404
+    assert web.retry_feedback(request, 18, csrf=csrf).status_code == 404
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before
 
 
@@ -67,16 +65,16 @@ def test_retry_rejects_ordinary_completed_replay_and_incomplete_records(feedback
     web = feedback_web
     for run_id in (17, 18):  # ordinary and completed feedback
         with pytest.raises(service.RequestError):
-            service.retry_feedback(web.conn, run_id, 'invalid', requester='web-owner')
+            service.retry_feedback(web.conn, run_id)
     web.conn.execute("UPDATE runs SET status='failed' WHERE id=17")
     request, _ = browser_request(web)
     web.conn.execute('DELETE FROM reports WHERE id=11')
     html = web.run_page(request, 17).body.decode()
     assert 'action="/runs/17/retry"' in html and '/retry-feedback' not in html
     web.conn.execute("UPDATE runs SET status='failed',identity=? WHERE id=18", (json.dumps({'replay_of': 18}),))
-    with pytest.raises(service.RequestError): service.retry_feedback(web.conn, 18, 'replay', requester='web-owner')
+    with pytest.raises(service.RequestError): service.retry_feedback(web.conn, 18)
     web.conn.execute("UPDATE runs SET identity=NULL,request=json_remove(request, '$.feedback') WHERE id=18")
-    with pytest.raises(service.RequestError): service.retry_feedback(web.conn, 18, 'missing-feedback', requester='web-owner')
+    with pytest.raises(service.RequestError): service.retry_feedback(web.conn, 18)
 
 
 def test_home_retains_typed_question_on_error():
@@ -158,7 +156,7 @@ def test_failed_task_leaves_home_list_once_asked_again_or_stale(feedback_web, mo
                               feedback={'location': 'summary', 'text': '核查一下'})
     fail(feedback)
     assert feedback in ids()
-    fail(service.retry_feedback(web.conn, feedback, 'form-request-id', requester='web-owner'))
+    fail(service.retry_feedback(web.conn, feedback))
     assert feedback not in ids()
     # The same company can be requested by its short name and then by its code.
     company = dict(web.conn.execute('SELECT company_key AS code, name AS zwjc FROM reports WHERE id=11').fetchone())

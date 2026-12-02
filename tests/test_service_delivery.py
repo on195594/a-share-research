@@ -212,11 +212,10 @@ def test_explicit_feedback_retry_and_read_only_recovery_coexist(records):
     records.execute("UPDATE reports SET passed = 0 WHERE id = 12")
     records.execute("UPDATE runs SET status = 'failed' WHERE id = 18")
     original = service.feedback_retry_payload(records.execute("SELECT * FROM runs WHERE id = 18").fetchone())
-    legacy = service.submit(records, "600519", "legacy-feedback-retry", **original)
-    assert service.retry_feedback(records, 18, "legacy-feedback-retry", requester="web-owner") == legacy
-    retried = service.retry_feedback(records, 18, "delivery-retry-interop", requester="web-owner")
+    retried = service.retry_feedback(records, 18)
+    assert service.retry_feedback(records, 18) == retried
     before = records.total_changes
-    view = service.research_status(records, requester="web-owner", request_id="delivery-retry-interop", compact=False)
+    view = service.research_status(records, run_id=retried, compact=False)
     assert view["id"] == retried and view["status"] == "queued"
     assert view["budget"]["automatic_paid_restart"] is False
     assert records.total_changes == before
