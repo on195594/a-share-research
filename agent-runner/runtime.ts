@@ -39,42 +39,20 @@ export async function loadPi(agentDir = process.env.PI_AGENT_DIR || join(homedir
     mcp: await sibling("pi-mcp") as typeof Mcp,
     schema: await sibling("pi-schema") as typeof Schema,
     version: codingAgent.VERSION,
-    // Internal modules without a public export: the catalog file store, in-memory auth and the explicit extension loader.
+    // The catalog file store and explicit extension loader have no public exports.
     coding: (file: string) => load(join(base, "dist/core", file)),
     base, agentDir,
   };
 }
 export type Pi = Awaited<ReturnType<typeof loadPi>>;
 
-async function readStore<T>(path: string): Promise<Record<string, T>> {
-  let text;
-  try {
-    text = await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-    throw error;
-  }
-  const value = text ? JSON.parse(text.replace(/^\uFEFF/, "")) : {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new RunnerError(2, "Invalid pi JSON store");
-  return value;
-}
-
 // ModelRuntime ignores modelsStorePath when modelsPath is null, so runs pass the locked file store explicitly:
 // the host pi shares this agent dir and may rewrite the catalog cache while a run starts.
-export async function createRuntime(pi: Pi, check: boolean): Promise<CodingAgent.ModelRuntime> {
-  const storePath = join(pi.agentDir, "models-store.json");
-  const authPath = join(pi.agentDir, "auth.json");
-  const options = { modelsPath: null, refreshOnCreate: false, allowModelNetwork: false };
-  if (!check) {
-    const { FileModelsStore } = await pi.coding("models-store.js");
-    return pi.codingAgent.ModelRuntime.create({ ...options, authPath, modelsStore: new FileModelsStore(storePath) });
-  }
-  // --check reads both stores into memory so it never creates auth.json, the catalog cache or their lock files.
-  const modelsStore = new pi.ai.InMemoryModelsStore();
-  for (const [provider, entry] of Object.entries(await readStore<Ai.ModelsStoreEntry>(storePath))) await modelsStore.write(provider, entry);
-  const { AuthStorage } = await pi.coding("auth-storage.js");
+export async function createRuntime(pi: Pi): Promise<CodingAgent.ModelRuntime> {
+  const { FileModelsStore } = await pi.coding("models-store.js");
   return pi.codingAgent.ModelRuntime.create({
-    ...options, modelsStore, credentials: AuthStorage.inMemory(await readStore(authPath)),
+    modelsPath: null, refreshOnCreate: false, allowModelNetwork: false,
+    authPath: join(pi.agentDir, "auth.json"), modelsStore: new FileModelsStore(join(pi.agentDir, "models-store.json")),
   });
 }
 
@@ -86,13 +64,13 @@ export interface ResolvedRole {
 }
 export type Models = Record<Role, ResolvedRole>;
 
-export async function resolveModels(pi: Pi, runtime: CodingAgent.ModelRuntime, profile: Profile, check: boolean): Promise<Models> {
+export async function resolveModels(pi: Pi, runtime: CodingAgent.ModelRuntime, profile: Profile): Promise<Models> {
   const models = {} as Models;
   const extensions = new Map<string, NonNullable<ResolvedRole["extension"]>>();
   for (const role of ["author", "reviewer"] as const) {
     const config = profile.roles[role];
     const { provider } = config;
-    const signal = AbortSignal.timeout(check ? 20_000 : profile.limits.model_call_seconds * 1000);
+    const signal = AbortSignal.timeout(profile.limits.model_call_seconds * 1000);
     async function refresh() {
       const result = await runtime.refresh({ providers: [provider], allowNetwork: false, signal });
       if (result.aborted || result.errors.has(provider)) throw new RunnerError(2, `Cannot refresh ${role} model catalog`);
@@ -115,7 +93,6 @@ export async function resolveModels(pi: Pi, runtime: CodingAgent.ModelRuntime, p
       model = runtime.getModel(provider, config.model);
     }
     if (!model) throw new RunnerError(2, `Cannot resolve roles.${role}.model in the pi catalog or PI_EXTENSION`);
-    if (check && !await runtime.checkAuth(provider, { signal })) throw new RunnerError(2, `No configured credentials for ${role}`);
     const extension = extensions.get(provider) ?? null;
     models[role] = { config, model, model_source: extension ? "extension" : "catalog", extension };
   }

@@ -1,5 +1,4 @@
 """Worker-owned lifetime, pipes and failure mapping for the pi agent process."""
-import json
 import os
 import signal
 import subprocess
@@ -11,7 +10,7 @@ from pathlib import Path
 
 import anyio
 
-from a_share_research.model_profile import ActiveProfile, ModelProfile, PROFILE_PATH, load_active
+from a_share_research.model_profile import ModelProfile, PROFILE_PATH
 from a_share_research.research_mcp import ResearchSession, serve_stdio
 
 MAIN = Path(__file__).resolve().parents[1] / "agent-runner" / "main.ts"
@@ -131,23 +130,3 @@ def run_capital(session) -> None:
     active = session.active_profile
     _serve_process(["capital", "--task-id", str(session.task_id)], session, session.deadline,
                    profile=active.profile, profile_bytes=active.raw)
-
-
-def preflight(active: ActiveProfile | None = None) -> dict:
-    """Check both configured roles offline before opening the research queue."""
-    if active is None:
-        try:
-            active = load_active()
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(f"Pi 启动预检失败：模型配置无效（{exc}）") from exc
-    try:
-        with _profile_file(active.raw) as profile_path:
-            proc = subprocess.run(_command("--check", profile_path=profile_path), env=_env(active.profile),
-                                  stdout=subprocess.PIPE, timeout=60)
-        result = json.loads(proc.stdout)
-    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-        raise RuntimeError("Pi 启动预检未完成，请检查 Node、pi 安装与模型配置档。") from exc
-    if not isinstance(result, dict) or proc.returncode or result.get("ready") is not True:
-        reason = result.get("error") if isinstance(result, dict) else None
-        raise RuntimeError(f"Pi 启动预检失败：{reason or '运行时未就绪'}")
-    return result | {"profile_sha256": active.sha256}

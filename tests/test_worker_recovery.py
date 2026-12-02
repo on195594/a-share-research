@@ -7,12 +7,11 @@ import json
 import sqlite3
 import sys
 from threading import Barrier
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from a_share_research import api_keys, capital_decide, capital_scoring, db, model_profile, price, research, scans, screening, service, worker
+from a_share_research import api_keys, capital_scoring, db, model_profile, price, research, scans, screening, service, worker
 from support.continuation import RECORDS
 from support.market_replay import DATA, PRICE_DATA
 from support.reports import MATERIAL
@@ -216,10 +215,9 @@ def test_unknown_lane_is_rejected(conn):
         worker.run_once(conn, "other")
 
 
-def test_offline_preflight_still_checks_research_keys_before_recovery(conn, monkeypatch):
+def test_worker_checks_research_keys_before_recovery(conn, monkeypatch):
     run, _ = interrupted(conn)
     conn.execute("INSERT INTO api_keys(name,created_at,role) VALUES ('legacy',?,'research')", (db.now(),))
-    monkeypatch.setattr(worker.runner_process, "preflight", Mock(side_effect=RuntimeError("Pi 未就绪")))
     monkeypatch.setattr(worker, "run_once", Mock(side_effect=AssertionError("凭据检查必须先于任务执行")))
     with pytest.raises(RuntimeError, match="未撤销的 research 凭据"):
         worker.main([])
@@ -253,8 +251,7 @@ def test_submit_price_requires_request_id(conn, request_id):
     assert exc.value.status == 400 and conn.total_changes == before
 
 
-def test_fast_offline_scores_and_completes_price(conn, monkeypatch):
-    capital_task(conn, "queued")
+def test_fast_lane_scores_and_completes_price(conn, monkeypatch):
     run = db.create_run(conn, "600900.SH", "price", kind="price", name="长江电力")
     started = "2026-10-20T16:00:00+08:00"
     db.update_run(conn, run, started_at=started)
@@ -264,142 +261,22 @@ def test_fast_offline_scores_and_completes_price(conn, monkeypatch):
     scoring = Mock(wraps=capital_scoring.tick)
     monkeypatch.setattr(capital_scoring, "tick", scoring)
 
-    assert worker.run_once(conn, "fast", run_models=False)
+    assert worker.run_once(conn, "fast")
     scoring.assert_called_once_with(conn, force=False)
     saved = row(conn, run)
     assert (saved["status"], saved["started_at"]) == ("done", started)
-    assert conn.execute("SELECT status FROM capital_decision_tasks").fetchone()[0] == "queued"
     assert json.loads(conn.execute("SELECT body FROM prices WHERE run_id=?", (run,)).fetchone()[0])["levels"] == levels
 
 
-def test_slow_offline_processes_scan_then_batch(conn, monkeypatch):
-    pending = db.create_run(conn, MATERIAL.code, "research")
+def test_slow_lane_processes_scan_then_batch(conn, monkeypatch):
     scan = scans.submit(conn)
-    batch = service.create_batch(conn, "offline-batch")
+    batch = service.create_batch(conn, "scan-then-batch")
     monkeypatch.setattr(scans, "MarketSources", CapturedSources)
     capture = json.loads((DATA / "batch-candidate-matrix.json").read_text())
     monkeypatch.setattr(screening, "screen", lambda *, rule: {"q20": capture["rows"], "q5": capture["q5"], "s10": []})
 
-    assert worker.run_once(conn, "slow", run_models=False)
+    assert worker.run_once(conn, "slow")
     assert conn.execute("SELECT status FROM scans WHERE id=?", (scan,)).fetchone()[0] == "done"
     assert conn.execute("SELECT status FROM batches WHERE id=?", (batch,)).fetchone()[0] == "queued"
-    assert worker.run_once(conn, "slow", run_models=False)
+    assert worker.run_once(conn, "slow")
     assert conn.execute("SELECT status FROM batches WHERE id=?", (batch,)).fetchone()[0] == "frozen"
-    assert row(conn, pending)["status"] == "queued"
-
-
-@pytest.mark.parametrize("lane", worker.LANES)
-def test_offline_worker_recovers_its_lane_and_reprobes_until_models_run(conn, lane, tmp_path, monkeypatch):
-    pending = db.create_run(conn, MATERIAL.code, "pending")
-    capital_task(conn, "queued")
-    interrupted = db.create_run(conn, MATERIAL.code, "interrupted", kind=worker.LANE_KINDS[lane], status="running")
-    db.update_run(conn, interrupted, error=worker.AUTO_RESUME_ERROR)
-    now = 0
-    probes = []
-    offline_probe = worker.runner_process.preflight
-    monkeypatch.setenv("PI_RUNTIME", str(tmp_path / "absent-pi"))
-    monkeypatch.setenv("PI_AGENT_DIR", str(tmp_path))
-
-    def probe(active=None):
-        probes.append(now)
-        if now < 600:
-            return offline_probe(active)
-        role = {"provider": "test", "model": "test", "reasoning": "low"}
-        return role | {"pi_version": "test", "node_version": "test", "model_source": "test", "review": role}
-
-    def idle(seconds):
-        nonlocal now
-        assert seconds == 2 and now < 600
-        assert row(conn, interrupted)["status"] == "failed"
-        assert row(conn, pending)["status"] == "queued"
-        assert conn.execute("SELECT status FROM capital_decision_tasks").fetchone()[0] == "queued"
-        # Visit one second before each deadline, then the deadline itself.
-        now += 299 if now % 300 == 0 else 1
-
-    def stop_at_model_work(*args):
-        raise PowerLoss
-
-    monkeypatch.setattr(worker.runner_process, "preflight", probe)
-    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now, sleep=idle))
-    backfill = Mock(return_value=False)
-    monkeypatch.setattr(worker.consensus_backfill, "tick", backfill)
-    monkeypatch.setattr(research, "gather", stop_at_model_work)
-    monkeypatch.setattr(capital_decide.capital_material, "prepare", stop_at_model_work)
-    with pytest.raises(PowerLoss):
-        worker.main([] if lane == "slow" else ["--lane", "fast"])
-
-    assert probes == [0, 300, 600]
-    assert backfill.called == (lane == "slow")
-    assert row(conn, pending)["status"] == ("running" if lane == "slow" else "queued")
-    decision = conn.execute("SELECT status FROM capital_decision_tasks").fetchone()[0]
-    assert decision == ("running" if lane == "fast" else "queued")
-
-
-@pytest.mark.parametrize("lane", worker.LANES)
-def test_worker_hot_reloads_preflight_on_models_override_change(conn, lane, monkeypatch):
-    db.DATA.mkdir(parents=True, exist_ok=True)
-    override_file = db.DATA / "models.json"
-    now = 0
-    step = 0
-    probes = []
-    seen_capital_profile = []
-
-    def probe(active=None):
-        probes.append(now)
-        assert active is not None
-        author = active.profile.roles["author"].model_dump()
-        reviewer = active.profile.roles["reviewer"].model_dump()
-        return author | {"pi_version": "test", "node_version": "test", "model_source": "test",
-                         "review": reviewer, "profile_sha256": active.sha256}
-
-    def idle(seconds):
-        nonlocal now, step
-        assert seconds == 2
-        now += 2
-        step += 1
-        if step == 1:
-            # Corrupt models.json and enqueue work; real load_active() fails in _probe(), pausing models.
-            override_file.write_text("{}", encoding="utf-8")
-            if lane == "slow":
-                db.create_run(conn, MATERIAL.code, "hot-reload")
-            else:
-                capital_task(conn, "queued")
-        elif step == 2:
-            # Queued work must still be waiting while models.json is broken.
-            if lane == "slow":
-                assert conn.execute("SELECT status FROM runs WHERE request_id='hot-reload'").fetchone()[0] == "queued"
-            else:
-                assert conn.execute("SELECT status FROM capital_decision_tasks").fetchone()[0] == "queued"
-            new_author = worker.model_profile.PROFILE.roles["author"].model_dump() | {"reasoning": "high"}
-            override_file.write_text(json.dumps({"author": new_author}), encoding="utf-8")
-
-    def stop_research(_code):
-        raise PowerLoss
-
-    def stop_capital(connection, *, run_models=True, active_profile=None):
-        if not run_models:
-            return False
-        if conn.execute("SELECT 1 FROM capital_decision_tasks WHERE status='queued'").fetchone() is None:
-            return False
-        seen_capital_profile.append(active_profile)
-        raise PowerLoss
-
-    monkeypatch.setattr(worker.runner_process, "preflight", probe)
-    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now, sleep=idle))
-    monkeypatch.setattr(worker.consensus_backfill, "tick", Mock(return_value=False))
-    monkeypatch.setattr(research, "gather", stop_research)
-    if lane == "fast":
-        monkeypatch.setattr(worker.capital_decide, "tick", stop_capital)
-
-    with pytest.raises(PowerLoss):
-        worker.main([] if lane == "slow" else ["--lane", "fast"])
-
-    # Startup (t=0) + valid recovery after fix (t=4); t=2 failed inside real load_active() before preflight().
-    assert probes == [0, 4]
-    if lane == "slow":
-        run = conn.execute("SELECT status, identity FROM runs WHERE request_id='hot-reload'").fetchone()
-        assert run["status"] == "running"
-        assert json.loads(run["identity"])["author"]["reasoning"] == "high"
-    else:
-        assert len(seen_capital_profile) == 1
-        assert seen_capital_profile[0].profile.roles["author"].reasoning == "high"

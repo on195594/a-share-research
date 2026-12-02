@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import type { Readable, Writable } from "node:stream";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import { createRuntime, loadPi, resolveModels } from "./runtime.ts";
-import type { Pi, ResolvedRole } from "./runtime.ts";
+import type { Pi } from "./runtime.ts";
 import { readProfile, RunnerError } from "./profile.ts";
 import { runResearch } from "./research.ts";
 import { runComparisons } from "./batch.ts";
@@ -37,58 +37,40 @@ export async function withWorker(pi: Pi, input: Readable, output: Writable, work
   }
 }
 
-function roleInfo(role: ResolvedRole) {
-  const { provider, model, reasoning } = role.config;
-  return { provider, model, reasoning, model_source: role.model_source, extension: role.extension };
-}
-
 async function main() {
   const [mode, ...argv] = process.argv.slice(2);
   const { values } = parseArgs({ args: argv, options: {
     profile: { type: "string" }, "run-id": { type: "string" }, "task-id": { type: "string" }, replay: { type: "string" },
   } });
-  const check = mode === "--check";
   const positiveId = (value?: string) => /^\d+$/.test(value ?? "") && Number.isSafeInteger(Number(value)) && Number(value) > 0;
-  if (!values.profile || (!check && mode !== "run" && mode !== "capital")
+  if (!values.profile || (mode !== "run" && mode !== "capital")
       || (mode === "run" && !positiveId(values["run-id"]))
       || (mode === "capital" && !positiveId(values["task-id"]))
       || (values.replay !== undefined && (mode !== "run" || !positiveId(values.replay)))) {
-    throw new RunnerError(2, "Expected run --run-id N [--replay N], capital --task-id N or --check, with --profile PATH");
+    throw new RunnerError(2, "Expected run --run-id N [--replay N] or capital --task-id N, with --profile PATH");
   }
   const pi = await loadPi();
   const profile = await readProfile(values.profile, pi.schema);
-  async function work(client?: McpClient) {
-    const runtime = await createRuntime(pi, check);
-    let readiness;
+  await withWorker(pi, process.stdin, process.stdout, async client => {
+    const runtime = await createRuntime(pi);
     try {
-      const models = await resolveModels(pi, runtime, profile, check);
+      const models = await resolveModels(pi, runtime, profile);
       const stream = runtime.streamSimple.bind(runtime);
-      if (client) {
-        try {
-          if (mode === "run") {
-            await runResearch(client, pi, models, profile, stream, Number(values["run-id"]));
-          } else if (mode === "capital") {
-            await runComparisons(client, pi, models, profile, stream, Number(values["task-id"]));
-          }
-        } catch (error) {
-          if (error instanceof RunnerError) throw error;
-          console.error(error);
-          throw new RunnerError(1, mode === "run" ? "Research MCP protocol failed" : "Capital MCP protocol failed");
+      try {
+        if (mode === "run") {
+          await runResearch(client, pi, models, profile, stream, Number(values["run-id"]));
+        } else {
+          await runComparisons(client, pi, models, profile, stream, Number(values["task-id"]));
         }
-      } else if (check) {
-        readiness = { ready: true, pi_version: pi.version, node_version: process.version,
-          ...roleInfo(models.author), review: roleInfo(models.reviewer) };
+      } catch (error) {
+        if (error instanceof RunnerError) throw error;
+        console.error(error);
+        throw new RunnerError(1, mode === "run" ? "Research MCP protocol failed" : "Capital MCP protocol failed");
       }
     } finally {
       await runtime.settleCredentialWrites();
     }
-    if (readiness) process.stdout.write(JSON.stringify(readiness) + "\n");
-  }
-  if (!check) {
-    await withWorker(pi, process.stdin, process.stdout, work, profile.limits.run_seconds * 1000);
-  } else {
-    await work();
-  }
+  }, profile.limits.run_seconds * 1000);
 }
 
 if (import.meta.main) {
@@ -97,7 +79,6 @@ if (import.meta.main) {
   } catch (error) {
     const safe = error instanceof RunnerError ? error : new RunnerError(2, "Check runner arguments, pi installation and configuration files");
     process.exitCode = safe.code;
-    if (process.argv[2] === "--check") process.stdout.write(JSON.stringify({ ready: false, error: safe.message }) + "\n");
-    else console.error(safe.message);
+    console.error(safe.message);
   }
 }

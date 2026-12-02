@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -14,7 +13,7 @@ import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
 import { runComparisons } from "../batch.ts";
 import { withWorker } from "../main.ts";
-import { readProfile, sha256 } from "../profile.ts";
+import { readProfile } from "../profile.ts";
 import type { Profile } from "../profile.ts";
 import { runResearch } from "../research.ts";
 import { createRuntime, loadPi, resolveModels } from "../runtime.ts";
@@ -37,8 +36,8 @@ await writeFile(profilePath, JSON.stringify({
   limits, rationale: Object.fromEntries(Object.keys(limits).map(key => [key, "test limit"])),
 }));
 const profile = await readProfile(profilePath, pi.schema);
-const runtime = await createRuntime({ ...pi, agentDir: dir }, true);
-const models = await resolveModels(pi, runtime, profile, false);
+const runtime = await createRuntime({ ...pi, agentDir: dir });
+const models = await resolveModels(pi, runtime, profile);
 after(() => runtime.settleCredentialWrites());
 const usage = { input: 7, output: 3, totalTokens: 10, cacheRead: 0, cacheWrite: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -522,37 +521,5 @@ test("PI_RUNTIME accepts a release root and loads all sibling packages", async (
   assert.equal(loaded.base, join(modules, "@earendil-works/pi-coding-agent"));
   for (const name of ["codingAgent", "core", "ai", "mcp", "schema"] as const) {
     assert.equal(loaded[name], pi[name]);
-  }
-});
-
-test("offline CLI preflights both roles without writing the auth or model store", async () => {
-  const extension = join(dir, "provider.mjs");
-  await writeFile(extension, `export default pi => pi.registerProvider("fixture", {
-    api: "openai-completions", baseUrl: "https://fixture.invalid", apiKey: "OFFLINE_KEY",
-    models: [{ id: "offline-review", name: "Offline review", reasoning: false, input: ["text"],
-      contextWindow: 4096, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
-  });`);
-  const checkProfile = join(dir, "check-profile.json");
-  const checkConfig = JSON.parse(await readFile(profilePath, "utf8"));
-  checkConfig.roles.reviewer = { ...config, provider: "fixture", model: "offline-review" };
-  await writeFile(checkProfile, JSON.stringify(checkConfig));
-  const stdout = await open(join(dir, "check.stdout"), "w");
-  const stderr = await open(join(dir, "check.stderr"), "w");
-  try {
-    const check = spawnSync(process.execPath, ["agent-runner/main.ts", "--check", "--profile", checkProfile], {
-      stdio: ["ignore", stdout.fd, stderr.fd],
-      env: { PATH: process.env.PATH, PI_RUNTIME: pi.base, PI_AGENT_DIR: dir, PI_EXTENSION: extension,
-        OPENAI_API_KEY: "offline-test", OFFLINE_KEY: "offline-test" },
-    });
-    assert.ifError(check.error);
-    assert.equal(check.status, 0, await readFile(join(dir, "check.stderr"), "utf8"));
-    const result = JSON.parse(await readFile(join(dir, "check.stdout"), "utf8"));
-    assert.equal(result.ready, true);
-    assert.deepEqual([result.model, result.review.model], [models.author.model.id, "offline-review"]);
-    assert.equal(result.review.extension.sha256, sha256(await readFile(extension)));
-    assert.deepEqual(await readdir(dir), ["check-profile.json", "check.stderr", "check.stdout", "profile.json", "provider.mjs"]);
-  } finally {
-    await stdout.close();
-    await stderr.close();
   }
 });

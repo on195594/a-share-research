@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import platform
-import sys
 from functools import cache
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, get_args
@@ -90,16 +89,6 @@ def override_path() -> Path:
     return db.DATA / "models.json"
 
 
-def override_state(path: Path | None = None) -> tuple[str, bytes | str]:
-    target = override_path() if path is None else path
-    try:
-        return ("file", target.read_bytes())
-    except FileNotFoundError:
-        return ("absent", b"")
-    except OSError as exc:
-        return ("error", f"{type(exc).__name__}:{exc}")
-
-
 def load_profile(path: Path = PROFILE_PATH) -> tuple[ModelProfile, str]:
     raw = path.read_bytes()
     return ModelProfile.model_validate_json(raw), hashlib.sha256(raw).hexdigest()
@@ -173,34 +162,15 @@ def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | Non
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Inspect active model configuration or run offline pi preflight.")
-    parser.add_argument("--check", action="store_true", help="run offline pi preflight with the active or candidate configuration")
-    parser.add_argument("--file", type=Path, help="candidate models.json override file to inspect or preflight before activating")
+    parser = argparse.ArgumentParser(description="Inspect the model configuration.")
+    parser.add_argument("--file", type=Path, help="models.json override file to inspect")
     args = parser.parse_args(argv)
     if args.file is not None and not args.file.exists():
-        message = f"候选模型配置文件不存在：{args.file}"
-        if args.check:
-            print(json.dumps({"ready": False, "error": message}, ensure_ascii=False))
-        else:
-            print(message, file=sys.stderr)
-        sys.exit(1)
+        parser.exit(1, f"候选模型配置文件不存在：{args.file}\n")
     try:
         active = load_active(override=args.file)
     except (OSError, ValueError) as exc:
-        if args.check:
-            print(json.dumps({"ready": False, "error": f"模型配置无效：{exc}"}, ensure_ascii=False))
-        else:
-            print(f"模型配置无效：{exc}", file=sys.stderr)
-        sys.exit(1)
-    if args.check:
-        from a_share_research import runner_process
-        try:
-            result = runner_process.preflight(active)
-        except RuntimeError as exc:
-            print(json.dumps({"ready": False, "error": str(exc)}, ensure_ascii=False))
-            sys.exit(1)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return
+        parser.exit(1, f"模型配置无效：{exc}\n")
     target = args.file if args.file is not None else override_path()
     summary = {
         "source": str(target) if active.override_used else str(PROFILE_PATH),

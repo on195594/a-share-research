@@ -71,7 +71,7 @@ def test_policy_explains_risk_without_claiming_account_assessment(server):
     before=list(conn.iterdump())
     text=client.get(url+'/policy').text
     for phrase in ('账户风险：本页未评估', '不是仓位上限', '不自动卖出或调整止损',
-                   '来源登记时间不是持仓', '回撤观察目标', '未设置', '来源与版本'):
+                   '来源登记时间不是持仓', '来源与版本'):
         assert phrase in text
     assert text.index('我的规则摘要') < text.index('完整政策身份')
     assert list(conn.iterdump())==before
@@ -86,3 +86,40 @@ def test_optional_observation_target_and_cash_keep_their_distinct_meaning(server
     assert '回撤观察目标</dt><dd>4.0%' in text
     assert '账户外策略现金</dt><dd>0.0 CNY' in text
     assert '科创板（STAR）' in text and '避免重复计算' in text
+
+
+def _adjust_form(page):
+    import re
+    return {name: re.search(rf'name="{name}" value="([^"]*)"', page.text)[1] for name in ('csrf', 'expected_id', 'request_id')}
+
+
+def test_owner_adjusts_parameters_on_web_with_compare_and_swap(server):
+    conn,client,url,*_=server
+    activate(conn,drawdown_halt_amount=15000,slippage_bps=10,untradable_boards=['STAR'],
+             field_sources={'max_position_risk_pct':'policy_file','max_portfolio_risk_pct':'policy_file',
+                            'drawdown_halt_amount':'policy_file','slippage_bps':'policy_file','untradable_boards':'policy_file'})
+    client.post(url+'/auth/dev',headers={'Origin':url})
+    page=client.get(url+'/policy')
+    assert '高点回落停止新增风险' in page.text and '15000 元' in page.text and '每边 10 bp' in page.text
+    assert '回撤观察目标' not in page.text
+    form=_adjust_form(page)|dict(max_position_risk_pct='3',max_portfolio_risk_pct='8',drawdown_halt_amount='20000',
+                                   slippage_bps='10',off_account_strategy_cash='',untradable_boards=['STAR','BSE'])
+    response=client.post(url+'/policy/parameters',data=form,headers={'Origin':url},allow_redirects=False)
+    assert response.status_code==303
+    current=registry._read_state(conn)
+    parameters=current['manifest']['parameters']
+    assert current['activation']['activated_by']=='web:owner' and current['installed']
+    assert (parameters['max_position_risk_pct'],parameters['drawdown_halt_amount'],parameters['untradable_boards'])==(3,20000,['STAR','BSE'])
+    assert '单一持仓参考风险预算（%） 2.0→3' in current['activation']['reason']
+    assert '组合参考风险预算' not in current['activation']['reason']
+    # A resubmitted form is a no-op; a stale pointer is refused instead of overwriting a newer activation.
+    assert client.post(url+'/policy/parameters',data=form,headers={'Origin':url},allow_redirects=False).status_code==303
+    assert registry._current(conn)['id']==current['activation']['id']
+    stale=form|dict(max_position_risk_pct='4',request_id='another')
+    response=client.post(url+'/policy/parameters',data=stale,headers={'Origin':url})
+    assert response.status_code==409 and '生效指针已变化' in response.text
+    invalid=_adjust_form(client.get(url+'/policy'))|dict(max_position_risk_pct='',max_portfolio_risk_pct='8',
+                                                           drawdown_halt_amount='',slippage_bps='10')
+    response=client.post(url+'/policy/parameters',data=invalid,headers={'Origin':url})
+    assert response.status_code==422 and '须填写' in response.text
+    assert registry._current(conn)['id']==current['activation']['id']

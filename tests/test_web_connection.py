@@ -88,3 +88,26 @@ def test_factory_uses_its_database_and_origin_for_browser_oauth_and_mcp(web, tmp
             assert client.get("/login", headers={"Host": "127.0.0.1"}).status_code == 403
         assert isolated.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
     assert web.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+
+
+def test_owner_switches_and_resets_research_models_on_settings_page(server, tmp_path):
+    import json
+    import re
+
+    conn, client, url, *_ = server
+    client.post(url + "/auth/dev", headers={"Origin": url})
+    page = client.get(url + "/connections")
+    assert "研究模型" in page.text and "使用内置默认模型" in page.text
+    csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', page.text)[1]
+    form = {"csrf": csrf, "author_provider": "openai-codex", "author_model": "candidate-model", "author_reasoning": "high",
+            "author_max_tokens": "32000", "reviewer_provider": "openai-codex", "reviewer_model": "gpt-6.1-sol",
+            "reviewer_reasoning": "high", "reviewer_max_tokens": "48000"}
+    assert client.post(url + "/connections/models", data=form, headers={"Origin": url}, allow_redirects=False).status_code == 303
+    saved = json.loads((tmp_path / "models.json").read_text())
+    assert saved["author"] == {"provider": "openai-codex", "model": "candidate-model", "reasoning": "high", "max_tokens": 32000}
+    assert "已改用自定义模型" in client.get(url + "/connections").text
+    response = client.post(url + "/connections/models", data=form | {"author_reasoning": "turbo"}, headers={"Origin": url})
+    assert response.status_code == 400 and "模型配置无效" in response.text
+    assert json.loads((tmp_path / "models.json").read_text()) == saved
+    client.post(url + "/connections/models", data={"csrf": csrf, "action": "reset"}, headers={"Origin": url})
+    assert not (tmp_path / "models.json").exists()

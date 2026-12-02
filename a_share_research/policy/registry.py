@@ -137,6 +137,45 @@ def activate(conn, selected, *, expected_id, request_id, reason, activated_by='l
         return _current(conn)
 
 
+ADJUSTABLE = {
+    'max_position_risk_pct': '单一持仓参考风险预算（%）', 'max_portfolio_risk_pct': '组合参考风险预算（%）',
+    'drawdown_halt_amount': '高点回落停止新增风险（元）', 'slippage_bps': '滑点（bp/边）',
+    'untradable_boards': '不可交易板块', 'off_account_strategy_cash': '账户外策略现金（元）',
+}
+
+
+def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:owner'):
+    """Register the active parameters with owner edits applied and activate them; None in changes drops a field."""
+    unknown = changes.keys() - ADJUSTABLE.keys()
+    if unknown:
+        raise PolicyError(f'不可在此调整：{sorted(unknown)}', 422)
+    with db.transaction(conn, immediate=False):
+        activation, manifest = _active_policy(conn)
+    parameters = dict(manifest['parameters'])
+    sources = dict(parameters['field_sources'])
+    diff = []
+    for field, value in changes.items():
+        old = parameters.get(field)
+        if value == old or (field == 'untradable_boards' and value == [] and old is None):
+            continue
+        diff.append(f"{ADJUSTABLE[field]} {'未设' if old is None else old}→{'未设' if value is None else value}")
+        if value is None:
+            parameters.pop(field, None)
+            sources.pop(field, None)
+        else:
+            parameters[field] = value
+            sources[field] = 'policy_file'
+    if not diff:
+        return activation, []
+    parameters |= dict(field_sources=sources, confirmed_at=db.now(), confirmation_ref=f'{activated_by} {request_id}')
+    try:
+        target = register(conn, parameters)
+    except ValueError as exc:
+        raise PolicyError(f'参数无效：{exc}', 422) from None
+    reason = '所有者在 Web 调整：' + '；'.join(diff)
+    return activate(conn, target['identity'], expected_id=expected_id, request_id=request_id,
+                    reason=reason, activated_by=activated_by), diff
+
 def guide(conn, principal, name):
     """Load the exact saved guide of the active identity; never read a caller-supplied path."""
     state = _state(conn,principal)

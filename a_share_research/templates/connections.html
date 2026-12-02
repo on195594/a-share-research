@@ -2,6 +2,32 @@
 {% block title %}设置 · 个股研究{% endblock %}
 {% block main %}
 <h1>设置</h1>
+<section aria-labelledby="models-heading">
+  <h2 id="models-heading">研究模型</h2>
+  <p class="muted">{% if override %}已改用自定义模型{% else %}使用内置默认模型{% endif %}。保存后从下一个研究或资金决定任务起生效；模型名填错时任务会失败并写明原因，改回即可。</p>
+  {% if model_error %}<p class="notice caution" role="alert">{{ model_error }}</p>{% endif %}
+  <form method="post" action="/connections/models" class="search narrow">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% for role, label in [('author', '研究（成文与资金决定）'), ('reviewer', '复核')] %}
+    {% set current = roles[role] %}
+    <fieldset class="model-role">
+      <legend>{{ label }}{% if current != defaults[role] %} <span class="small muted">默认 {{ defaults[role].model }}</span>{% endif %}</legend>
+      <label for="{{ role }}-provider">提供方</label>
+      <div class="row"><input id="{{ role }}-provider" name="{{ role }}_provider" value="{{ current.provider }}" list="model-providers" dir="ltr" spellcheck="false" autocomplete="off" required></div>
+      <label for="{{ role }}-model">模型</label>
+      <div class="row"><input id="{{ role }}-model" name="{{ role }}_model" value="{{ current.model }}" list="{{ role }}-models" dir="ltr" spellcheck="false" autocomplete="off" required></div>
+      <datalist id="{{ role }}-models">{% for name in candidates[role] %}<option value="{{ name }}">{% endfor %}</datalist>
+      <label for="{{ role }}-reasoning">推理档位</label>
+      <div class="row"><select id="{{ role }}-reasoning" name="{{ role }}_reasoning">{% for level in reasoning_levels %}<option value="{{ level }}"{% if level == current.reasoning %} selected{% endif %}>{{ level }}</option>{% endfor %}</select></div>
+      <label for="{{ role }}-max-tokens">单次输出上限（tokens）</label>
+      <div class="row"><input id="{{ role }}-max-tokens" name="{{ role }}_max_tokens" value="{{ current.max_tokens }}" inputmode="numeric" pattern="[0-9]+" required></div>
+    </fieldset>
+    {% endfor %}
+    <datalist id="model-providers">{% for name in providers %}<option value="{{ name }}">{% endfor %}</datalist>
+    <div class="actions"><button class="btn" type="submit">保存模型</button>
+      {% if override %}<button class="link" type="submit" name="action" value="reset" formnovalidate>恢复默认</button>{% endif %}</div>
+  </form>
+</section>
 <section class="device-preferences" aria-labelledby="device-heading">
   <h2 id="device-heading">此设备</h2>
   {% if device_until %}<p>已记住此设备，至 {{ device_until }}（北京时间）；退出即取消。</p>

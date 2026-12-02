@@ -56,7 +56,7 @@
 
 `policy_current` 读激活编号、身份、参数与 `installed`；`policy_guide` 省略 `path` 列指南，按路径读对应版本；`policy_evaluation` 按 `evaluation_id` 查留存输入、结果与身份。
 
-登记与切换仅经本机 CLI 或发布工具（`DATA_DIR` 指向已迁移实例，激活主体 `local:deploy`，无须令牌；`risk_policy` 参数文件须属当前用户且无组/其他权限）：
+所有者在 Web 投资政策页调整风险预算、高点回落金额、滑点、不可交易板块与账户外策略现金：以当前参数为底登记新身份并按当前指针 CAS 启用（激活主体 `web:owner`，同一表单重复提交幂等）。其余登记与切换经本机 CLI 或发布工具（`DATA_DIR` 指向已迁移实例，激活主体 `local:deploy`，无须令牌；`risk_policy` 参数文件须属当前用户且无组/其他权限）：
 
 ```sh
 python -m a_share_research.policy.registry register --parameters /private/effective-parameters.json

@@ -265,8 +265,7 @@ def _causes(exc: BaseException | None):
         exc = exc.__cause__ or exc.__context__
 
 
-def execute(conn, run_id: int, *, replay_of: int | None = None,
-            active_profile: model_profile.ActiveProfile | None = None) -> None:
+def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
     run = conn.execute("SELECT code, company_key, request, started_at, identity FROM runs WHERE id = ?",
                        (run_id,)).fetchone()
     code, request = run["code"], json.loads(run["request"] or "{}")
@@ -276,13 +275,10 @@ def execute(conn, run_id: int, *, replay_of: int | None = None,
     material = None
 
     try:
-        if active_profile is None:
-            try:
-                active = model_profile.load_active()
-            except (OSError, ValueError) as exc:
-                raise runner_process.RunnerError("pipeline_error", f"模型配置无效：{exc}") from exc
-        else:
-            active = active_profile
+        try:
+            active = model_profile.load_active()
+        except (OSError, ValueError) as exc:
+            raise runner_process.RunnerError("pipeline_error", f"模型配置无效：{exc}") from exc
         prior_sha = prior_identity.get("profile_sha256")
         if prior_sha and prior_sha != active.sha256:
             raise runner_process.RunnerError("pipeline_error", "研究中断期间模型配置已变更，为避免混用模型请重新发起。")

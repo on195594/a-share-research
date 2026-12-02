@@ -92,9 +92,6 @@ def operations(tmp_path, monkeypatch):
                     state.running[name] = not (failure == 'slow_stopped' and name == 'worker')
                     state.hashes[name] = 'original'
                 return ''
-            if args[:3] == ('docker', 'exec', 'a-share-research-worker'):
-                if failure == 'preflight': raise subprocess.CalledProcessError(1, args)
-                return '{"ready":true}'
             raise AssertionError(f'unexpected command: {args}')
 
         backup = deploy.create_release_backup
@@ -230,14 +227,6 @@ def test_wrong_schema_or_worker_does_not_pass_release_gates(operations, failure)
     assert (UP not in state.events) == (failure == 'migration')
     assert json.loads((state.evidence / 'release-state.json').read_text())['status'] != 'succeeded'
     assert not (state.evidence / 'policy-gate.json').exists()
-
-
-def test_offline_preflight_failure_records_model_ready_false(operations):
-    state = operations(failure='preflight')
-    release(state)
-    assert json.loads((state.evidence / 'worker-preflight.json').read_text()) == {'ready': False, 'returncode': 1}
-    assert json.loads((state.evidence / 'release-state.json').read_text())['model_ready'] is False
-    assert all(state.running.values())
 
 
 def test_new_batch_in_shutdown_window_is_preserved(operations, monkeypatch):

@@ -14,9 +14,10 @@ import uuid
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Self
+from typing import Self, get_args
 from urllib.parse import urlencode, urlsplit
 
 import requests
@@ -584,9 +585,21 @@ def connections_page(request: Request, session: str, status: int = 200, **fields
     settings = _page_settings(request)
     device = active_device(request)
     device_until = datetime.fromtimestamp(device["expires_at"], db.SHANGHAI).strftime("%Y-%m-%d %H:%M") if device else ""
+    from a_share_research import model_profile
+    defaults = model_profile.PROFILE.roles
+    try:
+        active = model_profile.load_active()
+        roles, override = active.profile.roles, active.override_used
+    except (OSError, ValueError) as exc:
+        roles, override = defaults, True
+        fields.setdefault("model_error", f"当前 models.json 无效，研究任务会失败：{exc}")
+    candidates = {role: sorted({defaults[role].model, roles[role].model, *(m.model for m in defaults.values())})
+                  for role in defaults}
     return render(request, "connections.html", session, status, clients=oauth_store.clients(conn),
                   grants=oauth_store.mcp_grants(conn), resource=settings.base_url + "/mcp",
-                  device_until=device_until, **fields)
+                  device_until=device_until, roles=fields.pop("model_roles", None) or roles, defaults=defaults,
+                  override=override, candidates=candidates, providers=sorted({m.provider for m in (*defaults.values(), *roles.values())}),
+                  reasoning_levels=get_args(model_profile.Reasoning), **fields)
 
 
 @pages.get("/connections")
@@ -624,6 +637,33 @@ def register_client(request: Request, csrf: str = Form(""), name: str = Form("")
         if not any(client["name"] == name and set(client["redirect_uris"]) == set(uris) for client in oauth_store.clients(conn)):
             oauth_store.register_client(conn, secrets.token_urlsafe(18), name, uris)
     return RedirectResponse("/connections", status_code=303)
+
+
+@pages.post("/connections/models")
+async def save_models(request: Request):
+    from a_share_research import model_profile
+    form = await request.form()
+    session = current_session(request)
+    if error := owner_form_error(request, session, str(form.get("csrf", ""))):
+        return error
+    path = model_profile.override_path()
+    if form.get("action") != "reset":
+        submitted = {role: {key: str(form.get(f"{role}_{key}", "")).strip() for key in ("provider", "model", "reasoning", "max_tokens")}
+                     for role in ("author", "reviewer")}
+        try:
+            roles = {role: model_profile.Model(**values | {"max_tokens": int(values["max_tokens"] or 0)})
+                     for role, values in submitted.items()}
+        except ValueError as exc:
+            return connections_page(request, session, 400, model_error=f"模型配置无效：{exc}")
+        if roles != model_profile.PROFILE.roles:
+            # Workers read the file at each task start; replace atomically so none sees a partial write.
+            temporary = path.with_name(f".models.{secrets.token_hex(4)}.json")
+            temporary.write_text(json.dumps({role: model.model_dump() for role, model in roles.items()},
+                                            ensure_ascii=False, indent=2) + "\n")
+            os.replace(temporary, path)
+            return RedirectResponse("/connections#models-heading", status_code=303)
+    path.unlink(missing_ok=True)
+    return RedirectResponse("/connections#models-heading", status_code=303)
 
 
 @pages.post("/connections/clients/revoke")
@@ -760,12 +800,8 @@ async def account_nav(request: Request, start: str = "", end: str = ""):
     return render(request, "nav.html", session, scores=scores, **context)
 
 
-@pages.get("/policy")
-def policy_page(request: Request):
+def _policy_page(request: Request, session: str, status: int = 200, **extra):
     conn = _page_conn(request)
-    if not (session := current_session(request)):
-        return login_required()
-    # This read uses the existing owner session. No API credential or policy runtime is created.
     from a_share_research.policy.presentation import owner_view
     try:
         view=owner_view(conn)
@@ -773,8 +809,55 @@ def policy_page(request: Request):
         logging.getLogger(__name__).exception('Policy page storage read failed')
         return message(request,session,"暂时无法读取政策","政策记录暂时无法读取，请稍后重试。",503)
     parameters=(view['manifest'] or {}).get('parameters',{})
-    return render(request,"policy.html",session,policy=view,parameters=parameters,
-                  parameters_json=json.dumps(parameters,ensure_ascii=False,indent=2))
+    return render(request,"policy.html",session,status,policy=view,parameters=parameters,
+                  parameters_json=json.dumps(parameters,ensure_ascii=False,indent=2),
+                  adjust_request_id=uuid.uuid4().hex,**extra)
+
+
+@pages.get("/policy")
+def policy_page(request: Request):
+    if not (session := current_session(request)):
+        return login_required()
+    return _policy_page(request, session)
+
+
+def _form_number(text: str, label: str):
+    text = text.strip().replace(",", "")
+    if not text:
+        return None
+    try:
+        value = Decimal(text)
+    except ArithmeticError:
+        raise ValueError(f"{label}须为数字") from None
+    if not value.is_finite():
+        raise ValueError(f"{label}须为数字")
+    return int(value) if value == value.to_integral_value() else float(value)
+
+
+@pages.post("/policy/parameters")
+async def adjust_policy(request: Request):
+    from a_share_research.policy import registry
+    form = await request.form()
+    session = current_session(request)
+    if error := owner_form_error(request, session, str(form.get("csrf", ""))):
+        return error
+    try:
+        changes = {field: _form_number(str(form.get(field, "")), label) for field, label in registry.ADJUSTABLE.items()
+                   if field != "untradable_boards"}
+        for field in ("max_position_risk_pct", "max_portfolio_risk_pct"):
+            if changes[field] is None:
+                raise ValueError(f"{registry.ADJUSTABLE[field]}须填写")
+        if (changes["drawdown_halt_amount"] is None) != (changes["slippage_bps"] is None):
+            raise ValueError("高点回落金额与滑点须同时填写或同时留空")
+        changes["untradable_boards"] = [b for b in ("STAR", "BSE") if b in form.getlist("untradable_boards")]
+        expected_id = int(str(form.get("expected_id", "")))
+        request_id = str(form.get("request_id", ""))
+        conn = _page_conn(request)
+        registry.adjust(conn, changes, expected_id=expected_id, request_id=request_id)
+    except ValueError as exc:
+        status = exc.status if isinstance(exc, registry.PolicyError) else 422
+        return _policy_page(request, session, status, adjust_error=str(exc))
+    return RedirectResponse("/policy#policy-parameters", status_code=303)
 
 
 @pages.get("/research-library")

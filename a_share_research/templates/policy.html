@@ -7,7 +7,8 @@
 <section aria-labelledby="policy-status" class="policy-section">
   <h2 id="policy-status">{{ policy.title }}</h2>
   <p{% if policy.status not in ['active', 'inactive'] %} class="notice caution"{% endif %}>{{ policy.message }}</p>
-  <p class="notice">账户风险：本页未评估。政策已启用不代表当前持仓风险达标；本页只读，不执行交易。</p>
+  {% if policy.activation and policy.activation.reason %}<p class="small muted">最近启用 {{ policy.activation.activated_at|replace('T', ' ') }} · {{ policy.activation.reason }}</p>{% endif %}
+  <p class="notice">账户风险：本页未评估。政策已启用不代表当前持仓风险达标；本页不执行交易。</p>
   {% if policy.manifest %}
   <dl class="policy-facts">
     <div><dt>适用账户范围</dt><dd>{{ parameters.get('account_scope') or '未记录' }}</dd></div>
@@ -32,10 +33,34 @@
     <p>跳空、成交价格及数据缺失等会使实际损失不同。这是参考测算，不是收益或回撤保证。</p>
   </details>
   <dl class="policy-facts">
-    <div><dt>回撤观察目标</dt><dd>{% if parameters.get('drawdown_observation_target_pct') is not none %}{{ parameters.drawdown_observation_target_pct }}%{% else %}未设置{% endif %}<p class="small muted">与上述止损参考风险预算分开，不是实际回撤上限承诺。</p></dd></div>
+    {% if 'drawdown_halt_amount' in parameters %}<div><dt>高点回落停止新增风险</dt><dd>{{ parameters.drawdown_halt_amount }} 元<p class="small muted">组合自高点回落达到此金额时，资金决定不再建议新增风险；不自动卖出。</p></dd></div>
+    <div><dt>滑点</dt><dd>每边 {{ parameters.slippage_bps }} bp<p class="small muted">资金决定与模拟记分按此估算成交价。</p></dd></div>{% endif %}
+    {% if parameters.get('drawdown_observation_target_pct') is not none %}<div><dt>回撤观察目标</dt><dd>{{ parameters.drawdown_observation_target_pct }}%<p class="small muted">与上述止损参考风险预算分开，不是实际回撤上限承诺。</p></dd></div>{% endif %}
     {% if 'untradable_boards' in parameters %}<div><dt>不可交易板块</dt><dd>{% for board in parameters.untradable_boards %}{{ {'STAR':'科创板（STAR）','BSE':'北交所（BSE）'}.get(board, board) }}{{ '、' if not loop.last else '' }}{% else %}未设置{% endfor %}</dd></div>{% endif %}
     {% if 'off_account_strategy_cash' in parameters %}<div><dt>账户外策略现金</dt><dd>{{ parameters.off_account_strategy_cash }} {{ parameters.get('currency') or '' }}<p class="small muted">存在有效账户资产依据时，按已确认参数加入组合资产分母；转回账户后需同步核对，避免重复计算。本页不确认该金额是否仍为最新。</p></dd></div>{% endif %}
   </dl>
+  <details class="block" id="policy-adjust"{% if adjust_error %} open{% endif %}>
+    <summary>调整参数</summary>
+    <form method="post" action="/policy/parameters" class="search narrow">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="expected_id" value="{{ policy.activation.id }}">
+      <input type="hidden" name="request_id" value="{{ adjust_request_id }}">
+      {% if adjust_error %}<p class="notice caution" role="alert">{{ adjust_error }}</p>{% endif %}
+      {% for field, label, unit in [('max_position_risk_pct', '单一持仓参考风险预算', '%'), ('max_portfolio_risk_pct', '组合参考风险预算', '%'),
+                                    ('drawdown_halt_amount', '高点回落停止新增风险', '元'), ('slippage_bps', '滑点（每边）', 'bp'),
+                                    ('off_account_strategy_cash', '账户外策略现金（可留空）', '元')] %}
+      <label for="adjust-{{ field }}">{{ label }}（{{ unit }}）</label>
+      <div class="row"><input id="adjust-{{ field }}" name="{{ field }}" value="{{ parameters.get(field) if parameters.get(field) is not none else '' }}" inputmode="decimal"></div>
+      {% endfor %}
+      <fieldset><legend>不可交易板块</legend>
+        {% for board, label in [('STAR', '科创板（STAR）'), ('BSE', '北交所（BSE）')] %}
+        <label class="check"><input type="checkbox" name="untradable_boards" value="{{ board }}"{% if board in (parameters.get('untradable_boards') or []) %} checked{% endif %}> {{ label }}</label>
+        {% endfor %}
+      </fieldset>
+      <p class="hint">保存即登记并启用新参数，从下一次监控与资金决定起生效；历史评估与建议不改写。</p>
+      <div class="actions"><button class="btn" type="submit">保存并启用</button></div>
+    </form>
+  </details>
 </section>
 {% endif %}
 

@@ -121,13 +121,10 @@ class CapitalSession:
             raise self.failure
 
 
-def tick(conn, *, run_models: bool = True,
-         active_profile: model_profile.ActiveProfile | None = None) -> bool:
-    task = None
-    if run_models:
-        task = conn.execute("""UPDATE capital_decision_tasks SET status='running' WHERE id=(
-            SELECT id FROM capital_decision_tasks WHERE status='queued' ORDER BY id LIMIT 1)
-            RETURNING id,request_id,created_by""").fetchone()
+def tick(conn) -> bool:
+    task = conn.execute("""UPDATE capital_decision_tasks SET status='running' WHERE id=(
+        SELECT id FROM capital_decision_tasks WHERE status='queued' ORDER BY id LIMIT 1)
+        RETURNING id,request_id,created_by""").fetchone()
     if task is None:
         try:
             capital_scoring.tick(conn, force=False)
@@ -140,7 +137,7 @@ def tick(conn, *, run_models: bool = True,
         resolved_close_day = material['close_day']
         if task['request_id'] != service.capital_request_id(snapshot.account_scope, resolved_close_day):
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
-        session = CapitalSession(conn, task, snapshot, parameters, material, active_profile=active_profile)
+        session = CapitalSession(conn, task, snapshot, parameters, material)
         runner_process.run_capital(session)
         if not session.finished:
             raise ValueError(session.problem)

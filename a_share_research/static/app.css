@@ -263,6 +263,8 @@ form.inline { display: inline; margin: 0; }
 .search select { text-overflow: ellipsis; }
 .search input::placeholder, .search textarea::placeholder { color: var(--placeholder); }
 .search input:focus, .search textarea:focus, .search select:focus { border-color: var(--accent); }
+.search fieldset { min-width: 0; margin: 0 0 16px; padding: 0; border: 0; }
+.search legend { padding: 0; margin-bottom: 8px; font-weight: 700; color: var(--ink); }
 .search .check { display: flex; align-items: center; gap: 10px; min-height: 44px; }
 .search .check input {
   flex: none;

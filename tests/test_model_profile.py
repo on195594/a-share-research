@@ -85,11 +85,14 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     override.write_text(json.dumps({"author": new_author}), encoding="utf-8")
     active = model_profile.load_active()
 
-    # Worker passes preflighted snapshot; corrupting disk models.json afterwards must not affect this run.
-    override.write_text("{broken json", encoding="utf-8")
     run_id = db.create_run(conn, MATERIAL.code)
     draft = report()
-    monkeypatch.setattr(research, "gather", lambda code: research.Material.from_snapshot(deepcopy(MATERIAL.snapshot())))
+
+    def gather(code):
+        override.write_text("{broken json", encoding="utf-8")
+        return research.Material.from_snapshot(deepcopy(MATERIAL.snapshot()))
+
+    monkeypatch.setattr(research, "gather", gather)
 
     def reviewed(session, *, replay_of):
         assert session.profile_sha256 == active.sha256
@@ -99,7 +102,7 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
         session.reviewed_binding = (research.digest(draft), session.material.snapshot()["sha256"])
 
     monkeypatch.setattr(research.runner_process, "run_research", reviewed)
-    research.execute(conn, run_id, active_profile=active)
+    research.execute(conn, run_id)
     frozen = json.loads(conn.execute("SELECT identity FROM runs WHERE id=?", (run_id,)).fetchone()[0])
     body = json.loads(conn.execute("SELECT body FROM reports WHERE run_id=?", (run_id,)).fetchone()[0])
     assert frozen["profile_sha256"] == active.sha256
@@ -107,14 +110,12 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     assert body["judgment"]["profile_sha256"] == active.sha256
     assert body["judgment"]["author"]["reasoning"] == "high"
 
-    # CapitalSession also freezes the passed preflighted snapshot even when disk file is broken.
     cap = capital_decide.CapitalSession(
         conn, {"id": 1, "request_id": "cap-1", "created_by": 1}, {}, {}, {"candidates": [], "active_research": []},
         active_profile=active,
     )
     assert cap.active_profile == active
 
-    # Direct CLI call (without preflighted snapshot) on broken models.json fails as pipeline_error, not source_input.
     broken_run = db.create_run(conn, MATERIAL.code)
     research.execute(conn, broken_run)
     row = conn.execute("SELECT status, error, identity FROM runs WHERE id=?", (broken_run,)).fetchone()
@@ -141,12 +142,6 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
 
 
 def test_cli_inspect_and_candidate_file_validation(tmp_path, capsys):
-    # Missing --file must fail closed instead of falling back to default.
-    with pytest.raises(SystemExit) as exc:
-        model_profile.main(["--check", "--file", str(tmp_path / "missing.json")])
-    assert exc.value.code == 1
-    assert json.loads(capsys.readouterr().out)["ready"] is False
-
     # Equivalent candidate reports override_active=False and default source.
     eq_file = tmp_path / "eq.json"
     eq_file.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump()}), encoding="utf-8")

@@ -26,22 +26,7 @@ uv run --env-file .env python -m a_share_research.worker --lane fast
 uv run --env-file .env python -m a_share_research.research 600519 --question '最新财报改变了什么？'
 ```
 
-内置[模型配置档](a_share_research/model_profile.json)随代码发布（定义 `roles`、`role_for`、`limits` 与 `rationale`）。运行期可用 `DATA_DIR/models.json` 热覆写 `author` 和/或 `reviewer`（删除恢复默认），两槽在下一条任务生效（在途任务沿用启动冻结配置；写法有误或缺凭据时模型任务留队、非模型任务照常执行并每 5 分钟复探）。建议先写临时文件离线预检再 `mv` 原子替换：
-
-```json
-{
-  "author": {"provider": "openai-codex", "model": "gpt-6.2-sol", "reasoning": "high", "max_tokens": 48000}
-}
-```
-
-```bash
-uv run --env-file .env python -m a_share_research.model_profile
-uv run --env-file .env python -m a_share_research.model_profile --check --file /tmp/models.next.json
-mv /tmp/models.next.json "$DATA_DIR/models.json"
-# 线上容器内预检候选文件（放在挂载的 /data 目录下）或复核已生效配置：
-docker exec a-share-research-worker python -m a_share_research.model_profile --check --file /data/models.next.json
-mv /home/lin/a-share-research-data/models.next.json /home/lin/a-share-research-data/models.json
-```
+在 Web「设置」页切换模型后，页面会将配置写入 `DATA_DIR/models.json`，从下一个任务起生效，删除该文件即可恢复[内置默认配置](a_share_research/model_profile.json)。
 
 初筛历史行情与财报复用 `DATA_DIR/tushare_cache.db`；设 `TUSHARE_CACHE=0` 旁路该库直接重查上游（不刷新已有条目）。
 
@@ -57,7 +42,7 @@ uv run --env-file .env python -m a_share_research.login_token \
 
 ## Web 与 MCP 接入
 
-在 Web `/connections` 复制 MCP 地址、登记 OAuth 回调、管理授权并下载 `a-share` Skill；支持 OAuth 的网页客户端连接 `https://stock.keyi.win/mcp` 登录授权。生效政策身份、参数与范围在 `/policy` 查看，登记与切换见[本地政策命令](a_share_research/tools/README.md#政策登记与切换)。
+在 Web `/connections` 复制 MCP 地址、登记 OAuth 回调、管理授权并下载 `a-share` Skill；支持 OAuth 的网页客户端连接 `https://stock.keyi.win/mcp` 登录授权。生效政策身份、参数与范围在 `/policy` 查看，所有者可在同页调整风险参数并即时启用；登记与切换见[本地政策命令](a_share_research/tools/README.md#政策登记与切换)。
 
 从 `/portfolio/overview` 进入账户操作：先在 `/account/evidence` 上传原图或交割单（≤20 MiB），再到 `/account/ledger/new` 提交成交与期末快照并核对回执（结果未知先查最近回执再用原号与原内容恢复）；`/account/nav` 逐日显示单位净值及相对中证 800 全收益的超额。
 
@@ -148,7 +133,7 @@ uv run python -m a_share_research.deploy "$release_code" \
 1. **预检与冻结保护**：检查空闲、冻结政策计划并用目标镜像与 `.env` 预检 Web 配置。生产到目标提交改动 `deploy.ENTRY_PATHS` 或配置时拦截仅待入场冻结批次（取不到生产提交同拦）；`step='entry'` 与其他在途任务一律拦截。结果写入 `release-state.json` 的 `frozen_batches_held` 与 `allow_frozen_entry`。
 2. **停服与备份**：停下现有服务复查空闲后备份 SQLite 与原始证据，为旧镜像打 `rollback-<code>` 标签（任一步失败则重启原容器）。
 3. **迁移与启服**：目标镜像执行 `python -m a_share_research.db migrate` 后启动三容器，保留已撤销网页主体停用状态。
-4. **验收与轮替**：核对 8620/8621 `/ready`（`web-ready.json`）、两槽运行状态、慢槽离线模型预检（`worker-preflight.json`，失败则降级复探）与政策门禁（`release-state.json`），全部就绪后轮替保留最近三份发布备份及当前加两级回退镜像（`manifest.json`）。
+4. **验收与轮替**：核对 8620/8621 `/ready`（`web-ready.json`）、两槽运行状态与政策门禁（`release-state.json`），全部就绪后轮替保留最近三份发布备份及当前加两级回退镜像（`manifest.json`）。
 
 政策身份变化时工具按常设授权以 `local:deploy` 沿用原参数与前驱激活编号生成激活意图（也可用 `--approval <0600 JSON>` 指定 `identity`、`expected_id`、`request_id`、`reason`；激活回执丢失按原号重提；纯研究实例传 `--policy-not-applicable`）。只读预览政策差异与计划：
 

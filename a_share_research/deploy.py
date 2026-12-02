@@ -430,21 +430,12 @@ def wait_ready(port: int) -> dict:
         time.sleep(.5)
 
 
-def check_ready(images, save) -> bool:
+def check_ready(images, save) -> None:
     save('web-ready.json', {str(port): wait_ready(port) for port in (8620, 8621)})
     for service in COMPOSE_SERVICES:
         actual = describe(service)
         if not actual['running'] or actual['image'] != images['web']:
             raise RuntimeError(f'{service} 未运行或实际镜像不匹配')
-    try:
-        result = run('docker', 'exec', 'a-share-research-worker', 'python', '-c',
-                     'import json; from a_share_research.runner_process import preflight; print(json.dumps(preflight()))')
-        preflight = json.loads(result)
-    except subprocess.CalledProcessError as exc:
-        log.warning('慢槽模型预检失败（退出码 %s）；worker 将定期复查', exc.returncode)
-        preflight = dict(ready=False, returncode=exc.returncode)
-    save('worker-preflight.json', preflight)
-    return bool(preflight.get('ready'))
 
 
 def compose(*args):
@@ -495,10 +486,9 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
             return
 
         def verify_release():
-            model_ready = check_ready(images, save)
+            check_ready(images, save)
             current = policy_gate(frozen, save=save)
-            save('release-state.json', state | dict(status='succeeded', model_ready=model_ready,
-                                                    actual_policy=policy_summary(current)))
+            save('release-state.json', state | dict(status='succeeded', actual_policy=policy_summary(current)))
 
         if (not offline and not config_changed and not frozen.get('intent')
                 and all(before[s]['image'] == images[s] for s in COMPOSE_SERVICES)):
