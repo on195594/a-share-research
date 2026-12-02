@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from a_share_research.policy.v0 import commands_holdings, db, domain, holdings_check_input, risk_gates
+from a_share_research.policy.v0 import commands_holdings, db, holdings_check_input, risk_gates
 from policy_v0.helpers import seed_position
 
 CST = timezone(timedelta(hours=8))

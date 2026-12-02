@@ -1,6 +1,5 @@
 """Holdings, dividends and monitor inputs for v0 replays."""
 
-import json
 import sqlite3
 from pathlib import Path
 

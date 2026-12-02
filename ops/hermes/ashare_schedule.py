@@ -216,13 +216,6 @@ def deliver(job, slot, *, stdout, deadline=None):
         stdout.write(failure_line(error))
 
 
-def policy_main(job):
-    if len(sys.argv) != 1:
-        sys.stderr.write(f'usage: {Path(sys.argv[0]).name}\n')
-        return 2
-    return scheduled_main(job)
-
-
 def scheduled_main(job):
     try:
         with task_lock(lock_path(job)) as acquired:

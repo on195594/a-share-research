@@ -34,8 +34,6 @@ def verified_current(conn: sqlite3.Connection, directory: Path, *, verify_eviden
     """
     source, policy_gaps = monitor._source(conn, directory, verify_evidence=verify_evidence,
                                           require_v0_projection=False, gap_code=gap_code)
-    if source['mode'] != 'ledger':
-        raise registry.PolicyError('当前账户来源不是影子账本，不能按账本生成监控视图', 409)
     row = conn.execute('SELECT projection FROM account_books WHERE account_id=?',
                        (source['watermark']['account_id'],)).fetchone()
     codes = [code for code, shares in json.loads(row[0])['positions'].items() if shares]

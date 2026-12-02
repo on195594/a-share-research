@@ -253,7 +253,7 @@ def test_invalid_stop_reason_raises_contract_error(reason, json_input) -> None:
 
 def test_loads_and_dumps_round_trip() -> None:
     payload = _snapshot()
-    text = monitor_contract.dumps_monitor_snapshot(payload)
+    text = json.dumps(monitor_contract.validate_monitor_snapshot(payload), ensure_ascii=False, allow_nan=False)
     assert monitor_contract.loads_monitor_snapshot(text) == payload
 
 

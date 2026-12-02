@@ -178,20 +178,13 @@ def latest(conn: sqlite3.Connection, account_scope: str) -> dict | None:
 
 
 def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
-         snapshot: Snapshot, proposal: dict, ruling: dict, candidate_codes: Collection[str],
-         parsed: Proposal | None = None) -> dict:
+         snapshot: Snapshot, proposal: dict, ruling: dict, candidate_codes: Collection[str]) -> dict:
     frozen = _SNAPSHOT.dump_python(snapshot, mode='json')
     content_hash = gate.digest(dict(snapshot=frozen, proposal=proposal, ruling=ruling))
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()
         if row is None:
-            if parsed is None:
-                parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn))
-            else:
-                active = set(active_research(conn))
-                for i, ask in enumerate(parsed.research):
-                    if ask.code in active:
-                        raise ProposalError(f'proposal.research[{i}].code 已有排队或运行中的盲深研')
+            parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn))
             if resolved(proposal, parsed) != proposal:
                 raise ValueError('proposal.holdings 中的 sell 须先按卖出腿解析为 exit 或 reduce 再入账')
             row = conn.execute("""INSERT INTO capital_recommendations

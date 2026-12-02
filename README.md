@@ -201,4 +201,4 @@ uv run python -m a_share_research.deploy "$release_code" "<新的私有计划目
 
 ### 服务端与宿主客户端同步顺序
 
-先发布服务端，再核对同版本 MCP CLI 与 Hermes 专属 PAT，最后同步 helper 和调用方脚本。`python3 ops/hermes/install.py --apply` 从已提交版本同步，`--check` 只读核对安装。[Hermes 手册](ops/hermes/README.md)。
+先发布服务端，再核对同版本 MCP CLI 与 Hermes 专属 PAT，最后同步 helper 和调用方脚本。`python3 ops/hermes/install.py --apply` 从已提交版本同步，`--check` 只读核对安装。调度与安装见[Hermes 手册](ops/hermes/README.md)。

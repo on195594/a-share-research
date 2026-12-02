@@ -132,6 +132,32 @@ def test_bad_collector_input_never_saves(policy_setup,monkeypatch):
     assert conn.execute('SELECT COUNT(*) FROM policy_evaluations').fetchone()[0]==0
 
 
+def test_bad_collector_input_never_echoes_private_values(policy_setup, monkeypatch):
+    from a_share_research.policy import derived
+    setup = policy_setup
+    path, conn, principals, _, activation, bundle, _ = setup
+    for malformed in (
+        bundle | {'portfolio_value': 'secret-cash-999999'},
+        bundle | {'quotes': {'secret-holding-600519': {'price': 'secret-quote'}}},
+        bundle | {'secret-extra-key': 'secret-extra-val'},
+    ):
+        monkeypatch.setattr(monitor, 'capture', lambda *a, m=malformed, **k: m)
+        with pytest.raises(registry.PolicyError) as error:
+            run(setup)
+        assert error.value.status == 422
+        assert 'secret-' not in str(error.value)
+    monkeypatch.setattr(monitor, 'capture', lambda *a, **k: deepcopy(bundle))
+    parent = run(setup, 'parent-for-derived-no-echo')
+    def broken_eval(*a, **k):
+        raise ValueError('secret-eval-detail')
+    with pytest.raises(registry.PolicyError) as derived_error:
+        derived.run(conn, principals['assistant'], path, 'derived-no-echo', activation['id'], parent['id'],
+                    {'code': '600900', 'price': 29.5, 'framework': 'A', 'cash': None},
+                    action='policy.position_size', context_version=6, evaluate=broken_eval)
+    assert derived_error.value.status == 422
+    assert 'secret-' not in str(derived_error.value)
+
+
 def test_context_tamper_is_found_in_read_and_inspection(policy_setup):
     setup = policy_setup
     _,conn,principals,_,_,_,_=setup

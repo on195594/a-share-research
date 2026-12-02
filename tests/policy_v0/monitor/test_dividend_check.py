@@ -49,3 +49,16 @@ def test_partially_recorded_cash_and_split_flags_partial():
     events = [*HUADONG_EVENTS, ("dividend", "2026-09-17", None, None, 0, 0, 280.0, 0)]
     [item] = commands_holdings.unrecorded_dividends(events, mixed, "2026-10-22")
     assert item["partially_recorded"] is True
+
+
+def test_post_record_date_sale_keeps_record_date_entitlement():
+    events = [
+        ("buy", "2026-06-10", 1000, 30.0, 0, 0, None, 0),
+        ("sell", "2026-10-08", 500, 27.0, 0, 6.75, None, 0),
+    ]
+    missing = commands_holdings.unrecorded_dividends(
+        events, HUADONG_DIVIDENDS[1:], "2026-10-22"
+    )
+    assert [(m["record_date"], m["shares"], m["cash"]) for m in missing] == [
+        ("2026-09-17", 1000, pytest.approx(350.0))
+    ]

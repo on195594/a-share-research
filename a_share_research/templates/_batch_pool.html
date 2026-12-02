@@ -106,9 +106,9 @@
         {% if r.code in l5 %}<span class="badge">选定</span>{% endif %}
         {% if r.code in q5 %}<span class="badge quiet">{{ mechanical_label }}</span>{% endif %}
       </div>
-      {% if not mechanical %}
-      {% set cov = (coverage or {}).get(r.code) if coverage is defined else none %}
-      <p class="small muted">近 90 日卖方覆盖：{% if cov %}{{ cov.organizations }} 家机构 · 缓存覆盖 {{ cov.covered_days }} / {{ cov.trading_days }} 个交易日（{{ cov.start }}–{{ cov.end }}）{% if cov.get("missing_days") %} · {{ cov.missing_days | length }} 日无缓存{% endif %}{% if cov.get("truncated_days") %} · {{ cov.truncated_days | length }} 日缓存可能截断{% endif %}{% if cov.get("reason") %} · {{ cov.reason }}{% endif %}{% else %}尚未记录（冻结时保存）{% endif %}</p>
+      {% if not mechanical and coverage is defined and coverage is not none %}
+      {% set cov = coverage.get(r.code) %}
+      <p class="small muted">近 90 日卖方覆盖：{% if cov %}{{ cov.organizations }} 家机构 · 缓存覆盖 {{ cov.covered_days }} / {{ cov.trading_days }} 个交易日（{{ cov.start }}–{{ cov.end }}）{% if cov.get("missing_days") %} · {{ cov.missing_days | length }} 日无缓存{% endif %}{% if cov.get("truncated_days") %} · {{ cov.truncated_days | length }} 日缓存可能截断{% endif %}{% if cov.get("reason") %} · {{ cov.reason }}{% endif %}{% else %}{{ "本批冻结时未记录" if batch.frozen_at else "尚未记录（冻结时保存）" }}{% endif %}</p>
       {% endif %}
       <p class="muted small">{{ r.industry }}{% if r.small_group %} · <span class="flag">行业样本少{% if batch.rule.version == "screen-v1.5" %}，按全池分位{% endif %}（{{ r.group_size }} 家）</span>{% endif %} · 总分 {{ "%.2f" | format(r.score) }}</p>
       {% set years = r.get("years") or [] %}

@@ -908,13 +908,3 @@ def loads_monitor_snapshot(text: str) -> dict[str, Any]:
         raise MonitorContractError(f"invalid monitor JSON: {exc}") from exc
     return validate_monitor_snapshot(payload)
 
-
-def dumps_monitor_snapshot(payload: object) -> str:
-    """Validate and emit deterministic monitor-v1 JSON."""
-    return json.dumps(
-        validate_monitor_snapshot(payload),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    )

@@ -1,5 +1,4 @@
 """Acquire and retain a v0 evaluation from an explicitly bound ledger."""
-import json
 import os
 from pathlib import Path
 import signal
@@ -8,8 +7,18 @@ import subprocess
 import sys
 import tempfile
 
+from pydantic import ValidationError
+
 from a_share_research import db, gate
 from a_share_research.policy import registry
+
+
+def _validation_detail(exc: ValueError) -> str:
+    if isinstance(exc, ValidationError):
+        fields = sorted({str(e['loc'][0]) for e in exc.errors(include_input=False)
+                         if e.get('loc') and e.get('type') != 'extra_forbidden'})
+        return f"字段 {', '.join(fields)} 类型或结构不合契约" if fields else '输入包结构不合契约'
+    return '输入或生效政策参数不符合评估契约'
 
 
 def _source(conn: sqlite3.Connection, directory: Path, *, verify_evidence: bool = True,
@@ -148,7 +157,7 @@ def _run(conn, principal, database, request_id, request, collect, evaluate, *, c
     try:
         result=evaluate(bundle,manifest['parameters'])
     except ValueError as exc:
-        raise registry.PolicyError(f'采集后的政策输入校验失败：{exc}',422) from None
+        raise registry.PolicyError(f'采集后的政策输入校验失败：{_validation_detail(exc)}',422) from None
     finished=db.now()
     context=dict(schema_version=context_version or 2,request=request,source=source,
                  capture_started_at=started,capture_finished_at=finished)

@@ -492,6 +492,15 @@ def test_batch_hints_link_to_methods_and_count_cyclical_seats(reading_server):
     html = client.get(f'/batches/{batch_id}').text
     assert '周期行业 1/20 席' in html and '周期行业 0/10 席' in html
     assert '行业样本少（2 家）' in html and '按全池分位' not in html and '周期高位' not in html
+    # Single-pool batches (e.g. screen-v1.1) show 20-seat cyclical count and omit missing frozen coverage.
+    conn.execute("UPDATE batches SET rule=?,q20=?,s10='[]',coverage=NULL,frozen_at='2026-10-01T10:00:00+08:00' WHERE id=?",
+                 (json.dumps(batches.RULE), json.dumps([row]), batch_id))
+    html = client.get(f'/batches/{batch_id}').text
+    assert '周期行业 1/20 席' in html and '周期行业 0/10 席' not in html and '小市值组' not in html
+    assert '近 90 日卖方覆盖' not in html
+    conn.execute("UPDATE batches SET coverage='{}' WHERE id=?", (batch_id,))
+    html = client.get(f'/batches/{batch_id}').text
+    assert '本批冻结时未记录' in html and '尚未记录（冻结时保存）' not in html
 
 
 def test_method_page_requires_login_and_serves_reviewed_cards(reading_server, monkeypatch):

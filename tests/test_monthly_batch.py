@@ -275,7 +275,8 @@ def test_csi1000_mapping_and_shared_total_return_entry_derivation():
 def _render_two_pools(small_rows):
     captured = json.loads((DATA / 'batch-candidate-matrix.json').read_text())
     batch = {'id': 1, 'status': 'tracking', 'entry': PRICES['entry'], 'created_at': '2026-12-01', 'as_of': '20261023',
-             'rule': {'version': 'screen-v1.2', 'picks': 5, 'picks_per_industry': 2},
+             'rule': {'version': 'screen-v1.2', 'picks': 5, 'picks_per_industry': 2,
+                      'small': {'picks': 3, 'picks_per_industry': 1}},
              'q20': captured['rows'], 'q5': captured['q5'], 'l5': None, 'universe': None,
              'selection': {'draft': {'picks': []}}, 's10': small_rows, 'coverage': {}}
     small = dict(batch, q20=small_rows, q5=[], selection={'draft': {'picks': []}},

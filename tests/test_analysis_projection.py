@@ -1,5 +1,4 @@
 """Structural projection fixtures only; these are not broker or investment evidence."""
-import json
 import sqlite3
 
 import pytest

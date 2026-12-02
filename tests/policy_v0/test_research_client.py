@@ -1,11 +1,8 @@
 """Research reads of policy v0: answered in process from the application database, read-only."""
 
-import hashlib
 import json
 
-import pytest
-
-from a_share_research import api_keys, db as app_db, reading, service
+from a_share_research import api_keys, db as app_db, service
 from a_share_research.account import cycle_analysis, ledger, position_store
 from a_share_research.account.positions import PositionEntry
 from a_share_research.account.reconciliation import identity

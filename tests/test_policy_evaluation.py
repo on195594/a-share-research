@@ -66,6 +66,7 @@ def test_parameters_cannot_drift_from_registered_version(bundle):
     {'source': []}, {'source': 'unrecognized'}, {'policy_id': ''}, {'extra': 'ignored'},
     {'max_position_risk_pct': None}, {'max_position_risk_pct': 0}, {'max_portfolio_risk_pct': 101},
     {'max_portfolio_risk_pct': float('inf')}, {'off_account_strategy_cash': -1},
+    {'off_account_strategy_cash': True}, {'off_account_strategy_cash': float('nan')},
     {'untradable_boards': ['invented']}, {'field_sources': []},
     {'field_sources': {'max_position_risk_pct': [], 'max_portfolio_risk_pct': 'cli'}},
 ])
@@ -79,6 +80,10 @@ def test_unapplied_policy_keeps_scope_gap(bundle):
     limits = {'policy_id': 'structural', 'source': marker, 'status': marker,
               'max_position_risk_pct': None, 'max_portfolio_risk_pct': None,
               'field_sources': {'max_position_risk_pct': marker, 'max_portfolio_risk_pct': marker}}
+    evaluation.validate_parameters(limits)
+    with pytest.raises(ValueError):
+        evaluation.validate_parameters(limits | {'untradable_boards': ['invented'],
+                                                 'field_sources': limits['field_sources'] | {'untradable_boards': 'cli'}})
     bundle['risk_policy'] = limits
     with pytest.raises(ValueError, match='account_scope_required'):
         evaluation.evaluate(bundle, limits)

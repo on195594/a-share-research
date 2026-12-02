@@ -41,8 +41,8 @@ def test_closed_ledger_does_not_resurrect_active_legacy_row(bound_book):
     assert account_view.current(conn, principal, path)['codes'] == []
 
 
-def test_unconvertible_ledger_code_is_explicit_failure(tmp_path):
-    from a_share_research import db, gate
+def test_unconvertible_ledger_code_is_explicit_failure(tmp_path, monkeypatch):
+    from a_share_research import db
     path = tmp_path / 'app.db'
     with db.migrate_database(path) as conn:
         principal = api_keys.authenticate(conn, api_keys.create(conn, 'empty'))
@@ -51,8 +51,9 @@ def test_unconvertible_ledger_code_is_explicit_failure(tmp_path):
             "UPDATE account_books SET projection=? WHERE account_id='a'",
             (json.dumps({'positions': {'not-an-a-share': 100}, 'cash': '10000'}),),
         )
-        # Tamper-free empty ledger returns []; mismatched projection fails with 409.
-        with pytest.raises(registry.PolicyError, match='无法核对'):
+        monkeypatch.setattr(account_view.monitor, '_source',
+                            lambda *a, **k: ({'mode': 'ledger', 'watermark': {'account_id': 'a'}}, []))
+        with pytest.raises(registry.PolicyError, match='不能转换为研究公司代码'):
             account_view.current(conn, principal, path)
 
 

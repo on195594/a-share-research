@@ -1,7 +1,5 @@
 """Post-close push brief built from the monitor-v1 snapshot."""
 
-import json
-
 import pytest
 
 from a_share_research.policy.v0.commands_monitor import format_daily_brief

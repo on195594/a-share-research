@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from a_share_research.policy import capture, evaluation
-from a_share_research.policy.v0 import db, risk_budget
+from a_share_research.policy.v0 import db
 from support.policy import NOW, scoped_parameters
 
 SOURCE = {
@@ -123,14 +123,17 @@ def test_cli_strict_input_and_safe_failure(collector, monkeypatch, capsys, raw):
 
 
 def test_cli_does_not_echo_exception_or_vendor_output(collector, monkeypatch, capsys):
+    called = []
+
     def bad(_, source=None):
+        called.append(True)
         print('private-vendor-text')
         print('private-provider-body', file=sys.stderr)
         raise ValueError('private-secret-value')
     monkeypatch.setattr(capture, 'collect', bad)
-    assert run_main(monkeypatch, b'{"parameters":{},"source":null}') == 1
+    assert run_main(monkeypatch, json.dumps({'parameters': scoped_parameters(), 'source': SOURCE}).encode()) == 1
     output = capsys.readouterr()
-    assert output.out == '' and 'private' not in output.err and 'ValueError' in output.err
+    assert called == [True] and output.out == '' and 'private' not in output.err and 'ValueError' in output.err
 
 
 def test_cli_only_returns_json_bundle(collector, monkeypatch, capsys):

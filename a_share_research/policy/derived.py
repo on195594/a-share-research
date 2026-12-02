@@ -162,7 +162,7 @@ def run(conn, principal, database, request_id, expected_activation_id, monitor_e
             result = evaluate(bundle, manifest['parameters'])
             capture._current_policy(manifest['parameters'], datetime.fromisoformat(db.now()))
         except ValueError as exc:
-            raise registry.PolicyError(f'派生评估输入或政策校验失败：{exc}', 422) from None
+            raise registry.PolicyError(f'派生评估输入或政策校验失败：{monitor._validation_detail(exc)}', 422) from None
         if monitor._source(conn, database.resolve().parent) != source:
             raise registry.PolicyError('计算期间账户来源改变，未保存派生评估')
         stamp = db.now()

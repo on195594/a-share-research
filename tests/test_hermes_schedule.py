@@ -282,7 +282,7 @@ def test_policy_run_and_ack_share_remaining_subprocess_budget(monkeypatch, tmp_p
             row = dict(run_id=1, status="acked")
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True, "result": {"data": row}}))
     monkeypatch.setattr(schedule.subprocess, "run", run)
-    assert schedule.policy_main(job) == 0
+    assert schedule.main([job]) == 0
     assert elapsed == limit, calls
     assert calls[-2:] == [("schedule_run", limit - pause), ("schedule_ack", limit - pause - collect)]
     assert "确认失败" in capsys.readouterr().out

@@ -165,7 +165,7 @@ def test_program_valuation_and_event_question():
     summary = valuation.program_summary(report["valuation"], mat.table, mat.market_date)
     assert json.dumps(summary, ensure_ascii=False) in text
     assert "hurdle_price" in text and "C.n" in text
-    assert bool(research.EVENT_QUESTION.strip())
+    assert "events" in research.EVENT_QUESTION and "影响" in research.EVENT_QUESTION
 
 
 def test_application_sha256_includes_template_content(tmp_path, monkeypatch):
