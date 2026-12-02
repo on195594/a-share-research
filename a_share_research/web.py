@@ -1083,10 +1083,10 @@ def start_price(request: Request, code: str = Form(""), request_id: str = Form("
     if not csrf_ok(session, csrf, request):
         return message(request, session, "页面已过期", "请返回首页重新提交。", 403)
     try:
-        run_id = service.submit_price(conn, code, request_id)
+        receipt = service.request_price(conn, "web-owner", request_id, code)
     except service.RequestError as exc:
         return not_found(request, session, str(exc))
-    return RedirectResponse(f"/runs/{run_id}", status_code=303)
+    return RedirectResponse(receipt["path"], status_code=303)
 
 
 @pages.get("/methods/{slug}")

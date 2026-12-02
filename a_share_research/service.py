@@ -630,7 +630,7 @@ def run_view(conn, *, run_id: int | None = None, request_id: str | None = None) 
     field, value = ("request_id", request_id) if request_id is not None else ("id", run_id)
     row = conn.execute("SELECT u.id, u.kind, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
                        " u.material, u.identity, u.request, r.id AS report_id, r.body AS report_body FROM runs u LEFT JOIN reports r ON r.run_id = u.id"
-                       f" WHERE u.{field} = ? AND u.kind IN ('research', 'diagnostic')", (value,)).fetchone()
+                       f" WHERE u.{field} = ? AND u.kind IN ('research', 'diagnostic', 'price')", (value,)).fetchone()
     if row is None:
         raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
     body = report_body.load(row["report_body"]) if row["report_body"] else {}
@@ -673,8 +673,11 @@ def research_status(conn, *, requester: str | None = None, request_id: str | Non
     if not compact:
         return run_view(conn, run_id=run_id)
     summary = run_summary(conn, run_id, include_gaps=True)
-    if summary["kind"] not in ("research", "diagnostic"):
+    if summary["kind"] not in ("research", "diagnostic", "price"):
         raise RequestError("研究任务不存在", 404)
+    if summary["kind"] == "price":
+        row = conn.execute("SELECT body FROM prices WHERE run_id=?", (run_id,)).fetchone()
+        summary["price"] = json.loads(row["body"]) if row else None
     return summary
 
 
@@ -783,3 +786,17 @@ def submit_price(conn, code: str, request_id: str) -> int:
         raise RequestError("请先研究这家公司。", 404)
     run_code = report["code"] if "." in report["code"] else stock_codes.infer_ts_code(code)
     return db.create_run(conn, run_code, request_id, kind="price", name=report["name"])
+
+
+def request_price(conn, requester: str, request_id: str, code: str) -> dict:
+    """Queue a price reference under the caller's own request ID; a replay returns the accepted task."""
+    try:
+        key = stock_codes.normalize_key(code)
+    except ValueError as exc:
+        raise RequestError("需要6位数字或带合法交易所后缀的股票代码", 400) from exc
+    previous = _previous_request(conn, requester, request_id)
+    if previous:
+        if previous["kind"] != "price" or previous["company_key"] != key:
+            raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
+        return run_link(previous["id"])
+    return run_link(submit_price(conn, code, _request_key(requester, request_id)))

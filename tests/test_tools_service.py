@@ -211,3 +211,78 @@ def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx
         assert tool_error(client, token, 'research_subscriptions_replace', {'codes': ['000858']})['code'] == 'forbidden'
     with closing(db.migrate_database(path)) as check:
         assert [r[0] for r in check.execute('SELECT code FROM subscriptions').fetchall()] == ['600519']
+
+
+def test_price_request_scopes_ids_and_price_tools_read_the_saved_reference(web, tmp_path, mcp_app):
+    import json
+    from pathlib import Path
+    from a_share_research import price
+
+    first, second = api_keys.create(web.conn, 'price-first'), api_keys.create(web.conn, 'price-second')
+    args = {'code': '600519', 'request_id': 'price-1'}
+    with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
+        accepted = tool_data(tools, first, 'research_price_request', args)['data']
+        run_id = accepted['run_id']
+        assert (accepted['kind'], accepted['status'], accepted['path']) == ('price', 'queued', f'/runs/{run_id}')
+        assert tool_data(tools, first, 'research_price_request', args)['data']['run_id'] == run_id
+        assert tool_error(tools, first, 'research_price_request', args | {'code': '600900'})['code'] == 'conflict'
+        assert tool_data(tools, second, 'research_price_request', args)['data']['run_id'] != run_id
+        status = tool_data(tools, first, 'research_status', {'request_id': 'price-1'})['data']
+        assert (status['id'], status['kind'], status['price']) == (run_id, 'price', None)
+        assert tool_data(tools, first, 'research_status', {'run_id': run_id, 'compact': False})['data']['kind'] == 'price'
+        assert tool_error(tools, first, 'research_price_request', {'code': '600900', 'request_id': 'p2'})['code'] == 'not_found'
+
+        # Captured 长江电力 closes; only the expiry is pinned to the capture day.
+        data = json.loads((Path(__file__).parent / 'data/600900-61d.json').read_text())
+        day = data['stock'][-1]['trade_date']
+        as_of = f'{day[:4]}-{day[4:6]}-{day[6:]}'
+        body = {'code': '600900.SH', 'name': '长江电力', 'as_of': as_of, 'expires': as_of,
+                'levels': price.compute(data['stock'], data['benchmark'])}
+        done = db.create_run(web.conn, '600900.SH', kind='price', name=body['name'], status='done')
+        price.publish(web.conn, done, '600900.SH', body['name'], body)
+        assert tool_data(tools, first, 'research_status', {'run_id': done})['data']['price'] == body
+        latest = tool_data(tools, first, 'research_price', {'code': '600900'})['data']
+        assert latest['price'] == body | {'expired': True} and latest['gaps'] == []
+        missing = tool_data(tools, first, 'research_price', {'code': '600519'})['data']
+        assert missing['price'] is None and missing['gaps']
+
+
+def test_owner_price_form_uses_the_scoped_request(web):
+    origin = {'Origin': web.settings.base_url}
+    with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as browser:
+        assert browser.post('/auth/dev', headers=origin).status_code == 303
+        args = {'csrf': browser.get('/').context['csrf'], 'request_id': 'owner-price', 'code': '600519'}
+        accepted = browser.post('/price', headers=origin, data=args)
+        assert accepted.status_code == 303
+        assert browser.post('/price', headers=origin, data=args).headers['location'] == accepted.headers['location']
+    run_id = int(accepted.headers['location'].split('/')[-1])
+    assert tuple(web.conn.execute('SELECT kind, company_key FROM runs WHERE id=?', (run_id,)).fetchone()) == ('price', '600519')
+
+
+def test_queue_retry_reports_batches_and_method_card_tools(web, tmp_path, mcp_app, monkeypatch):
+    from pathlib import Path
+
+    token = api_keys.create(web.conn, 'parity')
+    failed = service.submit(web.conn, '600519', 'followup-failure', question='现金流是否一致？', parent_report_id=11)
+    web.conn.execute("UPDATE runs SET status='failed' WHERE id=?", (failed,))
+    batch = service.create_batch(web.conn, 'parity-batch')
+    with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
+        queue = tool_data(tools, token, 'research_queue', {})['data']
+        assert failed in [row['id'] for row in queue['active'] if row['status'] == 'failed']
+        retried = tool_data(tools, token, 'research_retry', {'run_id': failed})['data']
+        assert (retried['retry_of'], retried['kind'], retried['status']) == (failed, 'research', 'queued')
+        assert tool_data(tools, token, 'research_retry', {'run_id': failed})['data']['run_id'] == retried['run_id']
+        assert tool_error(tools, token, 'research_retry', {'run_id': retried['run_id']})['code'] == 'conflict'
+        assert failed not in [row['id'] for row in tool_data(tools, token, 'research_queue', {})['data']['active']]
+
+        reports = tool_data(tools, token, 'research_reports', {'code': '600519'})['data']['reports']
+        ids = [row['id'] for row in reports]
+        assert 11 in ids and ids == sorted(ids, reverse=True)
+        listed = tool_data(tools, token, 'research_batch_list', {})['data']['batches']
+        assert next(row for row in listed if row['batch_id'] == batch)['status'] == 'queued'
+
+        assert tool_data(tools, token, 'research_method', {'card': 'cyclical-earnings-normalization'})['data']['gaps']
+        monkeypatch.setenv('METHOD_CARDS_DIR', str(Path(__file__).parent / 'data/method-cards'))
+        card = tool_data(tools, token, 'research_method', {'card': 'cyclical-earnings-normalization'})['data']['card']
+        assert card['card'] == 'cyclical-earnings-normalization' and card['method']['text']
+        assert tool_error(tools, token, 'research_method', {'card': 'missing'})['code'] == 'not_found'

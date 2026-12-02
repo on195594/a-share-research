@@ -54,6 +54,18 @@ class MethodQuery(Arguments):
     query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 
 
+class MethodCard(Arguments):
+    card: str = Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+
+
+class PriceRequest(Company):
+    request_id: str = Field(min_length=1, max_length=128)
+
+
+class RunRetry(Arguments):
+    run_id: int = Field(gt=0)
+
+
 class ResearchSearch(Arguments):
     q: str = Field(max_length=100)
     code: str | None = Field(default=None, pattern=r'^[0-9]{6}$')
@@ -246,6 +258,59 @@ def _queue_research(ctx: Context, args: service.ResearchRequest | ReportFeedback
     return Payload(data=summary | receipt | {'request_id': args.request_id})
 
 
+def _request_price(ctx: Context, args: PriceRequest) -> Payload:
+    receipt = service.request_price(ctx.connection, service.requester(ctx.connection, ctx.principal),
+                                    args.request_id, args.code)
+    summary = service.run_summary(ctx.connection, receipt['run_id'], include_gaps=True)
+    return Payload(data=summary | receipt | {'request_id': args.request_id})
+
+
+def _price(ctx: Context, args: Company) -> Payload:
+    from a_share_research import reading
+    price = reading.latest_price(ctx.connection, args.code)
+    if price is not None:
+        del price['ladder']  # Page layout for the chart, derived from `levels`.
+    return Payload(data=dict(code=args.code, price=price, path=f'/stock/{args.code}#price', queried_at=db.now(),
+                             gaps=[] if price else ['尚无价格参考，可用 research_price_request 发起']))
+
+
+def _retry(ctx: Context, args: RunRetry) -> Payload:
+    run_id = service.retry_run(ctx.connection, args.run_id)
+    return Payload(data=service.run_summary(ctx.connection, run_id, include_gaps=True) | service.run_link(run_id)
+                   | {'retry_of': args.run_id})
+
+
+def _research_queue(ctx: Context, args: Arguments) -> Payload:
+    from a_share_research import reading
+    pending, more = reading.pending_reviews(ctx.connection)
+    listed = {row['id'] for row in pending}
+    active = [dict(row) | service.run_link(row['id']) for row in reading.active_runs(ctx.connection)
+              if row['id'] not in listed]
+    reviews = [row | {'path': f"/reports/{row['parent_id']}{row['anchor']}", 'run_path': f"/runs/{row['id']}"}
+               for row in pending]
+    return Payload(data=dict(active=active, pending_reviews=reviews, pending_more=more, queried_at=db.now()))
+
+
+def _company_reports(ctx: Context, args: Company) -> Payload:
+    from a_share_research import reading
+    reports = [dict(row) | {'path': f"/reports/{row['id']}"} for row in reading.api_reports(ctx.connection, args.code)]
+    return Payload(data=dict(code=args.code, reports=reports, path=f'/stock/{args.code}',
+                             gaps=[] if reports else ['该公司尚无盲研究报告']))
+
+
+def _batch_list(ctx: Context, args: Arguments) -> Payload:
+    from a_share_research import batches, reading
+    items = []
+    for row in reading.batch_list(ctx.connection):
+        batch = batches.load(row)
+        items.append(dict(batch_id=batch['id'], status=batch['status'], error=(batch['error'] or '')[:240] or None,
+                          month=datetime.fromisoformat(batch['created_at']).astimezone(db.SHANGHAI).strftime('%Y-%m'),
+                          created_at=batch['created_at'], as_of=batch['as_of'], frozen_at=batch['frozen_at'],
+                          selected=(batch['l5'] or {}).get('codes'), small_selected=(batch['sl3'] or {}).get('codes'),
+                          path=f"/batches/{batch['id']}"))
+    return Payload(data=dict(batches=items, queried_at=db.now()))
+
+
 def _monthly_batch(ctx: Context, month: str, *, submit: bool = False, compact: bool = True) -> Payload:
     data = service.monthly_batch(ctx.connection, month, submit=submit)
     batch = data['batch']
@@ -343,17 +408,32 @@ def _capital_recommendation(ctx: Context, args: CapitalRecommendation) -> Payloa
         return Payload(data=overview.capital_recommendation(conn, scope, args.recommendation_id))
 
 
-def _research_methods(ctx: Context, args: MethodQuery) -> Payload:
-    from a_share_research.research_tools import active_methods_digest, method_cards, research_methods
+def _method_catalog() -> tuple[list[dict], list[str]]:
+    from a_share_research.research_tools import method_cards
 
     root = os.environ.get('METHOD_CARDS_DIR')
     if not root or not Path(root).is_dir():
-        return Payload(data=dict(cards=[], catalog_sha256=None, gaps=['方法卡目录未挂载，请检查 METHOD_CARDS_DIR']))
+        return [], ['方法卡目录未挂载，请检查 METHOD_CARDS_DIR']
     catalog = method_cards(root)
+    return catalog, [] if catalog else ['方法卡目录没有可用卡片，请检查已审核卡的 stable 状态']
+
+
+def _research_methods(ctx: Context, args: MethodQuery) -> Payload:
+    from a_share_research.research_tools import active_methods_digest, research_methods
+
+    catalog, gaps = _method_catalog()
     if not catalog:
-        return Payload(data=dict(cards=[], catalog_sha256=None, gaps=['方法卡目录没有可用卡片，请检查已审核卡的 stable 状态']))
+        return Payload(data=dict(cards=[], catalog_sha256=None, gaps=gaps))
     return Payload(data=dict(cards=research_methods(ctx.connection, args.query, catalog=catalog),
                              catalog_sha256=active_methods_digest(ctx.connection, catalog=catalog), gaps=[]))
+
+
+def _research_method(ctx: Context, args: MethodCard) -> Payload:
+    catalog, gaps = _method_catalog()
+    card = next((item for item in catalog if item['card'] == args.card), None)
+    if card is None and not gaps:
+        raise ToolError('not_found', '没有找到这张方法卡；可用 research_methods 按关键词检索', 404)
+    return Payload(data=dict(card=card, path=f'/methods/{args.card}', gaps=gaps))
 
 
 def _company_overview(ctx: Context, args: Company) -> Payload:
@@ -448,6 +528,17 @@ _TOOLS = (
     Tool('research_methods', '按空格分隔的关键词检索最多五张已审核方法卡，返回标题、含适用条件的正文、来源链接与目录哈希',
          MethodQuery, Payload, _research_methods),
     Tool('research_report', '读取报告及证据', Report, Payload, _research_report),
+    Tool('research_reports', '列出指定公司的盲研究报告编号、期间、复核结果与任务状态，新报告在前',
+         Company, Payload, _company_reports),
+    Tool('research_method', '按卡片编号读取一张已审核方法卡全文与来源', MethodCard, Payload, _research_method),
+    Tool('research_queue', '读取排队、运行中与近期未重试的失败任务，以及未闭环的报告纠错核查',
+         Arguments, Payload, _research_queue),
+    Tool('research_retry', '按原输入重试已失败的研究、纠错核查或价格参考；同一失败任务重复调用返回同一新任务',
+         RunRetry, Payload, _retry, access='write'),
+    Tool('research_price_request', '为已研究过的公司提交价格参考任务，返回任务编号与进度页；按 research_status 查询',
+         PriceRequest, Payload, _request_price, access='write'),
+    Tool('research_price', '读取指定公司最新价格参考的价位、依据收盘日、有效期与是否过期',
+         Company, Payload, _price),
     Tool('research_scan_request', '按原凭据与请求编号提交或找回扫描，采集由 worker 执行',
          ScanRequest, Payload, _request_scan, access='write'),
     Tool('research_scan_read', '读取扫描状态、事件数和缺口，compact=false 展开事件及通知',
@@ -464,6 +555,8 @@ _TOOLS = (
          access='write', collects=True, destructive=True),
     Tool('research_batch_monthly_request', '受理上海当月的候选批次，已有批次返回原编号和状态',
          MonthlyBatch, Payload, lambda c, a: _monthly_batch(c, a.month, submit=True), access='write'),
+    Tool('research_batch_list', '按编号倒序列出全部候选批次的月份、状态、基准日与选定名单',
+         Arguments, Payload, _batch_list),
     Tool('research_batch_monthly_status', '按月查询机械初筛批次状态，可展开冻结的候选和机械组合名单',
          MonthlyBatchStatus, Payload, lambda c, a: _monthly_batch(c, a.month, compact=a.compact)),
     Tool('account_research_coverage', '分开读取成交明确采用的报告与成交时可查的报告',
