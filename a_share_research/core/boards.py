@@ -1,7 +1,4 @@
-"""A-share board by code. Pure; whether an account may trade a board is a risk-policy fact.
-
-See docs/specs/2026-11-04-untradable-boards-spec.md.
-"""
+"""A-share board by code. Pure; whether an account may trade a board is a risk-policy fact."""
 
 from __future__ import annotations
 

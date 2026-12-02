@@ -1,6 +1,6 @@
 # 系统架构
 
-Web 承载网页和 MCP 双入口，与两个 worker 共用一个 SQLite 账本。网页账户表单和 MCP 工具在 Web 进程内完成授权、取证与入账。研究申请、反馈和价格任务通过共享 `service` 受理。worker 负责材料与报告发布，按任务启动 `agent-runner` 执行模型调用。产品目标见 [PRODUCT.md](PRODUCT.md)，研究规范见[研究与主动跟踪规范](docs/research.md)，开发授权见 [AGENTS.md](AGENTS.md#授权)。进程边界与调度取舍见[进程边界与调度取舍](#进程边界与调度取舍)。
+Web 承载网页和 MCP 双入口，与两个 worker 共用一个 SQLite 账本。网页账户表单和 MCP 工具在 Web 进程内完成授权、取证与入账，研究申请、反馈和价格任务通过共享 `service` 受理；worker 负责材料与报告发布，按任务启动 `agent-runner` 执行模型调用。产品目标见 [PRODUCT.md](PRODUCT.md)，研究规范见[研究与主动跟踪规范](docs/research.md)，开发授权见 [AGENTS.md](AGENTS.md#授权)。
 
 ## 资金决定回路
 
@@ -32,54 +32,46 @@ Web 承载网页和 MCP 双入口，与两个 worker 共用一个 SQLite 账本�
 | `policy/` | 管理版本、激活记录与评估回执。`policy/v0/` 提供 v0 规则与监控指南；政策身份（schema 3）只绑定 `RULES.md`、`guide/` 与参数，与业务代码和 `uv.lock` 解耦。 |
 | `gate.py` | 提供账户、政策与证据记录共用的规范 JSON 编码与哈希；严格解析拒绝重复键和非有限数字。 |
 | `tools/`、`skill/a-share/` | 服务端注册表定义工具名、参数、读写属性与权限；调度服务受理定时运行并按账本确认记录继承状态；统一分发外部 Agent Skill。 |
-| `ops/hermes/` | 按时触发脚本并投递输出；业务脚本通过 `ashare` 调 `schedule_run` / `schedule_ack`；记分脚本仍在宿主保存通知键。见 [Hermes 手册](ops/hermes/README.md)。 |
+| `ops/` | 客户端配置打包（`ops/clients/`）与 Hermes 定时脚本及安装（`ops/hermes/`）；业务脚本通过 `ashare` 调 `schedule_run` / `schedule_ack`，记分脚本仍在慢槽容器内执行。见[宿主与 Hermes 手册](ops/README.md)。 |
 
-## 进程、双入口与鉴权
+## 进程、双入口与调度边界
 
-Compose 从同一镜像启动 `web`、慢槽 `worker` 和快槽 `worker-fast`，共用一份私有 `.env`。端口、命令和回退步骤见[部署手册](README.md#部署)。
-
-- **网页与 OAuth** 由 `web` 提供。GitHub 所有者会话 8 小时到期，可在 `/connections` 启用“记住此设备 30 天”恢复登录，设备截止日固定。过期会话的表单须刷新后重提，退出会撤销当前设备及派生会话。账户表单校验会话、同源和 CSRF，检查账本绑定，以进程内 `web-owner-proxy` 的 `key_id` 记录来源。该主体的 `token_hash` 为空，保留 `revoked_at` 作为启停开关。凭证从 Multipart 文件分块读取、限长并核对哈希，直接保存原件和上传记录。
-- **`/mcp`** 在同一 `web` 进程接受 Streamable HTTP MCP，通过 `PUBLIC_BASE_URL` 导出的资源地址校验 Host 和可选 Origin，认证非 owner PAT 或绑定本资源的 OAuth access token（PKCE S256）。每次调用按工具读写属性开独立 `ro` 或 `rw` 连接，账户表单与 MCP 的写入和采集共用两个并发名额。成功回执返回文本与结构化数据，参数错误给出字段路径。Nginx 与宿主 8620、8621 端口均转到 Web 的 8620。
-- **慢槽 `worker`**（`--lane slow`）依次处理深研、披露扫描和批次，空闲时补取 `report_rc`。
-- **快槽 `worker-fast`**（`--lane fast`）推进资金决定、资金模拟记分与价格参考。两个 worker 挂载宿主 `~/.pi`，分别离线预检作者与复核员模型和凭据，并在检测到 `DATA_DIR/models.json` 增删改时即时重检热切换。模型未就绪时保留模型任务队位，继续处理非模型任务并定期复探。
-
-## 进程边界与调度取舍
-
-系统面向单一所有者与 2 vCPU / 11 GiB 单机，不引入外部消息代理或重前端框架。服务端以纯函数投影限定模型输入。盲深研只接收公司与公开问题，知仓研究只接收冻结的目标公司持仓（隐去账户编号与总资产），资金决定只读取脱敏账户快照。真钱由所有者下单，账户写入使用 SQLite WAL 单库的跨表原子事务，原件按内容哈希存储并备份。
+系统面向单一所有者与 2 vCPU / 11 GiB 单机，不引入外部消息代理或重前端框架。服务端以纯函数投影限定模型输入：盲深研只接收公司与公开问题，知仓研究只接收冻结的目标公司持仓（隐去账户编号与总资产），资金决定只读取脱敏账户快照。真钱由所有者下单，账户写入使用 SQLite WAL 单库的跨表原子事务，原件按内容哈希存储并备份。
 
 1. **单镜像三进程与单一 `.env`**
-   - **合一 `web`**在同一端口提供 HTML 页面、OAuth 授权与 `/mcp`，宿主本机 `ashare` cron 继续使用 8621 兼容端口。账户凭证经 Multipart 流式校验落盘，入账与净值计算直接调用进程内函数。每个 MCP 请求独立使用 `ro` 或 `rw` SQLite 连接，`Gate` 提供 2 个写入/采集并发名额。公网 502 或超时按原 `request_id` 幂等重试，重启 `web` 时 worker 在途任务继续运行。
-   - **快慢双 worker**按任务种类固定归属，各进程拥有独立的 `SIGALRM`/`ITIMER_REAL` 定时器。快槽 `worker-fast` 运行资金决定、记分和价格任务。慢槽 `worker` 运行深研、披露扫描、批次与卖方一致预期补采，将 16:37 披露扫描的 PDF 下载和解析与 16:47 收盘决定隔离。模型未就绪时模型任务留队，非模型任务继续运行，复探成功后恢复模型任务消费。模型调用继续由 `agent-runner` 执行工具循环和审计。
-   - **任务与并发**。普通后台任务仅从 `queued` 状态原子领取，worker 只恢复本槽的任务，CLI 自管任务留给原进程处理。PDF 提取在缓存未命中时全机最多并发一个，持锁后再次检查缓存。队位按槽计算，计入同槽各任务表的阻塞。
+   - **合一 `web`** 同一镜像在 8620 提供 HTML 页面、OAuth 2.1 授权与 Streamable HTTP `/mcp`，宿主 8620 与兼容端口 8621（供本机 cron）均映射到此，共用一份私有 `.env`（端口、部署与回退见[部署手册](README.md#部署)）。账户表单校验同源与 CSRF，检查账本绑定，Multipart 流式读取凭证、限长核对哈希落盘，入账与净值调用进程内函数；`/mcp` 通过 `PUBLIC_BASE_URL` 校验 Host 与可选 Origin，拒绝 `owner` 角色凭据，每次调用按读写属性开独立 `ro`/`rw` SQLite 连接，账户表单与 MCP 的写入和采集经 `Gate` 共用 2 个并发名额，公网 502 或超时按原 `request_id` 幂等重试，重启 `web` 时 worker 在途任务继续运行。
+   - **快慢双 worker** 共用同一镜像与 `.env` 并挂载宿主 `~/.pi`，各自拥有独立 `SIGALRM`/`ITIMER_REAL` 定时器：慢槽 `worker`（`--lane slow`）依次处理深研、披露扫描和批次，空闲时补取 `report_rc`，将 16:37 披露扫描的 PDF 下载解析与 16:47 收盘决定隔离；快槽 `worker-fast`（`--lane fast`）推进资金决定、资金模拟记分与价格参考。两槽分别离线预检作者与复核员模型及凭据，并在检测到 `DATA_DIR/models.json` 增删改时即时重检热切换；模型未就绪时保留模型任务队位，继续处理非模型任务并定期复探。
+   - **任务与并发**：普通后台任务仅从 `queued` 状态原子领取，worker 只恢复本槽任务，CLI 自管任务留给原进程处理。PDF 提取在缓存未命中时全机最多并发一个，持锁后二次检查缓存。队位按槽计算，计入同槽各任务表阻塞。
 2. **外部鉴权与本机权限**
-   - 浏览器使用 GitHub 所有者会话及同源和 CSRF 校验。外部 MCP 客户端使用 OAuth 2.1 + PKCE S256 或 Bearer PAT，独立的 `key_id`/`grant_id` 用于调用审计、单客户端撤销与 `scheduled_runs` 去重。内部服务统一按已认证主体执行，远程入口拒绝 `owner` 角色凭据。
-   - 网页账户写入使用进程内 `web-owner-proxy` 审计主体，保留凭证上传与资金决定任务的外键引用。该主体无外部 Bearer 令牌，写入时检查其启用状态。政策登记与激活仅限本机 CLI 和发布工具，由数据库的本机访问权限控制，激活主体记为 `local:deploy`。
-3. **记分独立容错、快照与凭证短事务**
-   - **记分独立推进与容错**。决策队列为空或模型调用失败时，存量建议仍可推进；未追平或失败的记分按退避冷却重试，避免行情尚未就绪时反复请求上游或误报失败，相关输入变化可提前触发复算。记分故障与冷却均不阻塞调度主循环。
-   - **快照冻结与复核**。行情在事务外获取，短事务复核账户与生效政策身份、账本版本和持仓代码集合。输入变化时重取，避免混用快照版本。建议引用与模型实际读取的报告版本一致。
-   - **显式迁移**。显式迁移入口创建数据库、启用 WAL，并调用 `db.migrate()` 逐版升级。日常 `db.open()` 按需用 `ro` 或 `rw` 打开现有库，严格检查 `user_version` 与 WAL，缺库或不匹配即报错。
-   - **不可变凭证**。凭证目录仅允许服务同 uid 写入。账户写入口在取得 SQLite 写锁前读取原件、计算 SHA-256，并记录同一文件描述符的身份。写事务在原有凭证校验位置复核目录、文件权限与身份。身份一致即可复用哈希结果，身份变化的合规文件须重验内容。批次入账先鉴权、查账本和成功回执，再核对材料。凭证缺失或损坏时持久化 `missing_material` 回执，材料齐全才核对预期版本。
-   - **只读政策投影**。采集子进程以 `mode=ro` 打开主库，按需用 `account_store.install()` 和 `analysis_projection.py` 在同一连接生成持仓、事件与分析临时表。完整投影会话实测远低于阈值且不占用主库写锁，因此保留这条读取路径供五个采集器共用。
+   - GitHub 所有者会话 8 小时到期，可在 `/connections` 启用“记住此设备 30 天”固定截止日恢复登录；过期表单须刷新重提，退出撤销当前设备及派生会话。
+   - 外部 MCP 客户端使用 OAuth 2.1 + PKCE S256 或 Bearer PAT，独立 `key_id`/`grant_id` 用于调用审计、单客户端撤销与 `scheduled_runs` 去重。
+   - 网页账户写入使用进程内 `web-owner-proxy` 审计主体，保留凭证上传与资金决定任务的外键引用；该主体 `token_hash` 为空，通过 `revoked_at` 启停并在写入时校验启用状态。政策登记与激活仅限本机 CLI 和发布工具，由数据库本机访问权限控制，激活主体记为 `local:deploy`。
+3. **记分独立容错、快照、显式迁移与凭证短事务**
+   - **记分独立推进与容错**：决策队列为空或模型失败时存量建议照常推进；未追平或失败记分按退避冷却重试，避免行情未就绪时反复请求上游或误报失败，相关输入变化可提前触发复算，故障与冷却不阻塞主循环。
+   - **快照冻结与复核**：行情在事务外获取，短事务复核账户与生效政策身份、账本版本和持仓代码集合，输入变化则重取。建议引用与模型实际读取的报告版本一致。
+   - **显式迁移**：`db.migrate()` 创建库、启用 WAL 并逐版升级；日常 `db.open()` 按需以 `ro`/`rw` 打开现有库，严格校验 `user_version` 与 WAL，缺库或不匹配即报错。
+   - **不可变凭证与短事务**：凭证目录仅限服务同 uid 写入。写入口在 SQLite 写锁外经 `precheck_all` 读取原件、算 SHA-256 并记录同一文件描述符身份；写事务内 `verify_checked` 禁止跟随符号链接并复核权限与身份，一致则复用哈希，变化且合规才重验内容。批次入账先鉴权、查账本与成功回执再核材料，缺失或损坏存 `missing_material` 回执，齐全才核版本。
+   - **只读政策投影**：五个采集子进程以 `mode=ro` 打开主库，按需用 `account_store.install()` 与 `analysis_projection.py` 在同一连接生成持仓、事件与分析临时表，不占用主库写锁。
 
 ## 研究与模型调用
 
-1. **采集与子进程边界**：`research.execute` 与 `capital_decide` 在启动时读取并冻结判断契约、生效模型配置（合并内置[模型配置档](a_share_research/model_profile.json)与可选 `DATA_DIR/models.json` 角色覆写）及对应 `profile_sha256`、生效上限；采集完成后保存材料快照并启动独立 `node agent-runner/main.ts` 子进程（Node 24 直接运行 TypeScript，加载宿主 pi 的 `ModelRuntime`，接收同一冻结配置字节以保证 `profile_sha256` 一致，不受中途改配置影响）。总时限从采集前起算。runner 通过 stdio MCP 读取 `research://run/context` 与当前角色可用工具，不开端口也不发单次令牌。运行时从 `PI_RUNTIME` 指定的版本加载，留空时跟随宿主 pi。切换后首跑核对 `calls.identity` 中的 `$.pi_version`（报告投影为 `model_calls[].pi_version`）。
-2. **提示词缓存与预算**：研究阶段的 `*_system.j2` 保持零动态变量，静态指令与工具声明构成 `SystemMessage` 前缀；`output_schema`、`cards` 与 `acquire`进用户消息。`sessionId` 仅按 `{ system, tools }` 生成缓存键，使跨公司同阶段共享服务端提示缓存而不共享对话上下文。
-3. **取证、复核与修补**：worker 在内存中累积工具证据与轨迹，在提交稿件/补丁/决议及阶段切换或退出前批量写入 `runs.material`。来源身份或已读页冲突时由 worker 结束运行。机械检查通过后由独立复核员提交整轮决议；需要修补时 runner 另开新对话，只传索引化原稿、刷新材料与问题。每次模型尝试都经 `record_call` 记账；取证瞬时错误重试在扣除 `draft_call_reserve` 后的预算内执行，退避期间超时经 `research/model_error` 上报并记为 `timeout`。
-4. **交付与重放**：终稿在同一事务内保存报告、估值、冻结立场、事件证据与任务终态。`--replay` 按来源任务哈希复用冻结材料并仅注册试稿/复核/修补/审计工具。普通带请求编号任务中断最多重跑一次（若中断期间生效模型配置已变更则直接失败，不混用模型）。默认角色、阶段映射与上限见[模型配置档](a_share_research/model_profile.json)，运行期角色模型可经 `DATA_DIR/models.json` 热覆写。
+1. **采集与子进程边界**：`research.execute` 与 `capital_decide` 启动时冻结判断契约、生效模型配置（合并内置[模型配置档](a_share_research/model_profile.json)与可选 `DATA_DIR/models.json` 覆写）及 `profile_sha256`、生效上限；采集后保存材料快照并启动独立 `node agent-runner/main.ts` 子进程（Node 24 运行 TypeScript，加载宿主 pi 的 `ModelRuntime` 并接收同一冻结配置字节以保证 `profile_sha256` 一致）。总时限从采集前起算。runner 通过 stdio MCP 读取 `research://run/context` 与当前角色可用工具，不开端口也不发单次令牌。运行时取 `PI_RUNTIME` 指定版本，留空跟随宿主 pi；切换后首跑核对 `calls.identity` 的 `$.pi_version`（报告投影为 `model_calls[].pi_version`）。
+2. **提示词缓存与预算**：研究阶段 `*_system.j2` 保持零动态变量，静态指令与工具声明构成 `SystemMessage` 前缀；`output_schema`、`cards` 与 `acquire` 进用户消息。`sessionId` 仅按 `{ system, tools }` 生成缓存键，使跨公司同阶段共享服务端提示缓存而不共享对话上下文。
+3. **取证、复核与修补**：worker 在内存中累积证据与轨迹，在提交稿件/补丁/决议及阶段切换或退出前批量写入 `runs.material`；来源身份或已读页冲突时结束运行。机械检查通过后由独立复核员提交整轮决议；修补时 runner 另开新对话，只传索引化原稿、刷新材料与问题。每次模型尝试经 `record_call` 记账；取证瞬时错误重试在扣除 `draft_call_reserve` 后预算内执行，退避期间超时经 `research/model_error` 上报为 `timeout`。
+4. **交付与重放**：终稿在同一事务内保存报告、估值、冻结立场、事件证据与任务终态。`--replay` 按来源任务哈希复用冻结材料并仅注册试稿/复核/修补/审计工具。普通带请求编号任务中断最多重跑一次（若中断期间生效模型配置变更则直接失败，不混用模型）。默认角色、阶段映射与上限见[模型配置档](a_share_research/model_profile.json)。
 
 ## 状态与定时运行边界
 
-- **证据与任务幂等**：研究证据保留原文、出处、时间、单位、期间及算式；`exact_values` 保存未舍入值（旧报告缺此字段按原精度读取）。研究与价格任务状态均为 `queued`、`running`、`done`、`failed`：研究请求先按请求者与 `request_id` 查原任务再查公司目录，同号异内容报冲突；价格任务先校验代码与目标报告，再按 `request_id` 复用已有任务；CLI 自管任务由原进程负责。PDF 按内容哈希保存，页文本缓存绑定 PDF、提取器版本、模式和页文摘要；模型调用记录中的共享资料块与逐轮增量须能还原完整提示词并匹配调用时记录的 `prompt_sha256`；报告正文哈希发布时生成（旧记录缺哈希不补写），只读完整性巡检可在线核查库、快照、调用提示还原、引用与原件。
-- **账户与净值**：账本为唯一写入来源，成交核对凭证、账本版本与期末快照后入账（更正采用作废原事件加替代流水），缺完整材料时仅记资产观察。入账只校验经济账本（股数、现金、成本与周期），不依赖 v0 政策投影：新开仓缺 v0 政策身份或框架时照常建立成本周期，持仓与总览读取继续可用并列出 `policy_gaps`，完整性巡检不计为损坏；v0 监控及其派生评估以 409 指明待补的公司与周期，缺 v0 框架须作废原买入并重提完整流水（同成交时刻有后续加仓须按原顺序一并作废重提），仅有未初始化周期分析时提示调用 `account_cycle_analysis_initialize`，已入账的买入不能经重复提交补填开仓元数据。成交明确采用的报告（`stated_report_id`）才进入交易归因记分，成交当时可查的报告（`available_report_id`，见 `account_research_coverage`）仅用于覆盖率诊断（见[工具手册](a_share_research/tools/README.md#账户凭证与对账)）。`account_nav` 在 Web 进程内按账本持仓、现金与收盘价及交易时段修正 Dietz 即时计算，不落库；`account_nav_refs` 为兼容旧库与回退镜像保留的退役空表。
+- **证据与任务幂等**：研究证据保留原文、出处、时间、单位、期间及算式，`exact_values` 保存未舍入值（旧报告缺字段按原精度读）。研究与价格任务状态均为 `queued`、`running`、`done`、`failed`：研究请求先按请求者与 `request_id` 查原任务再查公司目录，同号异内容报冲突；价格任务先校验代码与目标报告再按 `request_id` 复用；CLI 自管任务由原进程负责。PDF 按内容哈希保存，页文本缓存绑定 PDF、提取器版本、模式和页文摘要；调用记录的共享资料块与逐轮增量须能还原完整提示词并匹配 `prompt_sha256`；报告正文哈希发布时生成（旧记录不补写），只读完整性巡检可在线核查库、快照、提示还原、引用与原件。
+- **账户与净值**：账本为唯一写入来源，成交核对凭证、账本版本与期末快照后入账（更正作废原事件加替代流水），缺完整材料时仅记资产观察。入账只校验经济账本（股数、现金、成本与周期），不依赖 v0 政策投影：新开仓缺 v0 政策身份或框架照常建成本周期，持仓与总览照常可读并列 `policy_gaps`，完整性巡检不计损坏；v0 监控及其派生评估以 409 指明待补公司与周期，缺 v0 框架须作废原买入并重提完整流水（同成交时刻有后续加仓须按原顺序一并作废重提），仅有未初始化周期分析时提示调 `account_cycle_analysis_initialize`，已入账买入不能经重复提交补填开仓元数据。成交明确采用的报告（`stated_report_id`）才入交易归因记分，成交当时可查报告（`available_report_id`，见 `account_research_coverage`）仅用于覆盖率诊断（[工具手册](a_share_research/tools/README.md#账户凭证与对账)）。`account_nav` 在 Web 进程内按账本持仓、现金与收盘价及交易时段修正 Dietz 即时计算不落库；`account_nav_refs` 为兼容旧库与回退镜像保留的退役空表。
 - **身份与凭据**：`api_keys` 保存稳定 grant 编号、角色与撤销标记；OAuth 授权码与令牌只存摘要，撤销即刻使续签、调用和写事务内授权失效。
-- **定时运行服务端状态（`scheduled_runs`）**：按 `(principal_key_id, job, slot)` 唯一记录政策激活、评估或扫描编号、最终正文、脱敏失败原因及 `acked` 状态，宿主业务脚本只保留任务锁不做本地待查对账。止损档位、机会与月批事件严格按已确认记录去重（未确认可重推；`acked` 表示脚本已处理回执，最终送达查 Hermes）。定时评估使用当时生效政策，采集中切换且确定旧评估未写入时服务端换号重试一次。跨期不补造过期日报或周报，跨日扫描先补已提交披露再评当日机会。
+- **定时运行服务端状态（`scheduled_runs`）**：按 `(principal_key_id, job, slot)` 唯一记录政策激活、评估或扫描编号、最终正文、脱敏失败原因及 `acked` 状态，宿主脚本只保留任务锁不做本地对账。止损档位、机会与月批事件严格按已确认记录去重（未确认可重推；`acked` 表示脚本已处理回执，最终送达查 Hermes）。定时评估使用当时生效政策，采集中切换且确定旧评估未写入时服务端换号重试一次。跨期不补造过期日报或周报，跨日扫描先补已提交披露再评当日机会。
 
 ## 数据层与迁移治理
 
-- **公司标识与查询**：`company_key` 是六位 ASCII 数字生成列，从 `code` 生成（接受六位或 `.SH`/`.SZ`/`.BJ` 九位代码，非空约束拒绝全角与无效后缀；原始 `code` 留作存证）。SQL 查询前统一调用 `stock_codes.normalize_key` 归一化入参，数据源层自行处理如 `T00018.SH` 等特殊标识。
+- **公司标识与查询**：`company_key` 是六位 ASCII 数字生成列，从 `code` 生成（接受六位或 `.SH`/`.SZ`/`.BJ` 九位代码，非空约束拒绝全角与无效后缀；原始 `code` 留作存证）。SQL 查询前统一调 `stock_codes.normalize_key` 归一化入参，数据源层自行处理如 `T00018.SH` 等特殊标识。
 - **表布局与关联**：大字段置表尾（`runs` 的 `request`/`identity`/`material`、`reports.body`、`calls` 的 `response`/`prompt`）避免小列读取遍历溢出页。`runs.parent_report_id`、`runs.is_feedback`、`runs.batch_id` 为生成列，供关联父报告、纠错和月批（断链或孤立任务由完整性巡检列入 `dangling_parent_reports` / `orphan_batch_runs`）。`runs.id`、`reports.id` 使用 `AUTOINCREMENT`。
-- **记分样本常量**：`db.RESEARCH_ORIGINAL` 选 `kind='research'`、`replay_of IS NULL`、非纠错任务；`db.FORMAL_REPORT` 另要求 `passed=1` 与任务状态 `done`。冻结记分按各自定义选样：`validation.source()` 按请求中 `feedback` 真值排除纠错、按问题是否等于批次问题区分批次与主动研究，且按通过报告取样的冻结查询不额外要求任务状态为 `done`；统一这些条件须另开记分版本（见[判断验证](docs/judgment-validation.md)）。
+- **记分样本常量**：`db.RESEARCH_ORIGINAL` 选 `kind='research'`、`replay_of IS NULL`、非纠错任务；`db.FORMAL_REPORT` 另要求 `passed=1` 与任务状态 `done`。冻结记分按各自规则选样：`validation.source()` 按请求中 `feedback` 真值排除纠错、按问题是否等于批次问题区分批次与主动研究，且按通过报告取样的冻结查询不额外要求任务状态为 `done`；统一条件须另开记分版本（见[判断验证](docs/judgment-validation.md)）。
 - **验收与治理规则**：
   1. 带公司代码的新表须有 `company_key` 且跨表只用其比较；表间关系用列表示；大字段置表尾，其后追加高频读取列须配索引或重建表。
   2. 涉及选样的变更须在同一生产数据副本比对新旧样本编号，并用通过报告的失败、运行中和纠错变体验证冻结语义。

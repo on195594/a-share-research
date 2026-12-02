@@ -184,7 +184,7 @@ def summarize(
     """Return research, informational prompts, and thesis-only review escalations.
 
     Candidates on a board the account cannot trade stay in research but are never named by
-    buy/switch advice (docs/specs/2026-11-04-untradable-boards-spec.md).
+    buy/switch advice.
     """
     cards = {card["code"]: card for card in result.get("cards", [])}
     missing = result.get("missing", [])

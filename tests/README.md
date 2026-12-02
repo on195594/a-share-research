@@ -4,15 +4,11 @@
 
 `test_*.py` 按能力组织。`data/` 保存真实采集的财务、行情、报告、公告等回归输入。`support/` 提供共享构造器和装载器，覆盖报告、立场、接续与跨页数字引文核验（`reports.py`、`stance.py`、`continuation.py`、`delivery.py`、`split_numbers.py`），财务、估值、行情、初筛与扫描（`financials.py`、`valuation.py`、`market_replay.py`、`scans.py`），账户与持仓（`accounts.py`、`positions.py`、`account_analysis.py`），政策与监控评估（`policy.py`、`policy_replay.py`、`evaluations.py`），完整性与备份（`backup.py`），以及 Web、MCP、Hermes 与模板渲染（`web.py`、`mcp.py`、`hermes.py`、`templates.py`）。修改用例输入前先复制公共样本。
 
-`conftest.py` 隔离数据与缓存，提供本地 Web、HTTP 服务及 pi 环境 fixture。需要新库的用例先显式迁移，再打开数据库。HTTP 用例在同一 Web 应用上覆盖网页和 `/mcp`。Compose 验收核对宿主 `127.0.0.1:8620`、`127.0.0.1:8621` 都映射至 `web:8620` 并返回相同的 `/ready` 状态。依赖真实 pi 的用例在缺少环境时跳过；付费模型用例另需 `PI_LIVE_TEST=1`。
+`conftest.py` 隔离数据与缓存，提供本地 Web、HTTP 服务及 pi 环境 fixture；需要新库的用例先显式迁移再打开。HTTP 用例在同一 Web 应用上覆盖网页和 `/mcp`（Compose 验收同时核对 8620/8621 映射与 `/ready`）。依赖真实 pi 的用例在缺少环境时跳过；付费模型用例另需 `PI_LIVE_TEST=1`。
 
 ## 验证范围
 
-在仓库根目录，按受影响的入口选择文件。例如：
-
-```bash
-nice -n 15 uv run pytest -x -q tests/test_account_ledger.py
-```
+在仓库根目录按受影响入口靶向运行（例如 `nice -n 15 uv run pytest -x -q tests/test_account_ledger.py`）：
 
 | 能力 | 代表入口 |
 |---|---|
@@ -25,8 +21,8 @@ nice -n 15 uv run pytest -x -q tests/test_account_ledger.py
 
 `test_policy_samples.py` 重放真实政策评估，只在改动 `a_share_research/policy/` 时运行；样本含真实持仓，存放在私有证据目录 `~/.local/share/a-share-research-evaluations/policy-samples/`（可用 `POLICY_SAMPLES` 指定），不进仓库。
 
-需要跨模块离线回归时运行 `nice -n 15 uv run pytest -x -q tests`。已有项目环境可用 `uv run --no-sync --offline pytest ...`。`agent-runner` 的 TypeScript 测试用 `node --test 'agent-runner/tests/*.test.ts'` 运行。各类变更的真实样本、浏览器与模型验证要求见[验证与交付](../AGENTS.md#验证与交付)。
+跨模块离线回归运行 `nice -n 15 uv run pytest -x -q tests`（已有环境可加 `--no-sync --offline`）；`agent-runner` 用 `node --test 'agent-runner/tests/*.test.ts'`。各类变更验证与交付标准见[验证与交付](../AGENTS.md#验证与交付)。
 
 ## 清理边界
 
-可清理 `__pycache__/`、`.pytest_cache/`、`.ruff_cache/`。保留 `tests/data/` 的真实样本、运行数据库、环境文件与仓库外评估证据。
+可清理 `__pycache__/`、`.pytest_cache/`、`.ruff_cache/`。保留 `tests/data/` 真实样本、运行数据库、环境文件与仓库外评估证据。

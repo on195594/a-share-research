@@ -107,7 +107,7 @@ def loads_json(raw: str | bytes):
 
 
 def untradable_boards(value: object) -> list[str]:
-    """Validate a policy's boards the account cannot trade (docs/specs/2026-11-04-untradable-boards-spec.md)."""
+    """Validate a policy's boards the account cannot trade."""
     if (
         not isinstance(value, list)
         or any(item not in boards.RESTRICTABLE for item in value)

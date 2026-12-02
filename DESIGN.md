@@ -23,29 +23,24 @@ colors:
   chart-grid: "#DFE6EE"
   chart-band: "#E2EDF7"
 typography:
+  fontFamily: 'ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif'
   display:
-    fontFamily: 'ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: "clamp(1.75rem, 2.2vw, 2.125rem)"
     fontWeight: 700
   heading:
-    fontFamily: 'ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: 19px
     fontWeight: 700
   body:
-    fontFamily: 'ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: 16px
     fontWeight: 400
     lineHeight: 1.65
   sm:
-    fontFamily: 'ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: 14px
     fontWeight: 400
   compact:
-    fontFamily: 'ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: 13px
     fontWeight: 400
   chart:
-    fontFamily: 'ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif'
     fontSize: 12px
     fontWeight: 400
 rounded:
@@ -107,7 +102,7 @@ components:
 
 手机单列、左右留白 20px，常规阅读列最大 780px；相关动作同行可换行。间距按 frontmatter 的 `spacing` 使用。条目与图表用 `line` 细线分隔，无装饰卡片或 KPI 大数字墙；多指标用小倍数表。
 
-全站只对四类焦点内容使用纯白工作单面：首页“资金决定”工作单（`decision-sheet`）、投资卡片（`.card` / `.card.full`）、报告档案头（`.stub`）和登录/OAuth 授权单（`.auth-sheet`）。`decision-sheet`、`.stub` 与 `.auth-sheet` 顶部饰以 `3px` `accent` 指示条；首页右栏（研究启动与待处理）、组合与公司子页、初筛批次、图表与表格均直接落在 `background` 纸面上，由发丝线分隔。
+全站只对四类焦点内容使用纯白工作单面（`surface` 与 `1px` `line` 边框，平面无阴影）：首页“资金决定”工作单（`decision-sheet`）、投资卡片（`.card` / `.card.full`）、报告档案头（`.stub`）和登录/OAuth 授权单（`.auth-sheet`）。`decision-sheet`、`.stub` 与 `.auth-sheet` 顶部饰以 `3px` `accent` 指示条；首页右栏（研究启动与待处理）、组合与公司子页、初筛批次、图表与表格均直接落在 `background` 纸面上，由发丝线分隔。
 
 首页是唯一宽页：≥1100px 时共用 1160px 内容宽度，顶部左列展示资金决定工作单（`1.85fr`），右列放搜索与待处理（`1fr`），下方为两列等高“值得继续研究”摘要卡；窄屏按资金决定 → 搜索 → 待处理 → 摘要卡单列排列。图表网格手机一列，≥640px 两列。
 
@@ -115,7 +110,7 @@ components:
 
 ## Elevation & Depth
 
-平面、无阴影。仅上述四类焦点工作单使用纯白 `surface` 与 `1px` `line` 边框。避免卡片套卡片：白色卡片或报告头内部的指标格（`.snapshot`、`.card-keys`、`.checkup`）贴合发丝线分格，不套圆角边框；独立于纸面上的指标格使用 `surface` 底与 `1px` `line` 边。白色卡片或报告头内部展开的出处列表使用 `background` 浅底与左侧 `2px` `accent` 竖线；报告头与正文之间用 `1px` `line` 实线分隔；反证与推翻证据用左侧 `3px` `caution` 竖线，不铺整块底色。
+平面、无阴影；避免卡片套卡片：白色卡片或报告头内部的指标格（`.snapshot`、`.card-keys`、`.checkup`）贴合发丝线分格，不套圆角边框；独立于纸面上的指标格使用 `surface` 底与 `1px` `line` 边。白色卡片或报告头内部展开的出处列表使用 `background` 浅底与左侧 `2px` `accent` 竖线；报告头与正文之间用 `1px` `line` 实线分隔；反证与推翻证据用左侧 `3px` `caution` 竖线，不铺整块底色。
 
 ## Shapes
 
@@ -175,7 +170,7 @@ components:
 
 财务体征有任一可读项即展示；不足两期的行保留并说明，无期间的组略去。分开标明单季/历年与期末口径，逐期读数独立成行。有财务体征时，省去独立的单季利润柱，默认另列现金流转化和同期对比，其余折叠为“更多走势”；无体征时默认前 4 张图。
 
-候选页在 Q20、S10 名单上方各列周期行业席位数，随后展示因子矩阵、行业分布与初筛前表现；逐家明细默认折叠，标明小行业采用的分位口径，并从阅读提示链接至相应方法卡。明细含公司名与代码、选定/机械排名标签、因子原值与分位细条、近 4 年扣非净利迷你柱；筛选规则见[候选实验方案](docs/screening-experiment.md)，批次框架见 [batch.html](a_share_research/templates/batch.html)，候选池明细见 [_batch_pool.html](a_share_research/templates/_batch_pool.html)。
+候选页在 Q20、S10 名单上方各列周期行业席位数，随后展示因子矩阵、行业分布与初筛前表现；逐家明细默认折叠，标明小行业采用的分位口径，并从阅读提示链接至相应方法卡。明细含公司名与代码、选定/机械排名标签、因子原值与分位细条、近 4 年扣非净利迷你柱；筛选规则见[候选初筛与判断验证](docs/judgment-validation.md#候选初筛与机械月批)，批次框架见 [batch.html](a_share_research/templates/batch.html)，候选池明细见 [_batch_pool.html](a_share_research/templates/_batch_pool.html)。
 
 每图都有标题、默认最新值读数、口径与来源，以及“本图数值”折叠列表作为完整 HTML 等价物，键盘与读屏可达。双系列必有图例，单系列不额外加图例。
 
