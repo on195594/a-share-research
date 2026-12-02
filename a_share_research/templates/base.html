@@ -17,13 +17,12 @@
   {% if csrf %}
   <nav class="shell-nav" aria-label="主要页面">
     {% set path = request.url.path if request is defined else '' %}
-    {# First matching section wins; monitor evaluations are opened from the portfolio. #}
+    {# First matching section wins. #}
     {% set sections = [
-      ('/portfolio/overview', '我的组合', ('/portfolio', '/account', '/policy/evaluations')),
+      ('/portfolio/overview', '我的组合', ('/portfolio', '/account', '/policy')),
       ('/batches', '候选初筛', ('/batches',)),
       ('/research-library', '研究库', ('/research-library',)),
-      ('/policy', '投资政策', ('/policy',)),
-      ('/connections', '授权管理', ('/connections',)),
+      ('/connections', '设置', ('/connections',)),
     ] %}
     {% set current = namespace(href=none) %}
     {% for href, label, prefixes in sections if current.href is none %}

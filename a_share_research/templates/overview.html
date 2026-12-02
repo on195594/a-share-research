@@ -26,7 +26,8 @@
 </div>
 <div class="actions"><a class="link" href="/account/evidence">上传账户凭证</a>
   <a class="link" href="/account/ledger/new">记一笔成交</a>
-  <a class="link" href="/account/nav">账户收益</a></div>
+  <a class="link" href="/account/nav">账户收益</a>
+  <a class="link" href="/policy">投资政策</a></div>
 {% for company in view.holdings or [] %}
 <section class="policy-section"{% if loop.first %} id="holdings"{% endif %}>
   <h2><a href="/stock/{{ company.code }}/overview">{{ company.name or company.code }}</a>
