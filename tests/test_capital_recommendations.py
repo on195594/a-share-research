@@ -164,6 +164,12 @@ def test_sell_action_resolves_by_net_sold_shares_and_new_positions_keep_the_mate
     swapped = rotation()
     swapped['changes'][0]['legs'][1]['framework'] = 'C'
     ledger.validate_proposal(swapped, snapshot, snapshot.candidate_closes, [], {'000982': 'C资源'})
+    # An unconfirmed industry gives no framework, so no framework opens the position.
+    for framework in ('A通用', 'C'):
+        unconfirmed = rotation()
+        unconfirmed['changes'][0]['legs'][1]['framework'] = framework
+        with pytest.raises(ValueError, match=r'legs\[1\]\.code 000982 的行业未确认'):
+            ledger.validate_proposal(unconfirmed, snapshot, snapshot.candidate_closes, [], {'000982': None})
 
 
 @pytest.fixture

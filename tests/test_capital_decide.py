@@ -13,6 +13,7 @@ from mcp.shared.memory import create_client_server_memory_streams
 from a_share_research import api_keys, capital_decide, capital_recommendations, capital_scoring, db, deploy, market, service
 from a_share_research.account import evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Opening
+from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import registry
 from a_share_research.policy.v0 import account_store, commands_holdings, domain
 from a_share_research.policy.v0.market_quotes import PriceQuote
@@ -56,8 +57,11 @@ def account(tmp_path, bind_account, monkeypatch):
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date()})
         quote = PriceQuote(10, '2026-11-27', '15:00:00', 'fixture')
+        # Real Tushare stock_basic label of 300750, a trusted A通用 industry.
+        industries = MarketDataResult({code: '电气设备' for code in ('600991', '600993', '000994')}, 'ok',
+                                      'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes: ({code: quote for code in codes}, None))
+                            lambda codes: ({code: quote for code in codes}, industries))
         yield Context(conn, tmp_path / 'app.db', assistant), owner
 
 

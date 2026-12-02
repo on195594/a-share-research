@@ -11,6 +11,7 @@ import pytest
 from a_share_research import api_keys, capital_material, capital_snapshot, db, gate
 from a_share_research.account import evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
+from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import capture, registry
 from a_share_research.policy.v0 import account_store, commands_holdings
 from a_share_research.policy.v0.market_quotes import PriceQuote
@@ -94,6 +95,13 @@ def account(tmp_path, bind_account, monkeypatch):
             11, '2026-11-30', '15:00:00', 'daily', suspended=True))
         monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
         yield conn, owner
+
+
+def industries(monkeypatch, mapping):
+    # The Tushare stock_basic map read with the quotes; labels below are real ones from the production cache.
+    fetch = commands_holdings.fetch_monitor_price_quotes
+    result = MarketDataResult(mapping, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
+    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes: (fetch(codes)[0], result))
 
 
 def test_frozen_capital_and_ruling_inputs(account):
@@ -253,6 +261,8 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3)
         VALUES ('researching',?,'20261201','{}',?,'["600991.SH"]',?,'["600996.SH"]')""",
         (AS_OF.isoformat(), '[{"code":"600991.SH","name":"持仓"}]', '[{"code":"600996.SH","name":"机械前列","industry":"有色金属"}]'))
+    # 600998 has no cached industry: it stays a candidate but has no framework to open with.
+    industries(monkeypatch, {'600995': '电气设备', '600996': '铜'})
 
     monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
     run = db.create_run(conn, '600998', status='done')
@@ -270,8 +280,9 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         'expected_return': None, 'conservative_return': None}
     assert material['holding_cards']['600992'] is None
     openings = {c['code']: c.pop('opening') for c in material['candidates']}
-    assert {c: (o['framework'], o['shares'], o['stop_loss_20']) for c, o in openings.items()} == {
-        '600995': ('A通用', 100, 5.606), '600996': ('C资源', 100, 9.009), '600998': ('A通用', 100, 8.008)}
+    assert {c: (o['framework'], o['shares'], o.get('stop_loss_20')) for c, o in openings.items()} == {
+        '600995': ('A通用', 100, 5.606), '600996': ('C资源', 100, 9.009), '600998': (None, 100, None)}
+    assert set(openings.pop('600998')) == {'framework', 'shares', 'cash_needed'}
     for code, opening in openings.items():
         # The material quotes the ruling's own arithmetic for the smallest buy, whatever cash and budgets allow today.
         roomy = PARAMETERS | dict(max_position_risk_pct=100, max_portfolio_risk_pct=100)
@@ -305,6 +316,53 @@ def test_opening_prices_the_real_catl_lot_of_the_2026_12_01_decision():
     # A STAR lot is 200 shares; a resource industry routes to the 25% second stop.
     star = capital_material._opening('688981', Decimal('100'), '有色金属', Decimal('99553.53'), dict(slippage_bps=10))
     assert (star['framework'], star['shares'], star['stop_loss_20']) == ('C资源', 200, 75.075)
+
+
+@pytest.mark.parametrize('industry,framework', [('铜', 'C资源'), ('软件服务', 'F科技'), ('电气设备', 'A通用'), (None, None)])
+def test_pool_and_researched_candidates_read_one_industry_map(account, monkeypatch, industry, framework):
+    conn, _ = account
+    monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
+    body = dict(verdict='值得继续研究', summary='分批', stance_calc=dict(action='现在分批'), risks=[])
+    run = db.create_run(conn, '600998', status='done')
+    db.save_report(conn, run, '600998', '候选', '2026Q3', True, body['verdict'], body)
+    industries(monkeypatch, {} if industry is None else {'600998': industry})
+
+    def opening():
+        candidate, = (c for c in capital_material.prepare(conn)[2]['candidates'] if c['code'] == '600998')
+        return 'screen' in candidate, candidate['opening']
+
+    outside = opening()
+    # The pool's SW level-1 label would route every case to C资源; it no longer decides the framework.
+    conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3)
+        VALUES ('frozen',?,'20261201','{}','[]','[]',?,'[]')""",
+        (AS_OF.isoformat(), '[{"code":"600998.SH","name":"候选","industry":"有色金属"}]'))
+    inside = opening()
+    assert (outside[0], inside[0]) == (False, True)
+    assert outside[1] == inside[1] and inside[1]['framework'] == framework
+    assert ('position_risk_pct' in inside[1]) is (framework is not None)
+
+
+def test_resource_framework_rejects_the_lot_a_default_framework_allows():
+    # Real 601899 report close 29.25 (2026-11-04); Tushare stock_basic files 紫金矿业 under 铜.
+    # Isolated simulation: 100,000 cash, no holdings, 10 bps slippage, 6% single and ample 50% portfolio budget.
+    parameters = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=50, drawdown_halt_amount=15000, slippage_bps=10)
+    snapshot = capital_snapshot.Snapshot(
+        as_of=AS_OF, account_scope='fixture', cash=Decimal(100000), total_assets=Decimal(100000), holdings={},
+        candidate_closes={'601899': Decimal('29.25')}, pool_high_water=Decimal(100000), pool_drawdown=Decimal(0),
+        identity='fixture', activation_id=1, evidence_refs={})
+    assert capital_material._opening('601899', Decimal('29.25'), None, Decimal(100000), parameters)['framework'] is None
+    assert capital_material._opening('601899', Decimal('29.25'), '铜', Decimal(100000), parameters)['framework'] == 'C资源'
+
+    def status(framework, shares, close='29.25', code='601899'):
+        leg, = capital_material.rule(replace(snapshot, candidate_closes={code: Decimal(close)}), parameters,
+                                     [Leg('buy', code, shares, framework)])['legs']
+        return leg['status'], leg['reason_code']
+
+    ok, over = ('executable', None), ('rejected', 'position_risk_limit')
+    assert (status('A通用', 1000), status('C资源', 1000), status('C资源', 900), status('C资源', 800)) == (ok, over, over, ok)
+    # Constructed counterpart: a 软件服务 candidate (real label of 002230) at a constructed 25.00 close.
+    assert capital_material._opening('002230', Decimal('25'), '软件服务', Decimal(100000), parameters)['framework'] == 'F科技'
+    assert [status(f, n, '25', '002230') for f, n in (('A通用', 1000), ('F科技', 1000), ('F科技', 800))] == [ok, over, ok]
 
 
 # Real 601899 report: frozen at close 29.25 on 2026-11-04 with 10.81% expected / -4.29% conservative returns.

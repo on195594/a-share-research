@@ -32,7 +32,7 @@ def _mechanical(conn) -> tuple[list[int], dict[str, dict]]:
             if 'cycle_peak' in row:
                 screen['cycle_peak'] = row['cycle_peak']
             companies[stock_codes.normalize_key(row['code'])] = dict(
-                name=row['name'], industry=row.get('industry'), screen=screen)
+                name=row['name'], screen=screen)
     return [batch['id']], companies
 
 
@@ -62,10 +62,13 @@ def _monitor(conn, ids):
 
 def _opening(code, close, industry, total_assets, parameters):
     # The ruling's own arithmetic for the smallest buy, so a candidate's risk is read, not re-derived.
-    framework, _ = domain.infer_framework(industry)
+    framework, confirmed = domain.infer_framework(industry)
     _, shares = commands_holdings._a_share_board(code)
     fill = trading_costs.fill_price('buy', close, Decimal(str(parameters['slippage_bps'])))
     delta = trading_costs.cash_delta('buy', shares, fill)
+    if not confirmed:
+        # A missing or unsupported industry only defaults to A通用; no framework means no new position.
+        return dict(framework=None, shares=shares, cash_needed=float(-delta))
     stop, risk = portfolio_scenario.opening_risk(framework, close, fill, shares)
     return dict(framework=framework, shares=shares, cash_needed=float(-delta), stop_loss_20=float(stop),
                 position_risk_pct=round(float(risk * 100 / (total_assets + delta + close * shares)), 2))
@@ -112,7 +115,8 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             if code in mechanical:
                 candidate['screen'] = mechanical[code]['screen']
             if code in snapshot.candidate_closes:
-                candidate['opening'] = _opening(code, snapshot.candidate_closes[code], mechanical.get(code, {}).get('industry'),
+                # Pool and researched candidates share the policy monitor's industry map, not the pool's SW level 1.
+                candidate['opening'] = _opening(code, snapshot.candidate_closes[code], snapshot.candidate_industries.get(code),
                                                 snapshot.total_assets, parameters)
             if code in snapshot.candidate_closes and (reason := monitor_research._opportunity(
                     monitor_research._row(code, card), snapshot.as_of.date())) is not None:

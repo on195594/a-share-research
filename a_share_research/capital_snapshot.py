@@ -17,6 +17,8 @@ from a_share_research.policy.v0 import account_store, commands_holdings, domain,
 class FrozenSnapshot(Snapshot):
     close_day: date
     holding_names: dict[str, str | None]
+    # Tushare stock_basic industry from the cache the quotes were read with; a code without one is unconfirmed.
+    candidate_industries: dict[str, str]
 
 
 def trading_days(opened: str, now: datetime, history: nav.CloseHistory) -> set[date]:
@@ -88,7 +90,8 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         days = trading_days(opened, now, history)
         close_day = max(days)
         close_time = now if close_day == now.date() else datetime.combine(close_day, time.max, db.SHANGHAI)
-        quotes, _ = commands_holdings.fetch_monitor_price_quotes(codes)
+        quotes, industry = commands_holdings.fetch_monitor_price_quotes(codes)
+        industries = industry.value if industry is not None and industry.status == 'ok' and industry.value else {}
         holdings = {}
         holding_names = {}
         for row in policy_book['holdings']:
@@ -114,6 +117,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             quote = quotes[code]
             if quote is not None and not quote.suspended and capture.holding_quote(code, quote, close_time):
                 candidates[code] = Decimal(str(quote.price))
+        candidate_industries = {code: industries[code] for code in candidates if code in industries}
         assets = book.cash + sum(h.shares * h.close for h in holdings.values())
         high = nav.pool_high_water(*book_snapshot, trading_days=days, total_assets=assets, history=history)
 
@@ -126,7 +130,8 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
                        for row in conn.execute(service.LATEST_FORMAL_REPORT_ID, (code,))]
             monitor = overview._saved_monitor(conn)
         refs = dict(report_ids=reports, monitor_evaluation_ids=[monitor['id']] if monitor is not None else [])
-        return FrozenSnapshot(close_day=close_day, holding_names=holding_names, as_of=now, account_scope=scope, cash=book.cash,
+        return FrozenSnapshot(close_day=close_day, holding_names=holding_names, candidate_industries=candidate_industries,
+                              as_of=now, account_scope=scope, cash=book.cash,
                               total_assets=assets, holdings=holdings, candidate_closes=candidates,
                               pool_high_water=high,
                               pool_drawdown=high - assets, identity=activation['identity'],
