@@ -98,6 +98,15 @@ def test_drawdown_at_threshold_blocks_only_the_buy(frozen):
     assert buy["executed_shares"] == 0 and "15000" in buy["detail"]
 
 
+def test_keep_does_not_force_sell_even_when_over_budget_and_drawdown_halted(frozen):
+    frozen["pool_drawdown"] = Decimal("15000")
+    result = adjudicate(**frozen, legs=[])
+    assert result["legs"] == []
+    assert result["cash_after"] == 1500
+    assert result["total_assets_after"] == 91000
+    assert result["reductions"] == {"600981": {"required_shares": 200, "executable_shares": 200}}
+
+
 def test_swap_buys_are_bounded_by_cash_and_risk_only(frozen):
     # The owner retired the trial-principal cap on 2026-12-01: sale proceeds fund any number of buy legs.
     result = adjudicate(**frozen, legs=[Leg("sell", "600981", 200), Leg("buy", "000981", 100), Leg("buy", "000981", 100)])

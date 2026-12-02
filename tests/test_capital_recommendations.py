@@ -249,6 +249,56 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     missing = tool_data(client, token, 'capital_recommendation', {'recommendation_id': 999})['data']
     assert tool_data(client, token, 'capital_recommendation', {'recommendation_id': foreign['id']})['data'] == missing
     assert missing['recommendation'] is None
+    assert read['recommendation']['comparison'] is None and read['recommendation']['policy_notice'] is None
+    assert 'risk_advisories' not in read['recommendation']
+
+
+def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapshot, web, mcp_http):
+    from a_share_research import capital_material
+    conn, creator, snapshot, token, _ = bound_snapshot
+    proposal = rotation()
+    proposal['holdings']['000980'] = dict(action='keep', reason='订单稳定')
+    cards = {
+        '600981': {'card_status': '有效', 'expected_return': 0.0435, 'conservative_return': -0.02, 'horizon_years': 2.41},
+        '000982': {'card_status': '有效', 'expected_return': 0.1085, 'conservative_return': 0.01, 'horizon_years': 2.41},
+    }
+    legs = [Leg(**leg) for change in proposal['changes'] for leg in change['legs']]
+    ruled = capital_material.rule(snapshot, PARAMETERS, legs, cards=cards)
+    saved = ledger.save(conn, request_id=service.capital_request_id(snapshot.account_scope, '2026-11-28'),
+                        created_by=creator, snapshot=snapshot, proposal=proposal, ruling=ruled,
+                        candidate_codes=snapshot.candidate_closes)
+    read = overview.capital_recommendation(conn, snapshot.account_scope)
+    assert read['recommendation']['id'] == saved['id']
+    assert read['recommendation']['comparison'] == ruled['comparison']
+    assert read['recommendation']['policy_notice'] is None
+    assert 'risk_advisories' not in read['recommendation']
+    assert tool_data(mcp_http[0], token, 'capital_recommendation')['data'] == read
+
+    response = web.home_page(page_request('/'), 'owner')
+    html = BeautifulSoup(response.body, 'html.parser')
+    panel = html.find('h1', string='资金决定').parent
+    text = panel.get_text(' ', strip=True)
+    assert '方案净值对照（相对不动，非收益承诺）' in text
+    assert '仅卖留现对照' in text
+    assert '组合止损风险' in text and '组合止损风险参考' not in text
+    assert '仓位/风控参考' not in text
+    assert panel.find('details').summary.get_text(strip=True) == '维持 1 只'
+    assert '测算口径与未知项' in text
+
+    halted_snapshot = replace(snapshot, pool_high_water=snapshot.total_assets + Decimal('15000'),
+                              pool_drawdown=Decimal('15000'))
+    keep = dict(decision='keep', changes=[], keep_reason='已达回撤停买线，现有持仓不强迫卖出',
+                holdings={code: dict(action='keep', reason='继续观察') for code in snapshot.holdings})
+    halted_ruled = capital_material.rule(halted_snapshot, PARAMETERS, [])
+    ledger.save(conn, request_id=service.capital_request_id(snapshot.account_scope, '2026-11-29'),
+                created_by=creator, snapshot=halted_snapshot, proposal=keep, ruling=halted_ruled,
+                candidate_codes=halted_snapshot.candidate_closes)
+    halted_read = overview.capital_recommendation(conn, snapshot.account_scope)
+    notice = halted_read['recommendation']['policy_notice']
+    assert notice is not None and '停买线' in notice and '禁止新增买入' in notice and '不强迫卖出' in notice
+    assert tool_data(mcp_http[0], token, 'capital_recommendation')['data'] == halted_read
+    halted_text = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent.get_text(' ', strip=True)
+    assert notice in halted_text and '维持现状' in halted_text
 
 
 def test_home_empty_failed_newer_task_and_keep(bound_snapshot, web):

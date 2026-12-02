@@ -31,6 +31,7 @@ class CapitalSession:
         self.snapshot, self.parameters, self.material = snapshot, parameters, material
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
         self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
+        self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
         self.active_profile = model_profile.load_active() if active_profile is None else active_profile
         self.limit = self.active_profile.profile.limits.capital_decision_attempts
         self.deadline = time.monotonic() + self.active_profile.profile.limits.run_seconds
@@ -77,7 +78,7 @@ class CapitalSession:
 
     def _freeze(self, proposal, parsed):
         legs = [Leg(**leg.model_dump()) for change in parsed.changes for leg in change.legs]
-        ruling = capital_material.rule(self.snapshot, self.parameters, legs)
+        ruling = capital_material.rule(self.snapshot, self.parameters, legs, cards=self.cards)
         problems = [{k: leg[k] for k in ('index', 'code', 'reason_code', 'detail')}
                     for leg in ruling['legs'] if leg['status'] != 'executable']
         if problems and self.attempt < self.limit:

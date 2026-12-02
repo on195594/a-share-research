@@ -1,7 +1,7 @@
 """After-close decisions through the real queue, submission MCP, adjudicator and ledger."""
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
 
@@ -10,7 +10,7 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
-from a_share_research import api_keys, capital_decide, capital_recommendations, capital_scoring, db, deploy, market, service
+from a_share_research import api_keys, capital_decide, capital_recommendations, capital_scoring, db, deploy, market, overview, service
 from a_share_research.account import evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Opening
 from a_share_research.core.market_data import MarketDataResult
@@ -435,3 +435,164 @@ def test_scoring_failure_preserves_decision_and_idle_return(account, monkeypatch
     assert attempts == [('2026-11-27', True), (None, False)]
     assert tuple(conn.execute('SELECT status,error FROM capital_decision_tasks').fetchone()) == ('done', None)
     assert caplog.text.count('Capital scoring tick failed') == 2
+
+
+def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sell(tmp_path, bind_account, monkeypatch):
+    from pathlib import Path
+    from a_share_research.account.reconciliation import Event, Snapshot as BookSnapshot
+
+    real_report = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
+        'reports'] if r['code'] == '601899.SH')
+
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
+        api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
+        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
+        directory = tmp_path / 'evidence'
+        sha = evidence.store(directory, b'fictional opening')
+        ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=120000),
+                          datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
+        position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
+        profile = account_store.initialize(conn, assistant, 'fictional-asset-book', directory, [sha])['profile_identity']
+        bind_account(conn, 'fictional-asset-book')
+        batch = ledger.Batch(
+            expected_version=0,
+            events=[Event(kind='buy', code='600990', shares=4500, price=26, fees=30, occurred_at='2026-11-26T10:00:00+08:00')],
+            evidence_hashes=[sha],
+            snapshot=BookSnapshot(positions={'600990': 4500}, market_values={'600990': 117000}, cash=2970, total_assets=119970),
+            position_entries={'0': dict(framework='A通用', policy_identity=profile)},
+        )
+        assert ledger.submit(conn, assistant, 'fictional-asset-book', batch, directory)['status'] == 'posted'
+        params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
+                                   drawdown_halt_amount=15000, slippage_bps=10)
+        manifest = registry.register(conn, params)
+        registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
+        for code in ('600990', '600991'):
+            run = db.create_run(conn, code, status='done')
+            db.save_report(conn, run, code, '样本' + code, real_report['period'], True, real_report['verdict'], real_report['body'])
+        conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
+            VALUES ('frozen',?,'20261127','{}','["600991.SH"]',
+                    '[{"code":"600991.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
+        monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
+        monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
+        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
+        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
+        quotes = {'600990': PriceQuote(22.6, '2026-11-27', '15:00:00', 'fixture'),
+                  '600991': PriceQuote(15, '2026-11-27', '15:00:00', 'fixture')}
+        industries = MarketDataResult({'600991': '电气设备'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
+        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
+                            lambda codes: ({code: quotes[code] for code in codes}, industries))
+
+        ctx = Context(conn, tmp_path / 'app.db', assistant)
+        invoke(ctx, 'capital_decision_request', {})
+        bad_buy = dict(
+            decision='change',
+            holdings={'600990': dict(action='reduce', reason='换仓至更高预期收益标的')},
+            changes=[dict(
+                legs=[dict(side='sell', code='600990', shares=1000),
+                      dict(side='buy', code='600991', shares=1000, framework='A')],
+                funding_source='卖出600990回款', destination='买入600991',
+                reason_vs_keep='候选预期回报高', invalidating_evidence='下季订单同比转负', valid_until='2026-12-07',
+            )],
+        )
+        keep = dict(
+            decision='keep',
+            holdings={'600990': dict(action='keep', reason='回撤已达停买线，持仓超限不强迫卖出')},
+            changes=[],
+            keep_reason='资金池回落已触发停买线禁止新增买入；现有持仓继续观察，不因仓位超限强迫卖出',
+        )
+        replies = scripted(monkeypatch, [bad_buy, keep])
+        assert capital_decide.tick(conn)
+        assert replies[0].is_error
+        assert any(leg['reason_code'] == 'drawdown_halt' for leg in replies[0].structured_content['legs'])
+        assert not replies[1].is_error
+
+        calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
+        material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
+        assert material['policy_constraints']['drawdown_halted'] is True
+        assert material['comparisons']['buy_policy_status']['reason_code'] == 'drawdown_halt'
+        assert material['comparisons']['cash_buys'] == [] and material['comparisons']['sell_then_buy'] == []
+        cand = next(c for c in material['candidates'] if c['code'] == '600991')
+        assert cand['card']['expected_return'] > 0.3
+
+        record = capital_recommendations.get(conn, replies[1].structured_content['recommendation_id'])
+        assert record['proposal']['decision'] == 'keep'
+        assert record['ruling']['legs'] == []
+        assert '600990' in record['ruling']['reductions']
+        projected = overview.capital_recommendation(conn, record['snapshot']['account_scope'])
+        assert '停买线' in projected['recommendation']['policy_notice']
+
+
+def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, bind_account, monkeypatch):
+    from pathlib import Path
+    from a_share_research.account.reconciliation import Event, Snapshot as BookSnapshot
+
+    real_report = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
+        'reports'] if r['code'] == '601899.SH')
+
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
+        api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
+        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
+        directory = tmp_path / 'evidence'
+        sha = evidence.store(directory, b'fictional opening')
+        ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=120000),
+                          datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
+        position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
+        profile = account_store.initialize(conn, assistant, 'fictional-asset-book', directory, [sha])['profile_identity']
+        bind_account(conn, 'fictional-asset-book')
+        batch = ledger.Batch(
+            expected_version=0,
+            events=[Event(kind='buy', code='600990', shares=500, price=26, fees=5, occurred_at='2026-11-26T10:00:00+08:00')],
+            evidence_hashes=[sha],
+            snapshot=BookSnapshot(positions={'600990': 500}, market_values={'600990': 15000}, cash=106995, total_assets=121995),
+            position_entries={'0': dict(framework='A通用', policy_identity=profile)},
+        )
+        assert ledger.submit(conn, assistant, 'fictional-asset-book', batch, directory)['status'] == 'posted'
+        params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
+                                   drawdown_halt_amount=15000, slippage_bps=10)
+        manifest = registry.register(conn, params)
+        registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
+        for code in ('600990', '600991'):
+            run = db.create_run(conn, code, status='done')
+            db.save_report(conn, run, code, '样本' + code, real_report['period'], True, real_report['verdict'], real_report['body'])
+        conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
+            VALUES ('frozen',?,'20261127','{}','["600991.SH"]',
+                    '[{"code":"600991.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
+        monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
+        monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
+        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
+        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
+        quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture'),
+                  '600991': PriceQuote(15, '2026-11-27', '15:00:00', 'fixture')}
+        industries = MarketDataResult({'600991': '电气设备'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
+        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
+                            lambda codes: ({code: quotes[code] for code in codes}, industries))
+
+        ctx = Context(conn, tmp_path / 'app.db', assistant)
+        invoke(ctx, 'capital_decision_request', {})
+        proposal = dict(
+            decision='change',
+            holdings={'600990': dict(action='sell', reason='换仓至更高预期收益标的')},
+            changes=[dict(
+                legs=[dict(side='sell', code='600990', shares=500),
+                      dict(side='buy', code='600991', shares=1000, framework='A')],
+                funding_source='卖出600990回款', destination='买入600991',
+                reason_vs_keep='扣费后同期限预期收益高于不动与仅卖留现',
+                invalidating_evidence='下季订单同比转负', valid_until='2026-12-07',
+            )],
+        )
+        replies = scripted(monkeypatch, [proposal])
+        assert capital_decide.tick(conn)
+        assert not replies[0].is_error
+
+        calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
+        material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
+        assert material['policy_constraints']['drawdown_halted'] is False
+        assert material['comparisons']['sell_then_buy']
+
+        record = capital_recommendations.get(conn, replies[0].structured_content['recommendation_id'])
+        assert [leg['status'] for leg in record['ruling']['legs']] == ['executable', 'executable']
+        assert 'risk_advisories' not in record['ruling']
+        comp = record['ruling']['comparison']
+        assert comp['proposed']['kind'] == 'sell_then_buy' and comp['proposed']['comparable']
+        assert comp['sell_to_cash']['kind'] == 'sell_to_cash' and comp['sell_to_cash']['comparable']
+        assert comp['buy_vs_sell_to_cash_yuan'] is not None

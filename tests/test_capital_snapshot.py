@@ -288,7 +288,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['holding_cards']['600991'] == {
         'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'first_risk': '应收款逾期',
         'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31', 'hurdle_price': None,
-        'expected_return': None, 'conservative_return': None}
+        'expected_return': None, 'conservative_return': None, 'horizon_years': None}
     assert material['holding_cards']['600992'] is None
     openings = {c['code']: c.pop('opening') for c in material['candidates']}
     assert {c: (o['framework'], o['shares'], o.get('stop_loss_20')) for c, o in openings.items()} == {
@@ -301,7 +301,17 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
             Leg('buy', code, 100, opening['framework'])])['legs']
         assert (leg['status'], -leg['cash_delta']) == ('executable', opening['cash_needed'])
         assert round(leg['position_stop_risk_pct'], 2) == opening['position_risk_pct'] > 0
-    assert material['portfolio_risk_pct'] == round(capital_material.rule(snapshot, PARAMETERS, [])['total_stop_risk_pct'], 2)
+    assert material['policy_constraints'] == {
+        'untradable_boards': [], 'slippage_bps': 10,
+        'drawdown_halt_amount': 15000, 'drawdown_halted': False,
+        'max_position_risk_pct': PARAMETERS['max_position_risk_pct'],
+        'max_portfolio_risk_pct': PARAMETERS['max_portfolio_risk_pct'],
+        'note': material['policy_constraints']['note'],
+    }
+    baseline_rule = capital_material.rule(snapshot, PARAMETERS, [])
+    assert material['position_references']['portfolio_risk_pct'] == round(baseline_rule['total_stop_risk_pct'], 2)
+    assert material['position_references']['reference_reductions'] == baseline_rule['reductions']
+    assert 'comparisons' in material and material['comparisons']['keep']['total_assets_yuan'] == float(snapshot.total_assets)
     assert material['candidates'] == [
         dict(code='600995', name='候选600995', card=material['holding_cards']['600991'],
              reason='收盘价 7 已不高于研究立场的等待价 7.00（有效至 2026-12-31）'),
@@ -314,7 +324,6 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         at_wait_price=[dict(code='600995', close_date='2026-12-01', close=7, stance_price=7, stance_valid_until='2026-12-31')],
         alerts=[dict(code='600991', level='red', category='holding_deterioration', reason_code='margin',
                      status='active', review_due='2026-12-04')])
-    assert material['reductions'] == capital_material.rule(snapshot, PARAMETERS, [])['reductions']
     for private in ('account_id', 'structural-scope', 'other account', 'long report body', 'second risk',
                     'private broker receipt', 'private scope', 'long alert text'):
         assert private not in gate.canonical(material)
@@ -400,10 +409,99 @@ def test_returns_roll_to_frozen_closes_and_stay_empty_without_one_or_under_revie
          for code, price in (dict.fromkeys(codes) | {'600991': 10, '600993': 8.5, '600994': 6, '600996': 31.5}).items()}, None))
 
     _, _, material = capital_material.prepare(conn)
-    returns = lambda card: (card['expected_return'], card['conservative_return'])
-    assert returns(material['holding_cards']['600991']) == (0.7346, 0.4915)
+    returns = lambda card: (card['expected_return'], card['conservative_return'], card['horizon_years'])
+    assert returns(material['holding_cards']['600991'])[:2] == (0.7346, 0.4915)
+    assert returns(material['holding_cards']['600991'])[2] > 0
     paused = material['holding_cards']['600993']
-    assert (paused['card_status'], returns(paused), paused['note']) == ('待复核', (None, None), '公告扫描未完成，区间暂停解读')
+    assert (paused['card_status'], returns(paused), paused['note']) == ('待复核', (None, None, None), '公告扫描未完成，区间暂停解读')
     cards = {c['code']: c['card'] for c in material['candidates']}
-    assert returns(cards['600996']) == (0.078, -0.0731)
-    assert returns(cards['600999']) == (None, None)
+    assert returns(cards['600996'])[:2] == (0.078, -0.0731)
+    assert returns(cards['600996'])[2] > 0
+    assert returns(cards['600999']) == (None, None, None)
+    sell_paused = next(s for s in material['comparisons']['sell_to_cash'] if s['code'] == '600993')
+    assert not sell_paused['comparable'] and any('待复核' in u for u in sell_paused['unknowns'])
+
+
+def test_executable_yuan_comparison_catches_sample4_small_buy_and_enforces_policy_limits():
+    # Failure sample #4: +6.5pp spread (4.35% -> 10.85%), sell MV 3503, 1-lot buy 1459 leaves ~2027 cash at 0%.
+    parameters = scoped_parameters(max_position_risk_pct=6.0, max_portfolio_risk_pct=18.0,
+                                   drawdown_halt_amount=15000, slippage_bps=10)
+    snapshot = capital_snapshot.Snapshot(
+        as_of=AS_OF, account_scope='sample4', cash=Decimal('0'), total_assets=Decimal('50000'),
+        holdings={'600981': capital_snapshot.PricedHolding(100, 100, Decimal('28.00'), 'A', Decimal('35.03'))},
+        candidate_closes={'000982': Decimal('14.59')},
+        pool_high_water=Decimal('50000'), pool_drawdown=Decimal('0'),
+        identity='sample4', activation_id=1, evidence_refs={})
+    cards = {
+        '600981': {'card_status': '有效', 'expected_return': 0.0435, 'conservative_return': -0.02, 'horizon_years': 2.41},
+        '000982': {'card_status': '有效', 'expected_return': 0.1085, 'conservative_return': 0.01, 'horizon_years': 2.41},
+    }
+    one_lot = capital_material.rule(
+        snapshot, parameters, [Leg('sell', '600981', 100), Leg('buy', '000982', 100, 'A')], cards=cards)
+    comp1 = one_lot['comparison']
+    p1 = comp1['proposed']
+    assert p1['comparable'] and p1['horizon_years'] == 2.41
+    assert p1['sold_market_value'] == 3503.0 and p1['bought_market_value'] == 1459.0
+    # Pre-cost 1y difference: 1459*10.85% - 3503*4.35% = 158.3015 - 152.3805 = +5.92 yuan!
+    assert p1['annual_pre_cost_diff_yuan'] == pytest.approx(5.92, abs=0.05)
+    assert p1['annual_net_diff_first_year_yuan'] < 0
+    assert p1['expected_net_diff_yuan'] < p1['drift_3pp_yuan']
+    assert comp1['sell_to_cash']['sold_market_value'] == 3503.0
+    assert comp1['buy_vs_sell_to_cash_yuan'] > 0
+    assert any('零息' in u for u in p1['unknowns'])
+
+    # Under normal 6%/18% policy limits, 2 lots (2918 buy) execute cleanly with real net gain.
+    two_lots = capital_material.rule(
+        snapshot, parameters, [Leg('sell', '600981', 100), Leg('buy', '000982', 200, 'A')], cards=cards)
+    assert [leg['status'] for leg in two_lots['legs']] == ['executable', 'executable']
+    assert two_lots['comparison']['proposed']['expected_net_diff_yuan'] > 100
+
+    # Under tight 1%/5% policy limits, 2 lots are rejected by position_risk_limit and comparisons cap to 1 lot.
+    tight = parameters | dict(max_position_risk_pct=1.0, max_portfolio_risk_pct=5.0)
+    rejected_two = capital_material.rule(
+        snapshot, tight, [Leg('sell', '600981', 100), Leg('buy', '000982', 200, 'A')], cards=cards)
+    assert rejected_two['legs'][1]['status'] == 'rejected'
+    assert rejected_two['legs'][1]['reason_code'] == 'position_risk_limit'
+    assert rejected_two['legs'][1]['executed_shares'] == 0
+    candidates = [dict(code='000982', card=cards['000982'], opening=dict(framework='A通用'))]
+    tight_cmp = capital_material._material_comparisons(snapshot, tight, {'600981': cards['600981']}, candidates)
+    assert tight_cmp['buy_policy_status']['allowed'] is True
+    assert [item['buy_shares'] for item in tight_cmp['sell_then_buy']] == [100]
+
+    # At drawdown halt (>= 15,000), even a 35%-return candidate is blocked for buy legs while sell_to_cash remains open.
+    halted = replace(snapshot, pool_high_water=Decimal('65000'), pool_drawdown=Decimal('15000'))
+    high_cards = cards | {'000982': {'card_status': '有效', 'expected_return': 0.35, 'conservative_return': 0.1, 'horizon_years': 2.41}}
+    halted_ruling = capital_material.rule(
+        halted, parameters, [Leg('sell', '600981', 100), Leg('buy', '000982', 100, 'A')], cards=high_cards)
+    assert halted_ruling['legs'][0]['status'] == 'executable'
+    assert (halted_ruling['legs'][1]['status'], halted_ruling['legs'][1]['reason_code']) == ('rejected', 'drawdown_halt')
+    assert halted_ruling['legs'][1]['executed_shares'] == 0
+    halted_cmp = capital_material._material_comparisons(
+        halted, parameters, {'600981': high_cards['600981']},
+        [dict(code='000982', card=high_cards['000982'], opening=dict(framework='A通用'))])
+    assert halted_cmp['buy_policy_status']['allowed'] is False
+    assert halted_cmp['buy_policy_status']['reason_code'] == 'drawdown_halt'
+    assert halted_cmp['cash_buys'] == [] and halted_cmp['sell_then_buy'] == []
+    assert any(b['code'] == '000982' and b['reason_code'] == 'drawdown_halt' for b in halted_cmp['blocked_buys'])
+    assert len(halted_cmp['sell_to_cash']) == 1
+
+
+def test_horizon_mismatch_aligns_to_common_shorter_horizon_and_flags_unknown():
+    parameters = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
+                                   drawdown_halt_amount=15000, slippage_bps=10)
+    snapshot = capital_snapshot.Snapshot(
+        as_of=AS_OF, account_scope='horizon', cash=Decimal('0'), total_assets=Decimal('50000'),
+        holdings={'600981': capital_snapshot.PricedHolding(100, 100, Decimal('28.00'), 'A', Decimal('35.03'))},
+        candidate_closes={'000982': Decimal('14.59')},
+        pool_high_water=Decimal('50000'), pool_drawdown=Decimal('0'),
+        identity='horizon', activation_id=1, evidence_refs={})
+    cards = {
+        '600981': {'card_status': '有效', 'expected_return': 0.04, 'conservative_return': 0.0, 'horizon_years': 2.41},
+        '000982': {'card_status': '有效', 'expected_return': 0.12, 'conservative_return': 0.02, 'horizon_years': 3.41},
+    }
+    ruling = capital_material.rule(
+        snapshot, parameters, [Leg('sell', '600981', 100), Leg('buy', '000982', 200, 'A')], cards=cards)
+    comp = ruling['comparison']
+    assert comp['proposed']['horizon_years'] == 2.41
+    assert comp['sell_to_cash']['horizon_years'] == 2.41
+    assert any('估值期限不同' in u and '2.41' in u for u in comp['proposed']['unknowns'])

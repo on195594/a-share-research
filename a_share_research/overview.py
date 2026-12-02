@@ -42,6 +42,23 @@ def _capital_names(conn, account_id, refs):
     return names
 
 
+def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
+    identity = snapshot.get('identity')
+    raw_drawdown = snapshot.get('pool_drawdown')
+    if not identity or raw_drawdown is None:
+        return None
+    row = conn.execute('SELECT manifest FROM policy_versions WHERE identity=?', (identity,)).fetchone()
+    if row is None:
+        return None
+    halt = json.loads(row['manifest']).get('parameters', {}).get('drawdown_halt_amount')
+    if halt is None:
+        return None
+    drawdown, limit = Decimal(str(raw_drawdown)), Decimal(str(halt))
+    if drawdown >= limit:
+        return f'已触发回撤停买线（资金池回落 {drawdown:.2f} 元 ≥ {limit:g} 元）：当前政策禁止新增买入，现有持仓不强迫卖出。'
+    return None
+
+
 def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, recommendation_id: int | None = None) -> dict:
     """Project a frozen recommendation and later ledger activity in the caller's read transaction."""
     row = conn.execute("""
@@ -96,6 +113,8 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         keep_reason=proposal.get('keep_reason'), changes=changes, simulation=simulation,
         holdings=sorted(holdings, key=lambda h: h['action'] == 'keep'),
         cash_after=ruling['cash_after'], total_stop_risk_pct=ruling['total_stop_risk_pct'],
+        policy_notice=_policy_notice(conn, snapshot),
+        comparison=ruling.get('comparison'),
         trade_notice=f'快照后已入账 {count} 笔成交，本建议未计入，下一收盘日重算' if count else None)
     return result
 
@@ -104,6 +123,7 @@ def _origin(legs, reductions) -> str:
     # A sale within the host's own over-budget reduction measures the v0 risk policy, not AI judgment.
     executed = [leg for leg in legs if leg['executed_shares']]
     if executed and all(leg['side'] == 'sell' and leg['code'] in reductions
+                        and reductions[leg['code']].get('required_shares') is not None
                         and leg['executed_shares'] <= reductions[leg['code']]['required_shares'] for leg in executed):
         return 'host'
     return 'ai'

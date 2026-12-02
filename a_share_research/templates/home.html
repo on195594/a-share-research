@@ -22,6 +22,7 @@
   {% if recommendation %}
     <p class="card-meta"><span class="date">{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
     {% if recommendation.trade_notice %}<p class="notice caution">{{ recommendation.trade_notice }}</p>{% endif %}
+    {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
     {% if recommendation.decision == 'keep' %}
     <p class="card-thesis"><strong>维持现状</strong> · {{ recommendation.keep_reason }}</p>
     {% else %}
@@ -37,12 +38,36 @@
       <p class="small muted"><span class="date">有效至 {{ change.valid_until }}</span>{% if change.expired %} · <strong class="flag">已过有效期</strong>{% endif %}</p>
     </div>
     {% endfor %}
+    {% if recommendation.comparison %}
+    {% set cmp = recommendation.comparison %}
+    {% set p = cmp.proposed %}
+    <div class="decision-comparison">
+      <p class="small"><strong>方案净值对照（相对不动，非收益承诺）</strong> · 卖出 <span class="num">{{ p.sold_market_value | decimal_format(',.2f') }}</span> 元，买入 <span class="num">{{ p.bought_market_value | decimal_format(',.2f') }}</span> 元，现金变动 <span class="num">{{ p.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元（零息基准）；已知成本 <span class="num">{{ p.known_cost_yuan | decimal_format(',.2f') }}</span> 元（税费 {{ p.fees_yuan | decimal_format(',.2f') }} + 滑点 {{ p.slippage_yuan | decimal_format(',.2f') }}）</p>
+      {% if p.comparable and p.horizon_years %}
+      <p class="small">同期限 <span class="num">{{ p.horizon_years | decimal_format('.2f') }}</span> 年扣费后预期差额 <span class="num">{{ p.expected_net_diff_yuan | decimal_format('+,.2f') }}</span> 元（年均 <span class="num">{{ p.expected_net_annualized_yuan | decimal_format('+,.2f') }}</span> 元，费用前一年期差额 <span class="num">{{ p.annual_pre_cost_diff_yuan | decimal_format('+,.2f') }}</span> 元），±3pp 估值漂移误差 ±<span class="num">{{ p.drift_3pp_yuan | decimal_format(',.2f') }}</span> 元{% if p.conservative_net_diff_yuan is not none %}，保守情景 <span class="num">{{ p.conservative_net_diff_yuan | decimal_format('+,.2f') }}</span> 元{% endif %}</p>
+      {% elif p.comparable %}
+      <p class="small muted">无可执行交易，预期差额 0.00 元。</p>
+      {% else %}
+      <p class="small muted">部分标的缺有效估值，扣费后预期收益差额未知。</p>
+      {% endif %}
+      {% if cmp.sell_to_cash %}
+      {% set sc = cmp.sell_to_cash %}
+      <p class="small muted">仅卖留现对照：卖出 <span class="num">{{ sc.sold_market_value | decimal_format(',.2f') }}</span> 元，现金变动 <span class="num">{{ sc.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元，已知成本 <span class="num">{{ sc.known_cost_yuan | decimal_format(',.2f') }}</span> 元{% if sc.comparable and sc.horizon_years %}，同期限扣费后预期差额 <span class="num">{{ sc.expected_net_diff_yuan | decimal_format('+,.2f') }}</span> 元{% if cmp.buy_vs_sell_to_cash_yuan is not none %}（卖后再买相对仅卖留现 <span class="num">{{ cmp.buy_vs_sell_to_cash_yuan | decimal_format('+,.2f') }}</span> 元）{% endif %}{% else %}，扣费后预期差额未知{% endif %}</p>
+      {% endif %}
+    </div>
+    {% endif %}
     <p class="small muted decision-summary">裁决后现金 <span class="num">{{ recommendation.cash_after | decimal_format(',.2f') }}</span> 元 · 组合止损风险 <span class="num">{{ recommendation.total_stop_risk_pct | decimal_format('.2f') }}%</span></p>
     {% set kept = recommendation.holdings | selectattr('action', 'equalto', 'keep') | list %}
     {% if kept %}
     <details class="card-fold">
       <summary>维持 {{ kept | length }} 只</summary>
       <ul class="list">{% for holding in kept %}<li>{% if holding.name %}{{ holding.name }} {% endif %}<a class="code" href="/stock/{{ holding.code }}/overview">{{ holding.code }}</a> · {{ holding.reason }}</li>{% endfor %}</ul>
+    </details>
+    {% endif %}
+    {% if recommendation.comparison and recommendation.comparison.proposed.unknowns %}
+    <details class="card-fold">
+      <summary>测算口径与未知项</summary>
+      <ul class="list small muted">{% for item in recommendation.comparison.proposed.unknowns %}<li>{{ item }}</li>{% endfor %}</ul>
     </details>
     {% endif %}
     {% endif %}
