@@ -5,10 +5,11 @@ import json
 import subprocess
 import sys
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from support.hermes import SOURCE, load
+from support.hermes import SOURCE
 
 sys.path.insert(0, str(SOURCE))
 import ashare_schedule as schedule
@@ -22,19 +23,18 @@ def client(monkeypatch, tmp_path, ashare_cli):
 
 
 SCRIPTS = {
-    'stop_alert': ['a-share-stop-alert.py'],
-    'daily_brief': ['a-share-daily-brief.py'],
-    'benchmark': ['a-share-benchmark.py'],
-    'advisor_scan': ['a-share-advisor.py', 'scan'],
-    'advisor_weekly': ['a-share-advisor.py', 'weekly'],
-    'capital_decide': ['a-share-capital-decide.py'],
+    'stop_alert': ['a-stock-stop-alert.sh'],
+    'daily_brief': ['a-stock-daily-brief.sh'],
+    'benchmark': ['a-stock-benchmark-monthly.sh'],
+    'advisor_scan': ['a-share-advisor.sh'],
+    'advisor_weekly': ['a-share-advisor-weekly.sh'],
+    'capital_decide': ['a-share-capital-decide.sh'],
 }
 
 
 def invoke(job):
     script, *args = SCRIPTS[job]
-    return subprocess.run([sys.executable, str(SOURCE / script), *args], text=True, capture_output=True,
-                          timeout=10)
+    return subprocess.run([str(SOURCE / script), *args], text=True, capture_output=True, timeout=10)
 
 
 def reply(client, job, status, *, text='', result=None, **fields):
@@ -119,8 +119,6 @@ def test_exit_21_retries_same_slot_every_twenty_seconds_for_at_most_240(client, 
         def now(cls, tz):
             return cls.fromisoformat('2026-11-23T10:30:00+08:00')
     monkeypatch.setattr(schedule, 'datetime', Clock)
-    job = load('a-share-stop-alert')
-    monkeypatch.setattr(sys, 'argv', ['a-share-stop-alert.py'])
     now = 0
     waits = []
     def sleep(seconds):
@@ -134,7 +132,7 @@ def test_exit_21_retries_same_slot_every_twenty_seconds_for_at_most_240(client, 
     monkeypatch.setattr(schedule, 'time', SimpleNamespace(sleep=sleep, monotonic=lambda: now))
     client.reply('schedule_run', code=21)
     client.reply('schedule_ack', dict(run_id=41, status='acked'))
-    status = job.main()
+    status = schedule.main(['stop_alert'])
     out = capsys.readouterr()
     assert waits == [20] * 12
     assert len([1 for name, _ in client.calls if name == 'schedule_run']) == 13
@@ -253,13 +251,12 @@ def test_terminal_backlog_delivers_disclosures_and_continues_today(monkeypatch, 
 
 @pytest.mark.parametrize("job, pause, collect, limit", [("stop_alert", 0, 20, 29), ("daily_brief", 240, 29, 270)])
 def test_policy_run_and_ack_share_remaining_subprocess_budget(monkeypatch, tmp_path, capsys, job, pause, collect, limit):
-    import ashare_tools
     class Clock(datetime):
         @classmethod
         def now(cls, tz):
             return cls.fromisoformat("2026-11-23T10:34:30+08:00")
     monkeypatch.setattr(schedule, "datetime", Clock)
-    monkeypatch.setattr(sys, "argv", ["a-share-stop-alert.py"])
+    monkeypatch.setattr(sys, "argv", ["ashare_schedule.py"])
     monkeypatch.setenv(f"ASHARE_{job.upper()}_STATE", str(tmp_path / "state.json"))
     elapsed = 0
     calls = []
@@ -284,7 +281,7 @@ def test_policy_run_and_ack_share_remaining_subprocess_budget(monkeypatch, tmp_p
                 raise subprocess.TimeoutExpired(argv, timeout)
             row = dict(run_id=1, status="acked")
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True, "result": {"data": row}}))
-    monkeypatch.setattr(ashare_tools.subprocess, "run", run)
+    monkeypatch.setattr(schedule.subprocess, "run", run)
     assert schedule.policy_main(job) == 0
     assert elapsed == limit, calls
     assert calls[-2:] == [("schedule_run", limit - pause), ("schedule_ack", limit - pause - collect)]
@@ -314,7 +311,6 @@ def test_transient_cli_retries_identical_arguments(monkeypatch, ashare_cli, fail
 
 
 def test_advisor_preserves_backlog_after_remaining_call_times_out(monkeypatch, tmp_path, capfd, ashare_cli):
-    advisor = load("a-share-advisor")
     args = dict(job="advisor_scan", slot="2026-11-20")
     body = "完整披露" * 70 + "末条风险"
     transport = schedule.tool
@@ -325,12 +321,11 @@ def test_advisor_preserves_backlog_after_remaining_call_times_out(monkeypatch, t
             return dict(args, slot="2026-11-19", run_id=1, status="ready", text=body + "\n")
         assert 0 < kwargs["timeout"] <= .5
         return transport(name, arguments, **kwargs)
-    monkeypatch.setattr(sys, "argv", ["a-share-advisor.py", "scan"])
     monkeypatch.setenv("A_SHARE_ADVISOR_STATE", str(tmp_path / "advisor"))
     monkeypatch.setattr(schedule, "ADVISOR_SECONDS", .5)
     monkeypatch.setattr(schedule, "current_slot", lambda job, now: args["slot"])
     monkeypatch.setattr(schedule, "tool", call)
-    code = advisor.main()
+    code = schedule.main(["advisor_scan"])
     output = capfd.readouterr()
     assert code == 0
     report, error = output.out.splitlines()
@@ -347,18 +342,16 @@ def test_ack_failure_with_silent_result_triggers_hermes_alarm(client):
 @pytest.mark.parametrize("old_status", ["failed", "expired"])
 @pytest.mark.parametrize("today_status", ["failed", "acked"])
 def test_advisor_only_backlog_failure_notice_keeps_alarm(monkeypatch, tmp_path, capfd, old_status, today_status):
-    advisor = load("a-share-advisor")
     args = dict(job="advisor_scan", slot="2026-11-20")
     rows = iter([
         dict(args, slot="2026-11-19", run_id=1, status=old_status, result={},
              error_code="scan_error", error="旧扫描失败", text="旧扫描失败\n" if old_status == "expired" else ""),
         dict(args, run_id=2, status=today_status, result={}, error_code="scan_error", error="今日采集失败"),
     ])
-    monkeypatch.setattr(sys, "argv", ["a-share-advisor.py", "scan"])
     monkeypatch.setenv("A_SHARE_ADVISOR_STATE", str(tmp_path / "advisor"))
     monkeypatch.setattr(schedule, "current_slot", lambda job, now: args["slot"])
     monkeypatch.setattr(schedule, "tool", lambda *args, **kwargs: next(rows))
-    code = advisor.main()
+    code = schedule.main(["advisor_scan"])
     output = capfd.readouterr()
     expected_error = "今日采集失败" if today_status == "failed" else "旧扫描失败"
     assert code == 1 and expected_error in output.err
@@ -408,3 +401,23 @@ def test_capture_timeout_is_retried_only_once(monkeypatch):
     with pytest.raises(schedule.ToolsError, match='timeout'):
         schedule.deliver('daily_brief', '2026-11-20', stdout=StringIO(), deadline=270)
     assert calls == ['schedule_run', 'schedule_run']
+
+
+@pytest.mark.parametrize('mode,fmt', [('submit', '%Y-%m'), ('status', '%Y-%m-%dT%H')])
+def test_monthly_cron_delivers_server_receipt(ashare_cli, tmp_path, monkeypatch, mode, fmt):
+    home = tmp_path / 'home'
+    monkeypatch.setenv('HOME', str(home))
+    job = 'monthly_' + mode
+    text = '【月批】正文\n'
+    ashare_cli.reply('schedule_run', {'job': job, 'slot': '$slot', 'run_id': 3, 'status': 'ready', 'text': text})
+    ashare_cli.reply('schedule_ack', {'run_id': 3, 'status': 'acked'})
+    shanghai = ZoneInfo('Asia/Shanghai')
+    before = datetime.now(shanghai)
+    result = subprocess.run([str(SOURCE / f'a-share-monthly-{mode}.sh')], text=True, capture_output=True, timeout=5)
+    after = datetime.now(shanghai)
+    assert (result.returncode, result.stdout, result.stderr) == (0, text, '')
+    (name, request), ack = ashare_cli.calls
+    assert name == 'schedule_run' and request['job'] == job
+    assert request['slot'] in (before.strftime(fmt), after.strftime(fmt))
+    assert ack == ('schedule_ack', {'run_id': 3})
+    assert all(path.suffix == '.lock' for path in home.rglob('*') if path.is_file())

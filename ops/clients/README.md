@@ -1,6 +1,6 @@
 # 宿主客户端安装与更新
 
-Claude Code、Codex、Hermes、Pi、AGY 通过 Streamable HTTP MCP 连接 `https://stock.keyi.win/mcp`，每个宿主持独立的 PAT。定时脚本使用标准库客户端 `ashare`。
+Claude Code、Codex、Hermes、AGY 通过 Streamable HTTP MCP 连接 `https://stock.keyi.win/mcp`，每个宿主持独立的 PAT。定时脚本使用标准库客户端 `ashare`。
 
 ## 准备配置包
 
@@ -21,12 +21,11 @@ python3 ops/clients/prepare.py \
 | Claude Code | `configs/claude.mcp.json` 用于 `--mcp-config`，或合入 `~/.claude.json` | `ASHARE_CLAUDE_ASSISTANT_TOKEN` | `~/.claude/skills/a-share/` |
 | Codex | 将 `configs/codex.config.toml` 合入 `~/.codex/config.toml`，启用 `mcp_servers.ashare` | `ASHARE_CODEX_ASSISTANT_TOKEN` | `~/.agents/skills/a-share/` |
 | Hermes | 将 `configs/hermes.config.json` 的服务条目合入 `~/.hermes/config.yaml` 并启用 | `ASHARE_HERMES_ASSISTANT_TOKEN` | `~/.hermes/skills/a-share/` |
-| Pi | 将 `configs/pi.mcp.json` 合入 `~/.pi/agent/mcp.json` 并启用 | `ASHARE_PI_ASSISTANT_TOKEN` | `~/.agents/skills/a-share/` |
 | AGY | 将 `configs/agy/ashare/` 放在 `~/.gemini/config/plugins/ashare/`，在插件设置中填写“A 股研究 PAT”并启用，与全局同名条目择一使用 | 插件设置变量 `ASHARE_AGY_ASSISTANT_TOKEN` | `~/.gemini/config/skills/a-share/`（CLI 同步 `~/.gemini/antigravity-cli/skills/a-share/`） |
 
-前四个宿主的模板从各自的进程环境取得令牌。AGY 插件从宿主设置取得变量。重载后在宿主内列举工具，再调用 `research_card` 核对权限与回执。共享的 Skill 目录只更新一次。`configs/pi.mcp.json` 使用 `exposure: "codemode"`，将 `research_card`、`research_company_overview`、`account_portfolio_overview`、`policy_current` 设为 `direct`。
+前三个宿主的模板从各自的进程环境取得令牌。AGY 插件从宿主设置取得变量。重载后在宿主内列举工具，再调用 `research_card` 核对权限与回执。
 
-本机常驻宿主使用各自的 0600 配置直接保存授权头。Claude、Hermes、Pi 使用上表位置的 `headers`，Codex 使用 `http_headers`，AGY 使用 `~/.gemini/config/mcp_config.json` 的全局 `serverUrl` 与 `headers` 条目。换发 PAT 时一并更新相应宿主配置与 `~/.config/ashare/<host>-assistant.json`，避免令牌进入终端输出与命令历史。
+本机常驻宿主使用各自的 0600 配置直接保存授权头。Claude、Hermes 使用上表位置的 `headers`，Codex 使用 `http_headers`，AGY 使用 `~/.gemini/config/mcp_config.json` 的全局 `serverUrl` 与 `headers` 条目。换发 PAT 时一并更新相应宿主配置与 `~/.config/ashare/<host>-assistant.json`，避免令牌进入终端输出与命令历史。
 
 ## CLI 与本机 cron
 

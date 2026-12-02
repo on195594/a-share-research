@@ -13,16 +13,12 @@ Hermes 以 `no_agent` 模式运行下列脚本，时间均为上海时间。入�
 | 月批发起 | `3d8b860808e4` | `a-share-monthly-submit.sh` | 每月 1 日 20:00 |
 | 月批状态 | `112633a18054` | `a-share-monthly-status.sh` | 每月 1–3 日每小时 :30 |
 | 判断记分 | `2c0e2f798501` | `a-share-scoring.sh` | 周日 19:07 |
-| 里程碑进度 | `6b6ecd1783ea` | `a-share-milestones.sh` | 周一 09:03 |
-| 12 月机械初筛月批核验提醒 | `1f1ead8a8a62` | `a-share-remind-monthly.sh` | 2026-12-04 10:00 一次，允许离线后补发 |
 
 日报与月度对比错开止损的 5 分钟整点：同时启动的两个采集子进程在 2 核宿主上互抢 CPU，日报采集曾从约 10 秒拉长到 22 秒，逼近 25 秒采集超时。新增采集类任务也避开 09–15 点的 5 分钟整点。
 
-核验提醒只输出固定文字，核验项目见[提醒正文](a-share-remind-monthly.sh)，验收完成后清理提醒。里程碑脚本读取仓库 HEAD 的[固定里程碑](../../docs/implementation-plan.md#固定里程碑)、生产 web 镜像标签和只读业务库，核对交付提交并汇总近期到期项。
-
 ## 安装与凭据
 
-账户、顾问和月批脚本通过 `ashare_tools.py` 调用 `~/.local/bin/ashare`，使用 `~/.config/ashare/hermes-assistant.json`（0600）。`ASHARE_HERMES_CONFIG` 可指定另一绝对路径。配置使用公网 MCP 地址，本机 cron 通过 `connect` 直连 `127.0.0.1:8621`，该端口映射到 Web 容器的 8620。`/mcp` 与宿主 8620 共用同一 Web 进程。[CLI 配置与退出码](../clients/README.md#cli-与本机-cron)
+账户、顾问和月批脚本通过 `ashare_schedule.py` 调用 `~/.local/bin/ashare`，使用 `~/.config/ashare/hermes-assistant.json`（0600）。`ASHARE_HERMES_CONFIG` 可指定另一绝对路径。配置使用公网 MCP 地址，本机 cron 通过 `connect` 直连 `127.0.0.1:8621`，该端口映射到 Web 容器的 8620。`/mcp` 与宿主 8620 共用同一 Web 进程。[CLI 配置与退出码](../clients/README.md#cli-与本机-cron)
 
 本机联调分别启动 `--lane slow` 与 `--lane fast`。Compose 中慢槽容器为 `a-share-research-worker`，快槽容器为 `a-share-research-worker-fast`。`a-share-scoring.py` 继续在慢槽容器内执行记分命令。[本机启动命令](../../README.md#运行)
 
@@ -33,7 +29,7 @@ python3 ops/hermes/install.py --apply
 python3 ops/hermes/install.py --check
 ```
 
-`--apply` 检查任务锁和旧版待查记录，空闲时复制脚本。`--check` 比较内容与可执行位。两者都可用 `--target <目录>` 指定安装位置。应用镜像发布与宿主脚本安装分别执行。
+`--apply` 检查工作树整洁与现役任务锁，空闲时复制脚本并清理退役文件。`--check` 比较内容与可执行位。两者都可用 `--target <目录>` 指定安装位置。应用镜像发布与宿主脚本安装分别执行。
 
 ## 定时运行与确认
 

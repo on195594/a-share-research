@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
 
-from a_share_research import backup as recovery, db, gate, skill_bundle
+from a_share_research import backup as recovery, db, gate
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE_REPOSITORY = "a-share-research-web"
@@ -556,9 +556,6 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     deploy(args.code, args.evidence, allow_config=args.allow_config, allow_frozen_entry=args.allow_frozen_entry,
            approval_path=args.approval, policy_not_applicable=args.policy_not_applicable, plan_policy=args.plan_policy)
-    if not args.plan_policy and (stale := skill_bundle.stale_copies(Path.home())):
-        log.warning('宿主 Skill 副本与本次发布的 %s 不一致，按 ops/clients/README.md 重装：%s',
-                    skill_bundle.version(), '、'.join(map(str, stale)))
 
 
 if __name__ == "__main__":
