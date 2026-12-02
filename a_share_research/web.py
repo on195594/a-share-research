@@ -822,15 +822,12 @@ def policy_page(request: Request):
 
 
 def _form_number(text: str, label: str):
-    text = text.strip().replace(",", "")
+    text = text.strip()
     if not text:
         return None
-    try:
-        value = Decimal(text)
-    except ArithmeticError:
-        raise ValueError(f"{label}须为数字") from None
-    if not value.is_finite():
-        raise ValueError(f"{label}须为数字")
+    if not re.fullmatch(r"\d+(\.\d+)?", text):
+        raise ValueError(f"{label}须为非负数字，不带千分位")
+    value = Decimal(text)
     return int(value) if value == value.to_integral_value() else float(value)
 
 
@@ -844,12 +841,10 @@ async def adjust_policy(request: Request):
     try:
         changes = {field: _form_number(str(form.get(field, "")), label) for field, label in registry.ADJUSTABLE.items()
                    if field != "untradable_boards"}
-        for field in ("max_position_risk_pct", "max_portfolio_risk_pct"):
+        for field in ("max_position_risk_pct", "max_portfolio_risk_pct", "drawdown_halt_amount", "slippage_bps"):
             if changes[field] is None:
                 raise ValueError(f"{registry.ADJUSTABLE[field]}须填写")
-        if (changes["drawdown_halt_amount"] is None) != (changes["slippage_bps"] is None):
-            raise ValueError("高点回落金额与滑点须同时填写或同时留空")
-        changes["untradable_boards"] = [b for b in ("STAR", "BSE") if b in form.getlist("untradable_boards")]
+        changes["untradable_boards"] = [str(value) for value in form.getlist("untradable_boards")]
         expected_id = int(str(form.get("expected_id", "")))
         request_id = str(form.get("request_id", ""))
         conn = _page_conn(request)

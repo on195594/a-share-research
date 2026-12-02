@@ -25,14 +25,14 @@ TOOLS = [types.Tool(name='next_comparison', input_schema={'type': 'object', 'pro
 
 class CapitalSession:
     def __init__(self, conn, task, snapshot, parameters, material, *,
-                 active_profile: model_profile.ActiveProfile | None = None):
+                 active_profile: model_profile.ActiveProfile):
         self.conn, self.task_id = conn, task['id']
         self.request_id, self.created_by = task['request_id'], task['created_by']
         self.snapshot, self.parameters, self.material = snapshot, parameters, material
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
         self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
-        self.active_profile = model_profile.load_active() if active_profile is None else active_profile
+        self.active_profile = active_profile
         self.limit = self.active_profile.profile.limits.capital_decision_attempts
         self.deadline = time.monotonic() + self.active_profile.profile.limits.run_seconds
         self.attempt = 0
@@ -134,11 +134,15 @@ def tick(conn) -> bool:
         return False
     resolved_close_day = task['request_id'][-10:]
     try:
+        try:
+            active_profile = model_profile.load_active()
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'模型配置无效：{exc}') from exc
         snapshot, parameters, material = capital_material.prepare(conn)
         resolved_close_day = material['close_day']
         if task['request_id'] != service.capital_request_id(snapshot.account_scope, resolved_close_day):
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
-        session = CapitalSession(conn, task, snapshot, parameters, material)
+        session = CapitalSession(conn, task, snapshot, parameters, material, active_profile=active_profile)
         runner_process.run_capital(session)
         if not session.finished:
             raise ValueError(session.problem)

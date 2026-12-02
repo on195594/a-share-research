@@ -1,4 +1,5 @@
 """Worker-owned lifetime, pipes and failure mapping for the pi agent process."""
+import logging
 import os
 import signal
 import subprocess
@@ -14,6 +15,7 @@ from a_share_research.model_profile import ModelProfile, PROFILE_PATH
 from a_share_research.research_mcp import ResearchSession, serve_stdio
 
 MAIN = Path(__file__).resolve().parents[1] / "agent-runner" / "main.ts"
+log = logging.getLogger(__name__)
 
 
 class RunnerError(RuntimeError):
@@ -80,10 +82,21 @@ def time_left(deadline: float, *, terminate: Callable[[], None] | None = None):
             raise RunnerError("run_limit", "研究超过整体时限，已保存取得的材料") from None
 
 
-def _check_exit(code: int, model_error: str | None = None):
+def _stderr_detail(stderr: str) -> str:
+    lines = [line.strip() for line in stderr.splitlines()
+             if line.strip() and not line.lstrip().startswith(("(node:", "(Use `node "))]
+    return lines[-1][:240] if lines else ""
+
+
+def _check_exit(code: int, model_error: str | None = None, stderr: str = ""):
     if code == 0:
         return
-    if code in (2, 3):
+    if code == 2:
+        kind = model_error or "pi_runtime"
+        if detail := _stderr_detail(stderr):
+            raise RunnerError("model_error", f"模型配置或运行时错误：{detail}", kind=kind)
+        raise RunnerError("model_error", f"研究阶段未能完成（{kind}）；请核对模型配置与调用记录。", kind=kind)
+    if code == 3:
         kind = model_error or "pi_runtime"
         raise RunnerError("model_error", f"研究阶段未能完成（{kind}）；请核对模型配置与调用记录。", kind=kind)
     if code == 4:
@@ -93,11 +106,15 @@ def _check_exit(code: int, model_error: str | None = None):
 
 def _serve_process(args: list[str], session, deadline: float, *, profile: ModelProfile, profile_bytes: bytes) -> None:
     """Serve `session` over the runner's stdio MCP until it exits; the session's own failure outranks the exit code."""
-    with _profile_file(profile_bytes) as profile_path:
+    with _profile_file(profile_bytes) as profile_path, tempfile.TemporaryFile(mode="w+b") as stderr_file:
         with subprocess.Popen(_command(*args, profile_path=profile_path), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              env=_env(profile)) as proc:
+                              stderr=stderr_file, env=_env(profile)) as proc:
             async def serve():
                 await serve_stdio(session, proc.stdout, proc.stdin, terminate=proc.kill)
+
+            def read_stderr() -> str:
+                stderr_file.seek(0)
+                return stderr_file.read().decode("utf-8", errors="replace")
 
             try:
                 with time_left(deadline, terminate=proc.kill):
@@ -106,16 +123,21 @@ def _serve_process(args: list[str], session, deadline: float, *, profile: ModelP
                     except Exception:
                         if session.failure:
                             raise
-                        # The runner left first, e.g. broken pipe; its exit code names the failure.
-                        if proc.poll() is None:
+                        # The runner left first, e.g. broken pipe; let it flush stderr, then its exit code names the failure.
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
                             proc.kill()
-                        _check_exit(proc.wait(), session.last_error_kind)
+                        _check_exit(proc.wait(), session.last_error_kind, read_stderr())
                         raise
-                    _check_exit(proc.wait(), session.last_error_kind)
+                    _check_exit(proc.wait(), session.last_error_kind, read_stderr())
             finally:
                 # Popen.__exit__ closes both pipes and waits, including after protocol failure.
                 if proc.poll() is None:
                     proc.kill()
+                if stderr := read_stderr().strip():
+                    code = proc.wait()
+                    log.log(logging.INFO if code == 0 else logging.WARNING, "agent-runner stderr (exit %s): %s", code, stderr)
 
 
 def run_research(session: ResearchSession, *, replay_of: int | None = None) -> None:

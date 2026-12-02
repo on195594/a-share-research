@@ -45,17 +45,21 @@ def _version(conn, selected):
     return manifest
 
 
-def register(conn, parameters: dict):
-    """Prepare the installed policy locally without switching the active pointer."""
+def _register_in_tx(conn, parameters: dict):
     from a_share_research.policy.evaluation import validate_parameters
     validate_parameters(parameters)
     manifest = identity.build(parameters)
-    with db.transaction(conn):
-        conn.execute('INSERT OR IGNORE INTO policy_versions VALUES (?,?,?,?,?)',
-                     (manifest['identity'],manifest['policy'],db.now(),0,gate.canonical(manifest)))
-        if _version(conn,manifest['identity']) != manifest:
-            raise PolicyError('政策身份已存在但内容不同')
+    conn.execute('INSERT OR IGNORE INTO policy_versions VALUES (?,?,?,?,?)',
+                 (manifest['identity'], manifest['policy'], db.now(), 0, gate.canonical(manifest)))
+    if _version(conn, manifest['identity']) != manifest:
+        raise PolicyError('政策身份已存在但内容不同')
     return manifest
+
+
+def register(conn, parameters: dict):
+    """Prepare the installed policy locally without switching the active pointer."""
+    with db.transaction(conn):
+        return _register_in_tx(conn, parameters)
 
 
 def _current(conn):
@@ -99,42 +103,51 @@ def current(conn, principal):
     return _current_summary(_state(conn,principal))
 
 
+def _saved_activation(conn, activated_by: str, request_id: str):
+    cursor = conn.execute('SELECT * FROM policy_activations WHERE activated_by=? AND request_id=?', (activated_by, request_id))
+    row = cursor.fetchone()
+    return dict(zip([c[0] for c in cursor.description], row)) if row else None
+
+
+def _activate_in_tx(conn, selected, *, expected_id, request_id, reason, activated_by, stamp=None):
+    manifest = _version(conn, selected)
+    if not identity.installed(manifest):
+        raise PolicyError('当前安装与政策身份不一致，须先登记当前规则和指南')
+    from a_share_research.policy.evaluation import validate_parameters
+    parameters = manifest['parameters']
+    validate_parameters(parameters)
+    if parameters['source'] == 'not_applied_account_scope_required':
+        raise PolicyError('尚未确认账户作用域的参数只能作历史重放，不能启用')
+    stamp = db.now() if stamp is None else stamp
+    if 'effective_from' in parameters:
+        now = datetime.fromisoformat(stamp)
+        if (datetime.fromisoformat(parameters['effective_from']) > now
+                or datetime.fromisoformat(parameters['confirmed_at']) > now
+                or parameters.get('effective_to') is not None and now > datetime.fromisoformat(parameters['effective_to'])):
+            raise PolicyError('政策参数在切换时尚未生效、未确认或已经到期')
+    old = _current(conn)
+    if (old['id'] if old else 0) != expected_id:
+        raise PolicyError('生效指针已变化，请重新读取后决定')
+    conn.execute('INSERT INTO policy_activations (policy,activated_at,activated_by,identity,request_id,expected_id,reason)'
+                 ' VALUES (?,?,?,?,?,?,?)',
+                 (manifest['policy'], stamp, activated_by, selected, request_id, expected_id, reason))
+    return _current(conn)
+
+
 def activate(conn, selected, *, expected_id, request_id, reason, activated_by='local:deploy'):
     """Append a compare-and-swap pointer locally; this function has no HTTP tool."""
-    request_id = _text(request_id,'request_id')
-    reason = _text(reason,'reason',1000)
+    request_id = _text(request_id, 'request_id')
+    reason = _text(reason, 'reason', 1000)
     if type(expected_id) is not int or expected_id < 0:
-        raise PolicyError('expected_id 须为当前指针编号，首次为 0',422)
+        raise PolicyError('expected_id 须为当前指针编号，首次为 0', 422)
     with db.transaction(conn):
-        cursor = conn.execute('SELECT * FROM policy_activations WHERE activated_by=? AND request_id=?',(activated_by,request_id))
-        row = cursor.fetchone()
-        if row:
-            saved = dict(zip([c[0] for c in cursor.description],row))
-            if (saved['identity'],saved['expected_id'],saved['reason']) != (selected,expected_id,reason):
+        saved = _saved_activation(conn, activated_by, request_id)
+        if saved is not None:
+            if (saved['identity'], saved['expected_id'], saved['reason']) != (selected, expected_id, reason):
                 raise PolicyError('request_id 已用于不同政策切换')
             return saved
-        manifest = _version(conn,selected)
-        if not identity.installed(manifest):
-            raise PolicyError('当前安装与政策身份不一致，须先登记当前规则和指南')
-        from a_share_research.policy.evaluation import validate_parameters
-        parameters = manifest['parameters']
-        validate_parameters(parameters)
-        if parameters['source'] == 'not_applied_account_scope_required':
-            raise PolicyError('尚未确认账户作用域的参数只能作历史重放，不能启用')
-        stamp = db.now()
-        if 'effective_from' in parameters:
-            now = datetime.fromisoformat(stamp)
-            if (datetime.fromisoformat(parameters['effective_from']) > now
-                    or datetime.fromisoformat(parameters['confirmed_at']) > now
-                    or parameters.get('effective_to') is not None and now > datetime.fromisoformat(parameters['effective_to'])):
-                raise PolicyError('政策参数在切换时尚未生效、未确认或已经到期')
-        old = _current(conn)
-        if (old['id'] if old else 0) != expected_id:
-            raise PolicyError('生效指针已变化，请重新读取后决定')
-        conn.execute('INSERT INTO policy_activations (policy,activated_at,activated_by,identity,request_id,expected_id,reason)'
-                     ' VALUES (?,?,?,?,?,?,?)',
-                     (manifest['policy'],stamp,activated_by,selected,request_id,expected_id,reason))
-        return _current(conn)
+        return _activate_in_tx(conn, selected, expected_id=expected_id, request_id=request_id,
+                               reason=reason, activated_by=activated_by)
 
 
 ADJUSTABLE = {
@@ -144,19 +157,27 @@ ADJUSTABLE = {
 }
 
 
-def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:owner'):
-    """Register the active parameters with owner edits applied and activate them; None in changes drops a field."""
-    unknown = changes.keys() - ADJUSTABLE.keys()
-    if unknown:
-        raise PolicyError(f'不可在此调整：{sorted(unknown)}', 422)
-    with db.transaction(conn, immediate=False):
-        activation, manifest = _active_policy(conn)
-    parameters = dict(manifest['parameters'])
+def _apply_adjust(base: dict, changes: dict) -> tuple[dict, list[str]]:
+    from a_share_research.core import boards
+    from a_share_research.policy.v0 import risk_policy
+    parameters = dict(base)
     sources = dict(parameters['field_sources'])
     diff = []
-    for field, value in changes.items():
+    for field in ADJUSTABLE:
+        if field not in changes:
+            continue
+        value = changes[field]
         old = parameters.get(field)
-        if value == old or (field == 'untradable_boards' and value == [] and old is None):
+        if field == 'untradable_boards':
+            if value is not None:
+                try:
+                    value = risk_policy.untradable_boards(value)
+                except ValueError as exc:
+                    raise PolicyError(f'参数无效：{exc}', 422) from None
+                value = [b for b in boards.RESTRICTABLE if b in value]
+            if set(value or ()) == set(old or ()):
+                continue
+        elif value == old:
             continue
         diff.append(f"{ADJUSTABLE[field]} {'未设' if old is None else old}→{'未设' if value is None else value}")
         if value is None:
@@ -165,16 +186,41 @@ def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:ow
         else:
             parameters[field] = value
             sources[field] = 'policy_file'
-    if not diff:
-        return activation, []
-    parameters |= dict(field_sources=sources, confirmed_at=db.now(), confirmation_ref=f'{activated_by} {request_id}')
-    try:
-        target = register(conn, parameters)
-    except ValueError as exc:
-        raise PolicyError(f'参数无效：{exc}', 422) from None
-    reason = '所有者在 Web 调整：' + '；'.join(diff)
-    return activate(conn, target['identity'], expected_id=expected_id, request_id=request_id,
-                    reason=reason, activated_by=activated_by), diff
+    parameters['field_sources'] = sources
+    return parameters, diff
+
+
+def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:owner'):
+    """Register the active parameters with owner edits applied and activate them; None in changes drops an optional field."""
+    from a_share_research.policy.v0 import risk_policy
+    request_id = _text(request_id, 'request_id')
+    if type(expected_id) is not int or expected_id < 0:
+        raise PolicyError('expected_id 须为当前指针编号，首次为 0', 422)
+    unknown = changes.keys() - ADJUSTABLE.keys()
+    if unknown:
+        raise PolicyError(f'不可在此调整：{sorted(unknown)}', 422)
+    dropped = [ADJUSTABLE[f] for f in ADJUSTABLE if f in changes and changes[f] is None and f in risk_policy.DECISION_FIELDS]
+    if dropped:
+        raise PolicyError(f'资金裁决参数不可留空：{"、".join(dropped)}', 422)
+    with db.transaction(conn):
+        # The form carries one request_id per render: a resubmission returns the activation it already made.
+        if (saved := _saved_activation(conn, activated_by, request_id)) is not None:
+            return saved, []
+        activation, manifest = _active_policy(conn)
+        if activation['id'] != expected_id:
+            raise PolicyError('生效指针已变化，请重新读取后决定')
+        parameters, diff = _apply_adjust(manifest['parameters'], changes)
+        if not diff:
+            return activation, []
+        stamp = db.now()
+        parameters |= dict(confirmed_at=stamp, confirmation_ref=f'{activated_by} {request_id}')
+        try:
+            target = _register_in_tx(conn, parameters)
+        except ValueError as exc:
+            raise PolicyError(f'参数无效：{exc}', 422) from None
+        reason = '所有者在 Web 调整：' + '；'.join(diff)
+        return _activate_in_tx(conn, target['identity'], expected_id=expected_id, request_id=request_id,
+                               reason=reason, activated_by=activated_by, stamp=stamp), diff
 
 def guide(conn, principal, name):
     """Load the exact saved guide of the active identity; never read a caller-supplied path."""

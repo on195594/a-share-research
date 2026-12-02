@@ -210,3 +210,46 @@ def test_activation_checks_current_parameter_validity(setup,monkeypatch):
     with pytest.raises(registry.PolicyError,match='到期'):
         registry.activate(conn,manifest['identity'],expected_id=0,request_id='expired',reason='test')
     assert conn.execute('SELECT COUNT(*) FROM policy_activations').fetchone()[0]==0
+
+
+def test_adjust_idempotency_cas_decision_fields_and_boards(tmp_path, monkeypatch):
+    from support.policy import scoped_parameters
+    conn = db.migrate_database(tmp_path / 'adjust.db')
+    try:
+        clock = ['2026-12-01T10:00:00+08:00']
+        monkeypatch.setattr(db, 'now', lambda: clock[0])
+        initial = scoped_parameters(drawdown_halt_amount=15000, slippage_bps=10, untradable_boards=['BSE', 'STAR'])
+        initial['field_sources'] |= dict(drawdown_halt_amount='policy_file', slippage_bps='policy_file',
+                                         untradable_boards='policy_file')
+        m1 = registry.register(conn, initial)
+        a1 = registry.activate(conn, m1['identity'], expected_id=0, request_id='init', reason='fixture')
+
+        # Reordering untradable_boards is a no-op; unknown board or dropping DECISION_FIELDS is 422.
+        same, diff = registry.adjust(conn, {'untradable_boards': ['STAR', 'BSE']}, expected_id=a1['id'], request_id='noop')
+        assert same == a1 and diff == []
+        for bad in ({'drawdown_halt_amount': None, 'slippage_bps': None}, {'drawdown_halt_amount': None},
+                    {'slippage_bps': None}, {'untradable_boards': ['STARR']}):
+            with pytest.raises(registry.PolicyError) as exc:
+                registry.adjust(conn, bad, expected_id=a1['id'], request_id='bad')
+            assert exc.value.status == 422
+        assert conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0] == 1
+
+        # Request A: 2% -> 3%; Request B: 3% -> 4%.
+        clock[0] = '2026-12-01T10:05:00+08:00'
+        a2, diff_a = registry.adjust(conn, {'max_position_risk_pct': 3}, expected_id=a1['id'], request_id='req-a')
+        clock[0] = '2026-12-01T10:10:00+08:00'
+        a3, _ = registry.adjust(conn, {'max_position_risk_pct': 4}, expected_id=a2['id'], request_id='req-b')
+        versions = conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]
+        assert (a2['id'], a3['id'], versions) == (2, 3, 3)
+
+        # A resubmitted form returns the activation its request_id already made.
+        replayed, _ = registry.adjust(conn, {'max_position_risk_pct': 3}, expected_id=a1['id'], request_id='req-a')
+        assert replayed == a2 and registry._current(conn) == a3
+
+        # A stale form is rejected before anything is registered.
+        with pytest.raises(registry.PolicyError, match='已变化') as exc:
+            registry.adjust(conn, {'max_position_risk_pct': 5}, expected_id=a1['id'], request_id='req-stale')
+        assert exc.value.status == 409
+        assert conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0] == versions
+    finally:
+        conn.close()

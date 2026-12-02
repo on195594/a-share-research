@@ -34,7 +34,8 @@ def test_owner_sees_registered_policy_and_reads_do_not_change_any_database_rows(
     assert page.status_code==200 and '政策已启用' in page.text
     assert '单一持仓参考风险预算' in page.text and '2.0%' in page.text
     assert '旧账户镜像' in page.text and '切换前' in page.text
-    assert 'aria-current="page"' in page.text
+    assert '<a href="/portfolio/overview" aria-current="page">我的组合</a>' in page.text
+    assert page.text.count('aria-current="page"') == 1
     assert manifest['identity'] in page.text and manifest['guide_version'] in page.text
     assert '<script>alert(1)</script>' not in page.text and '&lt;script&gt;' in page.text
     assert '<img src=x' not in page.text and '&lt;img' in page.text
@@ -112,14 +113,66 @@ def test_owner_adjusts_parameters_on_web_with_compare_and_swap(server):
     assert (parameters['max_position_risk_pct'],parameters['drawdown_halt_amount'],parameters['untradable_boards'])==(3,20000,['STAR','BSE'])
     assert '单一持仓参考风险预算（%） 2.0→3' in current['activation']['reason']
     assert '组合参考风险预算' not in current['activation']['reason']
-    # A resubmitted form is a no-op; a stale pointer is refused instead of overwriting a newer activation.
+    # A resubmitted form is a no-op; a stale pointer is refused without adding a policy_versions row.
     assert client.post(url+'/policy/parameters',data=form,headers={'Origin':url},allow_redirects=False).status_code==303
     assert registry._current(conn)['id']==current['activation']['id']
+    versions_before=conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]
     stale=form|dict(max_position_risk_pct='4',request_id='another')
     response=client.post(url+'/policy/parameters',data=stale,headers={'Origin':url})
     assert response.status_code==409 and '生效指针已变化' in response.text
-    invalid=_adjust_form(client.get(url+'/policy'))|dict(max_position_risk_pct='',max_portfolio_risk_pct='8',
-                                                           drawdown_halt_amount='',slippage_bps='10')
-    response=client.post(url+'/policy/parameters',data=invalid,headers={'Origin':url})
-    assert response.status_code==422 and '须填写' in response.text
+    assert conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]==versions_before
+    # Both drawdown_halt_amount and slippage_bps are required; clearing both must fail with 422.
+    base_form=_adjust_form(client.get(url+'/policy'))|dict(max_position_risk_pct='3',max_portfolio_risk_pct='8',
+                                                           drawdown_halt_amount='20000',slippage_bps='10',
+                                                           off_account_strategy_cash='',untradable_boards=['STAR','BSE'])
+    for blank in (dict(max_position_risk_pct=''), dict(drawdown_halt_amount='',slippage_bps=''),
+                  dict(drawdown_halt_amount=''), dict(slippage_bps='')):
+        response=client.post(url+'/policy/parameters',data=base_form|blank,headers={'Origin':url})
+        assert response.status_code==422 and '须填写' in response.text
     assert registry._current(conn)['id']==current['activation']['id']
+
+
+def test_policy_form_rejects_ambiguous_numbers_and_unknown_boards_and_ignores_board_order(server):
+    conn,client,url,*_=server
+    activate(conn,drawdown_halt_amount=15000,slippage_bps=10,untradable_boards=['BSE','STAR'],
+             field_sources={'max_position_risk_pct':'policy_file','max_portfolio_risk_pct':'policy_file',
+                            'drawdown_halt_amount':'policy_file','slippage_bps':'policy_file','untradable_boards':'policy_file'})
+    client.post(url+'/auth/dev',headers={'Origin':url})
+    before_id=registry._current(conn)['id']
+    before_versions=conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]
+    page=client.get(url+'/policy')
+    # Re-saving the same boards in DOM order (STAR, BSE) when stored as (BSE, STAR) must be a no-op.
+    same_order=_adjust_form(page)|dict(max_position_risk_pct='2',max_portfolio_risk_pct='8',
+                                       drawdown_halt_amount='15000',slippage_bps='10',
+                                       off_account_strategy_cash='',untradable_boards=['STAR','BSE'])
+    assert client.post(url+'/policy/parameters',data=same_order,headers={'Origin':url},allow_redirects=False).status_code==303
+    assert registry._current(conn)['id']==before_id
+    assert conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]==before_versions
+
+    # Unknown board value must be rejected with 422 rather than silently clearing restrictions.
+    bad_board=_adjust_form(client.get(url+'/policy'))|dict(max_position_risk_pct='2',max_portfolio_risk_pct='8',
+                                                           drawdown_halt_amount='15000',slippage_bps='10',
+                                                           off_account_strategy_cash='',untradable_boards=['STARR'])
+    response=client.post(url+'/policy/parameters',data=bad_board,headers={'Origin':url})
+    assert response.status_code==422 and '不可交易板块' in response.text
+    assert registry._read_state(conn)['manifest']['parameters']['untradable_boards']==['BSE','STAR']
+
+    # Plain non-negative decimals only: commas, signs, exponents and underflow are 422 with the field label.
+    for field,bad,label in [
+        ('max_position_risk_pct','2,,5','单一持仓参考风险预算'),
+        ('max_position_risk_pct','2,5','单一持仓参考风险预算'),
+        ('max_position_risk_pct','+2','单一持仓参考风险预算'),
+        ('max_position_risk_pct','1e1','单一持仓参考风险预算'),
+        ('max_position_risk_pct','.5','单一持仓参考风险预算'),
+        ('max_position_risk_pct','5.','单一持仓参考风险预算'),
+        ('drawdown_halt_amount','-1e-400','高点回落停止新增风险'),
+        ('drawdown_halt_amount','-100','高点回落停止新增风险'),
+    ]:
+        form=(_adjust_form(client.get(url+'/policy'))
+              | dict(max_position_risk_pct='2',max_portfolio_risk_pct='8',
+                     drawdown_halt_amount='15000',slippage_bps='10',
+                     off_account_strategy_cash='',untradable_boards=['STAR','BSE'])
+              | {field:bad})
+        response=client.post(url+'/policy/parameters',data=form,headers={'Origin':url})
+        assert response.status_code==422 and label in response.text
+    assert registry._current(conn)['id']==before_id

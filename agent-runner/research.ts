@@ -79,7 +79,10 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
   }
 
   function roleAgent(step: Stage) {
-    const role = models[profile.role_for[step]];
+    const roleName = profile.role_for[step];
+    const resolvedRole = models[roleName];
+    if (!resolvedRole) throw new RunnerError(2, `Role ${roleName} was not resolved for stage ${step}`);
+    const role = resolvedRole;
     const evidence = step === "repair" ? repairEvidence : step === "explore" ? authorEvidence : [];
     const submit = step === "review" ? "review_decide" : step === "repair" ? "submit_patch" : "submit_draft";
     let outcome: Submission | undefined;

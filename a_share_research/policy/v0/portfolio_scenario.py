@@ -32,8 +32,13 @@ class Leg:
     framework: str | None = None  # Required only for an opening buy.
 
 
+def risk_denominator(total_assets: Decimal, risk_policy: dict) -> Decimal:
+    """In-account assets plus policy off-account strategy cash; risk denominator only, never buyable cash."""
+    return total_assets + Decimal(str(risk_policy.get("off_account_strategy_cash", 0)))
+
+
 def _reduction(code: str, holding: Holding, close: Decimal, risk_per_share: Decimal,
-               total_assets: Decimal, single_fraction: Decimal, slippage: Decimal) -> dict:
+               risk_base: Decimal, single_fraction: Decimal, slippage: Decimal) -> dict:
     """Find the first whole-lot sale that fits, including the cost of the sale itself."""
     _, minimum = commands_holdings._a_share_board(code)
     sell_price = trading_costs.fill_price("sell", close, slippage)
@@ -41,7 +46,7 @@ def _reduction(code: str, holding: Holding, close: Decimal, risk_per_share: Deci
     def within_budget(lots: int) -> bool:
         sold = lots * 100
         proceeds = trading_costs.cash_delta("sell", sold, sell_price)
-        return (holding.shares - sold) * risk_per_share <= (total_assets - sold * close + proceeds) * single_fraction
+        return (holding.shares - sold) * risk_per_share <= (risk_base - sold * close + proceeds) * single_fraction
 
     lots = range(minimum // 100, holding.shares // 100 + 1)
     index = bisect_left(lots, True, key=within_budget)
@@ -65,8 +70,9 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
 
     Callers must supply closes for every holding, using the last valid close and sellable_shares=0 for suspended holdings.
     Mark at the frozen closes. The supplied total assets lose only fees and slippage on accepted
-    legs. Existing shares retain their frozen stops. Added shares use the framework's second stop
-    from the assumed fill, as in position_size.
+    legs; risk percentages and limits add policy off_account_strategy_cash to the denominator only,
+    never to buyable cash. Existing shares retain their frozen stops. Added shares use the
+    framework's second stop from the assumed fill, as in position_size.
     """
     single_fraction = Decimal(str(risk_policy["max_position_risk_pct"])) / 100
     portfolio_fraction = Decimal(str(risk_policy["max_portfolio_risk_pct"])) / 100
@@ -77,9 +83,10 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
     per_share = {code: commands_holdings.stop_risk_per_share(closes[code], h.stop_loss_20)
                  for code, h in holdings.items()}
     risks = {code: h.shares * per_share[code] for code, h in holdings.items()}
-    reductions = {code: _reduction(code, holdings[code], closes[code], per_share[code], total_assets,
+    initial_denominator = risk_denominator(total_assets, risk_policy)
+    reductions = {code: _reduction(code, holdings[code], closes[code], per_share[code], initial_denominator,
                                    single_fraction, slippage)
-                  for code, risk in risks.items() if risk > total_assets * single_fraction}
+                  for code, risk in risks.items() if risk > initial_denominator * single_fraction}
 
     def apply(leg: Leg) -> tuple[int, str | None, str]:
         nonlocal cash, total_assets
@@ -107,6 +114,7 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
             return 0, "insufficient_cash", f"{code} 该腿含滑点和税费需 {-delta:.2f} 元，可用 {cash:.2f} 元，缺 {-delta-cash:.2f} 元。"
         market_value = closes[code] * shares
         assets_after = total_assets + delta + (market_value if leg.side == "buy" else -market_value)
+        denominator_after = risk_denominator(assets_after, risk_policy)
         if leg.side == "sell":
             sellable[code] -= shares
             risks[code] -= shares * per_share[code]
@@ -116,13 +124,13 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
                 return 0, "missing_framework", f"{code} 新开仓须指定 A/B/C/D/E/F 框架，以计算第二档参考止损线。"
             _, added_risk = opening_risk(framework, closes[code], fill, shares)
             projected = risks | {code: risks.get(code, 0) + added_risk}
-            single_limit = assets_after * single_fraction
+            single_limit = denominator_after * single_fraction
             for stock, amount in projected.items():
                 if amount > single_limit:
                     return 0, "position_risk_limit", (f"{stock} 执行后止损风险 {amount:.2f} 元，单股上限 "
                                                       f"{single_limit:.2f} 元，请减少买量或先减持 {stock}。")
             combined = sum(projected.values())
-            portfolio_limit = assets_after * portfolio_fraction
+            portfolio_limit = denominator_after * portfolio_fraction
             if combined > portfolio_limit:
                 return 0, "portfolio_risk_limit", (f"执行后组合止损风险 {combined:.2f} 元，"
                                                     f"上限 {portfolio_limit:.2f} 元，请先减仓或减少买量。")
@@ -139,13 +147,15 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
         before_cash = cash
         executed, reason, detail = apply(leg)
         status = "rejected" if not executed else "adjusted" if executed != leg.shares else "executable"
+        denominator = risk_denominator(total_assets, risk_policy)
         results.append(dict(index=index, side=leg.side, code=leg.code, requested_shares=leg.shares,
                             executed_shares=executed, status=status, reason_code=reason, detail=detail,
                             cash_delta=float(cash - before_cash), cash_after=float(cash), total_assets_after=float(total_assets),
-                            position_stop_risk_pct=float(risks.get(leg.code, 0) * 100 / total_assets),
-                            total_stop_risk_pct=float(sum(risks.values()) * 100 / total_assets)))
+                            position_stop_risk_pct=float(risks.get(leg.code, 0) * 100 / denominator),
+                            total_stop_risk_pct=float(sum(risks.values()) * 100 / denominator)))
+    denominator = risk_denominator(total_assets, risk_policy)
     return dict(legs=results, reductions=reductions, cash_after=float(cash), total_assets_after=float(total_assets),
-                total_stop_risk_pct=float(sum(risks.values()) * 100 / total_assets))
+                total_stop_risk_pct=float(sum(risks.values()) * 100 / denominator))
 
 
 def compare(snapshot: dict, sales: dict[str, int], *, fees: float, cash: float | None = None) -> dict:

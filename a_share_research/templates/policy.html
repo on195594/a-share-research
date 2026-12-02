@@ -50,7 +50,7 @@
                                     ('drawdown_halt_amount', '高点回落停止新增风险', '元'), ('slippage_bps', '滑点（每边）', 'bp'),
                                     ('off_account_strategy_cash', '账户外策略现金（可留空）', '元')] %}
       <label for="adjust-{{ field }}">{{ label }}（{{ unit }}）</label>
-      <div class="row"><input id="adjust-{{ field }}" name="{{ field }}" value="{{ parameters.get(field) if parameters.get(field) is not none else '' }}" inputmode="decimal"></div>
+      <div class="row"><input id="adjust-{{ field }}" name="{{ field }}" value="{{ parameters.get(field) if parameters.get(field) is not none else '' }}" inputmode="decimal"{% if field != 'off_account_strategy_cash' %} required{% endif %}></div>
       {% endfor %}
       <fieldset><legend>不可交易板块</legend>
         {% for board, label in [('STAR', '科创板（STAR）'), ('BSE', '北交所（BSE）')] %}

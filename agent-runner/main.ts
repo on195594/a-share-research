@@ -5,6 +5,7 @@ import type { McpClient } from "@earendil-works/pi-mcp";
 import { createRuntime, loadPi, resolveModels } from "./runtime.ts";
 import type { Pi } from "./runtime.ts";
 import { readProfile, RunnerError } from "./profile.ts";
+import type { Stage } from "./profile.ts";
 import { runResearch } from "./research.ts";
 import { runComparisons } from "./batch.ts";
 
@@ -54,7 +55,11 @@ async function main() {
   await withWorker(pi, process.stdin, process.stdout, async client => {
     const runtime = await createRuntime(pi);
     try {
-      const models = await resolveModels(pi, runtime, profile);
+      const stages: Stage[] = mode === "capital"
+        ? ["capital_decide"]
+        : [values.replay !== undefined ? "compose" : "explore", "repair", "review"];
+      const roles = [...new Set(stages.map(stage => profile.role_for[stage]))];
+      const models = await resolveModels(pi, runtime, profile, { roles, checkAuth: true });
       const stream = runtime.streamSimple.bind(runtime);
       try {
         if (mode === "run") {

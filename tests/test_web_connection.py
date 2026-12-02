@@ -97,7 +97,7 @@ def test_owner_switches_and_resets_research_models_on_settings_page(server, tmp_
     conn, client, url, *_ = server
     client.post(url + "/auth/dev", headers={"Origin": url})
     page = client.get(url + "/connections")
-    assert "研究模型" in page.text and "使用内置默认模型" in page.text
+    assert "研究模型" in page.text and "使用内置默认模型" in page.text and "逐项以该错误失败" in page.text
     csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', page.text)[1]
     form = {"csrf": csrf, "author_provider": "openai-codex", "author_model": "candidate-model", "author_reasoning": "high",
             "author_max_tokens": "32000", "reviewer_provider": "openai-codex", "reviewer_model": "gpt-6.1-sol",
@@ -106,8 +106,9 @@ def test_owner_switches_and_resets_research_models_on_settings_page(server, tmp_
     saved = json.loads((tmp_path / "models.json").read_text())
     assert saved["author"] == {"provider": "openai-codex", "model": "candidate-model", "reasoning": "high", "max_tokens": 32000}
     assert "已改用自定义模型" in client.get(url + "/connections").text
-    response = client.post(url + "/connections/models", data=form | {"author_reasoning": "turbo"}, headers={"Origin": url})
-    assert response.status_code == 400 and "模型配置无效" in response.text
-    assert json.loads((tmp_path / "models.json").read_text()) == saved
+    for bad in ({"author_reasoning": "turbo"},):
+        response = client.post(url + "/connections/models", data=form | bad, headers={"Origin": url})
+        assert response.status_code == 400 and "模型配置无效" in response.text
+        assert json.loads((tmp_path / "models.json").read_text()) == saved
     client.post(url + "/connections/models", data={"csrf": csrf, "action": "reset"}, headers={"Origin": url})
     assert not (tmp_path / "models.json").exists()

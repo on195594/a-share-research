@@ -278,8 +278,9 @@ def _opening(code, close, industry, total_assets, parameters):
         # A missing or unsupported industry only defaults to A通用; no framework means no new position.
         return dict(framework=None, shares=shares, cash_needed=float(-delta))
     stop, risk = portfolio_scenario.opening_risk(framework, close, fill, shares)
+    denominator = portfolio_scenario.risk_denominator(total_assets, parameters) + delta + close * shares
     return dict(framework=framework, shares=shares, cash_needed=float(-delta), stop_loss_20=float(stop),
-                position_risk_pct=round(float(risk * 100 / (total_assets + delta + close * shares)), 2))
+                position_risk_pct=round(float(risk * 100 / denominator), 2))
 
 
 def _summary(card):
@@ -492,6 +493,7 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             drawdown_halted=drawdown_halted,
             max_position_risk_pct=parameters['max_position_risk_pct'],
             max_portfolio_risk_pct=parameters['max_portfolio_risk_pct'],
+            off_account_strategy_cash=parameters.get('off_account_strategy_cash', 0),
             note='原冻结政策硬约束：达到停买线禁止新增买入腿；新买入腿须满足单股与组合止损风险上限、可用现金、板块与开盘框架。',
         )
         position_references = dict(

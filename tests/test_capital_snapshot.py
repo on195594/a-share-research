@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from a_share_research import api_keys, capital_material, capital_snapshot, db, gate
-from a_share_research.account import evidence, ledger, nav, position_store
+from a_share_research.account import cycle_analysis, evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.core.providers import TushareFundamentalsProvider
@@ -306,6 +306,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         'drawdown_halt_amount': 15000, 'drawdown_halted': False,
         'max_position_risk_pct': PARAMETERS['max_position_risk_pct'],
         'max_portfolio_risk_pct': PARAMETERS['max_portfolio_risk_pct'],
+        'off_account_strategy_cash': 0,
         'note': material['policy_constraints']['note'],
     }
     baseline_rule = capital_material.rule(snapshot, PARAMETERS, [])
@@ -505,3 +506,158 @@ def test_horizon_mismatch_aligns_to_common_shorter_horizon_and_flags_unknown():
     assert comp['proposed']['horizon_years'] == 2.41
     assert comp['sell_to_cash']['horizon_years'] == 2.41
     assert any('估值期限不同' in u and '2.41' in u for u in comp['proposed']['unknowns'])
+
+
+def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decision(tmp_path, bind_account, monkeypatch):
+    # Reviewer example: 100k in account (4000 * 20 = 80k stock with 8k stop risk + 20k cash),
+    # 100k off-account strategy cash -> 4.0% on both monitoring and capital decision, never buyable cash.
+    from a_share_research.policy import account_input, evaluation
+    params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
+                               drawdown_halt_amount=15000, slippage_bps=10,
+                               off_account_strategy_cash=100000)
+    params['field_sources'] |= dict(drawdown_halt_amount='policy_file', slippage_bps='policy_file',
+                                    off_account_strategy_cash='policy_file')
+    db_path = tmp_path / 'app.db'
+    with closing(db.migrate_database(db_path)) as conn:
+        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fixture ledger'))
+        directory = tmp_path / 'account-evidence'
+        sha = evidence.store(directory, b'off-account denominator parity fixture')
+        ledger.initialize(conn, assistant, 'fixture', Opening(positions={}, cash=100000),
+                          datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
+        position_store.initialize(conn, assistant, 'fixture', [], directory, [sha])
+        profile = account_store.initialize(conn, assistant, 'fixture', directory, [sha])['profile_identity']
+        bind_account(conn, 'fixture')
+        manifest = registry.register(conn, params)
+        registry.activate(conn, manifest['identity'], expected_id=0, request_id='off-account', reason='fixture')
+
+        # Buy 4000 shares at 22.50 -> stop_loss_20 = 18.00 under A通用; with 110k cash funded,
+        # post-trade cash is 20,000, market value at 20.00 is 80,000 -> total_assets = 100,000, stop risk = 8,000.
+        batch = ledger.Batch(
+            expected_version=0, evidence_hashes=[sha],
+            events=[Event(kind='deposit', cash=10000, occurred_at='2026-11-26T09:30:00+08:00'),
+                    Event(kind='buy', code='600991', shares=4000, price=Decimal('22.5'), fees=0,
+                          occurred_at='2026-11-26T10:00:00+08:00')],
+            snapshot=Snapshot(positions={'600991': 4000}, market_values={'600991': 80000}, cash=20000, total_assets=100000),
+            position_entries={'1': dict(framework='A通用', policy_identity=profile, name='持仓样本')},
+        )
+        assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
+        cycle_id = position_store.state(conn, assistant, 'fixture')['projection']['cycles'][0]['cycle_id']
+        cycle_analysis.initialize(
+            conn, assistant, 'fixture', cycle_id,
+            cycle_analysis.Initialize(expected_account_version=1, evidence_hashes=[sha]),
+            directory,
+        )
+        conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3)
+            VALUES ('frozen',?,'20261201','{}',?,'[]','[]','[]')""",
+            (AS_OF.isoformat(), '[{"code":"600995.SH","name":"候选"}]'))
+
+        monkeypatch.setenv('POLICY_V0_DB', str(db_path))
+        monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
+        monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
+        monkeypatch.setattr(capture.domain, 'cst_now', lambda: AS_OF)
+        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
+        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
+        quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture'),
+                  '600995': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
+        industries_result = MarketDataResult({'600995': '电气设备'}, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
+        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
+                            lambda codes: ({c: quotes[c] for c in codes}, industries_result))
+
+        # 1. Real monitoring path (policy/capture.py + policy/evaluation.py).
+        row = conn.execute('SELECT mode,source_sha256,updated_at,watermark FROM account_source WHERE id=1').fetchone()
+        source = account_input.read(conn, tmp_path, row, verify_evidence=False)
+        bundle = capture.collect(params, source=source, include_research=False)
+        monitor = evaluation.evaluate(bundle, params)
+        assert monitor['account']['portfolio_value'] == 200000.0
+        assert monitor['holdings'][0]['stop_risk'] == pytest.approx(8000.0)
+        assert monitor['holdings'][0]['stop_risk_pct'] == pytest.approx(4.0)
+        assert monitor['account']['total_stop_risk_pct'] == pytest.approx(4.0)
+        assert not any(e['reason_code'] == 'risk_budget_exceeded' for e in monitor['escalations'])
+
+        # 2. Real capital decision path (capital_material.prepare + opening + rule/adjudicate).
+        snapshot, parameters, material = capital_material.prepare(conn)
+        assert (snapshot.cash, snapshot.total_assets) == (Decimal('20000'), Decimal('100000'))
+        assert material['position_references']['portfolio_risk_pct'] == 4.0
+        assert material['position_references']['reference_reductions'] == {}
+        assert material['policy_constraints']['off_account_strategy_cash'] == 100000
+
+        opening = material['candidates'][0]['opening']
+        bought_leg, = capital_material.rule(snapshot, parameters, [Leg('buy', '600995', 100, opening['framework'])])['legs']
+        assert bought_leg['status'] == 'executable'
+        assert round(bought_leg['position_stop_risk_pct'], 2) == opening['position_risk_pct']
+        # Off-account cash is never buyable cash: buying 1500 shares (~30k) exceeds 20k in-account cash.
+        over_cash, = capital_material.rule(snapshot, parameters, [Leg('buy', '600995', 1500, opening['framework'])])['legs']
+        assert over_cash['reason_code'] == 'insufficient_cash'
+
+
+def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind_account, monkeypatch):
+    from a_share_research.policy import monitor as policy_monitor
+
+    params_x = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
+                                 drawdown_halt_amount=15000, slippage_bps=10,
+                                 off_account_strategy_cash=0)
+    params_x['field_sources'] |= dict(drawdown_halt_amount='policy_file', slippage_bps='policy_file',
+                                      off_account_strategy_cash='policy_file')
+    db_path = tmp_path / 'app.db'
+    with closing(db.migrate_database(db_path)) as conn:
+        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fixture ledger'))
+        directory = tmp_path / 'account-evidence'
+        sha = evidence.store(directory, b'stale monitor after switch fixture')
+        ledger.initialize(conn, assistant, 'fixture', Opening(positions={}, cash=100000),
+                          datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
+        position_store.initialize(conn, assistant, 'fixture', [], directory, [sha])
+        profile = account_store.initialize(conn, assistant, 'fixture', directory, [sha])['profile_identity']
+        bind_account(conn, 'fixture')
+        manifest_x = registry.register(conn, params_x)
+        act_x = registry.activate(conn, manifest_x['identity'], expected_id=0, request_id='policy-x', reason='fixture')
+
+        batch = ledger.Batch(
+            expected_version=0, evidence_hashes=[sha],
+            events=[Event(kind='deposit', cash=10000, occurred_at='2026-11-26T09:30:00+08:00'),
+                    Event(kind='buy', code='600991', shares=4000, price=Decimal('22.5'), fees=0,
+                          occurred_at='2026-11-26T10:00:00+08:00')],
+            snapshot=Snapshot(positions={'600991': 4000}, market_values={'600991': 80000}, cash=20000, total_assets=100000),
+            position_entries={'1': dict(framework='A通用', policy_identity=profile, name='持仓样本')},
+        )
+        assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
+        cycle_id = position_store.state(conn, assistant, 'fixture')['projection']['cycles'][0]['cycle_id']
+        cycle_analysis.initialize(
+            conn, assistant, 'fixture', cycle_id,
+            cycle_analysis.Initialize(expected_account_version=1, evidence_hashes=[sha]),
+            directory,
+        )
+
+        monkeypatch.setenv('POLICY_V0_DB', str(db_path))
+        monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
+        monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
+        monkeypatch.setattr(capture.domain, 'cst_now', lambda: AS_OF)
+        monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
+        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
+        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
+        quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
+        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
+                            lambda codes: ({c: quotes[c] for c in codes}, None))
+        monkeypatch.setattr(policy_monitor, 'capture',
+                            lambda database, parameters, *, source: capture.collect(parameters, source=source, include_research=False))
+
+        # 1. Save a real monitoring receipt under policy X (off_account=0 -> 8% > 6% over_budget).
+        receipt_x = policy_monitor.run(conn, assistant, db_path, 'monitor-x', act_x['id'])
+        assert receipt_x['result']['account']['risk_budget_status'] == 'over_budget'
+        assert any(e['reason_code'] == 'risk_budget_exceeded' for e in receipt_x['result']['escalations'])
+
+        # 2. Switch to policy Y (off_account 0 -> 100000); material must NOT carry policy X's stale over_budget alert.
+        act_y, _ = registry.adjust(conn, {'off_account_strategy_cash': 100000},
+                                   expected_id=act_x['id'], request_id='switch-to-y')
+        snapshot, _, material = capital_material.prepare(conn)
+        assert snapshot.activation_id == act_y['id']
+        assert snapshot.evidence_refs['monitor_evaluation_ids'] == []
+        assert material['monitor'] is None
+        assert material['position_references']['portfolio_risk_pct'] == 4.0
+        assert material['position_references']['reference_reductions'] == {}
+
+        # 3. Once a monitoring receipt is saved under policy Y, material includes it with no over_budget alert.
+        receipt_y = policy_monitor.run(conn, assistant, db_path, 'monitor-y', act_y['id'])
+        assert receipt_y['result']['account']['risk_budget_status'] == 'within_budget'
+        snapshot_y, _, material_y = capital_material.prepare(conn)
+        assert snapshot_y.evidence_refs['monitor_evaluation_ids'] == [receipt_y['id']]
+        assert material_y['monitor'] is not None and material_y['monitor']['over_budget'] == []

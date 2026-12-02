@@ -4,7 +4,7 @@
 <h1>设置</h1>
 <section aria-labelledby="models-heading">
   <h2 id="models-heading">研究模型</h2>
-  <p class="muted">{% if override %}已改用自定义模型{% else %}使用内置默认模型{% endif %}。保存后从下一个研究或资金决定任务起生效；模型名填错时任务会失败并写明原因，改回即可。</p>
+  <p class="muted">{% if override %}已改用自定义模型{% else %}使用内置默认模型{% endif %}。保存后从下一个研究或资金决定任务起生效；模型填错或缺少凭据时，排队中的任务会逐项以该错误失败，直到修复或恢复默认配置。</p>
   {% if model_error %}<p class="notice caution" role="alert">{{ model_error }}</p>{% endif %}
   <form method="post" action="/connections/models" class="search narrow">
     <input type="hidden" name="csrf" value="{{ csrf }}">

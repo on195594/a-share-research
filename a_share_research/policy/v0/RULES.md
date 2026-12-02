@@ -17,7 +17,7 @@
 | monitor-v1 正交状态与快照审计 | [09-08 监控治理][monitor] | [commands_monitor.py](commands_monitor.py) 的 `build_monitor_snapshot`、[monitor_contract.py](monitor_contract.py) 的 `validate_monitor_snapshot`、[决策表](guide/a-stock-monitor/references/decision-table.json)。 |
 | 框架路由与监控可用性 | [09-09 决策可用性][availability] | [framework_catalog.py](framework_catalog.py)；最终动作结合 11-04 修订。 |
 | 风险闭环、单事务快照与政策参数 | [09-17 风险闭环与业绩][closure] | [monitor_contract.py](monitor_contract.py)、[commands_monitor.py](commands_monitor.py) 的 `_load_monitor_local_snapshot`、[risk_policy.py](risk_policy.py)。 |
-| 策略现金分母、浮盈回吐与本金归因 | [10-22 分母与超限归因][denominator] | [risk_policy.py](risk_policy.py) 的 `resolve_risk_parameters`、[risk_budget.py](risk_budget.py) 的 `assess`、[commands_monitor.py](commands_monitor.py)；超限不自动生成卖出标的或股数。 |
+| 策略现金分母、浮盈回吐与本金归因 | [10-22 分母与超限归因][denominator] | [risk_policy.py](risk_policy.py) 的 `resolve_risk_parameters`、[risk_budget.py](risk_budget.py) 的 `assess`、[commands_monitor.py](commands_monitor.py)；超限不自动生成卖出标的或股数。资金变动裁决（`portfolio_scenario.py`）的风险分母同样计入 `off_account_strategy_cash`，但不计入可买现金。 |
 | 论点卡、待复核升级与分红敏感性换仓比较 | [11-01 研究卡片提醒][cards] | [monitor_research.py](monitor_research.py) 的 `summarize`、[monitor_contract.py](monitor_contract.py)、[research_client.py](research_client.py)；读取经进程内完成。 |
 | 机会成本提示按候选合并与七日时效 | [11-02 换仓提示][digest] | [monitor_research.py](monitor_research.py) 的 `summarize` / `_fresh`、[估值复查指南](guide/a-stock-monitor/references/valuation-and-annual-review.md)。 |
 | Research 立场主导与分批定仓 | [11-04 进取决策][proactive] | [position_size.py](position_size.py) 的 `size`、[monitor_research.py](monitor_research.py) 的 `_opportunity`；基准仓建议不表示程序自动买 ETF。 |

@@ -134,3 +134,31 @@ def test_suspended_holding_retains_risk_at_last_valid_close(frozen):
     assert (sale["reason_code"], sale["executed_shares"]) == ("insufficient_sellable", 0)
     assert sale["position_stop_risk_pct"] == pytest.approx(6750 / 91000 * 100)
     assert result["total_stop_risk_pct"] == pytest.approx(16750 / 91000 * 100)
+
+
+def test_off_account_strategy_cash_enlarges_risk_denominator_but_is_not_buyable(frozen):
+    # Reviewer example: 100k in account (80k stock + 20k cash), 100k off-account, 8000 stop risk -> 4% (under 6% budget).
+    policy = frozen["risk_policy"] | dict(off_account_strategy_cash=100000.0)
+    policy["field_sources"] = frozen["risk_policy"]["field_sources"] | {"off_account_strategy_cash": "policy_file"}
+    evaluation.validate_parameters(policy)
+    holdings = {"600981": Holding(4000, 4000, Decimal("18"), "A")}
+    closes = {"600981": Decimal("20"), "605984": Decimal("20")}
+
+    idle = adjudicate(holdings, closes, [], cash=Decimal("20000"), total_assets=Decimal("100000"),
+                      risk_policy=policy, pool_drawdown=Decimal(0))
+    assert idle["reductions"] == {}
+    assert idle["total_assets_after"] == 100000.0
+    assert idle["total_stop_risk_pct"] == pytest.approx(4.0)
+
+    # Off-account cash is denominator only: buying > 20k in-account cash is still rejected as insufficient_cash.
+    over_cash = adjudicate(holdings, closes, [Leg("buy", "605984", 1500, "A")], cash=Decimal("20000"),
+                           total_assets=Decimal("100000"), risk_policy=policy, pool_drawdown=Decimal(0))
+    assert over_cash["legs"][0]["reason_code"] == "insufficient_cash"
+    assert over_cash["legs"][0]["total_stop_risk_pct"] == pytest.approx(4.0)
+
+    # A breach above 6% of 200k (12,000) computes reductions against the 200k denominator, not 100k.
+    breached = {"600981": Holding(4000, 4000, Decimal("16.50"), "A")}  # 14,000 stop risk -> 7% of 200k
+    reduced = adjudicate(breached, closes, [], cash=Decimal("20000"), total_assets=Decimal("100000"),
+                         risk_policy=policy, pool_drawdown=Decimal(0))
+    assert reduced["reductions"] == {"600981": {"required_shares": 600, "executable_shares": 600}}
+    assert reduced["total_stop_risk_pct"] == pytest.approx(7.0)

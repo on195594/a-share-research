@@ -36,7 +36,10 @@ export async function runComparisons(client: McpClient, pi: Pi, models: Models, 
     if (task.max_attempts > limits.capital_decision_attempts) {
       throw new RunnerError(4, "Comparison attempt limit reached");
     }
-    const role = models[profile.role_for[task.task]];
+    const roleName = profile.role_for[task.task];
+    const resolvedRole = models[roleName];
+    if (!resolvedRole) throw new RunnerError(2, `Role ${roleName} was not resolved for stage ${task.task}`);
+    const role = resolvedRole;
     const deadline = performance.now() + task.remaining_ms;
     // Each attempt is exactly one provider request, so the worker's attempt limit counts requests.
     let callsLeft = task.max_attempts;

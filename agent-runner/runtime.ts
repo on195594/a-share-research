@@ -62,18 +62,29 @@ export interface ResolvedRole {
   model_source: "catalog" | "extension";
   extension: { path: string; sha256: string } | null;
 }
-export type Models = Record<Role, ResolvedRole>;
+export type Models = Partial<Record<Role, ResolvedRole>>;
 
-export async function resolveModels(pi: Pi, runtime: CodingAgent.ModelRuntime, profile: Profile): Promise<Models> {
-  const models = {} as Models;
+export async function resolveModels(
+  pi: Pi,
+  runtime: CodingAgent.ModelRuntime,
+  profile: Profile,
+  { roles = ["author", "reviewer"] as readonly Role[], checkAuth = false }: {
+    roles?: readonly Role[];
+    checkAuth?: boolean;
+  } = {},
+): Promise<Models> {
+  const models: Models = {};
   const extensions = new Map<string, NonNullable<ResolvedRole["extension"]>>();
-  for (const role of ["author", "reviewer"] as const) {
+  for (const role of new Set(roles)) {
     const config = profile.roles[role];
     const { provider } = config;
+    const label = `${provider}/${config.model}`;
     const signal = AbortSignal.timeout(profile.limits.model_call_seconds * 1000);
     async function refresh() {
       const result = await runtime.refresh({ providers: [provider], allowNetwork: false, signal });
-      if (result.aborted || result.errors.has(provider)) throw new RunnerError(2, `Cannot refresh ${role} model catalog`);
+      if (result.aborted || result.errors.has(provider)) {
+        throw new RunnerError(2, `Cannot refresh ${role} model catalog (${label})`);
+      }
     }
     await refresh();
     let model = runtime.getModel(provider, config.model);
@@ -81,7 +92,7 @@ export async function resolveModels(pi: Pi, runtime: CodingAgent.ModelRuntime, p
       const { loadExtensions } = await pi.coding("extensions/loader.js");
       const loaded = await loadExtensions([process.env.PI_EXTENSION], pi.base);
       if (loaded.errors.length || loaded.extensions.some((ext: { tools: Map<string, unknown> }) => ext.tools.size)) {
-        throw new RunnerError(2, "Cannot load PI_EXTENSION as a provider-only extension");
+        throw new RunnerError(2, `Cannot load PI_EXTENSION for ${role} (${label}) as a provider-only extension`);
       }
       for (const entry of loaded.runtime.pendingProviderRegistrations) {
         if (entry.name !== provider) continue;
@@ -92,7 +103,10 @@ export async function resolveModels(pi: Pi, runtime: CodingAgent.ModelRuntime, p
       await refresh();
       model = runtime.getModel(provider, config.model);
     }
-    if (!model) throw new RunnerError(2, `Cannot resolve roles.${role}.model in the pi catalog or PI_EXTENSION`);
+    if (!model) throw new RunnerError(2, `Cannot resolve ${role} model ${label} in pi catalog or PI_EXTENSION`);
+    if (checkAuth && !await runtime.checkAuth(provider, { signal })) {
+      throw new RunnerError(2, `No configured credentials for ${role} (${label})`);
+    }
     const extension = extensions.get(provider) ?? null;
     models[role] = { config, model, model_source: extension ? "extension" : "catalog", extension };
   }

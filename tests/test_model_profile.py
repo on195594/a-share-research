@@ -110,11 +110,51 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     assert body["judgment"]["profile_sha256"] == active.sha256
     assert body["judgment"]["author"]["reasoning"] == "high"
 
-    cap = capital_decide.CapitalSession(
-        conn, {"id": 1, "request_id": "cap-1", "created_by": 1}, {}, {}, {"candidates": [], "active_research": []},
-        active_profile=active,
-    )
-    assert cap.active_profile == active
+    # Capital decision freezes the active model profile in tick() BEFORE fetching market data/material,
+    # while computing the run deadline AFTER prepare() returns.
+    import inspect
+    from types import SimpleNamespace
+    from a_share_research import api_keys
+    assert "deadline" not in inspect.signature(capital_decide.CapitalSession.__init__).parameters
+    owner_key = api_keys.authenticate(conn, api_keys.create(conn, "capital-freeze", role="owner"))
+    override.write_text(json.dumps({"author": new_author}), encoding="utf-8")
+    req_id = service.capital_request_id("scope", "2026-12-01")
+    conn.execute("""INSERT INTO capital_decision_tasks(request_id, created_by, created_at, status, calls)
+                    VALUES (?, ?, ?, 'queued', '[]')""", (req_id, owner_key.key_id, db.now()))
+
+    clock = [1000.0]
+    monkeypatch.setattr(capital_decide.time, "monotonic", lambda: clock[0])
+
+    def prepare_mutating_models(connection):
+        override.write_text("{broken json", encoding="utf-8")
+        # Even if prepare() takes longer than run_seconds, the runner deadline starts when prepare() finishes.
+        clock[0] += active.profile.limits.run_seconds + 600.0
+        return SimpleNamespace(account_scope="scope"), {}, {"close_day": "2026-12-01", "candidates": [], "active_research": []}
+
+    seen_capital = []
+
+    def check_capital(session):
+        next_task = session._next().structured_content
+        seen_capital.append((session.active_profile, next_task["profile_sha256"],
+                             session.deadline, next_task["remaining_ms"]))
+        session.finished = True
+
+    monkeypatch.setattr(capital_decide.capital_material, "prepare", prepare_mutating_models)
+    monkeypatch.setattr(capital_decide.runner_process, "run_capital", check_capital)
+    monkeypatch.setattr(capital_decide.capital_scoring, "tick", lambda *a, **kw: None)
+    assert capital_decide.tick(conn) is True
+    expected_deadline = clock[0] + active.profile.limits.run_seconds
+    assert seen_capital == [(active, active.sha256, expected_deadline, active.profile.limits.run_seconds * 1000)]
+
+    # When models.json is already invalid before tick(), capital decision fails without calling prepare().
+    conn.execute("""INSERT INTO capital_decision_tasks(request_id, created_by, created_at, status, calls)
+                    VALUES (?, ?, ?, 'queued', '[]')""",
+                 (service.capital_request_id("scope", "2026-12-02"), owner_key.key_id, db.now()))
+    monkeypatch.setattr(capital_decide.capital_material, "prepare",
+                        lambda c: pytest.fail("prepare must not run when models.json is already invalid"))
+    assert capital_decide.tick(conn) is True
+    cap_row = conn.execute("SELECT status, error FROM capital_decision_tasks ORDER BY id DESC LIMIT 1").fetchone()
+    assert cap_row["status"] == "failed" and "模型配置无效" in cap_row["error"]
 
     broken_run = db.create_run(conn, MATERIAL.code)
     research.execute(conn, broken_run)
@@ -184,3 +224,91 @@ def test_python_and_node_read_profile_sha256_match(tmp_path):
     assert proc.returncode == 0, proc.stderr
     parsed = json.loads(proc.stdout)
     assert parsed == {"sha256": active.sha256, "reasoning": "high"}
+
+
+def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(tmp_path, monkeypatch):
+    # Deterministic exit-code mapping carries the runner's stderr detail instead of a bare pi_runtime.
+    with pytest.raises(runner_process.RunnerError) as exc:
+        runner_process._check_exit(2, None, "(node:1) ExperimentalWarning: strip\nCannot resolve author model openai/missing in pi catalog or PI_EXTENSION\n")
+    assert exc.value.category == "model_error"
+    assert "author" in str(exc.value) and "openai/missing" in str(exc.value) and "pi_runtime" not in str(exc.value)
+
+    # End-to-end against the real agent-runner (skips only if local pi runtime is absent).
+    root = Path(__file__).resolve().parents[1]
+    locate = subprocess.run(
+        ["node", "--input-type=module", "-e", "import { loadPi } from './agent-runner/runtime.ts'; console.log((await loadPi()).base);"],
+        cwd=root, capture_output=True, text=True, timeout=30,
+    )
+    if locate.returncode != 0 and "ENOENT" in locate.stderr:
+        pytest.skip("local pi runtime unavailable in this environment")
+    assert locate.returncode == 0, locate.stderr
+    agent_dir = tmp_path / "empty-pi-agent"
+    agent_dir.mkdir()
+    monkeypatch.setenv("PI_RUNTIME", locate.stdout.strip())
+    monkeypatch.setenv("PI_AGENT_DIR", str(agent_dir))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_CODEX_API_KEY", raising=False)
+    monkeypatch.delenv("PI_EXTENSION", raising=False)
+
+    conn = db.migrate_database(tmp_path / "runner-errors.db")
+    try:
+        override = _override_file()
+        monkeypatch.setattr(research, "gather", lambda code: research.Material.from_snapshot(deepcopy(MATERIAL.snapshot())))
+        # 1. Bad model name on research run -> task error names role, model and reason.
+        override.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump() | {
+            "provider": "openai", "model": "no-such-model-xyz"}}), encoding="utf-8")
+        bad_run = db.create_run(conn, MATERIAL.code)
+        research.execute(conn, bad_run)
+        row = conn.execute("SELECT status, error FROM runs WHERE id=?", (bad_run,)).fetchone()
+        assert row["status"] == "failed"
+        assert "author" in row["error"] and "openai/no-such-model-xyz" in row["error"] and "Cannot resolve" in row["error"]
+
+        # 2. Missing credentials on valid catalog model -> task error names role, model and missing credentials.
+        override.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump() | {
+            "provider": "openai", "model": "gpt-4o"}}), encoding="utf-8")
+        no_cred_run = db.create_run(conn, MATERIAL.code)
+        research.execute(conn, no_cred_run)
+        row = conn.execute("SELECT status, error FROM runs WHERE id=?", (no_cred_run,)).fetchone()
+        assert row["status"] == "failed"
+        assert "author" in row["error"] and "openai/gpt-4o" in row["error"] and "No configured credentials" in row["error"]
+    finally:
+        conn.close()
+
+
+def test_runner_stderr_is_logged_on_success_and_failure(monkeypatch, caplog):
+    import logging
+    import sys
+    import time
+
+    # Captured agent-runner stderr is logged at INFO on exit 0 and WARNING on non-zero exit.
+    class FakeSession:
+        failure = None
+        last_error_kind = None
+
+        async def serve(self, read_stream, write_stream):
+            async with read_stream, write_stream:
+                async for _ in read_stream:
+                    pass
+
+    active = model_profile.load_active()
+    caplog.set_level(logging.INFO, logger=runner_process.__name__)
+
+    monkeypatch.setattr(runner_process, "_command", lambda *args, profile_path: [
+        sys.executable, "-c", "import sys; print('runner ok diagnostic', file=sys.stderr)"])
+    runner_process._serve_process(["run"], FakeSession(), time.monotonic() + 30,
+                                  profile=active.profile, profile_bytes=active.raw)
+    info_logs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any("exit 0" in msg and "runner ok diagnostic" in msg for msg in info_logs)
+
+    caplog.clear()
+    failing = FakeSession()
+    failing.last_error_kind = "provider_error"
+    monkeypatch.setattr(runner_process, "_command", lambda *args, profile_path: [
+        sys.executable, "-c",
+        "import sys; print('runner failure diagnostic', file=sys.stderr); sys.exit(3)"])
+    with pytest.raises(runner_process.RunnerError) as run_exc:
+        runner_process._serve_process(["run"], failing, time.monotonic() + 30,
+                                      profile=active.profile, profile_bytes=active.raw)
+    assert run_exc.value.kind == "provider_error"
+    warn_logs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("exit 3" in msg and "runner failure diagnostic" in msg for msg in warn_logs)

@@ -129,6 +129,9 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             reports = [row[0] for code in sorted(holdings)
                        for row in conn.execute(service.LATEST_FORMAL_REPORT_ID, (code,))]
             monitor = overview._saved_monitor(conn)
+            if monitor is not None and (monitor['identity'], monitor['activation_id']) != (
+                    activation['identity'], activation['id']):
+                monitor = None
         refs = dict(report_ids=reports, monitor_evaluation_ids=[monitor['id']] if monitor is not None else [])
         return FrozenSnapshot(close_day=close_day, holding_names=holding_names, candidate_industries=candidate_industries,
                               as_of=now, account_scope=scope, cash=book.cash,

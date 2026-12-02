@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -13,7 +14,7 @@ import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
 import { runComparisons } from "../batch.ts";
 import { withWorker } from "../main.ts";
-import { readProfile } from "../profile.ts";
+import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";
 import { runResearch } from "../research.ts";
 import { createRuntime, loadPi, resolveModels } from "../runtime.ts";
@@ -522,4 +523,132 @@ test("PI_RUNTIME accepts a release root and loads all sibling packages", async (
   for (const name of ["codingAgent", "core", "ai", "mcp", "schema"] as const) {
     assert.equal(loaded[name], pi[name]);
   }
+});
+
+test("custom reviewer model resolves through PI_EXTENSION and audits extension sha256", async (t) => {
+  const extDir = await mkdtemp(join(tmpdir(), "pi-ext-"));
+  t.after(() => rm(extDir, { recursive: true, force: true }));
+  const extension = join(extDir, "provider.mjs");
+  await writeFile(extension, `export default pi => pi.registerProvider("fixture", {
+    api: "openai-completions", baseUrl: "https://fixture.invalid", apiKey: "OFFLINE_KEY",
+    models: [{ id: "offline-review", name: "Offline review", reasoning: false, input: ["text"],
+      contextWindow: 4096, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+  });`);
+  const extProfilePath = join(extDir, "ext-profile.json");
+  const extConfig = JSON.parse(await readFile(profilePath, "utf8"));
+  extConfig.roles.reviewer = { ...config, provider: "fixture", model: "offline-review" };
+  await writeFile(extProfilePath, JSON.stringify(extConfig));
+  const extProfile = await readProfile(extProfilePath, pi.schema);
+
+  const prevExt = process.env.PI_EXTENSION;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  const prevOffline = process.env.OFFLINE_KEY;
+  process.env.PI_EXTENSION = extension;
+  process.env.OPENAI_API_KEY = "offline-test";
+  process.env.OFFLINE_KEY = "offline-test";
+  t.after(() => {
+    for (const [key, value] of [["PI_EXTENSION", prevExt], ["OPENAI_API_KEY", prevOpenAi], ["OFFLINE_KEY", prevOffline]] as const) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const extRuntime = await createRuntime({ ...pi, agentDir: extDir });
+  t.after(() => extRuntime.settleCredentialWrites());
+  const resolved = await resolveModels(pi, extRuntime, extProfile, { roles: ["author", "reviewer"], checkAuth: true });
+  assert.equal(resolved.author!.model.id, models.author!.model.id);
+  assert.equal(resolved.author!.model_source, "catalog");
+  assert.equal(resolved.author!.extension, null);
+  assert.equal(resolved.reviewer!.model.id, "offline-review");
+  assert.equal(resolved.reviewer!.model_source, "extension");
+  assert.equal(resolved.reviewer!.extension!.sha256, sha256(await readFile(extension)));
+
+  // Audit records emitted during review carry the resolved extension source and SHA.
+  const audits: JsonObject[] = [];
+  const requests: Request[] = [];
+  const events: string[] = [];
+  const tools = [...controls, ...evidence];
+  const runContext = {
+    run_id: 1, mode: "run", effective_model_call_limit: 10, remaining_ms: 60_000,
+    profile_sha256: extProfile.sha256, system_prompt: "author", prompt: "research", output_schema: "{}",
+  };
+  await overPipe(async ({ id, method, params }) => {
+    if (id === undefined) return;
+    if (method === "initialize") return { jsonrpc: "2.0", id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {}, resources: {} }, serverInfo: { name: "ext-test", version: "1" } } };
+    if (method === "resources/read") return { jsonrpc: "2.0", id, result: { contents: [{ uri: params.uri, text: JSON.stringify(runContext) }] } };
+    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: tools.map(name => ({ name, description: name, inputSchema: { type: "object", properties: {}, additionalProperties: false } })) } };
+    if (method === "tools/call") {
+      const data = params.name === "record_call" ? (audits.push(params.arguments), { call_id: audits.length })
+        : params.name === "submit_draft" ? review : done;
+      return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: false } };
+    }
+  }, client => runResearch(client, pi, resolved, extProfile, fakeStream([["submit_draft"], ["review_decide"]], requests), 1), events);
+  const reviewAudit = audits.find(a => a.step === "review") as { identity: { model_source: string; extension: { sha256: string } } };
+  assert.equal(reviewAudit.identity.model_source, "extension");
+  assert.equal(reviewAudit.identity.extension.sha256, sha256(await readFile(extension)));
+});
+
+async function runCliWithMcp(args: string[], env: Record<string, string | undefined>,
+                             respond: (request: RpcRequest) => object | undefined) {
+  const child = spawn(process.execPath, ["agent-runner/main.ts", ...args], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { PATH: process.env.PATH, PI_RUNTIME: pi.base, ...env },
+  });
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
+  const rl = createInterface({ input: child.stdout });
+  rl.on("line", line => {
+    const response = respond(JSON.parse(line));
+    if (response) child.stdin.write(JSON.stringify(response) + "\n");
+  });
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", resolve);
+  });
+  return { code, stderr };
+}
+
+test("capital mode resolves only author and ignores a broken reviewer; bad model or missing credentials name role and model", async (t) => {
+  const cliDir = await mkdtemp(join(tmpdir(), "pi-cli-"));
+  t.after(() => rm(cliDir, { recursive: true, force: true }));
+  const brokenReviewerPath = join(cliDir, "broken-reviewer.json");
+  const brokenReviewer = JSON.parse(await readFile(profilePath, "utf8"));
+  brokenReviewer.roles.reviewer = { ...config, provider: "broken-provider", model: "no-such-reviewer" };
+  await writeFile(brokenReviewerPath, JSON.stringify(brokenReviewer));
+
+  const capitalResponder = ({ id, method, params }: RpcRequest) => {
+    if (id === undefined) return;
+    if (method === "initialize") return { jsonrpc: "2.0", id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "cli-test", version: "1" } } };
+    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: [{ name: "next_comparison", description: "next", inputSchema: { type: "object", properties: {} } }] } };
+    if (method === "tools/call") return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: '{"status":"done"}' }], structuredContent: { status: "done" }, isError: false } };
+  };
+
+  // Capital decision uses only author -> broken reviewer must NOT block it.
+  const capitalOk = await runCliWithMcp(
+    ["capital", "--task-id", "1", "--profile", brokenReviewerPath],
+    { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
+    capitalResponder,
+  );
+  assert.equal(capitalOk.code, 0, capitalOk.stderr);
+
+  // Research mode DOES use reviewer -> exits 2 naming role, model and reason.
+  const researchBad = await runCliWithMcp(
+    ["run", "--run-id", "1", "--profile", brokenReviewerPath],
+    { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
+    capitalResponder,
+  );
+  assert.equal(researchBad.code, 2);
+  assert.match(researchBad.stderr, /reviewer/);
+  assert.match(researchBad.stderr, /broken-provider\/no-such-reviewer/);
+
+  // Missing credentials on the role used by capital -> exits 2 naming role, model and reason.
+  const missingCreds = await runCliWithMcp(
+    ["capital", "--task-id", "1", "--profile", brokenReviewerPath],
+    { PI_AGENT_DIR: cliDir },
+    capitalResponder,
+  );
+  assert.equal(missingCreds.code, 2);
+  assert.match(missingCreds.stderr, /author/);
+  assert.match(missingCreds.stderr, /openai\/gpt-4o/);
+  assert.match(missingCreds.stderr, /No configured credentials/);
 });
