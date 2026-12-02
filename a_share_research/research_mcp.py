@@ -257,7 +257,7 @@ class ResearchSession:
                 raise RepairFormatError("须先提交原稿并取得待修补问题")
             return _receipt(self._submit(merge_repair_patch(self.draft, args["patch"], self.problems, self.material)))
         try:
-            value, failed = self.evidence.call(name, args, self.stage)
+            value, failed = self.evidence.call(name, args, self.stage, validated=True)
             return _receipt(value, error=failed)
         finally:
             self._material_block = None

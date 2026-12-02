@@ -385,7 +385,7 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
     material = json.loads(row["material"] or "null")
     data = material["data"] if material else {}
     extra = data.get("extra", {})
-    evidence = {"sources": extra.get("sources", {}), "table": body.get("table", []),
+    evidence = {"table": body.get("table", []),
                 "market_date": body.get("market_date"), "material_sha256": body.get("material_sha256"),
                 "methods_used": extra.get("methods_used", [])}
     source_view = report_source_view(body, data)

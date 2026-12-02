@@ -6,8 +6,9 @@
 {% set refresh_key = batch.updated_at %}
 {% block title %}{{ b.month(batch) }} · 候选初筛{% endblock %}
 {% block main %}
-{% set q5 = batch.q5 or [] %}
-{% set l5 = batch.l5.codes if batch.l5 else [] %}
+{% set dual = "small" in (batch.get("rule") or {}) %}
+{% set mechanical = (batch.get("rule") or {}).get("version") in ("screen-v1.4", "screen-v1.5") %}
+{% set coverage = batch.get("coverage") %}
 <section>
   <h1>{{ b.month(batch) }}</h1>
   <p class="meta">{% if batch.as_of %}<span class="date">基准日 {{ b.day(batch.as_of) }}</span> · {% endif %}规则 {{ batch.rule.version }}{% if batch.frozen_at %} · <span class="date">冻结于 {{ batch.frozen_at[:16].replace("T", " ") }}</span>{% endif %}</p>
@@ -16,7 +17,7 @@
     <p class="notice caution" role="alert">没有完成：{{ batch.error }}</p>
     <p><a href="/batches">返回候选初筛，重新开始本月批次</a></p>
   {% elif batch.status in ("queued", "screening") %}
-    <p class="notice" role="status">{{ b.batch_status[batch.status] }}：逐家取近 4 年财务和审计意见，约 20–30 分钟。页面每 15 秒自动刷新，可以离开。</p>
+    <p class="notice" role="status">{{ b.batch_status[batch.status] }}：逐家取近 4 年财务和审计意见，约 {{ "40–60" if dual else "20–30" }} 分钟。页面每 15 秒自动刷新，可以离开。</p>
   {% elif batch.status == "frozen" %}
     <p class="notice" role="status">已冻结。冻结后的第一个交易日收盘后记录开盘入场价，之后每个交易日收盘后更新。</p>
   {% elif batch.status == "closed" %}
@@ -25,12 +26,19 @@
     <p class="notice" role="status">已于 <span class="date">{{ b.day(batch.entry.date) }}</span> 开盘入场。基准全收益指数的行情晚于个股发布，发布后自动计算首次收益。</p>
   {% endif %}
   {% if batch.error and batch.status in ("frozen", "tracking") %}<p class="notice caution" role="status">最近一次更新失败：{{ batch.error }}。约 30 分钟后自动重试。</p>{% endif %}
+  {% if batch.universe and batch.universe.research_gaps %}
+    <details class="block" open>
+      <summary>候选盲研究提交缺口</summary>
+      <ul>{% for gap in batch.universe.research_gaps %}<li>{{ gap }}</li>{% endfor %}</ul>
+    </details>
+  {% endif %}
 </section>
 
 {% if results or batch.l5 or batch.selection or batch.q20 or batch.universe %}
 <nav id="batch-sections" aria-label="批次章节" tabindex="-1">
   <ul class="toc">
     {% if results %}<li><a href="#returns">模拟收益</a></li>{% endif %}
+    {% if "small" in (batch.get("rule") or {}) %}<li><a href="#pool">大市值组</a></li><li><a href="#small-pool">小市值组</a></li>{% endif %}
     {% if batch.l5 %}<li><a href="#selected">选定公司</a></li>{% endif %}
     {% if batch.selection %}<li><a href="#comparison">跨公司比较</a></li>{% endif %}
     {% if batch.q20 %}<li><a href="#candidates">候选名单</a></li>{% endif %}
@@ -46,15 +54,17 @@
   {% if performance %}
   <div class="figures">
     <figure class="figure" data-chart>
-      <figcaption><strong>累计模拟收益</strong><span class="readout" aria-live="polite">选定组合与对照组、全收益基准同期比较</span></figcaption>
+      <figcaption><strong>累计模拟收益</strong><span class="readout" aria-live="polite">{{ "机械组合与全收益基准同期比较" if mechanical else "选定组合与对照组、全收益基准同期比较" }}</span></figcaption>
       {{ bars(performance.groups, "各组合累计模拟收益", emphasis=true) }}
       {{ data_list(performance.groups) }}
     </figure>
+    {% if not mechanical %}
     <figure class="figure" data-chart>
       <figcaption><strong>选定公司各自表现</strong><span class="readout" aria-live="polite">单家等额持有，同样扣往返费用</span></figcaption>
       {{ bars(performance.members, "选定公司各自累计收益") }}
       {{ data_list(performance.members) }}
     </figure>
+    {% endif %}
   </div>
   {% endif %}
   <details class="block">
@@ -65,8 +75,9 @@
       {% for key in (batch.marks.horizons or {}) %}<th scope="col" class="num">{{ key[:-1] }} 个月</th>{% endfor %}</tr></thead>
     <tbody>
     {% set ranked = [("TOP", "排序前一半"), ("BOTTOM", "排序后一半")] if "TOP" in results["values"] else [] %}
-    {% for key, label in [("L5", "选定组合"), ("Q5", "机械前五"), ("Q20", "全部候选")] + ranked + batch.rule.benchmarks.items() | list %}
-      <tr><th scope="row">{{ label }}</th><td class="num">{{ b.pct(results["values"][key]) }}</td>
+    {% set groups = [("Q5", "大市值机械 Q5"), ("Q20", "大市值候选 Q20"), ("SQ3", "小市值机械 SQ3"), ("S10", "小市值候选 S10")] if mechanical else [("L5", "选定组合"), ("Q5", "机械前五"), ("Q20", "全部候选")] + ([("SL3", "小市值选定 SL3"), ("SQ3", "小市值机械 SQ3")] if dual else []) %}
+    {% for key, label in groups + ranked + batch.rule.benchmarks.items() | list %}
+      <tr><th scope="row">{{ label }}</th><td class="num">{{ b.pct(results["values"].get(key)) }}</td>
         {% for h in (batch.marks.horizons or {}).values() %}<td class="num">{{ b.pct(h["values"].get(key)) }}</td>{% endfor %}</tr>
     {% endfor %}
     </tbody>
@@ -79,194 +90,16 @@
 </section>
 {% endif %}
 
-{% if batch.l5 %}
-<section>
-  <h2 id="selected" tabindex="-1">选定</h2>
-  <p>{% for code in l5 %}{{ names.get(code, code) }}{% if not loop.last %}、{% endif %}{% endfor %}</p>
-  <p class="small">{{ frozen_by.get(batch.l5.frozen_by or "owner") }}</p>
-  <p class="muted small">{% if batch.l5.changed_from_draft %}与模型草案不同（草案：{% for code in batch.l5.draft %}{{ names.get(code, code) }}{% if not loop.last %}、{% endif %}{% else %}无{% endfor %}）{% else %}与模型草案一致{% endif %}</p>
-  {% if batch.l5.note %}<p>{{ batch.l5.note }}</p>{% endif %}
-</section>
-{% endif %}
-
-{% if batch.selection %}
-<section>
-  <h2 id="comparison" tabindex="-1">跨公司比较</h2>
-  {% if draft.picks %}
-  <ul class="items picks">
-  {% for p in draft.picks %}
-    <li>
-      <p><strong>{{ names.get(p.code, p.code) }}</strong> <span class="code">{{ p.code }}</span></p>
-      <p><span class="tag">回报来源</span>{{ p.return_source }}</p>
-      <p><span class="tag">为何不选排名更高者</span>{{ p.why_over_higher_ranked }}</p>
-      <p><span class="tag">失效条件</span>{{ p.invalidation }}</p>
-    </li>
-  {% endfor %}
-  </ul>
-  {% if draft.concentration %}<p class="notice caution">{{ draft.concentration }}</p>{% endif %}
-  {% if draft.rejected %}
-  <details>
-    <summary>未选的高排名候选（{{ draft.rejected | length }}）</summary>
-    <ul class="items">{% for r in draft.rejected %}<li><p><strong>{{ names.get(r.code, r.code) }}</strong>：{{ r.reason }}</p></li>{% endfor %}</ul>
-  </details>
-  {% endif %}
-  {% if draft.gaps %}<p class="small muted">证据缺口：{{ draft.gaps | join("；") }}</p>{% endif %}
-  {% else %}
-  <p class="notice caution" role="status">模型没有给出合格草案（{{ batch.selection.error or "无可选候选" }}）。</p>
-  {% endif %}
-  {% set ranking = batch.selection.ranking %}
-  {% if ranking and ranking.order %}
-  <details>
-    <summary>6 个月相对表现强制排序（{{ ranking.order | length }} 家）</summary>
-    <p class="small muted">与入选无关的独立判断：前一半与后一半分别模拟等权持有，到期比较收益差与大幅回撤，用来检验研究能否识别将会落后的公司。</p>
-    <ol class="small">{% for code in ranking.order %}<li>{{ names.get(code, code) }} <span class="code">{{ code }}</span></li>{% endfor %}</ol>
-    <p class="small">{{ ranking.basis }}</p>
-  </details>
-  {% elif ranking %}
-  <p class="small muted">强制排序未生成（{{ ranking.error or "输出不合格" }}），本批不计排序收益。</p>
-  {% endif %}
-</section>
-{% endif %}
-
-{% if batch.q20 %}
-<section>
-  <h2 id="candidates" tabindex="-1">候选 {{ batch.q20 | length }} 家</h2>
-  {{ b.cycle_seats(batch.q20, cyclical_industries, 20) }}
-  <p class="muted small">按分位加权：扣非 ROE、现金含量、扣非利润增速各 20%，低市盈率 40%。</p>
-  <p class="muted small" id="factor-basis">因子口径：扣非 ROE 为近 3 个年报扣非 ROE 的平均值；现金含量为这 3 年经营现金流合计 ÷ 合并净利润合计；扣非增速为扣非净利润的 3 年复合增速；市盈率为初筛日的 PE（TTM，归母口径）。</p>
-  {% set heat = namespace(cells=[("roe", "roe_pct", "扣非ROE"), ("cash", "cash_pct", "现金含量"), ("growth", "growth_pct", "扣非增速"), ("pe", "pe_pct", "市盈率")]) %}
-  <div class="table-wrap matrix-wrap" tabindex="0" role="region" aria-label="候选因子分位矩阵">
-  <table class="matrix">
-    <caption>格内为因子原值，底色为{% if batch.rule.version == "screen-v1.5" %}行业分位或全池分位{% else %}行业内分位{% endif %}（市盈率越低分位越高）：
-      <span class="heat-key"><i class="h0"></i>&lt;0.6<i class="h1"></i>0.6<i class="h2"></i>0.75<i class="h3"></i>0.85<i class="h4"></i>≥0.95</span></caption>
-    <thead><tr><th scope="col">公司 · 总分</th>{% for _, _, label in heat.cells %}<th scope="col" class="num">{{ label }}</th>{% endfor %}<th scope="col"><span class="visually-hidden">研究判断</span></th></tr></thead>
-    <tbody>
-    {% for r in batch.q20 %}
-      <tr class="{{ 'picked' if r.code in l5 }}">
-        <th scope="row"><span class="rank">{{ loop.index }}</span>{% if r.report_id %}<a href="/reports/{{ r.report_id }}">{{ r.name }}</a>{% elif r.run_id %}<a href="/runs/{{ r.run_id }}">{{ r.name }}</a>{% else %}{{ r.name }}{% endif %}
-          <small>{{ "%.2f" | format(r.score) }}{% if r.code in l5 %} · <b>选定</b>{% endif %}{% if r.code in q5 %} · 前五{% endif %}</small>
-          {{ b.matrix_notes(r, "") }}</th>
-        {% for key, pct, label in heat.cells %}
-        {% set v = r[key] %}
-        {% set q = r[pct] %}<td class="num h{{ 4 if q >= 0.95 else 3 if q >= 0.85 else 2 if q >= 0.75 else 1 if q >= 0.6 else 0 }}" title="{{ label }}分位 {{ '%.2f' | format(r[pct]) }}">{% if key == "roe" %}{{ "%.1f" | format(v) }}%{% elif key == "cash" %}{{ "%.2f" | format(v) }}{% elif key == "growth" %}{{ "%+.0f" | format(v * 100) }}%{% else %}{{ "%.1f" | format(v) }}{% endif %}</td>
-        {% endfor %}
-        <td class="verdict-cell">{% if r.verdict %}{{ verdict_pips(r.verdict) }}<span class="visually-hidden">{{ r.verdict }}</span>{% else %}<span class="flag" title="未通过复核或研究失败">×</span>{% endif %}</td>
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
-  <p class="legend-row small muted"><span class="pips" aria-hidden="true"><i></i><i></i><i class="on"></i></span>三格依次为暂不值得、需要谨慎、值得继续研究；× 为未通过复核或研究失败。</p>
-  {% if overview is defined and overview and (overview.industries or overview.momentum) %}
-  <div class="figures">
-    {% if overview.industries %}
-    <figure class="figure" data-chart>
-      <figcaption><strong>候选行业分布</strong><span class="readout" aria-live="polite">20 家候选所属申万一级行业（深色含选定公司）</span></figcaption>
-      {{ bars(overview.industries, "候选 20 家所属行业分布", emphasis=true) }}
-      {{ data_list(overview.industries) }}
-    </figure>
+{% for pool in pools %}
+  {% with batch=pool.batch, draft=pool.draft, q5=pool.batch.q5 or [], l5=(pool.batch.l5 or {}).get("codes", []), prefix=pool.prefix, overview=pool.overview, sparks=pool.sparks, market_strip=pool.market_strip, mechanical_label=pool.mechanical_label, mechanical_short=pool.mechanical_short %}
+    {% if dual %}
+    <section>
+      <h2 id="{{ prefix }}pool" tabindex="-1">{{ pool.label }}</h2><p class="muted small">{{ pool.description }}</p>
+      {% if batch.status in ("frozen", "tracking", "closed") and cyclical_industries is defined %}{{ b.cycle_seats(batch.q20 or [], cyclical_industries, 10 if prefix else 20) }}{% endif %}
+    </section>
     {% endif %}
-    {% if overview.momentum %}
-    <figure class="figure" data-chart>
-      <figcaption><strong>初筛前 60 日股价表现</strong><span class="readout" aria-live="polite">候选入围前近 60 个交易日涨跌幅（深色为选定）</span></figcaption>
-      {{ bars(overview.momentum, "候选 20 家初筛前近 60 个交易日涨跌幅", emphasis=true) }}
-      {{ data_list(overview.momentum) }}
-    </figure>
-    {% endif %}
-  </div>
-  {% endif %}
-  <details class="block" id="candidate-details">
-  <summary>逐家因子、口径与研究结论</summary>
-  <ol class="candidates">
-  {% for r in batch.q20 %}
-    <li id="cand-{{ r.code }}" tabindex="-1">
-      <div class="candidate-head">
-        <strong>{{ r.name }}</strong>
-        <span class="code">{{ r.code }}</span>
-        {% if r.code in l5 %}<span class="badge">选定</span>{% endif %}
-        {% if r.code in q5 %}<span class="badge quiet">机械前五</span>{% endif %}
-      </div>
-      <p class="muted small">{{ r.industry }}{% if r.small_group %} · <span class="flag">行业样本少{% if batch.rule.version == "screen-v1.5" %}，按全池分位{% endif %}（{{ r.group_size }} 家）</span>{% endif %} · 总分 {{ "%.2f" | format(r.score) }}</p>
-      {% set years = r.get("years") or [] %}
-      {% set profits = r.get("profit_dedt") or [] %}
-      {% set has_history = years | length == 4 and profits | length == 4 %}
-      <dl class="factors">
-        <div><dt>扣非ROE</dt><dd class="num">{{ "%.1f" | format(r.roe) }}%</dd><dd class="pct">{{ b.meter(r.roe_pct) }}分位 {{ "%.2f" | format(r.roe_pct) }}</dd>
-          {% if has_history %}<dd class="pct">{{ years[1] }}–{{ years[-1] }}</dd>{% endif %}</div>
-        <div><dt>现金含量</dt><dd class="num">{{ "%.2f" | format(r.cash) }}</dd><dd class="pct">{{ b.meter(r.cash_pct) }}分位 {{ "%.2f" | format(r.cash_pct) }}</dd>
-          {% if has_history %}<dd class="pct">{{ years[1] }}–{{ years[-1] }}</dd>{% endif %}</div>
-        <div><dt>扣非增速</dt><dd class="num">{{ "%+.1f" | format(r.growth * 100) }}%</dd><dd class="pct">{{ b.meter(r.growth_pct) }}分位 {{ "%.2f" | format(r.growth_pct) }}</dd>
-          {% if has_history %}<dd class="pct">{{ years[0] }}→{{ years[-1] }}</dd>
-          {% if profits[0] is number %}<dd class="pct">基数 {{ "%.2f" | format(profits[0] / 100000000) }} 亿</dd>{% endif %}{% endif %}</div>
-        <div><dt>市盈率</dt><dd class="num">{{ "%.1f" | format(r.pe) }}</dd><dd class="pct">{{ b.meter(r.pe_pct) }}分位 {{ "%.2f" | format(r.pe_pct) }}</dd>
-          {% if batch.as_of %}<dd class="pct">初筛日 <span class="date">{{ b.day(batch.as_of) }}</span></dd>{% endif %}</div>
-      </dl>
-      {% set sp = sparks.get(r.code) if sparks is defined and sparks else none %}
-      {% if sp and sp.spark %}
-      <div class="cand-spark" data-chart>
-        <div class="cand-spark-meta">
-          <span class="small muted">扣非净利（{{ sp.span }}，亿）</span>
-          <span class="readout small">{{ sp.base }} → {{ sp.latest }}{% if sp.roe_text %} · 扣非ROE {{ sp.roe_text }}{% endif %}</span>
-        </div>
-        {{ spark_cols(sp.spark) }}
-      </div>
-      {% endif %}
-      {{ b.factor_hints(r) }}
-      <p class="small">
-        {% if r.report_id and r.verdict %}<a href="/reports/{{ r.report_id }}">{{ r.name }}：{{ r.verdict }}</a>{% if r.reused %} <span class="muted">· 沿用近期报告</span>{% endif %}
-        {% elif r.report_id %}<a href="/reports/{{ r.report_id }}">{{ r.name }}：复核未通过</a> <span class="muted">· 不可选</span>
-        {% elif r.research_status == "failed" %}<span class="flag">研究失败</span> <span class="muted">{{ r.research_error }} · 不可选</span>{% if r.run_id %} <a href="/runs/{{ r.run_id }}">查看失败详情</a>{% endif %}
-        {% elif r.run_id %}<a href="/runs/{{ r.run_id }}">查看 {{ r.name }} 的研究</a>{% endif %}
-      </p>
-    </li>
-  {% endfor %}
-  </ol>
-  </details>
-</section>
-{% endif %}
-
-{% if batch.universe %}
-<section>
-  <h2 id="screening" tabindex="-1">初筛过程</h2>
-  {% set f = batch.universe.funnel %}
-  {% set labels = [("listed", "上市 A 股"), ("after_financial", "排除金融类"), ("after_st", "排除 ST"), ("after_suspended", "排除当日停牌"),
-                   ("after_listed_years", "上市满 3 年"), ("after_market_cap", "总市值 ≥ 100 亿"), ("after_liquidity", "20 日均成交 ≥ 1 亿"),
-                   ("after_industry_mapping", "有申万一级行业"), ("factor_ok", "财务与审计合格、参与排名")] %}
-  {% set chart = funnel_chart(batch, labels) %}
-  {% if chart %}
-  <figure class="figure" data-chart>
-    <figcaption><strong>筛选漏斗</strong><span class="readout" aria-live="polite">每一步之后仍留在范围内的公司数</span></figcaption>
-    {{ bars(chart, "全市场初筛各步剩余公司数") }}
-    {{ data_list(chart) }}
-  </figure>
-  {% else %}
-  <ul class="funnel">
-  {% for key, label in labels %}<li><span>{{ label }}</span><span class="num">{{ f[key] }}</span></li>{% endfor %}
-  </ul>
-  {% endif %}
-  <p class="muted small">另有 {{ f.factor_excluded }} 家因扣非亏损或非标审计意见排除，{{ f.factor_gap }} 家因数据缺口未排名。</p>
-  {% if market_strip is defined and market_strip %}
-  <div class="market-strip" data-chart>
-    <p class="small muted">粗筛后板块覆盖（共 {{ market_strip.total }} 家）：{% for s in market_strip.segments %}<span class="seg-key"><i class="seg-dot {{ s.cls }}"></i>{{ s.label }} {{ s.count }}（{{ s.pct }}%）</span>{% if not loop.last %}、{% endif %}{% endfor %}</p>
-    <svg width="100%" height="10" class="strip-bar" role="img" aria-label="粗筛后板块占比">
-      {% for s in market_strip.segments %}
-      <g class="slot" tabindex="0" data-tip="{{ s.tip }}">
-        <title>{{ s.tip }}</title>
-        <rect x="{{ s.x }}%" y="0" width="{{ s.w }}%" height="10" class="seg {{ s.cls }}"/>
-      </g>
-      {% endfor %}
-    </svg>
-    <p class="readout small muted">悬停或点按分段查看各板块家数与占比</p>
-  </div>
-  {% elif batch.universe.markets %}<p class="muted small">粗筛后板块覆盖：{% for m, n in batch.universe.markets.items() %}{{ m }} {{ n }}{% if not loop.last %}、{% endif %}{% endfor %}</p>{% endif %}
-  {% set gaps = batch.universe.rows | selectattr("status", "equalto", "gap") | list %}
-  {% if gaps %}
-  <details>
-    <summary>数据缺口未排名的 {{ gaps | length }} 家</summary>
-    <ul class="items small">{% for g in gaps %}<li><p>{{ g.name }} <span class="code">{{ g.code }}</span>：{{ g.reason }}</p></li>{% endfor %}</ul>
-  </details>
-  {% endif %}
-</section>
-{% endif %}
+    {% include "_batch_pool.html" %}
+  {% endwith %}
+{% endfor %}
 <p>{% if results or batch.l5 or batch.selection or batch.q20 or batch.universe %}<a href="#batch-sections">返回批次章节</a> · {% endif %}<a href="/batches">全部批次</a></p>
 {% endblock %}

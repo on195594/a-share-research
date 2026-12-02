@@ -12,6 +12,7 @@ const countLimits = [
   "capital_decision_attempts", "capital_research_requests",
 ] as const;
 const optionalLimits = ["review_format_corrections", "full_rewrites_per_invalid_patch"] as const;
+const allLimits = [...countLimits, ...optionalLimits] as const;
 
 export const safeInt = (s: typeof Schema, minimum = Number.MIN_SAFE_INTEGER) =>
   s.int({ minimum, maximum: Number.MAX_SAFE_INTEGER });
@@ -27,7 +28,7 @@ function profileSchema(s: typeof Schema) {
     roles: s.obj({ author: role, reviewer: role }),
     role_for: s.obj(fields(steps, s.oneOf(["author", "reviewer"]))),
     limits: s.obj({ ...fields(countLimits, safeInt(s, 1)), ...fields(optionalLimits, safeInt(s, 0)) }),
-    rationale: s.obj(fields([...countLimits, ...optionalLimits], s.str({ minLength: 1 }))),
+    rationale: s.obj(fields(allLimits, s.str({ minLength: 1 }))),
   });
 }
 type ProfileData = Schema.Static<ReturnType<typeof profileSchema>>;

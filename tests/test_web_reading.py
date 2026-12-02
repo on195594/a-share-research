@@ -198,7 +198,7 @@ def test_batch_navigation_only_links_to_present_focusable_sections():
 
 
 def test_candidate_links_include_the_real_company_name():
-    template = (TEMPLATES / 'batch.html').read_text()
+    template = (TEMPLATES / '_batch_pool.html').read_text()
     start = template.index('{% if r.report_id and r.verdict %}')
     end = template.index('{% elif r.research_status == "failed" %}', start)
     fragment = template[start:end] + '{% endif %}'
@@ -211,7 +211,7 @@ def test_candidate_links_include_the_real_company_name():
 
 def test_candidate_factor_periods_and_base_from_frozen_batch():
     captured = json.loads((ROOT / 'tests/data/batch-factor-labels.json').read_text())
-    template = (TEMPLATES / 'batch.html').read_text()
+    template = (TEMPLATES / '_batch_pool.html').read_text()
     start = template.index('{% set years =')
     end = template.index('</dl>', start) + len('</dl>')
     factors = ENV.from_string('{% import "_batch.html" as b %}' + template[start:end])
@@ -266,9 +266,9 @@ def test_context_queries_execute_against_current_schema_without_writing_research
 
 def test_candidate_matrix_links_flags_to_details():
     captured = json.loads((ROOT / 'tests/data/batch-candidate-matrix.json').read_text())
-    template = (TEMPLATES / 'batch.html').read_text()
+    template = (TEMPLATES / '_batch_pool.html').read_text()
     start = template.index('{% set heat =')
-    end = template.index('<p class="legend-row', start)
+    end = template.index('{% if not mechanical %}<p class="legend-row', start)
     matrix = ENV.from_string('{% import "_batch.html" as b %}{% from "_charts.html" import verdict_pips %}'
                              + template[start:end])
     html = matrix.render(batch={'q20': captured['rows'], 'rule': {'version': 'screen-v1.1'}}, l5=captured['l5'], q5=captured['q5'])

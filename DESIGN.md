@@ -175,7 +175,7 @@ components:
 
 财务体征有任一可读项即展示；不足两期的行保留并说明，无期间的组略去。分开标明单季/历年与期末口径，逐期读数独立成行。有财务体征时，省去独立的单季利润柱，默认另列现金流转化和同期对比，其余折叠为“更多走势”；无体征时默认前 4 张图。
 
-候选页在 Q20、S10 名单上方各列周期行业席位数，随后展示因子矩阵、行业分布与初筛前表现；逐家明细默认折叠，标明小行业采用的分位口径，并从阅读提示链接至相应方法卡。明细含公司名与代码、选定/机械排名标签、因子原值与分位细条、近 4 年扣非净利迷你柱；筛选规则见[候选实验方案](docs/screening-experiment.md)，单组明细见 [batch.html](a_share_research/templates/batch.html)，双组明细见 [_batch_pool.html](a_share_research/templates/_batch_pool.html)。
+候选页在 Q20、S10 名单上方各列周期行业席位数，随后展示因子矩阵、行业分布与初筛前表现；逐家明细默认折叠，标明小行业采用的分位口径，并从阅读提示链接至相应方法卡。明细含公司名与代码、选定/机械排名标签、因子原值与分位细条、近 4 年扣非净利迷你柱；筛选规则见[候选实验方案](docs/screening-experiment.md)，批次框架见 [batch.html](a_share_research/templates/batch.html)，候选池明细见 [_batch_pool.html](a_share_research/templates/_batch_pool.html)。
 
 每图都有标题、默认最新值读数、口径与来源，以及“本图数值”折叠列表作为完整 HTML 等价物，键盘与读屏可达。双系列必有图例，单系列不额外加图例。
 

@@ -1146,7 +1146,6 @@ def batch_page(request: Request, batch_id: int):
     for r in linked:
         if r["run_id"] not in existing:
             r["run_id"] = None
-    draft = ((batch["selection"] or {}).get("draft") or {})
     results = batches.returns(batch)
     names = {r["code"]: r["name"] for r in (batch["q20"] or []) + (batch.get("s10") or [])}
     pool_batches = [(batch, "", "大市值组 · Q20 / Q5", "总市值 ≥100 亿元，近 20 日日均成交额 ≥1 亿元。", "机械前五", "前五")]
@@ -1166,8 +1165,7 @@ def batch_page(request: Request, batch_id: int):
                       "draft": pool_draft,
                       "overview": charts.batch_overview(item), "sparks": charts.candidate_sparks(item.get("q20") or []),
                       "market_strip": charts.market_strip(item)})
-    return render(request, "batch_v12.html" if dual else "batch.html", session, batch=batch, draft=draft, pools=pools,
-                  overview=pools[0]["overview"], sparks=pools[0]["sparks"], market_strip=pools[0]["market_strip"],
+    return render(request, "batch.html", session, batch=batch, pools=pools,
                   results=results, names=names, performance=charts.batch_returns(batch, results, names),
                   frozen_by=batches.FROZEN_BY,
                   cyclical_industries=batch["rule"].get("cyclical_industries", batches.NEW_RULE["cyclical_industries"]))

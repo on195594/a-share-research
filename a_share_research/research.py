@@ -290,7 +290,8 @@ def execute(conn, run_id: int, *, replay_of: int | None = None,
         limit = active.profile.limits.model_calls
         identity = model_profile.run_identity(limit, profile=active.profile, profile_sha256=active.sha256) | {
             "prompts_sha256": prompts_sha256(), "replay_of": replay_of, "material_sha256": None}
-        db.update_run(conn, run_id, status="running", step="gather", started_at=run["started_at"] or db.now(),
+        started_at = run["started_at"] or db.now()
+        db.update_run(conn, run_id, status="running", step="gather", started_at=started_at,
                       identity=json.dumps(identity))
         with runner_process.time_left(deadline):
             loaded = replay_material(conn, replay_of) if replay_of is not None else gather(code)
@@ -324,9 +325,8 @@ def execute(conn, run_id: int, *, replay_of: int | None = None,
                     material.extra["events"] = events
                     if not material.extra["question"]:
                         material.extra["question"] = EVENT_QUESTION
-            cutoff = run["started_at"] or conn.execute("SELECT started_at FROM runs WHERE id=?", (run_id,)).fetchone()[0]
             material.extra["method_catalog"] = run_method_catalog(
-                conn, before=cutoff,
+                conn, before=started_at,
                 cards_dir=os.environ.get("METHOD_CARDS_DIR"))
         identity["methods_sha256"] = active_methods_digest(conn, catalog=material.extra.get("method_catalog", []))
         db.update_run(conn, run_id, identity=json.dumps(identity))

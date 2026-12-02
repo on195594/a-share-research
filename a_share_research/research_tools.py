@@ -590,14 +590,15 @@ class ResearchTools:
             self.documents.update(additions)
         return found
 
-    def run(self, name: str, args: dict) -> dict | list:
+    def run(self, name: str, args: dict, *, validated: bool = False) -> dict | list:
         if not isinstance(args, dict):
             raise ValueError("工具参数须为对象")
         key = json.dumps([name, args], sort_keys=True, ensure_ascii=False)
-        if name not in TOOL_VALIDATORS:
-            raise ValueError(f"未知工具 {name}")
-        if problem := next(TOOL_VALIDATORS[name].iter_errors(args), None):
-            raise ValueError(f"{problem.json_path}: {problem.message}")
+        if not validated:
+            if name not in TOOL_VALIDATORS:
+                raise ValueError(f"未知工具 {name}")
+            if problem := next(TOOL_VALIDATORS[name].iter_errors(args), None):
+                raise ValueError(f"{problem.json_path}: {problem.message}")
         if key in self.cache:
             return self.cache[key]
         result = getattr(self, name)(**args)
@@ -845,9 +846,9 @@ class EvidenceSession:
         self._dirty = True
         self.flush()
 
-    def _execute(self, name, args):
+    def _execute(self, name, args, *, validated: bool = False):
         try:
-            return self.toolkit.run(name, args), False
+            return self.toolkit.run(name, args, validated=validated), False
         except evidence.EvidenceError:
             raise
         except Exception as exc:
@@ -855,7 +856,7 @@ class EvidenceSession:
             log.warning("run %s tool %s: %s", self.run_id, name, message)
             return {"error": message}, True
 
-    def call(self, name: str, args: dict, stage: str) -> tuple[dict, bool]:
+    def call(self, name: str, args: dict, stage: str, *, validated: bool = False) -> tuple[dict, bool]:
         started = time.monotonic()
         try:
             before = self._evidence_key if self._evidence_key is not None else self.evidence_key()
@@ -864,7 +865,7 @@ class EvidenceSession:
                    tuple(row["id"] for row in self.material.table))
             if key in self.failures:
                 return {"result": self.failures[key], "evidence_delta": 0, "charged": False}, True
-            result, failed = self._execute(name, args)
+            result, failed = self._execute(name, args, validated=validated)
             after = self.evidence_key()
             self._evidence_key = after
             delta = int(after != before)
