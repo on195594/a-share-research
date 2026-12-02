@@ -510,7 +510,7 @@ def test_horizon_mismatch_aligns_to_common_shorter_horizon_and_flags_unknown():
 
 def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decision(tmp_path, bind_account, monkeypatch):
     # Reviewer example: 100k in account (4000 * 20 = 80k stock with 8k stop risk + 20k cash),
-    # 100k off-account strategy cash -> 4.0% on both monitoring and capital decision, never buyable cash.
+    # 100k off-account strategy cash -> 4.0% on both monitoring and capital decision, buyable cash stays the 20k in account (adjudication is covered in test_feasibility).
     from a_share_research.policy import account_input, evaluation
     params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
                                drawdown_halt_amount=15000, slippage_bps=10,
@@ -585,9 +585,6 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
         bought_leg, = capital_material.rule(snapshot, parameters, [Leg('buy', '600995', 100, opening['framework'])])['legs']
         assert bought_leg['status'] == 'executable'
         assert round(bought_leg['position_stop_risk_pct'], 2) == opening['position_risk_pct']
-        # Off-account cash is never buyable cash: buying 1500 shares (~30k) exceeds 20k in-account cash.
-        over_cash, = capital_material.rule(snapshot, parameters, [Leg('buy', '600995', 1500, opening['framework'])])['legs']
-        assert over_cash['reason_code'] == 'insufficient_cash'
 
 
 def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind_account, monkeypatch):
