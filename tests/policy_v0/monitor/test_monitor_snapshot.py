@@ -473,6 +473,9 @@ def test_production_adapter_derives_industry_change_in_the_same_batch(
     _seed_holding(isolated_cache_database, "600036")
 
     class FakeProvider:
+        def __init__(self, cache_path):
+            self.cache_path = cache_path
+
         def read_cached_industry_map(self):
             return SimpleNamespace(
                 status="ok",
@@ -566,6 +569,9 @@ def test_monitor_industry_unavailable_stays_within_bounded_requests(
     failed_cache = case in {"absent", "stale", "malformed", "invalid_member", "nan_epoch"}
 
     class FakeProvider:
+        def __init__(self, cache_path):
+            self.cache_path = cache_path
+
         def read_cached_industry_map(self):
             return SimpleNamespace(
                 status="failed" if failed_cache else "ok",
@@ -617,6 +623,9 @@ def test_monitor_industry_unavailable_stays_within_bounded_requests(
 def test_failed_cached_industry_states_never_network_or_write(tmp_path, monkeypatch) -> None:
     before = set(tmp_path.iterdir())
     class FakeProvider:
+        def __init__(self, cache_path):
+            self.cache_path = cache_path
+
         def read_cached_industry_map(self):
             return SimpleNamespace(status="failed", value=None, error_code="CACHE_MISSING")
 
@@ -874,6 +883,9 @@ def test_invalid_holding_timestamp_blocks_monitor_with_sufficient_industry_cover
     codes = ["600036", "600000", "600001", "600002", "600003"]
 
     class FakeProvider:
+        def __init__(self, cache_path):
+            self.cache_path = cache_path
+
         def read_cached_industry_map(self):
             return SimpleNamespace(status="ok", value=dict.fromkeys(codes, "bank"))
 

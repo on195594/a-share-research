@@ -12,6 +12,7 @@ from a_share_research import api_keys, capital_material, capital_snapshot, db, g
 from a_share_research.account import evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
 from a_share_research.core.market_data import MarketDataResult
+from a_share_research.core.providers import TushareFundamentalsProvider
 from a_share_research.policy import capture, registry
 from a_share_research.policy.v0 import account_store, commands_holdings
 from a_share_research.policy.v0.market_quotes import PriceQuote
@@ -102,6 +103,16 @@ def industries(monkeypatch, mapping):
     fetch = commands_holdings.fetch_monitor_price_quotes
     result = MarketDataResult(mapping, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
     monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes: (fetch(codes)[0], result))
+
+
+def test_quotes_read_the_industry_cache_beside_the_database(tmp_path, monkeypatch):
+    # The container HOME ('/') is not writable, so a HOME-relative cache was never found in production.
+    monkeypatch.setenv('POLICY_V0_DB', str(tmp_path / 'app.db'))
+    TushareFundamentalsProvider(cache_path=tmp_path / '.cache/a_stock_lib/tushare_industry_map.json')._write_cache(
+        {'600991': '铜'})
+    monkeypatch.setattr(commands_holdings.market_quotes, 'fetch_sina_batch_quotes', lambda codes: {})
+    _, industry = commands_holdings.fetch_monitor_price_quotes(['600991'])
+    assert (industry.status, industry.value) == ('ok', {'600991': '铜'})
 
 
 def test_frozen_capital_and_ruling_inputs(account):
@@ -318,7 +329,8 @@ def test_opening_prices_the_real_catl_lot_of_the_2026_12_01_decision():
     assert (star['framework'], star['shares'], star['stop_loss_20']) == ('C资源', 200, 75.075)
 
 
-@pytest.mark.parametrize('industry,framework', [('铜', 'C资源'), ('软件服务', 'F科技'), ('电气设备', 'A通用'), (None, None)])
+@pytest.mark.parametrize('industry,framework', [('铜', 'C资源'), ('铝', 'C资源'), ('软件服务', 'F科技'), ('电气设备', 'A通用'),
+                                                (None, None)])
 def test_pool_and_researched_candidates_read_one_industry_map(account, monkeypatch, industry, framework):
     conn, _ = account
     monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())

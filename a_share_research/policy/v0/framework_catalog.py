@@ -19,7 +19,8 @@ FRAMEWORK_ROUTING = {
     "C": FrameworkRouting(
         "C",
         "C资源",
-        ("煤炭", "石油", "天然气", "有色金属", "铜", "钢铁", "采矿"),
+        # Tushare stock_basic files metals and steel by product (铝, 黄金, 特种钢); SW level 1 says 有色金属/钢铁.
+        ("煤炭", "石油", "天然气", "有色金属", "铜", "铝", "铅锌", "黄金", "小金属", "钢铁", "普钢", "特种钢", "采矿"),
         (0.82, 0.75),
     ),
     "D": FrameworkRouting(

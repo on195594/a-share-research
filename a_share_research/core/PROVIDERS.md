@@ -8,7 +8,7 @@ TuShare 版本由 `pyproject.toml` 锁定。Token 按构造参数、`TUSHARE_TOK
 
 ## 行情与行业
 
-`TushareFundamentalsProvider.fetch_industry_map()` 返回六位公司代码到行业的映射。行业映射来自 `stock_basic`，没有官方业务日期，`source_as_of` 为空。缓存默认位于 `~/.cache/a_stock_lib/tushare_industry_map.json`，有效期 30 天，可用 `cache_path` 和 `ttl_seconds` 指定。缓存年龄按 `fetched_at` 计算。
+`TushareFundamentalsProvider.fetch_industry_map()` 返回六位公司代码到行业的映射。行业映射来自 `stock_basic`，没有官方业务日期，`source_as_of` 为空。缓存默认位于 `~/.cache/a_stock_lib/tushare_industry_map.json`，有效期 30 天，可用 `cache_path` 和 `ttl_seconds` 指定；容器的 HOME 不可写，政策采集与资金快照固定使用数据库目录下的 `.cache/a_stock_lib/tushare_industry_map.json`（`paths.industry_cache_path()`）。缓存年龄按 `fetched_at` 计算。
 
 `read_cached_industry_map()` 只读本地缓存。过期返回 `CACHE_STALE`，缺失、损坏、未来时间戳或读取失败返回 `CACHE_MISSING`。`fetch_industry_map()` 默认优先读有效缓存，缓存不可用时回源，`force_refresh=True` 时直接请求上游。获取成功但缓存写入失败时仍返回映射，状态为 `degraded`，原因为 `CACHE_WRITE_FAILED`。
 

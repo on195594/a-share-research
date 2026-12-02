@@ -143,7 +143,7 @@ def collect(parameters: dict, *, source: dict | None = None, include_research: b
         # can be refreshed using only its market credential, never host config.
         if codes and os.environ.get('TUSHARE_TOKEN'):
             from a_share_research.core.providers import TushareFundamentalsProvider
-            TushareFundamentalsProvider().fetch_industry_map()
+            TushareFundamentalsProvider(cache_path=paths.industry_cache_path()).fetch_industry_map()
         quotes, industry = commands_holdings.fetch_monitor_price_quotes(codes)
         now = domain.cst_now()
         if source is not None:

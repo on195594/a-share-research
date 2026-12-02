@@ -114,7 +114,7 @@ def fetch_monitor_price_quotes(
     if len(codes) > _MONITOR_SYMBOL_LIMIT:
         return dict.fromkeys(codes), None
 
-    industry_result = TushareFundamentalsProvider().read_cached_industry_map()
+    industry_result = TushareFundamentalsProvider(cache_path=paths.industry_cache_path()).read_cached_industry_map()
     industry_map = (
         industry_result.value
         if industry_result.status == "ok" and industry_result.value is not None
