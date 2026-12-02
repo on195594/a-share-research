@@ -41,6 +41,8 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
   const acquisitionEnd = performance.now() + limits.acquisition_seconds * 1000;
   let callsLeft = Math.min(start.effective_model_call_limit, limits.model_calls);
   let rounds = 0, stale = 0, charged = 0, fetches = 0;
+  // review_rounds bounds independent reviews; a draft sent back by the mechanical check is not reviewed.
+  let reviews = 0;
   let canReturnDraft = false;
 
   function acquisitionStop(step: Stage, fetch: boolean) {
@@ -102,6 +104,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         if (outcome.status === "review") {
           if (step === "review") throw new RunnerError(1, "Unexpected nested review receipt");
           if (callsLeft <= 0 || performance.now() >= deadline) throw new RunnerError(4, "No budget for required review");
+          reviews++;
           outcome = await reviewer.ask(outcome.system_prompt, outcome.prompt);
         }
         return { ...(outcome.result ?? result), terminate: true };
@@ -239,7 +242,8 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
 
   const reviewer = roleAgent("review");
   let result = await roleAgent(start.mode === "replay" ? "compose" : "explore").ask(start.system_prompt, start.prompt);
-  for (let draft = 1; result.status === "repair" && draft < limits.review_rounds; draft++) {
+  // Check-only repairs stay bounded by the call reserve and the run deadline.
+  while (result.status === "repair" && reviews < limits.review_rounds) {
     if (callsLeft < limits.draft_call_reserve || performance.now() >= deadline) break;
     result = await roleAgent("repair").ask(result.system_prompt, result.prompt);
   }

@@ -421,6 +421,20 @@ test("the effective budget reserves submission and distinguishes an unreviewed d
   assert.deepEqual(mechanical.requests.map(r => r.tools), [["submit_draft"]]);
 });
 
+test("review_rounds counts independent reviews, not drafts the mechanical check sent back", async () => {
+  // Runs 154, 163, 231 and 275 ended after one review when a check failure used up a round.
+  const patches = [review, repair, review, review];
+  const w = worker([["submit_draft"], ["submit_patch"], ["review_decide"], ["submit_patch"], ["submit_patch"],
+    ["review_decide"], ["submit_patch"], ["review_decide"]], name => {
+    if (name === "submit_draft") return repair;
+    if (name === "submit_patch") return patches.shift()!;
+    return repair;
+  });
+  await w.run();
+  assert.deepEqual(w.audits.map(a => a.step),
+    ["explore", "repair", "review", "repair", "repair", "review", "repair", "review"]);
+});
+
 test("every worker prompt must carry non-empty instructions", async () => {
   const context = worker([], () => done, { context: { system_prompt: "" }, memory: true });
   await assert.rejects(context.run, { code: 2 });
