@@ -186,7 +186,7 @@ def test_subscriptions_replace_atomic_validation_and_l5(conn):
                  (AT, json.dumps({'codes': ['600900.SH', '600519.SH']}), AT))
     scans.replace_subscriptions(conn, ['603606', '603606'], catalog=CATALOG)
     items = {r['code']: r for r in scans.subscriptions(conn)}
-    assert items['600900']['origin'] == items['600519']['origin'] == 'l5'
+    assert items['600900']['origin'] == items['600519']['origin'] == 'batch'
     assert items['603606']['last_close'] == 36.03
     assert conn.execute('SELECT COUNT(*) FROM subscriptions').fetchone()[0] == 1
     result = run_scan(conn)
@@ -924,7 +924,7 @@ def test_wide_scope_adds_tracking_l5_and_card_companies_but_cards_api_keeps_poli
         conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES (?,?,'{}',?,?)",
                      (status, frozen, json.dumps({'codes': codes}), frozen))
     assert {s['code']: s['origin'] for s in scans.scan_scope(conn)} == {
-        '603606': 'external', '000963': 'l5', '000651': 'card', '600519': 'card'}
+        '603606': 'external', '000963': 'batch', '000651': 'card', '600519': 'card'}
     assert {s['code']: s['origin'] for s in scans.subscriptions(conn)} == {'603606': 'external'}
     cards = service.company_cards(conn)
     assert [(c['code'], c['origin']) for c in cards['cards']] == [('603606', 'external')] and not cards['missing']
@@ -932,7 +932,29 @@ def test_wide_scope_adds_tracking_l5_and_card_companies_but_cards_api_keeps_poli
     assert {s['code'] for s in result['summary']['scope']} == {'603606', '000963', '000651', '600519'}
     # 000963/000651 have no captured close: the gap is a recorded failure, not silence.
     assert {(f['code'], f['stage']) for f in result['summary']['failures']} == {('000963', 'valuation'), ('000651', 'valuation')}
-    assert {s['origin'] for s in scans.weekly(conn)['scan_scope']} == {'external', 'l5', 'card'}
+    assert {s['origin'] for s in scans.weekly(conn)['scan_scope']} == {'external', 'batch', 'card'}
+
+
+@pytest.mark.wide_scan_scope
+def test_mechanical_q20_s10_batch_supersedes_l5_and_tracking_batches_share_scan_scope(conn):
+    # Minimal batch rows: an older tracking historical L5/SL3 batch and a newer mechanical Q20/S10 batch.
+    conn.execute("INSERT INTO batches(status,created_at,rule,l5,sl3,frozen_at) VALUES ('tracking',?,'{}',?,?,?)",
+                 ('2026-10-23T20:00:00+08:00', json.dumps({'codes': ['000963.SZ']}),
+                  json.dumps({'codes': ['600900.SH']}), '2026-10-23T20:00:00+08:00'))
+    conn.execute("INSERT INTO batches(status,created_at,rule,q20,s10,frozen_at) VALUES ('tracking',?,'{}',?,?,?)",
+                 (AT, json.dumps([{'code': '603606.SH'}, {'code': '600519.SH'}]),
+                  json.dumps([{'code': '000651.SZ'}]), AT))
+    assert {s['code']: s['origin'] for s in scans.subscriptions(conn)} == {
+        '603606': 'batch', '600519': 'batch', '000651': 'batch'}
+    scope = {s['code']: s['origins'] for s in scans.scan_scope(conn, account_sources=False)}
+    assert {code for code, origins in scope.items() if 'batch' in origins} == {
+        '603606', '600519', '000651', '000963', '600900'}
+    assert not any('l5' in origins for origins in scope.values())
+    # A frozen mechanical batch with an empty small-cap group still projects its Q20 candidates.
+    conn.execute("UPDATE batches SET status='closed'")
+    conn.execute("INSERT INTO batches(status,created_at,rule,q20,s10,frozen_at) VALUES ('frozen',?,'{}',?,NULL,?)",
+                 (AT, json.dumps([{'code': '000963.SZ'}]), '2026-11-30T20:00:00+08:00'))
+    assert {s['code']: s['origin'] for s in scans.subscriptions(conn)} == {'000963': 'batch'}
 
 
 @pytest.mark.wide_scan_scope
@@ -948,10 +970,10 @@ def test_bound_holding_and_public_scan_sources_merge_without_changing_subscripti
     scan = run_scan(conn, CapturedSources([]))
     read = invoke(ctx, 'research_scan_read', {'scan_id': scan['id'], 'compact': False})['data']
     [item] = read['summary']['scope']
-    assert (item['code'], item['origin'], item['origins']) == (code, 'external', ['external', 'l5', 'holding'])
+    assert (item['code'], item['origin'], item['origins']) == (code, 'external', ['external', 'batch', 'holding'])
     weekly = invoke(ctx, 'research_scan_weekly', {'compact': False})['data']
     assert weekly['scan_scope'] == [dict(code=code, origin='external', origins=item['origins'])]
-    assert scans.subscriptions(conn)[0]['origins'] == ['external', 'l5']
+    assert scans.subscriptions(conn)[0]['origins'] == ['external', 'batch']
 
 
 @pytest.mark.wide_scan_scope

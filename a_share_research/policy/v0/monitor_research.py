@@ -35,7 +35,7 @@ def fetch_cards(*, skip: bool = False) -> dict:
         return {"status": "unavailable", "reason": str(exc)[:700]}
     result = {"status": "ok", "cards": payload["cards"], "missing": payload["missing"]}
     if payload.get("holdings_available") is False:
-        result["reason"] = "未能核实持仓范围，本次仅读取订阅与冻结 L5 的论点卡"
+        result["reason"] = "未能核实持仓范围，本次仅读取订阅与冻结批次候选的论点卡"
     return result
 
 
@@ -196,8 +196,8 @@ def summarize(
         "candidates": [
             _row(code, cards.get(code))
             for code in sorted(
-                {card["code"] for card in cards.values() if card["origin"] == "l5"}
-                | {item["code"] for item in missing if item["origin"] == "l5"}
+                {card["code"] for card in cards.values() if card["origin"] in monitor_contract.CANDIDATE_ORIGINS}
+                | {item["code"] for item in missing if item["origin"] in monitor_contract.CANDIDATE_ORIGINS}
             )
             if code not in holding_codes
         ],

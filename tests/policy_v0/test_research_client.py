@@ -45,11 +45,18 @@ def test_ledger_holding_card_and_l5_fallback_on_missing_evidence(book, web, bind
 
     conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}',?,?)",
                  (app_db.now(), json.dumps({"codes": ["000858.SZ"]}), app_db.now()))
-    assert {"code": "000858", "origin": "l5"} in monitor_research.fetch_cards()["missing"]
-    # Missing ledger evidence invalidates the holding scope, while L5 stays available.
+    assert {"code": "000858", "origin": "batch"} in monitor_research.fetch_cards()["missing"]
+    # Missing ledger evidence invalidates the holding scope, while batch candidates stay available.
     (directory / sha).unlink()
     degraded = monitor_research.fetch_cards()
     assert degraded["status"] == "ok" and "未能核实持仓范围" in degraded["reason"]
     assert not any(c["origin"] == "external" for c in degraded["cards"])
-    assert degraded["missing"] == [{"code": "000858", "origin": "l5"}]
+    assert degraded["missing"] == [{"code": "000858", "origin": "batch"}]
+    # A newer mechanical batch (no L5) supplies its Q20/S10 candidates instead.
+    conn.execute("INSERT INTO batches(status,created_at,rule,q20,s10,frozen_at) VALUES ('frozen',?,'{}',?,?,?)",
+                 (app_db.now(), json.dumps([{"code": "600900.SH"}]), json.dumps([{"code": "603606.SH"}]),
+                  app_db.now()))
+    mechanical = monitor_research.fetch_cards()
+    assert {(row["code"], row["origin"]) for row in mechanical["cards"] + mechanical["missing"]} == {
+        ("600900", "batch"), ("603606", "batch")}
 

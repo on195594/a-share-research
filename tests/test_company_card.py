@@ -128,7 +128,7 @@ def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
     cards = {c['code']: c for c in result['cards']}
     assert len(result['cards']) == 2 and set(cards) == {'600900', '600519'}
     assert '000858' not in cards  # A saved report alone does not put a company in scope.
-    assert cards['600900']['origin'] == 'external' and cards['600519']['origin'] == 'l5'
+    assert cards['600900']['origin'] == 'external' and cards['600519']['origin'] == 'batch'
     for code, card in cards.items():
         assert card == service.company_card(conn, code) | {'origin': card['origin']}
     current = cards['600900']['current']
@@ -302,7 +302,7 @@ def test_captured_report_and_current_boundary_reach_both_card_endpoints_unchange
     assert card['open_questions'] == []
     before = conn.total_changes
     conn.execute('PRAGMA query_only=ON')
-    assert service.company_cards(conn)['cards'] == [card | {'origin': 'l5'}]
+    assert service.company_cards(conn)['cards'] == [card | {'origin': 'batch'}]
     assert conn.total_changes == before
     stored = json.loads(conn.execute('SELECT body FROM reports').fetchone()[0])
     assert stored == record['body']

@@ -20,6 +20,9 @@ DATA_STATUSES = frozenset({"complete", "partial", "stale", "unavailable", "confl
 VALUATION_STATUSES = frozenset({"exact", "priced_positions_lower_bound", "unavailable"})
 REVIEW_STATUSES = frozenset({"cleared", "review_required", "blocked"})
 ACTION_STATUSES = frozenset({"no_action", "review_candidate", "trade_candidate"})
+# "l5" stays accepted so stored historical policy_evaluations snapshots can be replayed.
+CANDIDATE_ORIGINS = frozenset({"batch", "l5"})
+CARD_ORIGINS = frozenset({"external"} | CANDIDATE_ORIGINS)
 INDUSTRY_CONTEXT_STATUSES = frozenset(
     {"complete", "stale", "invalid", "unavailable", "not_applicable"}
 )
@@ -236,7 +239,7 @@ def _research_card(raw: Any) -> dict:
     card = _object(raw, "research.card")
     _required(card, {"code", "origin", "status", "verdict", "report_id", "current", "pending_events"}, "research.card")
     _research_code(card["code"])
-    _supported(card["origin"], frozenset({"external", "l5"}), "research.card.origin")
+    _supported(card["origin"], CARD_ORIGINS, "research.card.origin")
     _supported(card["status"], frozenset({"有效", "待复核"}), "research.card.status")
     if type(card["report_id"]) is not int or card["report_id"] <= 0:
         raise MonitorContractError("research report_id must be a positive integer")
@@ -308,7 +311,7 @@ def validate_research_cards(payload: dict) -> None:
     for raw in _array(payload["missing"], "research.missing"):
         item = _object(raw, "research.missing")
         _research_code(item.get("code"))
-        _supported(item.get("origin"), frozenset({"external", "l5"}), "research.missing.origin")
+        _supported(item.get("origin"), CARD_ORIGINS, "research.missing.origin")
         codes.append(item["code"])
     if len(set(codes)) != len(codes):
         raise MonitorContractError("research response has duplicate codes")
@@ -337,8 +340,8 @@ def _validate_research_fields(value: dict, holding_codes: set[str], untradable: 
                     ("completed_at", "completed_at"), ("verdict", "verdict"),
                 )):
                     raise MonitorContractError("research card projection is inconsistent")
-                if group == "candidates" and card["origin"] != "l5":
-                    raise MonitorContractError("research candidate must originate from l5")
+                if group == "candidates" and card["origin"] not in CANDIDATE_ORIGINS:
+                    raise MonitorContractError("research candidate must originate from batch")
                 current = card["current"]
                 returns = (current.get("valuation") or {}).get("annual_returns") or {}
                 expected = {

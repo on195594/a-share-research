@@ -31,5 +31,5 @@ def _read(handler) -> dict:
 
 
 def read_cards() -> dict:
-    """Subscription, frozen L5 and verified-holding cards; raises ValueError with a message that is safe to show."""
+    """Subscription, frozen batch candidates and verified-holding cards; raises ValueError with a message that is safe to show."""
     return _read(lambda conn: service.company_cards(conn, holdings=True))

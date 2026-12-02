@@ -270,6 +270,16 @@ def _add_origin(items, code, origin):
         item['origins'].append(origin)
 
 
+def _batch_codes(row) -> list[str]:
+    """Candidate codes of a frozen batch: historical L5/SL3 picks, otherwise mechanical Q20/S10."""
+    if row['l5'] is not None:
+        codes = list(json.loads(row['l5'])['codes'])
+        if row['sl3'] is not None:
+            codes.extend(json.loads(row['sl3'])['codes'])
+        return codes
+    return [r['code'] for group in ('q20', 's10') for r in json.loads(row[group] or '[]')]
+
+
 def subscription_scope(conn):
     items = {}
     for row in conn.execute(
@@ -293,11 +303,12 @@ def subscription_scope(conn):
             item['last_close'] is None or (row['last_close_date'] or '') >= (item['last_close_date'] or '')
         ):
             item['last_close'], item['last_close_date'] = row['last_close'], row['last_close_date']
-    batch = conn.execute('SELECT l5 FROM batches WHERE frozen_at IS NOT NULL AND l5 IS NOT NULL '
+    batch = conn.execute('SELECT l5, sl3, q20, s10 FROM batches WHERE frozen_at IS NOT NULL '
+                         'AND (l5 IS NOT NULL OR q20 IS NOT NULL) '
                          'ORDER BY frozen_at DESC, id DESC LIMIT 1').fetchone()
     if batch:
-        for code in json.loads(batch['l5'])['codes']:
-            _add_origin(items, code, 'l5')
+        for code in _batch_codes(batch):
+            _add_origin(items, code, 'batch')
     return items
 
 
@@ -323,10 +334,11 @@ def _holding_codes(conn, account_sources):
 
 
 def _extend_scope(conn, items, holdings):
-    for batch in conn.execute("SELECT l5 FROM batches WHERE frozen_at IS NOT NULL AND l5 IS NOT NULL "
+    for batch in conn.execute("SELECT l5, sl3, q20, s10 FROM batches WHERE frozen_at IS NOT NULL "
+                              "AND (l5 IS NOT NULL OR q20 IS NOT NULL) "
                               "AND status='tracking' ORDER BY frozen_at DESC, id DESC"):
-        for code in json.loads(batch['l5'])['codes']:
-            _add_origin(items, code, 'l5')
+        for code in _batch_codes(batch):
+            _add_origin(items, code, 'batch')
     for row in conn.execute(f"SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id = r.run_id "
                             f"WHERE {db.BLIND_FORMAL_REPORT} ORDER BY r.company_key"):
         _add_origin(items, row['company_key'], 'card')
@@ -879,7 +891,7 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
             except Exception as exc:
                 log.exception('scan %s valuation %s failed', scan_id, code)
                 summary['failures'].append({'code': code, 'stage': 'valuation', 'reason': str(exc)})
-        # Make L5 closes available to the same read-only card projection as explicit subscriptions.
+        # Make frozen batch candidate closes available to the same read-only card projection as explicit subscriptions.
         conn.execute('UPDATE scans SET summary=? WHERE id=?', (json.dumps(summary, ensure_ascii=False), scan_id))
         # Scan rows stay unchanged until the next summary write, so one snapshot serves the loop.
         observations = ScanHistory(conn, scan_id)

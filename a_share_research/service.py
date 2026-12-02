@@ -510,7 +510,7 @@ def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = N
 
 
 def company_cards(conn: sqlite3.Connection, *, holdings: bool = False) -> dict:
-    """Read subscription and frozen L5 cards, optionally adding verified current holdings."""
+    """Read subscription and frozen batch candidate cards, optionally adding verified current holdings."""
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
         return _company_cards(conn, holdings)
 
@@ -531,7 +531,7 @@ def _company_cards(conn, holdings):
         else:
             result['holdings_available'] = True
             for code in holding_codes:
-                # Keep the monitor contract's external/l5 origins and preserve existing L5 candidates.
+                # Keep the monitor contract's external/batch origins and preserve existing batch candidates.
                 scope.setdefault(stock_codes.normalize_key(code), 'external')
     cards, missing = [], []
     history = scans.ScanHistory(conn) if scope else None
