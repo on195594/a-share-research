@@ -51,6 +51,7 @@
 {% if batch.q20 %}
 <section>
   <h2 id="{{ prefix }}candidates" tabindex="-1">候选 {{ batch.q20 | length }} 家</h2>
+  {% if (dual is defined and not dual) and cyclical_industries is defined %}{{ b.cycle_seats(batch.q20, cyclical_industries, 20) }}{% endif %}
   <p class="muted small">按分位加权：扣非 ROE、现金含量、扣非利润增速各 20%，低市盈率 40%。</p>
   <p class="muted small" id="{{ prefix }}factor-basis">因子口径：扣非 ROE 为近 3 个年报扣非 ROE 的平均值；现金含量为这 3 年经营现金流合计 ÷ 合并净利润合计；扣非增速为扣非净利润的 3 年复合增速；市盈率为初筛日的 PE（TTM，归母口径）。</p>
   {% set heat = namespace(cells=[("roe", "roe_pct", "扣非ROE"), ("cash", "cash_pct", "现金含量"), ("growth", "growth_pct", "扣非增速"), ("pe", "pe_pct", "市盈率")]) %}
