@@ -326,8 +326,15 @@ def apply_changes(conn, holding, snapshot, changes):
             _open_alert(conn, snapshot, holding, change, stamp)
         else:
             row = _one(snapshot, 'holding_tier_state', holding_id)
-            if row[change.tier + '_status'] == 'exempted':
-                raise ledger.LedgerError('买入时豁免不能由普通状态更新更改')
+            if (
+                row.get('exit_path') is not None
+                or row.get('exemption_framework') is not None
+                or any(
+                    row.get(f'tier{n}_status') not in ('pending', 'completed')
+                    for n in (1, 2, 3)
+                )
+            ):
+                raise ledger.LedgerError('Tier 当前状态无效，不能由普通状态更新更改')
             row.update({change.tier + '_status': change.status, 'updated_at': stamp})
 
 

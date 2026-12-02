@@ -706,27 +706,20 @@ def test_partial_account_stop_risk_is_never_reported_as_within_budget(
 
 
 @pytest.mark.parametrize(
-    "framework,path,target,price,reached",
+    "framework,price,reached",
     [
-        ("A通用", None, None, 124.99, False),
-        ("A通用", None, None, 125, True),
-        ("E消费", None, None, 124.99, False),
-        ("E消费", None, None, 125, True),
-        ("F科技", None, None, 124.99, False),
-        ("F科技", None, None, 125, True),
-        ("B银行", None, None, 125, False),
-        ("D公用", None, None, 125, False),
-        ("A通用", "C", None, 124.99, False),
-        ("A通用", "C", None, 125, True),
-        ("A通用", "B", 10, 109.99, False),
-        ("A通用", "B", 10, 110, True),
-        ("D公用", "B", 20, 120, True),
+        ("A通用", 124.99, False),
+        ("A通用", 125, True),
+        ("E消费", 124.99, False),
+        ("E消费", 125, True),
+        ("F科技", 124.99, False),
+        ("F科技", 125, True),
+        ("B银行", 125, False),
+        ("D公用", 125, False),
     ],
 )
 def test_tier_review_price_entrances(
     framework,
-    path,
-    target,
     price,
     reached,
     isolated_cache_database,
@@ -736,10 +729,6 @@ def test_tier_review_price_entrances(
     _seed_holding(isolated_cache_database)
     with sqlite3.connect(isolated_cache_database) as conn:
         conn.execute("UPDATE holdings SET framework=?, cost_price=50", (framework,))
-        conn.execute(
-            "UPDATE holding_tier_state SET exit_path=?, exit_target_pct=?",
-            (path, target),
-        )
         before = conn.execute("SELECT * FROM holding_tier_state").fetchall()
     mock_price_quotes(monkeypatch, lambda codes: _quotes(codes, price=price))
 
@@ -762,15 +751,21 @@ def test_tier_review_price_entrances(
 @pytest.mark.parametrize("change", [
     "DELETE FROM holding_tier_state",
     "UPDATE holdings SET reference_cost=NULL",
-    "UPDATE holding_tier_state SET exit_path='B', exit_target_pct=0",
     "UPDATE holding_tier_state SET exit_path='A'",
+    "UPDATE holding_tier_state SET exit_path='B', exit_target_pct=10",
+    "UPDATE holding_tier_state SET exit_path='C'",
+    "UPDATE holdings SET framework='D公用'; UPDATE holding_tier_state SET exit_path='C'",
+    "UPDATE holding_tier_state SET exemption_framework='E'",
+    "UPDATE holdings SET framework='D公用'; UPDATE holding_tier_state SET exemption_framework='E'",
+    "UPDATE holding_tier_state SET tier1_status='exempted'",
+    "UPDATE holdings SET framework='D公用'; UPDATE holding_tier_state SET tier1_status='exempted'",
 ])
 def test_tier_missing_configuration_or_evidence_fails_closed(
     change, isolated_cache_database, monkeypatch, capsys
 ) -> None:
     _seed_holding(isolated_cache_database)
     with sqlite3.connect(isolated_cache_database) as conn:
-        conn.execute(change)
+        conn.executescript(change)
     mock_price_quotes(monkeypatch, _quotes)
 
     result, payload = _run(capsys, ["--portfolio-value", "100000"])
@@ -785,7 +780,7 @@ def test_tier_missing_configuration_or_evidence_fails_closed(
     )
 
 
-@pytest.mark.parametrize("status", ["completed", "exempted"])
+@pytest.mark.parametrize("status", ["completed"])
 @pytest.mark.parametrize("tier2", ["pending", "completed"])
 @pytest.mark.parametrize("tier3", ["pending", "completed"])
 def test_later_tier_pending_does_not_block_clean_gate_or_repeat_tier1(

@@ -480,41 +480,37 @@ def _check_monitor_holding(
     exit_path = tier["exit_path"]
     tier_gap = None
     target_pct = None
-    if exit_path is not None or framework in {"A通用", "E消费", "F科技"}:
-        if (
-            exit_path not in {None, "A", "B", "C"}
-            or tier["tier1_status"] not in {"pending", "completed", "exempted"}
-            or tier["tier2_status"] not in {"pending", "completed"}
-            or tier["tier3_status"] not in {"pending", "completed"}
-            or (exit_path is not None and tier["exemption_framework"] is not None)
+    # Entry-time exit paths and valuation exemptions have no write entry;
+    # any stored value or unexpected Tier status is unreconciled state and fails closed.
+    if (
+        exit_path is not None
+        or tier["exemption_framework"] is not None
+        or any(
+            tier[f"tier{n}_status"] not in {"pending", "completed"}
+            for n in (1, 2, 3)
+        )
+    ):
+        tier_gap = "reconcile structured Tier status and entry-time path configuration"
+    elif framework in {"A通用", "E消费", "F科技"} and tier["tier1_status"] == "pending":
+        target_pct = 25
+    if target_pct is not None and tier_gap is None:
+        reference_cost = holding["reference_cost"]
+        if not risk_budget.finite_number(reference_cost) or reference_cost <= 0:
+            tier_gap = "restore reference_cost for the configured Tier target"
+        elif (
+            current_price is not None
+            and current_price >= reference_cost + reference_cost * target_pct / 100
         ):
-            tier_gap = "reconcile structured Tier status and entry-time path configuration"
-        elif exit_path == "A":
-            tier_gap = "verify quarterly/interim L3 evidence and three-star timing for path A"
-        elif exit_path == "B":
-            target_pct = tier["exit_target_pct"]
-            if not risk_budget.finite_number(target_pct) or target_pct <= 0:
-                tier_gap = "restore the entry-time path B target"
-        elif tier["tier1_status"] == "pending":
-            target_pct = 25
-        if target_pct is not None and tier_gap is None:
-            reference_cost = holding["reference_cost"]
-            if not risk_budget.finite_number(reference_cost) or reference_cost <= 0:
-                tier_gap = "restore reference_cost for the configured Tier target"
-            elif (
-                current_price is not None
-                and current_price >= reference_cost + reference_cost * target_pct / 100
-            ):
-                _add_escalation(
-                    escalations,
-                    code,
-                    "tier_review_due",
-                    f"{'path ' + exit_path if exit_path else 'Tier1'} price target reached; review Step 4",
-                )
-        if tier_gap is not None:
-            partial = True
-            _add_gap(gaps, code, "tier", tier_gap)
-            _add_escalation(escalations, code, "tier_review_due", tier_gap)
+            _add_escalation(
+                escalations,
+                code,
+                "tier_review_due",
+                "Tier1 price target reached; review Step 4",
+            )
+    if tier_gap is not None:
+        partial = True
+        _add_gap(gaps, code, "tier", tier_gap)
+        _add_escalation(escalations, code, "tier_review_due", tier_gap)
 
     alert_output = []
     for alert in holding["alerts"]:

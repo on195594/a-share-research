@@ -24,7 +24,6 @@
 - **论点重写（`kind=thesis`）**：须含 `l1`、`l2`、`rewrite_reason`、覆盖全部活动条件的 `retire_l3_ids` 及非空 `new_l3`。每条新 L3 含 `condition`、`scope`（`aggregate`/`core_driver`/`non_core`/`governance`）、`action`（`review`/`reduce`/`exit`，`non_core` 仅用 `review`）、`materiality_basis`、`temporary_exit_rule`。
 - **历史 `unverified/pending` 预警**：逐项复核证据后经用户确认重新分类或解除；证据不足则保持 `pending`。
 - **P3 流动性休克延迟**：固定 `reason_code=price_stop2_liquidity_defer`，`evidence` 写入含版本、`defer_started_at`、原第二档价格与原市场快照的 JSON；用户确认后开启 `red / holding_deterioration` 预警，首次 `defer_started_at` 保持不变。
-- 建仓期 Tier 路径、估值豁免声明与框架迁移目前无写入入口，需调整时向所有者说明。
 
 ## 四、除权成本调整
 

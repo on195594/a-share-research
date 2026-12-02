@@ -73,15 +73,23 @@ def test_alert_resolution_is_terminal_and_preserves_prior_evidence(branch):
         append(branch,request(branch,[dict(kind='alert',id=2,status='resolved',evidence='Different resolution')],version=1))
 
 
-def test_entry_exemption_cannot_be_changed_by_status_update(branch):
+@pytest.mark.parametrize(
+    'sql',
+    [
+        "UPDATE holding_tier_state SET tier1_status='exempted' WHERE holding_id=1",
+        "UPDATE holding_tier_state SET exit_path='B' WHERE holding_id=1",
+        "UPDATE holding_tier_state SET exemption_framework='E' WHERE holding_id=1",
+    ],
+)
+def test_invalid_stored_tier_status_cannot_be_changed_by_status_update(branch, sql):
     conn, principal, *_ = branch
-    conn.execute("UPDATE holding_tier_state SET tier1_status='exempted' WHERE holding_id=1")
+    conn.execute(sql)
     base = start_cycle(branch)
-    with pytest.raises(ledger.LedgerError,match='豁免'):
-        append(branch,request(branch,[dict(kind='tier',tier='tier1',status='pending')]))
+    with pytest.raises(ledger.LedgerError, match='Tier 当前状态无效'):
+        append(branch, request(branch, [dict(kind='tier', tier='tier2', status='completed')]))
     assert cycle_analysis.current(conn, principal, 'a', 'legacy:1') == base
     with pytest.raises(ValidationError):
-        request(branch,[dict(kind='tier',tier='tier1',status='exempted')])
+        request(branch, [dict(kind='tier', tier='tier1', status='exempted')])
 
 
 def test_evidence_failure_and_sql_failure_do_not_append_partial_revision(branch):

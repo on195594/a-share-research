@@ -186,6 +186,17 @@ def test_release_method_cards_parse_multiline_sources_via_mcp(tmp_path, monkeypa
         conn.execute("PRAGMA query_only=ON")
         ctx = Context(conn, path, api_keys.authenticate(conn, token))
         monkeypatch.setenv("METHOD_CARDS_DIR", str(root_cards))
-        found = invoke(ctx, "research_methods", {"query": "债务到期墙"})["data"]["cards"]
-        assert [card["card"] for card in found] == ["balance-sheet-solvency-and-distress-risk"]
-        assert found[0]["source_urls"] == solvency["source_urls"]
+        for query in (
+            "债务到期墙",
+            "永续经营假设",
+            "资产负债表、偿债能力与财务困境风险",
+        ):
+            found = invoke(ctx, "research_methods", {"query": query})["data"]["cards"]
+            assert [card["card"] for card in found] == ["balance-sheet-solvency-and-distress-risk"]
+            assert found[0]["source_urls"] == solvency["source_urls"]
+
+        for query in ("MICAP", "战略包", "竞争优势持续期与资本配置"):
+            found = invoke(ctx, "research_methods", {"query": query})["data"]["cards"]
+            assert [card["card"] for card in found] == [
+                "competitive-advantage-period-and-capital-allocation"
+            ]
