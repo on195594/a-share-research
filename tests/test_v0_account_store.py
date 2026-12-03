@@ -198,8 +198,7 @@ def test_opt_in_temp_projection_is_sealed_and_default_off_stays_legacy(policy_bo
         monkeypatch.delenv('POLICY_V0_ANALYSIS_SHADOW', raising=False)
     assert submit(book, batch(book, [event()]))['status'] == 'posted'
     configure(monkeypatch, tmp_path)
-    assert policy_db.is_read_only()
-    with policy_db.db_session() as projected:
+    with policy_db.read_only_db_session() as projected:
         assert projected.execute('PRAGMA query_only').fetchone()[0] == 1
         assert rows(projected)['holdings'][0]['shares'] == 200
         assert rows(projected, 'main.') == before

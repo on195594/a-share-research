@@ -9,7 +9,7 @@ def collect(parameters: dict, previous_state: dict, *, source: dict | None = Non
     from a_share_research.policy import capture, evaluation
     from a_share_research.policy.v0 import db, domain, market_quotes
     previous_state = validate_state(previous_state)
-    with db.read_only_scope(), capture._ledger_projection(source):
+    with capture._ledger_projection(source):
         now = domain.cst_now()
         capture._current_policy(parameters, now)
         if source is not None and parameters.get('account_scope') != source['watermark']['account_scope']:

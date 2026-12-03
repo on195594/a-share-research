@@ -225,11 +225,12 @@ def test_combined_projection_refuses_new_cycle_until_explicit_analysis_baseline(
     configure_projection(book, tmp_path, monkeypatch)
     cycle = reopen_for_projection(book)
     with pytest.raises(sqlite3.OperationalError, match='缺少|基线'):
-        policy_db.get_db()
+        with policy_db.read_only_db_session():
+            pytest.fail('invalid projection must not yield a connection')
     base = initialize(book, cycle, version=2)
     before = legacy_rows(book[0])
     result = update(book, request(book, [rewrite(retire_l3_ids=[]), open_alert()]), cycle)
-    with policy_db.db_session() as projected:
+    with policy_db.read_only_db_session() as projected:
         hid = base['holding_id']
         assert projected.execute('SELECT shares FROM holdings WHERE id=?', (hid,)).fetchone()[0] == 100
         assert projected.execute('SELECT count(*) FROM holding_l3_conditions WHERE holding_id=?', (hid,)).fetchone()[0] == 2
@@ -243,7 +244,7 @@ def test_combined_projection_refuses_new_cycle_until_explicit_analysis_baseline(
     assert len(monitored[0]['theses']) == 1 and monitored[0]['tier']['tier1_status'] == 'pending'
     sale = event('sell', price='12', broker_id='structural-final-sell', occurred_at='2026-11-04T10:00:00+08:00')
     assert submit(book, batch(book, [sale], version=2, shares=0, cash='11400'))['status'] == 'posted'
-    with policy_db.db_session() as projected:
+    with policy_db.read_only_db_session() as projected:
         assert projected.execute('SELECT exit_date FROM holdings WHERE id=?', (hid,)).fetchone()[0] == '2026-11-04'
         assert projected.execute('SELECT count(*) FROM holding_l3_conditions WHERE holding_id=?', (hid,)).fetchone()[0] == 2
     assert current(book, cycle) == result
@@ -261,7 +262,7 @@ def test_scoped_seed_projection_stays_independent_of_later_legacy_revision(polic
     scoped = update(book)
     historical_revision(book, 1,
         request(book, [dict(kind='tier', tier='tier3', status='completed')]))
-    with policy_db.db_session() as projected:
+    with policy_db.read_only_db_session() as projected:
         row = projected.execute('SELECT tier2_status,tier3_status FROM holding_tier_state WHERE holding_id=1').fetchone()
         assert tuple(row) == ('completed', 'pending')
     assert current(book) == scoped
@@ -276,7 +277,7 @@ def test_combined_seed_without_scoped_baseline_uses_legacy_analysis(policy_book,
     configure_projection(book, tmp_path, monkeypatch)
     historical_revision(book, 1,
         request(book, [dict(kind='tier', tier='tier3', status='completed')]))
-    with policy_db.db_session() as projected:
+    with policy_db.read_only_db_session() as projected:
         assert projected.execute('SELECT tier3_status FROM holding_tier_state WHERE holding_id=1').fetchone()[0] == 'completed'
 
 

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
+
 import pytest
 
 from a_share_research import db as app_db
@@ -33,7 +36,6 @@ def isolated_cache_database(isolated_policy_paths):
 
 
 @pytest.fixture
-def uninitialized_cache_database(tmp_path, monkeypatch):
-    database = tmp_path / "uninitialized" / "cache.db"
-    monkeypatch.setenv("POLICY_V0_DB", str(database))
-    return database
+def policy_conn(isolated_cache_database):
+    with closing(sqlite3.connect(isolated_cache_database)) as conn:
+        yield conn

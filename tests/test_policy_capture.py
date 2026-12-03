@@ -8,7 +8,6 @@ import sys
 import pytest
 
 from a_share_research.policy import capture, evaluation
-from a_share_research.policy.v0 import db
 from support.policy import NOW, scoped_parameters
 
 SOURCE = {
@@ -25,15 +24,13 @@ def collector(monkeypatch):
     monkeypatch.setattr(capture.domain, 'cst_now', lambda: NOW)
     monkeypatch.setattr(capture, '_verify_ledger', lambda source, verify_evidence=True: 100.0)
     def local():
-        assert db.is_read_only()
         calls.append('local')
         return {'holdings': [], 'closed_count': 0}
     def research():
-        assert db.is_read_only()
         calls.append('research')
         return {'status': 'not_configured', 'cards': []}
     def quotes(codes):
-        assert db.is_read_only() and codes == []
+        assert codes == []
         calls.append('quotes')
         return {}, None
     monkeypatch.setattr(capture.commands_monitor, '_load_monitor_local_snapshot', local)
@@ -42,13 +39,13 @@ def collector(monkeypatch):
     return calls
 
 
-def test_collection_is_read_only_and_retains_ledger_denominator(collector):
+def test_collection_retains_ledger_denominator(collector):
     parameters = scoped_parameters(off_account_strategy_cash=30.)
     parameters['field_sources']['off_account_strategy_cash'] = 'policy_file'
     before = deepcopy(parameters)
     bundle = capture.collect(parameters, source=SOURCE)
     assert collector == ['local', 'research', 'quotes']
-    assert parameters == before and not db.is_read_only()
+    assert parameters == before
     assert bundle['portfolio_value'] == 130.
     evidence = bundle['denominator_evidence']
     assert evidence['denominator_components'] == {'account_value': 100., 'off_account_strategy_cash': 30.}
@@ -62,13 +59,13 @@ def test_collection_is_read_only_and_retains_ledger_denominator(collector):
 def test_collection_requires_ledger_source(collector):
     with pytest.raises(capture.CaptureError):
         capture.collect(scoped_parameters())
-    assert collector == [] and not db.is_read_only()
+    assert collector == []
 
 
 def test_scope_mismatch_rejected_before_market_call(collector):
     with pytest.raises(capture.CaptureError):
         capture.collect(scoped_parameters(account_scope='another-scope'), source=SOURCE)
-    assert collector == [] and not db.is_read_only()
+    assert collector == []
 
 
 @pytest.mark.parametrize('changes', [
@@ -97,15 +94,6 @@ def test_policy_expiring_during_collection_is_not_returned(collector, monkeypatc
     with pytest.raises(ValueError, match='effective'):
         capture.collect(scoped_parameters(effective_to='2026-11-11T12:00:01+08:00'), source=SOURCE)
     assert collector == ['local', 'research', 'quotes']
-
-
-def test_failed_collection_restores_read_only_scope(collector, monkeypatch):
-    def broken():
-        raise OSError('structural storage fault')
-    monkeypatch.setattr(capture.commands_monitor, '_load_monitor_local_snapshot', broken)
-    with pytest.raises(OSError):
-        capture.collect(scoped_parameters(), source=SOURCE)
-    assert not db.is_read_only()
 
 
 def run_main(monkeypatch, raw):

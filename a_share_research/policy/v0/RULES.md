@@ -8,7 +8,7 @@
 
 | 规则主题 | 固定规格 | 当前实现或资料；适用边界 |
 |---|---|---|
-| 只读命令与行情时效 | [08-09 审查整改][audit] | [db.py](db.py) 的 `read_only_scope` / `read_only_db_session`、[market_quotes.py](market_quotes.py)、[risk_budget.py](risk_budget.py)；新部署按主仓入口。 |
+| 只读命令与行情时效 | [08-09 审查整改][audit] | [db.py](db.py) 的 `read_only_db_session`（SQLite `mode=ro`）、[market_quotes.py](market_quotes.py)、[risk_budget.py](risk_budget.py)；新部署按主仓入口。 |
 | 周期情景与组合风险基准 | [08-09 投资框架修复][framework] | [组合风险指南](guide/a-stock-monitor/references/portfolio-risk.md)；旧矩阵唯一决策出口已被 11-04 进取决策修订。 |
 | 持仓查询物理只读、缺库与未持仓区分 | [08-27 时延与只读][readonly] | [commands_holdings.py](commands_holdings.py)、[db.py](db.py)；旧宿主预算不限制主仓研究 AI 自主取证。 |
 | L3 重要性、scope/action 与活动论点版本 | [08-27 L3 与论点版本][l3] | [commands_monitor.py](commands_monitor.py)、[L3 指南](guide/a-stock-monitor/references/daily-monitoring-and-l3.md)；写入经 `account_cycle_analysis_update`。 |

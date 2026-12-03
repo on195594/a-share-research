@@ -31,7 +31,7 @@ def collect(parameters: dict, *, source: dict | None = None) -> dict:
     from a_share_research.policy.v0 import commands_holdings, db, domain
     # daily-brief never included the separate research-card opportunity feed.
     bundle = capture.collect(parameters, source=source, include_research=False)
-    with db.read_only_scope(), capture._ledger_projection(source):
+    with capture._ledger_projection(source):
         with db.read_only_db_session() as conn, conn:
             if not conn.in_transaction:
                 conn.execute('BEGIN DEFERRED')

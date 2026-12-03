@@ -78,11 +78,3 @@ def state_dir() -> Path:
 def industry_cache_path() -> Path:
     """The Tushare industry map stays beside the database; the container HOME is not writable."""
     return state_dir() / ".cache" / "a_stock_lib" / "tushare_industry_map.json"
-
-
-def ensure_db_parent(path: str | Path) -> None:
-    """Create a private database parent without changing existing directories."""
-    parent = Path(path).expanduser().resolve().parent
-    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if parent.stat().st_mode & 0o077:
-        raise PermissionError(f"database parent must be private (0700): {parent}")

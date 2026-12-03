@@ -28,14 +28,6 @@ def test_isolation_path_propagates_to_child_process(tmp_path) -> None:
     assert result.stdout.strip() == str(database)
 
 
-def test_read_only_scope_resets_after_exception() -> None:
-    with pytest.raises(RuntimeError):
-        with db.read_only_scope():
-            assert db.is_read_only()
-            raise RuntimeError("fixture")
-    assert not db.is_read_only()
-
-
 def test_read_only_database_path_is_literal(tmp_path, monkeypatch) -> None:
     database = tmp_path / "cache.db#fragment?query%23"
     decoy = tmp_path / "cache.db"
@@ -59,23 +51,6 @@ def test_read_only_database_path_is_literal(tmp_path, monkeypatch) -> None:
         with db.read_only_db_session():
             pytest.fail("missing database must not be created or replaced by the decoy")
     assert set(tmp_path.iterdir()) == before - {database}
-
-
-def test_writable_session_refuses_public_parent_without_changing_it(tmp_path, monkeypatch):
-    parent = tmp_path / "shared"
-    parent.mkdir(mode=0o755)
-    parent.chmod(0o755)
-    monkeypatch.setenv("POLICY_V0_DB", str(parent / "cache.db"))
-    with pytest.raises(sqlite3.OperationalError, match="0700"):
-        db.get_db()
-    assert parent.stat().st_mode & 0o777 == 0o755
-    assert list(parent.iterdir()) == []
-
-
-def test_writable_session_requires_explicit_migration(uninitialized_cache_database):
-    with pytest.raises(RuntimeError, match="请先执行显式迁移"):
-        db.get_db()
-    assert not uninitialized_cache_database.parent.exists()
 
 
 def test_tests_never_undo_the_autouse_database_isolation():

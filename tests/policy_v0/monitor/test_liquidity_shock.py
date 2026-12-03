@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from a_share_research.policy.v0 import commands_holdings, db, holdings_check_input, risk_gates
+from a_share_research.policy.v0 import commands_holdings, holdings_check_input, risk_gates
 from policy_v0.helpers import seed_position
 
 CST = timezone(timedelta(hours=8))
@@ -152,13 +152,10 @@ def test_untradeable_never_becomes_a_sell_quantity():
     assert "shares" not in result
 
 
-def test_check_holdings_reuses_active_persisted_defer(isolated_cache_database, monkeypatch):
+def test_check_holdings_reuses_active_persisted_defer(policy_conn, monkeypatch):
     started = datetime(2026, 9, 7, 10, 0, tzinfo=CST)
-    seed_position("600036", 40, 100, notes="P3测试")
-    with db.db_session() as conn:
-        holding_id = conn.execute(
-            "SELECT id FROM holdings WHERE code='600036' AND exit_date IS NULL"
-        ).fetchone()[0]
+    with policy_conn as conn:
+        holding_id = seed_position(conn, "600036", 40, 100, notes="P3测试")
         evidence = json.dumps(
             {
                 "defer_started_at": started.isoformat(),
@@ -181,7 +178,6 @@ def test_check_holdings_reuses_active_persisted_defer(isolated_cache_database, m
                 started.isoformat(),
             ),
         )
-        conn.commit()
         holdings = conn.execute(
             "SELECT id, code, name, cost_price, stop_loss_15, stop_loss_20 FROM holdings WHERE exit_date IS NULL"
         ).fetchall()

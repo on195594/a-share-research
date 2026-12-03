@@ -47,8 +47,7 @@ def test_latest_shadow_visible_with_legacy_unchanged_and_all_connections_readonl
     before = rows(conn)
     historical_revision(branch, 1, request(branch))
     configure(monkeypatch, tmp_path)
-    assert policy_db.is_read_only()
-    with policy_db.db_session() as projected:
+    with policy_db.read_only_db_session() as projected:
         assert projected.execute('SELECT status FROM holding_l3_conditions WHERE id=1').fetchone()[0] == 'watch'
         assert projected.execute('SELECT status FROM main.holding_l3_conditions WHERE id=1').fetchone()[0] == 'pending'
         for statement in ('DELETE FROM holdings', 'DELETE FROM main.holding_l3_conditions',
@@ -80,7 +79,8 @@ def test_invalid_shadow_refuses_to_return_connection(branch, tmp_path, monkeypat
             conn.execute("UPDATE account_analysis_history SET snapshot_hash='bad' WHERE holding_id=1")
     configure(monkeypatch, tmp_path)
     with pytest.raises(sqlite3.OperationalError, match=match):
-        policy_db.get_db()
+        with policy_db.read_only_db_session():
+            pytest.fail('invalid projection must not yield a connection')
 
 
 def test_closed_holdings_keep_legacy_even_if_shadow_history_exists(branch, tmp_path, monkeypatch):

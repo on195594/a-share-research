@@ -4,7 +4,7 @@ from a_share_research.policy.v0 import db
 
 
 def test_schema_migration_adds_quote_tables_and_analysis_columns(isolated_cache_database) -> None:
-    with db.db_session() as conn:
+    with db.read_only_db_session() as conn:
         analysis_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(analysis_results)")
         }

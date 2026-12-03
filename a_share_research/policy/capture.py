@@ -13,7 +13,7 @@ from a_share_research import gate
 from a_share_research.account.nav import latest_close_day
 from a_share_research.core.providers import TushareMarketDataProvider
 from a_share_research.policy import evaluation, monitor
-from a_share_research.policy.v0 import commands_holdings, commands_monitor, db, domain, monitor_research, paths, risk_budget, risk_policy
+from a_share_research.policy.v0 import commands_holdings, commands_monitor, domain, monitor_research, paths, risk_budget, risk_policy
 
 
 class CaptureError(ValueError):
@@ -101,7 +101,7 @@ def collect(parameters: dict, *, source: dict | None = None, include_research: b
     """Capture verified account inputs, stored research and bounded quotes as a replayable JSON bundle."""
     if source is None:
         raise CaptureError('ledger source is required')
-    with db.read_only_scope(), _ledger_projection(source) as cash:
+    with _ledger_projection(source) as cash:
         current = domain.cst_now()
         _current_policy(parameters, current)
         if parameters.get('account_scope') != source['watermark']['account_scope']:

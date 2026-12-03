@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from a_share_research.policy.v0 import db, domain
+from a_share_research.policy.v0 import domain
 
 
 def mock_price_quotes(monkeypatch, fetch):
@@ -18,6 +18,7 @@ def mock_price_quotes(monkeypatch, fetch):
 
 
 def seed_position(
+    conn,
     code: str,
     price: float,
     shares: int | None = None,
@@ -30,7 +31,7 @@ def seed_position(
     """Seed one open position the way the retired v0 add-holding stored it."""
     sl15, sl20 = domain.get_stop_loss_pct(framework)
     cost = (price * shares + fees) / shares if shares else price
-    with db.db_session() as conn:
+    with conn:
         holding_id = conn.execute(
             """INSERT INTO holdings
                (code, cost_price, shares, buy_date, stop_loss_15, stop_loss_20, notes,
@@ -52,5 +53,4 @@ def seed_position(
             "INSERT INTO holding_tier_state (holding_id, updated_at) VALUES (?, ?)",
             (holding_id, domain.utc_now().isoformat()),
         )
-        conn.commit()
     return int(holding_id)

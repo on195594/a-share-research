@@ -6,7 +6,7 @@ from a_share_research.policy import monitor
 def collect(parameters: dict, *, source: dict | None = None) -> dict:
     from a_share_research.policy import capture, evaluation
     from a_share_research.policy.v0 import db, domain, market_quotes
-    with db.read_only_scope(), capture._ledger_projection(source):
+    with capture._ledger_projection(source):
         capture._current_policy(parameters, domain.cst_now())
         if source is not None and parameters.get('account_scope') != source['watermark']['account_scope']:
             raise capture.CaptureError('ledger binding differs from selected policy scope')
