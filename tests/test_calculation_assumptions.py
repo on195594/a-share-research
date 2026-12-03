@@ -171,6 +171,19 @@ def test_assumption_only_figure_must_be_stated_as_conditional():
     assert any("找不到" in p for p in stress_problems(m, "假设下降后归母净利润为123.45亿元。", row))
 
 
+def test_checkpoint_threshold_from_assumption_needs_no_conditional_wording():
+    # Run 262 checkpoints[1]: "全年检查线约110.00亿元" was sent back for lacking "假设……测算为".
+    m, row = stress()
+    result = row["values"]["result"]
+    m.extra["question"] = "利润压力测试"
+    def problems(text):
+        report = {"verdict": "需要谨慎", "summary": "需要谨慎：测试。", "answer": [{"text": "测试。", "cites": []}],
+                  "checkpoints": [{"text": text, "cites": [{"ref": row["id"]}]}]}
+        return [p["problem"] for p in checking.check(report, m) if p["where"] == "checkpoints[0]"]
+    assert not any("显式假设" in p for p in problems(f"全年检查线约{result}亿元。"))
+    assert any("找不到" in p for p in problems("全年检查线约123.45亿元。"))  # fabricated figure still caught
+
+
 def test_identical_pricing_inputs_reuse_rows_and_scenario_returns_come_from_compute():
     from a_share_research.research_tools import ResearchTools
     sample = DATA["000651"]

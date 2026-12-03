@@ -463,11 +463,11 @@ def test_blind_and_holdings_first_samples_do_not_displace_each_other(tmp_path, m
     assert zone_scores['reports'] == zone_scores['holdings_context_reports'] == 1
 
 
-def test_size_cut_points_stay_with_the_contract_and_input_mode():
+def test_size_cut_points_pool_contracts_but_not_input_modes():
     capture = json.loads((DATA / 'screen-small-rows.json').read_text())
     values = sorted({float(row['total_mv']) / 10000 for row in capture['small_market_rows']})[:4]
     blind = [{'contract': 12, 'source': 'active', 'mv': v} for v in values]
     aware = blind[0] | {'source': 'holdings_context'}
     earlier = blind[0] | {'contract': 11}
     validation.assign_size_buckets([*blind, aware, earlier])
-    assert [r['size'] for r in blind] == ['小', '小', '中', '大']
+    assert [r['size'] for r in [earlier, *blind]] == ['小', '小', '中', '中', '大']

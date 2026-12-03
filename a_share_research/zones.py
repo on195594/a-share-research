@@ -154,12 +154,11 @@ def summarize(rows: list[dict]) -> list[dict]:
 
 
 def diagnostics(rows: list[dict]) -> dict:
-    """Blind observations, with holdings-aware ones counted apart; the maturity gate never pools them."""
-    contracts = {row.get("contract") for row in rows}
-    if len(contracts) > 1:
-        return {"contract_groups": [
-            {"contract": contract, **diagnostics([r for r in rows if r.get("contract") == contract])}
-            for contract in sorted(contracts, key=lambda c: -1 if c is None else c)]}
+    """Blind observations, with holdings-aware ones counted apart; the maturity gate never pools modes.
+
+    Contracts pool: the zone rules under test do not change with the research contract, and per-contract
+    gates never reach maturity when contracts advance every few days.
+    """
     blind, aware = validation.split_modes(rows)
     return _diagnostics(blind) | ({"holdings_context": _diagnostics(aware)} if aware else {})
 
@@ -284,11 +283,12 @@ def load_market(pro, reports: list[dict], today: date) -> tuple[list[str], dict,
 def diagnose(reports: list[dict], trade_days: list[str], market: dict, benchmark: dict) -> dict:
     """Offline-capable composition: pure analysis of already loaded inputs."""
     rows = []
-    # Holdings-aware research forms its own report windows, never superseding a blind window.
+    # Holdings-aware research forms its own report windows, never superseding a blind window; a newer
+    # contract's report supersedes an older one like the live card does.
     windows = {}
     for report in reports:
-        windows.setdefault((report["code"], report.get("contract"), validation.row_mode(report)), []).append(report)
-    for (code, _, _), group in sorted(windows.items(), key=lambda item: str(item[0])):
+        windows.setdefault((report["code"], validation.row_mode(report)), []).append(report)
+    for (code, _), group in sorted(windows.items(), key=lambda item: str(item[0])):
         data = market[code]
         labels = pe_percentile_labels(data["pe"], trade_days)
         company_rows = observations(group, trade_days, data["close"], labels)

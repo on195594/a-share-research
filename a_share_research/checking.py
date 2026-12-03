@@ -417,8 +417,11 @@ def check(report: dict, material: Material) -> list[dict]:
             for value, decimals in _checked_figures(text, material, cites):
                 if not _supported(value, decimals, candidates):
                     problems.append({"where": where, "problem": f"数字 {value:g} 在所引出处中找不到"})
-            problems += [{"where": where, "problem": p}
-                         for p in _unmarked_assumptions(text, material, cites, candidates, _candidates(cites, material, facts_only=True))]
+            # A checkpoint line is the author's own forward-looking threshold, never read as a disclosed fact.
+            if section != "checkpoints":
+                problems += [{"where": where, "problem": p}
+                             for p in _unmarked_assumptions(text, material, cites, candidates,
+                                                            _candidates(cites, material, facts_only=True))]
             all_cites += cites
     # A full rewrite is raw model output, so the key may be echoed back in any shape.
     for i, note in enumerate(report.get("repair_rebuttals") or []):

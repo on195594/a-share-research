@@ -155,14 +155,15 @@ def horizon_dates(trade_days: list[str], entry: str, last: str) -> dict[str, str
 
 
 def summarize(rows: list[dict], key: str) -> list[dict]:
-    """Per (source, `key` group, horizon): count, mean/median excess, share beating the index, left-tail share."""
+    """Per (input mode, source, `key` group, horizon), pooled across contracts and profiles (those are too
+    granular to reach a readable sample): count, mean/median excess, share beating the index, left-tail share."""
     groups: dict[tuple, list[float]] = {}
     for row in rows:
         for horizon, result in row["returns"].items():
-            groups.setdefault((row.get("contract"), row.get("profile_sha256") or "未记录", row["source"], row[key], horizon), []).append(result["excess"])
+            groups.setdefault((row_mode(row), row["source"], row[key], horizon), []).append(result["excess"])
     out = []
-    for (contract, profile, src, group, horizon), values in sorted(groups.items(), key=lambda kv: str(kv[0])):
-        out.append({"contract": contract, "profile_sha256": profile, "source": src, key: group, "horizon": horizon, "n": len(values),
+    for (mode, src, group, horizon), values in sorted(groups.items(), key=lambda kv: str(kv[0])):
+        out.append({**_mode_key(mode), "source": src, key: group, "horizon": horizon, "n": len(values),
                     "mean": statistics.fmean(values), "median": statistics.median(values),
                     "beat": sum(v > 0 for v in values) / len(values),
                     "left_tail": sum(v <= LEFT_TAIL for v in values) / len(values)})
@@ -616,8 +617,8 @@ def score(pro, reports: list[dict], today: date) -> list[dict]:
 
 
 def assign_size_buckets(rows: list[dict]) -> None:
-    """Cut the observed market values within each contract and research input mode."""
-    for cohort in scoring_cohorts(rows).values():
+    """Cut the observed market values within each research input mode, pooled across contracts."""
+    for cohort in split_modes(rows):
         sizes = sorted(r["mv"] for r in cohort if r["mv"] is not None)
         cuts = (sizes[len(sizes) // 3], sizes[2 * len(sizes) // 3]) if len(sizes) >= 3 else (float("inf"), float("inf"))
         for row in cohort:
@@ -818,7 +819,7 @@ def main() -> None:
                    if key == "stance" else f"按{ {'verdict': '结论', 'size': '市值三分位'}[key] }汇总")
         lines += ["", heading]
         for g in groups:
-            lines.append(f"配置档 {g['profile_sha256']} {g['source']} {g[key]} {g['horizon']} n={g['n']} 均值 {_pct(g['mean'])} 中位 {_pct(g['median'])} "
+            lines.append(f"{g['source']}{_mode_suffix(g)} {g[key]} {g['horizon']} n={g['n']} 均值 {_pct(g['mean'])} 中位 {_pct(g['median'])} "
                          f"跑赢 {g['beat']:.0%} 左尾≤{LEFT_TAIL:.0%} {g['left_tail']:.0%}")
     log.info("\n%s", "\n".join(lines))
     if args.json:
