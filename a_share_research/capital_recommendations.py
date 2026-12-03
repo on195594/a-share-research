@@ -102,6 +102,35 @@ class ProposalError(ValueError):
     """A decision author can correct this field and resubmit."""
 
 
+def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candidate_codes: Collection[str],
+                  frameworks: Mapping[str, str | None] | None = None, path_prefix: str = 'legs',
+                  opened: set[str] | None = None) -> set[str]:
+    """Validate leg codes and opening frameworks consistently for both evaluation and proposal submission."""
+    opened_codes = set(held) if opened is None else set(opened)
+    allowed = set(held) | set(candidate_codes)
+    for j, leg in enumerate(legs):
+        code_path = f'{path_prefix}[{j}].code'
+        if leg.code not in allowed:
+            raise ProposalError(f'{code_path} 须为本次材料中的候选或持仓代码')
+        if leg.framework is not None and leg.framework not in domain.FRAMEWORK_ALIASES:
+            raise ProposalError(f'{path_prefix}[{j}].framework 须为有效框架（A/B/C/D/E/F 或全称）')
+        if leg.side == 'buy' and leg.code not in opened_codes:
+            path = f'{path_prefix}[{j}].framework'
+            if frameworks is not None and leg.code in frameworks:
+                expected = frameworks[leg.code]
+                if expected is None:
+                    raise ProposalError(f'{code_path} {leg.code} 的行业未确认，材料 opening '
+                                        '未给出框架，暂不新开仓；可在 research 中提出补证问题')
+                if leg.framework is None:
+                    raise ProposalError(f'{path} 是新开仓必填字段，须为 {expected}')
+                if domain.FRAMEWORK_ALIASES.get(leg.framework) != expected:
+                    raise ProposalError(f'{path} 须为 {expected}，即材料中该候选 opening 按行业给出的框架')
+            elif leg.framework is None:
+                raise ProposalError(f'{path} 是新开仓必填字段')
+            opened_codes.add(leg.code)
+    return opened_codes
+
+
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
                       active_codes: Collection[str], frameworks: Mapping[str, str | None] | None = None,
                       gaps: Mapping[str, Collection[str]] | None = None) -> Proposal:
@@ -145,20 +174,10 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
     for i, change in enumerate(parsed.changes):
         if date.fromisoformat(change.valid_until) <= snapshot.as_of.date():
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
-        for j, leg in enumerate(change.legs):
+        opened = validate_legs(change.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
+                               path_prefix=f'proposal.changes[{i}].legs', opened=opened)
+        for leg in change.legs:
             net_sold[leg.code] = net_sold.get(leg.code, 0) + (leg.shares if leg.side == 'sell' else -leg.shares)
-            if leg.side == 'buy' and leg.code not in opened:
-                path = f'proposal.changes[{i}].legs[{j}].framework'
-                if leg.framework is None:
-                    raise ProposalError(f'{path} 是新开仓必填字段')
-                if frameworks is not None and leg.code in frameworks:
-                    expected = frameworks[leg.code]
-                    if expected is None:
-                        raise ProposalError(f'proposal.changes[{i}].legs[{j}].code {leg.code} 的行业未确认，材料 opening '
-                                            '未给出框架，暂不新开仓；可在 research 中提出补证问题')
-                    if domain.FRAMEWORK_ALIASES.get(leg.framework) != expected:
-                        raise ProposalError(f'{path} 须为 {expected}，即材料中该候选 opening 按行业给出的框架')
-                opened.add(leg.code)
     for code, holding in parsed.holdings.items():
         if holding.action == 'sell':
             sold = net_sold.get(code, 0)

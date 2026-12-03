@@ -89,7 +89,15 @@ export async function runComparisons(client: McpClient, pi: Pi, models: Models, 
         if (sealed || message.stopReason === "error" || message.stopReason === "aborted") return { action: "end" };
         if (callsLeft <= 0 || performance.now() >= deadline) return { action: "end" };
         // The loop polls steering right after this hook and appends the message to the next turn.
-        if (!toolResults.length) agent.steer({ role: "user", content: `请用 ${task.tool} 提交本轮结果。`, timestamp: Date.now() });
+        if (callsLeft === 1) {
+          agent.steer({
+            role: "user",
+            content: `下一次为最后一次调用，须直接调用 ${task.tool} 提交最终建议（不要只调用 evaluate_legs）。`,
+            timestamp: Date.now(),
+          });
+        } else if (!toolResults.length) {
+          agent.steer({ role: "user", content: `请用 ${task.tool} 提交本轮结果。`, timestamp: Date.now() });
+        }
         return { action: "continue" };
       },
       streamFn(_model, context, options = {}) {

@@ -543,6 +543,19 @@ test("capital supports multi-turn evaluate_legs, error recovery, and seals on ac
     "next_comparison",
     "closed",
   ]);
+
+  // Penultimate attempt calling only evaluate_legs steers the final attempt to call submit_proposal directly.
+  const finalSteer = capitalWorker([
+    ["evaluate_legs"],
+    ["evaluate_legs"],
+    ["evaluate_legs"],
+    ["submit_proposal"],
+  ]);
+  await finalSteer.run();
+  assert.equal(finalSteer.requests.length, 4);
+  const lastTurnMsgs = finalSteer.requests[3].messages;
+  assert.equal(lastTurnMsgs.at(-1)!.role, "user");
+  assert.match(String(lastTurnMsgs.at(-1)!.content), /下一次为最后一次调用.*submit_proposal/);
 });
 
 test("capital stops with a protocol error on audit rejection or an invalid task", async () => {

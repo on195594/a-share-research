@@ -10,7 +10,6 @@ from mcp.shared.exceptions import MCPError
 from pydantic import Field, ValidationError
 
 from a_share_research import capital_material, capital_recommendations, capital_scoring, db, gate, market, model_profile, runner_process, service
-from a_share_research.policy.v0 import domain
 from a_share_research.policy.v0.portfolio_scenario import Leg
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import _receipt, record_call_tool
@@ -31,7 +30,7 @@ TOOLS = [
     types.Tool(name='next_comparison', input_schema={'type': 'object', 'properties': {}, 'additionalProperties': False}),
     types.Tool(
         name='evaluate_legs',
-        description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较，不冻结建议也不计入轮数。',
+        description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较；不冻结建议，但每次模型往返计入总调用轮数。',
         input_schema=EvaluateLegsInput.model_json_schema(),
     ),
     types.Tool(name='submit_proposal', input_schema=capital_recommendations.Proposal.model_json_schema()),
@@ -83,33 +82,18 @@ class CapitalSession:
     def _evaluate_legs(self, arguments):
         if self.finished or not self.attempt:
             raise ValueError('交易腿试算须对应本任务尚未冻结的模型调用')
+        if self.attempt >= self.limit:
+            return _receipt({'error': '本次已是最后一次模型调用，不可再试算；请立即调用 submit_proposal 提交最终建议'}, error=True)
         if self.evaluations >= MAX_EVALUATIONS:
             return _receipt({'error': f'本次资金决定试算次数已达上限（{MAX_EVALUATIONS} 次），请直接用 submit_proposal 提交最终建议'}, error=True)
         self.evaluations += 1
         try:
             parsed = EvaluateLegsInput.model_validate(arguments)
-            held = set(self.snapshot.holdings)
-            opened = set(held)
-            for i, leg in enumerate(parsed.legs):
-                if leg.code not in held and leg.code not in self.candidate_names:
-                    raise capital_recommendations.ProposalError(f'legs[{i}].code 须为本次材料中的候选或持仓代码')
-                if leg.framework is not None and leg.framework not in domain.FRAMEWORK_ALIASES:
-                    raise capital_recommendations.ProposalError(f'legs[{i}].framework 须为有效框架（A/B/C/D/E/F 或全称）')
-                if leg.side == 'buy' and leg.code not in opened:
-                    path = f'legs[{i}].framework'
-                    if leg.code in self.frameworks:
-                        expected = self.frameworks[leg.code]
-                        if expected is None:
-                            raise capital_recommendations.ProposalError(
-                                f'legs[{i}].code {leg.code} 的行业未确认，材料 opening 未给出框架，暂不新开仓')
-                        if leg.framework is None:
-                            raise capital_recommendations.ProposalError(f'{path} 是新开仓必填字段，须为 {expected}')
-                        if domain.FRAMEWORK_ALIASES.get(leg.framework) != expected:
-                            raise capital_recommendations.ProposalError(
-                                f'{path} 须为 {expected}，即材料中该候选 opening 按行业给出的框架')
-                    elif leg.framework is None:
-                        raise capital_recommendations.ProposalError(f'{path} 是新开仓必填字段')
-                    opened.add(leg.code)
+            capital_recommendations.validate_legs(
+                parsed.legs, held=self.snapshot.holdings.keys(),
+                candidate_codes=self.candidate_names, frameworks=self.frameworks,
+                path_prefix='legs',
+            )
             legs = [Leg(**leg.model_dump()) for leg in parsed.legs]
             return _receipt(capital_material.rule(self.snapshot, self.parameters, legs, cards=self.cards))
         except ValidationError as exc:

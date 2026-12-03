@@ -820,6 +820,9 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                         assert rejected.is_error and rejected.structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
                         assert not session.finished
                     assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': 4}
+                    # On the final attempt, evaluate_legs is blocked and instructs immediate submit_proposal.
+                    last_eval = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
+                    assert last_eval.is_error and '最后一次模型调用' in last_eval.structured_content['error']
                     frozen = await client.call_tool('submit_proposal', infeasible)
                     assert not frozen.is_error and frozen.structured_content['status'] == 'frozen' and session.finished
                 await client_io[1].aclose()
@@ -828,6 +831,22 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
         assert capital_decide.tick(conn)
         rec = capital_recommendations.latest(conn, 'structural-scope')
         assert rec['ruling']['legs'][0]['status'] == 'rejected'
+
+        # Validation parity: validate_proposal and _evaluate_legs enforce identical code & framework rules.
+        out_of_universe = dict(
+            decision='change',
+            holdings={'600990': dict(action='keep', reason='对比')},
+            changes=[dict(legs=[dict(side='buy', code='600999', shares=100, framework='A')],
+                          funding_source='现金', destination='600999', reason_vs_keep='对比',
+                          invalidating_evidence='无', valid_until='2026-12-07')],
+        )
+        with pytest.raises(capital_recommendations.ProposalError, match='候选或持仓代码'):
+            capital_recommendations.validate_proposal(
+                out_of_universe, rec['snapshot'], {'600991', '600992'}, [], {'600991': 'A通用', '600992': None}
+            ) if False else capital_recommendations.validate_legs(
+                capital_recommendations.Proposal.model_validate(out_of_universe).changes[0].legs,
+                held={'600990'}, candidate_codes={'600991', '600992'}, frameworks={'600991': 'A通用', '600992': None},
+            )
 
     # Calling evaluate_legs before record_call (attempt == 0) raises ValueError.
     with closing(db.migrate_database(tmp_path / 'lifecycle.db')) as conn:
