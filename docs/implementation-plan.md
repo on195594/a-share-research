@@ -25,18 +25,18 @@
 |---|---|---|---|---|
 | 资金决定回路 T1–T8 | 2026-11-29 | 已交付 | `02530fe` | 收盘决定、行动页、双路径模拟与纯机械月批上线（补证边界收口 `7810524`、全池候选 `c30d80f`） |
 | 12-01 月批验收 | 2026-12-04 | 已交付 | `99e15fe` | 按[首跑清单](#待真实事件的验收)核对 |
-| 资金决定记分口径 | 2026-12-18 | 进行中 | — | 服务“复盘改进”。已上线：未执行的同一改变只计首次、宿主减仓与 AI 自主分别合计、AI 买入对比来源批次池与前列等权（[系统架构](../ARCHITECTURE.md#资金决定回路)）。余项：账户收益页与双路径模拟净值同口径对账测试；多条建议增值按冻结本金加权汇总；所有者另行交易影响单列。须早于首个 3 个月冻结点 |
+| 资金决定记分口径 | 2026-12-18 | 已交付 | `3afc001..60e47a2` | 账户收益页与双路径模拟净值同口径对账测试、多条建议按冻结本金加权汇总、拆单/部分成交匹配、有效期内待执行腿拆分及严格执行口径差归因已上线 |
 | 架构收敛 S1–S5 | 2026-12-01 | 已交付 | `daeed2a..e2c9f2f` | 记分独立容错与快照复核、内部权限拍平、快慢双槽 worker、Web/MCP 单镜像合一、显式 `db migrate`、`local:deploy` 激活及凭证锁外 `precheck_all`（18.0 MiB 写锁耗时中位数 15.88 ms → 0.28 ms），现行规则见[系统架构](../ARCHITECTURE.md#进程双入口与调度边界) |
 
 ## 当前部署
 
 `web`、`worker` 与 `worker-fast` 使用同一镜像与私有 `.env`；`PI_RUNTIME` 留空跟随宿主 `current-version`（当前 `1.7.0`，保留 `releases/1.7.0` 供回退）。宿主 Nginx 的 `/mcp` 指向 `a-share-research-web:8620`，`127.0.0.1:8621` 保留给本机客户端。
 
-生产数据库为 **v29**（11-29 由 `02530fe` 发布 `capital_simulations`；前驱 v27/v28 由 `9d3a3b7`、v26 由 `51b1c61` 发布）。判断契约 **18** 于 12-02 随 `c0dbabf` 发布（`295d06a` 引入；前驱契约 17 于 11-29 随 `b1f3573` 发布），各契约口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录 `release-state.json`。模型只经 `agent-runner/` 调用，默认配置在[模型配置档](../a_share_research/model_profile.json)，线上经 `DATA_DIR/models.json` 热覆写角色模型；各次研究使用的模型与记分分组以 `runs.identity` 为准。机械初筛与模拟入场不调用模型，`screen-v1.5` 冻结后对缺有效盲卡的可交易候选排入单股盲研。
+生产数据库为 **v29**（11-29 由 `02530fe` 发布 `capital_simulations`；前驱 v27/v28 由 `9d3a3b7`、v26 由 `51b1c61` 发布）。判断契约 **19** 于 12-03 随 `6ad3373` 发布（`7a3887c` / `dfdac5e` 引入；前驱契约 18 于 12-02 随 `c0dbabf` 发布），各契约口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录 `release-state.json`。模型只经 `agent-runner/` 调用，默认配置在[模型配置档](../a_share_research/model_profile.json)，线上经 `DATA_DIR/models.json` 热覆写角色模型；各次研究使用的模型与记分分组以 `runs.identity` 为准。机械初筛与模拟入场不调用模型，`screen-v1.5` 冻结后对缺有效盲卡的可交易候选排入单股盲研。
 
 生效政策以只读查询 [`policy_current`](../a_share_research/tools/README.md#政策登记与切换) 为准（`ashare --config <client.json> call policy_current`，配置见[客户端手册](../ops/README.md#cli-与退出码)），核对历史发布状态看该次 `release-state.json`。
 
-同一拓扑回退按[回退手册](../README.md#回退)重发目标提交镜像。发布工具保留当前与两级回退镜像及最近三份 v29 发布前备份（`DATA_DIR/backup-pre-*.db`）；同为 v29 的版本回退无需恢复备份，已写出的契约 18 报告保持原版本、可读可记分。跨 v29 问题只做前向修复；库中已有 `holdings_context=1` 知仓记录，任何版本均须保留知仓门禁。需关闭 Web 账户写入时撤销 `web-owner-proxy` grant #13。`.env` 遗留 `MODEL_*` 键新代码不读，可删。
+同一拓扑回退按[回退手册](../README.md#回退)重发目标提交镜像。发布工具保留当前与两级回退镜像及最近三份 v29 发布前备份（`DATA_DIR/backup-pre-*.db`）；同为 v29 的版本回退无需恢复备份，已写出的契约 19 与历史报告保持原版本、可读可记分。跨 v29 问题只做前向修复；库中已有 `holdings_context=1` 知仓记录，任何版本均须保留知仓门禁。需关闭 Web 账户写入时撤销 `web-owner-proxy` grant #13。`.env` 遗留 `MODEL_*` 键新代码不读，可删。
 
 ## 待真实事件的验收
 
