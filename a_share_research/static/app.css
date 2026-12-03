@@ -1155,12 +1155,11 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
 
 /* ---------- Stance, Item Actions & Compare ---------- */
 .stance { margin: 14px 0 16px; }
-.stance-snapshot { margin: 10px 0 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); }
+.stance-snapshot { margin: 10px 0 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .stance-snapshot dd { white-space: normal; overflow-wrap: anywhere; }
+.stance-snapshot div { padding: 10px 8px; }
 .stance-snapshot dd:not(.num) small { display: block; margin-left: 0; font-size: var(--text-compact); }
 .stance-trigger { margin: 6px 0; color: var(--ink); }
-.compare-shortcut { white-space: nowrap; margin-left: 8px; color: var(--accent); text-underline-offset: 3px; }
-.compare-shortcut:hover { color: var(--accent-strong); }
 .item-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 16px; margin-top: 6px; }
 .item-actions > details { margin-top: 0; min-width: 0; }
 .item-actions > details[open] { grid-column: 1 / -1; }
