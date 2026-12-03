@@ -245,3 +245,65 @@ def test_report_header_compares_with_the_parent_and_links_it_only_when_finished(
     line = re.search(r'<p class="small prior-line">.*?</p>', page, re.S).group(0)
     assert '尚未就绪 → 本次' in line and '/reports/' not in line
 
+
+def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(tmp_path):
+    from copy import deepcopy
+    from a_share_research import valuation
+    from a_share_research.research import _corrected_agenda, _prior_source_urls
+    from support.valuation import assumptions, material as val_material
+
+    conn = db.migrate_database(tmp_path / "anchor.db")
+    load(conn)
+    # Pre-v2 reports in continuation-records.json lack valuation_calc.v2, so valuation_anchor is omitted.
+    assert "valuation_anchor" not in (_prior_report(conn, "603606.SH", 999) or {})
+
+    mat = val_material()
+    val = assumptions()
+    calc = valuation.compute(val, mat.table, mat.market_date)
+    priced_body = deepcopy(BODY[39]) | {
+        "valuation": val,
+        "valuation_calc": calc,
+        "sources": {
+            "D1": {"document": {"url": "https://example.com/b.pdf"}, "pages": [1]},
+            "D2": {"document": {"url": "https://example.com/a.pdf"}, "pages": [2]},
+        },
+    }
+    conn.execute("INSERT INTO runs(id, kind, code, status, created_at, request) VALUES (?,?,?,?,?,?)",
+                 (900, "research", "603606.SH", "done", "2026-12-01 10:00:00+08:00", "{}"))
+    conn.execute("INSERT INTO reports(id, run_id, code, name, period, passed, body, created_at)"
+                 " VALUES (?,?,?,?,?,?,?,?)",
+                 (900, 900, "603606.SH", "东方电缆", "2026-09-30", 1,
+                  json.dumps(priced_body, ensure_ascii=False), "2026-12-01 10:05:00+08:00"))
+    # A holdings-aware report must never leak its valuation_anchor into blind prior_report.
+    holdings_body = deepcopy(priced_body) | {
+        "valuation_calc": deepcopy(calc) | {"v2": deepcopy(calc["v2"]) | {"support_below": 99.99}},
+    }
+    conn.execute("INSERT INTO runs(id, kind, code, status, created_at, request) VALUES (?,?,?,?,?,?)",
+                 (901, "research", "603606.SH", "done", "2026-12-02 10:00:00+08:00",
+                  json.dumps({"holdings_context": True})))
+    conn.execute("INSERT INTO reports(id, run_id, code, name, period, passed, body, created_at)"
+                 " VALUES (?,?,?,?,?,?,?,?)",
+                 (901, 901, "603606.SH", "东方电缆", "2026-09-30", 1,
+                  json.dumps(holdings_body, ensure_ascii=False), "2026-12-02 10:05:00+08:00"))
+    conn.commit()
+
+    blind_prior = _prior_report(conn, "603606.SH", 999, holdings=False)
+    assert blind_prior["report_id"] == 900
+    assert blind_prior["valuation_anchor"] == {
+        "basis": val["basis"],
+        "years": val["years"],
+        "payout_pct": val["payout_pct"],
+        "scenarios": val["scenarios"],
+        "hurdle_price": round(float(calc["v2"]["support_below"]), 4),
+        "researched": "2026-12-01",
+    }
+    assert _prior_source_urls(conn, 900) == ["https://example.com/a.pdf", "https://example.com/b.pdf"]
+    aware_prior = _prior_report(conn, "603606.SH", 999, holdings=True)
+    assert aware_prior["report_id"] == 901 and aware_prior["valuation_anchor"]["hurdle_price"] == 99.99
+
+    # _corrected_agenda strips valuation_anchor so correction context stays focused on ref text.
+    corrected = _corrected_agenda(conn, {"prior": {"report_id": 900}})
+    assert corrected is not None and "valuation_anchor" not in corrected
+    conn.close()
+
+

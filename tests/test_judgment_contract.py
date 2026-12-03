@@ -96,3 +96,11 @@ def test_contract_filter_runs_before_first_report_dedup(tmp_path):
     assert [r['id'] for r in agenda.sample(validation.load_agenda(path))['picked']] == [700]
     assert [r['id'] for r in agenda.sample(validation.load_agenda(path, 1))['picked']] == [701]
     assert [r['id'] for r in zones.load_reports(path, 1)] == [701]
+
+
+def test_current_contract_version_records_changes():
+    from a_share_research.contract import CHANGES, JUDGMENT_CONTRACT
+
+    assert JUDGMENT_CONTRACT == 19
+    assert CHANGES[0][0] == 19
+    assert "evaluate_legs" in CHANGES[0][2] and "valuation_anchor" in CHANGES[0][2]

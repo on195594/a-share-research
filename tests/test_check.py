@@ -274,3 +274,195 @@ def test_note_number_above_an_amount_is_not_part_of_it():
     bad = report(financial=[{'text': f"金额{float(sample['value']):,.2f}元。", 'cites': [cite]}])
     assert [p['where'] for p in check(bad, material())] == ['financial[0]']
 
+
+def _anchored_case(*, same_period_no_events=True, pure_continuation=True, prior_urls=()):
+    from copy import deepcopy
+    from a_share_research import forecasts, valuation
+    from support.valuation import assumptions, material as val_material
+
+    mat = val_material()
+    base_val = assumptions()
+    calc = valuation.compute(base_val, mat.table, mat.market_date)
+    prior_period = max([mat.doc.period] + [p for r in mat.table if r["id"].startswith("T.") for p in r["values"]])
+    anchor = {
+        "basis": base_val["basis"],
+        "years": base_val["years"],
+        "payout_pct": base_val["payout_pct"],
+        "scenarios": deepcopy(base_val["scenarios"]),
+        "hurdle_price": round(float(calc["v2"]["support_below"]), 4),
+        "researched": "2026-11-28",
+        "same_period_no_events": same_period_no_events,
+        "pure_continuation": pure_continuation,
+    }
+    mat.extra = {
+        "prior": {
+            "report_id": 37,
+            "researched": "2026-11-28",
+            "period": prior_period,
+            "announcement_searches": [],
+            "market_date": mat.market_date,
+            "risks": [],
+            "checkpoints": [],
+            "valuation_anchor": anchor,
+        },
+        "prior_source_urls": list(prior_urls),
+    }
+    base = forecasts.base_period(mat.table)
+    next_p = forecasts.next_period(base)
+    profit_val = next(iter(next(r for r in mat.table if r["id"] == "T.net_profit")["values"].values()))
+    draft = {
+        "verdict": "需要谨慎",
+        "summary": f"需要谨慎：归母净利润{profit_val}亿元。",
+        "risks": [{"text": "盈利承压。", "cites": [{"ref": "T.net_profit"}]}],
+        "business": [{"text": "业务保持稳定。", "cites": [{"ref": "T.revenue"}]}],
+        "financial": [{"text": f"归母净利润{profit_val}亿元。", "cites": [{"ref": "T.net_profit"}]}],
+        "checkpoints": [{
+            "text": f"下期归母净利润若低于{profit_val}亿元需关注。",
+            "cites": [{"ref": "T.net_profit"}],
+            "forecast": {"metric": "T.net_profit", "period": next_p, "low": 1, "high": 50, "confidence": 60},
+        }],
+        "prior_status": [],
+        "valuation": deepcopy(base_val),
+        "stance": {"action": "回避", "text": "维持观察。", "cites": [{"ref": "T.net_profit"}]},
+    }
+    return mat, draft
+
+
+def test_prior_valuation_anchor_allows_within_tolerance_and_blocks_each_drift():
+    from copy import deepcopy
+    from decimal import Decimal
+
+    mat, draft = _anchored_case()
+    assert check(draft, mat) == []
+
+    # Exact +8% neutral Y3 profit and -8% exit_pe (within +/-8%), with hurdle within +/-5%: allowed.
+    tol = deepcopy(draft)
+    tol["valuation"]["scenarios"]["中性"]["profit"][2] = float(
+        Decimal(str(tol["valuation"]["scenarios"]["中性"]["profit"][2])) * Decimal("1.08")
+    )
+    tol["valuation"]["scenarios"]["中性"]["exit_pe"] = float(
+        Decimal(str(tol["valuation"]["scenarios"]["中性"]["exit_pe"])) * Decimal("0.92")
+    )
+    assert check(tol, mat) == []
+
+    # 1) basis switched
+    bad_basis = deepcopy(draft)
+    bad_basis["valuation"]["basis"] = "core_profit"
+    probs = check(bad_basis, mat)
+    assert [p["where"] for p in probs] == ["valuation.rationale"] and "basis" in probs[0]["problem"]
+
+    # 2) neutral Y3 profit drift > 8% (keep 保守 <= 中性 <= 乐观)
+    bad_profit = deepcopy(draft)
+    new_y3 = round(bad_profit["valuation"]["scenarios"]["中性"]["profit"][2] * 0.90, 4)
+    bad_profit["valuation"]["scenarios"]["中性"]["profit"][2] = new_y3
+    bad_profit["valuation"]["scenarios"]["保守"]["profit"][2] = round(new_y3 * 0.90, 4)
+    probs = check(bad_profit, mat)
+    assert [p["where"] for p in probs] == ["valuation.rationale"] and "中性情景 Y3 利润" in probs[0]["problem"]
+
+    # 3) neutral exit_pe drift > 8%
+    bad_pe = deepcopy(draft)
+    bad_pe["valuation"]["scenarios"]["中性"]["exit_pe"] = round(
+        bad_pe["valuation"]["scenarios"]["中性"]["exit_pe"] * 0.90, 4
+    )
+    probs = check(bad_pe, mat)
+    assert [p["where"] for p in probs] == ["valuation.rationale"] and "exit_pe" in probs[0]["problem"]
+
+    # 4) hurdle_price drift > 5% while neutral Y3 profit and exit_pe are unchanged
+    bad_hurdle = deepcopy(draft)
+    bad_hurdle["valuation"]["scenarios"]["保守"]["profit"][2] = 10.0
+    bad_hurdle["valuation"]["scenarios"]["保守"]["exit_pe"] = 8.0
+    bad_hurdle["valuation"]["scenarios"]["保守"]["probability"] = 80
+    bad_hurdle["valuation"]["scenarios"]["中性"]["probability"] = 15
+    bad_hurdle["valuation"]["scenarios"]["乐观"]["probability"] = 5
+    probs = check(bad_hurdle, mat)
+    assert [p["where"] for p in probs] == ["valuation.rationale"] and "期望回报门槛价" in probs[0]["problem"]
+
+
+def test_prior_valuation_drift_accepts_post_prior_or_custom_unread_evidence_and_legacy_snapshots():
+    from copy import deepcopy
+    from a_share_research.research_tools import calculate
+
+    mat, draft = _anchored_case()
+    # Drifted valuation (neutral exit_pe -20%) fails without post-prior evidence.
+    draft["valuation"]["scenarios"]["中性"]["exit_pe"] = round(
+        draft["valuation"]["scenarios"]["中性"]["exit_pe"] * 0.80, 4
+    )
+    assert [p["where"] for p in check(draft, mat)] == ["valuation.rationale"]
+
+    # Post-prior disclosure quote (announced > researched) qualifies.
+    with_new_doc = deepcopy(mat)
+    with_new_doc.extra["sources"] = {
+        "D1": {
+            "document": {
+                "code": mat.code, "name": mat.name, "title": "业绩预告",
+                "period": "2026-12-31", "announced": "2026-12-01",
+                "url": "https://example.com/post-prior.pdf",
+            },
+            "pages": {1: "预计2026年全年归母净利润同比增长20%以上。"},
+        }
+    }
+    cited_doc = deepcopy(draft)
+    cited_doc["valuation"]["rationale"].append({
+        "text": "最新公告显示盈利增速下移，相应下调退出倍数。",
+        "cites": [{"source": "D1", "page": 1, "quote": "预计2026年全年归母净利润同比增长20%以上。"}],
+    })
+    assert check(cited_doc, with_new_doc) == []
+
+    # Same-day or earlier disclosure (announced == researched) does NOT qualify under pure_continuation=True.
+    same_day = deepcopy(with_new_doc)
+    same_day.extra["sources"]["D1"]["document"]["announced"] = "2026-11-28"
+    assert [p["where"] for p in check(cited_doc, same_day)] == ["valuation.rationale"]
+
+    # X.forecast.* row (both direct and via C.n calculation BFS) qualifies.
+    with_forecast = deepcopy(mat)
+    with_forecast.table.append({
+        "id": "X.forecast.603606.2026-12-31.2026-12-01.net_profit_min",
+        "label": "业绩预告·归母净利润下限",
+        "unit": "亿元",
+        "values": {"2026-12-31": "15.0000"},
+        "exact_values": {"2026-12-31": "15.0"},
+    })
+    calc = calculate(with_forecast.table, "预告增量", "difference",
+                     {"ref": "X.forecast.603606.2026-12-31.2026-12-01.net_profit_min", "period": "2026-12-31"},
+                     {"ref": "T.net_profit", "period": "2025-12-31"})
+    with_forecast.table.append(calc)
+    cited_calc = deepcopy(draft)
+    cited_calc["valuation"]["rationale"].append({
+        "text": "业绩预告测算显示盈利变化。",
+        "cites": [{"ref": calc["id"], "period": "2026-12-31"}],
+    })
+    assert check(cited_calc, with_forecast) == []
+
+    # T.* row with cited period > prior["period"] qualifies.
+    cited_newer_t = deepcopy(draft)
+    with_newer_t = deepcopy(mat)
+    with_newer_t.extra["prior"]["period"] = "2025-12-31"
+    cited_newer_t["valuation"]["rationale"][0]["cites"] = [{"ref": "T.net_profit", "period": "2026-06-30"}]
+    assert check(cited_newer_t, with_newer_t) == []
+
+    # Custom-question run (pure_continuation=False): unread URL qualifies, previously-read URL does not.
+    custom_mat, _ = _anchored_case(pure_continuation=False, prior_urls=["https://example.com/old.pdf"])
+    custom_mat.extra["sources"] = deepcopy(same_day.extra["sources"])
+    assert check(cited_doc, custom_mat) == []
+    custom_mat.extra["prior_source_urls"] = ["https://example.com/post-prior.pdf"]
+    assert [p["where"] for p in check(cited_doc, custom_mat)] == ["valuation.rationale"]
+
+    # When same_period_no_events is False, years differ, valuation is not_priced, or anchor is absent (legacy): no gate.
+    non_gate = deepcopy(mat)
+    non_gate.extra["prior"]["valuation_anchor"]["same_period_no_events"] = False
+    assert check(draft, non_gate) == []
+
+    diff_years = deepcopy(mat)
+    diff_years.extra["prior"]["valuation_anchor"]["years"] = [2025, 2026, 2027]
+    assert check(draft, diff_years) == []
+
+    not_priced = deepcopy(draft)
+    not_priced["valuation"] = {"not_priced": {"text": "盈利波动过大，暂不定价。", "cites": [{"ref": "T.net_profit"}]},
+                               "next_evidence": "待年报确认"}
+    assert check(not_priced, mat) == []
+
+    legacy = deepcopy(mat)
+    del legacy.extra["prior"]["valuation_anchor"]
+    assert check(draft, legacy) == []
+
+

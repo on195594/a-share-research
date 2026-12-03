@@ -68,7 +68,9 @@ def _corrected_agenda(conn, body: dict) -> dict | None:
                        ((body.get("prior") or {}).get("report_id"),)).fetchone()
     if row is None:
         return None
-    return {"note": "prior_status 的 ref 指这里的旧条目（上一份报告），不是 claims_to_recheck 里的 risks 或 checkpoints", **_agenda(row)}
+    item = _agenda(row)
+    item.pop("valuation_anchor", None)
+    return {"note": "prior_status 的 ref 指这里的旧条目（上一份报告），不是 claims_to_recheck 里的 risks 或 checkpoints", **item}
 
 
 def _baseline_window(row, body: dict) -> dict:
@@ -78,12 +80,55 @@ def _baseline_window(row, body: dict) -> dict:
     ]}
 
 
+def _valuation_anchor(body: dict, researched: str) -> dict | None:
+    """Priced valuation summary from a prior report for same-period continuation drift checks."""
+    value = body.get("valuation")
+    support_below = ((body.get("valuation_calc") or {}).get("v2") or {}).get("support_below")
+    if (not isinstance(value, dict) or "not_priced" in value
+            or not isinstance(support_below, (int, float)) or isinstance(support_below, bool) or support_below <= 0):
+        return None
+    scenarios = value.get("scenarios")
+    if not isinstance(scenarios, dict) or any(k not in value for k in ("basis", "years", "payout_pct")):
+        return None
+    anchored = {}
+    for name in valuation.SCENARIOS:
+        scenario = scenarios.get(name)
+        if not isinstance(scenario, dict) or any(k not in scenario for k in ("profit", "exit_pe", "probability")):
+            return None
+        anchored[name] = {k: scenario[k] for k in ("profit", "exit_pe", "probability")}
+    return {
+        "basis": value["basis"],
+        "years": value["years"],
+        "payout_pct": value["payout_pct"],
+        "scenarios": anchored,
+        "hurdle_price": round(float(support_below), 4),
+        "researched": researched,
+    }
+
+
 def _agenda(row) -> dict:
     body = report_body.load(row["body"])
-    return {"report_id": row["id"], "researched": row["created_at"][:10], **_baseline_window(row, body),
-            "market_date": body.get("market_date"),
-            "risks": [item["text"] for item in body.get("risks", [])],
-            "checkpoints": [item["text"] for item in body.get("checkpoints", [])]}
+    researched = row["created_at"][:10]
+    out = {"report_id": row["id"], "researched": researched, **_baseline_window(row, body),
+           "market_date": body.get("market_date"),
+           "risks": [item["text"] for item in body.get("risks", [])],
+           "checkpoints": [item["text"] for item in body.get("checkpoints", [])]}
+    if anchor := _valuation_anchor(body, researched):
+        out["valuation_anchor"] = anchor
+    return out
+
+
+def _prior_source_urls(conn, report_id: int) -> list[str]:
+    """Sorted URLs of supplementary sources in the prior report, kept outside model prompts."""
+    row = conn.execute("SELECT body FROM reports WHERE id = ?", (report_id,)).fetchone()
+    if row is None:
+        return []
+    body = report_body.load(row["body"])
+    return sorted({
+        url for item in (body.get("sources") or {}).values()
+        if isinstance(item, dict) and isinstance(item.get("document"), dict)
+        and isinstance((url := item["document"].get("url")), str) and url
+    })
 
 
 def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False) -> dict | None:
@@ -313,6 +358,7 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
             if not (request.get("parent_report_id") or request.get("feedback")):
                 if prior := _prior_report(conn, material.code, run_id, holdings=holdings):
                     material.extra["prior"] = prior
+                    material.extra["prior_source_urls"] = _prior_source_urls(conn, prior["report_id"])
                     if not material.extra["question"]:
                         material.extra["question"] = prior_question(prior)
                 with runner_process.time_left(deadline):
@@ -321,6 +367,11 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                     material.extra["events"] = events
                     if not material.extra["question"]:
                         material.extra["question"] = EVENT_QUESTION
+                if (prior := material.extra.get("prior")) and (anchor := prior.get("valuation_anchor")):
+                    current_period = max([material.doc.period]
+                                         + [p for r in material.table if r["id"].startswith("T.") for p in r["values"]])
+                    anchor["same_period_no_events"] = current_period == prior["period"] and not events
+                    anchor["pure_continuation"] = material.extra.get("question") == prior_question(prior)
             material.extra["method_catalog"] = run_method_catalog(
                 conn, before=started_at,
                 cards_dir=os.environ.get("METHOD_CARDS_DIR"))

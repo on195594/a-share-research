@@ -109,15 +109,22 @@ def test_material_block_boundaries():
     assert empty.endswith("\n\n# 程序计算依据\n[]")
 
     mat.table = BODY[37]["table"]
-    mat.extra.update(question=BODY[39]["question"], prior=BODY[39]["prior"])
+    mat.extra.update(question=BODY[39]["question"], prior=BODY[39]["prior"],
+                     prior_source_urls=["https://example.com/secret-prior-url.pdf"])
     block = mat.prompt_block()
     missing = next(r for r in mat.table if not r["values"])
     assert f"[{missing['id']}] {missing['label']}（{missing['unit']}）：缺失\n" in block
+    assert "secret-prior-url.pdf" not in block
     head, calculations = block.split("\n\n# 程序计算依据\n")
     pending = json.loads(head.split("\n\n# 本次问题与待核查上下文（不是事实来源）\n")[1])
     assert pending == {"question": BODY[39]["question"], "context": None, "methods_used": None, "gaps": None,
                        "prior": BODY[39]["prior"]}
     assert json.loads(calculations) == [r for r in mat.table if r["id"].startswith("C.")] != []
+
+    mat.extra["prior"] = BODY[39]["prior"]
+    schema = output_schema(mat)
+    assert "valuation_anchor" in schema and "same_period_no_events" in schema
+    assert "样本" not in schema
 
 
 def test_review_prompt_shows_recorded_announcement_searches_only():
