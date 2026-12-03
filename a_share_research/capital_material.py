@@ -6,7 +6,7 @@ from decimal import Decimal, localcontext
 import json
 import sqlite3
 
-from a_share_research import capital_recommendations, capital_snapshot, db, scans, stock_codes
+from a_share_research import capital_recommendations, capital_snapshot, db, scans, stock_codes, valuation
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards, trading_costs
 from a_share_research.policy.v0 import (
@@ -367,9 +367,8 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
     extras = sorted(
         ((code, info) for code, info in ranked if info[3] and code not in selected_targets),
         key=lambda item: (
-            ((card := (c := by_code.get(item[0]) or {}).get('card') or {}).get('card_status') == '有效'),
-            '测算支持区' in (c.get('reason') or '') or '等待价' in (c.get('reason') or '')
-            or (card.get('expected_return') or 0) >= 0.10
+            ((card := (by_code.get(item[0]) or {}).get('card') or {}).get('card_status') == '有效'),
+            (card.get('expected_return') or 0) >= float(valuation.HURDLE_RATE)
             or (card.get('hurdle_price') is not None and float(item[1][0]) <= card['hurdle_price'])
             or (card.get('stance_action') == '等价格' and card.get('stance_price') is not None
                 and float(item[1][0]) <= card['stance_price']

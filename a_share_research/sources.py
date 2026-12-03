@@ -26,6 +26,8 @@ KINDS = {"年度报告": "12-31", "半年度报告": "06-30", "一季度报告":
 ANNOUNCEMENT_PAGE_SIZE = 30
 # 150 rows hold the busiest 180-day catalog seen (300750: 107); 300 would cost ~71k prompt chars per search.
 ANNOUNCEMENT_MAX_PAGES = 5
+PERIODIC_CATEGORY = "category_ndbg_szsh;category_bndbg_szsh;category_sjdbg_szsh;category_yjdbg_szsh;"
+PERIODIC_SKIP_WORDS = ("摘要", "英文", "English", "取消", "更正公告")
 PDF_PATH = re.compile(r"finalpage/\d{4}-\d{2}-\d{2}/\d+\.PDF", re.IGNORECASE)
 TITLE_RE = re.compile(r"([0-9]{4})\s*年?\s*(半年度报告|年度报告|第?[一三]季度报告)")
 
@@ -121,14 +123,11 @@ def _query_announcements(code: str, days: int, query: str, category: str, max_pa
 
 def reports(code: str, days: int = 550) -> list[Document]:
     """Periodic reports announced in the last `days`, newest period first, one version per period."""
-    rows, _ = _query_announcements(code, days, "",
-        "category_ndbg_szsh;category_bndbg_szsh;category_sjdbg_szsh;category_yjdbg_szsh;", 5)
+    rows, _ = _query_announcements(code, days, "", PERIODIC_CATEGORY, 5)
     by_period: dict[str, list[Document]] = {}
     for raw in rows:
         doc = announcement_document(raw, code)
-        if doc is None or not doc.period or any(
-            w in doc.title for w in ("摘要", "英文", "English", "取消", "更正公告")
-        ):
+        if doc is None or not doc.period or any(w in doc.title for w in PERIODIC_SKIP_WORDS):
             continue
         by_period.setdefault(doc.period, []).append(doc)
     # A later or explicitly revised version supersedes the original.

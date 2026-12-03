@@ -9,7 +9,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from a_share_research import db, event_discovery, market, service
+from a_share_research import consensus_backfill, db, event_discovery, market, service, sources, worker
 from a_share_research.policy import registry
 from support.policy import scoped_parameters
 from support.valuation import BODY, RECORD
@@ -90,36 +90,50 @@ def test_exclusions_cover_blind_period_not_holdings_or_older_period(conn):
 
 def test_evaluate_forecast_rows_with_real_fixture_and_signal_a_filters():
     disclosures = json.loads((DATA / "disclosure-checks.json").read_text())["tushare"]
-    # Real forecast rows: 603960 (-51%.. -39% pre-decrease -> rejected), 300024 (loss -> rejected).
-    # 688256 is STAR (excluded from pool), plus synthetic positive turnaround/inflection variants in U.
+    # Real forecast rows:
+    # - 688256.SH (ann_date 20260131): real captured turnaround profit (18.5-21.5亿 vs -4.52亿) -> passes.
+    # - 603960.SH (-51%..-39% pre-decrease) and 300024.SZ (continued loss) -> rejected.
+    # Synthetic negative variants check: out-of-pool exclusion, deceleration, high PE, proportional scaling, fresh MV.
     pool = {
+        "688256": {"code": "688256.SH", "name": "寒武纪", "status": "ok", "total_mv_yi": 300.0, "growth": 0.20, "profit_dedt": [1e8, 1e8, 1e8, -4.5e8]},
         "603960": {"code": "603960.SH", "name": "克来机电", "status": "ok", "total_mv_yi": 50.0, "growth": 0.10, "profit_dedt": [4e7, 5e7, 5e7, 5.5e7]},
         "300024": {"code": "300024.SZ", "name": "机器人", "status": "ok", "total_mv_yi": 200.0, "growth": 0.05, "profit_dedt": [1e8, 1e8, 1e8, 1e8]},
-        "002468": {"code": "002468.SZ", "name": "申通快递", "status": "ok", "total_mv_yi": 180.0, "growth": 0.15, "profit_dedt": [5e8, 6e8, 7e8, 8e8]},
         "000002": {"code": "000002.SZ", "name": "减速样本", "status": "ok", "total_mv_yi": 100.0, "growth": 0.45, "profit_dedt": [5e8, 6e8, 7e8, 8e8]},
         "000003": {"code": "000003.SZ", "name": "高估值样本", "status": "ok", "total_mv_yi": 500.0, "growth": 0.05, "profit_dedt": [1e8, 1e8, 1e8, 1e8]},
+        "002468": {"code": "002468.SZ", "name": "半年度比例缩放", "status": "ok", "total_mv_yi": 90.0, "growth": 0.10, "profit_dedt": [3e8, 3.5e8, 3.8e8, 4e8]},
     }
     rows = [
-        *disclosures["forecast"]["603960.SH"],  # ann_date 20260123, negative YoY
-        *disclosures["forecast"]["688256.SH"],  # STAR not in pool
+        *disclosures["forecast"]["688256.SH"],  # ann_date 20260131, +300% capped turnaround -> passes
+        *disclosures["forecast"]["603960.SH"],  # ann_date 20260123, negative YoY -> rejected
+        *disclosures["forecast"]["300024.SZ"],  # ann_date 20260130, loss -> rejected
         {
-            "ts_code": "002468.SZ", "ann_date": "20260123", "end_date": "20251231", "type": "预增",
-            "net_profit_min": 120000.0, "net_profit_max": 140000.0, "last_parent_net": 80000.0, "update_flag": "0",
-        },  # +62.5% YoY, +47.5pp acc, dynamic PE ~13.8 -> passes
+            "ts_code": "000099.SZ", "ann_date": "20260123", "end_date": "20251231", "type": "预增",
+            "net_profit_min": 120000.0, "net_profit_max": 140000.0, "last_parent_net": 50000.0, "update_flag": "0",
+        },  # negative test variant: not in pool -> rejected
         {
             "ts_code": "000002.SZ", "ann_date": "20260123", "end_date": "20251231", "type": "略增",
             "net_profit_min": 108000.0, "net_profit_max": 112000.0, "last_parent_net": 80000.0, "update_flag": "0",
-        },  # +37.5% YoY vs 45% baseline -> negative acceleration -> rejected
+        },  # negative test variant: +37.5% YoY vs 45% baseline -> deceleration -> rejected
         {
             "ts_code": "000003.SZ", "ann_date": "20260123", "end_date": "20251231", "type": "预增",
             "net_profit_min": 20000.0, "net_profit_max": 22000.0, "last_parent_net": 10000.0, "update_flag": "0",
-        },  # +110% YoY, but 500 / 2.1 = 238x PE > 60 -> rejected
+        },  # negative test variant: 238x dynamic PE > 60 -> rejected
+        {
+            "ts_code": "002468.SZ", "ann_date": "20260131", "end_date": "20260630", "type": "预增",
+            "net_profit_min": 29000.0, "net_profit_max": 31000.0, "last_parent_net": 20000.0, "update_flag": "0",
+        },  # H1 +50% YoY on 4e8 prior FY -> proportional implied FY = 4 * 1.5 = 6.0亿
     ]
-    cands = event_discovery.evaluate_forecast_rows(rows, pool, covered={}, excluded=set(), trade_day="20260123")
-    assert [c["code"] for c in cands] == ["002468"]
-    assert cands[0]["yoy"] == pytest.approx(0.625)
-    assert cands[0]["acceleration"] == pytest.approx(0.475)
-    assert cands[0]["dynamic_pe"] == pytest.approx(13.85, abs=0.05)
+    cands = event_discovery.evaluate_forecast_rows(
+        rows, pool, covered={}, excluded=set(), trade_day=["20260123", "20260130", "20260131"],
+        mv_overrides={"002468": 120.0},
+    )
+    by_code = {c["code"]: c for c in cands}
+    assert set(by_code) == {"688256", "002468"}
+    assert by_code["688256"]["announced"] == "2026-01-31"
+    assert by_code["688256"]["yoy"] == pytest.approx(3.0)
+    assert by_code["688256"]["dynamic_pe"] == pytest.approx(15.0)
+    # 002468 uses fresh mv_overrides=120.0 (not stale 90.0) / proportional implied 6.0 = 20.0x PE.
+    assert by_code["002468"]["dynamic_pe"] == pytest.approx(20.0)
 
 
 def test_evaluate_express_rows_with_real_captured_express():
@@ -212,16 +226,19 @@ def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, mo
                 ])
             return pd.DataFrame()
 
-    monkeypatch.setattr(event_discovery, "fetch_cninfo_periodic", lambda day_iso, **kw: [])
+    monkeypatch.setattr(event_discovery, "fetch_cninfo_periodic", lambda day_iso, **kw: ([], False))
     monkeypatch.setattr(market, "cached_response", lambda api, params: None)
     now = datetime.fromisoformat("2026-12-02T18:00:00+08:00")
     pro = StubPro()
 
-    # Tick 1 queues top 1 (000004).
+    # Tick 1 queues top 1 (000004) with Signal A context inside request.question.
     assert event_discovery.tick(conn, now=now, pro=pro) is True
-    runs = conn.execute("SELECT id, code, request_id, status FROM runs ORDER BY id").fetchall()
+    runs = conn.execute("SELECT id, code, request_id, status, request FROM runs ORDER BY id").fetchall()
     assert len(runs) == 1
     assert runs[0]["request_id"] == service._request_key("event-discovery", "20261202:000004")
+    req_payload = json.loads(runs[0]["request"])
+    assert "事件驱动初筛触发" in req_payload["question"]
+    assert "2026-12-02" in req_payload["question"]
 
     # Immediate tick within cooldown does nothing.
     assert event_discovery.tick(conn, now=now, pro=pro) is False
@@ -244,7 +261,107 @@ def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, mo
     assert not cache_db.exists()
 
 
-def test_tick_handles_upstream_failure_without_raising(conn, monkeypatch):
+def test_tick_propagates_unexpected_error_to_worker_slow_lane(conn, monkeypatch):
     _seed_batch(conn, [{"code": "000001.SZ", "name": "样本", "status": "ok", "total_mv_yi": 100.0, "growth": 0.05}])
-    monkeypatch.setattr(event_discovery, "latest_trade_day", lambda pro, at: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert event_discovery.tick(conn, now=datetime.fromisoformat("2026-12-02T18:00:00+08:00"), pro=object()) is False
+    monkeypatch.setattr(consensus_backfill, "tick", lambda: False)
+    monkeypatch.setattr(event_discovery, "recent_trade_days", lambda pro, at: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        event_discovery.tick(conn, now=datetime.fromisoformat("2026-12-02T18:00:00+08:00"), pro=object())
+    event_discovery.reset_cooldown()
+    monkeypatch.setattr(
+        event_discovery, "tick",
+        lambda connection: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    assert worker.run_once(conn, "slow") is False
+
+
+def test_lookback_dedup_eval_cache_and_conditional_report_rc(conn, monkeypatch):
+    disclosures = json.loads((DATA / "disclosure-checks.json").read_text())["tushare"]
+    screen_fin = json.loads((DATA / "screen-financials.json").read_text())["companies"]["002648.SZ"]
+    _seed_batch(
+        conn,
+        [
+            {"code": "605016.SH", "name": "百龙创园", "status": "ok", "total_mv_yi": 80.0, "growth": 0.15},
+            {"code": "002648.SZ", "name": "卫星化学", "status": "ok", "total_mv_yi": 838.79, "growth": 0.2738},
+        ],
+    )
+    # Blind run created AFTER 605016 announcement must skip 605016 via recent_blind_run_days even without formal report.
+    service.submit(conn, "605016", "manual-blind-after-ann")
+    recent_days = event_discovery.recent_blind_run_days(conn)
+    _, pool_only = event_discovery.load_eligible_pool(conn)
+    assert event_discovery.evaluate_express_rows(
+        disclosures["express"]["605016.SH"], pool_only, covered={}, excluded=set(),
+        trade_day="20260123", recent_blind_days=recent_days,
+    ) == []
+
+    fin_calls = []
+    rc_calls = []
+
+    class LookbackPro:
+        def query(self, api, **params):
+            if api == "trade_cal":
+                return pd.DataFrame({"cal_date": ["20260813", "20260814", "20260817"]})
+            if api == "daily_basic":
+                return pd.DataFrame([{"ts_code": "002648.SZ", "total_mv": 8387900.0}])
+            if api == "fina_indicator":
+                fin_calls.append(params["ts_code"])
+                return pd.DataFrame(screen_fin["indicator"])
+            if api == "income":
+                return pd.DataFrame(screen_fin["income"])
+            return pd.DataFrame()
+
+    # Weekend announcement on Saturday 2026-08-15 caught by Monday 2026-08-17 lookback window.
+    q2_ann = {
+        "secCode": "002648", "secName": "卫星化学", "announcementTitle": "2026年半年度报告",
+        "announcementTime": int(datetime.fromisoformat("2026-08-15T18:00:00+08:00").timestamp() * 1000),
+    }
+    monkeypatch.setattr(market, "cached_response", lambda api, params: None)
+    monkeypatch.setattr(event_discovery, "fetch_cninfo_periodic", lambda day_iso, **kw: ([q2_ann], False))
+    monkeypatch.setattr(sources, "report_rc_window", lambda day_iso, **kw: rc_calls.append(day_iso) or {"rows": []})
+
+    now_mon = datetime.fromisoformat("2026-08-17T18:00:00+08:00")
+    ranked, used = event_discovery.discover(
+        conn, "20260817", lookback_days=["20260813", "20260814", "20260815", "20260816", "20260817"],
+        today_iso="2026-08-17", now=now_mon, pro=LookbackPro(),
+    )
+    assert used == 0
+    # 002648 weekend periodic filing captured; single candidate (no tie) -> report_rc not called.
+    assert [c["code"] for c in ranked] == ["002648"]
+    assert ranked[0]["announced"] == "2026-08-15"
+    assert rc_calls == []
+    assert fin_calls == ["002648.SZ"]
+
+    # Second discover without submitting uses _evaluated_cache (zero additional fina_indicator fetches).
+    ranked2, _ = event_discovery.discover(
+        conn, "20260817", lookback_days=["20260815", "20260816", "20260817"],
+        today_iso="2026-08-17", now=now_mon, pro=LookbackPro(),
+    )
+    assert [c["code"] for c in ranked2] == ["002648"]
+    assert fin_calls == ["002648.SZ"]
+
+    # Queue via tick: uses announcement day request_id (20260815:002648), so next day lookback won't resubmit.
+    assert event_discovery.tick(conn, now=now_mon, pro=LookbackPro()) is True
+    submitted_row = conn.execute("SELECT request_id FROM runs WHERE code='002648'").fetchone()
+    assert submitted_row["request_id"] == service._request_key("event-discovery", "20260815:002648")
+    event_discovery.reset_cooldown()
+    ranked_tue, _ = event_discovery.discover(
+        conn, "20260817", lookback_days=["20260815", "20260816", "20260817"],
+        today_iso="2026-08-18", now=datetime.fromisoformat("2026-08-18T18:00:00+08:00"), pro=LookbackPro(),
+    )
+    assert ranked_tue == []
+
+
+def test_fetch_cninfo_periodic_reports_truncation():
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"announcements": [{"secCode": "002648"}], "hasMore": True}
+
+    class FakeSession:
+        def post(self, url, **kw):
+            return FakeResp()
+
+    rows, truncated = event_discovery.fetch_cninfo_periodic("2026-01-25", end_iso="2026-01-26", session=FakeSession(), max_pages=2)
+    assert len(rows) == 2 and truncated is True
