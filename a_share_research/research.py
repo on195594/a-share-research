@@ -426,8 +426,10 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
             body["events"] = events
         if (unanswered := open_questions(problems, reviewed)) is not None:
             # Shipped with the incomplete parts named; the ledger keeps them unresolved for audit.
-            body["open_questions"] = [{"id": p["id"], "where": p["where"], "problem": p["problem"]} for p in unanswered]
-            body["gaps"] = body["gaps"] + [f"复核认为尚未完成：{p['problem']}" for p in unanswered]
+            body["open_questions"] = [{"id": p["id"], "type": p["type"], "where": p["where"], "problem": p["problem"]}
+                                      for p in unanswered]
+            body["gaps"] = body["gaps"] + [f"{'复核指出遗漏' if p['type'] == 'omission' else '复核认为尚未完成'}：{p['problem']}"
+                                           for p in unanswered]
             problems = []
         if problems:
             body["failure"] = {"stage": "review" if reviewed or any(p.get("type") == "review_format" for p in problems) else "check",

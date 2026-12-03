@@ -116,9 +116,9 @@
     {{ items(content.answer or [], rows, "可核查的回答", documents, "answer", focus, limit=0 if body.prior and not content.prior_status else 4) }}
     {% if body.open_questions %}
     <div class="open-questions">
-      <h3>复核认为尚未答完</h3>
-      <p class="small muted">以下部分尚待补充取证，其余结论已通过复核。</p>
-      <ul>{% for q in body.open_questions %}<li>{{ q.problem }}</li>{% endfor %}</ul>
+      <h3>复核未解决的问题</h3>
+      <p class="small muted">以下遗漏或未答完的部分未能在本次补齐，读结论时一并考虑；其余内容已通过复核。</p>
+      <ul>{% for q in body.open_questions %}<li>{% if q.type == 'omission' %}<strong>遗漏</strong>：{% endif %}{{ q.problem }}</li>{% endfor %}</ul>
     </div>
     {% endif %}
   </section>

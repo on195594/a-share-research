@@ -103,4 +103,4 @@ def test_current_contract_version_records_changes():
 
     assert isinstance(JUDGMENT_CONTRACT, int) and JUDGMENT_CONTRACT >= 19
     assert CHANGES[0][0] == JUDGMENT_CONTRACT
-    assert CHANGES[0][2].strip() and "valuation_anchor" in CHANGES[0][2]
+    assert CHANGES[0][2].strip() and "valuation_anchor" in dict((v, t) for v, _, t in CHANGES)[19]

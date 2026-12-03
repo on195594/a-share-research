@@ -45,8 +45,8 @@
 {% endif %}
 {% if c.boundary %}<p class="card-note"><strong class="flag">边界立场（报告时点）</strong>：报告收盘价接近期望回报门槛，同样材料重跑可能得出相反立场。</p>{% endif %}
 {% if c.open_questions %}
-<p class="card-label risk">复核认为尚未答完</p>
-<ol class="card-list risk">{% for q in c.open_questions %}<li>{{ q.problem }}</li>{% endfor %}</ol>
+<p class="card-label risk">复核未解决的问题</p>
+<ol class="card-list risk">{% for q in c.open_questions %}<li>{% if q.type == 'omission' %}<strong>遗漏</strong>：{% endif %}{{ q.problem }}</li>{% endfor %}</ol>
 {% endif %}
 {% endmacro %}
 

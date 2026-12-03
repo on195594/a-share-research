@@ -143,7 +143,9 @@ def _caution_detail(card: dict) -> str:
         parts.append("当前价格处于边界：现价与期望回报门槛价相差不超过5%")
     if cautions.get("open_questions"):
         parts.append(
-            "已通过复核，但以下问题尚未答完："
+            ("已通过复核，但以下复核问题未解决（含遗漏）："
+             if any(q.get("type") == "omission" for q in cautions["open_questions"])
+             else "已通过复核，但以下问题尚未答完：")
             + "；".join(
                 f"[{q['id']} / {q['where']}] {q['problem']}"
                 for q in cautions["open_questions"]

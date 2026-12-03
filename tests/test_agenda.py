@@ -129,7 +129,8 @@ def test_a_true_gap_ships_named_but_a_disputed_status_blocks():
     gap = [{"id": "I1", "type": "question", "where": "prior_status[1]", "problem": "缺下一期销售费用"}]
     assert open_questions(gap, reviewed=True) == gap
     assert open_questions([{**gap[0], "type": "claim"}], reviewed=True) is None
-    assert open_questions([{**gap[0], "type": "omission"}], reviewed=True) is None
+    omitted = [{**gap[0], "type": "omission"}]  # Contract 20: an omission ships named, it is not a dispute.
+    assert open_questions(omitted, reviewed=True) == omitted
 
 
 def test_a_flagged_status_does_not_erase_verified_facts():

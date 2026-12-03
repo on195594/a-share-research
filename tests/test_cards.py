@@ -115,7 +115,7 @@ def test_both_web_cards_preserve_boundary_and_full_open_questions_before_the_fol
     assert card['verdict'] == report['verdict'] and card['bucket'] == report['verdict']
     html = str(getattr(CARD, macro)(card))
     assert '边界立场（报告时点）' in html and '同样材料重跑可能得出相反立场' in html
-    assert '复核认为尚未答完' in html
+    assert '复核未解决的问题' in html
     for question in original['open_questions']:
         escaped = str(ENV.from_string('{{ text }}').render(text=question['problem']))
         assert escaped in html
@@ -134,7 +134,7 @@ def test_ordinary_and_legacy_web_cards_do_not_invent_cautions(macro, priced):
     assert card['boundary'] is (False if priced else None)
     assert card['open_questions'] == []
     html = str(getattr(CARD, macro)(card))
-    assert '边界立场' not in html and '复核认为尚未答完' not in html
+    assert '边界立场' not in html and '复核未解决的问题' not in html
 
 
 @pytest.mark.parametrize('macro', ['summary_card', 'full_card'])
@@ -144,7 +144,7 @@ def test_failed_web_card_does_not_present_cautions_as_a_passed_judgment(macro):
     assert card['boundary'] is None and card['open_questions'] == [] and card['verdict'] is None
     html = str(getattr(CARD, macro)(card))
     assert '最新一次研究复核未通过' in html
-    assert '边界立场' not in html and '复核认为尚未答完' not in html
+    assert '边界立场' not in html and '复核未解决的问题' not in html
     assert all(q['problem'] not in html for q in report['body']['open_questions'])
 
 

@@ -75,6 +75,7 @@ class StopReason(TypedDict):
 
 class OpenQuestion(TypedDict):
     id: str
+    type: NotRequired[str]  # `omission` or `question`; reports before contract 20 shipped questions only.
     where: str
     problem: str
 

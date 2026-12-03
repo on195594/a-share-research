@@ -23,7 +23,6 @@ def test_nothing_ships_without_a_completed_review_of_the_final_draft():
 
 @pytest.mark.parametrize("change", [
     {"type": "claim"},           # the written content is wrong, not merely incomplete
-    {"type": "omission"},        # a material risk is missing
     {"where": "risks[0]"},       # doubt about a published claim
     {"where": "stance"},         # the stance itself is disputed
     {"where": "summary"},
@@ -33,6 +32,16 @@ def test_nothing_ships_without_a_completed_review_of_the_final_draft():
 def test_any_other_unresolved_issue_still_blocks(change):
     problems = deepcopy(CAPTURED["108"]["problems"])
     problems[0] |= change
+    assert open_questions(problems, reviewed=True) is None
+
+
+@pytest.mark.parametrize("where", ["risks[0]", "missing", "stance", "valuation"])
+def test_unresolved_omissions_ship_wherever_they_point(where):
+    problems = deepcopy(CAPTURED["108"]["problems"])
+    problems[0] |= {"type": "omission", "where": where}
+    assert open_questions(problems, reviewed=True) == problems
+    assert open_questions(problems, reviewed=False) is None
+    problems[0]["id"] = None
     assert open_questions(problems, reviewed=True) is None
 
 
@@ -73,6 +82,7 @@ def test_open_questions_publish_the_report_with_named_gaps(tmp_path, monkeypatch
     assert (status, passed) == ("done", 1) and "failure" not in body and "problems" not in body
     assert [q["id"] for q in body["open_questions"]] == [p["id"] for p in problems]
     assert body["gaps"][-len(problems):] == [f"复核认为尚未完成：{p['problem']}" for p in problems]
+    assert [q["type"] for q in body["open_questions"]] == ["question"] * len(problems)
     from a_share_research import db, service
     conn = db.migrate_database(tmp_path / "isolated.db")
     conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}',?,?)",
@@ -93,3 +103,12 @@ def test_a_disputed_claim_still_fails_the_report(tmp_path, monkeypatch):
     status, passed, body = _execute(tmp_path, monkeypatch, problems)
     assert (status, passed) == ("failed", 0) and body["failure"]["category"] == "substantive_review"
     assert "open_questions" not in body
+
+
+def test_an_unresolved_omission_publishes_with_its_label(tmp_path, monkeypatch):
+    problems = deepcopy(CAPTURED["108"]["problems"])
+    problems[0] |= {"type": "omission", "where": "risks[0]"}
+    status, passed, body = _execute(tmp_path, monkeypatch, problems)
+    assert (status, passed) == ("done", 1) and "failure" not in body
+    assert body["open_questions"][0]["type"] == "omission"
+    assert body["gaps"][-len(problems)] == f"复核指出遗漏：{problems[0]['problem']}"

@@ -290,3 +290,10 @@ def test_switch_comparison_cannot_drop_source_warnings(side, field):
     del comparison[side][field]
     with pytest.raises(monitor_contract.MonitorContractError, match="caution"):
         monitor_contract._validate_research_fields(result, holdings)
+
+
+def test_an_unresolved_omission_is_named_as_such():
+    card = with_questions(0)
+    card["open_questions"][0]["type"] = "omission"  # Contract 20 ships unresolved omissions.
+    prompt = opportunity(assemble(card))
+    assert "以下复核问题未解决（含遗漏）" in prompt["detail"] and "尚未答完" not in prompt["detail"]
