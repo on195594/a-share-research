@@ -216,7 +216,6 @@ def test_net_opportunity_threshold(run_snapshot, cards, candidate_return, expect
     [
         "verdict",
         "pending",
-        "external",
         "null_return",
         "null_valuation",
         "no_horizon",
@@ -233,8 +232,6 @@ def test_ineligible_candidate_never_prompts(run_snapshot, cards, change):
         candidate["verdict"] = "需要谨慎"
     elif change == "pending":
         candidate["status"] = "待复核"
-    elif change == "external":
-        candidate["origin"] = "external"
     elif change == "null_return":
         valuation["annual_returns"]["中性"] = None
     elif change == "null_valuation":
@@ -249,6 +246,8 @@ def test_ineligible_candidate_never_prompts(run_snapshot, cards, change):
         }[change]
     _, payload = run_snapshot()
     assert payload["research"]["status"] == "ok"
+    if change == "pending":
+        assert not payload["research"]["candidates"]
     assert not prompts(payload, "opportunity_cost") and payload["escalations"] == []
 
 
@@ -364,7 +363,7 @@ def test_malformed_stance_does_not_hide_a_price_stop(run_snapshot, cards, monkey
     assert_gate_unchanged(baseline, payload)
 
 
-def test_missing_cards_and_l5_scope(run_snapshot, cards):
+def test_missing_and_held_cards_stay_out_of_candidates(run_snapshot, cards):
     held = card(cards, "600900")
     held["origin"] = "l5"  # In-scope holding must not also become a candidate.
     _, payload = run_snapshot()
@@ -379,50 +378,8 @@ def test_missing_cards_and_l5_scope(run_snapshot, cards):
     _, payload = run_snapshot()
     assert payload["research"]["holdings"][0]["card"] is None
     assert payload["research"]["missing"] == ["600900", "600309"]
-    assert (
-        next(r for r in payload["research"]["candidates"] if r["code"] == "600309")[
-            "card"
-        ]
-        is None
-    )
+    assert "600309" not in {r["code"] for r in payload["research"]["candidates"]}
     assert not payload["review_prompts"]
-
-
-def test_batch_origin_candidates_match_historical_l5_projection(run_snapshot, cards):
-    # The captured fixture uses historical "l5"; live scope now labels the same candidates "batch".
-    _, historical = run_snapshot()
-    for item in cards["cards"]:
-        if item["origin"] == "l5":
-            item["origin"] = "batch"
-    _, live = run_snapshot()
-    candidates = [r["code"] for r in live["research"]["candidates"]]
-    assert candidates and candidates == [r["code"] for r in historical["research"]["candidates"]]
-    assert "600900" not in candidates  # The held external card stays a holding row.
-    assert live["research"]["opportunity_costs"] == historical["research"]["opportunity_costs"]
-    assert len(prompts(live, "opportunity_cost")) == 1
-    # A non-held external card is never promoted to a candidate.
-    card(cards, candidates[0])["origin"] = "external"
-    _, external = run_snapshot()
-    assert candidates[0] not in {r["code"] for r in external["research"]["candidates"]}
-
-    stance = json.loads(
-        (FIXTURE.parent / "research-card-stance.json").read_text()
-    )["card"] | {"origin": "batch"}
-    payload = {"cards": [stance], "missing": []}
-    monitor_contract.validate_research_cards(payload)
-    research, notices, _ = monitor_research.summarize(
-        {"status": "ok", **payload}, [], date(2026, 11, 4)
-    )
-    monitor_contract._validate_research_fields(
-        {"research": research, "review_prompts": notices}, set()
-    )
-    assert [r["code"] for r in research["candidates"]] == [stance["code"]]
-    assert [n["kind"] for n in notices] == ["research_opportunity"]
-    stance["origin"] = "external"
-    research, notices, _ = monitor_research.summarize(
-        {"status": "ok", "cards": [stance], "missing": []}, [], date(2026, 11, 4)
-    )
-    assert not research["candidates"] and not notices
 
 
 @pytest.mark.parametrize(

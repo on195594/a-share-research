@@ -21,9 +21,8 @@ DATA_STATUSES = frozenset({"complete", "partial", "stale", "unavailable", "confl
 VALUATION_STATUSES = frozenset({"exact", "priced_positions_lower_bound", "unavailable"})
 REVIEW_STATUSES = frozenset({"cleared", "review_required", "blocked"})
 ACTION_STATUSES = frozenset({"no_action", "review_candidate", "trade_candidate"})
-# "l5" stays accepted so stored historical policy_evaluations snapshots can be replayed.
-CANDIDATE_ORIGINS = frozenset({"batch", "l5"})
-CARD_ORIGINS = frozenset({"external"} | CANDIDATE_ORIGINS)
+# Historical snapshots can contain pending or missing batch candidates.
+CARD_ORIGINS = frozenset({"card", "external", "batch", "l5"})
 INDUSTRY_CONTEXT_STATUSES = frozenset(
     {"complete", "stale", "invalid", "unavailable", "not_applicable"}
 )
@@ -341,8 +340,8 @@ def _validate_research_fields(value: dict, holding_codes: set[str], untradable: 
                     ("completed_at", "completed_at"), ("verdict", "verdict"),
                 )):
                     raise MonitorContractError("research card projection is inconsistent")
-                if group == "candidates" and card["origin"] not in CANDIDATE_ORIGINS:
-                    raise MonitorContractError("research candidate must originate from batch")
+                if group == "candidates" and card["origin"] in {"card", "external"} and card["status"] != "有效":
+                    raise MonitorContractError("research candidate requires a valid card")
                 current = card["current"]
                 returns = (current.get("valuation") or {}).get("annual_returns") or {}
                 expected = {

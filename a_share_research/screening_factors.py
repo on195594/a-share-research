@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 
 
-from a_share_research.batches import NEW_RULE, RULE
+from a_share_research.batches import ANNUAL_VERSION, NEW_RULE, RULE
 
 
 FINANCIAL_INDUSTRIES = {"银行", "保险", "证券", "多元金融", "非银金融"}
@@ -155,11 +155,11 @@ def _assign_percentiles(members: list[dict]) -> None:
 
 
 def score(rows: list[dict], rule: dict = NEW_RULE) -> list[dict]:
-    """Rank eligible rows in one cap pool, with pool percentiles for undersized v1.5 industries."""
+    """Rank eligible rows in one cap pool, with pool percentiles for undersized industries from v1.5 onward."""
     by_industry: dict[str, list[dict]] = {}
     for row in rows:
         by_industry.setdefault(row["industry"], []).append(row)
-    pool_fallback = rule["version"] == "screen-v1.5"
+    pool_fallback = rule["version"] in {"screen-v1.5", ANNUAL_VERSION}
     if pool_fallback and any(len(members) < rule["min_group"] for members in by_industry.values()):
         _assign_percentiles(rows)
     for members in by_industry.values():
@@ -185,12 +185,21 @@ def pick(rows: list[dict], n: int, per_industry: int) -> list[dict]:
     return chosen
 
 
-def rank_candidates(companies: list[dict], rule: dict = NEW_RULE) -> tuple[list[dict], list[dict], list[str]]:
-    """Rank one eligible pool independently; preserve the source rows for other pools."""
-    ranked = score([dict(c) for c in companies if c["status"] == "ok"], rule)
-    candidates = pick(ranked, rule["q20"], rule["q20_per_industry"])
-    mechanical = pick(candidates, rule["picks"], rule.get("mechanical_per_industry", rule["picks_per_industry"]))
-    return ranked, candidates, [r["code"] for r in mechanical]
+def rank_candidates(companies: list[dict], rule: dict = NEW_RULE) -> tuple[list[dict], list[dict]]:
+    """Exclude large-cap traps before ranking. Both pools keep traps in U and skip them for seats."""
+    rankable, unranked = [], []
+    small_cap = "max_total_mv_yi" in rule
+    for row in companies:
+        if row["status"] != "ok":
+            continue
+        row = row | {"windfall": windfall(row, rule)}
+        if row["windfall"] and not small_cap:
+            unranked.append(row)
+        else:
+            rankable.append(row)
+    ranked = score(rankable, rule)
+    candidates = pick([row for row in ranked if not row["windfall"]], rule["q20"], rule["q20_per_industry"])
+    return ranked + unranked, candidates
 
 
 def _months_after(day: str, months: int) -> str:

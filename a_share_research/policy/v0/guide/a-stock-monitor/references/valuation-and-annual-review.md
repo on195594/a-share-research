@@ -7,7 +7,7 @@
 `review_prompts` 仅作提示，不进入 `escalations`、不改变 `action_status`，也不是下表框架估值卖出信号；不得从提醒推导卖出股数、卖出比例或候选买入数量。在监控结论中逐条转述（无提醒写“无”），保留其中的报告 ID、收盘日、边界提示及 `open_questions`：
 
 - **`valuation_stretched`**：持仓进入测算透支区，提示复核经营假设与退出倍数。
-- **`opportunity_cost`**：服务端比较有效持仓卡与可交易板块的有效冻结批次候选卡（`origin=batch`，兼容历史快照 `l5`；已被显式关注的标的仍保留外置来源而不重复计为候选），收盘日相差 ≤3 自然日。候选中性年化回报不计累计分红，减去计全部分红的持仓中性年化回报，再扣年化换仓成本 `(0.05% + 2×0.025%) ÷ horizon`，净优势 ≥3pp 才达标。7 日内有更新卡时按候选合并提醒，转述时直接引用快照 `research.opportunity_costs[].comparison_basis` 说明情景口径。
+- **`opportunity_cost`**：服务端比较有效持仓卡与可交易板块中未持仓公司的有效盲研卡，收盘日相差 ≤3 自然日。候选中性年化回报不计累计分红，减去计全部分红的持仓中性年化回报，再扣年化换仓成本 `(0.05% + 2×0.025%) ÷ horizon`，净优势 ≥3pp 才达标。7 日内有更新卡时按候选合并提醒，转述时直接引用快照 `research.opportunity_costs[].comparison_basis` 说明情景口径。
 - **`research_opportunity`**：不在仓候选的建仓机会（v2 测算支持区、等价格到价或 7 日内“现在分批”），转述期望年化、立场、等待价、首批上限与参考检查点；用户明确提出定仓时按 [组合风险指南](portfolio-risk.md) 调 `policy_position_size`。
 - **`research_unavailable`**：说明论点卡暂不可用，其余监控规则照常执行。
 

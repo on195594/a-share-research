@@ -66,7 +66,7 @@ def test_saved_batch_is_recomputed_when_rule_changes_or_a_missing_horizon_is_due
     complete, partial = captured["batches"]
     m.days = captured["days"]
     assert not backtest.batch_is_current(m, complete)  # Historical results predate pool fallback.
-    complete, partial = [r | {"rule_version": backtest.NEW_RULE["version"]} for r in (complete, partial)]
+    complete, partial = [r | {"rule_version": backtest.BACKTEST_RULE["version"]} for r in (complete, partial)]
     assert backtest.batch_is_current(m, complete)
     assert backtest.batch_is_current(m, partial)  # 2025-10's 12m is not due yet.
     # Replay the earlier observation cutoff with an actual later batch result.

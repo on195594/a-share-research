@@ -4,18 +4,17 @@
 {% set busy = batch.status in ("queued", "screening") %}
 {% set refresh = 15 if busy else none %}
 {% set refresh_key = batch.updated_at %}
-{% block title %}{{ b.month(batch) }} · 候选初筛{% endblock %}
+{% block title %}{{ b.batch_title(batch) }} · 年度基线{% endblock %}
 {% block main %}
 {% set dual = "small" in (batch.get("rule") or {}) %}
-{% set mechanical = (batch.get("rule") or {}).get("version") in ("screen-v1.4", "screen-v1.5") %}
 {% set coverage = batch.get("coverage") %}
 <section>
-  <h1>{{ b.month(batch) }}</h1>
+  <h1>{{ b.batch_title(batch) }}</h1>
   <p class="meta">{% if batch.as_of %}<span class="date">基准日 {{ b.day(batch.as_of) }}</span> · {% endif %}规则 {{ batch.rule.version }}{% if batch.frozen_at %} · <span class="date">冻结于 {{ batch.frozen_at[:16].replace("T", " ") }}</span>{% endif %}</p>
 
   {% if batch.status == "failed" %}
     <p class="notice caution" role="alert">没有完成：{{ batch.error }}</p>
-    <p><a href="/batches">返回候选初筛，重新开始本月批次</a></p>
+    <p><a href="/batches">返回年度基线</a></p>
   {% elif batch.status in ("queued", "screening") %}
     <p class="notice" role="status">{{ b.batch_status[batch.status] }}：逐家取近 4 年财务和审计意见，约 {{ "40–60" if dual else "20–30" }} 分钟。页面每 15 秒自动刷新，可以离开。</p>
   {% elif batch.status == "frozen" %}
@@ -51,6 +50,9 @@
 <section>
   <h2 id="returns" tabindex="-1">模拟收益</h2>
   <p class="muted small"><span class="date">{{ b.day(batch.entry.date) }}</span> 开盘入场 → <span class="date">{{ b.day(results.date) }}</span> 收盘；等权、复权、扣 {{ "%.1f" | format(batch.rule.cost * 1000) }}‰ 往返费用，买不进的席位按现金计。</p>
+  {% if annual %}
+  <p><strong>年度基线净值</strong>（入场时为 1） · 大市值 Q20 <span class="num">{{ "%.4f" | format(1 + results["values"]["Q20"]) if results["values"]["Q20"] is not none else "—" }}</span> · 中证800全收益 <span class="num">{{ "%.4f" | format(1 + results["values"]["H00906.CSI"]) if results["values"].get("H00906.CSI") is not none else "—" }}</span></p>
+  {% endif %}
   {% if performance %}
   <div class="figures">
     <figure class="figure" data-chart>
@@ -76,7 +78,7 @@
     <tbody>
     {% set ranked = [("TOP", "排序前一半"), ("BOTTOM", "排序后一半")] if "TOP" in results["values"] else [] %}
     {% set groups = [("Q5", "大市值机械 Q5"), ("Q20", "大市值候选 Q20"), ("SQ3", "小市值机械 SQ3"), ("S10", "小市值候选 S10")] if mechanical else [("L5", "选定组合"), ("Q5", "机械前五"), ("Q20", "全部候选")] + ([("SL3", "小市值选定 SL3"), ("SQ3", "小市值机械 SQ3")] if dual else []) %}
-    {% for key, label in groups + ranked + batch.rule.benchmarks.items() | list %}
+    {% for key, label in groups + ranked + batch.rule.benchmarks.items() | list if key in results["values"] or key in batch.rule.benchmarks %}
       <tr><th scope="row">{{ label }}</th><td class="num">{{ b.pct(results["values"].get(key)) }}</td>
         {% for h in (batch.marks.horizons or {}).values() %}<td class="num">{{ b.pct(h["values"].get(key)) }}</td>{% endfor %}</tr>
     {% endfor %}

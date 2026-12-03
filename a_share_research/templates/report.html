@@ -14,7 +14,7 @@
     {% set holdings_aware = mode.input_mode == 'holdings_context' %}
     {% set holdings_blocked = holdings_aware and not holdings_actions %}
     {# Blind research is the normal mode and takes no line; only the holdings-aware exception is stated. #}
-    {% if holdings_aware %}<p class="notice caution" role="status">知仓研究：受理时冻结持仓快照（{{ holdings_summary(mode.holdings_snapshot) }}）。不进入月批、扫描卡片与盲研究记分。</p>{% endif %}
+    {% if holdings_aware %}<p class="notice caution" role="status">知仓研究：受理时冻结持仓快照（{{ holdings_summary(mode.holdings_snapshot) }}）。不进入年度初筛、扫描卡片与盲研究记分。</p>{% endif %}
     {% if replay_of %}<p class="notice caution" role="status">材料重放：沿用任务 {{ replay_of }} 的原始资料，未刷新财报或行情。</p>{% endif %}
     {# The stance price grid already shows the report close; the market grid then skips it. #}
     {% set stance_close_shown = namespace(value=false) %}

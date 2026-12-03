@@ -274,7 +274,7 @@ def test_slow_lane_processes_scan_then_batch(conn, monkeypatch):
     batch = service.create_batch(conn, "scan-then-batch")
     monkeypatch.setattr(scans, "MarketSources", CapturedSources)
     capture = json.loads((DATA / "batch-candidate-matrix.json").read_text())
-    monkeypatch.setattr(screening, "screen", lambda *, rule: {"q20": capture["rows"], "q5": capture["q5"], "s10": []})
+    monkeypatch.setattr(screening, "screen", lambda *, rule: {"q20": capture["rows"], "s10": []})
 
     assert worker.run_once(conn, "slow")
     assert conn.execute("SELECT status FROM scans WHERE id=?", (scan,)).fetchone()[0] == "done"

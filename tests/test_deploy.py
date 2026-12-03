@@ -99,7 +99,7 @@ def test_batch_blocks_release_from_acceptance_until_entry(tmp_path, status, step
     database = tmp_path / 'app.db'
     conn = db.migrate_database(database)
     try:
-        ident = service.create_batch(conn, 'monthly:release-guard')
+        ident = service.create_batch(conn, 'release-guard')
         conn.execute('UPDATE batches SET status=?, step=? WHERE id=?', (status, step, ident))
         with pytest.raises(RuntimeError, match='尚未空闲'):
             deploy.idle(database)

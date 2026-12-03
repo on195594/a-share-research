@@ -86,7 +86,7 @@ uv run python -m a_share_research.db migrate --database /absolute/private/new-re
 
 ## 候选初筛
 
-网页“候选初筛”与 MCP `research_batch_monthly_request` 提交月度批次，规则见[候选初筛与判断验证](docs/judgment-validation.md#候选初筛与机械月批)。单独初筛或执行确定性回测（复用输出目录接口缓存，完整重取须换新目录并设 `TUSHARE_CACHE=0`）：
+网页“年度基线”可查看各批冻结记录，MCP `research_batch_annual_request` 按年度受理。单独初筛或执行确定性回测（复用输出目录接口缓存，完整重取须换新目录并设 `TUSHARE_CACHE=0`）：
 
 ```bash
 uv run --env-file .env python -m a_share_research.screening

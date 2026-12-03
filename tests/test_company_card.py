@@ -117,7 +117,7 @@ def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
     scans.replace_subscriptions(conn, ['600900', '603606'], catalog=CATALOG)
     conn.execute('UPDATE subscriptions SET last_close=?,last_close_date=? WHERE code=?',
                  (calc['close'], '2027-10-30', '600900'))
-    # Frozen scopes use actual captured company identities; explicit subscriptions win overlaps.
+    # Frozen seats do not extend the subscription set.
     conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}',?,?)",
                  (AT, json.dumps({'codes': ['600900.SH', '600519.SH']}), AT))
     conn.execute('PRAGMA query_only=ON')
@@ -126,9 +126,9 @@ def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
     assert result['version'] == 'research-v1'
     assert result['missing'] == [{'code': '603606', 'origin': 'external'}]
     cards = {c['code']: c for c in result['cards']}
-    assert len(result['cards']) == 2 and set(cards) == {'600900', '600519'}
+    assert set(cards) == {'600900'}
     assert '000858' not in cards  # A saved report alone does not put a company in scope.
-    assert cards['600900']['origin'] == 'external' and cards['600519']['origin'] == 'batch'
+    assert cards['600900']['origin'] == 'external'
     for code, card in cards.items():
         assert card == service.company_card(conn, code) | {'origin': card['origin']}
     current = cards['600900']['current']
@@ -137,7 +137,7 @@ def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
                                              'flip_distance': stance.flip_distance(calc | rolled)}
     assert current['current_zone'] == current['valuation']['zone'] == '中性区'
     assert cards['600900']['valuation_calc']['zone'] == '测算透支区'
-    assert cards['600519']['current']['valuation'] is None
+    assert service.company_card(conn, '600519')['current']['valuation'] is None
     assert conn.total_changes == total
     conn.close()
 
@@ -280,8 +280,7 @@ def _saved_caution_card(conn, record, *, day=None):
     db.save_report(conn, run, record['code'], record['name'], record['period'], True, record['verdict'], body)
     db.update_run(conn, run, status='done', finished_at=record['finished_at'])
     conn.execute('UPDATE reports SET created_at=? WHERE run_id=?', (record['created_at'], run))
-    conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}',?,?)",
-                 (record['created_at'], json.dumps({'codes': [record['code']]}), record['created_at']))
+    conn.execute("INSERT INTO subscriptions(code,added_at) VALUES (?,?)", (code, record['created_at']))
     if calc.get('close') is not None:
         conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)",
                      (record['created_at'], json.dumps({'closes': {code: {
@@ -305,7 +304,7 @@ def test_captured_report_and_current_boundary_reach_both_card_endpoints_unchange
     assert card['open_questions'] == []
     before = conn.total_changes
     conn.execute('PRAGMA query_only=ON')
-    assert service.company_cards(conn)['cards'] == [card | {'origin': 'batch'}]
+    assert service.company_cards(conn)['cards'] == [card | {'origin': 'external'}]
     assert conn.total_changes == before
     stored = json.loads(conn.execute('SELECT body FROM reports').fetchone()[0])
     assert stored == record['body']

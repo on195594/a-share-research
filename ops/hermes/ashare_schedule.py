@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 JOBS = (
     'stop_alert', 'daily_brief', 'benchmark',
     'advisor_scan', 'advisor_weekly',
-    'monthly_submit', 'monthly_status', 'capital_decide',
+    'annual_submit', 'annual_status', 'capital_decide',
 )
 
 
@@ -96,9 +96,9 @@ def current_slot(job, now=None):
         now = datetime.now(ZoneInfo('Asia/Shanghai'))
     if job == 'stop_alert':
         return now.replace(minute=now.minute // 5 * 5).strftime('%Y-%m-%dT%H:%M')
-    if job in ('benchmark', 'monthly_submit'):
+    if job == 'benchmark':
         return now.strftime('%Y-%m')
-    if job == 'monthly_status':
+    if job == 'annual_status':
         return now.strftime('%Y-%m-%dT%H')
     if job == 'advisor_weekly':
         return now.strftime('%G-W%V')

@@ -7,7 +7,7 @@ import logging
 from time import monotonic
 from typing import NamedTuple
 
-from a_share_research import capital_quotes, capital_recommendations, capital_simulation, db, gate, market, stock_codes
+from a_share_research import capital_quotes, capital_recommendations, capital_simulation, db, gate, market
 from a_share_research.account import nav
 from a_share_research.account.reconciliation import Event
 from a_share_research.policy import registry
@@ -99,27 +99,6 @@ def _transfers(conn, account_id, frozen_at):
     return [(i, e.occurred_at, nav._flow(e)) for i, e in events if e.occurred_at > frozen_at]
 
 
-def _peers(conn, record) -> dict[str, dict]:
-    """Freeze the screening seats each bought stock is compared with: its own small-cap pool, else Q20."""
-    batch_ids = record['snapshot']['evidence_refs'].get('screening_batch_ids') or []
-    bought = {leg['code'] for leg in record['ruling']['legs']
-              if leg['side'] == 'buy' and leg['executed_shares'] and leg['code'] != capital_simulation.BENCHMARK}
-    if not batch_ids or not bought:
-        return {}
-    batch = conn.execute('SELECT id,q20,q5,s10,sq3 FROM batches WHERE id=?', batch_ids[:1]).fetchone()
-
-    def codes(raw):
-        return [stock_codes.normalize_key(c if isinstance(c, str) else c['code']) for c in json.loads(raw or '[]')]
-
-    groups = {'S10': (codes(batch['s10']), codes(batch['sq3'])), 'Q20': (codes(batch['q20']), codes(batch['q5']))}
-    peers = {}
-    for code in bought:
-        group = 'S10' if code in groups['S10'][0] else 'Q20'
-        pool, top = groups[group]
-        peers[code] = dict(batch_id=batch['id'], group=group, pool=pool, top=top)
-    return peers
-
-
 def _save(conn, key, account_id, state):
     conn.execute("""INSERT INTO capital_simulations(recommendation_id,account_id,state) VALUES(?,?,?)
         ON CONFLICT(recommendation_id) DO UPDATE SET state=excluded.state,account_id=excluded.account_id,error=NULL""",
@@ -135,9 +114,8 @@ def _advance(conn, row, through, trading_days, session):
         raise ValueError('冻结建议的资金范围未绑定可读账本，无法归属后续出入金')
     origin = date.fromisoformat(record['request_id'][-10:])
     frozen_at = datetime.fromisoformat(snap['as_of'])
-    peers = _peers(conn, record)
     if row['state'] is None:
-        state = capital_simulation.start(record, origin.isoformat(), peers)
+        state = capital_simulation.start(record, origin.isoformat())
         state['transfer_ids'] = []
         _save(conn, key, account_id, state)
     else:
@@ -150,7 +128,11 @@ def _advance(conn, row, through, trading_days, session):
     # Backdated or voided transfers change buying power on their original session.
     # Rebuild the open measurement while retaining already published checkpoints.
     if state['transfer_ids'] != [i for i, at, _ in transfers if at <= previous]:
-        state = capital_simulation.start(record, origin.isoformat(), peers)
+        old_legs = state['result']['legs']
+        state = capital_simulation.start(record, origin.isoformat())
+        for leg, old in zip(state['result']['legs'], old_legs, strict=True):
+            if 'peers' in old:
+                leg['peers'] = old['peers']
         last, previous = origin, frozen_at
     if through <= last:
         return

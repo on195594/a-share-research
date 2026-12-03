@@ -4,7 +4,8 @@ import json
 
 
 ENTERED = ("tracking", "closed")
-MECHANICAL_VERSIONS = {"screen-v1.4", "screen-v1.5"}
+ANNUAL_VERSION = "screen-v1.6"
+MECHANICAL_VERSIONS = {"screen-v1.4", "screen-v1.5", ANNUAL_VERSION}
 # Worker projection: retain raw JSON for CAS, omit detail-only universe and coverage.
 POLL_COLUMNS = ("id", "request_id", "status", "step", "rule", "q20", "q5", "selection", "l5",
                 "entry", "marks", "s10", "sq3", "sl3", "frozen_at")
@@ -51,10 +52,14 @@ def returns(batch: dict) -> dict | None:
     if not entry or not mark:
         return None
     q20 = [r["code"] for r in batch["q20"]]
-    groups = {"Q5": (batch["q5"], rule["picks"]), "Q20": (q20, len(q20))}
+    groups = {"Q20": (q20, len(q20))}
+    if rule["version"] != ANNUAL_VERSION:
+        groups = {"Q5": (batch["q5"], rule["picks"])} | groups
     if rule["version"] in MECHANICAL_VERSIONS:
         s10 = [r["code"] for r in batch["s10"]]
-        groups.update(SQ3=(batch["sq3"], rule["small"]["picks"]), S10=(s10, len(s10)))
+        if rule["version"] != ANNUAL_VERSION:
+            groups["SQ3"] = (batch["sq3"], rule["small"]["picks"])
+        groups["S10"] = (s10, len(s10))
     else:
         groups = {"L5": (batch["l5"]["codes"], rule["picks"])} | groups
         if halves := ranking_halves(batch):
@@ -92,12 +97,11 @@ RULE = {
 }
 
 # RULE contains the original large-cap parameters; NEW_RULE is the rule frozen for new batches.
-NEW_RULE = RULE | {
-    "version": "screen-v1.5",
+NEW_RULE = {k: v for k, v in RULE.items() if k not in ("picks", "picks_per_industry")} | {
+    "version": ANNUAL_VERSION,
     "cyclical_industries": ["有色金属", "基础化工", "煤炭", "钢铁", "石油石化", "建筑材料"],
     "small": {"min_total_mv_yi": 30, "max_total_mv_yi": 100, "min_avg_amount_yi": 0.3,
-              "q20": 10, "q20_per_industry": 2, "picks": 3, "picks_per_industry": 1,
-              "mechanical_per_industry": 1},
+              "q20": 10, "q20_per_industry": 2},
     "benchmarks": RULE["benchmarks"] | {"H00852.CSI": "中证1000全收益"},
 }
 

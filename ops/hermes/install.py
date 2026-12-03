@@ -27,6 +27,8 @@ OBSOLETE = (
     "a-share-advisor.py",
     "a-share-monthly.py",
     "a-share-monthly.sh",
+    "a-share-monthly-submit.sh",
+    "a-share-monthly-status.sh",
     "a-share-stop-alert.py",
     "a-share-daily-brief.py",
     "a-share-benchmark.py",

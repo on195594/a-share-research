@@ -62,8 +62,7 @@ def _mark(day: str, adopt: Decimal, hold: Decimal) -> dict:
     return dict(date=day, adopt_assets=str(adopt), hold_assets=str(hold), difference=str(adopt - hold))
 
 
-def start(record: dict, close_day: str, peers: dict[str, dict] | None = None) -> dict:
-    """peers maps a bought code to its frozen screening pool and top seats for the selection comparison."""
+def start(record: dict, close_day: str) -> dict:
     snapshot = record['snapshot']
     positions = {c: Position(h['shares'], Decimal(h['shares']), Decimal(h['close']),
                              None if c == BENCHMARK else Decimal(h['stop_loss_20']), 'clear')
@@ -84,8 +83,6 @@ def start(record: dict, close_day: str, peers: dict[str, dict] | None = None) ->
                          framework=frameworks[code] if side == 'buy' and code != BENCHMARK else None,
                          committed_cash=str(-Decimal(str(ruling['cash_delta']))) if side == 'buy' else '0',
                          valid_until=until, status='pending', reason=None))
-        if side == 'buy' and peers and code in peers:
-            legs[-1]['peers'] = peers[code]
     assets = Decimal(snapshot['total_assets']).quantize(CENT)
     return dict(paths={name: _PATH.dump_python(path, mode='json') for name in ('adopt', 'hold')},
                 result=dict(legs=legs, trades=[], first_fill=None, finished=False,

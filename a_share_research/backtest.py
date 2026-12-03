@@ -21,11 +21,12 @@ from pathlib import Path
 import pandas as pd
 
 from a_share_research import market, screening
-from a_share_research.batches import NEW_RULE
 from a_share_research.screening import RULE, ScreenError
 
 log = logging.getLogger(__name__)
 
+# The historical monthly experiment measures Q5 against Q20 under its published rules.
+BACKTEST_RULE = RULE | {"version": "screen-v1.5"}
 CACHE: Path = Path(".")
 FIN_SINCE = "20110101"  # fina_indicator filters on end_date, the statements on ann_date
 PAGE = 100
@@ -243,7 +244,7 @@ def batch(m: Market, as_of: str, workers: int) -> dict:
     frame, funnel, no_industry, no_name = universe(m, as_of)
     with ThreadPoolExecutor(workers) as pool:
         companies = list(pool.map(lambda r: company(m, r, as_of), frame.itertuples(index=False)))
-    ranked = screening.score([c for c in companies if c["status"] == "ok"], NEW_RULE)
+    ranked = screening.score([c for c in companies if c["status"] == "ok"], BACKTEST_RULE)
     q20 = screening.pick(ranked, RULE["q20"], RULE["q20_per_industry"])
     q5 = screening.pick(q20, RULE["picks"], RULE["picks_per_industry"])
     counts = {s: sum(c["status"] == s for c in companies) for s in ("ok", "excluded", "gap")}
@@ -264,7 +265,7 @@ def batch(m: Market, as_of: str, workers: int) -> dict:
         horizons[horizon] = {"date": hday, "values": values,
                              "stale": sorted(c for c, p in marks.items() if p.get("stale"))}
     log.info("%s: %s ranked, %s, Q5 %s", as_of, len(ranked), counts, [r["name"] for r in q5])
-    return {"rule_version": NEW_RULE["version"], "as_of": as_of, "entry": day,
+    return {"rule_version": BACKTEST_RULE["version"], "as_of": as_of, "entry": day,
             "funnel": funnel | {f"factor_{k}": v for k, v in counts.items()},
             "no_industry": len(no_industry), "no_name": no_name,
             "q20": [{k: r.get(k) for k in ("code", "name", "industry", "score", "roe", "cash", "growth", "pe")}
@@ -275,7 +276,7 @@ def batch(m: Market, as_of: str, workers: int) -> dict:
 
 
 def batch_is_current(m: Market, result: dict) -> bool:
-    return result.get("rule_version") == NEW_RULE["version"] and all(
+    return result.get("rule_version") == BACKTEST_RULE["version"] and all(
         result["horizons"].get(key, {}).get("date") == day for key, day in m.horizon_dates(result["entry"]).items())
 
 

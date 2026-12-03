@@ -178,7 +178,7 @@ def test_v7_empty_and_v6_migration_preserves_all_old_records(tmp_path):
         connection.close()
 
 
-def test_subscriptions_replace_atomic_validation_and_l5(scan_db):
+def test_subscriptions_replace_atomic_validation_ignores_frozen_seats(scan_db):
     conn = scan_db
     scans.replace_subscriptions(conn, ['603606', '600519'], catalog=CATALOG)
     conn.execute("UPDATE subscriptions SET last_close=36.03,last_close_date='2026-10-26' WHERE code='603606'")
@@ -191,16 +191,15 @@ def test_subscriptions_replace_atomic_validation_and_l5(scan_db):
                  (AT, json.dumps({'codes': ['600900.SH', '600519.SH']}), AT))
     scans.replace_subscriptions(conn, ['603606', '603606'], catalog=CATALOG)
     items = {r['code']: r for r in scans.subscriptions(conn)}
-    assert items['600900']['origin'] == items['600519']['origin'] == 'batch'
+    assert set(items) == {'603606'}
     assert items['603606']['last_close'] == 36.03
     assert conn.execute('SELECT COUNT(*) FROM subscriptions').fetchone()[0] == 1
     result = run_scan(conn)
     assert result['status'] == 'done' and not result['summary']['failures']
-    assert result['summary']['closes']['600900']['last_close'] > 0
-    items = {r['code']: r for r in scans.subscriptions(conn)}
-    for code in ('600900', '600519'):
-        assert items[code]['last_close'] == result['summary']['closes'][code]['last_close']
-        assert items[code]['last_close_date'] == result['summary']['closes'][code]['last_close_date']
+    assert set(result['summary']['closes']) == {'603606'}
+    item, = scans.subscriptions(conn)
+    assert item['last_close'] == result['summary']['closes']['603606']['last_close']
+    assert item['last_close_date'] == result['summary']['closes']['603606']['last_close_date']
     assert conn.execute('SELECT COUNT(*) FROM subscriptions').fetchone()[0] == 1
 
 
@@ -566,8 +565,8 @@ def test_scan_failure_recovery_and_unknown_scan(conn):
         scans.view(conn, scan_id + 100)
     assert exc.value.status == 404
     scan_id = scans.submit(conn)
-    # Invalid stored batch data represents an overall scan failure, not a company with no event.
-    conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}','invalid',?)", (AT, AT))
+    # A malformed saved scan summary prevents reconstruction of scan history.
+    conn.execute("UPDATE scans SET summary='invalid' WHERE id=?", (scan_id - 1,))
     scans.execute(conn, scan_id, source=CapturedSources(), at=AT)
     assert scans.view(conn, scan_id)['status'] == 'failed'
     assert scans.view(conn, scan_id)['error']
@@ -926,7 +925,7 @@ def test_disclosures_network_boundary_and_periodic_versions(monkeypatch):
     assert changed['values'] == original['values']
 
 
-def test_wide_scope_adds_tracking_l5_and_card_companies_but_cards_api_keeps_policy_origins(conn):
+def test_wide_scope_adds_card_companies_and_ignores_tracked_batch_members(conn):
     scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
     # Batch rows are minimal variants; codes are captured fixture companies.
     for status, frozen, codes in (('tracking', '2026-10-23T20:00:00+08:00', ['000963.SZ']),
@@ -935,36 +934,22 @@ def test_wide_scope_adds_tracking_l5_and_card_companies_but_cards_api_keeps_poli
         conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES (?,?,'{}',?,?)",
                      (status, frozen, json.dumps({'codes': codes}), frozen))
     assert {s['code']: s['origin'] for s in scans.scan_scope(conn)} == {
-        '603606': 'external', '000963': 'batch', '000651': 'card', '600519': 'card'}
+        '603606': 'external', '000651': 'card', '600519': 'card'}
     assert {s['code']: s['origin'] for s in scans.subscriptions(conn)} == {'603606': 'external'}
     cards = service.company_cards(conn)
     assert [(c['code'], c['origin']) for c in cards['cards']] == [('603606', 'external')] and not cards['missing']
     result = run_scan(conn, CapturedSources([]))
-    assert {s['code'] for s in result['summary']['scope']} == {'603606', '000963', '000651', '600519'}
-    # 000963/000651 have no captured close: the gap is a recorded failure, not silence.
-    assert {(f['code'], f['stage']) for f in result['summary']['failures']} == {('000963', 'valuation'), ('000651', 'valuation')}
-    assert {s['origin'] for s in scans.weekly(conn)['scan_scope']} == {'external', 'batch', 'card'}
+    assert {s['code'] for s in result['summary']['scope']} == {'603606', '000651', '600519'}
+    # 000651 has no captured close: the gap is a recorded failure, not silence.
+    assert {(f['code'], f['stage']) for f in result['summary']['failures']} == {('000651', 'valuation')}
+    assert {s['origin'] for s in scans.weekly(conn)['scan_scope']} == {'external', 'card'}
 
 
-def test_mechanical_q20_s10_batch_supersedes_l5_and_tracking_batches_share_scan_scope(conn):
-    # Minimal batch rows: an older tracking historical L5/SL3 batch and a newer mechanical Q20/S10 batch.
-    conn.execute("INSERT INTO batches(status,created_at,rule,l5,sl3,frozen_at) VALUES ('tracking',?,'{}',?,?,?)",
-                 ('2026-10-23T20:00:00+08:00', json.dumps({'codes': ['000963.SZ']}),
-                  json.dumps({'codes': ['600900.SH']}), '2026-10-23T20:00:00+08:00'))
-    conn.execute("INSERT INTO batches(status,created_at,rule,q20,s10,frozen_at) VALUES ('tracking',?,'{}',?,?,?)",
-                 (AT, json.dumps([{'code': '603606.SH'}, {'code': '600519.SH'}]),
-                  json.dumps([{'code': '000651.SZ'}]), AT))
-    assert {s['code']: s['origin'] for s in scans.subscriptions(conn)} == {
-        '603606': 'batch', '600519': 'batch', '000651': 'batch'}
-    scope = {s['code']: s['origins'] for s in scans.scan_scope(conn, account_sources=False)}
-    assert {code for code, origins in scope.items() if 'batch' in origins} == {
-        '603606', '600519', '000651', '000963', '600900'}
-    assert not any('l5' in origins for origins in scope.values())
-    # A frozen mechanical batch with an empty small-cap group still projects its Q20 candidates.
-    conn.execute("UPDATE batches SET status='closed'")
-    conn.execute("INSERT INTO batches(status,created_at,rule,q20,s10,frozen_at) VALUES ('frozen',?,'{}',?,NULL,?)",
-                 (AT, json.dumps([{'code': '000963.SZ'}]), '2026-11-30T20:00:00+08:00'))
-    assert {s['code']: s['origin'] for s in scans.subscriptions(conn)} == {'000963': 'batch'}
+def test_mechanical_batch_adds_no_subscriptions_or_scan_origins(scan_db):
+    scan_db.execute("INSERT INTO batches(status,created_at,rule,q20,s10,frozen_at) VALUES ('tracking',?,'{}',?,?,?)",
+                    (AT, json.dumps([{'code': '600519.SH'}]), json.dumps([{'code': '000651.SZ'}]), AT))
+    assert scans.subscriptions(scan_db) == scans.scan_scope(scan_db) == []
+    assert scans.weekly(scan_db)['scan_scope'] == []
 
 
 def test_bound_holding_and_public_scan_sources_merge_without_changing_subscriptions(bound_book):  # noqa: F811
@@ -979,10 +964,10 @@ def test_bound_holding_and_public_scan_sources_merge_without_changing_subscripti
     scan = run_scan(conn, CapturedSources([]))
     read = invoke(ctx, 'research_scan_read', {'scan_id': scan['id'], 'compact': False})['data']
     [item] = read['summary']['scope']
-    assert (item['code'], item['origin'], item['origins']) == (code, 'external', ['external', 'batch', 'holding'])
+    assert (item['code'], item['origin'], item['origins']) == (code, 'external', ['external', 'holding'])
     weekly = invoke(ctx, 'research_scan_weekly', {'compact': False})['data']
     assert weekly['scan_scope'] == [dict(code=code, origin='external', origins=item['origins'])]
-    assert scans.subscriptions(conn)[0]['origins'] == ['external', 'batch']
+    assert scans.subscriptions(conn)[0]['origins'] == ['external']
 
 
 def test_unverifiable_holding_scope_keeps_scanning_public_subscriptions(bound_book):  # noqa: F811

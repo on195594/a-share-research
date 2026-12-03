@@ -270,16 +270,6 @@ def _add_origin(items, code, origin):
         item['origins'].append(origin)
 
 
-def _batch_codes(row) -> list[str]:
-    """Candidate codes of a frozen batch: historical L5/SL3 picks, otherwise mechanical Q20/S10."""
-    if row['l5'] is not None:
-        codes = list(json.loads(row['l5'])['codes'])
-        if row['sl3'] is not None:
-            codes.extend(json.loads(row['sl3'])['codes'])
-        return codes
-    return [r['code'] for group in ('q20', 's10') for r in json.loads(row[group] or '[]')]
-
-
 def subscription_scope(conn):
     items = {}
     for row in conn.execute(
@@ -303,26 +293,11 @@ def subscription_scope(conn):
             item['last_close'] is None or (row['last_close_date'] or '') >= (item['last_close_date'] or '')
         ):
             item['last_close'], item['last_close_date'] = row['last_close'], row['last_close_date']
-    batch = conn.execute('SELECT l5, sl3, q20, s10 FROM batches WHERE frozen_at IS NOT NULL '
-                         'AND (l5 IS NOT NULL OR q20 IS NOT NULL) '
-                         'ORDER BY frozen_at DESC, id DESC LIMIT 1').fetchone()
-    if batch:
-        for code in _batch_codes(batch):
-            _add_origin(items, code, 'batch')
     return items
 
 
-def _with_closes(conn, items, history=None):
-    missing = [s for s in items.values() if 'last_close' not in s]
-    if missing:
-        closes = history.closes if history is not None else _closing_prices(conn, codes=[s['code'] for s in missing])
-        for item in missing:
-            item.update(closes.get(item['code'], {'last_close': None, 'last_close_date': None}))
-    return list(items.values())
-
-
 def subscriptions(conn) -> list[dict]:
-    return _with_closes(conn, subscription_scope(conn))
+    return list(subscription_scope(conn).values())
 
 
 def _holding_codes(conn, account_sources):
@@ -333,25 +308,30 @@ def _holding_codes(conn, account_sources):
     return account_view.current_holding_codes(conn, allow_unconfigured=True)
 
 
-def _extend_scope(conn, items, holdings):
-    for batch in conn.execute("SELECT l5, sl3, q20, s10 FROM batches WHERE frozen_at IS NOT NULL "
-                              "AND (l5 IS NOT NULL OR q20 IS NOT NULL) "
-                              "AND status='tracking' ORDER BY frozen_at DESC, id DESC"):
-        for code in _batch_codes(batch):
-            _add_origin(items, code, 'batch')
-    for row in conn.execute(f"SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id = r.run_id "
-                            f"WHERE {db.BLIND_FORMAL_REPORT} ORDER BY r.company_key"):
-        _add_origin(items, row['company_key'], 'card')
+def blind_card_codes(conn):
+    return [row[0] for row in conn.execute(
+        f"SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id = r.run_id "
+        f"WHERE {db.BLIND_FORMAL_REPORT} ORDER BY r.company_key")]
+
+
+def _scan_companies(conn, items, holdings):
+    for code in blind_card_codes(conn):
+        _add_origin(items, code, 'card')
     for code in holdings:
         _add_origin(items, code, 'holding')
+    return list(items.values())
 
 
 def scan_scope(conn, *, account_sources: bool = True) -> list[dict]:
     """Keep every source for a code, while preserving the primary origin for older clients."""
     with db.transaction(conn, immediate=False):
-        items = subscription_scope(conn)
-        _extend_scope(conn, items, _holding_codes(conn, account_sources))
-        return _with_closes(conn, items)
+        items = _scan_companies(conn, subscription_scope(conn), _holding_codes(conn, account_sources))
+        missing = [item for item in items if 'last_close' not in item]
+        if missing:
+            closes = _closing_prices(conn, codes=[item['code'] for item in missing])
+            for item in missing:
+                item.update(closes.get(item['code'], {'last_close': None, 'last_close_date': None}))
+        return items
 
 
 def replace_subscriptions(conn, codes: list[str], *, catalog: dict | None = None, authorize=None) -> list[dict]:
@@ -1018,7 +998,7 @@ def _weekly(conn, at, account_sources, compact):
         by_company[stock_codes.normalize_key(event['code'])].append(event)
     items = []
     pending = []
-    for item in _with_closes(conn, subscriptions, history):
+    for item in subscriptions.values():
         code = item['code']
         reviews = event_reviews(conn, code, company_events=by_company[code])
         if not compact:
@@ -1062,9 +1042,8 @@ def _weekly(conn, at, account_sources, compact):
         return result | {'scan_id': latest['id'] if latest else None, 'status': latest['status'] if latest else 'no_scans',
                          'event_count': len(recent), 'backlog_count': sum(e['action'] == 'deferred' for e in all_events),
                          'review_failure_count': len(failed_reviews), 'path': '/scans/weekly'}
-    scope = {s['code']: dict(code=s['code'], origin=s['origin'], origins=s['origins'].copy()) for s in items}
-    _extend_scope(conn, scope, holdings)
-    return result | {'subscriptions': items, 'scan_scope': list(scope.values()),
+    origins = {s['code']: dict(code=s['code'], origin=s['origin'], origins=s['origins'].copy()) for s in items}
+    return result | {'subscriptions': items, 'scan_scope': _scan_companies(conn, origins, holdings),
             'coverage': current, 'events': recent, 'checkpoints': checkpoints,
             'backlog': [dict(e, **latency(e, at)) for e in all_events if e['action'] == 'deferred'],
             'open_events': [dict(e, **latency(e, at)) for e in pending],

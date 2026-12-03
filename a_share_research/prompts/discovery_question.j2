@@ -1,0 +1,1 @@
+事件驱动初筛触发（{{ event.source }}，披露日 {{ event.announced }}，报告期 {{ event.period }}）：归母/预计利润同比 {{ "{:+.1%}".format(event.yoy) }}、较基准加速 {{ "{:+.1%}".format(event.acceleration) }}、动态 PE {{ "%.1f"|format(event.dynamic_pe) }}x。{% if trap %}入池时命中利润跳升陷阱（扣非净利润三年复合增速 ≥{{ "{:.0%}".format(trap.min_growth) }} 且 PE <{{ trap.max_pe }}），请核查利润跳升能否持续。{% endif %}请核查本次披露的业绩持续性、驱动因素与估值是否支撑买入或调整。

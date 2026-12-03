@@ -298,19 +298,20 @@ def test_queue_retry_reports_batches_and_method_card_tools(web, tmp_path, mcp_ap
         assert next(row for row in listed if row['batch_id'] == batch)['status'] == 'queued'
         assert tool_error(tools, token, 'research_batch_request', {'request_id': 'month'})['code'] == 'conflict'
         assert tool_error(tools, token, 'research_batch', {'batch_id': 999999})['code'] == 'not_found'
-        # A tracked v1.5 batch: mechanical Q5 picks and returns from the captured entry and mark prices.
+        # Replay the captured entry and mark under the annual rule.
         captured = json.loads((Path(__file__).parent / 'data/batch-candidate-matrix.json').read_text())
         row = {k: v for k, v in captured['rows'][0].items() if k not in ('report_id', 'verdict', 'research_status')}
         prices = json.loads((Path(__file__).parent / 'data/screen-prices.json').read_text())
-        web.conn.execute("UPDATE batches SET status='tracking',q20=?,q5=?,s10='[]',sq3='[]',entry=?,marks=?,"
+        web.conn.execute("UPDATE batches SET status='tracking',q20=?,s10='[]',entry=?,marks=?,"
                          "frozen_at=created_at WHERE id=?",
-                         (json.dumps([row]), json.dumps([row['code']]), json.dumps(prices['entry']),
+                         (json.dumps([row]), json.dumps(prices['entry']),
                           json.dumps({'latest': prices['mark']}), batch))
         listed = tool_data(tools, token, 'research_batch_list', {})['data']['batches']
         summary = next(item for item in listed if item['batch_id'] == batch)
-        assert (summary['q5'], summary['sq3'], summary['l5']) == ([row['code']], [], None)
+        assert (summary['q20'], summary['s10']) == ([row['code']], [])
         detail = tool_data(tools, token, 'research_batch', {'batch_id': batch})['data']
-        assert detail['q5'] == [row['code']] and set(detail['returns']['values']) >= {'Q5', 'Q20', 'SQ3', 'S10'}
+        assert detail['q20'] == [row['code']] and set(detail['returns']['values']) >= {'Q20', 'S10'}
+        assert {'Q5', 'SQ3'}.isdisjoint(detail['returns']['values'])
         assert 'batch' not in detail
         full = tool_data(tools, token, 'research_batch', {'batch_id': batch, 'compact': False})['data']['batch']
         assert full['q20'][0]['code'] == row['code'] and 'request_id' not in full
@@ -323,19 +324,31 @@ def test_queue_retry_reports_batches_and_method_card_tools(web, tmp_path, mcp_ap
         assert tool_error(tools, token, 'research_method', {'card': 'missing'})['code'] == 'not_found'
 
 
-def test_batch_request_replays_scoped_ids_and_owner_form_shares_the_admission(web, tmp_path, mcp_app):
+def test_batch_request_replays_scoped_ids_and_owner_form_shares_the_admission(web, tmp_path, mcp_app, annual_clock):
     token = api_keys.create(web.conn, 'batches')
     with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
+        for day in ('2026-01-02', '2026-05-07'):
+            annual_clock[0] = day + 'T15:59:59+00:00'
+            error = tool_error(tools, token, 'research_batch_request', {'request_id': 'month-1'})
+            assert error['code'] == 'conflict' and '2026-05-08' in error['message']
+        annual_clock[0] = '2026-05-07T16:00:00+00:00'
         first = tool_data(tools, token, 'research_batch_request', {'request_id': 'month-1'})['data']
         assert (first['status'], first['path']) == ('queued', f"/batches/{first['batch_id']}")
+        annual_clock[0] = '2026-12-01T00:00:00+08:00'
         assert tool_data(tools, token, 'research_batch_request', {'request_id': 'month-1'})['data']['batch_id'] == first['batch_id']
         assert tool_error(tools, token, 'research_batch_request', {'request_id': 'month-2'})['code'] == 'conflict'
         assert tool_error(tools, token, 'research_batch_request', {'request_id': ' '})['code'] == 'invalid_arguments'
     origin = {'Origin': web.settings.base_url}
     with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as browser:
         assert browser.post('/auth/dev', headers=origin).status_code == 303
-        csrf = browser.get('/').context['csrf']
-        assert browser.post('/batches', headers=origin, data={'csrf': csrf, 'request_id': 'month-1'}).status_code == 409
+        page = browser.get('/batches')
+        assert '年度基线' in page.text and 'action="/batches"' not in page.text
+        csrf = page.context['csrf']
+        for day, reason in [('2026-12-01', '本年度已有未失败批次'), ('2025-12-01', '本年度受理已结束'),
+                            ('2025-05-07', '2025-05-08')]:
+            annual_clock[0] = day + 'T20:00:00+08:00'
+            rejected = browser.post('/batches', headers=origin, data={'csrf': csrf, 'request_id': 'month-1'})
+            assert rejected.status_code == 409 and reason in rejected.text
 
 
 def test_capital_scores_and_company_lookup_tools(web, tmp_path, mcp_app, monkeypatch):

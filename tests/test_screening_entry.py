@@ -26,7 +26,7 @@ def market():
     return Replay()
 
 
-@pytest.mark.parametrize('version', ['screen-v1.4', 'screen-v1.5'])
+@pytest.mark.parametrize('version', ['screen-v1.4', 'screen-v1.5', 'screen-v1.6'])
 def test_saved_mechanical_rule_controls_research_and_enters_independently(version, market, tmp_path, monkeypatch):
     from a_share_research import batches, service
     from a_share_research.policy import registry
@@ -41,9 +41,6 @@ def test_saved_mechanical_rule_controls_research_and_enters_independently(versio
 
     # The replay contains published CSI800 and CSI300 rows only.
     monkeypatch.setitem(batches.NEW_RULE, "benchmarks", batches.RULE["benchmarks"])
-    monkeypatch.setitem(batches.NEW_RULE, "version", version)
-    if version == 'screen-v1.4':
-        monkeypatch.delitem(batches.NEW_RULE, 'cyclical_industries')
     # Add an immediately due checkpoint to verify its stored groups using the same real session.
     monkeypatch.setitem(batches.NEW_RULE, "horizons_months", [0, 3, 6, 12])
     monkeypatch.setattr(db, "now", lambda: Clock.value.isoformat())
@@ -51,17 +48,24 @@ def test_saved_mechanical_rule_controls_research_and_enters_independently(versio
     monkeypatch.setattr(s.market, "client", lambda: market)
     stock = {"code": CODE}
     pools = {"as_of": "20261022", "universe": {"rows": [stock], "small": {"rows": []}},
-             "q20": [stock], "q5": [CODE], "s10": [], "sq3": []}
+             "q20": [stock], "s10": []}
     monkeypatch.setattr(s, "screen", lambda rule: pools)
-    conn = db.migrate_database(tmp_path / "monthly.db")
+    conn = db.migrate_database(tmp_path / "baseline.db")
     manifest = registry.register(conn, scoped_parameters())
     registry.activate(conn, manifest['identity'], expected_id=0, request_id='test', reason='机械入场测试')
-    ident = service.monthly_batch(conn, "2026-10", submit=True)["batch"]["id"]
-    assert s.tick(conn)
+    ident = service.create_batch(conn, "mechanical-rule")
+    if version == batches.ANNUAL_VERSION:
+        assert s.tick(conn)
+        expected_runs = [(CODE[:6], 'queued')]
+    else:
+        # Existing monthly cohorts start here with their original freeze and completed research step.
+        rule = batches.NEW_RULE | {"version": version, "picks": 5, "small": batches.NEW_RULE["small"] | {"picks": 3}}
+        pools.update(q5=[CODE], sq3=[])
+        s._save(conn, ident, rule=rule, **pools, status="frozen", frozen_at=db.now())
+        expected_runs = []
     row = s.load(conn.execute("SELECT * FROM batches WHERE id=?", (ident,)).fetchone())
     assert row["status"] == "frozen" and row["entry"] is None and row["frozen_at"] == db.now()
     assert all(row[field] == value for field, value in pools.items())
-    expected_runs = [(CODE[:6], 'queued')] if version == 'screen-v1.5' else []
     assert [tuple(r) for r in conn.execute("SELECT code,status FROM runs")] == expected_runs
     Clock.value = datetime.fromisoformat("2026-10-23T18:00:00+08:00")
     assert s.tick(conn)
@@ -69,7 +73,8 @@ def test_saved_mechanical_rule_controls_research_and_enters_independently(versio
     assert entered["entry"]["date"] == DAY and entered["status"] == "tracking"
     assert entered["entry"]["prices"] == {CODE: {"filled": True, "open": 24.42, "adj": 13.2697}}
     assert entered["marks"]["horizons"] == {"0m": s.returns(entered)}
-    assert set(s.returns(entered)["values"]) == {"Q5", "Q20", "SQ3", "S10", *batches.RULE["benchmarks"]}
+    groups = {"Q20", "S10"} if version == batches.ANNUAL_VERSION else {"Q5", "Q20", "SQ3", "S10"}
+    assert set(s.returns(entered)["values"]) == groups | set(batches.RULE["benchmarks"])
     assert all(entered[key] is None for key in ("selection", "l5", "small_selection", "sl3"))
     assert conn.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
     conn.close()

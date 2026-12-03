@@ -134,7 +134,7 @@ def test_concurrent_duplicate_collects_once(context, stop_capture, monkeypatch):
     ('daily_brief', '2026-02-30'), ('daily_brief', '20261022'), ('daily_brief', '2026-10-23'),
     ('advisor_scan', '2026-10-23'), ('advisor_weekly', '2025-W53'), ('advisor_weekly', '2026-W44'),
     ('advisor_weekly', '2026-W1'), ('benchmark', '2026-9'), ('benchmark', '2026-11'),
-    ('monthly_submit', '2026-11'),
+    ('annual_submit', '2026-11'),
 ])
 def test_invalid_or_future_slots_write_nothing(context, job, slot):
     ctx, _ = context

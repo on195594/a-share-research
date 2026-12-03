@@ -30,7 +30,9 @@ def run(card, day=DAY, holdings=()):
     return research, [p for p in prompts if p["kind"] == "research_opportunity"], escalations
 
 
-def test_real_card_projects_stance_and_prompts_on_v2_support(card):
+@pytest.mark.parametrize("origin", ["card", "external", "batch", "l5"])
+def test_real_card_projects_stance_and_prompts_on_v2_support(card, origin):
+    card["origin"] = origin
     research, prompts, escalations = run(card)
     row = research["candidates"][0]
     # v1 calls the 83.08 close neutral (conservative case -17.6%); v2 weights it to 18.4% expected.

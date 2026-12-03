@@ -285,7 +285,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['close_day'] == '2026-12-01' and material['snapshot']['as_of'].startswith('2026-12-02')
     assert set(material['snapshot']) == {
         'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'pool_high_water', 'pool_drawdown'}
-    assert material['snapshot']['candidate_closes'] == {'600995': '7', '600996': '12', '600998': '10'}
+    assert material['snapshot']['candidate_closes'] == {'600995': '7', '600997': '10', '600998': '10'}
     assert material['holding_cards']['600991'] == {
         'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'risks': ['应收款逾期', 'second risk'],
         'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31', 'hurdle_price': None,
@@ -293,8 +293,9 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['holding_cards']['600992'] is None
     openings = {c['code']: c.pop('opening') for c in material['candidates']}
     assert {c: (o['framework'], o['shares'], o.get('stop_loss_20')) for c, o in openings.items()} == {
-        '600995': ('A通用', 100, 5.606), '600996': ('C资源', 100, 9.009), '600998': (None, 100, None)}
+        '600995': ('A通用', 100, 5.606), '600997': (None, 100, None), '600998': (None, 100, None)}
     assert set(openings.pop('600998')) == {'framework', 'shares', 'cash_needed'}
+    assert openings.pop('600997')['framework'] is None
     for code, opening in openings.items():
         # The material quotes the ruling's own arithmetic for the smallest buy, whatever cash and budgets allow today.
         roomy = PARAMETERS | dict(max_position_risk_pct=100, max_portfolio_risk_pct=100)
@@ -317,11 +318,10 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['candidates'] == [
         dict(code='600995', name='候选600995', card=material['holding_cards']['600991'],
              reason='收盘价 7 已不高于研究立场的等待价 7.00（有效至 2026-12-31）'),
-        dict(code='600996', name='机械前列', card=None, screen=dict(group='S10', rank=1)),
+        dict(code='600997', name='候选600997', card=material['holding_cards']['600991']),
         dict(code='600998', name='分批候选', reason='研究立场为现在分批（报告 7 日内）',
              card=material['holding_cards']['600991'] | dict(stance_action='现在分批', stance_price=None, stance_valid_until=None))]
-    assert snapshot.evidence_refs == dict(report_ids=[5, 4], monitor_evaluation_ids=[1], candidate_report_ids=[6, 9],
-                                         screening_batch_ids=[1])
+    assert snapshot.evidence_refs == dict(report_ids=[5, 4], monitor_evaluation_ids=[1], candidate_report_ids=[6, 7, 9])
     assert material['monitor'] == dict(as_of=AS_OF.isoformat(), over_budget=[dict(code='600991', risk_pct=3, limit_pct=2)],
         at_wait_price=[dict(code='600995', close_date='2026-12-01', close=7, stance_price=7, stance_valid_until='2026-12-31')],
         alerts=[dict(code='600991', level='red', category='holding_deterioration', reason_code='margin',
@@ -360,7 +360,7 @@ def test_pool_and_researched_candidates_read_one_industry_map(account, monkeypat
         VALUES ('frozen',?,'20261201','{}','[]','[]',?,'[]')""",
         (AS_OF.isoformat(), '[{"code":"600998.SH","name":"候选","industry":"有色金属"}]'))
     inside = opening()
-    assert (outside[0], inside[0]) == (False, True)
+    assert (outside[0], inside[0]) == (False, False)
     assert outside[1] == inside[1] and inside[1]['framework'] == framework
     assert ('position_risk_pct' in inside[1]) is (framework is not None)
 
@@ -548,9 +548,8 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
             cycle_analysis.Initialize(expected_account_version=1, evidence_hashes=[sha]),
             directory,
         )
-        conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3)
-            VALUES ('frozen',?,'20261201','{}',?,'[]','[]','[]')""",
-            (AS_OF.isoformat(), '[{"code":"600995.SH","name":"候选"}]'))
+        run = db.create_run(conn, '600995', status='done')
+        db.save_report(conn, run, '600995', '候选', '2026Q3', True, '值得继续研究', dict(summary='核对回款'))
 
         monkeypatch.setenv('POLICY_V0_DB', str(db_path))
         monkeypatch.delenv('TUSHARE_TOKEN', raising=False)

@@ -34,14 +34,14 @@ def conn(tmp_path, monkeypatch):
         yield connection
 
 
-def _seed_batch(conn, rows, *, small_rows=None, as_of="20261130"):
+def _seed_batch(conn, rows, *, small_rows=None, as_of="20261130", rule=None):
     universe = {"rows": rows}
     if small_rows is not None:
         universe["small"] = {"rows": small_rows}
     conn.execute(
         "INSERT INTO batches(status, created_at, frozen_at, as_of, rule, universe, q20, q5, s10, sq3) "
-        "VALUES ('frozen', ?, ?, ?, '{}', ?, '[]', '[]', '[]', '[]')",
-        (db.now(), db.now(), as_of, json.dumps(universe, ensure_ascii=False)),
+        "VALUES ('frozen', ?, ?, ?, ?, ?, '[]', '[]', '[]', '[]')",
+        (db.now(), db.now(), as_of, json.dumps(rule or {}), json.dumps(universe, ensure_ascii=False)),
     )
 
 
@@ -73,6 +73,16 @@ def test_load_eligible_pool_reads_latest_batch_and_policy_boards(conn):
     as_of, pool = event_discovery.load_eligible_pool(conn)
     assert as_of == "20261130"
     assert set(pool) == {"600519", "002648", "920001"}
+
+
+def test_historical_nonseat_trap_is_read_from_frozen_factors(conn):
+    from a_share_research.batches import RULE
+
+    # Batch 3 U recorded these factors for 株冶集团. Nonseat rows lacked a persisted windfall field.
+    row = {"code": "600961.SH", "status": "ok", "growth": 1.5721894490314785, "pe": 6.5594}
+    _seed_batch(conn, [row], rule=RULE)
+    _, pool = event_discovery.load_eligible_pool(conn)
+    assert pool["600961"]["windfall"] == RULE["windfall_flag"]
 
 
 def test_exclusions_cover_blind_period_not_holdings_or_older_period(conn):
@@ -204,11 +214,13 @@ def test_rank_candidates_uses_report_rc_only_as_tie_breaker():
 
 
 def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, monkeypatch):
+    from a_share_research.batches import NEW_RULE
+
     _seed_batch(
         conn,
         [
             {"code": f"00000{i}.SZ", "name": f"样本{i}", "status": "ok", "total_mv_yi": 100.0, "growth": 0.05,
-             "profit_dedt": [1e8, 1e8, 1e8, 1e8]}
+             "profit_dedt": [1e8, 1e8, 1e8, 1e8], "windfall": NEW_RULE["windfall_flag"] if i == 4 else None}
             for i in range(1, 5)
         ],
     )
@@ -239,6 +251,7 @@ def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, mo
     req_payload = json.loads(runs[0]["request"])
     assert "事件驱动初筛触发" in req_payload["question"]
     assert "2026-12-02" in req_payload["question"]
+    assert "命中利润跳升陷阱" in req_payload["question"] and "PE <10" in req_payload["question"]
 
     # Immediate tick within cooldown does nothing.
     assert event_discovery.tick(conn, now=now, pro=pro) is False

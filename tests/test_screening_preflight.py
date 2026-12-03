@@ -1,7 +1,6 @@
 """Isolated synthetic regression tests for batch freeze and rule snapshots."""
 import copy
 import json
-from datetime import datetime
 
 import pandas as pd
 import pytest
@@ -21,8 +20,7 @@ def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
     codes = [f'{i:06d}.SZ' for i in (1, 2, 3, 4)]
     monkeypatch.setitem(NEW_RULE, 'weights', {'roe': 1.0, 'cash': 0.0, 'growth': 0.0, 'pe': 0.0})
     monkeypatch.setitem(NEW_RULE, 'momentum_days', 2)
-    month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
-    assert service.monthly_batch(worker, month, submit=True)['created']
+    service.create_batch(worker, 'frozen-rule-replay')
     saved = json.loads(worker.execute('SELECT rule FROM batches').fetchone()[0])
     monkeypatch.setitem(s.RULE, 'min_total_mv_yi', 200)
     monkeypatch.setitem(s.RULE, 'q20_per_industry', 1)
@@ -56,7 +54,7 @@ def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
     monkeypatch.setattr(s.market, 'trade_days', lambda *a: ['20261102', '20261103'])
     monkeypatch.setattr(s, 'indicator_check', lambda *a: {'status': 'ok'})
     monkeypatch.setattr(s, 'evaluate', lambda base, *a: base | {'status': 'ok', 'roe': float(codes.index(base['code'])),
-                                                                 'cash': 1., 'growth': .5, 'profit_dedt': [1., 2., 3., 4.]})
+                                                                 'cash': 1., 'growth': .5 if base['code'] == codes[1] else .4, 'profit_dedt': [1., 2., 3., 4.]})
     seen = []
     def momentum(pro, as_of, selected, rule=None):
         seen.append(copy.deepcopy(rule if rule is not None else s.RULE))
@@ -67,13 +65,13 @@ def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
     assert batch['status'] == 'frozen' and batch['rule'] == saved == seen[0]
     assert batch['marks'] is None and batch['selection'] is None and batch['l5'] is None
     assert batch['small_selection'] is None and batch['sl3'] is None
-    assert [r['code'] for r in batch['s10']] == batch['sq3'] == codes[-1:]
+    assert [r['code'] for r in batch['s10']] == codes[-1:]
     assert batch['universe']['small']['rows'][0]['code'] == codes[-1]
     assert worker.execute('SELECT count(*) FROM runs').fetchone()[0] == 0
     assert '生效政策尚未启用' in batch['universe']['research_gaps'][0]
-    assert [r['code'] for r in batch['q20']] == list(reversed(codes[:-1]))
-    assert batch['q5'] == list(reversed(codes[:-1]))[:2]
-    assert all(r['windfall'] == saved['windfall_flag'] for r in batch['q20'])
+    assert [r['code'] for r in batch['q20']] == [codes[2], codes[0]]
+    assert batch['q5'] is batch['sq3'] is None
+    assert [r['code'] for r in batch['universe']['rows'] if r['windfall'] == saved['windfall_flag']] == [codes[1]]
     assert {r['code'] for r in batch['q20'] if r['cycle_peak']} == {codes[0]}
     assert batch['s10'][0]['cycle_peak'] is False
 
@@ -84,7 +82,7 @@ def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
     {'version': 'screen-v99'}, {'industry': 'other'}, {'windfall_flag': None},
 ])
 def test_unsupported_or_incomplete_rules_fail_before_market_calls(monkeypatch, change):
-    rule = copy.deepcopy(s.RULE)
+    rule = copy.deepcopy(s.NEW_RULE)
     for key, value in change.items():
         if value is None:
             rule.pop(key)

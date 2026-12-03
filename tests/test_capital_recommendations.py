@@ -388,19 +388,19 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
     assert data['simulation'] == result | {'error': None}
     assert '建议增值' not in web.home_page(page_request('/'), 'owner').body.decode()
     page = asyncio.run(web.account_nav(owner_request('/account/nav')))
-    table = BeautifulSoup(page.body, 'html.parser').find(attrs={'aria-label': '建议增值'}).table
+    soup = BeautifulSoup(page.body, 'html.parser')
+    table = soup.find(attrs={'aria-label': '建议增值'}).table
     rows = table.tbody.find_all('tr')
     assert [r.th.get_text(strip=True) for r in rows] == ['2026-05-29', '2026-05-28', '2026-05-27']
     assert [r.find_all('td')[1].get_text(strip=True) for r in rows] == [
         '宿主减仓', 'AI 自主重复2026-05-27，不计入合计', 'AI 自主']
     assert '卖出 600981 100 股' in table.tbody.get_text() and '2 笔已成交' in table.tbody.get_text()
     assert '6 个月（主期限）' in table.thead.get_text() and '12 个月' not in table.thead.get_text()
-    assert [[c.get_text(strip=True) for c in r.find_all(['th', 'td'])] for r in table.tfoot.find_all('tr')] == [
-        ['宿主减仓合计', '+20.30', '+5.20', '+20.30'],
-        ['AI 自主合计', '+20.30', '+5.20', '+20.30'],
-        ['宿主减仓单条建议本金加权均值', '+0.14%', '+0.04%', '+0.14%'],
-        ['AI 自主单条建议本金加权均值', '+0.14%', '+0.04%', '+0.14%'],
-    ]
-    picks = BeautifulSoup(page.body, 'html.parser').find(attrs={'aria-label': 'AI 买入对比初筛池'}).table.tbody
+    totals = soup.find(attrs={'aria-label': '建议增值合计'})
+    assert [card.dt.get_text(strip=True) for card in totals.find_all('div')] == ['宿主减仓 · 至今', 'AI 自主 · 至今']
+    for card in totals.find_all('div'):
+        assert [v.get_text(strip=True) for v in card.find_all('dd')] == [
+            '+20.30', '单条加权均值 +0.14%', '3 个月 +5.20（+0.04%）', '6 个月（主期限） +20.30（+0.14%）']
+    picks = soup.find(attrs={'aria-label': 'AI 买入对比初筛池'}).table.tbody
     assert [[c.get_text(' ', strip=True) for c in r.find_all(['th', 'td'])] for r in picks.find_all('tr')][0] == [
         '000982', first_fill, '批次 7 S10 / SQ3 6 个月 2026-11-30', '+12.34%', '+5.00%', '+8.00%', '+7.34%']

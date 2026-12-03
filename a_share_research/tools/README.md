@@ -2,7 +2,7 @@
 
 `/mcp` 按调用授权开放工具；用 `ashare tools` 或 MCP `tools/list` 获取实际可见名称、输入输出 schema、读写属性与错误分类。[接入与授权](../../README.md#web-与-mcp-接入) · [CLI 配置与退出码](../../ops/README.md#cli-与退出码)
 
-已授权 OAuth 凭据与 PAT 可使用研究、月批、资金决定、扫描、订阅、公司与组合总览、账户和政策工具（远程 MCP 拒绝 `owner` 凭据）。业务权限、参数与结果类型由[注册表](registry.py)定义，进程内可用 `registry.invoke(context, name, arguments)` 走同一校验。
+已授权 OAuth 凭据与 PAT 可使用研究、年度初筛、资金决定、扫描、订阅、公司与组合总览、账户和政策工具（远程 MCP 拒绝 `owner` 凭据）。业务权限、参数与结果类型由[注册表](registry.py)定义，进程内可用 `registry.invoke(context, name, arguments)` 走同一校验。
 
 ## Web 服务与就绪检查
 
@@ -23,9 +23,9 @@
 | `research_status` | 按 `run_id` 或原凭据 `request_id` 二选一查回研究或价格参考任务；价格任务始终返回价格投影，完成后附 `price`；研究任务 `compact=false` 展开诊断与预算；排队中的任务附 `queue_ahead` 与 `queue_blockers`。 |
 | `research_price_request`、`research_price` | 对已有报告的公司以 `code`、`request_id` 发起价格参考（编号按凭据隔离，同号异公司报冲突）；按 `code` 读最新价格参考的价位、收盘日、有效期与 `expired`。 |
 | `research_queue`、`research_retry` | 读首页任务队列（排队、运行中、近期未重试失败及未闭环纠错核查）；按 `run_id` 重试已失败的研究、核查或价格参考，与网页重试共用同一新任务。 |
-| `research_batch_list`、`research_batch`、`research_batch_request` | 倒序列出全部批次的月份、状态、基准日与名单（`q5`/`sq3` 为机械选定，`l5`/`sl3` 为旧规则的模型选定）；按 `batch_id` 读单个批次与区间收益，`compact=false` 展开冻结记录；以 `request_id` 手动受理本月批次（编号按凭据隔离，本月已有未失败批次时报冲突）。 |
+| `research_batch_list`、`research_batch`、`research_batch_request` | 倒序列出全部批次的日期、状态、基准日与名单，年度组为 Q20 与 S10，历史批次保留冻结名单；按 `batch_id` 读单个批次与区间收益，`compact=false` 展开冻结记录；以 `request_id` 手动受理本年度批次（编号按凭据隔离，本年度已有未失败批次时报冲突）。 |
 | `capital_scores` | 读开户以来各资金决定的模拟记分明细、按期限累计的宿主及 AI 合计与单条建议本金加权均值，以及账本未匹配成交、已过期与有效期内未匹配执行腿（`owner_activity`）；未传 `nav_view` 时不另算重型 `account_nav`，`execution_basis_gap` 仅在 Web 净值页结合实际净值序列生成。 |
-| `research_batch_monthly_request`、`research_batch_monthly_status` | 以 `month`（`YYYY-MM`）提交上海当月批次或查询指定月状态；`compact=false` 展开 Q20、Q5、S10、SQ3 名单。 |
+| `research_batch_annual_request`、`research_batch_annual_status` | 以 `year`（`YYYY`）自动受理上海当年批次或查询指定年度的最新批次。手动与自动建批共用年度窗口；窗口内自动复用已有未失败批次。状态包含盲研提交缺口，`compact=false` 展开 Q20、S10 名单。见[年度受理规则](../../docs/judgment-validation.md#年度批次受理)。 |
 | `research_subscriptions`、`research_subscriptions_replace` | 读订阅及来源；传 `codes` 完整替换外部订阅，空列表清空。 |
 | `research_scan_request`、`research_scan_read`、`research_scan_weekly` | 按原凭据与 `request_id` 提交或查回扫描；按 `scan_id` 读结果或近七日汇总，`compact=false` 展开。 |
 
@@ -71,7 +71,7 @@ python -m a_share_research.policy.registry activate policy:IDENTITY \
 
 | 工具 | 输入与回执 |
 |---|---|
-| `schedule_run` | 传 `job`、`slot` 受理或查回（上海时间：止损 `stop_alert` 用 5 分钟整点 `YYYY-MM-DDTHH:MM`，日报 `daily_brief`、扫描 `advisor_scan` 与资金决定 `capital_decide` 用日期，周报 `advisor_weekly` 用 `YYYY-Www`，月度对比 `benchmark` 与月批发起 `monthly_submit` 用 `YYYY-MM`，月批状态 `monthly_status` 用 `YYYY-MM-DDTHH`）。 |
+| `schedule_run` | 传 `job`、`slot` 受理或查回（上海时间：止损 `stop_alert` 用 5 分钟整点 `YYYY-MM-DDTHH:MM`，日报 `daily_brief`、扫描 `advisor_scan` 与资金决定 `capital_decide` 用日期，周报 `advisor_weekly` 用 `YYYY-Www`，年度初筛发起 `annual_submit` 用日期，月度对比 `benchmark` 用 `YYYY-MM`，年度初筛状态 `annual_status` 用 `YYYY-MM-DDTHH`）。 |
 | `schedule_ack` | 传 `run_id` 确认本 grant 的 `ready` 回执，可重复确认。 |
 
 扫描返回 `running` 与 `scan_id` 时按原时段轮询；就绪 `text` 为推送正文（空串静默），扫描/周报政策评估失败时保留已取得披露或周报内容。采集失败返回 `failed`、`error_code` 与脱敏 `error`，重试原时段重评。资金决定 `ready` 含快槽 `result.task_id`，脚本静默确认。送达与重试预算见[宿主与 Hermes 手册](../../ops/README.md#定时运行确认与记分预算)。

@@ -6,7 +6,7 @@ import logging
 import re
 import sqlite3
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 from requests import RequestException
@@ -507,7 +507,7 @@ def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = N
 
 
 def company_cards(conn: sqlite3.Connection, *, holdings: bool = False) -> dict:
-    """Read subscription and frozen batch candidate cards, optionally adding verified current holdings."""
+    """Read subscribed cards, adding verified holdings and blind cards for the policy monitor."""
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
         return _company_cards(conn, holdings)
 
@@ -528,8 +528,9 @@ def _company_cards(conn, holdings):
         else:
             result['holdings_available'] = True
             for code in holding_codes:
-                # Keep the monitor contract's external/batch origins and preserve existing batch candidates.
                 scope.setdefault(stock_codes.normalize_key(code), 'external')
+            for code in scans.blind_card_codes(conn):
+                scope.setdefault(code, 'card')
     cards, missing = [], []
     history = scans.ScanHistory(conn) if scope else None
     for code, origin in scope.items():
@@ -685,22 +686,25 @@ def research_status(conn, *, requester: str | None = None, request_id: str | Non
         return view
 
 
-def create_batch(conn, request_id: str, *, created_at: str | None = None) -> int:
-    """Queue one live batch per calendar month, freezing the screening rule at admission."""
+def create_batch(conn, request_id: str, *, created_at: str | None = None,
+                 principal: api_keys.Principal | None = None) -> int:
+    """Queue one live batch per Shanghai calendar year, freezing the screening rule at admission."""
+    if principal is not None and not api_keys.is_active(conn, principal.key_id):
+        raise RequestError("研究凭据无效或已撤销", 403)
     created_at = created_at or db.now()
-    month = datetime.fromisoformat(created_at).astimezone(db.SHANGHAI).strftime("%Y-%m")
+    year = datetime.fromisoformat(created_at).astimezone(db.SHANGHAI).strftime("%Y")
     row = conn.execute(
         "INSERT INTO batches (request_id, status, created_at, rule) SELECT ?, 'queued', ?, ?"
-        " WHERE NOT EXISTS (SELECT 1 FROM batches WHERE strftime('%Y-%m', created_at, '+8 hours') = ? AND status != 'failed')"
+        " WHERE NOT EXISTS (SELECT 1 FROM batches WHERE strftime('%Y', created_at, '+8 hours') = ? AND status != 'failed')"
         " ON CONFLICT(request_id) DO NOTHING RETURNING id",
-        (request_id, created_at, json.dumps(batches.NEW_RULE, ensure_ascii=False), month),
+        (request_id, created_at, json.dumps(batches.NEW_RULE, ensure_ascii=False), year),
     ).fetchone()
     if row:
         return row["id"]
     existing = conn.execute("SELECT id FROM batches WHERE request_id = ?", (request_id,)).fetchone()
     if existing:
         return existing["id"]
-    raise RequestError("本月已有批次；每月一个独立批次", 409)
+    raise RequestError("本年度已有未失败批次", 409)
 
 
 def research_search(conn, q: str, *, code: str | None = None, section: str | None = None,
@@ -747,33 +751,57 @@ def research_search(conn, q: str, *, code: str | None = None, section: str | Non
     return result
 
 
-def monthly_batch(conn, month: str, *, submit: bool = False) -> dict:
-    """Automatic admission only: any existing month's batch, including failure, is final."""
-    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
-        raise RequestError("月份须为 YYYY-MM", 422)
-    fields = "id, status, error, created_at, frozen_at, as_of, q20, q5, s10, sq3"
-    query = f"SELECT {fields} FROM batches WHERE strftime('%Y-%m', created_at, '+8 hours') = ? ORDER BY id LIMIT 1"
-    if not submit:
-        row, created = conn.execute(query, (month,)).fetchone(), False
-    else:
-        # Serialize with other writers, including the existing manual INSERT. No check/insert race.
-        with db.transaction(conn):
-            stamp = db.now()  # Decide the month after acquiring the write lock, including midnight waits.
-            if month != datetime.fromisoformat(stamp).astimezone(db.SHANGHAI).strftime("%Y-%m"):
-                raise RequestError("自动发起仅限当前上海自然月，不补跑历史月份", 409)
-            row = conn.execute(query, (month,)).fetchone()
-            created = row is None
-            if created:
-                ident = create_batch(conn, f"monthly:{month}", created_at=stamp)
-                row = conn.execute(f"SELECT {fields} FROM batches WHERE id = ?", (ident,)).fetchone()
-    if row is None:
-        return {"version": VERSION, "month": month, "batch": None, "created": False}
-    summary = dict(row)
-    for key in ("q20", "q5", "s10", "sq3"):
-        if row[key] is not None:
-            members = json.loads(row[key])
-            summary[key] = [r["code"] for r in members] if key in ("q20", "s10") else members
-    return {"version": VERSION, "month": month, "created": created, "batch": summary}
+def _annual_admission_day(year: str, stamp: str) -> date:
+    day = datetime.fromisoformat(stamp).astimezone(db.SHANGHAI).date()
+    if day.strftime("%Y") != year:
+        raise RequestError("仅限上海当前年度，不补跑历史年份", 409)
+    return day
+
+
+def _annual_window(year: int) -> tuple[date, date]:
+    from a_share_research.account.ledger import LedgerError
+    from a_share_research.account.nav import CloseHistory
+
+    try:
+        sessions = sorted(CloseHistory().trading_days(date(year, 5, 1), date(year, 5, 31)))
+    except LedgerError as exc:
+        raise RequestError(str(exc), exc.status) from exc
+    if len(sessions) < 3:
+        raise RequestError(f"交易日历缺少 {year} 年 5 月的第三个交易日，请稍后重试", 503)
+    return sessions[2], date(year, 11, 30)
+
+
+def annual_batch(conn, year: str, *, submit: bool = False, principal: api_keys.Principal | None = None) -> dict:
+    """Return annual status, optionally admitting a batch if the year has no live one."""
+    if not re.fullmatch(r"[0-9]{4}", year):
+        raise RequestError("年份须为 YYYY", 422)
+    query = """SELECT id, status, error, created_at, frozen_at, as_of, q20, s10,
+                      json_extract(universe, '$.research_gaps') AS research_gaps FROM batches
+               WHERE strftime('%Y', created_at, '+8 hours') = ?"""
+    query += " ORDER BY status = 'failed', id DESC LIMIT 1" if submit else " ORDER BY id DESC LIMIT 1"
+    day = _annual_admission_day(year, db.now()) if submit else None
+    row = conn.execute(query, (year,)).fetchone()
+    created = False
+    if day is not None and 5 <= day.month <= 11 and (row is None or row["status"] == "failed"):
+        first, last = _annual_window(day.year)
+        if first <= day <= last:
+            # Calendar collection can race a manual admission or the end of the window.
+            with db.transaction(conn):
+                stamp = db.now()
+                day = _annual_admission_day(year, stamp)
+                row = conn.execute(query, (year,)).fetchone()
+                if first <= day <= last and (row is None or row["status"] == "failed"):
+                    request_id = f"annual:{year}" if row is None else f"annual:{year}:{row['id']}"
+                    create_batch(conn, request_id, created_at=stamp, principal=principal)
+                    row = conn.execute(query, (year,)).fetchone()
+                    created = True
+    summary = dict(row) if row else None
+    if summary is not None:
+        summary["research_gaps"] = json.loads(row["research_gaps"] or "[]")
+        for key in ("q20", "s10"):
+            if row[key] is not None:
+                summary[key] = [member["code"] for member in json.loads(row[key])]
+    return {"version": VERSION, "year": year, "created": created, "batch": summary}
 
 
 def submit_price(conn, code: str, request_id: str) -> int:
@@ -810,8 +838,27 @@ def request_price(conn, requester: str, request_id: str, code: str) -> dict:
         return run_link(submit_price(conn, code, _request_key(requester, request_id)))
 
 
-def request_batch(conn, requester: str, request_id: str) -> int:
-    """Owner admission of this month's batch, allowed again after a failed one; replays by caller-scoped ID."""
+def request_batch(conn, requester: str, request_id: str, *, principal: api_keys.Principal | None = None) -> int:
+    """Owner admission of this year's batch, allowed again after a failed one; replays by caller-scoped ID."""
     if not request_id.strip():
         raise RequestError("初筛请求编号不能为空", 400)
-    return create_batch(conn, _request_key(requester, request_id))
+    key = _request_key(requester, request_id)
+    day = datetime.fromisoformat(db.now()).astimezone(db.SHANGHAI).date()
+    previous = conn.execute(
+        "SELECT id, request_id FROM batches WHERE request_id=? OR "
+        "(strftime('%Y', created_at, '+8 hours')=? AND status!='failed') ORDER BY request_id=? DESC LIMIT 1",
+        (key, str(day.year), key),
+    ).fetchone()
+    if previous:
+        if previous["request_id"] == key:
+            return previous["id"]
+        raise RequestError("本年度已有未失败批次", 409)
+    if day.month == 12:
+        raise RequestError("本年度受理已结束，请在下一年 4 月 30 日后的第三个交易日起提交", 409)
+    first, last = _annual_window(day.year)
+    with db.transaction(conn):
+        stamp = db.now()
+        day = _annual_admission_day(str(day.year), stamp)
+        if not first <= day <= last:
+            raise RequestError(f"本年度受理日期为 {first} 至 {last}（上海时间），请在窗口内提交", 409)
+        return create_batch(conn, key, created_at=stamp, principal=principal)

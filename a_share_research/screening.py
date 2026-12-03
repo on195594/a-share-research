@@ -1,4 +1,4 @@
-"""Mechanical monthly screening and forward simulation against total-return benchmarks."""
+"""Mechanical annual screening and forward simulation against total-return benchmarks."""
 
 import json
 import logging
@@ -14,7 +14,7 @@ from a_share_research.db import SHANGHAI
 from a_share_research.market import ScreenError
 from a_share_research.policy import registry
 from a_share_research.core import boards
-from a_share_research.batches import MECHANICAL_VERSIONS, NEW_RULE, POLL_COLUMNS, horizons_complete, load, group_return, returns, small_rule
+from a_share_research.batches import ANNUAL_VERSION, MECHANICAL_VERSIONS, NEW_RULE, POLL_COLUMNS, horizons_complete, load, group_return, returns, small_rule
 # Keep the existing import surface for callers and frozen backtest experiments.
 from a_share_research.screening_factors import (
     RULE, _months_after, announced_by, annual_rows,
@@ -28,6 +28,7 @@ __all__ = [
     "percentiles",
     "pick",
     "score",
+    "windfall",
 ]
 
 log = logging.getLogger(__name__)
@@ -101,16 +102,13 @@ def momentum(pro, as_of: str, codes: list[str], rule: dict = RULE) -> dict:
 
 
 def screen(as_of: str | None = None, workers: int = 4, rule: dict = NEW_RULE) -> dict:
-    """Whole-market screen on the latest published session; returns universe, ranked rows and Q20/Q5."""
-    dual_versions = {"screen-v1.2", "screen-v1.3"} | MECHANICAL_VERSIONS
-    if rule.get("version") not in {"screen-v1", "screen-v1.1"} | dual_versions or rule.get("industry") != "SW2021 L1":
+    """Freeze U, Q20 and S10 using the annual rule saved at admission."""
+    if rule.get("version") != ANNUAL_VERSION or rule.get("industry") != "SW2021 L1":
         raise ScreenError("不支持的初筛规则版本或行业分类")
-    if rule["version"] != "screen-v1" and "windfall_flag" not in rule:
-        raise ScreenError("screen-v1.1 缺少利润跳升提示规则")
-    if rule["version"] in dual_versions and not isinstance(rule.get("small"), dict):
-        raise ScreenError(f"{rule['version']} 缺少小市值组规则")
-    if rule["version"] == "screen-v1.5" and not isinstance(rule.get("cyclical_industries"), list):
-        raise ScreenError("screen-v1.5 缺少周期行业列表")
+    if not isinstance(rule.get("windfall_flag"), dict):
+        raise ScreenError("缺少利润跳升规则")
+    if not isinstance(rule.get("small"), dict) or not isinstance(rule.get("cyclical_industries"), list):
+        raise ScreenError("缺少小市值组规则或周期行业列表")
     pro = market.client()
     as_of = as_of or latest_session(pro)
     start = _compact(datetime.strptime(as_of, "%Y%m%d").date() - timedelta(days=60))
@@ -128,9 +126,8 @@ def screen(as_of: str | None = None, workers: int = 4, rule: dict = NEW_RULE) ->
     frame["avg_amount"] = frame["ts_code"].map(avg_amount).fillna(0)
     # Both pools use the same market snapshot but have independent eligibility and ranks.
     pools = [(rule, *market_filters(frame, suspended, as_of, rule))]
-    if "small" in rule:
-        small = small_rule(rule)
-        pools.append((small, *market_filters(frame, suspended, as_of, small)))
+    small = small_rule(rule)
+    pools.append((small, *market_filters(frame, suspended, as_of, small)))
     eligible = pd.concat([pool[1] for pool in pools]).drop_duplicates("ts_code")
     since = f"{int(as_of[:4]) - 5}0101"
 
@@ -156,18 +153,20 @@ def screen(as_of: str | None = None, workers: int = 4, rule: dict = NEW_RULE) ->
     started = time.monotonic()
     with ThreadPoolExecutor(workers) as pool:
         companies = list(pool.map(company, eligible.itertuples(index=False)))
+    if not any(c["status"] == "ok" for c in companies):
+        raise ScreenError("没有合格候选")
     results = []
     for pool_rule, pool_frame, funnel, no_industry in pools:
         codes = set(pool_frame["ts_code"])
         members = [c for c in companies if c["code"] in codes]
-        ranked, candidates, mechanical = rank_candidates(members, pool_rule)
+        universe_rows, candidates = rank_candidates(members, pool_rule)
         counts = {s: sum(c["status"] == s for c in members) for s in ("ok", "excluded", "gap")}
         results.append({
             "universe": {"funnel": funnel | {f"factor_{k}": v for k, v in counts.items()},
                          "no_industry": no_industry, "benchmark_days": days,
                          "markets": pool_frame["market"].value_counts().to_dict(),
-                         "rows": ranked + [c for c in members if c["status"] != "ok"]},
-            "q20": candidates, "q5": mechanical,
+                         "rows": universe_rows + [c for c in members if c["status"] != "ok"]},
+            "q20": candidates,
         })
         log.info("screen %s %s–%s亿: %s companies in %.0fs, %s", as_of,
                  pool_rule["min_total_mv_yi"], pool_rule.get("max_total_mv_yi", "∞"),
@@ -179,14 +178,11 @@ def screen(as_of: str | None = None, workers: int = 4, rule: dict = NEW_RULE) ->
         log.exception("momentum for %s failed", as_of)
         moves = {r["code"]: {"return_60d": None, "drawdown": False} for r in candidates}
     for row in candidates:
-        row |= moves[row["code"]] | {"windfall": windfall(row, rule)}
-        if rule["version"] == "screen-v1.5":
-            row["cycle_peak"] = cycle_peak(row, rule)
-    result = {"as_of": as_of} | results[0]
-    if len(results) > 1:
-        result["universe"]["small"] = results[1]["universe"]
-        result |= {"s10": results[1]["q20"], "sq3": results[1]["q5"]}
-    return result
+        row |= moves[row["code"]]
+        row["cycle_peak"] = cycle_peak(row, rule)
+    large, small = results
+    large["universe"]["small"] = small["universe"]
+    return {"as_of": as_of, **large, "s10": small["q20"]}
 
 
 # ---------- simulation ----------
@@ -427,20 +423,15 @@ def tick(conn) -> bool:
         try:
             if batch["status"] == "queued":
                 request_id = batch["request_id"]
-                if request_id.startswith("monthly:") and request_id != f"monthly:{now:%Y-%m}":
-                    raise ScreenError("自动月批已错过发起月份，不使用后来数据补跑")
+                if request_id.startswith("annual:") and request_id.split(":", 2)[1] != f"{now:%Y}":
+                    raise ScreenError("自动年批已错过发起年度，不使用后来数据补跑")
                 started = conn.execute("UPDATE batches SET status = 'screening', step = 'screen', updated_at = ?"
                                        " WHERE id = ? AND status = 'queued' RETURNING id",
                                        (db.now(), batch["id"])).fetchone()
                 if started is None:
                     return False
                 result = screen(rule=batch["rule"])
-                if not result["q20"] and not result.get("s10"):
-                    raise ScreenError("没有合格候选")
-                step = "research" if batch["rule"]["version"] == "screen-v1.5" else None
-                _save(conn, batch["id"], status="frozen", step=step, frozen_at=db.now(), **result)
-                if step is None:
-                    return True
+                _save(conn, batch["id"], status="frozen", step="research", frozen_at=db.now(), **result)
                 batch.update(result, status="frozen", step="research")
             if batch["step"] == "research":
                 # The freeze has committed. A restart can finish this step without screening again.
@@ -502,7 +493,7 @@ def main() -> None:
     result = screen()
     print(json.dumps({"as_of": result["as_of"], "funnel": result["universe"]["funnel"],
                       "q20": [{k: r.get(k) for k in ("code", "name", "industry", "score", "roe", "cash", "growth", "pe")}
-                              for r in result["q20"]], "q5": result["q5"]}, ensure_ascii=False, indent=1,
+                              for r in result["q20"]], "s10": [r["code"] for r in result["s10"]]}, ensure_ascii=False, indent=1,
                      default=lambda v: None if isinstance(v, float) and math.isnan(v) else v))
 
 

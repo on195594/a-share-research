@@ -16,6 +16,8 @@ from a_share_research import companies, db, disclosure_checks, market, material,
 from a_share_research.core import boards
 from a_share_research.core.providers.tushare_quotes import to_tushare_stock_code
 from a_share_research.policy import registry
+from a_share_research.prompts import render_prompt
+from a_share_research.screening_factors import windfall
 
 log = logging.getLogger(__name__)
 
@@ -101,12 +103,13 @@ def _compact_day(value: object) -> str | None:
 def load_eligible_pool(conn) -> tuple[str | None, dict[str, dict]]:
     """Load `U`: status == 'ok' rows from latest frozen batch, filtered by active policy `untradable_boards`."""
     row = conn.execute(
-        "SELECT id, as_of, universe FROM batches WHERE q20 IS NOT NULL ORDER BY as_of DESC, id DESC LIMIT 1"
+        "SELECT id, as_of, rule, universe FROM batches WHERE q20 IS NOT NULL ORDER BY as_of DESC, id DESC LIMIT 1"
     ).fetchone()
     if row is None or not row["universe"]:
         return None, {}
     _, manifest = registry._active_policy(conn)
     untradable = manifest["parameters"].get("untradable_boards")
+    rule = json.loads(row["rule"])
     universe = json.loads(row["universe"])
     raw_rows = list(universe.get("rows") or [])
     if isinstance(universe.get("small"), dict):
@@ -124,7 +127,9 @@ def load_eligible_pool(conn) -> tuple[str | None, dict[str, dict]]:
             continue
         if not boards.advisable(code, untradable):
             continue
-        pool.setdefault(code, entry | {"company_key": code})
+        # Earlier batches only persisted the flag on seats. Evaluate their other U members at the frozen cutoff.
+        flag = entry["windfall"] if "windfall" in entry else windfall(entry, rule)
+        pool.setdefault(code, entry | {"company_key": code, "windfall": flag})
     return row["as_of"], pool
 
 
@@ -777,7 +782,10 @@ def discover(
         except Exception as exc:
             log.warning("event_discovery report_rc tie-breaker %s unavailable: %s", end_iso, market.redact_error(exc))
 
-    return rank_candidates(list(merged.values()), rc_counts), daily_used
+    ranked = rank_candidates(list(merged.values()), rc_counts)
+    for candidate in ranked:
+        candidate["windfall"] = pool[candidate["code"]]["windfall"]
+    return ranked, daily_used
 
 
 def recent_trade_days(pro, at: datetime, count: int = LOOKBACK_TRADE_DAYS) -> list[str]:
@@ -826,11 +834,7 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
         return False
     best = ranked[0]
     ann_compact = best["announced"].replace("-", "")
-    question = (
-        f"事件驱动初筛触发（{best['source']}，披露日 {best['announced']}，报告期 {best['period']}）："
-        f"归母/预计利润同比 {best['yoy']:+.1%}、较基准加速 {best['acceleration']:+.1%}、动态 PE {best['dynamic_pe']:.1f}x；"
-        "请核查本次披露的业绩持续性、驱动因素与估值是否支撑买入或调整。"
-    )
+    question = render_prompt("discovery_question.j2", event=best, trap=best["windfall"]).strip()
     run_id = service.submit(
         conn,
         best["code"],

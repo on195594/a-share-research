@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from requests import RequestException
 
 from a_share_research import db, gate, scans, service
+from a_share_research.account.ledger import LedgerError
 from a_share_research.market import redact_error
 from a_share_research.policy import account_view, benchmark, daily_brief, monitor, registry, stop_alert
 from a_share_research.tools import advisor_text
@@ -31,36 +32,30 @@ def _batch_event(batch, now):
     if status == 'failed':
         return 'failed'
     if status in ('frozen', 'tracking', 'closed'):
-        return 'completed_with_gaps' if batch['error'] else 'completed'
+        return 'completed_with_gaps' if batch['error'] or batch['research_gaps'] else None
     if now - datetime.fromisoformat(batch['created_at']) > timedelta(hours=48):
         return 'stuck'
     return None
 
 
-def _monthly_message(month, event, batch):
-    head = f"【月批】{month} {_describe_batch(batch)}"
+def _annual_message(year, event, batch):
+    head = f"【年度初筛】{year} {_describe_batch(batch)}"
     if event == 'failed':
-        lines = [f"{head}失败：{batch['error'] or '未记录原因'}。自动月批不自动重跑，需你决定是否在网页手动重开。"]
+        lines = [f"{head}失败：{batch['error'] or '未记录原因'}。可通过研究工具手动重开年度批次。"]
     elif event == 'stuck':
         lines = [f"{head}创建超过 48 小时仍未完成，请查看 Research 服务。"]
     else:
-        lines = [f"{head}已完成，冻结于 {batch['frozen_at'][:16]}，基准日 {batch['as_of']}。"]
+        lines = [f"{head}冻结于 {batch['frozen_at'][:16]}，基准日 {batch['as_of']}。"]
         if batch['error']:
             lines.append(f"批次备注：{batch['error']}")
+    lines.extend(f"盲研缺口：{gap}" for gap in batch['research_gaps'])
     lines.append('详情见批次页。')
     return '\n'.join(lines) + '\n'
 
 
-def _run_monthly(conn, job, slot, previous):
-    month = slot[:7]
-    submit = job == 'monthly_submit'
-    receipt = service.monthly_batch(conn, month, submit=submit)
-    batch = receipt['batch']
-    if submit:
-        label = _describe_batch(batch)
-        if receipt['created']:
-            return (f"【月批】已发起 {month} 月度候选{label}；机械初筛冻结或失败时另行通知。\n", {})
-        return f"【月批】{month} 已有{label}，按规则不再新建（失败批次也不自动重开）。\n", {}
+def _annual_status(conn, slot, previous):
+    year = slot[:4]
+    batch = service.annual_batch(conn, year)['batch']
     if batch is None:
         return '', previous
     event = _batch_event(batch, datetime.fromisoformat(db.now()))
@@ -70,23 +65,25 @@ def _run_monthly(conn, job, slot, previous):
     seen = previous.get('seen', [])
     if key in seen:
         return '', previous
-    return _monthly_message(month, event, batch), {'seen': [*seen, key]}
+    return _annual_message(year, event, batch), {'seen': [*seen, key]}
+
+
 _SLOT_FORMAT = {
     'stop_alert': 'YYYY-MM-DDTHH:MM（5 分钟整点）', 'daily_brief': 'YYYY-MM-DD',
     'advisor_scan': 'YYYY-MM-DD', 'capital_decide': 'YYYY-MM-DD', 'benchmark': 'YYYY-MM', 'advisor_weekly': 'YYYY-Www',
-    'monthly_submit': 'YYYY-MM', 'monthly_status': 'YYYY-MM-DDTHH',
+    'annual_submit': 'YYYY-MM-DD', 'annual_status': 'YYYY-MM-DDTHH',
 }
 
 
 def _slot_start(job, slot, now):
     try:
-        if job in ('stop_alert', 'monthly_status'):
+        if job in ('stop_alert', 'annual_status'):
             start = datetime.fromisoformat(slot)
-            canonical = start.isoformat(timespec='hours' if job == 'monthly_status' else 'minutes')
+            canonical = start.isoformat(timespec='hours' if job == 'annual_status' else 'minutes')
             if start.tzinfo is not None or start.minute % 5:
                 raise ValueError
         else:
-            monthly = job in ('benchmark', 'monthly_submit')
+            monthly = job == 'benchmark'
             day = date.fromisoformat(slot + '-01' if monthly else slot)
             start = datetime.combine(day, datetime.min.time())
             if job == 'advisor_weekly':
@@ -112,15 +109,11 @@ def _expired(row, start, now):
         return False
     if job == 'advisor_weekly':
         return now >= start + timedelta(weeks=1) and 'weekly' not in json.loads(row['result'] or '{}')
-    if job == 'monthly_submit':
-        # Admission is only for the current Shanghai month; a past month can never be admitted.
-        return (start.year, start.month) != (now.year, now.month)
-    return job in ('daily_brief', 'advisor_scan', 'capital_decide') and start.date() != now.date()
+    return job in ('daily_brief', 'advisor_scan', 'capital_decide', 'annual_submit') and start.date() != now.date()
 
 
 def _expire(conn, row):
-    span = '跨月' if row['job'] == 'monthly_submit' else '跨日'
-    text = '' if row['job'] == 'stop_alert' else f"{row['slot']} 的定时任务已{span}过期，本次未推送原时段正文。\n"
+    text = '' if row['job'] in ('stop_alert', 'annual_submit') else f"{row['slot']} 的定时任务已跨日过期，本次未推送原时段正文。\n"
     conn.execute("""UPDATE scheduled_runs SET status='expired',finished_at=?,text=?,result=NULL,state=NULL,
                     error=NULL,error_code=NULL WHERE id=?""", (db.now(), text, row['id']))
 
@@ -166,11 +159,11 @@ def _accept(ctx, job, slot, now):
 def _previous(conn, row):
     query = "SELECT state FROM scheduled_runs WHERE principal_key_id=? AND job=? AND status='acked'"
     args = [row['principal_key_id'], row['job']]
-    if row['job'] == 'monthly_status':
+    if row['job'] == 'annual_status':
         # Acks share second-resolution timestamps. The merged set orders ties.
         found = conn.execute(query + """ AND slot GLOB ? ORDER BY acked_at DESC,
                              json_array_length(state,'$.seen') DESC LIMIT 1""",
-                             (*args, row['slot'][:7] + '-*')).fetchone()
+                             (*args, row['slot'][:4] + '-*')).fetchone()
         return json.loads(found[0]) if found else {}
     if row['job'] == 'stop_alert':
         from a_share_research.policy.v0.commands_holdings import new_stop_alerts
@@ -252,7 +245,7 @@ def _safe_message(exc):
 def _failure(exc):
     if isinstance(exc, registry.PolicyError) and exc.code:
         return exc.code, _safe_message(exc)
-    if isinstance(exc, (registry.PolicyError, service.RequestError)):
+    if isinstance(exc, (registry.PolicyError, service.RequestError, LedgerError)):
         exc = domain_error(exc)
     if isinstance(exc, ToolError):
         return exc.code, _safe_message(exc)
@@ -327,9 +320,10 @@ def _complete(ctx, row, start):
                 # Even a failed account lookup or monitor can leave disclosures or a weekly digest.
                 if result:
                     text = _advisor_body(job, result)
-        elif job in ('monthly_submit', 'monthly_status'):
-            previous = _previous(conn, row) if job == 'monthly_status' else {}
-            text, state = _run_monthly(conn, job, row['slot'], previous)
+        elif job == 'annual_submit':
+            result = service.annual_batch(conn, row['slot'][:4], submit=True, principal=ctx.principal)
+        elif job == 'annual_status':
+            text, state = _annual_status(conn, row['slot'], _previous(conn, row))
         elif job == 'capital_decide':
             result = service.request_capital_decision(conn, ctx.principal)
         else:
@@ -446,7 +440,7 @@ def ack(ctx: Context, run_id: int) -> dict:
         if row['status'] != 'ready':
             raise ToolError('conflict', '仅可确认 ready 状态的定时运行', 409)
         state = row['state']
-        if row['job'] == 'monthly_status':
+        if row['job'] == 'annual_status':
             # Two different events can be ready before either delivery is acknowledged.
             seen = set(_previous(conn, row).get('seen', [])) | set(json.loads(state).get('seen', []))
             state = gate.canonical({'seen': sorted(seen)})

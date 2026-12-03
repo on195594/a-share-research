@@ -6,12 +6,10 @@ from decimal import Decimal, localcontext
 import json
 import sqlite3
 
-from a_share_research import capital_recommendations, capital_snapshot, db, scans, stock_codes, valuation
+from a_share_research import capital_recommendations, capital_snapshot, db, scans, valuation
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards, trading_costs
-from a_share_research.policy.v0 import (
-    domain, monitor_research, portfolio_scenario, risk_policy,
-)
+from a_share_research.policy.v0 import domain, monitor_research, portfolio_scenario
 
 DRIFT_PP = Decimal('0.03')
 COMPARISON_ASSUMPTIONS = [
@@ -228,23 +226,6 @@ def rule(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scenario.Leg
     return result
 
 
-def _mechanical(conn) -> tuple[list[int], dict[str, dict]]:
-    # Whole frozen pools: backtested Q5 trailed Q20 (6m -1.05, 12m -2.06 points).
-    batch = conn.execute('SELECT id,q20,s10 FROM batches WHERE q20 IS NOT NULL '
-                         'ORDER BY as_of DESC,id DESC LIMIT 1').fetchone()
-    if batch is None:
-        return [], {}
-    companies = {}
-    for group in ('q20', 's10'):
-        for rank, row in enumerate(json.loads(batch[group] or '[]'), 1):
-            screen = dict(group=group.upper(), rank=rank)
-            if 'cycle_peak' in row:
-                screen['cycle_peak'] = row['cycle_peak']
-            companies[stock_codes.normalize_key(row['code'])] = dict(
-                name=row['name'], screen=screen)
-    return [batch['id']], companies
-
-
 def _monitor(conn, ids):
     row = conn.execute('SELECT result FROM policy_evaluations WHERE id IN (SELECT value FROM json_each(?))',
                        (json.dumps(ids),)).fetchone()
@@ -459,11 +440,9 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
 
 
 def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
-    with db.transaction(conn, immediate=False):
-        batch_ids, mechanical = _mechanical(conn)
-        researched = {row[0] for row in conn.execute(
-            f'SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id=r.run_id WHERE {db.BLIND_FORMAL_REPORT}')}
-        codes = sorted(researched | mechanical.keys())
+    codes = [row[0] for row in conn.execute(
+        f'SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id=r.run_id '
+        f'WHERE {db.BLIND_FORMAL_REPORT} ORDER BY r.company_key')]
     snapshot = capital_snapshot.freeze(conn, candidate_codes=tuple(codes))
     with db.transaction(conn, immediate=False):
         parameters = capital_snapshot.decision_parameters(conn, snapshot)
@@ -480,25 +459,20 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             if code in held or not boards.advisable(code, parameters.get('untradable_boards')):
                 continue
             card = scans.card_or_none(conn, code, history=history)
-            candidate = dict(code=code, name=card['name'] if card else mechanical[code]['name'], card=_summary(conn, card))
-            if code in mechanical:
-                candidate['screen'] = mechanical[code]['screen']
+            if card is None or card['status'] != '有效':
+                continue
+            candidate = dict(code=code, name=card['name'], card=_summary(conn, card))
             if code in snapshot.candidate_closes:
-                # Pool and researched candidates share the policy monitor's industry map, not the pool's SW level 1.
                 candidate['opening'] = _opening(code, snapshot.candidate_closes[code], snapshot.candidate_industries.get(code),
                                                 snapshot.total_assets, parameters)
-            if code in snapshot.candidate_closes and (reason := monitor_research._opportunity(
-                    monitor_research._row(code, card), snapshot.as_of.date())) is not None:
-                candidate['reason'] = reason
-            elif code not in mechanical:
-                continue
+                if reason := monitor_research._opportunity(monitor_research._row(code, card), snapshot.as_of.date()):
+                    candidate['reason'] = reason
             candidates.append(candidate)
-            if card is not None:
-                report_ids.append(card['report_id'])
+            report_ids.append(card['report_id'])
         selected = {c['code'] for c in candidates}
         snapshot = replace(snapshot, candidate_closes={c: v for c, v in snapshot.candidate_closes.items() if c in selected},
                            evidence_refs=snapshot.evidence_refs | dict(report_ids=holding_report_ids,
-                               candidate_report_ids=report_ids, screening_batch_ids=batch_ids))
+                               candidate_report_ids=report_ids))
         public = capital_recommendations._SNAPSHOT.dump_python(snapshot, mode='json', include={
             'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes',
             'pool_high_water', 'pool_drawdown'})

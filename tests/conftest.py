@@ -23,6 +23,27 @@ def isolate_tushare_cache(monkeypatch, tmp_path):
 
 
 @pytest.fixture
+def annual_clock(monkeypatch):
+    import json
+    from datetime import date
+    from pathlib import Path
+    from a_share_research import db
+    from a_share_research.account.nav import CloseHistory
+
+    captured = json.loads((Path(__file__).parent / "data/backtest-dates.json").read_text())
+    days = {date.fromisoformat(day) for day in captured["days"]}
+
+    def trading_days(self, start, end):
+        assert min(days) <= start <= end <= max(days)
+        return {day for day in days if start <= day <= end}
+
+    monkeypatch.setattr(CloseHistory, "trading_days", trading_days)
+    clock = ["2026-05-08T20:00:00+08:00"]
+    monkeypatch.setattr(db, "now", lambda: clock[0])
+    return clock
+
+
+@pytest.fixture
 def web_module(tmp_path, monkeypatch):
     import importlib
     import sys

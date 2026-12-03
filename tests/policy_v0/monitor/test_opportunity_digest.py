@@ -30,8 +30,13 @@ def summarize(cards, day="2026-11-02"):
     return research, [p for p in prompts if p["kind"] == "opportunity_cost"]
 
 
-def test_four_holdings_one_candidate(cards):
+@pytest.mark.parametrize("origin", ["card", "external", "batch", "l5"])
+def test_four_holdings_one_candidate(cards, origin):
+    for card in cards["cards"]:
+        if card["code"] not in HOLDINGS:
+            card["origin"] = origin
     research, prompts = summarize(cards)
+    assert {r["code"] for r in research["candidates"]} == {"002648", "300750", "601600", "002946", "688578"}
     assert len(research["opportunity_costs"]) == 4
     assert len(prompts) == 1 and prompts[0]["code"] == "300750"
     assert prompts[0]["evidence"]["comparisons"] == research["opportunity_costs"]

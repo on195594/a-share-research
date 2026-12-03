@@ -5,7 +5,6 @@ import shutil
 import subprocess
 import sys
 from contextlib import closing, nullcontext
-from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -169,7 +168,7 @@ def test_frozen_batch_passes_only_when_entry_code_and_config_are_unchanged(opera
     if config:  # e.g. the slow worker's --lane in compose.yaml
         state.hashes['worker'] = 'changed'
     with closing(db.open(state.data / 'app.db')) as conn:
-        ident = service.create_batch(conn, 'monthly:release-guard')
+        ident = service.create_batch(conn, 'release-guard')
         conn.execute("UPDATE batches SET status='frozen', step=NULL WHERE id=?", (ident,))
     if held:
         with pytest.raises(RuntimeError, match='尚未空闲'):
@@ -184,7 +183,7 @@ def test_allow_frozen_entry_releases_waiting_batch_but_still_blocks_active_entry
     state = operations()
     state.commit, state.entry_diff = 'running', 'a_share_research/screening.py'
     with closing(db.open(state.data / 'app.db')) as conn:
-        ident = service.create_batch(conn, 'monthly:release-override')
+        ident = service.create_batch(conn, 'release-override')
         conn.execute("UPDATE batches SET status='frozen', step='entry' WHERE id=?", (ident,))
     with pytest.raises(RuntimeError, match='尚未空闲'):
         release(state, allow_frozen_entry=True)
@@ -229,16 +228,15 @@ def test_wrong_schema_or_worker_does_not_pass_release_gates(operations, failure)
     assert not (state.evidence / 'policy-gate.json').exists()
 
 
-def test_new_batch_in_shutdown_window_is_preserved(operations, monkeypatch):
+def test_new_batch_in_shutdown_window_is_preserved(operations, monkeypatch, annual_clock):
     state = operations()
     original = deploy.run
-    month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
     accepted = []
 
     def run(*args):
         if args == ('docker', 'compose', 'stop', '-t', '65', 'web'):
             with closing(db.open(state.data / 'app.db')) as conn:
-                accepted.append(service.monthly_batch(conn, month, submit=True)['batch']['id'])
+                accepted.append(service.request_batch(conn, 'web-owner', 'during-shutdown'))
         return original(*args)
 
     monkeypatch.setattr(deploy, 'run', run)
@@ -247,8 +245,7 @@ def test_new_batch_in_shutdown_window_is_preserved(operations, monkeypatch):
     assert all(state.running.values())
     assert ('backup',) not in state.events
     with closing(db.open(state.data / 'app.db')) as conn:
-        replay = service.monthly_batch(conn, month, submit=True)
-        assert not replay['created'] and accepted == [replay['batch']['id']]
+        assert accepted == [service.request_batch(conn, 'web-owner', 'during-shutdown')]
 
 
 def test_plan_then_release_with_standing_authorization(operations, local_policy):

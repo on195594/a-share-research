@@ -25,7 +25,7 @@ description: 通过统一 A 股服务读取研究报告与论点卡、处理账�
 - 发起研究（`research_request`）或段落纠错（`research_feedback`）时生成新的 `request_id`；受理后立即向用户提供 `run_id` 和可点击进度链接（Web 站点拼回执 `path`），本轮不轮询，稍后按 `run_id` 或原 `request_id` 用 `research_status` 查询。通过复核的报告作为正式结论引用。
 - 查进行中与失败任务用 `research_queue`，失败任务用 `research_retry` 按原输入重试；公司报告历史用 `research_reports`，只知简称时先用 `research_company_lookup` 确认代码，按卡片编号读方法卡用 `research_method`。
 - 价格参考先用 `research_price` 读取并核对 `as_of` 与 `expired`；过期或缺失时用 `research_price_request` 发起（须已有研究），受理后同研究任务一样给出进度链接。
-- 扫描和月批先看状态、时点与缺口，需要明细时仅在 `research_scan_read`、`research_scan_weekly`、`research_batch_monthly_status` 查询中传 `compact=false`；全部批次用 `research_batch_list`，单个批次名单与收益用 `research_batch`；所有者要求手动开始本月初筛时用 `research_batch_request`。用 `research_subscriptions` 查看订阅，替换时传期望保留的完整外部订阅列表。
+- 扫描和年度初筛先看状态、时点与缺口，需要明细时仅在 `research_scan_read`、`research_scan_weekly`、`research_batch_annual_status` 查询中传 `compact=false`；全部批次用 `research_batch_list`，单个批次名单与收益用 `research_batch`；所有者要求手动开始本年度初筛时用 `research_batch_request`。用 `research_subscriptions` 查看订阅，替换时传期望保留的完整外部订阅列表。
 
 **总览、监控与生效政策**
 - 查看收盘资金去向时用 `capital_recommendation` 读取最新建议，查历史时传 `recommendation_id`；各建议的模拟记分用 `capital_scores`。按宿主可执行股数说明改变，并核对有效期和快照后成交提示。

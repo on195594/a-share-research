@@ -92,11 +92,11 @@ class BatchRead(Arguments):
     compact: bool = True
 
 
-class MonthlyBatch(Arguments):
-    month: str = Field(pattern=r'^[0-9]{4}-(0[1-9]|1[0-2])$')
+class AnnualBatch(Arguments):
+    year: str = Field(pattern=r'^[0-9]{4}$')
 
 
-class MonthlyBatchStatus(MonthlyBatch):
+class AnnualBatchStatus(AnnualBatch):
     compact: bool = True
 
 
@@ -128,7 +128,7 @@ class SubscriptionCodes(Arguments):
 
 class ScheduleRun(Arguments):
     job: Literal['stop_alert', 'daily_brief', 'benchmark', 'advisor_scan', 'advisor_weekly', 'capital_decide',
-                 'monthly_submit', 'monthly_status']
+                 'annual_submit', 'annual_status']
     slot: str = Field(min_length=1, max_length=16)
 
 
@@ -334,12 +334,16 @@ def _batch_list(ctx: Context, args: Arguments) -> Payload:
 
 
 def _batch_summary(batch: dict) -> dict:
-    """Q5/SQ3 are the mechanical picks; L5/SL3 are the model selections of earlier rule versions."""
-    return dict(batch_id=batch['id'], status=batch['status'], error=(batch['error'] or '')[:240] or None,
-                month=datetime.fromisoformat(batch['created_at']).astimezone(db.SHANGHAI).strftime('%Y-%m'),
-                created_at=batch['created_at'], as_of=batch['as_of'], frozen_at=batch['frozen_at'],
-                q5=batch['q5'], sq3=batch['sq3'], l5=(batch['l5'] or {}).get('codes'),
-                sl3=(batch['sl3'] or {}).get('codes'), path=f"/batches/{batch['id']}")
+    from a_share_research import batches
+    created = datetime.fromisoformat(batch['created_at']).astimezone(db.SHANGHAI)
+    summary = dict(batch_id=batch['id'], status=batch['status'], error=(batch['error'] or '')[:240] or None,
+                   created_at=batch['created_at'], as_of=batch['as_of'], frozen_at=batch['frozen_at'],
+                   path=f"/batches/{batch['id']}")
+    if batch['rule'].get('version') == batches.ANNUAL_VERSION:
+        return summary | dict(year=created.strftime('%Y')) | {
+            key: [r['code'] for r in batch[key]] if batch[key] is not None else None for key in ('q20', 's10')}
+    return summary | dict(month=created.strftime('%Y-%m'), q5=batch['q5'], sq3=batch['sq3'],
+                          l5=(batch['l5'] or {}).get('codes'), sl3=(batch['sl3'] or {}).get('codes'))
 
 
 def _batch(ctx: Context, args: BatchRead) -> Payload:
@@ -355,7 +359,8 @@ def _batch(ctx: Context, args: BatchRead) -> Payload:
 
 
 def _request_batch(ctx: Context, args: BatchRequest) -> Payload:
-    batch_id = service.request_batch(ctx.connection, service.requester(ctx.connection, ctx.principal), args.request_id)
+    batch_id = service.request_batch(ctx.connection, service.requester(ctx.connection, ctx.principal),
+                                     args.request_id, principal=ctx.principal)
     return _batch(ctx, BatchRead(batch_id=batch_id))
 
 
@@ -377,16 +382,17 @@ def _company_lookup(ctx: Context, args: CompanyLookup) -> Payload:
                              gaps=[] if company or choices else ['没有找到这家公司，请输入 6 位代码或简称']))
 
 
-def _monthly_batch(ctx: Context, month: str, *, submit: bool = False, compact: bool = True) -> Payload:
-    data = service.monthly_batch(ctx.connection, month, submit=submit)
+def _annual_batch(ctx: Context, year: str, *, submit: bool = False, compact: bool = True) -> Payload:
+    data = service.annual_batch(ctx.connection, year, submit=submit, principal=ctx.principal)
     batch = data['batch']
     if compact:
         del data['batch']
     data['queried_at'] = db.now()
     if batch is None:
         return Payload(data=data | {'batch_id': None, 'status': 'absent', 'path': '/batches',
-                                    'gaps': ['该月尚无批次']})
+                                    'gaps': ['该年度尚无批次']})
     gaps = [batch['error'][:240]] if batch['error'] else []
+    gaps.extend(batch['research_gaps'])
     data.update(batch_id=batch['id'], status=batch['status'], path=f"/batches/{batch['id']}", gaps=gaps,
                 created_at=batch['created_at'], frozen_at=batch['frozen_at'], as_of=batch['as_of'])
     return Payload(data=data)
@@ -615,7 +621,7 @@ _TOOLS = (
          ScanRead, Payload, lambda c, a: Payload(data=scans.view(c.connection, a.scan_id, compact=a.compact))),
     Tool('research_scan_weekly', '读取近七日扫描分布和覆盖缺口，compact=false 展开周报',
          ScanView, Payload, lambda c, a: Payload(data=scans.weekly(c.connection, compact=a.compact, account_sources=True))),
-    Tool('research_subscriptions', '读取显式订阅和冻结候选及最近收盘时点', Arguments, Payload,
+    Tool('research_subscriptions', '读取显式订阅及最近收盘时点', Arguments, Payload,
          lambda c, a: Payload(data=scans.subscription_view(scans.subscriptions(c.connection)))),
     Tool('research_subscriptions_replace', '按公司代码完整替换外部订阅，提交空列表清空外部订阅',
          SubscriptionCodes, Payload, lambda c, a: Payload(data=scans.subscription_view(
@@ -623,16 +629,16 @@ _TOOLS = (
                                          authorize=lambda conn: authorize_tool(replace(c, connection=conn),
                                                                                TOOLS['research_subscriptions_replace'])))),
          access='write', collects=True, destructive=True),
-    Tool('research_batch_monthly_request', '受理上海当月的候选批次，已有批次返回原编号和状态',
-         MonthlyBatch, Payload, lambda c, a: _monthly_batch(c, a.month, submit=True), access='write'),
-    Tool('research_batch_list', '按编号倒序列出全部候选批次的月份、状态、基准日与机械或模型选定名单',
+    Tool('research_batch_annual_request', '上海当年 4 月 30 日后的第三个交易日至 11 月底受理年度初筛，已有未失败批次时返回原编号和状态',
+         AnnualBatch, Payload, lambda c, a: _annual_batch(c, a.year, submit=True), access='write', collects=True),
+    Tool('research_batch_list', '按编号倒序列出初筛批次、状态、基准日与冻结名单',
          Arguments, Payload, _batch_list),
     Tool('research_batch', '按批次编号读取状态、名单与区间收益，compact=false 展开冻结候选、选择与行情记录',
          BatchRead, Payload, _batch),
-    Tool('research_batch_request', '所有者手动受理本月候选批次；本月批次失败后可重开，同号重放返回原批次',
-         BatchRequest, Payload, _request_batch, access='write'),
-    Tool('research_batch_monthly_status', '按月查询机械初筛批次状态，可展开冻结的候选和机械组合名单',
-         MonthlyBatchStatus, Payload, lambda c, a: _monthly_batch(c, a.month, compact=a.compact)),
+    Tool('research_batch_request', '在年度初筛受理窗口内手动建批，失败后可重开，同号重放返回原批次',
+         BatchRequest, Payload, _request_batch, access='write', collects=True),
+    Tool('research_batch_annual_status', '按年度查询机械初筛批次状态，可展开冻结的候选和机械组合名单',
+         AnnualBatchStatus, Payload, lambda c, a: _annual_batch(c, a.year, compact=a.compact)),
     Tool('account_research_coverage', '分开读取成交明确采用的报告与成交时可查的报告',
          Arguments, TradeRows, _research_coverage),
 )

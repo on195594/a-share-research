@@ -3,7 +3,7 @@ import httpx
 import pytest
 import requests
 
-from a_share_research import db, service
+from a_share_research import service
 from support.mcp import rpc, tool_data, tool_error
 
 
@@ -35,26 +35,25 @@ def test_request_recovery_and_report_compaction_without_writes(server, mcp):
     assert counts == [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in ("runs", "calls", "reports")]
 
 
-def test_monthly_admission_and_polling_are_authenticated_and_idempotent(reading_server, mcp_tools):
-    from datetime import datetime
+def test_annual_admission_and_polling_are_authenticated_and_idempotent(reading_server, mcp_tools, annual_clock):
     conn, browser, *_ = reading_server
     client, token = mcp_tools, browser.headers['Authorization'].removeprefix('Bearer ')
-    month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
-    request = {'name': 'research_batch_monthly_request', 'arguments': {'month': month}}
+    year = '2026'
+    request = {'name': 'research_batch_annual_request', 'arguments': {'year': year}}
     assert rpc(client, None, 'tools/call', request).status_code == 401
-    result = tool_data(client, token, 'research_batch_monthly_request', {'month': month})['data']
+    result = tool_data(client, token, 'research_batch_annual_request', {'year': year})['data']
     assert result['created'] and result['status'] == 'queued'
-    replay = tool_data(client, token, 'research_batch_monthly_request', {'month': month})['data']
+    replay = tool_data(client, token, 'research_batch_annual_request', {'year': year})['data']
     assert not replay['created'] and replay['batch_id'] == result['batch_id']
-    assert tool_error(client, token, 'research_batch_monthly_request', {'month': '2020-01'})['code'] == 'conflict'
+    assert tool_error(client, token, 'research_batch_annual_request', {'year': '2020'})['code'] == 'conflict'
     # Inline frozen lists verify that expanded status exposes only mechanical members.
-    conn.execute("UPDATE batches SET status='frozen',as_of='20261127',frozen_at=?,q20=?,q5=?,s10='[]',sq3='[]' WHERE id=?",
-                 (result['created_at'], '[{"code":"600519.SH"}]', '["600519.SH"]', result['batch_id']))
-    status = tool_data(client, token, 'research_batch_monthly_status', {'month': month, 'compact': False})['data']
+    conn.execute("UPDATE batches SET status='frozen',as_of='20261127',frozen_at=?,q20=?,s10='[]' WHERE id=?",
+                 (result['created_at'], '[{"code":"600519.SH"}]', result['batch_id']))
+    status = tool_data(client, token, 'research_batch_annual_status', {'year': year, 'compact': False})['data']
     assert status['batch'] == {
         'id': result['batch_id'], 'status': 'frozen', 'created_at': result['created_at'],
         'error': None, 'frozen_at': result['created_at'], 'as_of': '20261127',
-        'q20': ['600519.SH'], 'q5': ['600519.SH'], 's10': [], 'sq3': [],
+        'q20': ['600519.SH'], 's10': [], 'research_gaps': [],
     }
     assert conn.execute('SELECT COUNT(*) FROM batches').fetchone()[0] == 1
 

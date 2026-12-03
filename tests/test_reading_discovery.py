@@ -161,7 +161,7 @@ def test_formal_queries_require_done_but_frozen_validation_does_not(conn, tmp_pa
     ('batch-1-600519.SH', False), ('batch-1oops-603606.SH', False),
 ])
 def test_batch_membership_drives_retry_note(conn, request_id, member):
-    batch = service.create_batch(conn, 'monthly:2026-11')
+    batch = service.create_batch(conn, 'manual-reading-test')
     assert batch == 1
     # All company/report evidence is captured; only request identity and queue state vary.
     candidate = db.create_run(conn, '603606.SH', request_id)

@@ -306,11 +306,11 @@ def test_subscriptions_and_closing_prices_normalize_suffixed_code(conn):
                  (RECORD['created_at'], json.dumps({'codes': [RECORD['code']]}), RECORD['created_at']))
     assert scans._closing_prices(conn, codes=['603606']) == {'603606': {'last_close': float(close), 'last_close_date': day}}
     expected = [{'code': '603606', 'origin': 'external', 'added_at': RECORD['created_at'],
-                 'last_close': float(close), 'last_close_date': day, 'origins': ['external', 'batch']}]
+                 'last_close': float(close), 'last_close_date': day, 'origins': ['external']}]
     assert scans.subscriptions(conn) == expected
     assert scans.replace_subscriptions(conn, ['603606'], catalog={'603606': RECORD['name']}) == expected
     assert conn.execute('SELECT COUNT(*) FROM subscriptions').fetchone()[0] == 1
-    assert [s['origins'] for s in scans.replace_subscriptions(conn, [], catalog={})] == [['batch']]
+    assert scans.replace_subscriptions(conn, [], catalog={}) == []
     assert conn.execute('SELECT COUNT(*) FROM subscriptions').fetchone()[0] == 0
 
 

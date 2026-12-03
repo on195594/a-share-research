@@ -175,13 +175,11 @@ def test_real_market_rows_stay_in_separate_pools():
 def test_frozen_v11_rankings_and_candidates_are_unchanged():
     rows = copy.deepcopy(CAPTURED_SMALL["large_companies"])
     before = copy.deepcopy(rows)
-    ranked, q20, q5 = rank_candidates(rows, RULE)
+    ranked = screening.score(copy.deepcopy(rows), RULE)
     assert [{"code": r["code"], "score": r["score"]} for r in ranked] == CAPTURED_SMALL["frozen_large_ranked"]
-    assert q20 == pick(ranked, 20, 3)
-    assert q5 == _codes(pick(q20, 5, 2))
     assert rows == before
     live = json.loads((DATA / "screen-rows.json").read_text())["rows"]
-    ranked, _, _ = rank_candidates([r | {"status": "ok"} for r in live], RULE)
+    ranked = screening.score([dict(r) for r in live], RULE)
     assert _codes(ranked) == _codes(live)
     assert [r["score"] for r in ranked] == [r["score"] for r in live]
 
@@ -189,8 +187,8 @@ def test_frozen_v11_rankings_and_candidates_are_unchanged():
 def test_small_ranks_are_local_and_do_not_change_large_ranks():
     small_rows = copy.deepcopy(CAPTURED_SMALL["small_companies"])
     large_rows = copy.deepcopy(CAPTURED_SMALL["large_companies"])
-    small, _, _ = rank_candidates(small_rows, SMALL_RULE_OBJ)
-    large, _, _ = rank_candidates(large_rows, NEW_RULE)
+    small, _ = rank_candidates(small_rows, SMALL_RULE_OBJ)
+    large, _ = rank_candidates(large_rows, NEW_RULE)
     assert [{"code": r["code"], "score": r["score"]} for r in large] == CAPTURED_SMALL["frozen_large_ranked"]
     counts = Counter(r["industry"] for r in small_rows)
     assert all(r["group_size"] == counts[r["industry"]] for r in small)
@@ -199,32 +197,37 @@ def test_small_ranks_are_local_and_do_not_change_large_ranks():
     assert any(r["score"] != combined[r["code"]]["score"] for r in small)
 
 
-def test_s10_and_sq3_have_their_own_seats_and_industry_limits():
-    _, s10, sq3 = rank_candidates(CAPTURED_SMALL["small_companies"], SMALL_RULE_OBJ)
-    assert len(s10) == 10 and max(Counter(r["industry"] for r in s10).values()) == 2
-    assert len(sq3) == 3 and sq3 == _codes(pick(s10, 3, 1))
-    industry = {r["code"]: r["industry"] for r in s10}
-    assert max(Counter(industry[c] for c in sq3).values()) == 1
-    assert SMALL_RULE_OBJ["mechanical_per_industry"] == SMALL_RULE_OBJ["picks_per_industry"] == 1
+def test_large_cap_trap_stays_in_universe_outside_ranks_and_seats():
+    # Frozen factors of 株冶集团, selected in batch 3 (2026-11-30).
+    trap = dict(code="600961.SH", industry="有色金属", status="ok", roe=26.540833333333335, cash=1.4197303840748503,
+                growth=1.5721894490314785, pe=6.5594)
+    rows = CAPTURED_SMALL["large_companies"]
+    clean, expected = rank_candidates(rows, NEW_RULE)
+    universe, selected = rank_candidates(rows + [trap], NEW_RULE)
+    assert universe == clean + [trap | {"windfall": NEW_RULE["windfall_flag"]}]
+    assert selected == expected
+    assert rank_candidates([trap], NEW_RULE) == (universe[-1:], [])
 
 
-def test_sq3_and_sl3_share_industry_constraints_and_leave_the_same_cash_seat():
-    rows = [r for r in CAPTURED_SMALL["small_companies"] if r["industry"] in {"食品饮料", "家用电器"}]
-    _, s10, sq3 = rank_candidates(rows, SMALL_RULE_OBJ)
-    assert len(sq3) == 2
-    assert sq3 == _codes(pick(s10, 3, SMALL_RULE_OBJ["picks_per_industry"]))
+def test_small_cap_trap_participates_in_percentiles_but_takes_no_seat():
+    # Frozen factors of 焦作万方, an S10 seat in batch 3 (2026-11-30).
+    trap = dict(code="000612.SZ", industry="有色金属", status="ok", roe=12.341433333333333, cash=1.2489089290009605,
+                growth=0.6309412736423259, pe=5.1149)
+    rows = CAPTURED_SMALL["small_companies"] + [trap]
+    ranked, selected = rank_candidates(rows, SMALL_RULE_OBJ)
+    expected = screening.score(copy.deepcopy(rows), SMALL_RULE_OBJ | {"version": "screen-v1.5"})
+    assert [(r["code"], r["score"]) for r in ranked] == [(r["code"], r["score"]) for r in expected]
+    assert next(r for r in ranked if r["code"] == trap["code"])["windfall"] == NEW_RULE["windfall_flag"]
+    assert trap["code"] in _codes(pick(expected, 10, 2))
+    assert _codes(selected) == _codes(pick([r for r in expected if r["code"] != trap["code"]], 10, 2))
+    assert len(selected) == 10 and max(Counter(r["industry"] for r in selected).values()) == 2
+    assert rank_candidates([trap], SMALL_RULE_OBJ)[1] == []
 
 
-def test_saved_v12_rule_retains_its_original_sq3_and_s10():
-    legacy = NEW_RULE | {"version": "screen-v1.2", "small": NEW_RULE["small"] | {"mechanical_per_industry": 2}}
-    rows = CAPTURED_SMALL["small_companies"]
-    old_ranked, old_s10, old_sq3 = rank_candidates(rows, small_rule(legacy))
-    assert [{"code": r["code"], "score": r["score"]} for r in old_ranked] == CAPTURED_SMALL["frozen_small_ranked"]
-    assert old_s10 == pick(old_ranked, 10, 2)
-    assert old_sq3 == _codes(pick(old_s10, 3, 2))
-    two_industries = [r for r in rows if r["industry"] in {"食品饮料", "家用电器"}]
-    assert len(rank_candidates(two_industries, small_rule(legacy))[2]) == 3
-    assert len(rank_candidates(two_industries, SMALL_RULE_OBJ)[2]) == 2
+def test_historical_small_pool_score_keeps_industry_percentiles():
+    rows = copy.deepcopy(CAPTURED_SMALL["small_companies"])
+    ranked = screening.score(rows, RULE)
+    assert [{"code": r["code"], "score": r["score"]} for r in ranked] == CAPTURED_SMALL["frozen_small_ranked"]
 
 
 def test_two_member_industry_uses_all_rankable_rows_in_its_pool():
@@ -234,15 +237,15 @@ def test_two_member_industry_uses_all_rankable_rows_in_its_pool():
                       status="ok") for i in range(12)]
     companies.append(dict(code="999999", industry="煤炭", status="gap"))
     legacy = SMALL_RULE_OBJ | {"version": "screen-v1.4"}
-    old, _, _ = rank_candidates(companies, legacy)
+    old = screening.score([dict(r) for r in companies if r["status"] == "ok"], legacy)
     assert next(r for r in old if r["code"] == "000001")["score"] == 1.0
-    ranked, _, sq3 = rank_candidates(companies, SMALL_RULE_OBJ)
+    ranked, s10 = rank_candidates(companies, SMALL_RULE_OBJ)
     rows = {r["code"]: r for r in ranked}
     leader = rows["000001"]
     assert leader["small_group"] and leader["group_size"] == 2
     assert [leader[f"{k}_pct"] for k in ("roe", "cash", "growth", "pe")] == [1 / 11] * 4
     assert leader["score"] == pytest.approx(1 / 11)
-    assert ranked[0]["code"] == sq3[0] == "000011"
+    assert ranked[0]["code"] == s10[0]["code"] == "000011"
     # Exactly min_group members keep industry percentiles: the weakest is 0, not 2/11.
     assert rows["000002"]["group_size"] == 10 and not rows["000002"]["small_group"]
     assert rows["000002"]["score"] == 0

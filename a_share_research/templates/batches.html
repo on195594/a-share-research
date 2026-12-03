@@ -1,16 +1,10 @@
 {% extends "base.html" %}
 {% import "_batch.html" as b with context %}
-{% block title %}候选初筛{% endblock %}
+{% block title %}年度基线{% endblock %}
 {% block main %}
 <section class="narrow">
-  <h1>候选初筛</h1>
-  <p>每月分别筛出大市值候选 Q20 和小市值候选 S10，按行业上限取机械组合 Q5、SQ3。名单自动冻结，下一交易日开盘模拟入场，在 3、6、12 个月与全收益指数比较。</p>
-  <form method="post" action="/batches" class="actions">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <input type="hidden" name="request_id" value="{{ request_id }}">
-    <button class="btn" type="submit">开始本月初筛</button>
-  </form>
-  <p class="hint">新批次双组初筛约 40–60 分钟，期间提交的单家研究会排队。金融股不在范围内。</p>
+  <h1>年度基线</h1>
+  <p>每年 4 月 30 日后的第三个交易日起筛选大市值 Q20 和小市值 S10。名单冻结后按下一交易日开盘价模拟入场，跟踪 3、6、12 个月的表现。</p>
 </section>
 
 <section class="narrow">
@@ -19,14 +13,14 @@
   <ul class="list">
   {% for batch in batches %}
     <li>
-      <a class="company" href="/batches/{{ batch.id }}"><strong>{{ b.month(batch) }}</strong></a>
+      <a class="company" href="/batches/{{ batch.id }}"><strong>{{ b.batch_title(batch) }}</strong></a>
       <p>{% if batch.status == "failed" %}<span class="flag">没有完成</span>{% else %}{{ b.batch_status[batch.status] }}{% endif %}
         <span class="muted">{% if batch.as_of %}· <span class="date">基准日 {{ b.day(batch.as_of) }}</span>{% endif %}{% if batch.l5 %} · {{ "大市值选定" if batch.get("sl3") else "选定" }} {{ batch.l5.codes | length }} 家{% if batch.get("sl3") %} · 小市值选定 {{ batch.sl3.codes | length }} 家{% endif %}{% endif %}</span></p>
     </li>
   {% endfor %}
   </ul>
   {% else %}
-  <p class="muted">还没有批次。开始本月初筛后，候选和模拟结果都会出现在这里。</p>
+  <p class="muted">尚无初筛批次。</p>
   {% endif %}
 </section>
 {% endblock %}

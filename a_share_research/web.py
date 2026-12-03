@@ -1188,8 +1188,7 @@ def batches_page(request: Request):
     if not (session := current_session(request)):
         return login_required()
     rows = reading.batch_list(conn)
-    return render(request, "batches.html", session, batches=[batches.load(r) for r in rows],
-                  request_id=uuid.uuid4().hex)
+    return render(request, "batches.html", session, batches=[batches.load(r) for r in rows])
 
 
 @pages.post("/batches")
@@ -1198,7 +1197,7 @@ def start_batch(request: Request, request_id: str = Form(""), csrf: str = Form("
     if not (session := current_session(request)):
         return login_required()
     if not csrf_ok(session, csrf, request):
-        return message(request, session, "页面已过期", "请返回候选初筛页面重新提交。", 403)
+        return message(request, session, "页面已过期", "请重新登录后再提交。", 403)
     if not 1 <= len(request_id) <= 128:
         return message(request, session, "无法开始初筛", "请求编号无效，请返回重试。", 422)
     try:
@@ -1217,6 +1216,7 @@ def batch_page(request: Request, batch_id: int):
     if row is None:
         return not_found(request, session)
     batch = batches.load(row)
+    annual = batch["rule"]["version"] == batches.ANNUAL_VERSION
     dual = "small" in batch["rule"]
     # Frozen rows keep the ids of failed runs that were later deleted; show their error without a dead link.
     linked = [r for r in (batch["q20"] or []) + (batch.get("s10") or []) if r.get("run_id")]
@@ -1226,13 +1226,13 @@ def batch_page(request: Request, batch_id: int):
             r["run_id"] = None
     results = batches.returns(batch)
     names = {r["code"]: r["name"] for r in (batch["q20"] or []) + (batch.get("s10") or [])}
-    pool_batches = [(batch, "", "大市值组 · Q20 / Q5", "总市值 ≥100 亿元，近 20 日日均成交额 ≥1 亿元。", "机械前五", "前五")]
+    pool_batches = [(batch, "", "大市值组 · Q20" if annual else "大市值组 · Q20 / Q5", "总市值 ≥100 亿元，近 20 日日均成交额 ≥1 亿元。", "机械前五", "前五")]
     if dual:
         small = dict(batch, q20=batch.get("s10") or [], q5=batch.get("sq3") or [],
                      l5=batch.get("sl3"), selection=batch.get("small_selection"),
                      universe=(batch.get("universe") or {}).get("small"),
                      rule=dict(batch["rule"], **batch["rule"]["small"]))
-        pool_batches.append((small, "small-", "小市值组 · S10 / SQ3",
+        pool_batches.append((small, "small-", "小市值组 · S10" if annual else "小市值组 · S10 / SQ3",
                              "30 亿元 ≤ 总市值 <100 亿元，近 20 日日均成交额 ≥3000 万元。", "机械前三", "前三"))
     pools = []
     for item, prefix, label, description, mechanical_label, mechanical_short in pool_batches:
@@ -1243,8 +1243,8 @@ def batch_page(request: Request, batch_id: int):
                       "draft": pool_draft,
                       "overview": charts.batch_overview(item), "sparks": charts.candidate_sparks(item.get("q20") or []),
                       "market_strip": charts.market_strip(item)})
-    return render(request, "batch.html", session, batch=batch, pools=pools,
-                  results=results, names=names, performance=charts.batch_returns(batch, results, names),
+    return render(request, "batch.html", session, batch=batch, pools=pools, annual=annual,
+                  mechanical=batch["rule"]["version"] in batches.MECHANICAL_VERSIONS, results=results, names=names, performance=charts.batch_returns(batch, results, names),
                   frozen_by=batches.FROZEN_BY,
                   cyclical_industries=batch["rule"].get("cyclical_industries", batches.NEW_RULE["cyclical_industries"]))
 

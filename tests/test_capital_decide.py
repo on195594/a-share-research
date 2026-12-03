@@ -48,13 +48,11 @@ def account(tmp_path, bind_account, monkeypatch):
                                    drawdown_halt_amount=15000, slippage_bps=10)
         manifest = registry.register(conn, params)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
-        # Q5 and SQ3 are subsets; the decision reads both whole pools.
-        conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
-            VALUES ('frozen',?,'20261127','{}','["600991.SH"]',
-                    '[{"code":"600991.SH","name":"候选","cycle_peak":false},{"code":"600993.SH","name":"次席"}]',
-                    '["000994.SZ"]','[{"code":"000994.SZ","name":"小盘","cycle_peak":true}]')""", (CLOSE.isoformat(),))
-        monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
+        for code in ('600991', '600993'):
+            run = db.create_run(conn, code, status='done')
+            db.save_report(conn, run, code, '候选', '2026Q3', True, '值得继续研究', dict(summary='核对回款'))
+        monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date()})
         quote = PriceQuote(10, '2026-11-27', '15:00:00', 'fixture')
         # Real Tushare stock_basic label of 300750, a trusted A通用 industry.
@@ -139,9 +137,8 @@ def test_research_error_is_returned_for_correction(account, monkeypatch, code, p
     calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
     material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
     assert material['active_research'] == ['600991', '600992']
-    assert [(c['code'], c['screen']) for c in material['candidates']] == [
-        ('000994', dict(group='S10', rank=1, cycle_peak=True)), ('600991', dict(group='Q20', rank=1, cycle_peak=False)),
-        ('600993', dict(group='Q20', rank=2))]
+    assert [c['code'] for c in material['candidates']] == ['600991', '600993']
+    assert all('screen' not in c for c in material['candidates'])
 
 
 # Real gaps of production blind report #216 (603606 东方电缆, 2026 Q3), placed on the real 601899 sample.
@@ -264,7 +261,6 @@ def pending_change(account, monkeypatch):
         close = 11
 
         def query(self, api, **params):
-            # 600993 is the other frozen Q20 seat that the bought stock is compared with.
             frames = dict(daily=[dict(ts_code='600991.SH', open=10, high=11, close=self.close),
                                  dict(ts_code='600993.SH', open=20, high=21, close=21)],
                           fund_daily=[dict(ts_code='515800.SH', open=1, high=1, close=1)],
@@ -315,8 +311,7 @@ def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(pe
     original = result()
     assert original['first_fill'] == '2026-11-30' and original['legs'][0]['price'] == '10.010'
     leg, = original['legs']
-    assert (leg['peers']['group'], leg['peers']['pool'], leg['peers']['top']) == ('Q20', ['600991', '600993'], ['600991'])
-    assert leg['selection']['mark'] == dict(date='2026-11-30', stock='0.1000', pool='0.0750', top='0.1000', excess='0.0250')
+    assert 'peers' not in leg and 'selection' not in leg
     writes = conn.total_changes
     capital_scoring.advance_all(conn, '2026-11-30')
     assert conn.total_changes == writes
@@ -662,11 +657,11 @@ def test_material_comparisons_caps_selected_targets_and_prioritizes_support_or_w
     )
     params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
                                drawdown_halt_amount=15000, slippage_bps=10)
-    # 5 batch targets (higher expected_return -> ranked[:5]) + 5 non-batch reason discovery targets:
+    # 5 high-return cards and 5 cards with opportunity reasons:
     # 600108/600109 have fresh stance only (lower priority), while 600105/600106/600107 are in support/wait price.
     candidates = [
         dict(
-            code=f'60010{i}', name=f'批次{i}', screen={'group': 'Q20', 'rank': i + 1},
+            code=f'60010{i}', name=f'候选{i}',
             opening=dict(framework='A通用'),
             card=dict(card_status='有效', expected_return=0.25 - i * 0.01, conservative_return=0.10, horizon_years=2.0),
         )

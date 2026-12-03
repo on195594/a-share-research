@@ -403,17 +403,17 @@ def test_capture_timeout_is_retried_only_once(monkeypatch):
     assert calls == ['schedule_run', 'schedule_run']
 
 
-@pytest.mark.parametrize('mode,fmt', [('submit', '%Y-%m'), ('status', '%Y-%m-%dT%H')])
-def test_monthly_cron_delivers_server_receipt(ashare_cli, tmp_path, monkeypatch, mode, fmt):
+@pytest.mark.parametrize('mode,fmt', [('submit', '%Y-%m-%d'), ('status', '%Y-%m-%dT%H')])
+def test_annual_cron_delivers_server_receipt(ashare_cli, tmp_path, monkeypatch, mode, fmt):
     home = tmp_path / 'home'
     monkeypatch.setenv('HOME', str(home))
-    job = 'monthly_' + mode
-    text = '【月批】正文\n'
+    job = 'annual_' + mode
+    text = '【年度初筛】正文\n'
     ashare_cli.reply('schedule_run', {'job': job, 'slot': '$slot', 'run_id': 3, 'status': 'ready', 'text': text})
     ashare_cli.reply('schedule_ack', {'run_id': 3, 'status': 'acked'})
     shanghai = ZoneInfo('Asia/Shanghai')
     before = datetime.now(shanghai)
-    result = subprocess.run([str(SOURCE / f'a-share-monthly-{mode}.sh')], text=True, capture_output=True, timeout=5)
+    result = subprocess.run([str(SOURCE / f'a-share-annual-{mode}.sh')], text=True, capture_output=True, timeout=5)
     after = datetime.now(shanghai)
     assert (result.returncode, result.stdout, result.stderr) == (0, text, '')
     (name, request), ack = ashare_cli.calls

@@ -445,12 +445,16 @@ def test_mechanical_batch_page_shows_candidates_without_research_failures(web, m
         del row[field]
     prices = json.loads((ROOT / 'tests/data/screen-prices.json').read_text())
     web.conn.execute(
-        "UPDATE batches SET status='tracking',q20=?,q5=?,s10='[]',sq3='[]',entry=?,marks=? WHERE id=?",
-        (json.dumps([row]), json.dumps([row['code']]), json.dumps(prices['entry']),
+        "UPDATE batches SET status='tracking',q20=?,s10='[]',entry=?,marks=? WHERE id=?",
+        (json.dumps([row]), json.dumps(prices['entry']),
          json.dumps({'latest': prices['mark']}), ident))
     html = web.batch_page(page_request(f'/batches/{ident}'), ident).body.decode()
-    for label in (batches.NEW_RULE['version'], row['name'], '大市值候选 Q20', '小市值候选 S10', '大市值机械 Q5', '小市值机械 SQ3'):
+    for label in (batches.NEW_RULE['version'], row['name'], '大市值候选 Q20', '小市值候选 S10', '年度基线净值', '中证800全收益'):
         assert label in html
+    assert 'Q5' not in html and 'SQ3' not in html
+    values = batches.returns(batches.load(web.conn.execute('SELECT * FROM batches WHERE id=?', (ident,)).fetchone()))['values']
+    for key in ('Q20', 'H00906.CSI'):
+        assert f'{1 + values[key]:.4f}' in html
     assert '未通过复核或研究失败' not in html and '选定公司各自表现' not in html and '/freeze' not in html
 
 

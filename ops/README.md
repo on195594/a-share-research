@@ -64,11 +64,11 @@ Hermes 以 `no_agent` 模式按上海时间运行 `~/.hermes/scripts/cron/` 脚�
 | 披露扫描 | `fbb0cbf6ee60` | `a-share-advisor.sh` | 周一至周五 16:37 |
 | 收盘资金决定 | `a4330a913b63` | `a-share-capital-decide.sh` | 周一至周五 16:47（本地静默受理，无正文投递） |
 | 顾问周报 | `7845e96f4184` | `a-share-advisor-weekly.sh` | 周日 18:07 |
-| 月批发起 | `3d8b860808e4` | `a-share-monthly-submit.sh` | 每月 1 日 20:00 |
-| 月批状态 | `112633a18054` | `a-share-monthly-status.sh` | 每月 1–3 日每小时 :30 |
+| 年度初筛发起 | `3d8b860808e4` | `a-share-annual-submit.sh` | 每日 20:00，在年度窗口内受理 |
+| 年度初筛状态 | `112633a18054` | `a-share-annual-status.sh` | 每日 20:30 |
 | 判断记分 | `2c0e2f798501` | `a-share-scoring.sh` | 周日 19:07 |
 
-先部署服务再同步同版本 CLI；提交 `ops/hermes/` 脚本改动后安装（与镜像发布分开，可用 `--target` 指定目录）：
+切换年度初筛时，按表内任务 ID 更新宿主的脚本入口和调度。先部署服务再同步同版本 CLI；提交 `ops/hermes/` 脚本改动后安装（与镜像发布分开，可用 `--target` 指定目录）：
 
 ```sh
 python3 ops/hermes/install.py --apply   # 校验工作树整洁与任务锁，复制脚本并清理退役文件
@@ -77,7 +77,7 @@ python3 ops/hermes/install.py --check   # 只读比对内容与可执行位
 
 ## 定时运行、确认与记分预算
 
-定时脚本按上海时间算时段并调 [`schedule_run`](../a_share_research/tools/README.md#定时运行与确认) 受理或查回，服务端按 `(principal_key_id, job, slot)` 保存结果与正文（`evaluation_id` 可查当时政策与证据）。脚本将非空 `text` 写 stdout 后用 `schedule_ack(run_id)` 确认 `ready` 行（重查已确认行静默结束；未确认的止损档位、机会或月批事件可能重推）。研究链接使用 `PUBLIC_BASE_URL`；停用月批用 `hermes cron pause` 分别暂停发起与状态任务。
+定时脚本按上海时间算时段并调 [`schedule_run`](../a_share_research/tools/README.md#定时运行与确认) 受理或查回，服务端按 `(principal_key_id, job, slot)` 保存结果与正文（`evaluation_id` 可查当时政策与证据）。脚本将非空 `text` 写 stdout 后用 `schedule_ack(run_id)` 确认 `ready` 行（重查已确认行静默结束；未确认的止损档位、机会或初筛异常可能重推）。研究链接使用 `PUBLIC_BASE_URL`；停用年度初筛用 `hermes cron pause` 分别暂停发起与状态任务。
 
 | 任务 | 查回与输出语义 |
 |---|---|
@@ -87,8 +87,8 @@ python3 ops/hermes/install.py --check   # 只读比对内容与可执行位
 | 扫描 `advisor_scan` | 按 `scan_id` 跟踪；跨日先补待送披露（失败存部分披露与原因），再评当日扫描与建仓机会。 |
 | 资金决定 `capital_decide` | 记录快槽 `task_id` 并静默确认；同账户范围与收盘日复用，跨日未受理过期。 |
 | 周报 `advisor_weekly` | 汇总研究状态、披露缺口与换仓复核，重试复用本周摘要；扫描与周报按最近确认机会去重。 |
-| 月批发起 `monthly_submit` | 按上海月复用批次（已有返回原编号，失败由所有者决定重开）。 |
-| 月批状态 `monthly_status` | 初筛失败、名单冻结、带缺口完成及建批超 48 小时未完时提示；同月已确认事件键由下次继承。 |
+| 年度初筛发起 `annual_submit` | 在[年度受理窗口](../docs/judgment-validation.md#年度批次受理)内静默建批，已有未失败批次时复用，只有失败批次时可再次受理。 |
+| 年度初筛状态 `annual_status` | 初筛失败、带缺口完成（含冻结后的盲研提交缺口）或超过 48 小时仍未完成时提示，已确认的同一批次同一类异常只推送一次。 |
 
 已输出正文后遇错则在末尾追加说明并以 0 退出送出全文，尚未输出正文即失败则以 1 退出触发失败摘要；`acked` 表示脚本已收执，最终送达查 Hermes 记录。退出码 21/22、超时或信号中断时，每 20 秒按原时段或编号查回（单请求重试窗 240 秒、单次 CLI 40 秒）；顾问整轮限 540 秒、其余 270 秒（止损另按当前 5 分钟时段裁剪并留出释放锁时间）。宿主 `cron.script_timeout_seconds=600`（排查提前超时核对 `HERMES_CRON_SCRIPT_TIMEOUT`）。
 

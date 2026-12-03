@@ -1,6 +1,5 @@
-"""Monthly admission and mechanical screening recovery."""
+"""Annual admission and mechanical screening recovery."""
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 import json
 from pathlib import Path
 from threading import Barrier
@@ -15,22 +14,25 @@ from support.templates import ENV
 DATA = Path(__file__).parent / "data"
 PRICES = json.loads((DATA / 'screen-prices.json').read_text())
 MARKET = json.loads((DATA / 'screen-entry-market.json').read_text())
-V13_RULE = batches.NEW_RULE | {'version': 'screen-v1.3'}
-V12_RULE = batches.NEW_RULE | {'version': 'screen-v1.2',
-                              'small': batches.NEW_RULE['small'] | {'mechanical_per_industry': 2}}
+HISTORICAL_RULE = batches.RULE | batches.NEW_RULE | {
+    'small': batches.NEW_RULE['small'] | {'picks': 3, 'picks_per_industry': 1, 'mechanical_per_industry': 1},
+}
+V13_RULE = HISTORICAL_RULE | {'version': 'screen-v1.3'}
+V12_RULE = HISTORICAL_RULE | {'version': 'screen-v1.2',
+                              'small': HISTORICAL_RULE['small'] | {'mechanical_per_industry': 2}}
 
 
-def test_concurrent_monthly_requests_are_one_batch(tmp_path):
-    path = tmp_path / 'monthly.db'
+def test_concurrent_annual_requests_are_one_batch(tmp_path, annual_clock):
+    path = tmp_path / 'annual.db'
     db.migrate_database(path).close()
-    month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
+    year = '2026'
     barrier = Barrier(2)
 
     def submit():
         conn = db.migrate_database(path)
         barrier.wait()
         try:
-            return service.monthly_batch(conn, month, submit=True)
+            return service.annual_batch(conn, year, submit=True)
         finally:
             conn.close()
 
@@ -42,87 +44,138 @@ def test_concurrent_monthly_requests_are_one_batch(tmp_path):
     row = conn.execute('SELECT * FROM batches').fetchone()
     assert batches.load(row)['rule'] == batches.NEW_RULE
     conn.execute("UPDATE batches SET status='failed',error='test interrupted' WHERE id=?", (row['id'],))
-    assert service.monthly_batch(conn, month, submit=True)['batch']['status'] == 'failed'
-    assert conn.execute('SELECT COUNT(*) FROM batches').fetchone()[0] == 1
-    # Explicit manual retry after failure remains available, unlike automatic admission.
-    assert service.create_batch(conn, 'manual-retry') != row['id']
+    retry = service.request_batch(conn, 'web-owner', 'manual-retry')
+    assert retry != row['id']
+    assert service.annual_batch(conn, year)['batch']['id'] == retry
     assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == 0
     conn.close()
 
 
-@pytest.mark.parametrize('status', ['queued', 'screening', 'frozen', 'tracking', 'closed', 'failed'])
-def test_existing_manual_batch_suppresses_automatic(tmp_path, status):
-    conn = db.migrate_database(tmp_path / 'monthly.db')
+@pytest.mark.parametrize('status', ['queued', 'screening', 'frozen', 'tracking', 'closed'])
+def test_existing_manual_batch_suppresses_automatic(tmp_path, status, annual_clock):
+    conn = db.migrate_database(tmp_path / 'annual.db')
     ident = service.create_batch(conn, 'manual')
     conn.execute('UPDATE batches SET status=? WHERE id=?', (status, ident))
-    month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
-    result = service.monthly_batch(conn, month, submit=True)
+    year = '2026'
+    result = service.annual_batch(conn, year, submit=True)
     assert not result['created'] and result['batch']['id'] == ident
-    if status == 'closed':
-        with pytest.raises(service.RequestError):
-            service.create_batch(conn, 'duplicate-closed-month')
+    with pytest.raises(service.RequestError, match='本年度已有未失败批次'):
+        service.request_batch(conn, 'web-owner', 'duplicate-year')
     with pytest.raises(service.RequestError, match='不补跑'):
-        service.monthly_batch(conn, '2020-01', submit=True)
+        service.annual_batch(conn, '2020', submit=True)
     conn.close()
 
 
-def test_shanghai_month_boundary_reads_utc_stamp(tmp_path):
-    path = tmp_path / 'monthly.db'
+def test_shanghai_year_boundary_reads_utc_stamp(tmp_path):
+    path = tmp_path / 'annual.db'
     conn = db.migrate_database(path)
-    # Time-only boundary inputs: UTC November ends while Shanghai December has begun.
-    conn.execute("INSERT INTO batches(status,created_at,rule) VALUES ('failed','2026-11-30T16:00:00+00:00','{}')")
+    # Time-only boundary inputs: UTC December ends while Shanghai January has begun.
+    conn.execute("INSERT INTO batches(status,created_at,rule) VALUES ('failed','2025-12-31T16:00:00+00:00','{}')")
     reader = db.migrate_database(path)
     reader.execute('PRAGMA busy_timeout = 0')
     with db.transaction(conn):
-        assert service.monthly_batch(reader, '2026-12')['batch']['status'] == 'failed'
-        assert service.monthly_batch(reader, '2026-11')['batch'] is None
+        assert service.annual_batch(reader, '2026')['batch']['status'] == 'failed'
+        assert service.annual_batch(reader, '2025')['batch'] is None
     reader.close()
     conn.close()
 
 
-def test_monthly_tool_replays_web_batch_and_preserves_conflict(tmp_path):
+def test_annual_tool_replays_existing_batch_and_preserves_conflict(tmp_path, annual_clock):
     from a_share_research import api_keys
     from a_share_research.tools.registry import Context, ToolError, invoke
 
-    path = tmp_path / 'monthly.db'
+    path = tmp_path / 'annual.db'
     conn = db.migrate_database(path)
     try:
-        token = api_keys.create(conn, 'monthly-test')
+        token = api_keys.create(conn, 'annual-test')
         ctx = Context(conn, path, api_keys.authenticate(conn, token))
-        month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
-        original = service.monthly_batch(conn, month, submit=True)['batch']['id']
-        result = invoke(ctx, 'research_batch_monthly_request', {'month': month})['data']
+        year = '2026'
+        original = service.annual_batch(conn, year, submit=True)['batch']['id']
+        result = invoke(ctx, 'research_batch_annual_request', {'year': year})['data']
         assert not result['created'] and result['batch_id'] == original
         assert result['status'] == 'queued' and result['path'] == f'/batches/{original}'
         with pytest.raises(ToolError) as error:
-            invoke(ctx, 'research_batch_monthly_request', {'month': '2020-01'})
+            invoke(ctx, 'research_batch_annual_request', {'year': '2020'})
         assert (error.value.status, error.value.code) == (409, 'conflict')
         assert conn.execute('SELECT COUNT(*) FROM batches').fetchone()[0] == 1
     finally:
         conn.close()
 
 
-def test_interrupted_screening_keeps_the_same_failed_batch(tmp_path):
+@pytest.mark.parametrize('tool,args', [
+    ('research_batch_request', {'request_id': 'manual'}),
+    ('research_batch_annual_request', {'year': '2026'}),
+    ('schedule_run', {'job': 'annual_submit', 'slot': '2026-05-08'}),
+])
+def test_revocation_during_calendar_collection_blocks_batch_write(tmp_path, annual_clock, monkeypatch, tool, args):
+    from contextlib import closing
+    from a_share_research import api_keys
+    from a_share_research.account.nav import CloseHistory
+    from a_share_research.tools.registry import Context, ToolError, invoke
+
+    path = tmp_path / 'annual.db'
+    with closing(db.migrate_database(path)) as conn:
+        token = api_keys.create(conn, 'annual-revocation')
+        ctx = Context(conn, path, api_keys.authenticate(conn, token))
+        trading_days = CloseHistory.trading_days
+
+        def revoke_during_calendar(history, start, end):
+            with closing(db.open(path)) as owner:
+                assert api_keys.revoke(owner, ctx.principal.key_id)
+            return trading_days(history, start, end)
+
+        monkeypatch.setattr(CloseHistory, 'trading_days', revoke_during_calendar)
+        with pytest.raises(ToolError) as error:
+            invoke(ctx, tool, args)
+        assert (error.value.status, error.value.code) == (403, 'forbidden')
+        assert conn.execute('SELECT count(*) FROM batches').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('manual', [False, True])
+def test_window_closes_during_calendar_collection(tmp_path, annual_clock, monkeypatch, manual):
+    from contextlib import closing
+    from a_share_research.account.nav import CloseHistory
+
+    annual_clock[0] = '2026-11-30T23:59:59+08:00'
+    trading_days = CloseHistory.trading_days
+
+    def cross_midnight(history, start, end):
+        annual_clock[0] = '2026-12-01T00:00:00+08:00'
+        return trading_days(history, start, end)
+
+    monkeypatch.setattr(CloseHistory, 'trading_days', cross_midnight)
+    with closing(db.migrate_database(tmp_path / 'annual.db')) as conn:
+        if manual:
+            with pytest.raises(service.RequestError, match='2026-11-30'):
+                service.request_batch(conn, 'web-owner', 'manual')
+        else:
+            assert not service.annual_batch(conn, '2026', submit=True)['created']
+        assert conn.execute('SELECT count(*) FROM batches').fetchone()[0] == 0
+
+
+def test_interrupted_screening_reopens_after_failure(tmp_path, annual_clock):
     from a_share_research import screening
 
-    conn = db.migrate_database(tmp_path / 'monthly.db')
-    month = datetime.now(db.SHANGHAI).strftime('%Y-%m')
-    ident = service.monthly_batch(conn, month, submit=True)['batch']['id']
+    conn = db.migrate_database(tmp_path / 'annual.db')
+    year = '2026'
+    ident = service.annual_batch(conn, year, submit=True)['batch']['id']
     conn.execute("UPDATE batches SET status='screening' WHERE id=?", (ident,))
     screening.recover(conn)
-    receipt = service.monthly_batch(conn, month, submit=True)
-    assert not receipt['created'] and receipt['batch']['id'] == ident
-    assert receipt['batch']['status'] == 'failed' and receipt['batch']['error']
-    assert not screening.tick(conn)
+    failed = service.annual_batch(conn, year)['batch']
+    assert failed['id'] == ident and failed['status'] == 'failed' and failed['error']
+    receipt = service.annual_batch(conn, year, submit=True)
+    assert receipt['created'] and receipt['batch']['id'] != ident and receipt['batch']['status'] == 'queued'
+    replay = service.annual_batch(conn, year, submit=True)
+    assert not replay['created'] and replay['batch']['id'] == receipt['batch']['id']
     assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == 0
     conn.close()
 
 
-def test_queued_monthly_batch_cannot_start_in_a_later_month(tmp_path):
+def test_queued_annual_batch_cannot_start_in_a_later_year(tmp_path):
     from a_share_research import screening
 
     conn = db.migrate_database(tmp_path / 'late.db')
-    ident = service.create_batch(conn, 'monthly:2020-01')
+    ident = service.create_batch(conn, 'annual:2020')
     assert screening.tick(conn)
     row = conn.execute('SELECT status,error FROM batches WHERE id=?', (ident,)).fetchone()
     assert row['status'] == 'failed' and '不使用后来数据补跑' in row['error']
@@ -138,7 +191,7 @@ def test_freeze_queues_blind_research_for_eligible_candidates_once(tmp_path, mon
     batch_id = service.create_batch(conn, 'candidate-test')
     codes = ['601001', '601002', '688001', '601003', '601004']
     rows = [dict(code=f'{code}.SH', name=f'虚构公司{i}') for i, code in enumerate(codes)]
-    result = dict(as_of='20261130', universe={}, q20=rows[:3], q5=[], s10=rows[3:], sq3=[])
+    result = dict(as_of='20261130', universe={}, q20=rows[:3], s10=rows[3:])
     monkeypatch.setattr(screening, 'screen', lambda rule: result)
 
     # A blind report is usable. The same formal report in holdings mode cannot supply a blind card.
@@ -172,7 +225,7 @@ def test_interrupted_candidate_submission_resumes_the_committed_freeze(tmp_path,
     service.create_batch(conn, 'interrupted')
     rows = [{'code': '601001.SH', 'name': '虚构公司'}]
     monkeypatch.setattr(screening, 'screen', lambda rule: dict(as_of='20261130', universe={},
-                        q20=[], q5=[], s10=rows, sq3=[]))
+                        q20=[], s10=rows))
     submit = service.submit
 
     def interrupt(*args, **kwargs):
@@ -216,7 +269,7 @@ def test_all_s10_members_enter_and_score_even_outside_sq3(version):
     # Pool membership is an inline batch fixture; every simulated price is from the captured session.
     codes = list(PRICES['entry']['prices'])
     rows = [{'code': code} for code in codes]
-    batch = {'rule': batches.NEW_RULE | {'version': version}, 'entry': PRICES['entry'], 'marks': {'latest': PRICES['mark']},
+    batch = {'rule': HISTORICAL_RULE | {'version': version}, 'entry': PRICES['entry'], 'marks': {'latest': PRICES['mark']},
              'q20': rows[:1], 'q5': codes[:1], 's10': rows[1:], 'sq3': codes[1:2]}
     assert screening.entry_codes(batch) == codes
     values = batches.returns(batch)['values']
