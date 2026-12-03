@@ -11,7 +11,7 @@ import pytest
 from support.delivery import FAILURE
 from support.templates import ENV, TEMPLATES
 from support.web import page_request
-from a_share_research.evidence import report_source_view
+from bs4 import BeautifulSoup
 from markupsafe import escape
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -125,29 +125,25 @@ def test_diagnostic_queue_reports_formal_research_and_background_work(web):
 
 @pytest.mark.parametrize('source_kind', ['base', 'supplement'])
 @pytest.mark.parametrize('page_state', ['recorded', 'missing'])
-def test_report_scope_distinguishes_unrecorded_pages_and_keeps_source_links(source_kind, page_state):
-    records = json.loads((ROOT / 'tests/data/continuation-records.json').read_text())['records']
-    body = next(r['report']['body'] for r in records if r['report']['id'] == 37)
+def test_report_scope_distinguishes_unrecorded_pages_and_keeps_source_links(web, owner_request, source_kind, page_state):
+    body = json.loads(web.conn.execute("SELECT body FROM reports WHERE id=37").fetchone()[0])
     source = body if source_kind == 'base' else next(iter(body['sources'].values()))
-    original_pages = source['pages']
-    assert original_pages
-    # Exercise only metadata-presence branches on a captured report, not new research content.
+    pages = source['pages']
+    assert pages
     if page_state == 'missing':
         source.pop('pages')
         body['problems'] = FAILURE['problems']
-    before = json.dumps(body, sort_keys=True)
-    template = (TEMPLATES / 'report.html').read_text()
-    start = template.index('  <details class="about" id="research-scope"')
-    end = template.index('  </details>', start) + len('  </details>')
-    view = report_source_view(body)
-    html = ENV.from_string(template[start:end]).render(body=body, source_view=view, documents=view["sources"])
-    assert source['document']['url'] in html and str(escape(source['document']['title'])) in html
-    if page_state == 'recorded':
-        assert '、'.join(map(str, original_pages)) in html
-    else:
-        assert '未记录已读页码' in html
-        assert str(escape(FAILURE['problems'][0]['problem'])) in html
-    assert json.dumps(body, sort_keys=True) == before
+        web.conn.execute("UPDATE reports SET body=? WHERE id=37", (json.dumps(body),))
+    changes = web.conn.total_changes
+    response = web.report_page(owner_request('/reports/37'), 37)
+    assert response.status_code == 200 and web.conn.total_changes == changes
+    scope = BeautifulSoup(response.body, 'html.parser').select_one('#research-scope')
+    link = scope.find('a', href=source['document']['url'], string=source['document']['title'])
+    assert link is not None
+    expected = '已读取页码：' + '、'.join(map(str, pages)) if page_state == 'recorded' else '未记录已读页码'
+    assert expected in link.find_parent('p').get_text()
+    if page_state == 'missing':
+        assert FAILURE['problems'][0]['problem'] in scope.get_text()
 
 
 def test_financial_periods_preserve_source_dates_and_explain_coverage():
@@ -195,18 +191,6 @@ def test_batch_navigation_only_links_to_present_focusable_sections():
     html = navigation(l5=True)
     assert 'href="#selected"' in html
     assert 'href="#returns"' not in html
-
-
-def test_candidate_links_include_the_real_company_name():
-    template = (TEMPLATES / '_batch_pool.html').read_text()
-    start = template.index('{% if r.report_id and r.verdict %}')
-    end = template.index('{% elif r.research_status == "failed" %}', start)
-    fragment = template[start:end] + '{% endif %}'
-    # On-line observation: 紫金矿业 report 35 is marked 需要谨慎.
-    html = ENV.from_string(fragment).render(r={'report_id': 35, 'name': '紫金矿业', 'verdict': '需要谨慎'})
-    assert '>紫金矿业：需要谨慎</a>' in html
-    html = ENV.from_string(fragment).render(r={'report_id': 35, 'name': '紫金矿业'})
-    assert '>紫金矿业：复核未通过</a>' in html
 
 
 def test_candidate_factor_periods_and_base_from_frozen_batch():
@@ -409,9 +393,9 @@ def test_research_library_missing_verdict_keeps_clickable_report_text():
     assert 'href="/reports/7"' in html and '>查看报告</a>' in html
 
 
-def test_batch_page_drops_deleted_run_links_and_device_lookup_stays_on_connections(reading_server, monkeypatch):
-    from a_share_research import reading, web
-    conn, client, url, *_ = reading_server
+def test_device_lookup_stays_on_connections(reading_server, monkeypatch):
+    from a_share_research import web
+    _, client, url, *_ = reading_server
     monkeypatch.setattr(web, 'current_session', lambda request: 'offline-owner')
 
     # Verify active_device is queried on /connections but skipped on ordinary pages like /.
@@ -427,20 +411,27 @@ def test_batch_page_drops_deleted_run_links_and_device_lookup_stays_on_connectio
     assert conn_page.status_code == 200 and '记住此设备 30 天' in conn_page.text
     assert '/connections' in device_calls
 
-    # Frozen batch with a deleted failed run_id shows the failure without a dead /runs/{id} link.
+
+def test_frozen_batch_links_reports_by_name_but_not_deleted_runs(reading_server):
+    conn, client, url, *_ = reading_server
+    client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
     captured = json.loads((ROOT / 'tests/data/batch-candidate-matrix.json').read_text())
-    row = dict(captured['rows'][0], run_id=999999, report_id=None, verdict=None,
-               research_status='failed', research_error='模型超时')
+    passed, unreviewed, failed = captured['rows'][:3]
+    # Missing verdict and deleted failed run are variants of the captured batch rows.
+    unreviewed['verdict'] = None
+    failed.update(run_id=999999, report_id=None, verdict=None, research_status='failed', research_error='模型超时')
     rule = {'version': 'screen-v1.1', 'picks': 5, 'picks_per_industry': 2, 'cost': 0.002, 'benchmarks': {}}
     cursor = conn.execute(
         "INSERT INTO batches (status, as_of, rule, q20, q5, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ('frozen', '20261101', json.dumps(rule), json.dumps([row]), json.dumps([]),
+        ('frozen', '20261101', json.dumps(rule), json.dumps([passed, unreviewed, failed]), json.dumps([]),
          '2026-11-01T10:00:00+08:00', '2026-11-01T10:00:00+08:00'),
     )
-    conn.commit()
-    assert reading.existing_run_ids(conn, [999999]) == set()
-    batch_html = client.get(url + f'/batches/{cursor.lastrowid}').text
-    assert '模型超时' in batch_html and '/runs/999999' not in batch_html
+    response = client.get(f'/batches/{cursor.lastrowid}')
+    assert response.status_code == 200
+    page = BeautifulSoup(response.text, 'html.parser')
+    for row, label in ((passed, passed['verdict']), (unreviewed, '复核未通过')):
+        assert page.find('a', href=f"/reports/{row['report_id']}", string=f"{row['name']}：{label}")
+    assert '模型超时' in page.get_text() and not page.find('a', href='/runs/999999')
 
 
 def test_mechanical_batch_page_shows_candidates_without_research_failures(web, monkeypatch):
