@@ -49,7 +49,7 @@
 <p><a href="{{ policy.path }}">监控评估</a> · 评估于 {{ policy.as_of|shanghai_minute }}{% if account and account.mode == 'ledger' and account.version != policy.account_version %} · <strong class="flag">评估基于账户版本 {{ policy.account_version }}，账本已更新到版本 {{ account.version }}</strong>{% endif %}</p>
 {% endmacro %}
 
-{% macro company_body(company, portfolio=false) %}
+{% macro company_body(company) %}
 {% set r = company.research %}
 {% if r %}
 <p>{% if r.verdict %}{{ badge(r.verdict) }}{% endif %} {{ (r.summary or '') | without_verdict(r.verdict) }}</p>
@@ -63,12 +63,10 @@
 {% elif not company.held %}
 <p class="muted">暂无通过复核的研究报告</p>
 {% endif %}
-{% if not portfolio %}
 {{ account_header(company) }}
 {% if company.account_gaps %}
 <h3>账户待核对项</h3>
 <ul class="facts">{% for gap in company.account_gaps %}<li>{{ gap }}</li>{% endfor %}</ul>
-{% endif %}
 {% endif %}
 {% if company.position and company.position.theses %}
 <details class="block"><summary>本次持仓周期的在仓论点</summary>
@@ -76,7 +74,7 @@
   <p>{{ thesis.l1 }}</p><p>{{ thesis.l2 }}</p>{% endfor %}</details>
 {% endif %}
 {% if company.policy %}
-{% if not portfolio %}{{ policy_link(company.policy, company.account) }}{% endif %}
+{{ policy_link(company.policy, company.account) }}
 {% if company.policy.stop_risk_pct is not none %}<p>止损参考风险占组合 {{ company.policy.stop_risk_pct|decimal_format('.2f') }}%</p>{% endif %}
 {% endif %}
 {% set has_evidence = company.gaps or (company.policy and (company.policy.data_gaps or company.policy.escalations)) or company.announcements %}
@@ -90,13 +88,38 @@
     <p class="small muted">{{ event.announced }} · {{ event.review.label if event.review else ('缺少研究卡' if event.action == 'no_card' else '暂无复核记录') }}
     {% if event.path != company.path %} · <a href="{{ event.path }}">查看复核记录</a>{% endif %}</p></li>
   {% endfor %}</ul>{% endif %}
-{% elif not portfolio %}
+{% else %}
   <p class="muted">暂无待补证据与公告记录</p>
 {% endif %}
 </div>
-{% if portfolio %}
-<div class="actions">
-  {% if has_evidence %}<a class="link" href="{{ company.evidence_path }}">核对待补证据与公告</a>{% endif %}
-</div>
-{% endif %}
+{% endmacro %}
+
+{% macro holding_row(company) %}
+{% set r = company.research %}
+{% set lines = company.policy | monitor_lines(company.code) if company.policy else [] %}
+{% set pending = company.announcements | selectattr('unresolved') | list %}
+<li class="holding" id="evidence-{{ company.code }}">
+  <div class="holding-head">
+    <h2><a href="/stock/{{ company.code }}/overview">{{ company.name or company.code }}</a>{% if company.name %} <span class="code">{{ company.code }}</span>{% endif %}</h2>
+    {% if r and r.verdict %}{{ badge(r.verdict) }}{% endif %}
+  </div>
+  <p class="holding-facts">
+    {%- if company.position %}<span>{{ company.position.shares }} 股</span><span class="date">买入 {{ company.position.buy_date }}</span>{% endif %}
+    {%- if company.policy and company.policy.stop_risk_pct is not none %}<span>止损风险 {{ company.policy.stop_risk_pct|decimal_format('.2f') }}%</span>{% endif %}
+  </p>
+  {% if r %}
+  <p class="holding-stance">{% if r.stance %}<strong>{{ r.stance.action }}</strong>{% else %}立场未记录{% endif %}
+    {%- if r.current.last_close is not none %} · 收盘 <span class="num">{{ '%.2f'|format(r.current.last_close) }}</span>{% endif %}
+    {%- if r.stance and r.stance.hurdle is not none %} · 门槛 <span class="num">{{ r.stance.hurdle }}</span>{% endif %}
+    {%- if r.current.current_zone %} · {{ r.current.current_zone }}{% endif %}
+    {%- if r.status != '有效' %} · <strong class="flag">研究{{ r.status }}</strong>{% endif %}</p>
+  {% endif %}
+  {% if company.gaps or lines or pending %}
+  <ul class="facts holding-open">
+    {% for gap in company.gaps %}<li>{{ gap }}</li>{% endfor %}
+    {% for who, text in lines %}<li>{% if who %}{{ who }} · {% endif %}{{ text }}</li>{% endfor %}
+    {% for event in pending %}<li>{% if event.source_url %}<a href="{{ event.source_url }}" rel="noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %} · {{ event.review.label if event.review else ('缺少研究卡' if event.action == 'no_card' else '暂无复核记录') }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+</li>
 {% endmacro %}

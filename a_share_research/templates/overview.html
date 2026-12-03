@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_overview.html" import account_header, company_body, monitor_items, monitor_status, policy_link %}
+{% from "_overview.html" import account_header, company_body, holding_row, monitor_items, monitor_status, policy_link %}
 {% set portfolio = view.holdings is defined %}
 {% block title %}{{ '我的组合' if portfolio else (view.name or view.code) ~ ' · 公司总览' }}{% endblock %}
 {% block main %}
@@ -28,14 +28,15 @@
   <a class="link" href="/account/ledger/new">记一笔成交</a>
   <a class="link" href="/account/nav">账户收益</a>
   <a class="link" href="/policy">投资政策</a></div>
-{% for company in view.holdings or [] %}
-<section class="policy-section"{% if loop.first %} id="holdings"{% endif %}>
-  <h2><a href="/stock/{{ company.code }}/overview">{{ company.name or company.code }}</a>
-    {% if company.name %}<span class="code">{{ company.code }}</span>{% endif %}</h2>
-  {% if company.position %}<p>{{ company.position.shares }} 股 · 本周期买入日 {{ company.position.buy_date }}</p>{% endif %}
-  {{ company_body(company, portfolio=true) }}
-</section>
+{% if view.holdings %}
+{# One row per holding: what is held, the saved stance against the latest close, and only the items that
+   still need the owner. Thesis, in-position notes and settled announcements live on the company overview. #}
+<ul class="holdings" id="holdings">
+{% for company in view.holdings %}
+{{ holding_row(company) }}
 {% endfor %}
+</ul>
+{% endif %}
 {% else %}
 <h1>{{ view.name or view.code }} · 公司总览</h1>
 <p>{% if view.name %}<span class="code">{{ view.code }}</span> · {% endif %}

@@ -4,6 +4,16 @@
 {% from "_card.html" import full_card %}
 {% from "_overview.html" import stock_overview_link %}
 {% block title %}{{ reports[0].name }} · 公司档案{% endblock %}
+{% macro record_row(r) %}
+    <li>
+      <a href="/reports/{{ r.id }}">{{ r.created_at|shanghai_minute }}</a>
+      {{ research_context(r.question, r.parent_report_id, r.feedback_text, r.prior_report_id) }}
+      {% if r.input_mode == 'holdings_context' %}<span class="flag">知仓研究</span>{% endif %}
+      {% if r.replay_of %}<span class="flag">材料重放 · 来源任务 {{ r.replay_of }}</span>{% endif %}
+      <p>{% if r.passed %}{{ verdict_pips(r.verdict) }}{{ r.verdict }}{% else %}<span class="flag">复核未通过</span>{% endif %}
+        <span class="muted">· <span class="date">资料至 {{ r.period }}</span></span></p>
+    </li>
+{% endmacro %}
 {% block main %}
 <nav aria-label="公司章节" id="company-sections"><ul class="toc">
   {% if card %}<li><a href="#card-{{ card.code }}">判断与风险</a></li>{% endif %}
@@ -19,7 +29,6 @@
   {% if card %}
   {{ full_card(card, due) }}
   <div class="actions card-actions">
-    <a class="btn" href="/reports/{{ card.id }}">阅读完整报告</a>
     {% if card.prior %}<a class="link" href="/reports/{{ card.id }}#{{ 'prior-status' if card.prior_status else 'answer' }}">相对上次（资料至 {{ card.prior.period }}）的风险与检查点复核</a>{% endif %}
     <a class="link" href="/reports/{{ card.id }}#more">追问或请求核查</a>
     <a class="link" href="#records">全部 {{ reports | length }} 份报告</a>
@@ -35,18 +44,13 @@
   {% if comparison %}<details><summary>查看程序数据对照</summary>{% include "_comparison.html" %}</details>{% endif %}
   <h2 id="records">研究记录</h2>
   {% if track %}{{ verdict_track(track) }}{% endif %}
-  <ul class="list">
-  {% for r in reports %}
-    <li>
-      <a href="/reports/{{ r.id }}">{{ r.created_at|shanghai_minute }}</a>
-      {{ research_context(r.question, r.parent_report_id, r.feedback_text, r.prior_report_id) }}
-      {% if r.input_mode == 'holdings_context' %}<span class="flag">知仓研究</span>{% endif %}
-      {% if r.replay_of %}<span class="flag">材料重放 · 来源任务 {{ r.replay_of }}</span>{% endif %}
-      <p>{% if r.passed %}{{ verdict_pips(r.verdict) }}{{ r.verdict }}{% else %}<span class="flag">复核未通过</span>{% endif %}
-        <span class="muted">· <span class="date">资料至 {{ r.period }}</span></span></p>
-    </li>
-  {% endfor %}
-  </ul>
+  {# The latest few answer "what changed lately"; older runs stay one tap away. #}
+  <ul class="list">{% for r in reports[:5] %}{{ record_row(r) }}{% endfor %}</ul>
+  {% if reports | length > 5 %}
+  <details class="block"><summary>更早 {{ reports | length - 5 }} 份</summary>
+  <ul class="list">{% for r in reports[5:] %}{{ record_row(r) }}{% endfor %}</ul>
+  </details>
+  {% endif %}
   {{ price_block(price, code, csrf, request_id) }}
   <div class="actions">{{ research_form(code[:6], csrf, request_id, "重新研究", cls="btn") }}</div>
 </div>

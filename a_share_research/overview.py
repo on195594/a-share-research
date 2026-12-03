@@ -305,7 +305,7 @@ def _company(conn, code, held, position, saved, history):
     if card:
         decision = reading.stance_decision(card['stance'], card['stance_calc'], card['valuation_calc'])
         research = {k: card[k] for k in ('report_id', 'period', 'completed_at', 'verdict', 'status', 'summary')}
-        research['current'] = {k: card['current'][k] for k in ('last_close_date', 'current_zone')}
+        research['current'] = {k: card['current'][k] for k in ('last_close', 'last_close_date', 'current_zone')}
         research.update(stance={k: decision[k] for k in ('action', 'text', 'hurdle', 'valid_until')} if decision else None,
                         zone_note=card['current'].get('note'), path=f"/reports/{card['report_id']}")
         if card['check_failure']:

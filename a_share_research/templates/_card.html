@@ -32,11 +32,9 @@
 <p class="card-note" data-disclosure-check="{{ check.ref }}"><strong{% if check.outcome in ('deviated', 'missed', 'undetermined') %} class="flag"{% endif %}>{{ {'inside': '区间内', 'deviated': '偏离', 'met': '已达到', 'missed': '未达到', 'undetermined': '未定'}[check.outcome] }}{% if check.direction %}（{{ {'above': '高于', 'below': '低于'}[check.direction] }}）{% endif %}</strong>{% if check.reason %} · {{ check.reason }}{% endif %} · 观测值 {% set low = check.observed.low %}{% set high = check.observed.high %}{% if low is none and high is none %}无可判数值{% elif low == high %}<span class="num">{{ low }}</span> {{ check.unit }}{% elif low is none %}≤ <span class="num">{{ high }}</span> {{ check.unit }}{% elif high is none %}≥ <span class="num">{{ low }}</span> {{ check.unit }}{% else %}<span class="num">[{{ low }}, {{ high }}]</span> {{ check.unit }}{% endif %} · {{ {'forecast': '业绩预告', 'express': '业绩快报', 'periodic': '定期报告'}[check.source] }} · <span class="date">公告 <time datetime="{{ check.announced }}">{{ check.announced }}</time></span></p>
 {%- endmacro %}
 
-{# `start` keeps claim links and numbering right when the first item is shown above the fold
-   (`.after-first` starts the drawn counter at 2; the page CSP allows no inline style). #}
-{% macro listing(items, section, report_id, cls, start=0, checks=none) %}
-<ol class="card-list {{ cls }}{{ ' after-first' if start == 1 }}"{% if start %} start="{{ start + 1 }}"{% endif %}>
-{% for t in items %}{% set i = start + loop.index0 %}<li><a class="plain" href="/reports/{{ report_id }}?claim={{ section }}:{{ i }}#claim-{{ section }}-{{ i }}">{{ t }}</a>{% if checks and section ~ '[' ~ i ~ ']' in checks %}{{ disclosure_check(checks[section ~ '[' ~ i ~ ']']) }}{% endif %}</li>{% endfor %}
+{% macro listing(items, section, report_id, cls, checks=none) %}
+<ol class="card-list {{ cls }}">
+{% for t in items %}{% set i = loop.index0 %}<li><a class="plain" href="/reports/{{ report_id }}?claim={{ section }}:{{ i }}#claim-{{ section }}-{{ i }}">{{ t }}</a>{% if checks and section ~ '[' ~ i ~ ']' in checks %}{{ disclosure_check(checks[section ~ '[' ~ i ~ ']']) }}{% endif %}</li>{% endfor %}
 </ol>
 {% endmacro %}
 
@@ -52,7 +50,9 @@
 {% endif %}
 {% endmacro %}
 
-{# Home: scannable summary. Four saved key figures, then the lists behind one disclosure. #}
+{# Home: scannable summary. Thesis and four saved key figures; every risk and checkpoint sits behind one
+   disclosure whose label carries the counts. Sell-side coverage qualifies the valuation, which this card
+   does not show, so it stays on the full card. #}
 {# `group` is the verdict the surrounding section already names; its cards skip the repeat badge. #}
 {% macro summary_card(c, from_batch=false, group=none) %}
 <article class="card" id="card-{{ c.code }}" data-order="{{ c.id }}">
@@ -63,7 +63,6 @@
   {# Stale coverage is one home-page line, not a flag repeated on every card. #}
   {{ dates(c, none, from_batch) }}
   {% if c.passed %}
-  {{ coverage_note(c.consensus) }}
   <p class="card-thesis">{% if not c.verdict %}研究判断：{% endif %}{{ c.summary or '本报告未记录一句话结论，请阅读正文与反证。' }}</p>
   {{ cautions(c) }}
   {% if c.figures %}
@@ -72,11 +71,10 @@
   </dl>
   <p class="card-note">{% if c.period %}增速 {{ c.period }}累计 · {% endif %}{% if c.market_date %}估值 <span class="date">{{ c.market_date }}</span> 收盘{% endif %}</p>
   {% endif %}
-  {% if c.risks %}<p class="card-label risk">首要反证</p>{{ listing(c.risks[:1], 'risks', c.id, 'risk lead') }}{% endif %}
-  {% if c.risks[1:] or c.checkpoints %}
+  {% if c.risks or c.checkpoints %}
   <details class="card-fold">
-    <summary>{% if c.risks[1:] %}其余 {{ c.risks | length - 1 }} 条风险与反证{% endif %}{% if c.risks[1:] and c.checkpoints %} · {% endif %}{% if c.checkpoints %}{{ c.checkpoints | length }} 个检查点{% endif %}</summary>
-    {% if c.risks[1:] %}{{ listing(c.risks[1:], 'risks', c.id, 'risk', 1) }}{% endif %}
+    <summary>{% if c.risks %}<span class="risk-count">{{ c.risks | length }} 条风险与反证</span>{% endif %}{% if c.risks and c.checkpoints %} · {% endif %}{% if c.checkpoints %}{{ c.checkpoints | length }} 个检查点{% endif %}</summary>
+    {% if c.risks %}{{ listing(c.risks, 'risks', c.id, 'risk') }}{% endif %}
     {% if c.checkpoints %}<p class="card-label">下期检查点</p>{{ listing(c.checkpoints, 'checkpoints', c.id, '', checks=c.checks) }}{% endif %}
   </details>
   {% endif %}

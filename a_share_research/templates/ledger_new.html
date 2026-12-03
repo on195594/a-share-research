@@ -43,8 +43,10 @@
     {{ input('code','证券代码','text','inputmode="numeric" pattern="[0-9]{6}" maxlength="6" list="held-codes" required') }}
     <datalist id="held-codes">{% for code, qty in holdings.items() %}<option value="{{ code }}">{{ qty }} 股</option>{% endfor %}</datalist>
     {{ input('occurred_at','成交日期和时间（北京时间）','datetime-local','step="1" required') }}
-    {{ input('shares','成交股数','number','min="1" step="1" inputmode="numeric" required') }}
-    {{ input('price','成交价格（元/股）','number','min="0" step="any" inputmode="decimal" required') }}
+    <div class="field-pair">
+      <div>{{ input('shares','成交股数','number','min="1" step="1" inputmode="numeric" required') }}</div>
+      <div>{{ input('price','成交价格（元/股）','number','min="0" step="any" inputmode="decimal" required') }}</div>
+    </div>
     {{ input('fees','费用合计（含税，元）','number','min="0" step="any" inputmode="decimal" required') }}
   </fieldset>
   {% if fields.cost_basis == '1' %}
@@ -78,17 +80,21 @@
   <fieldset{% if not enabled or retry_only %} disabled{% endif %}>
     <legend>券商期末快照</legend>
     <p class="hint">请用同一张券商快照核对预填股数，并填写各证券市值。已清仓的证券填 0。</p>
-    {{ input('trade_ending','成交证券期末股数','number','min="0" step="1" inputmode="numeric" required') }}
-    {{ input('trade_value','成交证券期末市值（元）','number','min="0" step="any" inputmode="decimal" required') }}
+    <div class="field-pair">
+      <div>{{ input('trade_ending','成交证券期末股数','number','min="0" step="1" inputmode="numeric" required') }}</div>
+      <div>{{ input('trade_value','期末市值（元）','number','min="0" step="any" inputmode="decimal" required') }}</div>
+    </div>
     {% for code, qty in holdings.items() %}
-    <div data-holding="{{ code }}">
+    <div class="field-pair" data-holding="{{ code }}">
       <input type="hidden" name="opening.{{ code }}" value="{{ qty }}">
-      {{ input('ending.' + code,code + ' 期末股数','number','min="0" step="1" inputmode="numeric"') }}
-      {{ input('value.' + code,code + ' 期末市值（元）','number','min="0" step="any" inputmode="decimal"') }}
+      <div>{{ input('ending.' + code,code + ' 期末股数','number','min="0" step="1" inputmode="numeric"') }}</div>
+      <div>{{ input('value.' + code,'期末市值（元）','number','min="0" step="any" inputmode="decimal"') }}</div>
     </div>
     {% endfor %}
-    {{ input('cash','券商现金余额（元）','number','min="0" step="any" inputmode="decimal" required') }}
-    {{ input('total_assets','券商总资产（元）','number','min="0" step="any" inputmode="decimal" required') }}
+    <div class="field-pair">
+      <div>{{ input('cash','券商现金（元）','number','min="0" step="any" inputmode="decimal" required') }}</div>
+      <div>{{ input('total_assets','券商总资产（元）','number','min="0" step="any" inputmode="decimal" required') }}</div>
+    </div>
     {{ input('as_of','资产估值时点（北京时间）','datetime-local','step="1"') }}
     <div id="ledger-preview" class="notice" role="status" hidden><p id="cash-preview"></p><p id="market-preview"></p></div>
   </fieldset>

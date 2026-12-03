@@ -71,8 +71,9 @@ def test_partial_coverage_keeps_statistics_and_appears_on_cards():
         assert f'{stats["median"]:.2f}' in html
     card = reading.card(RECORD | {'passed': True}, body)
     template = ENV.get_template('_card.html').module
-    for rendered in (template.summary_card(card), template.full_card(card)):
-        assert note in rendered and '部分覆盖' in rendered and '可能截断' in rendered
+    # The sell-side coverage note belongs to the full card; summary cards stay terse.
+    assert note in template.full_card(card) and note not in template.summary_card(card)
+    assert '部分覆盖' in template.full_card(card) and '可能截断' in template.full_card(card)
 
 
 def test_unavailable_and_partial_without_samples_show_coverage():

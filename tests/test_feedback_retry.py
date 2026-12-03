@@ -186,7 +186,7 @@ def test_company_page_heads_formal_research_not_feedback(feedback_web):
     newest = next(r for r in reading.stock_reports(web.conn, '600519.SH') if not r['replay_of'])
     assert newest['id'] == 12 and newest['feedback_text']
     html = web.stock_page(request, '600519.SH').body.decode()
-    assert 'href="/reports/11">阅读完整报告' in html
+    assert '<a class="btn" href="/reports/11">阅读' in html
     # The feedback report stays reachable and can still be selected explicitly.
     assert '/reports/12' in html and web.stock_page(request, '600519.SH', report=12).status_code == 200
 

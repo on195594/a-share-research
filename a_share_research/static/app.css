@@ -372,6 +372,10 @@ details.attention-group { margin-top: 14px; }
 .company strong { color: var(--ink); font-size: var(--text-body); }
 .list.companies .company { display: inline-flex; align-items: baseline; gap: 8px; padding: 6px 0; }
 .list.companies > li > p { margin: 4px 0 0; }
+.library-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; }
+.library-verdict { display: inline-flex; align-items: center; padding: 6px 0; font-size: var(--text-sm); font-weight: 650; text-decoration: none; white-space: nowrap; }
+.library-verdict:hover { text-decoration: underline; }
+.list.companies > li > p.small { margin: 0; }
 .list.companies > li > p a { display: inline-block; padding: 6px 0; }
 
 /* ---------- Progress Stepper (run.html) ---------- */
@@ -449,6 +453,15 @@ details.attention-group { margin-top: 14px; }
   color: var(--muted);
 }
 .overview-account p { margin: 2px 0; }
+.holdings { list-style: none; margin: 20px 0 0; padding: 0; border-top: 1px solid var(--line); }
+.holding { padding: 14px 0; border-bottom: 1px solid var(--line); }
+.holding-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
+.holding-head h2 { margin: 0; font-size: var(--text-heading); line-height: 1.35; }
+.holding-head .code { font-size: var(--text-sm); font-weight: 400; color: var(--muted); margin-left: 4px; }
+.holding-facts { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 4px 0 0; font-size: var(--text-sm); color: var(--muted); }
+.holding-stance { margin: 6px 0 0; }
+.holding-open { margin: 8px 0 4px; font-size: var(--text-sm); }
+.holding .small { margin: 0; }
 .connections-list > li { display: flex; flex-wrap: wrap; gap: 0 16px; align-items: start; justify-content: space-between; }
 .connections-list > li > div { flex: 1 1 190px; min-width: 0; overflow-wrap: anywhere; }
 .device-preferences p, .device-preferences span { font-size: var(--text-sm); color: var(--muted); }
@@ -457,6 +470,8 @@ details.attention-group { margin-top: 14px; }
 
 .account-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .account-form input[type="file"] { width: 100%; }
+.field-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 12px; }
+.field-pair[hidden] { display: none; }
 .account-form fieldset:disabled, .account-form button:disabled { color: var(--muted); }
 .account-form :disabled .btn, .account-form .btn:disabled {
   color: var(--muted);
@@ -694,6 +709,19 @@ table { border-collapse: collapse; width: 100%; font-size: var(--text-sm); }
 th, td { padding: 9px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
 tbody tr:hover { background: color-mix(in srgb, var(--accent) 4%, transparent); }
 td.num, th.num { text-align: right; }
+/* Wide ledgers become one block per row on phones; each cell names its column. */
+@media (max-width: 600px) {
+  .stack-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .stack-table, .stack-table tbody, .stack-table tfoot, .stack-table tr, .stack-table th, .stack-table td { display: block; }
+  .stack-table tr { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .stack-table tr > th { font-weight: 650; }
+  .stack-table th, .stack-table td { border: 0; padding: 2px 0; white-space: normal; text-align: left; }
+  .stack-table td[data-label] { text-align: right; }
+  .stack-table td[data-label]::before { content: attr(data-label); float: left; margin-right: 12px; color: var(--muted); font-weight: 400; }
+  .stack-table td[data-label]::after { content: ""; display: block; clear: both; }
+}
+.date-range-fields { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.date-range-fields > div { flex: 1 1 140px; }
 thead th { background: var(--band); color: var(--muted); font-weight: 600; }
 tbody th { font-weight: 500; white-space: normal; min-width: 5.5em; }
 .scenario-table tbody th { min-width: auto; }
@@ -1046,16 +1074,14 @@ details.block[open] { padding-bottom: 14px; }
   font-weight: 650;
   font-variant-numeric: tabular-nums;
 }
-.card-list.after-first { counter-reset: item 1; }
 .card-list.risk { border-left: 3px solid var(--caution); padding-left: 14px; }
 .card-list.risk li::before { color: var(--caution); }
-.card-list.lead li { padding-left: 0; }
-.card-list.lead li::before { content: none; }
 
 a.plain { color: inherit; text-decoration: none; }
 a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent); text-underline-offset: 4px; }
 .card-fold { margin: 12px 0 0; border-top: 1px solid var(--line); }
 .card-fold > summary { font-size: var(--text-sm); color: var(--accent); min-height: 44px; display: flex; align-items: center; }
+.card-fold > summary .risk-count { color: var(--caution); font-weight: 650; }
 .card-fold[open] > summary { margin-bottom: 0; }
 
 .card-foot {

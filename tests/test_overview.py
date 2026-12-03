@@ -311,7 +311,7 @@ def test_public_research_and_open_disclosures_survive_an_unavailable_account(web
     assert company['research']['path'] == f"/reports/{company['research']['report_id']}"
     current = service.company_card(conn, code)['current']
     assert current['last_close_date'] and current['current_zone']
-    assert company['research']['current'] == {k: current[k] for k in ('last_close_date', 'current_zone')}
+    assert company['research']['current'] == {k: current[k] for k in ('last_close', 'last_close_date', 'current_zone')}
     pending = {e['id']: e['review']['state'] for e in scans.open_events(conn, code)}
     assert pending
     assert pending.items() <= {e['id']: e['review']['state'] for e in company['announcements'] if e['review']}.items()
@@ -383,7 +383,8 @@ def test_held_company_without_research_links_to_saved_records_and_evidence(ledge
 
     portfolio = html(web.portfolio_overview(owner_request(portfolio_path)))
     company = html(web.company_overview(owner_request(company_path), code))
-    assert f'href="{company_path}#evidence-{code}"' in portfolio
+    # Each holding row opens the company overview, where the thesis and settled items live.
+    assert f'href="{company_path}"' in portfolio
     assert f'id="evidence-{code}"' in company
     for page in (portfolio, company):
         for value in (code, evaluation_path, receipt_path, latest['path'], *holding['gaps']):
