@@ -122,9 +122,24 @@ def test_material_block_boundaries():
     assert json.loads(calculations) == [r for r in mat.table if r["id"].startswith("C.")] != []
 
     mat.extra["prior"] = BODY[39]["prior"]
-    schema = output_schema(mat)
-    assert "valuation_anchor" in schema and "same_period_no_events" in schema
-    assert "样本" not in schema
+    unanchored = output_schema(mat)
+    assert "valuation_anchor" not in unanchored
+    assert "样本" not in unanchored
+
+    anchored_mat = deepcopy(mat)
+    anchored_mat.extra["prior"] = {
+        **BODY[39]["prior"],
+        "valuation_anchor": {"same_period_no_events": True, "pure_continuation": True},
+    }
+    anchored_pure = output_schema(anchored_mat)
+    assert "\n上述旧风险与检查点已计入 prior.valuation_anchor" in anchored_pure
+    assert "基线报告未读过的原始出处" not in anchored_pure
+    assert "样本" not in anchored_pure
+
+    anchored_mat.extra["prior"]["valuation_anchor"]["pure_continuation"] = False
+    anchored_custom = output_schema(anchored_mat)
+    assert "基线报告未读过的原始出处" in anchored_custom
+    assert "样本" not in anchored_custom
 
 
 def test_review_prompt_shows_recorded_announcement_searches_only():

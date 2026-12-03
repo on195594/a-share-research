@@ -433,21 +433,58 @@ def test_prior_valuation_drift_accepts_post_prior_or_custom_unread_evidence_and_
     })
     assert check(cited_calc, with_forecast) == []
 
-    # T.* row with cited period > prior["period"] qualifies.
-    cited_newer_t = deepcopy(draft)
-    with_newer_t = deepcopy(mat)
-    with_newer_t.extra["prior"]["period"] = "2025-12-31"
-    cited_newer_t["valuation"]["rationale"][0]["cites"] = [{"ref": "T.net_profit", "period": "2026-06-30"}]
-    assert check(cited_newer_t, with_newer_t) == []
+    # X.forecast.* with announced <= researched does NOT qualify (both same-day and earlier).
+    stale_forecast = deepcopy(mat)
+    stale_forecast.table.append({
+        "id": "X.forecast.603606.2026-12-31.2026-11-28.net_profit_min",
+        "label": "业绩预告·归母净利润下限",
+        "unit": "亿元",
+        "values": {"2026-12-31": "15.0000"},
+        "exact_values": {"2026-12-31": "15.0"},
+        "source": {"announced": "2026-11-28"},
+    })
+    stale_calc = calculate(stale_forecast.table, "同日预告", "difference",
+                           {"ref": "X.forecast.603606.2026-12-31.2026-11-28.net_profit_min", "period": "2026-12-31"},
+                           {"ref": "T.net_profit", "period": "2025-12-31"})
+    stale_forecast.table.append(stale_calc)
+    cited_stale_calc = deepcopy(draft)
+    cited_stale_calc["valuation"]["rationale"].append({
+        "text": "同日已披露预告不应算作新证据。",
+        "cites": [{"ref": stale_calc["id"], "period": "2026-12-31"}],
+    })
+    assert [p["where"] for p in check(cited_stale_calc, stale_forecast)] == ["valuation.rationale"]
 
-    # Custom-question run (pure_continuation=False): unread URL qualifies, previously-read URL does not.
-    custom_mat, _ = _anchored_case(pure_continuation=False, prior_urls=["https://example.com/old.pdf"])
+    # Custom-question run (pure_continuation=False): unread URL qualifies, previously-read URL and prior D0 URL do NOT.
+    custom_mat, _ = _anchored_case(pure_continuation=False, prior_urls=[
+        "https://example.com/old.pdf",
+        mat.doc.url,
+    ])
     custom_mat.extra["sources"] = deepcopy(same_day.extra["sources"])
     assert check(cited_doc, custom_mat) == []
-    custom_mat.extra["prior_source_urls"] = ["https://example.com/post-prior.pdf"]
+    custom_mat.extra["prior_source_urls"] = ["https://example.com/post-prior.pdf", mat.doc.url]
     assert [p["where"] for p in check(cited_doc, custom_mat)] == ["valuation.rationale"]
+    # Citing only prior main document D0 under pure_continuation=False is rejected.
+    custom_mat.pages = {1: "主报告原始经营描述保持不变。"}
+    cited_d0 = deepcopy(draft)
+    cited_d0["valuation"]["rationale"].append({
+        "text": "沿用主报告已有表述调整倍数。",
+        "cites": [{"source": "D0", "page": 1, "quote": "主报告原始经营描述保持不变。"}],
+    })
+    assert [p["where"] for p in check(cited_d0, custom_mat)] == ["valuation.rationale"]
 
-    # When same_period_no_events is False, years differ, valuation is not_priced, or anchor is absent (legacy): no gate.
+    # Switching from priced valuation_anchor to not_priced without new evidence is rejected; post-prior cite passes.
+    not_priced = deepcopy(draft)
+    not_priced["valuation"] = {"not_priced": {"text": "盈利波动过大，暂不定价。", "cites": [{"ref": "T.net_profit"}]},
+                               "next_evidence": "待年报确认"}
+    assert [p["where"] for p in check(not_priced, mat)] == ["valuation.not_priced"]
+
+    not_priced_post = deepcopy(not_priced)
+    not_priced_post["valuation"]["not_priced"]["cites"] = [
+        {"source": "D1", "page": 1, "quote": "预计2026年全年归母净利润同比增长20%以上。"}
+    ]
+    assert check(not_priced_post, with_new_doc) == []
+
+    # When same_period_no_events is False, years differ, or anchor is absent (legacy): no gate.
     non_gate = deepcopy(mat)
     non_gate.extra["prior"]["valuation_anchor"]["same_period_no_events"] = False
     assert check(draft, non_gate) == []
@@ -455,11 +492,6 @@ def test_prior_valuation_drift_accepts_post_prior_or_custom_unread_evidence_and_
     diff_years = deepcopy(mat)
     diff_years.extra["prior"]["valuation_anchor"]["years"] = [2025, 2026, 2027]
     assert check(draft, diff_years) == []
-
-    not_priced = deepcopy(draft)
-    not_priced["valuation"] = {"not_priced": {"text": "盈利波动过大，暂不定价。", "cites": [{"ref": "T.net_profit"}]},
-                               "next_evidence": "待年报确认"}
-    assert check(not_priced, mat) == []
 
     legacy = deepcopy(mat)
     del legacy.extra["prior"]["valuation_anchor"]

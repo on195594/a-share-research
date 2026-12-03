@@ -44,6 +44,9 @@ def prompts_sha256() -> str:
 
 def schema_facts(material: "Material") -> dict:
     facts = {key: bool(material.extra.get(key)) for key in ("question", "feedback", "prior", "events")}
+    anchor = (material.extra.get("prior") or {}).get("valuation_anchor") or {}
+    facts["prior_anchored"] = bool(facts["prior"] and anchor.get("same_period_no_events") is True)
+    facts["prior_pure"] = bool(anchor.get("pure_continuation", True))
     if not facts["feedback"]:
         base = forecasts.base_period(material.table)
         facts.update(years=valuation.years(material.table), next_period=forecasts.next_period(base) if base else None)

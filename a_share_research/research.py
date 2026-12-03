@@ -119,15 +119,17 @@ def _agenda(row) -> dict:
 
 
 def _prior_source_urls(conn, report_id: int) -> list[str]:
-    """Sorted URLs of supplementary sources in the prior report, kept outside model prompts."""
+    """Sorted URLs of main document (D0) and supplementary sources in the prior report, kept outside model prompts."""
     row = conn.execute("SELECT body FROM reports WHERE id = ?", (report_id,)).fetchone()
     if row is None:
         return []
     body = report_body.load(row["body"])
+    docs = [body.get("document")] + [
+        item.get("document") for item in (body.get("sources") or {}).values() if isinstance(item, dict)
+    ]
     return sorted({
-        url for item in (body.get("sources") or {}).values()
-        if isinstance(item, dict) and isinstance(item.get("document"), dict)
-        and isinstance((url := item["document"].get("url")), str) and url
+        url for doc in docs
+        if isinstance(doc, dict) and isinstance((url := doc.get("url")), str) and url
     })
 
 

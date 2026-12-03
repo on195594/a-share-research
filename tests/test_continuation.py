@@ -297,10 +297,16 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(t
         "hurdle_price": round(float(calc["v2"]["support_below"]), 4),
         "researched": "2026-12-01",
     }
-    assert _prior_source_urls(conn, 900) == ["https://example.com/a.pdf", "https://example.com/b.pdf"]
+    assert _prior_source_urls(conn, 900) == sorted([
+        BODY[39]["document"]["url"],
+        "https://example.com/a.pdf",
+        "https://example.com/b.pdf",
+    ])
     aware_prior = _prior_report(conn, "603606.SH", 999, holdings=True)
     assert aware_prior["report_id"] == 901 and aware_prior["valuation_anchor"]["hurdle_price"] == 99.99
 
+    # D0 + supplementary URLs are both captured by _prior_source_urls.
+    assert BODY[39]["document"]["url"] in _prior_source_urls(conn, 900)
     # _corrected_agenda strips valuation_anchor so correction context stays focused on ref text.
     corrected = _corrected_agenda(conn, {"prior": {"report_id": 900}})
     assert corrected is not None and "valuation_anchor" not in corrected

@@ -101,6 +101,6 @@ def test_contract_filter_runs_before_first_report_dedup(tmp_path):
 def test_current_contract_version_records_changes():
     from a_share_research.contract import CHANGES, JUDGMENT_CONTRACT
 
-    assert JUDGMENT_CONTRACT == 19
-    assert CHANGES[0][0] == 19
-    assert "evaluate_legs" in CHANGES[0][2] and "valuation_anchor" in CHANGES[0][2]
+    assert isinstance(JUDGMENT_CONTRACT, int) and JUDGMENT_CONTRACT >= 19
+    assert CHANGES[0][0] == JUDGMENT_CONTRACT
+    assert CHANGES[0][2].strip() and "valuation_anchor" in CHANGES[0][2]

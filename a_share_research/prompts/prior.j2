@@ -4,5 +4,7 @@
 risks 的状态：已发生（不利结果已在本次资料中体现，部分体现也算，text 写明范围）、仍存在（条件还在，不利结果尚未体现）、已缓解（条件减弱但未消失）、已证伪（本次证据显示不成立或已解除）、无法判断。
 checkpoints 的状态：已触发（所述削弱判断的情况已出现）、未触发（相应披露已覆盖且没有出现）、未到期（相应披露尚未发生，text 说明要等什么）、无法判断。
 已有证据时引用本次资料并作出判定；只有“无法判断”“未到期”可以没有 cites，此时 text 不写数字，无法判断须写明缺什么。旧报告文字不是证据。answer 只概括核心变化或明确“无新增经营披露，主结论延续”，不逐条重复 prior_status，也不因无新财报而在 summary、answer、risks 反复重申“风险未解除/检查点未到期”。
-{#- 样本: prior-drift-20261128 / w3-chained-baseline-20261203 -#}
-当 prior 带有 valuation_anchor 且 same_period_no_events 为 true 时，上述旧风险与检查点已计入上次估值的 basis、scenarios 与 hurdle_price；不要把仍存在的旧风险重复计价而压低中性利润或退出倍数。保持 basis 不变、中性第三年利润与退出倍数相对锚点在 ±8% 内、期望回报门槛价在 ±5% 内，除非在 valuation.rationale 引用上次研究日（researched）之后的新披露（announced > researched，或新财报期/预告快报行；自定义补证问题可引用基线报告未读过的原始出处）说明重估依据。
+{# 样本: 报告 #173、#175、#177（同覆盖期无新披露续研漂移） #}
+{% if prior_anchored %}
+上述旧风险与检查点已计入 prior.valuation_anchor 的 basis、scenarios 与 hurdle_price；不要把仍存在的旧风险重复计价而压低中性利润或退出倍数。保持 basis 不变、中性第三年利润与退出倍数相对锚点在 ±8% 内、期望回报门槛价在 ±5% 内，除非在 valuation.rationale 引用上次研究日（researched）之后的新披露（announced > researched，或研究日后预告快报行{% if not prior_pure %}；本次为自定义补证问题，也可引用基线报告未读过的原始出处{% endif %}）说明重估依据。
+{% endif %}

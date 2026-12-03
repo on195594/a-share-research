@@ -170,10 +170,18 @@ def _cite_doc(src: str, material: Material) -> dict | None:
     return entry.get("document") if isinstance(entry, dict) and isinstance(entry.get("document"), dict) else None
 
 
+def _estimate_announced(ref: str, rows: dict[str, dict]) -> str | None:
+    """Extract disclosure date from X.forecast/X.express row metadata or id (`X.<kind>.<code>.<period>.<announced>.<col>`)."""
+    row = rows.get(ref) or {}
+    if date_str := _valid_iso_date((row.get("source") or {}).get("announced")):
+        return date_str
+    parts = ref.split(".")
+    return _valid_iso_date(parts[4]) if len(parts) >= 5 else None
+
+
 def _has_revaluation_evidence(cites: list[dict], material: Material, prior: dict, anchor: dict) -> bool:
-    """True when valuation.rationale cites post-prior disclosures/estimates (or unread sources on custom questions)."""
+    """True when cites reference post-prior disclosures/estimates (or unread sources on custom questions)."""
     rows = {r["id"]: r for r in material.table}
-    prior_period = str(prior.get("period") or "")
     researched = _valid_iso_date(anchor.get("researched"))
     allow_unread = not anchor.get("pure_continuation")
     prior_urls = set(material.extra.get("prior_source_urls") or [])
@@ -183,6 +191,7 @@ def _has_revaluation_evidence(cites: list[dict], material: Material, prior: dict
         if not doc:
             return False
         announced = _valid_iso_date(doc.get("announced"))
+        # Strict `>`: same-day chained runs must not treat same-day already-available disclosures as new.
         if announced and researched and announced > researched:
             return True
         if allow_unread:
@@ -191,28 +200,22 @@ def _has_revaluation_evidence(cites: list[dict], material: Material, prior: dict
                 return True
         return False
 
-    pending = [(c.get("ref"), c.get("period")) for c in cites if isinstance(c.get("ref"), str)]
+    pending = [c.get("ref") for c in cites if isinstance(c.get("ref"), str)]
     seen = set()
     while pending:
-        ref, cited_period = pending.pop()
-        if (ref, cited_period) in seen or ref not in rows:
+        ref = pending.pop()
+        if ref in seen or ref not in rows:
             continue
-        seen.add((ref, cited_period))
+        seen.add(ref)
         if ref.startswith(("X.forecast.", "X.express.")):
-            return True
-        if ref.startswith("T."):
-            if cited_period is not None:
-                if _valid_iso_date(cited_period) and _valid_iso_date(prior_period) and cited_period > prior_period:
-                    return True
-            elif _valid_iso_date(prior_period) and any(
-                _valid_iso_date(p) and p > prior_period for p in rows[ref].get("values", {})
-            ):
+            est_date = _estimate_announced(ref, rows)
+            if est_date and researched and est_date > researched:
                 return True
         calc = rows[ref].get("calculation") or {}
         for inp in calc.get("inputs", []):
             if isinstance(inp, dict):
                 if isinstance(inp.get("ref"), str):
-                    pending.append((inp["ref"], inp.get("period")))
+                    pending.append(inp["ref"])
                 elif "quote" in inp and doc_qualifies(str(inp.get("source") or "D0")):
                     return True
 
@@ -228,7 +231,29 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
     if not isinstance(anchor, dict) or anchor.get("same_period_no_events") is not True:
         return []
     value = report.get("valuation")
-    if not isinstance(value, dict) or "not_priced" in value or value.get("years") != anchor.get("years"):
+    if not isinstance(value, dict):
+        return []
+    if "not_priced" in value:
+        not_priced_cites = [
+            c for c in ((value.get("not_priced") or {}).get("cites") or [])
+            if isinstance(c, dict)
+        ]
+        if _has_revaluation_evidence(not_priced_cites, material, prior, anchor):
+            return []
+        researched = anchor.get("researched") or "上次研究日"
+        evidence_hint = (
+            f"在 valuation.not_priced 引用公告日（announced）晚于 {researched} 的新披露或研究日后预告快报行"
+            if anchor.get("pure_continuation")
+            else f"在 valuation.not_priced 引用公告日（announced）晚于 {researched} 的新披露、研究日后预告快报行，或基线报告未读过的原始出处"
+        )
+        return [{
+            "where": "valuation.not_priced",
+            "problem": (
+                f"前次研究（{prior.get('period')}）已给出有效估值锚点（门槛价 {anchor.get('hurdle_price')} 元），"
+                f"本期财务覆盖期未变且无新事件，{evidence_hint}，否则不可在无新依据的情况下改判为无法定价（not_priced）。"
+            ),
+        }]
+    if value.get("years") != anchor.get("years"):
         return []
 
     drifted = []
