@@ -362,7 +362,11 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
     assert '卖出 600981 100 股' in table.tbody.get_text() and '2 笔已成交' in table.tbody.get_text()
     assert '6 个月（主期限）' in table.thead.get_text() and '12 个月' not in table.thead.get_text()
     assert [[c.get_text(strip=True) for c in r.find_all(['th', 'td'])] for r in table.tfoot.find_all('tr')] == [
-        ['宿主减仓合计', '+20.30', '+5.20', '+20.30'], ['AI 自主合计', '+20.30', '+5.20', '+20.30']]
+        ['宿主减仓合计', '+20.30', '+5.20', '+20.30'],
+        ['AI 自主合计', '+20.30', '+5.20', '+20.30'],
+        ['宿主减仓单条建议本金加权均值', '+0.14%', '+0.04%', '+0.14%'],
+        ['AI 自主单条建议本金加权均值', '+0.14%', '+0.04%', '+0.14%'],
+    ]
     picks = BeautifulSoup(page.body, 'html.parser').find(attrs={'aria-label': 'AI 买入对比初筛池'}).table.tbody
     assert [[c.get_text(' ', strip=True) for c in r.find_all(['th', 'td'])] for r in picks.find_all('tr')][0] == [
         '000982', first_fill, '批次 7 S10 / SQ3 6 个月 2026-11-30', '+12.34%', '+5.00%', '+8.00%', '+7.34%']
