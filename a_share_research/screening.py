@@ -45,9 +45,6 @@ def _save(conn, batch_id: int, **fields) -> None:
 
 # ---------- data ----------
 
-_query = market.retrying_query
-
-
 def _compact(d: date) -> str:
     return d.strftime("%Y%m%d")
 
@@ -56,7 +53,7 @@ def latest_session(pro) -> str:
     """Latest trading day whose daily_basic cross-section is already published."""
     today = datetime.now(SHANGHAI).date()
     for day in reversed(market.trade_days(pro, _compact(today - timedelta(days=20)), _compact(today))):
-        if not _query(pro, "daily_basic", trade_date=day, fields="ts_code").empty:
+        if not market.retrying_query(pro, "daily_basic", trade_date=day, fields="ts_code").empty:
             return day
     raise ScreenError("近 20 天没有可用的每日指标")
 
@@ -91,8 +88,8 @@ def momentum(pro, as_of: str, codes: list[str], rule: dict = RULE) -> dict:
     first = market.trade_days(pro, start, as_of)[-(days + 1)]
     ends = {}
     for day in (first, as_of):
-        close = _query(pro, "daily", trade_date=day, fields="ts_code,close").set_index("ts_code")["close"]
-        factor = _query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
+        close = market.retrying_query(pro, "daily", trade_date=day, fields="ts_code,close").set_index("ts_code")["close"]
+        factor = market.retrying_query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
         ends[day] = {c: float(close[c]) * float(factor[c]) for c in codes
                      if c in close.index and c in factor.index and _positive(close[c]) and _positive(factor[c])}
     out = {}
@@ -118,12 +115,12 @@ def screen(as_of: str | None = None, workers: int = 4, rule: dict = NEW_RULE) ->
     as_of = as_of or latest_session(pro)
     start = _compact(datetime.strptime(as_of, "%Y%m%d").date() - timedelta(days=60))
     days = [d for d in market.trade_days(pro, start, as_of)][-rule["amount_days"]:]
-    basic = _query(pro, "stock_basic", list_status="L", fields="ts_code,name,industry,market,list_date")
-    valuation = _query(pro, "daily_basic", trade_date=as_of, fields="ts_code,close,pe_ttm,total_mv")
-    suspended = set(_query(pro, "suspend_d", trade_date=as_of, suspend_type="S")["ts_code"])
-    members = _query(pro, "index_member_all", is_new="Y")
+    basic = market.retrying_query(pro, "stock_basic", list_status="L", fields="ts_code,name,industry,market,list_date")
+    valuation = market.retrying_query(pro, "daily_basic", trade_date=as_of, fields="ts_code,close,pe_ttm,total_mv")
+    suspended = set(market.retrying_query(pro, "suspend_d", trade_date=as_of, suspend_type="S")["ts_code"])
+    members = market.retrying_query(pro, "index_member_all", is_new="Y")
     sw = members.drop_duplicates("ts_code").set_index("ts_code")["l1_name"]
-    amount = pd.concat([_query(pro, "daily", trade_date=d, fields="ts_code,amount") for d in days])
+    amount = pd.concat([market.retrying_query(pro, "daily", trade_date=d, fields="ts_code,amount") for d in days])
     avg_amount = amount.groupby("ts_code")["amount"].sum() / len(days)  # 千元; a suspended day counts as 0
 
     frame = basic.merge(valuation, on="ts_code", how="left")
@@ -143,15 +140,15 @@ def screen(as_of: str | None = None, workers: int = 4, rule: dict = NEW_RULE) ->
                 "pe": float(row.pe_ttm) if pd.notna(row.pe_ttm) else None,
                 "total_mv_yi": round(float(row.total_mv) / 1e4, 2), "avg_amount_yi": round(float(row.avg_amount) / 1e5, 2)}
         try:
-            ind = _query(pro, "fina_indicator", ts_code=code, start_date=since, end_date=as_of, fields=INDICATOR_FIELDS)
+            ind = market.retrying_query(pro, "fina_indicator", ts_code=code, start_date=since, end_date=as_of, fields=INDICATOR_FIELDS)
             if ind.empty:
                 return base | {"status": "gap", "reason": "没有财务指标"}
             pre = indicator_check(ind, as_of)
             if pre["status"] != "ok":  # skip the other calls for ineligible companies
                 return base | pre
-            inc = _query(pro, "income", ts_code=code, start_date=since, end_date=as_of, fields=INCOME_FIELDS)
-            cf = _query(pro, "cashflow", ts_code=code, start_date=since, end_date=as_of, fields=CASHFLOW_FIELDS)
-            return evaluate(base, ind, inc, cf, lambda: _query(pro, "fina_audit", ts_code=code,
+            inc = market.retrying_query(pro, "income", ts_code=code, start_date=since, end_date=as_of, fields=INCOME_FIELDS)
+            cf = market.retrying_query(pro, "cashflow", ts_code=code, start_date=since, end_date=as_of, fields=CASHFLOW_FIELDS)
+            return evaluate(base, ind, inc, cf, lambda: market.retrying_query(pro, "fina_audit", ts_code=code,
                                                                start_date=since, end_date=as_of), as_of)
         except ScreenError as exc:
             return base | {"status": "gap", "reason": f"取数失败：{exc}"}
@@ -234,10 +231,10 @@ def entry_prices(pro, day: str, codes: list[str]) -> dict:
 
     Missing data that is not a confirmed suspension means the day is not fully published: raise.
     """
-    daily = _query(pro, "daily", trade_date=day, fields="ts_code,open,close").set_index("ts_code")
-    factor = _query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
-    limit = _query(pro, "stk_limit", trade_date=day).set_index("ts_code")["up_limit"]
-    suspensions = _query(pro, "suspend_d", trade_date=day, suspend_type="S")
+    daily = market.retrying_query(pro, "daily", trade_date=day, fields="ts_code,open,close").set_index("ts_code")
+    factor = market.retrying_query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
+    limit = market.retrying_query(pro, "stk_limit", trade_date=day).set_index("ts_code")["up_limit"]
+    suspensions = market.retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S")
     suspended, _ = opening_halts(suspensions, codes, day)
     prices = {}
     for code in codes:
@@ -276,13 +273,13 @@ def benchmark_prices(pro, start: str, end: str, field: str, benchmarks: dict) ->
     """
     out = {}
     for code in benchmarks:
-        frame = _query(pro, "index_daily", ts_code=code, start_date=start, end_date=end).sort_values("trade_date")
+        frame = market.retrying_query(pro, "index_daily", ts_code=code, start_date=start, end_date=end).sort_values("trade_date")
         if field == "open" and (frame.empty or str(frame["trade_date"].iloc[-1]) != end):
             # Total-return rows publish after the price index; the entry-day pre_close equals the
             # previous session's close (no exception in either benchmark since 2015), so use that.
             prev = [d for d in market.trade_days(pro, _compact(datetime.strptime(end, "%Y%m%d") - timedelta(days=20)), end)
                     if d < end][-1:]
-            frame = _query(pro, "index_daily", ts_code=code, start_date=prev[0], end_date=prev[0]) if prev else frame.iloc[0:0]
+            frame = market.retrying_query(pro, "index_daily", ts_code=code, start_date=prev[0], end_date=prev[0]) if prev else frame.iloc[0:0]
             if frame.empty or str(frame["trade_date"].iloc[-1]) != prev[0]:
                 raise ScreenError(f"{code} {end} 及前一交易日的行情未发布")
             frame = frame.assign(trade_date=end, pre_close=frame["close"])
@@ -293,7 +290,7 @@ def benchmark_prices(pro, start: str, end: str, field: str, benchmarks: dict) ->
             raise ScreenError(f"{code} {end} 的指数代码或收盘点位无效")
         value = float(last["close"])
         if field == "open":
-            price = _query(pro, "index_daily", ts_code=PRICE_INDEX[code], start_date=end, end_date=end)
+            price = market.retrying_query(pro, "index_daily", ts_code=PRICE_INDEX[code], start_date=end, end_date=end)
             if len(price) != 1 or str(price.iloc[0]["trade_date"]) != end or price.iloc[0]["ts_code"] != PRICE_INDEX[code]:
                 raise ScreenError(f"{PRICE_INDEX[code]} {end} 的行情未发布或日期/代码不符")
             price = price.iloc[0]
@@ -309,12 +306,12 @@ def benchmark_prices(pro, start: str, end: str, field: str, benchmarks: dict) ->
 def mark_on(pro, batch: dict, day: str, previous: dict | None = None) -> dict:
     """Close × factor on `day` for every filled seat; a suspended code keeps its last valid close."""
     codes = [c for c, p in batch["entry"]["prices"].items() if p.get("filled")]
-    daily = _query(pro, "daily", trade_date=day, fields="ts_code,close").set_index("ts_code")["close"]
-    factor = _query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
+    daily = market.retrying_query(pro, "daily", trade_date=day, fields="ts_code,close").set_index("ts_code")["close"]
+    factor = market.retrying_query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
     if daily.empty or factor.empty:
         raise ScreenError(f"{day} 日线或复权因子尚未发布")
     missing = [c for c in codes if c not in daily.index]
-    suspended = set(_query(pro, "suspend_d", trade_date=day, suspend_type="S")["ts_code"]) if missing else set()
+    suspended = set(market.retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S")["ts_code"]) if missing else set()
     if unconfirmed := [c for c in missing if c not in suspended]:
         raise ScreenError(f"{day} {'、'.join(unconfirmed)} 行情未发布且无停牌记录")
     prices = {}
@@ -326,13 +323,13 @@ def mark_on(pro, batch: dict, day: str, previous: dict | None = None) -> dict:
         elif previous and code in previous["prices"]:
             prices[code] = previous["prices"][code]
         else:  # suspended on `day`: last valid close since entry
-            bars = _query(pro, "daily", ts_code=code, start_date=batch["entry"]["date"], end_date=day,
+            bars = market.retrying_query(pro, "daily", ts_code=code, start_date=batch["entry"]["date"], end_date=day,
                           fields="ts_code,trade_date,close").sort_values("trade_date")
             bars = bars[bars["close"].map(_positive)]
             if bars.empty:
                 raise ScreenError(f"{code} 入场后没有有效收盘价")
             last = bars.iloc[-1]
-            adj = _query(pro, "adj_factor", ts_code=code, trade_date=last["trade_date"])["adj_factor"]
+            adj = market.retrying_query(pro, "adj_factor", ts_code=code, trade_date=last["trade_date"])["adj_factor"]
             if adj.empty or not _positive(adj.iloc[0]):
                 raise ScreenError(f"{code} {last['trade_date']} 复权因子缺失")
             prices[code] = {"close": float(last["close"]), "adj": float(adj.iloc[0]), "date": str(last["trade_date"])}
@@ -344,7 +341,7 @@ def benchmark_day(pro, start: str, end: str, benchmarks: dict) -> str | None:
     """Latest session in [start, end] on which every benchmark close is published (they lag the stocks)."""
     days = None
     for code in benchmarks:
-        frame = _query(pro, "index_daily", ts_code=code, start_date=start, end_date=end)
+        frame = market.retrying_query(pro, "index_daily", ts_code=code, start_date=start, end_date=end)
         published = set(frame["trade_date"].astype(str)) if not frame.empty else set()
         days = published if days is None else days & published
     return max(days) if days else None

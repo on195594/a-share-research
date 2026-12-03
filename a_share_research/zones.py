@@ -254,7 +254,7 @@ def load_market(pro, reports: list[dict], today: date) -> tuple[list[str], dict,
         out = {}
         for year in range(int(since[:4]), today.year + 1):
             lo, hi = max(since, f"{year}0101"), min(end, f"{year}1231")
-            frame = screening._query(pro, api, ts_code=code, start_date=lo, end_date=hi,
+            frame = market_gateway.retrying_query(pro, api, ts_code=code, start_date=lo, end_date=hi,
                                      fields=f"trade_date,{field}")
             for day, value in zip(frame["trade_date"].astype(str), frame[field]):
                 if not screening._positive(value):

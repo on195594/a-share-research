@@ -58,7 +58,7 @@ def test_load_market_shares_daily_bars_and_requires_matching_factors(monkeypatch
         return frames[api]
 
     monkeypatch.setattr(zones.market_gateway, "trade_days", lambda *args: [d for d in CAL if d <= "20261030"])
-    monkeypatch.setattr(zones.screening, "_query", query)
+    monkeypatch.setattr(zones.market_gateway, "retrying_query", query)
     _, by_code, _ = zones.load_market(None, [report()], date(2026, 10, 30))
     assert calls.count("daily") == calls.count("adj_factor") == 1
     assert by_code[code]["close"] == RAW and by_code[code]["adjusted"] == ADJUSTED

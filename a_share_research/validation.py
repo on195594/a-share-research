@@ -576,8 +576,8 @@ def agenda_lines(result: dict) -> list[str]:
 
 def _closing_prices(pro, code: str, start: str, end: str) -> Iterator[tuple[str, float, float]]:
     """Yield each trading day's raw and factor-adjusted close."""
-    bars = screening._query(pro, "daily", ts_code=code, start_date=start, end_date=end, fields="trade_date,close")
-    factors = screening._query(pro, "adj_factor", ts_code=code, start_date=start, end_date=end)
+    bars = market.retrying_query(pro, "daily", ts_code=code, start_date=start, end_date=end, fields="trade_date,close")
+    factors = market.retrying_query(pro, "adj_factor", ts_code=code, start_date=start, end_date=end)
     factor = dict(zip(factors["trade_date"].astype(str), factors["adj_factor"]))
     for day, close in zip(bars["trade_date"].astype(str), bars["close"]):
         if not screening._positive(close) or not screening._positive(factor.get(day)):
@@ -596,7 +596,7 @@ def score(pro, reports: list[dict], today: date) -> list[dict]:
     trade_days = market.trade_days(pro, screening._compact(start), end)
     bench = {}
     if trade_days:
-        frame = screening._query(pro, "index_daily", ts_code=BENCHMARK, start_date=trade_days[0], end_date=end)
+        frame = market.retrying_query(pro, "index_daily", ts_code=BENCHMARK, start_date=trade_days[0], end_date=end)
         bench = dict(zip(frame["trade_date"].astype(str), frame["close"].astype(float)))
     last = max(bench, default=None)  # total-return index publishes after stocks; never score beyond it
     rows = []
@@ -605,7 +605,7 @@ def score(pro, reports: list[dict], today: date) -> list[dict]:
         row = report | {"entry": entry, "returns": {}, "mv": None}
         if entry and last and entry <= last:
             stock = _adjusted_closes(pro, report["code"], entry, last)
-            basic = screening._query(pro, "daily_basic", ts_code=report["code"], trade_date=entry, fields="total_mv")
+            basic = market.retrying_query(pro, "daily_basic", ts_code=report["code"], trade_date=entry, fields="total_mv")
             row["mv"] = float(basic["total_mv"].iloc[0]) / 1e4 if not basic.empty else None  # 亿元
             for horizon, day in horizon_dates(trade_days, entry, last).items():
                 if result := excess(stock, bench, entry, day):
@@ -636,7 +636,7 @@ def score_stances(pro, rows: list[dict], today: date) -> list[dict]:
                 if last is None:
                     row["stance_outcome"] = {"status": "pending"}
                     continue
-                bars = screening._query(pro, "daily", ts_code=row["code"], start_date=row["entry"], end_date=last,
+                bars = market.retrying_query(pro, "daily", ts_code=row["code"], start_date=row["entry"], end_date=last,
                                         fields="trade_date,low")
                 lows = dict(zip(bars["trade_date"].astype(str), bars["low"].astype(float)))
                 row["stance_outcome"] = price_wait(lows, calc["price"], row["entry"], calc["valid_until"], last)

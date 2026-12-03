@@ -202,7 +202,7 @@ def score(database: str, pro, today: date, contract: int | None = None) -> dict:
     if starts:
         start = min(starts)
         trade_days = market.trade_days(pro, start, end)
-        frame = screening._query(pro, 'index_daily', ts_code=validation.BENCHMARK, start_date=start, end_date=end)
+        frame = market.retrying_query(pro, 'index_daily', ts_code=validation.BENCHMARK, start_date=start, end_date=end)
         bench = dict(zip(frame['trade_date'].astype(str), frame['close'].astype(float)))
         if not bench:
             raise screening.ScreenError('H00906.CSI 无可用行情，不能确定到期日')
@@ -212,7 +212,7 @@ def score(database: str, pro, today: date, contract: int | None = None) -> dict:
         for code in sorted(codes):
             adjusted[code] = validation._adjusted_closes(pro, code, start, max(bench))
         for code in sorted({s['code'] for s in samples if not sample_reason(s)}):
-            frame = screening._query(pro, 'daily', ts_code=code, start_date=start, end_date=max(bench), fields='trade_date,close')
+            frame = market.retrying_query(pro, 'daily', ts_code=code, start_date=start, end_date=max(bench), fields='trade_date,close')
             raw[code] = dict(zip(frame['trade_date'].astype(str), frame['close'].astype(float)))
     h1 = [score_batch(b, trade_days, bench, adjusted) for b in selected]
     h3 = [score_sample(s, trade_days, bench, raw.get(s['code'], {}), adjusted.get(s['code'], {})) for s in samples]

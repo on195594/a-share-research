@@ -260,7 +260,7 @@ def test_price_wait_cutoff_is_independent_per_mode_and_contract(monkeypatch, sou
         return pd.DataFrame([(day, low) for day, low in LOWS.items() if start_date <= day <= end_date],
                             columns=["trade_date", "low"])
 
-    monkeypatch.setattr(validation.screening, "_query", daily)
+    monkeypatch.setattr(validation.market, "retrying_query", daily)
     # Replay the same price wait with observations ending either side of its first touch.
     today = datetime(2026, 8, 7).date()
     blind = {"code": "600900.SH", "source": "active", "contract": 12, "stance": "等价格",

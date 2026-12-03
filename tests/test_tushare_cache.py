@@ -48,10 +48,10 @@ def pro(monkeypatch):
 @pytest.mark.parametrize("api", ["fina_indicator", "income", "cashflow", "fina_audit"])
 def test_write_and_reuse_exact_financial_frame(pro, api):
     params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"]}
-    original = screening._query(pro, api, **params)
+    original = market.retrying_query(pro, api, **params)
     # A new client and connection reuse the persisted response, independent of kwargs order.
     next_client = CapturedQueries()
-    cached = screening._query(next_client, api, **dict(reversed(list(params.items()))))
+    cached = market.retrying_query(next_client, api, **dict(reversed(list(params.items()))))
     pd.testing.assert_frame_equal(original, cached, check_exact=True)
     assert len(pro.calls) == 1 and next_client.calls == []
 
@@ -65,14 +65,14 @@ def test_cache_key_separates_api_company_dates_and_fields(pro):
         ("income", {"ts_code": "000651.SZ", "end_date": FIN["as_of"], "fields": "ts_code,end_date"}),
     ]
     for api, params in variants * 2:
-        screening._query(pro, api, **params)
+        market.retrying_query(pro, api, **params)
     assert len(pro.calls) == len(variants)
 
 
 def test_nondefault_index_and_string_flags_survive_round_trip(pro):
     params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"], "offset": 1}
-    original = screening._query(pro, "fina_indicator", **params)
-    restored = screening._query(pro, "fina_indicator", **params)
+    original = market.retrying_query(pro, "fina_indicator", **params)
+    restored = market.retrying_query(pro, "fina_indicator", **params)
     pd.testing.assert_frame_equal(restored, original, check_exact=True)
     assert restored.index[0] == 1
     assert isinstance(restored.iloc[0]["update_flag"], str)
@@ -80,12 +80,12 @@ def test_nondefault_index_and_string_flags_survive_round_trip(pro):
 
 def test_disable_bypasses_existing_cache_without_writes(pro, monkeypatch):
     params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"]}
-    original = screening._query(pro, "income", **params)
+    original = market.retrying_query(pro, "income", **params)
     with closing(sqlite3.connect(db.DATA / "tushare_cache.db")) as conn:
         before = conn.execute("SELECT * FROM tushare_cache").fetchall()
         monkeypatch.setenv("TUSHARE_CACHE", "0")
         for _ in range(2):
-            pd.testing.assert_frame_equal(screening._query(pro, "income", **params), original)
+            pd.testing.assert_frame_equal(market.retrying_query(pro, "income", **params), original)
         assert conn.execute("SELECT * FROM tushare_cache").fetchall() == before
     assert len(pro.calls) == 3
 
@@ -99,7 +99,7 @@ def test_disable_bypasses_existing_cache_without_writes(pro, monkeypatch):
 def test_only_bounded_historical_data_is_cached(pro, params, cached):
     api = "daily"
     for _ in range(2):
-        screening._query(pro, api, ts_code="000651.SZ", **params)
+        market.retrying_query(pro, api, ts_code="000651.SZ", **params)
     assert len(pro.calls) == (1 if cached else 2)
     assert (db.DATA / "tushare_cache.db").exists() == cached
 
@@ -108,7 +108,7 @@ def test_only_bounded_historical_data_is_cached(pro, params, cached):
 def test_current_and_future_dates_are_live(pro, days, api, bound):
     day = (datetime.now(db.SHANGHAI).date() + timedelta(days=days)).strftime("%Y%m%d")
     for _ in range(2):
-        screening._query(pro, api, ts_code="000651.SZ", **{bound: day})
+        market.retrying_query(pro, api, ts_code="000651.SZ", **{bound: day})
     assert len(pro.calls) == 2
     assert not (db.DATA / "tushare_cache.db").exists()
 
@@ -121,38 +121,38 @@ def test_open_financial_and_unsupported_queries_have_no_cache_key():
 
 def test_cache_write_failure_returns_upstream_data(pro, caplog):
     params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"]}
-    expected = screening._query(pro, "income", **params)
+    expected = market.retrying_query(pro, "income", **params)
     with closing(sqlite3.connect(db.DATA / "tushare_cache.db")) as conn:
         conn.execute("DELETE FROM tushare_cache")
         conn.execute("CREATE TRIGGER reject_cache BEFORE INSERT ON tushare_cache "
                      "BEGIN SELECT RAISE(ABORT, 'cache write rejected'); END")
         conn.commit()
-    pd.testing.assert_frame_equal(screening._query(pro, "income", **params), expected)
+    pd.testing.assert_frame_equal(market.retrying_query(pro, "income", **params), expected)
     assert len(pro.calls) == 2
     assert "cache write failed" in caplog.text
 
 
 def test_empty_response_is_not_cached(pro):
     for _ in range(2):
-        assert screening._query(pro, "suspend_d", trade_date=MARKET["trade_date"]).empty
+        assert market.retrying_query(pro, "suspend_d", trade_date=MARKET["trade_date"]).empty
     assert len(pro.calls) == 2
 
 
 @pytest.mark.parametrize("payload", ["{", "{}"])
 def test_damaged_cache_refetches_and_repairs(pro, payload):
     params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"]}
-    expected = screening._query(pro, "income", **params)
+    expected = market.retrying_query(pro, "income", **params)
     with closing(sqlite3.connect(db.DATA / "tushare_cache.db")) as conn:
         conn.execute("UPDATE tushare_cache SET data=?", (payload,))
         conn.commit()
-    pd.testing.assert_frame_equal(screening._query(pro, "income", **params), expected)
-    pd.testing.assert_frame_equal(screening._query(pro, "income", **params), expected)
+    pd.testing.assert_frame_equal(market.retrying_query(pro, "income", **params), expected)
+    pd.testing.assert_frame_equal(market.retrying_query(pro, "income", **params), expected)
     assert len(pro.calls) == 2
 
 
 def test_concurrent_writes_use_separate_sqlite_connections(pro):
     def query(code):
-        return screening._query(pro, "income", ts_code=code, end_date=FIN["as_of"])
+        return market.retrying_query(pro, "income", ts_code=code, end_date=FIN["as_of"])
     codes = ["000651.SZ", "002648.SZ"] * 4
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(query, codes))
@@ -189,7 +189,7 @@ def test_gateway_calendar_preserves_retries_and_screen_error(pro, monkeypatch, f
 
 def test_cache_probe_oserror_falls_back_to_upstream(pro, monkeypatch):
     params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"]}
-    expected = screening._query(pro, "income", **params)
+    expected = market.retrying_query(pro, "income", **params)
     orig_exists = Path.exists
 
     def fail_exists(self):
@@ -198,14 +198,14 @@ def test_cache_probe_oserror_falls_back_to_upstream(pro, monkeypatch):
         return orig_exists(self)
 
     monkeypatch.setattr(Path, "exists", fail_exists)
-    actual = screening._query(pro, "income", **params)
+    actual = market.retrying_query(pro, "income", **params)
     pd.testing.assert_frame_equal(actual, expected, check_exact=True)
     assert len(pro.calls) == 2
 
 
 def test_readonly_legacy_cache_without_budget_table_serves_hit(pro, monkeypatch):
     params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"]}
-    expected = screening._query(pro, "income", **params)
+    expected = market.retrying_query(pro, "income", **params)
     cache_path = db.DATA / "tushare_cache.db"
     # A fresh process meets the legacy file: no handle is held yet.
     market._cache_connection().close()
@@ -217,7 +217,7 @@ def test_readonly_legacy_cache_without_budget_table_serves_hit(pro, monkeypatch)
     cache_path.chmod(0o444)
     try:
         fresh = CapturedQueries()
-        cached = screening._query(fresh, "income", **params)
+        cached = market.retrying_query(fresh, "income", **params)
         pd.testing.assert_frame_equal(cached, expected, check_exact=True)
         assert fresh.calls == []
     finally:

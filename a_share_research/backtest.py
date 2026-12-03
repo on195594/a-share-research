@@ -49,7 +49,7 @@ def cached(pro, api: str, **params) -> pd.DataFrame:
         return pickle.loads(path.read_bytes())
     if pro is None:
         raise ScreenError(f"离线缓存缺失：{path.name} ({api} {params})")
-    frame = screening._query(pro, api, **params)
+    frame = market.retrying_query(pro, api, **params)
     tmp = path.with_suffix(f".{os.getpid()}.{time.monotonic_ns()}.tmp")
     tmp.write_bytes(pickle.dumps(frame))
     tmp.replace(path)
