@@ -123,9 +123,12 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
         if ask.code in requested:
             raise ProposalError(f'{path} 重复请求同一家公司')
         requested.add(ask.code)
-        if ask.question not in RESEARCH_QUESTIONS and ask.question not in (gaps or {}).get(ask.code, ()):
-            raise ProposalError(f'proposal.research[{i}].question 须为 research_questions 之一，'
-                                f'或逐字照抄 {ask.code} 卡片 gaps 中的一项')
+        allowed = (gaps or {}).get(ask.code, ())
+        if ask.question not in RESEARCH_QUESTIONS and ask.question not in allowed:
+            # Quote the copyable gaps so a slip costs only this correction, not the remaining attempt.
+            raise ProposalError(f'proposal.research[{i}].question 须为 research_questions 之一' + (
+                f'，或逐字照抄 {ask.code} 卡片 gaps 中的一项：{json.dumps(list(allowed), ensure_ascii=False)}'
+                if allowed else f'（{ask.code} 卡片没有 gaps）'))
     if parsed.holdings.keys() != held:
         raise ProposalError(f'proposal.holdings 缺少 {sorted(held - parsed.holdings.keys())}，'
                             f'多出 {sorted(parsed.holdings.keys() - held)}')

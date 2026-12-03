@@ -165,7 +165,10 @@ def test_research_question_copies_a_blind_card_gap(account, monkeypatch, code, q
                                      KEEP | dict(research=[dict(code='600991', question=CARD_GAPS[1])])])
     assert capital_decide.tick(conn)
     rejected, accepted = replies
-    assert 'research[0].question' in rejected.structured_content['error'] and not accepted.is_error
+    error = rejected.structured_content['error']
+    assert 'research[0].question' in error and not accepted.is_error
+    # The correction quotes only the asked company's copyable gaps.
+    assert (CARD_GAPS[1] in error, '没有 gaps' in error) == ((True, False) if code == '600991' else (False, True))
     calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
     material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
     assert material['research_questions'] == list(capital_recommendations.RESEARCH_QUESTIONS)
