@@ -465,6 +465,7 @@ details.attention-group { margin-top: 14px; }
 .holding-head .code { font-size: var(--text-sm); font-weight: 400; color: var(--muted); margin-left: 4px; }
 .holding-facts { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 4px 0 0; font-size: var(--text-sm); color: var(--muted); }
 .holding-stance { margin: 6px 0 0; }
+.holding-stance span { white-space: nowrap; }
 .holding-open { margin: 8px 0 4px; font-size: var(--text-sm); }
 .holding .small { margin: 0; }
 .connections-list > li { display: flex; flex-wrap: wrap; gap: 0 16px; align-items: start; justify-content: space-between; }
