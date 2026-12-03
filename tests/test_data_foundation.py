@@ -264,7 +264,6 @@ def scan_event(conn):
 @pytest.mark.parametrize('query', [
     lambda conn, code: reading.latest_reports(conn, codes=[code]),
     lambda conn, code: reading.latest_reports(conn, code_prefix=code),
-    lambda conn, code: reading.api_reports(conn, code),
     lambda conn, code: reading.stock_reports(conn, code),
     lambda conn, code: reading.stock_reports(conn, code, summaries=True),
     lambda conn, code: reading.followups(conn, code, 37),

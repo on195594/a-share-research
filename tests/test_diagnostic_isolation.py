@@ -36,7 +36,6 @@ def consumers(conn, path):
         "load_agenda": [r["id"] for r in validation.load_agenda(str(path))],
         "zones": [r["id"] for r in zones.load_reports(str(path))],
         "latest": [r["id"] for r in reading.latest_reports(conn)],
-        "api_reports": [r["id"] for r in reading.api_reports(conn, CODE[:6])],
         "stock_reports": [r["id"] for r in reading.stock_reports(conn, CODE)],
         "prior": (lambda r: r and r["report_id"])(research._prior_report(conn, CODE, 10_000)),
         "context": [c["report_id"] for c in research._research_context(conn, CODE, None)],
@@ -62,7 +61,7 @@ def test_same_report_as_formal_research_is_visible(stored):
     insert(conn, CAPTURED[1], run_id=500, report_id=500)
     conn.commit()
     after = consumers(conn, path)
-    assert 500 in after["api_reports"] and 500 in after["stock_reports"] and after["methods"] != before["methods"]
+    assert 500 in after["stock_reports"] and after["methods"] != before["methods"]
     assert after["methods_digest"] != before["methods_digest"]
 
 

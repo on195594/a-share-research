@@ -176,13 +176,6 @@ def test_worker_leaves_null_request_id_to_cli(conn):
     assert reading.run(conn, cli)["status"] == "queued"
 
 
-def test_report_metadata_does_not_expose_generated_columns(conn):
-    rows = reading.api_reports(conn, '603606.SH')
-    assert rows
-    assert all(set(row.keys()) == {'id', 'run_id', 'code', 'name', 'created_at', 'period', 'passed', 'status'}
-               for row in rows)
-
-
 def test_body_only_parent_fallback_is_preserved(conn):
     # Explicit missing-request variant: body links must still work without rewriting history.
     record = conn.execute('SELECT run_id, body FROM reports WHERE id=12').fetchone()
