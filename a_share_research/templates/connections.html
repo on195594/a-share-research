@@ -2,72 +2,102 @@
 {% block title %}设置 · 个股研究{% endblock %}
 {% block main %}
 <h1>设置</h1>
+{% set role_labels = [('author', '研究与资金决定'), ('reviewer', '复核')] %}
 <section aria-labelledby="models-heading">
   <h2 id="models-heading">研究模型</h2>
-  <p class="muted">{% if override %}已改用自定义模型{% else %}使用内置默认模型{% endif %}。保存后从下一个研究或资金决定任务起生效；模型填错或缺少凭据时，排队中的任务会逐项以该错误失败，直到修复或恢复默认配置。</p>
+  <dl class="model-summary">
+    {% for role, label in role_labels %}{% set current = roles[role] %}
+    <div><dt>{{ label }}</dt>
+      <dd><bdi>{{ current.model }}</bdi> <span class="muted">· {{ current.reasoning }} · {{ current.provider }}</span>
+        {% if current != defaults[role] %}<span class="small muted">（默认 <bdi>{{ defaults[role].model }}</bdi>）</span>{% endif %}</dd></div>
+    {% endfor %}
+  </dl>
+  <p class="small muted">{% if override %}已改用自定义模型{% else %}使用内置默认模型{% endif %}，下一个任务起生效。</p>
   {% if model_error %}<p class="notice caution" role="alert">{{ model_error }}</p>{% endif %}
+  <details class="block"{% if model_error %} open{% endif %}>
+  <summary>修改模型</summary>
   <form method="post" action="/connections/models" class="search narrow">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    {% for role, label in [('author', '研究（成文与资金决定）'), ('reviewer', '复核')] %}
+    <p class="hint">保存后从下一个研究或资金决定任务起生效；模型填错或缺少凭据时，排队中的任务会逐项以该错误失败，直到修复或恢复默认配置。</p>
+    {% for role, label in role_labels %}
     {% set current = roles[role] %}
     <fieldset class="model-role">
-      <legend>{{ label }}{% if current != defaults[role] %} <span class="small muted">默认 {{ defaults[role].model }}</span>{% endif %}</legend>
-      <label for="{{ role }}-provider">提供方</label>
-      <div class="row"><input id="{{ role }}-provider" name="{{ role }}_provider" value="{{ current.provider }}" list="model-providers" dir="ltr" spellcheck="false" autocomplete="off" required></div>
-      <label for="{{ role }}-model">模型</label>
-      <div class="row"><input id="{{ role }}-model" name="{{ role }}_model" value="{{ current.model }}" list="{{ role }}-models" dir="ltr" spellcheck="false" autocomplete="off" required></div>
+      <legend>{{ label }}</legend>
+      <div class="field-pair">
+        <div><label for="{{ role }}-model">模型</label>
+          <div class="row"><input id="{{ role }}-model" name="{{ role }}_model" value="{{ current.model }}" list="{{ role }}-models" dir="ltr" spellcheck="false" autocomplete="off" required></div></div>
+        <div><label for="{{ role }}-reasoning">推理档位</label>
+          <div class="row"><select id="{{ role }}-reasoning" name="{{ role }}_reasoning">{% for level in reasoning_levels %}<option value="{{ level }}"{% if level == current.reasoning %} selected{% endif %}>{{ level }}</option>{% endfor %}</select></div></div>
+      </div>
       <datalist id="{{ role }}-models">{% for name in candidates[role] %}<option value="{{ name }}">{% endfor %}</datalist>
-      <label for="{{ role }}-reasoning">推理档位</label>
-      <div class="row"><select id="{{ role }}-reasoning" name="{{ role }}_reasoning">{% for level in reasoning_levels %}<option value="{{ level }}"{% if level == current.reasoning %} selected{% endif %}>{{ level }}</option>{% endfor %}</select></div>
-      <label for="{{ role }}-max-tokens">单次输出上限（tokens）</label>
-      <div class="row"><input id="{{ role }}-max-tokens" name="{{ role }}_max_tokens" value="{{ current.max_tokens }}" inputmode="numeric" pattern="[0-9]+" required></div>
+      <div class="field-pair">
+        <div><label for="{{ role }}-provider">提供方</label>
+          <div class="row"><input id="{{ role }}-provider" name="{{ role }}_provider" value="{{ current.provider }}" list="model-providers" dir="ltr" spellcheck="false" autocomplete="off" required></div></div>
+        <div><label for="{{ role }}-max-tokens">输出上限（tokens）</label>
+          <div class="row"><input id="{{ role }}-max-tokens" name="{{ role }}_max_tokens" value="{{ current.max_tokens }}" inputmode="numeric" pattern="[0-9]+" required></div></div>
+      </div>
     </fieldset>
     {% endfor %}
     <datalist id="model-providers">{% for name in providers %}<option value="{{ name }}">{% endfor %}</datalist>
     <div class="actions"><button class="btn" type="submit">保存模型</button>
       {% if override %}<button class="link" type="submit" name="action" value="reset" formnovalidate>恢复默认</button>{% endif %}</div>
   </form>
+  </details>
 </section>
-<section class="device-preferences" aria-labelledby="device-heading">
-  <h2 id="device-heading">此设备</h2>
-  {% if device_until %}<p>已记住此设备，至 {{ device_until }}（北京时间）；退出即取消。</p>
-  {% else %}<form method="post" action="/auth/remember-device"><input type="hidden" name="return_path" value="{{ request.url.path }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link" type="submit">记住此设备 30 天</button><span>仅在自己的设备启用</span></form>{% endif %}
-</section>
-<section aria-labelledby="mcp-address-label">
-  <h2 id="mcp-address-label"><label for="mcp-address">MCP 地址</label></h2>
+
+<section aria-labelledby="connect-heading">
+  <h2 id="connect-heading">连接 AI 客户端</h2>
   <div class="search">
+    <label for="mcp-address">MCP 地址</label>
     <div class="row">
       <input id="mcp-address" type="text" value="{{ resource }}" readonly dir="ltr">
       <span id="copy-mcp" hidden><button class="btn secondary" type="button">复制地址</button></span>
     </div>
     <p class="hint" id="copy-status" role="status"></p>
   </div>
-</section>
+  <p><a class="link" href="/connections/skill.zip" download>下载 a-share Skill（ZIP）</a></p>
 
-<section aria-labelledby="clients-heading">
-  <h2 id="clients-heading">预注册客户端</h2>
-  {% if clients %}
+  <h3 id="grants-heading">有效授权{% if grants %} <small class="num muted">{{ grants | length }}</small>{% endif %}</h3>
+  {% if grants %}
   <ul class="list connections-list">
-    {% for client in clients %}
+    {% for grant in grants %}
     <li>
       <div>
-        <strong>{{ client.name }}</strong>
-        <p class="small">客户端 ID <bdi>{{ client.client_id }}</bdi></p>
-        {% for uri in client.redirect_uris %}<p class="small muted">回调地址 <bdi>{{ uri }}</bdi></p>{% endfor %}
+        <strong>{{ grant.name }}</strong>
+        <p class="small muted">{{ 'OAuth' if grant.kind == 'oauth' else '个人访问令牌' }} · #{{ grant.id }} · <time datetime="{{ grant.created_at }}">{{ grant.created_at[:16]|replace('T', ' ') }}</time></p>
       </div>
-      <form method="post" action="/connections/clients/revoke">
-        <input type="hidden" name="client_id" value="{{ client.client_id }}">
+      <form method="post" action="/connections/grants/{{ grant.id }}/revoke">
         <input type="hidden" name="csrf" value="{{ csrf }}">
-        <button class="link" type="submit" aria-label="撤销客户端 {{ client.name }}">撤销客户端</button>
+        <button class="link" type="submit" aria-label="撤销 {{ grant.name }} 的授权 #{{ grant.id }}">撤销</button>
       </form>
     </li>
     {% endfor %}
   </ul>
-  {% endif %}
-  <details class="block" {% if not clients or error %}open{% endif %}>
-    <summary>登记客户端</summary>
+  {% else %}<p class="muted">暂无有效授权。从已登记的客户端连接 MCP，登录并同意后，授权会显示在这里。</p>{% endif %}
+
+  <details class="block" id="clients"{% if not clients or error %} open{% endif %}>
+    <summary>OAuth 客户端{% if clients %} · 已登记 {{ clients | length }} 个{% endif %}</summary>
+    {% if clients %}
+    <ul class="list connections-list">
+      {% for client in clients %}
+      <li>
+        <div>
+          <strong>{{ client.name }}</strong>
+          <p class="small muted">ID <bdi>{{ client.client_id }}</bdi></p>
+          {% for uri in client.redirect_uris %}<p class="small muted">回调 <bdi>{{ uri }}</bdi></p>{% endfor %}
+        </div>
+        <form method="post" action="/connections/clients/revoke">
+          <input type="hidden" name="client_id" value="{{ client.client_id }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="link" type="submit" aria-label="撤销客户端 {{ client.name }}">撤销</button>
+        </form>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
     <form method="post" action="/connections/clients" class="search narrow">
       <input type="hidden" name="csrf" value="{{ csrf }}">
+      <h3>登记客户端</h3>
       {% if error %}<p class="notice caution" role="alert">{{ error }}</p>{% endif %}
       <label for="client-name">客户端名称</label>
       <div class="row"><input id="client-name" name="name" value="{{ client_name|default('') }}" required></div>
@@ -79,30 +109,9 @@
   </details>
 </section>
 
-<section aria-labelledby="grants-heading">
-  <h2 id="grants-heading">有效授权</h2>
-  {% if grants %}
-  <ul class="list connections-list">
-    {% for grant in grants %}
-    <li>
-      <div>
-        <strong>{{ grant.name }}</strong>
-        {% if grant.kind == 'oauth' %}<p class="small">OAuth 客户端 <bdi>{{ grant.client }}</bdi></p>
-        {% else %}<p class="small">个人访问令牌（PAT）</p>{% endif %}
-        <p class="small muted">授权 #{{ grant.id }} · <time datetime="{{ grant.created_at }}">{{ grant.created_at[:16]|replace('T', ' ') }}</time></p>
-      </div>
-      <form method="post" action="/connections/grants/{{ grant.id }}/revoke">
-        <input type="hidden" name="csrf" value="{{ csrf }}">
-        <button class="link" type="submit" aria-label="撤销 {{ grant.name }} 的授权 #{{ grant.id }}">撤销授权</button>
-      </form>
-    </li>
-    {% endfor %}
-  </ul>
-  {% else %}<p class="muted">暂无有效授权。从已登记的客户端连接 MCP，登录并同意后，授权会显示在这里。</p>{% endif %}
-</section>
-
-<section aria-labelledby="skill-heading">
-  <h2 id="skill-heading">a-share Skill 下载</h2>
-  <p><a class="link" href="/connections/skill.zip" download>下载 a-share Skill（ZIP）</a></p>
+<section class="device-preferences" aria-labelledby="device-heading">
+  <h2 id="device-heading">此设备</h2>
+  {% if device_until %}<p>已记住此设备，至 {{ device_until }}（北京时间）；退出即取消。</p>
+  {% else %}<form method="post" action="/auth/remember-device"><input type="hidden" name="return_path" value="{{ request.url.path }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link" type="submit">记住此设备 30 天</button><span>仅在自己的设备启用</span></form>{% endif %}
 </section>
 {% endblock %}

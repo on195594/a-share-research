@@ -464,6 +464,11 @@ details.attention-group { margin-top: 14px; }
 .holding .small { margin: 0; }
 .connections-list > li { display: flex; flex-wrap: wrap; gap: 0 16px; align-items: start; justify-content: space-between; }
 .connections-list > li > div { flex: 1 1 190px; min-width: 0; overflow-wrap: anywhere; }
+.model-summary { margin: 8px 0 4px; }
+.model-summary > div { display: flex; flex-wrap: wrap; gap: 0 12px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.model-summary dt { flex: 0 0 7.5em; color: var(--muted); font-size: var(--text-sm); }
+.model-summary dd { margin: 0; flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
+.connections-list form .link { min-height: 44px; }
 .device-preferences p, .device-preferences span { font-size: var(--text-sm); color: var(--muted); }
 .device-preferences form { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .device-preferences button { min-height: 44px; }
