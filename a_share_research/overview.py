@@ -512,13 +512,31 @@ def _policy(saved, holding=None):
     if holding is None:
         return reference | {k: result[k] for k in ('action_status', 'review_status', 'data_status')} | {
             'escalations': [e for e in result['escalations'] if e['code'] is None],
-            'data_gaps': [g for g in result['data_gaps'] if g['code'] is None]}
+            'data_gaps': [g for g in result['data_gaps'] if g['code'] is None],
+            'figures': _account_figures(result['account'])}
     captured = next((h for h in result['holdings'] if h['id'] == holding['holding_id']), None)
     if captured is None:
         return None
+    value, shares, cost = captured['market_value'], captured['shares'], captured['cost_price']
     return reference | {'stop_risk_pct': captured['stop_risk_pct'],
+                        'weight_pct': captured['portfolio_weight_pct'],
+                        'gain_pct': _pct(value, shares * cost) - 100 if None not in (value, shares, cost) and cost else None,
                         'escalations': [e for e in result['escalations'] if e['code'] == captured['code']],
                         'data_gaps': [g for g in result['data_gaps'] if g['code'] == captured['code']]}
+
+
+def _pct(part, whole):
+    return float(Decimal(str(part)) / Decimal(str(whole)) * 100)
+
+
+def _account_figures(account):
+    """The evaluation's own valuation of the account; None where it could not value it."""
+    total, cash = account['portfolio_value'], account['ledger_cash']
+    return {'total_assets': total, 'cash': cash,
+            'cash_pct': _pct(cash, total) if None not in (total, cash) and total > 0 else None,
+            'stop_risk_pct': account['total_stop_risk_pct'],
+            'stop_risk_limit_pct': account['risk_policy']['max_portfolio_risk_pct'],
+            'priced_at': account['portfolio_value_as_of']}
 
 
 def _announcements(events, reviews, path):
@@ -622,9 +640,12 @@ def _overview(conn, code=None, *, history=None):
             held = code in current['codes'] if current else None
             result = _company(conn, code, held, positions.get(code), saved, history)
             return result | {'account': account, 'account_gaps': account_gaps}
-        return dict(account=account, policy=_policy(saved), gaps=account_gaps,
-                    holdings=[_company(conn, key, True, positions.get(key), saved, history)
-                              for key in current['codes']] if current else None)
+        holdings = [_company(conn, key, True, positions.get(key), saved, history)
+                    for key in current['codes']] if current else None
+        if holdings:
+            # Largest position first; holdings the evaluation could not weigh go last, by code.
+            holdings.sort(key=lambda c: -((c['policy'] or {}).get('weight_pct') or -1))
+        return dict(account=account, policy=_policy(saved), gaps=account_gaps, holdings=holdings)
 
 
 def company_overview(conn: sqlite3.Connection, code: str, *, history=None) -> dict:

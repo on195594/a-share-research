@@ -100,12 +100,15 @@
 {% set pending = company.announcements | selectattr('unresolved') | list %}
 <li class="holding" id="evidence-{{ company.code }}">
   <div class="holding-head">
-    <h2><a href="/stock/{{ company.code }}/overview">{{ company.name or company.code }}</a>{% if company.name %} <span class="code">{{ company.code }}</span>{% endif %}</h2>
+    <h3><a href="/stock/{{ company.code }}/overview">{{ company.name or company.code }}</a>{% if company.name %} <span class="code">{{ company.code }}</span>{% endif %}</h3>
     {% if r and r.verdict %}{{ badge(r.verdict) }}{% endif %}
   </div>
   <p class="holding-facts">
-    {%- if company.position %}<span>{{ company.position.shares }} 股</span><span class="date">买入 {{ company.position.buy_date }}</span>{% endif %}
-    {%- if company.policy and company.policy.stop_risk_pct is not none %}<span>止损风险 {{ company.policy.stop_risk_pct|decimal_format('.2f') }}%</span>{% endif %}
+    {%- set p = company.policy %}
+    {%- if company.position %}<span>{{ company.position.shares }} 股</span>{% endif %}
+    {%- if p and p.weight_pct is number %}<span>占 <span class="num">{{ p.weight_pct|decimal_format('.1f') }}%</span></span>{% endif %}
+    {%- if p and p.gain_pct is number %}<span>较成本 <span class="num">{{ p.gain_pct|decimal_format('+.1f') }}%</span></span>{% endif %}
+    {%- if p and p.stop_risk_pct is number %}<span>止损风险 <span class="num">{{ p.stop_risk_pct|decimal_format('.2f') }}%</span></span>{% endif %}
   </p>
   {% if r %}
   <p class="holding-stance">{% if r.stance %}<strong>{{ r.stance.action }}</strong>{% else %}立场未记录{% endif %}

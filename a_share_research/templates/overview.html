@@ -1,42 +1,74 @@
 {% extends "base.html" %}
-{% from "_overview.html" import account_header, company_body, holding_row, monitor_items, monitor_status, policy_link %}
+{% from "_overview.html" import company_body, holding_row, monitor_status, policy_link, receipt_status %}
 {% set portfolio = view.holdings is defined %}
 {% block title %}{{ '我的组合' if portfolio else (view.name or view.code) ~ ' · 公司总览' }}{% endblock %}
 {% block main %}
 <div class="overview">
 {% if portfolio %}
 <h1>我的组合</h1>
-{% if view.holdings is none %}<p class="flag">持仓范围尚未核实</p>{% endif %}
-{% if view.policy %}
-<p class="overview-status"><strong>{{ monitor_status(view.policy) }}</strong></p>
-{{ monitor_items(view.policy) }}
-{# Holding-level items drive the account status but are listed under each holding; name them here
-   so the status line carries its reason without repeating every item. #}
-{# A ledger newer than the evaluation means current holdings no longer match it; the version line below says so instead. #}
-{% set evaluated_current = not (view.account and view.account.mode == 'ledger' and view.account.version != view.policy.account_version) %}
-{% set ns = namespace(flagged=[]) %}
-{% for company in view.holdings or [] %}{% set n = company.policy | monitor_lines(company.code) | length if company.policy else 0 %}{% if n %}{% set ns.flagged = ns.flagged + [(company, n)] %}{% endif %}{% endfor %}
-{% if evaluated_current and ns.flagged %}<p>待复核项在 {% for company, n in ns.flagged %}<a href="#evidence-{{ company.code }}">{{ company.name or company.code }} {{ n }} 项</a>{{ '、' if not loop.last }}{% endfor %}。</p>{% endif %}
-{{ policy_link(view.policy, view.account) }}
+{% set policy = view.policy %}
+{% set account = view.account %}
+{# Level 1: what the account is worth and how much of it is at risk, as the latest evaluation valued it. #}
+{% set figures = policy.figures if policy and policy.figures is defined else none %}
+{% if figures and figures.total_assets is not none %}
+<dl class="portfolio-figures">
+  <div><dt>总资产</dt><dd class="num">{{ figures.total_assets|decimal_format(',.0f') }}</dd></div>
+  <div><dt>现金</dt><dd class="num">{{ figures.cash|decimal_format(',.0f') }}</dd>
+    {%- if figures.cash_pct is not none %}<dd class="small muted">占 {{ figures.cash_pct|decimal_format('.1f') }}%</dd>{% endif %}</div>
+  <div><dt>组合止损风险</dt><dd class="num">{% if figures.stop_risk_pct is not none %}{{ figures.stop_risk_pct|decimal_format('.1f') }}%{% else %}未测算{% endif %}</dd>
+    {%- if figures.stop_risk_limit_pct is not none %}<dd class="small muted">上限 {{ figures.stop_risk_limit_pct }}%</dd>{% endif %}</div>
+</dl>
 {% endif %}
-{% if view.gaps %}<ul class="facts">{% for gap in view.gaps %}<li>{{ gap }}</li>{% endfor %}</ul>{% endif %}
-<div class="overview-account">
-{% if view.holdings is not none %}<p>已核实持仓 {{ view.holdings|length }} 家</p>{% endif %}
-{{ account_header(view) }}
-</div>
-<div class="actions"><a class="link" href="/account/evidence">上传账户凭证</a>
-  <a class="link" href="/account/ledger/new">记一笔成交</a>
+{% if policy %}<div class="small muted">{{ policy_link(policy, account) }}</div>{% endif %}
+<div class="actions portfolio-actions"><a class="link" href="/account/ledger/new">记一笔成交</a>
+  <a class="link" href="/account/evidence">上传凭证</a>
   <a class="link" href="/account/nav">账户收益</a>
   <a class="link" href="/policy">投资政策</a></div>
+
+{# Level 2: everything that waits on the owner, account-level first, then a pointer to each holding's own items. #}
+{% set receipt = account.latest_receipt if account else none %}
+{% set unposted = receipt if receipt and receipt.status != 'posted' else none %}
+{# A ledger newer than the evaluation: current holdings no longer match it, so the policy link above carries the warning instead. #}
+{% set evaluated_current = policy and not (account and account.mode == 'ledger' and account.version != policy.account_version) %}
+{% set ns = namespace(flagged=[]) %}
+{% if evaluated_current %}{% for company in view.holdings or [] %}{% set n = company.policy | monitor_lines(company.code) | length if company.policy else 0 %}{% if n %}{% set ns.flagged = ns.flagged + [(company, n)] %}{% endif %}{% endfor %}{% endif %}
+{% set account_lines = policy | monitor_lines if policy and (policy.escalations or policy.data_gaps) else [] %}
+<section class="portfolio-todo" aria-labelledby="portfolio-todo">
+<h2 id="portfolio-todo">待处理{% if policy %} <span class="small muted">{{ monitor_status(policy) }}</span>{% endif %}</h2>
+{% if view.holdings is none %}<p class="flag">持仓范围尚未核实</p>{% endif %}
+{% if unposted or view.gaps or account_lines or ns.flagged %}
+<ul class="facts">
+  {% if unposted %}<li><a href="{{ unposted.path }}">对账回执 #{{ unposted.id }}</a> <span class="nowrap">{{ receipt_status(unposted.status) }}，未入账</span>
+    <time class="small muted">{{ unposted.created_at|shanghai_minute }}</time></li>{% endif %}
+  {% for gap in view.gaps %}<li>{{ gap }}</li>{% endfor %}
+  {% for who, text in account_lines %}<li>{% if who %}{{ who }} · {% endif %}{{ text }}</li>{% endfor %}
+  {% if ns.flagged %}<li>持仓待复核：{% for company, n in ns.flagged %}<a href="#evidence-{{ company.code }}">{{ company.name or company.code }} {{ n }} 项</a>{{ '、' if not loop.last }}{% endfor %}</li>{% endif %}
+</ul>
+{% elif view.holdings is not none %}<p class="muted">暂无待处理事项</p>
+{% endif %}
+</section>
+
+{# Level 3: one row per holding, largest first; thesis and settled announcements live on the company overview. #}
 {% if view.holdings %}
-{# One row per holding: what is held, the saved stance against the latest close, and only the items that
-   still need the owner. Thesis, in-position notes and settled announcements live on the company overview. #}
+<section aria-labelledby="portfolio-holdings">
+<h2 id="portfolio-holdings">持仓 {{ view.holdings|length }} 家</h2>
 <ul class="holdings" id="holdings">
 {% for company in view.holdings %}
 {{ holding_row(company) }}
 {% endfor %}
 </ul>
+</section>
 {% endif %}
+
+{# Level 4: where the account figures come from. #}
+<div class="overview-account">
+{% if account %}
+<p>账户来源 <a href="{{ account.path }}">{{ '绑定账本' if account.mode == 'ledger' else '已核实镜像' }}</a> · 登记于 {{ account.source_updated_at|shanghai_minute }}</p>
+{% if account.last_receipt %}<p>最近入账 <a href="{{ account.last_receipt.path }}">回执 #{{ account.last_receipt.id }}</a> · {{ account.last_receipt.created_at|shanghai_minute }}</p>
+{% elif account.mode == 'ledger' %}<p>暂无入账回执</p>{% endif %}
+{% else %}<p><a href="/policy#policy-source">核对账户来源</a></p>
+{% endif %}
+</div>
 {% else %}
 <h1>{{ view.name or view.code }} · 公司总览</h1>
 <p>{% if view.name %}<span class="code">{{ view.code }}</span> · {% endif %}

@@ -126,6 +126,15 @@ def test_reopening_detaches_thesis_and_monitor_from_the_closed_cycle(ledger_moni
     assert old['policy']['id'] == receipt['id']
     assert old['policy']['as_of'] == receipt['result']['as_of']
     assert (old['policy']['identity'], old['policy']['activation_id']) == (active['identity'], active['id'])
+    # Row and account figures are the evaluation's own valuation, not a second one.
+    captured, account = receipt['result']['holdings'][0], receipt['result']['account']
+    # This fixture has no quote, so the row shows neither weight nor gain rather than a guess.
+    assert captured['market_value'] is None and old['policy']['weight_pct'] is old['policy']['gain_pct'] is None
+    figures = invoke(ctx, 'account_portfolio_overview', {})['data']['policy']['figures']
+    assert (figures['total_assets'], figures['cash'], figures['stop_risk_pct']) == (
+        account['portfolio_value'], account['ledger_cash'], account['total_stop_risk_pct'])
+    # Unpriced, the account has no total to divide by, so the page shows no figure cards.
+    assert account['portfolio_value'] is None and figures['cash_pct'] is None
 
     assert submit(book, batch(book, [event('sell')], shares=0, cash='11200'))['status'] == 'posted'
     profile = conn.execute("SELECT profile_identity FROM policy_v0_account_openings WHERE account_id='a'").fetchone()[0]
@@ -445,21 +454,30 @@ def test_portfolio_status_names_the_holdings_behind_it():
                                  'policy': policy | {'escalations': escalations, 'stop_risk_pct': None}}],
             'policy': policy, 'account': None, 'gaps': []}
     page = re.sub(r'\s+', ' ', unescape(render_template('overview.html', view=view, session=None)))
-    status = page.index('待复核 · 资料不完整')
-    # The reason belongs to the status: between it and the evaluation link, not anywhere on the page.
-    segment = page[status:page.index('>监控评估</a>')]
-    reason = re.search(r'待复核项在 (.*?)。', segment).group(1)
+    # Levels in order: account actions, then what waits on the owner, then the holdings.
+    todo = page.index('>待处理')
+    assert page.index('记一笔成交') < todo < page.index('待复核 · 资料不完整') < page.index('持仓 2 家')
+    reason = re.search(r'持仓待复核：(.*?)</li>', page[todo:]).group(1)
     assert re.sub(r'<[^>]+>', '', reason) == '紫金矿业 2 项'
     assert 'href="#evidence-601899"' in reason and 'id="evidence-601899"' in page
-    assert status < page.index('已核实持仓 2 家') < page.index('上传账户凭证')
     # A ledger newer than the evaluation: current holdings no longer match it, so no names.
     ledger = {'mode': 'ledger', 'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
-              'latest_receipt': None}
+              'latest_receipt': None, 'last_receipt': None}
     newer = render_template('overview.html', view=view | {'account': ledger}, session=None)
-    assert '待复核项在' not in newer and '账本已更新到版本 6' in newer
-    view['policy'] = policy | {'action_status': 'no_action', 'review_status': 'cleared', 'data_status': 'complete'}
+    assert '持仓待复核' not in newer and '账本已更新到版本 6' in newer
+    # A trade the ledger refused is the owner's to fix, so it leads the list rather than sitting in the footer.
+    refused = {'id': 9, 'status': 'missing_material', 'created_at': '2026-12-03T14:27:32+08:00', 'path': '/account/receipts/9'}
+    unposted = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', render_template('overview.html', session=None, view=view | {
+        'account': ledger | {'version': 5, 'latest_receipt': refused,
+                             'last_receipt': {'id': 8, 'created_at': '2026-12-01T11:48:40+08:00', 'path': '/account/receipts/8'}}})))
+    assert unposted.index('待处理') < unposted.index('对账回执 #9 缺少材料，未入账') < unposted.index('持仓待复核') < unposted.index('回执 #8')
+    view['policy'] = policy | {'action_status': 'no_action', 'review_status': 'cleared', 'data_status': 'complete',
+                               'figures': {'total_assets': 98424.53, 'cash': 12665.53, 'cash_pct': 12.868,
+                                           'stop_risk_pct': 14.0898, 'stop_risk_limit_pct': 18, 'priced_at': None}}
     view['holdings'] = view['holdings'][:1]
-    assert '待复核项在' not in render_template('overview.html', view=view, session=None)
+    calm = re.sub(r'\s+', ' ', render_template('overview.html', view=view, session=None))
+    assert '持仓待复核' not in calm and '暂无待处理事项' in calm
+    assert '98,425' in calm and '占 12.9%' in calm and '14.1%' in calm and '上限 18%' in calm
 
 
 def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
