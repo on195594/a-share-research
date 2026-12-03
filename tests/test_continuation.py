@@ -124,7 +124,7 @@ def test_report_empty_risks_and_missing_summary_keep_unknown_explicit():
     assert '本报告未记录可列出的风险。' in html
     assert '本报告未记录一句话结论' in html
     assert '未记录明确的证据缺口。' in html
-    assert '研究判断：需要谨慎' in html
+    assert '研究判断：</span><strong>需要谨慎</strong>' in html
     assert '<section id="answer"' in html
 
 

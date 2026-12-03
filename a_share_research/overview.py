@@ -83,14 +83,7 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
 
     snapshot, proposal, ruling = (json.loads(row[k]) for k in ('snapshot', 'proposal', 'ruling'))
     names = _capital_names(conn, row['account_id'], snapshot['evidence_refs'])
-    # The host applies sales before buys. Its index addresses the original flattened proposal.
-    legs = {}
-    for leg in ruling['legs']:
-        item = {k: leg[k] for k in ('side', 'code', 'requested_shares', 'executed_shares', 'status')}
-        item['name'] = names.get(leg['code'])
-        if leg['status'] != 'executable':
-            item['detail'] = leg['detail']
-        legs[leg['index']] = item
+    legs = _ruled_legs(ruling['legs'], names)
     today = db.now()[:10]
     changes = []
     index = 0
@@ -99,6 +92,15 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         changes.append(change | dict(legs=[legs[i] for i in range(index, end)], expired=change['valid_until'] < today))
         index = end
     holdings = [dict(code=code, name=names.get(code), **h) for code, h in proposal['holdings'].items()]
+    # Records frozen before alternatives existed have neither key.
+    alternatives = [dict(verdict=alternative['verdict'], plan=ruled['comparison']['proposed'],
+                         legs=[leg for _, leg in sorted(_ruled_legs(ruled['legs'], names).items())])
+                    for alternative, ruled in zip(proposal.get('alternatives', []), ruling.get('alternatives', []),
+                                                  strict=True)]
+    comparison = ruling.get('comparison')
+    plans = [comparison['proposed'], comparison['sell_to_cash']] if comparison else []
+    unknowns = list(dict.fromkeys(item for plan in plans + [a['plan'] for a in alternatives] if plan
+                                  for item in plan['unknowns']))
     if row['simulation'] is not None:
         simulation = json.loads(row['simulation']) | dict(error=row['simulation_error'])
     else:
@@ -114,9 +116,21 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         holdings=sorted(holdings, key=lambda h: h['action'] == 'keep'),
         cash_after=ruling['cash_after'], total_stop_risk_pct=ruling['total_stop_risk_pct'],
         policy_notice=_policy_notice(conn, snapshot),
-        comparison=ruling.get('comparison'),
+        comparison=comparison, alternatives=alternatives, unknowns=unknowns,
         trade_notice=f'快照后已入账 {count} 笔成交，本建议未计入，下一收盘日重算' if count else None)
     return result
+
+
+def _ruled_legs(ruled: list[dict], names: dict) -> dict[int, dict]:
+    """Ruled legs keyed by proposal order; the host applies sales before buys."""
+    legs = {}
+    for leg in ruled:
+        item = {k: leg[k] for k in ('side', 'code', 'requested_shares', 'executed_shares', 'status')}
+        item['name'] = names.get(leg['code'])
+        if leg['status'] != 'executable':
+            item['detail'] = leg['detail']
+        legs[leg['index']] = item
+    return legs
 
 
 def _origin(legs, reductions) -> str:

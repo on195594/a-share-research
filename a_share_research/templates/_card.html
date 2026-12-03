@@ -88,6 +88,7 @@
 <article class="card full" id="card-{{ c.code }}">
   <header class="card-head">
     <h1 class="card-name">{{ c.name }} <span class="code">{{ c.code }}</span></h1>
+    <a class="btn" href="/reports/{{ c.id }}">阅读完整报告</a>
   </header>
   {{ dates(c, due) }}
   {% if c.passed %}

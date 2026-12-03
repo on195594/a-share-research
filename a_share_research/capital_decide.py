@@ -119,6 +119,13 @@ class CapitalSession:
     def _freeze(self, proposal, parsed):
         legs = [Leg(**leg.model_dump()) for change in parsed.changes for leg in change.legs]
         ruling = capital_material.rule(self.snapshot, self.parameters, legs, cards=self.cards)
+        if parsed.alternatives:
+            # Owners read amounts the host computed, not the author's restatement of them.
+            ruling['alternatives'] = [
+                {k: v for k, v in capital_material.rule(
+                    self.snapshot, self.parameters, [Leg(**leg.model_dump()) for leg in alternative.legs],
+                    cards=self.cards).items() if k in ('legs', 'comparison')}
+                for alternative in parsed.alternatives]
         problems = [{k: leg[k] for k in ('index', 'code', 'reason_code', 'detail')}
                     for leg in ruling['legs'] if leg['status'] != 'executable']
         if problems and self.attempt < self.limit:

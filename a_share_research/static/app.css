@@ -332,6 +332,19 @@ form.inline { display: inline; margin: 0; }
   margin: 10px 0;
 }
 .decision-summary { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.decision-plans { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.decision-plans h2 { margin: 0; font-size: var(--text-body); }
+.decision-plans h2 .small { font-weight: 400; }
+.plan { margin-top: 14px; }
+.plan > p { margin: 0; }
+.plan .plan-keys { margin: 8px 0 6px; padding: 8px 0; }
+.plan-verdict { margin-top: 6px; }
+.decision-alternatives > p { margin: 8px 0 0; }
+@media (max-width: 540px) {
+  /* Doubled class outranks the later .card-keys column flow. */
+  .plan-keys.plan-keys { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 10px; }
+  .plan-keys.plan-keys div:nth-child(odd) { padding-left: 0; border-left: 0; }
+}
 
 .home-rail > section + section {
   margin-top: 24px;
@@ -740,24 +753,9 @@ th small { display: block; margin-left: 0; }
 @media (max-width: 480px) { th, td { padding: 8px 4px; font-size: var(--text-compact); } }
 
 /* ---------- Verdict Scale & Pips ---------- */
-.verdict {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 3px;
-  padding: 3px;
-  background: var(--band);
-  border-radius: 8px;
-  margin: 16px 0 0;
-  font-size: var(--text-sm);
-}
-.verdict span {
-  padding: 7px 6px;
-  text-align: center;
-  color: var(--muted);
-  line-height: 1.3;
-  border-radius: 5px;
-}
-.verdict span.on { background: var(--accent); color: var(--accent-ink); font-weight: 650; }
+.verdict { margin: 16px 0 0; font-size: var(--text-heading); line-height: 1.3; color: var(--accent); }
+.verdict .pips { gap: 3px; margin-right: 10px; vertical-align: 3px; }
+.verdict .pips i { width: 18px; height: 8px; border-radius: 2px; }
 .verdict + .conclusion { margin-top: 14px; }
 
 .pips { display: inline-flex; gap: 2.5px; vertical-align: 1px; margin-right: 6px; }
@@ -1026,6 +1024,7 @@ details.block[open] { padding-bottom: 14px; }
 .card-name .code { font-weight: 400; margin-left: 4px; white-space: nowrap; }
 .card.full .card-name { font-size: var(--text-display); letter-spacing: -0.025em; }
 .card.full .card-name .code { font-size: var(--text-sm); }
+.card.full .card-head { flex-wrap: wrap; align-items: center; }
 
 /* Typographic verdict label + pips (no capsule pill box) */
 .badge-verdict {
@@ -1158,7 +1157,8 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
 .stance { margin: 14px 0 16px; }
 .stance-snapshot { margin: 10px 0 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .stance-snapshot dd { white-space: normal; overflow-wrap: anywhere; }
-.stance-snapshot div { padding: 10px 8px; display: flex; flex-direction: column; justify-content: space-between; }
+/* Subgrid keeps every value on one row even when a label wraps on a phone. */
+.stance-snapshot div { padding: 10px 8px; display: grid; grid-row: span 2; grid-template-rows: subgrid; row-gap: 0; align-content: start; }
 .stance-snapshot dd.num { white-space: nowrap; }
 @media (max-width: 420px) { .stance-snapshot dd { font-size: var(--text-sm); } }
 .stance-snapshot dd:not(.num) small { display: block; margin-left: 0; font-size: var(--text-compact); }
@@ -1180,11 +1180,12 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
 @media (forced-colors: active) {
   .chart .bar, .chart .dot, .key { fill: CanvasText; background: CanvasText; }
   .chart .line { stroke: CanvasText; }
-  .verdict span.on { outline: 2px solid CanvasText; }
   .matrix td { border: 1px solid CanvasText; }
   .shell-nav a[aria-current="page"], .toc a.active { text-decoration: underline; }
   .decision-sheet::before, .stub::before, .auth-sheet::before { background: Highlight; }
   .decision-sheet, .stub, .auth-sheet, .card { border-color: CanvasText; }
+  .pips i { forced-color-adjust: none; box-shadow: inset 0 0 0 1px CanvasText; }
+  .pips i.on { background: CanvasText; }
 }
 
 @media print {

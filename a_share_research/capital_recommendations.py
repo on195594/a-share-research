@@ -77,6 +77,15 @@ RESEARCH_QUESTIONS = ('订单与收入增长能否持续？', '利润是否转�
                       '资产负债表有哪些风险？', '近期披露是否改变原有论点？')
 
 
+class Alternative(_Fields):
+    legs: list[ProposedLeg] = Field(min_length=1)
+    verdict: Text  # Why it was not adopted; the host recomputes its amounts.
+
+
+MAX_ALTERNATIVES = 4
+KEEP_REASON_CHARS = 200
+
+
 class ResearchAsk(_Fields):
     code: Code
     # Only public text may cross from an account-aware author into blind research: a fixed host question
@@ -89,6 +98,7 @@ class Proposal(_Fields):
     holdings: dict[Code, HoldingDecision]
     changes: list[Change]
     keep_reason: Text | None = None
+    alternatives: list[Alternative] = Field(default_factory=list, max_length=MAX_ALTERNATIVES)
     research: list[ResearchAsk] = Field(default_factory=list, max_length=model_profile.PROFILE.limits.capital_research_requests)
 
 
@@ -166,6 +176,9 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
     if parsed.decision == 'keep':
         if parsed.keep_reason is None:
             raise ProposalError('proposal.keep_reason 须说明维持理由')
+        if len(parsed.keep_reason) > KEEP_REASON_CHARS:
+            raise ProposalError(f'proposal.keep_reason 共 {len(parsed.keep_reason)} 字，须不超过 {KEEP_REASON_CHARS} 字：'
+                                '只写维持的判断与依据，比较过的方案列入 proposal.alternatives，金额由宿主重算展示')
         for code, holding in parsed.holdings.items():
             if holding.action != 'keep':
                 raise ProposalError(f'proposal.holdings.{code}.action 在 keep 时须为 keep')
@@ -178,6 +191,9 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
                                path_prefix=f'proposal.changes[{i}].legs', opened=opened)
         for leg in change.legs:
             net_sold[leg.code] = net_sold.get(leg.code, 0) + (leg.shares if leg.side == 'sell' else -leg.shares)
+    for i, alternative in enumerate(parsed.alternatives):
+        validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
+                      path_prefix=f'proposal.alternatives[{i}].legs')
     for code, holding in parsed.holdings.items():
         if holding.action == 'sell':
             sold = net_sold.get(code, 0)

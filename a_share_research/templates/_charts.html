@@ -195,13 +195,11 @@
 </figure>
 {% endmacro %}
 
-{# Three-step research verdict. One colour for every step: position, not hue, carries the tier. #}
+{# Three-step research verdict, read-only: position, not hue, carries the tier; no control-like fill. #}
 {% macro verdict_scale(verdict) %}
 {% set tiers = ["暂不值得", "需要谨慎", "值得继续研究"] %}
 {% if verdict in tiers %}
-<p class="verdict" role="img" aria-label="研究判断：{{ verdict }}（三档依次为暂不值得、需要谨慎、值得继续研究）">
-  {% for t in tiers %}<span class="{{ 'on' if t == verdict }}">{{ t }}</span>{% endfor %}
-</p>
+<p class="verdict">{{ verdict_pips(verdict) }}<span class="visually-hidden">研究判断：</span><strong>{{ verdict }}</strong><span class="visually-hidden">（三档依次为暂不值得、需要谨慎、值得继续研究）</span></p>
 {% endif %}
 {% endmacro %}
 

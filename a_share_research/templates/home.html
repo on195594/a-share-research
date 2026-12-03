@@ -11,6 +11,23 @@
 {% endfor %}
 </ul>
 {% endmacro %}
+{% macro plan_figures(p) %}
+{% if p.comparable and p.horizon_years %}
+<dl class="card-keys plan-keys">
+  <div><dt>扣费后预期</dt><dd class="num">{{ p.expected_net_diff_yuan | decimal_format('+,.2f') }}<small>元</small></dd></div>
+  <div><dt>保守情景</dt><dd class="num">{% if p.conservative_net_diff_yuan is not none %}{{ p.conservative_net_diff_yuan | decimal_format('+,.2f') }}<small>元</small>{% else %}未知{% endif %}</dd></div>
+  <div><dt>±3pp 漂移</dt><dd class="num">±{{ p.drift_3pp_yuan | decimal_format(',.2f') }}<small>元</small></dd></div>
+  <div><dt>已知成本</dt><dd class="num">{{ p.known_cost_yuan | decimal_format(',.2f') }}<small>元</small></dd></div>
+</dl>
+<p class="small muted">同期限 <span class="num">{{ p.horizon_years | decimal_format('.2f') }}</span> 年 · 年均 <span class="num">{{ p.expected_net_annualized_yuan | decimal_format('+,.2f') }}</span> 元 · {{ plan_cash(p) }}</p>
+{% elif p.comparable %}
+<p class="small muted">无可执行交易，预期差额 0.00 元。</p>
+{% else %}
+<p class="small muted">部分标的缺有效估值，扣费后预期差额未知 · {{ plan_cash(p) }} · 已知成本 <span class="num">{{ p.known_cost_yuan | decimal_format(',.2f') }}</span> 元</p>
+{% endif %}
+{% endmacro %}
+{% macro plan_cash(p) %}现金变动 <span class="num">{{ p.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元（零息基准）{% endmacro %}
+{% macro plan_basis() %}相对不动，按冻结收盘价扣费测算，非收益承诺{% endmacro %}
 {% block body_attrs %} class="page-wide"{% endblock %}
 {% block main %}
 <div class="home-top">
@@ -38,24 +55,30 @@
       <p class="small muted"><span class="date">有效至 {{ change.valid_until }}</span>{% if change.expired %} · <strong class="flag">已过有效期</strong>{% endif %}</p>
     </div>
     {% endfor %}
-    {% if recommendation.comparison %}
-    {% set cmp = recommendation.comparison %}
-    {% set p = cmp.proposed %}
-    <div class="decision-comparison">
-      <p class="small"><strong>方案净值对照（相对不动，非收益承诺）</strong> · 卖出 <span class="num">{{ p.sold_market_value | decimal_format(',.2f') }}</span> 元，买入 <span class="num">{{ p.bought_market_value | decimal_format(',.2f') }}</span> 元，现金变动 <span class="num">{{ p.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元（零息基准）；已知成本 <span class="num">{{ p.known_cost_yuan | decimal_format(',.2f') }}</span> 元（税费 {{ p.fees_yuan | decimal_format(',.2f') }} + 滑点 {{ p.slippage_yuan | decimal_format(',.2f') }}）</p>
-      {% if p.comparable and p.horizon_years %}
-      <p class="small">同期限 <span class="num">{{ p.horizon_years | decimal_format('.2f') }}</span> 年扣费后预期差额 <span class="num">{{ p.expected_net_diff_yuan | decimal_format('+,.2f') }}</span> 元（年均 <span class="num">{{ p.expected_net_annualized_yuan | decimal_format('+,.2f') }}</span> 元，费用前一年期差额 <span class="num">{{ p.annual_pre_cost_diff_yuan | decimal_format('+,.2f') }}</span> 元），±3pp 估值漂移误差 ±<span class="num">{{ p.drift_3pp_yuan | decimal_format(',.2f') }}</span> 元{% if p.conservative_net_diff_yuan is not none %}，保守情景 <span class="num">{{ p.conservative_net_diff_yuan | decimal_format('+,.2f') }}</span> 元{% endif %}</p>
-      {% elif p.comparable %}
-      <p class="small muted">无可执行交易，预期差额 0.00 元。</p>
-      {% else %}
-      <p class="small muted">部分标的缺有效估值，扣费后预期收益差额未知。</p>
-      {% endif %}
-      {% if cmp.sell_to_cash %}
-      {% set sc = cmp.sell_to_cash %}
-      <p class="small muted">仅卖留现对照：卖出 <span class="num">{{ sc.sold_market_value | decimal_format(',.2f') }}</span> 元，现金变动 <span class="num">{{ sc.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元，已知成本 <span class="num">{{ sc.known_cost_yuan | decimal_format(',.2f') }}</span> 元{% if sc.comparable and sc.horizon_years %}，同期限扣费后预期差额 <span class="num">{{ sc.expected_net_diff_yuan | decimal_format('+,.2f') }}</span> 元{% if cmp.buy_vs_sell_to_cash_yuan is not none %}（卖后再买相对仅卖留现 <span class="num">{{ cmp.buy_vs_sell_to_cash_yuan | decimal_format('+,.2f') }}</span> 元）{% endif %}{% else %}，扣费后预期差额未知{% endif %}</p>
-      {% endif %}
-    </div>
     {% endif %}
+    {% set cmp = recommendation.comparison %}
+    {% if cmp %}
+    <section class="decision-plans" aria-labelledby="plans-title">
+      <h2 id="plans-title">方案对照 <span class="small muted">{{ plan_basis() }}</span></h2>
+      <div class="plan"><p><strong>本建议</strong></p>{{ plan_figures(cmp.proposed) }}</div>
+      {% if cmp.sell_to_cash %}<div class="plan"><p><strong>仅卖留现</strong>（同样卖出，不买入）</p>{{ plan_figures(cmp.sell_to_cash) }}</div>{% endif %}
+    </section>
+    {% endif %}
+    {% if recommendation.alternatives %}
+    <details class="card-fold decision-alternatives">
+      <summary>比较过而未采纳的方案 · {{ recommendation.alternatives | length }} 个</summary>
+      <p class="small muted">{{ plan_basis() }}</p>
+      {% for alt in recommendation.alternatives %}
+      <div class="plan">
+        <p><strong>{% for leg in alt.legs %}{% if not loop.first %} → {% endif %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.name or leg.code }} <span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% endfor %}</strong></p>
+        {% for leg in alt.legs if leg.status != 'executable' %}<p class="flag">{{ leg.name or leg.code }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endfor %}
+        {{ plan_figures(alt.plan) }}
+        <p class="plan-verdict"><strong>未采纳</strong> · {{ alt.verdict }}</p>
+      </div>
+      {% endfor %}
+    </details>
+    {% endif %}
+    {% if recommendation.decision != 'keep' %}
     <p class="small muted decision-summary">裁决后现金 <span class="num">{{ recommendation.cash_after | decimal_format(',.2f') }}</span> 元 · 组合止损风险 <span class="num">{{ recommendation.total_stop_risk_pct | decimal_format('.2f') }}%</span></p>
     {% set kept = recommendation.holdings | selectattr('action', 'equalto', 'keep') | list %}
     {% if kept %}
@@ -64,12 +87,12 @@
       <ul class="list">{% for holding in kept %}<li>{% if holding.name %}{{ holding.name }} {% endif %}<a class="code" href="/stock/{{ holding.code }}/overview">{{ holding.code }}</a> · {{ holding.reason }}</li>{% endfor %}</ul>
     </details>
     {% endif %}
-    {% if recommendation.comparison and recommendation.comparison.proposed.unknowns %}
+    {% endif %}
+    {% if recommendation.unknowns %}
     <details class="card-fold">
       <summary>测算口径与未知项</summary>
-      <ul class="list small muted">{% for item in recommendation.comparison.proposed.unknowns %}<li>{{ item }}</li>{% endfor %}</ul>
+      <ul class="list small muted">{% for item in recommendation.unknowns %}<li>{{ item }}</li>{% endfor %}</ul>
     </details>
-    {% endif %}
     {% endif %}
   {% elif not task %}
   <p class="muted">收盘建议尚未生成。</p>

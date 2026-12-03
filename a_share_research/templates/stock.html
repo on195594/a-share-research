@@ -21,8 +21,7 @@
   <li><a href="#records">研究记录 <small class="num">{{ reports | length }}</small></a></li>
   <li><a href="#price">价格参考</a></li>
 </ul></nav>
-{% if card %}<p class="actions"><a class="btn" href="/reports/{{ card.id }}">阅读 {{ card.name or card.code }} 的完整报告</a></p>
-{% else %}<h1>{{ reports[0].name }} <span class="code">{{ code }}</span></h1>
+{% if not card %}<h1>{{ reports[0].name }} <span class="code">{{ code }}</span></h1>
 <p class="notice" role="status">暂无盲研究论点卡：本公司目前只有知仓研究，可从下方研究记录打开。</p>{% endif %}
 {% if company_overview %}{{ stock_overview_link(company_overview) }}{% endif %}
 <div>

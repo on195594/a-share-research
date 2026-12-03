@@ -616,6 +616,7 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
                 reason_vs_keep='扣费后同期限预期收益高于不动与仅卖留现',
                 invalidating_evidence='下季订单同比转负', valid_until='2026-12-07',
             )],
+            alternatives=[dict(legs=[dict(side='sell', code='600990', shares=500)], verdict='留现预期低于换仓')],
         )
         replies = scripted(monkeypatch, [proposal])
         assert capital_decide.tick(conn)
@@ -633,6 +634,10 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
         assert comp['proposed']['kind'] == 'sell_then_buy' and comp['proposed']['comparable']
         assert comp['sell_to_cash']['kind'] == 'sell_to_cash' and comp['sell_to_cash']['comparable']
         assert comp['buy_vs_sell_to_cash_yuan'] is not None
+        # The host recomputes the alternative the author named; it matches the same-legs sell_to_cash plan.
+        alt, = record['ruling']['alternatives']
+        assert alt.keys() == {'legs', 'comparison'} and alt['legs'][0]['status'] == 'executable'
+        assert alt['comparison']['proposed'] | dict(horizon_years=None) == comp['sell_to_cash'] | dict(horizon_years=None)
 
 
 def test_material_comparisons_caps_selected_targets_and_prioritizes_support_or_wait_price():

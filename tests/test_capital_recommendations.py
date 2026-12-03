@@ -127,6 +127,15 @@ def test_proposal_reports_field_paths_before_writing(account):
     with pytest.raises(ValueError, match='keep_reason'):
         ledger.validate_proposal(dict(decision='keep', holdings={'600981': dict(action='keep', reason='等待订单')},
                                       changes=[]), snapshot, snapshot.candidate_closes, [])
+    keep = dict(decision='keep', holdings={'600981': dict(action='keep', reason='等待订单')}, changes=[])
+    # Recommendation #5 (close 2026-12-03) restated five plans' amounts in a 593-character keep_reason.
+    with pytest.raises(ValueError, match=r'keep_reason 共 201 字.*alternatives'):
+        ledger.validate_proposal(keep | dict(keep_reason='等' * 201), snapshot, snapshot.candidate_closes, [])
+    ledger.validate_proposal(keep | dict(keep_reason='等' * 200), snapshot, snapshot.candidate_closes, [])
+    with pytest.raises(ValueError, match=r'alternatives\[0\]\.legs\[0\]\.code'):
+        ledger.validate_proposal(keep | dict(keep_reason='等待订单', alternatives=[
+            dict(legs=[dict(side='buy', code='600999', shares=100, framework='A')], verdict='不在材料中')]),
+            snapshot, snapshot.candidate_closes, [])
 
 
 def test_sell_action_resolves_by_net_sold_shares_and_new_positions_keep_the_material_framework(account):
@@ -264,12 +273,19 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     }
     legs = [Leg(**leg) for change in proposal['changes'] for leg in change['legs']]
     ruled = capital_material.rule(snapshot, PARAMETERS, legs, cards=cards)
+    proposal['alternatives'] = [dict(legs=[dict(side='sell', code='600981', shares=100)], verdict='留现预期少于持有')]
+    alternative = capital_material.rule(snapshot, PARAMETERS, [Leg('sell', '600981', 100)], cards=cards)
+    ruled['alternatives'] = [dict(legs=alternative['legs'], comparison=alternative['comparison'])]
     saved = ledger.save(conn, request_id=service.capital_request_id(snapshot.account_scope, '2026-11-28'),
                         created_by=creator, snapshot=snapshot, proposal=proposal, ruling=ruled,
                         candidate_codes=snapshot.candidate_closes)
     read = overview.capital_recommendation(conn, snapshot.account_scope)
     assert read['recommendation']['id'] == saved['id']
     assert read['recommendation']['comparison'] == ruled['comparison']
+    alt, = read['recommendation']['alternatives']
+    assert alt['verdict'] == '留现预期少于持有' and alt['plan'] == alternative['comparison']['proposed']
+    assert [(leg['side'], leg['code'], leg['executed_shares']) for leg in alt['legs']] == [('sell', '600981', 100)]
+    assert read['recommendation']['unknowns'] and len(set(read['recommendation']['unknowns'])) == len(read['recommendation']['unknowns'])
     assert read['recommendation']['policy_notice'] is None
     assert 'risk_advisories' not in read['recommendation']
     assert tool_data(mcp_http[0], token, 'capital_recommendation')['data'] == read
@@ -278,18 +294,27 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     html = BeautifulSoup(response.body, 'html.parser')
     panel = html.find('h1', string='资金决定').parent
     text = panel.get_text(' ', strip=True)
-    assert '方案净值对照（相对不动，非收益承诺）' in text
-    assert '仅卖留现对照' in text
+    assert [p.find('p').get_text(' ', strip=True) for p in panel.find_all('div', class_='plan')] == [
+        '本建议', '仅卖留现 （同样卖出，不买入）', '卖出 甲公司 100 股']
+    folded = panel.find('details', class_='decision-alternatives')
+    assert not folded.has_attr('open') and folded.summary.get_text(strip=True) == '比较过而未采纳的方案 · 1 个'
+    assert '未采纳 · 留现预期少于持有' in folded.get_text(' ', strip=True)
+    proposed = ruled['comparison']['proposed']
+    plans = panel.find('section', class_='decision-plans')
+    assert plans.find('dl').find('dd').get_text(strip=True) == f"{proposed['expected_net_diff_yuan']:+,.2f}元"
     assert '组合止损风险' in text and '组合止损风险参考' not in text
     assert '仓位/风控参考' not in text
-    assert panel.find('details').summary.get_text(strip=True) == '维持 1 只'
-    assert '测算口径与未知项' in text
+    assert panel.find('details').summary.get_text(strip=True) == '比较过而未采纳的方案 · 1 个'
+    assert '维持 1 只' in text and '测算口径与未知项' in text
 
     halted_snapshot = replace(snapshot, pool_high_water=snapshot.total_assets + Decimal('15000'),
                               pool_drawdown=Decimal('15000'))
     keep = dict(decision='keep', changes=[], keep_reason='已达回撤停买线，现有持仓不强迫卖出',
-                holdings={code: dict(action='keep', reason='继续观察') for code in snapshot.holdings})
+                holdings={code: dict(action='keep', reason='继续观察') for code in snapshot.holdings},
+                alternatives=proposal['alternatives'])
     halted_ruled = capital_material.rule(halted_snapshot, PARAMETERS, [])
+    halted_alt = capital_material.rule(halted_snapshot, PARAMETERS, [Leg('sell', '600981', 100)], cards=cards)
+    halted_ruled['alternatives'] = [dict(legs=halted_alt['legs'], comparison=halted_alt['comparison'])]
     ledger.save(conn, request_id=service.capital_request_id(snapshot.account_scope, '2026-11-29'),
                 created_by=creator, snapshot=halted_snapshot, proposal=keep, ruling=halted_ruled,
                 candidate_codes=halted_snapshot.candidate_closes)
@@ -299,6 +324,10 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     assert tool_data(mcp_http[0], token, 'capital_recommendation')['data'] == halted_read
     halted_text = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent.get_text(' ', strip=True)
     assert notice in halted_text and '维持现状' in halted_text
+    # A keep shows the alternatives the author weighed but not the per-holding reasons or the ruled cash line.
+    assert '比较过而未采纳的方案 · 1 个' in halted_text and '未采纳 · 留现预期少于持有' in halted_text
+    assert '方案对照' not in halted_text and '本建议' not in halted_text
+    assert '继续观察' not in halted_text and '裁决后现金' not in halted_text and '测算口径与未知项' in halted_text
 
 
 def test_home_empty_failed_newer_task_and_keep(bound_snapshot, web):
