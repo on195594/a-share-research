@@ -11,17 +11,9 @@ import math
 import re
 
 from a_share_research.core import boards
-from a_share_research.policy.v0 import commands_holdings, domain, monitor_contract, risk_budget
+from a_share_research.policy.v0 import domain, monitor_contract, risk_budget
 
 TRANCHES = (("1/3", 1 / 3), ("2/3", 2 / 3), ("1", 1))
-
-
-def _valid_quantity(code: str, shares: int) -> int:
-    """Largest board-valid buy quantity not above `shares`, or 0."""
-    board, lot = commands_holdings._a_share_board(code)
-    if board in {"STAR", "BSE"}:
-        return shares if shares >= lot else 0
-    return shares // lot * lot
 
 
 def size(snapshot: dict, code: str, price: float, framework: str, *, cash: float | None = None) -> dict:
@@ -59,12 +51,12 @@ def size(snapshot: dict, code: str, price: float, framework: str, *, cash: float
     if cash is not None:
         raw = min(raw, math.floor(cash / price))
         limits["cash"] = cash
-    shares = _valid_quantity(code, raw)
+    shares = boards.whole_lots(code, raw)
     binding = ("cash" if cash is not None and math.floor(cash / price) < math.floor(max(budget, 0) / per_share)
                else "single_stock_remaining" if single <= portfolio else "portfolio_remaining")
     # Cumulative target per stage; 0 means that stage is below one valid lot. Stages are never
     # shifted forward, so a "first tranche only" cap can always read tranches[0].
-    tranches = [{"stage": stage, "cumulative_shares": _valid_quantity(code, math.floor(shares * fraction))}
+    tranches = [{"stage": stage, "cumulative_shares": boards.whole_lots(code, math.floor(shares * fraction))}
                 for stage, fraction in TRANCHES]
     research = snapshot.get("research") or {}
     row = next((r for group in ("holdings", "candidates") for r in research.get(group, [])

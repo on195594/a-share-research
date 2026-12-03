@@ -15,6 +15,21 @@ def board(code: str) -> str:
     return "MAIN"
 
 
+# Every order this system writes is whole 100-share lots at or above the board minimum; STAR/BSE would also
+# accept odd steps above the minimum, which is deliberately not used so one rule serves sizing, rulings and prompts.
+LOT = 100
+
+
+def minimum(code: str) -> int:
+    return 200 if board(code) == "STAR" else LOT
+
+
+def whole_lots(code: str, shares: int) -> int:
+    """Largest whole-lot quantity not above `shares` that meets the board minimum, or 0."""
+    rounded = shares // LOT * LOT
+    return rounded if rounded >= minimum(code) else 0
+
+
 def advisable(code: str, untradable: object) -> bool:
     """Whether buy/add advice may name `code` under a policy's `untradable_boards` (None/absent = all)."""
     return board(code) not in (untradable or ())

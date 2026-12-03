@@ -169,7 +169,7 @@ def seed_stops(state: dict, quotes: dict[str, Quote], limit_down_count: int | No
 def _half(code: str, shares: int) -> int:
     board = boards.board(code)
     if board in ('STAR', 'BSE'):
-        return min(shares, max(200 if board == 'STAR' else 100, shares // 2))
+        return min(shares, max(boards.minimum(code), shares // 2))
     lots = max(1, (shares + 100) // 200)
     return min(shares, lots * 100)
 

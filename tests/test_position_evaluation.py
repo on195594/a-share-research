@@ -50,8 +50,8 @@ def test_existing_risk_cash_and_board_lots(snapshot):
     # Explicit policy/cash boundary variants of the recorded account.
     snapshot['account']['risk_policy'].update(policy_id='personal', max_position_risk_pct=6., max_portfolio_risk_pct=18.)
     star = evaluate(bundle(snapshot, code='688578', price=83.))['sizing']
-    assert star['max_shares'] == 361
-    assert [t['cumulative_shares'] for t in star['tranches']] == [0, 240, 361]
+    assert star['max_shares'] == 300
+    assert [t['cumulative_shares'] for t in star['tranches']] == [0, 200, 300]
     cash = evaluate(bundle(snapshot, cash=5000.))['sizing']
     assert cash['binding_limit'] == 'cash' and cash['max_shares'] == 100
     assert [t['cumulative_shares'] for t in cash['tranches']] == [0, 0, 100]

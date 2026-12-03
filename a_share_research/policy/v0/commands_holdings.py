@@ -9,7 +9,6 @@ import sqlite3
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.core.providers.tushare_fundamentals import TushareFundamentalsProvider
 
-from a_share_research.core import boards
 from a_share_research.policy.v0 import (
     domain,
     market_quotes,
@@ -127,12 +126,6 @@ def fetch_monitor_price_quotes(
             industry_as_of=industry_quote[1] if industry_quote else None,
         )
     return result, industry_result
-
-
-def _a_share_board(code: str) -> tuple[str, int]:
-    """Return (board, minimum/integer-lot reference) for executable sizing."""
-    name = boards.board(code)
-    return name, 200 if name == "STAR" else 100
 
 
 def unrecorded_dividends(

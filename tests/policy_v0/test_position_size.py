@@ -51,12 +51,12 @@ def test_star_board_minimum_and_personal_policy(snapshot):
     # 688578 at 83: 2% leaves room for ~120 shares, below the STAR 200-share minimum.
     assert position_size.size(snapshot, "688578", 83.0, "A")["max_shares"] == 0
     result = position_size.size(personal(snapshot), "688578", 83.0, "A")
-    assert result["max_shares"] == int(6000 // result["risk_per_share"]) and result["max_shares"] >= 200
+    assert result["max_shares"] == int(6000 // result["risk_per_share"]) // 100 * 100 and result["max_shares"] >= 200
     steps = [t["cumulative_shares"] for t in result["tranches"]]
     assert steps[-1] == result["max_shares"] and all(s == 0 or s >= 200 for s in steps)
-    # 6,000 / (83 - 66.4) = 361 shares: the 1/3 stage (120) is below the STAR 200 minimum and stays 0
-    # instead of shifting the 2/3 stage into the first-tranche slot.
-    assert steps == [0, 240, 361]
+    # 6,000 / (83 - 66.4) = 361 shares, held to whole lots (300): the 1/3 stage (100) is below the STAR
+    # 200 minimum and stays 0 instead of shifting the 2/3 stage into the first-tranche slot.
+    assert steps == [0, 200, 300]
 
 
 def test_cash_limit_and_fail_closed_inputs(snapshot):
@@ -89,7 +89,7 @@ def test_untradable_board_is_not_sized(snapshot):
     # Main board and ChiNext sizing is unchanged by a STAR-only restriction.
     assert [position_size.size(snapshot, code, price, "A")["max_shares"]
             for code, price in (("600900", 29.5), ("300750", 380.0))] == before[:2]
-    assert before[2] == 361
+    assert before[2] == 300
 
 
 @pytest.mark.parametrize("code", ["300750", "002946", "002648"])

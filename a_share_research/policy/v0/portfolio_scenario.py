@@ -11,7 +11,7 @@ import re
 
 from a_share_research.core import boards, trading_costs
 from a_share_research.policy.v0 import (
-    commands_holdings, domain, lifecycle_projection, monitor_contract, position_size, risk_budget,
+    commands_holdings, domain, lifecycle_projection, monitor_contract, risk_budget,
 )
 
 
@@ -40,20 +40,20 @@ def risk_denominator(total_assets: Decimal, risk_policy: dict) -> Decimal:
 def _reduction(code: str, holding: Holding, close: Decimal, risk_per_share: Decimal,
                risk_base: Decimal, single_fraction: Decimal, slippage: Decimal) -> dict:
     """Find the first whole-lot sale that fits, including the cost of the sale itself."""
-    _, minimum = commands_holdings._a_share_board(code)
+    minimum = boards.minimum(code)
     sell_price = trading_costs.fill_price("sell", close, slippage)
 
     def within_budget(lots: int) -> bool:
-        sold = lots * 100
+        sold = lots * boards.LOT
         proceeds = trading_costs.cash_delta("sell", sold, sell_price)
         return (holding.shares - sold) * risk_per_share <= (risk_base - sold * close + proceeds) * single_fraction
 
-    lots = range(minimum // 100, holding.shares // 100 + 1)
+    lots = range(minimum // boards.LOT, holding.shares // boards.LOT + 1)
     index = bisect_left(lots, True, key=within_budget)
-    available = position_size._valid_quantity(code, holding.sellable_shares // 100 * 100)
+    available = boards.whole_lots(code, holding.sellable_shares)
     if index == len(lots):
         return dict(required_shares=None, executable_shares=available)
-    required = lots[index] * 100
+    required = lots[index] * boards.LOT
     return dict(required_shares=required, executable_shares=min(required, available))
 
 
@@ -92,7 +92,7 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
         nonlocal cash, total_assets
         code = leg.code
         if not risk_budget.valid_shares(leg.shares):
-            return 0, "invalid_shares", f"{code} 股数须为正整数，请按 100 股整手提交。"
+            return 0, "invalid_shares", f"{code} 股数须为正整数，请按 {boards.LOT} 股整手提交。"
         if leg.side == "sell" and leg.shares > (available := sellable.get(code, 0)):
             return 0, "insufficient_sellable", f"{code} 申请卖出 {leg.shares} 股，T+1 剩余可卖 {available} 股。"
         if leg.side == "buy":
@@ -102,10 +102,9 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
                 return 0, "untradable_board", f"{code} 属于{boards.LABELS[boards.board(code)]}，账户无买入权限，请更换标的。"
             if pool_drawdown >= drawdown_limit:
                 return 0, "drawdown_halt", f"资金池回落 {pool_drawdown:.2f} 元，已达 {drawdown_limit:g} 元停买线，请移除买入腿。"
-        shares = position_size._valid_quantity(code, leg.shares // 100 * 100)
+        shares = boards.whole_lots(code, leg.shares)
         if shares == 0:
-            _, minimum = commands_holdings._a_share_board(code)
-            return 0, "below_lot", f"{code} 至少申报 {minimum} 股，且须为 100 股整手。"
+            return 0, "below_lot", f"{code} 至少申报 {boards.minimum(code)} 股，且须为 {boards.LOT} 股整手。"
         if code not in closes:
             return 0, "missing_close", f"{code} 缺冻结时点收盘价，请补齐该价格后重算。"
         fill = trading_costs.fill_price(leg.side, closes[code], slippage)

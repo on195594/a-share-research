@@ -10,7 +10,7 @@ from a_share_research import capital_recommendations, capital_snapshot, db, scan
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards, trading_costs
 from a_share_research.policy.v0 import (
-    commands_holdings, domain, monitor_research, portfolio_scenario, position_size, risk_policy,
+    domain, monitor_research, portfolio_scenario, risk_policy,
 )
 
 DRIFT_PP = Decimal('0.03')
@@ -32,13 +32,14 @@ def _compound_gain(mv: Decimal, rate: Decimal, horizon: Decimal) -> Decimal:
 
 
 def _max_buy_shares(code: str, close: Decimal, budget_cash: Decimal, slippage_bps: Decimal) -> int:
-    _, minimum = commands_holdings._a_share_board(code)
+    minimum = boards.minimum(code)
     fill = trading_costs.fill_price('buy', close, slippage_bps)
     if fill <= 0 or budget_cash <= 0:
         return 0
-    lots = range(minimum // 100, int(budget_cash // (fill * 100)) + 1)
-    idx = bisect_right(lots, budget_cash, key=lambda n: -trading_costs.cash_delta('buy', n * 100, fill))
-    return lots[idx - 1] * 100 if idx else 0
+    lot = boards.LOT
+    lots = range(minimum // lot, int(budget_cash // (fill * lot)) + 1)
+    idx = bisect_right(lots, budget_cash, key=lambda n: -trading_costs.cash_delta('buy', n * lot, fill))
+    return lots[idx - 1] * lot if idx else 0
 
 
 def _evaluate_ruling(snapshot: Snapshot, parameters: dict, ruling: dict, cards: dict, *,
@@ -271,7 +272,7 @@ def _monitor(conn, ids):
 def _opening(code, close, industry, total_assets, parameters):
     # The ruling's own arithmetic for the smallest buy, so a candidate's risk is read, not re-derived.
     framework, confirmed = domain.infer_framework(industry)
-    _, shares = commands_holdings._a_share_board(code)
+    shares = boards.minimum(code)
     fill = trading_costs.fill_price('buy', close, Decimal(str(parameters['slippage_bps'])))
     delta = trading_costs.cash_delta('buy', shares, fill)
     if not confirmed:
@@ -319,7 +320,7 @@ def _executable_buy_plan(snapshot: Snapshot, parameters: dict, pre_legs: list[po
     max_buy = max_ruling['legs'][-1]
     if max_buy['reason_code'] == 'drawdown_halt':
         return 0, None, dict(reason_code='drawdown_halt', detail=max_buy['detail'])
-    _, minimum = commands_holdings._a_share_board(code)
+    minimum = boards.minimum(code)
     if max_shares <= minimum:
         return 0, None, dict(reason_code=max_buy['reason_code'], detail=max_buy['detail'])
     min_ruling = try_buy(minimum)
@@ -327,10 +328,10 @@ def _executable_buy_plan(snapshot: Snapshot, parameters: dict, pre_legs: list[po
         min_buy = min_ruling['legs'][-1]
         return 0, None, dict(reason_code=min_buy['reason_code'], detail=min_buy['detail'])
     best_shares, best_ruling = minimum, min_ruling
-    lo, hi = minimum // 100 + 1, max_shares // 100 - 1
+    lo, hi = minimum // boards.LOT + 1, max_shares // boards.LOT - 1
     while lo <= hi:
         mid = (lo + hi) // 2
-        cand_shares = mid * 100
+        cand_shares = mid * boards.LOT
         cand_ruling = try_buy(cand_shares)
         if all(leg['status'] == 'executable' for leg in cand_ruling['legs']):
             best_shares, best_ruling = cand_shares, cand_ruling
@@ -370,7 +371,7 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
     sellable_holdings: list[tuple[str, int, Decimal]] = []
     for code in sorted(snapshot.holdings):
         holding = snapshot.holdings[code]
-        sell_shares = position_size._valid_quantity(code, holding.sellable_shares // 100 * 100)
+        sell_shares = boards.whole_lots(code, holding.sellable_shares)
         if not sell_shares:
             continue
         sellable_holdings.append((code, sell_shares, holding.close))
