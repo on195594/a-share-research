@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, create_model
 
 from a_share_research import gate
 from a_share_research.core.market_data import MarketDataResult
-from a_share_research.policy.v0 import commands_monitor, monitor_contract, risk_budget, risk_policy
+from a_share_research.policy.v0 import commands_monitor, risk_budget, risk_policy
 from a_share_research.policy.v0.market_quotes import PriceQuote
 
 
@@ -153,11 +153,10 @@ def evaluate(bundle: dict, parameters: dict) -> dict:
         quotes = {code: None if value is None else PriceQuote(**QuoteInput.model_validate(value).model_dump())
                   for code, value in parsed.quotes.items()}
         industry = None if parsed.industry_result is None else MarketDataResult(**IndustryInput.model_validate(parsed.industry_result).model_dump())
-        result = commands_monitor.build_monitor_snapshot(local, quotes, parsed.portfolio_value,
+        return commands_monitor.build_monitor_snapshot(local, quotes, parsed.portfolio_value,
             industry_result=industry, now=current, risk_policy=parsed.risk_policy,
             denominator_evidence=parsed.denominator_evidence, account_scope_required=parsed.account_scope_required,
             research_result=parsed.research_result)
-        return monitor_contract.validate_monitor_snapshot(result)
     except (TypeError, KeyError, AttributeError) as exc:
         raise EvaluationError(f'invalid monitor input structure: {exc}') from None
 
