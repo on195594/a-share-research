@@ -2,10 +2,11 @@
 
 import argparse
 from contextlib import closing
+from datetime import datetime
 import logging
 import time
 
-from a_share_research import api_keys, capital_decide, consensus_backfill, db, price, research, screening, scans
+from a_share_research import api_keys, capital_decide, consensus_backfill, db, event_discovery, price, research, screening, scans
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +84,12 @@ def run_once(conn, lane: str) -> bool:
         consensus_backfill.tick()
     except Exception:
         log.exception("report_rc 空闲续补失败；不影响研究队列，下轮冷却后重试")
+    if datetime.now(db.SHANGHAI).hour != 16:
+        try:
+            if event_discovery.tick(conn):
+                return True
+        except Exception:
+            log.exception("事件驱动发现失败；不影响研究队列，下轮冷却后重试")
     return False
 
 

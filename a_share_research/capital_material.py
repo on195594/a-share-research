@@ -361,11 +361,27 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
                 and card and card.get('expected_return') is not None and card.get('horizon_years')):
             targets[code] = (holding.close, holding.framework, card['expected_return'], False)
 
+    by_code = {c['code']: c for c in candidates}
     ranked = sorted(targets.items(), key=lambda item: item[1][2], reverse=True)
     selected_targets = dict(ranked[:5])
-    for code, info in ranked:
-        if info[3]:
-            selected_targets[code] = info
+    extras = sorted(
+        ((code, info) for code, info in ranked if info[3] and code not in selected_targets),
+        key=lambda item: (
+            ((card := (c := by_code.get(item[0]) or {}).get('card') or {}).get('card_status') == '有效'),
+            '测算支持区' in (c.get('reason') or '') or '等待价' in (c.get('reason') or '')
+            or (card.get('expected_return') or 0) >= 0.10
+            or (card.get('hurdle_price') is not None and float(item[1][0]) <= card['hurdle_price'])
+            or (card.get('stance_action') == '等价格' and card.get('stance_price') is not None
+                and float(item[1][0]) <= card['stance_price']
+                and (card.get('stance_valid_until') or '') >= snapshot.as_of.date().isoformat()),
+            item[1][2],
+        ),
+        reverse=True,
+    )
+    for code, info in extras:
+        if len(selected_targets) >= 8:
+            break
+        selected_targets[code] = info
 
     sell_to_cash = []
     sellable_holdings: list[tuple[str, int, Decimal]] = []

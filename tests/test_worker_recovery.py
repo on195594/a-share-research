@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
+from datetime import datetime
 import json
 import sqlite3
 import sys
@@ -11,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from a_share_research import api_keys, capital_scoring, db, model_profile, price, research, scans, screening, service, worker
+from a_share_research import api_keys, capital_scoring, consensus_backfill, db, event_discovery, model_profile, price, research, scans, screening, service, worker
 from support.continuation import RECORDS
 from support.market_replay import DATA, PRICE_DATA
 from support.reports import MATERIAL
@@ -280,3 +281,28 @@ def test_slow_lane_processes_scan_then_batch(conn, monkeypatch):
     assert conn.execute("SELECT status FROM batches WHERE id=?", (batch,)).fetchone()[0] == "queued"
     assert worker.run_once(conn, "slow")
     assert conn.execute("SELECT status FROM batches WHERE id=?", (batch,)).fetchone()[0] == "frozen"
+
+
+def test_slow_lane_skips_event_discovery_in_scan_window_and_runs_when_idle(conn, monkeypatch):
+    monkeypatch.setattr(consensus_backfill, "tick", lambda: False)
+    calls = []
+    monkeypatch.setattr(event_discovery, "tick", lambda connection: calls.append(connection) or True)
+
+    class FrozenClock:
+        def __init__(self, hour):
+            self.hour = hour
+
+        def now(self, tz=None):
+            return datetime(2026, 12, 2, self.hour, 30, tzinfo=tz)
+
+    monkeypatch.setattr(worker, "datetime", FrozenClock(16))
+    assert worker.run_once(conn, "slow") is False
+    assert calls == []
+
+    monkeypatch.setattr(worker, "datetime", FrozenClock(17))
+    assert worker.run_once(conn, "slow") is True
+    assert calls == [conn]
+
+    # Exceptions in event_discovery never crash the worker loop.
+    monkeypatch.setattr(event_discovery, "tick", lambda connection: (_ for _ in ()).throw(RuntimeError("network")))
+    assert worker.run_once(conn, "slow") is False

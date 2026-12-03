@@ -631,3 +631,74 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
         assert comp['proposed']['kind'] == 'sell_then_buy' and comp['proposed']['comparable']
         assert comp['sell_to_cash']['kind'] == 'sell_to_cash' and comp['sell_to_cash']['comparable']
         assert comp['buy_vs_sell_to_cash_yuan'] is not None
+
+
+def test_material_comparisons_caps_selected_targets_and_prioritizes_support_or_wait_price():
+    from a_share_research import capital_material
+    from a_share_research.capital_recommendations import PricedHolding, Snapshot
+
+    snapshot = Snapshot(
+        as_of=CLOSE,
+        account_scope='fixture',
+        cash=Decimal('100000'),
+        total_assets=Decimal('200000'),
+        holdings={
+            '600990': PricedHolding(shares=1000, sellable_shares=1000, stop_loss_20=Decimal('8.5'),
+                                    framework='A通用', close=Decimal('10')),
+        },
+        candidate_closes={f'60010{i}': Decimal('10') for i in range(10)},
+        pool_high_water=Decimal('200000'),
+        pool_drawdown=Decimal('0'),
+        identity='fixture',
+        activation_id=1,
+        evidence_refs={},
+    )
+    params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
+                               drawdown_halt_amount=15000, slippage_bps=10)
+    # 5 batch targets (higher expected_return -> ranked[:5]) + 5 non-batch reason discovery targets:
+    # 600108/600109 have fresh stance only (lower priority), while 600105/600106/600107 are in support/wait price.
+    candidates = [
+        dict(
+            code=f'60010{i}', name=f'批次{i}', screen={'group': 'Q20', 'rank': i + 1},
+            opening=dict(framework='A通用'),
+            card=dict(card_status='有效', expected_return=0.25 - i * 0.01, conservative_return=0.10, horizon_years=2.0),
+        )
+        for i in range(5)
+    ] + [
+        dict(
+            code='600108', name='仅立场地', opening=dict(framework='A通用'),
+            reason='研究立场为现在分批（报告 7 日内）',
+            card=dict(card_status='有效', expected_return=0.09, conservative_return=0.04, horizon_years=2.0,
+                      stance_action='现在分批', stance_price=None, stance_valid_until=None),
+        ),
+        dict(
+            code='600109', name='仅立场二', opening=dict(framework='A通用'),
+            reason='研究立场为现在分批（报告 7 日内）',
+            card=dict(card_status='有效', expected_return=0.08, conservative_return=0.04, horizon_years=2.0,
+                      stance_action='现在分批', stance_price=None, stance_valid_until=None),
+        ),
+        dict(
+            code='600105', name='支持区一', opening=dict(framework='A通用'),
+            reason='按情景概率加权的期望年化 12.00%，处于测算支持区（≥10%）',
+            card=dict(card_status='有效', expected_return=0.12, conservative_return=0.05, horizon_years=2.0,
+                      hurdle_price=10.5),
+        ),
+        dict(
+            code='600106', name='等待价一', opening=dict(framework='A通用'),
+            reason='收盘价 10 已不高于研究立场的等待价 10.20（有效至 2026-12-07）',
+            card=dict(card_status='有效', expected_return=0.07, conservative_return=0.03, horizon_years=2.0,
+                      stance_action='等价格', stance_price=10.2, stance_valid_until='2026-12-07'),
+        ),
+        dict(
+            code='600107', name='支持区二', opening=dict(framework='A通用'),
+            reason='按情景概率加权的期望年化 11.00%，处于测算支持区（≥10%）',
+            card=dict(card_status='有效', expected_return=0.11, conservative_return=0.05, horizon_years=2.0,
+                      hurdle_price=10.2),
+        ),
+    ]
+    comp = capital_material._material_comparisons(snapshot, params, {}, candidates)
+    buy_codes = {item['code'] for item in comp['cash_buys']} | {item['code'] for item in comp['blocked_buys']}
+    assert len(buy_codes) == 8
+    assert {'600100', '600101', '600102', '600103', '600104'} <= buy_codes
+    assert {'600105', '600106', '600107'} <= buy_codes
+    assert buy_codes.isdisjoint({'600108', '600109'})
