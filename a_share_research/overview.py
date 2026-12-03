@@ -98,9 +98,12 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
                     for alternative, ruled in zip(proposal.get('alternatives', []), ruling.get('alternatives', []),
                                                   strict=True)]
     comparison = ruling.get('comparison')
-    plans = [comparison['proposed'], comparison['sell_to_cash']] if comparison else []
-    unknowns = list(dict.fromkeys(item for plan in plans + [a['plan'] for a in alternatives] if plan
-                                  for item in plan['unknowns']))
+    plans = [plan for plan in ([comparison['proposed'], comparison['sell_to_cash']] if comparison else [])
+             + [a['plan'] for a in alternatives] if plan]
+    # Only caveats every plan shares are listed once; rejected legs, missing valuations and horizon folds stay
+    # with the plan they describe so an alternative's caveat is never read as the proposal's.
+    unknowns = [item for item in dict.fromkeys(plans[0]['unknowns'] if plans else [])
+                if all(item in plan['unknowns'] for plan in plans[1:])]
     if row['simulation'] is not None:
         simulation = json.loads(row['simulation']) | dict(error=row['simulation_error'])
     else:

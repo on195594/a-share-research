@@ -11,7 +11,7 @@
 {% endfor %}
 </ul>
 {% endmacro %}
-{% macro plan_figures(p) %}
+{% macro plan_figures(p, shared) %}
 {% if p.comparable and p.horizon_years %}
 <dl class="card-keys plan-keys">
   <div><dt>扣费后预期</dt><dd class="num">{{ p.expected_net_diff_yuan | decimal_format('+,.2f') }}<small>元</small></dd></div>
@@ -25,6 +25,8 @@
 {% else %}
 <p class="small muted">部分标的缺有效估值，扣费后预期差额未知 · {{ plan_cash(p) }} · 已知成本 <span class="num">{{ p.known_cost_yuan | decimal_format(',.2f') }}</span> 元</p>
 {% endif %}
+{% set own = p.unknowns | reject('in', shared) | list %}
+{% if own %}<ul class="list small muted plan-notes">{% for item in own %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
 {% endmacro %}
 {% macro plan_cash(p) %}现金变动 <span class="num">{{ p.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元（零息基准）{% endmacro %}
 {% macro plan_basis() %}相对不动，按冻结收盘价扣费测算，非收益承诺{% endmacro %}
@@ -60,8 +62,8 @@
     {% if cmp %}
     <section class="decision-plans" aria-labelledby="plans-title">
       <h2 id="plans-title">方案对照 <span class="small muted">{{ plan_basis() }}</span></h2>
-      <div class="plan"><p><strong>本建议</strong></p>{{ plan_figures(cmp.proposed) }}</div>
-      {% if cmp.sell_to_cash %}<div class="plan"><p><strong>仅卖留现</strong>（同样卖出，不买入）</p>{{ plan_figures(cmp.sell_to_cash) }}</div>{% endif %}
+      <div class="plan"><p><strong>本建议</strong></p>{{ plan_figures(cmp.proposed, recommendation.unknowns) }}</div>
+      {% if cmp.sell_to_cash %}<div class="plan"><p><strong>仅卖留现</strong>（同样卖出，不买入）</p>{{ plan_figures(cmp.sell_to_cash, recommendation.unknowns) }}</div>{% endif %}
     </section>
     {% endif %}
     {% if recommendation.alternatives %}
@@ -72,7 +74,7 @@
       <div class="plan">
         <p><strong>{% for leg in alt.legs %}{% if not loop.first %} → {% endif %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.name or leg.code }} <span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% endfor %}</strong></p>
         {% for leg in alt.legs if leg.status != 'executable' %}<p class="flag">{{ leg.name or leg.code }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endfor %}
-        {{ plan_figures(alt.plan) }}
+        {{ plan_figures(alt.plan, recommendation.unknowns) }}
         <p class="plan-verdict"><strong>未采纳</strong> · {{ alt.verdict }}</p>
       </div>
       {% endfor %}

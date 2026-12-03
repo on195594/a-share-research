@@ -338,9 +338,11 @@ form.inline { display: inline; margin: 0; }
 .plan { margin-top: 14px; }
 .plan > p { margin: 0; }
 .plan .plan-keys { margin: 8px 0 6px; padding: 8px 0; }
-.plan-verdict { margin-top: 6px; }
+.plan > .plan-verdict { margin-top: 6px; }
+.plan .plan-notes { margin: 4px 0 0; }
 .decision-alternatives > p { margin: 8px 0 0; }
-@media (max-width: 540px) {
+/* Four bold five-digit amounts overflow their cells below about 640px. */
+@media (max-width: 640px) {
   /* Doubled class outranks the later .card-keys column flow. */
   .plan-keys.plan-keys { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 10px; }
   .plan-keys.plan-keys div:nth-child(odd) { padding-left: 0; border-left: 0; }

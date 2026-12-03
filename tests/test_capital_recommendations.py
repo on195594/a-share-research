@@ -273,19 +273,23 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     }
     legs = [Leg(**leg) for change in proposal['changes'] for leg in change['legs']]
     ruled = capital_material.rule(snapshot, PARAMETERS, legs, cards=cards)
-    proposal['alternatives'] = [dict(legs=[dict(side='sell', code='600981', shares=100)], verdict='留现预期少于持有')]
+    proposal['alternatives'] = [dict(legs=[dict(side='sell', code='600981', shares=100)], verdict='留现预期少于持有'),
+                                dict(legs=[dict(side='sell', code='000980', shares=100)], verdict='缺估值')]
     alternative = capital_material.rule(snapshot, PARAMETERS, [Leg('sell', '600981', 100)], cards=cards)
-    ruled['alternatives'] = [dict(legs=alternative['legs'], comparison=alternative['comparison'])]
+    unvalued = capital_material.rule(snapshot, PARAMETERS, [Leg('sell', '000980', 100)], cards=cards)
+    ruled['alternatives'] = [dict(legs=r['legs'], comparison=r['comparison']) for r in (alternative, unvalued)]
     saved = ledger.save(conn, request_id=service.capital_request_id(snapshot.account_scope, '2026-11-28'),
                         created_by=creator, snapshot=snapshot, proposal=proposal, ruling=ruled,
                         candidate_codes=snapshot.candidate_closes)
     read = overview.capital_recommendation(conn, snapshot.account_scope)
     assert read['recommendation']['id'] == saved['id']
     assert read['recommendation']['comparison'] == ruled['comparison']
-    alt, = read['recommendation']['alternatives']
+    alt, _ = read['recommendation']['alternatives']
     assert alt['verdict'] == '留现预期少于持有' and alt['plan'] == alternative['comparison']['proposed']
     assert [(leg['side'], leg['code'], leg['executed_shares']) for leg in alt['legs']] == [('sell', '600981', 100)]
-    assert read['recommendation']['unknowns'] and len(set(read['recommendation']['unknowns'])) == len(read['recommendation']['unknowns'])
+    # The unvalued alternative's caveat belongs to that plan, not to the shared list read as the proposal's.
+    caveat, = [u for u in unvalued['comparison']['proposed']['unknowns'] if u.startswith('000980 ')]
+    assert read['recommendation']['unknowns'] and caveat not in read['recommendation']['unknowns']
     assert read['recommendation']['policy_notice'] is None
     assert 'risk_advisories' not in read['recommendation']
     assert tool_data(mcp_http[0], token, 'capital_recommendation')['data'] == read
@@ -295,23 +299,24 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     panel = html.find('h1', string='资金决定').parent
     text = panel.get_text(' ', strip=True)
     assert [p.find('p').get_text(' ', strip=True) for p in panel.find_all('div', class_='plan')] == [
-        '本建议', '仅卖留现 （同样卖出，不买入）', '卖出 甲公司 100 股']
+        '本建议', '仅卖留现 （同样卖出，不买入）', '卖出 甲公司 100 股', '卖出 乙公司 100 股']
     folded = panel.find('details', class_='decision-alternatives')
-    assert not folded.has_attr('open') and folded.summary.get_text(strip=True) == '比较过而未采纳的方案 · 1 个'
+    assert not folded.has_attr('open') and folded.summary.get_text(strip=True) == '比较过而未采纳的方案 · 2 个'
+    assert caveat in folded.find_all('div', class_='plan')[1].get_text() and caveat not in panel.find('section', class_='decision-plans').get_text()
     assert '未采纳 · 留现预期少于持有' in folded.get_text(' ', strip=True)
     proposed = ruled['comparison']['proposed']
     plans = panel.find('section', class_='decision-plans')
     assert plans.find('dl').find('dd').get_text(strip=True) == f"{proposed['expected_net_diff_yuan']:+,.2f}元"
     assert '组合止损风险' in text and '组合止损风险参考' not in text
     assert '仓位/风控参考' not in text
-    assert panel.find('details').summary.get_text(strip=True) == '比较过而未采纳的方案 · 1 个'
+    assert panel.find('details').summary.get_text(strip=True) == '比较过而未采纳的方案 · 2 个'
     assert '维持 1 只' in text and '测算口径与未知项' in text
 
     halted_snapshot = replace(snapshot, pool_high_water=snapshot.total_assets + Decimal('15000'),
                               pool_drawdown=Decimal('15000'))
     keep = dict(decision='keep', changes=[], keep_reason='已达回撤停买线，现有持仓不强迫卖出',
                 holdings={code: dict(action='keep', reason='继续观察') for code in snapshot.holdings},
-                alternatives=proposal['alternatives'])
+                alternatives=proposal['alternatives'][:1])
     halted_ruled = capital_material.rule(halted_snapshot, PARAMETERS, [])
     halted_alt = capital_material.rule(halted_snapshot, PARAMETERS, [Leg('sell', '600981', 100)], cards=cards)
     halted_ruled['alternatives'] = [dict(legs=halted_alt['legs'], comparison=halted_alt['comparison'])]

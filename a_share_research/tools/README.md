@@ -18,7 +18,7 @@
 | `research_cards`、`research_card`、`research_report` | 读卡片列表、单公司卡片或按 `report_id` 取报告（默认精简视图，`compact=false` 展开证据；报告附其追问与纠错任务 `followups`）。 |
 | `research_reports`、`research_method`、`research_company_lookup` | 按六位 `code` 分页列该公司研究报告（新报告在前，默认只列盲研究，`include_holdings=true` 加列知仓报告）；按卡片编号 `card` 读一张方法卡全文；按代码或简称片段在巨潮目录查公司，重名返回候选。 |
 | `capital_decision_request` | 可空参发起收盘资金决定；按绑定资金范围和实际收盘日复用任务，完成后回执含建议编号。 |
-| `capital_recommendation` | 只读查询绑定账户范围最新收盘建议（或传 `recommendation_id`），与 Web 首页共用建议、可执行股数、裁决、方案扣费净值对照（`comparison`）、回撤停买提示（`policy_notice`）及有效期口径；改变建议的 `simulation` 含交易腿状态、成交明细、最近收盘资产差额与冻结检查点，较新未完成任务附状态与失败原因。 |
+| `capital_recommendation` | 只读查询绑定账户范围最新收盘建议（或传 `recommendation_id`），与 Web 首页共用建议、可执行股数、裁决、方案扣费净值对照（`comparison`）、作者比较过而未采纳的方案及宿主重算金额（`alternatives`）、各方案共有的测算未知项（`unknowns`，方案特有项留在各方案的 `unknowns`）、回撤停买提示（`policy_notice`）及有效期口径；改变建议的 `simulation` 含交易腿状态、成交明细、最近收盘资产差额与冻结检查点，较新未完成任务附状态与失败原因。 |
 | `research_request`、`research_feedback` | 研究提交六位 `code`、`request_id`，可附 `question`、`parent_report_id`、`holdings_context`；反馈提交 `report_id`、`location`、`text` 和 `request_id`。 |
 | `research_status` | 按 `run_id` 或原凭据 `request_id` 二选一查回研究或价格参考任务；价格任务始终返回价格投影，完成后附 `price`；研究任务 `compact=false` 展开诊断与预算；排队中的任务附 `queue_ahead` 与 `queue_blockers`。 |
 | `research_price_request`、`research_price` | 对已有报告的公司以 `code`、`request_id` 发起价格参考（编号按凭据隔离，同号异公司报冲突）；按 `code` 读最新价格参考的价位、收盘日、有效期与 `expired`。 |
