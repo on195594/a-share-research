@@ -11,7 +11,7 @@
 {# Level 1: what the account is worth and how much of it is at risk, as the latest evaluation valued it. #}
 {% set figures = policy.figures if policy and policy.figures is defined else none %}
 {% if figures and figures.total_assets is not none %}
-<dl class="portfolio-figures">
+<dl class="stat-cards">
   <div><dt>总资产</dt><dd class="num">{{ figures.total_assets|decimal_format(',.0f') }}</dd></div>
   <div><dt>现金</dt><dd class="num">{{ figures.cash|decimal_format(',.0f') }}</dd>
     {%- if figures.cash_pct is not none %}<dd class="small muted">占 {{ figures.cash_pct|decimal_format('.1f') }}%</dd>{% endif %}</div>

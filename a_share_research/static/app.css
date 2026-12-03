@@ -466,11 +466,11 @@ details.attention-group { margin-top: 14px; }
 }
 .overview, .record-detail { overflow-wrap: anywhere; }
 .overview .policy-section { padding-top: 16px; border-top: 1px solid var(--line); }
-.portfolio-figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 12px 0 8px; }
-.portfolio-figures > div { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
-.portfolio-figures dt { color: var(--muted); font-size: var(--text-sm); }
-.portfolio-figures dd { margin: 2px 0 0; }
-.portfolio-figures dd.num { font-size: var(--text-heading); font-weight: 700; color: var(--accent); }
+.stat-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 8px; margin: 12px 0 8px; }
+.stat-cards > div { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
+.stat-cards dt { color: var(--muted); font-size: var(--text-sm); }
+.stat-cards dd { margin: 2px 0 0; }
+.stat-cards dd.num { font-size: var(--text-heading); font-weight: 700; color: var(--accent); }
 .portfolio-actions { margin: 4px 0 0; gap: 0 14px; }
 .portfolio-todo time, .portfolio-todo .nowrap { white-space: nowrap; }
 .portfolio-todo h2 .small { font-weight: 400; margin-left: 4px; }

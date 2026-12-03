@@ -5,21 +5,31 @@
 <h1>账户收益</h1>
 {% if error %}<p class="notice caution" role="alert">{{ error }}</p>{% endif %}
 {% if view %}
-<p class="small muted">单位净值，截至 {{ view.as_of }} 收盘 · 对照 {{ view.benchmark }} 全收益</p>
 {% for gap in view.gaps %}<p class="notice caution">{{ gap }}</p>{% endfor %}
-<div class="table-wrap" tabindex="0" role="region" aria-label="收益对比">
+{% set head = view.periods[0] if view.periods else none %}
+{% if head %}
+<dl class="stat-cards">
+  <div><dt>账户</dt><dd class="num">{{ head.account_return|decimal_format('+.2%') }}</dd></div>
+  <div><dt>基准</dt><dd class="num">{{ head.benchmark_return|decimal_format('+.2%') }}</dd></div>
+  <div><dt>超额</dt><dd class="num">{{ head.excess_percentage_points|decimal_format('+.2f') }}</dd><dd class="small muted">个百分点</dd></div>
+</dl>
+{% endif %}
+<p class="small muted">{% if head %}{{ head.label }} {{ head.start }} 至 {{ head.end }} · {% endif %}单位净值截至 {{ view.as_of }} 收盘 · 基准为 {{ view.benchmark }} 全收益{% if view.days %} · 总资产 <span class="num">{{ view.days[-1].total_assets|decimal_format(',.2f') }}</span> 元{% endif %}</p>
+{% if view.periods|length > 1 %}
+<div class="table-wrap" tabindex="0" role="region" aria-label="其他区间">
 <table>
-  <thead><tr><th scope="col">区间</th><th scope="col" class="num">账户</th><th scope="col" class="num">中证800全收益</th><th scope="col" class="num">超额</th></tr></thead>
+  <thead><tr><th scope="col">区间</th><th scope="col" class="num">账户</th><th scope="col" class="num">基准</th><th scope="col" class="num">超额</th></tr></thead>
   <tbody>
-  {% for p in view.periods %}
+  {% for p in view.periods[1:] %}
     <tr><th scope="row">{{ p.label }}<br><span class="small muted">{{ p.start }} 至 {{ p.end }}</span></th>
-      <td class="num">{{ p.account_return|decimal_format('.2%') }}</td>
-      <td class="num">{{ p.benchmark_return|decimal_format('.2%') }}</td>
-      <td class="num">{{ p.excess_percentage_points|decimal_format('+.2f') }} 个百分点</td></tr>
+      <td class="num">{{ p.account_return|decimal_format('+.2%') }}</td>
+      <td class="num">{{ p.benchmark_return|decimal_format('+.2%') }}</td>
+      <td class="num">{{ p.excess_percentage_points|decimal_format('+.2f') }}</td></tr>
   {% endfor %}
   </tbody>
 </table>
 </div>
+{% endif %}
 <details class="block">
   <summary>逐日净值</summary>
   <div class="table-wrap" tabindex="0" role="region" aria-label="逐日净值">
@@ -35,10 +45,11 @@
   </table>
   </div>
 </details>
-<details class="block"><summary>计算口径</summary><p class="small muted">{{ view.basis }}。</p></details>
 {% endif %}
-{# Keep the date form after an error so the range can be corrected in place. #}
+{# The date form stays open after an error or a chosen range so it can be corrected in place. #}
 {% set bounds %}{% if view %} min="{{ view.days[0].date }}" max="{{ view.as_of }}"{% endif %}{% endset %}
+<details class="block"{% if error or start or end %} open{% endif %}>
+<summary>计算指定区间</summary>
 <form method="get" action="/account/nav" class="search narrow date-range">
   <div class="date-range-fields">
   <div><label for="nav-start">起点</label>
@@ -46,15 +57,29 @@
   <div><label for="nav-end">终点</label>
   <input id="nav-end" name="end" type="date" value="{{ end }}"{{ bounds }}></div>
   </div>
-  <div class="actions"><button class="btn secondary" type="submit">计算指定区间</button>
-    {% if error %}<a class="link" href="/account/nav">查看默认区间</a>{% endif %}</div>
+  <div class="actions"><button class="btn secondary" type="submit">计算</button>
+    {% if error or start or end %}<a class="link" href="/account/nav">查看默认区间</a>{% endif %}</div>
 </form>
+</details>
+{% if view %}<details class="block"><summary>计算口径</summary><p class="small muted">{{ view.basis }}。</p></details>{% endif %}
 <section class="policy-section" aria-labelledby="score-title">
   <h2 id="score-title">建议增值</h2>
   {% if scores.rows %}
-  <details class="block"><summary>怎么读</summary><p class="small muted">每条建议独立比较采纳与维持的扣费后资产，单位为元，括号内为占冻结总资产的比例。宿主减仓指不超过超限所需股数的卖出，衡量风险政策；其余计为 AI 自主。未执行的同一改变再次出现时只计首次；单条建议本金加权均值为未重复已模拟建议的差额之和除以对应冻结总资产之和（模拟窗口重叠，不代表账户累计收益）。</p></details>
   {% set horizons = [('3m', '3 个月'), ('6m', '6 个月（主期限）'), ('12m', '12 个月')] %}
   {% set origins = [('host', '宿主减仓'), ('ai', 'AI 自主')] %}
+  {% set means_by = scores.weighted_mean_pct or {} %}
+  {% if scores.totals %}
+  <dl class="stat-cards" aria-label="建议增值合计">
+  {% for origin, label in origins if origin in scores.totals %}{% set total = scores.totals[origin] %}{% set means = means_by.get(origin, {}) %}
+    <div><dt>{{ label }} · 至今</dt><dd class="num">{% if 'latest' in total %}{{ total.latest|decimal_format('+,.2f') }}{% else %}—{% endif %}</dd>
+      {%- if 'latest' in means %}<dd class="small muted">单条加权均值 {{ means.latest|decimal_format('+.2f') }}%</dd>{% endif %}
+      {%- for key, hlabel in horizons if key in total %}<dd class="small muted">{{ hlabel }} {{ total[key]|decimal_format('+,.2f') }}{% if key in means %}（{{ means[key]|decimal_format('+.2f') }}%）{% endif %}</dd>{% endfor %}</div>
+  {% endfor %}
+  </dl>
+  {% endif %}
+  <details class="block"><summary>怎么读</summary><p class="small muted">每条建议独立比较采纳与维持的扣费后资产，单位为元，括号内为占冻结总资产的比例。宿主减仓指不超过超限所需股数的卖出，衡量风险政策；其余计为 AI 自主。未执行的同一改变再次出现时只计首次；单条建议本金加权均值为未重复已模拟建议的差额之和除以对应冻结总资产之和（模拟窗口重叠，不代表账户累计收益）。</p></details>
+  <details class="block">
+  <summary>逐条建议 · {{ scores.rows|length }} 条</summary>
   <div class="table-wrap" tabindex="0" role="region" aria-label="建议增值">
   <table class="stack-table">
     <thead><tr><th scope="col">收盘日</th><th scope="col">改变</th><th scope="col">归因</th><th scope="col">成交状态</th><th scope="col" class="num">至今差额</th>
@@ -71,16 +96,9 @@
         {% endfor %}</tr>
     {% endfor %}
     </tbody>
-    <tfoot>{% for origin, label in origins if origin in scores.totals %}{% set total = scores.totals[origin] %}
-      <tr><th scope="row" colspan="4">{{ label }}合计</th><td class="num" data-label="至今">{% if 'latest' in total %}{{ total.latest|decimal_format('+,.2f') }}{% else %}—{% endif %}</td>
-      {% for key, hlabel in horizons if key in scores.horizons %}<td class="num" data-label="{{ hlabel }}">{% if key in total %}{{ total[key]|decimal_format('+,.2f') }}{% else %}—{% endif %}</td>{% endfor %}</tr>
-    {% endfor %}
-    {% for origin, label in origins if scores.weighted_mean_pct and origin in scores.weighted_mean_pct %}{% set means = scores.weighted_mean_pct[origin] %}
-      <tr><th scope="row" colspan="4">{{ label }}单条建议本金加权均值</th><td class="num" data-label="至今">{% if 'latest' in means %}{{ means.latest|decimal_format('+.2f') }}%{% else %}—{% endif %}</td>
-      {% for key, hlabel in horizons if key in scores.horizons %}<td class="num" data-label="{{ hlabel }}">{% if key in means %}{{ means[key]|decimal_format('+.2f') }}%{% else %}—{% endif %}</td>{% endfor %}</tr>
-    {% endfor %}</tfoot>
   </table>
   </div>
+  </details>
   {% if scores.owner_activity and (view or scores.owner_activity.unmatched_trades.count or scores.owner_activity.unexecuted_legs_count or scores.owner_activity.pending_legs_count or scores.owner_activity.execution_basis_gap or scores.owner_activity.execution_basis_gap_reason) %}
   {% set activity = scores.owner_activity %}
   <h3>执行与账本对照</h3>

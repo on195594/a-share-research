@@ -442,9 +442,9 @@ def test_nav_page_renders_weighted_mean_and_owner_activity(web, book, bind_accou
 
     html = asyncio.run(visit())
     soup = BeautifulSoup(html, 'html.parser')
-    tfoot_rows = [[c.get_text(strip=True) for c in r.find_all(['th', 'td'])]
-                  for r in soup.find(attrs={'aria-label': '建议增值'}).table.tfoot.find_all('tr')]
-    assert ['AI 自主单条建议本金加权均值', '+0.55%'] in tfoot_rows
+    totals = {card.dt.get_text(strip=True): [dd.get_text(strip=True) for dd in card.find_all('dd')]
+              for card in soup.find(attrs={'aria-label': '建议增值合计'}).find_all('div')}
+    assert totals['AI 自主 · 至今'] == ['+100.00', '单条加权均值 +0.55%']
     section_text = soup.find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
     assert '账本未匹配建议成交 1 笔（合计 2,650.00 元）' in section_text
     assert '已过期未匹配执行腿 1 笔' in section_text
