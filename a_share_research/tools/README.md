@@ -24,7 +24,7 @@
 | `research_price_request`、`research_price` | 对已有报告的公司以 `code`、`request_id` 发起价格参考（编号按凭据隔离，同号异公司报冲突）；按 `code` 读最新价格参考的价位、收盘日、有效期与 `expired`。 |
 | `research_queue`、`research_retry` | 读首页任务队列（排队、运行中、近期未重试失败及未闭环纠错核查）；按 `run_id` 重试已失败的研究、核查或价格参考，与网页重试共用同一新任务。 |
 | `research_batch_list`、`research_batch`、`research_batch_request` | 倒序列出全部批次的月份、状态、基准日与名单（`q5`/`sq3` 为机械选定，`l5`/`sl3` 为旧规则的模型选定）；按 `batch_id` 读单个批次与区间收益，`compact=false` 展开冻结记录；以 `request_id` 手动受理本月批次（编号按凭据隔离，本月已有未失败批次时报冲突）。 |
-| `capital_scores` | 读开户以来各资金决定的模拟记分明细、按期限累计的宿主及 AI 合计与单条建议本金加权均值，以及账本未匹配成交、未执行腿与口径差事实（`owner_activity`），与 Web 同口径。 |
+| `capital_scores` | 读开户以来各资金决定的模拟记分明细、按期限累计的宿主及 AI 合计与单条建议本金加权均值，以及账本未匹配成交、已过期与有效期内未匹配执行腿（`owner_activity`）；未传 `nav_view` 时不另算重型 `account_nav`，`execution_basis_gap` 仅在 Web 净值页结合实际净值序列生成。 |
 | `research_batch_monthly_request`、`research_batch_monthly_status` | 以 `month`（`YYYY-MM`）提交上海当月批次或查询指定月状态；`compact=false` 展开 Q20、Q5、S10、SQ3 名单。 |
 | `research_subscriptions`、`research_subscriptions_replace` | 读订阅及来源；传 `codes` 完整替换外部订阅，空列表清空。 |
 | `research_scan_request`、`research_scan_read`、`research_scan_weekly` | 按原凭据与 `request_id` 提交或查回扫描；按 `scan_id` 读结果或近七日汇总，`compact=false` 展开。 |

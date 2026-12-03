@@ -567,19 +567,17 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
 
     def post_events(events, *, voids=()):
         state = acct_ledger.state(conn, principal, 'a')
-        after = project(Opening.model_validate(state['projection']), events)
-        for vid in voids:
-            ve = acct_ledger.Event.model_validate_json(
-                conn.execute('SELECT event FROM account_journal WHERE id=?', (vid,)).fetchone()[0])
-            after = project(Opening.model_validate(state['projection']),
-                            [e for e in events] + [])
-            # Recompute from retained non-voided events directly.
+        if voids:
+            placeholders = ','.join('?' for _ in voids)
             retained = [acct_ledger.Event.model_validate_json(r[0]) for r in conn.execute(
                 'SELECT j.event FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id '
-                'WHERE j.account_id=? AND v.event_id IS NULL AND j.id != ? ORDER BY j.id', ('a', vid))]
+                f'WHERE j.account_id=? AND v.event_id IS NULL AND j.id NOT IN ({placeholders}) ORDER BY j.id',
+                ('a', *voids))]
             opening = Opening.model_validate_json(
                 conn.execute("SELECT opening FROM account_books WHERE account_id='a'").fetchone()[0])
             after = project(opening, retained + events)
+        else:
+            after = project(Opening.model_validate(state['projection']), events)
         snap = Snapshot(
             positions=after.positions,
             cash=after.cash,
@@ -612,13 +610,145 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
     )
     # Unexecuted legs: #1 (sell 600001 100) + #4 buy leg (buy 600002 200); #2 matched via #3 repeat; #3 repeat not double-counted.
     assert activity['unexecuted_legs_count'] == 2
+    assert activity['pending_legs_count'] == 0
+    # Strict attribution: #4 buy leg was unexecuted and extra_buy occurred inside window -> execution_basis_gap is suppressed.
+    assert activity['execution_basis_gap'] is None
+    assert activity['execution_basis_gap_reason'] == '最新模拟建议存在未全额成交腿，且窗口内存在未匹配建议成交，暂不归因为结构性口径差'
+    assert overview.capital_scores(conn, 'structural-scope')['owner_activity']['execution_basis_gap'] is None
+
+
+def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
+    from datetime import date, datetime, timedelta
+    from decimal import Decimal
+    from a_share_research import capital_recommendations as cap_rec, gate
+    from a_share_research.account import ledger as acct_ledger
+    from a_share_research.account.reconciliation import Opening, Snapshot, project
+    from a_share_research.policy import registry
+    from a_share_research.policy.v0.risk_budget import policy as risk_policy
+    from support.positions import event
+
+    _, conn, principal, directory, sha = bound_book
+    params = risk_policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+    manifest = registry.register(conn, params)
+    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='split-policy', reason='test')
+
+    def save_change(close_day: str, total_assets: str, holding_shares: int, legs: list[dict], *,
+                    valid_until: str, sim_result: dict | None = None):
+        snap = cap_rec.Snapshot(
+            as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'),
+            account_scope='structural-scope',
+            cash=Decimal('10000'),
+            total_assets=Decimal(total_assets),
+            holdings={'600001': cap_rec.PricedHolding(holding_shares, holding_shares, Decimal('8'), 'A', Decimal('10'))},
+            candidate_closes={'600002': Decimal('20'), '600003': Decimal('15')},
+            pool_high_water=Decimal(total_assets),
+            pool_drawdown=Decimal('0'),
+            identity=manifest['identity'],
+            activation_id=active['id'],
+            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
+        )
+        proposal = dict(
+            decision='change',
+            holdings={'600001': dict(action='reduce', reason='调整')},
+            changes=[dict(legs=legs, funding_source='现金', destination='调整', reason_vs_keep='示例',
+                          invalidating_evidence='证伪', valid_until=valid_until)],
+        )
+        ruling_legs = [
+            dict(index=i, side=leg['side'], code=leg['code'], requested_shares=leg['shares'],
+                 executed_shares=leg['shares'], status='executable')
+            for i, leg in enumerate(legs)
+        ]
+        saved = cap_rec.save(
+            conn,
+            request_id=service.capital_request_id('structural-scope', close_day),
+            created_by=principal.key_id,
+            snapshot=snap,
+            proposal=proposal,
+            ruling=dict(legs=ruling_legs, reductions={}, cash_after=10000.0, total_stop_risk_pct=5.0),
+            candidate_codes=snap.candidate_closes,
+        )
+        if sim_result is not None:
+            conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
+                         (saved['id'], 'a', gate.canonical(dict(result=sim_result))))
+
+    def make_sim(mark_date: str, adopt_assets: str, hold_assets: str, diff: str):
+        return dict(
+            legs=[dict(index=0, side='buy', code='600002', shares=200, status='filled')],
+            trades=[], first_fill=mark_date, finished=False,
+            mark=dict(date=mark_date, adopt_assets=adopt_assets, hold_assets=hold_assets, difference=diff),
+            checkpoints={},
+        )
+
+    # 1. Zero-base simulation: contributes to totals (RMB) but excluded from weighted_mean_pct, and share is None.
+    save_change('2026-11-10', '0', 100, [dict(side='sell', code='600001', shares=100)],
+                valid_until='2026-11-11',
+                sim_result=make_sim('2026-11-12', '500.00', '0.00', '500.00'))
+    # 2. Root recommendation with expired window unless extended by repeat (different share count).
+    save_change('2026-11-12', '10000', 200,
+                [dict(side='sell', code='600001', shares=50),
+                 dict(side='buy', code='600002', shares=200, framework='A')],
+                valid_until='2026-11-13')
+    save_change('2026-11-13', '10000', 200,
+                [dict(side='sell', code='600001', shares=50),
+                 dict(side='buy', code='600002', shares=150, framework='A')],
+                valid_until='2026-11-16')
+    # 3. Latest simulated recommendation on 2026-11-17 (distinct holding_shares=300 so not repeat_of).
+    save_change('2026-11-17', '20000', 300,
+                [dict(side='buy', code='600002', shares=200, framework='A')],
+                valid_until='2026-11-19',
+                sim_result=make_sim('2026-11-20', '20400.00', '20000.00', '400.00'))
+    # 4. Active pending leg (future valid_until, simulation=None) must count as pending, not expired unexecuted.
+    future_valid = (date.today() + timedelta(days=3)).isoformat()
+    save_change('2026-11-21', '20000', 400,
+                [dict(side='buy', code='600003', shares=100, framework='A')],
+                valid_until=future_valid)
+
+    state = acct_ledger.state(conn, principal, 'a')
+    events = [
+        # Matches #2 via repeat window: sell 100 covers 50-share leg (50 excess unmatched @ 10 = 500.00),
+        # and split buys 120 + 80 fill 200-share leg.
+        event('sell', code='600001', shares=100, price='10', broker_id='s-excess', occurred_at='2026-11-14T10:00:00+08:00'),
+        event('buy', code='600002', shares=120, price='20', broker_id='b-split1', occurred_at='2026-11-14T10:05:00+08:00'),
+        event('buy', code='600002', shares=80, price='20', broker_id='b-split2', occurred_at='2026-11-15T10:00:00+08:00'),
+        # Cleanly follows #3 with split fills (100 + 100 = 200) inside (2026-11-17, 2026-11-20].
+        event('buy', code='600002', shares=100, price='20', broker_id='f3-1', occurred_at='2026-11-18T10:00:00+08:00'),
+        event('buy', code='600002', shares=100, price='20', broker_id='f3-2', occurred_at='2026-11-19T10:00:00+08:00'),
+    ]
+    after = project(Opening.model_validate(state['projection']), events)
+    snap = Snapshot(
+        positions=after.positions, cash=after.cash,
+        market_values={c: Decimal(10) * n for c, n in after.positions.items()},
+        total_assets=after.cash + sum(Decimal(10) * n for n in after.positions.values()),
+    )
+    receipt = acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
+        expected_version=state['version'], events=events, evidence_hashes=[sha], snapshot=snap), directory)
+    assert receipt['status'] == 'posted', receipt
+
+    nav_view = dict(days=[
+        dict(date='2026-11-17', total_assets='20000.00'),
+        dict(date='2026-11-20', total_assets='20550.00'),
+    ])
+    scores = overview.capital_scores(conn, 'structural-scope', nav_view=nav_view)
+    # Totals include zero-base (+500 + +400 = +900), while weighted_mean_pct uses only base_assets > 0 (400 / 20000 = 2%).
+    assert scores['totals']['ai']['latest'] == Decimal('900.00')
+    assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('2')
+    assert scores['rows'][-1]['share'] is None  # zero-base row at 2026-11-10
+
+    activity = scores['owner_activity']
+    # #1 expired sell (100), #4 pending buy (100), and only 50 excess shares unmatched from #2 sell.
+    assert activity['unexecuted_legs_count'] == 1
+    assert activity['pending_legs_count'] == 1
+    assert activity['unmatched_trades'] == dict(
+        count=1, total_amount=Decimal('500.00'),
+        items=[dict(date='2026-11-14', side='sell', code='600001', shares=50, amount=Decimal('500.00'))],
+    )
     assert activity['execution_basis_gap'] == dict(
         label='执行与模拟口径差',
         start_date='2026-11-17',
         end_date='2026-11-20',
-        actual_change=Decimal('850.00'),
-        adopt_change=Decimal('600.00'),
-        gap=Decimal('250.00'),
+        actual_change=Decimal('550.00'),
+        adopt_change=Decimal('400.00'),
+        gap=Decimal('150.00'),
         known_differences=[
             '闲置资金停放基准仓 515800',
             '第二档价格自动模拟止损',
@@ -626,4 +756,4 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
             '次日开盘价滑点与盘中实际成交价差',
         ],
     )
-    assert overview.capital_scores(conn, 'structural-scope')['owner_activity']['execution_basis_gap'] is None
+    assert activity['execution_basis_gap_reason'] is None

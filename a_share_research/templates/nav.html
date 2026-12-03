@@ -81,10 +81,10 @@
     {% endfor %}</tfoot>
   </table>
   </div>
-  {% if scores.owner_activity and (view or scores.owner_activity.unmatched_trades.count or scores.owner_activity.unexecuted_legs_count or scores.owner_activity.execution_basis_gap) %}
+  {% if scores.owner_activity and (view or scores.owner_activity.unmatched_trades.count or scores.owner_activity.unexecuted_legs_count or scores.owner_activity.pending_legs_count or scores.owner_activity.execution_basis_gap or scores.owner_activity.execution_basis_gap_reason) %}
   {% set activity = scores.owner_activity %}
   <h3>执行与账本对照</h3>
-  <p class="small muted">自首条冻结改变建议起：账本未匹配建议成交 <span class="num">{{ activity.unmatched_trades.count }}</span> 笔（合计 <span class="num">{{ activity.unmatched_trades.total_amount|decimal_format(',.2f') }}</span> 元），已冻结可执行腿未在账本匹配成交 <span class="num">{{ activity.unexecuted_legs_count }}</span> 笔。</p>
+  <p class="small muted">自首条冻结改变建议起：账本未匹配建议成交 <span class="num">{{ activity.unmatched_trades.count }}</span> 笔（合计 <span class="num">{{ activity.unmatched_trades.total_amount|decimal_format(',.2f') }}</span> 元），已过期未匹配执行腿 <span class="num">{{ activity.unexecuted_legs_count }}</span> 笔{% if activity.pending_legs_count %}，尚在有效期内待执行腿 <span class="num">{{ activity.pending_legs_count }}</span> 笔{% endif %}。</p>
   {% if activity.unmatched_trades['items'] %}
   <details class="block">
     <summary>查看未匹配成交（{{ activity.unmatched_trades.count }} 笔）</summary>
@@ -113,6 +113,8 @@
     {% for diff in gap.known_differences %}<li>{{ diff }}</li>{% endfor %}
     </ul>
   </details>
+  {% elif activity.execution_basis_gap_reason %}
+  <p class="small muted">{{ activity.execution_basis_gap_reason }}</p>
   {% endif %}
   {% endif %}
   {% if scores.selection %}

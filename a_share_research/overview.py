@@ -167,7 +167,9 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
     empty = dict(
         unmatched_trades=dict(count=0, total_amount=Decimal('0.00'), items=[]),
         unexecuted_legs_count=0,
+        pending_legs_count=0,
         execution_basis_gap=None,
+        execution_basis_gap_reason=None,
     )
     if not records or account_scope is None:
         return empty
@@ -197,53 +199,77 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
             continue
         event = json.loads(tr['event'])
         shares = int(event['shares'])
-        amount = (Decimal(shares) * Decimal(str(event['price']))).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        price = Decimal(str(event['price']))
+        amount = (Decimal(shares) * price).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
         trades.append(dict(
             occurred_at=occurred,
             date=occurred.date().isoformat(),
             side=event['kind'],
             code=event['code'],
+            price=price,
             shares=shares,
+            remaining_shares=shares,
+            matched_rec_ids=set(),
             amount=amount,
         ))
 
-    root_legs, repeat_legs = [], []
+    root_legs = []
+    root_index: dict[tuple[int, str, str], list[dict]] = defaultdict(list)
     for rec in records:
         as_of = datetime.fromisoformat(rec['as_of']).astimezone(db.SHANGHAI)
         for leg in rec['executable_legs']:
-            entry = dict(
-                root_key=(rec['root_id'], leg['side'], leg['code'], leg['shares'], leg['occurrence']),
-                as_of=as_of,
-                valid_until=date.fromisoformat(leg['valid_until']),
-                side=leg['side'],
-                code=leg['code'],
-                shares=leg['shares'],
-            )
-            (root_legs if rec['repeat_of'] is None else repeat_legs).append(entry)
+            valid_until = date.fromisoformat(leg['valid_until'])
+            if rec['repeat_of'] is None:
+                entry = dict(
+                    rec_id=rec['id'],
+                    as_of=as_of,
+                    valid_until=valid_until,
+                    side=leg['side'],
+                    code=leg['code'],
+                    shares=leg['shares'],
+                    remaining_shares=leg['shares'],
+                )
+                root_legs.append(entry)
+                root_index[(rec['id'], leg['side'], leg['code'])].append(entry)
+            else:
+                for target in root_index.get((rec['root_id'], leg['side'], leg['code']), ()):
+                    target['valid_until'] = max(target['valid_until'], valid_until)
 
-    matched_trades, matched_roots = set(), set()
-
-    def _match(pool: list[dict]) -> None:
-        for leg in pool:
-            if leg['root_key'] in matched_roots:
+    for leg in root_legs:
+        for trade in trades:
+            if leg['remaining_shares'] <= 0:
+                break
+            if trade['remaining_shares'] <= 0:
                 continue
-            for idx, trade in enumerate(trades):
-                if idx in matched_trades:
-                    continue
-                if (trade['side'] == leg['side'] and trade['code'] == leg['code']
-                        and trade['shares'] == leg['shares']
-                        and leg['as_of'] < trade['occurred_at']
-                        and trade['occurred_at'].date() <= leg['valid_until']):
-                    matched_trades.add(idx)
-                    matched_roots.add(leg['root_key'])
-                    break
+            if (trade['side'] == leg['side'] and trade['code'] == leg['code']
+                    and leg['as_of'] < trade['occurred_at']
+                    and trade['occurred_at'].date() <= leg['valid_until']):
+                matched = min(leg['remaining_shares'], trade['remaining_shares'])
+                leg['remaining_shares'] -= matched
+                trade['remaining_shares'] -= matched
+                trade['matched_rec_ids'].add(leg['rec_id'])
 
-    _match(root_legs)
-    _match(repeat_legs)
-    unmatched = [trade for idx, trade in enumerate(trades) if idx not in matched_trades]
-    unexecuted_legs_count = sum(1 for leg in root_legs if leg['root_key'] not in matched_roots)
+    unmatched = []
+    for trade in trades:
+        rem = trade['remaining_shares']
+        if rem <= 0:
+            continue
+        amount = trade['amount'] if rem == trade['shares'] else (
+            Decimal(rem) * trade['price']
+        ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        unmatched.append(dict(
+            date=trade['date'],
+            side=trade['side'],
+            code=trade['code'],
+            shares=rem,
+            amount=amount,
+        ))
+    today = datetime.now(db.SHANGHAI).date()
+    pending_legs_count = sum(1 for leg in root_legs if leg['remaining_shares'] > 0 and leg['valid_until'] >= today)
+    unexecuted_legs_count = sum(1 for leg in root_legs if leg['remaining_shares'] > 0 and leg['valid_until'] < today)
 
     execution_basis_gap = None
+    execution_basis_gap_reason = None
     if nav_view and nav_view.get('days'):
         nav_by_date = {day['date']: Decimal(str(day['total_assets'])) for day in nav_view['days']}
         latest_sim = next(
@@ -256,29 +282,46 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
             start_date = latest_sim['close_day']
             end_date = latest_sim['simulation']['mark']['date']
             if start_date in nav_by_date and end_date in nav_by_date:
-                actual_change = (nav_by_date[end_date] - nav_by_date[start_date]).quantize(Decimal('0.01'))
-                adopt_change = (
-                    Decimal(latest_sim['simulation']['mark']['adopt_assets']) - Decimal(latest_sim['total_assets'])
-                ).quantize(Decimal('0.01'))
-                execution_basis_gap = dict(
-                    label='执行与模拟口径差',
-                    start_date=start_date,
-                    end_date=end_date,
-                    actual_change=actual_change,
-                    adopt_change=adopt_change,
-                    gap=(actual_change - adopt_change).quantize(Decimal('0.01')),
-                    known_differences=list(_KNOWN_BASIS_DIFFERENCES),
+                latest_legs = [leg for leg in root_legs if leg['rec_id'] == latest_sim['id']]
+                latest_as_of = datetime.fromisoformat(latest_sim['as_of']).astimezone(db.SHANGHAI)
+                legs_followed = bool(latest_legs) and all(leg['remaining_shares'] == 0 for leg in latest_legs)
+                window_unmatched = any(
+                    (trade['remaining_shares'] > 0 or trade['matched_rec_ids'] != {latest_sim['id']})
+                    and latest_as_of < trade['occurred_at']
+                    and trade['date'] <= end_date
+                    for trade in trades
                 )
+                if legs_followed and not window_unmatched:
+                    actual_change = (nav_by_date[end_date] - nav_by_date[start_date]).quantize(Decimal('0.01'))
+                    adopt_change = (
+                        Decimal(latest_sim['simulation']['mark']['adopt_assets']) - Decimal(latest_sim['total_assets'])
+                    ).quantize(Decimal('0.01'))
+                    execution_basis_gap = dict(
+                        label='执行与模拟口径差',
+                        start_date=start_date,
+                        end_date=end_date,
+                        actual_change=actual_change,
+                        adopt_change=adopt_change,
+                        gap=(actual_change - adopt_change).quantize(Decimal('0.01')),
+                        known_differences=list(_KNOWN_BASIS_DIFFERENCES),
+                    )
+                elif not legs_followed and window_unmatched:
+                    execution_basis_gap_reason = '最新模拟建议存在未全额成交腿，且窗口内存在未匹配建议成交，暂不归因为结构性口径差'
+                elif not legs_followed:
+                    execution_basis_gap_reason = '最新模拟建议存在未全额成交腿，暂不归因为结构性口径差'
+                else:
+                    execution_basis_gap_reason = '模拟窗口内存在未匹配建议成交，暂不归因为结构性口径差'
 
     return dict(
         unmatched_trades=dict(
             count=len(unmatched),
             total_amount=sum((trade['amount'] for trade in unmatched), Decimal('0.00')),
-            items=[{k: trade[k] for k in ('date', 'side', 'code', 'shares', 'amount')}
-                   for trade in reversed(unmatched)],
+            items=list(reversed(unmatched)),
         ),
         unexecuted_legs_count=unexecuted_legs_count,
+        pending_legs_count=pending_legs_count,
         execution_basis_gap=execution_basis_gap,
+        execution_basis_gap_reason=execution_basis_gap_reason,
     )
 
 
@@ -286,6 +329,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     """Score each distinct change once: a repeat of an unexecuted change on unchanged shares is shown but not summed."""
     rows, records, seen, seen_ids = [], [], {}, {}
     totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
+    weighted_totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     bases = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     for row in conn.execute("""
         SELECT r.id, substr(r.request_id,-10) AS close_day, r.snapshot ->> '$.as_of' AS as_of,
@@ -316,8 +360,10 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
                 ('filled', '已成交'), ('pending', '待成交'), ('unfilled', '未成交')) if counts[key])
             if repeat_of is None:
                 for horizon, mark in (simulation['checkpoints'] | {'latest': simulation['mark']}).items():
-                    totals[origin][horizon] += Decimal(mark['difference'])
+                    diff = Decimal(mark['difference'])
+                    totals[origin][horizon] += diff
                     if base_assets > 0:
+                        weighted_totals[origin][horizon] += diff
                         bases[origin][horizon] += base_assets
             for leg in simulation['legs'] if repeat_of is None else []:
                 if 'selection' not in leg:
@@ -327,7 +373,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
                 selection.append(dict(code=leg['code'], date=leg['selection']['date'], batch_id=leg['peers']['batch_id'],
                                       group=leg['peers']['group'], horizon=horizon, mark_date=mark['date'],
                                       pct={k: Decimal(mark[k]) * 100 for k in ('stock', 'pool', 'top', 'excess')}))
-        share = (Decimal(simulation['mark']['difference']) / Decimal(row['total_assets']) * 100) if simulation else None
+        share = (Decimal(simulation['mark']['difference']) / base_assets * 100) if (simulation and base_assets > 0) else None
         rows.append(dict(close_day=row['close_day'], legs=legs, status=status, simulation=simulation, error=row['error'],
                          origin=origin, repeat_of=repeat_of, share=share, selection=selection))
         records.append(dict(
@@ -343,8 +389,8 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     weighted_mean_pct = {}
     for origin in ('host', 'ai'):
         means = {
-            horizon: totals[origin][horizon] / bases[origin][horizon] * 100
-            for horizon in totals[origin]
+            horizon: weighted_totals[origin][horizon] / bases[origin][horizon] * 100
+            for horizon in weighted_totals[origin]
             if bases[origin][horizon] > 0
         }
         if means:
