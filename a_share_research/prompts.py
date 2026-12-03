@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 _PROMPTS = Path(__file__).with_name("prompts")
 _ENV = Environment(loader=FileSystemLoader(_PROMPTS), undefined=StrictUndefined,
                    autoescape=False, keep_trailing_newline=True)
+_ENV.globals.update(hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}", max_exit_pe=valuation.MAX_EXIT_PE)
 
 
 def render_prompt(template: str, **facts) -> str:

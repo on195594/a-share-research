@@ -8,6 +8,8 @@ from statistics import median
 RULE = "valuation-v1"
 RULE_V2 = "valuation-v2"  # shadow rule: probability-weighted expected return, scored beside v1 by A3
 SCENARIOS = ("保守", "中性", "乐观")
+HURDLE_RATE = Decimal("0.10")  # expected annual return behind the v2 hurdle price
+MAX_EXIT_PE = 200
 
 
 def years(table: list[dict]) -> list[int]:
@@ -83,8 +85,8 @@ def problems(value, table: list[dict]) -> list[str]:
         else:
             terminal.append(_assumption(profit[2]))
         pe = _assumption(scenario.get("exit_pe"))
-        if pe is None or not 0 < pe <= 200:
-            out.append(f"{name}.exit_pe 须为第 Y3 年利润对应的退出市盈率，0 < 倍数 ≤ 200")
+        if pe is None or not 0 < pe <= MAX_EXIT_PE:
+            out.append(f"{name}.exit_pe 须为第 Y3 年利润对应的退出市盈率，0 < 倍数 ≤ {MAX_EXIT_PE}")
     if len(weights) == 3 and sum(weights) != 100:
         out.append(f"三个情景的 probability 之和须为 100，当前为 {sum(weights)}")
     if len(terminal) == 3 and not terminal[0] <= terminal[1] <= terminal[2]:
@@ -127,7 +129,7 @@ def _cell(table: list[dict], ref: str, period: str) -> Decimal:
     return value
 
 
-def compute(valuation, table, market_date, *, r=Decimal("0.10"), r_low=Decimal("0.03"),
+def compute(valuation, table, market_date, *, r=HURDLE_RATE, r_low=Decimal("0.03"),
             pe_reference=None, consensus=None) -> dict:
     """Frozen inputs; fractions are ratios, profit/cap 亿元, prices 元. JSON-ready output."""
     with localcontext() as context:

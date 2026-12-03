@@ -5,6 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from a_share_research import valuation
 from a_share_research.core import boards
 from a_share_research.core.trading_costs import COMMISSION_RATE, STAMP_TAX_RATE
 from a_share_research.policy.v0 import monitor_contract, research_client
@@ -100,7 +101,7 @@ def _opportunity(row: dict, snapshot_date: date) -> str | None:
     ):
         return None
     if row["v2_zone"] == "测算支持区" and row["expected_return"] is not None:
-        return f"按情景概率加权的期望年化 {row['expected_return']:.2%}，处于测算支持区（≥10%）"
+        return f"按情景概率加权的期望年化 {row['expected_return']:.2%}，处于测算支持区（≥{float(valuation.HURDLE_RATE):.0%}）"
     if at_wait_price(row, snapshot_date):
         return f"收盘价 {row['close']:g} 已不高于研究立场的等待价 {row['stance_price']:.2f}（有效至 {row['stance_valid_until']}）"
     if row["stance_action"] in {"现在分批", "等证据"} and _fresh(
