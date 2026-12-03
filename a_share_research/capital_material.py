@@ -297,7 +297,7 @@ def _summary(conn, card):
     return {k: row[k] for k in ('card_status', 'verdict', 'stance_action', 'stance_price', 'stance_valid_until')} | returns | {
         'horizon_years': None if paused or horizon is None else round(horizon, 2),
     } | ({'note': row['note']} if paused else {}) | {
-        'summary': card['summary'], 'first_risk': next(iter(card['risks']), None),
+        'summary': card['summary'], 'risks': list(card['risks']),
         # The blind researcher's own open evidence, offered as public follow-up questions.
         'gaps': json.loads(gaps) if gaps is not None else [],
         'hurdle_price': card['valuation_calc']['v2']['support_below']

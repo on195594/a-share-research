@@ -287,7 +287,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'pool_high_water', 'pool_drawdown'}
     assert material['snapshot']['candidate_closes'] == {'600995': '7', '600996': '12', '600998': '10'}
     assert material['holding_cards']['600991'] == {
-        'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'first_risk': '应收款逾期',
+        'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'risks': ['应收款逾期', 'second risk'],
         'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31', 'hurdle_price': None,
         'expected_return': None, 'conservative_return': None, 'horizon_years': None, 'gaps': ['缺客户回款排期']}
     assert material['holding_cards']['600992'] is None
@@ -326,7 +326,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         at_wait_price=[dict(code='600995', close_date='2026-12-01', close=7, stance_price=7, stance_valid_until='2026-12-31')],
         alerts=[dict(code='600991', level='red', category='holding_deterioration', reason_code='margin',
                      status='active', review_due='2026-12-04')])
-    for private in ('account_id', 'structural-scope', 'other account', 'long report body', 'second risk',
+    for private in ('account_id', 'structural-scope', 'other account', 'long report body',
                     'private broker receipt', 'private scope', 'long alert text'):
         assert private not in gate.canonical(material)
 

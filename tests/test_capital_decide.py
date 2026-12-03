@@ -75,8 +75,9 @@ def scripted(monkeypatch, proposals):
                 await client.initialize()
                 declared = {t.name: t.input_schema for t in (await client.list_tools()).tools}
                 assert declared['submit_proposal'] == capital_recommendations.Proposal.model_json_schema()
+                assert declared['evaluate_legs'] == capital_decide.EvaluateLegsInput.model_json_schema()
                 task = (await client.call_tool('next_comparison', {})).structured_content
-                assert (task['task'], task['tool'], task['max_attempts']) == ('capital_decide', 'submit_proposal', 2)
+                assert (task['task'], task['tool'], task['max_attempts']) == ('capital_decide', 'submit_proposal', 4)
                 messages = [dict(role='system', content=task['system_prompt']), dict(role='user', content=task['prompt'])]
                 tools = [dict(name=task['tool'], parameters=declared[task['tool']])]
                 for n, proposal in enumerate(proposals, 1):
@@ -191,16 +192,17 @@ def test_research_question_copies_a_blind_card_gap(account, monkeypatch, code, q
 def test_submission_correction_and_final_ruling(account, monkeypatch, initial, corrected, problem, last_status):
     ctx, _ = account
     first = invoke(ctx, 'capital_decision_request', {})['data']
-    replies = scripted(monkeypatch, [initial, corrected])
+    proposals = [initial, *([initial] * 2 if last_status == 'rejected' else []), corrected]
+    replies = scripted(monkeypatch, proposals)
     assert capital_decide.tick(ctx.connection)
-    assert len(replies) == 2 and replies[0].is_error and not replies[1].is_error
+    assert len(replies) == len(proposals) and replies[0].is_error and not replies[-1].is_error
     feedback = replies[0].structured_content
     if 'legs' in feedback:
         assert feedback['legs'][0]['reason_code'] == problem
         assert '600991' in feedback['legs'][0]['detail']
     else:
         assert problem in feedback['error']
-    final = capital_recommendations.get(ctx.connection, replies[1].structured_content['recommendation_id'])
+    final = capital_recommendations.get(ctx.connection, replies[-1].structured_content['recommendation_id'])
     assert final['proposal'] == corrected
     leg, = final['ruling']['legs']
     assert leg['status'] == last_status
@@ -702,3 +704,138 @@ def test_material_comparisons_caps_selected_targets_and_prioritizes_support_or_w
     assert {'600100', '600101', '600102', '600103', '600104'} <= buy_codes
     assert {'600105', '600106', '600107'} <= buy_codes
     assert buy_codes.isdisjoint({'600108', '600109'})
+
+
+def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attempt(tmp_path, bind_account, monkeypatch):
+    from pathlib import Path
+    from a_share_research.account.reconciliation import Event, Snapshot as BookSnapshot
+
+    real_report = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
+        'reports'] if r['code'] == '601899.SH')
+
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
+        api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
+        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
+        directory = tmp_path / 'evidence'
+        sha = evidence.store(directory, b'fictional opening')
+        ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=120000),
+                          datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
+        position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
+        profile = account_store.initialize(conn, assistant, 'fictional-asset-book', directory, [sha])['profile_identity']
+        bind_account(conn, 'fictional-asset-book')
+        batch = ledger.Batch(
+            expected_version=0,
+            events=[Event(kind='buy', code='600990', shares=500, price=26, fees=5, occurred_at='2026-11-26T10:00:00+08:00')],
+            evidence_hashes=[sha],
+            snapshot=BookSnapshot(positions={'600990': 500}, market_values={'600990': 15000}, cash=106995, total_assets=121995),
+            position_entries={'0': dict(framework='A通用', policy_identity=profile)},
+        )
+        assert ledger.submit(conn, assistant, 'fictional-asset-book', batch, directory)['status'] == 'posted'
+        params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
+                                   drawdown_halt_amount=15000, slippage_bps=10)
+        manifest = registry.register(conn, params)
+        registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
+        for code in ('600990', '600991', '600992'):
+            run = db.create_run(conn, code, status='done')
+            db.save_report(conn, run, code, '样本' + code, real_report['period'], True, real_report['verdict'], real_report['body'])
+        conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
+            VALUES ('frozen',?,'20261127','{}','["600991.SH"]',
+                    '[{"code":"600991.SH","name":"候选"},{"code":"600992.SH","name":"无行业"}]','[]','[]')""", (CLOSE.isoformat(),))
+        monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
+        monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
+        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
+        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
+        quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture'),
+                  '600991': PriceQuote(15, '2026-11-27', '15:00:00', 'fixture'),
+                  '600992': PriceQuote(12, '2026-11-27', '15:00:00', 'fixture')}
+        industries = MarketDataResult({'600991': '电气设备'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
+        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
+                            lambda codes: ({code: quotes[code] for code in codes}, industries))
+
+        ctx = Context(conn, tmp_path / 'app.db', assistant)
+        invoke(ctx, 'capital_decision_request', {})
+
+        async def exercise(session):
+            async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
+                group.start_soon(session.serve, *server_io)
+                async with ClientSession(*client_io) as client:
+                    await client.initialize()
+                    task = (await client.call_tool('next_comparison', {})).structured_content
+                    assert task['max_attempts'] == 4
+                    call_payload = dict(step=task['task'], messages=[], tools=[], response={},
+                                        error_kind=None, identity={}, usage=None, seconds=0, stop_reason='toolUse')
+
+                    assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': 1}
+                    # 1. Partial trim + opening buy evaluation succeeds without incrementing attempt or finishing session.
+                    partial = await client.call_tool('evaluate_legs', {'legs': [
+                        {'side': 'sell', 'code': '600990', 'shares': 200},
+                        {'side': 'buy', 'code': '600991', 'shares': 300, 'framework': 'A'},
+                    ]})
+                    assert not partial.is_error and not session.finished and session.attempt == 1
+                    assert [leg['status'] for leg in partial.structured_content['legs']] == ['executable', 'executable']
+                    assert partial.structured_content['comparison']['proposed']['kind'] == 'sell_then_buy'
+
+                    # 2. Infeasible legs still produce a ruling receipt (not is_error) with rejection details.
+                    too_big = await client.call_tool('evaluate_legs', {'legs': [
+                        {'side': 'buy', 'code': '600991', 'shares': 90000, 'framework': 'A'},
+                    ]})
+                    assert not too_big.is_error and too_big.structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
+
+                    # 3. Invalid inputs return structured error receipts without incrementing attempt.
+                    for bad_args, snippet in [
+                        ({'legs': []}, 'legs'),
+                        ({'legs': [{'side': 'buy', 'code': '600999', 'shares': 100, 'framework': 'A'}]}, '候选或持仓代码'),
+                        ({'legs': [{'side': 'buy', 'code': '600991', 'shares': 100}]}, '新开仓必填'),
+                        ({'legs': [{'side': 'buy', 'code': '600991', 'shares': 100, 'framework': 'C'}]}, 'A通用'),
+                        ({'legs': [{'side': 'buy', 'code': '600992', 'shares': 100, 'framework': 'A'}]}, '行业未确认'),
+                        ({'legs': [{'side': 'hold', 'code': '600990', 'shares': 100}]}, 'legs.0.side'),
+                        ({'legs': [{'side': 'sell', 'code': '600990', 'shares': -100}]}, 'legs.0.shares'),
+                    ]:
+                        err = await client.call_tool('evaluate_legs', bad_args)
+                        assert err.is_error and snippet in err.structured_content['error']
+                    assert session.attempt == 1
+
+                    # 4. Per-session cap allows up to 12 evaluations and returns actionable error on 13th.
+                    for _ in range(capital_decide.MAX_EVALUATIONS - 9):
+                        ok = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
+                        assert not ok.is_error
+                    capped = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
+                    assert capped.is_error and 'submit_proposal' in capped.structured_content['error']
+                    assert session.attempt == 1
+
+                    # 5. Infeasible submit_proposal is rejected on attempts 1..3 and force-frozen on attempt 4.
+                    infeasible = dict(
+                        decision='change',
+                        holdings={'600990': dict(action='keep', reason='试算超额买入')},
+                        changes=[dict(
+                            legs=[dict(side='buy', code='600991', shares=90000, framework='A')],
+                            funding_source='账户现金', destination='600991',
+                            reason_vs_keep='对比', invalidating_evidence='订单下降', valid_until='2026-12-07',
+                        )],
+                    )
+                    for n in (1, 2, 3):
+                        if n > 1:
+                            assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': n}
+                        rejected = await client.call_tool('submit_proposal', infeasible)
+                        assert rejected.is_error and rejected.structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
+                        assert not session.finished
+                    assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': 4}
+                    frozen = await client.call_tool('submit_proposal', infeasible)
+                    assert not frozen.is_error and frozen.structured_content['status'] == 'frozen' and session.finished
+                await client_io[1].aclose()
+
+        monkeypatch.setattr(capital_decide.runner_process, 'run_capital', lambda session: anyio.run(exercise, session))
+        assert capital_decide.tick(conn)
+        rec = capital_recommendations.latest(conn, 'structural-scope')
+        assert rec['ruling']['legs'][0]['status'] == 'rejected'
+
+    # Calling evaluate_legs before record_call (attempt == 0) raises ValueError.
+    with closing(db.migrate_database(tmp_path / 'lifecycle.db')) as conn:
+        owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner', role='owner'))
+        session = capital_decide.CapitalSession(
+            conn, dict(id=1, request_id='r', created_by=owner.key_id), None, {},
+            dict(candidates=[], holding_names={}, holding_cards={}, active_research=[]),
+            active_profile=capital_decide.model_profile.load_active(),
+        )
+        with pytest.raises(ValueError, match='尚未冻结的模型调用'):
+            session._evaluate_legs({'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})

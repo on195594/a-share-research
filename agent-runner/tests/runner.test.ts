@@ -29,7 +29,7 @@ const limits = { model_calls: 30, run_seconds: 60, model_call_seconds: 10,
   acquisition_seconds: 45, acquisition_rounds: 24, fetch_calls: 48, explore_tool_calls: 120,
   repair_extra_tool_calls: 48, draft_call_reserve: 4, no_progress_rounds: 2, review_rounds: 3,
   review_format_corrections: 1, full_rewrites_per_invalid_patch: 1,
-  capital_decision_attempts: 2, capital_research_requests: 2 };
+  capital_decision_attempts: 4, capital_research_requests: 2 };
 await writeFile(profilePath, JSON.stringify({
   roles: { author: config, reviewer: { ...config, model: "gpt-4o-mini" } },
   role_for: { explore: "author", compose: "author", repair: "author", review: "reviewer",
@@ -446,12 +446,17 @@ test("every worker prompt must carry non-empty instructions", async () => {
 
 const task = { status: "task", task_id: 1, task: "capital_decide", tool: "submit_proposal",
   system_prompt: "capital instructions", prompt: "frozen materials", profile_sha256: profile.sha256,
-  max_attempts: 2, remaining_ms: 60_000 };
+  max_attempts: 4, remaining_ms: 60_000 };
 
-function capitalWorker(turns: Turn[], { tasks = [task] as object[], rejectFirstSubmit = false, auditError = false } = {}) {
+function capitalWorker(turns: Turn[], {
+  tasks = [task] as object[],
+  rejectFirstSubmit = false,
+  evaluateReply = (() => ({ legs: [], comparison: {} })) as (callNumber: number) => object,
+  auditError = false,
+} = {}) {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
-  const tools = ["next_comparison", "record_call", "submit_proposal"];
-  let taskIndex = 0, attempt = 0, submissions = 0;
+  const tools = ["next_comparison", "record_call", "evaluate_legs", "submit_proposal"];
+  let taskIndex = 0, attempt = 0, submissions = 0, evaluations = 0;
   async function respond({ id, method, params }: RpcRequest) {
     if (id === undefined) return;
     let result;
@@ -474,6 +479,8 @@ function capitalWorker(turns: Turn[], { tasks = [task] as object[], rejectFirstS
         audits.push(params.arguments);
         events.push("audit settled");
         data = auditError ? rejected : { attempt: ++attempt };
+      } else if (name === "evaluate_legs") {
+        data = evaluateReply(++evaluations);
       } else {
         assert.ok(tools.includes(name));
         data = ++submissions === 1 && rejectFirstSubmit ? rejected : { status: "accepted" };
@@ -486,13 +493,56 @@ function capitalWorker(turns: Turn[], { tasks = [task] as object[], rejectFirstS
   return { events, requests, audits, run: () => overPipe(respond, work, events) };
 }
 
-test("capital corrections keep the frozen materials and expose only the proposal tool", async () => {
+test("capital corrections keep the frozen materials and expose evaluate_legs and submit_proposal", async () => {
   const w = capitalWorker([[task.tool], [task.tool]], { rejectFirstSubmit: true });
   await w.run();
-  assert.deepEqual(w.requests.map(r => r.tools), [[task.tool], [task.tool]]);
+  assert.deepEqual(w.requests.map(r => r.tools), [["evaluate_legs", task.tool], ["evaluate_legs", task.tool]]);
   assert.deepEqual(w.requests[1].messages.slice(0, 2), w.requests[0].messages);
   assert.equal(w.requests[1].messages.at(-1)!.role, "toolResult");
   assert.deepEqual(w.audits.map(a => a.step), [task.task, task.task]);
+});
+
+test("capital supports multi-turn evaluate_legs, error recovery, and seals on accepted submit_proposal", async () => {
+  // Multi-turn evaluate_legs -> error recovery -> evaluate_legs + submit_proposal -> sealed blocks trailing calls.
+  const w = capitalWorker(
+    [["evaluate_legs"], ["evaluate_legs"], ["submit_proposal", "evaluate_legs"], ["evaluate_legs", "submit_proposal"]],
+    {
+      evaluateReply: n => n === 1 ? { error: "invalid leg code" } : { legs: [{ status: "executable" }] },
+      rejectFirstSubmit: true,
+    },
+  );
+  await w.run();
+  assert.equal(w.requests.length, 4);
+  assert.deepEqual(w.audits.map(a => a.step), Array(4).fill(task.task));
+  assert.deepEqual(w.events.filter(e => !["record_call", "audit settled"].includes(e)), [
+    "next_comparison",
+    "evaluate_legs",
+    "evaluate_legs",
+    "submit_proposal",
+    "evaluate_legs",
+    "evaluate_legs",
+    "submit_proposal",
+    "next_comparison",
+    "closed",
+  ]);
+  const results = w.requests[3].messages.filter(m => m.role === "toolResult");
+  assert.deepEqual(results.map(m => [m.toolName, m.isError]), [
+    ["evaluate_legs", true],
+    ["evaluate_legs", false],
+    ["submit_proposal", true],
+    ["evaluate_legs", false],
+  ]);
+
+  // Once submit_proposal succeeds, sealed terminates the turn and prevents any trailing tool calls.
+  const sealed = capitalWorker([[task.tool, "evaluate_legs", task.tool]]);
+  await sealed.run();
+  assert.equal(sealed.requests.length, 1);
+  assert.deepEqual(sealed.events.filter(e => !["record_call", "audit settled"].includes(e)), [
+    "next_comparison",
+    task.tool,
+    "next_comparison",
+    "closed",
+  ]);
 });
 
 test("capital stops with a protocol error on audit rejection or an invalid task", async () => {

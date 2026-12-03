@@ -7,9 +7,10 @@ from jsonschema import Draft202012Validator
 from mcp import types
 from mcp.server import Server
 from mcp.shared.exceptions import MCPError
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from a_share_research import capital_material, capital_recommendations, capital_scoring, db, gate, market, model_profile, runner_process, service
+from a_share_research.policy.v0 import domain
 from a_share_research.policy.v0.portfolio_scenario import Leg
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import _receipt, record_call_tool
@@ -17,10 +18,25 @@ from a_share_research.tools import validation_message
 
 log = logging.getLogger(__name__)
 STAGE = 'capital_decide'
+MAX_EVALUATIONS = 12
 AUDIT = record_call_tool([STAGE])
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
-TOOLS = [types.Tool(name='next_comparison', input_schema={'type': 'object', 'properties': {}, 'additionalProperties': False}),
-         types.Tool(name='submit_proposal', input_schema=capital_recommendations.Proposal.model_json_schema()), AUDIT]
+
+
+class EvaluateLegsInput(capital_recommendations._Fields):
+    legs: list[capital_recommendations.ProposedLeg] = Field(min_length=1)
+
+
+TOOLS = [
+    types.Tool(name='next_comparison', input_schema={'type': 'object', 'properties': {}, 'additionalProperties': False}),
+    types.Tool(
+        name='evaluate_legs',
+        description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较，不冻结建议也不计入轮数。',
+        input_schema=EvaluateLegsInput.model_json_schema(),
+    ),
+    types.Tool(name='submit_proposal', input_schema=capital_recommendations.Proposal.model_json_schema()),
+    AUDIT,
+]
 
 
 class CapitalSession:
@@ -37,6 +53,7 @@ class CapitalSession:
         self.limit = self.active_profile.profile.limits.capital_decision_attempts
         self.deadline = time.monotonic() + self.active_profile.profile.limits.run_seconds
         self.attempt = 0
+        self.evaluations = 0
         self.issued = False
         self.finished = False
         self.problem = '未收到有效资金建议'
@@ -62,6 +79,43 @@ class CapitalSession:
         self.attempt += 1
         self.last_error_kind = call['error_kind']
         return _receipt({'attempt': self.attempt})
+
+    def _evaluate_legs(self, arguments):
+        if self.finished or not self.attempt:
+            raise ValueError('交易腿试算须对应本任务尚未冻结的模型调用')
+        if self.evaluations >= MAX_EVALUATIONS:
+            return _receipt({'error': f'本次资金决定试算次数已达上限（{MAX_EVALUATIONS} 次），请直接用 submit_proposal 提交最终建议'}, error=True)
+        self.evaluations += 1
+        try:
+            parsed = EvaluateLegsInput.model_validate(arguments)
+            held = set(self.snapshot.holdings)
+            opened = set(held)
+            for i, leg in enumerate(parsed.legs):
+                if leg.code not in held and leg.code not in self.candidate_names:
+                    raise capital_recommendations.ProposalError(f'legs[{i}].code 须为本次材料中的候选或持仓代码')
+                if leg.framework is not None and leg.framework not in domain.FRAMEWORK_ALIASES:
+                    raise capital_recommendations.ProposalError(f'legs[{i}].framework 须为有效框架（A/B/C/D/E/F 或全称）')
+                if leg.side == 'buy' and leg.code not in opened:
+                    path = f'legs[{i}].framework'
+                    if leg.code in self.frameworks:
+                        expected = self.frameworks[leg.code]
+                        if expected is None:
+                            raise capital_recommendations.ProposalError(
+                                f'legs[{i}].code {leg.code} 的行业未确认，材料 opening 未给出框架，暂不新开仓')
+                        if leg.framework is None:
+                            raise capital_recommendations.ProposalError(f'{path} 是新开仓必填字段，须为 {expected}')
+                        if domain.FRAMEWORK_ALIASES.get(leg.framework) != expected:
+                            raise capital_recommendations.ProposalError(
+                                f'{path} 须为 {expected}，即材料中该候选 opening 按行业给出的框架')
+                    elif leg.framework is None:
+                        raise capital_recommendations.ProposalError(f'{path} 是新开仓必填字段')
+                    opened.add(leg.code)
+            legs = [Leg(**leg.model_dump()) for leg in parsed.legs]
+            return _receipt(capital_material.rule(self.snapshot, self.parameters, legs, cards=self.cards))
+        except ValidationError as exc:
+            return _receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
+        except capital_recommendations.ProposalError as exc:
+            return _receipt({'error': str(exc)}, error=True)
 
     def _submit(self, proposal):
         if self.finished or not self.attempt:
@@ -109,6 +163,8 @@ class CapitalSession:
                     return self._next()
                 if params.name == 'record_call':
                     return self._record(params.arguments)
+                if params.name == 'evaluate_legs':
+                    return self._evaluate_legs(params.arguments)
                 if params.name == 'submit_proposal':
                     return self._submit(params.arguments)
                 raise MCPError(types.INVALID_PARAMS, '未知资金决定工具')

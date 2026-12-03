@@ -21,7 +21,7 @@
     "review_rounds": 3,
     "review_format_corrections": 1,
     "full_rewrites_per_invalid_patch": 1,
-    "capital_decision_attempts": 2,
+    "capital_decision_attempts": 4,
     "capital_research_requests": 2
   },
   "rationale": {
@@ -38,7 +38,7 @@
     "review_rounds": "The author could submit an initial draft and two repairs for independent review.",
     "review_format_corrections": "Each independent review allowed one correction of a malformed decision.",
     "full_rewrites_per_invalid_patch": "An invalid repair patch allowed one full replacement draft.",
-    "capital_decision_attempts": "Allow one correction for field errors or infeasible legs before freezing the final validated proposal with its ruling.",
+    "capital_decision_attempts": "Allow evaluate_legs turns and corrections for field errors or infeasible legs within four model calls before freezing the final validated proposal with its ruling.",
     "capital_research_requests": "Prioritize the two public evidence gaps most likely to change a subsequent capital decision."
   }
 }

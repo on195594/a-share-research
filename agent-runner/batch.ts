@@ -31,8 +31,10 @@ export async function runComparisons(client: McpClient, pi: Pi, models: Models, 
     const task = reply.structuredContent;
     if (reply.isError || !valid.next.check(task)) throw new RunnerError(1, "Invalid comparison task");
     if (task.status === "done") return;
-    const declared = catalog.find(tool => tool.name === task.tool);
-    if (!declared) throw new RunnerError(1, `Missing ${task.tool}`);
+    const submitDeclared = catalog.find(tool => tool.name === task.tool);
+    if (!submitDeclared) throw new RunnerError(1, `Missing ${task.tool}`);
+    const evaluateDeclared = catalog.find(tool => tool.name === "evaluate_legs");
+    if (!evaluateDeclared) throw new RunnerError(1, "Missing evaluate_legs");
     if (task.max_attempts > limits.capital_decision_attempts) {
       throw new RunnerError(4, "Comparison attempt limit reached");
     }
@@ -43,7 +45,7 @@ export async function runComparisons(client: McpClient, pi: Pi, models: Models, 
     const deadline = performance.now() + task.remaining_ms;
     // Each attempt is exactly one provider request, so the worker's attempt limit counts requests.
     let callsLeft = task.max_attempts;
-    let sealed = false, tried = false;
+    let sealed = false;
     let fatal: RunnerError | undefined;
 
     function fail(error: unknown) {
@@ -53,35 +55,38 @@ export async function runComparisons(client: McpClient, pi: Pi, models: Models, 
       agent.abort();
     }
 
-    const submit: AgentTool = {
-      name: declared.name, label: declared.name, description: declared.description ?? "",
-      parameters: declared.inputSchema, constrainedSampling: { type: "json_schema", strict: "prefer" },
-      async execute(_id, args, signal) {
-        try {
-          const result = await client.callTool(declared.name, args as Record<string, unknown>, { signal });
-          const content = pi.mcp.toLlmContent(result);
-          // A rejected submission names its problems; the model may correct them in the next attempt.
-          if (result.isError) return { content, details: null, isError: true };
-          sealed = true;
-          return { content, details: null, terminate: true };
-        } catch (error) {
-          fail(error);
-          return { content: [], details: null, terminate: true };
-        }
-      },
-    };
+    function makeTool(declared: (typeof catalog)[number], isSubmit: boolean): AgentTool {
+      return {
+        name: declared.name, label: declared.name, description: declared.description ?? "",
+        parameters: declared.inputSchema, constrainedSampling: { type: "json_schema", strict: "prefer" },
+        async execute(_id, args, signal) {
+          try {
+            const result = await client.callTool(declared.name, args as Record<string, unknown>, { signal });
+            const content = pi.mcp.toLlmContent(result);
+            // A rejected submission or invalid evaluation names its problems; the model may correct them in later calls.
+            if (result.isError) return { content, details: null, isError: true };
+            if (!isSubmit) return { content, details: null };
+            sealed = true;
+            return { content, details: null, terminate: true };
+          } catch (error) {
+            fail(error);
+            return { content: [], details: null, terminate: true };
+          }
+        },
+      };
+    }
+
+    const tools = [makeTool(evaluateDeclared, false), makeTool(submitDeclared, true)];
 
     const agent = new pi.core.Agent({
       initialState: { model: role.model, thinkingLevel: role.config.reasoning },
       toolExecution: "sequential",
       async beforeToolCall() {
-        if (sealed || tried) return { block: true, reason: "本轮已提交，后续调用已关闭。", terminate: sealed };
-        tried = true;
+        if (sealed) return { block: true, reason: "本轮已提交，后续调用已关闭。", terminate: true };
         return undefined;
       },
       finishTurn({ toolResults, message }) {
         if (sealed || message.stopReason === "error" || message.stopReason === "aborted") return { action: "end" };
-        tried = false;
         if (callsLeft <= 0 || performance.now() >= deadline) return { action: "end" };
         // The loop polls steering right after this hook and appends the message to the next turn.
         if (!toolResults.length) agent.steer({ role: "user", content: `请用 ${task.tool} 提交本轮结果。`, timestamp: Date.now() });
@@ -104,9 +109,9 @@ export async function runComparisons(client: McpClient, pi: Pi, models: Models, 
         }, fail, { available: () => 0, consume: () => {} });
       },
     });
-    // A fresh transcript per task: the worker's instructions and the one submit tool lead as a cacheable prefix.
-    const declaredTools = [submit].map(pi.ai.toToolDeclaration);
-    agent.state.tools = [submit];
+    // A fresh transcript per task: the worker's instructions and declared tools lead as a cacheable prefix.
+    const declaredTools = tools.map(pi.ai.toToolDeclaration);
+    agent.state.tools = tools;
     const system = pi.ai.createInitialSystemMessage(task.system_prompt, declaredTools);
     agent.state.messages = system ? [system] : [];
     agent.sessionId = sessionId(task.system_prompt, declaredTools);
