@@ -480,7 +480,7 @@ details.attention-group { margin-top: 14px; }
 
 .account-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .account-form input[type="file"] { width: 100%; }
-.field-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 12px; }
+.field-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 12px; align-items: end; }
 .field-pair[hidden] { display: none; }
 .account-form fieldset:disabled, .account-form button:disabled { color: var(--muted); }
 .account-form :disabled .btn, .account-form .btn:disabled {
@@ -1157,7 +1157,9 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
 .stance { margin: 14px 0 16px; }
 .stance-snapshot { margin: 10px 0 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .stance-snapshot dd { white-space: normal; overflow-wrap: anywhere; }
-.stance-snapshot div { padding: 10px 8px; }
+.stance-snapshot div { padding: 10px 8px; display: flex; flex-direction: column; justify-content: space-between; }
+.stance-snapshot dd.num { white-space: nowrap; }
+@media (max-width: 420px) { .stance-snapshot dd { font-size: var(--text-sm); } }
 .stance-snapshot dd:not(.num) small { display: block; margin-left: 0; font-size: var(--text-compact); }
 .stance-trigger { margin: 6px 0; color: var(--ink); }
 .item-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 16px; margin-top: 6px; }

@@ -109,7 +109,7 @@
   </p>
   {% if r %}
   <p class="holding-stance">{% if r.stance %}<strong>{{ r.stance.action }}</strong>{% else %}立场未记录{% endif %}
-    {%- if r.current.last_close is not none %} · 收盘 <span class="num">{{ '%.2f'|format(r.current.last_close) }}</span>{% endif %}
+    {%- if r.current.last_close is not none %} · {% if r.current.last_close_date %}{{ r.current.last_close_date[5:10] }} {% endif %}收盘 <span class="num">{{ '%.2f'|format(r.current.last_close) }}</span>{% endif %}
     {%- if r.stance and r.stance.hurdle is not none %} · 门槛 <span class="num">{{ r.stance.hurdle }}</span>{% endif %}
     {%- if r.current.current_zone %} · {{ r.current.current_zone }}{% endif %}
     {%- if r.status != '有效' %} · <strong class="flag">研究{{ r.status }}</strong>{% endif %}</p>

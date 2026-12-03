@@ -9,7 +9,9 @@
     {% for role, label in role_labels %}{% set current = roles[role] %}
     <div><dt>{{ label }}</dt>
       <dd><bdi>{{ current.model }}</bdi> <span class="muted">· {{ current.reasoning }} · {{ current.provider }}</span>
-        {% if current != defaults[role] %}<span class="small muted">（默认 <bdi>{{ defaults[role].model }}</bdi>）</span>{% endif %}</dd></div>
+        {% set d = defaults[role] %}{% set diffs = [] %}
+        {% for key, name in [('model', ''), ('reasoning', '推理 '), ('max_tokens', '输出上限 '), ('provider', '提供方 ')] if current[key] != d[key] %}{% set _ = diffs.append(name ~ d[key]) %}{% endfor %}
+        {% if diffs %}<span class="small muted">（默认 <bdi>{{ diffs | join('，') }}</bdi>）</span>{% endif %}</dd></div>
     {% endfor %}
   </dl>
   <p class="small muted">{% if override %}已改用自定义模型{% else %}使用内置默认模型{% endif %}，下一个任务起生效。</p>
