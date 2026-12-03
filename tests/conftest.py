@@ -14,19 +14,6 @@ def bind_account():
     return bind
 
 
-def pytest_configure(config):
-    config.addinivalue_line("markers", "wide_scan_scope: scan beyond subscriptions (holdings, tracking L5 and card companies)")
-
-
-@pytest.fixture(autouse=True)
-def narrow_scan_scope(request, monkeypatch):
-    # Captured reports give several fixture companies a card; scan replays written against
-    # subscriptions keep that scope unless a test opts into the wide production scope.
-    if request.node.get_closest_marker("wide_scan_scope") is None:
-        from a_share_research import scans
-        monkeypatch.setattr(scans, "scan_scope", lambda conn, **_: scans.subscriptions(conn))
-
-
 @pytest.fixture(autouse=True)
 def isolate_tushare_cache(monkeypatch, tmp_path):
     # Offline market replays may change between calls; never read/write the owner's cache.
@@ -219,14 +206,20 @@ def policy_book(tmp_path):
 
 
 @pytest.fixture
-def conn(tmp_path):
+def scan_db(tmp_path):
     from a_share_research import db
-    from support.continuation import load
 
     connection = db.migrate_database(tmp_path / 'scans.db')
-    load(connection)
     yield connection
     connection.close()
+
+
+@pytest.fixture
+def conn(scan_db):
+    from support.continuation import load
+
+    load(scan_db)
+    return scan_db
 
 
 @pytest.fixture

@@ -28,11 +28,12 @@ from support.scans import (
     citing,
     complete_cards_at,
     priced,
+    replay_disclosure,
     run_scan,
 )
 
 
-def test_consensus_prefetch_runs_without_subscriptions(conn, monkeypatch):
+def test_consensus_prefetch_runs_without_subscriptions(scan_db, monkeypatch):
     from support.market_replay import DailyReports
 
     from a_share_research import market
@@ -46,26 +47,27 @@ def test_consensus_prefetch_runs_without_subscriptions(conn, monkeypatch):
         def report_rc_window(self, as_of):
             return scans.MarketSources().report_rc_window(as_of)
 
-    result = run_scan(conn, Prefetch(), at='2026-08-27T18:00:00+08:00')
+    result = run_scan(scan_db, Prefetch(), at='2026-08-27T18:00:00+08:00')
     prefetch = result['summary']['consensus_prefetch']
     assert prefetch['covered'] == 1 and len(prefetch['missing']) == prefetch['trading_days'] - 1
     assert '预算' in prefetch['reason']
     assert result['status'] == 'done' and result['summary']['failures'] == []
-    assert scans.ScanHistory(conn, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get('603606') is None
+    assert result['summary']['scope'] == []
+    assert scans.ScanHistory(scan_db, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get('603606') is None
 
 
-def test_consensus_prefetch_error_is_not_an_announcement_failure(conn):
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
+def test_consensus_prefetch_error_is_not_an_announcement_failure(scan_db):
+    scans.replace_subscriptions(scan_db, ['603606'], catalog=CATALOG)
 
     class FailedPrefetch(CapturedSources):
         def report_rc_window(self, as_of):
             raise RuntimeError('卖方预测频次超限')
 
-    result = run_scan(conn, FailedPrefetch())
+    result = run_scan(scan_db, FailedPrefetch())
     assert result['status'] == 'done' and result['summary']['failures'] == []
     assert result['summary']['announcements_succeeded'] == ['603606']
     assert '频次超限' in result['summary']['consensus_prefetch']['reason']
-    assert scans.ScanHistory(conn, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get('603606') is None
+    assert scans.ScanHistory(scan_db, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get('603606') is None
 
 
 def test_classify_captured_titles_and_adversarial_mutations():
@@ -109,7 +111,9 @@ def test_disclosure_title_style_mutations(title, expected):
     ('2026-10-30T00:00:00+08:00', False, 'queued_review', '待复核', 1),
     ('2026-10-29T23:59:59+08:00', False, 'queued_review', '待复核', 1),
 ])
-def test_disclosure_is_covered_only_when_newer_card_cites_it(conn, completed_at, cites, action, status, count):
+def test_disclosure_is_covered_only_when_newer_card_cites_it(scan_db, completed_at, cites, action, status, count):
+    conn = scan_db
+    load(conn, code='603606.SH')
     complete_cards_at(conn, at=completed_at)
     scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
     source = CapturedSources([i for i in ANNOUNCEMENTS
@@ -174,7 +178,8 @@ def test_v7_empty_and_v6_migration_preserves_all_old_records(tmp_path):
         connection.close()
 
 
-def test_subscriptions_replace_atomic_validation_and_l5(conn):
+def test_subscriptions_replace_atomic_validation_and_l5(scan_db):
+    conn = scan_db
     scans.replace_subscriptions(conn, ['603606', '600519'], catalog=CATALOG)
     conn.execute("UPDATE subscriptions SET last_close=36.03,last_close_date='2026-10-26' WHERE code='603606'")
     before = [dict(r) for r in conn.execute('SELECT * FROM subscriptions')]
@@ -219,7 +224,9 @@ def test_closing_prices_merge_last_scan_id_with_dated_subscription(conn):
     assert scans._closing_prices(conn, {'600900': middle}) == {'600900': corrected}
 
 
-def test_duplicate_scan_is_idempotent_and_request_freezes_public_events(conn):
+def test_duplicate_scan_is_idempotent_and_request_freezes_public_events(scan_db):
+    conn = scan_db
+    load(conn, code='603606.SH')
     complete_cards_at(conn)
     priced(conn)
     scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
@@ -260,7 +267,8 @@ def test_duplicate_scan_is_idempotent_and_request_freezes_public_events(conn):
                      'SELECT scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action FROM scan_events LIMIT 1')
 
 
-def test_correction_identity_and_no_card_are_retained(conn):
+def test_correction_identity_and_no_card_are_retained(scan_db):
+    conn = scan_db
     scans.replace_subscriptions(conn, ['000963'], catalog=CATALOG)
     source = CapturedSources()
     first = run_scan(conn, source)
@@ -277,7 +285,9 @@ def test_correction_identity_and_no_card_are_retained(conn):
     assert len(scans.events(conn)) == 3
 
 
-def test_failures_never_become_no_events_and_other_codes_continue(conn):
+def test_failures_never_become_no_events_and_other_codes_continue(scan_db):
+    conn = scan_db
+    load(conn, code='603606.SH')
     scans.replace_subscriptions(conn, ['603606', '600519'], catalog=CATALOG)
     source = CapturedSources()
     # A malformed captured timestamp must fail at the data boundary.
@@ -597,7 +607,6 @@ def test_mcp_auth_single_active_and_weekly_tool(tmp_path, mcp_app):
     conn.close()
 
 
-@pytest.mark.wide_scan_scope
 def test_owner_and_assistant_weekly_read_holdings_and_blind_scope_excludes_them(web, bound_book, tmp_path,  # noqa: F811
                                                                                 monkeypatch, mcp_app):
     from support.mcp import tool_data
@@ -614,7 +623,9 @@ def test_owner_and_assistant_weekly_read_holdings_and_blind_scope_excludes_them(
         assert {item['code'] for item in view['scan_scope'] if 'holding' in item['origins']} == {'600001'}
 
 
-def test_judgment_change_is_notified_once_and_weekly_counts_current_agenda(conn):
+def test_judgment_change_is_notified_once_and_weekly_counts_current_agenda(scan_db):
+    conn = scan_db
+    load(conn, code='603606.SH')
     complete_cards_at(conn)
     scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
     first = run_scan(conn)
@@ -824,8 +835,9 @@ def test_scan_express_revenue_uses_each_observations_period(conn, disclosure_rep
             assert result[period]['outcome'] == 'undetermined'
 
 
-def test_disclosure_failure_does_not_change_announcement_window(conn, disclosure_replay):
-    code, _, source = disclosure_replay
+def test_disclosure_failure_does_not_change_announcement_window(scan_db):
+    conn = scan_db
+    code, _, source = replay_disclosure(conn)
     # Use 603606's captured close only as an explicit identity variant so this test
     # isolates disclosure failure from the existing valuation-failure window rule.
     class Failure(CapturedSources):
@@ -914,7 +926,6 @@ def test_disclosures_network_boundary_and_periodic_versions(monkeypatch):
     assert changed['values'] == original['values']
 
 
-@pytest.mark.wide_scan_scope
 def test_wide_scope_adds_tracking_l5_and_card_companies_but_cards_api_keeps_policy_origins(conn):
     scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
     # Batch rows are minimal variants; codes are captured fixture companies.
@@ -935,7 +946,6 @@ def test_wide_scope_adds_tracking_l5_and_card_companies_but_cards_api_keeps_poli
     assert {s['origin'] for s in scans.weekly(conn)['scan_scope']} == {'external', 'batch', 'card'}
 
 
-@pytest.mark.wide_scan_scope
 def test_mechanical_q20_s10_batch_supersedes_l5_and_tracking_batches_share_scan_scope(conn):
     # Minimal batch rows: an older tracking historical L5/SL3 batch and a newer mechanical Q20/S10 batch.
     conn.execute("INSERT INTO batches(status,created_at,rule,l5,sl3,frozen_at) VALUES ('tracking',?,'{}',?,?,?)",
@@ -957,7 +967,6 @@ def test_mechanical_q20_s10_batch_supersedes_l5_and_tracking_batches_share_scan_
     assert {s['code']: s['origin'] for s in scans.subscriptions(conn)} == {'000963': 'batch'}
 
 
-@pytest.mark.wide_scan_scope
 def test_bound_holding_and_public_scan_sources_merge_without_changing_subscriptions(bound_book):  # noqa: F811
     path, conn, principal, _, _ = bound_book
     ctx = Context(conn, path, principal)
@@ -976,7 +985,6 @@ def test_bound_holding_and_public_scan_sources_merge_without_changing_subscripti
     assert scans.subscriptions(conn)[0]['origins'] == ['external', 'batch']
 
 
-@pytest.mark.wide_scan_scope
 def test_unverifiable_holding_scope_keeps_scanning_public_subscriptions(bound_book):  # noqa: F811
     _, conn, _, directory, sha = bound_book
     # Remove one required evidence file from the temporary ledger fixture.
@@ -997,13 +1005,12 @@ def test_unverifiable_holding_scope_keeps_scanning_public_subscriptions(bound_bo
     assert any(item['stage'] == 'holding_scope' for item in result['summary']['failures'])
 
 
-@pytest.mark.wide_scan_scope
 @pytest.mark.parametrize('scanned_before', [False, True])
-def test_code_entering_scan_history_reviews_old_filing_without_pending_notice(conn, monkeypatch, scanned_before):
+def test_code_entering_scan_history_reviews_old_filing_without_pending_notice(scan_db, scanned_before):
+    conn = scan_db
     scans.replace_subscriptions(conn, ['603606' if scanned_before else '600519'], catalog=CATALOG)
-    with monkeypatch.context() as narrow:
-        narrow.setattr(scans, 'scan_scope', scans.subscriptions)
-        run_scan(conn, CapturedSources([]))
+    run_scan(conn, CapturedSources([]))
+    load(conn, code='603606.SH')
     source = CapturedSources([i for i in ANNOUNCEMENTS if i['code'] == '603606' and i.get('period') == '2026-09-30'])
     result = run_scan(conn, source, '2026-10-31T18:00:00+08:00')
     origin = {s['code']: s['origin'] for s in result['summary']['scope']}['603606']
@@ -1036,7 +1043,6 @@ def test_no_card_disclosure_closes_only_after_a_formal_report_cites_it(conn):
     assert after['path'] == f"/reports/{after['review']['report_id']}"
 
 
-@pytest.mark.wide_scan_scope
 def test_compact_weekly_skips_card_company_scope(conn):
     statements = []
     conn.set_trace_callback(statements.append)

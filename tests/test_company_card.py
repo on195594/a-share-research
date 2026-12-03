@@ -194,9 +194,9 @@ def test_manual_passed_card_supersedes_old_failed_scan_review(tmp_path, failed_a
 
 
 @pytest.mark.parametrize('valuation_fails', [False, True])
-def test_announcement_failure_pauses_card_until_same_code_recovers(tmp_path, valuation_fails):
-    conn = db.migrate_database(tmp_path / 'scan-failure.db')
-    load(conn)
+def test_announcement_failure_pauses_card_until_same_code_recovers(scan_db, valuation_fails, monkeypatch):
+    conn = scan_db
+    load(conn, code='603606.SH')
     complete_cards_at(conn, at=AT)
     priced(conn)
     scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
@@ -216,7 +216,11 @@ def test_announcement_failure_pauses_card_until_same_code_recovers(tmp_path, val
     assert first['summary']['cards']['603606'] == card
     assert any(n['reason'] == 'pending_review' for n in first['notify'])
     scans.replace_subscriptions(conn, ['600519'], catalog=CATALOG)
-    assert run_scan(conn)['status'] == 'done'
+    # Replay a historical scan that covered only the other subscription, not today's card scope.
+    with monkeypatch.context() as historical:
+        historical.setattr(scans, 'scan_scope', scans.subscriptions)
+        other = run_scan(conn)
+    assert other['status'] == 'done' and other['summary']['announcements_succeeded'] == ['600519']
     assert service.company_card(conn, '603606')['pending_events'] == [failure]
     # A later interrupted scan with only a scope is not evidence of successful collection.
     partial = scans.submit(conn)
@@ -237,7 +241,6 @@ def test_announcement_failure_pauses_card_until_same_code_recovers(tmp_path, val
     assert card['status'] == '有效' and card['pending_events'] == []
     assert 'note' not in card['current']
     assert recovered['summary']['cards']['603606'] == card
-    conn.close()
 
 
 def test_card_mcp_authentication_read_only_and_404(reading_server, mcp_tools):

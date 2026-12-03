@@ -108,7 +108,6 @@ def test_weekly_includes_opportunity_cost(conn):  # noqa: F811
     assert '测算透支区' not in output.split('换仓机会成本复核')[1]
 
 
-@pytest.mark.wide_scan_scope
 def test_weekly_counts_scan_only_companies_without_listing_them(conn):  # noqa: F811
     from a_share_research import scans
     scans.replace_subscriptions(conn, ['603606'], catalog={'603606': {}})

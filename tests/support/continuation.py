@@ -7,9 +7,11 @@ RECORDS = json.loads((ROOT / "tests/data/continuation-records.json").read_text()
 BODY = {r["report"]["id"]: r["report"]["body"] for r in RECORDS}
 
 
-def load(conn) -> None:
+def load(conn, *, code: str | None = None) -> None:
     for record in RECORDS:
         run, rep = record["run"], record["report"]
+        if code is not None and rep["code"] != code:
+            continue
         conn.execute("INSERT INTO runs(id,request_id,kind,code,status,created_at,identity,request) VALUES (?,?,?,?,?,?,?,?)",
                      (run["id"], run["request_id"], run["kind"], rep["code"], run["status"], rep["created_at"],
                       json.dumps(run["identity"]) if run["identity"] else None, json.dumps(run["request"], ensure_ascii=False)))

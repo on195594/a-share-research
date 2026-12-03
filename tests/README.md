@@ -6,6 +6,8 @@
 
 `conftest.py` 隔离数据与缓存，提供本地 Web、HTTP 服务及 pi 环境 fixture；需要新库的用例先显式迁移再打开。政策 v0 用例都隔离本进程与子进程的数据库路径，只有需要已迁移政策库的用例请求 `isolated_cache_database`。HTTP 用例在同一 Web 应用上覆盖网页和 `/mcp`（Compose 验收同时核对 8620/8621 映射与 `/ready`）。依赖真实 pi 的用例在缺少环境时跳过；付费模型用例另需 `PI_LIVE_TEST=1`。
 
+披露扫描回放默认走生产的 `scans.scan_scope`。需要限定公司时，从已迁移的空库 `scan_db` 开始，只加载该场景所需的订阅、报告、持仓或批次；不要全局替换扫描范围。
+
 ## 验证范围
 
 在仓库根目录按受影响入口靶向运行（例如 `nice -n 15 uv run pytest -x -q tests/test_account_ledger.py`）：

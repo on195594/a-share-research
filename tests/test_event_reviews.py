@@ -12,6 +12,7 @@ import pytest
 from a_share_research import db, prompts, research, scans, service, sources
 from a_share_research.material import Material
 from support.valuation import BODY, RECORD
+from support.continuation import load
 from support.scans import AT, CATALOG, CapturedSources, captured_events, citing, complete_cards_at, run_scan
 
 DATA = Path(__file__).parent / 'data'
@@ -143,7 +144,9 @@ def test_old_payloads_keep_their_idempotency_key(conn):  # noqa: F811
         'question': '', 'feedback': None, 'parent_report_id': None}
 
 
-def test_weekly_keeps_open_events_failures_and_coverage_gap_after_recovery(conn):  # noqa: F811
+def test_weekly_keeps_open_events_failures_and_coverage_gap_after_recovery(scan_db):
+    conn = scan_db
+    load(conn, code='603606.SH')
     complete_cards_at(conn)
     scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
     first = run_scan(conn, at=AT)

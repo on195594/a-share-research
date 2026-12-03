@@ -21,7 +21,6 @@ def html(response, status=200):
     return unescape(response.body.decode())
 
 
-@pytest.mark.wide_scan_scope
 def test_owner_subscription_and_scan_routes_return_json_to_browser(web, owner_request, bound_book):
     subscriptions = scans.replace_subscriptions(web.conn, ['603606'], catalog=CATALOG)
     scan_id = scans.submit(web.conn)
