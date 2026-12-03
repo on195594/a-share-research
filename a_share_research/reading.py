@@ -639,7 +639,7 @@ def card(report, body: dict, last_passed=None, *, checks: list[dict] | None = No
     """
     report = dict(report)  # sqlite3.Row has no .get
     passed = bool(report['passed'])
-    verdict = report['verdict'] if passed and report['verdict'] in charts.VERDICTS else None
+    verdict = report['verdict'] if passed and report['verdict'] in report_body.VERDICTS else None
     summary = without_verdict(body.get('summary') or '', verdict) if passed else ''
 
     def texts(key):

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-from a_share_research import forecasts, valuation
+from a_share_research import forecasts, report, valuation
 
 if TYPE_CHECKING:
     from a_share_research.material import Material
@@ -15,7 +15,8 @@ if TYPE_CHECKING:
 _PROMPTS = Path(__file__).with_name("prompts")
 _ENV = Environment(loader=FileSystemLoader(_PROMPTS), undefined=StrictUndefined,
                    autoescape=False, keep_trailing_newline=True)
-_ENV.globals.update(hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}", max_exit_pe=valuation.MAX_EXIT_PE)
+_ENV.globals.update(hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}", max_exit_pe=valuation.MAX_EXIT_PE,
+                    verdicts=report.VERDICTS)
 
 
 def render_prompt(template: str, **facts) -> str:

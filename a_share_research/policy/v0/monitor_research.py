@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from a_share_research import valuation
 from a_share_research.core import boards
+from a_share_research.report import VERDICTS
 from a_share_research.core.trading_costs import COMMISSION_RATE, STAMP_TAX_RATE
 from a_share_research.policy.v0 import monitor_contract, research_client
 
@@ -81,7 +82,7 @@ def _stance(card: dict | None, valuation: dict) -> dict:
 def at_wait_price(row: dict, snapshot_date: date) -> bool:
     return (
         row["card_status"] == "有效"
-        and row["verdict"] == "值得继续研究"
+        and row["verdict"] == VERDICTS[0]
         and row["stance_action"] == "等价格"
         and row["stance_price"] is not None
         and row["close"] is not None
@@ -96,7 +97,7 @@ def _opportunity(row: dict, snapshot_date: date) -> str | None:
     """Why a researched candidate is worth acting on now, or None. Research owns every number."""
     if (
         row["card_status"] != "有效"
-        or row["verdict"] != "值得继续研究"
+        or row["verdict"] != VERDICTS[0]
         or row["stance_action"] == "回避"
     ):
         return None
@@ -265,7 +266,7 @@ def summarize(
         for candidate in advisable:
             if (
                 candidate["card_status"] != "有效"
-                or candidate["verdict"] != "值得继续研究"
+                or candidate["verdict"] != VERDICTS[0]
                 or candidate["neutral_return"] is None
             ):
                 continue

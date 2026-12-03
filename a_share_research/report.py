@@ -9,6 +9,7 @@ from typing import Literal, NotRequired, Required, TypedDict
 from pydantic import ConfigDict, TypeAdapter
 
 SCHEMA_VERSION = 2
+VERDICTS = ("值得继续研究", "需要谨慎", "暂不值得")  # best first; a report takes exactly one
 
 
 class Document(TypedDict, total=False):

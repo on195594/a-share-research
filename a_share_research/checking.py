@@ -6,8 +6,8 @@ from decimal import Decimal
 from a_share_research import agenda, evidence, forecasts, stance as stances, stock_codes, valuation
 from a_share_research.evidence import numbers as _numbers, supported as _supported
 from a_share_research.material import Material
+from a_share_research.report import VERDICTS
 
-VERDICTS = ("值得继续研究", "需要谨慎", "暂不值得")
 SECTIONS = {"risks": "主要风险与反证", "business": "业务", "financial": "财务"}
 REF_IN_TEXT = re.compile(r"(?<![A-Za-z])(?:[TM]\.[a-z_]+|C\.\d+|P\d{6}\.[TM]\.[a-z_]+|X\.(?:forecast|express)\.\d{6})")
 

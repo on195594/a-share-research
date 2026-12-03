@@ -11,7 +11,7 @@ import math
 from datetime import date
 from decimal import Decimal, DecimalException
 
-from a_share_research import batches
+from a_share_research import batches, report
 
 # Column charts: label band above the plot, plot, then period labels.
 TOP, PLOT, BOTTOM = 22, 92, 26
@@ -20,7 +20,7 @@ HEIGHT = TOP + PLOT + BOTTOM
 GUTTER = 11.0
 QUARTER = {"03-31": 1, "06-30": 2, "09-30": 3, "12-31": 4}
 CUMULATIVE = {"03-31": "一季度", "06-30": "上半年", "09-30": "前三季度", "12-31": "全年"}
-VERDICTS = ("暂不值得", "需要谨慎", "值得继续研究")
+VERDICTS = tuple(reversed(report.VERDICTS))  # chart rows, worst first
 
 
 def _plot_value(value: float) -> float | None:

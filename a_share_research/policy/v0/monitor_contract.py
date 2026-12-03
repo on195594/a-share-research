@@ -10,6 +10,7 @@ import re
 from typing import Any
 
 from a_share_research.core import boards
+from a_share_research.report import VERDICTS
 
 
 class MonitorContractError(ValueError):
@@ -405,7 +406,7 @@ def _validate_research_fields(value: dict, holding_codes: set[str], untradable: 
             if any(field not in row for field in fields) or evidence != expected:
                 raise MonitorContractError("research_opportunity evidence is inconsistent")
             # Date-free part of the runtime trigger; the freshness/validity dates are runtime-only.
-            if (row["card_status"] != "有效" or row["verdict"] != "值得继续研究" or row["stance_action"] == "回避"
+            if (row["card_status"] != "有效" or row["verdict"] != VERDICTS[0] or row["stance_action"] == "回避"
                     or not (row["v2_zone"] == "测算支持区" and row["expected_return"] is not None
                             or row["stance_action"] in {"现在分批", "等证据"}
                             or row["stance_action"] == "等价格" and row["stance_price"] is not None
