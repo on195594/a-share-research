@@ -283,9 +283,10 @@ def _opening(code, close, industry, total_assets, parameters):
                 position_risk_pct=round(float(risk * 100 / denominator), 2))
 
 
-def _summary(card):
+def _summary(conn, card):
     if card is None:
         return None
+    gaps, = conn.execute("SELECT body -> '$.gaps' FROM reports WHERE id=?", (card['report_id'],)).fetchone()
     row = monitor_research._row(card['code'], card)
     # Holding and buying share one yardstick: returns rolled to the frozen close, not the cost basis.
     # A card under review suspends its range reading, so it carries the reason instead of returns.
@@ -296,6 +297,8 @@ def _summary(card):
         'horizon_years': None if paused or horizon is None else round(horizon, 2),
     } | ({'note': row['note']} if paused else {}) | {
         'summary': card['summary'], 'first_risk': next(iter(card['risks']), None),
+        # The blind researcher's own open evidence, offered as public follow-up questions.
+        'gaps': json.loads(gaps) if gaps is not None else [],
         'hurdle_price': card['valuation_calc']['v2']['support_below']
         if card['valuation_calc'] is not None and 'v2' in card['valuation_calc'] else None}
 
@@ -454,14 +457,14 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
         # Only frozen closes: an older scan or subscription close would present stale returns as current.
         history.closes = {code: dict(last_close=float(close), last_close_date=close_day) for code, close in closes.items()}
         held_cards = {c: scans.card_or_none(conn, c, history=history) for c in sorted(snapshot.holdings)}
-        held = {c: _summary(card) for c, card in held_cards.items()}
+        held = {c: _summary(conn, card) for c, card in held_cards.items()}
         holding_report_ids = [card['report_id'] for card in held_cards.values() if card is not None]
         candidates, report_ids = [], []
         for code in codes:
             if code in held or not boards.advisable(code, parameters.get('untradable_boards')):
                 continue
             card = scans.card_or_none(conn, code, history=history)
-            candidate = dict(code=code, name=card['name'] if card else mechanical[code]['name'], card=_summary(card))
+            candidate = dict(code=code, name=card['name'] if card else mechanical[code]['name'], card=_summary(conn, card))
             if code in mechanical:
                 candidate['screen'] = mechanical[code]['screen']
             if code in snapshot.candidate_closes:
@@ -504,7 +507,8 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
         material = dict(close_day=close_day, snapshot=public,
                         policy_constraints=policy_constraints,
                         position_references=position_references,
-                        active_research=capital_recommendations.active_research(conn), holding_names=snapshot.holding_names,
+                        active_research=capital_recommendations.active_research(conn),
+                        research_questions=list(capital_recommendations.RESEARCH_QUESTIONS), holding_names=snapshot.holding_names,
                         holding_cards=held, monitor=_monitor(conn, snapshot.evidence_refs['monitor_evaluation_ids']),
                         candidates=candidates,
                         comparisons=_material_comparisons(snapshot, parameters, held, candidates))

@@ -73,11 +73,15 @@ class Change(_Fields):
         return value
 
 
+RESEARCH_QUESTIONS = ('订单与收入增长能否持续？', '利润是否转化为现金流？', '估值依赖哪些关键假设？',
+                      '资产负债表有哪些风险？', '近期披露是否改变原有论点？')
+
+
 class ResearchAsk(_Fields):
     code: Code
-    # Only host-owned public text may cross from an account-aware author into blind research.
-    question: Literal['订单与收入增长能否持续？', '利润是否转化为现金流？', '估值依赖哪些关键假设？',
-                      '资产负债表有哪些风险？', '近期披露是否改变原有论点？']
+    # Only public text may cross from an account-aware author into blind research: a fixed host question
+    # or a gap copied verbatim from the company's blind card, checked in validate_proposal.
+    question: Text
 
 
 class Proposal(_Fields):
@@ -99,11 +103,13 @@ class ProposalError(ValueError):
 
 
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
-                      active_codes: Collection[str], frameworks: Mapping[str, str | None] | None = None) -> Proposal:
+                      active_codes: Collection[str], frameworks: Mapping[str, str | None] | None = None,
+                      gaps: Mapping[str, Collection[str]] | None = None) -> Proposal:
     """Check a proposal and resolve each holding's 'sell' by its net sold shares.
 
     frameworks maps a candidate to the framework its material opening used; a new position must use it,
-    and a candidate whose industry left it None cannot be opened.
+    and a candidate whose industry left it None cannot be opened. gaps maps a company to the gaps of
+    its blind card in the material.
     """
     parsed = Proposal.model_validate(proposal)
     held = snapshot.holdings.keys()
@@ -117,6 +123,9 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
         if ask.code in requested:
             raise ProposalError(f'{path} 重复请求同一家公司')
         requested.add(ask.code)
+        if ask.question not in RESEARCH_QUESTIONS and ask.question not in (gaps or {}).get(ask.code, ()):
+            raise ProposalError(f'proposal.research[{i}].question 须为 research_questions 之一，'
+                                f'或逐字照抄 {ask.code} 卡片 gaps 中的一项')
     if parsed.holdings.keys() != held:
         raise ProposalError(f'proposal.holdings 缺少 {sorted(held - parsed.holdings.keys())}，'
                             f'多出 {sorted(parsed.holdings.keys() - held)}')
@@ -178,13 +187,14 @@ def latest(conn: sqlite3.Connection, account_scope: str) -> dict | None:
 
 
 def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
-         snapshot: Snapshot, proposal: dict, ruling: dict, candidate_codes: Collection[str]) -> dict:
+         snapshot: Snapshot, proposal: dict, ruling: dict, candidate_codes: Collection[str],
+         gaps: Mapping[str, Collection[str]] | None = None) -> dict:
     frozen = _SNAPSHOT.dump_python(snapshot, mode='json')
     content_hash = gate.digest(dict(snapshot=frozen, proposal=proposal, ruling=ruling))
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()
         if row is None:
-            parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn))
+            parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn), gaps=gaps)
             if resolved(proposal, parsed) != proposal:
                 raise ValueError('proposal.holdings 中的 sell 须先按卖出腿解析为 exit 或 reduce 再入账')
             row = conn.execute("""INSERT INTO capital_recommendations

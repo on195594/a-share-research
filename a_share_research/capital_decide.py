@@ -32,6 +32,7 @@ class CapitalSession:
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
         self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
+        self.gaps = {code: card['gaps'] for code, card in self.cards.items() if card is not None}
         self.active_profile = active_profile
         self.limit = self.active_profile.profile.limits.capital_decision_attempts
         self.deadline = time.monotonic() + self.active_profile.profile.limits.run_seconds
@@ -67,7 +68,8 @@ class CapitalSession:
             raise ValueError('资金提议须对应本任务尚未冻结的模型调用')
         try:
             parsed = capital_recommendations.validate_proposal(proposal, self.snapshot, self.candidate_names,
-                                                               self.material['active_research'], self.frameworks)
+                                                               self.material['active_research'], self.frameworks,
+                                                               self.gaps)
             return self._freeze(capital_recommendations.resolved(proposal, parsed), parsed)
         except ValidationError as exc:
             self.problem = validation_message(exc.errors(include_input=False))
@@ -87,7 +89,7 @@ class CapitalSession:
         with db.transaction(self.conn):
             record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
                                                   snapshot=self.snapshot, proposal=proposal, ruling=ruling,
-                                                  candidate_codes=self.candidate_names)
+                                                  candidate_codes=self.candidate_names, gaps=self.gaps)
             names = self.material['holding_names'] | self.candidate_names
             for ask in parsed.research:
                 service.submit(self.conn, ask.code, f"{record['id']}:{ask.code}", requester='capital-decision',

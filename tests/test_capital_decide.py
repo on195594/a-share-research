@@ -143,13 +143,45 @@ def test_research_error_is_returned_for_correction(account, monkeypatch, code, p
         ('600993', dict(group='Q20', rank=2))]
 
 
+# Real gaps of production blind report #216 (603606 东方电缆, 2026 Q3), placed on the real 601899 sample.
+CARD_GAPS = ['缺三季末主要客户的合同到期日、逾期账龄及期后实际到账，无法区分正常结算时差与信用质量恶化。',
+             '缺应付票据逐月到期额、可提取授信和客户回款排期，无法判断集中到期时的资金余量。']
+
+
+# Edited wording, and a verbatim gap asked of a company whose card does not hold it, are both rejected.
+@pytest.mark.parametrize('code,question', [('600991', CARD_GAPS[0][:-1]), ('600991', CARD_GAPS[1].replace('缺', '缺少', 1)),
+                                           ('600993', CARD_GAPS[1])])
+def test_research_question_copies_a_blind_card_gap(account, monkeypatch, code, question):
+    from pathlib import Path
+
+    ctx, _ = account
+    conn = ctx.connection
+    real = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
+        'reports'] if r['code'] == '601899.SH')
+    run = db.create_run(conn, '600991', status='done')
+    db.save_report(conn, run, '600991', '候选', real['period'], True, real['verdict'], real['body'] | dict(gaps=CARD_GAPS))
+    invoke(ctx, 'capital_decision_request', {})
+    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(code=code, question=question)]),
+                                     KEEP | dict(research=[dict(code='600991', question=CARD_GAPS[1])])])
+    assert capital_decide.tick(conn)
+    rejected, accepted = replies
+    assert 'research[0].question' in rejected.structured_content['error'] and not accepted.is_error
+    calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
+    material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
+    assert material['research_questions'] == list(capital_recommendations.RESEARCH_QUESTIONS)
+    assert next(c for c in material['candidates'] if c['code'] == '600991')['card']['gaps'] == CARD_GAPS
+    queued, = conn.execute("SELECT * FROM runs WHERE status='queued'")
+    assert service.run_input_mode(conn, queued['id']) == 'blind'
+    assert json.loads(queued['request'])['question'] == CARD_GAPS[1]
+
+
 @pytest.mark.parametrize('initial,corrected,problem,last_status', [
     (buy(700), buy(100), 'insufficient_cash', 'executable'),
     (buy(700), buy(600), 'insufficient_cash', 'rejected'),
     (buy(101), buy(100), 'rounded_to_lot', 'executable'),
     (dict(buy(100), changes=[dict(buy(100)['changes'][0], legs=[dict(side='buy', code='600991', shares=100, framework='C')])]),
      buy(100), 'framework 须为 A通用', 'executable'),
-    (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research.0.question', 'executable'),
+    (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research[0].question', 'executable'),
     (buy(100, valid_until='2026-11-27'), buy(100), 'valid_until', 'executable'),
     (buy('bad'), buy(100), 'changes.0.legs.0.shares', 'executable'),
 ])

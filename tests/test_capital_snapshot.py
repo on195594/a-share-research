@@ -263,12 +263,13 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     monkeypatch.setattr(capital_snapshot.domain, 'cst_now',
                         lambda: datetime.fromisoformat('2026-12-02T08:00:00+08:00'))
     body = dict(verdict='值得继续研究', summary='检验回款', stance_calc=dict(action='等价格', price=7, valid_until='2026-12-31'),
-                risks=[dict(text='应收款逾期'), dict(text='second risk')], business=[dict(text='long report body')])
+                risks=[dict(text='应收款逾期'), dict(text='second risk')], business=[dict(text='long report body')],
+                gaps=['缺客户回款排期'])
     for code in ('600991', '600995', '600997'):
         run = db.create_run(conn, code, status='done')
         db.save_report(conn, run, code, '候选' + code, '2026Q3', True, body['verdict'], body)
     run = db.create_run(conn, '600991', status='done', request=dict(holdings_context=True))
-    db.save_report(conn, run, '600991', '敏感报告', '2026Q3', True, body['verdict'], body | dict(summary='other account'))
+    db.save_report(conn, run, '600991', '敏感报告', '2026Q3', True, body['verdict'], body | dict(summary='other account', gaps=['账户持仓 100 股的回款排期']))
     conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3)
         VALUES ('researching',?,'20261201','{}',?,'["600991.SH"]',?,'["600996.SH"]')""",
         (AS_OF.isoformat(), '[{"code":"600991.SH","name":"持仓"}]', '[{"code":"600996.SH","name":"机械前列","industry":"有色金属"}]'))
@@ -288,7 +289,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['holding_cards']['600991'] == {
         'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'first_risk': '应收款逾期',
         'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31', 'hurdle_price': None,
-        'expected_return': None, 'conservative_return': None, 'horizon_years': None}
+        'expected_return': None, 'conservative_return': None, 'horizon_years': None, 'gaps': ['缺客户回款排期']}
     assert material['holding_cards']['600992'] is None
     openings = {c['code']: c.pop('opening') for c in material['candidates']}
     assert {c: (o['framework'], o['shares'], o.get('stop_loss_20')) for c, o in openings.items()} == {
