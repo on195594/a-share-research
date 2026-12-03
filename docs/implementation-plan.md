@@ -32,11 +32,11 @@
 
 `web`、`worker` 与 `worker-fast` 使用同一镜像与私有 `.env`；`PI_RUNTIME` 留空跟随宿主 `current-version`（当前 `1.7.0`，保留 `releases/1.7.0` 供回退）。宿主 Nginx 的 `/mcp` 指向 `a-share-research-web:8620`，`127.0.0.1:8621` 保留给本机客户端。
 
-生产数据库为 **v29**（11-29 由 `02530fe` 发布 `capital_simulations`；前驱 v27/v28 由 `9d3a3b7`、v26 由 `51b1c61` 发布）。判断契约 **17** 于 11-29 随 `b1f3573` 发布（`c30d80f` 为直接前驱契约 16），各契约口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录 `release-state.json`。模型只经 `agent-runner/` 调用，默认配置在[模型配置档](../a_share_research/model_profile.json)，线上经 `DATA_DIR/models.json` 热覆写角色模型；各次研究使用的模型与记分分组以 `runs.identity` 为准。机械初筛与模拟入场不调用模型，`screen-v1.5` 冻结后对缺有效盲卡的可交易候选排入单股盲研。
+生产数据库为 **v29**（11-29 由 `02530fe` 发布 `capital_simulations`；前驱 v27/v28 由 `9d3a3b7`、v26 由 `51b1c61` 发布）。判断契约 **18** 于 12-02 随 `c0dbabf` 发布（`295d06a` 引入；前驱契约 17 于 11-29 随 `b1f3573` 发布），各契约口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录 `release-state.json`。模型只经 `agent-runner/` 调用，默认配置在[模型配置档](../a_share_research/model_profile.json)，线上经 `DATA_DIR/models.json` 热覆写角色模型；各次研究使用的模型与记分分组以 `runs.identity` 为准。机械初筛与模拟入场不调用模型，`screen-v1.5` 冻结后对缺有效盲卡的可交易候选排入单股盲研。
 
 生效政策以只读查询 [`policy_current`](../a_share_research/tools/README.md#政策登记与切换) 为准（`ashare --config <client.json> call policy_current`，配置见[客户端手册](../ops/README.md#cli-与退出码)），核对历史发布状态看该次 `release-state.json`。
 
-同一拓扑回退按[回退手册](../README.md#回退)重发目标提交镜像。发布工具保留当前与两级回退镜像及最近三份 v29 发布前备份（`DATA_DIR/backup-pre-*.db`）；同为 v29 的版本回退无需恢复备份，已写出的契约 17 报告保持原版本、可读可记分。跨 v29 问题只做前向修复；库中已有 `holdings_context=1` 知仓记录，任何版本均须保留知仓门禁。需关闭 Web 账户写入时撤销 `web-owner-proxy` grant #13。`.env` 遗留 `MODEL_*` 键新代码不读，可删。
+同一拓扑回退按[回退手册](../README.md#回退)重发目标提交镜像。发布工具保留当前与两级回退镜像及最近三份 v29 发布前备份（`DATA_DIR/backup-pre-*.db`）；同为 v29 的版本回退无需恢复备份，已写出的契约 18 报告保持原版本、可读可记分。跨 v29 问题只做前向修复；库中已有 `holdings_context=1` 知仓记录，任何版本均须保留知仓门禁。需关闭 Web 账户写入时撤销 `web-owner-proxy` grant #13。`.env` 遗留 `MODEL_*` 键新代码不读，可删。
 
 ## 待真实事件的验收
 
