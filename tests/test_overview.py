@@ -46,6 +46,63 @@ def test_overview_display_formats():
     assert template_filters.monitor_gap(dict(field='new_field', minimum_action='new hint')) == 'new_field · new hint'
 
 
+def test_monitor_page_orders_alerts_names_partial_cause_and_sorts_stop_distance():
+    # Shapes as saved by production monitor evaluation 1316 (2026-12-03), trimmed to the fields the page reads.
+    comparison = lambda holding, ret, gap: {
+        'candidate': {'code': '002468', 'report_id': 215}, 'candidate_neutral_return': 0.11705,
+        'holding': {'code': holding}, 'holding_neutral_return': ret, 'net_advantage': gap}
+    policy = {
+        'account': {'portfolio_value': 98424.53, 'ledger_cash': 12665.53, 'total_stop_risk_pct': 14.09,
+                    'risk_policy': {'max_portfolio_risk_pct': 18}, 'portfolio_value_as_of': '2026-12-03T15:36:00+08:00'},
+        'holdings': [
+            {'code': '601899', 'name': '紫金矿业', 'quote': {'price': 24.7}, 'stop_loss_15': 18.95, 'stop_loss_20': 17.332,
+             'stop_risk_pct': 6.74, 'portfolio_weight_pct': 22.6},
+            {'code': '000963', 'name': '华东医药', 'quote': {'price': 24.02}, 'stop_loss_15': 24.824, 'stop_loss_20': 23.364,
+             'stop_risk_pct': 0.53, 'portfolio_weight_pct': 19.5},
+            {'code': '603606', 'name': '东方电缆', 'quote': None, 'stop_loss_15': 32.125, 'stop_loss_20': 30.235,
+             'stop_risk_pct': None, 'portfolio_weight_pct': None},
+        ],
+        'research': {'candidates': [{'code': '002468', 'card': {'name': '申通快递'}}], 'holdings': []},
+        'escalations': [
+            {'code': '601899', 'reason_code': 'l3_candidate', 'detail': 'L3 state requires verification (versioned)'},
+            {'code': '603606', 'reason_code': 'l3_watch', 'detail':
+             'L3 condition 35 is watch (as_of 2026-10-30, next_review 2027-04-30); no new risk'},
+            {'code': '601899', 'reason_code': 'risk_budget_exceeded', 'detail':
+             'scope=position; amount=6631.2 CNY; principal=5200.2 CNY; unrealized_gain=1431 CNY; ratio=6.73734%; limit=6%'},
+            {'code': '000963', 'reason_code': 'price_stop_1', 'detail': 'current price reached the stored first stop line'},
+        ],
+        'data_gaps': [],
+        'review_prompts': [
+            {'code': '002468', 'kind': 'opportunity_cost', 'detail': '申通快递 002468 中性年化 11.71%……',
+             'evidence': {'comparisons': [comparison('601600', 0.077, 0.032), comparison('603606', 0.059, 0.0498)]}},
+            {'code': '002468', 'kind': 'research_opportunity', 'detail': '002468：进入买入区间', 'evidence': {}},
+        ],
+    }
+    page = template_filters.monitor_page(policy)
+    assert page['figures']['cash'] == 12665.53 and page['figures']['stop_risk_limit_pct'] == 18
+    # Stop line before risk budget, both ahead of reviews; the watch row is set apart.
+    assert page['urgent'] == [('华东医药', '现价已触及第一档止损参考价'),
+                              ('紫金矿业', '单只止损参考风险 6631.2 元，占 6.74%，超过上限 6%（其中本金风险 5200.2 元、浮盈风险 1431 元）')]
+    assert page['review'] == [('紫金矿业', 'L3 持仓论点待核实：有条件尚待核实')]
+    assert [who for who, _ in page['watch']] == ['东方电缆']
+    assert page['unverified'] == ['紫金矿业']
+    switch, = page['switches']
+    assert (switch['name'], switch['report_id']) == ('申通快递', 215)
+    assert [name for name, _, _ in switch['rows']] == ['东方电缆', '601600']
+    assert page['prompts'] == [('申通快递', '进入买入区间')]
+    # Broken first stop leads, unpriced rows last.
+    assert [h['name'] for h in page['holdings']] == ['华东医药', '紫金矿业', '东方电缆']
+    assert round(page['holdings'][0]['distance_pct'], 1) == -3.2
+    # A recorded gap explains partial data itself, so the L3 fallback stays silent.
+    gapped = policy | {'data_gaps': [{'code': '601899', 'field': 'l3', 'minimum_action': 'active thesis version missing'}]}
+    assert template_filters.monitor_page(gapped)['unverified'] == []
+    # Evaluations saved before the ledger valued cash still render.
+    old = policy | {'account': {k: v for k, v in policy['account'].items() if k not in ('ledger_cash', 'risk_policy')}}
+    assert template_filters.monitor_page(old)['figures'] | {} == {
+        'total_assets': 98424.53, 'cash': None, 'cash_pct': None, 'stop_risk_pct': 14.09,
+        'stop_risk_limit_pct': None, 'priced_at': '2026-12-03T15:36:00+08:00'}
+
+
 def test_monitor_lines_render_saved_english_details_and_collapse_repeated_gaps():
     # Escalation details and gaps as saved by production monitor evaluation 519 (2026-11-20).
     gap = {'field': 'industry_change_pct', 'minimum_action': 'supply a same-day industry comparison'}
@@ -58,7 +115,7 @@ def test_monitor_lines_render_saved_english_details_and_collapse_repeated_gaps()
             {'code': '603606', 'reason_code': 'l3_watch', 'detail':
              'L3 condition 35 is watch (as_of 2026-10-30, next_review 2027-04-30); no new risk'},
             {'code': None, 'reason_code': 'risk_budget_exceeded', 'detail':
-             'scope=portfolio; amount=81234.5 CNY; principal=unknown; unrealized_gain=unknown; ratio=8.4%; '
+             'scope=portfolio; amount=81234.5 CNY; principal=unknown; unrealized_gain=unknown; ratio=8.41234%; '
              'limit=8%; denominator=967078 CNY; denominator_source=explicit; account_scope=all'},
             {'code': '601899', 'reason_code': 'new_reason', 'detail': 'unmapped detail'},
         ],
@@ -68,7 +125,7 @@ def test_monitor_lines_render_saved_english_details_and_collapse_repeated_gaps()
         ('三花智控', '当日涨跌 -3.50%，已到 -3% 提醒线'),
         ('紫金矿业', 'L3 持仓论点待核实：有条件尚待核实'),
         ('东方电缆', 'L3 条件 #35 观察中（资料截至 2026-10-30，下次复核 2027-04-30），无新增风险'),
-        ('', '组合止损参考风险 81234.5 元，占 8.4%，超过上限 8%'),
+        ('', '组合止损参考风险 81234.5 元，占 8.41%，超过上限 8%'),
         ('紫金矿业', 'unmapped detail'),
         ('三花智控、紫金矿业、东方电缆', '行业涨跌幅 · 补充同一交易日的行业涨跌幅'),
     ]

@@ -127,7 +127,10 @@ def monitor_escalation(item: dict) -> str:
     if item['reason_code'] == 'risk_budget_exceeded':
         fields = dict(part.split('=', 1) for part in detail.split('; ') if '=' in part)
         scope = '单只' if fields.get('scope') == 'position' else '组合'
-        text = (f'{scope}止损参考风险 {fields.get("amount", "?").removesuffix(" CNY")} 元，占 {fields.get("ratio", "?")}，'
+        ratio = fields.get('ratio', '?')
+        if re.fullmatch(r'\d+(\.\d+)?%', ratio):
+            ratio = f'{round(float(ratio[:-1]), 2):g}%'
+        text = (f'{scope}止损参考风险 {fields.get("amount", "?").removesuffix(" CNY")} 元，占 {ratio}，'
                 f'超过上限 {fields.get("limit", "?")}')
         principal, gain = fields.get('principal'), fields.get('unrealized_gain')
         if principal and gain and principal != 'unknown' and gain != 'unknown':
@@ -146,9 +149,16 @@ def monitor_escalation(item: dict) -> str:
     return _ESCALATIONS.get(detail) or _GAP_ACTIONS.get(detail, detail)
 
 
+def _names(policy: dict) -> dict[str, str]:
+    research = policy.get('research') or {}
+    names = {c['code']: c['card'].get('name') or c['code']
+             for c in (research.get('candidates') or []) + (research.get('holdings') or []) if c.get('card')}
+    return names | {h['code']: h.get('name') or h['code'] for h in policy.get('holdings') or []}
+
+
 def monitor_lines(policy: dict, own_code: str | None = None) -> list[tuple[str, str]]:
     """Escalations, then data gaps; the same line for several holdings collapses into one."""
-    names = {h['code']: h.get('name') or h['code'] for h in policy.get('holdings') or []}
+    names = _names(policy)
     lines: dict[str, list[str]] = {}
     for text, code in ([(monitor_escalation(e), e['code']) for e in policy.get('escalations') or []]
                        + [(monitor_gap(g), g['code']) for g in policy.get('data_gaps') or []]):
@@ -164,7 +174,7 @@ def monitor_lines(policy: dict, own_code: str | None = None) -> list[tuple[str, 
 
 def monitor_prompts(policy: dict) -> list[tuple[str, str]]:
     """Render research review prompts with Chinese holding names and without repeating a leading code."""
-    names = {h['code']: h.get('name') or h['code'] for h in policy.get('holdings') or []}
+    names = _names(policy)
     out = []
     for prompt in policy.get('review_prompts') or []:
         code = prompt.get('code')
@@ -178,5 +188,56 @@ def monitor_prompts(policy: dict) -> list[tuple[str, str]]:
     return out
 
 
-FILTERS = dict(shanghai_minute=shanghai_minute, decimal_format=decimal_format, monitor_gap=monitor_gap,
+# Reasons that put money at risk now; everything else asks for a review, and l3_watch only reports.
+_URGENT = ('price_stop_2', 'price_stop_1', 'risk_budget_exceeded', 'daily_drop')
+_WATCH = 'l3_watch'
+
+
+def monitor_page(policy: dict) -> dict:
+    """One saved evaluation arranged for reading: alerts by urgency, switch comparisons, distance to stop lines."""
+    from a_share_research.overview import account_figures
+
+    names = _names(policy)
+    escalations = policy.get('escalations') or []
+
+    def lines(items, gaps=()):
+        return monitor_lines({'holdings': policy.get('holdings'), 'research': policy.get('research'),
+                              'escalations': items, 'data_gaps': list(gaps)})
+
+    urgent = lines(sorted((e for e in escalations if e['reason_code'] in _URGENT),
+                          key=lambda e: _URGENT.index(e['reason_code'])))
+    review = lines([e for e in escalations if e['reason_code'] not in _URGENT and e['reason_code'] != _WATCH],
+                   policy.get('data_gaps') or [])
+    watch = lines([e for e in escalations if e['reason_code'] == _WATCH])
+    # The monitor marks a pending L3 condition as partial data without recording a gap; name it here.
+    unverified = [] if policy.get('data_gaps') else list(dict.fromkeys(
+        names.get(e['code'], e['code']) for e in escalations if e['reason_code'] == 'l3_candidate'))
+    switches = []
+    for prompt in policy.get('review_prompts') or []:
+        comparisons = prompt['evidence'].get('comparisons') if prompt['kind'] == 'opportunity_cost' else None
+        if not comparisons:
+            continue
+        first = comparisons[0]
+        switches.append({
+            'name': names.get(prompt['code'], prompt['code']), 'code': prompt['code'],
+            'report_id': first['candidate']['report_id'], 'return_pct': first['candidate_neutral_return'] * 100,
+            'rows': [(names.get(c['holding']['code'], c['holding']['code']), c['holding_neutral_return'] * 100,
+                      c['net_advantage'] * 100) for c in sorted(comparisons, key=lambda c: -c['net_advantage'])],
+            'detail': prompt['detail']})
+    prompts = [line for line, prompt in zip(monitor_prompts(policy), policy.get('review_prompts') or [])
+               if not (prompt['kind'] == 'opportunity_cost' and prompt['evidence'].get('comparisons'))]
+    holdings = []
+    for h in policy.get('holdings') or []:
+        price, stop = (h.get('quote') or {}).get('price'), h.get('stop_loss_15')
+        holdings.append({'code': h['code'], 'name': h.get('name') or h['code'], 'price': price,
+                         'stop_1': stop, 'stop_2': h.get('stop_loss_20'),
+                         'distance_pct': (price / stop - 1) * 100 if price and stop else None,
+                         'stop_risk_pct': h.get('stop_risk_pct'), 'weight_pct': h.get('portfolio_weight_pct')})
+    # Closest to (or furthest through) the first stop line first; unpriced rows last.
+    holdings.sort(key=lambda h: (h['distance_pct'] is None, h['distance_pct'] or 0))
+    return {'figures': account_figures(policy['account']), 'urgent': urgent, 'review': review, 'watch': watch,
+            'unverified': unverified, 'switches': switches, 'prompts': prompts, 'holdings': holdings}
+
+
+FILTERS = dict(monitor_page=monitor_page, shanghai_minute=shanghai_minute, decimal_format=decimal_format, monitor_gap=monitor_gap,
                monitor_lines=monitor_lines, monitor_prompts=monitor_prompts, without_verdict=reading.without_verdict)

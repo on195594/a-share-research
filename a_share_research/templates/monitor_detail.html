@@ -1,18 +1,58 @@
 {% extends "_record.html" %}
-{% from "_overview.html" import monitor_items, monitor_status %}
+{% from "_overview.html" import monitor_status, stat_cards %}
 {% block heading %}监控评估 #{{ view.id }}{% endblock %}
 {% block record %}
-<p><strong>{{ monitor_status(view.result) }}</strong></p>
-<dl class="policy-facts">
-  <div><dt>评估时点</dt><dd>{{ view.result.as_of|shanghai_minute }}</dd></div>
-  <div><dt>账户版本</dt><dd>{{ view.capture_context.source.account_version }}</dd></div>
-  <div><dt>评估采用的政策身份</dt><dd>{{ view.identity }} · 启用编号 {{ view.activation_id }}</dd></div>
-  <div><dt>保存时间</dt><dd>{{ view.created_at|shanghai_minute }}</dd></div>
-</dl>
-{% if view.result.escalations or view.result.data_gaps %}
-<h2>监控提醒与待补证据</h2>{{ monitor_items(view.result) }}
+{% set result = view.result %}
+{% set page = result|monitor_page %}
+{# Level 1: verdict, then the account figures this evaluation valued. #}
+<p class="small muted">评估于 {{ result.as_of|shanghai_minute }}{% if page.figures.priced_at %} · 行情截至 {{ page.figures.priced_at|shanghai_minute }}{% endif %}</p>
+<p><strong>{{ monitor_status(result) }}</strong>
+  {%- if result.data_status == 'partial' and page.unverified %}<br><span class="small">资料不完整的原因：{{ page.unverified|join('、') }}的 L3 条件尚待核实</span>{% endif %}</p>
+{{ stat_cards(page.figures) }}
+
+{# Level 2: what needs the owner, stop lines and risk limits before reviews; watch-only rows last. #}
+{% set count = page.urgent|length + page.review|length %}
+<h2>需要处理{% if count %} <span class="small muted">{{ count }} 项</span>{% endif %}</h2>
+{% if count %}
+<ul class="facts">
+  {% for who, text in page.urgent %}<li><strong class="flag">{% if who %}{{ who }} · {% endif %}{{ text }}</strong></li>{% endfor %}
+  {% for who, text in page.review %}<li>{% if who %}{{ who }} · {% endif %}{{ text }}</li>{% endfor %}
+</ul>
+{% else %}<p class="muted">暂无需要处理的提醒</p>{% endif %}
+{% if page.watch %}<p class="small muted">观察中：{% for who, text in page.watch %}{% if who %}{{ who }} · {% endif %}{{ text }}{{ '；' if not loop.last }}{% endfor %}</p>{% endif %}
+
+{# Level 3: research-driven prompts; switch comparisons as rows, the policy's full caveat text folded. #}
+{% for s in page.switches %}
+<h2>换仓复核 · {{ s.name }}</h2>
+<p><a href="/reports/{{ s.report_id }}">{{ s.name }}</a> 中性年化 <span class="num">{{ s.return_pct|decimal_format('.1f') }}%</span>，扣费后比下列持仓高 3 个百分点以上：</p>
+<ul class="facts">{% for name, ret, gap in s.rows %}<li>{{ name }} <span class="num">{{ ret|decimal_format('.1f') }}%</span> · 高 <span class="num">{{ gap|decimal_format('.1f') }}</span> 个百分点</li>{% endfor %}</ul>
+<details class="block"><summary>口径与风险提示</summary><p class="small">{{ s.detail }}</p></details>
+{% endfor %}
+{% if page.prompts %}<h2>研究复核提醒</h2>
+<ul class="facts">{% for who, text in page.prompts %}<li>{% if who %}{{ who }} · {% endif %}{{ text }}</li>{% endfor %}</ul>{% endif %}
+
+{# Level 4: how far each holding sits from its first stop line, closest first; the second line only matters once the first is broken. #}
+{% if page.holdings %}
+<h2>持仓距止损线 <span class="small muted">{{ page.holdings|length }} 家</span></h2>
+<table class="stop-table">
+  <thead><tr><th>持仓</th><th class="num">现价</th><th class="num">第一档</th><th class="num">距第一档</th><th class="num">止损风险</th></tr></thead>
+  <tbody>{% for h in page.holdings %}
+    <tr><th><a href="/stock/{{ h.code }}/overview">{{ h.name }}</a></th>
+      <td class="num">{{ h.price|decimal_format('.2f') if h.price is not none else '—' }}</td>
+      <td class="num">{{ h.stop_1|decimal_format('.2f') if h.stop_1 is not none else '—' }}</td>
+      <td class="num">{% if h.distance_pct is none %}—{% elif h.distance_pct <= 0 %}<strong class="flag">已跌破 {{ (-h.distance_pct)|decimal_format('.1f') }}%</strong>
+        {%- if h.stop_2 is not none %}<br><span class="small muted">第二档 {{ h.stop_2|decimal_format('.2f') }}</span>{% endif %}{% else %}{{ h.distance_pct|decimal_format('.1f') }}%{% endif %}</td>
+      <td class="num">{{ h.stop_risk_pct|decimal_format('.2f') ~ '%' if h.stop_risk_pct is not none else '—' }}</td></tr>
+  {% endfor %}</tbody>
+</table>
 {% endif %}
-{% if view.result.review_prompts %}<h2>研究复核提醒</h2>
-<ul class="facts">{% for who, text in view.result|monitor_prompts %}<li>{% if who %}{{ who }} · {% endif %}{{ text }}</li>{% endfor %}</ul>{% endif %}
-<p><a href="/account/nav">查看账户收益</a></p>
+
+<details class="block">
+  <summary>评估记录</summary>
+  <dl class="policy-facts">
+    <div><dt>账户版本</dt><dd>{{ view.capture_context.source.account_version }}</dd></div>
+    <div><dt>评估采用的政策身份</dt><dd>{{ view.identity }} · 启用编号 {{ view.activation_id }}</dd></div>
+    <div><dt>保存时间</dt><dd>{{ view.created_at|shanghai_minute }}</dd></div>
+  </dl>
+</details>
 {% endblock %}

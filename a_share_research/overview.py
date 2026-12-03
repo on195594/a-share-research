@@ -513,7 +513,7 @@ def _policy(saved, holding=None):
         return reference | {k: result[k] for k in ('action_status', 'review_status', 'data_status')} | {
             'escalations': [e for e in result['escalations'] if e['code'] is None],
             'data_gaps': [g for g in result['data_gaps'] if g['code'] is None],
-            'figures': _account_figures(result['account'])}
+            'figures': account_figures(result['account'])}
     captured = next((h for h in result['holdings'] if h['id'] == holding['holding_id']), None)
     if captured is None:
         return None
@@ -529,13 +529,14 @@ def _pct(part, whole):
     return float(Decimal(str(part)) / Decimal(str(whole)) * 100)
 
 
-def _account_figures(account):
+def account_figures(account):
     """The evaluation's own valuation of the account; None where it could not value it."""
-    total, cash = account['portfolio_value'], account['ledger_cash']
+    # Evaluations saved before the ledger valued cash carry neither ledger_cash nor always a risk policy.
+    total, cash = account['portfolio_value'], account.get('ledger_cash')
     return {'total_assets': total, 'cash': cash,
             'cash_pct': _pct(cash, total) if None not in (total, cash) and total > 0 else None,
             'stop_risk_pct': account['total_stop_risk_pct'],
-            'stop_risk_limit_pct': account['risk_policy']['max_portfolio_risk_pct'],
+            'stop_risk_limit_pct': (account.get('risk_policy') or {}).get('max_portfolio_risk_pct'),
             'priced_at': account['portfolio_value_as_of']}
 
 

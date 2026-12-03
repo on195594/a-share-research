@@ -753,6 +753,8 @@ td.num, th.num { text-align: right; }
   .stack-table td[data-label]::before { content: attr(data-label); float: left; margin-right: 12px; color: var(--muted); font-weight: 400; }
   .stack-table td[data-label]::after { content: ""; display: block; clear: both; }
 }
+/* Five short columns fit a 390px phone without stacking. */
+.stop-table th, .stop-table td { padding: 8px 4px; }
 .date-range-fields { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .date-range-fields > div { flex: 1 1 140px; }
 thead th { background: var(--band); color: var(--muted); font-weight: 600; }
