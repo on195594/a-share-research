@@ -7,7 +7,7 @@ from a_share_research.policy.v0 import paths
 
 
 @pytest.fixture(autouse=True)
-def isolated_cache_database(tmp_path, monkeypatch):
+def isolated_policy_paths(tmp_path, monkeypatch):
     """Keep every test and child process away from external runtime state."""
     for name in (
         "A_STOCK_STATE_DIR",
@@ -23,8 +23,13 @@ def isolated_cache_database(tmp_path, monkeypatch):
     database = tmp_path / "cache.db"
     monkeypatch.setenv("POLICY_V0_DB", str(database))
     assert paths.cache_db_path() == database
-    app_db.migrate_database(database).close()
-    yield database
+    return database
+
+
+@pytest.fixture
+def isolated_cache_database(isolated_policy_paths):
+    app_db.migrate_database(isolated_policy_paths).close()
+    return isolated_policy_paths
 
 
 @pytest.fixture

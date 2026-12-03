@@ -152,7 +152,7 @@ def test_untradeable_never_becomes_a_sell_quantity():
     assert "shares" not in result
 
 
-def test_check_holdings_reuses_active_persisted_defer(monkeypatch):
+def test_check_holdings_reuses_active_persisted_defer(isolated_cache_database, monkeypatch):
     started = datetime(2026, 9, 7, 10, 0, tzinfo=CST)
     seed_position("600036", 40, 100, notes="P3测试")
     with db.db_session() as conn:

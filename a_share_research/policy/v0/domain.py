@@ -11,7 +11,6 @@ _CST = timezone(timedelta(hours=8))
 _UTC = timezone.utc
 _UNSUPPORTED_FINANCIAL_KEYWORDS = ("保险", "券商", "证券")
 DEFAULT_STOP_LOSS_PCT = (0.85, 0.80)
-ANALYSIS_PRICE_INVALIDATION_THRESHOLD = 0.03
 FRAMEWORK_ALIASES = {
     "A": "A通用",
     "A通用": "A通用",
@@ -38,27 +37,6 @@ def cst_now() -> datetime:
 
 def cst_today() -> str:
     return utc_now().astimezone(_CST).date().isoformat()
-
-
-def parse_timestamp_utc(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=_CST)
-    return parsed.astimezone(_UTC)
-
-
-def format_timestamp_cst(value: str) -> str:
-    try:
-        return parse_timestamp_utc(value).astimezone(_CST).strftime("%Y-%m-%d %H:%M")
-    except (TypeError, ValueError):
-        return str(value)
-
-
-def is_expired(updated_at: str, ttl_hours: int) -> bool:
-    try:
-        return utc_now() - parse_timestamp_utc(updated_at) > timedelta(hours=ttl_hours)
-    except (TypeError, ValueError):
-        return True
 
 
 def is_unsupported_financial_industry(industry: str | None) -> bool:

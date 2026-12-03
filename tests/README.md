@@ -4,7 +4,7 @@
 
 `test_*.py` 按能力组织。`data/` 保存真实采集的财务、行情、报告、公告等回归输入。`support/` 提供共享构造器和装载器，覆盖报告、立场、接续与跨页数字引文核验（`reports.py`、`stance.py`、`continuation.py`、`delivery.py`、`split_numbers.py`），财务、估值、行情、初筛与扫描（`financials.py`、`valuation.py`、`market_replay.py`、`scans.py`），账户与持仓（`accounts.py`、`positions.py`、`account_analysis.py`），政策与监控评估（`policy.py`、`policy_replay.py`、`evaluations.py`），完整性与备份（`backup.py`），以及 Web、MCP、Hermes 与模板渲染（`web.py`、`mcp.py`、`hermes.py`、`templates.py`）。修改用例输入前先复制公共样本。
 
-`conftest.py` 隔离数据与缓存，提供本地 Web、HTTP 服务及 pi 环境 fixture；需要新库的用例先显式迁移再打开。HTTP 用例在同一 Web 应用上覆盖网页和 `/mcp`（Compose 验收同时核对 8620/8621 映射与 `/ready`）。依赖真实 pi 的用例在缺少环境时跳过；付费模型用例另需 `PI_LIVE_TEST=1`。
+`conftest.py` 隔离数据与缓存，提供本地 Web、HTTP 服务及 pi 环境 fixture；需要新库的用例先显式迁移再打开。政策 v0 用例都隔离本进程与子进程的数据库路径，只有需要已迁移政策库的用例请求 `isolated_cache_database`。HTTP 用例在同一 Web 应用上覆盖网页和 `/mcp`（Compose 验收同时核对 8620/8621 映射与 `/ready`）。依赖真实 pi 的用例在缺少环境时跳过；付费模型用例另需 `PI_LIVE_TEST=1`。
 
 ## 验证范围
 
