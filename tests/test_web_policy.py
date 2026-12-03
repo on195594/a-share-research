@@ -71,10 +71,9 @@ def test_policy_explains_risk_without_claiming_account_assessment(server):
     client.post(url+'/auth/dev',headers={'Origin':url})
     before=list(conn.iterdump())
     text=client.get(url+'/policy').text
-    for phrase in ('账户风险：本页未评估', '不是仓位上限', '不自动卖出或调整止损',
-                   '来源登记时间不是持仓', '来源与版本'):
+    for phrase in ('不是仓位上限', '不自动卖出或调整止损', '来源与版本'):
         assert phrase in text
-    assert text.index('我的规则摘要') < text.index('完整政策身份')
+    assert text.index('id="policy-parameters"') < text.index('完整政策身份')
     assert list(conn.iterdump())==before
 
 

@@ -434,6 +434,11 @@ details.attention-group { margin-top: 14px; }
 .policy-details p { margin-top: 12px; }
 .policy-facts + .small { margin-top: 12px; }
 .policy-identities dd { font-size: var(--text-sm); }
+.policy-status p { margin: 4px 0; }
+.policy-rules { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin: 12px 0 16px; }
+.policy-rules > div { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
+.policy-rules dt { color: var(--muted); font-size: var(--text-sm); }
+.policy-rules dd { margin: 2px 0 0; font-size: var(--text-heading); font-weight: 700; color: var(--accent); overflow-wrap: anywhere; }
 .policy-json {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
