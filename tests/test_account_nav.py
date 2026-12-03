@@ -379,3 +379,75 @@ def test_menu_marks_the_section_a_page_belongs_to(web, path, current):
     marked = [href for href in ('/portfolio/overview', '/batches', '/research-library', '/policy', '/connections')
               if f'<a href="{href}" aria-current="page">' in html]
     assert marked == ([current] if current else [])
+
+
+def test_nav_page_renders_weighted_mean_and_owner_activity(web, book, bind_account, nav_market, owner_request):
+    from bs4 import BeautifulSoup
+    from a_share_research import capital_recommendations as cap_rec, gate, service
+    from a_share_research.policy import registry
+    from a_share_research.policy.v0.risk_budget import policy as risk_policy
+
+    conn, principal = book['conn'], book['principal']
+    bind_account(conn, 'a')
+    api_keys.enable_web_proxy(conn)
+    params = risk_policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+    manifest = registry.register(conn, params)
+    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='nav-policy', reason='nav test')
+
+    post(book, [Event(kind='buy', code='601899', shares=100, price='26.50', fees='5.03',
+                      occurred_at='2026-11-16T10:00:00+08:00', broker_id='unmatched-buy')])
+
+    snap = cap_rec.Snapshot(
+        as_of=datetime.fromisoformat('2026-11-12T15:00:00+08:00'),
+        account_scope='structural-scope',
+        cash=Decimal('10000'),
+        total_assets=Decimal('10000') + 1000 * CLOSES['601600'][date(2026, 11, 12)],
+        holdings={'601600': cap_rec.PricedHolding(1000, 1000, Decimal('6'), 'A', CLOSES['601600'][date(2026, 11, 12)])},
+        candidate_closes={'601899': CLOSES['601899'][date(2026, 11, 12)]},
+        pool_high_water=Decimal('20000'),
+        pool_drawdown=Decimal('0'),
+        identity=manifest['identity'],
+        activation_id=active['id'],
+        evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
+    )
+    proposal = dict(
+        decision='change',
+        holdings={'601600': dict(action='keep', reason='继续持有')},
+        changes=[dict(legs=[dict(side='buy', code='601899', shares=200, framework='A')],
+                      funding_source='现金', destination='601899', reason_vs_keep='试仓',
+                      invalidating_evidence='跌破支撑', valid_until='2026-11-20')],
+    )
+    ruling = dict(legs=[dict(index=0, side='buy', code='601899', requested_shares=200,
+                             executed_shares=200, status='executable')],
+                  reductions={}, cash_after=5000.0, total_stop_risk_pct=5.0)
+    saved = cap_rec.save(conn, request_id=service.capital_request_id('structural-scope', '2026-11-12'),
+                         created_by=principal.key_id, snapshot=snap, proposal=proposal, ruling=ruling,
+                         candidate_codes=snap.candidate_closes)
+    sim_state = dict(result=dict(
+        legs=[dict(index=0, side='buy', code='601899', shares=200, status='filled')],
+        trades=[],
+        first_fill='2026-11-13',
+        finished=False,
+        mark=dict(date='2026-11-23', adopt_assets=str(snap.total_assets + Decimal('100.00')),
+                  hold_assets=str(snap.total_assets), difference='100.00'),
+        checkpoints={},
+    ))
+    conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
+                 (saved['id'], 'a', gate.canonical(sim_state)))
+
+    async def visit():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.app), base_url=web.settings.base_url,
+                                     cookies=owner_request('/account/nav').cookies) as browser:
+            return (await browser.get('/account/nav')).text
+
+    html = asyncio.run(visit())
+    soup = BeautifulSoup(html, 'html.parser')
+    tfoot_rows = [[c.get_text(strip=True) for c in r.find_all(['th', 'td'])]
+                  for r in soup.find(attrs={'aria-label': '建议增值'}).table.tfoot.find_all('tr')]
+    assert ['AI 自主单条建议本金加权均值', '+0.55%'] in tfoot_rows
+    section_text = soup.find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
+    assert '账本未匹配建议成交 1 笔（合计 2,650.00 元）' in section_text
+    assert '已冻结可执行腿未在账本匹配成交 1 笔' in section_text
+    assert '执行与模拟口径差' in section_text
+    for gap_name in ('闲置资金停放基准仓 515800', '第二档价格自动模拟止损', '复权分红不含红利税', '次日开盘价滑点与盘中实际成交价差'):
+        assert gap_name in section_text

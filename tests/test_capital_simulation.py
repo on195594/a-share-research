@@ -177,3 +177,151 @@ def test_bought_stock_is_compared_with_frozen_seats_from_its_fill_open():
     leg, = out['result']['legs']
     assert leg['selection']['date'] == FIRST and leg['selection']['base'][C] is None
     assert leg['selection']['mark'] == dict(date=SECOND, stock='0.2000', pool='0.1000', top='0.2000', excess='0.1000')
+
+
+def test_single_trade_cash_delta_matches_ledger_reconciliation_to_the_fen():
+    from decimal import ROUND_HALF_UP
+    from datetime import datetime
+    from a_share_research.account.reconciliation import Event, Opening, project
+
+    def cents(value: D) -> D:
+        return value.quantize(D('0.01'), rounding=ROUND_HALF_UP)
+
+    cases = [
+        ('buy', 300, D('26.50')),   # Min 5 CNY commission + transfer fee
+        ('buy', 2000, D('26.50')),  # Proportional commission + transfer fee
+        ('sell', 300, D('26.50')),  # Min 5 CNY commission + transfer fee + stamp tax
+        ('sell', 2000, D('26.50')), # Proportional commission + transfer fee + stamp tax
+    ]
+    for side, shares, price in cases:
+        turnover = cents(shares * price)
+        commission = max(D('5'), cents(turnover * D('0.00025')))
+        transfer = cents(turnover * D('0.00001'))
+        stamp = cents(turnover * D('0.0005')) if side == 'sell' else D('0')
+        start_cash = D('100000.00')
+        opening = Opening(positions={'601899': shares} if side == 'sell' else {}, cash=start_cash)
+        event = Event(
+            kind=side,
+            code='601899',
+            occurred_at=datetime.fromisoformat('2026-11-13T09:30:00+08:00'),
+            shares=shares,
+            price=price,
+            fees=commission + transfer,
+            tax=stamp,
+        )
+        projected = project(opening, [event])
+        assert projected.cash - start_cash == cash_delta(side, shares, price)
+
+
+def _controlled_subset_run(tmp_path, *, initial_cash: D, preopen_deposit: D, benchmark_open: D, benchmark_close: D):
+    from datetime import date, datetime
+    import json
+    from pathlib import Path
+    from a_share_research import api_keys, db
+    from a_share_research.account import evidence, ledger, nav
+    from a_share_research.account.reconciliation import Event, Opening, Snapshot, project
+
+    capture = json.loads((Path(__file__).parent / 'data/account-nav-closes-202611.json').read_text())
+    index = {date.fromisoformat(k): D(str(v)) for k, v in capture['index'].items()}
+    closes = {code: {date.fromisoformat(k): D(str(v)) for k, v in rows.items()} for code, rows in capture['closes'].items()}
+    days = sorted(d for d in index if d >= date(2026, 11, 12))
+
+    conn = db.migrate_database(tmp_path / 'reconcile.db')
+    try:
+        principal = api_keys.authenticate(conn, api_keys.create(conn, 'reconcile'))
+        ev_dir = tmp_path / 'account-evidence'
+        sha = evidence.store(ev_dir, b'Controlled reconciliation fixture using real 2026-11 TuShare closes')
+        opening = Opening(positions={'601600': 1000}, cash=initial_cash)
+        ledger.initialize(conn, principal, 'a', opening, datetime.fromisoformat('2026-11-12T15:00:00+08:00'),
+                          ev_dir, sha, tolerance=D('0'))
+
+        # Pre-open deposit and morning auction execution of sell 601600 400 + buy 601899 100 on 2026-11-13.
+        sell_price = closes['601600'][date(2026, 11, 13)]
+        buy_price = closes['601899'][date(2026, 11, 13)]
+        sell_delta = cash_delta('sell', 400, sell_price)
+        buy_delta = cash_delta('buy', 100, buy_price)
+        sell_cost = 400 * sell_price - sell_delta
+        buy_cost = -buy_delta - 100 * buy_price
+        events = []
+        if preopen_deposit > 0:
+            events.append(Event(kind='deposit', cash=preopen_deposit,
+                                occurred_at=datetime.fromisoformat('2026-11-13T09:00:00+08:00'), broker_id='in'))
+        events.extend([
+            Event(kind='sell', code='601600', shares=400, price=sell_price,
+                  fees=D('5.03'), tax=sell_cost - D('5.03'),
+                  occurred_at=datetime.fromisoformat('2026-11-13T09:30:00+08:00'), broker_id='sell-601600'),
+            Event(kind='buy', code='601899', shares=100, price=buy_price,
+                  fees=buy_cost,
+                  occurred_at=datetime.fromisoformat('2026-11-13T09:30:00+08:00'), broker_id='buy-601899'),
+        ])
+        after = project(opening, events)
+        snap = Snapshot(
+            positions=after.positions,
+            cash=after.cash,
+            market_values={c: closes[c][date(2026, 11, 13)] * n for c, n in after.positions.items()},
+            total_assets=after.cash + sum(closes[c][date(2026, 11, 13)] * n for c, n in after.positions.items()),
+        )
+        receipt = ledger.submit(conn, principal, 'a', ledger.Batch(
+            expected_version=0, events=events, evidence_hashes=[sha], snapshot=snap), ev_dir)
+        assert receipt['status'] == 'posted'
+
+        nav_result = nav.daily(
+            conn, principal, 'a', today=days[-1],
+            fetch_index=lambda s, e: {d: v for d, v in index.items() if s <= d <= e},
+            fetch_trading_days=lambda s, e: {d for d in index if s <= d <= e},
+            fetch_closes=lambda code, s, e: {d: v for d, v in closes[code].items() if s <= d <= e},
+            fetch_suspended=lambda code, s, e: set(),
+        )
+    finally:
+        conn.close()
+
+    open_close_601600 = closes['601600'][date(2026, 11, 12)]
+    record = dict(
+        snapshot=dict(
+            cash=str(initial_cash),
+            total_assets=str(initial_cash + 1000 * open_close_601600),
+            holdings={'601600': dict(shares=1000, close=str(open_close_601600), framework='A', stop_loss_20='1.00')},
+        ),
+        proposal=dict(decision='change', changes=[dict(valid_until='2026-11-16', legs=[
+            dict(code='601600', side='sell', shares=400, framework='A'),
+            dict(code='601899', side='buy', shares=100, framework='A'),
+        ])]),
+        ruling=dict(legs=[
+            dict(code='601600', side='sell', index=0, executed_shares=400, cash_delta=float(sell_delta)),
+            dict(code='601899', side='buy', index=1, executed_shares=100, cash_delta=float(buy_delta)),
+        ]),
+    )
+    sim_state = sim.start(record, '2026-11-12')
+    for idx_day, day in enumerate(days[1:]):
+        q = {
+            '601600': quote(closes['601600'][day], closes['601600'][day]),
+            '601899': quote(closes['601899'][day], closes['601899'][day]),
+            sim.BENCHMARK: quote(benchmark_open, benchmark_close if idx_day == len(days) - 2 else benchmark_open),
+        }
+        flow = preopen_deposit if day == date(2026, 11, 13) else D(0)
+        sim_state = sim.advance(sim_state, day.isoformat(), q, flow, D(0), D(0), 0)
+    return sim_state, nav_result
+
+
+def test_controlled_subset_simulation_reconciles_to_account_nav_to_the_cent(tmp_path):
+    # Initial cash (40.00) < 1 lot of 515800 at 10.00; sale proceeds stay reserved in cash so no 515800 is parked.
+    sim_state, nav_result = _controlled_subset_run(
+        tmp_path, initial_cash=D('40.00'), preopen_deposit=D('10.00'),
+        benchmark_open=D('10.00'), benchmark_close=D('11.00'),
+    )
+    assert not any(t['code'] == sim.BENCHMARK for t in sim_state['result']['trades'])
+    assert D(sim_state['result']['mark']['adopt_assets']) == D(nav_result['days'][-1]['total_assets'])
+
+
+def test_idle_cash_parked_in_515800_causes_expected_divergence_from_account_nav(tmp_path):
+    # Initial cash (5000.00) exceeds 1 lot of 515800 (10.00 * 100), so adopt parks idle cash in 515800.
+    sim_state, nav_result = _controlled_subset_run(
+        tmp_path, initial_cash=D('5000.00'), preopen_deposit=D('0.00'),
+        benchmark_open=D('10.00'), benchmark_close=D('11.00'),
+    )
+    parked = [t for t in sim_state['result']['trades'] if t['path'] == 'adopt' and t['code'] == sim.BENCHMARK]
+    assert len(parked) == 1
+    parked_shares = parked[0]['shares']
+    expected_gap = parked_shares * D('11.00') + D(parked[0]['cash_delta'])
+    actual_gap = D(sim_state['result']['mark']['adopt_assets']) - D(nav_result['days'][-1]['total_assets'])
+    assert actual_gap == expected_gap and actual_gap > 0

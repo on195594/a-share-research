@@ -52,7 +52,7 @@
 <section class="policy-section" aria-labelledby="score-title">
   <h2 id="score-title">建议增值</h2>
   {% if scores.rows %}
-  <details class="block"><summary>怎么读</summary><p class="small muted">每条建议独立比较采纳与维持的扣费后资产，单位为元，括号内为占冻结总资产的比例。宿主减仓指不超过超限所需股数的卖出，衡量风险政策；其余计为 AI 自主。未执行的同一改变再次出现时只计首次。</p></details>
+  <details class="block"><summary>怎么读</summary><p class="small muted">每条建议独立比较采纳与维持的扣费后资产，单位为元，括号内为占冻结总资产的比例。宿主减仓指不超过超限所需股数的卖出，衡量风险政策；其余计为 AI 自主。未执行的同一改变再次出现时只计首次；单条建议本金加权均值为未重复已模拟建议的差额之和除以对应冻结总资产之和（模拟窗口重叠，不代表账户累计收益）。</p></details>
   {% set horizons = [('3m', '3 个月'), ('6m', '6 个月（主期限）'), ('12m', '12 个月')] %}
   {% set origins = [('host', '宿主减仓'), ('ai', 'AI 自主')] %}
   <div class="table-wrap" tabindex="0" role="region" aria-label="建议增值">
@@ -73,10 +73,48 @@
     </tbody>
     <tfoot>{% for origin, label in origins if origin in scores.totals %}{% set total = scores.totals[origin] %}
       <tr><th scope="row" colspan="4">{{ label }}合计</th><td class="num" data-label="至今">{% if 'latest' in total %}{{ total.latest|decimal_format('+,.2f') }}{% else %}—{% endif %}</td>
-      {% for key, label in horizons if key in scores.horizons %}<td class="num" data-label="{{ label }}">{% if key in total %}{{ total[key]|decimal_format('+,.2f') }}{% else %}—{% endif %}</td>{% endfor %}</tr>
+      {% for key, hlabel in horizons if key in scores.horizons %}<td class="num" data-label="{{ hlabel }}">{% if key in total %}{{ total[key]|decimal_format('+,.2f') }}{% else %}—{% endif %}</td>{% endfor %}</tr>
+    {% endfor %}
+    {% for origin, label in origins if scores.weighted_mean_pct and origin in scores.weighted_mean_pct %}{% set means = scores.weighted_mean_pct[origin] %}
+      <tr><th scope="row" colspan="4">{{ label }}单条建议本金加权均值</th><td class="num" data-label="至今">{% if 'latest' in means %}{{ means.latest|decimal_format('+.2f') }}%{% else %}—{% endif %}</td>
+      {% for key, hlabel in horizons if key in scores.horizons %}<td class="num" data-label="{{ hlabel }}">{% if key in means %}{{ means[key]|decimal_format('+.2f') }}%{% else %}—{% endif %}</td>{% endfor %}</tr>
     {% endfor %}</tfoot>
   </table>
   </div>
+  {% if scores.owner_activity and (view or scores.owner_activity.unmatched_trades.count or scores.owner_activity.unexecuted_legs_count or scores.owner_activity.execution_basis_gap) %}
+  {% set activity = scores.owner_activity %}
+  <h3>执行与账本对照</h3>
+  <p class="small muted">自首条冻结改变建议起：账本未匹配建议成交 <span class="num">{{ activity.unmatched_trades.count }}</span> 笔（合计 <span class="num">{{ activity.unmatched_trades.total_amount|decimal_format(',.2f') }}</span> 元），已冻结可执行腿未在账本匹配成交 <span class="num">{{ activity.unexecuted_legs_count }}</span> 笔。</p>
+  {% if activity.unmatched_trades['items'] %}
+  <details class="block">
+    <summary>查看未匹配成交（{{ activity.unmatched_trades.count }} 笔）</summary>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="未匹配成交">
+    <table class="stack-table">
+      <thead><tr><th scope="col">日期</th><th scope="col">方向</th><th scope="col">代码</th><th scope="col" class="num">股数</th><th scope="col" class="num">成交额</th></tr></thead>
+      <tbody>
+      {% for item in activity.unmatched_trades['items'] %}
+        <tr><th scope="row"><span class="date">{{ item.date }}</span></th>
+          <td data-label="方向">{{ '买入' if item.side == 'buy' else '卖出' }}</td>
+          <td data-label="代码"><span class="code">{{ item.code }}</span></td>
+          <td class="num" data-label="股数">{{ item.shares }}</td>
+          <td class="num" data-label="成交额">{{ item.amount|decimal_format(',.2f') }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </details>
+  {% endif %}
+  {% if activity.execution_basis_gap %}
+  {% set gap = activity.execution_basis_gap %}
+  <p class="small"><strong>{{ gap.label }}</strong>（<span class="date">{{ gap.start_date }}</span> 至 <span class="date">{{ gap.end_date }}</span>）：账本实际资产变动 <span class="num">{{ gap.actual_change|decimal_format('+,.2f') }}</span> 元，最新采纳模拟变动 <span class="num">{{ gap.adopt_change|decimal_format('+,.2f') }}</span> 元，口径差 <span class="num">{{ gap.gap|decimal_format('+,.2f') }}</span> 元。</p>
+  <details class="block">
+    <summary>已知结构性口径差异（{{ gap.known_differences|length }} 项）</summary>
+    <ul class="small muted">
+    {% for diff in gap.known_differences %}<li>{{ diff }}</li>{% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+  {% endif %}
   {% if scores.selection %}
   <h3>AI 买入对比初筛池</h3>
   <p class="small muted">从成交日开盘起的复权总收益，不扣费用；池与前列为来源批次冻结名单的等权组合，开盘买不进的席位记现金。</p>

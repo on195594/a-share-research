@@ -348,6 +348,7 @@ def test_capital_scores_and_company_lookup_tools(web, tmp_path, mcp_app, monkeyp
         with db.transaction(web.conn, immediate=False):
             expected = overview.capital_scores(web.conn, overview.bound_scope(web.conn))
         assert set(scores) == set(expected) and len(scores['rows']) == len(expected['rows'])
+        assert {'weighted_mean_pct', 'owner_activity'} <= set(scores)
 
         monkeypatch.setattr(companies, 'stock_list', lambda: {company['code']: company})
         found = tool_data(tools, token, 'research_company_lookup', {'q': company['zwjc'][:2]})['data']

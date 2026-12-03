@@ -460,3 +460,170 @@ def test_portfolio_status_names_the_holdings_behind_it():
     view['policy'] = policy | {'action_status': 'no_action', 'review_status': 'cleared', 'data_status': 'complete'}
     view['holdings'] = view['holdings'][:1]
     assert '待复核项在' not in render_template('overview.html', view=view, session=None)
+
+
+def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
+    from datetime import datetime
+    from decimal import Decimal
+    from a_share_research import capital_recommendations as cap_rec, gate
+    from a_share_research.account import ledger as acct_ledger
+    from a_share_research.account.reconciliation import Opening, Snapshot, project
+    from a_share_research.policy import registry
+    from a_share_research.policy.v0.risk_budget import policy as risk_policy
+    from support.positions import event
+
+    database, conn, principal, directory, sha = bound_book
+    params = risk_policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+    manifest = registry.register(conn, params)
+    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='scores-policy', reason='test')
+
+    def save_change(close_day: str, total_assets: str, legs: list[dict], *, origin_host: bool = False,
+                    valid_until: str = '2026-11-25', sim_result: dict | None = None):
+        snap = cap_rec.Snapshot(
+            as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'),
+            account_scope='structural-scope',
+            cash=Decimal('10000'),
+            total_assets=Decimal(total_assets),
+            holdings={'600001': cap_rec.PricedHolding(100, 100, Decimal('8'), 'A', Decimal('10'))},
+            candidate_closes={'600002': Decimal('20')},
+            pool_high_water=Decimal(total_assets),
+            pool_drawdown=Decimal('0'),
+            identity=manifest['identity'],
+            activation_id=active['id'],
+            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
+        )
+        proposal = dict(
+            decision='change',
+            holdings={'600001': dict(action='reduce', reason='降低集中度')},
+            changes=[dict(legs=legs, funding_source='现金', destination='调整', reason_vs_keep='示例',
+                          invalidating_evidence='证伪', valid_until=valid_until)],
+        )
+        ruling_legs = [
+            dict(index=i, side=leg['side'], code=leg['code'], requested_shares=leg['shares'],
+                 executed_shares=leg['shares'], status='executable')
+            for i, leg in enumerate(legs)
+        ]
+        reductions = {'600001': {'required_shares': legs[0]['shares']}} if origin_host else {}
+        saved = cap_rec.save(
+            conn,
+            request_id=service.capital_request_id('structural-scope', close_day),
+            created_by=principal.key_id,
+            snapshot=snap,
+            proposal=proposal,
+            ruling=dict(legs=ruling_legs, reductions=reductions, cash_after=10000.0, total_stop_risk_pct=5.0),
+            candidate_codes=snap.candidate_closes,
+        )
+        if sim_result is not None:
+            conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
+                         (saved['id'], 'a', gate.canonical(dict(result=sim_result))))
+
+    def make_sim(mark_date: str, adopt_assets: str, hold_assets: str, diff: str, *, checkpoints: dict | None = None):
+        return dict(
+            legs=[dict(index=0, side='sell', code='600001', shares=100, status='filled')],
+            trades=[],
+            first_fill=mark_date,
+            finished=False,
+            mark=dict(date=mark_date, adopt_assets=adopt_assets, hold_assets=hold_assets, difference=diff),
+            checkpoints=checkpoints or {},
+        )
+
+    # 1. Host reduction (+100 on 10000 base = +1.00%).
+    save_change('2026-11-12', '10000', [dict(side='sell', code='600001', shares=100)], origin_host=True,
+                valid_until='2026-11-16',
+                sim_result=make_sim('2026-11-20', '10100.00', '10000.00', '100.00'))
+    # 2. First AI change (+100 on 10000 base at latest, +50 at 3m).
+    save_change('2026-11-13', '10000', [dict(side='buy', code='600002', shares=100, framework='A')],
+                valid_until='2026-11-16',
+                sim_result=make_sim('2026-11-20', '10100.00', '10000.00', '100.00',
+                                    checkpoints={'3m': dict(date='2026-11-18', adopt_assets='10050.00',
+                                                            hold_assets='10000.00', difference='50.00')}))
+    # 3. Repeat of #2 on unchanged 600001 shares: must be excluded from weighted_mean_pct and not double-counted.
+    save_change('2026-11-16', '10000', [dict(side='buy', code='600002', shares=100, framework='A')],
+                valid_until='2026-11-20',
+                sim_result=make_sim('2026-11-20', '10999.00', '10000.00', '999.00'))
+    # 4. Second distinct AI change (+500 on 30000 base -> combined AI latest = (100+500)/(10000+30000)*100 = 1.5%).
+    save_change('2026-11-17', '30000',
+                [dict(side='sell', code='600001', shares=100),
+                 dict(side='buy', code='600002', shares=200, framework='A')],
+                valid_until='2026-11-20',
+                sim_result=make_sim('2026-11-20', '30600.00', '30100.00', '500.00'))
+
+    # Ledger trades:
+    # - Before earliest_as_of (2026-11-12T15:00): ignored.
+    # - Matching #2 via repeat #3 extended valid_until (buy 600002 100 on 2026-11-18).
+    # - Matching one leg of #4 (sell 600001 100 on 2026-11-18).
+    # - Unmatched owner buy (600003 300 @ 10.00 = 3000.00 on 2026-11-19).
+    # - Voided trade: excluded.
+    pre_trade = event('buy', code='600002', shares=100, price='10', broker_id='pre',
+                      occurred_at='2026-11-12T14:00:00+08:00')
+    match_repeat = event('buy', code='600002', shares=100, price='20', broker_id='m2',
+                         occurred_at='2026-11-18T10:00:00+08:00')
+    match_4_sell = event('sell', code='600001', shares=100, price='10', broker_id='m4',
+                         occurred_at='2026-11-18T10:05:00+08:00')
+    extra_buy = event('buy', code='600003', shares=300, price='10', broker_id='extra',
+                      occurred_at='2026-11-19T10:00:00+08:00')
+    voided_buy = event('buy', code='600003', shares=100, price='10', broker_id='void-me',
+                       occurred_at='2026-11-19T11:00:00+08:00')
+
+    def post_events(events, *, voids=()):
+        state = acct_ledger.state(conn, principal, 'a')
+        after = project(Opening.model_validate(state['projection']), events)
+        for vid in voids:
+            ve = acct_ledger.Event.model_validate_json(
+                conn.execute('SELECT event FROM account_journal WHERE id=?', (vid,)).fetchone()[0])
+            after = project(Opening.model_validate(state['projection']),
+                            [e for e in events] + [])
+            # Recompute from retained non-voided events directly.
+            retained = [acct_ledger.Event.model_validate_json(r[0]) for r in conn.execute(
+                'SELECT j.event FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id '
+                'WHERE j.account_id=? AND v.event_id IS NULL AND j.id != ? ORDER BY j.id', ('a', vid))]
+            opening = Opening.model_validate_json(
+                conn.execute("SELECT opening FROM account_books WHERE account_id='a'").fetchone()[0])
+            after = project(opening, retained + events)
+        snap = Snapshot(
+            positions=after.positions,
+            cash=after.cash,
+            market_values={c: Decimal(10) * n for c, n in after.positions.items()},
+            total_assets=after.cash + sum(Decimal(10) * n for n in after.positions.values()),
+        )
+        receipt = acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
+            expected_version=state['version'], events=events, void_event_ids=list(voids),
+            evidence_hashes=[sha], snapshot=snap), directory)
+        assert receipt['status'] == 'posted', receipt
+
+    post_events([pre_trade, match_repeat, match_4_sell, extra_buy, voided_buy])
+    void_id = conn.execute("SELECT id FROM account_journal WHERE event LIKE '%\"void-me\"%'").fetchone()[0]
+    post_events([], voids=[void_id])
+
+    nav_view = dict(days=[
+        dict(date='2026-11-17', total_assets='30000.00'),
+        dict(date='2026-11-20', total_assets='30850.00'),
+    ])
+    scores = overview.capital_scores(conn, 'structural-scope', nav_view=nav_view)
+    assert scores['weighted_mean_pct']['host']['latest'] == Decimal('1')
+    assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('1.5')
+    assert scores['weighted_mean_pct']['ai']['3m'] == Decimal('0.5')
+
+    activity = scores['owner_activity']
+    assert activity['unmatched_trades'] == dict(
+        count=1,
+        total_amount=Decimal('3000.00'),
+        items=[dict(date='2026-11-19', side='buy', code='600003', shares=300, amount=Decimal('3000.00'))],
+    )
+    # Unexecuted legs: #1 (sell 600001 100) + #4 buy leg (buy 600002 200); #2 matched via #3 repeat; #3 repeat not double-counted.
+    assert activity['unexecuted_legs_count'] == 2
+    assert activity['execution_basis_gap'] == dict(
+        label='执行与模拟口径差',
+        start_date='2026-11-17',
+        end_date='2026-11-20',
+        actual_change=Decimal('850.00'),
+        adopt_change=Decimal('600.00'),
+        gap=Decimal('250.00'),
+        known_differences=[
+            '闲置资金停放基准仓 515800',
+            '第二档价格自动模拟止损',
+            '复权分红不含红利税',
+            '次日开盘价滑点与盘中实际成交价差',
+        ],
+    )
+    assert overview.capital_scores(conn, 'structural-scope')['owner_activity']['execution_basis_gap'] is None

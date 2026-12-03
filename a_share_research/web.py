@@ -796,7 +796,7 @@ async def account_nav(request: Request, start: str = "", end: str = ""):
             context["error"] = str(exc)
     overview = _overview()
     with db.transaction(conn, immediate=False):
-        scores = overview.capital_scores(conn, overview.bound_scope(conn))
+        scores = overview.capital_scores(conn, overview.bound_scope(conn), nav_view=context["view"])
     return render(request, "nav.html", session, scores=scores, **context)
 
 
