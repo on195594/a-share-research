@@ -79,17 +79,23 @@ def _stance(card: dict | None, valuation: dict) -> dict:
     }
 
 
+def wait_price(row: dict, snapshot_date: date) -> float | None:
+    if (row["stance_action"] == "等价格" and row["stance_valid_until"]
+            and snapshot_date.isoformat() <= row["stance_valid_until"]):
+        return row["stance_price"]
+    return None
+
+
 def at_wait_price(row: dict, snapshot_date: date) -> bool:
+    price = wait_price(row, snapshot_date)
     return (
         row["card_status"] == "有效"
         and row["verdict"] == VERDICTS[0]
-        and row["stance_action"] == "等价格"
-        and row["stance_price"] is not None
+        and price is not None
         and row["close"] is not None
-        and row["close"] <= row["stance_price"]
-        and bool(row["close_date"] and row["stance_valid_until"])
+        and row["close"] <= price
+        and bool(row["close_date"])
         and row["close_date"] <= row["stance_valid_until"]
-        and snapshot_date.isoformat() <= row["stance_valid_until"]
     )
 
 

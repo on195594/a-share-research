@@ -316,10 +316,10 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['position_references']['reference_reductions'] == baseline_rule['reductions']
     assert 'comparisons' in material and material['comparisons']['keep']['total_assets_yuan'] == float(snapshot.total_assets)
     assert material['candidates'] == [
-        dict(code='600995', name='候选600995', card=material['holding_cards']['600991'],
+        dict(code='600995', name='候选600995', ready=False, thresholds=[7], card=material['holding_cards']['600991'],
              reason='收盘价 7 已不高于研究立场的等待价 7.00（有效至 2026-12-31）'),
-        dict(code='600997', name='候选600997', card=material['holding_cards']['600991']),
-        dict(code='600998', name='分批候选', reason='研究立场为现在分批（报告 7 日内）',
+        dict(code='600997', name='候选600997', ready=False, thresholds=[7], card=material['holding_cards']['600991']),
+        dict(code='600998', name='分批候选', ready=False, thresholds=[None], reason='研究立场为现在分批（报告 7 日内）',
              card=material['holding_cards']['600991'] | dict(stance_action='现在分批', stance_price=None, stance_valid_until=None))]
     assert snapshot.evidence_refs == dict(report_ids=[5, 4], monitor_evaluation_ids=[1], candidate_report_ids=[6, 7, 9])
     assert material['monitor'] == dict(as_of=AS_OF.isoformat(), over_budget=[dict(code='600991', risk_pct=3, limit_pct=2)],
@@ -465,7 +465,7 @@ def test_executable_yuan_comparison_catches_sample4_small_buy_and_enforces_polic
     assert rejected_two['legs'][1]['status'] == 'rejected'
     assert rejected_two['legs'][1]['reason_code'] == 'position_risk_limit'
     assert rejected_two['legs'][1]['executed_shares'] == 0
-    candidates = [dict(code='000982', card=cards['000982'], opening=dict(framework='A通用'))]
+    candidates = [dict(code='000982', ready=True, card=cards['000982'], opening=dict(framework='A通用'))]
     tight_cmp = capital_material._material_comparisons(snapshot, tight, {'600981': cards['600981']}, candidates)
     assert tight_cmp['buy_policy_status']['allowed'] is True
     assert [item['buy_shares'] for item in tight_cmp['sell_then_buy']] == [100]
@@ -480,7 +480,7 @@ def test_executable_yuan_comparison_catches_sample4_small_buy_and_enforces_polic
     assert halted_ruling['legs'][1]['executed_shares'] == 0
     halted_cmp = capital_material._material_comparisons(
         halted, parameters, {'600981': high_cards['600981']},
-        [dict(code='000982', card=high_cards['000982'], opening=dict(framework='A通用'))])
+        [dict(code='000982', ready=True, card=high_cards['000982'], opening=dict(framework='A通用'))])
     assert halted_cmp['buy_policy_status']['allowed'] is False
     assert halted_cmp['buy_policy_status']['reason_code'] == 'drawdown_halt'
     assert halted_cmp['cash_buys'] == [] and halted_cmp['sell_then_buy'] == []

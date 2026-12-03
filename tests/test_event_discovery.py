@@ -9,9 +9,10 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from a_share_research import consensus_backfill, db, event_discovery, market, service, sources, worker
+from a_share_research import api_keys, consensus_backfill, db, event_discovery, market, service, sources, worker
 from a_share_research.policy import registry
-from support.policy import scoped_parameters
+from support import accounts
+from support.policy import bind_empty_ledger, scoped_parameters
 from support.valuation import BODY, RECORD
 
 DATA = Path(__file__).resolve().parent / "data"
@@ -286,6 +287,88 @@ def test_tick_propagates_unexpected_error_to_worker_slow_lane(conn, monkeypatch)
         lambda connection: (_ for _ in ()).throw(RuntimeError("boom")),
     )
     assert worker.run_once(conn, "slow") is False
+
+
+def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn, tmp_path, monkeypatch):
+    records = json.loads((DATA / "valuation-warning-reports-20261105.json").read_text())["reports"]
+    report = records[0]
+    body = report["body"]
+    code = report["code"][:6]
+    # Move publication one day earlier so the frozen card and its captured 11/04 close coexist.
+    at = datetime.fromisoformat(body["market_date"] + "T18:00:00+08:00")
+    monkeypatch.setattr(db, "now", lambda: at.isoformat())
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-tick-replay"))
+    bind_empty_ledger(conn, principal, tmp_path)
+    quote = dict(ts_code=report["code"], trade_date=at.strftime("%Y%m%d"), close=body["valuation_calc"]["close"])
+
+    class Replay:
+        def query(self, api, **params):
+            if api == "trade_cal":
+                return pd.DataFrame({"cal_date": [at.strftime("%Y%m%d")]})
+            assert api == "daily" and params["trade_date"] == at.strftime("%Y%m%d")
+            return pd.DataFrame([quote])
+
+    def tick(when=at):
+        event_discovery.reset_cooldown()
+        return event_discovery.tick(conn, now=when, pro=Replay())
+
+    # An otherwise near card with an adverse stance stays on cooldown through that report period.
+    earlier = body | {"period": "2026-06-30", "stance_calc": {"action": "回避"}}
+    earlier_run = db.create_run(conn, code, status="done")
+    db.save_report(conn, earlier_run, report["code"], report["name"], earlier["period"], True, report["verdict"], earlier)
+    assert not tick()
+    run = db.create_run(conn, code, status="done")
+    db.save_report(conn, run, report["code"], report["name"], report["period"], True, report["verdict"], body)
+    assert not tick(at.replace(hour=14))
+    # A stale or out-of-range quote cannot trigger a run, even with the right requested trade date.
+    quote["trade_date"] = "20261103"
+    assert not tick()
+    quote.update(trade_date=at.strftime("%Y%m%d"), close=2 * body["valuation_calc"]["close"])
+    assert not tick()
+    quote["close"] = body["valuation_calc"]["close"]
+    assert tick()
+    request_id = f"ready:{code}:{report['period']}"
+    rerun = conn.execute("SELECT id,request FROM runs WHERE request_id=?", (request_id,)).fetchone()
+    assert json.loads(rerun["request"]) == {"question": "", "parent_report_id": None, "feedback": None}
+    db.update_run(conn, rerun["id"], status="failed")
+    assert not tick()
+    # Both discovery paths consume the same daily allowance, even after a failed run or worker restart.
+    day = at.strftime("%Y%m%d")
+    codes = [records[0]["code"][:6], records[1]["code"][:6]]
+    for candidate in codes:
+        service.submit(conn, candidate, f"{day}:{candidate}", requester=event_discovery.REQUESTER)
+    submitted, used = event_discovery.submitted_state(conn, [day], codes, today_iso=at.date().isoformat())
+    assert submitted == {(day, candidate) for candidate in codes}
+    assert used == event_discovery.DAILY_CAP
+
+
+@pytest.mark.parametrize("excluded_by", ["held", "second_card"])
+def test_ready_rerun_skips_holdings_and_already_researched_periods(conn, tmp_path, excluded_by):
+    reports = json.loads((DATA / "valuation-warning-reports-20261105.json").read_text())["reports"]
+    first = reports[0]
+    code = first["code"][:6]
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-eligibility-replay"))
+    bind_empty_ledger(conn, principal, tmp_path)
+    # Use a structural holding at the captured stock price for the held variant.
+    price = first["body"]["valuation_calc"]["close"]
+    if excluded_by == "held":
+        sha = conn.execute("SELECT opening_evidence FROM account_books").fetchone()[0]
+        book = conn, principal, tmp_path / "account-evidence", sha
+        batch = accounts.batch(book, events=[accounts.buy(code=code, price=price)], positions={code: 100},
+                               cash=str(10000 - 100 * price))
+        assert accounts.submit(book, batch)["status"] == "posted"
+    for report in [first, reports[2]] if excluded_by == "second_card" else [first]:
+        run = db.create_run(conn, code, status="done")
+        db.save_report(conn, run, report["code"], report["name"], report["period"], True, report["verdict"], report["body"])
+
+    class Replay:
+        def query(self, api, **params):
+            assert api == "daily"
+            return pd.DataFrame([dict(ts_code=first["code"], trade_date=params["trade_date"], close=price)])
+
+    day = datetime.fromisoformat(first["body"]["market_date"]).date()
+    assert not event_discovery._queue_ready(conn, [code], day, Replay())
+    assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
 
 
 def test_lookback_dedup_eval_cache_and_conditional_report_rc(conn, monkeypatch):

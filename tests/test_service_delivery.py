@@ -92,6 +92,7 @@ def row(conn, report_id):
 
 @pytest.mark.parametrize(("request_id", "kind"), [
     ("scan-1-600519", "research"), ("batch-7-600519.SH", "research"), ("web-retry:18", "research"),
+    ("ready:600519:2026-09-30", "research"),
     ("old-price", "price"), ("old-diagnostic", "diagnostic"),
 ])
 def test_caller_can_use_a_request_id_already_owned_by_a_system_run(records, request_id, kind):

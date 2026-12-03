@@ -1,4 +1,4 @@
-"""Slow-lane idle event discovery: Signal A positive earnings inflection in frozen pool U."""
+"""Slow-lane idle discovery of earnings inflections and near-threshold blind reruns."""
 
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ import time
 
 import pandas as pd
 
-from a_share_research import companies, db, disclosure_checks, market, material, scans, service, sources, stock_codes
+from a_share_research import companies, db, disclosure_checks, market, material, ready_set, scans, service, sources, stock_codes
 from a_share_research.core import boards
 from a_share_research.core.providers.tushare_quotes import to_tushare_stock_code
-from a_share_research.policy import registry
+from a_share_research.policy import account_view, registry
 from a_share_research.prompts import render_prompt
 from a_share_research.screening_factors import windfall
 
@@ -170,12 +170,11 @@ def submitted_state(conn, lookback_days: list[str], codes, *, today_iso: str) ->
         for day in lookback_days
         for code in codes
     }
-    if not key_to_event:
-        return set(), 0
     rows = conn.execute(
         "SELECT request_id, substr(created_at, 1, 10) AS created_day "
-        "FROM runs WHERE kind='research' AND request_id IN (SELECT value FROM json_each(?))",
-        (json.dumps(list(key_to_event)),),
+        "FROM runs WHERE kind='research' AND (request_id IN (SELECT value FROM json_each(?)) "
+        "OR (request_id GLOB 'ready:*' AND created_at >= ?))",
+        (json.dumps(list(key_to_event)), today_iso),
     ).fetchall()
     submitted_events = {key_to_event[row["request_id"]] for row in rows if row["request_id"] in key_to_event}
     daily_used = sum(1 for row in rows if (row["created_day"] or "") >= today_iso)
@@ -677,13 +676,10 @@ def discover(
 ) -> tuple[list[dict], int]:
     """Run Signal A discovery across `lookback_days`; returns `(ranked_candidates, daily_used)`."""
     _, pool = load_eligible_pool(conn)
-    if not pool:
-        return [], 0
-
     days = sorted(set(lookback_days or [trade_day]))
     today_str = today_iso or (now.date().isoformat() if now else date.today().isoformat())
     submitted_events, daily_used = submitted_state(conn, days, pool.keys(), today_iso=today_str)
-    if daily_used >= DAILY_CAP:
+    if not pool or daily_used >= DAILY_CAP:
         return [], daily_used
 
     covered, active = excluded_companies(conn)
@@ -803,8 +799,39 @@ def latest_trade_day(pro, at: datetime) -> str | None:
     return days[-1] if days else None
 
 
+def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
+    compact = day.strftime("%Y%m%d")
+    bars = market.retrying_query(pro, "daily", trade_date=compact, fields="ts_code,trade_date,close")
+    closes = {row.ts_code: row.close for row in bars.itertuples() if row.trade_date == compact}
+    if not closes:
+        return False
+    with db.transaction(conn, immediate=False):
+        held = set(account_view.current_holding_codes(conn))
+        _, active = excluded_companies(conn)
+        history = scans.ScanHistory(conn)
+        for code in codes:
+            close = closes.get(to_tushare_stock_code(code))
+            if close is None or code in held or code in active:
+                continue
+            card = scans.card_or_none(conn, code, history=history)
+            if card is None or card["status"] != "有效":
+                continue
+            cards = ready_set.period_cards(conn, card, day)
+            if len(cards) != 1 or cards[0]["stance_action"] == "回避":
+                continue
+            if not ready_set.within_distance(close, cards[0]["threshold"], ready_set.RERUN_DISTANCE):
+                continue
+            request_id = f"ready:{code}:{cards[0]['period']}"
+            if conn.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone():
+                continue
+            run_id = service.submit(conn, code, request_id, name=card["name"])
+            log.info("event_discovery queued blind rerun %s for %s on %s", run_id, request_id, day)
+            return True
+    return False
+
+
 def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
-    """Queue at most 1 Signal A research run per tick while worker is idle."""
+    """Queue at most one research run per idle tick within the shared daily allowance."""
     global _next_tick
     if time.monotonic() < _next_tick:
         return False
@@ -812,7 +839,8 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
 
     at = now or datetime.now(db.SHANGHAI)
     _, pool = load_eligible_pool(conn)
-    if not pool:
+    card_codes = scans.blind_card_codes(conn) if at.hour >= 15 else []
+    if not pool and not card_codes:
         return False
     pro = pro or market.client()
     trade_days = recent_trade_days(pro, at)
@@ -830,8 +858,15 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
     ranked, daily_used = discover(
         conn, latest_day, lookback_days=lookback_days, today_iso=at.date().isoformat(), now=at, pro=pro,
     )
-    if daily_used >= DAILY_CAP or not ranked:
+    if daily_used >= DAILY_CAP:
         return False
+    if not ranked:
+        if not card_codes or latest_day != at.strftime("%Y%m%d"):
+            return False
+        queued = _queue_ready(conn, card_codes, at.date(), pro)
+        if queued:
+            _next_tick = time.monotonic() + AFTER_QUEUE_COOLDOWN_SECONDS
+        return queued
     best = ranked[0]
     ann_compact = best["announced"].replace("-", "")
     question = render_prompt("discovery_question.j2", event=best, trap=best["windfall"]).strip()

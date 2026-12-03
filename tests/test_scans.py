@@ -266,6 +266,65 @@ def test_duplicate_scan_is_idempotent_and_request_freezes_public_events(scan_db)
                      'SELECT scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action FROM scan_events LIMIT 1')
 
 
+@pytest.mark.parametrize('origin', ['card', 'external', 'holding'])
+def test_lazy_refresh_uses_scan_close_and_keeps_holdings_and_subscriptions(scan_db, tmp_path, origin):
+    from a_share_research.account import evidence
+    from support import accounts
+    from support.policy import bind_empty_ledger
+
+    record = next(r for r in json.loads((DATA / 'valuation-warning-reports-20261105.json').read_text())['reports']
+                  if r['id'] == 4)
+    body = record['body']
+    code = record['code'][:6]
+    calc = body['valuation_calc']
+    # Move only the wait price to put the actual captured close exactly at the 25% boundary.
+    body['stance_calc']['price'] = round(calc['close'] / 1.25, 2)
+    run = db.create_run(scan_db, code, status='done')
+    db.save_report(scan_db, run, code, record['name'], record['period'], True, record['verdict'], body)
+    db.update_run(scan_db, run, finished_at=record['finished_at'])
+    if origin == 'external':
+        scans.replace_subscriptions(scan_db, [code], catalog={code: record['name']})
+    if origin == 'holding':
+        # Test-only ledger membership in the same real company at its captured price.
+        principal = api_keys.authenticate(scan_db, api_keys.create(scan_db, 'scan'))
+        bind_empty_ledger(scan_db, principal, tmp_path)
+        directory = tmp_path / 'account-evidence'
+        book = (scan_db, principal, directory, evidence.store(directory, b'Structural membership for scan replay'))
+        trade = accounts.buy(code=code, price=str(calc['close']), occurred_at=record['finished_at'])
+        receipt = accounts.submit(book, accounts.batch(book, events=[trade], positions={code: 100},
+                                                      cash=str(10000 - 100 * calc['close'])))
+        assert receipt['status'] == 'posted'
+
+    # Replay the captured event as deferred to exercise actual dispatch and next-scan backlog recovery.
+    event = next(e for e in json.loads((DATA / 'hypotheses_v3.json').read_text())['scan_events'] if e['code'] == code)
+    scan_id = scans.submit(scan_db)
+    scan_db.execute('INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) '
+                    "VALUES (?,?,?,?,?,?,?,?,?,'deferred')",
+                    (scan_id, *[event[k] for k in ('code', 'doc_key', 'title', 'announced', 'url', 'kind',
+                                                   'severity', 'detected_at')]))
+
+    class Closes(CapturedSources):
+        close = calc['close'] + .01  # One tick above the boundary.
+
+        def valuation(self, code):
+            return {'ts_code': record['code'], 'trade_date': calc['as_of'], 'close': self.close}
+
+    source = Closes([])
+    first = run_scan(scan_db, source, at=record['finished_at'])
+    assert first['status'] == 'done' and first['summary']['failures'] == []
+    [item] = first['summary']['scope']
+    assert set(item['origins']) == {origin, 'card'}
+    [disclosure] = first['events']
+    if origin == 'card':
+        assert first['summary']['queued_runs'] == [] and disclosure['action'] == 'deferred'
+        source.close = calc['close']
+        second = run_scan(scan_db, source, at=record['finished_at'])
+        [followup] = second['summary']['queued_runs']
+        assert second['events'] == [] and scans.events(scan_db)[0]['run_id'] == followup
+    else:
+        assert first['summary']['queued_runs'] == [disclosure['run_id']] and disclosure['action'] == 'queued_review'
+
+
 def test_correction_identity_and_no_card_are_retained(scan_db):
     conn = scan_db
     scans.replace_subscriptions(conn, ['000963'], catalog=CATALOG)
@@ -1001,7 +1060,9 @@ def test_code_entering_scan_history_reviews_old_filing_without_pending_notice(sc
     origin = {s['code']: s['origin'] for s in result['summary']['scope']}['603606']
     assert origin == ('external' if scanned_before else 'card')
     [event] = [e for e in result['events'] if e['code'] == '603606']
-    assert event['action'] == 'queued_review' and event['run_id'] in result['summary']['queued_runs']
+    # The legacy card lacks a buy threshold; only an explicit subscription schedules it.
+    assert event['action'] == ('queued_review' if scanned_before else 'deferred')
+    assert (event['run_id'] in result['summary']['queued_runs']) == scanned_before
     assert service.company_card(conn, '603606')['status'] == '待复核'
     pending = [n for n in result['notify'] if n['code'] == '603606' and n['reason'] == 'pending_review']
     assert bool(pending) == scanned_before

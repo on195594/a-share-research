@@ -67,7 +67,7 @@ def _previous_request(conn, requester: str, request_id: str, *, status_only: boo
     return conn.execute(
         f"SELECT {fields} FROM runs u WHERE request_id=? "
         "OR (request_id=? AND kind='research' AND request_id NOT GLOB 'batch-*' "
-        "AND request_id NOT GLOB 'scan-*' AND request_id NOT GLOB 'web-retry:*') "
+        "AND request_id NOT GLOB 'scan-*' AND request_id NOT GLOB 'ready:*' AND request_id NOT GLOB 'web-retry:*') "
         "ORDER BY request_id=? DESC LIMIT 1", (key, request_id, key),
     ).fetchone()
 

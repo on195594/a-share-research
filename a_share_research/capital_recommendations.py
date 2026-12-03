@@ -35,6 +35,7 @@ class Snapshot:
     identity: str
     activation_id: int
     evidence_refs: dict[str, list[int]]
+    ready_codes: tuple[str, ...] = ()
 
 
 _SNAPSHOT = TypeAdapter(Snapshot)
@@ -113,9 +114,9 @@ class ProposalError(ValueError):
 
 
 def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candidate_codes: Collection[str],
-                  frameworks: Mapping[str, str | None] | None = None, path_prefix: str = 'legs',
-                  opened: set[str] | None = None) -> set[str]:
-    """Validate leg codes and opening frameworks consistently for both evaluation and proposal submission."""
+                  ready_codes: Collection[str], frameworks: Mapping[str, str | None] | None = None,
+                  path_prefix: str = 'legs', opened: set[str] | None = None) -> set[str]:
+    """Validate candidate membership, readiness and opening frameworks for each leg."""
     opened_codes = set(held) if opened is None else set(opened)
     allowed = set(held) | set(candidate_codes)
     for j, leg in enumerate(legs):
@@ -137,6 +138,8 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
                     raise ProposalError(f'{path} 须为 {expected}，即材料中该候选 opening 按行业给出的框架')
             elif leg.framework is None:
                 raise ProposalError(f'{path} 是新开仓必填字段')
+            if leg.code not in ready_codes:
+                raise ProposalError(f'{code_path} {leg.code} 尚未就绪，移除该买入腿或选择材料中 ready=true 的候选')
             opened_codes.add(leg.code)
     return opened_codes
 
@@ -187,13 +190,13 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
     for i, change in enumerate(parsed.changes):
         if date.fromisoformat(change.valid_until) <= snapshot.as_of.date():
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
-        opened = validate_legs(change.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
-                               path_prefix=f'proposal.changes[{i}].legs', opened=opened)
+        opened = validate_legs(change.legs, held=held, candidate_codes=candidate_codes, ready_codes=snapshot.ready_codes,
+                               frameworks=frameworks, path_prefix=f'proposal.changes[{i}].legs', opened=opened)
         for leg in change.legs:
             net_sold[leg.code] = net_sold.get(leg.code, 0) + (leg.shares if leg.side == 'sell' else -leg.shares)
     for i, alternative in enumerate(parsed.alternatives):
-        validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
-                      path_prefix=f'proposal.alternatives[{i}].legs')
+        validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, ready_codes=snapshot.ready_codes,
+                      frameworks=frameworks, path_prefix=f'proposal.alternatives[{i}].legs')
     for code, holding in parsed.holdings.items():
         if holding.action == 'sell':
             sold = net_sold.get(code, 0)

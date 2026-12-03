@@ -12,7 +12,7 @@ import re
 from requests import RequestException
 
 from a_share_research import report as report_body
-from a_share_research import companies, db, disclosure_checks, service, stock_codes, valuation
+from a_share_research import companies, db, disclosure_checks, ready_set, service, stock_codes, valuation
 
 log = logging.getLogger(__name__)
 # Generic 风险提示 titles (trading-volatility or redemption notices) are routine and stay out of scope.
@@ -733,7 +733,8 @@ def _check_disclosures(conn, source, code: str, card: dict | None, scan_id: int,
     return inserted
 
 
-def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, history: list[dict] | None = None) -> list[int]:
+def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, price_deferred=frozenset(),
+              history: list[dict] | None = None) -> list[int]:
     scope = {stock_codes.normalize_key(code) for code in scope}
     with db.transaction(conn):
         pending = defaultdict(list)
@@ -753,7 +754,7 @@ def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, history: list[dic
                     conn.execute("UPDATE scan_events SET action='covered' WHERE id=?", (event['id'],))
                 else:
                     unresolved.append(event)
-            if not unresolved or conn.execute(
+            if not unresolved or code in price_deferred or conn.execute(
                 # A holdings-aware run cannot cover public events for the blind card, so it does not defer them.
                 "SELECT 1 FROM runs WHERE company_key=? AND kind='research' AND batch_id IS NULL "
                 f"AND status IN ('queued','running') AND NOT ({db.holdings_aware('runs')})", (code,)
@@ -871,10 +872,12 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
             except Exception as exc:
                 log.exception('scan %s valuation %s failed', scan_id, code)
                 summary['failures'].append({'code': code, 'stage': 'valuation', 'reason': str(exc)})
-        # Make frozen batch candidate closes available to the same read-only card projection as explicit subscriptions.
+        # Project every card with the close collected in this scan.
         conn.execute('UPDATE scans SET summary=? WHERE id=?', (json.dumps(summary, ensure_ascii=False), scan_id))
         # Scan rows stay unchanged until the next summary write, so one snapshot serves the loop.
         observations = ScanHistory(conn, scan_id)
+        price_deferred = set()
+        scan_day = instant(at).date()
         for subscription in scope:
             code = subscription['code']
             check_card = None
@@ -888,10 +891,16 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
                 log.exception('scan %s disclosure checks %s failed', scan_id, code)
                 summary['check_failures'].append({'code': code, 'report_id': check_card['report_id'] if check_card else None,
                                                 'stage': 'disclosure_checks', 'reason': str(exc)})
+            if subscription['origins'] == ['card']:
+                close = summary['closes'].get(code, {}).get('last_close')
+                threshold = ready_set.card_threshold(check_card, scan_day) if check_card else None
+                if not ready_set.within_distance(close, threshold, ready_set.REFRESH_DISTANCE):
+                    price_deferred.add(code)
         conn.execute('UPDATE scans SET summary=? WHERE id=?', (json.dumps(summary, ensure_ascii=False), scan_id))
         notified_checks = {c['id'] for n in notices for c in n.get('checks', [])}
         notified_risks = {n['event_id'] for n in notices if n.get('reason') == 'major_risk' and 'event_id' in n}
-        summary['queued_runs'] = _dispatch(conn, scan_id, fixed_at or db.now(), {s['code'] for s in scope}, history=history)
+        summary['queued_runs'] = _dispatch(conn, scan_id, fixed_at or db.now(), {s['code'] for s in scope},
+                                           price_deferred=price_deferred, history=history)
         completed = completed_reviews(conn, previous['started_at'] if previous else None, at)
         # Replay discoveries from failed scans, but not risk notices already saved with them.
         new_events = [e for e in events(conn) if e['scan_id'] > (previous['id'] if previous else 0)

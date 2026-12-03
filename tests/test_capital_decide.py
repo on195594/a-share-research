@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 import json
 
 import anyio
@@ -10,7 +11,7 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
-from a_share_research import api_keys, capital_decide, capital_recommendations, capital_scoring, db, deploy, market, overview, service
+from a_share_research import api_keys, capital_decide, capital_material, capital_recommendations, capital_scoring, db, deploy, market, overview, ready_set, service
 from a_share_research.account import evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Opening
 from a_share_research.core.market_data import MarketDataResult
@@ -25,9 +26,18 @@ MONDAY = CLOSE + timedelta(days=3)
 KEEP = dict(decision='keep', holdings={}, changes=[], keep_reason='等待下份订单披露')
 
 
+SAMPLES = json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())['reports']
+
+
+def publish_sample(conn, report, *, request=None):
+    code = report['code'][:6]
+    run = db.create_run(conn, code, status='done', request=request)
+    db.save_report(conn, run, code, report['name'], report['period'], True, report['verdict'], report['body'])
+
+
 def buy(shares, valid_until='2026-12-07'):
     return dict(decision='change', holdings={}, changes=[dict(
-        legs=[dict(side='buy', code='600991', shares=shares, framework='A')],
+        legs=[dict(side='buy', code='601899', shares=shares, framework='C')],
         funding_source='账户现金', destination='买入候选公司', reason_vs_keep='订单回款改善',
         invalidating_evidence='下季应收款增幅超过营收', valid_until=valid_until)])
 
@@ -39,7 +49,7 @@ def account(tmp_path, bind_account, monkeypatch):
         assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
         directory = tmp_path / 'evidence'
         sha = evidence.store(directory, b'fictional opening')
-        ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=5000),
+        ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=15000),
                           CLOSE.replace(hour=9), directory, sha, tolerance=Decimal(0))
         position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
         account_store.initialize(conn, assistant, 'fictional-asset-book', directory, [sha])
@@ -61,6 +71,24 @@ def account(tmp_path, bind_account, monkeypatch):
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
                             lambda codes: ({code: quote for code in codes}, industries))
         yield Context(conn, tmp_path / 'app.db', assistant), owner
+
+
+@pytest.fixture
+def ready_account(account, monkeypatch):
+    ctx, _ = account
+    for report in (SAMPLES[0], SAMPLES[2]):
+        publish_sample(ctx.connection, report)
+    fetch = commands_holdings.fetch_monitor_price_quotes
+
+    def prices(codes):
+        quotes, industries = fetch(codes)
+        for report in SAMPLES[:2]:
+            quotes[report['code'][:6]] = PriceQuote(report['body']['valuation_calc']['close'], CLOSE.date().isoformat(),
+                                                    '15:00:00', 'captured report close')
+        return quotes, replace(industries, value=industries.value | {'601899': '铜', '002946': '食品'})
+
+    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', prices)
+    return account
 
 
 def scripted(monkeypatch, proposals):
@@ -180,14 +208,14 @@ def test_research_question_copies_a_blind_card_gap(account, monkeypatch, code, q
     (buy(700), buy(100), 'insufficient_cash', 'executable'),
     (buy(700), buy(600), 'insufficient_cash', 'rejected'),
     (buy(101), buy(100), 'rounded_to_lot', 'executable'),
-    (dict(buy(100), changes=[dict(buy(100)['changes'][0], legs=[dict(side='buy', code='600991', shares=100, framework='C')])]),
-     buy(100), 'framework 须为 A通用', 'executable'),
+    (dict(buy(100), changes=[dict(buy(100)['changes'][0], legs=[dict(side='buy', code='601899', shares=100, framework='A')])]),
+     buy(100), 'framework 须为 C资源', 'executable'),
     (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research[0].question', 'executable'),
     (buy(100, valid_until='2026-11-27'), buy(100), 'valid_until', 'executable'),
     (buy('bad'), buy(100), 'changes.0.legs.0.shares', 'executable'),
 ])
-def test_submission_correction_and_final_ruling(account, monkeypatch, initial, corrected, problem, last_status):
-    ctx, _ = account
+def test_submission_correction_and_final_ruling(ready_account, monkeypatch, initial, corrected, problem, last_status):
+    ctx, _ = ready_account
     first = invoke(ctx, 'capital_decision_request', {})['data']
     proposals = [initial, *([initial] * 2 if last_status == 'rejected' else []), corrected]
     replies = scripted(monkeypatch, proposals)
@@ -196,7 +224,7 @@ def test_submission_correction_and_final_ruling(account, monkeypatch, initial, c
     feedback = replies[0].structured_content
     if 'legs' in feedback:
         assert feedback['legs'][0]['reason_code'] == problem
-        assert '600991' in feedback['legs'][0]['detail']
+        assert '601899' in feedback['legs'][0]['detail']
     else:
         assert problem in feedback['error']
     final = capital_recommendations.get(ctx.connection, replies[-1].structured_content['recommendation_id'])
@@ -205,9 +233,82 @@ def test_submission_correction_and_final_ruling(account, monkeypatch, initial, c
     assert leg['status'] == last_status
     if last_status == 'rejected':
         assert leg['reason_code'] == 'insufficient_cash' and leg['executed_shares'] == 0
-        assert final['ruling']['cash_after'] == 5000
+        assert final['ruling']['cash_after'] == 15000
     calls, = ctx.connection.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (first['task_id'],)).fetchone()
     assert json.loads(calls)[1]['messages'][-1]['content'] == feedback
+
+
+def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_account, monkeypatch):
+    ctx, _ = ready_account
+    conn = ctx.connection
+    zijin, milk, zijin_repeat, milk_repeat = SAMPLES[:4]
+    publish_sample(conn, milk)
+    publish_sample(conn, milk_repeat, request={'holdings_context': True})
+
+    def candidate(code):
+        snapshot, _, material = capital_material.prepare(conn)
+        item = next(c for c in material['candidates'] if c['code'] == code)
+        assert (code in snapshot.ready_codes) == item['ready']
+        return item
+
+    z_prices = [r['body']['valuation_calc']['v2']['support_below'] for r in (zijin_repeat, zijin)]
+    m_price = milk['body']['valuation_calc']['v2']['support_below']
+    confirmed = candidate('601899')
+    assert confirmed['thresholds'] == z_prices and confirmed['ready']
+    first = candidate('002946')
+    assert first['thresholds'] == [m_price] and not first['ready']
+    publish_sample(conn, milk_repeat)
+    second = candidate('002946')
+    assert second['thresholds'] == [milk_repeat['body']['stance_calc']['price'], m_price]
+    assert not second['ready']  # The captured 16.90 close is between the two thresholds.
+
+    invalid = buy(100)
+    leg, = invalid['changes'][0]['legs']
+    leg.update(code='002946', framework='E')
+    alternative = KEEP | dict(alternatives=[dict(legs=[leg], verdict='门槛分歧')])
+    invoke(ctx, 'capital_decision_request', {})
+    replies = scripted(monkeypatch, [invalid, alternative, buy(100)])
+    assert capital_decide.tick(conn)
+    for reply, path in zip(replies[:2], ('changes', 'alternatives'), strict=True):
+        assert reply.is_error and f'{path}[0].legs[0].code' in reply.structured_content['error']
+        assert 'ready=true' in reply.structured_content['error']
+    assert not replies[-1].is_error
+    record = capital_recommendations.get(conn, replies[-1].structured_content['recommendation_id'])
+    refs = record['snapshot']['evidence_refs']['candidate_report_ids']
+    blind_ids = [row[0] for row in conn.execute(
+        f"SELECT r.id FROM reports r JOIN runs u ON u.id=r.run_id WHERE {db.BLIND_FORMAL_REPORT}")]
+    assert sorted(refs) == sorted(blind_ids)
+
+    # Minimal variants of the same captured report isolate the veto and a new reporting period.
+    publish_sample(conn, zijin | {'body': zijin['body'] | {'stance_calc': {'action': '回避'}}})
+    publish_sample(conn, SAMPLES[4])
+    assert not candidate('601899')['ready']
+    # A same-period report without a stance (pre-contract shape) neither counts as a run nor blocks readiness.
+    publish_sample(conn, zijin | {'period': '2026-12-31', 'body': zijin['body'] | {'stance_calc': None}})
+    publish_sample(conn, zijin | {'period': '2026-12-31'})
+    current = candidate('601899')
+    assert not current['ready'] and current['thresholds'] == z_prices[-1:]
+    publish_sample(conn, zijin_repeat | {'period': '2026-12-31'})
+    assert candidate('601899')['ready']
+    # A priced first card cannot substitute for missing pricing on another run in the same period.
+    publish_sample(conn, zijin | {'period': '2026-12-31', 'body': zijin['body'] | {'valuation_calc': None}})
+    assert not candidate('601899')['ready']
+
+
+def test_frozen_wait_price_and_v2_hurdle_distance_boundaries():
+    card = SAMPLES[3]['body']
+    wait = card['stance_calc']['price']
+    # Use the other actual run's hurdle to distinguish the two price sources across expiry.
+    variant = card | {'valuation_calc': SAMPLES[1]['body']['valuation_calc']}
+    expiry = date.fromisoformat(card['stance_calc']['valid_until'])
+    assert ready_set.card_threshold(variant, expiry) == wait
+    assert ready_set.card_threshold(variant, expiry + timedelta(days=1)) == ready_set.hurdle_price(variant)
+    assert ready_set.card_threshold(variant | {'valuation_calc': None}, expiry + timedelta(days=1)) is None
+    for band in (Decimal(0), ready_set.RERUN_DISTANCE, ready_set.REFRESH_DISTANCE):
+        edge = Decimal(str(wait)) * (1 + band)
+        assert ready_set.within_distance(edge, wait, band)
+        assert not ready_set.within_distance(edge + Decimal('0.01'), wait, band)
+        assert not ready_set.within_distance(None, wait, band)
 
 
 def test_failed_decision_requeues_only_on_request_and_keeps_calls(account, monkeypatch):
@@ -248,10 +349,10 @@ def test_request_before_close_reports_conflict_without_queuing(account, monkeypa
 
 
 @pytest.fixture
-def pending_change(account, monkeypatch):
+def pending_change(ready_account, monkeypatch):
     import pandas as pd
 
-    ctx, _ = account
+    ctx, _ = ready_account
     conn = ctx.connection
     invoke(ctx, 'capital_decision_request', {})
     scripted(monkeypatch, [buy(100)])
@@ -261,13 +362,13 @@ def pending_change(account, monkeypatch):
         close = 11
 
         def query(self, api, **params):
-            frames = dict(daily=[dict(ts_code='600991.SH', open=10, high=11, close=self.close),
+            frames = dict(daily=[dict(ts_code='601899.SH', open=10, high=11, close=self.close),
                                  dict(ts_code='600993.SH', open=20, high=21, close=21)],
                           fund_daily=[dict(ts_code='515800.SH', open=1, high=1, close=1)],
-                          stk_limit=[dict(ts_code='600991.SH', up_limit=12, down_limit=8),
+                          stk_limit=[dict(ts_code='601899.SH', up_limit=12, down_limit=8),
                                      dict(ts_code='600993.SH', up_limit=24, down_limit=16)],
                           etf_limit=[dict(ts_code='515800.SH', up_limit=1.1, down_limit=.9)],
-                          adj_factor=[dict(ts_code='600991.SH', adj_factor=1), dict(ts_code='600993.SH', adj_factor=1)],
+                          adj_factor=[dict(ts_code='601899.SH', adj_factor=1), dict(ts_code='600993.SH', adj_factor=1)],
                           fund_adj=[dict(ts_code='515800.SH', adj_factor=1)])
             if api == 'suspend_d':
                 return pd.DataFrame(columns=['ts_code', 'suspend_timing'])
@@ -317,7 +418,7 @@ def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(pe
     assert conn.total_changes == writes
 
     # An afternoon transfer posted after scoring belongs to that close, after the opening trades.
-    post_transfer(ctx, 0, [dict(kind='deposit', cash=123, occurred_at=MONDAY.replace(hour=14))], [], 5123)
+    post_transfer(ctx, 0, [dict(kind='deposit', cash=123, occurred_at=MONDAY.replace(hour=14))], [], 15123)
     capital_scoring.advance_all(conn, '2026-11-30')
     updated = result()
     assert updated['trades'] == original['trades']
@@ -439,14 +540,14 @@ def test_idle_scoring_replays_backdated_and_voided_transfer(pending_change, monk
 
     original = score()
     assert original['result']['mark']['date'] == '2026-11-30'
-    post_transfer(ctx, 0, [dict(kind='deposit', cash=123, occurred_at=MONDAY.replace(hour=14))], [], 5123)
+    post_transfer(ctx, 0, [dict(kind='deposit', cash=123, occurred_at=MONDAY.replace(hour=14))], [], 15123)
     event_id, = conn.execute('SELECT id FROM account_journal').fetchone()
     updated = score()
     assert updated['transfer_ids'] == [event_id]
     for field in ('adopt_assets', 'hold_assets'):
         assert Decimal(updated['result']['mark'][field]) == Decimal(original['result']['mark'][field]) + 123
     assert_idle_fast_path(conn, monkeypatch)
-    post_transfer(ctx, 1, [], [event_id], 5000)
+    post_transfer(ctx, 1, [], [event_id], 15000)
     assert score() == original
 
 
@@ -470,11 +571,9 @@ def test_scoring_failure_preserves_decision_and_idle_return(account, monkeypatch
 
 
 def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sell(tmp_path, bind_account, monkeypatch):
-    from pathlib import Path
     from a_share_research.account.reconciliation import Event, Snapshot as BookSnapshot
 
-    real_report = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
-        'reports'] if r['code'] == '601899.SH')
+    real_report = SAMPLES[0]
 
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
@@ -498,19 +597,20 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
                                    drawdown_halt_amount=15000, slippage_bps=10)
         manifest = registry.register(conn, params)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
-        for code in ('600990', '600991'):
-            run = db.create_run(conn, code, status='done')
-            db.save_report(conn, run, code, '样本' + code, real_report['period'], True, real_report['verdict'], real_report['body'])
+        run = db.create_run(conn, '600990', status='done')
+        db.save_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
+        for report in (SAMPLES[0], SAMPLES[2]):
+            publish_sample(conn, report)
         conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
-            VALUES ('frozen',?,'20261127','{}','["600991.SH"]',
-                    '[{"code":"600991.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
+            VALUES ('frozen',?,'20261127','{}','["601899.SH"]',
+                    '[{"code":"601899.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
         monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
         monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
         quotes = {'600990': PriceQuote(22.6, '2026-11-27', '15:00:00', 'fixture'),
-                  '600991': PriceQuote(15, '2026-11-27', '15:00:00', 'fixture')}
-        industries = MarketDataResult({'600991': '电气设备'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
+                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture')}
+        industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
                             lambda codes: ({code: quotes[code] for code in codes}, industries))
 
@@ -521,8 +621,8 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
             holdings={'600990': dict(action='reduce', reason='换仓至更高预期收益标的')},
             changes=[dict(
                 legs=[dict(side='sell', code='600990', shares=1000),
-                      dict(side='buy', code='600991', shares=1000, framework='A')],
-                funding_source='卖出600990回款', destination='买入600991',
+                      dict(side='buy', code='601899', shares=1000, framework='C')],
+                funding_source='卖出600990回款', destination='买入601899',
                 reason_vs_keep='候选预期回报高', invalidating_evidence='下季订单同比转负', valid_until='2026-12-07',
             )],
         )
@@ -543,8 +643,8 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
         assert material['policy_constraints']['drawdown_halted'] is True
         assert material['comparisons']['buy_policy_status']['reason_code'] == 'drawdown_halt'
         assert material['comparisons']['cash_buys'] == [] and material['comparisons']['sell_then_buy'] == []
-        cand = next(c for c in material['candidates'] if c['code'] == '600991')
-        assert cand['card']['expected_return'] > 0.3
+        cand = next(c for c in material['candidates'] if c['code'] == '601899')
+        assert cand['card']['expected_return'] > 0.1
 
         record = capital_recommendations.get(conn, replies[1].structured_content['recommendation_id'])
         assert record['proposal']['decision'] == 'keep'
@@ -555,11 +655,9 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
 
 
 def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, bind_account, monkeypatch):
-    from pathlib import Path
     from a_share_research.account.reconciliation import Event, Snapshot as BookSnapshot
 
-    real_report = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
-        'reports'] if r['code'] == '601899.SH')
+    real_report = SAMPLES[0]
 
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
@@ -583,19 +681,20 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
                                    drawdown_halt_amount=15000, slippage_bps=10)
         manifest = registry.register(conn, params)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
-        for code in ('600990', '600991'):
-            run = db.create_run(conn, code, status='done')
-            db.save_report(conn, run, code, '样本' + code, real_report['period'], True, real_report['verdict'], real_report['body'])
+        run = db.create_run(conn, '600990', status='done')
+        db.save_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
+        for report in (SAMPLES[0], SAMPLES[2]):
+            publish_sample(conn, report)
         conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
-            VALUES ('frozen',?,'20261127','{}','["600991.SH"]',
-                    '[{"code":"600991.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
+            VALUES ('frozen',?,'20261127','{}','["601899.SH"]',
+                    '[{"code":"601899.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
         monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
         monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
         quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture'),
-                  '600991': PriceQuote(15, '2026-11-27', '15:00:00', 'fixture')}
-        industries = MarketDataResult({'600991': '电气设备'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
+                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture')}
+        industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
                             lambda codes: ({code: quotes[code] for code in codes}, industries))
 
@@ -606,8 +705,8 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
             holdings={'600990': dict(action='sell', reason='换仓至更高预期收益标的')},
             changes=[dict(
                 legs=[dict(side='sell', code='600990', shares=500),
-                      dict(side='buy', code='600991', shares=1000, framework='A')],
-                funding_source='卖出600990回款', destination='买入600991',
+                      dict(side='buy', code='601899', shares=1000, framework='C')],
+                funding_source='卖出600990回款', destination='买入601899',
                 reason_vs_keep='扣费后同期限预期收益高于不动与仅卖留现',
                 invalidating_evidence='下季订单同比转负', valid_until='2026-12-07',
             )],
@@ -698,6 +797,8 @@ def test_material_comparisons_caps_selected_targets_and_prioritizes_support_or_w
                       hurdle_price=10.2),
         ),
     ]
+    for candidate in candidates:
+        candidate['ready'] = True
     comp = capital_material._material_comparisons(snapshot, params, {}, candidates)
     buy_codes = {item['code'] for item in comp['cash_buys']} | {item['code'] for item in comp['blocked_buys']}
     assert len(buy_codes) == 8
@@ -707,11 +808,9 @@ def test_material_comparisons_caps_selected_targets_and_prioritizes_support_or_w
 
 
 def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attempt(tmp_path, bind_account, monkeypatch):
-    from pathlib import Path
     from a_share_research.account.reconciliation import Event, Snapshot as BookSnapshot
 
-    real_report = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
-        'reports'] if r['code'] == '601899.SH')
+    real_report = SAMPLES[0]
 
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
@@ -735,20 +834,23 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                                    drawdown_halt_amount=15000, slippage_bps=10)
         manifest = registry.register(conn, params)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
-        for code in ('600990', '600991', '600992'):
+        for code in ('600990', '600992'):
             run = db.create_run(conn, code, status='done')
             db.save_report(conn, run, code, '样本' + code, real_report['period'], True, real_report['verdict'], real_report['body'])
+        for report in (SAMPLES[0], SAMPLES[2], SAMPLES[1]):
+            publish_sample(conn, report)
         conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
-            VALUES ('frozen',?,'20261127','{}','["600991.SH"]',
-                    '[{"code":"600991.SH","name":"候选"},{"code":"600992.SH","name":"无行业"}]','[]','[]')""", (CLOSE.isoformat(),))
+            VALUES ('frozen',?,'20261127','{}','["601899.SH"]',
+                    '[{"code":"601899.SH","name":"候选"},{"code":"600992.SH","name":"无行业"}]','[]','[]')""", (CLOSE.isoformat(),))
         monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
         monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
         quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture'),
-                  '600991': PriceQuote(15, '2026-11-27', '15:00:00', 'fixture'),
+                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture'),
                   '600992': PriceQuote(12, '2026-11-27', '15:00:00', 'fixture')}
-        industries = MarketDataResult({'600991': '电气设备'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
+        quotes['002946'] = PriceQuote(SAMPLES[1]['body']['valuation_calc']['close'], CLOSE.date().isoformat(), '15:00:00', 'captured report close')
+        industries = MarketDataResult({'601899': '铜', '002946': '食品'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
                             lambda codes: ({code: quotes[code] for code in codes}, industries))
 
@@ -769,7 +871,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                     # 1. Partial trim + opening buy evaluation succeeds without incrementing attempt or finishing session.
                     partial = await client.call_tool('evaluate_legs', {'legs': [
                         {'side': 'sell', 'code': '600990', 'shares': 200},
-                        {'side': 'buy', 'code': '600991', 'shares': 300, 'framework': 'A'},
+                        {'side': 'buy', 'code': '601899', 'shares': 300, 'framework': 'C'},
                     ]})
                     assert not partial.is_error and not session.finished and session.attempt == 1
                     assert [leg['status'] for leg in partial.structured_content['legs']] == ['executable', 'executable']
@@ -777,7 +879,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
 
                     # 2. Infeasible legs still produce a ruling receipt (not is_error) with rejection details.
                     too_big = await client.call_tool('evaluate_legs', {'legs': [
-                        {'side': 'buy', 'code': '600991', 'shares': 90000, 'framework': 'A'},
+                        {'side': 'buy', 'code': '601899', 'shares': 90000, 'framework': 'C'},
                     ]})
                     assert not too_big.is_error and too_big.structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
 
@@ -785,8 +887,9 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                     for bad_args, snippet in [
                         ({'legs': []}, 'legs'),
                         ({'legs': [{'side': 'buy', 'code': '600999', 'shares': 100, 'framework': 'A'}]}, '候选或持仓代码'),
-                        ({'legs': [{'side': 'buy', 'code': '600991', 'shares': 100}]}, '新开仓必填'),
-                        ({'legs': [{'side': 'buy', 'code': '600991', 'shares': 100, 'framework': 'C'}]}, 'A通用'),
+                        ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100}]}, '新开仓必填'),
+                        ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'A'}]}, 'C资源'),
+                        ({'legs': [{'side': 'buy', 'code': '002946', 'shares': 100, 'framework': 'E'}]}, 'ready=true'),
                         ({'legs': [{'side': 'buy', 'code': '600992', 'shares': 100, 'framework': 'A'}]}, '行业未确认'),
                         ({'legs': [{'side': 'hold', 'code': '600990', 'shares': 100}]}, 'legs.0.side'),
                         ({'legs': [{'side': 'sell', 'code': '600990', 'shares': -100}]}, 'legs.0.shares'),
@@ -796,7 +899,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                     assert session.attempt == 1
 
                     # 4. Per-session cap allows up to 12 evaluations and returns actionable error on 13th.
-                    for _ in range(capital_decide.MAX_EVALUATIONS - 9):
+                    for _ in range(capital_decide.MAX_EVALUATIONS - 10):
                         ok = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
                         assert not ok.is_error
                     capped = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
@@ -808,8 +911,8 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                         decision='change',
                         holdings={'600990': dict(action='keep', reason='试算超额买入')},
                         changes=[dict(
-                            legs=[dict(side='buy', code='600991', shares=90000, framework='A')],
-                            funding_source='账户现金', destination='600991',
+                            legs=[dict(side='buy', code='601899', shares=90000, framework='C')],
+                            funding_source='账户现金', destination='601899',
                             reason_vs_keep='对比', invalidating_evidence='订单下降', valid_until='2026-12-07',
                         )],
                     )
@@ -841,11 +944,9 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                           invalidating_evidence='无', valid_until='2026-12-07')],
         )
         with pytest.raises(capital_recommendations.ProposalError, match='候选或持仓代码'):
-            capital_recommendations.validate_proposal(
-                out_of_universe, rec['snapshot'], {'600991', '600992'}, [], {'600991': 'A通用', '600992': None}
-            ) if False else capital_recommendations.validate_legs(
+            capital_recommendations.validate_legs(
                 capital_recommendations.Proposal.model_validate(out_of_universe).changes[0].legs,
-                held={'600990'}, candidate_codes={'600991', '600992'}, frameworks={'600991': 'A通用', '600992': None},
+                held={'600990'}, candidate_codes={'601899', '600992'}, ready_codes={'601899'}, frameworks={'601899': 'C资源', '600992': None},
             )
 
     # Calling evaluate_legs before record_call (attempt == 0) raises ValueError.

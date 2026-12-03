@@ -6,7 +6,7 @@ from decimal import Decimal, localcontext
 import json
 import sqlite3
 
-from a_share_research import capital_recommendations, capital_snapshot, db, scans, valuation
+from a_share_research import capital_recommendations, capital_snapshot, db, ready_set, scans, valuation
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards, trading_costs
 from a_share_research.policy.v0 import domain, monitor_research, portfolio_scenario
@@ -281,8 +281,7 @@ def _summary(conn, card):
         'summary': card['summary'], 'risks': list(card['risks']),
         # The blind researcher's own open evidence, offered as public follow-up questions.
         'gaps': json.loads(gaps) if gaps is not None else [],
-        'hurdle_price': card['valuation_calc']['v2']['support_below']
-        if card['valuation_calc'] is not None and 'v2' in card['valuation_calc'] else None}
+        'hurdle_price': ready_set.hurdle_price(card)}
 
 
 def _executable_buy_plan(snapshot: Snapshot, parameters: dict, pre_legs: list[portfolio_scenario.Leg],
@@ -333,7 +332,7 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
         code = c['code']
         card = c.get('card')
         opening = c.get('opening')
-        if (opening and opening.get('framework') is not None and code in snapshot.candidate_closes
+        if (c['ready'] and opening and opening.get('framework') is not None and code in snapshot.candidate_closes
                 and card and card.get('expected_return') is not None and card.get('horizon_years')):
             targets[code] = (snapshot.candidate_closes[code], opening['framework'], card['expected_return'], 'reason' in c)
     for code, holding in snapshot.holdings.items():
@@ -440,9 +439,7 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
 
 
 def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
-    codes = [row[0] for row in conn.execute(
-        f'SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id=r.run_id '
-        f'WHERE {db.BLIND_FORMAL_REPORT} ORDER BY r.company_key')]
+    codes = scans.blind_card_codes(conn)
     snapshot = capital_snapshot.freeze(conn, candidate_codes=tuple(codes))
     with db.transaction(conn, immediate=False):
         parameters = capital_snapshot.decision_parameters(conn, snapshot)
@@ -461,16 +458,22 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             card = scans.card_or_none(conn, code, history=history)
             if card is None or card['status'] != '有效':
                 continue
-            candidate = dict(code=code, name=card['name'], card=_summary(conn, card))
-            if code in snapshot.candidate_closes:
-                candidate['opening'] = _opening(code, snapshot.candidate_closes[code], snapshot.candidate_industries.get(code),
-                                                snapshot.total_assets, parameters)
+            period_cards = ready_set.period_cards(conn, card, snapshot.as_of.date())
+            thresholds = [c['threshold'] for c in period_cards]
+            close = snapshot.candidate_closes.get(code)
+            ready = len(period_cards) >= 2 and all(
+                c['stance_action'] != '回避' and ready_set.within_distance(close, c['threshold'], Decimal(0))
+                for c in period_cards)
+            candidate = dict(code=code, name=card['name'], card=_summary(conn, card), ready=ready, thresholds=thresholds)
+            if close is not None:
+                candidate['opening'] = _opening(code, close, snapshot.candidate_industries.get(code), snapshot.total_assets, parameters)
                 if reason := monitor_research._opportunity(monitor_research._row(code, card), snapshot.as_of.date()):
                     candidate['reason'] = reason
             candidates.append(candidate)
-            report_ids.append(card['report_id'])
+            report_ids.extend([c['report_id'] for c in period_cards] or [card['report_id']])
         selected = {c['code'] for c in candidates}
-        snapshot = replace(snapshot, candidate_closes={c: v for c, v in snapshot.candidate_closes.items() if c in selected},
+        snapshot = replace(snapshot, ready_codes=tuple(c['code'] for c in candidates if c['ready']),
+                           candidate_closes={c: v for c, v in snapshot.candidate_closes.items() if c in selected},
                            evidence_refs=snapshot.evidence_refs | dict(report_ids=holding_report_ids,
                                candidate_report_ids=report_ids))
         public = capital_recommendations._SNAPSHOT.dump_python(snapshot, mode='json', include={
