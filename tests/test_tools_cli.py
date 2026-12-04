@@ -234,10 +234,10 @@ def test_connect_only_accepts_literal_loopback_origins(connect, tmp_path, offlin
 
 
 @pytest.mark.parametrize('url', ['http://127.0.0.1:8621', 'http://127.0.0.1:8621/tools'])
-def test_old_rest_config_requires_explicit_upgrade(tmp_path, offline, capsys, url):
+def test_loopback_url_requires_https_mcp_endpoint(tmp_path, offline, capsys, url):
     assert command(private_config(tmp_path, url=url), 'tools') == 1
     output = capsys.readouterr()
-    assert not output.out and '升级' in output.err and '/mcp' in output.err
+    assert not output.out and 'HTTPS /mcp' in output.err
 
 
 @pytest.mark.parametrize('changes', [

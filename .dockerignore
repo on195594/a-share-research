@@ -1,6 +1,8 @@
 .venv
 .env*
 data
+*.db*
+**/*.db*
 tests
 .git
 .pytest_cache

@@ -66,15 +66,9 @@ def test_install_lifecycle(installer_repo, tmp_path):
     unrelated.chmod(0o640)
     before = unrelated.stat()
     installer = load("install")
-    for name in installer.OBSOLETE:
-        (target / name).write_text("retired script\n")
-    result = run_install(repo, target, "--check")
-    assert result.returncode == 1 and "待移除" in result.stdout
-    assert all((target / name).exists() for name in installer.OBSOLETE)
     result = run_install(repo, target, "--apply")
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.count("一致 ") == len(installer.scripts())
-    assert not any((target / name).exists() for name in installer.OBSOLETE)
     assert unrelated.read_text() == "unrelated host script\n"
     assert (unrelated.stat().st_mode, unrelated.stat().st_mtime_ns) == (before.st_mode, before.st_mtime_ns)
     for source in installer.scripts():

@@ -28,6 +28,14 @@ def test_original_golden_and_immutability():
     assert result['stderr'] == '' and result['failures'] == []
     assert result['metrics']['pnl'] == 2787
     assert result['metrics']['flows'] == [['2026-05-27', -10005.], ['2026-07-09', 300.], ['2026-09-30', 5992.]]
+    index_units = 10005 / 100 - 300 / 120 - 5992 / 150
+    for index in result['metrics']['comparisons']:
+        assert index['pnl'] == pytest.approx(-10005 + 300 + 5992 + index_units * 160)
+
+
+def test_flow_after_last_index_close_is_rejected():
+    with pytest.raises(ValueError, match='2026-10-22'):
+        benchmark_input.public_market_equivalent([('2026-10-22', -100.)], CLOSES)
 
 
 def test_common_day_ignores_later_events_but_retains_inferred_notice():

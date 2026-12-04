@@ -336,7 +336,6 @@ def _complete(ctx, row, start):
                 text = evaluated['stdout']
                 if job == 'stop_alert':
                     state = evaluated['state']
-                    text = text.replace('按 a-stock-monitor 复核止损与 L3；', '按 a-share 的生效政策复核止损与 L3；')
                 elif job == 'benchmark':
                     text = '📊 A股账本月度对比\n' + text
                 if evaluated['stderr']:

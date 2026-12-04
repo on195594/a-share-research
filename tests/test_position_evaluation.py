@@ -38,7 +38,11 @@ def test_exact_stdout_and_immutability(snapshot):
     sizing = result['sizing']
     assert json.loads(result['stdout']) == sizing
     assert sizing['max_shares'] == 300
-    assert [t['cumulative_shares'] for t in sizing['tranches']] == [100, 200, 300]
+    assert sizing['risk_per_share'] == pytest.approx(29.5 - 23.6)
+    assert sizing['limits'] == {'single_stock_remaining': 2000., 'portfolio_remaining': 7700.}
+    assert sizing['binding_limit'] == 'single_stock_remaining'
+    assert [(t['stage'], t['cumulative_shares']) for t in sizing['tranches']] == [
+        ('1/3', 100), ('2/3', 200), ('1', 300)]
     assert sizing['action_status'] == 'not_formed' and sizing['execution_status'] == 'not_checked'
 
 
@@ -46,6 +50,7 @@ def test_existing_risk_cash_and_board_lots(snapshot):
     existing = evaluate(bundle(snapshot, code='600000', price=12.3, framework='B'))['sizing']
     assert existing['existing_position_stop_risk'] == 300
     assert existing['limits']['single_stock_remaining'] == 1700
+    assert existing['max_shares'] * existing['risk_per_share'] <= 1700
     assert evaluate(bundle(snapshot, code='688578', price=83.))['sizing']['max_shares'] == 0
     # Explicit policy/cash boundary variants of the recorded account.
     snapshot['account']['risk_policy'].update(policy_id='personal', max_position_risk_pct=6., max_portfolio_risk_pct=18.)
@@ -58,15 +63,36 @@ def test_existing_risk_cash_and_board_lots(snapshot):
     assert evaluate(bundle(snapshot, cash=0.))['sizing']['max_shares'] == 0
 
 
-@pytest.mark.parametrize('variant', ['denominator', 'permission', 'rounded_stop'])
+def test_portfolio_budget_below_one_lot(snapshot):
+    snapshot['account'].update(total_stop_risk=7900., known_stop_risk_lower_bound=7900., total_stop_risk_pct=7.9)
+    tight = evaluate(bundle(snapshot))['sizing']
+    assert tight['binding_limit'] == 'budget_below_one_lot' and tight['max_shares'] == 0
+    assert [t['cumulative_shares'] for t in tight['tranches']] == [0, 0, 0]
+
+
+def test_incomplete_risk_cannot_clear_review_for_sizing(snapshot):
+    snapshot['account'].update(total_stop_risk=None, total_stop_risk_pct=None, risk_budget_status=None)
+    with pytest.raises(ValueError, match='unknown holding risk budget'):
+        evaluate(bundle(snapshot))
+
+
+def test_star_restriction_only_rejects_the_restricted_board(snapshot):
+    policy = snapshot['account']['risk_policy']
+    policy.update(policy_id='personal', max_position_risk_pct=6., max_portfolio_risk_pct=18.)
+    policy['untradable_boards'] = ['STAR']
+    policy['field_sources']['untradable_boards'] = 'policy_file'
+    assert evaluate(bundle(snapshot))['sizing']['max_shares'] == 1000
+    assert evaluate(bundle(snapshot, code='300750', price=380.))['sizing']['max_shares'] == 0
+    blocked = evaluate(bundle(snapshot, code='688578', price=83.))
+    assert blocked['status'] == 'unavailable' and blocked['sizing'] is None
+    assert '科创板' in blocked['stderr']
+
+
+@pytest.mark.parametrize('variant', ['denominator', 'rounded_stop'])
 def test_valid_snapshot_unavailable(snapshot, variant):
     proposal = {}
     if variant == 'denominator':
         snapshot['account']['denominator_requires_review'] = True
-    elif variant == 'permission':
-        snapshot['account']['risk_policy']['untradable_boards'] = ['STAR']
-        snapshot['account']['risk_policy']['field_sources']['untradable_boards'] = 'policy_file'
-        proposal = dict(code='688578', price=83.)
     else:
         proposal = dict(price=0.001)
     result = evaluate(bundle(snapshot, **proposal))
@@ -87,9 +113,12 @@ def test_captured_research_checkpoint_semantics(snapshot, code):
     else:
         assert f"首批 tranches[0]：{result['tranches'][0]['cumulative_shares']} 股" in result['note']
         assert '参考，不阻止首批' in result['note']
+        assert '更新的有效研究确认' in result['note']
+        if code == '300750':
+            assert result['tranches'][0]['cumulative_shares'] == 0
 
 
-@pytest.mark.parametrize('proposal', [dict(code='１２３４５６'), dict(price=True), dict(cash=-1)])
+@pytest.mark.parametrize('proposal', [dict(code='１２３４５６'), dict(price=True), dict(cash=-1), dict(framework='X')])
 def test_proposal_strict_boundary(snapshot, proposal):
     with pytest.raises(ValueError):
         evaluate(bundle(snapshot, **proposal))

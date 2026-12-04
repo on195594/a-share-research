@@ -74,6 +74,8 @@ def test_stop_delivered_state_and_replay(context, stop_capture):
     repeated = run(ctx, 'stop_alert', b)
     assert repeated['text'] == first['text'] and stop_capture == [{}, {}]
     evaluation = receipt(ctx, first)['result']
+    assert first['text'] == evaluation['stdout']
+    assert '按 a-share 的生效政策复核止损与 L3' in first['text']
     assert evaluation['alerts'] == [{'code': '000963', 'level': 'stop1'}]
     assert first['state'] == evaluation['state']
     saved = ack(ctx, repeated)
@@ -433,21 +435,6 @@ def test_daily_text_uses_account_reconciliation_wording(context, daily_bundle, m
     ready = run(ctx, 'daily_brief', DAY)
     assert '登记日2026-09-17 应收280.00元（通过 a-share 核对券商流水）' in ready['text']
     assert '通过 a-share 核对券商流水' in receipt(ctx, ready)['result']['stdout']
-
-
-def test_stop_text_replaces_legacy_policy_name(context, stop_capture, monkeypatch):
-    evaluate = stop_evaluation.evaluate
-
-    def legacy_wording(*args):
-        result = evaluate(*args)
-        result['stdout'] = result['stdout'].replace('按 a-share 的生效政策复核', '按 a-stock-monitor 复核')
-        return result
-
-    monkeypatch.setattr(stop_evaluation, 'evaluate', legacy_wording)
-    ctx, _ = context
-    ready = run(ctx, 'stop_alert', DAY + 'T10:35')
-    assert '按 a-share 的生效政策复核止损与 L3' in ready['text']
-    assert '按 a-stock-monitor 复核止损与 L3' in receipt(ctx, ready)['result']['stdout']
 
 
 @pytest.mark.parametrize(('day', 'lookup'), [(DAY, DAY), ('2026-10-23', DAY), ('2026-10-23', '2026-10-23')])

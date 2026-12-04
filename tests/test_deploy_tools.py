@@ -17,11 +17,10 @@ UP = ('docker', 'compose', 'up', '-d', '--no-build', '--no-deps', *deploy.COMPOS
 
 
 @pytest.fixture
-def operations(tmp_path, monkeypatch):
+def operations(tmp_path, monkeypatch, local_policy):
     def setup(*, missing_fast=False, failure=None):
         data = tmp_path / 'data'
         data.mkdir(mode=0o700)
-        db.migrate_database(data / 'app.db').close()
         containers = dict.fromkeys(deploy.COMPOSE_SERVICES, 'old-web')
         if missing_fast:
             del containers['worker-fast']
@@ -110,13 +109,13 @@ def operations(tmp_path, monkeypatch):
         monkeypatch.setattr(deploy, 'run', run)
         monkeypatch.setattr(deploy, 'wait_ready', ready)
         monkeypatch.setattr(deploy, 'create_release_backup', create_backup)
-        monkeypatch.setattr(deploy, 'policy_probe', lambda **_: {'applicable': False})
+        state.policy = local_policy(state)
         return state
     return setup
 
 
 def release(state, **kwargs):
-    deploy.deploy('revision', state.evidence, policy_not_applicable=True, **kwargs)
+    deploy.deploy('revision', state.evidence, **kwargs)
 
 
 def test_release_sequence_checks_env_stops_backs_up_migrates_and_verifies(operations):
@@ -248,9 +247,9 @@ def test_new_batch_in_shutdown_window_is_preserved(operations, monkeypatch, annu
         assert accepted == [service.request_batch(conn, 'web-owner', 'during-shutdown')]
 
 
-def test_plan_then_release_with_standing_authorization(operations, local_policy):
+def test_plan_then_release_with_standing_authorization(operations):
     state = operations()
-    local = local_policy(state)
+    local = state.policy
     deploy.deploy('revision', state.evidence.parent / 'plan', plan_policy=True)
     plan = json.loads((state.evidence.parent / 'plan' / 'policy-plan.json').read_text())
     assert plan['policy']['target_identity'] == local.target['identity'] and local.count() == 1
@@ -266,10 +265,10 @@ def test_plan_then_release_with_standing_authorization(operations, local_policy)
 
 
 @pytest.mark.parametrize('offline', [True, False])
-def test_rollback_uses_restored_or_current_policy(operations, local_policy, offline):
+def test_rollback_uses_restored_or_current_policy(operations, offline):
     state = operations()
-    local = local_policy(state)
-    deploy.deploy('revision', state.evidence, approval_path=local.approve())
+    local = state.policy
+    deploy.deploy('revision', state.evidence)
     if offline:
         state.running = dict.fromkeys(state.running, False)
         backup = json.loads((state.evidence / 'manifest.json').read_text())['backup']
@@ -283,9 +282,9 @@ def test_rollback_uses_restored_or_current_policy(operations, local_policy, offl
     assert json.loads((rollback / 'policy-gate.json').read_text())['installed']
 
 
-def test_post_switch_activation_failure_stops_new_containers(operations, local_policy):
+def test_post_switch_activation_failure_stops_new_containers(operations):
     state = operations()
-    local = local_policy(state)
+    local = state.policy
     local.failed_writes = True
     with pytest.raises(RuntimeError, match='activation failure'):
         deploy.deploy('revision', state.evidence)

@@ -2,7 +2,7 @@ x-service: &service
   image: a-share-research-web
   restart: unless-stopped
   env_file: .env
-  environment:
+  environment: &environment
     DATA_DIR: /data
     METHOD_CARDS_DIR: /method-cards
   labels:
@@ -11,6 +11,9 @@ x-service: &service
 services:
   web:
     <<: *service
+    environment:
+      <<: *environment
+      PI_AGENT_DIR: ""
     build: .
     container_name: a-share-research-web
     stop_grace_period: 65s

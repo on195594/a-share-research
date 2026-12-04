@@ -112,25 +112,5 @@ def test_persistent_roles_cannot_use_owner_token_for_research(server, mcp):
         assert rpc(client, token, 'tools/list').status_code == 401
 
 
-def test_retired_json_entries_are_gone(server, mcp):
-    _, client, url, *_ = server
-    for path in ('/api/research/budget', '/api/request?request_id=lost-http-response', '/api/schema',
-                 '/api/reports?code=600519', '/api/search?q=cash', '/api/batches/monthly/2026-11',
-                 '/api/companies/600519/card', '/api/cards', '/api/subscriptions', '/api/scans/weekly',
-                 '/api/scans/1', '/api/runs/1', '/api/reports/1'):
-        assert client.get(url + path, timeout=3).status_code == 404
-    same_origin = {'Origin': url}
-    for path in ('/api/research', '/api/reports/1/feedback', '/api/batches/monthly', '/api/scans', '/api/session/revoke'):
-        assert client.post(url + path, json={}, headers=same_origin, timeout=3).status_code == 404
-    assert client.put(url + '/api/subscriptions', json={}, headers=same_origin, timeout=3).status_code == 404
-    assert client.put(url + '/api/scan-requests/x', headers=same_origin, timeout=3).status_code == 404
-    # Without the retired machine exemption, cross-origin writes stop at the same-origin guard.
-    assert client.post(url + '/api/research', json={}, timeout=3).status_code == 403
-    tools, token = mcp
-    headers = {'Authorization': 'Bearer ' + token}
-    assert tools.get('/tools', headers=headers).status_code == 404
-    assert tools.post('/tools/research_cards', headers=headers | same_origin, json={}).status_code == 404
-
-
 def test_web_app_declares_no_legacy_api_routes(web):
     assert not any(getattr(r, 'path', '').startswith(('/api/', '/tools')) for r in web.app.routes)

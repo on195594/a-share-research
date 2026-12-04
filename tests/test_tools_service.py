@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from requests import ConnectionError as UpstreamConnectionError
 
 from a_share_research import api_keys, companies, db, service
+from a_share_research.tools.control import ControlError, Gate
 from a_share_research.tools.registry import Arguments, Context, Payload, TOOLS, ToolError, invoke
 from support.mcp import ORIGIN, list_tools, protocol_error, rpc, tool_data, tool_error
 
@@ -360,3 +361,22 @@ def test_capital_scores_and_company_lookup_tools(web, tmp_path, mcp_app, monkeyp
             raise UpstreamConnectionError('offline')
         monkeypatch.setattr(companies, 'stock_list', offline)
         assert tool_error(tools, token, 'research_company_lookup', {'q': '茅台'})['code'] == 'unavailable'
+
+
+def test_admission_limit_and_exception_release():
+    gate = Gate()
+    assert gate.status() == {'in_flight': 0}
+    with gate.acquire(limited=False), gate.acquire(), gate.acquire():
+        assert gate.status() == {'in_flight': 3}
+        with pytest.raises(ControlError) as error:
+            with gate.acquire():
+                pytest.fail('full gate admitted request')
+        assert (error.value.code, error.value.status) == ('busy', 503)
+        with gate.acquire(limited=False):
+            assert gate.status() == {'in_flight': 4}
+    with pytest.raises(RuntimeError, match='request failed'):
+        with gate.acquire():
+            raise RuntimeError('request failed')
+    with gate.acquire(), gate.acquire():
+        assert gate.status()['in_flight'] == 2
+    assert gate.status()['in_flight'] == 0

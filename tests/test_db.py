@@ -136,6 +136,10 @@ def test_migrate_cli_upgrades_legacy_database(tmp_path, explicit_path):
     assert json.loads(result.stdout) == {"database": str(path), "schema_version": len(db.MIGRATIONS)}
     with closing(db.open(path)) as conn:
         assert_derived(conn)
+        assert {'quote_snapshots', 'market_indicator_snapshots', 'qualitative_only_securities'} <= {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {'quote_price', 'quote_as_of', 'quote_source', 'scoring_status'} <= {
+            row['name'] for row in conn.execute("PRAGMA table_info(analysis_results)")}
         assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == len(RECORDS)
     if explicit_path:
         assert not data.exists()

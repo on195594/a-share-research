@@ -9,12 +9,13 @@ from urllib.parse import urlsplit
 
 
 ROOT=Path(__file__).resolve().parents[2]
-HOSTS=('claude','codex','hermes','agy')
+HOSTS=('claude','codex','hermes','agy','pi')
 DESTINATIONS={
     'claude':'.claude/skills/a-share',
     'codex':'.agents/skills/a-share',
     'hermes':'.hermes/skills/a-share',
     'agy':'.gemini/config/skills/a-share',
+    'pi':'.pi/agent/skills/a-share',
 }
 
 
@@ -54,6 +55,10 @@ def prepare(output: Path, home: Path, mcp_url: str) -> dict:
           f'bearer_token_env_var = "{token_vars["codex"]}"\n'
           'enabled = false\nstartup_timeout_sec = 10\ntool_timeout_sec = 40\n')
     dump('configs/hermes.config.json', {'mcp_servers': {'ashare': http('hermes', enabled=False, connect_timeout=10, timeout=40)}})
+    dump('configs/pi.mcp.json', {
+        '$schema': 'https://pi.dev/schemas/mcp.schema.json',
+        'mcpServers': {'ashare': http('pi', enabled=False, timeout=40)},
+    })
     # AGY substitutes plugin setup variables in headers, not process environment variables.
     dump('configs/agy/ashare/plugin.json', {
         'name': 'ashare', 'displayName': 'A 股研究', 'version': '1.0.0', 'description': '连接 A 股研究 MCP 服务。',

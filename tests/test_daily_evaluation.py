@@ -9,9 +9,9 @@ import pytest
 
 from a_share_research.policy import daily_evaluation
 from a_share_research.policy.daily_evaluation import implemented_rows
-from a_share_research.policy.v0 import commands_monitor
+from a_share_research.policy.v0 import commands_holdings, commands_monitor
 from support.evaluations import provider
-from support.policy_replay import HUADONG_DIVIDENDS, _seed_holding
+from support.policy_replay import HUADONG_DIVIDENDS, HUADONG_EVENTS, _seed_holding
 
 
 def evaluate(value):
@@ -36,6 +36,26 @@ def test_existing_dividend_on_record_or_pay_day_suppresses_missing_claim(daily_b
     result = evaluate(bundle)
     assert result['dividends']['findings'] == []
     assert '应收280.00元' not in result['stdout']
+
+
+def test_entitlement_uses_the_record_date_position_even_after_a_later_sale():
+    def missing(sale_day, as_of):
+        events = [*HUADONG_EVENTS, ('sell', sale_day, 800, 26., 0., 10.4, None, 0)]
+        return commands_holdings.unrecorded_dividends(events, HUADONG_DIVIDENDS, as_of)
+
+    assert missing('2026-09-17', '2026-10-22') == []
+    assert missing('2026-10-08', '2026-09-16') == []
+    [item] = missing('2026-10-08', '2026-10-22')
+    assert (item['record_date'], item['shares'], item['cash']) == ('2026-09-17', 800, 280.)
+
+
+def test_bonus_shares_match_a_positive_share_adjustment(daily_bundle):
+    dividend = daily_bundle['dividends'][0]
+    dividend['provider']['rows'][1].update(cash_div_tax=0., stk_div=.3)
+    [finding] = evaluate(daily_bundle)['dividends']['findings']
+    assert finding['item']['split_ratio'] == .3
+    dividend['events'].append(['adjustment', '2026-09-17', 240, 22.7, 0., 0., None, 0])
+    assert evaluate(daily_bundle)['dividends']['findings'] == []
 
 
 def test_cash_plus_split_partial_entry_retains_cash_message(daily_bundle):

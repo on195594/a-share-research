@@ -416,14 +416,6 @@ def local_policy(tmp_path, monkeypatch):
         local.activation = command(deploy.POLICY_ACTIVATE, dict(identity=candidate['identity'], parameters=params,
             expected_id=0, request_id='predecessor', reason='synthetic initial fixture'))
         local.target = command(deploy.POLICY_PROBE, dict(action='candidate', parameters=params), image='new-web')
-        local.approval = dict(identity=local.target['identity'], expected_id=local.activation['id'],
-                             request_id='approved-release-once', reason='isolated exact release approval')
-        local.approval_path = tmp_path / 'approval.json'
-        def approve():
-            local.approval_path.write_text(json.dumps(local.approval))
-            local.approval_path.chmod(0o600)
-            return local.approval_path
-        local.approve = approve
         def count():
             with closing(sqlite3.connect(database)) as conn:
                 return conn.execute('SELECT COUNT(*) FROM policy_activations').fetchone()[0]

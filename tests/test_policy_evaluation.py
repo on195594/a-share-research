@@ -5,7 +5,7 @@ from datetime import datetime
 import pytest
 
 from a_share_research.policy import evaluation
-from a_share_research.policy.v0 import commands_monitor, risk_budget
+from a_share_research.policy.v0 import commands_monitor, monitor_contract, risk_budget
 from a_share_research.policy.v0.market_quotes import PriceQuote
 from a_share_research.core.market_data import MarketDataResult
 
@@ -93,6 +93,10 @@ def test_unapplied_policy_keeps_scope_gap(bundle):
     assert actual == commands_monitor.build_monitor_snapshot(**(bundle | {'now': datetime.fromisoformat(bundle['now'])}))
     assert actual['account']['risk_policy']['status'] == marker
     assert actual['account']['denominator_requires_review'] is True
+    assert monitor_contract.validate_monitor_snapshot(actual) is actual
+    actual['account']['risk_policy']['max_position_risk_pct'] = 2
+    with pytest.raises(monitor_contract.MonitorContractError, match='must be null'):
+        monitor_contract.validate_monitor_snapshot(actual)
 
 
 def file_parameters():

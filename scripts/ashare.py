@@ -83,8 +83,6 @@ def configuration(filename):
         if not isinstance(settings, dict) or not isinstance(settings.get('url'), str):
             raise ValueError
         url = settings['url']
-        if url.rstrip('/') in ('http://127.0.0.1:8621', 'http://127.0.0.1:8621/tools'):
-            raise ClientError('参数错误：请升级旧 /tools 配置，url 改为公网 HTTPS /mcp 地址；本机直连请另填 connect')
         if set(settings) not in ({'url', 'token'}, {'url', 'token', 'connect'}):
             raise ValueError
         if (not re.fullmatch(r'https://(?:[A-Za-z0-9.-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]+)?/mcp', url)

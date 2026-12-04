@@ -2,7 +2,6 @@
 
 import argparse
 import fcntl
-import stat
 import json
 import logging
 import os
@@ -17,7 +16,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
 
-from a_share_research import backup as recovery, db, gate
+from a_share_research import backup as recovery, db
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE_REPOSITORY = "a-share-research-web"
@@ -222,25 +221,6 @@ def release_lock():
         yield
 
 
-def private_json(path):
-    """Read approval, not shell code; credentials never enter argv or evidence."""
-    path = Path(path).absolute()
-    if any(p.is_symlink() for p in (path, *path.parents)):
-        raise RuntimeError('批准输入须为私有常规文件')
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, 'rb') as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
-            raise RuntimeError('批准输入须为属主的 0600 常规文件')
-        limit = 65536
-        raw = stream.read(limit + 1)
-    try:
-        if len(raw) > limit: raise ValueError
-        return gate.loads_strict(raw)
-    except (ValueError, UnicodeError, RecursionError):
-        raise RuntimeError('批准输入无效') from None
-
-
 def policy_command(script, payload, *, image=None, data=None):
     if image:
         mount = ['-v', f'{data}:/data'] if data else []
@@ -295,7 +275,7 @@ def policy_summary(state):
 
 
 def identity_diff(old, new):
-    """Only hashes/paths and parameter equality; never approval credentials."""
+    """Summarize changes using hashes, paths and parameter equality."""
     def changed(a, b):
         return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
     return dict(identity=[old['identity'], new['identity']],
@@ -304,28 +284,11 @@ def identity_diff(old, new):
                 guides=changed(old['files']['guides'], new['files']['guides']))
 
 
-def approval_for(approval, manifest, predecessor):
-    try:
-        allowed = {'identity', 'expected_id', 'request_id', 'reason'}
-        if (set(approval) != allowed or approval['identity'] != manifest['identity']
-                or type(approval['expected_id']) is not int or approval['expected_id'] != predecessor):
-            raise ValueError
-        from a_share_research.policy.registry import _text
-        for key, limit in (('request_id', 128), ('reason', 1000)):
-            _text(approval[key], key, limit)
-        return dict(approval)
-    except (KeyError, ValueError, TypeError):
-        raise RuntimeError('缺少本次精确 identity/expected_id/request_id/reason 的明确批准') from None
-
-
-def freeze_policy(images, *, approval, not_applicable, preview=False, standing=None, offline_data=None):
+def freeze_policy(images, *, code, preview=False, offline_data=None):
     """Bind the release to the observed activation and its unchanged parameters."""
     current = policy_probe(image=images['web'], data=offline_data) if offline_data else policy_probe()
-    if current.get('applicable') is False:
-        if not not_applicable or approval:
-            raise RuntimeError('required 政策缺失；不得发布')
-        # The explicit opt-out is only for a policy-free old research instance.
-        return dict(required=False)
+    if not current['applicable']:
+        raise RuntimeError('缺少已激活的政策；不得发布')
     if not current['valid']:
         raise RuntimeError('原政策参数无效、过期或不适用账户')
     old = current['manifest']
@@ -337,11 +300,9 @@ def freeze_policy(images, *, approval, not_applicable, preview=False, standing=N
     intent = None
     if candidate['identity'] != current['identity'] and not preview:
         pred = current['activation']['id']
-        if approval is None and standing is not None:
-            approval = dict(identity=candidate['identity'], expected_id=pred, request_id=f'release-{standing}-after-{pred}',
-                            reason=f'所有者常设授权：发布 {standing} 时激活新政策身份，原参数不变')
-        intent = approval_for(approval, candidate, pred)
-    return dict(required=True, predecessor=current['activation'], parameters=old['parameters'],
+        intent = dict(identity=candidate['identity'], expected_id=pred, request_id=f'release-{code}-after-{pred}',
+                      reason=f'所有者常设授权：发布 {code} 时激活新政策身份，原参数不变')
+    return dict(predecessor=current['activation'], parameters=old['parameters'],
                 target_identity=candidate['identity'], target_manifest=candidate,
                 intent=intent,
                 diff=identity_diff(old, candidate))
@@ -351,11 +312,6 @@ def policy_gate(frozen, *, save=lambda *_: None):
     """Verify the latest active policy even after a successful idempotent replay."""
     current = policy_probe()
     save('policy-observed.json', policy_summary(current) | dict(at=db.now()))
-    if not frozen['required']:
-        if current.get('applicable') is not False:
-            raise RuntimeError('政策不适用声明与实际状态不符')
-        save('policy-gate.json', policy_summary(current))
-        return current
     if not current.get('applicable') or not current['valid'] or current['manifest']['parameters'] != frozen['parameters']:
         raise RuntimeError('政策门禁：状态未知、参数无效或账户不适用')
     predecessor = frozen['predecessor']
@@ -377,7 +333,7 @@ def policy_gate(frozen, *, save=lambda *_: None):
                     if attempt:
                         raise
         if not isinstance(expected, dict) or not _our_activation(expected, intent):
-            raise RuntimeError('激活回执与本次冻结批准不符')
+            raise RuntimeError('激活回执与本次冻结的激活意图不符')
         # Also reread if an earlier process committed and lost its reply.
         current = policy_probe()
     if (not current.get('applicable') or current['identity'] != frozen['target_identity'] or current['installed'] is not True or current['valid'] is not True
@@ -443,7 +399,7 @@ def compose(*args):
 
 
 def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_entry: bool = False,
-           approval_path: Path | None = None, policy_not_applicable: bool = False, plan_policy: bool = False) -> None:
+           plan_policy: bool = False) -> None:
     with release_lock():
         revision = run('git', 'rev-parse', f'{code}^{{commit}}')
         head = run('git', 'rev-parse', 'HEAD')
@@ -471,9 +427,7 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
         database = data / 'app.db'
         hold_frozen = (not allow_frozen_entry) and (config_changed or entry_code_changed(before['web'].get('commit'), revision))
         idle(database, hold_frozen)
-        approval = private_json(approval_path) if approval_path else None
-        frozen = freeze_policy(images, approval=approval, not_applicable=policy_not_applicable, preview=plan_policy,
-                               standing=code, offline_data=data if offline else None)
+        frozen = freeze_policy(images, code=code, preview=plan_policy, offline_data=data if offline else None)
         evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
 
         def save(name, value):
@@ -534,8 +488,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('code', help='short commit used as the prebuilt image tag')
     parser.add_argument('evidence', type=Path, help='new private directory for release evidence')
-    parser.add_argument('--approval', type=Path, help='0600 JSON confirming the exact identity, predecessor, request ID and reason')
-    parser.add_argument('--policy-not-applicable', action='store_true', help='explicit policy-free research instance only')
     parser.add_argument('--plan-policy', action='store_true', help='read-only exact candidate and diff; no pause/switch/activation')
     parser.add_argument("--allow-config", action="store_true",
                         help="allow authorized Compose or environment configuration changes")
@@ -545,7 +497,7 @@ def main() -> None:
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     deploy(args.code, args.evidence, allow_config=args.allow_config, allow_frozen_entry=args.allow_frozen_entry,
-           approval_path=args.approval, policy_not_applicable=args.policy_not_applicable, plan_policy=args.plan_policy)
+           plan_policy=args.plan_policy)
 
 
 if __name__ == "__main__":

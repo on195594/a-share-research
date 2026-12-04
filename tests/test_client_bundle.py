@@ -30,11 +30,12 @@ def test_bundle_is_parseable_disabled_and_keeps_host_state_untouched(tmp_path):
     for relative,digest in manifest['files'].items():
         assert hashlib.sha256((output/relative).read_bytes()).hexdigest()==digest
     assert manifest['cli_config_destination'] == str(home/'.config/ashare/hermes-assistant.json')
+    assert manifest['skill_destinations']['pi'] == str(home/'.pi/agent/skills/a-share')
     assert json.loads((output/'credentials.example.json').read_text()) == {'url': MCP_URL, 'token': ''}
     codex=tomllib.loads((output/'configs/codex.config.toml').read_text())['mcp_servers']['ashare']
     records={'codex':codex}
     for host,file,root in [('claude','claude.mcp.json','mcpServers'),('hermes','hermes.config.json','mcp_servers'),
-                           ('agy','agy/ashare/mcp_config.json','mcpServers')]:
+                           ('agy','agy/ashare/mcp_config.json','mcpServers'),('pi','pi.mcp.json','mcpServers')]:
         records[host]=json.loads((output/'configs'/file).read_text())[root]['ashare']
     for host, value in records.items():
         assert value['url'] == MCP_URL
@@ -47,7 +48,10 @@ def test_bundle_is_parseable_disabled_and_keeps_host_state_untouched(tmp_path):
         if host == 'agy':
             assert [item['name'] for item in value['variables']] == [token_var]
     assert json.loads((output/'configs/agy/ashare/plugin.json').read_text())['name'] == 'ashare'
-    assert all(records[host]['enabled'] is False for host in ('codex','hermes'))
+    assert all(records[host]['enabled'] is False for host in ('codex','hermes','pi'))
+    pi_config = json.loads((output/'configs/pi.mcp.json').read_text())
+    assert pi_config['$schema'] == 'https://pi.dev/schemas/mcp.schema.json'
+    assert records['pi']['timeout'] == 40
     assert records['claude']['type']=='http' and 'enabled' not in records['claude']
     assert records['hermes']['timeout']==40 and 'tool_timeout' not in records['hermes']
 
@@ -61,7 +65,7 @@ def test_existing_review_bundle_is_never_overwritten(tmp_path):
     assert marker.read_text()=='owner file' and list(output.iterdir())==[marker]
 
 
-@pytest.mark.parametrize('directory',['.agents/skills/prepared','.codex/new','.hermes/new','.local/bin/staging','.config/ashare/new'])
+@pytest.mark.parametrize('directory',['.agents/skills/prepared','.codex/new','.hermes/new','.pi/agent/skills/prepared','.local/bin/staging','.config/ashare/new'])
 def test_prepare_refuses_auto_loaded_or_install_locations(tmp_path,directory):
     home=tmp_path/'home'
     home.mkdir()

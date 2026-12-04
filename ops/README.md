@@ -1,6 +1,6 @@
 # 宿主客户端与 Hermes 调度
 
-Claude Code、Codex、Hermes、AGY 通过 Streamable HTTP MCP 连接 `https://stock.keyi.win/mcp`，各宿主持独立 PAT；定时脚本使用标准库客户端 `ashare`。
+Claude Code、Codex、Hermes、AGY 和 pi 通过 Streamable HTTP MCP 连接 `https://stock.keyi.win/mcp`，各宿主持独立 PAT。定时脚本使用标准库客户端 `ashare`。
 
 ## 客户端配置包与宿主接入
 
@@ -20,6 +20,7 @@ python3 ops/clients/prepare.py \
 | Codex | `configs/codex.config.toml` 合入 `~/.codex/config.toml` 启用 `mcp_servers.ashare` | `ASHARE_CODEX_ASSISTANT_TOKEN` | `~/.agents/skills/a-share/` |
 | Hermes | `configs/hermes.config.json` 合入 `~/.hermes/config.yaml` | `ASHARE_HERMES_ASSISTANT_TOKEN` | `~/.hermes/skills/a-share/` |
 | AGY | `configs/agy/ashare/` 放 `~/.gemini/config/plugins/ashare/`，插件设置填 PAT（与全局同名条目择一） | `ASHARE_AGY_ASSISTANT_TOKEN` | `~/.gemini/config/skills/a-share/`（CLI 同步 `~/.gemini/antigravity-cli/skills/a-share/`） |
+| pi 1.8.0 | 将 `configs/pi.mcp.json` 的 `mcpServers.ashare` 合入 `~/.pi/agent/mcp.json`。包内默认停用，配置令牌变量后将 `enabled` 设为 `true`，在会话中执行 `/reload` | `ASHARE_PI_ASSISTANT_TOKEN` | 独立主机同步至 `~/.pi/agent/skills/a-share/SKILL.md`；同机若已安装 Codex `~/.agents/skills/a-share/`，pi 会自动发现，勿重复安装以免撞名 |
 
 重载宿主后列举工具并调用 `research_card` 验权。常驻宿主 0600 配置直接保存授权头（Claude/Hermes 在 `headers`、Codex 在 `http_headers`、AGY 在 `~/.gemini/config/mcp_config.json`）；换发 PAT 时同步更新宿主配置与 `~/.config/ashare/<host>-assistant.json`，避免令牌进入终端与命令历史。
 
@@ -71,7 +72,7 @@ Hermes 以 `no_agent` 模式按上海时间运行 `~/.hermes/scripts/cron/` 脚�
 切换年度初筛时，按表内任务 ID 更新宿主的脚本入口和调度。先部署服务再同步同版本 CLI；提交 `ops/hermes/` 脚本改动后安装（与镜像发布分开，可用 `--target` 指定目录）：
 
 ```sh
-python3 ops/hermes/install.py --apply   # 校验工作树整洁与任务锁，复制脚本并清理退役文件
+python3 ops/hermes/install.py --apply   # 校验 ops/hermes 无未提交或被忽略脚本与任务锁，复制脚本
 python3 ops/hermes/install.py --check   # 只读比对内容与可执行位
 ```
 

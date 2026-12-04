@@ -1,8 +1,6 @@
 """v0 output parity using recorded canonical stop lines and explicit quote/time variants.
 
-000963's 24.824/23.364 lines are the existing post-dividend fixture in
-policy_v0/monitor/test_stop_alert.py. Prices and times below are boundary variants,
-not new financial observations or a broker acceptance run.
+000963's 24.824/23.364 lines come from the 2026-09-17 dividend adjustment.
 """
 from copy import deepcopy
 import subprocess
@@ -57,13 +55,15 @@ def test_unusable_quote_fails_visibly_without_advancing_state(change):
 
 
 def test_duplicate_same_level_suppressed_but_worse_level_and_next_day_alert():
-    near = evaluate(bundle(25.50))
-    for price, day, expected in [(25.50, '2026-10-22', []), (24.0, '2026-10-22', ['stop1']),
+    state = {}
+    for price, day, expected in [(25.50, '2026-10-22', ['near']), (25.50, '2026-10-22', []),
+                                 (24.0, '2026-10-22', ['stop1']), (25.50, '2026-10-22', []),
                                  (25.50, '2026-10-23', ['near'])]:
-        value = bundle(price, now=f'{day}T10:31:00+08:00', state=near['state'])
+        value = bundle(price, now=f'{day}T10:31:00+08:00', state=state)
         value['quotes']['000963']['quote_date'] = day
         result = evaluate(value)
         assert [a['level'] for a in result['alerts']] == expected
+        state = result['state']
 
 
 def test_missing_empty_and_partial_quotes_and_duplicate_rows_preserve_semantics():

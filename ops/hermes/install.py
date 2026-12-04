@@ -12,28 +12,6 @@ import tempfile
 import sys
 
 SOURCE = Path(__file__).resolve().parent
-OBSOLETE = (
-    "advisor_budget.py",
-    "ashare_tools.py",
-    "a-share-k7-progress.py",
-    "a-share-k7-progress.sh",
-    "a-share-shadow-diff.sh",
-    "a-share-remind-release.sh",
-    "a-share-remind-cutover.sh",
-    "a-share-remind-closeout.sh",
-    "a-share-milestones.py",
-    "a-share-milestones.sh",
-    "a-share-remind-monthly.sh",
-    "a-share-advisor.py",
-    "a-share-monthly.py",
-    "a-share-monthly.sh",
-    "a-share-monthly-submit.sh",
-    "a-share-monthly-status.sh",
-    "a-share-stop-alert.py",
-    "a-share-daily-brief.py",
-    "a-share-benchmark.py",
-    "a-share-capital-decide.py",
-)
 
 
 def scripts() -> list[Path]:
@@ -59,11 +37,6 @@ def check(target: Path) -> int:
             status = "一致"
         print(f"{status} {source.name}")
         different |= status != "一致"
-    for name in OBSOLETE:
-        dest = target / name
-        if dest.exists() or dest.is_symlink():
-            print(f"待移除 {name}")
-            different = True
     return int(different)
 
 
@@ -105,8 +78,6 @@ def copy_scripts(target: Path) -> None:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-    for name in OBSOLETE:
-        (target / name).unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:

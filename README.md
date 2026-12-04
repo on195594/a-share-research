@@ -115,7 +115,7 @@ DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --
 
 `web`、`worker`（慢槽）与 `worker-fast`（快槽）共用同一镜像 `a-share-research-web:<commit>`、`.env` 与 `DATA_DIR`（默认 `/home/lin/a-share-research-data`），镜像 `/method-cards` 来自构建提交。生产基线见[当前部署](docs/implementation-plan.md#当前部署)。
 
-- `web` 监听 8620（提供页面、OAuth 与 `/mcp`），宿主映射 `127.0.0.1:8620:8620` 与 `127.0.0.1:8621:8620`（两端口 `/ready` 查同一进程，本机 cron 沿用 8621）。只有两槽 worker 挂载宿主 `~/.pi`（`.env` 设 `PI_AGENT_DIR=/home/lin/.pi/agent`）；`PI_RUNTIME` 留空跟随 `current-version`，仅排查回归时临时指向固定版本。
+- `web` 监听 8620（提供页面、OAuth 与 `/mcp`），宿主映射 `127.0.0.1:8620:8620` 与 `127.0.0.1:8621:8620`（两端口 `/ready` 查同一进程，本机 cron 沿用 8621）。Compose 将 Web 的 `PI_AGENT_DIR` 置空。两槽 worker 挂载宿主 `~/.pi` 并从 `.env` 读取 `PI_AGENT_DIR=/home/lin/.pi/agent`。`PI_RUNTIME` 留空跟随 `current-version`，仅排查回归时临时指向固定版本。
 - `PUBLIC_BASE_URL=https://stock.keyi.win`。Nginx 经 `nginx-network` 将精确 `location = /mcp` 转至 `http://a-share-research-web:8620`（保留路径、公网 Host、Authorization 与 `28m` 请求体上限）；精确 `location = /account/evidence` 沿用 `location /` 的代理配置并将 `client_max_body_size` 设为 `28m`。
 
 ### 发布与政策激活
@@ -135,7 +135,7 @@ uv run python -m a_share_research.deploy "$release_code" \
 3. **迁移与启服**：目标镜像执行 `python -m a_share_research.db migrate` 后启动三容器，保留已撤销网页主体停用状态。
 4. **验收与轮替**：核对 8620/8621 `/ready`（`web-ready.json`）、两槽运行状态与政策门禁（`release-state.json`），全部就绪后轮替保留最近三份发布备份及当前加两级回退镜像（`manifest.json`）。
 
-政策身份变化时工具按常设授权以 `local:deploy` 沿用原参数与前驱激活编号生成激活意图（也可用 `--approval <0600 JSON>` 指定 `identity`、`expected_id`、`request_id`、`reason`；激活回执丢失按原号重提；纯研究实例传 `--policy-not-applicable`）。只读预览政策差异与计划：
+发布要求已有有效的激活政策。目标镜像的政策身份变化时，工具按常设授权以 `local:deploy` 沿用原参数与前驱激活编号生成激活意图。激活回执丢失时按原请求重试，再核对当前激活记录。可用以下命令只读预览政策差异与计划。
 
 ```bash
 uv run python -m a_share_research.deploy "$release_code" "<新的私有计划目录>" --plan-policy
