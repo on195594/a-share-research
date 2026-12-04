@@ -73,7 +73,7 @@ def library(conn: sqlite3.Connection) -> dict:
         for code in sorted(held | sources.keys(), key=lambda c: (c not in held, c)):
             card = scans.card_or_none(conn, code, history=history)
             valid = card is not None and card['status'] == '有效'
-            if not valid and code not in held:
+            if code not in held and (card is None or history.announcements.get(code)):
                 continue
             quote = history.close(code)
             close = quote['last_close']
@@ -90,6 +90,6 @@ def library(conn: sqlite3.Connection) -> dict:
                        close=close, close_date=quote['last_close_date'], distance=distance,
                        blocked_board=boards.LABELS[boards.board(code)] if untradable else None,
                        ready=None if gaps or code in held else valid and not untradable and ready_set.is_ready(cards, close))
-            near = ready_set.within_distance(close, limit, ready_set.RERUN_DISTANCE)
+            near = valid and not untradable and ready_set.within_distance(close, limit, ready_set.RERUN_DISTANCE)
             (visible if code in held or near else rest).append(row)
     return dict(visible=visible, rest=rest, gaps=gaps, near_pct=int(100 * ready_set.RERUN_DISTANCE))

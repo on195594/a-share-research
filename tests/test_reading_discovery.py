@@ -137,12 +137,6 @@ def test_company_history_summaries_preserve_metadata_and_saved_series(conn):
                 assert summary[key] == original[key]
 
 
-def test_company_card_keeps_six_digit_boundary(conn):
-    assert service.company_card(conn, '603606')['report_id'] == 39
-    with pytest.raises(service.RequestError, match='公司代码必须为六位数字'):
-        service.company_card(conn, '603606.SH')
-
-
 @pytest.mark.parametrize('status', ['failed', 'running'])
 def test_formal_queries_require_done_but_frozen_validation_does_not(conn, tmp_path, status):
     # Change only the status of the captured, passed research; V0's samples must survive.

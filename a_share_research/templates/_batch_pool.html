@@ -163,7 +163,7 @@
   {% if f.listed %}
   <p>上市 A 股 <span class="num">{{ "{:,}".format(f.listed) }}</span> 家 → {{ "进入候选池 U" if annual else "参与排名" }} <span class="num">{{ "{:,}".format(f.factor_ok or 0) }}</span> 家</p>
   {% if annual %}
-  <p class="small">池中 {{ batch.universe.rows | selectattr("windfall") | list | length }} 家命中利润跳升规则（三年扣非净利润复合增速 ≥{{ "%.0f" | format(batch.rule.windfall_flag.min_growth * 100) }}%、市盈率 &lt; {{ batch.rule.windfall_flag.max_pe }}），保留在 U，排在组合名额之外。<a href="/methods/cyclical-earnings-normalization">核对利润可持续性</a></p>
+  <p class="small">池中 {{ batch.universe.rows | selectattr("windfall", "defined") | selectattr("windfall") | list | length }} 家命中利润跳升规则（三年扣非净利润复合增速 ≥{{ "%.0f" | format(batch.rule.windfall_flag.min_growth * 100) }}%、市盈率 &lt; {{ batch.rule.windfall_flag.max_pe }}），保留在 U，排在组合名额之外。<a href="/methods/cyclical-earnings-normalization">核对利润可持续性</a></p>
   {% endif %}
   <p class="muted small">另有 {{ f.factor_excluded }} 家因扣非亏损或非标审计意见排除，{{ f.factor_gap }} 家因数据缺口未排名。</p>
   {% endif %}

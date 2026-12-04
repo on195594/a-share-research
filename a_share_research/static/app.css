@@ -444,7 +444,6 @@ details.attention-group { margin-top: 14px; }
 }
 .policy-facts dt { color: var(--muted); font-size: var(--text-sm); }
 .policy-facts dd { margin: 0; overflow-wrap: anywhere; }
-.policy-budgets dd { font-size: var(--text-heading); font-weight: 700; color: var(--accent); }
 .policy-details summary { min-height: 44px; overflow-wrap: anywhere; }
 .policy-details p { margin-top: 12px; }
 .policy-facts + .small { margin-top: 12px; }

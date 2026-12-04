@@ -487,3 +487,35 @@ def test_fetch_cninfo_periodic_reports_truncation():
 
     rows, truncated = event_discovery.fetch_cninfo_periodic("2026-01-25", end_iso="2026-01-26", session=FakeSession(), max_pages=2)
     assert len(rows) == 2 and truncated is True
+
+
+def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path):
+    fixture = DATA.parent / "policy_v0/fixtures/monitor/research-card-stance.json"
+    card = json.loads(fixture.read_text())["card"]
+    code = card["code"]
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-immediate-tx"))
+    bind_empty_ledger(conn, principal, tmp_path)
+    activation, _ = registry._active_policy(conn)
+    registry.adjust(conn, {"untradable_boards": ["BSE"]}, expected_id=activation["id"], request_id="star-ok")
+    current = card["current"]
+    body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
+    run = db.create_run(conn, code, status="done")
+    db.save_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
+    day = datetime.fromisoformat(current["last_close_date"]).date()
+
+    class Replay:
+        def query(self, api, **params):
+            return pd.DataFrame([dict(ts_code=f"{code}.SH", trade_date=params["trade_date"], close=current["last_close"])])
+
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        assert event_discovery._queue_ready(conn, [code], day, Replay()) is True
+    finally:
+        conn.set_trace_callback(None)
+
+    deferred_idx = statements.index("BEGIN DEFERRED")
+    first_commit = statements.index("COMMIT", deferred_idx)
+    immediate_idx = statements.index("BEGIN IMMEDIATE")
+    insert_idx = next(i for i, sql in enumerate(statements) if sql.startswith("INSERT INTO runs"))
+    assert deferred_idx < first_commit < immediate_idx < insert_idx

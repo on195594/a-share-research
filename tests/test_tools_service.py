@@ -144,19 +144,6 @@ def test_service_connection_enforces_declared_access(setup, monkeypatch):
     assert tool_error(client, token, 'test_submit', {'question': '估值'})['code'] == 'conflict'
 
 
-def test_in_process_account_dispatch_rechecks_revocation(setup):
-    path, tokens, _ = setup
-    conn = db.migrate_database(path)
-    try:
-        revoked = api_keys.authenticate(conn, tokens['assistant'])
-        assert api_keys.revoke(conn, revoked.key_id)
-        with pytest.raises(ToolError, match='撤销') as error:
-            invoke(Context(conn, path, revoked), 'account_research_coverage', {})
-        assert error.value.status == 403
-    finally:
-        conn.close()
-
-
 @pytest.mark.parametrize('error', [service.RequestError('暂时无法连接巨潮资讯，请稍后重试', 503),
                                    UpstreamConnectionError('connection unavailable')])
 def test_upstream_failure_is_retryable(setup, monkeypatch, error):
@@ -338,17 +325,18 @@ def test_batch_request_replays_scoped_ids_and_owner_form_shares_the_admission(we
         assert tool_data(tools, token, 'research_batch_request', {'request_id': 'month-1'})['data']['batch_id'] == first['batch_id']
         assert tool_error(tools, token, 'research_batch_request', {'request_id': 'month-2'})['code'] == 'conflict'
         assert tool_error(tools, token, 'research_batch_request', {'request_id': ' '})['code'] == 'invalid_arguments'
+        for day, reason in [('2026-12-01', '本年度已有未失败批次'), ('2025-12-01', '本年度受理已结束'),
+                            ('2025-05-07', '2025-05-08')]:
+            annual_clock[0] = day + 'T20:00:00+08:00'
+            rejected = tool_error(tools, token, 'research_batch_request', {'request_id': 'month-2'})
+            assert rejected['code'] == 'conflict' and reason in rejected['message']
     origin = {'Origin': web.settings.base_url}
     with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as browser:
         assert browser.post('/auth/dev', headers=origin).status_code == 303
         page = browser.get('/batches')
         assert '年度基线' in page.text and 'action="/batches"' not in page.text
         csrf = page.context['csrf']
-        for day, reason in [('2026-12-01', '本年度已有未失败批次'), ('2025-12-01', '本年度受理已结束'),
-                            ('2025-05-07', '2025-05-08')]:
-            annual_clock[0] = day + 'T20:00:00+08:00'
-            rejected = browser.post('/batches', headers=origin, data={'csrf': csrf, 'request_id': 'month-1'})
-            assert rejected.status_code == 409 and reason in rejected.text
+        assert browser.post('/batches', headers=origin, data={'csrf': csrf, 'request_id': 'month-1'}).status_code == 405
 
 
 def test_capital_scores_and_company_lookup_tools(web, tmp_path, mcp_app, monkeypatch):

@@ -1199,22 +1199,6 @@ def batches_page(request: Request):
     return render(request, "batches.html", session, batches=[batches.load(r) for r in rows])
 
 
-@pages.post("/batches")
-def start_batch(request: Request, request_id: str = Form(""), csrf: str = Form("")):
-    conn = _page_conn(request)
-    if not (session := current_session(request)):
-        return login_required()
-    if not csrf_ok(session, csrf, request):
-        return message(request, session, "页面已过期", "请重新登录后再提交。", 403)
-    if not 1 <= len(request_id) <= 128:
-        return message(request, session, "无法开始初筛", "请求编号无效，请返回重试。", 422)
-    try:
-        batch_id = service.request_batch(conn, "web-owner", request_id)
-    except service.RequestError as exc:
-        return message(request, session, "无法开始初筛", str(exc), exc.status)
-    return RedirectResponse(f"/batches/{batch_id}", status_code=303)
-
-
 @pages.get("/batches/{batch_id}")
 def batch_page(request: Request, batch_id: int):
     conn = _page_conn(request)

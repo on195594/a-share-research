@@ -97,3 +97,69 @@ def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(
         'failures': [dict(code='601899', stage='announcements', reason='scan incomplete')]})))
     page = BeautifulSoup(client.get('/candidates').text, 'html.parser')
     assert not page.select('main a[href="/stock/601899/overview"]')
+
+
+def test_candidate_library_collapses_price_deferred_untradable_and_pre_stance_newest(reading_server, tmp_path, monkeypatch):
+    from datetime import date
+    from a_share_research import ready_set
+
+    conn, client, url, *_ = reading_server
+    client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-05T16:00:00+08:00')
+    owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner-library-edge-test', role='owner'))
+    bind_empty_ledger(conn, owner, tmp_path)
+    policy = registry.register(conn, scoped_parameters(untradable_boards=['STAR']))
+    activation = registry.activate(conn, policy['identity'], expected_id=0, request_id='board-policy', reason='fixture')
+
+    zijin, milk, repeat = json.loads((DATA / 'valuation-warning-reports-20261105.json').read_text())['reports'][:3]
+    # (c) Two older same-period stance reports followed by a newest pre-stance report yield ready=False / [].
+    publish(conn, zijin, 'older-1:601899')
+    publish(conn, repeat, 'older-2:601899')
+    legacy_601899 = repeat | {'body': {k: v for k, v in repeat['body'].items() if k != 'stance_calc'}}
+    latest_id = publish(conn, legacy_601899, 'newest-pre-stance:601899')
+    assert ready_set.period_cards(conn, {'code': '601899', 'report_id': latest_id}, date(2026, 11, 5)) == []
+
+    # (a) Non-held price-deferred card (待复核 without announcement failure) stays collapsed in 其余候选.
+    publish(conn, milk, 'milk:002946')
+    scan_id = conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({
+        'closes': {
+            '601899': dict(last_close=repeat['body']['valuation_calc']['close'], last_close_date=repeat['body']['market_date']),
+            '002946': dict(last_close=milk['body']['valuation_calc']['close'], last_close_date=milk['body']['market_date']),
+        }}))).lastrowid
+    conn.execute(
+        "INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) "
+        "VALUES (?,?,?,?,?,?,?,?,?,'deferred')",
+        (scan_id, '002946', 'milk-q3', '2026年三季度报告', '2026-11-05', 'https://example.invalid/milk.pdf', 'periodic', 2, db.now()),
+    )
+
+    # (b) Non-held untradable-board (688578) within 10% of threshold stays collapsed in 其余候选.
+    star = json.loads((DATA.parent / 'policy_v0/fixtures/monitor/research-card-stance.json').read_text())['card']
+    snap = dict(identity=policy['identity'], activation_id=activation['id'], account_scope='structural-scope')
+    rec = conn.execute("""INSERT INTO capital_recommendations
+        (request_id,created_at,created_by,content_hash,snapshot,proposal,ruling) VALUES (?,?,?,?,?,?,'{}')""",
+        ('request-star', db.now(), owner.key_id, 'fixture', json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
+    publish(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'],
+                                       valuation_calc=star['current']['valuation'])},
+            f'{rec}:{star["code"]}', requester='capital-decision')
+    conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
+                 ('688578', db.now(), star['current']['last_close'], star['current']['last_close_date']))
+
+    page = BeautifulSoup(client.get('/candidates').text, 'html.parser')
+
+    def row(code):
+        return page.select_one(f'main a[href="/stock/{code}/overview"]').find_parent('li')
+
+    # (c) 601899 is not 开仓就绪 (newest pre-stance report blocks skipping back to older stance reports).
+    assert '未就绪' in row('601899').text and '开仓就绪' not in row('601899').text
+    # (a) 002946 stays collapsed in 其余候选 with 卡片待复核 & 未就绪.
+    assert row('002946').find_parent('details') and not row('002946').find_parent('details').has_attr('open')
+    assert '卡片待复核' in row('002946').text and '未就绪' in row('002946').text
+    # (b) 688578 stays collapsed in 其余候选 even with close within 10% of threshold.
+    assert row('688578').find_parent('details') and not row('688578').find_parent('details').has_attr('open')
+    assert '科创板不可交易' in row('688578').text and '未就绪' in row('688578').text
+
+    # Failed announcement scan still hides the non-held card.
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('failed',?,?)", (db.now(), json.dumps({
+        'failures': [dict(code='002946', stage='announcements', reason='scan incomplete')]})))
+    page = BeautifulSoup(client.get('/candidates').text, 'html.parser')
+    assert not page.select('main a[href="/stock/002946/overview"]')

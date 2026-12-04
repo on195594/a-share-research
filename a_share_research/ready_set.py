@@ -59,6 +59,8 @@ def period_cards(conn: sqlite3.Connection, card: dict, day: date) -> list[dict]:
     for row in rows:
         frozen, hurdle = json.loads(row['inputs'])
         if frozen is None:
+            if row['id'] == card['report_id']:
+                return []
             # Reports before the stance contract carry no threshold and cannot confirm or block readiness.
             continue
         stance = monitor_research._stance({'stance_calc': frozen}, {})

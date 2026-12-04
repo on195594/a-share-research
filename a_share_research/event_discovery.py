@@ -181,12 +181,6 @@ def submitted_state(conn, lookback_days: list[str], codes, *, today_iso: str) ->
     return submitted_events, daily_used
 
 
-def submitted_on_day(conn, trade_day: str, codes) -> set[str]:
-    """Codes already submitted by event-discovery on `trade_day`, computed directly from `runs`."""
-    submitted_events, _ = submitted_state(conn, [trade_day], codes, today_iso="9999-12-31")
-    return {code for _, code in submitted_events}
-
-
 def _fetch_market_values(pro, trade_day: str) -> dict[str, float]:
     """Cached whole-market total market cap in 亿元 from TuShare `daily_basic` on `trade_day`."""
     if trade_day in _mv_cache:
@@ -794,17 +788,13 @@ def recent_trade_days(pro, at: datetime, count: int = LOOKBACK_TRADE_DAYS) -> li
     return days[-count:] if days else []
 
 
-def latest_trade_day(pro, at: datetime) -> str | None:
-    days = recent_trade_days(pro, at, 1)
-    return days[-1] if days else None
-
-
 def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
     compact = day.strftime("%Y%m%d")
     bars = market.retrying_query(pro, "daily", trade_date=compact, fields="ts_code,trade_date,close")
     closes = {row.ts_code: row.close for row in bars.itertuples() if row.trade_date == compact}
     if not closes:
         return False
+    candidate = None
     with db.transaction(conn, immediate=False):
         _, manifest = registry._active_policy(conn)
         untradable = manifest["parameters"].get("untradable_boards")
@@ -826,10 +816,18 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
             request_id = f"ready:{code}:{cards[0]['period']}"
             if conn.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone():
                 continue
-            run_id = service.submit(conn, code, request_id, name=card["name"])
-            log.info("event_discovery queued blind rerun %s for %s on %s", run_id, request_id, day)
-            return True
-    return False
+            candidate = (code, request_id, card["name"])
+            break
+    if candidate is None:
+        return False
+    code, request_id, name = candidate
+    with db.transaction(conn):
+        _, active = excluded_companies(conn)
+        if code in active or conn.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone():
+            return False
+        run_id = service.submit(conn, code, request_id, name=name)
+        log.info("event_discovery queued blind rerun %s for %s on %s", run_id, request_id, day)
+        return True
 
 
 def tick(conn, *, now: datetime | None = None, pro=None) -> bool:

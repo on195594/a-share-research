@@ -1097,3 +1097,58 @@ def test_compact_weekly_skips_card_company_scope(conn):
     finally:
         conn.set_trace_callback(None)
     assert not any('SELECT DISTINCT r.company_key FROM reports' in sql for sql in statements)
+
+
+def test_price_deferred_card_only_filing_suppresses_pending_notice_and_backlog_until_near(scan_db):
+    record = next(r for r in json.loads((DATA / 'valuation-warning-reports-20261105.json').read_text())['reports']
+                  if r['id'] == 4)
+    body = deepcopy(record['body'])
+    code = record['code'][:6]
+    calc = body['valuation_calc']
+    body['stance_calc']['price'] = round(calc['close'] / 1.25, 2)
+    run = db.create_run(scan_db, code, status='done')
+    db.save_report(scan_db, run, code, record['name'], record['period'], True, record['verdict'], body)
+    complete_cards_at(scan_db, [code], at='2026-10-29T18:00:00+08:00')
+
+    event = next(e for e in json.loads((DATA / 'hypotheses_v3.json').read_text())['scan_events'] if e['code'] == code)
+    ann_ts = int(datetime.fromisoformat(event['announced'] + 'T08:00:00+08:00').timestamp() * 1000)
+    raw_ann = {'secCode': code, 'secName': record['name'], 'announcementId': event['doc_key'],
+               'announcementTitle': event['title'], 'announcementTime': ann_ts,
+               'adjunctUrl': event['url'].removeprefix('https://static.cninfo.com.cn/')}
+
+    class DeferredSource(CapturedSources):
+        close = calc['close'] + 0.01
+        filings = []
+
+        def announcements(self, requested, days):
+            self.windows.append((requested, days))
+            return (deepcopy(self.filings) if requested == code else []), {'truncated': False}
+
+        def valuation(self, requested):
+            return {'ts_code': record['code'], 'trade_date': self.day, 'close': self.close}
+
+    source = DeferredSource([])
+    source.day = '2026-10-29'
+    first = run_scan(scan_db, source, at='2026-10-29T18:00:00+08:00')
+    assert first['status'] == 'done'
+
+    source.day = '2026-10-30'
+    source.filings = [raw_ann]
+    second = run_scan(scan_db, source, at='2026-10-30T18:00:00+08:00')
+    assert second['status'] == 'done'
+    assert second['summary']['price_deferred'] == [code]
+    assert second['summary']['queued_runs'] == []
+    [saved] = second['events']
+    assert saved['action'] == 'deferred'
+    assert service.company_card(scan_db, code)['status'] == '待复核'
+    assert not any(n['reason'] == 'pending_review' for n in second['notify'])
+    assert second['summary']['backlog'] == []
+    assert scans.weekly(scan_db, at='2026-10-30T18:00:00+08:00')['backlog'] == []
+    assert scans.weekly(scan_db, at='2026-10-30T18:00:00+08:00', compact=True)['backlog_count'] == 0
+
+    source.day = '2026-10-31'
+    source.close = calc['close']
+    third = run_scan(scan_db, source, at='2026-10-31T18:00:00+08:00')
+    assert third['summary']['price_deferred'] == []
+    assert len(third['summary']['queued_runs']) == 1
+    assert scans.events(scan_db)[0]['action'] == 'queued_review'

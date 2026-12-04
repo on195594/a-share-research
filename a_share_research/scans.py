@@ -12,7 +12,7 @@ import re
 from requests import RequestException
 
 from a_share_research import report as report_body
-from a_share_research import companies, db, disclosure_checks, ready_set, service, stock_codes, valuation
+from a_share_research import companies, db, disclosure_checks, service, stock_codes, valuation
 
 log = logging.getLogger(__name__)
 # Generic 风险提示 titles (trading-volatility or redemption notices) are routine and stay out of scope.
@@ -466,7 +466,8 @@ class ScanHistory:
     """Current observations indexed from one snapshot, including legacy report-bound check failures."""
 
     def __init__(self, conn, scan_id=None, *, fields=('closes', 'failures', 'check_failures', 'coverage_gaps',
-                                                      'scope', 'announcements_succeeded', 'checks_succeeded')):
+                                                      'scope', 'announcements_succeeded', 'checks_succeeded',
+                                                      'price_deferred')):
         self.rows = []
         self.announcements = {}
         self.checks = {}
@@ -796,6 +797,7 @@ def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, price_deferred=fr
 
 
 def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
+    from a_share_research import ready_set
     from a_share_research.policy.registry import PolicyError
 
     fixed_at = at
@@ -896,6 +898,7 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
                 threshold = ready_set.card_threshold(check_card, scan_day) if check_card else None
                 if not ready_set.within_distance(close, threshold, ready_set.REFRESH_DISTANCE):
                     price_deferred.add(code)
+        summary['price_deferred'] = sorted(price_deferred)
         conn.execute('UPDATE scans SET summary=? WHERE id=?', (json.dumps(summary, ensure_ascii=False), scan_id))
         notified_checks = {c['id'] for n in notices for c in n.get('checks', [])}
         notified_risks = {n['event_id'] for n in notices if n.get('reason') == 'major_risk' and 'event_id' in n}
@@ -926,7 +929,7 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
                                                [r for r in completed if stock_codes.normalize_key(r['code']) == code],
                                                checks=checks, new_checks=[c for c in checks if c['id'] not in notified_checks],
                                                last_extreme_zone=summary['last_extreme_zones'].get(code)):
-                if code in entering and reason['reason'] == 'pending_review':
+                if (code in entering or code in price_deferred) and reason['reason'] == 'pending_review':
                     continue
                 candidates.append({'code': code, 'name': (card or {}).get('name') or summary['names'].get(code), **reason,
                                    'card': card, 'path': f'/stock/{code}',
@@ -951,7 +954,8 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
             if not candidate.get('bypass_cooldown') and allow_notification(candidate, notices, at, trade_days):
                 summary['notify'].append(candidate)
         summary['completed_runs'] = [r['id'] for r in completed]
-        summary['backlog'] = [dict(e, **latency(e, at)) for e in events(conn) if e['action'] == 'deferred']
+        summary['backlog'] = [dict(e, **latency(e, at)) for e in events(conn)
+                              if e['action'] == 'deferred' and e['code'] not in price_deferred]
         conn.execute("UPDATE scans SET status='done',finished_at=?,summary=? WHERE id=?",
                      (db.now(), json.dumps(summary, ensure_ascii=False), scan_id))
     except Exception as exc:
@@ -1046,14 +1050,17 @@ def _weekly(conn, at, account_sources, compact):
             'last_scan': {k: done[-1][k] for k in ('id', 'started_at', 'finished_at')} if done else None,
             'coverage_gaps': list({(g['code'], g['uncovered_from']): g for g in
                                    gaps + [c | c['gap'] for c in current if c['gap']]}.values())}
+    deferred_by_price = set(done[-1]['summary'].get('price_deferred', [])) if done else set()
     if compact:
         latest = rows[-1] if rows else None
         return result | {'scan_id': latest['id'] if latest else None, 'status': latest['status'] if latest else 'no_scans',
-                         'event_count': len(recent), 'backlog_count': sum(e['action'] == 'deferred' for e in all_events),
+                         'event_count': len(recent),
+                         'backlog_count': sum(e['action'] == 'deferred' and e['code'] not in deferred_by_price for e in all_events),
                          'review_failure_count': len(failed_reviews), 'path': '/scans/weekly'}
     origins = {s['code']: dict(code=s['code'], origin=s['origin'], origins=s['origins'].copy()) for s in items}
     return result | {'subscriptions': items, 'scan_scope': _scan_companies(conn, origins, holdings),
             'coverage': current, 'events': recent, 'checkpoints': checkpoints,
-            'backlog': [dict(e, **latency(e, at)) for e in all_events if e['action'] == 'deferred'],
+            'backlog': [dict(e, **latency(e, at)) for e in all_events
+                        if e['action'] == 'deferred' and e['code'] not in deferred_by_price],
             'open_events': [dict(e, **latency(e, at)) for e in pending],
             'review_failures': [dict(e, **latency(e, at)) for e in failed_reviews]}

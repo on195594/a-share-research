@@ -142,7 +142,7 @@ def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False) -> di
     code = stock_codes.normalize_key(code)
     row = conn.execute(
         "SELECT r.id, r.body, r.created_at, r.coverage, r.company_key FROM reports r JOIN runs u ON u.id = r.run_id"
-        f" WHERE r.company_key = ? AND r.run_id < ? AND {db.RESEARCH_ORIGINAL} AND r.passed = 1 AND u.status = 'done'"
+        f" WHERE r.company_key = ? AND r.run_id < ? AND {db.FORMAL_REPORT}"
         f" AND {_mode(holdings)} ORDER BY r.id DESC LIMIT 1", (code, run_id),
     ).fetchone()
     return _agenda(row) if row else None
