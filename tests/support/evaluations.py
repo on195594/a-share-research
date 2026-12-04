@@ -3,7 +3,8 @@
 from copy import deepcopy
 from dataclasses import asdict
 
-from a_share_research.policy.v0 import benchmark_input, market_quotes, risk_budget
+from a_share_research.policy import benchmark
+from a_share_research.policy.v0 import market_quotes, risk_budget
 
 STOP1, STOP2 = 24.824, 23.364
 
@@ -47,5 +48,5 @@ def response(**data):
 def benchmark_bundle():
     return dict(risk_policy=risk_budget.policy(), now='2026-10-22T10:00:00+08:00', end='2026-10-22',
                 events=deepcopy(EVENTS), indices={code: response(rows=[dict(date=d, close=p) for d,p in CLOSES.items()])
-                                                for code,_ in benchmark_input.BENCHMARKS},
+                                                for code,_ in benchmark.BENCHMARKS},
                 prices={'600900': response(value=130.)})

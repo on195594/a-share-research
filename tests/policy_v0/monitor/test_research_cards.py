@@ -56,7 +56,7 @@ def http(monkeypatch, cards):
     calls = []
     state = {"status": 200, "body": cards}
 
-    def read():
+    def read(*, verify_evidence):
         calls.append("cards")
         if "exception" in state:
             raise state["exception"]

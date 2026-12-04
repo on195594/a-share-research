@@ -2,12 +2,12 @@
 from contextlib import nullcontext
 from datetime import datetime
 from decimal import Decimal
-import os
 from pathlib import Path
 import re
 import sqlite3
 
 from a_share_research import db, gate
+from a_share_research.account import ledger
 
 
 class AccountInputError(ValueError):
@@ -26,11 +26,6 @@ class AnalysisBaselineGap(AccountInputError):
 def _object(value, keys):
     if not isinstance(value, dict) or set(value) != set(keys):
         raise AccountInputError('账本采集来源字段不完整或包含未知字段')
-
-
-def _text(value, limit=None):
-    if not isinstance(value, str) or not value.strip() or value != value.strip() or limit and len(value)>limit:
-        raise AccountInputError('账本采集来源文本无效')
 
 
 def _sha(value):
@@ -80,14 +75,10 @@ def _json(value):
 
 
 def _binding(value):
-    _object(value,('schema_version','account_id','account_scope','mirror_watermark'))
-    if type(value['schema_version']) is not int or value['schema_version']!=1:
-        raise AccountInputError('未知账本来源绑定版本')
-    _text(value['account_id'],80)
-    _text(value['account_scope'])
-    if not isinstance(value['mirror_watermark'],dict):
-        raise AccountInputError('旧镜像水位须为对象')
-    gate.canonical(value)
+    try:
+        ledger.validate_binding(value)
+    except ledger.LedgerError as exc:
+        raise AccountInputError(str(exc)) from exc
 
 
 def _asset(value, scope):
@@ -133,7 +124,7 @@ def _rows(conn, sql, args=()):
 
 
 def _read(conn, directory, row, *, verify_evidence, require_v0_projection, gap_code):
-    from a_share_research.account import cycle_analysis, evidence, ledger, projection_ids
+    from a_share_research.account import cycle_analysis, evidence, projection_ids
     from a_share_research.account.reconciliation import Event, Opening, identity, project, reconcile
     from a_share_research.policy.v0 import account_store
 
@@ -251,16 +242,7 @@ def _read(conn, directory, row, *, verify_evidence, require_v0_projection, gap_c
             raise AccountInputError('账户已入账快照未与回执资金股数对平')
         hashes.update(batch.evidence_hashes)
         asset('account_batch',item,batch.snapshot.total_assets,batch.evidence_hashes,batch.snapshot.portfolio_value_as_of)
-    evidence_fd = evidence._directory(directory / 'account-evidence')
-    try:
-        for sha in sorted(hashes):
-            _sha(sha)
-            if verify_evidence:
-                evidence._read(evidence_fd, sha)
-            else:
-                evidence._check_file(os.stat(sha, dir_fd=evidence_fd, follow_symlinks=False))
-    finally:
-        os.close(evidence_fd)
+    evidence.check_projection_files(directory / 'account-evidence', hashes, verify_evidence=verify_evidence)
     # Record time selects the latest saved evidence; it never becomes a valuation time.
     latest={}
     for candidate in candidates:

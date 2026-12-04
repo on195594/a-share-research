@@ -13,9 +13,9 @@ import time
 import pandas as pd
 
 from a_share_research import companies, db, disclosure_checks, market, material, ready_set, scans, service, sources, stock_codes
+from a_share_research.account import ledger
 from a_share_research.core import boards
 from a_share_research.core.providers.tushare_quotes import to_tushare_stock_code
-from a_share_research.policy import account_view, registry
 from a_share_research.prompts import render_prompt
 from a_share_research.screening_factors import windfall
 
@@ -108,8 +108,7 @@ def load_eligible_pool(conn) -> tuple[str | None, dict[str, dict]]:
     ).fetchone()
     if row is None or not row["universe"]:
         return None, {}
-    _, manifest = registry._active_policy(conn)
-    untradable = manifest["parameters"].get("untradable_boards")
+    untradable = service.research_untradable_boards(conn)
     rule = json.loads(row["rule"])
     universe = json.loads(row["universe"])
     raw_rows = list(universe.get("rows") or [])
@@ -797,9 +796,9 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
         return False
     candidate = None
     with db.transaction(conn, immediate=False):
-        _, manifest = registry._active_policy(conn)
-        untradable = manifest["parameters"].get("untradable_boards")
-        held = set(account_view.current_holding_codes(conn))
+        untradable = service.research_untradable_boards(conn)
+        account = service.verified_research_account(conn)
+        held = set(ledger.holding_codes(conn, account))
         _, active = excluded_companies(conn)
         history = scans.ScanHistory(conn)
         for code in codes:

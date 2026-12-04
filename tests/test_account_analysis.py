@@ -9,16 +9,15 @@ from a_share_research.account import analysis, cycle_analysis, evidence, ledger
 from support.account_analysis import append, legacy_rows, request, start_cycle
 
 
-def test_baseline_retains_missing_legacy_fields_and_is_idempotent(branch):
+def test_cycle_import_retains_missing_legacy_fields(branch):
     conn, principal, *_ = branch
     before = legacy_rows(conn)
-    result = analysis.initialize(conn,principal,1)
-    assert result['source'] == 'legacy_baseline' and result['version'] == 0
-    assert result['parent_id'] is None and result['evidence_hashes'] == []
+    result = start_cycle(branch)
+    assert result['source'] == 'journal_baseline' and result['version'] == 0
+    assert result['parent_id'] is None and result['evidence_hashes'] == [branch[3]]
     l3 = result['snapshot']['holding_l3_conditions'][0]
     assert l3['evidence'] is None and l3['thesis_version_id'] is None
     assert l3['condition_scope'] == 'legacy_unclassified'
-    assert analysis.initialize(conn,principal,1) == result
     assert legacy_rows(conn) == before
 
 

@@ -635,7 +635,7 @@ def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
                             lambda codes: ({c: quotes[c] for c in codes}, None))
         monkeypatch.setattr(policy_monitor, 'capture',
-                            lambda database, parameters, *, source: capture.collect(parameters, source=source, include_research=False))
+                            lambda database, parameters, **kwargs: capture.collect(parameters, include_research=False, **kwargs))
 
         # 1. Save a real monitoring receipt under policy X (off_account=0 -> 8% > 6% over_budget).
         receipt_x = policy_monitor.run(conn, assistant, db_path, 'monitor-x', act_x['id'])

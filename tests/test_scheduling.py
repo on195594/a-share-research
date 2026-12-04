@@ -13,8 +13,7 @@ import pytest
 
 from a_share_research import api_keys, db, gate, scans
 from a_share_research.core.market_data import MarketDataResult
-from a_share_research.policy import (benchmark, benchmark_evaluation, daily_brief, daily_evaluation, monitor, registry,
-                                     stop_alert, stop_evaluation)
+from a_share_research.policy import benchmark, daily_brief, monitor, registry, stop_alert
 from a_share_research.policy.v0 import commands_monitor
 from a_share_research.tools.registry import Context, ToolError, invoke
 from support.evaluations import benchmark_bundle, stop_bundle
@@ -395,7 +394,7 @@ def test_empty_account_real_capture_and_immutable_receipt(
     assert saved['capture_context']['source']['mode'] == 'ledger'
     assert saved['input_hash'] == gate.digest(saved['input'])
     assert saved['result_hash'] == gate.digest(saved['result'])
-    evaluator = {'daily_brief': daily_evaluation, 'stop_alert': stop_evaluation, 'benchmark': benchmark_evaluation}[job]
+    evaluator = {'daily_brief': daily_brief, 'stop_alert': stop_alert, 'benchmark': benchmark}[job]
     assert saved['result'] == evaluator.evaluate(saved['input'], manifest['parameters'])
     assert saved['result']['status'] in result_status and saved['result']['stdout'] == ''
     assert registry.inspect(ctx.connection) == []
@@ -640,7 +639,7 @@ def test_actual_ledger_collector_reads_canonical_lines_without_writing_state(tmp
         value = stop_alert.collect(scoped_parameters(), {}, source=source)
         assert calls == [['600001']]
         assert value['holdings'][0]['stop_loss_15'] == 8.5
-        assert stop_evaluation.evaluate(value, scoped_parameters())['status'] == 'alerts'
+        assert stop_alert.evaluate(value, scoped_parameters())['status'] == 'alerts'
         assert list(conn.iterdump()) == before
         assert not (tmp_path / 'stop-alert-state.json').exists()
         monkeypatch.setattr(domain, 'cst_now', lambda: datetime.fromisoformat('2026-11-02T12:00:00+08:00'))
@@ -677,7 +676,7 @@ def test_ledger_capture_keeps_full_event_rows_and_provider_failure(tmp_path, mon
         monkeypatch.setattr(domain, 'cst_now', lambda: now)
         monkeypatch.setattr(domain, 'cst_today', lambda: now.date().isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes: ({c: None for c in codes}, None))
-        monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda: pytest.fail('daily must not acquire research'))
+        monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda **kw: pytest.fail('daily must not acquire research'))
         calls = []
         def unavailable(code):
             calls.append(code)
@@ -689,7 +688,7 @@ def test_ledger_capture_keeps_full_event_rows_and_provider_failure(tmp_path, mon
         value = daily_brief.collect(scoped_parameters(), source=source)
         assert calls == ['600001']
         assert value['dividends'][0]['events'][0][0:3] == ['buy', '2026-10-01', 100]
-        result = daily_evaluation.evaluate(value, scoped_parameters())
+        result = daily_brief.evaluate(value, scoped_parameters())
         assert result['dividends']['failures'][0]['error_code'] == 'AUTH_MISSING'
         assert result['status'] == 'silent' and result['stdout'] == ''
         assert list(conn.iterdump()) == before
@@ -762,7 +761,7 @@ def test_collector_keeps_all_history_and_skips_stocks_without_valuation(tmp_path
             ('600002', 'buy', '2026-09-01'), ('600002', 'sell', '2026-09-30'), ('600001', 'buy', '2026-10-01')]
         assert len(calls) == 2 and all(c[1:] == ('2026-09-01', '2026-11-02') for c in calls)
         assert value['prices'] == {}
-        result = benchmark_evaluation.evaluate(value, scoped_parameters())
+        result = benchmark.evaluate(value, scoped_parameters())
         assert result['status'] == 'unavailable'
         assert result['failures'][0]['kind'] == ('index' if index_mode == 'failed' else 'calculation')
         assert list(conn.iterdump()) == before

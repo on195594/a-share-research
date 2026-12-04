@@ -278,7 +278,7 @@ def policy_setup(tmp_path, monkeypatch):
                 now=db.now(),risk_policy=parameters,denominator_evidence={},account_scope_required=False,
                 research_result={'status':'not_configured','cards':[]})
     captured=[]
-    def capture(database, actual_parameters, *, source=None):
+    def capture(database, actual_parameters, *, source=None, verify_evidence=True):
         captured.append((database,actual_parameters))
         assert not conn.in_transaction  # Network collection must not retain the caller's database lock.
         return deepcopy(bundle)
@@ -303,13 +303,13 @@ def ledger_monitor(bound_book, monkeypatch):
     monkeypatch.delenv('POLICY_V0_ACCOUNT_SHADOW',raising=False)
     monkeypatch.delenv('POLICY_V0_ANALYSIS_SHADOW',raising=False)
     monkeypatch.setattr(capture.domain,'cst_now',lambda:NOW)
-    monkeypatch.setattr(capture.monitor_research,'fetch_cards',lambda:{'status':'not_configured','cards':[]})
+    monkeypatch.setattr(capture.monitor_research,'fetch_cards',lambda *, verify_evidence:{'status':'not_configured','cards':[]})
     monkeypatch.setattr(capture.commands_holdings,'fetch_monitor_price_quotes',lambda codes:({code:None for code in codes},None))
     calls=[]
-    def collect(database,parameters,*,source):
+    def collect(database,parameters,*,source,verify_evidence=True):
         assert not conn.in_transaction
         calls.append(source)
-        return capture.collect(parameters,source=source)
+        return capture.collect(parameters,source=source,verify_evidence=verify_evidence)
     monkeypatch.setattr(monitor,'capture',collect)
     return bound_book,owner,active,calls
 

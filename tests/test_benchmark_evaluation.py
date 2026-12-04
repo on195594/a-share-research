@@ -8,14 +8,13 @@ from copy import deepcopy
 
 import pytest
 
-from a_share_research.policy import benchmark_evaluation
-from a_share_research.policy.v0 import benchmark_input
+from a_share_research.policy import benchmark
 from support.evaluations import CLOSES, GOLDEN, response
 from support.evaluations import benchmark_bundle as bundle
 
 
 def evaluate(value):
-    return benchmark_evaluation.evaluate(value, value['risk_policy'])
+    return benchmark.evaluate(value, value['risk_policy'])
 
 
 def test_original_golden_and_immutability():
@@ -35,7 +34,7 @@ def test_original_golden_and_immutability():
 
 def test_flow_after_last_index_close_is_rejected():
     with pytest.raises(ValueError, match='2026-10-22'):
-        benchmark_input.public_market_equivalent([('2026-10-22', -100.)], CLOSES)
+        benchmark.public_market_equivalent([('2026-10-22', -100.)], CLOSES)
 
 
 def test_common_day_ignores_later_events_but_retains_inferred_notice():
@@ -104,7 +103,7 @@ def test_no_events_and_zero_gross_buys():
     value['prices'] = {}
     assert evaluate(value)['failures'][0]['kind'] == 'calculation'
     with pytest.raises(ValueError):
-        benchmark_input.calculate(value['events'], {c:CLOSES for c,_ in benchmark_input.BENCHMARKS}, {})
+        benchmark.calculate(value['events'], {c:CLOSES for c,_ in benchmark.BENCHMARKS}, {})
 
 
 @pytest.mark.parametrize('mutation', [
@@ -139,7 +138,7 @@ def test_policy_identity_and_effective_window():
     parameters = deepcopy(value['risk_policy'])
     parameters['policy_id'] = 'other'
     with pytest.raises(ValueError, match='does not match'):
-        benchmark_evaluation.evaluate(value, parameters)
+        benchmark.evaluate(value, parameters)
     value['risk_policy'].update(effective_from='2026-10-23T00:00:00+08:00', confirmed_at='2026-10-20T00:00:00+08:00')
     with pytest.raises(ValueError, match='not effective'):
         evaluate(value)
@@ -147,12 +146,12 @@ def test_policy_identity_and_effective_window():
 
 def test_collector_index_parser_uses_same_boundary():
     value = bundle()
-    assert benchmark_evaluation.index_closes(value['indices'], value['end']) == {c:CLOSES for c,_ in benchmark_input.BENCHMARKS}
+    assert benchmark.index_closes(value['indices'], value['end']) == {c:CLOSES for c,_ in benchmark.BENCHMARKS}
     value['indices']['H00300.CSI']['rows'] = None
-    assert benchmark_evaluation.index_closes(value['indices'], value['end']) is None
+    assert benchmark.index_closes(value['indices'], value['end']) is None
     value['indices']['H00922.CSI']['rows'][0]['close'] = float('inf')
     with pytest.raises(ValueError):
-        benchmark_evaluation.index_closes(value['indices'], value['end'])
+        benchmark.index_closes(value['indices'], value['end'])
 
 
 def test_valuation_before_first_event_returns_calculation_failure():

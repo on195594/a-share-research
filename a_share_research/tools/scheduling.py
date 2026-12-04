@@ -13,7 +13,7 @@ from requests import RequestException
 from a_share_research import db, gate, scans, service
 from a_share_research.account.ledger import LedgerError
 from a_share_research.market import redact_error
-from a_share_research.policy import account_view, benchmark, daily_brief, monitor, registry, stop_alert
+from a_share_research.policy import account_view, benchmark, monitor, registry, stop_alert
 from a_share_research.tools import advisor_text
 from a_share_research.tools.registry import Context, ToolError, domain_error
 
@@ -219,6 +219,7 @@ def _evaluate_current(ctx, row):
     if job == 'stop_alert':
         return stop_alert.run(*args, previous)
     if job == 'daily_brief':
+        from a_share_research.policy import daily_brief
         return daily_brief.run(*args)
     return monitor.run(*args)
 

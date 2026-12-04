@@ -8,7 +8,7 @@ import pytest
 
 from a_share_research import api_keys, gate
 from a_share_research.account import analysis, cycle_analysis
-from a_share_research.policy import holdings_check, holdings_check_evaluation, monitor, registry
+from a_share_research.policy import holdings_check, monitor, registry
 from support.policy import policy_input_book as ledger_book
 from support.policy import scoped_parameters
 from support.mcp import ORIGIN, tool_data, tool_error
@@ -48,7 +48,7 @@ def test_saved_receipt_hashes_replay_retry_and_no_account_write(configured):
     assert saved['capture_context']['schema_version'] == 8
     assert saved['identity'] == manifest['identity'] and saved['activation_id'] == active['id']
     assert saved['input_hash'] == gate.digest(saved['input']) and saved['result_hash'] == gate.digest(saved['result'])
-    assert saved['result'] == holdings_check_evaluation.evaluate(saved['input'], manifest['parameters'])
+    assert saved['result'] == holdings_check.evaluate(saved['input'], manifest['parameters'])
     assert saved['result']['status'] == 'no_holdings' and saved['result']['exit_code'] == 0
     assert saved['result']['stderr'] == '' and saved['result']['checks'] == []
     assert run(configured) == saved and len(calls) == 1
@@ -92,7 +92,7 @@ def test_fixed_collector_drops_credentials_and_uses_only_own_module(policy_setup
         returncode = 0
         def communicate(self, payload, **kwargs):
             value = json.loads(payload)
-            assert set(value) == {'parameters', 'source'} and value['source']['mode'] == 'ledger'
+            assert value['source']['mode'] == 'ledger' and value['verify_evidence'] is False
             return gate.canonical(dict(risk_policy=value['parameters'], now=bundle['now'], holdings=[],
                                        defers=[], quotes={}, market_snapshot=None)).encode(), b''
     def popen(argv, **kwargs):
@@ -124,7 +124,7 @@ def test_ledger_capture_scopes_open_holdings_and_defers_without_writes(tmp_path,
             return {code: None for code in codes}
         monkeypatch.setattr(market_quotes, 'fetch_current_price_quotes', quotes)
         monkeypatch.setattr(market_quotes, 'fetch_market_limit_down_snapshot', lambda: market_calls.append(True))
-        monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda: pytest.fail('no research capture'))
+        monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda **kw: pytest.fail('no research capture'))
         monkeypatch.setattr(daily_brief, '_dividend_response', lambda *a: pytest.fail('no dividends capture'))
         source = monitor._source(conn, tmp_path)
         before = list(conn.iterdump())
@@ -136,7 +136,7 @@ def test_ledger_capture_scopes_open_holdings_and_defers_without_writes(tmp_path,
         assert value['defers'][0][1:] == ['{}', '2026-11-03']
         assert quote_calls == [['600001']] and market_calls == [True]
         assert set(value['quotes']) == {'600001'} and 'fundamentals' not in value
-        result = holdings_check_evaluation.evaluate(value, scoped_parameters())
+        result = holdings_check.evaluate(value, scoped_parameters())
         assert result['status'] == 'ready' and result['exit_code'] == 0 and len(result['checks']) == 1
         assert list(conn.iterdump()) == before
 

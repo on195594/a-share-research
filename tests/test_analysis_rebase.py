@@ -5,20 +5,21 @@ import pytest
 
 from a_share_research import gate
 from a_share_research.account import analysis, ledger
+from support.account_analysis import legacy_holding, seed_legacy_baseline
 
 
 def historical_rebase(branch):
     conn, principal, _, sha = branch
-    bases = [analysis.initialize(conn, principal, hid) for hid in (1, 2)]
+    bases = [seed_legacy_baseline(conn, principal, hid) for hid in (1, 2)]
     choices = [dict(holding_id=base['holding_id'], expected_version=0,
                     legacy_hash=gate.digest(base['snapshot']), select='legacy') for base in bases]
     request = dict(choices=choices, evidence_hashes=[sha], reason='Structural mirror reconciliation')
     revisions = []
     for base in bases:
-        holding = analysis.read_holding(conn, base['holding_id'])
+        holding = legacy_holding(conn, base['holding_id'])
         envelope = dict(rebase=request, rebase_hash=gate.digest(request), legacy_snapshot=base['snapshot'])
         revisions.append(analysis.insert_revision(conn, holding, 1, base['revision_id'], 'legacy_rebase',
-                         principal, envelope, [sha], base['snapshot']))
+                         principal, envelope, [sha], base['snapshot'], account_id='', cycle_id=''))
     return revisions
 
 

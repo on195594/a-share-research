@@ -75,7 +75,7 @@ def initialize(conn, principal, account_id: str, cycle_id: str, request: Initial
         snapshot = {table: [] for table in analysis.TABLES}
         legacy_id = subject['legacy_holding_id']
         if legacy_id is not None:
-            source = analysis.latest_revision(conn, legacy_id)
+            source = analysis.latest_revision(conn, legacy_id, account_id='')
             if source is None or source['id'] != request.legacy_revision_id:
                 raise ledger.LedgerError('旧周期须明确选择当前分析版本编号')
             if source['company_key'] != subject['company_key'] or analysis.baseline(conn, legacy_id) != analysis.capture(conn, legacy_id):

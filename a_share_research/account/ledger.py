@@ -14,7 +14,7 @@ from typing import Annotated
 
 from pydantic import Field, StrictInt, model_serializer, model_validator
 
-from a_share_research import api_keys, db, gate
+from a_share_research import api_keys, db, gate, stock_codes
 from a_share_research.account import evidence, positions
 from a_share_research.account.reconciliation import Event, Money, Opening, Snapshot, Value, ValuationTime, identity, money, project, reconcile
 
@@ -81,6 +81,47 @@ class LedgerError(ValueError):
     def __init__(self, message, status=409):
         super().__init__(message)
         self.status = status
+
+
+def validate_binding(binding: dict) -> None:
+    if not isinstance(binding, dict) or set(binding) != {'schema_version', 'account_id', 'account_scope', 'mirror_watermark'}:
+        raise LedgerError('账本采集来源字段不完整或包含未知字段')
+    if type(binding['schema_version']) is not int or binding['schema_version'] != 1:
+        raise LedgerError('未知账本来源绑定版本')
+    for field in ('account_id', 'account_scope'):
+        value = binding[field]
+        if not isinstance(value, str) or not value or value != value.strip() or field == 'account_id' and len(value) > 80:
+            raise LedgerError('账本采集来源文本无效')
+    if not isinstance(binding['mirror_watermark'], dict):
+        raise LedgerError('旧镜像水位须为对象')
+    gate.canonical(binding)
+
+
+def bound_account(conn: sqlite3.Connection) -> dict:
+    """Read the explicit account ID and scope, including the archived mirror watermark."""
+    rows = conn.execute('SELECT mode,watermark FROM account_source LIMIT 2').fetchall()
+    if len(rows) != 1 or rows[0][0] != 'ledger':
+        raise LedgerError('需要唯一绑定的账本，请所有者核对账户来源并绑定一个账户')
+    try:
+        binding = gate.loads_strict(rows[0][1])
+        validate_binding(binding)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise LedgerError('账本绑定格式无效，请所有者核对账户来源') from exc
+    if not conn.execute('SELECT 1 FROM account_books WHERE account_id=?', (binding['account_id'],)).fetchone():
+        raise LedgerError('绑定账户的账本期初不存在，请所有者核对账户来源与期初')
+    return binding
+
+
+def holding_codes(conn: sqlite3.Connection, account_id: str) -> list[str]:
+    """Read active company codes from the account's economic projection."""
+    row = conn.execute('SELECT projection FROM account_books WHERE account_id=?', (account_id,)).fetchone()
+    if row is None:
+        raise LedgerError('绑定账户的账本期初不存在，请所有者核对账户来源与期初')
+    positions = json.loads(row[0])['positions']
+    try:
+        return sorted({stock_codes.normalize_key(code) for code, shares in positions.items() if shares})
+    except (ValueError, TypeError):
+        raise LedgerError('在仓代码不能转换为研究公司代码；未返回空账户，请核对来源') from None
 
 
 def migrate(conn):

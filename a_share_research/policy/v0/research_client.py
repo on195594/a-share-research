@@ -30,6 +30,6 @@ def _read(handler) -> dict:
     return payload
 
 
-def read_cards() -> dict:
+def read_cards(*, verify_evidence: bool = True) -> dict:
     """Read blind research cards, subscriptions and verified holdings for the policy monitor."""
-    return _read(lambda conn: service.company_cards(conn, holdings=True))
+    return _read(lambda conn: service.company_cards(conn, holdings=True, verify_evidence=verify_evidence))

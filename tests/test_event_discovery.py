@@ -371,7 +371,7 @@ def test_ready_rerun_skips_holdings_and_already_researched_periods(conn, tmp_pat
     assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
 
 
-def test_ready_rerun_respects_active_board_permissions(conn, tmp_path):
+def test_ready_rerun_checks_board_permissions_and_account_evidence(conn, tmp_path):
     fixture = DATA.parent / "policy_v0/fixtures/monitor/research-card-stance.json"
     card = json.loads(fixture.read_text())["card"]
     code = card["code"]
@@ -394,6 +394,15 @@ def test_ready_rerun_respects_active_board_permissions(conn, tmp_path):
     assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
     activation, _ = registry._active_policy(conn)
     registry.adjust(conn, {"untradable_boards": ["BSE"]}, expected_id=activation["id"], request_id="star-permitted")
+    sha, = conn.execute("SELECT opening_evidence FROM account_books").fetchone()
+    evidence = tmp_path / "account-evidence" / sha
+    original = evidence.read_bytes()
+    # Same-size tampering distinguishes a full standalone read from the candidate page's metadata check.
+    evidence.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    with pytest.raises(service.RequestError, match="证据无法核对"):
+        event_discovery._queue_ready(conn, [code], day, Replay())
+    assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
+    evidence.write_bytes(original)
     assert event_discovery._queue_ready(conn, [code], day, Replay())
 
 

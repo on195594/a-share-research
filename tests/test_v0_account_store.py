@@ -8,6 +8,7 @@ from a_share_research.account import analysis, evidence, ledger, position_store
 from a_share_research.account.mirror import MANIFEST
 from a_share_research.policy.v0 import account_store, db as policy_db
 from a_share_research.tools import registry
+from support.account_analysis import seed_legacy_baseline
 from support.positions import batch, event, submit
 
 
@@ -192,7 +193,7 @@ def test_opt_in_temp_projection_is_sealed_and_default_off_stays_legacy(policy_bo
     before = rows(book[0])
     initialize(book)
     if combined:
-        analysis.initialize(book[0], book[1], 1)
+        seed_legacy_baseline(book[0], book[1], 1)
         monkeypatch.setenv('POLICY_V0_ANALYSIS_SHADOW', '1')
     else:
         monkeypatch.delenv('POLICY_V0_ANALYSIS_SHADOW', raising=False)

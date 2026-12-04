@@ -5,10 +5,11 @@ from decimal import Decimal
 from pathlib import Path
 
 from a_share_research import db, gate
-from a_share_research.account import analysis, cycle_analysis, evidence, ledger, position_store
+from a_share_research.account import cycle_analysis, evidence, ledger, position_store
 from a_share_research.account.reconciliation import Opening
 from a_share_research.policy import evaluation, monitor, registry
 from a_share_research.policy.v0 import account_store
+from support.account_analysis import seed_legacy_baseline
 from support.positions import policy_account_book as policy_book
 
 
@@ -64,7 +65,7 @@ def policy_input_book(tmp_path):
         directory=tmp_path/'account-evidence'
         old_directory.rename(directory)
         account_store.initialize(conn,principal,'a',directory,[sha])
-        baseline=analysis.initialize(conn,principal,1)
+        baseline=seed_legacy_baseline(conn,principal,1)
         cycle_analysis.initialize(conn,principal,'a','legacy:1',cycle_analysis.Initialize(
             expected_account_version=0,evidence_hashes=[sha],legacy_revision_id=baseline['revision_id']),directory)
         binding=dict(schema_version=1,account_id='a',account_scope='structural-scope',mirror_watermark={})

@@ -4,8 +4,7 @@ from decimal import Decimal
 import json
 import sqlite3
 
-from a_share_research import db, valuation
-from a_share_research.policy.v0 import monitor_research
+from a_share_research import db, stance, valuation
 
 # Reserve the second run for a candidate approaching its buy price.
 RERUN_DISTANCE = Decimal('0.10')
@@ -18,12 +17,11 @@ def hurdle_price(card: dict) -> float | None:
 
 
 def card_threshold(card: dict, day: date) -> float | None:
-    stance = monitor_research._stance(card, {})
-    return _threshold(stance, hurdle_price(card), day)
+    return _threshold(stance.stance_summary(card, {}), hurdle_price(card), day)
 
 
-def _threshold(stance: dict, hurdle, day: date) -> float | None:
-    wait = monitor_research.wait_price(stance, day)
+def _threshold(row: dict, hurdle, day: date) -> float | None:
+    wait = stance.active_wait_price(row, day)
     value = valuation.finite_number(hurdle if wait is None else wait)
     return float(value) if value is not None and value > 0 else None
 
@@ -63,8 +61,8 @@ def period_cards(conn: sqlite3.Connection, card: dict, day: date) -> list[dict]:
                 return []
             # Reports before the stance contract carry no threshold and cannot confirm or block readiness.
             continue
-        stance = monitor_research._stance({'stance_calc': frozen}, {})
-        result.append(dict(report_id=row['id'], period=row['period'], stance_action=stance['stance_action'],
-                           threshold=_threshold(stance, hurdle, day)))
+        fields = stance.stance_summary({'stance_calc': frozen}, {})
+        result.append(dict(report_id=row['id'], period=row['period'], stance_action=fields['stance_action'],
+                           threshold=_threshold(fields, hurdle, day)))
     # Readiness compares the two newest independent runs; older same-period runs predate the latest contract.
     return result[:2]

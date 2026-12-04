@@ -26,7 +26,8 @@ def collector(monkeypatch):
     def local():
         calls.append('local')
         return {'holdings': [], 'closed_count': 0}
-    def research():
+    def research(*, verify_evidence):
+        assert verify_evidence is False
         calls.append('research')
         return {'status': 'not_configured', 'cards': []}
     def quotes(codes):
@@ -113,7 +114,7 @@ def test_cli_strict_input_and_safe_failure(collector, monkeypatch, capsys, raw):
 def test_cli_does_not_echo_exception_or_vendor_output(collector, monkeypatch, capsys):
     called = []
 
-    def bad(_, source=None):
+    def bad(_, *, source, verify_evidence):
         called.append(True)
         print('private-vendor-text')
         print('private-provider-body', file=sys.stderr)

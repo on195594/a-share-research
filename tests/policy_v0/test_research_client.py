@@ -45,8 +45,12 @@ def test_ledger_holding_card_and_subscription_fallback_on_missing_evidence(book,
 
     conn.execute("INSERT INTO subscriptions(code,added_at) VALUES ('000858',?)", (app_db.now(),))
     assert monitor_research.fetch_cards()["missing"] == [{"code": "000858", "origin": "external"}]
-    (directory / sha).unlink()
+    original = directory / sha
+    data = original.read_bytes()
+    original.write_bytes(bytes([data[0] ^ 1]) + data[1:])  # Same-size content mismatch.
     degraded = monitor_research.fetch_cards()
     assert degraded["status"] == "ok" and "未能核实持仓范围" in degraded["reason"]
     assert degraded["cards"] == []
     assert degraded["missing"] == [{"code": "000858", "origin": "external"}]
+    original.unlink()
+    assert monitor_research.fetch_cards(verify_evidence=False) == degraded

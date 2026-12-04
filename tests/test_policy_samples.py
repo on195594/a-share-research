@@ -10,14 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research.policy import daily_evaluation, evaluation, holdings_check_evaluation, stop_evaluation
+from a_share_research.policy import daily_brief, evaluation, holdings_check, stop_alert
 
 
 EVALUATE = {
-    'policy.daily_brief': daily_evaluation.evaluate,
-    'policy.holdings_check': holdings_check_evaluation.evaluate,
+    'policy.daily_brief': daily_brief.evaluate,
+    'policy.holdings_check': holdings_check.evaluate,
     'policy.monitor': evaluation.evaluate,
-    'policy.stop_alert': stop_evaluation.evaluate,
+    'policy.stop_alert': stop_alert.evaluate,
 }
 SOURCE = Path(os.environ.get('POLICY_SAMPLES', Path.home() / '.local/share/a-share-research-evaluations/policy-samples/policy-evaluations-20261120.json.gz'))
 if not SOURCE.exists():

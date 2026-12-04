@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 
 from a_share_research import db
-from a_share_research.account import analysis_scope
+from a_share_research.account.analysis import migrate_scope
 from support.account_analysis import insert
 
 _COLUMNS = ('id','holding_id','company_key','version','parent_id','request_hash','source','actor_key_id',
@@ -37,7 +37,7 @@ def rows(conn):
 
 def migrate(conn):
     with db.transaction(conn):
-        analysis_scope.migrate(conn)
+        migrate_scope(conn)
 
 
 def test_nonempty_legacy_rows_hashes_and_self_parent_are_preserved(legacy):

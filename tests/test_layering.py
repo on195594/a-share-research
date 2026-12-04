@@ -1,4 +1,4 @@
-"""Web, pure-module, and policy → account → core import boundaries."""
+"""Web, market gateway, research and policy → account → core import boundaries."""
 
 import ast
 from importlib.util import resolve_name
@@ -27,11 +27,15 @@ LAYER_FORBIDDEN = {
     "policy": {
         "tools", "web", "worker", "screening",
     },
+    "ready_set.py": {"policy"},
+    "candidates.py": {"policy"},
+    "event_discovery.py": {"policy"},
 }
 
 
 @pytest.mark.parametrize("path", [
-    path for layer in LAYER_FORBIDDEN for path in sorted((PACKAGE / layer).rglob("*.py"))
+    path for layer in LAYER_FORBIDDEN
+    for path in ([PACKAGE / layer] if layer.endswith(".py") else sorted((PACKAGE / layer).rglob("*.py")))
 ], ids=lambda path: str(path.relative_to(PACKAGE)))
 def test_layer_import_direction(path):
     relative = path.relative_to(PACKAGE)
@@ -119,3 +123,61 @@ def test_pure_module_imports(module):
         if name.startswith("a_share_research.") and name.split(".")[1] in FORBIDDEN
     }
     assert not violations, f"{module}: forbidden imports {sorted(violations)}"
+
+
+def test_package_uses_absolute_imports():
+    for path in sorted(PACKAGE.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                assert node.level == 0, (str(path.relative_to(PACKAGE)), node.lineno)
+
+
+def test_market_gateway_boundary():
+    forbidden = {"a_share_research.screening._pro", "a_share_research.screening._trade_days"}
+    for path in sorted(PACKAGE.glob("*.py")):
+        source = path.read_text()
+        if path.name != "market.py":
+            assert "pro_api(" not in source, path.name
+            assert "TUSHARE_TOKEN" not in source, path.name
+
+        tree = ast.parse(source)
+        imports = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imports[alias.asname or alias.name.split(".")[0]] = (
+                        alias.name if alias.asname else alias.name.split(".")[0]
+                    )
+                    _check_dependency(path, alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                for alias in node.names:
+                    target = f"{module}.{alias.name}"
+                    imports[alias.asname or alias.name] = target
+                    _check_dependency(path, target)
+                    if path.name != "screening.py":
+                        assert target not in forbidden, (path.name, target)
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute):
+                continue
+            parts = []
+            root = node
+            while isinstance(root, ast.Attribute):
+                parts.append(root.attr)
+                root = root.value
+            if isinstance(root, ast.Name):
+                target = ".".join([imports.get(root.id, root.id), *reversed(parts)])
+                if path.name != "screening.py":
+                    assert target not in forbidden, (path.name, target)
+
+
+def _check_dependency(path: Path, target: str) -> None:
+    if not target.startswith("a_share_research."):
+        return
+    dependency = target.split(".")[1]
+    if path.name == "market.py":
+        assert dependency in {"db", "companies", "core"}, target  # core is the merged provider library
+    if path.name == "sources.py":
+        assert dependency != "screening", target

@@ -482,7 +482,7 @@ def _migrate_v17(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_v18(conn: sqlite3.Connection) -> None:
-    from a_share_research.account.analysis_scope import migrate
+    from a_share_research.account.analysis import migrate_scope as migrate
     migrate(conn)
 
 

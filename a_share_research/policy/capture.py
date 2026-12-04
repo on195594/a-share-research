@@ -78,8 +78,8 @@ def _verify_ledger(source: dict, *, verify_evidence: bool = True) -> float:
 
 
 @contextmanager
-def _ledger_projection(source: dict, *, include_analysis: bool = True):
-    cash = _verify_ledger(source)
+def _ledger_projection(source: dict, *, include_analysis: bool = True, verify_evidence: bool = True):
+    cash = _verify_ledger(source, verify_evidence=verify_evidence)
     selected = {'POLICY_V0_ACCOUNT_SHADOW': source['watermark']['account_id']}
     if include_analysis:
         selected['POLICY_V0_ANALYSIS_SHADOW'] = '1'
@@ -99,11 +99,12 @@ def _ledger_projection(source: dict, *, include_analysis: bool = True):
 
 
 @contextmanager
-def ledger_session(parameters: dict, source: dict | None, *, include_analysis: bool = True):
+def ledger_session(parameters: dict, source: dict | None, *, include_analysis: bool = True,
+                   verify_evidence: bool = True):
     """Bind a verified ledger projection, validate the active policy on entry and exit."""
     if source is None:
         raise CaptureError('ledger source is required')
-    with _ledger_projection(source, include_analysis=include_analysis) as cash:
+    with _ledger_projection(source, include_analysis=include_analysis, verify_evidence=verify_evidence) as cash:
         now = domain.cst_now()
         _current_policy(parameters, now)
         if parameters.get('account_scope') != source['watermark']['account_scope']:
@@ -113,13 +114,15 @@ def ledger_session(parameters: dict, source: dict | None, *, include_analysis: b
         _current_policy(parameters, domain.cst_now())
 
 
-def collect(parameters: dict, *, source: dict | None = None, include_research: bool = True) -> dict:
+def collect(parameters: dict, *, source: dict | None = None, include_research: bool = True,
+            verify_evidence: bool = True) -> dict:
     """Capture verified account inputs, stored research and bounded quotes as a replayable JSON bundle."""
-    with ledger_session(parameters, source) as (now, cash):
+    with ledger_session(parameters, source, verify_evidence=verify_evidence) as (now, cash):
         # Own a JSON copy so collection cannot accidentally mutate the registered parameters.
         parameters = json.loads(gate.canonical(parameters))
         local = commands_monitor._load_monitor_local_snapshot()
-        research = monitor_research.fetch_cards() if include_research else {'status': 'not_configured'}
+        # ledger_session verifies originals before yield and re-checks the full source state after yield.
+        research = monitor_research.fetch_cards(verify_evidence=False) if include_research else {'status': 'not_configured'}
         codes = list(dict.fromkeys(item['code'] for item in local['holdings']))
         # The service owns its persistent market cache; an expired/missing cache
         # can be refreshed using only its market credential, never host config.

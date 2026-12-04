@@ -7,15 +7,15 @@ from copy import deepcopy
 
 import pytest
 
-from a_share_research.policy import daily_evaluation
-from a_share_research.policy.daily_evaluation import implemented_rows
+from a_share_research.policy import daily_brief
+from a_share_research.policy.daily_brief import implemented_rows
 from a_share_research.policy.v0 import commands_holdings, commands_monitor
 from support.evaluations import provider
 from support.policy_replay import HUADONG_DIVIDENDS, HUADONG_EVENTS, _seed_holding
 
 
 def evaluate(value):
-    return daily_evaluation.evaluate(value, value['risk_policy'])
+    return daily_brief.evaluate(value, value['risk_policy'])
 
 
 def test_recorded_entitlement_280_and_stdout(daily_bundle):
@@ -117,7 +117,7 @@ def test_invalid_capture_is_rejected_not_rendered_as_complete(daily_bundle, muta
 def test_parameter_mismatch_rejected(daily_bundle):
     bundle = daily_bundle
     with pytest.raises(ValueError, match='does not match'):
-        daily_evaluation.evaluate(bundle, bundle['risk_policy'] | {'max_position_risk_pct': 3.})
+        daily_brief.evaluate(bundle, bundle['risk_policy'] | {'max_position_risk_pct': 3.})
 
 
 def test_duplicate_local_code_still_keeps_distinct_holding_checks(daily_bundle):

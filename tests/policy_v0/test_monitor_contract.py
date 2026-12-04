@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 
 import pytest
@@ -232,29 +231,13 @@ def test_nonfinite_numbers_are_rejected() -> None:
         monitor_contract.validate_monitor_snapshot(payload)
 
 
-def test_loads_rejects_nonfinite_json_constants() -> None:
-    text = json.dumps(_snapshot()).replace('"portfolio_value": 100000', '"portfolio_value": NaN', 1)
-    with pytest.raises(monitor_contract.MonitorContractError, match="finite"):
-        monitor_contract.loads_monitor_snapshot(text)
-
-
 @pytest.mark.parametrize("reason", [[], "unknown"])
-@pytest.mark.parametrize("json_input", [False, True])
-def test_invalid_stop_reason_raises_contract_error(reason, json_input) -> None:
+def test_invalid_stop_reason_raises_contract_error(reason) -> None:
     payload = _snapshot()
     payload["stop_reason"] = reason
     payload["manifest"]["stop_reason"] = reason
     with pytest.raises(monitor_contract.MonitorContractError, match="stop_reason"):
-        if json_input:
-            monitor_contract.loads_monitor_snapshot(json.dumps(payload))
-        else:
-            monitor_contract.validate_monitor_snapshot(payload)
-
-
-def test_loads_and_dumps_round_trip() -> None:
-    payload = _snapshot()
-    text = json.dumps(monitor_contract.validate_monitor_snapshot(payload), ensure_ascii=False, allow_nan=False)
-    assert monitor_contract.loads_monitor_snapshot(text) == payload
+        monitor_contract.validate_monitor_snapshot(payload)
 
 
 def test_ordinary_policy_still_rejects_null_limits():

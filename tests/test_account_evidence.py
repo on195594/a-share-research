@@ -29,6 +29,16 @@ def test_missing_and_bad_hash_do_not_create_files(tmp_path):
     assert not directory.exists()
 
 
+@pytest.mark.parametrize('verify_evidence', [True, False])
+def test_empty_original_is_rejected_even_if_its_hash_matches(tmp_path, verify_evidence):
+    directory = tmp_path / 'evidence'
+    directory.mkdir(mode=0o700)
+    sha = hashlib.sha256(b'').hexdigest()
+    (directory / sha).touch(mode=0o600)
+    with pytest.raises(evidence.EvidenceError, match='大小'):
+        evidence.check_projection_files(directory, {sha}, verify_evidence=verify_evidence)
+
+
 def test_directory_permissions_and_symlinks_rejected(tmp_path):
     public = tmp_path / 'public'
     public.mkdir(mode=0o755)

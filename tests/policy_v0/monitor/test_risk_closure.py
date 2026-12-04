@@ -1,6 +1,5 @@
 """S1 current-contract fixture acceptance, not live-client qualification."""
 
-import json
 import socket
 import sqlite3
 import subprocess
@@ -352,7 +351,7 @@ def test_omitted_stop_reason_cannot_bypass_clean_evidence(isolated_cache_databas
     payload["stop_reason"] = payload["manifest"]["stop_reason"] = None
     payload["holdings"][0]["quote"] = {}
     with pytest.raises(monitor_contract.MonitorContractError):
-        monitor_contract.loads_monitor_snapshot(json.dumps(payload))
+        monitor_contract.validate_monitor_snapshot(payload)
 
 
 @pytest.mark.parametrize("code,missing", [("600000", "lower_bound"), (None, "holding_risk")])
@@ -365,7 +364,7 @@ def test_over_budget_requires_evidence_not_only_detail(code, missing, isolated_c
     else:
         payload["holdings"][0].update(stop_risk=None, stop_risk_pct=None)
     with pytest.raises(monitor_contract.MonitorContractError, match="risk"):
-        monitor_contract.loads_monitor_snapshot(json.dumps(payload))
+        monitor_contract.validate_monitor_snapshot(payload)
 
 
 def test_portfolio_escalation_routes_only_to_existing_reference(

@@ -4,9 +4,8 @@ from decimal import Decimal
 import sqlite3
 
 from a_share_research import db, event_discovery, overview, ready_set, scans, service
-from a_share_research.account.mirror import target_directory
+from a_share_research.account import ledger
 from a_share_research.core import boards
-from a_share_research.policy import account_view, registry
 
 
 def _sources(conn) -> dict[str, str]:
@@ -52,20 +51,18 @@ def library(conn: sqlite3.Connection) -> dict:
     visible, rest, gaps = [], [], []
     with db.transaction(conn, immediate=False):
         try:
-            current = account_view.verified_current(conn, target_directory(conn), verify_evidence=False)
-        except registry.PolicyError as exc:
+            account = service.verified_research_account(conn, verify_evidence=False)
+            held = set(ledger.holding_codes(conn, account))
+        except (service.RequestError, ledger.LedgerError) as exc:
             gaps.append(f'持仓范围未核实：{exc}')
             held, names = set(), {}
         else:
-            held = set(current['codes'])
-            names = overview.holding_names(conn, current['source']['watermark']['account_id'])
+            names = overview.holding_names(conn, account)
         try:
-            _, manifest = registry._active_policy(conn)
-        except registry.PolicyError as exc:
+            blocked = service.research_untradable_boards(conn)
+        except service.RequestError as exc:
             gaps.append(f'板块权限未核实：{exc}')
             blocked = None
-        else:
-            blocked = manifest['parameters'].get('untradable_boards', [])
 
         sources = _sources(conn)
         history = scans.ScanHistory(conn)

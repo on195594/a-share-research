@@ -5,7 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from a_share_research import valuation
+from a_share_research import stance, valuation
 from a_share_research.core import boards
 from a_share_research.report import VERDICTS
 from a_share_research.core.trading_costs import COMMISSION_RATE, STAMP_TAX_RATE
@@ -14,12 +14,12 @@ from a_share_research.policy.v0 import monitor_contract, research_client
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
-def fetch_cards(*, skip: bool = False) -> dict:
+def fetch_cards(*, skip: bool = False, verify_evidence: bool = True) -> dict:
     if skip:
         return {"status": "skipped"}
     try:
         # Optional research must fail promptly so core risk checks can continue.
-        payload = research_client.read_cards()
+        payload = research_client.read_cards(verify_evidence=verify_evidence)
         monitor_contract.validate_research_cards(payload)
     except research_client.ResearchNotConfigured:
         return {"status": "not_configured"}
@@ -61,33 +61,12 @@ def _row(code: str, card: dict | None) -> dict:
         "note": current.get("note") or valuation.get("reason") or current.get("reason"),
         # Research's caveat for rolled returns (e.g. unverified cumulative dividends).
         "assumption": valuation.get("assumption"),
-        **_stance(card, valuation),
+        **stance.stance_summary(card, valuation),
     }
-
-
-def _stance(card: dict | None, valuation: dict) -> dict:
-    """Research V4 stance and the v2 probability-weighted return at the current close (0.1.35)."""
-    frozen = (card or {}).get("stance_calc") or {}
-    v2 = valuation.get("v2") or {}
-    return {
-        "stance_action": frozen.get("action"),
-        "stance_add_trigger": monitor_contract.stance_add_trigger(frozen),
-        "stance_price": frozen.get("price"),
-        "stance_valid_until": frozen.get("valid_until"),
-        "expected_return": v2.get("annual_return"),
-        "v2_zone": v2.get("zone"),
-    }
-
-
-def wait_price(row: dict, snapshot_date: date) -> float | None:
-    if (row["stance_action"] == "等价格" and row["stance_valid_until"]
-            and snapshot_date.isoformat() <= row["stance_valid_until"]):
-        return row["stance_price"]
-    return None
 
 
 def at_wait_price(row: dict, snapshot_date: date) -> bool:
-    price = wait_price(row, snapshot_date)
+    price = stance.active_wait_price(row, snapshot_date)
     return (
         row["card_status"] == "有效"
         and row["verdict"] == VERDICTS[0]

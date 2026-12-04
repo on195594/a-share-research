@@ -5,6 +5,7 @@ New reports choose 现在分批, 等价格 or 回避. A next-disclosure add_trig
 
 Position sizing stays with the policy layer; real orders stay solely with the account owner. See docs/judgment-validation.md.
 """
+from datetime import date
 from decimal import Decimal, DecimalException, InvalidOperation, localcontext
 from math import isfinite
 
@@ -17,6 +18,32 @@ WAIT_MONTHS = 6
 # 15.89–17.74 around a 16.90 close flipped 现在分批/等价格). Within this band the side of the hurdle is not
 # treated as a stable judgment. Owner-approved 5%; it narrows the noise, it does not remove it.
 BOUNDARY = Decimal("0.05")
+
+
+def stance_add_trigger(frozen: dict) -> dict | None:
+    """Project a checkpoint from either generation of the frozen stance contract."""
+    return frozen.get("trigger" if frozen.get("action") == "等证据" else "add_trigger")
+
+
+def stance_summary(card: dict | None, valuation: dict) -> dict:
+    """Read the frozen stance and the probability-weighted return at the current close."""
+    frozen = (card or {}).get("stance_calc") or {}
+    v2 = valuation.get("v2") or {}
+    return {
+        "stance_action": frozen.get("action"),
+        "stance_add_trigger": stance_add_trigger(frozen),
+        "stance_price": frozen.get("price"),
+        "stance_valid_until": frozen.get("valid_until"),
+        "expected_return": v2.get("annual_return"),
+        "v2_zone": v2.get("zone"),
+    }
+
+
+def active_wait_price(row: dict, snapshot_date: date) -> float | None:
+    if (row["stance_action"] == "等价格" and row["stance_valid_until"]
+            and snapshot_date.isoformat() <= row["stance_valid_until"]):
+        return row["stance_price"]
+    return None
 
 
 def hurdle_margin(valuation_calc) -> float | None:

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import date, datetime
-import json
 import math
 import re
 from typing import Any
 
 from a_share_research.core import boards
 from a_share_research.report import VERDICTS
+from a_share_research.stance import stance_add_trigger
 
 
 class MonitorContractError(ValueError):
@@ -150,11 +150,6 @@ def _research_date(value: Any) -> None:
             date.fromisoformat(value)
         except (TypeError, ValueError):
             raise MonitorContractError("research close_date must be an ISO date or null") from None
-
-
-def stance_add_trigger(frozen: dict) -> dict | None:
-    """Project a new checkpoint or the legacy evidence wait without rewriting the card."""
-    return frozen.get("trigger" if frozen.get("action") == "等证据" else "add_trigger")
 
 
 def _research_trigger(value: Any) -> None:
@@ -894,20 +889,3 @@ def validate_monitor_snapshot(payload: object) -> dict[str, Any]:
     ):
         raise MonitorContractError("invalid clean_fast_gate")
     return value
-
-
-def loads_monitor_snapshot(text: str) -> dict[str, Any]:
-    """Parse and validate one monitor-v1 snapshot."""
-    try:
-        payload = json.loads(
-            text,
-            parse_constant=lambda constant: (_ for _ in ()).throw(
-                MonitorContractError(f"all numbers must be finite ({constant})")
-            ),
-        )
-    except MonitorContractError:
-        raise
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise MonitorContractError(f"invalid monitor JSON: {exc}") from exc
-    return validate_monitor_snapshot(payload)
-

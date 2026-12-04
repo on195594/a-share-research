@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import date, datetime
 from typing import Annotated, Literal
 
@@ -170,7 +171,52 @@ def migrate(conn):
             BEGIN SELECT RAISE(ABORT,'analysis history is append-only'); END''')
 
 
-def latest_revision(conn, holding_id, *, account_id=""):
+_LEGACY_COLUMNS = ('id','holding_id','company_key','version','parent_id','request_hash','source','actor_key_id',
+                   'created_at','snapshot_hash','evidence_hashes','request','snapshot')
+_SCOPED_COLUMNS = (*_LEGACY_COLUMNS,'account_id','cycle_id')
+_TEMP = 'account_analysis_history_scope_migration'
+
+
+def migrate_scope(conn: sqlite3.Connection) -> None:
+    """Rebuild immutable history in the caller's migration transaction, retaining self-parent IDs.
+
+    The replacement table references itself while copying. Deferral permits dropping the
+    old self-referencing table; ALTER TABLE then renames the new self-reference atomically.
+    Foreign-key deferral lasts until the caller commits or rolls back this transaction.
+    """
+    if not conn.in_transaction:
+        raise ValueError('分析账户作用域迁移须在事务内执行')
+    columns = tuple(row[1] for row in conn.execute('PRAGMA table_info(account_analysis_history)'))
+    if columns == _SCOPED_COLUMNS:
+        return
+    if columns != _LEGACY_COLUMNS:
+        raise ValueError('分析历史结构不符合迁移输入，不能丢弃或猜测额外列')
+    schema = [row[0] for row in conn.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name='account_analysis_history'"
+        " AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type,name")]
+    conn.execute('PRAGMA defer_foreign_keys=ON')
+    conn.execute(f'''CREATE TABLE {_TEMP} (
+        id INTEGER PRIMARY KEY, holding_id INTEGER NOT NULL, company_key TEXT,
+        version INTEGER NOT NULL, parent_id INTEGER REFERENCES {_TEMP}(id),
+        request_hash TEXT NOT NULL, source TEXT NOT NULL, actor_key_id INTEGER,
+        created_at TEXT NOT NULL, snapshot_hash TEXT NOT NULL, evidence_hashes TEXT NOT NULL,
+        request TEXT NOT NULL, snapshot TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT '', cycle_id TEXT NOT NULL DEFAULT '',
+        CHECK((account_id='' AND cycle_id='') OR (account_id<>'' AND cycle_id<>'')),
+        UNIQUE(account_id,holding_id,version), UNIQUE(account_id,holding_id,request_hash))''')
+    names = ','.join(_LEGACY_COLUMNS)
+    conn.execute(f'INSERT INTO {_TEMP} ({names}) SELECT {names} FROM account_analysis_history')
+    if conn.execute(f'PRAGMA foreign_key_check({_TEMP})').fetchone():
+        raise ValueError('分析历史父链外键不完整，迁移已停止')
+    conn.execute('DROP TABLE account_analysis_history')
+    conn.execute(f'ALTER TABLE {_TEMP} RENAME TO account_analysis_history')
+    for statement in schema:
+        conn.execute(statement)
+    conn.execute("CREATE UNIQUE INDEX account_analysis_cycle_version ON account_analysis_history(account_id,cycle_id,version) WHERE account_id<>''")
+    conn.execute("CREATE UNIQUE INDEX account_analysis_cycle_request ON account_analysis_history(account_id,cycle_id,request_hash) WHERE account_id<>''")
+
+
+def latest_revision(conn, holding_id, *, account_id):
     return conn.execute('SELECT * FROM account_analysis_history WHERE holding_id=? AND account_id=? ORDER BY version DESC LIMIT 1',
                         (holding_id, account_id)).fetchone()
 
@@ -180,14 +226,7 @@ def revision_result(row):
                 version=row['version'], parent_id=row['parent_id'], source=row['source'], mode='shadow',
                 actor_key_id=row['actor_key_id'], recorded_at=row['created_at'], request_hash=row['request_hash'],
                 evidence_hashes=json.loads(row['evidence_hashes']), snapshot=json.loads(row['snapshot']),
-                **(dict(account_id=row['account_id'],cycle_id=row['cycle_id']) if row['account_id'] else {}))
-
-
-def read_holding(conn, holding_id):
-    row = conn.execute('SELECT * FROM holdings WHERE id=?', (holding_id,)).fetchone()
-    if row is None:
-        raise ledger.LedgerError('持仓周期不存在', 404)
-    return row
+                account_id=row['account_id'], cycle_id=row['cycle_id'])
 
 
 def capture(conn, holding_id):
@@ -199,7 +238,7 @@ def capture(conn, holding_id):
     return result
 
 
-def insert_revision(conn, holding, version, parent, source, principal, request, hashes, snapshot, *, account_id="", cycle_id=""):
+def insert_revision(conn, holding, version, parent, source, principal, request, hashes, snapshot, *, account_id, cycle_id):
     cursor = conn.execute('''INSERT INTO account_analysis_history
         (holding_id,company_key,version,parent_id,request_hash,source,actor_key_id,created_at,snapshot_hash,evidence_hashes,request,snapshot,account_id,cycle_id)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
@@ -208,20 +247,7 @@ def insert_revision(conn, holding, version, parent, source, principal, request, 
     return revision_result(conn.execute('SELECT * FROM account_analysis_history WHERE id=?', (cursor.lastrowid,)).fetchone())
 
 
-def initialize(conn, principal, holding_id: int) -> dict:
-    """Capture an exact legacy baseline once, including missing evidence; never reconstruct overwritten history."""
-    with db.transaction(conn):
-        ledger.authorize(conn, principal)
-        holding = read_holding(conn, holding_id)
-        previous = latest_revision(conn, holding_id)
-        if previous:
-            return revision_result(previous)
-        snapshot = capture(conn, holding_id)
-        request = {'source': 'legacy_baseline', 'holding_id': holding_id, 'snapshot': snapshot}
-        return insert_revision(conn, holding, 0, None, 'legacy_baseline', principal, request, [], snapshot)
-
-
-def current(conn, principal, holding_id: int, *, account_id="") -> dict:
+def current(conn, principal, holding_id: int, *, account_id) -> dict:
     ledger.authorize(conn, principal)
     row = latest_revision(conn, holding_id, account_id=account_id)
     if row is None:
@@ -229,7 +255,7 @@ def current(conn, principal, holding_id: int, *, account_id="") -> dict:
     return revision_result(row)
 
 
-def history(conn, principal, holding_id: int, *, after_id: int = 0, limit: int = 100, account_id="") -> dict:
+def history(conn, principal, holding_id: int, *, account_id, after_id: int = 0, limit: int = 100) -> dict:
     ledger.authorize(conn, principal)
     if type(after_id) is not int or after_id < 0 or type(limit) is not int or not 1 <= limit <= 1000:
         raise ledger.LedgerError('历史分页参数无效', 422)

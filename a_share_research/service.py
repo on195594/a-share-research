@@ -575,13 +575,37 @@ def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = N
             "open_questions": body.get("open_questions", [])}
 
 
-def company_cards(conn: sqlite3.Connection, *, holdings: bool = False) -> dict:
+def verified_research_account(conn: sqlite3.Connection, *, verify_evidence: bool = True) -> str:
+    """Resolve the account in the caller's snapshot with the source checks used for research."""
+    from a_share_research.account.mirror import target_directory
+    from a_share_research.policy import monitor, registry
+
+    try:
+        source, _ = monitor._source(conn, target_directory(conn), require_v0_projection=False,
+                                    verify_evidence=verify_evidence)
+    except registry.PolicyError as exc:
+        raise RequestError(str(exc), exc.status) from exc
+    return source['watermark']['account_id']
+
+
+def research_untradable_boards(conn: sqlite3.Connection) -> list[str]:
+    """Research uses the permissions from the verified, installed policy."""
+    from a_share_research.policy import registry
+
+    try:
+        _, manifest = registry._active_policy(conn)
+    except registry.PolicyError as exc:
+        raise RequestError(str(exc), exc.status) from exc
+    return manifest['parameters'].get('untradable_boards', [])
+
+
+def company_cards(conn: sqlite3.Connection, *, holdings: bool = False, verify_evidence: bool = True) -> dict:
     """Read subscribed cards, adding verified holdings and blind cards for the policy monitor."""
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
-        return _company_cards(conn, holdings)
+        return _company_cards(conn, holdings, verify_evidence=verify_evidence)
 
 
-def _company_cards(conn, holdings):
+def _company_cards(conn, holdings, *, verify_evidence: bool):
     from a_share_research import scans
 
     scope = {s['code']: s['origin'] for s in scans.subscription_scope(conn).values()}
@@ -590,7 +614,7 @@ def _company_cards(conn, holdings):
         from a_share_research.policy import account_view, registry
 
         try:
-            holding_codes = account_view.current_holding_codes(conn)
+            holding_codes = account_view.current_holding_codes(conn, verify_evidence=verify_evidence)
         except (registry.PolicyError, sqlite3.Error, OSError) as exc:
             logging.getLogger(__name__).warning('Could not verify holdings for policy research cards: %s', exc)
             result['holdings_available'] = False

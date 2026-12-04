@@ -55,8 +55,9 @@ def _existing(conn, principal, request_id, request):
     return saved
 
 
-def capture(database: Path, parameters: dict, *, source: dict | None = None) -> dict:
-    return _capture(database, 'a_share_research.policy.capture', dict(parameters=parameters, source=source),
+def capture(database: Path, parameters: dict, *, source: dict | None = None, verify_evidence: bool = True) -> dict:
+    return _capture(database, 'a_share_research.policy.capture',
+                    dict(parameters=parameters, source=source, verify_evidence=verify_evidence),
                     market_token=True)
 
 
@@ -72,14 +73,18 @@ def collector_main(label: str, collect, *fields: str) -> int:
         if len(raw) > 1024 * 1024:
             raise ValueError('input too large')
         value = risk_policy.loads_json(raw.decode('utf-8'))
-        if not isinstance(value, dict) or set(value) != {'parameters', 'source', *fields}:
+        if not isinstance(value, dict):
+            raise ValueError('invalid capture fields')
+        verify_evidence = value.pop('verify_evidence', True)
+        if type(verify_evidence) is not bool or set(value) != {'parameters', 'source', *fields}:
             raise ValueError('invalid capture fields')
         source = value['source']
         if not isinstance(source, dict) or source.get('mode') != 'ledger':
             raise ValueError('ledger source is required')
         # Vendor/legacy diagnostics are not protocol messages and may contain private input.
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            bundle = collect(value['parameters'], *(value[field] for field in fields), source=source)
+            bundle = collect(value['parameters'], *(value[field] for field in fields), source=source,
+                             verify_evidence=verify_evidence)
         print(gate.canonical(bundle))
         return 0
     except (ValueError, TypeError, KeyError, RuntimeError, OSError, sqlite3.Error, RecursionError) as exc:
@@ -127,7 +132,7 @@ def _capture(database: Path, module: str, payload: dict, *, market_token: bool =
 def run(conn: sqlite3.Connection, principal, database: Path, request_id: str, expected_activation_id: int) -> dict:
     from a_share_research.policy.evaluation import evaluate
     def collect(database, parameters, source):
-        return capture(database, parameters, source=source)
+        return capture(database, parameters, source=source, verify_evidence=False)
     return _run(conn, principal, database, request_id, _request(expected_activation_id), collect, evaluate)
 
 
@@ -143,7 +148,7 @@ def _run(conn, principal, database, request_id, request, collect, evaluate, *, c
         saved=_existing(conn,principal,request_id,request)
         if saved is not None: return saved
         activation, manifest = registry._active_policy(conn)
-        source=_source(conn,database.resolve().parent)
+        source=_source(conn,database.resolve().parent,verify_evidence=True)
         if manifest['parameters'].get('account_scope')!=source['watermark']['account_scope']:
             raise registry.PolicyError('生效政策的账户范围与账本绑定不一致',409)
         if activation['id']!=request['expected_activation_id']:
@@ -165,7 +170,7 @@ def _run(conn, principal, database, request_id, request, collect, evaluate, *, c
         registry._authorize(conn,principal)
         saved=_existing(conn,principal,request_id,request)
         if saved is not None: return saved
-        if _source(conn,database.resolve().parent)!=source:
+        if _source(conn,database.resolve().parent,verify_evidence=False)!=source:
             raise registry.PolicyError('采集期间账户来源改变，未保存评估，请重新采集')
         latest, latest_manifest = registry._active_policy(conn)
         if latest != activation:

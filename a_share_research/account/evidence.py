@@ -78,15 +78,21 @@ def _name(sha: str) -> str:
 
 def _check_file(metadata: os.stat_result) -> None:
     if (not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600
-            or metadata.st_uid != os.getuid() or metadata.st_size > MAX_BYTES):
+            or metadata.st_uid != os.getuid() or not 0 < metadata.st_size <= MAX_BYTES):
         raise EvidenceError('凭证文件类型、权限或大小不合规')
 
 
-def _hash_file(fd: int, sha: str, content: BytesIO | None = None) -> FileIdentity:
+@contextmanager
+def _open_file(fd: int, sha: str):
     handle = os.open(sha, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     with os.fdopen(handle, 'rb') as stream:
         metadata = os.fstat(stream.fileno())
         _check_file(metadata)
+        yield stream, metadata
+
+
+def _hash_file(fd: int, sha: str, content: BytesIO | None = None) -> FileIdentity:
+    with _open_file(fd, sha) as (stream, metadata):
         digest = hashlib.sha256()
         size = 0
         while chunk := stream.read(min(1024 * 1024, MAX_BYTES + 1 - size)):
@@ -129,6 +135,18 @@ def read(directory: Path, sha: str) -> bytes:
 def verify(directory: Path, sha: str) -> bool:
     read(directory, sha)
     return True
+
+
+def check_projection_files(directory: Path, hashes: set[str], *, verify_evidence: bool) -> None:
+    """Check all referenced originals, streaming their contents only for a full verification."""
+    with _read_directory(directory) as fd:
+        for sha in sorted(hashes):
+            _name(sha)
+            if verify_evidence:
+                _hash_file(fd, sha)
+            else:
+                with _open_file(fd, sha):
+                    pass
 
 
 def precheck(directory: Path, sha256: str) -> FileIdentity:

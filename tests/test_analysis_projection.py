@@ -5,13 +5,13 @@ import pytest
 
 from a_share_research.account import analysis
 from a_share_research.policy.v0 import commands_monitor, db as policy_db
-from support.account_analysis import historical_revision, request
+from support.account_analysis import historical_revision, request, seed_legacy_baseline
 
 
 def initialize(branch):
     conn, principal, *_ = branch
     for (identity,) in conn.execute('SELECT id FROM holdings').fetchall():
-        analysis.initialize(conn, principal, identity)
+        seed_legacy_baseline(conn, principal, identity)
 
 
 def configure(monkeypatch, tmp_path):
@@ -67,7 +67,7 @@ def test_latest_shadow_visible_with_legacy_unchanged_and_all_connections_readonl
 def test_invalid_shadow_refuses_to_return_connection(branch, tmp_path, monkeypatch, change, match):
     conn, principal, *_ = branch
     if change == 'missing':
-        analysis.initialize(conn, principal, 1)
+        seed_legacy_baseline(conn, principal, 1)
     else:
         initialize(branch)
         if change == 'drift':

@@ -239,7 +239,7 @@ def _capture_mode(context, activation_id, bundle):
     request = dict(action='policy.monitor', expected_activation_id=activation_id)
     mode = 'service_monitor_capture'
     if version == 3:
-        from a_share_research.policy.stop_state import validate_state
+        from a_share_research.policy.stop_alert import validate_state
         previous = validate_state(bundle.get('previous_state'))
         request = dict(action='policy.stop_alert', expected_activation_id=activation_id, previous_state=previous)
         mode = 'service_stop_alert_capture'

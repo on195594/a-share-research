@@ -8,15 +8,15 @@ import sys
 
 import pytest
 
-from a_share_research.policy import stop_evaluation
-from a_share_research.policy.stop_state import StopState, validate_state
+from a_share_research.policy import stop_alert
+from a_share_research.policy.stop_alert import StopState, validate_state
 from a_share_research.policy.v0 import domain, market_quotes, risk_budget
 from support.evaluations import STOP1
 from support.evaluations import stop_bundle as bundle
 
 
 def evaluate(value):
-    return stop_evaluation.evaluate(value, value['risk_policy'])
+    return stop_alert.evaluate(value, value['risk_policy'])
 
 
 @pytest.mark.parametrize('price,level', [(26.21, None), (25.50, 'near'), (24.824, 'stop1'), (23.0, 'stop2')])
@@ -116,7 +116,7 @@ def test_policy_identity_and_validity_window_are_checked():
     from support.policy import scoped_parameters
     value = bundle()
     with pytest.raises(ValueError,match='does not match'):
-        stop_evaluation.evaluate(value,risk_budget.policy(3.0))
+        stop_alert.evaluate(value,risk_budget.policy(3.0))
     for params in (scoped_parameters(effective_from='2026-11-01T00:00:00+08:00'),
                    scoped_parameters(confirmed_at='2026-11-01T00:00:00+08:00'),
                    scoped_parameters(effective_to='2026-10-01T00:00:00+08:00')):
@@ -135,6 +135,6 @@ def test_evaluation_does_not_read_a_clock_database_file_or_provider(monkeypatch)
 
 
 def test_stop_state_import_does_not_load_policy_runtime():
-    code = "from a_share_research.policy.stop_state import StopState; import sys; assert not any(m.startswith(('a_share_research.policy.v0','pandas','tushare')) for m in sys.modules)"
+    code = "from a_share_research.policy.stop_alert import StopState, validate_state; import sys; assert not any(m.startswith(('a_share_research.policy.v0','pandas','tushare')) for m in sys.modules)"
     result = subprocess.run([sys.executable,'-c',code],capture_output=True,text=True,timeout=10)
     assert result.returncode == 0, result.stderr

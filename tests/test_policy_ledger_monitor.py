@@ -1,4 +1,5 @@
 """Ledger collector/persistence contracts use invented structural accounts, never broker evidence."""
+from contextlib import closing
 from datetime import timedelta
 import json
 import sqlite3
@@ -6,12 +7,57 @@ import sqlite3
 import pandas as pd
 import pytest
 
-from a_share_research import overview
+from a_share_research import api_keys, db, overview
+from a_share_research.account import evidence
 from a_share_research.core.market_data import MarketDataResult
-from a_share_research.policy import account_input, capture, monitor, registry
+from a_share_research.policy import account_input, benchmark, capture, daily_brief, holdings_check, monitor, registry, stop_alert
 from a_share_research.policy.v0.market_quotes import PriceQuote
-from support.policy import NOW, observe, scoped_parameters
+from support.policy import NOW, bind_empty_ledger, observe, scoped_parameters
 from support.policy import run_monitor as run
+
+
+@pytest.mark.parametrize(('entry', 'extra'), [
+    (monitor, ()), (daily_brief, ()), (stop_alert, ({},)), (holdings_check, ()),
+    (benchmark, ('2026-11-01',)),
+], ids=['monitor', 'daily_brief', 'stop_alert', 'holdings_check', 'benchmark'])
+def test_hash_once_across_real_collector_then_detect_tamper_at_next_entry(tmp_path, monkeypatch, entry, extra):
+    path = tmp_path / 'app.db'
+    with closing(db.migrate_database(path)) as conn:
+        principal = api_keys.authenticate(conn, api_keys.create(conn, 'integrity-test'))
+        bind_empty_ledger(conn, principal, tmp_path)
+        manifest = registry.register(conn, scoped_parameters())
+        active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='activate', reason='test')
+        sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
+        original = tmp_path / 'account-evidence' / sha
+        metadata = original.stat()
+        hash_file = evidence._hash_file
+        hashed = []
+
+        def count(fd, digest, content=None):
+            hashed.append(digest)
+            return hash_file(fd, digest, content)
+
+        transport = monitor._capture
+
+        def mutate_then_collect(*args, **kwargs):
+            with original.open('r+b') as stream:
+                first = stream.read(1)
+                stream.seek(0)
+                stream.write(bytes([first[0] ^ 1]))
+            return transport(*args, **kwargs)
+
+        monkeypatch.setattr(evidence, '_hash_file', count)
+        monkeypatch.setattr(monitor, '_capture', mutate_then_collect)
+        receipt = entry.run(conn, principal, path, 'first', active['id'], *extra)
+        assert hashed == [sha]
+        assert original.stat().st_size == metadata.st_size and original.stat().st_mode == metadata.st_mode
+        if entry is monitor:
+            # The optional card reader can degrade on a failed holdings verification.
+            assert receipt['input']['research_result'] == {'status': 'ok', 'cards': [], 'missing': []}
+        with pytest.raises(registry.PolicyError, match='证据无法核对') as error:
+            entry.run(conn, principal, path, 'second', active['id'], *extra)
+        assert error.value.status == 409 and hashed == [sha, sha]
+        assert conn.execute('SELECT COUNT(*) FROM policy_evaluations').fetchone()[0] == 1
 
 
 def test_ledger_collection_reads_scoped_projection_and_never_legacy_asset_file(ledger_monitor,monkeypatch):

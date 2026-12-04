@@ -3,7 +3,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from a_share_research.policy.v0 import commands_holdings, holdings_check_input, risk_gates
+from a_share_research.policy import holdings_check
+from a_share_research.policy.v0 import commands_holdings, risk_gates
 from policy_v0.helpers import seed_position
 
 CST = timezone(timedelta(hours=8))
@@ -200,7 +201,7 @@ def test_check_holdings_reuses_active_persisted_defer(policy_conn, monkeypatch):
         )
     }
 
-    result = holdings_check_input.calculate(holdings, defers, quotes, None, now)
+    result = holdings_check.calculate(holdings, defers, quotes, None, now)
     output = result["stdout"]
 
     assert captured[0][0]["existing_defer"]["defer_started_at"] == started.isoformat()

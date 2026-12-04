@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from a_share_research.policy import holdings_check_evaluation
+from a_share_research.policy import holdings_check
 from a_share_research.policy.v0 import risk_budget
 from a_share_research.policy.v0.market_quotes import PriceQuote
 
@@ -32,7 +32,7 @@ def active(value):
 
 
 def evaluate(value):
-    return holdings_check_evaluation.evaluate(value, value['risk_policy'])
+    return holdings_check.evaluate(value, value['risk_policy'])
 
 
 def market(value, count):
@@ -130,7 +130,7 @@ def test_invalid_boundary(mutation):
 def test_policy_identity_effectiveness_and_holding_order():
     value = bundle()
     with pytest.raises(ValueError, match='registered parameters'):
-        holdings_check_evaluation.evaluate(value, value['risk_policy'] | {'policy_id':'other'})
+        holdings_check.evaluate(value, value['risk_policy'] | {'policy_id':'other'})
     value['risk_policy'].update(effective_from='2026-09-08T00:00:00+08:00', confirmed_at=START)
     with pytest.raises(ValueError, match='not effective'):
         evaluate(value)
