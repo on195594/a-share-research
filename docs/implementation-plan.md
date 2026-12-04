@@ -39,11 +39,26 @@
 
 `web`、`worker` 与 `worker-fast` 使用同一镜像与私有 `.env`；`PI_RUNTIME` 留空跟随宿主 `current-version`（当前 `1.8.0`，保留 `releases/1.7.0` 供回退）。宿主 Nginx 的 `/mcp` 指向 `a-share-research-web:8620`，`127.0.0.1:8621` 保留给本机客户端。
 
-生产数据库为 **v29**（11-29 由 `02530fe` 发布 `capital_simulations`；前驱 v27/v28 由 `9d3a3b7`、v26 由 `51b1c61` 发布）。判断契约 **20** 于 12-03 随 `e8a49aa` 发布（`5e37ef0` 引入；前驱契约 19 于 12-03 随 `6ad3373` 发布），各契约口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录 `release-state.json`。模型只经 `agent-runner/` 调用，默认配置在[模型配置档](../a_share_research/model_profile.json)，线上经 `DATA_DIR/models.json` 热覆写角色模型；各次研究使用的模型与记分分组以 `runs.identity` 为准。机械初筛与模拟入场不调用模型，`screen-v1.6` 年度批次冻结后对缺有效盲卡的可交易候选排入单股盲研。
+本次发布后，生产数据库为 **v30**。`_migrate_v30` 从前驱 v29（`02530fe`）依次删除已无业务引用的子表 `progress_calls` 和父表 `research_progress`，并校验全库外键。判断契约 **21** 随 `93c7480` 发布，各契约口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录 `release-state.json`。模型只经 `agent-runner/` 调用，默认配置在[模型配置档](../a_share_research/model_profile.json)，线上经 `DATA_DIR/models.json` 热覆写角色模型；各次研究使用的模型与记分分组以 `runs.identity` 为准。机械初筛与模拟入场不调用模型，`screen-v1.6` 年度批次冻结后对缺有效盲卡的可交易候选排入单股盲研。
 
 生效政策以只读查询 [`policy_current`](../a_share_research/tools/README.md#政策登记与切换) 为准（`ashare --config <client.json> call policy_current`，配置见[客户端手册](../ops/README.md#cli-与退出码)），核对历史发布状态看该次 `release-state.json`。
 
-同一拓扑回退按[回退手册](../README.md#回退)重发目标提交镜像。发布工具保留当前与两级回退镜像及最近三份 v29 发布前备份（`DATA_DIR/backup-pre-*.db`）；同为 v29 的版本回退无需恢复备份，已写出的契约 20 与历史报告保持原版本、可读可记分。跨 v29 问题只做前向修复；库中已有 `holdings_context=1` 知仓记录，任何版本均须保留知仓门禁。需关闭 Web 账户写入时，运行 `uv run --env-file .env python -m a_share_research.api_keys web-proxy disable`。`.env` 遗留 `MODEL_*` 键新代码不读，可删。
+发布工具保留当前与两级回退镜像及最近三份发布前备份。同为 v30 时，直接按[回退手册](../README.md#回退)重发目标提交镜像，无需恢复备份。已写出的报告保留原契约版本，可读可记分。
+
+**v30 → v29 回退**。v29 镜像的 `db.open()` 严格要求 `user_version == 29`。恢复备份会丢失备份后的写入，由所有者核对并确认受影响的写入。
+
+1. 选择升级至 v30 前的 v29 备份包，将其实际路径代入 `uv run python -m a_share_research.backup restore <backup-pre-*.bundle> /absolute/private/new-recovery`。目标须为尚不存在的私有目录。
+2. **勿在 v30 主仓库工作区直接运行 `uv run python -m a_share_research.db migrate`**，这会把恢复的 v29 库再次升到 v30。用保留的 v29 镜像将恢复库从 DELETE 切回 WAL，再用同一镜像运行完整性巡检。将下列 `<v29_short>` 替换为目标镜像的提交短号，确认迁移回执的 `schema_version` 为 29 且巡检通过。也可在独立的 v29 worktree 中对恢复目录执行这两步。
+
+   ```bash
+   docker run --rm --network none --user 1000:1000 -v /absolute/private/new-recovery:/data -e DATA_DIR=/data a-share-research-web:<v29_short> python -m a_share_research.db migrate --database /data/app.db
+   docker run --rm --network none --user 1000:1000 -v /absolute/private/new-recovery:/data -e DATA_DIR=/data a-share-research-web:<v29_short> python -m a_share_research.integrity --db /data/app.db --pdf-dir /data/pdf
+   ```
+
+3. 排空任务并停止 `web`、`worker`、`worker-fast`。按[数据层与迁移治理](../ARCHITECTURE.md#数据层与迁移治理)在停写后核对编号高水位和账本引用，校准恢复库序列。`backup restore` 仅恢复 `app.db`、`pdf/`、`account-evidence/` 与 `manifest.json`。若线上使用了 `DATA_DIR/models.json` 模型热覆写，按需从原目录复制该文件到恢复目录，再将生产 `DATA_DIR` 原子切换到恢复目录。
+4. 保持全部服务停机，按[固定发布入口](../README.md#部署)重发目标 v29 提交镜像，由发布工具启服并检查就绪状态。
+
+库中已有 `holdings_context=1` 知仓记录，任何版本均须保留知仓门禁。需关闭 Web 账户写入时，运行 `uv run --env-file .env python -m a_share_research.api_keys web-proxy disable`。`.env` 遗留 `MODEL_*` 键新代码不读，可删。
 
 ## 待真实事件的验收
 

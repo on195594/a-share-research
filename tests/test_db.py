@@ -610,3 +610,71 @@ def test_capital_recommendations_migration_preserves_v26_and_is_reentrant(v24, m
         assert list(conn.iterdump()) == after
         assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
         assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+
+
+@pytest.fixture
+def v29(tmp_path, monkeypatch):
+    path = tmp_path / "app.db"
+    with monkeypatch.context() as old:
+        old.setattr(db, "MIGRATIONS", db.MIGRATIONS[:29])
+        with closing(db.migrate_database(path)) as conn:
+            load(conn)
+            # These tables belonged to the v29 base schema, outside its numbered migrations.
+            conn.executescript("""
+                CREATE TABLE research_progress (
+                    id INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE, version TEXT NOT NULL,
+                    baseline_id INTEGER NOT NULL REFERENCES reports(id), current_id INTEGER NOT NULL REFERENCES reports(id),
+                    input_hashes TEXT NOT NULL, status TEXT NOT NULL, body TEXT, review TEXT, error TEXT,
+                    created_at TEXT NOT NULL, finished_at TEXT);
+                CREATE TABLE progress_calls (
+                    id INTEGER PRIMARY KEY, progress_id INTEGER NOT NULL REFERENCES research_progress(id),
+                    stage TEXT NOT NULL CHECK(stage IN ('generate', 'review')), status TEXT NOT NULL, prompt TEXT NOT NULL,
+                    response TEXT, identity TEXT, usage TEXT, seconds REAL, error TEXT, created_at TEXT NOT NULL,
+                    UNIQUE(progress_id, stage));
+                INSERT INTO research_progress (id, fingerprint, version, baseline_id, current_id, input_hashes, status, created_at)
+                    SELECT 1, 'v29-fixture', '1', 5, id, '{}', 'running', created_at FROM reports WHERE id = 8;
+                INSERT INTO progress_calls (progress_id, stage, status, prompt, created_at)
+                    SELECT id, 'generate', 'running', 'v29-fixture', created_at FROM research_progress;
+            """)
+    return path
+
+
+def test_fresh_database_migrates_to_v30_in_wal_without_progress_tables(tmp_path):
+    with closing(db.migrate_database(tmp_path / "app.db")) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 30
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'"
+                            " AND name IN ('progress_calls', 'research_progress')").fetchall() == []
+
+
+def test_open_v29_requires_explicit_migration(v29):
+    with pytest.raises(RuntimeError) as error:
+        db.open(v29)
+    assert str(error.value) == "数据库 schema 版本为 29，需要 30；请先执行显式迁移 python -m a_share_research.db migrate"
+
+
+def test_v30_drops_only_progress_tables_and_is_idempotent(v29):
+    expected = database_rows(v29)
+    assert expected["__user_version__"] == 29
+    assert expected.pop("progress_calls")
+    assert expected.pop("research_progress")
+    expected["__user_version__"] = 30
+    with closing(db.migrate_database(v29)) as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert database_rows(v29) == expected
+    with closing(db.migrate_database(v29)) as conn:
+        with db.transaction(conn):
+            db._migrate_v30(conn)
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.total_changes == 0
+    assert database_rows(v29) == expected
+
+
+def test_v30_foreign_key_violation_rolls_back_table_drops_and_version(v29):
+    with sqlite3.connect(v29) as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("UPDATE reports SET run_id=-1 WHERE id=8")
+    before = database_rows(v29)
+    with pytest.raises(RuntimeError, match="v30 迁移外键校验失败"):
+        db.migrate_database(v29)
+    assert database_rows(v29) == before

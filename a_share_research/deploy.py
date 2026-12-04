@@ -365,7 +365,13 @@ def release_images(code: str) -> dict:
     return dict.fromkeys(COMPOSE_SERVICES, image)
 
 
-def wait_ready(port: int) -> dict:
+def image_schema_version(image: str) -> int:
+    return int(run('docker', 'run', '--rm', '--network', 'none', image, 'python', '-c',
+                   'from a_share_research import db; print(len(db.MIGRATIONS))'))
+
+
+def wait_ready(port: int, expected_schema: int | None = None) -> dict:
+    expected = len(db.MIGRATIONS) if expected_schema is None else expected_schema
     deadline = time.monotonic() + 30
     opener = build_opener(ProxyHandler({}))
     while True:
@@ -373,7 +379,7 @@ def wait_ready(port: int) -> dict:
             with opener.open(f'http://127.0.0.1:{port}/ready', timeout=2) as response:
                 result = json.load(response)
                 if (result.get('status') == 'ready' and result.get('database_ready') is True
-                        and result.get('schema_version') == len(db.MIGRATIONS)):
+                        and result.get('schema_version') == expected):
                     return result
         except HTTPError as exc:
             exc.close()
@@ -386,8 +392,8 @@ def wait_ready(port: int) -> dict:
         time.sleep(.5)
 
 
-def check_ready(images, save) -> None:
-    save('web-ready.json', {str(port): wait_ready(port) for port in (8620, 8621)})
+def check_ready(images, save, expected_schema: int | None = None) -> None:
+    save('web-ready.json', {str(port): wait_ready(port, expected_schema=expected_schema) for port in (8620, 8621)})
     for service in COMPOSE_SERVICES:
         actual = describe(service)
         if not actual['running'] or actual['image'] != images['web']:
@@ -439,14 +445,14 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
             save('policy-plan.json', state | dict(status='planned'))
             return
 
-        def verify_release():
-            check_ready(images, save)
+        def verify_release(expected_schema: int | None = None):
+            check_ready(images, save, expected_schema=expected_schema)
             current = policy_gate(frozen, save=save)
             save('release-state.json', state | dict(status='succeeded', actual_policy=policy_summary(current)))
 
         if (not offline and not config_changed and not frozen.get('intent')
                 and all(before[s]['image'] == images[s] for s in COMPOSE_SERVICES)):
-            verify_release()
+            verify_release(expected_schema=len(db.MIGRATIONS) if revision == head else image_schema_version(images['web']))
             return
 
         run('docker', 'run', '--rm', '--network', 'none', '--env-file', '.env', images['web'],
@@ -471,11 +477,17 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
                 compose('start', *existing_services)
             raise
 
-        run('docker', 'run', '--rm', '--user', '1000:1000', '-v', f'{data}:/data', '-e', 'DATA_DIR=/data',
-            images['web'], 'python', '-m', 'a_share_research.db', 'migrate')
+        output = run('docker', 'run', '--rm', '--user', '1000:1000', '-v', f'{data}:/data', '-e', 'DATA_DIR=/data',
+                     images['web'], 'python', '-m', 'a_share_research.db', 'migrate')
+        try:
+            migrated_schema = json.loads(output)['schema_version']
+            if type(migrated_schema) is not int or migrated_schema < 1:
+                raise ValueError
+        except (ValueError, TypeError, KeyError):
+            raise RuntimeError('数据库迁移输出缺少有效 schema_version') from None
         try:
             compose('up', '-d', '--no-build', '--no-deps', *COMPOSE_SERVICES)
-            verify_release()
+            verify_release(expected_schema=migrated_schema)
         except BaseException:
             compose('stop', '-t', '65', *COMPOSE_SERVICES)
             raise

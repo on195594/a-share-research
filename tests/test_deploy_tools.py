@@ -4,7 +4,10 @@ import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
+from functools import partial
+from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,13 +21,13 @@ UP = ('docker', 'compose', 'up', '-d', '--no-build', '--no-deps', *deploy.COMPOS
 
 @pytest.fixture
 def operations(tmp_path, monkeypatch, local_policy):
-    def setup(*, missing_fast=False, failure=None):
+    def setup(*, missing_fast=False, failure=None, previous_schema=None):
         data = tmp_path / 'data'
         data.mkdir(mode=0o700)
         containers = dict.fromkeys(deploy.COMPOSE_SERVICES, 'old-web')
         if missing_fast:
             del containers['worker-fast']
-        state = SimpleNamespace(data=data, evidence=tmp_path / 'release', events=[], containers=containers,
+        state = SimpleNamespace(data=data, evidence=tmp_path / 'release', events=[], expected_schemas=[], containers=containers,
                                 running=dict.fromkeys(containers, True), latest='old-web',
                                 hashes=dict.fromkeys(containers, 'original'), commit=None, entry_diff='')
 
@@ -73,6 +76,10 @@ def operations(tmp_path, monkeypatch, local_policy):
                     state.running[name] = True
                 return ''
             if args[:4] == ('docker', 'run', '--rm', '--network'):
+                if args[5] == 'old-web':
+                    assert args[4:] == ('none', 'old-web', 'python', '-c',
+                                        'from a_share_research import db; print(len(db.MIGRATIONS))')
+                    return str(previous_schema)
                 if failure == 'env':
                     raise subprocess.CalledProcessError(1, args)
                 return ''
@@ -82,6 +89,10 @@ def operations(tmp_path, monkeypatch, local_policy):
                 assert not any(state.running.values())
                 if failure == 'migration':
                     raise RuntimeError('migration failure')
+                if failure == 'invalid_schema':
+                    return '{"schema_version": true}'
+                if state.latest == 'old-web' and previous_schema is not None:
+                    return json.dumps({'database': '/data/app.db', 'schema_version': previous_schema})
                 return subprocess.check_output([sys.executable, '-m', *args[12:]], text=True,
                                                env=os.environ | {'DATA_DIR': str(data)})
             if args == UP:
@@ -101,9 +112,11 @@ def operations(tmp_path, monkeypatch, local_policy):
                 raise RuntimeError('backup failure')
             return backup(database, destination)
 
-        def ready(port):
+        def ready(port, expected_schema=None):
             state.events.append(('ready', port))
-            return dict(status='ready', schema_version=len(db.MIGRATIONS), database_ready=True)
+            state.expected_schemas.append(expected_schema)
+            schema = previous_schema if containers['web'] == 'old-web' and previous_schema is not None else len(db.MIGRATIONS)
+            return dict(status='ready', schema_version=schema, database_ready=True)
 
         monkeypatch.setattr(deploy, 'release_lock', nullcontext)
         monkeypatch.setattr(deploy, 'run', run)
@@ -116,6 +129,24 @@ def operations(tmp_path, monkeypatch, local_policy):
 
 def release(state, **kwargs):
     deploy.deploy('revision', state.evidence, **kwargs)
+
+
+@pytest.mark.parametrize('reported_schema', [29, 30])
+def test_wait_ready_requires_target_schema(monkeypatch, tmp_path, reported_schema):
+    ready = dict(status='ready', database_ready=True, schema_version=reported_schema)
+    (tmp_path / 'ready').write_text(json.dumps(ready))
+    clock = iter([0, 31])
+    monkeypatch.setattr(deploy, 'time', SimpleNamespace(monotonic=clock.__next__))
+    handler = partial(SimpleHTTPRequestHandler, directory=tmp_path)
+    with HTTPServer(('127.0.0.1', 0), handler) as server, ThreadPoolExecutor(1) as pool:
+        server.timeout = 2
+        request = pool.submit(server.handle_request)
+        if reported_schema == 29:
+            assert deploy.wait_ready(server.server_port, expected_schema=29) == ready
+        else:
+            with pytest.raises(RuntimeError, match='schema 版本未就绪'):
+                deploy.wait_ready(server.server_port, expected_schema=29)
+        request.result()
 
 
 def test_release_sequence_checks_env_stops_backs_up_migrates_and_verifies(operations):
@@ -216,13 +247,13 @@ def test_env_precheck_failure_aborts_before_stopping_containers(operations):
     assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
 
 
-@pytest.mark.parametrize('failure', ['migration', 'fast_image', 'slow_stopped'])
+@pytest.mark.parametrize('failure', ['migration', 'invalid_schema', 'fast_image', 'slow_stopped'])
 def test_wrong_schema_or_worker_does_not_pass_release_gates(operations, failure):
     state = operations(failure=failure)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match='数据库迁移输出缺少有效 schema_version' if failure == 'invalid_schema' else None):
         release(state)
     assert not any(state.running.values())
-    assert (UP not in state.events) == (failure == 'migration')
+    assert (UP not in state.events) == (failure in ('migration', 'invalid_schema'))
     assert json.loads((state.evidence / 'release-state.json').read_text())['status'] != 'succeeded'
     assert not (state.evidence / 'policy-gate.json').exists()
 
@@ -262,6 +293,7 @@ def test_plan_then_release_with_standing_authorization(operations):
     deploy.deploy('revision', state.evidence.parent / 'repeat')
     assert ('backup',) not in state.events and UP not in state.events
     assert local.count() == 2
+    assert state.expected_schemas == [len(db.MIGRATIONS)] * 4
 
 
 @pytest.mark.parametrize('offline', [True, False])
@@ -280,6 +312,23 @@ def test_rollback_uses_restored_or_current_policy(operations, offline):
     assert all(state.running.values()) and set(state.containers.values()) == {'old-web'}
     assert local.count() == (1 if offline else 3)
     assert json.loads((rollback / 'policy-gate.json').read_text())['installed']
+
+
+def test_offline_rollback_and_repeat_verify_previous_schema(operations):
+    state = operations(previous_schema=29)
+    state.containers.update(dict.fromkeys(deploy.COMPOSE_SERVICES, 'new-web'))
+    state.running = dict.fromkeys(deploy.COMPOSE_SERVICES, False)
+    rollback = state.evidence.parent / 'rollback'
+    deploy.deploy('previous', rollback)
+    assert state.expected_schemas == [29, 29]
+    assert all(state.running.values()) and set(state.containers.values()) == {'old-web'}
+    assert json.loads((rollback / 'release-state.json').read_text())['status'] == 'succeeded'
+
+    state.events.clear()
+    state.expected_schemas.clear()
+    deploy.deploy('previous', state.evidence.parent / 'repeat-rollback')
+    assert state.expected_schemas == [29, 29]
+    assert UP not in state.events and ('backup',) not in state.events
 
 
 def test_post_switch_activation_failure_stops_new_containers(operations):

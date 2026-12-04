@@ -130,34 +130,6 @@ CREATE TABLE IF NOT EXISTS api_keys (
     token_hash TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS research_progress (
-    id INTEGER PRIMARY KEY,
-    fingerprint TEXT NOT NULL UNIQUE,
-    version TEXT NOT NULL,
-    baseline_id INTEGER NOT NULL REFERENCES reports(id),
-    current_id INTEGER NOT NULL REFERENCES reports(id),
-    input_hashes TEXT NOT NULL,
-    status TEXT NOT NULL,
-    body TEXT,
-    review TEXT,
-    error TEXT,
-    created_at TEXT NOT NULL,
-    finished_at TEXT
-);
-CREATE TABLE IF NOT EXISTS progress_calls (
-    id INTEGER PRIMARY KEY,
-    progress_id INTEGER NOT NULL REFERENCES research_progress(id),
-    stage TEXT NOT NULL CHECK(stage IN ('generate', 'review')),
-    status TEXT NOT NULL,
-    prompt TEXT NOT NULL,
-    response TEXT,
-    identity TEXT,
-    usage TEXT,
-    seconds REAL,
-    error TEXT,
-    created_at TEXT NOT NULL,
-    UNIQUE(progress_id, stage)
-);
 CREATE TABLE IF NOT EXISTS prompt_blocks (
     sha256 TEXT PRIMARY KEY,  -- of text; a long block (the research material) shared by several prompts
     text TEXT NOT NULL
@@ -719,8 +691,16 @@ def _migrate_v29(conn: sqlite3.Connection) -> None:
         error TEXT, state TEXT)""")
 
 
+def _migrate_v30(conn: sqlite3.Connection) -> None:
+    conn.execute("DROP TABLE IF EXISTS progress_calls")
+    conn.execute("DROP TABLE IF EXISTS research_progress")
+    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if violations:
+        raise RuntimeError(f"v30 迁移外键校验失败：{violations[:5]}")
+
+
 MIGRATIONS = (_migrate_v1, _migrate_v2, _migrate_v3, _migrate_v4, _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8,
-              _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14, _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20, _migrate_v21, _migrate_v22, _migrate_v23, _migrate_v24, _migrate_v25, _migrate_v26, _migrate_v27, _migrate_v28, _migrate_v29)
+              _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14, _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20, _migrate_v21, _migrate_v22, _migrate_v23, _migrate_v24, _migrate_v25, _migrate_v26, _migrate_v27, _migrate_v28, _migrate_v29, _migrate_v30)
 
 
 def now() -> str:
