@@ -1,34 +1,13 @@
 from __future__ import annotations
 
-import os
 import sqlite3
-import subprocess
-import sys
-from pathlib import Path
 
 import pytest
 
-from a_share_research.policy.v0 import db, paths
+from a_share_research.policy.v0 import db
 
 
-def test_isolation_path_propagates_to_child_process(tmp_path) -> None:
-    database = paths.cache_db_path()
-    assert database.parent == tmp_path
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from a_share_research.policy.v0.paths import cache_db_path; print(cache_db_path())",
-        ],
-        env={**os.environ},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert result.stdout.strip() == str(database)
-
-
-def test_read_only_database_path_is_literal(tmp_path, monkeypatch) -> None:
+def test_read_only_database_path_is_literal(tmp_path) -> None:
     database = tmp_path / "cache.db#fragment?query%23"
     decoy = tmp_path / "cache.db"
     for path, value in ((database, "selected"), (decoy, "decoy")):
@@ -37,9 +16,8 @@ def test_read_only_database_path_is_literal(tmp_path, monkeypatch) -> None:
         connection.execute("INSERT INTO identity VALUES (?)", (value,))
         connection.commit()
         connection.close()
-    monkeypatch.setenv("POLICY_V0_DB", str(database))
     before = set(tmp_path.iterdir())
-    with db.read_only_db_session() as connection:
+    with db.read_only_db_session(database) as connection:
         assert connection.execute("SELECT value FROM identity").fetchone() == (
             "selected",
         )
@@ -48,19 +26,6 @@ def test_read_only_database_path_is_literal(tmp_path, monkeypatch) -> None:
     assert set(tmp_path.iterdir()) == before
     database.unlink()
     with pytest.raises(sqlite3.OperationalError):
-        with db.read_only_db_session():
+        with db.read_only_db_session(database):
             pytest.fail("missing database must not be created or replaced by the decoy")
     assert set(tmp_path.iterdir()) == before - {database}
-
-
-def test_tests_never_undo_the_autouse_database_isolation():
-    # Undoing monkeypatch also reverts conftest's POLICY_V0_DB, so later CLI calls
-    # in that test reach the real ~/.local/share database (happened 2026-10-22).
-    root = Path(__file__).resolve().parent
-    pattern = "monkeypatch" + ".undo("
-    offenders = [
-        str(path.relative_to(root))
-        for path in root.rglob("*.py")
-        if pattern in path.read_text(encoding="utf-8")
-    ]
-    assert offenders == []

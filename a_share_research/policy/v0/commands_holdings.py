@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import math
+from pathlib import Path
 import sqlite3
 
 from a_share_research.core.market_data import MarketDataResult
@@ -12,7 +13,6 @@ from a_share_research.core.providers.tushare_fundamentals import TushareFundamen
 from a_share_research.policy.v0 import (
     domain,
     market_quotes,
-    paths,
     risk_budget,
 )
 from a_share_research.policy.v0.market_quotes import PriceQuote
@@ -33,6 +33,7 @@ _MONITOR_SYMBOL_LIMIT = 3 * market_quotes.SINA_BATCH_SIZE
 
 def fetch_monitor_price_quotes(
     codes: list[str],
+    industry_cache: Path,
 ) -> tuple[
     dict[str, PriceQuote | None],
     MarketDataResult[dict[str, str]] | None,
@@ -44,7 +45,7 @@ def fetch_monitor_price_quotes(
     if len(codes) > _MONITOR_SYMBOL_LIMIT:
         return dict.fromkeys(codes), None
 
-    industry_result = TushareFundamentalsProvider(cache_path=paths.industry_cache_path()).read_cached_industry_map()
+    industry_result = TushareFundamentalsProvider(cache_path=industry_cache).read_cached_industry_map()
     industry_map = (
         industry_result.value
         if industry_result.status == "ok" and industry_result.value is not None

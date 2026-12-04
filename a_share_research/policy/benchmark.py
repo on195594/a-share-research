@@ -1,6 +1,7 @@
 """Capture and replay ledger performance against total-return benchmarks."""
 from datetime import date
 import math
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -290,19 +291,19 @@ def _response(call, *, kind: str, source: str) -> dict:
         return failed | {'error_type': type(exc).__name__}
 
 
-def collect(parameters: dict, end: str, *, source: dict | None = None,
+def collect(database: Path, parameters: dict, end: str, *, source: dict | None = None,
             verify_evidence: bool = True) -> dict:
-    from a_share_research.core.providers import TushareMarketDataProvider
+    from a_share_research import market
     from a_share_research.policy import capture, evaluation
-    from a_share_research.policy.v0 import db, paths
     end = _end(end)
-    with capture.ledger_session(parameters, source, include_analysis=False, verify_evidence=verify_evidence) as (now, _):
-        with db.read_only_db_session() as conn:
-            events = conn.execute('SELECT code,event_type,event_date,shares,price,fees,tax,cash_amount,inferred '
-                                  'FROM holding_events WHERE event_date<=? ORDER BY event_date,id', (end,)).fetchall()
+    def read(conn):
+        return conn.execute('SELECT code,event_type,event_date,shares,price,fees,tax,cash_amount,inferred '
+                            'FROM holding_events WHERE event_date<=? ORDER BY event_date,id', (end,)).fetchall()
+    with capture.ledger_session(database, parameters, source, read, include_analysis=False,
+                                verify_evidence=verify_evidence) as (now, _, events):
         indices, prices = {}, {}
         if events:
-            provider = TushareMarketDataProvider(token=paths.tushare_token())
+            provider = market.market_data_provider()
             for code, _ in BENCHMARKS:
                 indices[code] = _response(lambda: provider.fetch_index_bars(code, events[0][2], end),
                                            kind='index', source='tushare.index_daily')
@@ -324,18 +325,10 @@ def collect(parameters: dict, end: str, *, source: dict | None = None,
 def run(conn, principal, database, request_id: str, expected_activation_id: int, end: str) -> dict:
     request = monitor._request(expected_activation_id) | dict(action='policy.benchmark', end=_end(end))
     def collect_inputs(database, parameters, source):
-        return monitor._capture(database, 'a_share_research.policy.benchmark',
-            dict(parameters=parameters, end=request['end'], source=source, verify_evidence=False), market_token=True)
+        return monitor.bounded_capture('benchmark', collect, database, parameters, request['end'],
+                                       source=source, verify_evidence=False)
     def evaluate_inputs(bundle, parameters):
         if bundle.get('end') != request['end']:
             raise ValueError('captured end date differs from request')
         return evaluate(bundle, parameters)
     return monitor._run(conn, principal, database, request_id, request, collect_inputs, evaluate_inputs, context_version=5)
-
-
-def main() -> int:
-    return monitor.collector_main('benchmark', collect, 'end')
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

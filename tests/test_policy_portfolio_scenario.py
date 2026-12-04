@@ -37,7 +37,7 @@ def account_rows(conn):
 
 def test_unavailable_reference_hashes_idempotence_no_capture_or_account_write(policy_setup, parent, monkeypatch):
     setup = policy_setup
-    monkeypatch.setattr(monitor, '_capture', lambda *a, **k: pytest.fail('scenario cannot capture inputs'))
+    monkeypatch.setattr(monitor, 'bounded_capture', lambda *a, **k: pytest.fail('scenario cannot capture inputs'))
     monkeypatch.setattr(monitor, 'capture', lambda *a, **k: pytest.fail('scenario cannot capture inputs'))
     _, conn, principals, _, active, _, _ = setup
     before = account_rows(conn)

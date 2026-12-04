@@ -4,7 +4,7 @@
 
 ## 行情与行业
 
-`TushareFundamentalsProvider.fetch_industry_map()` 从 `stock_basic` 返回六位代码到行业的映射（`source_as_of` 为空）。缓存默认位于 `~/.cache/a_stock_lib/tushare_industry_map.json`（TTL 30 天，按 `fetched_at` 计，支持 `cache_path`/`ttl_seconds`）；容器内因 HOME 不可写，政策采集与资金快照固定使用 `paths.industry_cache_path()`（数据库目录下 `.cache/a_stock_lib/tushare_industry_map.json`）。`read_cached_industry_map()` 只读缓存（过期 `CACHE_STALE`、缺损或未来时间 `CACHE_MISSING`）；`fetch_industry_map()` 默认先读有效缓存，`force_refresh=True` 强制回源，写缓存失败仍返回 `degraded`（`CACHE_WRITE_FAILED`）。
+`TushareFundamentalsProvider.fetch_industry_map()` 从 `stock_basic` 返回六位代码到行业的映射（`source_as_of` 为空）。缓存默认位于 `~/.cache/a_stock_lib/tushare_industry_map.json`（TTL 30 天，按 `fetched_at` 计，支持 `cache_path`/`ttl_seconds`）；容器内因 HOME 不可写，政策采集与资金快照固定使用 `paths.industry_cache_path(DATA_DIR)`（数据库目录下 `.cache/a_stock_lib/tushare_industry_map.json`）。`read_cached_industry_map()` 只读缓存（过期 `CACHE_STALE`、缺损或未来时间 `CACHE_MISSING`）；`fetch_industry_map()` 默认先读有效缓存，`force_refresh=True` 强制回源，写缓存失败仍返回 `degraded`（`CACHE_WRITE_FAILED`）。
 
 股票交易所后缀由 [stock_codes.to_tushare_stock_code](../stock_codes.py) 统一处理，指数代码由 `to_tushare_index_code` 规范化。`TushareMarketDataProvider` 的 `source_as_of` 取最后观察日，`freshness_days` 相对请求截止日。
 

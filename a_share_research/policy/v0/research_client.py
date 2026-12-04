@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 
 from a_share_research import service
-from a_share_research.policy.v0 import paths
 
 
 class ResearchNotConfigured(ValueError):
     """There is no application database to read research from."""
 
 
-def _read(handler) -> dict:
+def _read(database: Path, handler) -> dict:
     """Answer one research-v1 read in process with the function the web service itself calls."""
-    database = paths.cache_db_path()
     if not database.exists():
         raise ResearchNotConfigured(f"研究库不存在：{database}")
     conn = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
@@ -30,6 +29,6 @@ def _read(handler) -> dict:
     return payload
 
 
-def read_cards(*, verify_evidence: bool = True) -> dict:
+def read_cards(database: Path, *, verify_evidence: bool = True) -> dict:
     """Read blind research cards, subscriptions and verified holdings for the policy monitor."""
-    return _read(lambda conn: service.company_cards(conn, holdings=True, verify_evidence=verify_evidence))
+    return _read(database, lambda conn: service.company_cards(conn, holdings=True, verify_evidence=verify_evidence))

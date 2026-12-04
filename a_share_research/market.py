@@ -203,6 +203,12 @@ def cached_query(api: str, params: dict[str, Any], fetcher: Callable[[], Any],
     return query(None, api, fetcher=fetcher, normalize=decode, **params)
 
 
+def market_data_provider():
+    """TuShare quotes, calendars and index bars through the shared raw-response cache."""
+    from a_share_research.core.providers import TushareMarketDataProvider
+    return TushareMarketDataProvider(query_cache=cached_query)
+
+
 def query(pro, api: str, *, normalize: Callable[[Any], MarketDataResult[pd.DataFrame]] | None = None,
           fetcher: Callable[[], Any] | None = None, **params) -> pd.DataFrame | MarketDataResult[pd.DataFrame]:
     """Cache raw rows; normalize both hits and fresh responses before accepting them."""

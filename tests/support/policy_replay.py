@@ -10,8 +10,10 @@ from a_share_research.policy.v0 import (
     domain,
     market_quotes,
     monitor_research,
+    paths,
     risk_budget,
 )
+from a_share_research.policy.v0 import db as policy_db
 from a_share_research.policy.v0.risk_policy import RiskParameters
 
 
@@ -83,6 +85,11 @@ def _seed_holding(
     return row_id
 
 
+def local_snapshot(database: Path, **projection) -> dict:
+    with policy_db.read_only_db_session(database, **projection) as conn:
+        return commands_monitor._load_monitor_local_snapshot(conn)
+
+
 def _quotes(codes: list[str], *, price: float = 100) -> dict:
     return {
         code: market_quotes.PriceQuote(
@@ -97,7 +104,7 @@ def _quotes(codes: list[str], *, price: float = 100) -> dict:
     }
 
 
-def _run(capsys, argv: list[str]) -> tuple[int, dict]:
+def _run(database: Path, capsys, argv: list[str]) -> tuple[int, dict]:
     portfolio_value = max_position = max_portfolio = None
     no_research = False
     i = 0
@@ -121,10 +128,11 @@ def _run(capsys, argv: list[str]) -> tuple[int, dict]:
             raise AssertionError(f"Unsupported replay arg: {flag}")
     limits = risk_budget.policy(max_position, max_portfolio)
     params = RiskParameters(portfolio_value, limits)
-    local = commands_monitor._load_monitor_local_snapshot()
+    local = local_snapshot(database)
     codes = list(dict.fromkeys(item["code"] for item in local["holdings"]))
-    quotes, industry_result = commands_holdings.fetch_monitor_price_quotes(codes)
-    research_result = monitor_research.fetch_cards(skip=no_research)
+    quotes, industry_result = commands_holdings.fetch_monitor_price_quotes(
+        codes, paths.industry_cache_path(database.parent))
+    research_result = monitor_research.fetch_cards(database, skip=no_research)
     payload = commands_monitor.build_monitor_snapshot(
         local,
         quotes,

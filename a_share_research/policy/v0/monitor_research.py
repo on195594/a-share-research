@@ -3,6 +3,7 @@
 import sqlite3
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from a_share_research import stance, valuation
@@ -14,12 +15,12 @@ from a_share_research.policy.v0 import monitor_contract, research_client
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
-def fetch_cards(*, skip: bool = False, verify_evidence: bool = True) -> dict:
+def fetch_cards(database: Path, *, skip: bool = False, verify_evidence: bool = True) -> dict:
     if skip:
         return {"status": "skipped"}
     try:
         # Optional research must fail promptly so core risk checks can continue.
-        payload = research_client.read_cards(verify_evidence=verify_evidence)
+        payload = research_client.read_cards(database, verify_evidence=verify_evidence)
         monitor_contract.validate_research_cards(payload)
     except research_client.ResearchNotConfigured:
         return {"status": "not_configured"}

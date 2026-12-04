@@ -29,7 +29,7 @@ def run(setup, parent, request='derived', **kwargs):
 
 def test_saved_reference_hashes_no_network_and_idempotence(policy_setup, parent, monkeypatch):
     setup = policy_setup
-    monkeypatch.setattr(monitor, '_capture', lambda *a, **k: pytest.fail('sizing cannot acquire inputs'))
+    monkeypatch.setattr(monitor, 'bounded_capture', lambda *a, **k: pytest.fail('sizing cannot acquire inputs'))
     monkeypatch.setattr(monitor, 'capture', lambda *a, **k: pytest.fail('sizing cannot acquire inputs'))
     path, conn, principals, manifest, active, _, _ = setup
     saved = run(setup, parent)

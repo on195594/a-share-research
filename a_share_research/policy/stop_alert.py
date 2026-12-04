@@ -1,5 +1,6 @@
 """Capture and replay stop alerts with caller-owned notification state."""
 from datetime import date as calendar_date
+from pathlib import Path
 import re
 from typing import Annotated, Literal
 
@@ -104,19 +105,23 @@ def evaluate(bundle: dict, parameters: dict) -> dict:
                          alerts=[dict(code=code, level=level) for code, level in alerts])
 
 
-def collect(parameters: dict, previous_state: dict, *, source: dict | None = None,
+def _stop_lines(conn) -> list[dict]:
+    rows = conn.execute('SELECT code,name,stop_loss_15,stop_loss_20 FROM holdings '
+                        'WHERE exit_date IS NULL ORDER BY code').fetchall()
+    return [dict(zip(('code', 'name', 'stop_loss_15', 'stop_loss_20'), row, strict=True)) for row in rows]
+
+
+def collect(database: Path, parameters: dict, previous_state: dict, *, source: dict | None = None,
             verify_evidence: bool = True) -> dict:
     """Capture canonical stop lines and current holding quotes; never write notification state."""
     from a_share_research.policy import capture, evaluation
-    from a_share_research.policy.v0 import db, domain, market_quotes
+    from a_share_research.policy.v0 import domain, market_quotes
     previous_state = validate_state(previous_state)
-    with capture.ledger_session(parameters, source, include_analysis=False, verify_evidence=verify_evidence) as (now, _):
+    with capture.ledger_session(database, parameters, source, _stop_lines, include_analysis=False,
+                                verify_evidence=verify_evidence) as (now, _, lines):
         holdings, quotes = [], {}
         if domain.is_a_share_trading_hours(now):
-            with db.read_only_db_session() as conn:
-                rows = conn.execute('SELECT code,name,stop_loss_15,stop_loss_20 FROM holdings '
-                                    'WHERE exit_date IS NULL ORDER BY code').fetchall()
-            holdings = [dict(zip(('code', 'name', 'stop_loss_15', 'stop_loss_20'), row, strict=True)) for row in rows]
+            holdings = lines
             if holdings:
                 quotes = market_quotes.fetch_current_price_quotes([row['code'] for row in holdings])
         return evaluation.pack(dict(risk_policy=parameters, now=now, holdings=holdings,
@@ -127,18 +132,10 @@ def run(conn, principal, database, request_id: str, expected_activation_id: int,
     """Retain one alert assessment; the caller owns sending and advancing its notification state."""
     request = monitor._request(expected_activation_id) | dict(action='policy.stop_alert', previous_state=validate_state(previous_state))
     def collect_inputs(database, parameters, source):
-        return monitor._capture(database, 'a_share_research.policy.stop_alert',
-            dict(parameters=parameters, previous_state=request['previous_state'], source=source, verify_evidence=False))
+        return monitor.bounded_capture('stop', collect, database, parameters, request['previous_state'],
+                                       source=source, verify_evidence=False)
     def evaluate_inputs(bundle, parameters):
         if bundle.get('previous_state') != request['previous_state']:
             raise ValueError('captured notification state differs from the request')
         return evaluate(bundle, parameters)
     return monitor._run(conn, principal, database, request_id, request, collect_inputs, evaluate_inputs, context_version=3)
-
-
-def main() -> int:
-    return monitor.collector_main('stop', collect, 'previous_state')
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

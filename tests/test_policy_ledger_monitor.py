@@ -2,14 +2,16 @@
 from contextlib import closing
 from datetime import timedelta
 import json
+import os
 import sqlite3
+import threading
 
 import pandas as pd
 import pytest
 
 from a_share_research import api_keys, db, overview
 from a_share_research.account import evidence
-from a_share_research.core.market_data import MarketDataResult
+from a_share_research.core.market_data import EMPTY_RESPONSE, MarketDataResult
 from a_share_research.policy import account_input, benchmark, capture, daily_brief, holdings_check, monitor, registry, stop_alert
 from a_share_research.policy.v0.market_quotes import PriceQuote
 from support.policy import NOW, bind_empty_ledger, observe, scoped_parameters
@@ -37,7 +39,7 @@ def test_hash_once_across_real_collector_then_detect_tamper_at_next_entry(tmp_pa
             hashed.append(digest)
             return hash_file(fd, digest, content)
 
-        transport = monitor._capture
+        transport = monitor.bounded_capture
 
         def mutate_then_collect(*args, **kwargs):
             with original.open('r+b') as stream:
@@ -47,7 +49,7 @@ def test_hash_once_across_real_collector_then_detect_tamper_at_next_entry(tmp_pa
             return transport(*args, **kwargs)
 
         monkeypatch.setattr(evidence, '_hash_file', count)
-        monkeypatch.setattr(monitor, '_capture', mutate_then_collect)
+        monkeypatch.setattr(monitor, 'bounded_capture', mutate_then_collect)
         receipt = entry.run(conn, principal, path, 'first', active['id'], *extra)
         assert hashed == [sha]
         assert original.stat().st_size == metadata.st_size and original.stat().st_mode == metadata.st_mode
@@ -74,8 +76,7 @@ def test_ledger_collection_reads_scoped_projection_and_never_legacy_asset_file(l
     assert run(configured)==receipt and len(calls)==1
     assert registry.evaluation(conn,principal,receipt['id'])==receipt
     assert registry.inspect(conn)==[]
-    assert 'POLICY_V0_ACCOUNT_SHADOW' not in capture.os.environ
-    assert 'POLICY_V0_ANALYSIS_SHADOW' not in capture.os.environ
+    assert not [key for key in os.environ if key.startswith('POLICY_V0_')]
 
 
 def test_total_only_observation_cannot_value_an_unpriced_holding(ledger_monitor):
@@ -117,23 +118,17 @@ def test_wrong_bound_scope_rejects_before_collection(ledger_monitor):
     assert calls==[]
 
 
-def test_child_detects_source_change_and_restores_projection_environment(ledger_monitor,monkeypatch):
+def test_source_change_during_quote_collection_is_rejected(ledger_monitor,monkeypatch):
     configured = ledger_monitor
     book,_,_,_=configured
-    _,conn,_,_,_=book
-    source=monitor._source(conn,book[0].parent)
-    monkeypatch.setenv('POLICY_V0_ACCOUNT_SHADOW','previous-account')
-    monkeypatch.setenv('POLICY_V0_ANALYSIS_SHADOW','previous-analysis')
-    def quotes(codes):
-        assert capture.os.environ['POLICY_V0_ACCOUNT_SHADOW']=='a'
-        assert capture.os.environ['POLICY_V0_ANALYSIS_SHADOW']=='1'
+    path,conn,_,_,_=book
+    source=monitor._source(conn,path.parent)
+    def quotes(codes, industry_cache):
         observe(book)
         return {code:None for code in codes},None
     monkeypatch.setattr(capture.commands_holdings,'fetch_monitor_price_quotes',quotes)
     with pytest.raises(capture.CaptureError,match='source changed'):
-        capture.collect(scoped_parameters(),source=source)
-    assert capture.os.environ['POLICY_V0_ACCOUNT_SHADOW']=='previous-account'
-    assert capture.os.environ['POLICY_V0_ANALYSIS_SHADOW']=='previous-analysis'
+        capture.collect(path,scoped_parameters(),source=source)
 
 
 def test_projection_verifies_evidence_once_and_rechecks_binding_on_exit(ledger_monitor, monkeypatch):
@@ -148,22 +143,68 @@ def test_projection_verifies_evidence_once_and_rechecks_binding_on_exit(ledger_m
 
     monkeypatch.setattr(account_input, 'read', traced)
     with pytest.raises(capture.CaptureError, match='source changed'):
-        with capture._ledger_projection(source):
+        with capture.ledger_session(path, scoped_parameters(), source, lambda _: None):
             assert reads == [True]
             conn.execute('UPDATE account_source SET source_sha256=? WHERE id=1', ('b' * 64,))
     assert reads == [True, False]
 
 
-def test_projection_without_analysis_clears_and_restores_analysis_shadow(ledger_monitor, monkeypatch):
+def _temp_tables(conn):
+    return {name for name, in conn.execute("SELECT name FROM temp.sqlite_master WHERE type='table'")}
+
+
+def test_projection_lives_only_on_the_capture_connection(ledger_monitor):
     (path, conn, *_), *_ = ledger_monitor
     source = monitor._source(conn, path.parent)
-    monkeypatch.setenv('POLICY_V0_ACCOUNT_SHADOW', 'previous-account')
-    monkeypatch.setenv('POLICY_V0_ANALYSIS_SHADOW', 'previous-analysis')
-    with capture._ledger_projection(source, include_analysis=False):
-        assert capture.os.environ['POLICY_V0_ACCOUNT_SHADOW'] == 'a'
-        assert 'POLICY_V0_ANALYSIS_SHADOW' not in capture.os.environ
-    assert capture.os.environ['POLICY_V0_ACCOUNT_SHADOW'] == 'previous-account'
-    assert capture.os.environ['POLICY_V0_ANALYSIS_SHADOW'] == 'previous-analysis'
+    with capture.ledger_session(path, scoped_parameters(), source, _temp_tables) as (_, _, analysed):
+        pass
+    with capture.ledger_session(path, scoped_parameters(), source, _temp_tables, include_analysis=False) as (_, _, plain):
+        pass
+    assert {'holdings', 'holding_events'} <= plain < analysed
+    assert _temp_tables(conn) == set()
+
+
+def test_concurrent_captures_of_two_ledgers_never_cross(ledger_monitor, monkeypatch):
+    """Two in-process captures overlap inside their projections and quote fetches without sharing state."""
+    (first, conn, *_), *_ = ledger_monitor
+    second = first.parent / 'other' / 'app.db'
+    second.parent.mkdir()
+    with closing(db.migrate_database(second)) as other:
+        principal = api_keys.authenticate(other, api_keys.create(other, 'second-ledger'))
+        bind_empty_ledger(other, principal, second.parent, account_id='b', cash='20000')
+        sources = {first: monitor._source(conn, first.parent), second: monitor._source(other, second.parent)}
+    overlap = threading.Barrier(2, timeout=10)
+    snapshot = capture.commands_monitor._load_monitor_local_snapshot
+
+    def read(projected):
+        overlap.wait()  # both TEMP projections are open at once
+        return snapshot(projected)
+
+    def quotes(codes, industry_cache):
+        overlap.wait()  # both captures are past their reads and between source checks
+        return {code: None for code in codes}, None
+
+    monkeypatch.setattr(capture.commands_monitor, '_load_monitor_local_snapshot', read)
+    monkeypatch.setattr(capture.commands_holdings, 'fetch_monitor_price_quotes', quotes)
+    results = {}
+
+    def collect(database):
+        try:
+            results[database] = monitor.capture(database, scoped_parameters(), source=sources[database])
+        except BaseException as exc:
+            results[database] = exc
+
+    workers = [threading.Thread(target=collect, args=(database,)) for database in sources]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(30)
+    one, two = results[first], results[second]
+    assert [row['code'] for row in one['local']['holdings']] == ['600001']
+    assert two['local'] == {'holdings': [], 'closed_count': 0}
+    assert one['denominator_evidence']['ledger_cash'] == 10000.
+    assert two['denominator_evidence']['ledger_cash'] == 20000. and two['portfolio_value'] == 20000.
+    assert not [key for key in os.environ if key.startswith('POLICY_V0_')]
 
 
 def test_monitor_overview_validates_capture_without_reading_input(ledger_monitor):
@@ -218,7 +259,7 @@ def test_ledger_valuation_uses_same_batch_closing_quotes(ledger_monitor, monkeyp
     def account_at(stamp, request_id):
         quote = PriceQuote(120., stamp.date().isoformat(), stamp.time().isoformat(), source='sina')
         monkeypatch.setattr(capture.commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes: ({'600001': quote}, None))
+                            lambda codes, industry_cache: ({'600001': quote}, None))
         return run(ledger_monitor, request_id)['result']['account']
 
     account = account_at(close, 'closing-quote')
@@ -230,14 +271,37 @@ def test_ledger_valuation_uses_same_batch_closing_quotes(ledger_monitor, monkeyp
     assert account_at(close - timedelta(seconds=1), 'before-close')['portfolio_value'] is None
 
 
-def test_suspended_holding_uses_last_daily_close_in_denominator(ledger_monitor, monkeypatch):
-    def daily_bars(self, code, start, end):
-        assert code == '600001' and start < '2026-09-30' and end == '2026-11-10'
-        frame = pd.DataFrame({'date': ['2026-09-29', '2026-09-30'], 'close': [9.0, 10.0]})
-        return MarketDataResult(frame, 'ok', 'tushare.daily', NOW.isoformat(), source_as_of='2026-09-30')
+class Bars:
+    """Cached daily-bar gateway stand-in: answers each requested window from a fixed result list."""
 
-    monkeypatch.setattr(capture.TushareMarketDataProvider, 'fetch_daily_bars', daily_bars)
+    def __init__(self, *results):
+        self.results, self.windows = list(results), []
+
+    def fetch_daily_bars(self, code, start, end):
+        self.windows.append((code, start, end))
+        return self.results.pop(0)
+
+
+def test_suspended_holding_uses_last_daily_close_in_denominator(ledger_monitor, monkeypatch):
+    frame = pd.DataFrame({'date': ['2026-09-29', '2026-09-30'], 'close': [9.0, 10.0]})
+    bars = Bars(MarketDataResult(frame, 'ok', 'tushare.daily', NOW.isoformat(), source_as_of='2026-09-30'))
+    monkeypatch.setattr(capture.market, 'market_data_provider', lambda: bars)
     bundle = run(ledger_monitor)['input']
     assert bundle['portfolio_value'] == 10000 + 100 * 10
     assert bundle['denominator_evidence']['portfolio_value_as_of'] == '2026-09-30T15:00:00+08:00'
     assert bundle['quotes']['600001'] is None
+    assert bars.windows == [('600001', '2025-10-06', '2026-11-10')]
+
+
+def test_last_close_falls_back_to_full_history_only_for_an_empty_window(monkeypatch):
+    frame = pd.DataFrame({'date': ['2024-01-05'], 'close': [7.5]})
+    empty = MarketDataResult(None, 'failed', 'tushare.daily', NOW.isoformat(), error_code=EMPTY_RESPONSE)
+    bars = Bars(empty, MarketDataResult(frame, 'ok', 'tushare.daily', NOW.isoformat(), source_as_of='2024-01-05'))
+    monkeypatch.setattr(capture.market, 'market_data_provider', lambda: bars)
+    quote = capture.last_close('600001', NOW)
+    assert (quote.price, quote.quote_as_of, quote.suspended) == (7.5, '2024-01-05T15:00:00', True)
+    assert [start for _, start, _ in bars.windows] == ['2025-10-06', '1990-12-01']
+
+    failed = Bars(MarketDataResult(None, 'failed', 'tushare.daily', NOW.isoformat(), error_code='TIMEOUT'))
+    monkeypatch.setattr(capture.market, 'market_data_provider', lambda: failed)
+    assert capture.last_close('600001', NOW) is None and len(failed.windows) == 1

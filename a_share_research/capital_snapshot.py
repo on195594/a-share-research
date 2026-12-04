@@ -9,7 +9,7 @@ from a_share_research.account import nav
 from a_share_research.account.reconciliation import Projection
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
 from a_share_research.policy import account_view, capture, identity, registry
-from a_share_research.policy.v0 import account_store, commands_holdings, domain, risk_policy
+from a_share_research.policy.v0 import account_store, commands_holdings, domain, paths, risk_policy
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -85,7 +85,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         days = trading_days(opened, now, history)
         close_day = max(days)
         close_time = now if close_day == now.date() else datetime.combine(close_day, time.max, db.SHANGHAI)
-        quotes, industry = commands_holdings.fetch_monitor_price_quotes(codes)
+        quotes, industry = commands_holdings.fetch_monitor_price_quotes(codes, paths.industry_cache_path(db.DATA))
         industries = industry.value if industry is not None and industry.status == 'ok' and industry.value else {}
         holdings = {}
         holding_names = {}

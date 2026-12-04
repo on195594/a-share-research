@@ -14,7 +14,7 @@ import pytest
 from a_share_research import api_keys, db, gate, scans
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import benchmark, daily_brief, monitor, registry, stop_alert
-from a_share_research.policy.v0 import commands_monitor
+from support.policy_replay import local_snapshot
 from a_share_research.tools.registry import Context, ToolError, invoke
 from support.evaluations import benchmark_bundle, stop_bundle
 from support.mcp import ORIGIN, rpc
@@ -37,12 +37,12 @@ def context(policy_setup, monkeypatch):
 def stop_capture(monkeypatch):
     calls = []
 
-    def capture(database, module, payload):
-        assert module.endswith('.stop_alert')
-        calls.append(payload['previous_state'])
-        return stop_bundle(state=calls[-1]) | {'risk_policy': payload['parameters']}
+    def capture(label, collect, database, parameters, previous_state, *, source, verify_evidence):
+        assert collect is stop_alert.collect and verify_evidence is False
+        calls.append(previous_state)
+        return stop_bundle(state=calls[-1]) | {'risk_policy': parameters}
 
-    monkeypatch.setattr(monitor, '_capture', capture)
+    monkeypatch.setattr(monitor, 'bounded_capture', capture)
     return calls
 
 
@@ -100,14 +100,14 @@ def test_stop_state_is_private_even_with_same_job_and_slot(context, stop_capture
 def test_concurrent_duplicate_collects_once(context, stop_capture, monkeypatch):
     ctx, _ = context
     inside, second, release = Event(), Event(), Event()
-    capture = monitor._capture
+    capture = monitor.bounded_capture
 
-    def collect(*args):
+    def collect(*args, **kwargs):
         inside.set()
         assert release.wait(5)
-        return capture(*args)
+        return capture(*args, **kwargs)
 
-    monkeypatch.setattr(monitor, '_capture', collect)
+    monkeypatch.setattr(monitor, 'bounded_capture', collect)
 
     def on_connection(mark=None):
         with closing(sqlite3.connect(ctx.database, isolation_level=None)) as conn:
@@ -165,12 +165,12 @@ def test_expired_before_collection(context, job, slot):
 ])
 def test_failed_receipt_and_retry(context, stop_capture, monkeypatch, exception, code):
     ctx, _ = context
-    capture = monitor._capture
+    capture = monitor.bounded_capture
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise exception
 
-    monkeypatch.setattr(monitor, '_capture', fail)
+    monkeypatch.setattr(monitor, 'bounded_capture', fail)
     failed = run(ctx, 'stop_alert', DAY + 'T10:35')
     assert failed['status'] == 'failed' and failed['error'] == '采集失败 token=[REDACTED]'
     assert failed['error_code'] == code and failed['attempts'] == 1
@@ -178,7 +178,7 @@ def test_failed_receipt_and_retry(context, stop_capture, monkeypatch, exception,
     assert tuple(row) == (failed['error'], failed['error_code'])
     with pytest.raises(ToolError, match='ready'):
         ack(ctx, failed)
-    monkeypatch.setattr(monitor, '_capture', capture)
+    monkeypatch.setattr(monitor, 'bounded_capture', capture)
     retried = run(ctx, 'stop_alert', failed['slot'])
     assert retried['run_id'] == failed['run_id'] and retried['attempts'] == 2
     assert retried['status'] == 'ready' and retried['error_code'] is None and retried['error'] is None
@@ -190,17 +190,17 @@ def test_failed_evaluation_retries_on_new_activation(context, policy_setup, monk
     _, conn, _, manifest, active, *_ = policy_setup
     calls = []
 
-    def capture(database, module, payload, *, market_token):
-        calls.append(payload['end'])
+    def capture(label, collect, database, parameters, end, **kwargs):
+        calls.append(end)
         bundle = benchmark_bundle()
-        bundle.update(risk_policy=payload['parameters'], end=payload['end'])
+        bundle.update(risk_policy=parameters, end=end)
         if len(calls) == 1:
             bundle.update(events=[], indices={}, prices={})
         else:
             bundle['prices']['600900'].update(status='degraded', fallback_reason='停牌', freshness_days=1)
         return bundle
 
-    monkeypatch.setattr(monitor, '_capture', capture)
+    monkeypatch.setattr(monitor, 'bounded_capture', capture)
     failed = run(ctx, 'benchmark', '2026-10')
     assert failed['status'] == 'failed' and failed['error_code'] == 'no_events'
     assert failed['activation_id'] == active['id'] and receipt(ctx, failed)['result']['exit_code'] == 1
@@ -334,9 +334,8 @@ def test_weekly_filters_current_comparisons_separately(context, policy_setup, mo
     name = next(c['name'] for c in payload['cards'] if c['code'] == position['code'])
     ctx.connection.execute("INSERT INTO holdings(code,name,shares,updated_at,framework) VALUES (:code,:name,:shares,:updated_at,'未核实')",
                            position | {'name': name, 'updated_at': db.now()})
-    monkeypatch.setenv('POLICY_V0_DB', str(ctx.database))
     bundle = policy_setup[-2]
-    bundle.update(local=commands_monitor._load_monitor_local_snapshot(), now='2026-11-02T15:00:00+08:00',
+    bundle.update(local=local_snapshot(ctx.database), now='2026-11-02T15:00:00+08:00',
                   research_result=payload | {'status': 'ok'})
     clock[0] = '2026-11-08T18:07:00+08:00'
     first = run(ctx, 'advisor_weekly', '2026-W45')
@@ -417,12 +416,12 @@ def test_empty_account_real_capture_and_immutable_receipt(
 @pytest.mark.parametrize(('job', 'slot'), [('stop_alert', DAY + 'T10:35'), ('benchmark', DAY[:7])])
 def test_policy_capture_must_echo_scheduled_input(context, monkeypatch, job, slot):
     ctx, _ = context
-    def capture(database, module, payload, **kwargs):
+    def capture(*args, **kwargs):
         if job == 'benchmark':
             return benchmark_bundle() | {'end': '2026-10-23'}
         return stop_bundle(state={'date': DAY})
 
-    monkeypatch.setattr(monitor, '_capture', capture)
+    monkeypatch.setattr(monitor, 'bounded_capture', capture)
     failed = run(ctx, job, slot)
     assert failed['status'] == 'failed' and failed['error_code'] == 'invalid_arguments'
     assert not ctx.connection.execute('SELECT 1 FROM policy_evaluations').fetchone()
@@ -430,7 +429,7 @@ def test_policy_capture_must_echo_scheduled_input(context, monkeypatch, job, slo
 
 def test_daily_text_uses_account_reconciliation_wording(context, daily_bundle, monkeypatch):
     ctx, _ = context
-    monkeypatch.setattr(monitor, '_capture', lambda database, module, payload, **kw: daily_bundle | {'risk_policy': payload['parameters']})
+    monkeypatch.setattr(monitor, 'bounded_capture', lambda label, collect, database, parameters, **kw: daily_bundle | {'risk_policy': parameters})
     ready = run(ctx, 'daily_brief', DAY)
     assert '登记日2026-09-17 应收280.00元（通过 a-share 核对券商流水）' in ready['text']
     assert '通过 a-share 核对券商流水' in receipt(ctx, ready)['result']['stdout']
@@ -466,10 +465,10 @@ def test_late_acks_keep_highest_stop_level(context, monkeypatch, older_higher):
     ctx, _ = context
     prices = iter([22.0, 24.0, 22.0] if older_higher else [24.0, 22.0, 22.0])
 
-    def capture(database, module, payload):
-        return stop_bundle(price=next(prices), state=payload['previous_state']) | {'risk_policy': payload['parameters']}
+    def capture(label, collect, database, parameters, previous_state, **kwargs):
+        return stop_bundle(price=next(prices), state=previous_state) | {'risk_policy': parameters}
 
-    monkeypatch.setattr(monitor, '_capture', capture)
+    monkeypatch.setattr(monitor, 'bounded_capture', capture)
     older = run(ctx, 'stop_alert', DAY + 'T10:30')
     newer = run(ctx, 'stop_alert', DAY + 'T10:35')
     high, low = (older, newer) if older_higher else (newer, older)
@@ -482,13 +481,13 @@ def test_late_acks_keep_highest_stop_level(context, monkeypatch, older_higher):
 
 def test_stop_stales_while_capture_in_progress(context, stop_capture, monkeypatch):
     ctx, clock = context
-    capture = monitor._capture
+    capture = monitor.bounded_capture
 
-    def crosses_cutoff(*args):
+    def crosses_cutoff(*args, **kwargs):
         clock[0] = DAY + 'T10:40:01+08:00'
-        return capture(*args)
+        return capture(*args, **kwargs)
 
-    monkeypatch.setattr(monitor, '_capture', crosses_cutoff)
+    monkeypatch.setattr(monitor, 'bounded_capture', crosses_cutoff)
     row = run(ctx, 'stop_alert', DAY + 'T10:25')
     assert row['status'] == 'expired' and row['text'] == '' and row['state'] is None
     assert receipt(ctx, row)['result']['alerts']
@@ -581,9 +580,9 @@ def test_historical_week_without_digest_expires(context):
 def test_historical_benchmark_ends_in_requested_month(context, monkeypatch, interrupted_legacy_receipt):
     ctx, clock = context
     clock[0] = '2026-11-01T09:00:00+08:00'
-    def capture(database, module, payload, *, market_token):
-        return benchmark_bundle() | dict(risk_policy=payload['parameters'], now=clock[0], end=payload['end'])
-    monkeypatch.setattr(monitor, '_capture', capture)
+    def capture(label, collect, database, parameters, end, **kwargs):
+        return benchmark_bundle() | dict(risk_policy=parameters, now=clock[0], end=end)
+    monkeypatch.setattr(monitor, 'bounded_capture', capture)
     if interrupted_legacy_receipt:
         # v26 could commit a next-month evaluation before linking it to the run.
         active = registry._current(ctx.connection)['id']
@@ -604,15 +603,15 @@ def test_activation_change_during_capture_rebinds_once(context, policy_setup, st
     def record(conn, principal, database, request_id, *args):
         requests.append(request_id)
         return evaluate(conn, principal, database, request_id, *args)
-    capture = monitor._capture
-    def switch(*args):
+    capture = monitor.bounded_capture
+    def switch(*args, **kwargs):
         nonlocal active
         if len(requests) == 1 or switch_again:
             active = registry.activate(conn, manifest['identity'], expected_id=active['id'],
                                        request_id=f'switch-{len(requests)}', reason='switch during capture')
-        return capture(*args)
+        return capture(*args, **kwargs)
     monkeypatch.setattr(stop_alert, 'run', record)
-    monkeypatch.setattr(monitor, '_capture', switch)
+    monkeypatch.setattr(monitor, 'bounded_capture', switch)
     row = run(ctx, 'stop_alert', DAY + 'T10:35')
     assert len(stop_capture) == len(requests) == 2 and requests[0] != requests[1]
     if switch_again:
@@ -627,7 +626,6 @@ def test_activation_change_during_capture_rebinds_once(context, policy_setup, st
 def test_actual_ledger_collector_reads_canonical_lines_without_writing_state(tmp_path, monkeypatch):
     from a_share_research.policy.v0 import domain, market_quotes
     for path, conn, principal, directory, sha in ledger_book(tmp_path):
-        monkeypatch.setenv('POLICY_V0_DB', str(path))
         monkeypatch.setattr(domain, 'cst_now', lambda: datetime.fromisoformat('2026-11-02T10:31:00+08:00'))
         calls = []
         def quotes(codes):
@@ -636,14 +634,14 @@ def test_actual_ledger_collector_reads_canonical_lines_without_writing_state(tmp
         monkeypatch.setattr(market_quotes, 'fetch_current_price_quotes', quotes)
         source = monitor._source(conn, path.parent)
         before = list(conn.iterdump())
-        value = stop_alert.collect(scoped_parameters(), {}, source=source)
+        value = stop_alert.collect(path, scoped_parameters(), {}, source=source)
         assert calls == [['600001']]
         assert value['holdings'][0]['stop_loss_15'] == 8.5
         assert stop_alert.evaluate(value, scoped_parameters())['status'] == 'alerts'
         assert list(conn.iterdump()) == before
         assert not (tmp_path / 'stop-alert-state.json').exists()
         monkeypatch.setattr(domain, 'cst_now', lambda: datetime.fromisoformat('2026-11-02T12:00:00+08:00'))
-        assert stop_alert.collect(scoped_parameters(), {}, source=source)['quotes'] == {}
+        assert stop_alert.collect(path, scoped_parameters(), {}, source=source)['quotes'] == {}
         assert len(calls) == 1
 
 
@@ -671,12 +669,11 @@ def test_ledger_capture_keeps_full_event_rows_and_provider_failure(tmp_path, mon
     from a_share_research.policy import capture
     from a_share_research.policy.v0 import domain, commands_holdings
     for path, conn, principal, directory, sha in ledger_book(tmp_path):
-        monkeypatch.setenv('POLICY_V0_DB', str(path))
         now = datetime.fromisoformat('2026-11-02T15:35:00+08:00')
         monkeypatch.setattr(domain, 'cst_now', lambda: now)
         monkeypatch.setattr(domain, 'cst_today', lambda: now.date().isoformat())
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes: ({c: None for c in codes}, None))
-        monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda **kw: pytest.fail('daily must not acquire research'))
+        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache: ({c: None for c in codes}, None))
+        monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda *a, **kw: pytest.fail('daily must not acquire research'))
         calls = []
         def unavailable(code):
             calls.append(code)
@@ -685,7 +682,7 @@ def test_ledger_capture_keeps_full_event_rows_and_provider_failure(tmp_path, mon
         monkeypatch.setattr(daily_brief, '_dividend_response', unavailable)
         source = monitor._source(conn, tmp_path)
         before = list(conn.iterdump())
-        value = daily_brief.collect(scoped_parameters(), source=source)
+        value = daily_brief.collect(path, scoped_parameters(), source=source)
         assert calls == ['600001']
         assert value['dividends'][0]['events'][0][0:3] == ['buy', '2026-10-01', 100]
         result = daily_brief.evaluate(value, scoped_parameters())
@@ -710,36 +707,11 @@ def test_response_preserves_precision_nulls_and_sanitizes_exception():
         assert failed['status'] == 'failed' and 'secret' not in json.dumps(failed)
 
 
-def test_only_allowed_collector_receives_market_credential(tmp_path, monkeypatch):
-    monkeypatch.setenv('TUSHARE_TOKEN', 'structural-market-token')
-    monkeypatch.setenv('GITHUB_CLIENT_SECRET', 'must-not-inherit')
-    monkeypatch.setenv('MODEL_API_KEY', 'must-not-inherit')
-    envs = []
-    class Process:
-        returncode = 0
-        def communicate(self, *args, **kwargs): return b'{}', b''
-    def popen(argv, **kwargs):
-        envs.append(kwargs['env'])
-        return Process()
-    monkeypatch.setattr(monitor.subprocess, 'Popen', popen)
-    for module in ('benchmark', 'daily_brief'):
-        monitor._capture(tmp_path / 'app.db', f'a_share_research.policy.{module}', {}, market_token=True)
-        assert envs[-1]['TUSHARE_TOKEN'] == 'structural-market-token'
-    monitor.capture(tmp_path / 'app.db', {})
-    assert envs[-1]['TUSHARE_TOKEN'] == 'structural-market-token'
-    monitor._capture(tmp_path / 'app.db', 'a_share_research.policy.stop_alert', {})
-    assert 'TUSHARE_TOKEN' not in envs[-1]
-    assert all('GITHUB_CLIENT_SECRET' not in e and 'MODEL_API_KEY' not in e for e in envs)
-    with pytest.raises(ValueError):
-        monitor._capture(tmp_path / 'app.db', 'a_share_research.policy.stop_alert', {}, market_token=True)
-
-
 @pytest.mark.parametrize('index_mode', ['failed', 'before-first-event'])
 def test_collector_keeps_all_history_and_skips_stocks_without_valuation(tmp_path, monkeypatch, index_mode):
     from a_share_research.core import providers
     from a_share_research.policy.v0 import domain
     for path, conn, principal, directory, sha in ledger_book(tmp_path):
-        monkeypatch.setenv('POLICY_V0_DB', str(path))
         now = datetime.fromisoformat('2026-11-02T15:35:00+08:00')
         monkeypatch.setattr(domain, 'cst_now', lambda: now)
         monkeypatch.setattr(domain, 'cst_today', lambda: now.date().isoformat())
@@ -756,7 +728,7 @@ def test_collector_keeps_all_history_and_skips_stocks_without_valuation(tmp_path
         monkeypatch.setattr(providers, 'TushareMarketDataProvider', Provider)
         source = monitor._source(conn, tmp_path)
         before = list(conn.iterdump())
-        value = benchmark.collect(scoped_parameters(), '2026-11-02', source=source)
+        value = benchmark.collect(path, scoped_parameters(), '2026-11-02', source=source)
         assert [(r[0], r[1], r[2]) for r in value['events']] == [
             ('600002', 'buy', '2026-09-01'), ('600002', 'sell', '2026-09-30'), ('600001', 'buy', '2026-10-01')]
         assert len(calls) == 2 and all(c[1:] == ('2026-09-01', '2026-11-02') for c in calls)
@@ -774,12 +746,12 @@ def test_http_concurrent_duplicate_returns_busy_without_starving_gate(policy_set
     monkeypatch.setattr(db, 'now', lambda: DAY + 'T10:40:00+08:00')
     entered, release = Event(), Event()
 
-    def slow_capture(database, module, payload):
+    def slow_capture(label, collect, database, parameters, previous_state, **kwargs):
         entered.set()
         assert release.wait(5)
-        return stop_bundle(state=payload['previous_state']) | {'risk_policy': payload['parameters']}
+        return stop_bundle(state=previous_state) | {'risk_policy': parameters}
 
-    monkeypatch.setattr(monitor, '_capture', slow_capture)
+    monkeypatch.setattr(monitor, 'bounded_capture', slow_capture)
     app = mcp_app(path)
     with TestClient(app, base_url=ORIGIN) as client, ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(rpc, client, token, 'tools/call',

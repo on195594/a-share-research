@@ -1,10 +1,11 @@
 """Capture and replay the daily monitor brief and per-holding dividend checks."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from pathlib import Path
 import re
-from typing import Literal
+from typing import Annotated, Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from a_share_research.policy import evaluation, monitor
 from a_share_research.policy.v0 import commands_holdings, commands_monitor, domain, risk_budget
@@ -68,7 +69,16 @@ class Provider(BaseModel):
         return rows
 
 
-Event = TypeAdapter(tuple[str, str, int | None, float | None, float | None, float | None, float | None, int])
+# One holding_events row in lifecycle query order; `int | float` keeps integral values as captured.
+class LifecycleEvent(NamedTuple):
+    event_type: Annotated[str, Field(min_length=1)]
+    event_date: str
+    shares: int | None
+    price: int | float | None
+    fees: int | float | None
+    tax: int | float | None
+    cash_amount: int | float | None
+    inferred: int
 
 
 class DividendInput(BaseModel):
@@ -77,18 +87,15 @@ class DividendInput(BaseModel):
     code: str = Field(min_length=1)
     name: str | None
     current_shares: int | None
-    events: list[list]
+    events: list[LifecycleEvent]
     provider: Provider
 
     @field_validator('events')
     @classmethod
     def lifecycle_events(cls, rows):
         for row in rows:
-            parsed = Event.validate_python(tuple(row), strict=True)
-            if not parsed[0]:
-                raise ValueError('lifecycle event type must be nonempty')
-            _day(parsed[1])
-        if [row[1] for row in rows] != sorted(row[1] for row in rows):
+            _day(row.event_date)
+        if [row.event_date for row in rows] != sorted(row.event_date for row in rows):
             raise ValueError('lifecycle events must retain event_date/id query order')
         return rows
 
@@ -152,11 +159,10 @@ def evaluate(bundle: dict, parameters: dict) -> dict:
 def _dividend_response(code: str) -> dict:
     """Keep provider-normalized rows and safe provenance, including failed acquisition."""
     from a_share_research.core.providers import TushareDividendProvider
-    from a_share_research.policy.v0 import paths
     failed = dict(rows=None, source='tushare.dividend', status='failed', fetched_at=domain.cst_now().isoformat(),
                   source_as_of=None, error_code='UNKNOWN_ERROR', error_type=None)
     try:
-        result = TushareDividendProvider(token=paths.tushare_token()).fetch_dividend_history(code)
+        result = TushareDividendProvider().fetch_dividend_history(code)
         # Missing cells are JSON null; no to_json float rounding or executable serialization.
         rows = (None if result.value is None else
                 result.value.astype(object).where(result.value.notna(), None).to_dict('records'))
@@ -169,18 +175,19 @@ def _dividend_response(code: str) -> dict:
         return failed | {'error_type': type(exc).__name__}
 
 
-def collect(parameters: dict, *, source: dict | None = None,
+def _lifecycles(conn) -> tuple[list, dict]:
+    holdings = conn.execute('SELECT id,code,name,shares FROM holdings WHERE exit_date IS NULL ORDER BY code').fetchall()
+    return holdings, {row[0]: commands_holdings._load_lifecycle_events(conn, row[0]) for row in holdings}
+
+
+def collect(database: Path, parameters: dict, *, source: dict | None = None,
             verify_evidence: bool = True) -> dict:
     from a_share_research.policy import capture
-    from a_share_research.policy.v0 import db
     # daily-brief never included the separate research-card opportunity feed.
-    bundle = capture.collect(parameters, source=source, include_research=False, verify_evidence=verify_evidence)
-    with capture._ledger_projection(source, include_analysis=False, verify_evidence=False):
-        with db.read_only_db_session() as conn, conn:
-            if not conn.in_transaction:
-                conn.execute('BEGIN DEFERRED')
-            holdings = conn.execute('SELECT id,code,name,shares FROM holdings WHERE exit_date IS NULL ORDER BY code').fetchall()
-            events = {row[0]: commands_holdings._load_lifecycle_events(conn, row[0]) for row in holdings}
+    bundle = capture.collect(database, parameters, source=source, include_research=False,
+                             verify_evidence=verify_evidence)
+    with capture.ledger_session(database, parameters, source, _lifecycles, include_analysis=False,
+                                verify_evidence=False) as (_, _, (holdings, events)):
         today = domain.cst_today()
         # Per-holding TuShare calls are network-bound; serial fetches used ~9s of the 25s capture budget.
         with ThreadPoolExecutor(max(1, min(8, len(holdings)))) as pool:
@@ -189,23 +196,13 @@ def collect(parameters: dict, *, source: dict | None = None,
                           events=[list(event) for event in events[hid]], provider=provider)
                      for (hid, code, name, shares), provider in zip(holdings, providers)]
         bundle.update(dividend_today=today, brief_today=domain.cst_today(), dividends=dividends)
-        bundle = evaluation.pack(bundle)
-        capture._current_policy(parameters, domain.cst_now())
-        return bundle
+        return evaluation.pack(bundle)
 
 
 def run(conn, principal, database, request_id: str, expected_activation_id: int) -> dict:
     request = monitor._request(expected_activation_id) | {'action': 'policy.daily_brief'}
     def collect_inputs(database, parameters, source):
-        return monitor._capture(database, 'a_share_research.policy.daily_brief',
-            dict(parameters=parameters, source=source, verify_evidence=False), market_token=True)
+        return monitor.bounded_capture('daily brief', collect, database, parameters,
+                                       source=source, verify_evidence=False)
     return monitor._run(conn, principal, database, request_id, request, collect_inputs,
                         evaluate, context_version=4)
-
-
-def main() -> int:
-    return monitor.collector_main('daily brief', collect)
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

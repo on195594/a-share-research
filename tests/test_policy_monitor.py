@@ -1,11 +1,7 @@
 """Persistence/transport contracts with an explicitly synthetic empty account; no market calls."""
 from copy import deepcopy
-import json
-from pathlib import Path
-import signal
 import sqlite3
-import subprocess
-import sys
+import threading
 
 import pytest
 
@@ -206,83 +202,42 @@ def test_v20_additive_columns_preserve_prior_replay_and_rerun(policy_setup):
     assert registry.evaluation(conn,principals['assistant'],before[0])['mode']=='supplied_input_replay'
 
 
-def test_fixed_child_transport_drops_inherited_credentials_and_config(tmp_path,monkeypatch):
-    for key in ('SESSION_SECRET','OPENAI_API_KEY','TUSHARE_TOKEN','POLICY_V0_ACCOUNT_SHADOW','A_STOCK_CONFIG_FILE'):
-        monkeypatch.setenv(key,'must-not-propagate')
-    database=tmp_path/'app.db'
-    parameters=scoped_parameters()
-    source={'mode':'ledger','watermark':{'account_id':'structural-transport-only'}}
-    seen={}
-    class Process:
-        returncode=0
-        def communicate(self,payload=None,timeout=None):
-            seen['payload']=json.loads(payload)
-            seen['timeout']=timeout
-            return b'{"transport_fixture":true}',b''
-    def popen(argv,**kwargs):
-        seen.update(argv=argv,kwargs=kwargs)
-        config=Path(kwargs['env']['A_STOCK_CONFIG_FILE'])
-        assert config.read_bytes()==b'' and config.stat().st_mode&0o777==0o600
-        return Process()
-    monkeypatch.setattr(monitor.subprocess,'Popen',popen)
-    assert monitor.capture(database,parameters,source=source)=={'transport_fixture':True}
-    assert seen['argv']==[sys.executable,'-m','a_share_research.policy.capture']
-    assert seen['payload']==dict(parameters=parameters,source=source,verify_evidence=True)
-    env=seen['kwargs']['env']
-    assert set(env)<= {'PATH','HOME','LANG','LC_ALL','POLICY_V0_DB','A_STOCK_CONFIG_FILE','TUSHARE_TOKEN'}
-    assert env['POLICY_V0_DB']==str(database.resolve())
-    assert env['HOME']==str(database.resolve().parent)
-    assert env['TUSHARE_TOKEN']=='must-not-propagate'
-    assert 'SESSION_SECRET' not in env and 'OPENAI_API_KEY' not in env
-    assert seen['kwargs']['start_new_session'] is True
-    assert not Path(env['A_STOCK_CONFIG_FILE']).exists()
+def test_capture_deadline_returns_504_without_waiting_for_the_collector(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(monitor, 'CAPTURE_TIMEOUT', 0.05)
+    try:
+        with pytest.raises(registry.PolicyError) as error:
+            monitor.bounded_capture('structural', lambda: release.wait(5) and {})
+        assert error.value.status == 504
+    finally:
+        release.set()
 
 
-@pytest.mark.parametrize('already_exited',[False,True])
-def test_timeout_kills_only_collector_process_group_and_waits(tmp_path,monkeypatch,already_exited):
-    calls=[]
-    class Process:
-        pid=123456789  # Never signalled: os.killpg is intercepted below.
-        def communicate(self,payload=None,timeout=None):
-            calls.append((payload,timeout))
-            if len(calls)==1: raise subprocess.TimeoutExpired('fixed-collector',timeout)
-            return b'',b''
-    monkeypatch.setattr(monitor.subprocess,'Popen',lambda *a,**kw:Process())
-    killed=[]
-    def terminate(pid,sig):
-        killed.append((pid,sig))
-        if already_exited: raise ProcessLookupError('child finished at deadline')
-    monkeypatch.setattr(monitor.os,'killpg',terminate)
+@pytest.mark.parametrize('failure', [ValueError, OSError, sqlite3.OperationalError])
+def test_collector_failure_never_echoes_details(monkeypatch, caplog, failure):
+    def collect():
+        raise failure('private-provider-detail')
     with pytest.raises(registry.PolicyError) as error:
-        monitor.capture(tmp_path/'app.db',scoped_parameters(),source={'mode':'ledger','watermark':{'account_id':'a'}})
-    assert error.value.status==504
-    assert killed==[(Process.pid,signal.SIGKILL)] and len(calls)==2 and calls[1]==(None,None)
+        monitor.bounded_capture('structural', collect)
+    assert error.value.status == 503 and 'private' not in str(error.value)
+    assert failure.__name__ in caplog.text and 'private' not in caplog.text
 
 
-@pytest.mark.parametrize('output', [b'[]', b'{"x":NaN}', b'not-json'])
-def test_collector_invalid_json_never_returns_input(tmp_path,monkeypatch,output):
-    class Process:
-        returncode=0
-        def communicate(self,*a,**kw): return output,b'private-provider-detail'
-    monkeypatch.setattr(monitor.subprocess,'Popen',lambda *a,**kw:Process())
+def test_collector_programming_error_is_not_masked():
+    def collect():
+        raise AssertionError('broken invariant')
+    with pytest.raises(AssertionError, match='broken invariant'):
+        monitor.bounded_capture('structural', collect)
+
+
+@pytest.mark.parametrize('bundle', [[], {'x': float('nan')}, {'x': {1, 2}}, {'x': 'y' * (8 * 1024 * 1024)}])
+def test_collector_invalid_bundle_never_returns_input(bundle):
     with pytest.raises(registry.PolicyError) as error:
-        monitor.capture(tmp_path/'app.db',scoped_parameters(),source={'mode':'ledger','watermark':{'account_id':'a'}})
-    assert error.value.status==503
-    assert 'private-provider-detail' not in str(error.value)
+        monitor.bounded_capture('structural', lambda: bundle)
+    assert error.value.status == 503
 
 
-def test_collector_failure_does_not_echo_provider_output(tmp_path,monkeypatch):
-    class Process:
-        returncode=1
-        def communicate(self,*a,**kw): return b'private-response',b'private-token'
-    monkeypatch.setattr(monitor.subprocess,'Popen',lambda *a,**kw:Process())
-    with pytest.raises(registry.PolicyError) as error:
-        monitor.capture(tmp_path/'app.db',scoped_parameters(),source={'mode':'ledger','watermark':{'account_id':'a'}})
-    assert error.value.status==503
-    assert 'private' not in str(error.value)
-
-
-def test_real_capture_process_with_explicit_empty_account_needs_no_market_request(tmp_path):
+def test_real_capture_with_explicit_empty_account_needs_no_market_request(tmp_path):
     # Structural transport proof only: zero securities means the shipping quote
     # function returns before any network access. It is not financial evidence.
     path=tmp_path/'app.db'

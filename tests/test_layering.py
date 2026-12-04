@@ -133,11 +133,11 @@ def test_package_uses_absolute_imports():
                 assert node.level == 0, (str(path.relative_to(PACKAGE)), node.lineno)
 
 
-# Policy collectors run in isolated subprocesses and hand them only the market credential.
-TOKEN_READERS = {"market.py", "policy/monitor.py", "policy/capture.py", "policy/v0/paths.py"}
+# The policy capture only checks that the market credential is configured before refreshing its cache.
+TOKEN_READERS = {"market.py", "policy/capture.py"}
 # Transitional direct provider users outside market.py; shrink this list, never grow it.
 PROVIDER_IMPORTERS = {
-    "market.py", "sources.py", "research.py", "account/nav.py", "policy/benchmark.py",
+    "market.py", "sources.py", "research.py", "account/nav.py",
     "policy/capture.py", "policy/daily_brief.py", "policy/v0/commands_holdings.py",
 }
 
@@ -154,6 +154,9 @@ def test_market_gateway_boundary():
             assert "pro_api(" not in source, name
         if name not in TOKEN_READERS:
             assert "TUSHARE_TOKEN" not in source, name
+        if name.startswith("policy/"):
+            # Policy market data goes through market.market_data_provider() and its raw-response cache.
+            assert "TushareMarketDataProvider" not in source, name
 
         tree = ast.parse(source)
         imports = {}

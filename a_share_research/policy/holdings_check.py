@@ -1,8 +1,9 @@
 """Capture and replay holding stops and P3 liquidity reviews."""
 import json
-import re
+from pathlib import Path
+from typing import Annotated, NamedTuple
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from a_share_research.policy import evaluation, monitor
 from a_share_research.policy.v0 import domain, risk_gates
@@ -106,41 +107,41 @@ def calculate(holdings, defers, quotes, market_snapshot, now) -> dict:
     return dict(status="ready", exit_code=0, stdout="\n".join(lines) + "\n", stderr="", checks=checks)
 
 
+# Captured as JSON arrays in the stored bundle; `int | float` keeps integral values as captured.
+class HoldingRow(NamedTuple):
+    holding_id: Annotated[int, Field(gt=0)]
+    code: Annotated[str, Field(pattern=r'^[0-9]{6}$')]
+    name: str | None
+    cost_price: int | float | None
+    stop_loss_15: int | float | None
+    stop_loss_20: int | float | None
+
+
+class DeferRow(NamedTuple):
+    holding_id: Annotated[int, Field(gt=0)]
+    evidence: str | None
+    review_due: str | None
+
+
 class Bundle(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid', allow_inf_nan=False)
     risk_policy: dict
     now: str
-    holdings: list[list]
-    defers: list[list]
+    holdings: list[HoldingRow]
+    defers: list[DeferRow]
     quotes: dict[str, evaluation.QuoteInput | None]
     market_snapshot: dict | None
 
 
 def evaluate(bundle: dict, parameters: dict) -> dict:
     parsed, now = evaluation.validate_bundle(bundle, parameters, Bundle, cst=True)
-    ids, codes = set(), []
-    for row in parsed.holdings:
-        if len(row) != 6:
-            raise evaluation.EvaluationError('holding must have six fields')
-        holding_id, code, name, cost, stop15, stop20 = row
-        if type(holding_id) is not int or holding_id <= 0 or holding_id in ids:
-            raise evaluation.EvaluationError('holding IDs must be unique positive integers')
-        if type(code) is not str or not re.fullmatch(r'[0-9]{6}', code):
-            raise evaluation.EvaluationError('holding code must be six ASCII digits')
-        if name is not None and type(name) is not str:
-            raise evaluation.EvaluationError('holding name must be string or null')
-        if any(value is not None and type(value) not in (int, float) for value in (cost, stop15, stop20)):
-            raise evaluation.EvaluationError('holding cost and stops must be numbers or null')
-        ids.add(holding_id)
-        codes.append(code)
+    codes = [row.code for row in parsed.holdings]
+    if len({row.holding_id for row in parsed.holdings}) != len(codes):
+        raise evaluation.EvaluationError('holding IDs must be unique')
     if codes != sorted(codes):
         raise evaluation.EvaluationError('holdings must be ordered by code')
     if set(parsed.quotes) != set(codes):
         raise evaluation.EvaluationError('quotes must exactly match holding codes')
-    for row in parsed.defers:
-        if (len(row) != 3 or type(row[0]) is not int or row[0] <= 0
-                or any(value is not None and type(value) is not str for value in row[1:])):
-            raise evaluation.EvaluationError('defer requires positive holding ID and nullable evidence/review strings')
     if not codes and parsed.market_snapshot is not None:
         raise evaluation.EvaluationError('empty holdings require no market snapshot')
     quotes = {code: None if value is None else PriceQuote(**value.model_dump()) for code, value in parsed.quotes.items()}
@@ -152,18 +153,20 @@ def evaluate(bundle: dict, parameters: dict) -> dict:
     return result
 
 
-def collect(parameters: dict, *, source: dict | None = None,
+def _stops_and_defers(conn) -> tuple[list, list]:
+    holdings = conn.execute('SELECT id,code,name,cost_price,stop_loss_15,stop_loss_20 '
+                            'FROM holdings WHERE exit_date IS NULL ORDER BY code').fetchall()
+    defers = conn.execute("SELECT holding_id,evidence,review_due FROM holding_alerts "
+                          "WHERE reason_code='price_stop2_liquidity_defer' AND status!='resolved'").fetchall()
+    return holdings, defers
+
+
+def collect(database: Path, parameters: dict, *, source: dict | None = None,
             verify_evidence: bool = True) -> dict:
     from a_share_research.policy import capture
-    from a_share_research.policy.v0 import db, market_quotes
-    with capture.ledger_session(parameters, source, verify_evidence=verify_evidence) as (now, _):
-        with db.read_only_db_session() as conn, conn:
-            if not conn.in_transaction:
-                conn.execute('BEGIN DEFERRED')
-            holdings = conn.execute('SELECT id,code,name,cost_price,stop_loss_15,stop_loss_20 '
-                                    'FROM holdings WHERE exit_date IS NULL ORDER BY code').fetchall()
-            defers = conn.execute("SELECT holding_id,evidence,review_due FROM holding_alerts "
-                                 "WHERE reason_code='price_stop2_liquidity_defer' AND status!='resolved'").fetchall()
+    from a_share_research.policy.v0 import market_quotes
+    with capture.ledger_session(database, parameters, source, _stops_and_defers,
+                                verify_evidence=verify_evidence) as (now, _, (holdings, defers)):
         quotes, market_snapshot = {}, None
         if holdings:
             codes = [row[1] for row in holdings]
@@ -178,15 +181,7 @@ def collect(parameters: dict, *, source: dict | None = None,
 def run(conn, principal, database, request_id: str, expected_activation_id: int) -> dict:
     request = monitor._request(expected_activation_id) | dict(action='policy.holdings_check')
     def collect_inputs(database, parameters, source):
-        return monitor._capture(database, 'a_share_research.policy.holdings_check',
-                                dict(parameters=parameters, source=source, verify_evidence=False))
+        return monitor.bounded_capture('holdings check', collect, database, parameters,
+                                       source=source, verify_evidence=False)
     return monitor._run(conn, principal, database, request_id, request, collect_inputs,
                         evaluate, context_version=8)
-
-
-def main() -> int:
-    return monitor.collector_main('holdings check', collect)
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

@@ -14,7 +14,7 @@ from a_share_research.account.reconciliation import Event, Opening, Snapshot
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.core.providers import TushareFundamentalsProvider
 from a_share_research.policy import capture, registry
-from a_share_research.policy.v0 import account_store, commands_holdings
+from a_share_research.policy.v0 import account_store, commands_holdings, paths
 from a_share_research.policy.v0.market_quotes import PriceQuote
 from a_share_research.policy.v0.portfolio_scenario import Leg, adjudicate
 from support.policy import scoped_parameters
@@ -91,7 +91,7 @@ def account(tmp_path, bind_account, monkeypatch):
                                       ('600996', 12), ('600997', 10), ('600998', 10)]}
         quotes['600992'] = None
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes: ({code: quotes[code] for code in codes}, None))
+                            lambda codes, industry_cache: ({code: quotes[code] for code in codes}, None))
         monkeypatch.setattr(capture, 'last_close', lambda code, current: PriceQuote(
             11, '2026-11-30', '15:00:00', 'daily', suspended=True))
         monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
@@ -102,16 +102,15 @@ def industries(monkeypatch, mapping):
     # The Tushare stock_basic map read with the quotes; labels below are real ones from the production cache.
     fetch = commands_holdings.fetch_monitor_price_quotes
     result = MarketDataResult(mapping, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
-    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes: (fetch(codes)[0], result))
+    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache: (fetch(codes, industry_cache)[0], result))
 
 
 def test_quotes_read_the_industry_cache_beside_the_database(tmp_path, monkeypatch):
     # The container HOME ('/') is not writable, so a HOME-relative cache was never found in production.
-    monkeypatch.setenv('POLICY_V0_DB', str(tmp_path / 'app.db'))
     TushareFundamentalsProvider(cache_path=tmp_path / '.cache/a_stock_lib/tushare_industry_map.json')._write_cache(
         {'600991': '铜'})
     monkeypatch.setattr(commands_holdings.market_quotes, 'fetch_sina_batch_quotes', lambda codes: {})
-    _, industry = commands_holdings.fetch_monitor_price_quotes(['600991'])
+    _, industry = commands_holdings.fetch_monitor_price_quotes(['600991'], paths.industry_cache_path(tmp_path))
     assert (industry.status, industry.value) == ('ok', {'600991': '铜'})
 
 
@@ -192,12 +191,12 @@ def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatc
                               market_values={'600991': 3000, '600992': 1100, '600993': 850, '600994': 600, '600995': 700},
                               cash=15673, total_assets=21923))
 
-        def fetch_and_buy(codes):
+        def fetch_and_buy(codes, industry_cache):
             batches.append(codes)
             if len(batches) == 1:
                 receipt = ledger.submit(writer, assistant, 'fixture', batch, directory)
                 assert (receipt['status'], receipt['version']) == ('posted', 2)
-            return fetch(codes)
+            return fetch(codes, industry_cache)
 
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', fetch_and_buy)
         frozen = capital_snapshot.freeze(conn)
@@ -217,14 +216,14 @@ def test_policy_switch_during_quotes(account, tmp_path, monkeypatch, switches):
         new_policy = registry.register(writer, parameters)
         old_policy = registry._current(writer)
 
-        def fetch_and_switch(codes):
+        def fetch_and_switch(codes, industry_cache):
             nonlocal calls
             calls += 1
             if calls <= switches:
                 policy = new_policy if calls == 1 else old_policy
                 registry.activate(writer, policy['identity'], expected_id=calls,
                                   request_id=f'switch-{calls}', reason='fixture')
-            return original_fetch(codes)
+            return original_fetch(codes, industry_cache)
 
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', fetch_and_switch)
         if switches == 1:
@@ -406,7 +405,7 @@ def test_returns_roll_to_frozen_closes_and_stay_empty_without_one_or_under_revie
                  (AS_OF.isoformat(), AS_OF.isoformat(), json.dumps(dict(failures=[dict(stage='announcements', code='600993')]))))
     conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3) VALUES ('frozen',?,'20261201','{}',?,'[]','[]','[]')""",
                  (AS_OF.isoformat(), '[{"code":"600996.SH","name":"有价"},{"code":"600999.SH","name":"缺价"}]'))
-    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes: (
+    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache: (
         {code: PriceQuote(price, '2026-12-01', '15:00:00', 'fixture') if price else None
          for code, price in (dict.fromkeys(codes) | {'600991': 10, '600993': 8.5, '600994': 6, '600996': 31.5}).items()}, None))
 
@@ -551,7 +550,6 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
         run = db.create_run(conn, '600995', status='done')
         db.save_report(conn, run, '600995', '候选', '2026Q3', True, '值得继续研究', dict(summary='核对回款'))
 
-        monkeypatch.setenv('POLICY_V0_DB', str(db_path))
         monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
         monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
         monkeypatch.setattr(capture.domain, 'cst_now', lambda: AS_OF)
@@ -561,12 +559,12 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
                   '600995': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
         industries_result = MarketDataResult({'600995': '电气设备'}, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes: ({c: quotes[c] for c in codes}, industries_result))
+                            lambda codes, industry_cache: ({c: quotes[c] for c in codes}, industries_result))
 
         # 1. Real monitoring path (policy/capture.py + policy/evaluation.py).
         row = conn.execute('SELECT mode,source_sha256,updated_at,watermark FROM account_source WHERE id=1').fetchone()
         source = account_input.read(conn, tmp_path, row, verify_evidence=False)
-        bundle = capture.collect(params, source=source, include_research=False)
+        bundle = capture.collect(db_path, params, source=source, include_research=False)
         monitor = evaluation.evaluate(bundle, params)
         assert monitor['account']['portfolio_value'] == 200000.0
         assert monitor['holdings'][0]['stop_risk'] == pytest.approx(8000.0)
@@ -624,7 +622,6 @@ def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind
             directory,
         )
 
-        monkeypatch.setenv('POLICY_V0_DB', str(db_path))
         monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
         monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
         monkeypatch.setattr(capture.domain, 'cst_now', lambda: AS_OF)
@@ -633,9 +630,9 @@ def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind
         monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
         quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes: ({c: quotes[c] for c in codes}, None))
+                            lambda codes, industry_cache: ({c: quotes[c] for c in codes}, None))
         monkeypatch.setattr(policy_monitor, 'capture',
-                            lambda database, parameters, **kwargs: capture.collect(parameters, include_research=False, **kwargs))
+                            lambda database, parameters, **kwargs: capture.collect(database, parameters, include_research=False, **kwargs))
 
         # 1. Save a real monitoring receipt under policy X (off_account=0 -> 8% > 6% over_budget).
         receipt_x = policy_monitor.run(conn, assistant, db_path, 'monitor-x', act_x['id'])

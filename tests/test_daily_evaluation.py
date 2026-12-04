@@ -9,9 +9,9 @@ import pytest
 
 from a_share_research.policy import daily_brief
 from a_share_research.policy.daily_brief import implemented_rows
-from a_share_research.policy.v0 import commands_holdings, commands_monitor
+from a_share_research.policy.v0 import commands_holdings
 from support.evaluations import provider
-from support.policy_replay import HUADONG_DIVIDENDS, HUADONG_EVENTS, _seed_holding
+from support.policy_replay import HUADONG_DIVIDENDS, HUADONG_EVENTS, _seed_holding, local_snapshot
 
 
 def evaluate(value):
@@ -83,7 +83,7 @@ def test_empty_success_and_provider_failure_remain_distinct(daily_bundle):
 def test_failure_does_not_hide_other_holdings_findings(daily_bundle, tmp_path):
     bundle = daily_bundle
     second_id = _seed_holding(tmp_path / 'app.db', '600036', shares=500)
-    bundle['local'] = commands_monitor._load_monitor_local_snapshot()
+    bundle['local'] = local_snapshot(tmp_path / 'app.db')
     second = next(row for row in bundle['local']['holdings'] if row['id'] == second_id)
     bundle['dividends'].append(dict(holding_id=second_id, code=second['code'], name=second['name'],
         current_shares=second['shares'], events=[], provider=provider(None)))

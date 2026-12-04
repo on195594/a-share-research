@@ -1,44 +1,10 @@
-"""Framework routing, BSE quote prefix, trading hours, and default DB path tests."""
+"""Framework routing, BSE quote prefix and trading hours tests."""
 
-import os
-import subprocess
-import sys
 from datetime import datetime
-from pathlib import Path
 
 import pytest
 
 from a_share_research.policy.v0 import domain, market_quotes
-
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-
-
-def test_default_db_path_is_the_application_database_without_creating_state(tmp_path):
-    """默认数据库是数据目录下的应用库，解析路径不创建任何目录。"""
-    tmp_home = tmp_path / "home"
-    expected_db = tmp_path / "data" / "app.db"
-    env = os.environ.copy()
-    env.pop("POLICY_V0_DB", None)
-    env["HOME"] = str(tmp_home)
-    env["DATA_DIR"] = str(expected_db.parent)
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from a_share_research.policy.v0.paths import cache_db_path; print(cache_db_path())",
-        ],
-        cwd=PROJECT_ROOT,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-    assert result.returncode == 0
-    assert result.stdout.strip() == str(expected_db)
-    assert not tmp_home.exists() and not expected_db.parent.exists(), "路径解析不应创建状态目录"
-
 
 # ── 框架推断：confident 标志区分真实判断与数据缺失兜底 ─────────────────────────
 

@@ -16,7 +16,7 @@ from a_share_research.policy.v0 import (
     risk_budget,
 )
 from policy_v0.helpers import mock_price_quotes
-from support.policy_replay import _quotes, _run, _seed_holding
+from support.policy_replay import _quotes, _run, _seed_holding, local_snapshot
 
 ROOT = Path(__file__).resolve().parents[3] / "a_share_research/policy/v0/guide"
 
@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[3] / "a_share_research/policy/v0/guide"
 def _inputs(database, *, count=1, shares=100):
     for index in range(count):
         _seed_holding(database, f"600{index:03d}", shares=shares)
-    local = commands_monitor._load_monitor_local_snapshot()
+    local = local_snapshot(database)
     return local, _quotes([item["code"] for item in local["holdings"]])
 
 
@@ -205,7 +205,7 @@ def test_both_public_clis_consume_same_input_and_policy(
             "--max-portfolio-risk-pct",
             str(max_portfolio),
         ]
-    result, payload = _run(capsys, args)
+    result, payload = _run(isolated_cache_database, capsys, args)
     assert result == 0
     assert payload["account"]["risk_budget_status"] == status
     assert payload["account"]["risk_policy"] == risk_budget.policy(
@@ -227,7 +227,7 @@ def test_text_unknown_risk_never_prints_normal(
     with sqlite3.connect(isolated_cache_database) as conn:
         conn.execute(f"UPDATE holdings SET {field}=?", (bad,))
     mock_price_quotes(monkeypatch, _quotes)
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
     assert result == 1
     assert payload["account"]["risk_budget_status"] is None
 
@@ -250,7 +250,7 @@ def test_text_and_json_share_quote_validation(state, price, isolated_cache_datab
         )
     )
     mock_price_quotes(monkeypatch, lambda codes: dict.fromkeys(codes, quote))
-    _, payload = _run(capsys, ["--portfolio-value", "100000"])
+    _, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
     assert payload["account"]["risk_budget_status"] is None
 
 
@@ -262,7 +262,7 @@ def test_text_distinguishes_breach_and_unknown_and_broken_stop(
         conn.execute("UPDATE holdings SET stop_loss_20=NULL WHERE code='600001'")
         conn.execute("UPDATE holdings SET stop_loss_20=110 WHERE code='600002'")
     mock_price_quotes(monkeypatch, _quotes)
-    _, payload = _run(capsys, ["--portfolio-value", "100000"])
+    _, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
     assert payload["holdings"][2]["stop_risk"] == 0
     assert any(item["reason_code"] == "price_stop_2" for item in payload["escalations"])
 
@@ -278,7 +278,7 @@ def test_risk_commands_do_not_write_migrate_or_network(
         subprocess, "run", lambda *a, **k: pytest.fail("external command/notification")
     )
     mock_price_quotes(monkeypatch, _quotes)
-    assert _run(capsys, ["--portfolio-value", "100000"])[0] == 0
+    assert _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])[0] == 0
     with sqlite3.connect(isolated_cache_database) as conn:
         assert list(conn.iterdump()) == before
 

@@ -199,12 +199,14 @@ def test_revoked_key_cannot_read_or_write_cycle_analysis(policy_book):
         assert caught.value.status == 403
 
 
-def configure_projection(book, tmp_path, monkeypatch):
+def configure_projection(book):
     from a_share_research.policy.v0 import account_store
     account_store.initialize(book[0], book[1], 'a', book[2], [book[3]])
-    monkeypatch.setenv('POLICY_V0_DB', str(tmp_path / 'app.db'))
-    monkeypatch.setenv('POLICY_V0_ACCOUNT_SHADOW', 'a')
-    monkeypatch.setenv('POLICY_V0_ANALYSIS_SHADOW', '1')
+
+
+def projected_session(tmp_path):
+    from a_share_research.policy.v0 import db as policy_db
+    return policy_db.read_only_db_session(tmp_path / 'app.db', account_id='a', analysis=True)
 
 
 def reopen_for_projection(book):
@@ -220,17 +222,17 @@ def reopen_for_projection(book):
 def test_combined_projection_refuses_new_cycle_until_explicit_analysis_baseline(policy_book, tmp_path, monkeypatch):
     book = policy_book
     import sqlite3
-    from a_share_research.policy.v0 import db as policy_db, commands_monitor
+    from support.policy_replay import local_snapshot
     seed_legacy_baseline(book[0], book[1], 1)
-    configure_projection(book, tmp_path, monkeypatch)
+    configure_projection(book)
     cycle = reopen_for_projection(book)
     with pytest.raises(sqlite3.OperationalError, match='缺少|基线'):
-        with policy_db.read_only_db_session():
+        with projected_session(tmp_path):
             pytest.fail('invalid projection must not yield a connection')
     base = initialize(book, cycle, version=2)
     before = legacy_rows(book[0])
     result = update(book, request(book, [rewrite(retire_l3_ids=[]), open_alert()]), cycle)
-    with policy_db.read_only_db_session() as projected:
+    with projected_session(tmp_path) as projected:
         hid = base['holding_id']
         assert projected.execute('SELECT shares FROM holdings WHERE id=?', (hid,)).fetchone()[0] == 100
         assert projected.execute('SELECT count(*) FROM holding_l3_conditions WHERE holding_id=?', (hid,)).fetchone()[0] == 2
@@ -238,31 +240,30 @@ def test_combined_projection_refuses_new_cycle_until_explicit_analysis_baseline(
         assert projected.execute('PRAGMA query_only').fetchone()[0] == 1
         with pytest.raises(sqlite3.OperationalError):
             projected.execute('DELETE FROM temp.holding_l3_conditions')
-    monitored = commands_monitor._load_monitor_local_snapshot()['holdings']
+    monitored = local_snapshot(tmp_path / 'app.db', account_id='a', analysis=True)['holdings']
     assert len(monitored) == 1 and monitored[0]['id'] == hid
     assert len(monitored[0]['l3_conditions']) == 2 and len(monitored[0]['alerts']) == 1
     assert len(monitored[0]['theses']) == 1 and monitored[0]['tier']['tier1_status'] == 'pending'
     sale = event('sell', price='12', broker_id='structural-final-sell', occurred_at='2026-11-04T10:00:00+08:00')
     assert submit(book, batch(book, [sale], version=2, shares=0, cash='11400'))['status'] == 'posted'
-    with policy_db.read_only_db_session() as projected:
+    with projected_session(tmp_path) as projected:
         assert projected.execute('SELECT exit_date FROM holdings WHERE id=?', (hid,)).fetchone()[0] == '2026-11-04'
         assert projected.execute('SELECT count(*) FROM holding_l3_conditions WHERE holding_id=?', (hid,)).fetchone()[0] == 2
     assert current(book, cycle) == result
-    assert commands_monitor._load_monitor_local_snapshot()['holdings'] == []
+    assert local_snapshot(tmp_path / 'app.db', account_id='a', analysis=True)['holdings'] == []
     assert legacy_rows(book[0]) == before
 
 
 def test_scoped_seed_projection_stays_independent_of_later_legacy_revision(policy_book, tmp_path, monkeypatch):
     book = policy_book
-    from a_share_research.policy.v0 import db as policy_db
     book[0].execute("INSERT INTO holding_tier_state(holding_id,updated_at) VALUES (1,'2026-11-01')")
     old = seed_legacy_baseline(book[0], book[1], 1)
-    configure_projection(book, tmp_path, monkeypatch)
+    configure_projection(book)
     initialize(book, revision=old['revision_id'])
     scoped = update(book)
     historical_revision(book, 1,
         request(book, [dict(kind='tier', tier='tier3', status='completed')]))
-    with policy_db.read_only_db_session() as projected:
+    with projected_session(tmp_path) as projected:
         row = projected.execute('SELECT tier2_status,tier3_status FROM holding_tier_state WHERE holding_id=1').fetchone()
         assert tuple(row) == ('completed', 'pending')
     assert current(book) == scoped
@@ -271,13 +272,12 @@ def test_scoped_seed_projection_stays_independent_of_later_legacy_revision(polic
 
 def test_combined_seed_without_scoped_baseline_uses_legacy_analysis(policy_book, tmp_path, monkeypatch):
     book = policy_book
-    from a_share_research.policy.v0 import db as policy_db
     book[0].execute("INSERT INTO holding_tier_state(holding_id,updated_at) VALUES (1,'2026-11-01')")
     seed_legacy_baseline(book[0], book[1], 1)
-    configure_projection(book, tmp_path, monkeypatch)
+    configure_projection(book)
     historical_revision(book, 1,
         request(book, [dict(kind='tier', tier='tier3', status='completed')]))
-    with policy_db.read_only_db_session() as projected:
+    with projected_session(tmp_path) as projected:
         assert projected.execute('SELECT tier3_status FROM holding_tier_state WHERE holding_id=1').fetchone()[0] == 'completed'
 
 

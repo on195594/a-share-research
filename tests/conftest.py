@@ -298,18 +298,15 @@ def ledger_monitor(bound_book, monkeypatch):
     manifest=registry.register(conn,scoped_parameters())
     active=registry.activate(conn,manifest['identity'],expected_id=0,
         request_id='ledger-monitor-activate',reason='structural ledger collector')
-    monkeypatch.setenv('POLICY_V0_DB',str(path))
     monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
-    monkeypatch.delenv('POLICY_V0_ACCOUNT_SHADOW',raising=False)
-    monkeypatch.delenv('POLICY_V0_ANALYSIS_SHADOW',raising=False)
     monkeypatch.setattr(capture.domain,'cst_now',lambda:NOW)
-    monkeypatch.setattr(capture.monitor_research,'fetch_cards',lambda *, verify_evidence:{'status':'not_configured','cards':[]})
-    monkeypatch.setattr(capture.commands_holdings,'fetch_monitor_price_quotes',lambda codes:({code:None for code in codes},None))
+    monkeypatch.setattr(capture.monitor_research,'fetch_cards',lambda database,*,verify_evidence:{'status':'not_configured','cards':[]})
+    monkeypatch.setattr(capture.commands_holdings,'fetch_monitor_price_quotes',lambda codes,industry_cache:({code:None for code in codes},None))
     calls=[]
     def collect(database,parameters,*,source,verify_evidence=True):
         assert not conn.in_transaction
         calls.append(source)
-        return capture.collect(parameters,source=source,verify_evidence=verify_evidence)
+        return capture.collect(database,parameters,source=source,verify_evidence=verify_evidence)
     monkeypatch.setattr(monitor,'capture',collect)
     return bound_book,owner,active,calls
 
@@ -431,21 +428,17 @@ def daily_bundle(tmp_path, monkeypatch):
     from dataclasses import asdict
     from datetime import datetime
 
-    from a_share_research.policy.v0 import commands_monitor, domain, market_quotes, risk_budget
+    from a_share_research.policy.v0 import domain, market_quotes, risk_budget
     from support.evaluations import DAILY_NOW as NOW
     from support.evaluations import provider
-    from support.policy_replay import HUADONG_DIVIDENDS, HUADONG_EVENTS, _seed_holding
+    from support.policy_replay import HUADONG_DIVIDENDS, HUADONG_EVENTS, _seed_holding, local_snapshot
 
     path = tmp_path / 'app.db'
-    monkeypatch.setenv('POLICY_V0_DB', str(path))
-    monkeypatch.setenv('A_STOCK_CONFIG_FILE', str(tmp_path / 'missing-runtime.env'))
-    monkeypatch.delenv('POLICY_V0_ACCOUNT_SHADOW', raising=False)
-    monkeypatch.delenv('POLICY_V0_ANALYSIS_SHADOW', raising=False)
     monkeypatch.setattr(domain, 'cst_now', lambda: datetime.fromisoformat(NOW))
     monkeypatch.setattr(domain, 'cst_today', lambda: '2026-10-22')
     monkeypatch.setattr(domain, 'utc_now', lambda: datetime.fromisoformat('2026-10-22T07:30:05+00:00'))
     _seed_holding(path, '000963', shares=800)
-    local = commands_monitor._load_monitor_local_snapshot()
+    local = local_snapshot(path)
     row = local['holdings'][0]
     normalized = [dict(div_proc='实施', record_date=d['record_date'], ex_date=d['ex_date'],
                        pay_date=d['pay_date'], cash_div_tax=d['cash_div'], stk_div=d['split_ratio'])

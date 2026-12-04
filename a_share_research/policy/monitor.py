@@ -1,16 +1,15 @@
 """Acquire and retain a v0 evaluation from an explicitly bound ledger."""
-import os
+import logging
 from pathlib import Path
-import signal
 import sqlite3
-import subprocess
-import sys
-import tempfile
+import threading
 
 from pydantic import ValidationError
 
 from a_share_research import db, gate
 from a_share_research.policy import registry
+
+log = logging.getLogger(__name__)
 
 
 def _validation_detail(exc: ValueError) -> str:
@@ -55,78 +54,51 @@ def _existing(conn, principal, request_id, request):
     return saved
 
 
+CAPTURE_TIMEOUT = 25  # seconds; callers retry a 504 with the same request_id
+
+
 def capture(database: Path, parameters: dict, *, source: dict | None = None, verify_evidence: bool = True) -> dict:
-    return _capture(database, 'a_share_research.policy.capture',
-                    dict(parameters=parameters, source=source, verify_evidence=verify_evidence),
-                    market_token=True)
+    from a_share_research.policy import capture as collector
+    return bounded_capture('policy', collector.collect, database, parameters,
+                           source=source, verify_evidence=verify_evidence)
 
 
-def collector_main(label: str, collect, *fields: str) -> int:
-    """Child side of _capture: one bounded stdin JSON object in, one canonical bundle out; errors never echo inputs."""
-    from contextlib import redirect_stderr, redirect_stdout
-    import io
-    from a_share_research.policy.v0 import risk_policy
+def bounded_capture(label: str, collect, *args, **kwargs) -> dict:
+    """Run one in-process collector under the capture deadline and check its bundle.
+
+    A thread cannot be cancelled: an overrunning collector finishes in the background on its own
+    read-only connection and network timeouts, and its result is discarded. Failures are logged by
+    type only because messages can carry account inputs.
+    """
+    outcome = {}
+    def target():
+        try:
+            outcome['bundle'] = collect(*args, **kwargs)
+        except BaseException as exc:  # handed to the caller below
+            outcome['error'] = exc
+    worker = threading.Thread(target=target, name=f'policy-capture-{label}', daemon=True)
+    worker.start()
+    worker.join(CAPTURE_TIMEOUT)
+    if worker.is_alive():
+        log.warning('%s capture exceeded %ss', label, CAPTURE_TIMEOUT)
+        raise registry.PolicyError('行情与政策输入采集超时；未保存成功回执，可查询原请求后重试',504)
+    error = outcome.get('error')
+    if isinstance(error, (ValueError, TypeError, KeyError, RuntimeError, OSError, sqlite3.Error, RecursionError)):
+        log.warning('%s capture failed (%s); check policy and source readiness', label, type(error).__name__)
+        raise registry.PolicyError('政策输入采集失败；请核对资产快照、参数范围与行情来源，未保存成功回执',503) from None
+    if error is not None:
+        raise error
+    bundle = outcome['bundle']
+    from a_share_research.policy.evaluation import _json
     try:
-        if len(sys.argv) != 1:
-            raise ValueError('collector takes no arguments')
-        raw = sys.stdin.buffer.read(1024 * 1024 + 1)
-        if len(raw) > 1024 * 1024:
-            raise ValueError('input too large')
-        value = risk_policy.loads_json(raw.decode('utf-8'))
-        if not isinstance(value, dict):
-            raise ValueError('invalid capture fields')
-        verify_evidence = value.pop('verify_evidence', True)
-        if type(verify_evidence) is not bool or set(value) != {'parameters', 'source', *fields}:
-            raise ValueError('invalid capture fields')
-        source = value['source']
-        if not isinstance(source, dict) or source.get('mode') != 'ledger':
-            raise ValueError('ledger source is required')
-        # Vendor/legacy diagnostics are not protocol messages and may contain private input.
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            bundle = collect(value['parameters'], *(value[field] for field in fields), source=source,
-                             verify_evidence=verify_evidence)
-        print(gate.canonical(bundle))
-        return 0
-    except (ValueError, TypeError, KeyError, RuntimeError, OSError, sqlite3.Error, RecursionError) as exc:
-        print(f'{label} capture failed ({type(exc).__name__}); check policy and source readiness', file=sys.stderr)
-        return 1
-
-
-def _capture(database: Path, module: str, payload: dict, *, market_token: bool = False) -> dict:
-    """Run the fixed collector with a private empty config and no inherited model credentials."""
-    if market_token and module not in ('a_share_research.policy.capture', 'a_share_research.policy.daily_brief', 'a_share_research.policy.benchmark'):
-        raise ValueError('market credentials are only allowed for the configured market collectors')
-    with tempfile.TemporaryDirectory(prefix='ashare-policy-capture-') as directory:
-        config = Path(directory)/'runtime.env'
-        config.touch(mode=0o600)
-        env = {k:v for k,v in os.environ.items() if k in ('PATH','HOME','LANG','LC_ALL')}
-        env.update(HOME=str(database.resolve().parent),POLICY_V0_DB=str(database.resolve()),A_STOCK_CONFIG_FILE=str(config))
-        if market_token and os.environ.get('TUSHARE_TOKEN'):
-            env['TUSHARE_TOKEN'] = os.environ['TUSHARE_TOKEN']
-        process = subprocess.Popen([sys.executable,'-m',module],
-            cwd=Path(__file__).resolve().parents[2],env=env,stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
-        try:
-            output,_ = process.communicate(gate.canonical(payload).encode(),timeout=25)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid,signal.SIGKILL)
-            except ProcessLookupError:
-                pass  # The child may finish between the deadline and group termination.
-            process.communicate()
-            raise registry.PolicyError('行情与政策输入采集超时；未保存成功回执，可查询原请求后重试',504) from None
-        if process.returncode:
-            raise registry.PolicyError('政策输入采集失败；请核对资产快照、参数范围与行情来源，未保存成功回执',503)
-        if len(output)>8*1024*1024:
-            raise registry.PolicyError('政策输入包过大，未保存评估',503)
-        try:
-            bundle=gate.loads_strict(output)
-            from a_share_research.policy.evaluation import _json
-            _json(bundle)
-            if not isinstance(bundle,dict): raise ValueError('object required')
-        except (ValueError,UnicodeError,RecursionError):
-            raise registry.PolicyError('采集器返回无效输入包，未保存评估',503) from None
-        return bundle
+        if not isinstance(bundle, dict): raise ValueError('object required')
+        _json(bundle)
+        size = len(gate.canonical(bundle).encode())
+    except (ValueError, RecursionError):
+        raise registry.PolicyError('采集器返回无效输入包，未保存评估',503) from None
+    if size > 8*1024*1024:
+        raise registry.PolicyError('政策输入包过大，未保存评估',503)
+    return bundle
 
 
 def run(conn: sqlite3.Connection, principal, database: Path, request_id: str, expected_activation_id: int) -> dict:

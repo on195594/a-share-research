@@ -27,11 +27,6 @@ def read(book):
     return account_store.read(book[0], book[1], 'a')
 
 
-def configure(monkeypatch, tmp_path):
-    monkeypatch.setenv('POLICY_V0_DB', str(tmp_path / 'app.db'))
-    monkeypatch.setenv('POLICY_V0_ACCOUNT_SHADOW', 'a')
-
-
 def test_baseline_preserves_every_column_history_and_immutable_binding(policy_book):
     book = policy_book
     before = rows(book[0])
@@ -188,18 +183,14 @@ def test_source_hash_tampering_is_detected_by_read_and_inspection(policy_book):
 
 
 @pytest.mark.parametrize('combined', [False, True])
-def test_opt_in_temp_projection_is_sealed_and_default_off_stays_legacy(policy_book, tmp_path, monkeypatch, combined):
+def test_opt_in_temp_projection_is_sealed_and_default_off_stays_legacy(policy_book, tmp_path, combined):
     book = policy_book
     before = rows(book[0])
     initialize(book)
     if combined:
         seed_legacy_baseline(book[0], book[1], 1)
-        monkeypatch.setenv('POLICY_V0_ANALYSIS_SHADOW', '1')
-    else:
-        monkeypatch.delenv('POLICY_V0_ANALYSIS_SHADOW', raising=False)
     assert submit(book, batch(book, [event()]))['status'] == 'posted'
-    configure(monkeypatch, tmp_path)
-    with policy_db.read_only_db_session() as projected:
+    with policy_db.read_only_db_session(tmp_path / 'app.db', account_id='a', analysis=combined) as projected:
         assert projected.execute('PRAGMA query_only').fetchone()[0] == 1
         assert rows(projected)['holdings'][0]['shares'] == 200
         assert rows(projected, 'main.') == before
@@ -212,9 +203,7 @@ def test_opt_in_temp_projection_is_sealed_and_default_off_stays_legacy(policy_bo
             tables = {row[0] for row in projected.execute("SELECT name FROM sqlite_temp_master WHERE type='table'")}
             assert set(analysis.TABLES).issubset(tables)
     assert rows(book[0]) == before
-    monkeypatch.delenv('POLICY_V0_ACCOUNT_SHADOW')
-    monkeypatch.delenv('POLICY_V0_ANALYSIS_SHADOW', raising=False)
-    with policy_db.read_only_db_session() as normal:
+    with policy_db.read_only_db_session(tmp_path / 'app.db') as normal:
         assert rows(normal) == before
         assert normal.execute('SELECT count(*) FROM sqlite_temp_master').fetchone()[0] == 0
 

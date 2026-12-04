@@ -4,8 +4,9 @@ import sqlite3
 import pytest
 
 from a_share_research.account import analysis
-from a_share_research.policy.v0 import commands_monitor, db as policy_db
+from a_share_research.policy.v0 import db as policy_db
 from support.account_analysis import historical_revision, request, seed_legacy_baseline
+from support.policy_replay import local_snapshot
 
 
 def initialize(branch):
@@ -14,9 +15,8 @@ def initialize(branch):
         seed_legacy_baseline(conn, principal, identity)
 
 
-def configure(monkeypatch, tmp_path):
-    monkeypatch.setenv('POLICY_V0_DB', str(tmp_path / 'app.db'))
-    monkeypatch.setenv('POLICY_V0_ANALYSIS_SHADOW', '1')
+def projected_session(tmp_path):
+    return policy_db.read_only_db_session(tmp_path / 'app.db', analysis=True)
 
 
 def rows(conn, prefix=''):
@@ -27,10 +27,8 @@ def rows(conn, prefix=''):
 def test_baseline_projection_preserves_columns_rows_indexes_and_monitor_input(branch, tmp_path, monkeypatch):
     conn, *_ = branch
     initialize(branch)
-    monkeypatch.setenv('POLICY_V0_DB', str(tmp_path / 'app.db'))
-    normal = commands_monitor._load_monitor_local_snapshot()
-    configure(monkeypatch, tmp_path)
-    with policy_db.read_only_db_session() as projected:
+    normal = local_snapshot(tmp_path / 'app.db')
+    with projected_session(tmp_path) as projected:
         assert rows(projected) == rows(conn)
         for table in analysis.TABLES:
             assert [tuple(r) for r in projected.execute(f'PRAGMA table_xinfo({table})')] == [
@@ -38,7 +36,7 @@ def test_baseline_projection_preserves_columns_rows_indexes_and_monitor_input(br
         indexes = list(projected.execute('PRAGMA index_list(holding_thesis_versions)'))
         assert any(r[1] == 'idx_thesis_one_active_per_holding' and r[2] and r[4] for r in indexes)
         assert projected.in_transaction
-    assert commands_monitor._load_monitor_local_snapshot() == normal
+    assert local_snapshot(tmp_path / 'app.db', analysis=True) == normal
 
 
 def test_latest_shadow_visible_with_legacy_unchanged_and_all_connections_readonly(branch, tmp_path, monkeypatch):
@@ -46,8 +44,7 @@ def test_latest_shadow_visible_with_legacy_unchanged_and_all_connections_readonl
     initialize(branch)
     before = rows(conn)
     historical_revision(branch, 1, request(branch))
-    configure(monkeypatch, tmp_path)
-    with policy_db.read_only_db_session() as projected:
+    with projected_session(tmp_path) as projected:
         assert projected.execute('SELECT status FROM holding_l3_conditions WHERE id=1').fetchone()[0] == 'watch'
         assert projected.execute('SELECT status FROM main.holding_l3_conditions WHERE id=1').fetchone()[0] == 'pending'
         for statement in ('DELETE FROM holdings', 'DELETE FROM main.holding_l3_conditions',
@@ -55,8 +52,7 @@ def test_latest_shadow_visible_with_legacy_unchanged_and_all_connections_readonl
             with pytest.raises(sqlite3.OperationalError):
                 projected.execute(statement)
     assert rows(conn) == before
-    monkeypatch.delenv('POLICY_V0_ANALYSIS_SHADOW')
-    with policy_db.read_only_db_session() as normal:
+    with policy_db.read_only_db_session(tmp_path / 'app.db') as normal:
         assert normal.execute('SELECT status FROM holding_l3_conditions WHERE id=1').fetchone()[0] == 'pending'
         assert normal.execute('SELECT count(*) FROM sqlite_temp_master').fetchone()[0] == 0
 
@@ -77,9 +73,8 @@ def test_invalid_shadow_refuses_to_return_connection(branch, tmp_path, monkeypat
         else:
             conn.execute('DROP TRIGGER account_analysis_no_update')
             conn.execute("UPDATE account_analysis_history SET snapshot_hash='bad' WHERE holding_id=1")
-    configure(monkeypatch, tmp_path)
     with pytest.raises(sqlite3.OperationalError, match=match):
-        with policy_db.read_only_db_session():
+        with projected_session(tmp_path):
             pytest.fail('invalid projection must not yield a connection')
 
 
@@ -88,6 +83,5 @@ def test_closed_holdings_keep_legacy_even_if_shadow_history_exists(branch, tmp_p
     initialize(branch)
     historical_revision(branch, 1, request(branch))
     conn.execute("UPDATE holdings SET exit_date='2026-11-11' WHERE id=1")
-    configure(monkeypatch, tmp_path)
-    with policy_db.read_only_db_session() as projected:
+    with projected_session(tmp_path) as projected:
         assert rows(projected) == rows(conn)

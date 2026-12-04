@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,17 +16,16 @@ from a_share_research.policy.v0 import (
     market_quotes,
 )
 from policy_v0.helpers import mock_price_quotes
-from support.policy_replay import _quotes, _run, _seed_holding
+from support.policy_replay import _quotes, _run, _seed_holding, local_snapshot
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "monitor"
+# The fake industry providers below never touch this path.
+INDUSTRY_CACHE = Path("unused-industry-cache.json")
 
 
-def test_local_snapshot_keeps_one_wal_version(
-    isolated_cache_database, monkeypatch
-) -> None:
+def test_local_snapshot_keeps_one_wal_version(isolated_cache_database) -> None:
     holding_id = _seed_holding(isolated_cache_database)
     with sqlite3.connect(isolated_cache_database, timeout=0) as writer:
-        original_session = db.read_only_db_session
 
         def update_after_first_read(sql):
             if "SELECT COUNT(*) FROM holdings" in sql:
@@ -43,45 +41,28 @@ def test_local_snapshot_keeps_one_wal_version(
                 )
                 writer.commit()
 
-        @contextmanager
-        def interrupted_read():
-            with original_session() as reader:
-                reader.set_trace_callback(update_after_first_read)
-                yield reader
-
-        monkeypatch.setattr(db, "read_only_db_session", interrupted_read)
-        local = commands_monitor._load_monitor_local_snapshot()
+        with db.read_only_db_session(isolated_cache_database) as reader:
+            reader.set_trace_callback(update_after_first_read)
+            local = commands_monitor._load_monitor_local_snapshot(reader)
         assert local["holdings"][0]["shares"] == 100
         assert local["holdings"][0]["alerts"] == []
         assert writer.execute("SELECT shares FROM holdings").fetchone() == (200,)
         assert writer.execute("SELECT COUNT(*) FROM holding_alerts").fetchone() == (1,)
 
 
-
-def test_local_snapshot_releases_transaction_and_connection(
-    isolated_cache_database, monkeypatch
-) -> None:
+def test_read_only_session_releases_connection_after_failed_read(isolated_cache_database) -> None:
     _seed_holding(isolated_cache_database)
-    original_session = db.read_only_db_session
-
-    @contextmanager
-    def failing_read():
-        with original_session() as reader:
+    with pytest.raises(sqlite3.DatabaseError):
+        with db.read_only_db_session(isolated_cache_database) as reader:
             reader.set_authorizer(
                 lambda action, table, *_: sqlite3.SQLITE_DENY
                 if action == sqlite3.SQLITE_READ and table == "holding_alerts"
                 else sqlite3.SQLITE_OK
             )
-            try:
-                yield reader
-            finally:
-                assert not reader.in_transaction
-
-    with monkeypatch.context() as patch:
-        patch.setattr(db, "read_only_db_session", failing_read)
-        with pytest.raises(sqlite3.DatabaseError):
-            commands_monitor._load_monitor_local_snapshot()
-    assert commands_monitor._load_monitor_local_snapshot()["holdings"]
+            commands_monitor._load_monitor_local_snapshot(reader)
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        reader.execute("SELECT 1")
+    assert local_snapshot(isolated_cache_database)["holdings"]
 
 
 def test_clean_five_holding_fast_gate_does_not_write(
@@ -109,7 +90,7 @@ def test_clean_five_holding_fast_gate_does_not_write(
     mock_price_quotes(monkeypatch, _quotes)
 
     # Synthetic clean scenario: 62,000 risk on 1M stays inside both budgets.
-    result, payload = _run(capsys, ["--portfolio-value", "1000000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "1000000"])
 
     assert result == 0
     assert payload["data_status"] == "complete"
@@ -142,7 +123,7 @@ def test_missing_industry_comparison_blocks_clean_fast_gate(
         },
     )
 
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
 
     assert result == 1
     assert payload["data_status"] == "partial"
@@ -246,7 +227,7 @@ def test_escalation_paths_are_stable_and_fail_closed(
 
     mock_price_quotes(monkeypatch, fetch)
     argv = [] if case == "denominator" else ["--portfolio-value", "100000"]
-    result, payload = _run(capsys, argv)
+    result, payload = _run(isolated_cache_database, capsys, argv)
 
     assert reason in {item["reason_code"] for item in payload["escalations"]}
     assert payload["data_status"] == expected_data
@@ -276,7 +257,7 @@ def test_partial_quotes_preserve_priced_position_lower_bound(
         return quotes
 
     mock_price_quotes(monkeypatch, fetch)
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
 
     assert result == 1
     assert payload["data_status"] == "partial"
@@ -302,7 +283,7 @@ def test_unresolved_l3_never_clears(
             conn.execute("UPDATE holding_l3_conditions SET temporary_exit_rule=NULL")
     mock_price_quotes(monkeypatch, _quotes)
 
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
 
     assert result == 1
     assert payload["data_status"] == "partial"
@@ -321,7 +302,7 @@ def test_verified_watch_l3_is_complete_but_never_clears(
     _seed_holding(isolated_cache_database, l3_status="watch")
     mock_price_quotes(monkeypatch, _quotes)
 
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
 
     assert result == 0
     assert payload["data_status"] == "complete"
@@ -352,7 +333,7 @@ def test_legacy_l3_and_stale_quote_are_not_clean(
         },
     )
 
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
 
     assert result == 1
     assert payload["data_status"] == "stale"
@@ -368,7 +349,7 @@ def test_closed_history_is_excluded_and_reopened_lifecycle_is_current(
     _seed_holding(isolated_cache_database, holding_id=2)
     mock_price_quotes(monkeypatch, _quotes)
 
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
 
     assert result == 0
     assert [item["id"] for item in payload["holdings"]] == [2]
@@ -422,7 +403,7 @@ def test_frozen_five_holding_replay_freezes_new_risk_without_trade_candidate(
     mock_price_quotes(monkeypatch, fetch)
 
     result, payload = _run(
-        capsys, ["--portfolio-value", str(fixture["portfolio_value"])]
+        isolated_cache_database, capsys, ["--portfolio-value", str(fixture["portfolio_value"])]
     )
 
     expected = {item["code"]: item["shares"] for item in fixture["holdings"]}
@@ -475,7 +456,7 @@ def test_production_adapter_derives_industry_change_in_the_same_batch(
     monkeypatch.setattr(
         commands_holdings.market_quotes, "fetch_sina_batch_quotes", raw_batch
     )
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
 
     assert result == 0
     assert calls == [["600000", "600036"]]
@@ -501,7 +482,7 @@ def test_invalid_previous_close_fails_closed(
     )
     mock_price_quotes(monkeypatch, lambda _codes: {"600036": quote})
 
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
 
     assert result == 1
     assert payload["data_status"] == "partial"
@@ -520,7 +501,7 @@ def test_missing_stop_loss_makes_account_risk_budget_unknown(
         conn.commit()
     mock_price_quotes(monkeypatch, lambda _codes: _quotes(["600036"]))
 
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
 
     assert result == 1
     assert payload["account"]["total_stop_risk"] is None
@@ -583,7 +564,7 @@ def test_monitor_industry_unavailable_stays_within_bounded_requests(
         commands_holdings.market_quotes, "fetch_sina_batch_quotes", fetch
     )
     codes = ["600036", "600000"] if case == "holdings_cap" else ["600036"]
-    quotes, industry_result = commands_holdings.fetch_monitor_price_quotes(codes)
+    quotes, industry_result = commands_holdings.fetch_monitor_price_quotes(codes, INDUSTRY_CACHE)
 
     if case == "holdings_cap":
         assert calls == []
@@ -615,7 +596,7 @@ def test_failed_cached_industry_states_never_network_or_write(tmp_path, monkeypa
     monkeypatch.setattr(commands_holdings, "TushareFundamentalsProvider", FakeProvider)
     monkeypatch.setattr(commands_holdings.market_quotes, "fetch_sina_batch_quotes", dict.fromkeys)
 
-    _, result = commands_holdings.fetch_monitor_price_quotes(["600036"])
+    _, result = commands_holdings.fetch_monitor_price_quotes(["600036"], INDUSTRY_CACHE)
 
     assert result.status == "failed"
     assert result.error_code == "CACHE_MISSING"
@@ -644,7 +625,7 @@ def test_monitor_snapshot_preserves_industry_cache_status(
     )
 
     payload = commands_monitor.build_monitor_snapshot(
-        commands_monitor._load_monitor_local_snapshot(),
+        local_snapshot(isolated_cache_database),
         _quotes(["600036"]),
         100000,
         industry_result=result,
@@ -673,7 +654,7 @@ def test_partial_account_stop_risk_is_never_reported_as_within_budget(
 ) -> None:
     _seed_holding(isolated_cache_database, "600036")
     _seed_holding(isolated_cache_database, "600000")
-    local = commands_monitor._load_monitor_local_snapshot()
+    local = local_snapshot(isolated_cache_database)
     quotes = _quotes(["600000", "600036"])
     if field == "price":
         quotes["600000"] = (
@@ -729,7 +710,7 @@ def test_tier_review_price_entrances(
     mock_price_quotes(monkeypatch, lambda codes: _quotes(codes, price=price))
 
     # Isolate Tier routing from the separately tested budget upgrade.
-    result, payload = _run(capsys, ["--portfolio-value", "300000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "300000"])
 
     assert result == 0
     assert payload["action_status"] == ("review_candidate" if reached else "no_action")
@@ -764,7 +745,7 @@ def test_tier_missing_configuration_or_evidence_fails_closed(
         conn.executescript(change)
     mock_price_quotes(monkeypatch, _quotes)
 
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
 
     assert result == 1
     assert payload["data_status"] == "partial"
@@ -796,7 +777,7 @@ def test_later_tier_pending_does_not_block_clean_gate_or_repeat_tier1(
         )
         before = conn.execute("SELECT * FROM holding_tier_state").fetchall()
     mock_price_quotes(monkeypatch, lambda codes: _quotes(codes, price=125))
-    result, payload = _run(capsys, ["--portfolio-value", "300000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "300000"])
     assert result == 0
     assert payload["data_status"] == "complete"
     assert payload["review_status"] == "cleared"
@@ -834,7 +815,7 @@ def test_stop_tiers_use_their_own_validated_fields(
             "UPDATE holdings SET stop_loss_15=?, stop_loss_20=?", (first, second)
         )
     mock_price_quotes(monkeypatch, lambda codes: _quotes(codes, price=price))
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
     assert result == 1
     assert payload["data_status"] == "partial"
     assert payload["holdings"][0]["quote"]["price"] == price
@@ -877,14 +858,14 @@ def test_invalid_holding_timestamp_blocks_monitor_with_sufficient_industry_cover
     monkeypatch.setattr(
         commands_holdings.market_quotes, "fetch_sina_batch_quotes", fetch
     )
-    quotes, industry_result = commands_holdings.fetch_monitor_price_quotes(["600036"])
+    quotes, industry_result = commands_holdings.fetch_monitor_price_quotes(["600036"], INDUSTRY_CACHE)
     quote = quotes["600036"]
 
     assert industry_result is not None
     assert quote.industry_change_pct == 0
     calls.clear()
 
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
 
     assert calls == [sorted(codes)]
     assert result == 1
@@ -907,7 +888,7 @@ def test_snapshot_l3_due_includes_evidence_cadence(
     with sqlite3.connect(isolated_cache_database) as conn:
         conn.execute("UPDATE holding_l3_conditions SET evidence_cadence=?", (cadence,))
     mock_price_quotes(monkeypatch, _quotes)
-    result, payload = _run(capsys, ["--portfolio-value", "100000"])
+    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "100000"])
     assert result == 0
     assert payload["holdings"][0]["l3"]["conditions"][0]["evidence_cadence"] == cadence
     due = [

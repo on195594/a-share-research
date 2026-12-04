@@ -1,7 +1,6 @@
 """Holdings-check transport over structural accounts; no live financial evidence."""
 from copy import deepcopy
 from datetime import datetime
-import json
 
 from fastapi.testclient import TestClient
 import pytest
@@ -19,13 +18,13 @@ def configured(policy_setup, monkeypatch):
     setup = policy_setup
     path, conn, _, _, _, bundle, _ = setup
     calls = []
-    def capture(database, module, payload, *, market_token=False):
-        assert database == path and module == 'a_share_research.policy.holdings_check'
-        assert market_token is False and not conn.in_transaction
-        calls.append(deepcopy(payload))
+    def capture(label, collect, database, parameters, *, source, verify_evidence):
+        assert collect is holdings_check.collect and database == path
+        assert source['mode'] == 'ledger' and verify_evidence is False and not conn.in_transaction
+        calls.append(deepcopy(parameters))
         return dict(risk_policy=deepcopy(bundle['risk_policy']), now=bundle['now'], holdings=[],
                     defers=[], quotes={}, market_snapshot=None)
-    monkeypatch.setattr(monitor, '_capture', capture)
+    monkeypatch.setattr(monitor, 'bounded_capture', capture)
     return setup, calls
 
 
@@ -82,29 +81,6 @@ def test_tampered_holdings_check_action_is_rejected(configured):
     assert registry.inspect(conn)
 
 
-def test_fixed_collector_drops_credentials_and_uses_only_own_module(policy_setup, monkeypatch):
-    setup = policy_setup
-    path, conn, principals, _, active, bundle, _ = setup
-    for key in ('TUSHARE_TOKEN', 'SESSION_SECRET', 'MODEL_API_KEY'):
-        monkeypatch.setenv(key, 'must-not-inherit')
-    seen = []
-    class Process:
-        returncode = 0
-        def communicate(self, payload, **kwargs):
-            value = json.loads(payload)
-            assert value['source']['mode'] == 'ledger' and value['verify_evidence'] is False
-            return gate.canonical(dict(risk_policy=value['parameters'], now=bundle['now'], holdings=[],
-                                       defers=[], quotes={}, market_snapshot=None)).encode(), b''
-    def popen(argv, **kwargs):
-        assert argv[-1] == 'a_share_research.policy.holdings_check'
-        assert not {'TUSHARE_TOKEN', 'SESSION_SECRET', 'MODEL_API_KEY'} & set(kwargs['env'])
-        seen.append(argv)
-        return Process()
-    monkeypatch.setattr(monitor.subprocess, 'Popen', popen)
-    assert holdings_check.run(conn, principals['assistant'], path, 'fixed-child', active['id'])['result']['status'] == 'no_holdings'
-    assert len(seen) == 1
-
-
 def test_ledger_capture_scopes_open_holdings_and_defers_without_writes(tmp_path, monkeypatch):
     from a_share_research.policy import capture, daily_brief
     from a_share_research.policy.v0 import domain, market_quotes
@@ -114,7 +90,6 @@ def test_ledger_capture_scopes_open_holdings_and_defers_without_writes(tmp_path,
                 analysis.AlertOpen(kind='alert_open', level='yellow', category='unverified',
                     reason_code='price_stop2_liquidity_defer', reason='structural pending check',
                     evidence='{}', review_due='2026-11-03')]), directory)
-        monkeypatch.setenv('POLICY_V0_DB', str(path))
         now = datetime.fromisoformat('2026-11-02T15:35:00+08:00')
         monkeypatch.setattr(domain, 'cst_now', lambda: now)
         monkeypatch.setattr(domain, 'cst_today', lambda: now.date().isoformat())
@@ -124,11 +99,11 @@ def test_ledger_capture_scopes_open_holdings_and_defers_without_writes(tmp_path,
             return {code: None for code in codes}
         monkeypatch.setattr(market_quotes, 'fetch_current_price_quotes', quotes)
         monkeypatch.setattr(market_quotes, 'fetch_market_limit_down_snapshot', lambda: market_calls.append(True))
-        monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda **kw: pytest.fail('no research capture'))
+        monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda *a, **kw: pytest.fail('no research capture'))
         monkeypatch.setattr(daily_brief, '_dividend_response', lambda *a: pytest.fail('no dividends capture'))
         source = monitor._source(conn, tmp_path)
         before = list(conn.iterdump())
-        value = holdings_check.collect(scoped_parameters(), source=source)
+        value = holdings_check.collect(path, scoped_parameters(), source=source)
         assert len(value['holdings']) == 1 and len(value['holdings'][0]) == 6
         assert value['holdings'][0][1] == '600001'
         assert len(value['defers']) == 1 and len(value['defers'][0]) == 3
@@ -157,7 +132,6 @@ def test_empty_collector_skips_all_providers(policy_setup, monkeypatch):
     from a_share_research.policy import capture, daily_brief
     from a_share_research.policy.v0 import market_quotes
     path, conn, _, manifest, _, _, _ = setup
-    monkeypatch.setenv('POLICY_V0_DB', str(path))
     def forbidden(*args, **kwargs): pytest.fail('empty holdings must not acquire provider data')
     monkeypatch.setattr(market_quotes, 'fetch_current_price_quotes', forbidden)
     monkeypatch.setattr(market_quotes, 'fetch_market_limit_down_snapshot', forbidden)
@@ -165,6 +139,6 @@ def test_empty_collector_skips_all_providers(policy_setup, monkeypatch):
     monkeypatch.setattr(daily_brief, '_dividend_response', forbidden)
     before = list(conn.iterdump())
     source = monitor._source(conn, path.parent)
-    value = holdings_check.collect(manifest['parameters'], source=source)
+    value = holdings_check.collect(path, manifest['parameters'], source=source)
     assert value['holdings'] == [] and value['quotes'] == {} and 'fundamentals' not in value
     assert value['market_snapshot'] is None and list(conn.iterdump()) == before

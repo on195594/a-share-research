@@ -56,7 +56,7 @@ def http(monkeypatch, cards):
     calls = []
     state = {"status": 200, "body": cards}
 
-    def read(*, verify_evidence):
+    def read(database, *, verify_evidence):
         calls.append("cards")
         if "exception" in state:
             raise state["exception"]
@@ -88,7 +88,7 @@ def run_snapshot(isolated_cache_database, monkeypatch, capsys, cards, http):
     mock_price_quotes(monkeypatch, lambda codes: _quotes(codes, price=close))
 
     def run(*args):
-        return _run(capsys, ["--portfolio-value", "100000", *args])
+        return _run(isolated_cache_database, capsys, ["--portfolio-value", "100000", *args])
 
     return run
 

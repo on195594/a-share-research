@@ -14,7 +14,6 @@ def test_ledger_holding_card_and_subscription_fallback_on_missing_evidence(book,
     conn, assistant, evidence, sha = book
     directory = evidence.rename(tmp_path / "account-evidence")
     database = tmp_path / "app.db"
-    monkeypatch.setenv("POLICY_V0_DB", str(database))
 
     position_store.initialize(conn, assistant, "a", [], directory, [sha])
     opening = account_store.initialize(conn, assistant, "a", directory, [sha])
@@ -32,7 +31,7 @@ def test_ledger_holding_card_and_subscription_fallback_on_missing_evidence(book,
         view = service.company_cards(conn, holdings=True)
         assert conn.in_transaction and view["holdings_available"]
         assert {card["code"] for card in view["cards"]} == {code, "000651", "603606"}
-    monitored = monitor_research.fetch_cards()
+    monitored = monitor_research.fetch_cards(database)
     assert monitored["status"] == "ok"
     assert {card["code"]: card["origin"] for card in monitored["cards"]} == {
         code: "external", "000651": "card", "603606": "card",
@@ -44,13 +43,13 @@ def test_ledger_holding_card_and_subscription_fallback_on_missing_evidence(book,
     assert public == {"version": service.VERSION, "cards": [], "missing": []}
 
     conn.execute("INSERT INTO subscriptions(code,added_at) VALUES ('000858',?)", (app_db.now(),))
-    assert monitor_research.fetch_cards()["missing"] == [{"code": "000858", "origin": "external"}]
+    assert monitor_research.fetch_cards(database)["missing"] == [{"code": "000858", "origin": "external"}]
     original = directory / sha
     data = original.read_bytes()
     original.write_bytes(bytes([data[0] ^ 1]) + data[1:])  # Same-size content mismatch.
-    degraded = monitor_research.fetch_cards()
+    degraded = monitor_research.fetch_cards(database)
     assert degraded["status"] == "ok" and "未能核实持仓范围" in degraded["reason"]
     assert degraded["cards"] == []
     assert degraded["missing"] == [{"code": "000858", "origin": "external"}]
     original.unlink()
-    assert monitor_research.fetch_cards(verify_evidence=False) == degraded
+    assert monitor_research.fetch_cards(database, verify_evidence=False) == degraded

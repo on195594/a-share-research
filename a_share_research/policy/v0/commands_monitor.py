@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime, timedelta
+import sqlite3
 from typing import Any
 
 from a_share_research.core.market_data import CACHE_STALE, MarketDataResult
@@ -11,7 +12,6 @@ from a_share_research.core.market_data import CACHE_STALE, MarketDataResult
 from a_share_research.policy.v0 import __version__ as _V0_VERSION
 from a_share_research.policy.v0 import (
     commands_holdings,
-    db,
     domain,
     monitor_contract,
     monitor_research,
@@ -47,49 +47,46 @@ def _due(value: Any, today: date) -> bool | None:
         return None
 
 
-def _load_monitor_local_snapshot() -> dict[str, Any]:
-    """Read local inputs in one transaction; release it before fetching quotes."""
-    with db.read_only_db_session() as conn, conn:
-        if not conn.in_transaction:
-            conn.execute("BEGIN DEFERRED")
-        holding_rows = conn.execute(
-            """SELECT h.id, h.code, h.name, h.cost_price, h.shares, h.buy_date,
-                      h.stop_loss_15, h.stop_loss_20, h.framework,
-                      h.framework_confident, h.reference_cost,
-                      t.tier1_status, t.tier2_status, t.tier3_status,
-                      t.exit_path, t.exit_target_pct, t.exemption_framework,
-                      t.updated_at
-               FROM holdings h
-               LEFT JOIN holding_tier_state t ON t.holding_id=h.id
-               WHERE h.exit_date IS NULL ORDER BY h.code, h.id"""
-        ).fetchall()
-        closed_count = conn.execute(
-            "SELECT COUNT(*) FROM holdings WHERE exit_date IS NOT NULL"
-        ).fetchone()[0]
-        alert_rows = conn.execute(
-            """SELECT a.holding_id, a.level, a.category, a.reason_code, a.status,
-                      a.reason, a.review_due, a.evidence, a.opened_at, a.updated_at
-               FROM holding_alerts a JOIN holdings h ON h.id=a.holding_id
-               WHERE h.exit_date IS NULL AND a.status!='resolved'
-               ORDER BY a.holding_id, a.opened_at, a.id"""
-        ).fetchall()
-        thesis_rows = conn.execute(
-            """SELECT t.holding_id, t.id, t.version, t.l1, t.l2, t.created_at
-               FROM holding_thesis_versions t
-               JOIN holdings h ON h.id=t.holding_id
-               WHERE h.exit_date IS NULL AND t.status='active'
-               ORDER BY t.holding_id, t.id"""
-        ).fetchall()
-        l3_rows = conn.execute(
-            """SELECT l.holding_id, l.id, l.thesis_version_id, l.status,
-                      l.condition_text, l.as_of, l.next_review_date, l.evidence,
-                      l.temporary_exit_rule, l.condition_scope, l.action_level,
-                      l.materiality_basis, l.updated_at, l.evidence_cadence
-               FROM holding_l3_conditions l
-               JOIN holdings h ON h.id=l.holding_id
-               WHERE h.exit_date IS NULL AND l.is_active=1
-               ORDER BY l.holding_id, l.id"""
-        ).fetchall()
+def _load_monitor_local_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Read local inputs from the caller's read-only snapshot; the caller closes it before fetching quotes."""
+    holding_rows = conn.execute(
+        """SELECT h.id, h.code, h.name, h.cost_price, h.shares, h.buy_date,
+                  h.stop_loss_15, h.stop_loss_20, h.framework,
+                  h.framework_confident, h.reference_cost,
+                  t.tier1_status, t.tier2_status, t.tier3_status,
+                  t.exit_path, t.exit_target_pct, t.exemption_framework,
+                  t.updated_at
+           FROM holdings h
+           LEFT JOIN holding_tier_state t ON t.holding_id=h.id
+           WHERE h.exit_date IS NULL ORDER BY h.code, h.id"""
+    ).fetchall()
+    closed_count = conn.execute(
+        "SELECT COUNT(*) FROM holdings WHERE exit_date IS NOT NULL"
+    ).fetchone()[0]
+    alert_rows = conn.execute(
+        """SELECT a.holding_id, a.level, a.category, a.reason_code, a.status,
+                  a.reason, a.review_due, a.evidence, a.opened_at, a.updated_at
+           FROM holding_alerts a JOIN holdings h ON h.id=a.holding_id
+           WHERE h.exit_date IS NULL AND a.status!='resolved'
+           ORDER BY a.holding_id, a.opened_at, a.id"""
+    ).fetchall()
+    thesis_rows = conn.execute(
+        """SELECT t.holding_id, t.id, t.version, t.l1, t.l2, t.created_at
+           FROM holding_thesis_versions t
+           JOIN holdings h ON h.id=t.holding_id
+           WHERE h.exit_date IS NULL AND t.status='active'
+           ORDER BY t.holding_id, t.id"""
+    ).fetchall()
+    l3_rows = conn.execute(
+        """SELECT l.holding_id, l.id, l.thesis_version_id, l.status,
+                  l.condition_text, l.as_of, l.next_review_date, l.evidence,
+                  l.temporary_exit_rule, l.condition_scope, l.action_level,
+                  l.materiality_basis, l.updated_at, l.evidence_cadence
+           FROM holding_l3_conditions l
+           JOIN holdings h ON h.id=l.holding_id
+           WHERE h.exit_date IS NULL AND l.is_active=1
+           ORDER BY l.holding_id, l.id"""
+    ).fetchall()
 
     alerts: dict[int, list[dict[str, Any]]] = {}
     for row in alert_rows:

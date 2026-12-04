@@ -1,19 +1,26 @@
-"""Capture v0 monitoring inputs under an already selected policy in an isolated process.
+"""Capture v0 monitoring inputs under an already selected policy.
 
 The caller owns authentication, policy activation and source consistency checks.
-This module never selects another policy, writes account state or accepts paths.
+This module never selects another policy or writes account state.
 """
-from contextlib import closing, contextmanager
-from datetime import datetime
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
 import json
 import os
+from pathlib import Path
 import sqlite3
 
-from a_share_research import gate
+from a_share_research import gate, market
 from a_share_research.account.nav import latest_close_day
-from a_share_research.core.providers import TushareMarketDataProvider
-from a_share_research.policy import account_input, evaluation, monitor
-from a_share_research.policy.v0 import commands_holdings, commands_monitor, domain, monitor_research, paths, risk_budget, risk_policy
+from a_share_research.core.market_data import EMPTY_RESPONSE
+from a_share_research.policy import account_input, evaluation
+from a_share_research.policy.v0 import (commands_holdings, commands_monitor, db, domain, monitor_research, paths,
+                                        risk_budget, risk_policy)
+
+# One bounded request covers ordinary suspensions; only an empty window falls back to the full history.
+_RECENT_CLOSE_DAYS = 400
+_FIRST_SESSION = date(1990, 12, 1)
 
 
 class CaptureError(ValueError):
@@ -29,12 +36,17 @@ def _current_policy(parameters: dict, current: datetime) -> None:
 
 
 def last_close(code: str, current: datetime) -> commands_holdings.PriceQuote | None:
-    """Use unadjusted daily bars through the latest completed session, including long suspensions."""
-    bars = TushareMarketDataProvider().fetch_daily_bars(code, '1990-12-01', latest_close_day(current).isoformat())
-    if bars.value is None:
-        return None
-    return commands_holdings.PriceQuote(float(bars.value.iloc[-1]['close']), bars.source_as_of, '15:00:00',
-                                        source=bars.source, suspended=True)
+    """Use cached unadjusted daily bars through the latest completed session, including long suspensions."""
+    provider = market.market_data_provider()
+    end = latest_close_day(current)
+    for start in (end - timedelta(days=_RECENT_CLOSE_DAYS), _FIRST_SESSION):
+        bars = provider.fetch_daily_bars(code, start.isoformat(), end.isoformat())
+        if bars.value is not None and not bars.value.empty:
+            return commands_holdings.PriceQuote(float(bars.value.iloc[-1]['close']), bars.source_as_of, '15:00:00',
+                                                source=bars.source, suspended=True)
+        if bars.error_code != EMPTY_RESPONSE:
+            return None
+    return None
 
 
 def holding_quote(code: str, quote: commands_holdings.PriceQuote | None,
@@ -64,72 +76,62 @@ def _ledger_denominator(parameters: dict, current: datetime, source: dict, cash:
                                       portfolio_value_as_of=as_of.isoformat(), off_account_strategy_cash=off_account)
 
 
-def _verify_ledger(source: dict, *, verify_evidence: bool = True) -> float:
-    account_input.validate_source(source)
-    database=paths.cache_db_path().resolve()
-    with closing(sqlite3.connect(database.as_uri()+'?mode=ro',uri=True)) as connection:
-        connection.execute('BEGIN')
-        row=connection.execute('SELECT mode,source_sha256,updated_at,watermark FROM account_source WHERE id=1').fetchone()
-        if row is None or account_input.read(connection, database.parent, row, verify_evidence=verify_evidence) != source:
-            raise CaptureError('ledger source changed during collection')
-        cash, = connection.execute("SELECT json_extract(projection,'$.cash') FROM account_books WHERE account_id=?",
-                                   (source['watermark']['account_id'],)).fetchone()
-        return float(cash)
+def _verify_ledger(conn: sqlite3.Connection, database: Path, source: dict, *, verify_evidence: bool) -> float:
+    """Check the source inside the connection's open read transaction and return the ledger cash."""
+    row = conn.execute('SELECT mode,source_sha256,updated_at,watermark FROM main.account_source WHERE id=1').fetchone()
+    if row is None or account_input.read(conn, database.parent, row, verify_evidence=verify_evidence) != source:
+        raise CaptureError('ledger source changed during collection')
+    cash, = conn.execute("SELECT json_extract(projection,'$.cash') FROM main.account_books WHERE account_id=?",
+                         (source['watermark']['account_id'],)).fetchone()
+    return float(cash)
 
 
 @contextmanager
-def _ledger_projection(source: dict, *, include_analysis: bool = True, verify_evidence: bool = True):
-    cash = _verify_ledger(source, verify_evidence=verify_evidence)
-    selected = {'POLICY_V0_ACCOUNT_SHADOW': source['watermark']['account_id']}
-    if include_analysis:
-        selected['POLICY_V0_ANALYSIS_SHADOW'] = '1'
-    previous = {key: os.environ.get(key) for key in ('POLICY_V0_ACCOUNT_SHADOW', 'POLICY_V0_ANALYSIS_SHADOW')}
-    os.environ.update(selected)
-    if not include_analysis:
-        os.environ.pop('POLICY_V0_ANALYSIS_SHADOW', None)
-    try:
-        yield cash
-        _verify_ledger(source, verify_evidence=False)
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+def ledger_session[T](database: Path, parameters: dict, source: dict | None, read: Callable[[sqlite3.Connection], T],
+                      *, include_analysis: bool = True,
+                      verify_evidence: bool = True) -> Iterator[tuple[datetime, float, T]]:
+    """Yield (now, cash, read(conn)) for one verified ledger, with the policy valid on entry and exit.
 
-
-@contextmanager
-def ledger_session(parameters: dict, source: dict | None, *, include_analysis: bool = True,
-                   verify_evidence: bool = True):
-    """Bind a verified ledger projection, validate the active policy on entry and exit."""
+    `read` runs on a private mode=ro connection whose TEMP projection was built from the same
+    snapshot the source was verified against, so concurrent captures never see another account.
+    The connection closes before the caller acquires quotes; the source is rechecked on exit.
+    """
     if source is None:
         raise CaptureError('ledger source is required')
-    with _ledger_projection(source, include_analysis=include_analysis, verify_evidence=verify_evidence) as cash:
-        now = domain.cst_now()
-        _current_policy(parameters, now)
-        if parameters.get('account_scope') != source['watermark']['account_scope']:
-            raise CaptureError('ledger binding differs from selected policy scope')
-        yield now, cash
-        # Reject policies that expire during collection without re-running full evaluation.
-        _current_policy(parameters, domain.cst_now())
+    account_input.validate_source(source)
+    now = domain.cst_now()
+    _current_policy(parameters, now)
+    if parameters.get('account_scope') != source['watermark']['account_scope']:
+        raise CaptureError('ledger binding differs from selected policy scope')
+    with db.read_only_db_session(database, account_id=source['watermark']['account_id'],
+                                 analysis=include_analysis) as conn:
+        cash = _verify_ledger(conn, database, source, verify_evidence=verify_evidence)
+        local = read(conn)
+    yield now, cash, local
+    with db.read_only_db_session(database) as conn:
+        _verify_ledger(conn, database, source, verify_evidence=False)
+    # Reject policies that expire during collection without re-running full evaluation.
+    _current_policy(parameters, domain.cst_now())
 
 
-def collect(parameters: dict, *, source: dict | None = None, include_research: bool = True,
+def collect(database: Path, parameters: dict, *, source: dict | None = None, include_research: bool = True,
             verify_evidence: bool = True) -> dict:
     """Capture verified account inputs, stored research and bounded quotes as a replayable JSON bundle."""
-    with ledger_session(parameters, source, verify_evidence=verify_evidence) as (now, cash):
+    with ledger_session(database, parameters, source, commands_monitor._load_monitor_local_snapshot,
+                        verify_evidence=verify_evidence) as (now, cash, local):
         # Own a JSON copy so collection cannot accidentally mutate the registered parameters.
         parameters = json.loads(gate.canonical(parameters))
-        local = commands_monitor._load_monitor_local_snapshot()
-        # ledger_session verifies originals before yield and re-checks the full source state after yield.
-        research = monitor_research.fetch_cards(verify_evidence=False) if include_research else {'status': 'not_configured'}
+        # ledger_session verified the originals on entry and re-checks the full source state on exit.
+        research = (monitor_research.fetch_cards(database, verify_evidence=False) if include_research
+                    else {'status': 'not_configured'})
         codes = list(dict.fromkeys(item['code'] for item in local['holdings']))
+        industry_cache = paths.industry_cache_path(database.parent)
         # The service owns its persistent market cache; an expired/missing cache
         # can be refreshed using only its market credential, never host config.
         if codes and os.environ.get('TUSHARE_TOKEN'):
             from a_share_research.core.providers import TushareFundamentalsProvider
-            TushareFundamentalsProvider(cache_path=paths.industry_cache_path()).fetch_industry_map()
-        quotes, industry = commands_holdings.fetch_monitor_price_quotes(codes)
+            TushareFundamentalsProvider(cache_path=industry_cache).fetch_industry_map()
+        quotes, industry = commands_holdings.fetch_monitor_price_quotes(codes, industry_cache)
         denominator = _ledger_denominator(parameters, now, source, cash, local['holdings'], quotes)
         denominator_evidence = denominator.denominator_evidence() | dict(
             portfolio_value_source='ledger_cash_and_quotes', ledger_cash=cash, portfolio_value_recorded_at=now.isoformat())
@@ -138,11 +140,3 @@ def collect(parameters: dict, *, source: dict | None = None, include_research: b
             industry_result=industry, now=now, risk_policy=parameters,
             denominator_evidence=denominator_evidence,
             account_scope_required=denominator.account_scope_required, research_result=research))
-
-
-def main() -> int:
-    return monitor.collector_main('policy', collect)
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

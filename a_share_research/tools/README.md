@@ -50,7 +50,7 @@
 - `account_cycle_analysis_initialize` 传 `cycle_id` 与 `initialize`（`expected_account_version`、`evidence_hashes`，期初旧周期另传 `legacy_revision_id`），从空论点、待查状态开始。
 - `account_cycle_analysis_current` / `account_cycle_analysis_history` 读最新分析及分页历史；`account_cycle_analysis_update` 以 `expected_version`、证据、原因与 `changes` 追加论点、L3、预警或 Tier（论点重写须覆盖原活动条件并与条件状态更新分批提交）。
 
-采集子进程经 `read_only_db_session()` 只读打开主库并生成连接内临时表（见[系统架构](../../ARCHITECTURE.md#进程双入口与调度边界)）。开发副本中，`account.position_store.initialize` 与 `policy.v0.account_store.initialize` 绑定期初，可用 `POLICY_V0_ACCOUNT_SHADOW=账户编号` 与 `POLICY_V0_ANALYSIS_SHADOW=1` 读取只读投影。
+政策采集经 `policy.v0.db.read_only_db_session(database, account_id=…, analysis=…)` 只读打开主库并生成连接内临时表（见[系统架构](../../ARCHITECTURE.md#进程双入口与调度边界)）。开发副本中，`account.position_store.initialize` 与 `policy.v0.account_store.initialize` 绑定期初后，用同一函数传入账户编号（分析投影另传 `analysis=True`）读取只读投影。
 
 ## 政策登记与切换
 
