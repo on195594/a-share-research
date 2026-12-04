@@ -101,7 +101,9 @@ def scripted(monkeypatch, proposals):
                 await client.initialize()
                 declared = {t.name: t.input_schema for t in (await client.list_tools()).tools}
                 assert declared.keys() == {'submit_proposal', 'evaluate_legs', 'record_call'}
-                assert declared['submit_proposal'] == capital_recommendations.Proposal.model_json_schema()
+                held = sorted(session.snapshot.holdings)
+                assert declared['submit_proposal'] == capital_decide.proposal_schema(held)
+                assert declared['submit_proposal']['properties']['holdings']['required'] == held
                 assert declared['evaluate_legs'] == capital_decide.EVALUATE_LEGS_SCHEMA
                 assert '$defs' not in declared['evaluate_legs']
                 assert '$ref' not in json.dumps(declared['evaluate_legs'])

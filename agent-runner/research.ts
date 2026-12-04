@@ -34,6 +34,21 @@ const repairEvidence = [
 ];
 const authorEvidence = [...repairEvidence, "peers", "financials", "research_methods"];
 const computes = new Set(["calculate", "valuation"]);
+
+// pi's strict conversion closes an object that declares no properties to {}, and Codex rejects the request outright.
+// Other schemas prefer strict sampling; the submission tools' oneOf unions fall back to plain calls that the host checks.
+export function researchSampling(schema: unknown): Pick<AgentTool, "constrainedSampling"> {
+  return declaresEveryObject(schema) ? { constrainedSampling: { type: "json_schema", strict: "prefer" } } : {};
+}
+
+function declaresEveryObject(schema: unknown): boolean {
+  if (Array.isArray(schema)) return schema.every(declaresEveryObject);
+  if (typeof schema !== "object" || schema === null) return true;
+  const node = schema as Record<string, unknown>;
+  if (node.type === "object" && node.properties === undefined) return false;
+  return Object.values(node).every(declaresEveryObject);
+}
+
 type Submission = Decision & { result?: AgentToolResult };
 type Receipt = JsonObject & { charged?: boolean; evidence_delta?: 0 | 1 };
 
@@ -133,6 +148,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
     const available: AgentTool[] = catalog.filter(tool => tool.name === submit || tool.name === "submit_draft"
       || evidence.includes(tool.name)).map(tool => ({
       name: tool.name, label: tool.name, description: tool.description ?? "", parameters: tool.inputSchema,
+      ...researchSampling(tool.inputSchema),
       execute: (_id, args, signal) => execute(tool.name, args as Record<string, unknown>, signal),
     }));
     function loadout() {

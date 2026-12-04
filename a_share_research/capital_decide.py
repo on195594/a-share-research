@@ -1,6 +1,7 @@
 """Serve one after-close proposal to the worker's structured submission runner."""
 import logging
 import time
+from collections.abc import Iterable
 
 import anyio
 from jsonschema import Draft202012Validator
@@ -45,15 +46,37 @@ def _inline_json_schema_defs(schema: dict) -> dict:
 
 
 EVALUATE_LEGS_SCHEMA = _inline_json_schema_defs(EvaluateLegsInput.model_json_schema())
-TOOLS = [
-    types.Tool(
-        name='evaluate_legs',
-        description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较；不冻结建议，但每次模型往返计入总调用轮数。',
-        input_schema=EVALUATE_LEGS_SCHEMA,
-    ),
-    types.Tool(name='submit_proposal', input_schema=capital_recommendations.Proposal.model_json_schema()),
-    AUDIT,
-]
+EVALUATE_LEGS = types.Tool(
+    name='evaluate_legs',
+    description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较；不冻结建议，但每次模型往返计入总调用轮数。',
+    input_schema=EVALUATE_LEGS_SCHEMA,
+)
+
+
+def proposal_schema(held: Iterable[str]) -> dict:
+    """The Proposal schema with holdings closed to the frozen held codes, each required.
+
+    Strict tool schemas reject open-keyed maps; fixed keys also keep the decoder from dropping a holding or adding
+    one the account does not hold. validate_proposal still checks the same rule for any other caller.
+    Optional fields are declared without their null branch: strict decoding fills every optional field, and pi
+    drops a null only where the schema does not allow it, so frozen proposals keep omitting unused fields.
+    """
+    def omit_null(node):
+        if isinstance(node, list):
+            return [omit_null(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        if node.get('default', ...) is None and {'type': 'null'} in node.get('anyOf', ()):
+            value, = (branch for branch in node['anyOf'] if branch != {'type': 'null'})
+            node = value | {k: v for k, v in node.items() if k not in ('anyOf', 'default')}
+        return {key: omit_null(value) for key, value in node.items()}
+
+    schema = omit_null(_inline_json_schema_defs(capital_recommendations.Proposal.model_json_schema()))
+    holdings = schema['properties']['holdings']
+    decision, = holdings.pop('patternProperties').values()
+    codes = sorted(held)
+    holdings |= {'properties': dict.fromkeys(codes, decision), 'required': codes, 'additionalProperties': False}
+    return schema
 
 
 class CapitalSession:
@@ -159,6 +182,8 @@ class CapitalSession:
 
     async def serve(self, read_stream, write_stream):
         resource = types.Resource(uri=CONTEXT_URI, name='task_context', mime_type='application/json')
+        tools = [EVALUATE_LEGS, types.Tool(name='submit_proposal', input_schema=proposal_schema(self.snapshot.holdings)),
+                 AUDIT]
 
         async def list_resources(ctx, params):
             return types.ListResourcesResult(resources=[resource])
@@ -170,7 +195,7 @@ class CapitalSession:
                 uri=resource.uri, mime_type=resource.mime_type, text=gate.canonical(self._context()))])
 
         async def list_tools(ctx, params):
-            return types.ListToolsResult(tools=TOOLS)
+            return types.ListToolsResult(tools=tools)
 
         async def call_tool(ctx, params):
             try:

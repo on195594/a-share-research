@@ -5,6 +5,8 @@ import os
 import sys
 import time
 from contextlib import closing
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 os.environ["DATA_DIR"]  # Refuse to fall back to the local ./data dev database.
@@ -14,6 +16,7 @@ from mcp.server.stdio import stdio_server
 
 from a_share_research import api_keys, db, model_profile
 from a_share_research.capital_decide import CapitalSession
+from a_share_research.capital_recommendations import PricedHolding, Snapshot
 from a_share_research.material import Material
 from a_share_research.research_mcp import ResearchSession
 from a_share_research.reviewing import ReviewLedger
@@ -32,7 +35,12 @@ async def main():
             task = conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
                                    VALUES('stdio-test',?,?,'running','[]') RETURNING *""",
                                 (principal.key_id, db.now())).fetchone()
-            session = CapitalSession(conn, task, None, {}, {"candidates": []}, active_profile=model_profile.load_active())
+            close = Decimal("1400")
+            snapshot = Snapshot(as_of=datetime(2026, 11, 27, 15), account_scope="stdio-test", cash=Decimal("100000"),
+                                total_assets=Decimal("240000"), candidate_closes={}, pool_high_water=Decimal("240000"),
+                                pool_drawdown=Decimal("0"), identity="stdio-test", activation_id=1, evidence_refs={},
+                                holdings={"600519": PricedHolding(100, 100, Decimal("1200"), "A通用", close=close)})
+            session = CapitalSession(conn, task, snapshot, {}, {"candidates": []}, active_profile=model_profile.load_active())
 
         async with stdio_server() as streams:
             await session.serve(*streams)

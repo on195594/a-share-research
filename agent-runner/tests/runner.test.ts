@@ -11,7 +11,6 @@ import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, JsonObject, Message } from "@earendil-works/pi-ai";
-import type * as Sampling from "@earendil-works/pi-ai/api/constrained-sampling";
 import type * as Responses from "@earendil-works/pi-ai/api/openai-responses-shared";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
@@ -19,7 +18,7 @@ import { runCapital } from "../batch.ts";
 import { withWorker } from "../main.ts";
 import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";
-import { runResearch } from "../research.ts";
+import { researchSampling, runResearch } from "../research.ts";
 import { createRuntime, loadPi, resolveModels } from "../runtime.ts";
 
 const pi = await loadPi();
@@ -220,6 +219,7 @@ test("whole evidence rounds change the tools declared to the model and executed 
   const [system, user] = w.requests[0].messages;
   const declarations = ["submit_draft", ...evidence].map(name => ({
     name, description: name, parameters: { type: "object" as const, properties: {} },
+    constrainedSampling: { type: "json_schema" as const, strict: "prefer" as const },
   }));
   assert.deepEqual(system, pi.ai.createInitialSystemMessage("author instructions", declarations));
   assert.deepEqual(pi.ai.getCurrentTools(w.requests[0].messages), declarations);
@@ -259,7 +259,7 @@ test("nested review seals mixed batches; repair and the next review start with f
   assert.deepEqual(w.audits.map(a => a.step), ["explore", "explore", "review", "review", "repair", "repair", "review"]);
   for (const request of w.requests) {
     for (const tool of pi.ai.getCurrentTools(request.messages)) {
-      assert.equal(tool.constrainedSampling, undefined, tool.name);
+      assert.deepEqual(tool.constrainedSampling, { type: "json_schema", strict: "prefer" }, tool.name);
     }
   }
   assert.deepEqual(w.requests.map(r => r.model), w.audits.map(a => a.step === "review" ? "gpt-4o-mini" : "gpt-4o"));
@@ -882,9 +882,26 @@ for (const kind of ["research", "capital"] as const) {
         const context = JSON.parse(resource.text);
         assert.equal(context[kind === "research" ? "run_id" : "task_id"], 1);
         assert.ok(context.system_prompt && context.prompt);
-        const names = (await client.listTools()).map(tool => tool.name);
+        const declared = await client.listTools();
+        const names = declared.map(tool => tool.name);
+        const { convertResponsesTools }: typeof Responses = await import(
+          pathToFileURL(join(dirname(pi.base), "pi-ai/dist/api/openai-responses-shared.js")).href);
+        const strictOf = (tools: Parameters<typeof convertResponsesTools>[0]) => Object.fromEntries(
+          convertResponsesTools(tools, { supportsStrictMode: true }).map(tool => {
+            assert.ok(tool.type === "function");
+            return [tool.name, tool.strict];
+          }));
         if (kind === "research") {
           assert.ok(names.includes("calculate"));
+          // pi 1.8.0 has no strict form for the submissions' object unions; valuation's free-form object would
+          // be closed to {} and is rejected by Codex.
+          const plain = ["submit_draft", "review_decide", "submit_patch", "valuation"];
+          const strict = strictOf(declared.filter(tool => tool.name !== "record_call").map(tool => ({
+            name: tool.name, description: tool.description ?? "", parameters: tool.inputSchema,
+            ...researchSampling(tool.inputSchema),
+          })));
+          assert.deepEqual(strict, Object.fromEntries(names.filter(name => name !== "record_call")
+            .map(name => [name, !plain.includes(name)])));
           const result = await client.callTool("calculate", {
             label: "经营现金流差额", operation: "difference",
             left: { ref: "T.op_cash", period: "2025-12-31" }, right: { ref: "T.op_cash", period: "2024-12-31" },
@@ -903,18 +920,14 @@ for (const kind of ["research", "capital"] as const) {
           await assert.rejects(runCapital(client, pi, capitalModels, capitalProfile,
             fakeStream([{ truncated: "unfinished text" }], requests), context.task_id), incomplete);
           const tools = pi.ai.getCurrentTools(requests[0].messages);
-          const { resolveJsonSchemaStrictSampling }: typeof Sampling = await import(
-            pathToFileURL(join(dirname(pi.base), "pi-ai/dist/api/constrained-sampling.js")).href);
-          assert.deepEqual(Object.fromEntries(tools.map(tool => [tool.name, resolveJsonSchemaStrictSampling(tool, true)])),
-            { evaluate_legs: true, submit_proposal: undefined });
-          const { convertResponsesTools }: typeof Responses = await import(
-            pathToFileURL(join(dirname(pi.base), "pi-ai/dist/api/openai-responses-shared.js")).href);
+          assert.deepEqual(strictOf(tools), { evaluate_legs: true, submit_proposal: true });
           const wireTools = convertResponsesTools(tools, { supportsStrictMode: true });
-          const strict = Object.fromEntries(wireTools.map(tool => {
-            assert.ok(tool.type === "function");
-            return [tool.name, tool.strict];
-          }));
-          assert.deepEqual(strict, { evaluate_legs: true, submit_proposal: false });
+          const submitWire = wireTools.find(tool => tool.name === "submit_proposal");
+          assert.ok(submitWire?.type === "function");
+          const { holdings } = (submitWire.parameters as {
+            properties: { holdings: { required: string[]; additionalProperties: boolean } };
+          }).properties;
+          assert.deepEqual([holdings.required, holdings.additionalProperties], [["600519"], false]);
         }
       }, 10_000);
     } catch (error) {
