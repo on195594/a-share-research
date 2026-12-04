@@ -131,7 +131,6 @@ def test_stance_decision_handles_zero_negative_and_missing_prices():
             {"close": close, "v2": {"support_below": hurdle}}
         )
         assert sd["has_prices"] is False
-        assert sd["diff_pct"] is None
 
     # Valid waiting: close > hurdle
     sd_wait = reading.stance_decision(
@@ -141,7 +140,6 @@ def test_stance_decision_handles_zero_negative_and_missing_prices():
     )
     assert sd_wait["has_prices"] is True
     assert sd_wait["close"] == 29.25 and sd_wait["hurdle"] == 27.77
-    assert sd_wait["diff_pct"] == 5.1
     assert sd_wait["valid_until"] == "2027-05-04"
     assert sd_wait["annual_return"] == 7.7
 
@@ -153,7 +151,6 @@ def test_stance_decision_handles_zero_negative_and_missing_prices():
     )
     assert sd_batch["has_prices"] is True
     assert sd_batch["close"] == 8.83 and sd_batch["hurdle"] == 9.64
-    assert sd_batch["diff_pct"] == 8.4
     assert sd_batch["zone"] == "测算支持区"
 
 

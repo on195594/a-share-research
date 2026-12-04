@@ -195,9 +195,10 @@ def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:ow
     unknown = changes.keys() - ADJUSTABLE.keys()
     if unknown:
         raise PolicyError(f'不可在此调整：{sorted(unknown)}', 422)
-    dropped = [ADJUSTABLE[f] for f in ADJUSTABLE if f in changes and changes[f] is None and f in risk_policy.DECISION_FIELDS]
-    if dropped:
-        raise PolicyError(f'资金裁决参数不可留空：{"、".join(dropped)}', 422)
+    required = {'max_position_risk_pct', 'max_portfolio_risk_pct'} | risk_policy.DECISION_FIELDS
+    for field, value in changes.items():
+        if field in required and value is None:
+            raise PolicyError(f'{ADJUSTABLE[field]}须填写', 422)
     with db.transaction(conn):
         # The form carries one request_id per render: a resubmission returns the activation it already made.
         if (saved := _saved_activation(conn, activated_by, request_id)) is not None:

@@ -4,9 +4,8 @@ import sqlite3
 
 import pytest
 from fastapi.testclient import TestClient
-from starlette.datastructures import FormData
 
-from a_share_research import api_keys, web_ledger
+from a_share_research import api_keys
 from a_share_research.account import evidence, ledger
 from a_share_research.tools import registry
 from support.accounts import batch, buy, submit
@@ -131,7 +130,8 @@ def test_reopened_position_uses_selected_registered_profile(bound_book, show):
     assert (entry['policy_identity'], entry['framework']) == (profile, 'A通用')
 
 
-def test_new_position_without_policy_context_posts_without_an_empty_entry(bound_book, show):
+@pytest.mark.parametrize('framework', ['', 'A通用'])
+def test_new_position_posts_only_supplied_policy_context(bound_book, show, framework):
     _, conn, principal, directory, sha = bound_book
     closing_trade = position_batch((conn, principal, directory, sha), [position_event('sell')], shares=0, cash='11200')
     assert ledger.submit(conn, principal, 'a', closing_trade, directory)['status'] == 'posted'
@@ -140,10 +140,13 @@ def test_new_position_without_policy_context_posts_without_an_empty_entry(bound_
     fields = dict(page.context['fields']) | {
         'kind': event.kind, 'code': event.code, 'occurred_at': event.occurred_at.isoformat(),
         'price': str(event.price), 'shares': str(event.shares), 'trade_ending': '100', 'trade_value': '1000',
-        'cash': '10200', 'total_assets': '11200', 'evidence_hashes': sha, 'policy_identity': '', 'framework': '',
+        'cash': '10200', 'total_assets': '11200', 'evidence_hashes': sha, 'policy_identity': '', 'framework': framework,
     }
-    assert 'position_entries' not in web_ledger._arguments(FormData(fields))['batch']
-    assert web_ledger._arguments(FormData(fields | {'framework': 'A通用'}))['batch']['position_entries'] == {
-        '0': {'framework': 'A通用'}}
     assert show(fields).status_code == 303
     assert ledger.state(conn, principal, 'a')['version'] == 2
+    stored = json.loads(conn.execute('SELECT request FROM account_batches ORDER BY id DESC LIMIT 1').fetchone()[0])
+    if framework:
+        entry = stored['position_entries']['0']
+        assert entry['framework'] == framework and 'policy_identity' not in entry
+    else:
+        assert 'position_entries' not in stored

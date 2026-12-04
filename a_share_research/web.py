@@ -32,7 +32,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from a_share_research import report as report_body
 from a_share_research import charts, db, batches, companies as company_data, service, reading
 from a_share_research import stock_codes, api_keys, oauth, oauth_store, skill_bundle, template_filters
-from a_share_research import web_account_tools, web_evidence, web_ledger
+from a_share_research import web_account
 from a_share_research.tools.control import Gate
 from a_share_research.tools.remote_mcp import mcp_router
 from a_share_research.evidence import report_source_view, citation_link
@@ -762,13 +762,13 @@ async def _account_form(request: Request, page):
 
 @pages.api_route("/account/evidence", methods=["GET", "POST"])
 async def account_evidence(request: Request):
-    return await _account_form(request, web_evidence.page)
+    return await _account_form(request, web_account.evidence_page)
 
 
 @pages.api_route("/account/ledger/new", methods=["GET", "POST"])
 async def ledger_new(request: Request):
     conn = _page_conn(request)
-    return await _account_form(request, partial(web_ledger.page, connection=conn))
+    return await _account_form(request, partial(web_account.ledger_page, connection=conn))
 
 
 @pages.get("/account/nav")
@@ -791,7 +791,7 @@ async def account_nav(request: Request, start: str = "", end: str = ""):
         from a_share_research.tools.registry import ToolError
 
         try:
-            context["view"] = await web_account_tools.invoke(request, "account_nav", arguments)
+            context["view"] = await web_account.invoke(request, "account_nav", arguments)
         except ToolError as exc:
             context["error"] = str(exc)
     overview = _overview()
@@ -841,9 +841,6 @@ async def adjust_policy(request: Request):
     try:
         changes = {field: _form_number(str(form.get(field, "")), label) for field, label in registry.ADJUSTABLE.items()
                    if field != "untradable_boards"}
-        for field in ("max_position_risk_pct", "max_portfolio_risk_pct", "drawdown_halt_amount", "slippage_bps"):
-            if changes[field] is None:
-                raise ValueError(f"{registry.ADJUSTABLE[field]}须填写")
         changes["untradable_boards"] = [str(value) for value in form.getlist("untradable_boards")]
         expected_id = int(str(form.get("expected_id", "")))
         request_id = str(form.get("request_id", ""))
@@ -856,12 +853,12 @@ async def adjust_policy(request: Request):
 
 
 @pages.get("/research-library")
-def research_library(request: Request, q: str = "", content: str = "", history: bool = False, scope: str = "",
+def research_library(request: Request, q: str = "", history: bool = False, scope: str = "",
                      page: int = Query(1, ge=1, le=10000)):
     conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
-    q = q.strip() or content.strip()  # `content` is the former second search box; old links keep working.
+    q = q.strip()
     whole_library = bool(q) and scope == "all"
     history = bool(q) and history
     results = reading.library_results(conn, q, history=history, whole_library=whole_library, page=page)
@@ -910,7 +907,7 @@ async def request_capital_decision(request: Request):
     if error := owner_form_error(request, session, str(form.get("csrf", ""))):
         return error
     try:
-        await web_account_tools.invoke(request, "capital_decision_request", {})
+        await web_account.invoke(request, "capital_decision_request", {})
     except ToolError as exc:
         return message(request, session, "无法重新生成资金决定", str(exc), exc.status)
     return RedirectResponse("/", status_code=303)
@@ -937,7 +934,7 @@ def start_research(request: Request, q: str = Form(""), request_id: str = Form("
 
 
 def _holdings_actions(request: Request | None = None) -> bool:
-    return web_account_tools.principal(_page_conn(request)) is not None
+    return web_account.principal(_page_conn(request)) is not None
 
 
 def _holdings_refusal(request: Request, session: str, mode: str | None):

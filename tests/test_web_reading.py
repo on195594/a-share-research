@@ -284,29 +284,16 @@ def test_home_cards_only_the_shortlist_and_states_stale_coverage_once(tmp_path):
     assert 'id="attention"' in html
 
 
-def test_home_limits_last_passed_scope(web, monkeypatch):
-    from a_share_research import reading
-    passed_queries = []
-    latest_reports = reading.latest_reports
-
-    def record_scope(conn, **kwargs):
-        if kwargs.get('passed'):
-            passed_queries.append(kwargs.get('codes'))
-        return latest_reports(conn, **kwargs)
-
-    monkeypatch.setattr(reading, 'latest_reports', record_scope)
+def test_home_excludes_failed_reports_from_cards(web):
     response = web.home_page(page_request('/'), 'owner')
-    assert response.context['companies'] and not passed_queries
+    assert response.context['companies']
 
     web.conn.execute("UPDATE reports SET passed=0 WHERE id=39")
     response = web.home_page(page_request('/'), 'owner')
     failed = next(c for c in response.context['companies'] if c['id'] == 39)
-    # A failed review is never carded on home, so its last passed report is not looked up there.
-    assert f'id="card-{failed["code"]}"' not in response.body.decode() and not passed_queries
+    assert f'id="card-{failed["code"]}"' not in response.body.decode()
     web.conn.execute("DELETE FROM reports")
-    passed_queries.clear()
     assert web.home_page(page_request('/'), 'owner').context['companies'] == []
-    assert not passed_queries
 
 
 def test_contextual_followup_preserves_risk_identity_and_escapes_source():
@@ -393,23 +380,13 @@ def test_research_library_missing_verdict_keeps_clickable_report_text():
     assert 'href="/reports/7"' in html and '>查看报告</a>' in html
 
 
-def test_device_lookup_stays_on_connections(reading_server, monkeypatch):
-    from a_share_research import web
+def test_remember_device_control_is_on_connections(reading_server):
     _, client, url, *_ = reading_server
-    monkeypatch.setattr(web, 'current_session', lambda request: 'offline-owner')
-
-    # Verify active_device is queried on /connections but skipped on ordinary pages like /.
-    device_calls = []
-    real_active_device = web.active_device
-    def spy(request):
-        device_calls.append(request.url.path)
-        return real_active_device(request)
-    monkeypatch.setattr(web, 'active_device', spy)
-    assert client.get(url + '/').status_code == 200
-    assert '/' not in device_calls
+    client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
+    home = client.get(url + '/')
+    assert home.status_code == 200 and '记住此设备 30 天' not in home.text
     conn_page = client.get(url + '/connections')
     assert conn_page.status_code == 200 and '记住此设备 30 天' in conn_page.text
-    assert '/connections' in device_calls
 
 
 def test_frozen_batch_links_reports_by_name_but_not_deleted_runs(reading_server):

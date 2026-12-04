@@ -14,7 +14,6 @@ from pathlib import Path
 
 import pandas as pd
 from a_share_research.core.providers.tushare_financials import TushareDividendProvider, TushareFinancialProvider
-from a_share_research.core.providers.tushare_quotes import to_tushare_stock_code
 from a_share_research.core.providers.tushare_valuation import TushareValuationProvider
 
 from a_share_research.db import DATA, SHANGHAI
@@ -88,9 +87,9 @@ def industry_peers(code: str, level: str = "l3") -> dict:
     """Companies in the same current SW2021 industry (TuShare), the screen's own classification."""
     try:
         pro = market.client()
-        subject = pro.query("index_member_all", ts_code=to_tushare_stock_code(code), is_new="Y")
+        subject = market.query(pro, "index_member_all", ts_code=stock_codes.to_tushare_stock_code(code), is_new="Y")
         row = _membership(subject, level)
-        members = pro.query("index_member_all", **{f"{level}_code": row[f"{level}_code"]}, is_new="Y")
+        members = market.query(pro, "index_member_all", **{f"{level}_code": row[f"{level}_code"]}, is_new="Y")
     except SourceError:
         raise
     except Exception as exc:
@@ -150,7 +149,7 @@ def announcement_document(raw: dict, code: str) -> Document | None:
         return None
     title = re.sub(r"<[^>]+>", "", raw.get("announcementTitle", ""))
     return Document(
-        code=to_tushare_stock_code(code), name=raw.get("secName", ""), title=title,
+        code=stock_codes.to_tushare_stock_code(code), name=raw.get("secName", ""), title=title,
         period=title_period(title),
         announced=datetime.fromtimestamp(raw["announcementTime"] / 1000, SHANGHAI).date().isoformat(),
         url="https://static.cninfo.com.cn/" + raw["adjunctUrl"],
@@ -297,7 +296,7 @@ def dividends(code: str) -> pd.DataFrame:
 def earnings_estimates(code: str, period: str) -> dict[str, list[dict]]:
     """Raw TuShare forecast and express rows of one period, with the income rows that fix the revenue basis."""
     pro = market.client()
-    ts_code = to_tushare_stock_code(code)
+    ts_code = stock_codes.to_tushare_stock_code(code)
 
     def rows(api: str, **params) -> list[dict]:
         frame = market.query(pro, api, ts_code=ts_code, **params)
@@ -314,7 +313,7 @@ def earnings_estimates(code: str, period: str) -> dict[str, list[dict]]:
 def valuation(code: str) -> dict:
     """Latest daily_basic row: close, PE(TTM), PB, dividend yield, market cap."""
     end = datetime.now(SHANGHAI).date()
-    provider = TushareValuationProvider()
+    provider = TushareValuationProvider(query_cache=market.cached_query)
     frame = _frame(provider, provider.fetch_valuation_history,
                    code, start_date=(end - timedelta(days=14)).isoformat(), end_date=end.isoformat())
     if frame.empty:
@@ -325,7 +324,7 @@ def valuation(code: str) -> dict:
 def valuation_with_history(code: str) -> tuple[dict, pd.DataFrame]:
     """Fetch once for the latest valuation and the five-year PE reference."""
     end = datetime.now(SHANGHAI).date()
-    provider = TushareValuationProvider()
+    provider = TushareValuationProvider(query_cache=market.cached_query)
     # Include the days before today's five-year boundary when the latest close is older.
     frame = _frame(provider, provider.fetch_valuation_history, code,
                    start_date=str(end - timedelta(days=5 * 366 + 14)), end_date=str(end))
@@ -340,7 +339,7 @@ def pe_quantiles(frame: pd.DataFrame, code: str, market_date: str) -> dict:
     required = {"ts_code", "trade_date", "pe_ttm"}
     if not isinstance(frame, pd.DataFrame) or not required <= set(frame.columns):
         raise SourceError("TuShare daily_basic 估值历史缺少 ts_code、trade_date 或 pe_ttm")
-    if not frame["ts_code"].eq(to_tushare_stock_code(code)).all():
+    if not frame["ts_code"].eq(stock_codes.to_tushare_stock_code(code)).all():
         raise SourceError("TuShare daily_basic 估值历史含其他公司，无法作为本公司 PE 参照")
     end = date.fromisoformat(market_date)
     start = end.replace(year=end.year - 5, day=min(end.day, 28)) if end.month == 2 and end.day == 29 else end.replace(year=end.year - 5)

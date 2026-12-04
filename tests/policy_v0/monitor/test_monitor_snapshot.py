@@ -628,10 +628,6 @@ def test_failed_cached_industry_states_never_network_or_write(tmp_path, monkeypa
         (None, "complete"),
         ("CACHE_MISSING", "unavailable"),
         ("CACHE_STALE", "stale"),
-        ("CACHE_CORRUPT", "invalid"),
-        ("CACHE_MALFORMED", "invalid"),
-        ("CACHE_FUTURE_TIMESTAMP", "invalid"),
-        ("CACHE_READ_FAILED", "unavailable"),
     ],
 )
 def test_monitor_snapshot_preserves_industry_cache_status(

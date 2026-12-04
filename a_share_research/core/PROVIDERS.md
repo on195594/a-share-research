@@ -6,7 +6,9 @@
 
 `TushareFundamentalsProvider.fetch_industry_map()` 从 `stock_basic` 返回六位代码到行业的映射（`source_as_of` 为空）。缓存默认位于 `~/.cache/a_stock_lib/tushare_industry_map.json`（TTL 30 天，按 `fetched_at` 计，支持 `cache_path`/`ttl_seconds`）；容器内因 HOME 不可写，政策采集与资金快照固定使用 `paths.industry_cache_path()`（数据库目录下 `.cache/a_stock_lib/tushare_industry_map.json`）。`read_cached_industry_map()` 只读缓存（过期 `CACHE_STALE`、缺损或未来时间 `CACHE_MISSING`）；`fetch_industry_map()` 默认先读有效缓存，`force_refresh=True` 强制回源，写缓存失败仍返回 `degraded`（`CACHE_WRITE_FAILED`）。
 
-`TushareMarketDataProvider`（代码可用 `to_tushare_stock_code` / `to_tushare_index_code` 规范化，`source_as_of` 取最后观察日，`freshness_days` 相对请求截止日）：接入共享历史行情缓存时，命中与回源均按同一口径校验，不合格按原键回源，仅合格响应写入且保留 TuShare 原始列与单位。
+股票交易所后缀由 [stock_codes.to_tushare_stock_code](../stock_codes.py) 统一处理，指数代码由 `to_tushare_index_code` 规范化。`TushareMarketDataProvider` 的 `source_as_of` 取最后观察日，`freshness_days` 相对请求截止日。
+
+价格参考的交易日历、日线、复权因子、指数及申万同行成分统一经[行情网关](../market.py)查询。成分缓存按查询参数与上海日期区分，历史行情按接口与原始参数区分，当日和未来截止的行情查询实时取数。行情及估值 Provider 接入网关时，缓存命中与回源均经同一个端点解码器；命中不合格时按原键回源，仅合格响应写入，缓存保留 TuShare 原始列与单位。显式注入客户端的回放直接使用指定客户端。
 
 - `fetch_index_bars(symbol, start_date, end_date)`：闭区间升序 `date/close`，支持 SH、SZ、CSI（含 `H00300.CSI` 等全收益指数）；非法参数、缺列、非正/非有限值、重复日期或越界均失败。
 - `fetch_daily_bars(code, start_date, end_date)`：闭区间不复权日线，停牌日无行。

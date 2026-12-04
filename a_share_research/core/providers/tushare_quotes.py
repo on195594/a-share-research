@@ -22,6 +22,7 @@ from a_share_research.core.providers.tushare_common import (
     parse_date,
     schema_failure_result,
 )
+from a_share_research.stock_codes import to_tushare_stock_code
 
 DAILY_SOURCE = "tushare.daily"
 INDEX_DAILY_SOURCE = "tushare.index_daily"
@@ -150,21 +151,6 @@ def _trading_calendar(result: MarketDataResult[pd.DataFrame], start: date, end: 
     except (TypeError, ValueError) as exc:
         return schema_failure_result(result, exc)
     return replace(result, value=frame)
-
-
-def to_tushare_stock_code(code: str) -> str:
-    normalized = code.strip().upper()
-    if normalized.endswith((".SH", ".SZ", ".BJ")):
-        return normalized
-    if len(normalized) != 6 or not normalized.isdigit():
-        raise ValueError(f"unsupported stock code: {code}")
-    if normalized.startswith("6"):
-        return f"{normalized}.SH"
-    if normalized.startswith(("0", "3")):
-        return f"{normalized}.SZ"
-    if normalized.startswith(("4", "8", "92")):
-        return f"{normalized}.BJ"
-    raise ValueError(f"unsupported stock code: {code}")
 
 
 def to_tushare_index_code(symbol: str) -> str:

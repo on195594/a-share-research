@@ -8,7 +8,7 @@ from statistics import median
 import pandas as pd
 import pytest
 
-from a_share_research import checking, evidence, industry
+from a_share_research import checking, evidence, industry, market, sources
 from a_share_research.research_tools import ResearchTools, calculate
 from a_share_research.sources import SourceError, peer_members
 from support.reports import MATERIAL, report
@@ -144,6 +144,25 @@ def test_peers_exclude_subject_and_keep_classification_provenance():
     assert {"600973", "002498"} <= set(codes)
     assert result["industry"]["l3"] == "线缆部件及其他" and result["classification"] == "SW2021"
     assert codes == sorted(codes)
+
+
+def test_industry_peers_reuses_distinct_subject_and_membership_queries(monkeypatch):
+    calls = []
+    l3_code = PEER_SUBJECT.iloc[0]["l3_code"]
+
+    class CapturedMembers:
+        def query(self, api, **params):
+            calls.append((api, params))
+            return PEER_SUBJECT if "ts_code" in params else PEER_MEMBERS
+
+    monkeypatch.setenv("TUSHARE_CACHE", "1")
+    monkeypatch.setattr(market, "client", CapturedMembers)
+    for code in ("603606", "603606.SH"):
+        assert sources.industry_peers(code)["members"] == peer_members(PEER_SUBJECT, PEER_MEMBERS, "l3")["members"]
+    assert calls == [
+        ("index_member_all", {"ts_code": "603606.SH", "is_new": "Y"}),
+        ("index_member_all", {"l3_code": l3_code, "is_new": "Y"}),
+    ]
 
 
 def test_mismatched_or_ambiguous_membership_is_rejected():

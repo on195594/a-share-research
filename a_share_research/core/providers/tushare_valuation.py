@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from typing import Any
-
 import pandas as pd
 
 from a_share_research.core.market_data import MarketDataResult
@@ -14,7 +12,7 @@ from a_share_research.core.providers.tushare_common import (
     replace_frame_result,
     schema_failure_result,
 )
-from a_share_research.core.providers.tushare_quotes import to_tushare_stock_code
+from a_share_research.stock_codes import to_tushare_stock_code
 
 DAILY_BASIC_SOURCE = "tushare.daily_basic"
 VALUATION_FIELDS = (
@@ -47,22 +45,17 @@ class TushareValuationProvider(TushareProviderBase):
             }
         except ValueError as exc:
             return invalid_argument_result(DAILY_BASIC_SOURCE, exc)
-        return self._fetch(params)
-
-    def _fetch(self, params: dict[str, Any]) -> MarketDataResult[pd.DataFrame]:
-        result = self._request_frame(
-            DAILY_BASIC_SOURCE,
-            "daily_basic",
-            params,
-            set(VALUATION_COLUMNS),
+        return self._request_frame(
+            DAILY_BASIC_SOURCE, "daily_basic", params, set(VALUATION_COLUMNS),
+            normalize=_normalize_valuation,
         )
-        if result.value is None:
-            return result
-        try:
-            normalized = normalize_date_columns(result.value, ("trade_date",))
-            normalized = normalize_numeric_columns(normalized, VALUATION_NUMERIC_COLUMNS)
-            normalized = normalized.sort_values(["trade_date", "ts_code"]).reset_index(drop=True)
-        except Exception as exc:
-            return schema_failure_result(result, exc)
-        source_as_of = str(normalized["trade_date"].max())
-        return replace_frame_result(result, normalized, source_as_of)
+
+
+def _normalize_valuation(result: MarketDataResult[pd.DataFrame]) -> MarketDataResult[pd.DataFrame]:
+    try:
+        frame = normalize_date_columns(result.value, ("trade_date",))
+        frame = normalize_numeric_columns(frame, VALUATION_NUMERIC_COLUMNS)
+        frame = frame.sort_values(["trade_date", "ts_code"]).reset_index(drop=True)
+    except Exception as exc:
+        return schema_failure_result(result, exc)
+    return replace_frame_result(result, frame, str(frame["trade_date"].max()))

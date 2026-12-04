@@ -13,6 +13,7 @@ import pytest
 import requests
 
 from a_share_research import market, db, sources, valuation
+from a_share_research.core.providers.tushare_valuation import TushareValuationProvider, VALUATION_FIELDS
 from support.market_replay import CALENDAR, DATA, ROWS, DailyReports, budget_calls
 
 MARKET = json.loads((DATA / "600519-financials.json").read_text())["market"]
@@ -456,6 +457,29 @@ def test_combined_valuation_fetches_daily_basic_once(monkeypatch, age):
     # The one window still reaches five years before a close that is two weeks old.
     boundary = close_day.replace(year=close_day.year - 5)
     assert calls[0]["params"]["start_date"] <= boundary.strftime("%Y%m%d")
+
+
+def test_valuation_refetches_invalid_cache_and_keeps_raw_trade_date(monkeypatch):
+    day = MARKET["trade_date"].replace("-", "")
+    params = {"ts_code": MARKET["ts_code"], "start_date": day, "end_date": day, "fields": VALUATION_FIELDS}
+    raw = pd.DataFrame([MARKET | {"trade_date": day}])
+    monkeypatch.setenv("TUSHARE_CACHE", "1")
+    market.cached_query("daily_basic", params, lambda: raw.assign(pb="invalid"))
+    calls = []
+
+    class CapturedValuation:
+        def daily_basic(self, **kwargs):
+            calls.append(kwargs)
+            return raw.copy()
+
+    monkeypatch.setattr(TushareValuationProvider, "_build_client", lambda self: CapturedValuation())
+    provider = TushareValuationProvider(token="offline", query_cache=market.cached_query)
+    for _ in range(2):
+        result = provider.fetch_valuation_history(MARKET["ts_code"], day, day)
+        assert result.status == "ok" and result.source_as_of == MARKET["trade_date"]
+        assert result.value.iloc[0].to_dict() == MARKET
+    assert calls == [params]
+    pd.testing.assert_frame_equal(market.cached_response("daily_basic", params), raw)
 
 
 def test_metadata_only_window_matches_full_window_without_rows(daily_reports):

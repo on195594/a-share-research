@@ -12,9 +12,9 @@ from typing import Any
 from datetime import date, datetime, timedelta
 
 import pandas as pd
-from a_share_research.core.market_data import MarketDataResult
-from a_share_research.core.providers.tushare_common import checked_client
-from a_share_research.core.providers.tushare_quotes import to_tushare_stock_code
+from a_share_research.core.market_data import UNKNOWN_ERROR, MarketDataResult
+from a_share_research.core.providers.tushare_common import checked_client, classify_tushare_exception
+from a_share_research.stock_codes import to_tushare_stock_code
 
 from a_share_research import db
 from a_share_research.db import SHANGHAI
@@ -165,7 +165,7 @@ def report_rc_status() -> dict:
 
 def _defer_report_rc(exc: Exception) -> None:
     at = datetime.now(SHANGHAI)
-    reason = str(exc).replace(os.environ.get("TUSHARE_TOKEN") or "\x00", "[REDACTED]")
+    reason = redact_error(exc)
     if any(part in reason for part in ("每天", "每日", "次/天", "次/日")):
         retry = datetime.combine(at.date() + timedelta(days=1), datetime.min.time(), SHANGHAI)
     elif "小时" in reason:
@@ -200,19 +200,25 @@ def _reserve_report_rc_call() -> None:
 def cached_query(api: str, params: dict[str, Any], fetcher: Callable[[], Any],
                  decode: Callable[[Any], MarketDataResult[pd.DataFrame]] | None = None) -> Any:
     """Store raw responses; a provider accepts hits and misses through its endpoint decoder."""
+    return query(None, api, fetcher=fetcher, normalize=decode, **params)
+
+
+def query(pro, api: str, *, normalize: Callable[[Any], MarketDataResult[pd.DataFrame]] | None = None,
+          fetcher: Callable[[], Any] | None = None, **params) -> pd.DataFrame | MarketDataResult[pd.DataFrame]:
+    """Cache raw rows; normalize both hits and fresh responses before accepting them."""
     cached = cached_response(api, params)
     if cached is not None:
         cached.attrs["cache_hit"] = True
-        if decode is None:
+        if normalize is None:
             return cached
-        result = decode(cached)
+        result = normalize(cached)
         if result.status == "ok":
             return result
         log.warning("TuShare %s cached frame rejected (%s); refetching", api, result.error_code)
-    frame = fetcher()
-    result = decode(frame) if decode is not None else frame
+    frame = fetcher() if fetcher is not None else _upstream_query(pro, api, params)
+    result = normalize(frame) if normalize is not None else frame
     key = _tushare_cache_key(api, params)
-    if key is None or (decode is not None and result.status != "ok"):
+    if key is None or (normalize is not None and result.status != "ok"):
         return result
     # Only report_rc caches empty historical days, with a bounded retry TTL.
     if isinstance(frame, pd.DataFrame) and (not frame.empty or api == "report_rc"):
@@ -225,37 +231,38 @@ def cached_query(api: str, params: dict[str, Any], fetcher: Callable[[], Any],
     return result
 
 
-def query(pro, api: str, **params) -> pd.DataFrame:
-    """Cache historical raw responses, before a-stock-lib normalizes dates and numbers."""
-    def fetcher():
+def _upstream_query(pro, api: str, params: dict) -> pd.DataFrame:
+    if api == "report_rc":
+        _reserve_report_rc_call()
+    if api == "shibor_lpr":
+        # This account permits one upstream request per hour, shared across workers.
+        with _cache_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            at = datetime.now(SHANGHAI)
+            row = conn.execute("SELECT created_at FROM tushare_cache WHERE key='shibor_lpr:last-call'").fetchone()
+            if row and at < datetime.fromisoformat(row[0]) + timedelta(seconds=3601):
+                retry = datetime.fromisoformat(row[0]) + timedelta(seconds=3601)
+                raise SourceError(f"LPR 每小时一次，冷却至 {retry.isoformat()}；请先使用其他宏观系列，勿重复查询")
+            conn.execute("INSERT OR REPLACE INTO tushare_cache VALUES ('shibor_lpr:last-call', '{}', ?)", (at.isoformat(),))
+    if api in CONDITION_APIS:
+        global _condition_last_call
+        time.sleep(max(0, 0.35 - (time.monotonic() - _condition_last_call)))
+        _condition_last_call = time.monotonic()
+    try:
+        frame = pro.query(api, **params)
         if api == "report_rc":
-            _reserve_report_rc_call()
-        if api == "shibor_lpr":
-            # This account permits one upstream request per hour, shared across workers.
-            with _cache_connection() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                at = datetime.now(SHANGHAI)
-                row = conn.execute("SELECT created_at FROM tushare_cache WHERE key='shibor_lpr:last-call'").fetchone()
-                if row and at < datetime.fromisoformat(row[0]) + timedelta(seconds=3601):
-                    retry = datetime.fromisoformat(row[0]) + timedelta(seconds=3601)
-                    raise SourceError(f"LPR 每小时一次，冷却至 {retry.isoformat()}；请先使用其他宏观系列，勿重复查询")
-                conn.execute("INSERT OR REPLACE INTO tushare_cache VALUES ('shibor_lpr:last-call', '{}', ?)", (at.isoformat(),))
-        if api in CONDITION_APIS:
-            global _condition_last_call
-            time.sleep(max(0, 0.35 - (time.monotonic() - _condition_last_call)))
-            _condition_last_call = time.monotonic()
-        try:
-            frame = pro.query(api, **params)
-            if api == "report_rc":
-                day = params.get("end_date") if params.get("start_date") == params.get("end_date") else None
-                validate_report_rc_day(frame, day)
-        except Exception as exc:
-            if api == "report_rc":
-                _defer_report_rc(exc)
+            day = params.get("end_date") if params.get("start_date") == params.get("end_date") else None
+            validate_report_rc_day(frame, day)
+    except Exception as exc:
+        if api == "report_rc":
+            _defer_report_rc(exc)
+        if isinstance(exc, SourceError):
             raise
-        return frame
-
-    return cached_query(api, params, fetcher)
+        code, message = classify_tushare_exception(exc, os.environ.get("TUSHARE_TOKEN"))
+        if code == UNKNOWN_ERROR and message == str(exc):
+            raise
+        raise SourceError(f"{code} {message}") from (exc if message == str(exc) else None)
+    return frame
 
 
 def validate_report_rc_day(frame: pd.DataFrame, day: str | None = None) -> pd.DataFrame:

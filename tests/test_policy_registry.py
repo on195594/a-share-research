@@ -224,14 +224,16 @@ def test_adjust_idempotency_cas_decision_fields_and_boards(tmp_path, monkeypatch
         m1 = registry.register(conn, initial)
         a1 = registry.activate(conn, m1['identity'], expected_id=0, request_id='init', reason='fixture')
 
-        # Reordering untradable_boards is a no-op; unknown board or dropping DECISION_FIELDS is 422.
+        # Reordering untradable_boards is a no-op; invalid edits leave the active policy intact.
         same, diff = registry.adjust(conn, {'untradable_boards': ['STAR', 'BSE']}, expected_id=a1['id'], request_id='noop')
         assert same == a1 and diff == []
-        for bad in ({'drawdown_halt_amount': None, 'slippage_bps': None}, {'drawdown_halt_amount': None},
-                    {'slippage_bps': None}, {'untradable_boards': ['STARR']}):
-            with pytest.raises(registry.PolicyError) as exc:
-                registry.adjust(conn, bad, expected_id=a1['id'], request_id='bad')
+        for field in ('max_position_risk_pct', 'max_portfolio_risk_pct', 'drawdown_halt_amount', 'slippage_bps'):
+            with pytest.raises(registry.PolicyError, match='须填写') as exc:
+                registry.adjust(conn, {field: None}, expected_id=a1['id'], request_id='bad')
             assert exc.value.status == 422
+        with pytest.raises(registry.PolicyError, match='untradable_boards') as exc:
+            registry.adjust(conn, {'untradable_boards': ['STARR']}, expected_id=a1['id'], request_id='bad')
+        assert exc.value.status == 422
         assert conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0] == 1
 
         # Request A: 2% -> 3%; Request B: 3% -> 4%.

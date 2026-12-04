@@ -120,11 +120,10 @@ def test_owner_adjusts_parameters_on_web_with_compare_and_swap(server):
     response=client.post(url+'/policy/parameters',data=stale,headers={'Origin':url})
     assert response.status_code==409 and '生效指针已变化' in response.text
     assert conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]==versions_before
-    # Both drawdown_halt_amount and slippage_bps are required; clearing both must fail with 422.
     base_form=_adjust_form(client.get(url+'/policy'))|dict(max_position_risk_pct='3',max_portfolio_risk_pct='8',
                                                            drawdown_halt_amount='20000',slippage_bps='10',
                                                            off_account_strategy_cash='',untradable_boards=['STAR','BSE'])
-    for blank in (dict(max_position_risk_pct=''), dict(drawdown_halt_amount='',slippage_bps=''),
+    for blank in (dict(max_position_risk_pct=''), dict(max_portfolio_risk_pct=' '), dict(drawdown_halt_amount='',slippage_bps=''),
                   dict(drawdown_halt_amount=''), dict(slippage_bps='')):
         response=client.post(url+'/policy/parameters',data=base_form|blank,headers={'Origin':url})
         assert response.status_code==422 and '须填写' in response.text

@@ -27,7 +27,6 @@ def stance_decision(stance: dict | None, stance_calc: dict | None, valuation_cal
         "has_prices": False,
         "close": None,
         "hurdle": None,
-        "diff_pct": None,
         "valid_until": None,
         "annual_return": None,
         "zone": None,
@@ -48,10 +47,6 @@ def stance_decision(stance: dict | None, stance_calc: dict | None, valuation_cal
         out["has_prices"] = True
         out["close"] = round(float(close), 2)
         out["hurdle"] = round(float(hurdle), 2)
-        if action == "等价格" and close > hurdle:
-            out["diff_pct"] = round((close - hurdle) / close * 100, 1)
-        elif close <= hurdle:
-            out["diff_pct"] = round((hurdle - close) / hurdle * 100, 1)
 
     if action == "等价格":
         out["valid_until"] = sc.get("valid_until")

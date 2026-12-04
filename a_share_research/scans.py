@@ -573,13 +573,13 @@ class MarketSources:
 
     def disclosures(self, code: str, periods: list[str]) -> dict:
         from a_share_research import market, material, sources
-        from a_share_research.core.providers.tushare_quotes import to_tushare_stock_code
         pro = market.client()
+        ts_code = stock_codes.to_tushare_stock_code(code)
         result = {name: [row for period in periods for row in market.query(
-            pro, name, ts_code=to_tushare_stock_code(code), period=period.replace('-', '')
+            pro, name, ts_code=ts_code, period=period.replace('-', '')
         ).to_dict(orient='records')] for name in ('forecast', 'express')}
         # Fetch statements for all observed periods. Each express needs its own consolidated basis.
-        result['income'] = market.query(pro, 'income', ts_code=to_tushare_stock_code(code),
+        result['income'] = market.query(pro, 'income', ts_code=ts_code,
                                         report_type='1').to_dict(orient='records')
         fin = sources.financials(code)
         table = material.financial_table(fin, {})

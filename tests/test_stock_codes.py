@@ -2,7 +2,7 @@
 
 import pytest
 
-from a_share_research.stock_codes import infer_ts_code, normalize_key, parse_code
+from a_share_research.stock_codes import infer_ts_code, normalize_key, parse_code, to_tushare_stock_code
 
 
 @pytest.mark.parametrize("key,suffix", [
@@ -49,3 +49,8 @@ def test_invalid_codes(code, parse):
 def test_explicit_suffix_is_preserved():
     # Deliberately mismatched exchange: explicit suffixes are not inferred again.
     assert infer_ts_code("603606.SZ") == "603606.SZ"
+
+
+def test_tushare_stock_code_supports_beijing_exchange() -> None:
+    assert to_tushare_stock_code("920000") == "920000.BJ"
+    assert to_tushare_stock_code("430047.BJ") == "430047.BJ"

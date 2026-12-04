@@ -23,7 +23,7 @@ AUDIT = record_call_tool([STAGE])
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
 
 
-class EvaluateLegsInput(capital_recommendations._Fields):
+class EvaluateLegsInput(capital_recommendations.Fields):
     legs: list[capital_recommendations.ProposedLeg] = Field(min_length=1)
 
 
@@ -129,7 +129,7 @@ class CapitalSession:
         with db.transaction(self.conn):
             record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
                                                   snapshot=self.snapshot, proposal=proposal, ruling=ruling,
-                                                  candidate_codes=self.candidate_names, gaps=self.gaps)
+                                                  candidate_codes=self.candidate_names, parsed=parsed)
             names = self.material['holding_names'] | self.candidate_names
             for ask in parsed.research:
                 service.submit(self.conn, ask.code, f"{record['id']}:{ask.code}", requester='capital-decision',

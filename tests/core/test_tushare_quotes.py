@@ -14,7 +14,6 @@ from a_share_research.core.providers.tushare_quotes import (
     DAILY_SOURCE,
     TushareMarketDataProvider,
     _normalize_tushare_bars,
-    to_tushare_stock_code,
 )
 
 
@@ -27,11 +26,6 @@ class _DummyClient:
 
     def trade_cal(self, **kwargs: Any) -> Any:
         return self._value
-
-
-def test_tushare_stock_code_supports_beijing_exchange() -> None:
-    assert to_tushare_stock_code("920000") == "920000.BJ"
-    assert to_tushare_stock_code("430047.BJ") == "430047.BJ"
 
 
 @pytest.mark.parametrize("payload,error", [

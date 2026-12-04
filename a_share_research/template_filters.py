@@ -60,9 +60,6 @@ _P3_REASONS = {
 
 _CACHE_ERRORS = {
     'CACHE_STALE': '缓存已过期',
-    'CACHE_CORRUPT': '缓存损坏',
-    'CACHE_MALFORMED': '缓存格式异常',
-    'CACHE_FUTURE_TIMESTAMP': '缓存时间戳异常',
     'CACHE_MISSING': '缓存缺失',
     'unknown': '原因未知',
 }

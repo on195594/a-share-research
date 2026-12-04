@@ -58,8 +58,12 @@ def reference(code: str, name: str) -> dict:
     pro = market.client()
     today = datetime.now(SHANGHAI).date()
     start, end = _compact(today - timedelta(days=150)), _compact(today + timedelta(days=30))
-    calendar = sorted(pro.trade_cal(exchange="SSE", is_open="1", start_date=start, end_date=end)["cal_date"])
-    daily = pro.daily(ts_code=code, start_date=start, end_date=_compact(today)).sort_values("trade_date")
+    calendar = sorted(market.query(
+        pro, "trade_cal", exchange="SSE", is_open="1", start_date=start, end_date=end,
+    )["cal_date"])
+    daily = market.query(
+        pro, "daily", ts_code=code, start_date=start, end_date=_compact(today),
+    ).sort_values("trade_date")
     if daily.empty:
         raise PriceError("没有取到日线")
     as_of = daily["trade_date"].iloc[-1]
@@ -67,8 +71,12 @@ def reference(code: str, name: str) -> dict:
     daily = daily[daily["trade_date"] >= sessions[0]]
     if list(daily["trade_date"]) != sessions:
         raise PriceError("近 61 个交易日有停牌或缺失日线，不提供价格参考")
-    factors = pro.adj_factor(ts_code=code, start_date=sessions[0], end_date=as_of).set_index("trade_date")["adj_factor"]
-    index = pro.index_daily(ts_code="000300.SH", start_date=sessions[0], end_date=as_of).sort_values("trade_date")
+    factors = market.query(
+        pro, "adj_factor", ts_code=code, start_date=sessions[0], end_date=as_of,
+    ).set_index("trade_date")["adj_factor"]
+    index = market.query(
+        pro, "index_daily", ts_code="000300.SH", start_date=sessions[0], end_date=as_of,
+    ).sort_values("trade_date")
     if list(index["trade_date"]) != sessions or set(factors.index) != set(sessions):
         raise PriceError("沪深 300 或复权因子与交易日不一致")
     latest = factors[as_of]

@@ -38,28 +38,28 @@ class Snapshot:
     ready_codes: tuple[str, ...] = ()
 
 
-_SNAPSHOT = TypeAdapter(Snapshot)
+SNAPSHOT = TypeAdapter(Snapshot)
 Text = Annotated[str, Field(pattern=r'\S')]
 
 
-class _Fields(BaseModel, strict=True, extra='forbid'):
+class Fields(BaseModel, strict=True, extra='forbid'):
     pass
 
 
-class HoldingDecision(_Fields):
+class HoldingDecision(Fields):
     # Legs say sell, so authors carry the word over; validation resolves it to exit or reduce by the legs.
     action: Literal['keep', 'reduce', 'exit', 'add', 'sell']
     reason: Text  # Rationale or a named evidence gap.
 
 
-class ProposedLeg(_Fields):
+class ProposedLeg(Fields):
     side: Side
     code: Code
     shares: Quantity
     framework: Text | None = None
 
 
-class Change(_Fields):
+class Change(Fields):
     legs: list[ProposedLeg] = Field(min_length=1)
     funding_source: Text
     destination: Text
@@ -78,7 +78,7 @@ RESEARCH_QUESTIONS = ('订单与收入增长能否持续？', '利润是否转�
                       '资产负债表有哪些风险？', '近期披露是否改变原有论点？')
 
 
-class Alternative(_Fields):
+class Alternative(Fields):
     legs: list[ProposedLeg] = Field(min_length=1)
     verdict: Text  # Why it was not adopted; the host recomputes its amounts.
 
@@ -93,14 +93,14 @@ LATEST_PER_CLOSE_DAY = (
 )
 
 
-class ResearchAsk(_Fields):
+class ResearchAsk(Fields):
     code: Code
     # Only public text may cross from an account-aware author into blind research: a fixed host question
     # or a gap copied verbatim from the company's blind card, checked in validate_proposal.
     question: Text
 
 
-class Proposal(_Fields):
+class Proposal(Fields):
     decision: Literal['keep', 'change']
     holdings: dict[Code, HoldingDecision]
     changes: list[Change]
@@ -117,6 +117,12 @@ def active_research(conn: sqlite3.Connection) -> list[str]:
 
 class ProposalError(ValueError):
     """A decision author can correct this field and resubmit."""
+
+
+def _check_research_queue(research: list[ResearchAsk], active_codes: Collection[str]) -> None:
+    for i, ask in enumerate(research):
+        if ask.code in active_codes:
+            raise ProposalError(f'proposal.research[{i}].code 已有排队或运行中的盲深研')
 
 
 def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candidate_codes: Collection[str],
@@ -166,8 +172,6 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
         path = f'proposal.research[{i}].code'
         if ask.code not in held and ask.code not in candidate_codes:
             raise ProposalError(f'{path} 须为本次材料中的候选或持仓代码')
-        if ask.code in active_codes:
-            raise ProposalError(f'{path} 已有排队或运行中的盲深研')
         if ask.code in requested:
             raise ProposalError(f'{path} 重复请求同一家公司')
         requested.add(ask.code)
@@ -177,6 +181,7 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
             raise ProposalError(f'proposal.research[{i}].question 须为 research_questions 之一' + (
                 f'，或逐字照抄 {ask.code} 卡片 gaps 中的一项：{json.dumps(list(allowed), ensure_ascii=False)}'
                 if allowed else f'（{ask.code} 卡片没有 gaps）'))
+    _check_research_queue(parsed.research, active_codes)
     if parsed.holdings.keys() != held:
         raise ProposalError(f'proposal.holdings 缺少 {sorted(held - parsed.holdings.keys())}，'
                             f'多出 {sorted(parsed.holdings.keys() - held)}')
@@ -235,20 +240,26 @@ def latest(conn: sqlite3.Connection, account_scope: str) -> dict | None:
 
 def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
          snapshot: Snapshot, proposal: dict, ruling: dict, candidate_codes: Collection[str],
-         gaps: Mapping[str, Collection[str]] | None = None) -> dict:
-    frozen = _SNAPSHOT.dump_python(snapshot, mode='json')
+         gaps: Mapping[str, Collection[str]] | None = None, parsed: Proposal | None = None) -> dict:
+    """Save a resolved proposal. If provided, parsed is its validation against the session's frozen material."""
+    frozen = SNAPSHOT.dump_python(snapshot, mode='json')
+    proposal_json = gate.canonical(proposal)
     content_hash = gate.digest(dict(snapshot=frozen, proposal=proposal, ruling=ruling))
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()
         if row is None:
-            parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn), gaps=gaps)
-            if resolved(proposal, parsed) != proposal:
-                raise ValueError('proposal.holdings 中的 sell 须先按卖出腿解析为 exit 或 reduce 再入账')
+            if parsed is None:
+                parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn), gaps=gaps)
+            elif parsed.research:
+                # A blind run can be queued after the session's material was frozen.
+                _check_research_queue(parsed.research, active_research(conn))
+            if gate.canonical(parsed.model_dump(exclude_unset=True)) != proposal_json:
+                raise ValueError('入账内容须与已校验提案一致，proposal.holdings 中的 sell 须先按卖出腿解析为 exit 或 reduce')
             row = conn.execute("""INSERT INTO capital_recommendations
                 (request_id, created_at, created_by, content_hash, snapshot, proposal, ruling)
                 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *""",
                 (request_id, db.now(), created_by, content_hash,
-                 gate.canonical(frozen), gate.canonical(proposal), gate.canonical(ruling))).fetchone()
+                 gate.canonical(frozen), proposal_json, gate.canonical(ruling))).fetchone()
         elif row['content_hash'] != content_hash:
             raise ValueError('request_id 已用于不同内容的资金变动建议')
         return _record(row)

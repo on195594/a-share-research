@@ -474,7 +474,7 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
                            candidate_closes={c: v for c, v in snapshot.candidate_closes.items() if c in selected},
                            evidence_refs=snapshot.evidence_refs | dict(report_ids=holding_report_ids,
                                candidate_report_ids=report_ids))
-        public = capital_recommendations._SNAPSHOT.dump_python(snapshot, mode='json', include={
+        public = capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json', include={
             'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes',
             'pool_high_water', 'pool_drawdown'})
         drawdown_limit = Decimal(str(parameters['drawdown_halt_amount']))

@@ -6,13 +6,7 @@ import json
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from a_share_research.core.market_data import (
-    CACHE_CORRUPT,
-    CACHE_FUTURE_TIMESTAMP,
-    CACHE_MALFORMED,
-    CACHE_STALE,
-    MarketDataResult,
-)
+from a_share_research.core.market_data import CACHE_STALE, MarketDataResult
 
 from a_share_research.policy.v0 import __version__ as _V0_VERSION
 from a_share_research.policy.v0 import (
@@ -280,8 +274,6 @@ def _industry_context(
         if result.status == "ok"
         else "stale"
         if error_code == CACHE_STALE
-        else "invalid"
-        if error_code in {CACHE_CORRUPT, CACHE_MALFORMED, CACHE_FUTURE_TIMESTAMP}
         else "unavailable"
     )
     return {

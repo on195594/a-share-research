@@ -24,11 +24,23 @@ def normalize_key(code: str) -> str:
 
 
 def infer_ts_code(code: str) -> str:
-    """Preserve an explicit suffix or infer one using a-stock-lib's exchange rules."""
+    """Preserve an explicit suffix or infer one using the TuShare exchange rules."""
     key, suffix = parse_code(code)
     if suffix is not None:
         return f"{key}.{suffix}"
-    # Deferred: the provider module pulls pandas, which code parsing does not otherwise need.
-    from a_share_research.core.providers.tushare_quotes import to_tushare_stock_code
-
     return to_tushare_stock_code(key)
+
+
+def to_tushare_stock_code(code: str) -> str:
+    normalized = code.strip().upper()
+    if normalized.endswith((".SH", ".SZ", ".BJ")):
+        return normalized
+    if len(normalized) != 6 or not normalized.isdigit():
+        raise ValueError(f"unsupported stock code: {code}")
+    if normalized.startswith("6"):
+        return f"{normalized}.SH"
+    if normalized.startswith(("0", "3")):
+        return f"{normalized}.SZ"
+    if normalized.startswith(("4", "8", "92")):
+        return f"{normalized}.BJ"
+    raise ValueError(f"unsupported stock code: {code}")

@@ -140,7 +140,7 @@ def test_search_explains_fallback_and_null_legacy_request_renders(feedback_web):
     web.conn.execute('UPDATE reports SET passed=0 WHERE id=39')
     old = json.loads(web.conn.execute('SELECT body FROM reports WHERE id=37').fetchone()[0])
     term = old['risks'][0]['text'][:12]
-    html = web.research_library(request, content=term, page=1).body.decode()
+    html = web.research_library(request, q=term, page=1).body.decode()
     assert '最新正式报告' in html and '复核未通过' in html and '当前结果来自最近通过报告' in html
     assert 'id="search-query"' in html  # The current library uses one unified search box.
     # Captured old rows have JSON null, not SQL NULL, in request.

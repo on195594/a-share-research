@@ -89,6 +89,22 @@ def test_frozen_record_idempotency_and_immutability(account):
     assert ledger.get(conn, first['id']) == ledger.latest(conn, snapshot.account_scope) == first
 
 
+def test_prevalidated_research_conflict_at_freeze(account):
+    conn, creator, snapshot = account
+    proposal = rotation() | dict(research=[dict(code='600981', question='利润是否转化为现金流？')])
+    parsed = ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, [])
+    with pytest.raises(ValueError, match='入账内容须与已校验提案一致'):
+        ledger.save(conn, request_id='mismatched', created_by=creator, snapshot=snapshot,
+                    proposal=proposal | dict(research=[]), parsed=parsed, ruling=ruling(snapshot, proposal),
+                    candidate_codes=snapshot.candidate_closes)
+    db.create_run(conn, '600981', status='queued')
+    with pytest.raises(ledger.ProposalError, match=r'research\[0\]\.code 已有排队或运行中的盲深研'):
+        ledger.save(conn, request_id='queue-changed', created_by=creator, snapshot=snapshot,
+                    proposal=proposal, parsed=parsed, ruling=ruling(snapshot, proposal),
+                    candidate_codes=snapshot.candidate_closes)
+    assert ledger.latest(conn, snapshot.account_scope) is None
+
+
 def test_latest_keep_is_scoped_and_uses_append_order(account):
     conn, creator, snapshot = account
     assert ledger.latest(conn, snapshot.account_scope) is None and ledger.get(conn, 1) is None

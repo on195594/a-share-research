@@ -180,7 +180,7 @@ def validate_rows(rows, table):
 def industry_trend(code, level='l2'):
     if level not in sources.SW_LEVELS:
         raise ValueError('level 可用 l1/l2/l3，默认 l2')
-    code = sources.to_tushare_stock_code(code)
+    code = stock_codes.to_tushare_stock_code(code)
     started = time.monotonic()
     stats = {'upstream_calls': 0, 'cache_hits': 0, 'queries': []}
 

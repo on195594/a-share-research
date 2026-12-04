@@ -15,7 +15,6 @@ import pandas as pd
 from a_share_research import companies, db, disclosure_checks, market, material, ready_set, scans, service, sources, stock_codes
 from a_share_research.account import ledger
 from a_share_research.core import boards
-from a_share_research.core.providers.tushare_quotes import to_tushare_stock_code
 from a_share_research.prompts import render_prompt
 from a_share_research.screening_factors import windfall
 
@@ -737,7 +736,7 @@ def discover(
         if (now or datetime.now(db.SHANGHAI)).hour == DISCLOSURE_PRIORITY_HOUR:
             break
         fetches += 1
-        ts_code = to_tushare_stock_code(code)
+        ts_code = stock_codes.to_tushare_stock_code(code)
         try:
             ind = market.retrying_query(
                 pro, "fina_indicator", ts_code=ts_code, start_date=since, end_date=trade_day, fields=INDICATOR_FIELDS
@@ -802,7 +801,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
         _, active = excluded_companies(conn)
         history = scans.ScanHistory(conn)
         for code in codes:
-            close = closes.get(to_tushare_stock_code(code))
+            close = closes.get(stock_codes.to_tushare_stock_code(code))
             if close is None or code in held or code in active or not boards.advisable(code, untradable):
                 continue
             card = scans.card_or_none(conn, code, history=history)
