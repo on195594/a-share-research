@@ -1,4 +1,4 @@
-"""Read-only integrity check of the database and PDF store; lists problems, never repairs.
+"""Read-only integrity check of the database, PDF store and account evidence; lists problems, never repairs.
 
 Guards against accidental corruption and half-written files, not against someone who can
 write the data directory (they could rewrite a row and its hash alike). Run it before a
@@ -11,12 +11,20 @@ import json
 import sqlite3
 from pathlib import Path
 
-from a_share_research import db
+from a_share_research import db, gate
+from a_share_research.account import evidence
 from a_share_research.evidence import material_hash
 
+# v1 batch snapshots, then the v8 annual-pool columns; older backups lack the latter.
+BATCH_JSON = ("rule", "universe", "q20", "q5", "selection", "l5", "entry", "marks",
+              "s10", "sq3", "sl3", "coverage", "small_selection")
 
-def check(database: Path, pdf_dir: Path) -> tuple[list[str], dict]:
-    """Return (problems, counts); a missing directory or database file is itself a problem."""
+
+def check(database: Path, pdf_dir: Path, evidence_dir: Path | None = None) -> tuple[list[str], dict]:
+    """Return (problems, counts); a missing directory or database file is itself a problem.
+
+    evidence_dir defaults to account-evidence beside the database, as in the data directory and backups.
+    """
     if not database.is_file():
         return [f"数据库不存在：{database}"], {}
     conn = sqlite3.connect(f"file:{database}?mode=ro", uri=True, isolation_level=None)
@@ -25,9 +33,14 @@ def check(database: Path, pdf_dir: Path) -> tuple[list[str], dict]:
         # One read transaction: a report published mid-check must not be compared with an older run row.
         conn.execute("BEGIN")
         problems, counts = _check_rows(conn)
+        hashes = _evidence_hashes(conn, problems)
         conn.execute("COMMIT")
     finally:
         conn.close()
+    if hashes:
+        problems.extend(evidence.inspect_files(Path(evidence_dir or database.parent / "account-evidence").absolute(),
+                                               hashes))
+    counts["account_evidence"] = len(hashes)
     pdfs = sorted(pdf_dir.glob("*.pdf")) if pdf_dir.is_dir() else []
     for pdf in pdfs:
         if hashlib.sha256(pdf.read_bytes()).hexdigest() != pdf.stem:
@@ -105,14 +118,16 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
         if _object(price["body"]) is None:
             problems.append(f"价格参考 {price['id']}：正文不是 JSON 对象")
     # A database not yet opened by this version has no batches table.
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'batches'").fetchone():
-        for batch in conn.execute("SELECT * FROM batches ORDER BY id"):
-            for column in ("rule", "universe", "q20", "q5", "selection", "l5", "entry", "marks"):
+    columns = [column for column in BATCH_JSON if column in _columns(conn, "batches")]
+    if columns:
+        for batch in conn.execute(f"SELECT id, {', '.join(columns)} FROM batches ORDER BY id"):
+            for column in columns:
                 try:
                     if batch[column] is not None:
                         json.loads(batch[column])
                 except ValueError:
                     problems.append(f"批次 {batch['id']}：{column} 不是合法 JSON")
+    _check_capital(conn, problems)
     from a_share_research.account.audit import inspect as inspect_account
     problems.extend(inspect_account(conn))
     from a_share_research.account.position_store import inspect as inspect_positions
@@ -127,6 +142,71 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
     problems.extend(inspect_analysis(conn))
     return problems, {"runs_with_material": len(materials), "calls": calls, "reports": reports,
                       "reports_without_hash": unhashed, **_check_relations(conn, problems)}
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """Stored columns only; an absent table (older backup) has none."""
+    return {row["name"] for row in conn.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+
+
+def _check_capital(conn: sqlite3.Connection, problems: list[str]) -> None:
+    """v26–v29 decision tables. Generated columns are never read: they raise on malformed JSON."""
+    recommendations = set()
+    if _columns(conn, "capital_recommendations"):
+        identities = {row[0] for row in conn.execute("SELECT identity FROM policy_versions")}
+        activations = {row[0] for row in conn.execute("SELECT id FROM policy_activations")}
+        for row in conn.execute("SELECT id, content_hash, snapshot, proposal, ruling"
+                                " FROM capital_recommendations ORDER BY id"):
+            recommendations.add(row["id"])
+            content = {field: _object(row[field]) for field in ("snapshot", "proposal", "ruling")}
+            broken = [field for field, value in content.items() if value is None]
+            if broken:
+                problems.append(f"资金建议 {row['id']}：{'、'.join(broken)} 不是 JSON 对象")
+                continue
+            try:
+                matches = gate.digest(content) == row["content_hash"]
+            except ValueError:  # NaN/Infinity were never written by the canonical encoder
+                matches = False
+            if not matches:
+                problems.append(f"资金建议 {row['id']}：内容与写入时的哈希不符")
+            if content["snapshot"].get("identity") not in identities:
+                problems.append(f"资金建议 {row['id']}：引用的政策身份不存在")
+            if content["snapshot"].get("activation_id") not in activations:
+                problems.append(f"资金建议 {row['id']}：引用的政策激活不存在")
+    if _columns(conn, "capital_decision_tasks"):
+        for row in conn.execute("SELECT id, status, recommendation_id, calls FROM capital_decision_tasks ORDER BY id"):
+            try:
+                calls = json.loads(row["calls"])
+            except (ValueError, TypeError):
+                calls = None
+            if not isinstance(calls, list):
+                problems.append(f"资金决定任务 {row['id']}：calls 不是 JSON 数组")
+            if row["recommendation_id"] is None:
+                if row["status"] == "done":
+                    problems.append(f"资金决定任务 {row['id']}：已完成但未关联资金建议")
+            elif row["recommendation_id"] not in recommendations:
+                problems.append(f"资金决定任务 {row['id']}：关联的资金建议 {row['recommendation_id']} 不存在")
+    if _columns(conn, "capital_simulations"):
+        for row in conn.execute("SELECT recommendation_id, state FROM capital_simulations ORDER BY recommendation_id"):
+            if _object(row["state"]) is None:
+                problems.append(f"资金建议 {row['recommendation_id']} 的模拟：state 不是 JSON 对象")
+            if row["recommendation_id"] not in recommendations:
+                problems.append(f"资金建议 {row['recommendation_id']} 的模拟：资金建议不存在")
+    if _columns(conn, "scheduled_runs"):
+        for row in conn.execute("SELECT id, state, result FROM scheduled_runs ORDER BY id"):
+            for field in ("state", "result"):
+                if _object(row[field]) is None:
+                    problems.append(f"定时任务 {row['id']}：{field} 不是 JSON 对象")
+
+
+def _evidence_hashes(conn: sqlite3.Connection, problems: list[str]) -> list[str]:
+    """Every account evidence hash the database commits to, as a backup must carry them."""
+    from a_share_research import backup  # backup imports this module
+    try:
+        return backup.account_evidence(conn)
+    except ValueError as exc:  # messages name the table and column, never the referenced content
+        problems.append(f"账户凭证引用无法解析：{exc}")
+        return []
 
 
 def _check_relations(conn: sqlite3.Connection, problems: list[str]) -> dict:
@@ -152,8 +232,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--db", type=Path, default=db.DATA / "app.db")
     parser.add_argument("--pdf-dir", type=Path, default=db.DATA / "pdf")
+    parser.add_argument("--evidence-dir", type=Path, default=db.DATA / "account-evidence")
     args = parser.parse_args()
-    problems, counts = check(args.db, args.pdf_dir)
+    problems, counts = check(args.db, args.pdf_dir, args.evidence_dir)
     print(json.dumps({"ok": not problems, "counts": counts, "problems": problems}, ensure_ascii=False, indent=2))
     raise SystemExit(1 if problems else 0)
 

@@ -187,9 +187,23 @@ def required(conn: sqlite3.Connection, *, include_uploads: bool = True) -> dict[
     Both sqlite3.Row and ordinary tuple row factories are supported.
     """
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    pdf = set()
+    if 'runs' in tables:
+        for (value,) in conn.execute('SELECT material FROM runs WHERE material IS NOT NULL'):
+            pdf.update(_material(value, 'runs.material'))
+    if 'reports' in tables:
+        for (value,) in conn.execute('SELECT body FROM reports'):
+            label = 'reports.body'
+            pdf.update(_documents(_object(_json(value, label), label), label))
+    return {'account_evidence': account_evidence(conn, include_uploads=include_uploads), 'pdf': sorted(pdf)}
+
+
+def account_evidence(conn: sqlite3.Connection, *, include_uploads: bool = True) -> list[str]:
+    """Sorted hashes of every committed account evidence reference; missing tables are older schemas."""
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not include_uploads:
         tables.discard('account_evidence_uploads')
-    account, pdf = set(), set()
+    account = set()
     for table, column, is_list in (
         ('account_evidence_uploads', 'sha256', False),
         ('account_books', 'opening_evidence', False),
@@ -207,14 +221,7 @@ def required(conn: sqlite3.Connection, *, include_uploads: bool = True) -> dict[
         for (value,) in conn.execute("SELECT request FROM account_batches WHERE status='posted'"):
             request = _object(_json(value, label), label)
             account.update(_hashes(request.get('evidence_hashes'), label))
-    if 'runs' in tables:
-        for (value,) in conn.execute('SELECT material FROM runs WHERE material IS NOT NULL'):
-            pdf.update(_material(value, 'runs.material'))
-    if 'reports' in tables:
-        for (value,) in conn.execute('SELECT body FROM reports'):
-            label = 'reports.body'
-            pdf.update(_documents(_object(_json(value, label), label), label))
-    return {'account_evidence': sorted(account), 'pdf': sorted(pdf)}
+    return sorted(account)
 
 
 def _sync_directory(directory):

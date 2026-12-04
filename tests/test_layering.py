@@ -133,13 +133,27 @@ def test_package_uses_absolute_imports():
                 assert node.level == 0, (str(path.relative_to(PACKAGE)), node.lineno)
 
 
+# Policy collectors run in isolated subprocesses and hand them only the market credential.
+TOKEN_READERS = {"market.py", "policy/monitor.py", "policy/capture.py", "policy/v0/paths.py"}
+# Transitional direct provider users outside market.py; shrink this list, never grow it.
+PROVIDER_IMPORTERS = {
+    "market.py", "sources.py", "research.py", "account/nav.py", "policy/benchmark.py",
+    "policy/capture.py", "policy/daily_brief.py", "policy/v0/commands_holdings.py",
+}
+
+
 def test_market_gateway_boundary():
     forbidden = {"a_share_research.screening._pro", "a_share_research.screening._trade_days"}
-    for path in sorted(PACKAGE.glob("*.py")):
+    importers = set()
+    for path in sorted(PACKAGE.rglob("*.py")):
+        name = path.relative_to(PACKAGE).as_posix()
+        if name.startswith("core/providers/"):
+            continue  # the provider library owns its client and credential
         source = path.read_text()
-        if path.name != "market.py":
-            assert "pro_api(" not in source, path.name
-            assert "TUSHARE_TOKEN" not in source, path.name
+        if name != "market.py":
+            assert "pro_api(" not in source, name
+        if name not in TOKEN_READERS:
+            assert "TUSHARE_TOKEN" not in source, name
 
         tree = ast.parse(source)
         imports = {}
@@ -149,15 +163,19 @@ def test_market_gateway_boundary():
                     imports[alias.asname or alias.name.split(".")[0]] = (
                         alias.name if alias.asname else alias.name.split(".")[0]
                     )
-                    _check_dependency(path, alias.name)
+                    _check_dependency(name, alias.name)
+                    if alias.name.startswith("a_share_research.core.providers") and not name.startswith("core/"):
+                        importers.add(name)
             elif isinstance(node, ast.ImportFrom):
                 module = node.module or ""
                 for alias in node.names:
                     target = f"{module}.{alias.name}"
                     imports[alias.asname or alias.name] = target
-                    _check_dependency(path, target)
-                    if path.name != "screening.py":
-                        assert target not in forbidden, (path.name, target)
+                    _check_dependency(name, target)
+                    if target.startswith("a_share_research.core.providers") and not name.startswith("core/"):
+                        importers.add(name)
+                    if name != "screening.py":
+                        assert target not in forbidden, (name, target)
 
         for node in ast.walk(tree):
             if not isinstance(node, ast.Attribute):
@@ -169,15 +187,16 @@ def test_market_gateway_boundary():
                 root = root.value
             if isinstance(root, ast.Name):
                 target = ".".join([imports.get(root.id, root.id), *reversed(parts)])
-                if path.name != "screening.py":
-                    assert target not in forbidden, (path.name, target)
+                if name != "screening.py":
+                    assert target not in forbidden, (name, target)
+    assert importers <= PROVIDER_IMPORTERS, sorted(importers - PROVIDER_IMPORTERS)
 
 
-def _check_dependency(path: Path, target: str) -> None:
+def _check_dependency(name: str, target: str) -> None:
     if not target.startswith("a_share_research."):
         return
     dependency = target.split(".")[1]
-    if path.name == "market.py":
+    if name == "market.py":
         assert dependency in {"db", "companies", "core", "stock_codes"}, target  # core is the merged provider library
-    if path.name == "sources.py":
+    if name == "sources.py":
         assert dependency != "screening", target

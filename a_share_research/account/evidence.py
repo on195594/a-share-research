@@ -149,6 +149,25 @@ def check_projection_files(directory: Path, hashes: set[str], *, verify_evidence
                     pass
 
 
+def inspect_files(directory: Path, hashes: Iterable[str]) -> list[str]:
+    """List every missing, unsafe or altered original by hash; never reads contents into messages."""
+    try:
+        with _read_directory(directory) as fd:
+            problems = []
+            for sha in sorted(set(hashes)):
+                try:
+                    _hash_file(fd, _name(sha))
+                except FileNotFoundError:
+                    problems.append(f'账户凭证 {sha}：原件缺失')
+                except OSError:  # ELOOP for a symlink, or a FIFO/device that cannot be read safely
+                    problems.append(f'账户凭证 {sha}：原件不可安全打开（符号链接或非常规文件）')
+                except EvidenceError as exc:
+                    problems.append(f'账户凭证 {sha}：{exc}')
+            return problems
+    except EvidenceError as exc:
+        return [f'账户凭证目录 {directory}：{exc}（须为当前用户所有、权限0700且不经符号链接）']
+
+
 def precheck(directory: Path, sha256: str) -> FileIdentity:
     sha = _name(sha256)
     with _read_directory(directory) as fd:
