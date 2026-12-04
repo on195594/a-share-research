@@ -9,11 +9,7 @@ def collect(parameters: dict, previous_state: dict, *, source: dict | None = Non
     from a_share_research.policy import capture, evaluation
     from a_share_research.policy.v0 import db, domain, market_quotes
     previous_state = validate_state(previous_state)
-    with capture._ledger_projection(source):
-        now = domain.cst_now()
-        capture._current_policy(parameters, now)
-        if source is not None and parameters.get('account_scope') != source['watermark']['account_scope']:
-            raise capture.CaptureError('ledger binding differs from selected policy scope')
+    with capture.ledger_session(parameters, source, include_analysis=False) as (now, _):
         holdings, quotes = [], {}
         if domain.is_a_share_trading_hours(now):
             with db.read_only_db_session() as conn:
@@ -22,7 +18,6 @@ def collect(parameters: dict, previous_state: dict, *, source: dict | None = Non
             holdings = [dict(zip(('code', 'name', 'stop_loss_15', 'stop_loss_20'), row, strict=True)) for row in rows]
             if holdings:
                 quotes = market_quotes.fetch_current_price_quotes([row['code'] for row in holdings])
-        capture._current_policy(parameters, domain.cst_now())
         return evaluation.pack(dict(risk_policy=parameters, now=now, holdings=holdings,
                                     quotes=quotes, previous_state=previous_state))
 

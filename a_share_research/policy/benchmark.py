@@ -39,14 +39,10 @@ def _response(call, *, kind: str, source: str) -> dict:
 def collect(parameters: dict, end: str, *, source: dict | None = None) -> dict:
     from a_share_research.core.providers import TushareMarketDataProvider
     from a_share_research.policy import benchmark_evaluation, capture, evaluation
-    from a_share_research.policy.v0 import db, domain, paths
+    from a_share_research.policy.v0 import db, paths
     from a_share_research.policy.v0.benchmark_input import BENCHMARKS, prepare
     end = _end(end)
-    with capture._ledger_projection(source):
-        now = domain.cst_now()
-        capture._current_policy(parameters, now)
-        if source is not None and parameters.get('account_scope') != source['watermark']['account_scope']:
-            raise capture.CaptureError('ledger binding differs from selected policy scope')
+    with capture.ledger_session(parameters, source, include_analysis=False) as (now, _):
         with db.read_only_db_session() as conn:
             events = conn.execute('SELECT code,event_type,event_date,shares,price,fees,tax,cash_amount,inferred '
                                   'FROM holding_events WHERE event_date<=? ORDER BY event_date,id', (end,)).fetchall()
@@ -67,7 +63,6 @@ def collect(parameters: dict, end: str, *, source: dict | None = None) -> dict:
                     if shares:
                         prices[code] = _response(lambda: provider.fetch_close_price(code, prepared['valuation_day']),
                                                 kind='stock', source='tushare.daily')
-        capture._current_policy(parameters, domain.cst_now())
         return evaluation.pack(dict(risk_policy=parameters, now=now, end=end,
                                     events=[list(row) for row in events], indices=indices, prices=prices))
 

@@ -12,7 +12,8 @@ from pydantic import BaseModel, ConfigDict, create_model
 
 from a_share_research import gate
 from a_share_research.core.market_data import MarketDataResult
-from a_share_research.policy.v0 import commands_monitor, risk_budget, risk_policy
+from a_share_research.policy import account_input
+from a_share_research.policy.v0 import commands_monitor, domain, risk_budget, risk_policy
 from a_share_research.policy.v0.market_quotes import PriceQuote
 
 
@@ -129,22 +130,27 @@ class Bundle(BaseModel):
     research_result: dict
 
 
+def validate_bundle(bundle: dict, parameters: dict, model_cls, *, cst: bool = False):
+    """Validate captured JSON, parameters, identity match, timestamp, and policy window."""
+    _json(bundle)
+    validate_parameters(parameters)
+    parsed = model_cls.model_validate(bundle)
+    if gate.canonical(parsed.risk_policy) != gate.canonical(parameters):
+        raise EvaluationError('bundle.risk_policy does not match registered parameters')
+    now = _time(parsed.now, 'now')
+    if cst:
+        now = now.astimezone(domain._CST)
+    if account_input.policy_window_status(parameters, now) is not None:
+        raise EvaluationError('registered policy is not effective at the captured evaluation time')
+    return parsed, now
+
+
 def evaluate(bundle: dict, parameters: dict) -> dict:
     """Return the unchanged monitor-v1 result for one explicit, fixed JSON input."""
     try:
-        _json(bundle)
-        validate_parameters(parameters)
-        parsed = Bundle.model_validate(bundle)
-        if gate.canonical(parsed.risk_policy) != gate.canonical(parameters):
-            raise EvaluationError('bundle.risk_policy does not match registered parameters')
-        current = _time(parsed.now, 'now')
+        parsed, current = validate_bundle(bundle, parameters, Bundle)
         if parameters['source'] == 'not_applied_account_scope_required' and not parsed.account_scope_required:
             raise EvaluationError('unapplied policy requires account_scope_required=true')
-        if 'effective_from' in parameters:
-            if (_time(parameters['effective_from'], 'effective_from') > current
-                    or _time(parameters['confirmed_at'], 'confirmed_at') > current
-                    or parameters.get('effective_to') is not None and current > _time(parameters['effective_to'], 'effective_to')):
-                raise EvaluationError('registered policy is not effective at the captured evaluation time')
         local = parsed.local
         if (set(local) != {'holdings', 'closed_count'} or not isinstance(local['holdings'], list)
                 or any(not isinstance(item, dict) for item in local['holdings'])

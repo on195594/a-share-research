@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from a_share_research import api_keys, db, gate
-from a_share_research.policy import identity
+from a_share_research.policy import account_input, identity
 
 
 class PolicyError(ValueError):
@@ -119,12 +119,8 @@ def _activate_in_tx(conn, selected, *, expected_id, request_id, reason, activate
     if parameters['source'] == 'not_applied_account_scope_required':
         raise PolicyError('尚未确认账户作用域的参数只能作历史重放，不能启用')
     stamp = db.now() if stamp is None else stamp
-    if 'effective_from' in parameters:
-        now = datetime.fromisoformat(stamp)
-        if (datetime.fromisoformat(parameters['effective_from']) > now
-                or datetime.fromisoformat(parameters['confirmed_at']) > now
-                or parameters.get('effective_to') is not None and now > datetime.fromisoformat(parameters['effective_to'])):
-            raise PolicyError('政策参数在切换时尚未生效、未确认或已经到期')
+    if account_input.policy_window_status(parameters, datetime.fromisoformat(stamp)) is not None:
+        raise PolicyError('政策参数在切换时尚未生效、未确认或已经到期')
     old = _current(conn)
     if (old['id'] if old else 0) != expected_id:
         raise PolicyError('生效指针已变化，请重新读取后决定')

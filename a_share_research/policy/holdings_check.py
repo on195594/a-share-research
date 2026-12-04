@@ -5,11 +5,8 @@ from a_share_research.policy import monitor
 
 def collect(parameters: dict, *, source: dict | None = None) -> dict:
     from a_share_research.policy import capture, evaluation
-    from a_share_research.policy.v0 import db, domain, market_quotes
-    with capture._ledger_projection(source):
-        capture._current_policy(parameters, domain.cst_now())
-        if source is not None and parameters.get('account_scope') != source['watermark']['account_scope']:
-            raise capture.CaptureError('ledger binding differs from selected policy scope')
+    from a_share_research.policy.v0 import db, market_quotes
+    with capture.ledger_session(parameters, source) as (now, _):
         with db.read_only_db_session() as conn, conn:
             if not conn.in_transaction:
                 conn.execute('BEGIN DEFERRED')
@@ -17,14 +14,12 @@ def collect(parameters: dict, *, source: dict | None = None) -> dict:
                                     'FROM holdings WHERE exit_date IS NULL ORDER BY code').fetchall()
             defers = conn.execute("SELECT holding_id,evidence,review_due FROM holding_alerts "
                                  "WHERE reason_code='price_stop2_liquidity_defer' AND status!='resolved'").fetchall()
-        now = domain.cst_now()
         quotes, market_snapshot = {}, None
         if holdings:
             codes = [row[1] for row in holdings]
             quotes = market_quotes.fetch_current_price_quotes(codes)
             # The v0 provider currently returns None. Retain that absence, never invent a market count.
             market_snapshot = market_quotes.fetch_market_limit_down_snapshot()
-        capture._current_policy(parameters, domain.cst_now())
         return evaluation.pack(dict(risk_policy=parameters, now=now, holdings=[list(row) for row in holdings],
                                     defers=[list(row) for row in defers], quotes=quotes,
                                     market_snapshot=market_snapshot))

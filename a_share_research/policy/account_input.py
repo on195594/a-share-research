@@ -49,6 +49,24 @@ def _timestamp(value):
         raise AccountInputError('账本采集记录时间须含时区') from None
 
 
+def policy_window_status(parameters: dict, now: datetime) -> str | None:
+    """Return 'not_effective', 'expired', or None for the policy's effective/confirmed window."""
+    if 'effective_from' not in parameters:
+        if parameters.get('source') == 'policy_file':
+            raise ValueError('missing policy period')
+        return None
+    begin = _timestamp(parameters['effective_from'])
+    confirmed = _timestamp(parameters['confirmed_at'])
+    end = _timestamp(parameters['effective_to']) if parameters.get('effective_to') is not None else None
+    if end is not None and end < begin:
+        raise ValueError('invalid policy period')
+    if now < begin or now < confirmed:
+        return 'not_effective'
+    if end is not None and now > end:
+        return 'expired'
+    return None
+
+
 def _json(value):
     try:
         return gate.loads_strict(value)

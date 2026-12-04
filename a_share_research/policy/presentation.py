@@ -28,18 +28,9 @@ def registered_profiles(conn):
 
 
 def _period(parameters, now):
-    if parameters.get('source')=='not_applied_account_scope_required':
+    if parameters.get('source') == 'not_applied_account_scope_required':
         return 'not_effective'
-    if 'effective_from' not in parameters:
-        if parameters.get('source')=='policy_file':raise ValueError('missing policy period')
-        return None
-    begin=account_input._timestamp(parameters['effective_from'])
-    confirmed=account_input._timestamp(parameters['confirmed_at'])
-    end=account_input._timestamp(parameters['effective_to']) if parameters.get('effective_to') is not None else None
-    if end is not None and end<begin:raise ValueError('invalid policy period')
-    if now<begin or now<confirmed:return 'not_effective'
-    if end is not None and now>end:return 'expired'
-    return None
+    return account_input.policy_window_status(parameters, now)
 
 
 def _source(conn, parameters):

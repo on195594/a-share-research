@@ -1,7 +1,6 @@
 """Pure replay of v0 stop notifications with an explicit clock, policy and prior state."""
 from pydantic import BaseModel, ConfigDict, Field
 
-from a_share_research import gate
 from a_share_research.policy import evaluation
 from a_share_research.policy.stop_state import StopState
 from a_share_research.policy.v0 import commands_holdings, domain, risk_budget, risk_gates
@@ -27,18 +26,7 @@ class Bundle(BaseModel):
 
 def evaluate(bundle: dict, parameters: dict) -> dict:
     """Return legacy output and next notification state; never read a clock, file or provider."""
-    evaluation._json(bundle)
-    evaluation.validate_parameters(parameters)
-    parsed = Bundle.model_validate(bundle)
-    if gate.canonical(parsed.risk_policy) != gate.canonical(parameters):
-        raise evaluation.EvaluationError('bundle.risk_policy does not match registered parameters')
-    now = evaluation._time(parsed.now, 'now').astimezone(domain._CST)
-    if 'effective_from' in parameters:
-        if (evaluation._time(parameters['effective_from'], 'effective_from') > now
-                or evaluation._time(parameters['confirmed_at'], 'confirmed_at') > now
-                or parameters.get('effective_to') is not None
-                and now > evaluation._time(parameters['effective_to'], 'effective_to')):
-            raise evaluation.EvaluationError('registered policy is not effective at the captured evaluation time')
+    parsed, now = evaluation.validate_bundle(bundle, parameters, Bundle, cst=True)
     previous = parsed.previous_state.model_dump(mode='json', exclude_unset=True)
     result = dict(status='outside_session', exit_code=0, stdout='', stderr='', state=previous, alerts=[])
     if not domain.is_a_share_trading_hours(now):

@@ -2,7 +2,7 @@
 
 import pytest
 
-from a_share_research.policy.v0.position_ledger import (
+from a_share_research.policy.v0.benchmark_input import (
     ledger_cash_flows,
     public_market_equivalent,
 )

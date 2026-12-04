@@ -108,6 +108,18 @@ def test_projection_verifies_evidence_once_and_rechecks_binding_on_exit(ledger_m
     assert reads == [True, False]
 
 
+def test_projection_without_analysis_clears_and_restores_analysis_shadow(ledger_monitor, monkeypatch):
+    (path, conn, *_), *_ = ledger_monitor
+    source = monitor._source(conn, path.parent)
+    monkeypatch.setenv('POLICY_V0_ACCOUNT_SHADOW', 'previous-account')
+    monkeypatch.setenv('POLICY_V0_ANALYSIS_SHADOW', 'previous-analysis')
+    with capture._ledger_projection(source, include_analysis=False):
+        assert capture.os.environ['POLICY_V0_ACCOUNT_SHADOW'] == 'a'
+        assert 'POLICY_V0_ANALYSIS_SHADOW' not in capture.os.environ
+    assert capture.os.environ['POLICY_V0_ACCOUNT_SHADOW'] == 'previous-account'
+    assert capture.os.environ['POLICY_V0_ANALYSIS_SHADOW'] == 'previous-analysis'
+
+
 def test_monitor_overview_validates_capture_without_reading_input(ledger_monitor):
     (_, conn, *_), *_ = ledger_monitor
     receipt = run(ledger_monitor)

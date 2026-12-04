@@ -4,7 +4,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from a_share_research import gate
 from a_share_research.policy import evaluation
 from a_share_research.policy.v0 import benchmark_input
 
@@ -107,18 +106,7 @@ def index_closes(indices: dict, end: str) -> dict | None:
 
 
 def evaluate(bundle: dict, parameters: dict) -> dict:
-    evaluation._json(bundle)
-    evaluation.validate_parameters(parameters)
-    parsed = Bundle.model_validate(bundle)
-    if gate.canonical(parsed.risk_policy) != gate.canonical(parameters):
-        raise evaluation.EvaluationError('bundle.risk_policy does not match registered parameters')
-    now = evaluation._time(parsed.now, 'now')
-    if 'effective_from' in parameters:
-        if (evaluation._time(parameters['effective_from'], 'effective_from') > now
-                or evaluation._time(parameters['confirmed_at'], 'confirmed_at') > now
-                or parameters.get('effective_to') is not None
-                and now > evaluation._time(parameters['effective_to'], 'effective_to')):
-            raise evaluation.EvaluationError('registered policy is not effective at the captured evaluation time')
+    parsed, _ = evaluation.validate_bundle(bundle, parameters, Bundle)
     end = _day(parsed.end)
     _events(parsed.events, end)
     for response in [*parsed.indices.values(), *parsed.prices.values()]:
