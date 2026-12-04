@@ -134,9 +134,9 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     seen_capital = []
 
     def check_capital(session):
-        next_task = session._next().structured_content
-        seen_capital.append((session.active_profile, next_task["profile_sha256"],
-                             session.deadline, next_task["remaining_ms"]))
+        context = session._context()
+        seen_capital.append((session.active_profile, context["profile_sha256"],
+                             session.deadline, context["remaining_ms"]))
         session.finished = True
 
     monkeypatch.setattr(capital_decide.capital_material, "prepare", prepare_mutating_models)

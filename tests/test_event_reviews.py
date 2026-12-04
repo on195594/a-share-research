@@ -234,8 +234,7 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
         draft = report(answer=report()['risks'])
         receipt = session._submit(draft)
         assert receipt['status'] == 'review', receipt
-        binding = receipt['binding']
-        session._review(dict(version=1, draft_sha256=binding['draft_sha256'], material_sha256=binding['material_sha256'],
+        session._review(dict(version=1, draft_sha256=research.digest(draft), material_sha256=material.snapshot()['sha256'],
                              issues=[], resolutions=[], risk_resolutions=[]))
 
     monkeypatch.setattr(research, 'gather', lambda code: research.Material.from_snapshot(deepcopy(snapshot)))

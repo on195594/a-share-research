@@ -7,12 +7,12 @@ import type { Pi } from "./runtime.ts";
 import { readProfile, RunnerError } from "./profile.ts";
 import type { Stage } from "./profile.ts";
 import { runResearch } from "./research.ts";
-import { runComparisons } from "./batch.ts";
+import { runCapital } from "./batch.ts";
 
 export async function withWorker(pi: Pi, input: Readable, output: Writable, work: (client: McpClient) => Promise<void>,
                                  requestTimeoutMs: number) {
   // Worker tools run synchronously and are bounded by the run deadline, not by a per-request timer.
-  const client = new pi.mcp.McpClient({ name: "a-share-agent-runner", version: "1", requestTimeoutMs });
+  const client = new pi.mcp.McpClient({ name: "a-share-agent-runner", version: "0.1.0", protocol: "2026-07-28", requestTimeoutMs });
   const transport = new pi.mcp.PipeTransport({
     closeTimeoutMs: 0,
     async open({ onStdout }) {
@@ -65,7 +65,7 @@ async function main() {
         if (mode === "run") {
           await runResearch(client, pi, models, profile, stream, Number(values["run-id"]));
         } else {
-          await runComparisons(client, pi, models, profile, stream, Number(values["task-id"]));
+          await runCapital(client, pi, models, profile, stream, Number(values["task-id"]));
         }
       } catch (error) {
         if (error instanceof RunnerError) throw error;

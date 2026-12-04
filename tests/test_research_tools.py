@@ -352,11 +352,10 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
         assert session._context()['material_block'] == material.prompt_block() != initial['material_block']
         draft = report()
         receipt = session._call('submit_draft', {'draft': draft}).structured_content
-        assert receipt['status'] == 'review' and receipt['material_block'] == material.prompt_block()
-        assert receipt['program_valuation'] == program_valuation(draft, material)
-        assert {k: receipt[k] for k in prompt_fields} == research_mcp.review_prompt(
-            material, draft, receipt['binding'], material_block=material.prompt_block(),
-            valuation=program_valuation(draft, material))
+        binding = session.ledger.request(draft, material.snapshot()['sha256'])
+        assert receipt == {'status': 'review', **research_mcp.review_prompt(
+            material, draft, binding, material_block=material.prompt_block(),
+            valuation=program_valuation(draft, material))}
         # Submitting moved to a new stage, which persisted the tool evidence.
         assert replay_material(conn, run_id).extra['tools'] == session.evidence.traces
         session.evidence.stop('tool_limit', 'explore')

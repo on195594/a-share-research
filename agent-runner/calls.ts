@@ -8,14 +8,23 @@ import type { Pi, ResolvedRole } from "./runtime.ts";
 export type ErrorKind = "timeout" | "provider_error" | "pi_runtime" | "incomplete:length" | "incomplete"
   | "empty_output" | "invalid_output";
 
-function failure(message: AssistantMessage, role: ResolvedRole): ErrorKind | null {
+interface TruncationRecovery {
+  canRecover: () => boolean;
+  consume: () => void;
+}
+
+function failure(message: AssistantMessage, role: ResolvedRole, recovery?: TruncationRecovery): ErrorKind | null {
   const stop = message.stopReason;
   if (stop === "aborted") return "timeout";
   if (stop === "error") return "provider_error";
-  if (stop === "length") return "incomplete:length";
-  if (stop !== "stop" && stop !== "toolUse") return "incomplete";
+  if (stop !== "stop" && stop !== "toolUse" && stop !== "length") return "incomplete";
   if (message.provider !== role.config.provider || message.model !== role.config.model) return "invalid_output";
   const hasTools = message.content.some(block => block.type === "toolCall");
+  if (stop === "length") {
+    if (!hasTools || !recovery?.canRecover()) return "incomplete:length";
+    recovery.consume();
+    return null;
+  }
   const hasText = message.content.some(block => block.type === "text" && block.text.trim());
   if (!hasTools && !hasText) return "empty_output";
   if (hasTools !== (stop === "toolUse")) return "invalid_output";
@@ -30,6 +39,7 @@ interface Invocation {
   options: SimpleStreamOptions;
   timeoutMs: number;
   abort: () => void;
+  recovery?: TruncationRecovery;
 }
 
 // Each retry is another provider request: the caller grants how many it can pay for and is charged before each one.
@@ -39,7 +49,7 @@ export interface RetryBudget {
 }
 
 // Only the reviewed fields cross the audit boundary. Provider error text may contain credentials.
-async function attempt({ pi, stream, role, context, options }: Invocation, number: number, timeout: number) {
+async function attempt({ pi, stream, role, context, options, recovery }: Invocation, number: number, timeout: number) {
   const { provider, model, reasoning, max_tokens } = role.config;
   const sessionId = options.sessionId!;
   const parameters = { maxTokens: max_tokens, reasoning, transport: "sse" as const, maxRetries: 0, sessionId };
@@ -55,7 +65,7 @@ async function attempt({ pi, stream, role, context, options }: Invocation, numbe
       if (event.type === "done" || event.type === "error") break;
     }
     response = await events.result();
-    error_kind = options.signal?.aborted ? "timeout" : failure(response, role);
+    error_kind = options.signal?.aborted ? "timeout" : failure(response, role, recovery);
   } catch {
     error_kind = options.signal?.aborted ? "timeout" : "pi_runtime";
   }
@@ -109,7 +119,7 @@ type AuditPayload = Call & {
 // The runner is headless: an attempt may fail mid-stream and be retried, so the agent only sees the final message,
 // and only after the worker acknowledges every attempt against this exact transcript.
 export function auditedStream(request: Invocation, record: (payload: AuditPayload) => Promise<void>,
-                             fail: (error: unknown) => void, budget: RetryBudget,
+                             fail: (error: unknown) => void, budget?: RetryBudget,
                              onTerminalError?: (kind: ErrorKind) => Promise<void>) {
   const { pi, context, role, options } = request;
   const messages = structuredClone(context.messages);
@@ -120,11 +130,11 @@ export function auditedStream(request: Invocation, record: (payload: AuditPayloa
     const kind: ErrorKind | null = options.signal?.aborted ? "timeout" : call.error_kind;
     if (!call.response || kind) {
       const resolved = kind ?? "invalid_output";
-      if (resolved !== call.error_kind) await onTerminalError?.(resolved);
+      if (resolved === "incomplete:length" || resolved !== call.error_kind) await onTerminalError?.(resolved);
       throw new RunnerError(3, resolved);
     }
     output.push({ type: "start", partial: call.response });
-    output.push({ type: "done", reason: call.response.stopReason as "stop" | "toolUse", message: call.response });
+    output.push({ type: "done", reason: call.response.stopReason as "stop" | "toolUse" | "length", message: call.response });
   }
   void deliver().catch(error => {
     fail(error);

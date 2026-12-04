@@ -100,22 +100,24 @@ def scripted(monkeypatch, proposals):
             async with ClientSession(*client_io) as client:
                 await client.initialize()
                 declared = {t.name: t.input_schema for t in (await client.list_tools()).tools}
+                assert declared.keys() == {'submit_proposal', 'evaluate_legs', 'record_call'}
                 assert declared['submit_proposal'] == capital_recommendations.Proposal.model_json_schema()
                 assert declared['evaluate_legs'] == capital_decide.EvaluateLegsInput.model_json_schema()
-                task = (await client.call_tool('next_comparison', {})).structured_content
-                assert (task['task'], task['tool'], task['max_attempts']) == ('capital_decide', 'submit_proposal', 4)
+                resource, = (await client.list_resources()).resources
+                assert str(resource.uri) == 'capital://task/context' and resource.mime_type == 'application/json'
+                task = json.loads((await client.read_resource(resource.uri)).contents[0].text)
+                assert (task['task_id'], task['max_attempts']) == (session.task_id, 4)
                 messages = [dict(role='system', content=task['system_prompt']), dict(role='user', content=task['prompt'])]
-                tools = [dict(name=task['tool'], parameters=declared[task['tool']])]
+                tools = [dict(name='submit_proposal', parameters=declared['submit_proposal'])]
                 for n, proposal in enumerate(proposals, 1):
-                    call = dict(step=task['task'], messages=messages, tools=tools, response=proposal,
+                    call = dict(step='capital_decide', messages=messages, tools=tools, response=proposal,
                                 error_kind=None, identity={}, usage=None, seconds=0, stop_reason='toolUse')
                     audit = await client.call_tool('record_call', call)
                     assert audit.structured_content == {'attempt': n}
-                    reply = await client.call_tool(task['tool'], proposal)
+                    reply = await client.call_tool('submit_proposal', proposal)
                     feedback.append(reply)
                     messages.extend([dict(role='assistant', content=proposal),
                                      dict(role='toolResult', content=reply.structured_content)])
-                assert (await client.call_tool('next_comparison', {})).structured_content == {'status': 'done'}
             await client_io[1].aclose()
 
     monkeypatch.setattr(capital_decide.runner_process, 'run_capital', lambda session: anyio.run(compare, session))
@@ -862,9 +864,9 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                 group.start_soon(session.serve, *server_io)
                 async with ClientSession(*client_io) as client:
                     await client.initialize()
-                    task = (await client.call_tool('next_comparison', {})).structured_content
+                    task = json.loads((await client.read_resource('capital://task/context')).contents[0].text)
                     assert task['max_attempts'] == 4
-                    call_payload = dict(step=task['task'], messages=[], tools=[], response={},
+                    call_payload = dict(step='capital_decide', messages=[], tools=[], response={},
                                         error_kind=None, identity={}, usage=None, seconds=0, stop_reason='toolUse')
 
                     assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': 1}

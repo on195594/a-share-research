@@ -25,7 +25,7 @@ from a_share_research.material import Material, replay_material
 from a_share_research.model_profile import ActiveProfile, load_active
 from a_share_research.prompts import output_schema, render_prompt, schema_facts
 from a_share_research.research_tools import TOOLS, TOOL_VALIDATORS, EvidenceSession
-from a_share_research.reviewing import PROTOCOL, ReviewFormatError, ReviewLedger, digest
+from a_share_research.reviewing import ReviewFormatError, ReviewLedger, digest
 
 log = logging.getLogger(__name__)
 CONTEXT_URI = "research://run/context"
@@ -56,7 +56,7 @@ def record_call_tool(stages):
 
 CONTROL_TOOLS = [
     _tool("submit_draft", "提交完整研究稿，由程序核查并绑定本次材料。", {"draft": {"type": "object"}}),
-    _tool("review_decide", PROTOCOL, {
+    _tool("review_decide", "提交绑定本轮草稿与材料的完整复核决议。", {
         "version": {"type": "integer", "const": 1}, "draft_sha256": {"type": "string"},
         "material_sha256": {"type": "string"}, **{k: {"type": "array", "items": {"type": "object"}}
                                                   for k in ("issues", "resolutions", "risk_resolutions")}}),
@@ -149,11 +149,6 @@ class ResearchSession:
             self._material_block = self.material.prompt_block()
         return self._material_block
 
-    def _draft_context(self):
-        """Computed once per receipt and shared between its prompt and its fields."""
-        return {"material_block": self.material_block(),
-                "program_valuation": program_valuation(self.draft, self.material)}
-
     def _stage(self, stage):
         self.flush()
         self.stage = stage
@@ -173,11 +168,9 @@ class ResearchSession:
         self.ledger.protect_risks(self.draft)
         self._stage("repair")
         self._chains.pop("repair", None)
-        context = self._draft_context()
-        return {"status": "repair", "problems": self.problems, "indexed_draft": indexed_draft(self.draft),
-                **repair_prompt(self.draft, self.problems, acquire=self.evidence is not None,
-                                material_block=context["material_block"], valuation=context["program_valuation"]),
-                **context}
+        return {"status": "repair", **repair_prompt(
+            self.draft, self.problems, acquire=self.evidence is not None,
+            material_block=self.material_block(), valuation=program_valuation(self.draft, self.material))}
 
     def _submit(self, draft):
         self.draft = draft
@@ -192,11 +185,9 @@ class ResearchSession:
         self._stage("review")
         self._chains.pop("review", None)
         binding = self.ledger.request(draft, self.material.snapshot()["sha256"])
-        context = self._draft_context()
-        return {"status": "review", "draft": draft, "binding": binding, "material_block": context["material_block"],
-                **review_prompt(self.material, draft, binding,
-                                material_block=context["material_block"], valuation=context["program_valuation"]),
-                "program_valuation": context["program_valuation"]}
+        return {"status": "review", **review_prompt(
+            self.material, draft, binding, material_block=self.material_block(),
+            valuation=program_valuation(draft, self.material))}
 
     def _review(self, args):
         if self.stage != "review" or self.draft is None or self.reviewed_binding is not None:
@@ -319,7 +310,6 @@ class ResearchSession:
                 uri=resource.uri, mime_type=resource.mime_type, text=json.dumps(value, ensure_ascii=False))])
 
         server = Server("a-share-research", on_list_tools=list_tools, on_call_tool=call_tool,
-                        get_tool_input_schema=lambda name: catalog[name].input_schema if name in catalog else None,
                         on_list_resources=list_resources, on_read_resource=read_resource)
         if self.evidence is not None:
             async def stop(ctx, params):

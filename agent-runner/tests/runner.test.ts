@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,7 +13,7 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, JsonObject, Message } from "@earendil-works/pi-ai";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
-import { runComparisons } from "../batch.ts";
+import { runCapital } from "../batch.ts";
 import { withWorker } from "../main.ts";
 import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";
@@ -44,15 +45,16 @@ const usage = { input: 7, output: 3, totalTokens: 10, cacheRead: 0, cacheWrite: 
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const controls = ["submit_draft", "submit_patch", "review_decide", "record_call"];
 const evidence = ["calculate", "macro", "peers"];
-const review = { status: "review", binding: { version: 1 }, draft: { title: "bound draft" },
+const review = { status: "review",
   system_prompt: "reviewer instructions", prompt: "review material program value" };
-const repair = { status: "repair", problems: ["resolve this issue"], indexed_draft: { "answer[0]": "original" },
+const repair = { status: "repair",
   system_prompt: "repair instructions", prompt: "resolve this issue answer[0] refreshed material program value" };
 const done = { status: "complete", problems: [] };
 const rejected = { error: "field rejected" };
 
 interface Request { model: string; messages: Message[]; tools: string[] }
-type Turn = string[] | { text: string } | { error: string } | { waitForAbort: true };
+type Turn = string[] | { text: string } | { truncated: string[] | string; model?: string }
+  | { error: string } | { waitForAbort: true };
 
 function fakeStream(turns: Turn[], requests: Request[]): StreamFn {
   return (model, context, options) => {
@@ -61,11 +63,12 @@ function fakeStream(turns: Turn[], requests: Request[]): StreamFn {
       tools: pi.ai.getCurrentTools(context.messages).map(t => t.name).sort() });
     if (!turn) throw Error("Unexpected extra model request");
     const error = "error" in turn ? turn.error : undefined;
-    const stopReason = Array.isArray(turn) ? "toolUse" : error === undefined ? "stop" : "error";
-    const message: AssistantMessage = { ...pi.ai.fauxAssistantMessage(Array.isArray(turn)
-      ? turn.map((name, i) => pi.ai.fauxToolCall(name, {}, { id: `c${requests.length}-${i}` }))
-      : "text" in turn ? turn.text : [], { stopReason, errorMessage: error }),
-      api: model.api, provider: model.provider, model: model.id, usage };
+    const stopReason = "truncated" in turn ? "length" : Array.isArray(turn) ? "toolUse" : error === undefined ? "stop" : "error";
+    const content = "truncated" in turn ? turn.truncated : Array.isArray(turn) ? turn : "text" in turn ? turn.text : [];
+    const message: AssistantMessage = { ...pi.ai.fauxAssistantMessage(Array.isArray(content)
+      ? content.map((name, i) => pi.ai.fauxToolCall(name, {}, { id: `c${requests.length}-${i}` }))
+      : content, { stopReason, errorMessage: error }),
+      api: model.api, provider: model.provider, model: ("truncated" in turn && turn.model) || model.id, usage };
     const events = pi.ai.createAssistantMessageEventStream();
     if ("waitForAbort" in turn) {
       options!.signal!.addEventListener("abort", () => events.push({ type: "error", reason: "aborted",
@@ -85,6 +88,7 @@ type WorkerOptions = {
 };
 
 type RpcRequest = { id?: number; method: string; params?: any };
+const discovery = { supportedVersions: ["2026-07-28"], capabilities: { tools: {}, resources: {} } };
 
 async function overPipe(respond: (request: RpcRequest) => Promise<object | undefined>,
                         work: (client: McpClient) => Promise<void>, events: string[]) {
@@ -109,9 +113,8 @@ function worker(turns: Turn[], reply: (name: string) => object, options: WorkerO
   async function respond({ id, method, params }: RpcRequest) {
     if (id === undefined) return;
     let result;
-    if (method === "initialize") {
-      result = { protocolVersion: params.protocolVersion, capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: "test-worker", version: "1" } };
+    if (method === "server/discover") {
+      result = discovery;
     } else if (method === "resources/read") {
       assert.equal(params.uri, "research://run/context");
       result = { contents: [{ uri: params.uri, text: JSON.stringify({ run_id: 1, question: "initial question",
@@ -125,7 +128,7 @@ function worker(turns: Turn[], reply: (name: string) => object, options: WorkerO
       events.push(params.reason);
       result = {};
     } else if (method === "research/model_error") {
-      modelErrors.push(params);
+      modelErrors.push({ kind: params.kind });
       events.push(method);
       result = {};
     } else {
@@ -158,7 +161,8 @@ function worker(turns: Turn[], reply: (name: string) => object, options: WorkerO
     });
     pair.server.onClose(() => events.push("closed"));
     await pair.server.start();
-    const client = new pi.mcp.McpClient({ name: "a-share-agent-runner", version: "1", requestTimeoutMs: 60_000 });
+    const client = new pi.mcp.McpClient({ name: "a-share-agent-runner", version: "0.1.0", protocol: "2026-07-28",
+      requestTimeoutMs: 60_000 });
     await client.connect(pair.client);
     try {
       await research(client);
@@ -212,9 +216,11 @@ test("whole evidence rounds change the tools declared to the model and executed 
   const full = [...evidence, "submit_draft"].sort();
   assert.deepEqual(w.requests.map(r => r.tools), [full, full, full, ["submit_draft"], ["review_decide"]]);
   const [system, user] = w.requests[0].messages;
-  assert.equal(system.role, "system");
-  assert.equal(system.content, "author instructions");
-  assert.deepEqual(system.toolsAdded?.map(t => t.name).sort(), full);
+  const declarations = ["submit_draft", ...evidence].map(name => ({
+    name, description: name, parameters: { type: "object" as const, properties: {} },
+  }));
+  assert.deepEqual(system, pi.ai.createInitialSystemMessage("author instructions", declarations));
+  assert.deepEqual(pi.ai.getCurrentTools(w.requests[0].messages), declarations);
   assert.deepEqual(user, { role: "user", content: [{ type: "text", text: "initial question initial material" }],
     timestamp: user.timestamp });
   // Later rounds extend the same prefix; the exhausted evidence tools leave through one declared delta.
@@ -349,6 +355,86 @@ test("each provider attempt is charged to the call budget and audited before a t
   assert.deepEqual(attempts(fatal), [["explore", "provider_error", 1]]);
 });
 
+function assertTruncationRetry(request: Request, names: string[]) {
+  const lastAssistant = request.messages.findLastIndex(m => m.role === "assistant");
+  const assistant = request.messages[lastAssistant];
+  assert.ok(assistant.role === "assistant" && assistant.stopReason === "length");
+  const calls = assistant.content.filter(block => block.type === "toolCall");
+  assert.deepEqual(calls.map(call => call.name), names);
+  const results = request.messages.slice(lastAssistant + 1).filter(m => m.role === "toolResult");
+  assert.deepEqual(results.map(r => [r.toolCallId, r.toolName, r.isError]), calls.map(c => [c.id, c.name, true]));
+  for (const r of results) assert.match(JSON.stringify(r.content), /not executed.*output token limit.*[Rr]e-issue/);
+}
+
+const incomplete = { code: 3, message: "incomplete:length" };
+
+test("truncated evidence tools produce native errors without consuming an acquisition or stale round", async () => {
+  const w = worker([["macro"], { truncated: ["macro", "submit_draft"] }, ["macro"], ["submit_draft"]], name =>
+    name === "macro" ? { result: "cached evidence", charged: false, evidence_delta: 0 } : done,
+    { profile: { ...profile, limits: { ...profile.limits, acquisition_rounds: 2 } }, memory: true });
+  await w.run();
+  assert.deepEqual(w.audits.map(a => [a.stop_reason, a.error_kind]),
+    [["toolUse", null], ["length", null], ["toolUse", null], ["toolUse", null]]);
+  assert.deepEqual((w.audits[1].response as JsonObject).content,
+    w.requests[2].messages.findLast(m => m.role === "assistant")!.content);
+  assert.deepEqual(w.requests[2].tools, w.requests[0].tools);
+  assertTruncationRetry(w.requests[2], ["macro", "submit_draft"]);
+  assert.deepEqual(w.requests[3].tools, ["submit_draft"]);
+  assert.deepEqual(w.events.filter(e => !["record_call", "audit settled"].includes(e)),
+    ["macro", "macro", "no_new_evidence", "submit_draft", "closed"]);
+  assert.deepEqual(w.modelErrors, []);
+});
+
+test("each research ask can recover one truncated submission, including a patch and successive reviewer asks", async () => {
+  const turns = ["submit_draft", "review_decide", "submit_patch", "review_decide"]
+    .flatMap((name): Turn[] => [{ truncated: [name] }, [name]]);
+  const receipts = [review, repair, review, done];
+  const w = worker(turns, () => receipts.shift()!, { memory: true });
+  await w.run();
+  for (const [i, submit] of ["submit_draft", "review_decide", "submit_patch", "review_decide"].entries()) {
+    const first = w.requests[2 * i], retry = w.requests[2 * i + 1];
+    assert.deepEqual(first.messages.map(m => m.role), ["system", "user"]);
+    assertTruncationRetry(retry, [submit]);
+    assert.deepEqual(retry.tools, first.tools);
+  }
+  assert.deepEqual(w.events.filter(e => !["record_call", "audit settled"].includes(e)),
+    ["submit_draft", "review_decide", "submit_patch", "review_decide", "closed"]);
+});
+
+test("a truncated review decision counts toward the review format correction limit", async () => {
+  const w = worker([["submit_draft"], { truncated: ["review_decide"] }, ["review_decide"]],
+    name => name === "submit_draft" ? review : rejected, { replay: true, memory: true });
+  await w.run();
+  assert.deepEqual(w.audits.map(a => [a.step, a.stop_reason]),
+    [["compose", "toolUse"], ["review", "length"], ["review", "toolUse"]]);
+  assertTruncationRetry(w.requests[2], ["review_decide"]);
+  assert.deepEqual(w.events.filter(e => !["record_call", "audit settled"].includes(e)), ["submit_draft", "review_decide", "closed"]);
+});
+
+test("research reports terminal length for a second truncation, text alone, or an exhausted call budget", async () => {
+  const cut = { truncated: ["submit_draft"] };
+  for (const [turns, budget] of [
+    [[cut, cut], 3], [[{ truncated: "unfinished text" }], 2], [[cut], 1],
+  ] as [Turn[], number][]) {
+    const w = worker(turns, () => done, { budget, replay: true, memory: true });
+    await assert.rejects(w.run, incomplete);
+    assert.equal(w.requests.length, turns.length);
+    assert.deepEqual(w.audits.map(a => [a.stop_reason, a.error_kind]),
+      turns.map((_, i) => ["length", i === turns.length - 1 ? incomplete.message : null]));
+    assert.deepEqual(w.modelErrors, [{ kind: incomplete.message }]);
+    assert.equal(w.audits.at(-1)!.response, null);
+    assert.deepEqual(w.events.filter(e => !["record_call", "audit settled"].includes(e)), ["research/model_error", "closed"]);
+  }
+});
+
+test("a truncated response from the wrong model is rejected before recovery", async () => {
+  const w = worker([{ truncated: ["submit_draft"], model: "unexpected-model" }], () => done, { memory: true });
+  await assert.rejects(w.run, { code: 3, message: "invalid_output" });
+  assert.equal(w.requests.length, 1);
+  const [audit] = w.audits;
+  assert.deepEqual([audit.stop_reason, audit.error_kind, audit.response], ["length", "invalid_output", null]);
+});
+
 test("evidence retries spend only calls above the draft reserve", async () => {
   for (const [budget, attemptCount] of [[5, 1], [6, 2]]) {
     const w = worker([{ error: "Connection closed." }, { error: "Connection closed." }], () => done,
@@ -435,34 +521,40 @@ test("review_rounds counts independent reviews, not drafts the mechanical check 
     ["explore", "repair", "review", "repair", "repair", "review", "repair", "review"]);
 });
 
-test("every worker prompt must carry non-empty instructions", async () => {
-  const context = worker([], () => done, { context: { system_prompt: "" }, memory: true });
-  await assert.rejects(context.run, { code: 2 });
-  assert.equal(context.requests.length, 0);
+test("research verifies run and profile identity and requires non-empty worker instructions", async () => {
+  for (const context of [{ system_prompt: "" }, { run_id: 2 }, { profile_sha256: "unexpected" }] as JsonObject[]) {
+    const w = worker([], () => done, { context, memory: true });
+    await assert.rejects(w.run, { code: 2 });
+    assert.equal(w.requests.length, 0);
+  }
   const receipt = worker([["submit_draft"]], () => ({ ...review, system_prompt: undefined }), { memory: true });
   await assert.rejects(receipt.run, { code: 1 });
   assert.deepEqual(receipt.events, ["record_call", "audit settled", "submit_draft", "closed"]);
 });
 
-const task = { status: "task", task_id: 1, task: "capital_decide", tool: "submit_proposal",
+const capitalContext = "capital://task/context";
+const task = { task_id: 1,
   system_prompt: "capital instructions", prompt: "frozen materials", profile_sha256: profile.sha256,
   max_attempts: 4, remaining_ms: 60_000 };
 
 function capitalWorker(turns: Turn[], {
-  tasks = [task] as object[],
+  context = task,
   rejectFirstSubmit = false,
   evaluateReply = (() => ({ legs: [], comparison: {} })) as (callNumber: number) => object,
   auditError = false,
 } = {}) {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
-  const tools = ["next_comparison", "record_call", "evaluate_legs", "submit_proposal"];
-  let taskIndex = 0, attempt = 0, submissions = 0, evaluations = 0;
+  const tools = ["record_call", "evaluate_legs", "submit_proposal"];
+  let attempt = 0, submissions = 0, evaluations = 0;
   async function respond({ id, method, params }: RpcRequest) {
     if (id === undefined) return;
     let result;
-    if (method === "initialize") {
-      result = { protocolVersion: params.protocolVersion, capabilities: { tools: {} },
-        serverInfo: { name: "test-capital-worker", version: "1" } };
+    if (method === "server/discover") {
+      result = discovery;
+    } else if (method === "resources/read") {
+      assert.equal(params.uri, capitalContext);
+      events.push(params.uri);
+      result = { contents: [{ uri: params.uri, text: JSON.stringify(context) }] };
     } else if (method === "tools/list") {
       result = { tools: tools.map(name => ({ name, description: name,
         inputSchema: { type: "object", properties: {}, additionalProperties: false } })) };
@@ -471,10 +563,7 @@ function capitalWorker(turns: Turn[], {
       const name = params.name;
       events.push(name);
       let data;
-      if (name === "next_comparison") {
-        attempt = 0;
-        data = tasks[taskIndex++] ?? { status: "done" };
-      } else if (name === "record_call") {
+      if (name === "record_call") {
         await setImmediate();
         audits.push(params.arguments);
         events.push("audit settled");
@@ -489,17 +578,24 @@ function capitalWorker(turns: Turn[], {
     }
     return { jsonrpc: "2.0", id, result };
   }
-  const work = (client: McpClient) => runComparisons(client, pi, models, profile, fakeStream(turns, requests), 1);
+  const work = (client: McpClient) => runCapital(client, pi, models, profile, fakeStream(turns, requests), 1);
   return { events, requests, audits, run: () => overPipe(respond, work, events) };
 }
 
 test("capital corrections keep the frozen materials and expose evaluate_legs and submit_proposal", async () => {
-  const w = capitalWorker([[task.tool], [task.tool]], { rejectFirstSubmit: true });
+  const w = capitalWorker([["submit_proposal"], ["submit_proposal"]], { rejectFirstSubmit: true });
   await w.run();
-  assert.deepEqual(w.requests.map(r => r.tools), [["evaluate_legs", task.tool], ["evaluate_legs", task.tool]]);
+  const declarations = ["evaluate_legs", "submit_proposal"].map(name => ({
+    name, description: name, parameters: { type: "object" as const, properties: {}, additionalProperties: false },
+    constrainedSampling: { type: "json_schema" as const, strict: "prefer" as const },
+  }));
+  assert.deepEqual(w.requests[0].messages.map(m => m.role), ["system", "user"]);
+  assert.deepEqual(w.requests[0].messages[0], pi.ai.createInitialSystemMessage(task.system_prompt, declarations));
+  assert.deepEqual(pi.ai.getCurrentTools(w.requests[0].messages), declarations);
+  assert.deepEqual(w.requests.map(r => r.tools), [["evaluate_legs", "submit_proposal"], ["evaluate_legs", "submit_proposal"]]);
   assert.deepEqual(w.requests[1].messages.slice(0, 2), w.requests[0].messages);
   assert.equal(w.requests[1].messages.at(-1)!.role, "toolResult");
-  assert.deepEqual(w.audits.map(a => a.step), [task.task, task.task]);
+  assert.deepEqual(w.audits.map(a => a.step), ["capital_decide", "capital_decide"]);
 });
 
 test("capital supports multi-turn evaluate_legs, error recovery, and seals on accepted submit_proposal", async () => {
@@ -513,16 +609,15 @@ test("capital supports multi-turn evaluate_legs, error recovery, and seals on ac
   );
   await w.run();
   assert.equal(w.requests.length, 4);
-  assert.deepEqual(w.audits.map(a => a.step), Array(4).fill(task.task));
+  assert.deepEqual(w.audits.map(a => a.step), Array(4).fill("capital_decide"));
   assert.deepEqual(w.events.filter(e => !["record_call", "audit settled"].includes(e)), [
-    "next_comparison",
+    capitalContext,
     "evaluate_legs",
     "evaluate_legs",
     "submit_proposal",
     "evaluate_legs",
     "evaluate_legs",
     "submit_proposal",
-    "next_comparison",
     "closed",
   ]);
   const results = w.requests[3].messages.filter(m => m.role === "toolResult");
@@ -534,13 +629,12 @@ test("capital supports multi-turn evaluate_legs, error recovery, and seals on ac
   ]);
 
   // Once submit_proposal succeeds, sealed terminates the turn and prevents any trailing tool calls.
-  const sealed = capitalWorker([[task.tool, "evaluate_legs", task.tool]]);
+  const sealed = capitalWorker([["submit_proposal", "evaluate_legs", "submit_proposal"]]);
   await sealed.run();
   assert.equal(sealed.requests.length, 1);
   assert.deepEqual(sealed.events.filter(e => !["record_call", "audit settled"].includes(e)), [
-    "next_comparison",
-    task.tool,
-    "next_comparison",
+    capitalContext,
+    "submit_proposal",
     "closed",
   ]);
 
@@ -559,13 +653,36 @@ test("capital supports multi-turn evaluate_legs, error recovery, and seals on ac
 });
 
 test("capital stops with a protocol error on audit rejection or an invalid task", async () => {
-  const rejected = capitalWorker([[task.tool]], { auditError: true });
+  const rejected = capitalWorker([["submit_proposal"]], { auditError: true });
   await assert.rejects(rejected.run, { code: 1, message: "record_call failed" });
-  assert.deepEqual(rejected.events, ["next_comparison", "record_call", "audit settled", "closed"]);
+  assert.deepEqual(rejected.events, [capitalContext, "record_call", "audit settled", "closed"]);
 
-  const invalid = capitalWorker([], { tasks: [{ ...task, system_prompt: "" }] });
-  await assert.rejects(invalid.run, { code: 1, message: "Invalid comparison task" });
-  assert.deepEqual(invalid.events, ["next_comparison", "closed"]);
+  for (const invalid of [{ system_prompt: "" }, { task_id: 2 }, { profile_sha256: "unexpected" }]) {
+    const w = capitalWorker([], { context: { ...task, ...invalid } });
+    await assert.rejects(w.run, { code: 1, message: "Invalid capital task or frozen profile mismatch" });
+    assert.deepEqual(w.events, [capitalContext, "closed"]);
+  }
+});
+
+test("capital retries one truncated batch while an attempt remains and executes only its completed submission", async () => {
+  const cut = { truncated: ["evaluate_legs", "submit_proposal"] };
+  const w = capitalWorker([cut, ["submit_proposal"]], { context: { ...task, max_attempts: 2 } });
+  await w.run();
+  assert.deepEqual(w.audits.map(a => [a.stop_reason, a.error_kind]), [["length", null], ["toolUse", null]]);
+  assertTruncationRetry(w.requests[1], cut.truncated);
+  assert.deepEqual(w.events, [capitalContext, "record_call", "audit settled", "record_call", "audit settled", "submit_proposal", "closed"]);
+
+  for (const [turns, max_attempts] of [
+    [[cut, cut], 3], [[{ truncated: "unfinished text" }], 2], [[cut], 1],
+  ] as [Turn[], number][]) {
+    const terminal = capitalWorker(turns, { context: { ...task, max_attempts } });
+    await assert.rejects(terminal.run, incomplete);
+    assert.equal(terminal.requests.length, turns.length);
+    assert.equal(terminal.audits.at(-1)!.response, null);
+    assert.deepEqual(terminal.audits.map(a => [a.stop_reason, a.error_kind]),
+      turns.map((_, i) => ["length", i === turns.length - 1 ? incomplete.message : null]));
+    assert.deepEqual(terminal.events.filter(e => !["record_call", "audit settled"].includes(e)), [capitalContext, "closed"]);
+  }
 });
 
 test("PI_RUNTIME accepts a release root and loads all sibling packages", async (t) => {
@@ -588,10 +705,16 @@ test("PI_RUNTIME accepts a release root and loads all sibling packages", async (
   }
 });
 
-test("custom reviewer model resolves through PI_EXTENSION and audits extension sha256", async (t) => {
+test("model resolution ignores agentDir/extensions and audits the explicitly loaded reviewer extension", async (t) => {
   const extDir = await mkdtemp(join(tmpdir(), "pi-ext-"));
   t.after(() => rm(extDir, { recursive: true, force: true }));
   const extension = join(extDir, "provider.mjs");
+  const extensions = join(extDir, "extensions");
+  const probe = join(extDir, "automatic-extension-ran");
+  await mkdir(extensions);
+  await writeFile(join(extensions, "probe.ts"), `import { writeFileSync } from "node:fs";
+    writeFileSync(${JSON.stringify(probe)}, "loaded");
+    export default () => {};`);
   await writeFile(extension, `export default pi => pi.registerProvider("fixture", {
     api: "openai-completions", baseUrl: "https://fixture.invalid", apiKey: "OFFLINE_KEY",
     models: [{ id: "offline-review", name: "Offline review", reasoning: false, input: ["text"],
@@ -604,21 +727,29 @@ test("custom reviewer model resolves through PI_EXTENSION and audits extension s
   const extProfile = await readProfile(extProfilePath, pi.schema);
 
   const prevExt = process.env.PI_EXTENSION;
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
   const prevOpenAi = process.env.OPENAI_API_KEY;
   const prevOffline = process.env.OFFLINE_KEY;
-  process.env.PI_EXTENSION = extension;
+  delete process.env.PI_EXTENSION;
+  process.env.PI_CODING_AGENT_DIR = extDir;
   process.env.OPENAI_API_KEY = "offline-test";
   process.env.OFFLINE_KEY = "offline-test";
   t.after(() => {
-    for (const [key, value] of [["PI_EXTENSION", prevExt], ["OPENAI_API_KEY", prevOpenAi], ["OFFLINE_KEY", prevOffline]] as const) {
+    for (const [key, value] of [["PI_EXTENSION", prevExt], ["PI_CODING_AGENT_DIR", prevAgentDir],
+                                ["OPENAI_API_KEY", prevOpenAi], ["OFFLINE_KEY", prevOffline]] as const) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
   });
 
-  const extRuntime = await createRuntime({ ...pi, agentDir: extDir });
+  const isolatedPi = { ...pi, agentDir: extDir };
+  const extRuntime = await createRuntime(isolatedPi);
   t.after(() => extRuntime.settleCredentialWrites());
-  const resolved = await resolveModels(pi, extRuntime, extProfile, { roles: ["author", "reviewer"], checkAuth: true });
+  await assert.rejects(resolveModels(isolatedPi, extRuntime, extProfile, { roles: ["reviewer"] }),
+    { code: 2, message: /Cannot resolve reviewer model/ });
+  process.env.PI_EXTENSION = extension;
+  const resolved = await resolveModels(isolatedPi, extRuntime, extProfile, { roles: ["author", "reviewer"], checkAuth: true });
+  await assert.rejects(readFile(probe), { code: "ENOENT" });
   assert.equal(resolved.author!.model.id, models.author!.model.id);
   assert.equal(resolved.author!.model_source, "catalog");
   assert.equal(resolved.author!.extension, null);
@@ -637,7 +768,7 @@ test("custom reviewer model resolves through PI_EXTENSION and audits extension s
   };
   await overPipe(async ({ id, method, params }) => {
     if (id === undefined) return;
-    if (method === "initialize") return { jsonrpc: "2.0", id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {}, resources: {} }, serverInfo: { name: "ext-test", version: "1" } } };
+    if (method === "server/discover") return { jsonrpc: "2.0", id, result: discovery };
     if (method === "resources/read") return { jsonrpc: "2.0", id, result: { contents: [{ uri: params.uri, text: JSON.stringify(runContext) }] } };
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: tools.map(name => ({ name, description: name, inputSchema: { type: "object", properties: {}, additionalProperties: false } })) } };
     if (method === "tools/call") {
@@ -681,18 +812,25 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
 
   const capitalResponder = ({ id, method, params }: RpcRequest) => {
     if (id === undefined) return;
-    if (method === "initialize") return { jsonrpc: "2.0", id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "cli-test", version: "1" } } };
-    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: [{ name: "next_comparison", description: "next", inputSchema: { type: "object", properties: {} } }] } };
-    if (method === "tools/call") return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: '{"status":"done"}' }], structuredContent: { status: "done" }, isError: false } };
+    if (method === "server/discover") return { jsonrpc: "2.0", id, result: discovery };
+    if (method === "resources/read") {
+      assert.equal(params.uri, capitalContext);
+      const context = { ...task, profile_sha256: sha256(JSON.stringify(brokenReviewer)), max_attempts: limits.capital_decision_attempts + 1 };
+      return { jsonrpc: "2.0", id, result: { contents: [{ uri: params.uri, text: JSON.stringify(context) }] } };
+    }
+    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: ["evaluate_legs", "submit_proposal", "record_call"]
+      .map(name => ({ name, description: name, inputSchema: { type: "object", properties: {} } })) } };
+    assert.fail(`Unexpected capital request ${method}`);
   };
 
-  // Capital decision uses only author -> broken reviewer must NOT block it.
-  const capitalOk = await runCliWithMcp(
+  // A task over the attempt limit reaches the capital runner after author resolution, before any model call.
+  const capitalLimit = await runCliWithMcp(
     ["capital", "--task-id", "1", "--profile", brokenReviewerPath],
     { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
     capitalResponder,
   );
-  assert.equal(capitalOk.code, 0, capitalOk.stderr);
+  assert.equal(capitalLimit.code, 4, capitalLimit.stderr);
+  assert.match(capitalLimit.stderr, /attempt limit/i);
 
   // Research mode DOES use reviewer -> exits 2 naming role, model and reason.
   const researchBad = await runCliWithMcp(
@@ -715,3 +853,57 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
   assert.match(missingCreds.stderr, /openai\/gpt-4o/);
   assert.match(missingCreds.stderr, /No configured credentials/);
 });
+
+for (const kind of ["research", "capital"] as const) {
+  test(`stateless MCP 2026-07-28 with the Python ${kind} session over stdio`, async () => {
+    const workerDir = await mkdtemp(join(dir, kind));
+    const child = spawn(".venv/bin/python", ["agent-runner/tests/stdio_worker.py", kind], {
+      env: { PATH: process.env.PATH, DATA_DIR: workerDir, PYTHONPATH: process.cwd() },
+      timeout: 20_000,
+    });
+    const exited = once(child, "close");
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    try {
+      await withWorker(pi, child.stdout, child.stdin, async client => {
+        assert.equal(client.protocolVersion, "2026-07-28");
+        assert.equal(client.serverInfo?.name, kind === "research" ? "a-share-research" : "a-share-capital");
+        const uri = kind === "research" ? "research://run/context" : "capital://task/context";
+        assert.deepEqual((await client.listResources()).map(r => r.uri), [uri]);
+        const [resource] = (await client.readResource(uri)).contents;
+        assert.ok("text" in resource);
+        const context = JSON.parse(resource.text);
+        assert.equal(context[kind === "research" ? "run_id" : "task_id"], 1);
+        assert.ok(context.system_prompt && context.prompt);
+        const names = (await client.listTools()).map(tool => tool.name);
+        if (kind === "research") {
+          assert.ok(names.includes("calculate"));
+          const result = await client.callTool("calculate", {
+            label: "经营现金流差额", operation: "difference",
+            left: { ref: "T.op_cash", period: "2025-12-31" }, right: { ref: "T.op_cash", period: "2024-12-31" },
+          });
+          assert.ok(!result.isError);
+          const [content] = result.content;
+          assert.ok(content.type === "text");
+          assert.equal(JSON.parse(content.text).result.values.result, "-309.42");
+          await client.request("research/acquisition_stop", { reason: "round_limit" });
+          await client.request("research/model_error", { kind: "incomplete:length" });
+        } else {
+          assert.deepEqual(names.sort(), ["evaluate_legs", "record_call", "submit_proposal"]);
+          const audit = await client.callTool("record_call", {
+            step: "capital_decide", messages: [], tools: [], response: null, usage: null, seconds: 0,
+            error_kind: "incomplete:length", identity: {}, stop_reason: "length",
+          });
+          assert.ok(!audit.isError);
+          assert.deepEqual(audit.structuredContent, { attempt: 1 });
+        }
+      }, 10_000);
+    } catch (error) {
+      child.kill();
+      await exited;
+      throw new Error(`Python ${kind} session failed. ${stderr}`, { cause: error });
+    }
+    const [code] = await exited;
+    assert.equal(code, 0, stderr);
+  });
+}

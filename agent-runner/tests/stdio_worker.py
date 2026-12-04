@@ -1,0 +1,48 @@
+"""Serve a real worker session on the test process's stdin/stdout."""
+import gzip
+import json
+import os
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+
+os.environ["DATA_DIR"]  # Refuse to fall back to the local ./data dev database.
+
+import anyio
+from mcp.server.stdio import stdio_server
+
+from a_share_research import api_keys, db, model_profile
+from a_share_research.capital_decide import CapitalSession
+from a_share_research.material import Material
+from a_share_research.research_mcp import ResearchSession
+from a_share_research.reviewing import ReviewLedger
+
+
+async def main():
+    with closing(db.migrate_database(db.DATA / "app.db")) as conn:
+        if sys.argv[1] == "research":
+            path = Path("tests/data/600519-frozen-run-7.json.gz")
+            material = Material.from_snapshot(json.loads(gzip.decompress(path.read_bytes())))
+            run = db.create_run(conn, material.code, status="running")
+            session = ResearchSession(conn, run, material, ReviewLedger(),
+                                      effective_model_call_limit=2, deadline=time.monotonic() + 60)
+        else:
+            principal = api_keys.authenticate(conn, api_keys.create(conn, "stdio-test"))
+            task = conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
+                                   VALUES('stdio-test',?,?,'running','[]') RETURNING *""",
+                                (principal.key_id, db.now())).fetchone()
+            session = CapitalSession(conn, task, None, {}, {"candidates": []}, active_profile=model_profile.load_active())
+
+        async with stdio_server() as streams:
+            await session.serve(*streams)
+
+        if isinstance(session, ResearchSession):
+            assert session.last_error_kind == "incomplete:length"
+            assert session.material.extra["stop_reasons"][-1]["reason"] == "round_limit"
+        else:
+            assert conn.execute("SELECT json_array_length(calls) FROM capital_decision_tasks").fetchone()[0] == 1
+
+
+if __name__ == "__main__":
+    anyio.run(main)

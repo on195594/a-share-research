@@ -17,6 +17,7 @@ from a_share_research.tools import validation_message
 
 log = logging.getLogger(__name__)
 STAGE = 'capital_decide'
+CONTEXT_URI = 'capital://task/context'
 MAX_EVALUATIONS = 12
 AUDIT = record_call_tool([STAGE])
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
@@ -27,7 +28,6 @@ class EvaluateLegsInput(capital_recommendations._Fields):
 
 
 TOOLS = [
-    types.Tool(name='next_comparison', input_schema={'type': 'object', 'properties': {}, 'additionalProperties': False}),
     types.Tool(
         name='evaluate_legs',
         description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较；不冻结建议，但每次模型往返计入总调用轮数。',
@@ -53,21 +53,16 @@ class CapitalSession:
         self.deadline = time.monotonic() + self.active_profile.profile.limits.run_seconds
         self.attempt = 0
         self.evaluations = 0
-        self.issued = False
         self.finished = False
         self.problem = '未收到有效资金建议'
         self.failure: Exception | None = None
         self.last_error_kind: str | None = None
 
-    def _next(self):
-        if self.issued:
-            return _receipt({'status': 'done'})
-        self.issued = True
-        return _receipt(dict(status='task', task_id=self.task_id, task=STAGE, tool='submit_proposal',
-                             max_attempts=self.limit, profile_sha256=self.active_profile.sha256,
-                             remaining_ms=int((self.deadline - time.monotonic()) * 1000),
-                             system_prompt=render_prompt('capital_decide_system.j2'),
-                             prompt=render_prompt('capital_decide.j2', material=gate.canonical(self.material))))
+    def _context(self):
+        return dict(task_id=self.task_id, max_attempts=self.limit, profile_sha256=self.active_profile.sha256,
+                    remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
+                    system_prompt=render_prompt('capital_decide_system.j2'),
+                    prompt=render_prompt('capital_decide.j2', material=gate.canonical(self.material)))
 
     def _record(self, call):
         AUDIT_SCHEMA.validate(call)
@@ -145,13 +140,22 @@ class CapitalSession:
         return _receipt({'status': 'frozen', 'recommendation_id': record['id']})
 
     async def serve(self, read_stream, write_stream):
+        resource = types.Resource(uri=CONTEXT_URI, name='task_context', mime_type='application/json')
+
+        async def list_resources(ctx, params):
+            return types.ListResourcesResult(resources=[resource])
+
+        async def read_resource(ctx, params):
+            if str(params.uri) != CONTEXT_URI:
+                raise MCPError(types.INVALID_PARAMS, '当前任务的上下文位于 ' + CONTEXT_URI)
+            return types.ReadResourceResult(contents=[types.TextResourceContents(
+                uri=resource.uri, mime_type=resource.mime_type, text=gate.canonical(self._context()))])
+
         async def list_tools(ctx, params):
             return types.ListToolsResult(tools=TOOLS)
 
         async def call_tool(ctx, params):
             try:
-                if params.name == 'next_comparison':
-                    return self._next()
                 if params.name == 'record_call':
                     return self._record(params.arguments)
                 if params.name == 'evaluate_legs':
@@ -164,7 +168,8 @@ class CapitalSession:
                 scope.cancel()
                 await anyio.sleep_forever()
 
-        server = Server('a-share-capital', on_list_tools=list_tools, on_call_tool=call_tool)
+        server = Server('a-share-capital', on_list_tools=list_tools, on_call_tool=call_tool,
+                        on_list_resources=list_resources, on_read_resource=read_resource)
         with anyio.CancelScope() as scope:
             await server.run(read_stream, write_stream, server.create_initialization_options())
         if self.failure is not None:

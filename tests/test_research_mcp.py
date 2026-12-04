@@ -17,7 +17,7 @@ from a_share_research.drafts import program_valuation
 from a_share_research.evidence import EvidenceError
 from a_share_research.material import Material, replay_material
 from a_share_research.research_mcp import AcquisitionStop, ModelError, ResearchSession, repair_prompt
-from a_share_research.reviewing import ReviewLedger, digest
+from a_share_research.reviewing import PROTOCOL, ReviewLedger, digest
 from support.reports import report
 from support.valuation import STORED, with_probabilities
 
@@ -92,6 +92,10 @@ async def test_discovery_calculation_and_failed_cache_unlock(conn):
         listing = {tool.name: tool for tool in (await client.list_tools()).tools}
         assert listing.keys() == EVIDENCE_TOOLS | CONTROL_TOOLS
         assert "runner-only" in listing["record_call"].description.lower()
+        assert PROTOCOL not in listing["review_decide"].description
+        malformed = await client.call_tool("read_disclosure", {"source": "D0", "page": "9"})
+        assert malformed.is_error and "$.page" in malformed.structured_content["result"]["error"]
+        assert malformed.structured_content["evidence_delta"] == 0 and not malformed.structured_content["charged"]
         first = await client.call_tool("calculate", args)
         assert not first.is_error
         assert first.structured_content["result"]["values"] == {"result": "-309.42"}
@@ -127,20 +131,17 @@ async def test_replay_repair_and_review_bound_to_frozen_material(conn, defect):
         assert {t.name for t in (await client.list_tools()).tools} == CONTROL_TOOLS
         with pytest.raises(MCPError, match="不可用"):
             await client.call_tool("disclosures", {"code": "600519"})
-        submission = await client.call_tool("submit_draft", {"draft": good | {"verdict": ""}})
-        assert submission.structured_content["status"] == "repair"
         bad = good | {"verdict": ""}
-        assert repair_prompt(bad, submission.structured_content["problems"], acquire=False,
-                             material_block=run.material.prompt_block(), valuation=program_valuation(bad, run.material)) \
-            == {k: submission.structured_content[k] for k in ("system_prompt", "prompt")}
-        assert submission.structured_content["program_valuation"] == prices
-        assert any(p["where"] == "verdict" for p in submission.structured_content["problems"])
+        submission = await client.call_tool("submit_draft", {"draft": bad})
+        assert submission.structured_content == {"status": "repair", **repair_prompt(
+            bad, run.problems, acquire=False, material_block=run.material.prompt_block(), valuation=prices)}
+        assert any(p["where"] == "verdict" for p in run.problems)
 
         patch = await client.call_tool("submit_patch", {"patch": {"verdict": good["verdict"]}})
         review = patch.structured_content
-        assert review["status"] == "review" and review["program_valuation"] == prices
-        assert review["binding"]["draft_sha256"] == digest(good)
-        assert review["binding"]["material_sha256"] == FROZEN_HASH
+        assert review.keys() == {"status", "system_prompt", "prompt"} and review["status"] == "review"
+        assert PROTOCOL in review["system_prompt"] and prices in review["prompt"]
+        assert digest(good) in review["prompt"] and FROZEN_HASH in review["prompt"]
         decision = {"version": 1, "draft_sha256": digest(good), "material_sha256": FROZEN_HASH,
                     "issues": [], "resolutions": [], "risk_resolutions": []}
         if defect == "draft_hash":
