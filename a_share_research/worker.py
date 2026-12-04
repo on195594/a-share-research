@@ -84,7 +84,7 @@ def run_once(conn, lane: str) -> bool:
         consensus_backfill.tick()
     except Exception:
         log.exception("report_rc 空闲续补失败；不影响研究队列，下轮冷却后重试")
-    if datetime.now(db.SHANGHAI).hour != 16:
+    if datetime.now(db.SHANGHAI).hour != event_discovery.DISCLOSURE_PRIORITY_HOUR:
         try:
             if event_discovery.tick(conn):
                 return True

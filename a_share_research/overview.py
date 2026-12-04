@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import sqlite3
 
-from a_share_research import db, reading, scans, service, stock_codes
+from a_share_research import capital_recommendations, db, reading, scans, service, stock_codes
 from a_share_research.account import analysis, mirror, projection_ids
 from a_share_research.evidence import safe_url
 from a_share_research.policy import account_view, registry as policies
@@ -66,7 +66,7 @@ def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
 def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, recommendation_id: int | None = None) -> dict:
     """Project a frozen recommendation and later ledger activity in the caller's read transaction."""
     row = conn.execute("""
-        SELECT r.id, substr(r.request_id,-10) AS close_day, r.created_at, r.snapshot, r.proposal, r.ruling,
+        SELECT r.id, r.request_id, substr(r.request_id,-10) AS close_day, r.created_at, r.snapshot, r.proposal, r.ruling,
                s.result AS simulation, s.error AS simulation_error,
                (SELECT watermark ->> '$.account_id' FROM account_source
                 WHERE id=1 AND mode='ledger' AND watermark ->> '$.account_scope'=r.account_scope) AS account_id
@@ -75,13 +75,13 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         ORDER BY r.id DESC LIMIT 1
     """, (account_scope, recommendation_id, recommendation_id)).fetchone()
     # The request key ends in the exchange close day, which can precede the snapshot date.
-    task = conn.execute("""
-        SELECT close_day, status, error FROM (
-            SELECT substr(request_id,-10) AS close_day, status, error FROM capital_decision_tasks
-            WHERE request_id='capital:' || ? || ':' || substr(request_id,-10) ORDER BY id DESC LIMIT 1
-        ) WHERE status!='done' AND close_day > ?
-    """, (account_scope, row['close_day'] if row else '')).fetchone()
-    result = dict(recommendation=None, task=dict(task) if task else None)
+    latest_task, task_day = service.latest_capital_task(conn, account_scope)
+    task = None
+    if latest_task is not None and latest_task['status'] != 'done':
+        if row is None or task_day > row['close_day'] or (
+                task_day == row['close_day'] and latest_task['request_id'] != row['request_id']):
+            task = dict(close_day=task_day, status=latest_task['status'], error=latest_task['error'])
+    result = dict(recommendation=None, task=task)
     if row is None:
         return result
 
@@ -112,11 +112,26 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         simulation = json.loads(row['simulation']) | dict(error=row['simulation_error'])
     else:
         simulation = dict(error=row['simulation_error']) if row['simulation_error'] is not None else None
+    as_of_dt = datetime.fromisoformat(snapshot['as_of']).astimezone(db.SHANGHAI)
     count, = conn.execute("""
         SELECT count(*) FROM account_journal j JOIN account_batches b ON b.id=j.batch_id
         WHERE j.account_id=? AND b.created_at > ? AND j.event ->> '$.kind' IN ('buy','sell')
           AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id=j.id)
-    """, (row['account_id'], datetime.fromisoformat(snapshot['as_of']).astimezone(db.SHANGHAI).isoformat())).fetchone()
+    """, (row['account_id'], as_of_dt.isoformat())).fetchone()
+    latest_batch = conn.execute(
+        "SELECT created_at FROM account_batches WHERE account_id=? AND status='posted' ORDER BY id DESC LIMIT 1",
+        (row['account_id'],),
+    ).fetchone()
+    ledger_updated = (
+        latest_batch is not None
+        and service._aware_shanghai(latest_batch['created_at']) > as_of_dt
+    )
+    if count:
+        trade_notice = f'快照后已入账 {count} 笔成交，本建议未计入，可按最新账本重算'
+    elif ledger_updated:
+        trade_notice = '快照后账本有新入账变动，本建议未计入，可按最新账本重算'
+    else:
+        trade_notice = None
     result['recommendation'] = dict(
         id=row['id'], close_day=row['close_day'], created_at=row['created_at'], decision=proposal['decision'],
         keep_reason=proposal.get('keep_reason'), changes=changes, simulation=simulation,
@@ -124,7 +139,7 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         cash_after=ruling['cash_after'], total_stop_risk_pct=ruling['total_stop_risk_pct'],
         policy_notice=_policy_notice(conn, snapshot),
         comparison=comparison, alternatives=alternatives, unknowns=unknowns,
-        trade_notice=f'快照后已入账 {count} 笔成交，本建议未计入，下一收盘日重算' if count else None)
+        trade_notice=trade_notice)
     return result
 
 
@@ -352,13 +367,15 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     weighted_totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     bases = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
-    for row in conn.execute("""
+    for row in conn.execute(f"""
         SELECT r.id, substr(r.request_id,-10) AS close_day, r.snapshot ->> '$.as_of' AS as_of,
                r.proposal -> '$.changes' AS changes, r.ruling -> '$.legs' AS legs,
                r.ruling -> '$.reductions' AS reductions, r.snapshot -> '$.holdings' AS holdings,
                r.snapshot ->> '$.total_assets' AS total_assets, s.result, s.error
         FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
-        WHERE r.account_scope=? AND r.proposal ->> '$.decision'='change' ORDER BY close_day, r.id
+        WHERE r.account_scope=? AND r.proposal ->> '$.decision'='change'
+          AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
+        ORDER BY close_day, r.id
     """, (account_scope,)):
         legs = json.loads(row['legs'])
         changes = json.loads(row['changes'])

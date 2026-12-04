@@ -40,7 +40,14 @@
   {% endif %}
   {% if recommendation %}
     <p class="card-meta"><span class="date">{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
-    {% if recommendation.trade_notice %}<p class="notice caution">{{ recommendation.trade_notice }}</p>{% endif %}
+    {% if recommendation.trade_notice %}
+    <div class="notice caution">
+      <p>{{ recommendation.trade_notice }}</p>
+      {% if capital_actions and (not task or task.status == 'failed') %}
+      <div class="actions"><form method="post" action="/capital/decision" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn secondary" type="submit">按最新账本重算</button></form></div>
+      {% endif %}
+    </div>
+    {% endif %}
     {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
     {% if recommendation.decision == 'keep' %}
     <p class="card-thesis"><strong>维持现状</strong> · {{ recommendation.keep_reason }}</p>

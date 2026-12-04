@@ -85,6 +85,12 @@ class Alternative(_Fields):
 
 MAX_ALTERNATIVES = 4
 KEEP_REASON_CHARS = 200
+LATEST_PER_CLOSE_DAY = (
+    "NOT EXISTS (SELECT 1 FROM capital_recommendations newer "
+    "WHERE newer.account_scope=r.account_scope "
+    "AND substr(newer.request_id,-10)=substr(r.request_id,-10) "
+    "AND newer.id>r.id)"
+)
 
 
 class ResearchAsk(_Fields):

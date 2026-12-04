@@ -16,10 +16,11 @@ from a_share_research.policy.v0 import domain
 log = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 900
-_PENDING = """FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
+_PENDING = f"""FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
     LEFT JOIN account_source a ON a.id=1 AND a.mode='ledger' AND a.watermark ->> '$.account_scope'=r.account_scope
     WHERE r.proposal ->> '$.decision'='change' AND s.finished IS NOT 1
       AND substr(r.request_id,-10)<=?
+      AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
       AND EXISTS (SELECT 1 FROM json_each(r.ruling,'$.legs') WHERE value ->> '$.executed_shares'>0)"""
 _ACCOUNT_ID = "coalesce(s.account_id, a.watermark ->> '$.account_id')"
 

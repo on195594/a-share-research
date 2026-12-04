@@ -39,6 +39,7 @@ CNINFO_MAX_PAGES = 100
 MAX_PERIODIC_FETCHES = 60
 TIME_BUDGET_SECONDS = 45.0
 EVAL_CACHE_MAX = 2000
+DISCLOSURE_PRIORITY_HOUR = 20
 
 QUARTERS = ("03-31", "06-30", "09-30", "12-31")
 QUARTER_INDEX = {q: i + 1 for i, q in enumerate(QUARTERS)}
@@ -734,7 +735,7 @@ def discover(
             continue
         if fetches >= MAX_PERIODIC_FETCHES or time.monotonic() >= deadline:
             break
-        if (now or datetime.now(db.SHANGHAI)).hour == 16:
+        if (now or datetime.now(db.SHANGHAI)).hour == DISCLOSURE_PRIORITY_HOUR:
             break
         fetches += 1
         ts_code = to_tushare_stock_code(code)

@@ -1,5 +1,4 @@
 """Freeze the bound account for the host's after-close capital decision."""
-from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -82,10 +81,6 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             held_codes = set(book.positions)
             codes = sorted(held_codes | set(candidate_codes))
 
-        events = defaultdict(list)
-        for event in policy_book['holding_events']:
-            events[event['holding_id']].append(event)
-
         history = nav.CloseHistory()
         days = trading_days(opened, now, history)
         close_day = max(days)
@@ -102,14 +97,10 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             quote = capture.holding_quote(code, quotes[code], close_time)
             if quote is None:
                 raise ValueError(f'{code} 缺少有效收盘价，无法冻结资金快照')
-            movements = events[row['id']]
-            bought = sum(e['shares'] for e in movements if e['event_type'] == 'buy'
-                         and e['event_date'] == close_day.isoformat())
             shares = book.positions[code]
-            locked = quote.suspended or row['buy_date'] == close_day.isoformat()
             if row['framework'] is None or row['stop_loss_20'] is None:
                 raise ValueError(f'{code} 的持仓投影缺少框架或第二档参考止损线')
-            holdings[code] = PricedHolding(shares=shares, sellable_shares=0 if locked else max(0, shares - bought),
+            holdings[code] = PricedHolding(shares=shares, sellable_shares=0 if quote.suspended else shares,
                                            suspended=bool(quote.suspended), close=Decimal(str(quote.price)), framework=row['framework'],
                                            stop_loss_20=Decimal(str(row['stop_loss_20'])))
         candidates = {}

@@ -206,7 +206,7 @@ def save_for_close(conn, creator, snapshot, day, proposal):
                        snapshot=snapshot, proposal=proposal, ruling=ruling(snapshot, proposal), candidate_codes=snapshot.candidate_closes)
 
 
-def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, web, mcp_http, tmp_path):
+def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, web, mcp_http, tmp_path, monkeypatch):
     conn, creator, snapshot, token, sha = bound_snapshot
     proposal = rotation()
     proposal['holdings']['000980'] = dict(action='keep', reason='订单仍按期交付')
@@ -244,7 +244,8 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     text = panel.get_text(' ', strip=True)
     assert '卖出 甲公司 100 股' in text and '已调整' in text and '已拒绝' in text
     assert adjusted['detail'] in text and rejected['detail'] in text and text.count('已过有效期') == 1
-    assert '快照后已入账 1 笔成交，本建议未计入，下一收盘日重算' in text
+    assert '快照后已入账 1 笔成交，本建议未计入，可按最新账本重算' in text
+    assert panel.find('form', action='/capital/decision') is None
     assert all(change[field] in text for field in ('funding_source', 'destination', 'reason_vs_keep', 'invalidating_evidence'))
     fold = panel.find('details')
     assert not fold.has_attr('open') and fold.summary.get_text(strip=True) == '维持 1 只'
@@ -260,6 +261,30 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert missing['recommendation'] is None
     assert read['recommendation']['comparison'] is None and read['recommendation']['policy_notice'] is None
     assert 'risk_advisories' not in read['recommendation']
+
+    api_keys.enable_web_proxy(conn)
+    proxy_panel = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent
+    rerun_form = proxy_panel.find('form', action='/capital/decision')
+    assert rerun_form is not None and rerun_form.find('button').get_text(strip=True) == '按最新账本重算'
+    conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) VALUES (?,?,?,'queued','[]')",
+                 (service.capital_request_id(snapshot.account_scope, '2026-11-26', version=1), creator, db.now()))
+    queued_panel = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent
+    assert queued_panel.find('form', action='/capital/decision') is None
+
+    later_snapshot = replace(snapshot, as_of=datetime.fromisoformat('2026-11-30T15:00:00+08:00'))
+    later_keep = dict(decision='keep', changes=[], keep_reason='等待披露',
+                      holdings={c: dict(action='keep', reason='观察') for c in later_snapshot.holdings})
+    non_trade_saved = save_for_close(conn, creator, later_snapshot, '2026-11-27', later_keep)
+    assert non_trade_saved['id'] != saved['id']
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-30T16:00:00+08:00')
+    deposit = account_ledger.submit(conn, api_keys.authenticate(conn, token), 'book', dict(
+        expected_version=1, evidence_hashes=[sha],
+        events=[dict(kind='deposit', occurred_at='2026-11-30T16:00:00+08:00', cash=100)],
+        snapshot=dict(positions={'600981': 300, '000980': 100}, cash=7101, market_values={'600981': 6000, '000980': 1000},
+                      total_assets=14101)), tmp_path)
+    assert deposit['status'] == 'posted'
+    deposit_read = overview.capital_recommendation(conn, snapshot.account_scope)
+    assert deposit_read['recommendation']['trade_notice'] == '快照后账本有新入账变动，本建议未计入，可按最新账本重算'
 
 
 def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapshot, web, mcp_http):

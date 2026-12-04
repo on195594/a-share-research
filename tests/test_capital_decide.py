@@ -959,3 +959,100 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
         )
         with pytest.raises(ValueError, match='尚未冻结的模型调用'):
             session._evaluate_legs({'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
+
+
+def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_account, monkeypatch):
+    from a_share_research.account.reconciliation import Event, Snapshot as BookSnapshot
+
+    ctx, owner = ready_account
+    conn = ctx.connection
+    first = invoke(ctx, 'capital_decision_request', {})['data']
+    scripted(monkeypatch, [buy(100)])
+    assert capital_decide.tick(conn)
+    assert invoke(ctx, 'capital_decision_request', {})['data'] == first | dict(status='done', recommendation_id=1)
+
+    # Post a trade on the same close day after recommendation #1 was frozen.
+    sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
+    profile_id, = conn.execute("SELECT profile_identity FROM policy_v0_account_openings WHERE account_id='fictional-asset-book'").fetchone()
+    monkeypatch.setattr(db, 'now', lambda: (CLOSE + timedelta(minutes=20)).isoformat())
+    monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE + timedelta(minutes=20))
+    posted = ledger.submit(
+        conn, ctx.principal, 'fictional-asset-book',
+        dict(
+            expected_version=0,
+            evidence_hashes=[sha],
+            events=[Event(kind='buy', code='600991', shares=100, price=Decimal('10'), fees=Decimal('5'),
+                          occurred_at=CLOSE.replace(hour=14).isoformat())],
+            snapshot=BookSnapshot(positions={'600991': 100}, market_values={'600991': Decimal('1000')},
+                                  cash=Decimal('13995'), total_assets=Decimal('14995')),
+            position_entries={'0': dict(framework='A通用', policy_identity=profile_id)},
+        ),
+        ctx.database.parent / 'evidence',
+    )
+    assert posted['status'] == 'posted'
+    view_before = overview.capital_recommendation(conn, 'structural-scope')
+    assert view_before['recommendation']['trade_notice'] == '快照后已入账 1 笔成交，本建议未计入，可按最新账本重算'
+
+    rerun = invoke(ctx, 'capital_decision_request', {})['data']
+    assert rerun['task_id'] > first['task_id'] and rerun['status'] == 'queued'
+    assert invoke(ctx, 'capital_decision_request', {})['data'] == rerun
+    task_row = conn.execute('SELECT request_id FROM capital_decision_tasks WHERE id=?', (rerun['task_id'],)).fetchone()
+    assert task_row['request_id'] == service.capital_request_id('structural-scope', '2026-11-27', version=1)
+    assert overview.capital_recommendation(conn, 'structural-scope')['task'] == dict(
+        close_day='2026-11-27', status='queued', error=None)
+
+    # Failure preserves calls and retries in-place, then appends recommendation #2 keeping #1 intact.
+    conn.execute("UPDATE capital_decision_tasks SET status='failed', error='临时失败', calls='[{\"step\":\"capital_decide\"}]' WHERE id=?",
+                 (rerun['task_id'],))
+    assert invoke(ctx, 'capital_decision_request', {})['data'] == rerun
+    second_proposal = KEEP | dict(
+        holdings={'600991': dict(action='keep', reason='等待下期回款验证')},
+        keep_reason='新成交入账后重新核对，保持现有持仓与现金',
+    )
+    replies = scripted(monkeypatch, [second_proposal])
+    assert capital_decide.tick(conn) and not replies[0].is_error
+    assert conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 2
+    old_rec = capital_recommendations.get(conn, 1)
+    new_rec = capital_recommendations.get(conn, 2)
+    assert old_rec['proposal']['decision'] == 'change' and new_rec['proposal'] == second_proposal
+    assert new_rec['request_id'] == task_row['request_id']
+    assert new_rec['snapshot']['cash'] == '13995' and new_rec['snapshot']['holdings']['600991']['sellable_shares'] == 100
+    calls = json.loads(conn.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (rerun['task_id'],)).fetchone()[0])
+    assert len(calls) == 2 and calls[0] == {'step': 'capital_decide'}
+
+    view_after = overview.capital_recommendation(conn, 'structural-scope')
+    assert view_after['task'] is None
+    assert view_after['recommendation']['id'] == 2
+    assert view_after['recommendation']['trade_notice'] is None
+    # Superseded recommendation #1 is excluded from further scoring advancement and capital_scores.
+    assert overview.capital_scores(conn, 'structural-scope')['rows'] == []
+    assert [tuple(r) for r in conn.execute("SELECT recommendation_id, last_date FROM capital_simulations")] == [(1, '2026-11-27')]
+    capital_scoring.tick(conn, close_day='2026-11-30', force=True)
+    assert [tuple(r) for r in conn.execute("SELECT recommendation_id, last_date FROM capital_simulations")] == [(1, '2026-11-27')]
+    assert overview.capital_scores(conn, 'structural-scope')['rows'] == []
+
+
+def test_web_capital_decision_rerun_route_csrf_and_before_close(ready_account, web_module, monkeypatch):
+    from bs4 import BeautifulSoup
+    from fastapi.testclient import TestClient
+
+    ctx, _ = ready_account
+    api_keys.enable_web_proxy(ctx.connection)
+    with TestClient(web_module.app, base_url=web_module.settings.base_url) as client:
+        assert client.post('/auth/dev', headers={'Origin': web_module.settings.base_url}, follow_redirects=False).status_code == 303
+        home = client.get('/')
+        assert home.status_code == 200
+        csrf = BeautifulSoup(home.text, 'html.parser').find('input', {'name': 'csrf'})['value']
+
+        origin = {'Origin': web_module.settings.base_url}
+        bad_csrf = client.post('/capital/decision', headers=origin, data={'csrf': 'invalid'}, follow_redirects=False)
+        assert bad_csrf.status_code == 403
+
+        ok = client.post('/capital/decision', headers=origin, data={'csrf': csrf}, follow_redirects=False)
+        assert ok.status_code == 303 and ok.headers['location'] == '/'
+        assert ctx.connection.execute("SELECT status FROM capital_decision_tasks").fetchone()[0] == 'queued'
+
+        # Before 15:00 on a trading day without a prior completed day triggers 409 error page.
+        monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE.replace(hour=14))
+        early = client.post('/capital/decision', headers=origin, data={'csrf': csrf}, follow_redirects=False)
+        assert early.status_code == 409 and '无法重新生成资金决定' in early.text

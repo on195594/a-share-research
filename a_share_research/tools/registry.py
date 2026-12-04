@@ -583,7 +583,7 @@ _TOOLS = (
          lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump(), library=True))),
     Tool('research_cards', '读取论点卡', Arguments, Payload,
          lambda c, a: Payload(data=service.company_cards(c.connection))),
-    Tool('capital_decision_request', '为绑定资金范围的最近收盘日发起资金决定，重复发起返回同一任务和状态',
+    Tool('capital_decision_request', '为绑定资金范围的最近收盘日发起资金决定；重复发起返回同一任务和状态，快照后账本有新入账时追加按最新账本重算的新任务',
          Arguments, Payload,
          lambda c, a: Payload(data=service.request_capital_decision(c.connection, c.principal)),
          access='write', collects=True),

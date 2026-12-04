@@ -118,12 +118,48 @@ def run_link(run_id: int) -> dict:
     return {"run_id": run_id, "path": f"/runs/{run_id}"}
 
 
-def capital_request_id(scope: str, close_day: str) -> str:
-    return f'capital:{scope}:{close_day}'
+_CAPITAL_REQUEST_RE = re.compile(r'^capital:(.+?)(?:#v([1-9][0-9]*))?:([0-9]{4}-[0-9]{2}-[0-9]{2})$')
+
+
+def capital_request_id(scope: str, close_day: str, *, version: int | None = None) -> str:
+    suffix = f'#v{version}' if version is not None else ''
+    return f'capital:{scope}{suffix}:{close_day}'
+
+
+def parse_capital_request_id(request_id: str) -> tuple[str, str, int | None] | None:
+    match = _CAPITAL_REQUEST_RE.fullmatch(request_id)
+    if match is None:
+        return None
+    scope, raw_version, close_day = match.groups()
+    return scope, close_day, int(raw_version) if raw_version is not None else None
+
+
+def latest_capital_task(conn: sqlite3.Connection, scope: str | None,
+                        close_day: str | None = None) -> tuple[sqlite3.Row | None, str | None]:
+    if scope is None:
+        return None, None
+    for row in conn.execute("""
+        SELECT id, request_id, status, recommendation_id, error
+        FROM capital_decision_tasks
+        WHERE substr(request_id, 1, 8) = 'capital:'
+        ORDER BY id DESC
+    """):
+        parsed = parse_capital_request_id(row['request_id'])
+        if parsed is None:
+            continue
+        row_scope, row_day, _ = parsed
+        if row_scope == scope and (close_day is None or row_day == close_day):
+            return row, row_day
+    return None, None
+
+
+def _aware_shanghai(stamp: str) -> datetime:
+    parsed = datetime.fromisoformat(stamp)
+    return parsed.replace(tzinfo=db.SHANGHAI) if parsed.tzinfo is None else parsed.astimezone(db.SHANGHAI)
 
 
 def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Principal) -> dict:
-    """Queue the bound pool once per exchange close, shared by manual and scheduled admissions."""
+    """Queue the bound pool once per exchange close, or append a rerun after newer ledger postings."""
     from a_share_research import capital_snapshot
     from a_share_research.account import nav
     from a_share_research.policy import account_view, registry
@@ -138,11 +174,44 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
         if account_view.bound_account_id(conn) != account:
             raise RequestError('取得交易日历期间账户绑定已变化，请重新发起', 409)
         scope, = conn.execute("SELECT watermark ->> '$.account_scope' FROM account_source WHERE id=1").fetchone()
-        key = capital_request_id(scope, close_day)
-        conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
-                        VALUES(?,?,?,'queued','[]') ON CONFLICT(request_id) DO UPDATE SET status='queued',error=NULL
-                        WHERE capital_decision_tasks.status='failed'""",
-                     (key, principal.key_id, db.now()))
+        book_version, = conn.execute('SELECT version FROM account_books WHERE account_id=?', (account,)).fetchone()
+        latest, _ = latest_capital_task(conn, scope, close_day)
+        if latest is None:
+            key = capital_request_id(scope, close_day)
+            conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
+                            VALUES(?,?,?,'queued','[]')""",
+                         (key, principal.key_id, db.now()))
+        elif latest['status'] == 'failed':
+            key = latest['request_id']
+            conn.execute("UPDATE capital_decision_tasks SET status='queued',error=NULL WHERE id=?", (latest['id'],))
+        elif latest['status'] in ('queued', 'running'):
+            key = latest['request_id']
+        else:
+            key = latest['request_id']
+            rec_id = latest['recommendation_id']
+            snapshot_as_of = None
+            if rec_id is not None:
+                rec_row = conn.execute(
+                    "SELECT snapshot ->> '$.as_of' AS as_of FROM capital_recommendations WHERE id=?",
+                    (rec_id,),
+                ).fetchone()
+                snapshot_as_of = rec_row['as_of'] if rec_row is not None else None
+            latest_batch = conn.execute(
+                "SELECT created_at FROM account_batches WHERE account_id=? AND status='posted' ORDER BY id DESC LIMIT 1",
+                (account,),
+            ).fetchone()
+            if (snapshot_as_of is not None and latest_batch is not None
+                    and _aware_shanghai(latest_batch['created_at']) > _aware_shanghai(snapshot_as_of)
+                    and book_version > 0):
+                candidate_key = capital_request_id(scope, close_day, version=book_version)
+                exists = conn.execute(
+                    'SELECT 1 FROM capital_decision_tasks WHERE request_id=?', (candidate_key,),
+                ).fetchone()
+                if exists is None:
+                    key = candidate_key
+                    conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
+                                    VALUES(?,?,?,'queued','[]')""",
+                                 (key, principal.key_id, db.now()))
         return dict(conn.execute('SELECT id AS task_id,status,recommendation_id,error FROM capital_decision_tasks '
                                  'WHERE request_id=?', (key,)).fetchone())
 

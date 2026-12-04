@@ -441,10 +441,17 @@ def test_lookback_dedup_eval_cache_and_conditional_report_rc(conn, monkeypatch):
     monkeypatch.setattr(event_discovery, "fetch_cninfo_periodic", lambda day_iso, **kw: ([q2_ann], False))
     monkeypatch.setattr(sources, "report_rc_window", lambda day_iso, **kw: rc_calls.append(day_iso) or {"rows": []})
 
+    assert event_discovery.DISCLOSURE_PRIORITY_HOUR == 20
     now_mon = datetime.fromisoformat("2026-08-17T18:00:00+08:00")
+    # Hour 20 skips periodic fetches for the evening disclosure scan priority window; hour 16 proceeds.
+    ranked_20, _ = event_discovery.discover(
+        conn, "20260817", lookback_days=["20260813", "20260814", "20260815", "20260816", "20260817"],
+        today_iso="2026-08-17", now=now_mon.replace(hour=20), pro=LookbackPro(),
+    )
+    assert ranked_20 == [] and fin_calls == []
     ranked, used = event_discovery.discover(
         conn, "20260817", lookback_days=["20260813", "20260814", "20260815", "20260816", "20260817"],
-        today_iso="2026-08-17", now=now_mon, pro=LookbackPro(),
+        today_iso="2026-08-17", now=now_mon.replace(hour=16), pro=LookbackPro(),
     )
     assert used == 0
     # 002648 weekend periodic filing captured; single candidate (no tie) -> report_rc not called.

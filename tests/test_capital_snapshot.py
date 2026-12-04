@@ -121,8 +121,8 @@ def test_frozen_capital_and_ruling_inputs(account):
     assert (frozen.as_of, frozen.account_scope, frozen.cash, frozen.total_assets) == (
         AS_OF, 'structural-scope', 16375, 21925)
     assert {c: (h.shares, h.sellable_shares, h.close) for c, h in frozen.holdings.items()} == {
-        '600991': (300, 200, 10), '600992': (100, 0, 11), '600993': (100, 100, Decimal('8.5')),
-        '600994': (100, 0, 6)}
+        '600991': (300, 300, 10), '600992': (100, 0, 11), '600993': (100, 100, Decimal('8.5')),
+        '600994': (100, 100, 6)}
     assert frozen.holdings['600992'].suspended and not frozen.holdings['600994'].suspended
     assert frozen.candidate_closes == {'600995': 7}
     assert (frozen.holdings['600994'].framework, frozen.holdings['600994'].stop_loss_20) == ('A通用', Decimal('4.8'))

@@ -189,7 +189,8 @@ def tick(conn) -> bool:
             raise ValueError(f'模型配置无效：{exc}') from exc
         snapshot, parameters, material = capital_material.prepare(conn)
         resolved_close_day = material['close_day']
-        if task['request_id'] != service.capital_request_id(snapshot.account_scope, resolved_close_day):
+        parsed = service.parse_capital_request_id(task['request_id'])
+        if parsed is None or (snapshot.account_scope, resolved_close_day) != parsed[:2]:
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
         session = CapitalSession(conn, task, snapshot, parameters, material, active_profile=active_profile)
         runner_process.run_capital(session)

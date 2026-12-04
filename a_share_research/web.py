@@ -888,6 +888,7 @@ def home_page(request: Request, session: str, status: int = 200, **context) -> H
     listed = {r['id'] for r in pending}
     due = company_data.due_report(datetime.now(db.SHANGHAI).date())
     return render(request, "home.html", session, status, companies=cards, **capital,
+                  capital_actions=_holdings_actions(request),
                   stale=[c for c in cards if c["coverage"] and c["coverage"] < due[0]], due=due,
                   pending=pending, pending_more=pending_more,
                   active=[r for r in reading.active_runs(conn) if r['id'] not in listed], **context)
@@ -898,6 +899,21 @@ def home(request: Request):
     if not (session := current_session(request)):
         return login_required()
     return home_page(request, session, request_id=uuid.uuid4().hex)
+
+
+@pages.post("/capital/decision")
+async def request_capital_decision(request: Request):
+    from a_share_research.tools.registry import ToolError
+
+    form = await request.form()
+    session = current_session(request)
+    if error := owner_form_error(request, session, str(form.get("csrf", ""))):
+        return error
+    try:
+        await web_account_tools.invoke(request, "capital_decision_request", {})
+    except ToolError as exc:
+        return message(request, session, "无法重新生成资金决定", str(exc), exc.status)
+    return RedirectResponse("/", status_code=303)
 
 
 @pages.post("/research")

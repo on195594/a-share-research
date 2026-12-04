@@ -61,8 +61,8 @@ Hermes 以 `no_agent` 模式按上海时间运行 `~/.hermes/scripts/cron/` 脚�
 | 止损提醒 | `ca568f56d9ef` | `a-stock-stop-alert.sh` | 周一至周五 09–15 点每 5 分钟，服务判交易时段 |
 | 持仓日报 | `7ab0ded3121c` | `a-stock-daily-brief.sh` | 周一至周五 15:37 |
 | 账本月度对比 | `93c4f5a4d0fc` | `a-stock-benchmark-monthly.sh` | 每月 1 日 09:02 |
-| 披露扫描 | `fbb0cbf6ee60` | `a-share-advisor.sh` | 周一至周五 16:37 |
-| 收盘资金决定 | `a4330a913b63` | `a-share-capital-decide.sh` | 周一至周五 16:47（本地静默受理，无正文投递） |
+| 披露扫描 | `fbb0cbf6ee60` | `a-share-advisor.sh` | 周一至周五 20:37 |
+| 收盘资金决定 | `a4330a913b63` | `a-share-capital-decide.sh` | 周一至周五 21:07（本地静默受理，无正文投递） |
 | 顾问周报 | `7845e96f4184` | `a-share-advisor-weekly.sh` | 周日 18:07 |
 | 年度初筛发起 | `3d8b860808e4` | `a-share-annual-submit.sh` | 每日 20:00，在年度窗口内受理 |
 | 年度初筛状态 | `112633a18054` | `a-share-annual-status.sh` | 每日 20:30 |

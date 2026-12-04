@@ -295,11 +295,11 @@ def test_slow_lane_skips_event_discovery_in_scan_window_and_runs_when_idle(conn,
         def now(self, tz=None):
             return datetime(2026, 12, 2, self.hour, 30, tzinfo=tz)
 
-    monkeypatch.setattr(worker, "datetime", FrozenClock(16))
+    monkeypatch.setattr(worker, "datetime", FrozenClock(event_discovery.DISCLOSURE_PRIORITY_HOUR))
     assert worker.run_once(conn, "slow") is False
     assert calls == []
 
-    monkeypatch.setattr(worker, "datetime", FrozenClock(17))
+    monkeypatch.setattr(worker, "datetime", FrozenClock(16))
     assert worker.run_once(conn, "slow") is True
     assert calls == [conn]
 
