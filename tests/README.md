@@ -16,7 +16,7 @@
 |---|---|
 | 模块分层、行情网关与导入边界 | `test_layering.py` |
 | 数据源、公告、行情与财务 | `core/`、`test_announcements.py`、`test_financial_series.py`、`test_price.py` |
-| 研究工具、引文、成文与复核 | `test_research_tools.py`、`test_check.py`、`test_report.py`、`test_review_evidence.py`、`test_continuation.py` |
+| 研究工具、引文、成文与复核 | `test_research_tools.py`、`test_research_mcp.py`、`test_check.py`、`test_report.py`、`test_review_evidence.py`、`test_continuation.py` |
 | 初筛、年度批次与判断记分 | `test_screening.py`、`test_annual_batch.py`、`test_scheduled_annual.py`、`test_event_discovery.py`、`test_backtest.py`、`test_validation.py`、`test_judgment_contract.py`、`test_stability.py` |
 | 资金决定、账户与政策 | `test_capital_snapshot.py`、`test_capital_recommendations.py`、`test_capital_decide.py`、`test_capital_simulation.py`、`test_overview.py`、`test_account_evidence.py`、`test_account_ledger.py`、`test_account_reconciliation.py`、`test_account_nav.py`、`test_policy_ledger_monitor.py`、`policy_v0/` |
 | Web、MCP 与客户端 | `test_web_reading.py`、`test_web_candidates.py`、`test_web_account_forms.py`、`test_web_oauth.py`、`test_api_keys.py`、`test_service_http.py`、`test_tools_service.py`、`test_tools_remote_mcp.py`、`test_tools_cli.py` |
