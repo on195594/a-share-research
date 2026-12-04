@@ -12,14 +12,15 @@ from typing import BinaryIO, Literal, NoReturn
 
 import anyio
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError, best_match
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
 
-from a_share_research import db
+from a_share_research import agenda, db, forecasts, report, stance, valuation
 from a_share_research.checking import check
-from a_share_research.drafts import RepairFormatError, indexed_draft, merge_repair_patch, program_valuation
+from a_share_research.drafts import REPAIR_SECTIONS, RepairFormatError, indexed_draft, merge_repair_patch, program_valuation
 from a_share_research.evidence import EvidenceError
 from a_share_research.material import Material, replay_material
 from a_share_research.model_profile import ActiveProfile, load_active
@@ -40,9 +41,17 @@ class ModelError(types.RequestParams):
     kind: Literal[*ERROR_KINDS]
 
 
+def _object_schema(fields, *, required=None):
+    return {"type": "object", "properties": fields, "required": list(fields if required is None else required),
+            "additionalProperties": False}
+
+
+def _array_schema(items):
+    return {"type": "array", "items": items}
+
+
 def _tool(name, description, fields):
-    return types.Tool(name=name, description=description, input_schema={
-        "type": "object", "properties": fields, "required": list(fields), "additionalProperties": False})
+    return types.Tool(name=name, description=description, input_schema=_object_schema(fields))
 
 
 def record_call_tool(stages):
@@ -54,17 +63,121 @@ def record_call_tool(stages):
         "identity": {"type": "object"}, "stop_reason": {"type": ["string", "null"]}})
 
 
+_TEXT = {"type": "string", "minLength": 1}
+CITE_SCHEMA = {"oneOf": [
+    _object_schema({"source": _TEXT, "page": {"type": "integer", "minimum": 1}, "quote": _TEXT,
+                    "source_code": _TEXT, "source_period": _TEXT}, required=("source", "page", "quote")),
+    _object_schema({"ref": _TEXT, "period": _TEXT}, required=("ref",)),
+]}
+_CITES = _array_schema(CITE_SCHEMA)
+_CLAIM_FIELDS = {"text": _TEXT, "cites": _CITES}
+CLAIM_ITEM_SCHEMA = _object_schema(_CLAIM_FIELDS)
+_SCENARIO_SCHEMA = _object_schema({
+    "profit": _array_schema({"type": "number"}) | {"minItems": 3, "maxItems": 3},
+    "exit_pe": {"type": "number", "exclusiveMinimum": 0, "maximum": valuation.MAX_EXIT_PE},
+    "probability": {"type": "integer", "minimum": 5, "maximum": 90},
+})
+VALUATION_SCHEMA = {"oneOf": [
+    _object_schema({
+        "basis": {"enum": ["net_profit", "core_profit"]},
+        "years": _array_schema({"type": "integer"}) | {"minItems": 3, "maxItems": 3},
+        "scenarios": _object_schema(dict.fromkeys(valuation.SCENARIOS, _SCENARIO_SCHEMA)),
+        "payout_pct": {"type": "number", "minimum": 0, "maximum": 100},
+        "rationale": _array_schema(CLAIM_ITEM_SCHEMA) | {"minItems": 1},
+    }),
+    _object_schema({"not_priced": CLAIM_ITEM_SCHEMA, "next_evidence": _TEXT}),
+]}
+STANCE_SCHEMA = _object_schema({
+    "action": {"enum": list(stance.ACTIONS)}, **_CLAIM_FIELDS,
+    "add_trigger": _object_schema({"metric": _TEXT, "period": _TEXT, "op": {"enum": list(stance.OPERATORS)},
+                                   "value": {"type": "number"}}),
+}, required=("action", "text", "cites"))
+_CHECKPOINT_ITEM_SCHEMA = _object_schema({
+    **_CLAIM_FIELDS,
+    "forecast": _object_schema({"metric": _TEXT, "period": _TEXT, "low": {"type": "number"}, "high": {"type": "number"},
+                                "confidence": {"type": "integer", "enum": list(forecasts.CONFIDENCE)}}),
+}, required=_CLAIM_FIELDS)
+_PRIOR_ITEM_SCHEMA = _object_schema({
+    "ref": _TEXT, "status": {"enum": list(dict.fromkeys((*agenda.RISK_STATUSES, *agenda.CHECKPOINT_STATUSES)))},
+    **_CLAIM_FIELDS,
+}, required=("ref", "status", "text"))
+
+_REPLACEABLE_FIELDS = {
+    "verdict": {"enum": list(report.VERDICTS)}, "summary": _TEXT, "gaps": _array_schema({"type": "string"}),
+    "valuation": VALUATION_SCHEMA, "stance": STANCE_SCHEMA,
+}
+DRAFT_SCHEMA = _object_schema({
+    **_REPLACEABLE_FIELDS, **dict.fromkeys(REPAIR_SECTIONS, _array_schema(CLAIM_ITEM_SCHEMA)),
+    "checkpoints": _array_schema(_CHECKPOINT_ITEM_SCHEMA), "prior_status": _array_schema(_PRIOR_ITEM_SCHEMA),
+}, required=(*report.PUBLISHED_REQUIRED_FIELDS, "gaps"))
+
+# A regular entry has the same shape as a checkpoint without a forecast.
+PATCH_ITEM_SCHEMA = {"oneOf": [_CHECKPOINT_ITEM_SCHEMA, _PRIOR_ITEM_SCHEMA]}
+PATCH_SCHEMA = _object_schema({
+    **_REPLACEABLE_FIELDS,
+    "ops": _array_schema({"oneOf": [
+        _object_schema({"op": {"const": "delete"}, "where": _TEXT}),
+        _object_schema({"op": {"enum": ["replace", "add"]}, "where": _TEXT, "value": PATCH_ITEM_SCHEMA}),
+    ]}),
+    "rebuttals": _array_schema(_object_schema({"id": _TEXT, "reason": _TEXT, "evidence": _CITES | {"minItems": 1}})),
+}, required=())
+
+_DECISION_FIELDS = {"id": _TEXT, "reason": _TEXT, "targets": _array_schema(_TEXT), "evidence": _CITES}
 CONTROL_TOOLS = [
-    _tool("submit_draft", "提交完整研究稿，由程序核查并绑定本次材料。", {"draft": {"type": "object"}}),
+    _tool("submit_draft", "提交完整研究稿，由程序核查并绑定本次材料。", {"draft": DRAFT_SCHEMA}),
     _tool("review_decide", "提交绑定本轮草稿与材料的完整复核决议。", {
-        "version": {"type": "integer", "const": 1}, "draft_sha256": {"type": "string"},
-        "material_sha256": {"type": "string"}, **{k: {"type": "array", "items": {"type": "object"}}
-                                                  for k in ("issues", "resolutions", "risk_resolutions")}}),
+        "version": {"type": "integer", "const": 1}, "draft_sha256": _TEXT, "material_sha256": _TEXT,
+        "issues": _array_schema(_object_schema({"type": {"enum": ["omission", "claim", "question"]}, "where": _TEXT,
+                                                "problem": _TEXT, "importance": _TEXT, "evidence": _CITES})),
+        "resolutions": _array_schema(_object_schema(
+            {**_DECISION_FIELDS, "status": {"enum": ["resolved", "unresolved", "dismissed"]}},
+            required=("id", "status", "reason"))),
+        "risk_resolutions": _array_schema(_object_schema(
+            {**_DECISION_FIELDS, "status": {"enum": ["retained", "merged", "dismissed"]}},
+            required=("id", "status", "reason", "evidence"))),
+    }),
     _tool("submit_patch", "按原稿索引提交原子补丁，可含 ops/verdict/summary/gaps/valuation/stance/rebuttals。", {
-        "patch": {"type": "object"}}),
+        "patch": PATCH_SCHEMA}),
     record_call_tool(("explore", "compose", "review", "repair")),
 ]
 VALIDATORS = {tool.name: Draft202012Validator(tool.input_schema) for tool in CONTROL_TOOLS} | TOOL_VALIDATORS
+_DRAFT_VALIDATOR = Draft202012Validator(DRAFT_SCHEMA)
+_ONE_OF_HINTS = (
+    (CITE_SCHEMA, "原文引文须含 source、page、quote，表格引文须含 ref（可选 period），二者不可混用且不可为 null"),
+    (VALUATION_SCHEMA, "三情景须含 basis、years、scenarios、payout_pct、rationale 五项，或只含 not_priced 与 next_evidence，二者不可混用且不可为 null"),
+    (PATCH_SCHEMA["properties"]["ops"]["items"], "delete 仅含 op、where；replace/add 须含 op、where、value"),
+    (PATCH_ITEM_SCHEMA, "常规/检查点条目须含 text 与 cites（checkpoints 可选 forecast），prior_status 条目须含 ref、status、text"),
+)
+
+
+def _one_of_detail(problem: ValidationError) -> ValidationError | None:
+    # A foreign key or a different op rules out that branch's advice about missing fields.
+    excluded = {e.schema_path[0] for e in problem.context
+                if (not e.path and e.validator == "additionalProperties")
+                or (list(e.path) == ["op"] and e.validator in ("const", "enum"))}
+    candidates = [e for e in problem.context if e.schema_path[0] not in excluded]
+    unambiguous = len({e.schema_path[0] for e in candidates}) == 1
+    return max((e for e in candidates if e.path or unambiguous), key=lambda e: len(e.path), default=None)
+
+
+def _schema_error(validator: Draft202012Validator, args: dict) -> str | None:
+    problem = best_match(validator.iter_errors(args))
+    if problem is None:
+        return None
+    # best_match can descend into a branch even when the payload mixes incompatible shapes.
+    while problem.parent is not None and problem.parent.validator == "oneOf":
+        problem = problem.parent
+    guidance = ""
+    while problem.validator == "oneOf":
+        hint = next(hint for schema, hint in _ONE_OF_HINTS if schema == problem.schema)
+        if not isinstance(problem.instance, dict):
+            return f"{problem.json_path}: 须为对象。{hint}"
+        detail = _one_of_detail(problem)
+        if detail is None:
+            return f"{problem.json_path}: {hint}"
+        problem = detail
+        guidance = f"。{hint}"
+    return f"{problem.json_path}: {problem.message}{guidance}"
 
 
 def _receipt(value, *, error=False):
@@ -246,7 +359,11 @@ class ResearchSession:
         if name == "submit_patch":
             if self.draft is None or self.stage != "repair":
                 raise RepairFormatError("须先提交原稿并取得待修补问题")
-            return _receipt(self._submit(merge_repair_patch(self.draft, args["patch"], self.problems, self.material)))
+            merged = merge_repair_patch(self.draft, args["patch"], self.problems, self.material)
+            draft_fields = {k: v for k, v in merged.items() if k != "repair_rebuttals"}
+            if message := _schema_error(_DRAFT_VALIDATOR, draft_fields):
+                raise RepairFormatError("合并后的草稿格式无效：" + message)
+            return _receipt(self._submit(merged))
         try:
             value, failed = self.evidence.call(name, args, self.stage, validated=True)
             return _receipt(value, error=failed)
@@ -274,10 +391,9 @@ class ResearchSession:
             if name not in catalog:
                 raise MCPError(types.INVALID_PARAMS, f"工具 {name} 不可用；请用 tools/list 查询本次工具集")
             try:
-                if problem := next(VALIDATORS[name].iter_errors(args), None):
-                    message = f"{problem.json_path}: {problem.message}"
+                if message := _schema_error(VALIDATORS[name], args):
                     if name == "record_call":
-                        raise ValueError("调用审计字段无效：" + problem.json_path)
+                        raise ValueError("调用审计字段无效：" + message.partition(": ")[0])
                     if name == "review_decide":
                         raise ReviewFormatError(message)
                     return _receipt({"result": {"error": message}, "evidence_delta": 0, "charged": False}

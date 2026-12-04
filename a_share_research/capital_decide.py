@@ -27,11 +27,29 @@ class EvaluateLegsInput(capital_recommendations.Fields):
     legs: list[capital_recommendations.ProposedLeg] = Field(min_length=1)
 
 
+def _inline_json_schema_defs(schema: dict) -> dict:
+    """Inline the local Pydantic definitions that pi's strict tool schemas cannot reference."""
+    definitions = schema.get('$defs', {})
+
+    def expand(node):
+        if isinstance(node, list):
+            return [expand(item) for item in node]
+        if isinstance(node, dict):
+            if '$ref' in node and node['$ref'].startswith('#/$defs/'):
+                target = definitions[node['$ref'].removeprefix('#/$defs/')]
+                return expand(target) | {key: expand(value) for key, value in node.items() if key != '$ref'}
+            return {key: expand(value) for key, value in node.items()}
+        return node
+
+    return expand({key: value for key, value in schema.items() if key != '$defs'})
+
+
+EVALUATE_LEGS_SCHEMA = _inline_json_schema_defs(EvaluateLegsInput.model_json_schema())
 TOOLS = [
     types.Tool(
         name='evaluate_legs',
         description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较；不冻结建议，但每次模型往返计入总调用轮数。',
-        input_schema=EvaluateLegsInput.model_json_schema(),
+        input_schema=EVALUATE_LEGS_SCHEMA,
     ),
     types.Tool(name='submit_proposal', input_schema=capital_recommendations.Proposal.model_json_schema()),
     AUDIT,

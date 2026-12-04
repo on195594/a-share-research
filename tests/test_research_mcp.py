@@ -8,11 +8,12 @@ from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 from mcp import ClientSession, types
 from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
 
-from a_share_research import db
+from a_share_research import db, research_mcp
 from a_share_research.drafts import program_valuation
 from a_share_research.evidence import EvidenceError
 from a_share_research.material import Material, replay_material
@@ -68,12 +69,37 @@ async def connected(session):
 
 
 def draft():
-    data = report()
+    data = report(gaps=[])
+    # The captured annual-report excerpts belong to the primary document.
+    for section in ("risks", "business", "financial"):
+        for item in data[section]:
+            for cite in item["cites"]:
+                if "quote" in cite:
+                    cite["source"] = "D0"
     data["valuation"] = with_probabilities(next(r["valuation"] for r in STORED if r["code"] == "600519.SH"))
     data["valuation"]["rationale"] = data["financial"]
     # This snapshot already contains the interim filing, so its next period is Q3.
     data["checkpoints"][0]["forecast"]["period"] = data["stance"]["add_trigger"]["period"] = "2026-09-30"
     return data
+
+
+def test_control_schemas_validate_and_keep_optional_fields_non_nullable():
+    for tool in research_mcp.CONTROL_TOOLS:
+        Draft202012Validator.check_schema(tool.input_schema)
+        if tool.name != "record_call":
+            assert '"null"' not in json.dumps(tool.input_schema)
+
+
+def test_unpriced_draft_and_prior_status_patch_accept_uncited_open_items():
+    good = draft()
+    prior = [{"ref": "risks[0]", "status": "无法判断", "text": "尚缺财务公司存款变动的拆解。"},
+             {"ref": "checkpoints[0]", "status": "未到期", "text": "等待下一期经营现金流披露。", "cites": []}]
+    research_mcp.VALIDATORS["submit_draft"].validate({
+        "draft": good | {"valuation": report()["valuation"], "prior_status": prior},
+    })
+    research_mcp.VALIDATORS["submit_patch"].validate({
+        "patch": {"ops": [{"op": "add", "where": "prior_status", "value": item} for item in prior]},
+    })
 
 
 async def test_discovery_calculation_and_failed_cache_unlock(conn):
@@ -131,13 +157,14 @@ async def test_replay_repair_and_review_bound_to_frozen_material(conn, defect):
         assert {t.name for t in (await client.list_tools()).tools} == CONTROL_TOOLS
         with pytest.raises(MCPError, match="不可用"):
             await client.call_tool("disclosures", {"code": "600519"})
-        bad = good | {"verdict": ""}
+        # A mistyped figure passes the input schema but still requires an evidence-based repair.
+        bad = good | {"summary": good["summary"].replace("1720.54", "9120.54")}
         submission = await client.call_tool("submit_draft", {"draft": bad})
         assert submission.structured_content == {"status": "repair", **repair_prompt(
             bad, run.problems, acquire=False, material_block=run.material.prompt_block(), valuation=prices)}
-        assert any(p["where"] == "verdict" for p in run.problems)
+        assert any(p["where"] == "summary" and "9120.54" in p["problem"] for p in run.problems)
 
-        patch = await client.call_tool("submit_patch", {"patch": {"verdict": good["verdict"]}})
+        patch = await client.call_tool("submit_patch", {"patch": {"summary": good["summary"]}})
         review = patch.structured_content
         assert review.keys() == {"status", "system_prompt", "prompt"} and review["status"] == "review"
         assert PROTOCOL in review["system_prompt"] and prices in review["prompt"]
@@ -158,6 +185,109 @@ async def test_replay_repair_and_review_bound_to_frozen_material(conn, defect):
     assert run.result() == {"draft": good, "reviewed": True, "problems": []}
     assert run.material.snapshot()["sha256"] == FROZEN_HASH
     assert replay_material(conn, run.run_id).snapshot()["sha256"] == FROZEN_HASH
+
+
+async def test_structurally_invalid_drafts_are_rejected_before_checking(conn):
+    run = bind(conn, replay=True)
+    good = draft()
+    business = good["business"][0]
+    cite = business["cites"][0]
+    valuation = good["valuation"]
+    scenarios = valuation["scenarios"]
+    low_probability = scenarios | {"保守": scenarios["保守"] | {"probability": 3}}
+    unpriced = report()["valuation"]
+    async with connected(run) as client:
+        for change, expected in [
+            ({"verdict": ""}, ("$.draft.verdict",)),
+            ({"business": [business | {"cites": [cite | {"ref": "T.op_cash"}]}]},
+             ("$.draft.business[0].cites[0]", "source、page、quote", "ref", "不可混用")),
+            ({"business": [business | {"cites": [cite | {"page": "9"}]}]},
+             ("$.draft.business[0].cites[0].page", "integer", "source、page、quote")),
+            ({"valuation": valuation | {"scenarios": low_probability}},
+             ("$.draft.valuation.scenarios['保守'].probability", "minimum of 5")),
+            ({"valuation": {k: v for k, v in valuation.items() if k != "payout_pct"}},
+             ("$.draft.valuation", "'payout_pct' is a required property", "三情景", "not_priced")),
+            ({"valuation": {"not_priced": unpriced["not_priced"]}},
+             ("$.draft.valuation", "'next_evidence' is a required property", "not_priced")),
+            ({"valuation": valuation | unpriced}, ("$.draft.valuation", "三情景", "not_priced", "不可混用")),
+        ]:
+            reply = await client.call_tool("submit_draft", {"draft": good | change})
+            assert reply.is_error
+            message = reply.structured_content["error"]
+            assert all(fragment in message for fragment in expected), message
+            assert repr(valuation["rationale"]) not in message
+            assert run.draft is None and run.stage == "compose"
+
+
+async def test_invalid_operations_and_wrong_section_entries_are_rejected_atomically(conn):
+    run = bind(conn, replay=True)
+    good = draft()
+    original = good | {"summary": good["summary"].replace("1720.54", "9120.54")}
+    async with connected(run) as client:
+        submitted = await client.call_tool("submit_draft", {"draft": original})
+        assert submitted.structured_content["status"] == "repair"
+        risk = good["risks"][0]
+        added_risk_path = f"$.risks[{len(good['risks'])}]"
+        for op, expected in [
+            ({"op": "add", "where": "risks"}, ("$.patch.ops[0]", "'value' is a required property", "delete 仅含")),
+            ({"op": "add", "where": "risks", "value": {"text": risk["text"]}},
+             ("$.patch.ops[0].value", "text 与 cites", "ref、status、text")),
+            ({"op": "add", "where": "risks", "value": good["checkpoints"][0]}, (added_risk_path, "forecast")),
+            ({"op": "add", "where": "risks", "value": risk | {"ref": "risks[0]", "status": "无法判断"}},
+             (added_risk_path, "ref", "status")),
+        ]:
+            reply = await client.call_tool("submit_patch", {"patch": {
+                "summary": good["summary"], "ops": [op],
+            }})
+            assert reply.is_error
+            message = reply.structured_content["error"]
+            assert all(fragment in message for fragment in expected), message
+            assert run.draft == original and run.stage == "repair"
+
+
+async def test_null_patch_and_forged_issue_id_cannot_change_the_bound_draft(conn):
+    run = bind(conn, replay=True)
+    good = draft()
+    decision = {"version": 1, "draft_sha256": digest(good), "material_sha256": FROZEN_HASH,
+                "issues": [], "resolutions": [], "risk_resolutions": []}
+    question = {"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
+                "importance": "关系到现金转化判断。", "evidence": []}
+    async with connected(run) as client:
+        submitted = await client.call_tool("submit_draft", {"draft": good})
+        assert not submitted.is_error and submitted.structured_content["status"] == "review"
+        forged = await client.call_tool("review_decide", decision | {"issues": [question | {"id": "issue-1"}]})
+        assert forged.is_error and "$.issues[0]" in forged.structured_content["error"]
+        assert not run.ledger.rounds
+        reviewed = await client.call_tool("review_decide", decision | {"issues": [question]})
+        assert not reviewed.is_error and reviewed.structured_content["status"] == "repair"
+        for field in ("valuation", "stance"):
+            rejected = await client.call_tool("submit_patch", {"patch": {field: None}})
+            assert rejected.is_error and f"$.patch.{field}" in rejected.structured_content["error"]
+            if field == "valuation":
+                assert "不可为 null" in rejected.structured_content["error"]
+            assert run.draft == good and run.stage == "repair"
+
+        issue_id = run.ledger.pending()[0]["id"]
+        risk = good["risks"][0]
+        # Keep the original citations and distinguish the observed decline from its persistence.
+        revised = risk | {"text": risk["text"] + "是否持续仍需下一期披露。"}
+        rebuttal = {"id": issue_id, "reason": "原稿已列出观察现金流恢复的检查点。", "evidence": risk["cites"]}
+        patched = await client.call_tool("submit_patch", {"patch": {
+            "ops": [{"op": "delete", "where": "risks[0]"}, {"op": "add", "where": "risks", "value": revised},
+                    {"op": "replace", "where": "checkpoints[0]", "value": good["checkpoints"][0]}],
+            "rebuttals": [rebuttal],
+        }})
+        assert not patched.is_error and patched.structured_content["status"] == "review"
+        assert run.draft["repair_rebuttals"] == [rebuttal]
+        risk_id, = run.ledger.risk_changes(run.draft)
+        reviewed = await client.call_tool("review_decide", decision | {
+            "draft_sha256": digest(run.draft),
+            "resolutions": [{"id": issue_id, "status": "unresolved", "reason": question["problem"]}],
+            "risk_resolutions": [{"id": risk_id, "status": "retained", "targets": ["risks[0]"],
+                                  "evidence": risk["cites"], "reason": revised["text"]}],
+        })
+        assert not reviewed.is_error and reviewed.structured_content["status"] == "repair"
+        assert [p["id"] for p in run.ledger.pending()] == [issue_id]
 
 
 async def test_replay_eof_detects_changed_evidence(conn):

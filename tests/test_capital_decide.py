@@ -102,7 +102,9 @@ def scripted(monkeypatch, proposals):
                 declared = {t.name: t.input_schema for t in (await client.list_tools()).tools}
                 assert declared.keys() == {'submit_proposal', 'evaluate_legs', 'record_call'}
                 assert declared['submit_proposal'] == capital_recommendations.Proposal.model_json_schema()
-                assert declared['evaluate_legs'] == capital_decide.EvaluateLegsInput.model_json_schema()
+                assert declared['evaluate_legs'] == capital_decide.EVALUATE_LEGS_SCHEMA
+                assert '$defs' not in declared['evaluate_legs']
+                assert '$ref' not in json.dumps(declared['evaluate_legs'])
                 resource, = (await client.list_resources()).resources
                 assert str(resource.uri) == 'capital://task/context' and resource.mime_type == 'application/json'
                 task = json.loads((await client.read_resource(resource.uri)).contents[0].text)
@@ -122,6 +124,13 @@ def scripted(monkeypatch, proposals):
 
     monkeypatch.setattr(capital_decide.runner_process, 'run_capital', lambda session: anyio.run(compare, session))
     return feedback
+
+
+def test_evaluate_legs_schema_inlines_the_leg_without_changing_its_constraints():
+    expected = capital_decide.EvaluateLegsInput.model_json_schema()
+    leg = expected.pop('$defs')['ProposedLeg']
+    expected['properties']['legs']['items'] = leg
+    assert capital_decide.EVALUATE_LEGS_SCHEMA == expected
 
 
 def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeypatch):
