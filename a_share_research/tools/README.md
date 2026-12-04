@@ -23,7 +23,7 @@
 | `research_status` | 按 `run_id` 或原凭据 `request_id` 二选一查回研究或价格参考任务；价格任务始终返回价格投影，完成后附 `price`；研究任务 `compact=false` 展开诊断与预算；排队中的任务附 `queue_ahead` 与 `queue_blockers`。 |
 | `research_price_request`、`research_price` | 对已有报告的公司以 `code`、`request_id` 发起价格参考（编号按凭据隔离，同号异公司报冲突）；按 `code` 读最新价格参考的价位、收盘日、有效期与 `expired`。 |
 | `research_queue`、`research_retry` | 读首页任务队列（排队、运行中、近期未重试失败及未闭环纠错核查）；按 `run_id` 重试已失败的研究、核查或价格参考，与网页重试共用同一新任务。 |
-| `research_batch_list`、`research_batch`、`research_batch_request` | 倒序列出全部批次的日期、状态、基准日与名单，年度组为 Q20 与 S10，历史批次保留冻结名单；按 `batch_id` 读单个批次与区间收益，`compact=false` 展开冻结记录；以 `request_id` 手动受理本年度批次（编号按凭据隔离，本年度已有未失败批次时报冲突）。 |
+| `research_batch_list`、`research_batch`、`research_batch_request` | 倒序列出全部批次的日期、状态、基准日与名单，年度组为 Q20 与 S10，历史批次保留冻结名单；按 `batch_id` 读单个批次与区间收益，`compact=false` 展开冻结记录；以 `request_id` 在年度受理窗口内手动受理本年度批次（编号按凭据隔离，窗口外或本年度已有未失败批次时报冲突）。 |
 | `capital_scores` | 读开户以来各资金决定的模拟记分明细、按期限累计的宿主及 AI 合计与单条建议本金加权均值，以及账本未匹配成交、已过期与有效期内未匹配执行腿（`owner_activity`）；未传 `nav_view` 时不另算重型 `account_nav`，`execution_basis_gap` 仅在 Web 净值页结合实际净值序列生成。 |
 | `research_batch_annual_request`、`research_batch_annual_status` | 以 `year`（`YYYY`）自动受理上海当年批次或查询指定年度的最新批次。手动与自动建批共用年度窗口；窗口内自动复用已有未失败批次。状态包含盲研提交缺口，`compact=false` 展开 Q20、S10 名单。见[年度受理规则](../../docs/judgment-validation.md#年度批次受理)。 |
 | `research_subscriptions`、`research_subscriptions_replace` | 读订阅及来源；传 `codes` 完整替换外部订阅，空列表清空。 |
@@ -39,7 +39,7 @@
 2. **对账与入账**：`account_state` 读版本、现金、股数与容差。有完整原件时用 `account_submit` 提交预期版本、事件、证据哈希和期末券商快照；更正先用 `account_events` 查原事件号再提作废与替代事件。已并入现金的活期产品自动申赎不另记；实际派发收益用无证券代码的 `cash_income`（增现金和净值、不计外部入金、不关联周期）。仅不完整截图用 `account_observe` 记资产观察。观察与快照仅在原件给出估值时点时填 `portfolio_value_as_of`（带时区）；观察须有总资产且 `observed_at` 不早于估值时点；快照估值时点不得早于期初或本次有效事件且不得在未来。
 3. **核查回执**：`data.status == "posted"` 表示成功入账（同输入返回原回执）；`missing_material`、`conflict` 或 `service_failure` 保留原投影，按 `account_receipt` 查回执。写入口在事务外 `precheck_all` + 事务内 `verify_checked` 的短事务保护见[系统架构](../../ARCHITECTURE.md#进程双入口与调度边界)。
 
-`account_nav` 按绑定账本逐日即时计算单位净值：每日收盘总资产为账本持仓 × TuShare 不复权收盘价 + 账本现金（交易日当天分红送转即使晚于 15:00 也计入当日收盘）；单日收益按修正 Dietz（15:00:00 及之前算当日、之后算下一交易日，按剩余交易时段 09:30–11:30、13:00–15:00 占比计入分母，同时刻流水按入账顺序重放），清零期间净值不变，基准为 H00906.CSI 全收益。返回逐日 `days` 及开户以来（首日零资产为首个正资产收盘以来）、近1月、今年以来 `periods`；传 `start`/`end`（`YYYY-MM-DD`）另加指定区间（早于开户截到开户日且同起点标准窗只列一次，终点早于开户或起点晚于终点报错）。某日缺收盘价按 `suspend_d` 区分全天停牌（沿用前收）或未发布（截至前日并记 `gaps`）。收益率为小数，超额为百分点。
+`account_nav` 按绑定账本逐日即时计算单位净值（持仓不复权收盘价 + 现金，交易时段修正 Dietz，基准为 H00906.CSI 全收益），返回逐日 `days` 及开户以来、近1月、今年以来与可选 `start`/`end` 区间的 `periods`；全天停牌沿用前收，未发布收盘价截断至前日并记 `gaps`（收益率为小数，超额为百分点；时点权重与边界见[净值引擎](../core/account_nav.py)与[账户净值](../account/nav.py)）。
 
 `research_company_overview` 与 `account_portfolio_overview` 对应 Web 总览；`account_research_coverage` 区分成交明确采用的报告（`stated_report_id`）与成交时可查的最近正式报告（`available_report_id`）。
 

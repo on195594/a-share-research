@@ -90,6 +90,6 @@ python3 ops/hermes/install.py --check   # 只读比对内容与可执行位
 | 年度初筛发起 `annual_submit` | 在[年度受理窗口](../docs/judgment-validation.md#年度批次受理)内静默建批，已有未失败批次时复用，只有失败批次时可再次受理。 |
 | 年度初筛状态 `annual_status` | 初筛失败、带缺口完成（含冻结后的盲研提交缺口）或超过 48 小时仍未完成时提示，已确认的同一批次同一类异常只推送一次。 |
 
-已输出正文后遇错则在末尾追加说明并以 0 退出送出全文，尚未输出正文即失败则以 1 退出触发失败摘要；`acked` 表示脚本已收执，最终送达查 Hermes 记录。退出码 21/22、超时或信号中断时，每 20 秒按原时段或编号查回（单请求重试窗 240 秒、单次 CLI 40 秒）；顾问整轮限 540 秒、其余 270 秒（止损另按当前 5 分钟时段裁剪并留出释放锁时间）。宿主 `cron.script_timeout_seconds=600`（排查提前超时核对 `HERMES_CRON_SCRIPT_TIMEOUT`）。
+已输出正文后遇错则在末尾追加说明并以 0 退出送出全文，尚未输出正文即失败则以 1 退出触发失败摘要；`acked` 表示脚本已收执，最终送达查 Hermes 记录。退出码 21/22、超时或信号中断时按原时段或编号重试查回；止损任务另按当前 5 分钟时段裁剪并留出释放锁时间（重试间隔、单次调用与整轮预算见[调度封装](hermes/ashare_schedule.py)）。宿主 `cron.script_timeout_seconds=600`（排查提前超时核对 `HERMES_CRON_SCRIPT_TIMEOUT`）。
 
-`a-share-scoring.py` 在慢槽容器 `a-share-research-worker` 内运行：V0、V1、H1/H3、A3 四组共用 540 秒上限、最多两组并行，容器内监督进程超时回收，宿主另留 10 秒清理；同目录任务锁保护缓存与 `~/.local/state/a-share-scoring/state.json`，四组均成功且成熟样本数变化才更新状态并输出摘要。
+`a-share-scoring.py` 在慢槽容器 `a-share-research-worker` 内并行运行 V0、V1、H1/H3、A3 四组记分并由容器内监督进程控时（预算与并发见[记分脚本](hermes/a-share-scoring.py)）；同目录任务锁保护缓存与 `~/.local/state/a-share-scoring/state.json`，四组均成功且成熟样本数变化才更新状态并输出摘要。

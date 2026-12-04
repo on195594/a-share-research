@@ -86,7 +86,7 @@ uv run python -m a_share_research.db migrate --database /absolute/private/new-re
 
 ## 候选初筛
 
-网页“年度基线”可查看各批冻结记录，MCP `research_batch_annual_request` 按年度受理。单独初筛或执行确定性回测（复用输出目录接口缓存，完整重取须换新目录并设 `TUSHARE_CACHE=0`）：
+网页“候选库 → 年度基线”查看各批冻结记录，MCP `research_batch_annual_request` 与 `research_batch_request` 在年度窗口内受理。单独初筛或执行确定性回测（复用输出目录接口缓存，完整重取须换新目录并设 `TUSHARE_CACHE=0`）：
 
 ```bash
 uv run --env-file .env python -m a_share_research.screening
