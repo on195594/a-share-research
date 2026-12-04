@@ -17,9 +17,9 @@ def bound_scope(conn: sqlite3.Connection) -> str | None:
     return row[0] if row else None
 
 
-def _capital_names(conn, account_id, refs):
+def holding_names(conn: sqlite3.Connection, account_id: str) -> dict:
     # Seeded positions and later openings keep their names in different ledger records.
-    names = dict(conn.execute("""
+    return dict(conn.execute("""
         SELECT h.value ->> '$.code', h.value ->> '$.name'
         FROM policy_v0_account_openings o, json_each(o.snapshot, '$.holdings') h
         WHERE o.account_id=? AND h.value ->> '$.name' IS NOT NULL
@@ -28,6 +28,10 @@ def _capital_names(conn, account_id, refs):
         FROM account_position_books p, json_each(p.projection, '$.cycles') c
         WHERE p.account_id=? AND c.value ->> '$.name' IS NOT NULL
     """, (account_id, account_id)))
+
+
+def _capital_names(conn, account_id, refs):
+    names = holding_names(conn, account_id)
     refs_json = json.dumps(refs)
     candidates = conn.execute("""
         SELECT c.value ->> '$.code', c.value ->> '$.name'

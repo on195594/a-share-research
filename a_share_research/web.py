@@ -1182,6 +1182,14 @@ def method_page(request: Request, slug: str):
 
 # ---------- candidate batches ----------
 
+@pages.get("/candidates")
+def candidate_library(request: Request):
+    if not (session := current_session(request)):
+        return login_required()
+    from a_share_research import candidates
+    return render(request, "candidates.html", session, **candidates.library(_page_conn(request)))
+
+
 @pages.get("/batches")
 def batches_page(request: Request):
     conn = _page_conn(request)

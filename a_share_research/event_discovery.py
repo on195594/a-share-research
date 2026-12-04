@@ -806,12 +806,14 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
     if not closes:
         return False
     with db.transaction(conn, immediate=False):
+        _, manifest = registry._active_policy(conn)
+        untradable = manifest["parameters"].get("untradable_boards")
         held = set(account_view.current_holding_codes(conn))
         _, active = excluded_companies(conn)
         history = scans.ScanHistory(conn)
         for code in codes:
             close = closes.get(to_tushare_stock_code(code))
-            if close is None or code in held or code in active:
+            if close is None or code in held or code in active or not boards.advisable(code, untradable):
                 continue
             card = scans.card_or_none(conn, code, history=history)
             if card is None or card["status"] != "有效":

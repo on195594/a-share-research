@@ -370,13 +370,13 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
 
 @pytest.mark.parametrize('path,current', [('/account/nav', '/portfolio/overview'),
                                           ('/policy/evaluations/3', '/portfolio/overview'),
-                                          ('/policy', '/portfolio/overview'), ('/batches/7', '/batches'),
+                                          ('/policy', '/portfolio/overview'), ('/batches/7', '/candidates'),
                                           ('/policy-history', None), ('/', None)])
 def test_menu_marks_the_section_a_page_belongs_to(web, path, current):
     from types import SimpleNamespace
     html = web.templates.env.get_template('base.html').render(
         request=SimpleNamespace(url=SimpleNamespace(path=path)), csrf='x', asset_version='1')
-    marked = [href for href in ('/portfolio/overview', '/batches', '/research-library', '/policy', '/connections')
+    marked = [href for href in ('/portfolio/overview', '/candidates', '/research-library', '/policy', '/connections')
               if f'<a href="{href}" aria-current="page">' in html]
     assert marked == ([current] if current else [])
 
@@ -403,7 +403,7 @@ def test_nav_page_renders_weighted_mean_and_owner_activity(web, book, bind_accou
         cash=Decimal('10000'),
         total_assets=Decimal('10000') + 1000 * CLOSES['601600'][date(2026, 11, 12)],
         holdings={'601600': cap_rec.PricedHolding(1000, 1000, Decimal('6'), 'A', CLOSES['601600'][date(2026, 11, 12)])},
-        candidate_closes={'601899': CLOSES['601899'][date(2026, 11, 12)]},
+        candidate_closes={'601899': CLOSES['601899'][date(2026, 11, 12)]}, ready_codes=('601899',),
         pool_high_water=Decimal('20000'),
         pool_drawdown=Decimal('0'),
         identity=manifest['identity'],
@@ -471,7 +471,7 @@ def test_nav_page_renders_execution_basis_gap_when_followed(web, book, bind_acco
         cash=Decimal('10000'),
         total_assets=Decimal('10000') + 1000 * CLOSES['601600'][date(2026, 11, 12)],
         holdings={'601600': cap_rec.PricedHolding(1000, 1000, Decimal('6'), 'A', CLOSES['601600'][date(2026, 11, 12)])},
-        candidate_closes={'601899': CLOSES['601899'][date(2026, 11, 12)]},
+        candidate_closes={'601899': CLOSES['601899'][date(2026, 11, 12)]}, ready_codes=('601899',),
         pool_high_water=Decimal('20000'),
         pool_drawdown=Decimal('0'),
         identity=manifest['identity'],

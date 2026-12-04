@@ -488,6 +488,8 @@ details.attention-group { margin-top: 14px; }
 .holding-facts { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 4px 0 0; font-size: var(--text-sm); color: var(--muted); }
 .holding-stance { margin: 6px 0 0; }
 .holding-stance span { white-space: nowrap; }
+.candidate-risk { margin: 6px 0 0; padding-left: 10px; border-left: 3px solid var(--caution); }
+.candidate-risk strong { color: var(--caution); font-size: var(--text-sm); }
 .holding-open { margin: 8px 0 4px; font-size: var(--text-sm); }
 .holding .small { margin: 0; }
 .connections-list > li { display: flex; flex-wrap: wrap; gap: 0 16px; align-items: start; justify-content: space-between; }
@@ -1203,3 +1205,5 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
   .topbar, nav[aria-label="报告章节"], #batch-sections, #company-sections { position: static; }
   .chart .hit { display: none; }
 }
+/* The library is a scan list; full reasoning stays one tap away on the card. */
+.candidate-library .holding-stance, .candidate-library .candidate-risk { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }

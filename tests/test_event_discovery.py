@@ -371,6 +371,32 @@ def test_ready_rerun_skips_holdings_and_already_researched_periods(conn, tmp_pat
     assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
 
 
+def test_ready_rerun_respects_active_board_permissions(conn, tmp_path):
+    fixture = DATA.parent / "policy_v0/fixtures/monitor/research-card-stance.json"
+    card = json.loads(fixture.read_text())["card"]
+    code = card["code"]
+    assert code == "688578"
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-board-replay"))
+    bind_empty_ledger(conn, principal, tmp_path)
+    # This capture includes the v2 hurdle in the valuation at the report close.
+    current = card["current"]
+    body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
+    run = db.create_run(conn, code, status="done")
+    db.save_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
+    day = datetime.fromisoformat(current["last_close_date"]).date()
+
+    class Replay:
+        def query(self, api, **params):
+            assert api == "daily" and params["trade_date"] == day.strftime("%Y%m%d")
+            return pd.DataFrame([dict(ts_code=f"{code}.SH", trade_date=params["trade_date"], close=current["last_close"])])
+
+    assert not event_discovery._queue_ready(conn, [code], day, Replay())
+    assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
+    activation, _ = registry._active_policy(conn)
+    registry.adjust(conn, {"untradable_boards": ["BSE"]}, expected_id=activation["id"], request_id="star-permitted")
+    assert event_discovery._queue_ready(conn, [code], day, Replay())
+
+
 def test_lookback_dedup_eval_cache_and_conditional_report_rc(conn, monkeypatch):
     disclosures = json.loads((DATA / "disclosure-checks.json").read_text())["tushare"]
     screen_fin = json.loads((DATA / "screen-financials.json").read_text())["companies"]["002648.SZ"]

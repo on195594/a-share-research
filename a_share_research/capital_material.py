@@ -461,10 +461,8 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             period_cards = ready_set.period_cards(conn, card, snapshot.as_of.date())
             thresholds = [c['threshold'] for c in period_cards]
             close = snapshot.candidate_closes.get(code)
-            ready = len(period_cards) >= 2 and all(
-                c['stance_action'] != '回避' and ready_set.within_distance(close, c['threshold'], Decimal(0))
-                for c in period_cards)
-            candidate = dict(code=code, name=card['name'], card=_summary(conn, card), ready=ready, thresholds=thresholds)
+            candidate = dict(code=code, name=card['name'], card=_summary(conn, card),
+                             ready=ready_set.is_ready(period_cards, close), thresholds=thresholds)
             if close is not None:
                 candidate['opening'] = _opening(code, close, snapshot.candidate_industries.get(code), snapshot.total_assets, parameters)
                 if reason := monitor_research._opportunity(monitor_research._row(code, card), snapshot.as_of.date()):

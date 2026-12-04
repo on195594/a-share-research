@@ -34,6 +34,12 @@ def within_distance(close, threshold, distance: Decimal) -> bool:
     return price is not None and price > 0 and limit is not None and limit > 0 and price <= limit * (1 + distance)
 
 
+def is_ready(cards: list[dict], close) -> bool:
+    return len(cards) >= 2 and all(
+        card['stance_action'] != '回避' and within_distance(close, card['threshold'], Decimal(0))
+        for card in cards)
+
+
 def period_cards(conn: sqlite3.Connection, card: dict, day: date) -> list[dict]:
     """The two newest formal blind runs with a stance on the newest coverage, newest first."""
     rows = conn.execute(f"""

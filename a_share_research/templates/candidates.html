@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}候选库{% endblock %}
+{% macro companies(rows) %}
+<ul class="holdings candidate-library">
+  {% for c in rows %}
+  <li class="holding">
+    <div class="holding-head">
+      <h3><a class="company" href="/stock/{{ c.code }}/overview">{{ c.name or c.code }}</a>{% if c.name %} <span class="code">{{ c.code }}</span>{% endif %}</h3>
+      {% if c.held %}<strong>已持仓</strong>{% elif c.ready %}<strong>开仓就绪</strong>{% elif c.ready is none %}<span class="muted">就绪状态待核实</span>{% else %}<span class="muted">未就绪</span>{% endif %}
+    </div>
+    <p class="holding-facts">
+      {% if c.source %}<span>来源 · {{ c.source }}</span>{% endif %}
+      {% if c.card %}<a href="/reports/{{ c.card.report_id }}">盲研卡 <time datetime="{{ c.card.created_at[:10] }}">{{ c.card.created_at[:10] }}</time></a>{% else %}<span>暂无盲研卡</span>{% endif %}
+      {% if c.card and c.card.status == '待复核' %}<span class="flag">卡片待复核</span>{% endif %}
+      {% if c.blocked_board %}<span class="flag">{{ c.blocked_board }}不可交易</span>{% endif %}
+    </p>
+    <p class="holding-facts num">
+      <span>{% if c.close is not none %}<time datetime="{{ c.close_date }}">{{ c.close_date }}</time> 收盘 {{ c.close|decimal_format('.2f') }} 元{% else %}暂无收盘价{% endif %}</span>
+      <span>门槛 {% for price in c.thresholds %}{{ price|decimal_format('.2f') ~ ' 元' if price is not none else '未定价' }}{{ ' / ' if not loop.last }}{% else %}未记录{% endfor %}</span>
+      {% if c.distance is not none %}<span>{% if c.distance == 0 %}正好达到门槛{% else %}{{ '低于' if c.distance < 0 else '高于' }}{{ '较低' if c.thresholds|length > 1 }}门槛 {{ (c.distance|abs * 100)|decimal_format('.1f') }}%{% endif %}</span>{% endif %}
+    </p>
+    {% if c.card %}
+    <p class="holding-stance">{{ c.card.summary or '卡片未记录一句话理由。' }}</p>
+    <p class="candidate-risk"><strong>反证</strong> {{ c.card.risks[0] if c.card.risks else '卡片未记录反证。' }}</p>
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% endmacro %}
+{% block main %}
+<section class="narrow">
+  <h1>候选库</h1>
+  <p><a href="/batches">查看年度基线</a></p>
+  {% for gap in gaps %}<p class="flag">{{ gap }}</p>{% endfor %}
+  <h2>持仓与接近门槛的公司</h2>
+  <p class="small muted">默认列出全部持仓，以及收盘价低于门槛或至多高出 {{ near_pct }}% 的候选。两张卡取较低门槛。</p>
+  {% if visible %}{{ companies(visible) }}{% else %}<p class="muted">暂无符合条件的公司。</p>{% endif %}
+  {% if rest %}
+  <details class="block"><summary>其余候选 · {{ rest|length }} 家</summary>{{ companies(rest) }}</details>
+  {% endif %}
+</section>
+{% endblock %}

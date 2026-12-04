@@ -13,7 +13,7 @@ Web 承载网页和 MCP 双入口，与两个 worker 共用一个 SQLite 账本�
 
 手动发起和收盘后定时受理共用 `capital_decision_tasks`，按绑定账户范围和实际交易收盘日去重。再次受理失败任务时原位重新排队并保留调用记录，已完成任务不重复执行。串行 worker 先读取候选代码，再独立冻结账户与收盘行情，并按冻结行情评估研究机会，通过 `agent-runner` 的 `capital_decide` 步骤比较资金去向。模型只拿到只读试算工具 `evaluate_legs` 与提交工具 `submit_proposal`。宿主按建议字段与交易腿回传问题，轮数取模型配置档。通过字段校验后，若各腿均可执行或已到最后一轮，宿主在同一事务内保存建议与完整裁决、受理补证研究并将任务标记为完成；任一步失败都会回滚。进程中断的在途任务保留已记录的调用并标记失败。
 
-快槽 `worker-fast` 在每次资金决定落库后及空闲轮次按交易日推进 `capital_simulations` 中未结束的建议，包括当天维持原状时仍在观察的旧建议。每条改变建议独立从冻结账户起算，采纳路径按宿主裁决股数成交。两边按[基准仓政策](a_share_research/policy/v0/guide/a-stock-monitor/references/portfolio-risk.md)处理闲置现金，执行[第二档价格止损](a_share_research/policy/v0/guide/a-stock-monitor/references/daily-monitoring-and-l3.md)，按各自的股数扣除滑点与税费。外部出入金按账本时点计入，开盘后到账的资金从该次收盘起计值。收盘估值沿用月批的复权因子。以第一笔建议成交为起点，在满 3、6、12 个月的首个交易日冻结两边资产与差额，6 个月为主期限。单条模拟遇到行情缺口时保存错误和上次计值，后续任务接续。采纳路径买入的个股另从成交日开盘起，与冻结建议所引批次的同组名单（属 S10 时为 S10 与 SQ3，否则为 Q20 与 Q5）等权比较复权总收益，不扣费用，开盘买不进的席位记现金。MCP 读取建议的模拟明细。Web 在账户收益页汇总差额：卖出均不超过宿主超限减仓所需股数的建议记为宿主减仓，衡量风险政策，其余记为 AI 自主，两类分别合计；未执行的同一改变（交易方向、代码与冻结持股相同）再次出现时只列不计，并按冻结本金加权汇总单条建议均值；账户收益页另列执行与账本对照（自首条冻结改变建议起的账本未匹配成交、支持拆单与部分成交的建议腿匹配、已过期未匹配执行腿与尚在有效期内待执行腿，仅当最新模拟建议全部腿均已全额成交时归因结构性口径差）。
+快槽 `worker-fast` 在每次资金决定落库后及空闲轮次按交易日推进 `capital_simulations` 中未结束的建议，包括当天维持原状时仍在观察的旧建议。每条改变建议独立从冻结账户起算，采纳路径按宿主裁决股数成交。两边按[基准仓政策](a_share_research/policy/v0/guide/a-stock-monitor/references/portfolio-risk.md)处理闲置现金，执行[第二档价格止损](a_share_research/policy/v0/guide/a-stock-monitor/references/daily-monitoring-and-l3.md)，按各自的股数扣除滑点与税费。外部出入金按账本时点计入，开盘后到账的资金从该次收盘起计值。收盘估值与年度机械基线使用相同的复权因子。以第一笔建议成交为起点，在满 3、6、12 个月的首个交易日冻结两边资产与差额，6 个月为主期限。单条模拟遇到行情缺口时保存错误和上次计值，后续任务接续。历史建议保存过同组名单的，采纳路径买入的个股另从成交日开盘起，与冻结建议所引批次的同组名单（属 S10 时为 S10 与 SQ3，否则为 Q20 与 Q5）等权比较复权总收益，不扣费用，开盘买不进的席位记现金。MCP 读取建议的模拟明细。Web 在账户收益页汇总差额：卖出均不超过宿主超限减仓所需股数的建议记为宿主减仓，衡量风险政策，其余记为 AI 自主，两类分别合计；未执行的同一改变（交易方向、代码与冻结持股相同）再次出现时只列不计，并按冻结本金加权汇总单条建议均值；账户收益页另列执行与账本对照（自首条冻结改变建议起的账本未匹配成交、支持拆单与部分成交的建议腿匹配、已过期未匹配执行腿与尚在有效期内待执行腿，仅当最新模拟建议全部腿均已全额成交时归因结构性口径差）。
 
 ## 能力与状态归属
 
@@ -23,7 +23,7 @@ Web 承载网页和 MCP 双入口，与两个 worker 共用一个 SQLite 账本�
 |---|---|
 | `core/`、`market.py`、`sources.py` | 数据提供方、公告与卖方覆盖采集、来源与时点、行情接入和确定性计算。 |
 | `capital_*.py` | 冻结同刻账户与行情快照，组装候选与研究卡材料，驱动 `capital_decide` 裁决循环，追加资金变动建议账本并推进双路径模拟与来源归因。 |
-| `screening*.py`、`batches.py`、`event_discovery.py`、`backtest.py`、`validation.py`、`hypotheses.py`、`forecasts.py`、`stance.py`、`agenda.py`、`zones.py` | 确定性双组初筛、机械月批入场跟踪、慢车道事件驱动盈利拐点发现、历史回测与前瞻判断记分。 |
+| `screening*.py`、`batches.py`、`event_discovery.py`、`ready_set.py`、`backtest.py`、`validation.py`、`hypotheses.py`、`forecasts.py`、`stance.py`、`agenda.py`、`zones.py` | 年度双组初筛、机械基线入场跟踪、慢车道事件驱动盈利拐点发现、同期盲研与门槛判定、历史回测与前瞻判断记分。 |
 | `research.py`、`research_mcp.py`、`research_tools.py`、`runner_process.py`、`prompts.py` | 冻结研究身份与材料，执行取证和计算，启动 runner 子进程，用 `prompts/` 模板渲染全部提示词并裁决复核、修补或结束，持久化工具轨迹与模型调用，判定终稿能否发布。 |
 | `drafts.py`、`checking.py`、`reviewing.py` | 按原稿索引原子合并补丁，核对事实与计算，绑定材料、稿件、历次问题及决议。 |
 | `agent-runner/` | 按角色和阶段调度模型、切换工具、判定停止和执行调用上限；不持有阶段提示词模板（仅在格式或补丁无效、未提交工具时发送单句工具纠正提示），对话只在子进程内存中保存。 |
@@ -42,7 +42,7 @@ Web 承载网页和 MCP 双入口，与两个 worker 共用一个 SQLite 账本�
 
 1. **单镜像三进程与单一 `.env`**
    - **合一 `web`** 同一镜像在 8620 提供 HTML 页面、OAuth 2.1 授权与 Streamable HTTP `/mcp`，宿主 8620 与兼容端口 8621（供本机 cron）均映射到此，共用一份私有 `.env`（端口、部署与回退见[部署手册](README.md#部署)）。账户表单校验同源与 CSRF，检查账本绑定，Multipart 流式读取凭证、限长核对哈希落盘，入账与净值调用进程内函数；`/mcp` 通过 `PUBLIC_BASE_URL` 校验 Host 与可选 Origin，拒绝 `owner` 角色凭据，每次调用按读写属性开独立 `ro`/`rw` SQLite 连接，账户表单与 MCP 的写入和采集经 `Gate` 共用 2 个并发名额，公网 502 或超时按原 `request_id` 幂等重试，重启 `web` 时 worker 在途任务继续运行。
-   - **快慢双 worker** 共用同一镜像与 `.env` 并挂载宿主 `~/.pi`，各自拥有独立 `SIGALRM`/`ITIMER_REAL` 定时器：慢槽 `worker`（`--lane slow`）依次处理深研、披露扫描和批次，空闲时补取 `report_rc`，并在 16:00–17:00 扫描优先窗口之外按 3 交易日回看与冷却从最新冻结月批池运行 `event_discovery` 盈利拐点发现（每日至多 3 家、每轮至多入队 1 家），将 16:37 披露扫描的 PDF 下载解析与 16:47 收盘决定隔离；快槽 `worker-fast`（`--lane fast`）推进资金决定、资金模拟记分与价格参考。每个研究或资金决定任务启动时读取生效配置，runner 无法解析角色模型时该任务失败。
+   - **快慢双 worker** 共用同一镜像与 `.env` 并挂载宿主 `~/.pi`，各自拥有独立 `SIGALRM`/`ITIMER_REAL` 定时器：慢槽 `worker`（`--lane slow`）依次处理深研、披露扫描和批次，空闲时补取 `report_rc`，在披露扫描优先窗口之外从最新冻结年度池运行[盈利拐点发现](a_share_research/event_discovery.py)，收盘后有剩余名额时为接近门槛的候选补做盲研，将 16:37 披露扫描的 PDF 下载解析与 16:47 收盘决定隔离；快槽 `worker-fast`（`--lane fast`）推进资金决定、资金模拟记分与价格参考。每个研究或资金决定任务启动时读取生效配置，runner 无法解析角色模型时该任务失败。
    - **任务与并发**：普通后台任务仅从 `queued` 状态原子领取，worker 只恢复本槽任务，CLI 自管任务留给原进程处理。PDF 提取在缓存未命中时全机最多并发一个，持锁后二次检查缓存。队位按槽计算，计入同槽各任务表阻塞。
 2. **外部鉴权与本机权限**
    - GitHub 所有者会话 8 小时到期，可在 `/connections` 启用“记住此设备 30 天”固定截止日恢复登录；过期表单须刷新重提，退出撤销当前设备及派生会话。
@@ -67,12 +67,12 @@ Web 承载网页和 MCP 双入口，与两个 worker 共用一个 SQLite 账本�
 - **证据与任务幂等**：研究证据保留原文、出处、时间、单位、期间及算式，`exact_values` 保存未舍入值（旧报告缺字段按原精度读）。研究与价格任务状态均为 `queued`、`running`、`done`、`failed`：研究请求先按请求者与 `request_id` 查原任务再查公司目录，同号异内容报冲突；价格任务先校验代码与目标报告再按 `request_id` 复用；CLI 自管任务由原进程负责。PDF 按内容哈希保存，页文本缓存绑定 PDF、提取器版本、模式和页文摘要；调用记录的共享资料块与逐轮增量须能还原完整提示词并匹配 `prompt_sha256`；报告正文哈希发布时生成（旧记录不补写），只读完整性巡检可在线核查库、快照、提示还原、引用与原件。
 - **账户与净值**：账本为唯一写入来源，成交核对凭证、账本版本与期末快照后入账（更正作废原事件加替代流水），缺完整材料时仅记资产观察。入账只校验经济账本（股数、现金、成本与周期），不依赖 v0 政策投影：新开仓缺 v0 政策身份或框架照常建成本周期，持仓与总览照常可读并列 `policy_gaps`，完整性巡检不计损坏；v0 监控及其派生评估以 409 指明待补公司与周期，缺 v0 框架须作废原买入并重提完整流水（同成交时刻有后续加仓须按原顺序一并作废重提），仅有未初始化周期分析时提示调 `account_cycle_analysis_initialize`，已入账买入不能经重复提交补填开仓元数据。成交明确采用的报告（`stated_report_id`）才入交易归因记分，成交当时可查报告（`available_report_id`，见 `account_research_coverage`）仅用于覆盖率诊断（[工具手册](a_share_research/tools/README.md#账户凭证与对账)）。`account_nav` 在 Web 进程内按账本持仓、现金与收盘价及交易时段修正 Dietz 即时计算不落库；`account_nav_refs` 为兼容旧库与回退镜像保留的退役空表。
 - **身份与凭据**：`api_keys` 保存稳定 grant 编号、角色与撤销标记；OAuth 授权码与令牌只存摘要，撤销即刻使续签、调用和写事务内授权失效。
-- **定时运行服务端状态（`scheduled_runs`）**：按 `(principal_key_id, job, slot)` 唯一记录政策激活、评估或扫描编号、最终正文、脱敏失败原因及 `acked` 状态，宿主脚本只保留任务锁不做本地对账。止损档位、机会与月批事件严格按已确认记录去重（未确认可重推；`acked` 表示脚本已处理回执，最终送达查 Hermes）。定时评估使用当时生效政策，采集中切换且确定旧评估未写入时服务端换号重试一次。跨期不补造过期日报或周报，跨日扫描先补已提交披露再评当日机会。
+- **定时运行服务端状态（`scheduled_runs`）**：按 `(principal_key_id, job, slot)` 唯一记录政策激活、评估或扫描编号、最终正文、脱敏失败原因及 `acked` 状态，宿主脚本只保留任务锁不做本地对账。止损档位、机会与年度初筛异常严格按已确认记录去重（未确认可重推；`acked` 表示脚本已处理回执，最终送达查 Hermes）。定时评估使用当时生效政策，采集中切换且确定旧评估未写入时服务端换号重试一次。跨期不补造过期日报或周报，跨日扫描先补已提交披露再评当日机会。
 
 ## 数据层与迁移治理
 
 - **公司标识与查询**：`company_key` 是六位 ASCII 数字生成列，从 `code` 生成（接受六位或 `.SH`/`.SZ`/`.BJ` 九位代码，非空约束拒绝全角与无效后缀；原始 `code` 留作存证）。SQL 查询前统一调 `stock_codes.normalize_key` 归一化入参，数据源层自行处理如 `T00018.SH` 等特殊标识。
-- **表布局与关联**：大字段置表尾（`runs` 的 `request`/`identity`/`material`、`reports.body`、`calls` 的 `response`/`prompt`）避免小列读取遍历溢出页。`runs.parent_report_id`、`runs.is_feedback`、`runs.batch_id` 为生成列，供关联父报告、纠错和月批（断链或孤立任务由完整性巡检列入 `dangling_parent_reports` / `orphan_batch_runs`）。`runs.id`、`reports.id` 使用 `AUTOINCREMENT`。
+- **表布局与关联**：大字段置表尾（`runs` 的 `request`/`identity`/`material`、`reports.body`、`calls` 的 `response`/`prompt`）避免小列读取遍历溢出页。`runs.parent_report_id`、`runs.is_feedback`、`runs.batch_id` 为生成列，供关联父报告、纠错和初筛批次（断链或孤立任务由完整性巡检列入 `dangling_parent_reports` / `orphan_batch_runs`）。`runs.id`、`reports.id` 使用 `AUTOINCREMENT`。
 - **记分样本常量**：`db.RESEARCH_ORIGINAL` 选 `kind='research'`、`replay_of IS NULL`、非纠错任务；`db.FORMAL_REPORT` 另要求 `passed=1` 与任务状态 `done`。冻结记分按各自规则选样：`validation.source()` 按请求中 `feedback` 真值排除纠错、按问题是否等于批次问题区分批次与主动研究，且按通过报告取样的冻结查询不额外要求任务状态为 `done`；统一条件须另开记分版本（见[判断验证](docs/judgment-validation.md)）。
 - **验收与治理规则**：
   1. 带公司代码的新表须有 `company_key` 且跨表只用其比较；表间关系用列表示；大字段置表尾，其后追加高频读取列须配索引或重建表。
