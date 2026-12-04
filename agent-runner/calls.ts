@@ -52,7 +52,7 @@ export interface RetryBudget {
 async function attempt({ pi, stream, role, context, options, recovery }: Invocation, number: number, timeout: number) {
   const { provider, model, reasoning, max_tokens } = role.config;
   const sessionId = options.sessionId!;
-  const parameters = { maxTokens: max_tokens, reasoning, transport: "sse" as const, maxRetries: 0, sessionId };
+  const parameters = { maxTokens: max_tokens, reasoning, transport: "auto" as const, maxRetries: 0, sessionId };
   let response: AssistantMessage | null = null;
   let error_kind: ErrorKind | null;
   const started = performance.now();

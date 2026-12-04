@@ -73,7 +73,12 @@ async function main() {
         throw new RunnerError(1, mode === "run" ? "Research MCP protocol failed" : "Capital MCP protocol failed");
       }
     } finally {
-      await runtime.settleCredentialWrites();
+      try {
+        await runtime.settleCredentialWrites();
+      } finally {
+        // Pooled Codex WebSockets stay open for minutes after the last request and would keep the runner alive.
+        pi.ai.cleanupSessionResources();
+      }
     }
   }, profile.limits.run_seconds * 1000);
 }
