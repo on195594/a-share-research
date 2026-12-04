@@ -18,13 +18,13 @@
 | `research_cards`、`research_card`、`research_report` | 读卡片列表、单公司卡片或按 `report_id` 取报告（默认精简视图，`compact=false` 展开证据；报告附其追问与纠错任务 `followups`）。 |
 | `research_reports`、`research_method`、`research_company_lookup` | 按六位 `code` 分页列该公司研究报告（新报告在前，默认只列盲研究，`include_holdings=true` 加列知仓报告）；按卡片编号 `card` 读一张方法卡全文；按代码或简称片段在巨潮目录查公司，重名返回候选。 |
 | `capital_decision_request` | 可空参发起收盘资金决定；按绑定资金范围和实际收盘日复用任务，快照后账本有新入账时再次发起会按最新账本追加新任务（原冻结建议不改写），完成后回执含建议编号。 |
-| `capital_recommendation` | 只读查询绑定账户范围最新收盘建议（或传 `recommendation_id`），与 Web 首页共用建议、可执行股数、裁决、方案扣费净值对照（`comparison`）、作者比较过而未采纳的方案及宿主重算金额（`alternatives`）、各方案共有的测算未知项（`unknowns`，方案特有项留在各方案的 `unknowns`）、回撤停买提示（`policy_notice`）及有效期口径；改变建议的 `simulation` 含交易腿状态、成交明细、最近收盘资产差额与冻结检查点，较新未完成任务附状态与失败原因。 |
+| `capital_recommendation` | 只读查询绑定账户范围最新收盘建议（或传 `recommendation_id`），与 Web 首页共用建议、可执行股数、裁决、方案扣费净值对照（`comparison`）、作者比较过而未采纳的方案及宿主重算金额（`alternatives`）、各方案共有的测算未知项（`unknowns`，方案特有项留在各方案的 `unknowns`）、回撤停买提示（`policy_notice`）、快照后账本变动提示（`trade_notice`）及有效期口径；改变建议的 `simulation` 含交易腿状态、成交明细、最近收盘资产差额与冻结检查点，较新未完成任务附状态与失败原因。 |
 | `research_request`、`research_feedback` | 研究提交六位 `code`、`request_id`，可附 `question`、`parent_report_id`、`holdings_context`；反馈提交 `report_id`、`location`、`text` 和 `request_id`。 |
 | `research_status` | 按 `run_id` 或原凭据 `request_id` 二选一查回研究或价格参考任务；价格任务始终返回价格投影，完成后附 `price`；研究任务 `compact=false` 展开诊断与预算；排队中的任务附 `queue_ahead` 与 `queue_blockers`。 |
 | `research_price_request`、`research_price` | 对已有报告的公司以 `code`、`request_id` 发起价格参考（编号按凭据隔离，同号异公司报冲突）；按 `code` 读最新价格参考的价位、收盘日、有效期与 `expired`。 |
 | `research_queue`、`research_retry` | 读首页任务队列（排队、运行中、近期未重试失败及未闭环纠错核查）；按 `run_id` 重试已失败的研究、核查或价格参考，与网页重试共用同一新任务。 |
 | `research_batch_list`、`research_batch`、`research_batch_request` | 倒序列出全部批次的日期、状态、基准日与名单，年度组为 Q20 与 S10，历史批次保留冻结名单；按 `batch_id` 读单个批次与区间收益，`compact=false` 展开冻结记录；以 `request_id` 在年度受理窗口内手动受理本年度批次（编号按凭据隔离，窗口外或本年度已有未失败批次时报冲突）。 |
-| `capital_scores` | 读开户以来各资金决定的模拟记分明细、按期限累计的宿主及 AI 合计与单条建议本金加权均值，以及账本未匹配成交、已过期与有效期内未匹配执行腿（`owner_activity`）；未传 `nav_view` 时不另算重型 `account_nav`，`execution_basis_gap` 仅在 Web 净值页结合实际净值序列生成。 |
+| `capital_scores` | 读开户以来各资金决定（同收盘日多次重算只计最新一条）的模拟记分明细、按期限累计的宿主及 AI 合计与单条建议本金加权均值，以及账本未匹配成交、已过期与有效期内未匹配执行腿（`owner_activity`）；未传 `nav_view` 时不另算重型 `account_nav`，`execution_basis_gap` 仅在 Web 净值页结合实际净值序列生成。 |
 | `research_batch_annual_request`、`research_batch_annual_status` | 以 `year`（`YYYY`）自动受理上海当年批次或查询指定年度的最新批次。手动与自动建批共用年度窗口；窗口内自动复用已有未失败批次。状态包含盲研提交缺口，`compact=false` 展开 Q20、S10 名单。见[年度受理规则](../../docs/judgment-validation.md#年度批次受理)。 |
 | `research_subscriptions`、`research_subscriptions_replace` | 读订阅及来源；传 `codes` 完整替换外部订阅，空列表清空。 |
 | `research_scan_request`、`research_scan_read`、`research_scan_weekly` | 按原凭据与 `request_id` 提交或查回扫描；按 `scan_id` 读结果或近七日汇总，`compact=false` 展开。 |
