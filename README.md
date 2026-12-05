@@ -130,7 +130,7 @@ uv run python -m a_share_research.deploy "$release_code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$release_code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-1. **预检与冻结保护**：检查空闲、冻结政策计划并用目标镜像与 `.env` 预检 Web 配置；再以目标镜像只读挂载 worker 的宿主 `~/.pi` 与 `DATA_DIR`，运行 `agent-runner check` 解析生效配置档两个角色的模型与凭据，结果（`pi_version`、`profile_sha256`）写入 `model-preflight.json`，失败即中止且不停服。生产到目标提交改动 `deploy.ENTRY_PATHS` 或配置时拦截仅待入场冻结批次（取不到生产提交同拦）；`step='entry'` 与其他在途任务一律拦截。结果写入 `release-state.json` 的 `frozen_batches_held` 与 `allow_frozen_entry`。
+1. **预检与冻结保护**：检查空闲、冻结政策计划并用目标镜像与 `.env` 预检 Web 配置；再以目标镜像只读挂载 worker 的宿主 `~/.pi` 与 `DATA_DIR`，运行 `agent-runner check` 解析生效配置档两个角色的模型与凭据，结果（`pi_version`、`profile_sha256`）写入 `model-preflight.json`，失败即中止且不停服（回退到早于 `HEAD` 的提交时跳过）。生产到目标提交改动 `deploy.ENTRY_PATHS` 或配置时拦截仅待入场冻结批次（取不到生产提交同拦）；`step='entry'` 与其他在途任务一律拦截。结果写入 `release-state.json` 的 `frozen_batches_held` 与 `allow_frozen_entry`。
 2. **停服与备份**：停下现有服务复查空闲后备份 SQLite 与原始证据，为旧镜像打 `rollback-<code>` 标签（任一步失败则重启原容器）。
 3. **迁移与启服**：目标镜像执行 `python -m a_share_research.db migrate` 后启动三容器，保留已撤销网页主体停用状态。
 4. **验收与轮替**：核对 8620/8621 `/ready`（`web-ready.json`）、两槽运行状态与政策门禁（`release-state.json`），全部就绪后轮替保留最近三份发布备份及当前加两级回退镜像（`manifest.json`）。

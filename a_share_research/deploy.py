@@ -393,6 +393,9 @@ def model_preflight_command(worker: dict, data: Path, image: str) -> tuple[list[
     if not env.get('PI_AGENT_DIR'):
         raise RuntimeError('worker 未配置 PI_AGENT_DIR，无法预检宿主 pi')
     binds = [volume for volume in worker.get('volumes') or [] if volume.get('type') == 'bind']
+    # The release migrates and backs up the running web's data directory; a worker reading another one is a config error.
+    if [Path(v['source']) for v in binds if v['target'] == '/data'] != [data]:
+        raise RuntimeError(f'目标 worker 的 /data 挂载与现有数据目录 {data} 不一致')
     mounts = {}
     for path in filter(None, (env['PI_AGENT_DIR'], env.get('PI_RUNTIME'), env.get('PI_EXTENSION'))):
         covering = [volume for volume in binds if PurePosixPath(path).is_relative_to(volume['target'])]
@@ -538,10 +541,12 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
 
         run('docker', 'run', '--rm', '--network', 'none', '--env-file', '.env', images['web'],
             'python', '-c', 'from a_share_research.web import Settings; Settings.from_env()')
-        preflight = model_preflight(images['worker'], data)
-        save('model-preflight.json', preflight | dict(at=db.now()))
-        if not preflight['ok']:
-            raise RuntimeError(f"agent-runner 模型预检失败：{preflight.get('error')}；发布中止，现有服务保持运行")
+        # A rollback reinstates an image that already ran here; images before 35e8811 have no `check` mode.
+        if revision == head:
+            preflight = model_preflight(images['worker'], data)
+            save('model-preflight.json', preflight | dict(at=db.now()))
+            if not preflight['ok']:
+                raise RuntimeError(f"agent-runner 模型预检失败：{preflight.get('error')}；发布中止，现有服务保持运行")
         backup = data / f"backup-pre-{code}-{datetime.now(db.SHANGHAI):%Y%m%d-%H%M%S}.db"
         manifest = dict(code=revision, before=before, new=images, backup=str(backup),
                         backup_bundle=str(backup.with_suffix('.bundle')))

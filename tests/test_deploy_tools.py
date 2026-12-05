@@ -66,7 +66,8 @@ def operations(tmp_path, monkeypatch, local_policy):
             if args[:4] == ('docker', 'compose', 'config', '--hash'):
                 return f'{args[-1]} original'
             if args == ('docker', 'compose', 'config', '--format', 'json'):
-                return json.dumps({'services': {'worker': WORKER}})
+                volumes = [{'type': 'bind', 'source': str(data), 'target': '/data'}, *WORKER['volumes'][1:]]
+                return json.dumps({'services': {'worker': WORKER | {'volumes': volumes}}})
             if args[:2] == ('docker', 'tag'):
                 if args[3] == 'a-share-research-web:latest': state.latest = args[2]
                 return ''
@@ -352,6 +353,9 @@ def test_offline_rollback_and_repeat_verify_previous_schema(operations):
     deploy.deploy('previous', rollback)
     assert state.expected_schemas == [29, 29]
     assert all(state.running.values()) and set(state.containers.values()) == {'old-web'}
+    # The previous image may predate the runner's check mode; it already ran on this host.
+    assert not any(e[0] == 'preflight' for e in state.events)
+    assert not (rollback / 'model-preflight.json').exists()
     assert json.loads((rollback / 'release-state.json').read_text())['status'] == 'succeeded'
 
     state.events.clear()

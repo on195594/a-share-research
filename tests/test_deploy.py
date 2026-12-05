@@ -185,17 +185,17 @@ def test_unmatched_or_incomplete_bundle_is_preserved_during_pruning(backup_sourc
     assert extra.exists() and target.exists()
 
 
-def _worker(**environment):
+def _worker(data=Path('/srv/data'), **environment):
     return {'environment': {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': '', 'TUSHARE_TOKEN': 'secret',
                             'OPENAI_API_KEY': 'key', **environment},
-            'volumes': [{'type': 'bind', 'source': '/srv/data', 'target': '/data'},
+            'volumes': [{'type': 'bind', 'source': str(data), 'target': '/data'},
                         {'type': 'bind', 'source': '/srv/pi', 'target': '/home/owner/.pi'},
                         {'type': 'bind', 'source': '/srv/runtimes', 'target': '/opt/pi'}]}
 
 
 def test_model_preflight_mounts_the_target_workers_pi_read_only_and_passes_values_by_name(tmp_path):
     args, env = deploy.model_preflight_command(
-        _worker(PI_EXTENSION='/home/owner/.pi/agent/npm/provider.ts', PI_RUNTIME='/opt/pi/1.8.0'), tmp_path, 'new-web')
+        _worker(tmp_path, PI_EXTENSION='/home/owner/.pi/agent/npm/provider.ts', PI_RUNTIME='/opt/pi/1.8.0'), tmp_path, 'new-web')
     assert args == ['docker', 'run', '--rm', '--network', 'none', '--user', '1000:1000', '-v', f'{tmp_path}:/data:ro',
                     '-v', '/srv/pi:/home/owner/.pi:ro', '-v', '/srv/runtimes:/opt/pi:ro',
                     '-e', 'OPENAI_API_KEY', '-e', 'PI_AGENT_DIR', '-e', 'PI_EXTENSION', '-e', 'PI_RUNTIME',
@@ -204,7 +204,7 @@ def test_model_preflight_mounts_the_target_workers_pi_read_only_and_passes_value
                    'PI_EXTENSION': '/home/owner/.pi/agent/npm/provider.ts'}
     assert not any('key' == arg or 'secret' in arg for arg in args)
     # An empty PI_RUNTIME follows current-version inside the agent directory's mount.
-    args, _ = deploy.model_preflight_command(_worker(), tmp_path, 'new-web')
+    args, _ = deploy.model_preflight_command(_worker(tmp_path), tmp_path, 'new-web')
     assert [a for a in args if a.endswith(':ro')] == [f'{tmp_path}:/data:ro', '/srv/pi:/home/owner/.pi:ro']
 
 
@@ -213,10 +213,12 @@ def test_model_preflight_mounts_the_target_workers_pi_read_only_and_passes_value
     (dict(PI_AGENT_DIR='/root/.pi/agent'), '/root/.pi/agent'),
     (dict(PI_EXTENSION='/elsewhere/provider.ts'), '/elsewhere/provider.ts'),
     # A sibling path sharing the mount's prefix is not inside it.
-    (dict(PI_RUNTIME='/home/owner/.pi-old/1.7.0'), '/home/owner/.pi-old')])
+    (dict(PI_RUNTIME='/home/owner/.pi-old/1.7.0'), '/home/owner/.pi-old'),
+    # The worker would read models.json from another data directory than the one this release migrates.
+    (dict(data=Path('/srv/other-data')), '/data 挂载')])
 def test_model_preflight_refuses_pi_paths_outside_the_workers_binds(tmp_path, environment, error):
     with pytest.raises(RuntimeError, match=error):
-        deploy.model_preflight_command(_worker(**environment), tmp_path, 'new-web')
+        deploy.model_preflight_command(_worker(**{'data': tmp_path} | environment), tmp_path, 'new-web')
 
 
 def _local_pi():
