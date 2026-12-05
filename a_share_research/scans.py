@@ -23,10 +23,10 @@ GOVERNANCE = re.compile(r'资金占用|占用(?:上市)?公司资金|违规担�
 GOVERNANCE_ROUTINE = re.compile(r'制度|办法|规则|汇总表|专项说明|承诺函|不存在|其他关联资金往来')
 # Forced loss of a holder's stake: freezes, judicial sales, margin calls and pledge defaults.
 DISTRESS = re.compile(r'冻结|司法(?:拍卖|变卖|处置|执行)|强制(?:变卖|执行)|平仓|被动(?:减持|出售)|违约处置|质押[^，、]{0,6}违约')
-DISTRESS_ROUTINE = re.compile(r'结果|届满|完毕|终止|已完成|解冻|制度')
+DISTRESS_ROUTINE = re.compile(r'结果|届满|完毕|终止|已完成|制度|核查意见')
 # Releases and completed transfers close an earlier distress event; stripped before matching so a
-# new freeze named in the same title still counts.
-RELEASED = re.compile(r'解除[^，。暨被]{0,8}?冻结(?:[和及、](?:解除)?(?:司法)?再?轮候冻结)?'
+# new freeze named in the same title (解冻暨新增冻结, 解除冻结及轮候冻结生效) still counts.
+RELEASED = re.compile(r'(?:被?冻结[^，。暨及]{0,6}?)?解冻|解除[^，。暨被]{0,8}?冻结(?:[和及、](?:解除)?(?:司法)?再?轮候冻结(?!生效))?'
                       r'|(?:拍卖|变卖)[^、，暨及和]{0,6}?(?:完成过户|过户完成)')
 # Sell-down plans pre-disclosed by major holders, directors or executives.
 SELLDOWN = re.compile(r'拟减持|减持(?:公司)?(?:股份|股票)?计划')
@@ -36,7 +36,7 @@ IMPAIRMENT = re.compile(r'计提[^，。；]{0,16}减值|商誉[^，。；]{0,6}
 IMPAIRMENT_ROUTINE = re.compile(r'制度|办法|规则|测试报告|评估报告|核查意见|说明|议案|收回')
 # Administered prices, trade remedies, sanctions and realized hedging losses; derivative progress
 # notices are due only once losses cross the exchange disclosure threshold.
-EXTERNAL = re.compile(r'集中带量采购|(?:药品|耗材|采购联盟)集中采购|集采|(?<!相)关税|反倾销|反补贴|出口管制|实体清单|制裁|电价'
+EXTERNAL = re.compile(r'集中带量采购|(?:药品|耗材|采购联盟)集中采购|集采|(?<![相有])关税|反倾销|反补贴|出口管制|实体清单|制裁|电价'
                       r'|(?:套期保值|衍生品)[^，。；]{0,10}(?:进展|亏损|损失)')
 EXTERNAL_ROUTINE = re.compile(r'制度|草案|合规政策|退税|发电量|补助|(?<!反)补贴')
 SIGNALS = ((GOVERNANCE, GOVERNANCE_ROUTINE, 3), (DISTRESS, DISTRESS_ROUTINE, 3), (SELLDOWN, SELLDOWN_ROUTINE, 2),
@@ -65,15 +65,17 @@ def classify(title: str) -> tuple[str, int] | None:
     if RISK.search(title):
         return 'major_risk', 2 if any(word in title for word in ('问询函', '关注函')) and '回复' in title else 3
     open_title = RELEASED.sub('', title)
-    for signal, routine, severity in SIGNALS:
-        if signal.search(open_title) and not routine.search(title):
-            return 'major_risk', severity
+    severity = max((s for signal, routine, s in SIGNALS if signal.search(open_title) and not routine.search(title)),
+                   default=None)
+    if severity == 3:
+        return 'major_risk', 3
+    # A forecast or report that also names an impairment keeps its disclosure check against frozen forecasts.
     if FORECAST.search(title):
         return 'forecast', 2
     # Corrections have their own announcement identity and must remain discoverable.
     if PERIODIC.search(title) and not any(word in title for word in ('摘要', '英文', 'English', '取消', '说明会')):
         return 'periodic', 2
-    return None
+    return ('major_risk', severity) if severity else None
 
 
 def period_of(title: str) -> str | None:
@@ -237,7 +239,8 @@ def notification_reasons(before: dict | None, after: dict | None, events: list[d
             reasons.append({'kind': 'disclosure_check', 'reason': reason,
                             'detail': '；'.join(c['detail'] for c in matching), 'checks': matching})
     for event in events:
-        if event['kind'] == 'major_risk':
+        # Lower-severity risks reach the owner through their review outcome, not on their own.
+        if event['kind'] == 'major_risk' and event['severity'] == 3:
             reasons.append({'kind': 'major_risk', 'reason': 'major_risk', 'event_id': event['id'],
                             'detail': event['title'], 'bypass_cooldown': True})
     if after and after['status'] == '待复核' and (before or {}).get('status', '有效') == '有效':

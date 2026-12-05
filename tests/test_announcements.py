@@ -107,3 +107,11 @@ def test_risk_signals_strip_only_released_freezes():
     # Routine words veto the whole title, so a sell-down result never reads as a new plan.
     assert scans.classify("关于控股股东减持股份计划公告") == ("major_risk", 2)
     assert scans.classify("关于控股股东减持股份计划实施完毕的公告") is None
+    # Captured titles (603616, 002607 on cninfo): a wait-list freeze taking effect is new, not released.
+    assert scans.classify("关于控股股东部分股份解除冻结及轮候冻结生效的公告") == ("major_risk", 3)
+    assert scans.classify("关于控股股东部分股份解冻暨新增司法冻结的公告") == ("major_risk", 3)
+    assert scans.classify("关于控股股东被冻结股份已解冻的公告") is None
+    # 有关税务 is a tax matter, not a tariff.
+    assert scans.classify("关于子公司有关税务事项处理的公告") is None
+    # A forecast that also books an impairment stays a forecast, so its disclosure check still runs.
+    assert scans.classify("关于2025年度业绩预告暨计提资产减值准备的公告") == ("forecast", 2)

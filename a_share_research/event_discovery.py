@@ -38,16 +38,29 @@ MIN_DEDUCTED_YOY = MIN_YOY * 0.5
 # skipped when the last period named before it in its sentence is the prior one; the first current amount wins.
 _NUM = r'(-?\d[\d,]*(?:\.\d+)?)\s*'
 _TO = r'(?:至|-|–|—|－|~|～|到)\s*'
+_UNIT = r'(万元|亿元)'
+# An amount carries a unit itself or ends a range that does, so years and percentages in between are skipped.
+_AMOUNT = (_NUM + r'(?=万元|亿元|' + _TO + r'-?\d[\d,]*(?:\.\d+)?\s*(?:万元|亿元))' + _UNIT + r'?\s*(?:'
+           + _TO + _NUM + _UNIT + r')?')
 _DEDUCTED = r'扣除非经常性损益(?:后)?的?净利润'
-NONRECURRING_AMOUNT = re.compile(r'(?<!扣除)非经常性损益[^。；%]{0,30}?' + _NUM + r'(万元|亿元)?\s*(?:' + _TO + _NUM + r'(万元|亿元))?')
-DEDUCTED_AMOUNT = re.compile(_DEDUCTED + r'[^。；%]{0,20}?' + _NUM + r'(万元|亿元)(?:\s*' + _TO + _NUM + r'(万元|亿元))?')
-DEDUCTED_YOY = re.compile(_DEDUCTED + r'[^。；]{0,40}?(?:同比|[比较]上年同期)(增长|增加|上升|上涨|下降|减少|变动)\s*' + _NUM
-                          + r'%(?:\s*' + _TO + _NUM + r'%)?')
-PRIOR_PERIOD = re.compile(r'上年|去年|同期|上期')
+NONRECURRING_AMOUNT = re.compile(r'(?<!扣除)非经常性损益([^。；%]{0,30}?)' + _AMOUNT)
+DEDUCTED_AMOUNT = re.compile(_DEDUCTED + r'([^。；%]{0,20}?)' + _AMOUNT)
+# Words between the phrase and its number that make the number a change against last year, or a loss;
+# 增加公司净利润约X names the amount's effect, not a change.
+AMOUNT_CHANGE = re.compile(r'较|比|(?:增加|减少|增长|下降|改善|减亏|增亏)[约了为]?\s*$')
+AMOUNT_RISE = re.compile(r'增加|增长|上升|改善|减亏')
+AMOUNT_FALL = re.compile(r'减少|下降|增亏')
+AMOUNT_LOSS = re.compile(r'亏损|损失')
+DEDUCTED_YOY = re.compile(_DEDUCTED + r'[^。；]{0,40}?(?:同比|[比较]上年同期)(增长|增加|上升|上涨|下降|减少|变动)[约为了]?\s*'
+                          + _NUM + r'%(?:\s*' + _TO + _NUM + r'%)?')
+# 比上年同期 and 与上年同期相比 compare against last year without naming it as the period of a figure.
+PRIOR_PERIOD = re.compile(r'(?<![比较与])(?:上年同期|去年同期|上年|去年|上期)|(?<![比较与年])同期')
 CURRENT_PERIOD = re.compile(r'本期|本报告期|报告期内|当期|本年|预计')
-# Unquantified one-off gains named as a main or large driver of the profit change.
-ONE_OFF_DRIVER = re.compile(r'资产处置|处置[^。；]{0,6}(?:资产|股权|子公司|土地)|(?:股权|资产|土地)转让|转让[^。；]{0,8}股权'
-                            r'|土地收储|拆迁补偿|搬迁补偿|政府补助|公允价值变动|执行款|债务重组|业绩补偿')
+# Unquantified one-off gains named as a main or large driver of the profit change; a loss is no gain.
+ONE_OFF_DRIVER = re.compile(r'(?:资产处置|处置[^。；]{0,6}(?:资产|股权|子公司|土地)|(?:股权|资产|土地)转让|转让[^。；]{0,8}股权'
+                            r'|土地收储|拆迁补偿|搬迁补偿|政府补助|公允价值变动|执行款|债务重组|业绩补偿)(?![^。；，]{0,4}损失)')
+# Sentences listing what the non-recurring items consist of describe composition, not a driver.
+ONE_OFF_COMPOSITION = re.compile(r'非经常性损益主要(?:来源|来自|为|包括|构成|由)')
 ONE_OFF_WEIGHT = re.compile(r'主要|较大|大幅|显著')
 _WAN = {'万元': 1.0, '亿元': 1e4}
 
@@ -329,27 +342,37 @@ def _latest_market_rows(
     return latest
 
 
-def _current_match(pattern: re.Pattern, text: str) -> re.Match | None:
+def _current_matches(pattern: re.Pattern, text: str):
     starts = [0, *(i + 1 for i, ch in enumerate(text) if ch in "。；")]
     for m in pattern.finditer(text):
         prefix = text[max(b for b in starts if b <= m.start()):m.start()]
         prior = [p.end() for p in PRIOR_PERIOD.finditer(prefix)]
         current = [c.end() for c in CURRENT_PERIOD.finditer(prefix)]
         if not prior or (current and current[-1] > prior[-1]):
-            return m
+            yield m
+
+
+def _current_amount_wan(pattern: re.Pattern, text: str) -> tuple[float, bool] | None:
+    """Midpoint in 万元 of the first current-period amount, and whether it is the change against last year.
+
+    A loss or a decrease is negative; a change without a direction is skipped.
+    """
+    for m in _current_matches(pattern, text):
+        gap, low, low_unit, high, high_unit = m.groups()
+        clause = re.split(r'[，,]', gap)[-1]
+        if PRIOR_PERIOD.search(clause):
+            continue
+        values = [float(low.replace(',', '')) * _WAN[low_unit or high_unit]]
+        if high is not None:
+            values.append(float(high.replace(',', '')) * _WAN[high_unit])
+        amount = sum(values) / len(values)
+        if not AMOUNT_CHANGE.search(clause):
+            return (-amount if AMOUNT_LOSS.search(clause) else amount), False
+        if AMOUNT_FALL.search(clause):
+            return -amount, True
+        if AMOUNT_RISE.search(clause):
+            return amount, True
     return None
-
-
-def _current_amount_wan(pattern: re.Pattern, text: str) -> float | None:
-    """Midpoint in 万元 of the first current-period amount; a bare number without a unit is unusable."""
-    if (m := _current_match(pattern, text)) is None:
-        return None
-    low, low_unit, high, high_unit = m.groups()
-    unit = high_unit or low_unit
-    if unit is None:
-        return None
-    values = [float(v.replace(',', '')) for v in (low, high) if v is not None]
-    return sum(values) / len(values) * _WAN[unit]
 
 
 def _prior_deducted_wan(u_row: dict, period: str) -> float | None:
@@ -372,29 +395,33 @@ def forecast_deducted_yoy(row: dict, period: str, mid_wan: float, last_wan: floa
     """Deducted YoY a forecast states or implies, or None when its text gives no numbers.
 
     The stated YoY wins; otherwise a stated deducted profit, or 归母 minus a stated non-recurring
-    amount, is set against the frozen prior deducted profit. Non-positive deducted profit is -inf and a
-    turnaround from a deducted loss is +inf.
+    amount, is set against the frozen prior deducted profit. A stated change of either is applied to last
+    year's figures. Non-positive deducted profit is -inf and a turnaround from a deducted loss is +inf.
     """
     text = _forecast_text(row)
-    if m := _current_match(DEDUCTED_YOY, text):
+    if m := next(_current_matches(DEDUCTED_YOY, text), None):
         direction, low, high = m.groups()
         values = [float(v.replace(',', '')) for v in (low, high) if v is not None]
         return sum(values) / len(values) / 100 * (-1 if direction in ("下降", "减少") else 1)
-    deducted = _current_amount_wan(DEDUCTED_AMOUNT, text)
-    if deducted is None and (nonrecurring := _current_amount_wan(NONRECURRING_AMOUNT, text)) is not None:
-        deducted = mid_wan - nonrecurring
-    if deducted is None:
+    base = _prior_deducted_wan(u_row, period)
+    base = last_wan if base is None else base
+    if found := _current_amount_wan(DEDUCTED_AMOUNT, text):
+        amount, change = found
+        deducted = base + amount if change else amount
+    elif found := _current_amount_wan(NONRECURRING_AMOUNT, text):
+        amount, change = found
+        deducted = base + (mid_wan - last_wan) - amount if change else mid_wan - amount
+    else:
         return None
     if deducted <= 0:
         return -math.inf
-    base = _prior_deducted_wan(u_row, period)
-    base = last_wan if base is None else base
     return (deducted - base) / base if base > 0 else math.inf
 
 
 def forecast_one_off(row: dict) -> bool:
     """A one-off gain named as a main or large driver of the change, without an amount."""
-    return any(ONE_OFF_DRIVER.search(s) and ONE_OFF_WEIGHT.search(s) for s in re.split(r'[。；]', _forecast_text(row)))
+    return any(ONE_OFF_DRIVER.search(s) and ONE_OFF_WEIGHT.search(s) and not ONE_OFF_COMPOSITION.search(s)
+               for s in re.split(r'[。；]', _forecast_text(row)))
 
 
 def evaluate_forecast_rows(

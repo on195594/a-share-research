@@ -4,6 +4,7 @@ from contextlib import closing
 from copy import deepcopy
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -556,10 +557,12 @@ def test_forecast_one_off_profit_is_filtered_or_demoted_from_real_change_reasons
         # 300054 states 3,900万 of 7.15亿 is one-off; 002849 states deducted growth 71%-156%; 688363 only
         # states last year's deducted profit, which must not be read as this year's.
         "300054": False, "002849": False, "688363": False,
-        # Named main one-off drivers without an amount demote but stay eligible.
-        "000037": True, "002975": True,
+        # A named main one-off driver without an amount demotes but stays eligible; 002975 only lists what
+        # its non-recurring items consist of, which is no driver.
+        "000037": True, "002975": False,
     }
-    # Rejected: 300809 and 300444 one-off amounts (亿元 range, 公允价值) leave deducted growth under the floor,
+    # Rejected: 300809's one-off 亿元 range and 300444's stated 1.1亿 rise in 公允价值 one-off leave deducted
+    # growth under the floor,
     # 002370 and 000531 state falling deducted profit, 300442 states +5.7%-11.3%, 301616 states a deducted
     # profit range of 9,100-10,100万 against 9,294万 last year, and 300771's 4,000万 one-off leaves +1%
     # over last year's 归母.
@@ -574,6 +577,30 @@ def test_forecast_one_off_profit_is_filtered_or_demoted_from_real_change_reasons
     assert kept["strength"] == pytest.approx(event_discovery._strength(kept["deducted_yoy"], kept["deducted_yoy"], 20.0), abs=1e-3)
     # 002849 states deducted growth above its 归母 growth, so its strength stays on 归母.
     assert "deducted_yoy" not in evaluate(pool)["002849"]
+
+
+def test_forecast_deducted_yoy_reads_losses_changes_and_comparatives():
+    rows = json.loads((DATA / "forecast-nonrecurring.json").read_text())["rows"]
+    # Labelled variants: prior deducted profit 10,000万, 归母 12,000万 this year against 10,000万 last year.
+    pool_row = {"years": ["2024"], "profit_dedt": [10000 * 1e4]}
+
+    def deducted(text):
+        return event_discovery.forecast_deducted_yoy({"change_reason": text}, "2025-12-31", 12000.0, 10000.0, pool_row)
+
+    assert deducted("扣除非经常性损益后的净利润为亏损：2,000万元–3,000万元。") == -math.inf
+    assert deducted("非经常性损益为亏损约3,000万元。") == pytest.approx(0.5)
+    assert deducted("非经常性损益较上年同期减少约5,000万元。") == pytest.approx(0.7)
+    assert deducted("本期扣除非经常性损益后的净利润较上年同期增加约5,000万元。") == pytest.approx(0.5)
+    assert deducted("非经常性损益约8,000万元至1.2亿元。") == pytest.approx(-0.8)
+    assert deducted("扣除非经常性损益后的净利润为9,100至10,100万元。") == pytest.approx(-0.04)
+    assert deducted("非经常性损益对2025年度净利润影响约1.5亿元。") == -math.inf
+    assert deducted("扣除非经常性损益后的净利润同比下降约40%。") == pytest.approx(-0.4)
+    assert deducted("报告期内，归属于上市公司股东的净利润比上年同期增长150%，"
+                    "扣除非经常性损益后的净利润比上年同期下降30%。") == pytest.approx(-0.3)
+    # 688363 with its stated deducted YoY cut: only last year's deducted profit remains, which is no current figure.
+    note = rows["688363.SH"]["change_reason"]
+    cut = note.replace("，归属于母公司所有者的扣除非经常性损益的净利润同比增长55.68%到102.29%", "")
+    assert cut != note and deducted(cut) is None
 
 
 def test_one_off_forecast_ranks_after_clean_candidates_and_flags_question():

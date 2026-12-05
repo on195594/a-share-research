@@ -522,9 +522,11 @@ def test_notify_rules_cooldown_holidays_and_major_risk_exemption(conn):
     before = card | {'current': {'current_zone': '中性区'}}
     after = card | {'status': '待复核', 'current': {'current_zone': '测算支持区'}}
     event = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], '600900')[0]
-    event = event | {'id': 1, 'kind': 'major_risk'}  # Severity mutation, not a captured risk assertion.
+    event = event | {'id': 1, 'kind': 'major_risk', 'severity': 3}  # Severity mutation, not a captured risk assertion.
     reasons = scans.notification_reasons(before, after, [event], [{'id': 1, 'status': 'failed', 'error': '复核失败'}])
     assert {n['reason'] for n in reasons} == {'major_risk', 'pending_review', 'current_zone_changed', 'review_failed'}
+    # Severity 2 risks wait for their review outcome.
+    assert 'major_risk' not in {n['reason'] for n in scans.notification_reasons(before, after, [event | {'severity': 2}], [])}
     for reason in reasons:
         item = reason | {'code': '603606'}
         history = [item | {'notified_at': '2026-09-30T18:00:00+08:00'}]
