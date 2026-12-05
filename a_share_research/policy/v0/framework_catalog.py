@@ -20,20 +20,30 @@ FRAMEWORK_ROUTING = {
         "C",
         "C资源",
         # Tushare stock_basic files metals and steel by product (铝, 黄金, 特种钢); SW level 1 says 有色金属/钢铁.
-        ("煤炭", "石油", "天然气", "有色金属", "铜", "铝", "铅锌", "黄金", "小金属", "钢铁", "普钢", "特种钢", "采矿"),
+        # Chemicals, building materials, paper and livestock feed are full Tushare labels: a bare 化工 would
+        # also catch 化工机械 and 日用化工. 2022-2026 weekly drawdowns put these closer to C than to A
+        # (evidence: industry-stop-hits-20261205).
+        ("煤炭", "石油", "天然气", "有色金属", "铜", "铝", "铅锌", "黄金", "小金属", "钢铁", "普钢", "特种钢", "采矿",
+         "焦炭加工", "钢加工", "矿物制品", "基础化工", "化工原料", "农药化肥", "化纤", "染料涂料", "塑料", "橡胶",
+         "建筑材料", "水泥", "玻璃", "陶瓷", "其他建材", "造纸", "农业综合", "饲料", "渔业"),
         (0.82, 0.75),
     ),
     "D": FrameworkRouting(
         "D",
         "D公用",
-        ("水电", "水力发电", "电网", "水务", "燃气", "高速", "公用事业"),
+        # Tushare files toll roads under 路桥 and gas utilities under 供气供热.
+        ("水电", "水力发电", "电网", "水务", "燃气", "供气供热", "高速", "路桥", "港口", "铁路", "机场", "公用事业"),
         (0.88, 0.82),
     ),
-    "E": FrameworkRouting("E", "E消费", ("白酒", "消费", "食品", "零售", "饮料"), None),
+    "E": FrameworkRouting("E", "E消费", ("白酒", "消费", "食品", "零售", "饮料", "乳制品", "啤酒", "红黄酒", "中成药", "家用电器"), None),
     "F": FrameworkRouting(
         "F",
         "F科技",
-        ("互联网", "软件", "科技", "半导体", "游戏", "通信"),
+        # Electronics, power equipment, innovative pharma and devices, aerospace/defense (Tushare 航空) and
+        # equipment makers swing like the original tech labels; 化学制药 and 中成药 do not.
+        ("互联网", "软件", "科技", "半导体", "游戏", "通信", "计算机", "电子", "元器件", "IT设备", "电器仪表",
+         "电力设备", "电气设备", "国防军工", "航空", "生物制药", "医疗保健", "专用机械", "机械基件", "机床制造",
+         "汽车配件"),
         (0.80, 0.72),
     ),
 }

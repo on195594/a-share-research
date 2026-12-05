@@ -17,13 +17,6 @@ def test_infer_framework_unknown_industry_not_confident(industry):
     assert confident is False
 
 
-@pytest.mark.parametrize("industry", ["元器件", "连接器", "精密制造", "电子组装"])
-def test_ems_and_precision_manufacturing_route_to_a(industry):
-    framework, confident = domain.infer_framework(industry)
-    assert framework == "A通用"
-    assert confident is True
-
-
 @pytest.mark.parametrize("industry", ["半导体", "软件服务", "互联网平台"])
 def test_product_and_platform_technology_still_route_to_f(industry):
     framework, confident = domain.infer_framework(industry)
@@ -66,6 +59,16 @@ def test_is_a_share_trading_hours_boundaries():
         (("水电", "电网", "水务", "燃气", "高速", "公用事业"), "D公用", True),
         (("白酒", "消费", "食品", "零售", "饮料"), "E消费", True),
         (("互联网", "软件", "科技", "游戏", "通信"), "F科技", True),
+        # Tushare stock_basic labels routed by 2022-2026 weekly drawdown depth (industry-stop-hits-20261205).
+        (("化工原料", "农药化肥", "化纤", "染料涂料", "塑料", "橡胶", "水泥", "玻璃", "陶瓷", "其他建材", "矿物制品",
+          "造纸", "焦炭加工", "钢加工", "农业综合", "饲料", "渔业", "基础化工", "建筑材料"), "C资源", True),
+        (("供气供热", "路桥", "港口", "铁路", "机场"), "D公用", True),
+        (("乳制品", "啤酒", "红黄酒", "中成药", "家用电器"), "E消费", True),
+        (("元器件", "IT设备", "电器仪表", "电气设备", "航空", "生物制药", "医疗保健", "专用机械", "机械基件", "机床制造",
+          "汽车配件", "电子", "电力设备", "国防军工", "计算机"), "F科技", True),
+        # Lookalikes of the routed labels that stay general: chemicals machinery, cosmetics, drugs, shipping.
+        (("化工机械", "日用化工", "化学制药", "医药商业", "水运", "空运", "公路", "火力发电", "新型电力", "电器连锁",
+          "种植业", "汽车整车", "工程机械", "船舶"), "A通用", True),
     ],
 )
 def test_infer_framework_exhaustive_keyword_coverage(keywords, framework, confident):

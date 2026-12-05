@@ -26,6 +26,13 @@ _ACTIONS = {"review", "reduce", "exit"}
 
 
 _REASON_ORDER = {reason: index for index, reason in enumerate(monitor_contract.ESCALATION_REASON_ORDER)}
+# Concentration thresholds (portfolio-risk guide section 4): an industry's stop risk above half the
+# portfolio stop-risk budget or its weight in stock value; overseas revenue share and the stock-value
+# weight of holdings at or above it.
+_INDUSTRY_RISK_BUDGET_SHARE = 0.5
+_INDUSTRY_WEIGHT_PCT = 45
+_OVERSEAS_SHARE_PCT = 30
+_EXTERNAL_WEIGHT_PCT = 50
 
 
 def _number(value: Any) -> float | None:
@@ -280,6 +287,49 @@ def _industry_context(
         "source": getattr(result, "source", None),
         "fetched_at": getattr(result, "fetched_at", None),
     }
+
+
+def _concentration(
+    holdings: list[dict[str, Any]],
+    industries: dict[str, str],
+    exposures: dict[str, dict],
+    risk_value: float | None,
+    limits: dict,
+) -> list[dict[str, Any]]:
+    """Industry and external-demand concentration warnings; empty in the normal state.
+
+    Unknown stop risk or market value counts as zero, so a warning is never an artefact of missing data.
+    """
+    stock_value = sum(h["market_value"] for h in holdings if h["market_value"] is not None)
+    if stock_value <= 0:
+        return []
+    warnings = []
+    groups: dict[str, list[dict]] = {}
+    for holding in holdings:
+        if industry := industries.get(holding["code"]):
+            groups.setdefault(industry, []).append(holding)
+    risk_limit = limits["max_portfolio_risk_pct"] * _INDUSTRY_RISK_BUDGET_SHARE
+    for industry, members in sorted(groups.items()):
+        if len(members) < 2:
+            continue  # one holding is the single-stock concentration check
+        weight = sum(h["market_value"] or 0 for h in members) / stock_value * 100
+        risk_pct = (sum(h["stop_risk"] or 0 for h in members) / risk_value * 100
+                    if risk_value is not None else None)
+        if weight >= _INDUSTRY_WEIGHT_PCT or risk_pct is not None and risk_pct > risk_limit:
+            warnings.append({
+                "kind": "industry", "industry": industry, "codes": [h["code"] for h in members],
+                "stock_value_pct": weight, "stop_risk_pct": risk_pct, "stop_risk_limit_pct": risk_limit,
+            })
+    high = [h for h in holdings if h["code"] in exposures
+            and exposures[h["code"]]["overseas_share"] >= _OVERSEAS_SHARE_PCT]
+    weight = sum(h["market_value"] or 0 for h in high) / stock_value * 100
+    if weight >= _EXTERNAL_WEIGHT_PCT:
+        warnings.append({
+            "kind": "external_demand", "codes": [h["code"] for h in high], "stock_value_pct": weight,
+            "overseas_share_pct": {h["code"]: exposures[h["code"]]["overseas_share"] for h in high},
+            "unverified": [h["code"] for h in holdings if h["code"] not in exposures],
+        })
+    return warnings
 
 
 def _denominator_source(portfolio_value, denominator_evidence) -> str | None:
@@ -735,6 +785,13 @@ def build_monitor_snapshot(
         _add_escalation(
             escalations, breach["code"], "risk_budget_exceeded", breach["detail"]
         )
+    concentration = _concentration(
+        output_holdings,
+        industry_result.value or {} if industry_result is not None else {},
+        (research_result or {}).get("exposures") or {},
+        risk_value,
+        limits,
+    )
 
     gaps.sort(
         key=lambda item: (item["code"] or "", item["field"], item["minimum_action"])
@@ -780,6 +837,7 @@ def build_monitor_snapshot(
             "stock_weight_pct": stock_weight_pct,
             **budget,
             "risk_policy": limits,
+            "concentration": concentration,
             **(denominator_evidence if denominator_evidence is not None
                else RiskParameters(portfolio_value, limits).denominator_evidence()),
         },
@@ -998,6 +1056,18 @@ def _brief_signals(snapshot: dict, today: str) -> dict[str | None, dict[str, lis
     return signals
 
 
+def _brief_concentration(item: dict, names: dict[str, str | None]) -> str:
+    members = "、".join(names.get(code) or code for code in item["codes"])
+    if item["kind"] == "external_demand":
+        text = (f"- 外需与地缘关税敞口集中（同源汇率与贸易政策敏感）：境外收入占比≥{_OVERSEAS_SHARE_PCT}% 的"
+                f"{members}合计占股票市值 {item['stock_value_pct']:.0f}%")
+        return text + (f"；{len(item['unverified'])} 只境外占比未核实" if item["unverified"] else "")
+    parts = [f"占股票市值 {item['stock_value_pct']:.0f}%"]
+    if item["stop_risk_pct"] is not None:
+        parts.append(f"止损风险 {item['stop_risk_pct']:.1f}% / 提示线 {item['stop_risk_limit_pct']:g}%")
+    return f"- 行业集中 {item['industry']}（{members}）：" + "，".join(parts)
+
+
 def _brief_stop_distance(item: dict) -> float | None:
     price, stop = item["quote"]["price"], item["stop_loss_15"]
     return (price - stop) / price if price and stop else None
@@ -1035,6 +1105,9 @@ def format_daily_brief(snapshot: dict, extra: list[str], today: str) -> str:
         gap_parts.append("缺同日行业对比")
     if gap_parts:
         watch_lines.append("- 核查缺口：" + "；".join(gap_parts))
+    # Concentration lines lead the watch list; a snapshot stored before the check has none.
+    watch_lines[:0] = [_brief_concentration(item, names)
+                       for item in snapshot["account"].get("concentration", [])]
 
     lines = [f"📈 持仓盘后简报 {snapshot['as_of'][5:16].replace('T', ' ')}"]
     if action_lines:

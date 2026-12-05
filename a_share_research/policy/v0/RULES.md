@@ -15,7 +15,8 @@
 | PE/PS 窗口与按需加载 | [09-01 合同对齐][disclosure] | [Monitor 指南](guide/a-stock-monitor/SKILL.md)；5 年与 10 年窗口不可互代。 |
 | P3 流动性休克 | [09-07 风控增强][gates] | [risk_gates.py](risk_gates.py) 的 `liquidity_shock_gate`、[commands_monitor.py](commands_monitor.py)、[L3 指南](guide/a-stock-monitor/references/daily-monitoring-and-l3.md)。 |
 | monitor-v1 正交状态与快照审计 | [09-08 监控治理][monitor] | [commands_monitor.py](commands_monitor.py) 的 `build_monitor_snapshot`、[monitor_contract.py](monitor_contract.py) 的 `validate_monitor_snapshot`、[决策表](guide/a-stock-monitor/references/decision-table.json)。 |
-| 框架路由与监控可用性 | [09-09 决策可用性][availability] | [framework_catalog.py](framework_catalog.py)；最终动作结合 11-04 修订。 |
+| 框架路由与监控可用性 | [09-09 决策可用性][availability] | [framework_catalog.py](framework_catalog.py)；最终动作结合 11-04 修订。行业词表按 TuShare `stock_basic` 全量行业与申万一级名称维护，以 2022–2026 周线自起点 26 周内跌破第二档的比例定档（证据目录 `industry-stop-hits-20261205/`）：电子、电力设备、创新药与器械、航空军工、专用与基础机械、汽车配件入 F 档，基础化工、建材、造纸、养殖饲料与焦炭/钢加工入 C 档，路桥、港口、铁路、机场与供气供热入 D 档；水运、化学制药、火电等跌破比例已与所在档相当的行业留在原档。新开周期按开仓时路由绑定，已入账周期按绑定的 `profile_identity` 与已存框架重放，路由变化不改写历史参考成本与止损价。 |
+| 行业与外需集中提示 | 所有者 2026-12-05 决定 | [commands_monitor.py](commands_monitor.py) 的 `_concentration`、[research_client.py](research_client.py) 的 `read_overseas_shares`、[组合风险指南](guide/a-stock-monitor/references/portfolio-risk.md)“行业与外需集中”条；只提示不拦截。未设单行业止损风险硬上限：组合止损预算已限住亏损幅度，同行业集中提高的是同时触线的概率，由提示覆盖。 |
 | 风险闭环、单事务快照与政策参数 | [09-17 风险闭环与业绩][closure] | [monitor_contract.py](monitor_contract.py)、[commands_monitor.py](commands_monitor.py) 的 `_load_monitor_local_snapshot`、[risk_policy.py](risk_policy.py)。 |
 | 策略现金分母、浮盈回吐与本金归因 | [10-22 分母与超限归因][denominator] | [risk_policy.py](risk_policy.py) 的 `resolve_risk_parameters`、[risk_budget.py](risk_budget.py) 的 `assess`、[commands_monitor.py](commands_monitor.py)；超限不自动生成卖出标的或股数。资金变动裁决（`portfolio_scenario.py`）的风险分母同样计入 `off_account_strategy_cash`，但不计入可买现金。 |
 | 论点卡、待复核升级与分红敏感性换仓比较 | [11-01 研究卡片提醒][cards] | [monitor_research.py](monitor_research.py) 的 `summarize`、[monitor_contract.py](monitor_contract.py)、[research_client.py](research_client.py)；读取经进程内完成。 |
@@ -30,7 +31,7 @@
 ## 合仓保留与替换边界
 
 - 账户/政策表结构由主仓迁移拥有，字段映射见 [account/mirror.py](../../account/mirror.py)；路径与权限由 [paths.py](paths.py) 和 [db.py](db.py) 处理。
-- A–F 分类（[framework_catalog.py](framework_catalog.py)）只决定止损比例与定仓，C/D 分级加仓股息率档位见[步骤 3.5](guide/a-stock-monitor/references/step3.5-cd-accumulation.md)；确定性评分器与旧首次研究/QA 流程（2026-11-15 退役）及 v0 写命令与 CLI（已全部退役）均已移除，只读输入由 `policy/capture.py` 经 `commands_monitor.py` / `commands_holdings.py` 进程内读取。P0–P2 门（2026-11-15 删除）由治理红线、D03 及研究判断覆盖。
+- A–F 分类（[framework_catalog.py](framework_catalog.py)）在程序中决定止损比例与定仓，指南另按框架给估值卖出信号（[估值复查指南](guide/a-stock-monitor/references/valuation-and-annual-review.md)）与 C/D 分级加仓股息率档位（[步骤 3.5](guide/a-stock-monitor/references/step3.5-cd-accumulation.md)）；确定性评分器与旧首次研究/QA 流程（2026-11-15 退役）及 v0 写命令与 CLI（已全部退役）均已移除，只读输入由 `policy/capture.py` 经 `commands_monitor.py` / `commands_holdings.py` 进程内读取。P0–P2 门（2026-11-15 删除）由治理红线、D03 及研究判断覆盖。
 - 阶段进度与对照结果只维护在[实施计划](../../../docs/implementation-plan.md)及仓库外证据目录。
 
 [audit]: https://github.com/on195594/a-stock-agent-skills/blob/1f7c5203aad956fe0c83f0e19e272ea39a4ec2c8/docs/specs/2026-08-09-audit-remediation-spec.md
