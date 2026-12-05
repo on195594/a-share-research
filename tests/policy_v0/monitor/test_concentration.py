@@ -28,14 +28,15 @@ def _industry(value=INDUSTRIES):
                            source="tushare.stock_basic", fetched_at="2026-10-23T12:09:36+08:00")
 
 
-def _snapshot(database, positions, *, exposures=None, industry=None):
+def _snapshot(database, positions, *, exposures=None, industry=None, unpriced=(), **options):
     """Cost 100, second stop 80 and price 100: each share is 100 of stock value and 20 of stop risk."""
     for code, shares in positions:
         _seed_holding(database, code, shares=shares)
     research = {"status": "ok", "cards": [], "missing": []} | ({"exposures": exposures} if exposures else {})
+    quotes = _quotes([code for code, _ in positions]) | dict.fromkeys(unpriced)
     return commands_monitor.build_monitor_snapshot(
-        local_snapshot(database), _quotes([code for code, _ in positions]), 100000,
-        industry_result=industry or _industry(), research_result=research)
+        local_snapshot(database), quotes, 100000,
+        industry_result=industry or _industry(), research_result=research, **options)
 
 
 def _brief(payload):
@@ -95,8 +96,43 @@ def test_external_demand_at_half_of_stock_value_warns_and_names_unverified(isola
     [warning] = payload["account"]["concentration"]
     assert warning["kind"] == "external_demand" and warning["stock_value_pct"] == 50
     assert sorted(warning["codes"]) == ["002050", "601899"] and warning["unverified"] == ["600519"]
-    line = next(line for line in _brief(payload).splitlines() if "外需" in line)
-    assert "同源汇率与贸易政策敏感" in line and "1 只境外占比未核实" in line
+
+
+def test_external_demand_leads_an_industry_warning(isolated_cache_database):
+    # 002050 + 601899 hold 50000 of 100000; 电气设备 holds the other 50000 across two holdings.
+    payload = _snapshot(isolated_cache_database,
+                        [("002050", 300), ("601899", 200), ("601012", 250), ("300750", 250)],
+                        exposures=EXPOSURES)
+    assert [item["kind"] for item in payload["account"]["concentration"]] == ["external_demand", "industry"]
+
+
+def test_an_unpriced_holding_suspends_the_weight_checks(isolated_cache_database):
+    # Priced, 电气设备 would be 40000 of 40000; 600900 has no quote, so the true weight is unknown.
+    # Stop risk 8000 = 8% of the account still exceeds half the 8% budget.
+    payload = _snapshot(isolated_cache_database, [("601012", 200), ("300750", 200), ("600900", 600)],
+                        unpriced=["600900"])
+    [warning] = payload["account"]["concentration"]
+    assert warning["stock_value_pct"] is None and warning["stop_risk_pct"] == pytest.approx(8)
+    assert "行业集中 电气设备" in _brief(payload) and "占股票市值" not in _brief(payload)
+
+
+def test_an_unpriced_member_leaves_its_industry_silent(isolated_cache_database):
+    payload = _snapshot(isolated_cache_database, [("601012", 200), ("300750", 200), ("600900", 100)],
+                        unpriced=["300750"])
+    assert payload["account"]["concentration"] == []
+
+
+def test_unapplied_policy_keeps_the_weight_check_without_a_risk_line(isolated_cache_database):
+    marker = "not_applied_account_scope_required"
+    limits = {"policy_id": "structural", "source": marker, "status": marker,
+              "max_position_risk_pct": None, "max_portfolio_risk_pct": None,
+              "field_sources": {"max_position_risk_pct": marker, "max_portfolio_risk_pct": marker}}
+    payload = _snapshot(isolated_cache_database, [("601012", 50), ("300750", 50), ("600900", 100)],
+                        risk_policy=limits, account_scope_required=True,
+                        denominator_evidence={"account_scope": None, "denominator_requires_review": True})
+    [warning] = payload["account"]["concentration"]
+    assert warning["stock_value_pct"] == 50 and warning["stop_risk_pct"] is None
+    assert warning["stop_risk_limit_pct"] is None
 
 
 def test_external_demand_below_half_is_silent(isolated_cache_database):

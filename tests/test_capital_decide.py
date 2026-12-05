@@ -65,7 +65,7 @@ def account(tmp_path, bind_account, monkeypatch):
         monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date()})
         quote = PriceQuote(10, '2026-11-27', '15:00:00', 'fixture')
-        # Real Tushare stock_basic label of 300750, a trusted A通用 industry.
+        # Real Tushare stock_basic label of 300750, a confirmed (F科技) industry.
         industries = MarketDataResult({code: '电气设备' for code in ('600991', '600993', '000994')}, 'ok',
                                       'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',

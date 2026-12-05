@@ -24,8 +24,8 @@ FRAMEWORK_ROUTING = {
         # also catch 化工机械 and 日用化工. 2022-2026 weekly drawdowns put these closer to C than to A
         # (evidence: industry-stop-hits-20261205).
         ("煤炭", "石油", "天然气", "有色金属", "铜", "铝", "铅锌", "黄金", "小金属", "钢铁", "普钢", "特种钢", "采矿",
-         "焦炭加工", "钢加工", "矿物制品", "基础化工", "化工原料", "农药化肥", "化纤", "染料涂料", "塑料", "橡胶",
-         "建筑材料", "水泥", "玻璃", "陶瓷", "其他建材", "造纸", "农业综合", "饲料", "渔业"),
+         "焦炭加工", "钢加工", "矿物制品", "化工原料", "农药化肥", "化纤", "染料涂料", "塑料", "橡胶",
+         "水泥", "玻璃", "陶瓷", "其他建材", "造纸", "农业综合", "饲料", "渔业"),
         (0.82, 0.75),
     ),
     "D": FrameworkRouting(
@@ -40,9 +40,10 @@ FRAMEWORK_ROUTING = {
         "F",
         "F科技",
         # Electronics, power equipment, innovative pharma and devices, aerospace/defense (Tushare 航空) and
-        # equipment makers swing like the original tech labels; 化学制药 and 中成药 do not.
-        ("互联网", "软件", "科技", "半导体", "游戏", "通信", "计算机", "电子", "元器件", "IT设备", "电器仪表",
-         "电力设备", "电气设备", "国防军工", "航空", "生物制药", "医疗保健", "专用机械", "机械基件", "机床制造",
+        # equipment makers swing like the original tech labels; 化学制药 and 中成药 do not. Every caller passes
+        # the stock_basic label, so no bare 电子: it would also catch any future label merely containing it.
+        ("互联网", "软件", "科技", "半导体", "游戏", "通信", "元器件", "IT设备", "电器仪表",
+         "电气设备", "航空", "生物制药", "医疗保健", "专用机械", "机械基件", "机床制造",
          "汽车配件"),
         (0.80, 0.72),
     ),

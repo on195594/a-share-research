@@ -298,37 +298,42 @@ def _concentration(
 ) -> list[dict[str, Any]]:
     """Industry and external-demand concentration warnings; empty in the normal state.
 
-    Unknown stop risk or market value counts as zero, so a warning is never an artefact of missing data.
+    A share is computed only when every term is known: an unpriced holding would shrink the stock-value
+    denominator and a missing stop line would understate the risk, so either check stays silent instead.
+    The guide puts the external-demand warning first.
     """
-    stock_value = sum(h["market_value"] for h in holdings if h["market_value"] is not None)
-    if stock_value <= 0:
-        return []
+    def share(members: list[dict], field: str, denominator: float | None) -> float | None:
+        values = [h[field] for h in members]
+        return None if not denominator or None in values else sum(values) / denominator * 100
+
+    values = [h["market_value"] for h in holdings]
+    stock_value = None if None in values else sum(values)
+    budget = limits["max_portfolio_risk_pct"]  # null while the policy awaits an account scope
+    risk_limit = budget * _INDUSTRY_RISK_BUDGET_SHARE if budget is not None and risk_value is not None else None
     warnings = []
-    groups: dict[str, list[dict]] = {}
-    for holding in holdings:
-        if industry := industries.get(holding["code"]):
-            groups.setdefault(industry, []).append(holding)
-    risk_limit = limits["max_portfolio_risk_pct"] * _INDUSTRY_RISK_BUDGET_SHARE
-    for industry, members in sorted(groups.items()):
-        if len(members) < 2:
-            continue  # one holding is the single-stock concentration check
-        weight = sum(h["market_value"] or 0 for h in members) / stock_value * 100
-        risk_pct = (sum(h["stop_risk"] or 0 for h in members) / risk_value * 100
-                    if risk_value is not None else None)
-        if weight >= _INDUSTRY_WEIGHT_PCT or risk_pct is not None and risk_pct > risk_limit:
-            warnings.append({
-                "kind": "industry", "industry": industry, "codes": [h["code"] for h in members],
-                "stock_value_pct": weight, "stop_risk_pct": risk_pct, "stop_risk_limit_pct": risk_limit,
-            })
     high = [h for h in holdings if h["code"] in exposures
             and exposures[h["code"]]["overseas_share"] >= _OVERSEAS_SHARE_PCT]
-    weight = sum(h["market_value"] or 0 for h in high) / stock_value * 100
-    if weight >= _EXTERNAL_WEIGHT_PCT:
+    weight = share(high, "market_value", stock_value)
+    if weight is not None and weight >= _EXTERNAL_WEIGHT_PCT:
         warnings.append({
             "kind": "external_demand", "codes": [h["code"] for h in high], "stock_value_pct": weight,
             "overseas_share_pct": {h["code"]: exposures[h["code"]]["overseas_share"] for h in high},
             "unverified": [h["code"] for h in holdings if h["code"] not in exposures],
         })
+    groups: dict[str, list[dict]] = {}
+    for holding in holdings:
+        if industry := industries.get(holding["code"]):
+            groups.setdefault(industry, []).append(holding)
+    for industry, members in sorted(groups.items()):
+        if len(members) < 2:
+            continue  # one holding is the single-stock concentration check
+        weight = share(members, "market_value", stock_value)
+        risk_pct = share(members, "stop_risk", risk_value) if risk_limit is not None else None
+        if weight is not None and weight >= _INDUSTRY_WEIGHT_PCT or risk_pct is not None and risk_pct > risk_limit:
+            warnings.append({
+                "kind": "industry", "industry": industry, "codes": [h["code"] for h in members],
+                "stock_value_pct": weight, "stop_risk_pct": risk_pct, "stop_risk_limit_pct": risk_limit,
+            })
     return warnings
 
 
@@ -1057,12 +1062,9 @@ def _brief_signals(snapshot: dict, today: str) -> dict[str | None, dict[str, lis
 
 
 def _brief_concentration(item: dict, names: dict[str, str | None]) -> str:
+    """Industry warnings only: the brief reads no research cards, so it never carries the external-demand one."""
     members = "、".join(names.get(code) or code for code in item["codes"])
-    if item["kind"] == "external_demand":
-        text = (f"- 外需与地缘关税敞口集中（同源汇率与贸易政策敏感）：境外收入占比≥{_OVERSEAS_SHARE_PCT}% 的"
-                f"{members}合计占股票市值 {item['stock_value_pct']:.0f}%")
-        return text + (f"；{len(item['unverified'])} 只境外占比未核实" if item["unverified"] else "")
-    parts = [f"占股票市值 {item['stock_value_pct']:.0f}%"]
+    parts = [] if item["stock_value_pct"] is None else [f"占股票市值 {item['stock_value_pct']:.0f}%"]
     if item["stop_risk_pct"] is not None:
         parts.append(f"止损风险 {item['stop_risk_pct']:.1f}% / 提示线 {item['stop_risk_limit_pct']:g}%")
     return f"- 行业集中 {item['industry']}（{members}）：" + "，".join(parts)

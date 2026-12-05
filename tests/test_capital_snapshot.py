@@ -293,7 +293,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['holding_cards']['600992'] is None
     openings = {c['code']: c.pop('opening') for c in material['candidates']}
     assert {c: (o['framework'], o['shares'], o.get('stop_loss_20')) for c, o in openings.items()} == {
-        '600995': ('A通用', 100, 5.606), '600997': (None, 100, None), '600998': (None, 100, None)}
+        '600995': ('F科技', 100, 5.045), '600997': (None, 100, None), '600998': (None, 100, None)}
     assert set(openings.pop('600998')) == {'framework', 'shares', 'cash_needed'}
     assert openings.pop('600997')['framework'] is None
     for code, opening in openings.items():
@@ -332,15 +332,15 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
 
 
 def test_opening_prices_the_real_catl_lot_of_the_2026_12_01_decision():
-    # Recommendation #3 material: 300750 closed at 220.00 on 2026-12-01, total assets 99,553.53, industry 电气设备.
+    # Recommendation #3 material: 300750 closed at 220.00 on 2026-12-01, total assets 99,553.53, industry 电气设备 (F科技 stops).
     assert capital_material._opening('300750', Decimal('220.0'), '电气设备', Decimal('99553.53'), dict(slippage_bps=10)) == dict(
-        framework='A通用', shares=100, cash_needed=22027.73, stop_loss_20=176.176, position_risk_pct=4.4)
+        framework='F科技', shares=100, cash_needed=22027.73, stop_loss_20=158.558, position_risk_pct=6.17)
     # A STAR lot is 200 shares; a resource industry routes to the 25% second stop.
     star = capital_material._opening('688981', Decimal('100'), '有色金属', Decimal('99553.53'), dict(slippage_bps=10))
     assert (star['framework'], star['shares'], star['stop_loss_20']) == ('C资源', 200, 75.075)
 
 
-@pytest.mark.parametrize('industry,framework', [('铜', 'C资源'), ('铝', 'C资源'), ('软件服务', 'F科技'), ('电气设备', 'A通用'),
+@pytest.mark.parametrize('industry,framework', [('铜', 'C资源'), ('铝', 'C资源'), ('软件服务', 'F科技'), ('电气设备', 'F科技'), ('化工机械', 'A通用'),
                                                 (None, None)])
 def test_pool_and_researched_candidates_read_one_industry_map(account, monkeypatch, industry, framework):
     conn, _ = account
