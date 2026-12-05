@@ -861,6 +861,73 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
   assert.match(missingCreds.stderr, /No configured credentials/);
 });
 
+async function runCheck(profileArg: string, env: Record<string, string | undefined>) {
+  const child = spawn(process.execPath, ["agent-runner/main.ts", "check", "--profile", profileArg], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { PATH: process.env.PATH, PI_RUNTIME: pi.base, ...env },
+  });
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const [code] = await once(child, "close");
+  return { code, stdout, stderr };
+}
+
+test("check resolves both roles with credentials and reports pi version and profile identity", async (t) => {
+  const checkDir = await mkdtemp(join(tmpdir(), "pi-check-"));
+  t.after(() => rm(checkDir, { recursive: true, force: true }));
+  const ok = await runCheck(profilePath, { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" });
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.deepEqual(JSON.parse(ok.stdout), {
+    pi_version: pi.version, profile_sha256: profile.sha256,
+    roles: {
+      author: { provider: "openai", model: "gpt-4o", reasoning: "medium", model_source: "catalog", extension: null },
+      reviewer: { provider: "openai", model: "gpt-4o-mini", reasoning: "medium", model_source: "catalog", extension: null },
+    },
+  });
+
+  const missingCreds = await runCheck(profilePath, { PI_AGENT_DIR: checkDir });
+  assert.equal(missingCreds.code, 2);
+  assert.equal(missingCreds.stdout, "");
+  assert.match(missingCreds.stderr, /No configured credentials for author \(openai\/gpt-4o\)/);
+
+  // Unlike capital, check also resolves the reviewer a research run needs.
+  const brokenPath = join(checkDir, "broken-reviewer.json");
+  const broken = JSON.parse(await readFile(profilePath, "utf8"));
+  broken.roles.reviewer = { ...config, provider: "broken-provider", model: "no-such-reviewer" };
+  await writeFile(brokenPath, JSON.stringify(broken));
+  const badModel = await runCheck(brokenPath, { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" });
+  assert.equal(badModel.code, 2);
+  assert.match(badModel.stderr, /reviewer/);
+  assert.match(badModel.stderr, /broken-provider\/no-such-reviewer/);
+});
+
+test("check names the pi version and missing symbol when an internal build module moves", async (t) => {
+  // A release whose coding-agent package keeps its public entry but lacks the dist/core files the runner falls back to.
+  const release = await mkdtemp(join(tmpdir(), "pi-moved-"));
+  t.after(() => rm(release, { recursive: true, force: true }));
+  const scope = join(release, "node_modules/@earendil-works");
+  const dist = join(scope, "pi-coding-agent/dist");
+  await mkdir(join(dist, "core"), { recursive: true });
+  for (const name of ["pi-agent-core", "pi-ai", "pi-mcp", "pi-schema"]) {
+    await symlink(join(dirname(pi.base), name), join(scope, name), "dir");
+  }
+  const real = (file: string) => JSON.stringify(pathToFileURL(join(pi.base, "dist", file)).href);
+  await writeFile(join(dist, "index.js"), `export * from ${real("index.js")};`);
+  const env = { PI_RUNTIME: release, PI_AGENT_DIR: release, OPENAI_API_KEY: "offline-test" };
+
+  const store = await runCheck(profilePath, env);
+  assert.equal(store.code, 2);
+  assert.match(store.stderr, new RegExp(`Incompatible pi ${pi.version.replaceAll(".", "\\.")}: FileModelsStore .*dist/core/models-store\\.js \\(ERR_MODULE_NOT_FOUND\\)`));
+
+  // The loader is required only when PI_EXTENSION is configured, and then checked before any model resolves.
+  await writeFile(join(dist, "core/models-store.js"), `export * from ${real("core/models-store.js")};`);
+  assert.equal((await runCheck(profilePath, env)).code, 0);
+  const loader = await runCheck(profilePath, { ...env, PI_EXTENSION: join(release, "provider.mjs") });
+  assert.equal(loader.code, 2);
+  assert.match(loader.stderr, /Incompatible pi .*: loadExtensions .*dist\/core\/extensions\/loader\.js/);
+});
+
 for (const kind of ["research", "capital"] as const) {
   test(`stateless MCP 2026-07-28 with the Python ${kind} session over stdio`, async () => {
     const workerDir = await mkdtemp(join(dir, kind));

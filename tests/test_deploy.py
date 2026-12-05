@@ -183,3 +183,80 @@ def test_unmatched_or_incomplete_bundle_is_preserved_during_pruning(backup_sourc
     extra.chmod(0o600)
     assert deploy.prune_backups(tmp_path,keep=0)==[]
     assert extra.exists() and target.exists()
+
+
+def _worker(**environment):
+    return {'environment': {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': '', 'TUSHARE_TOKEN': 'secret',
+                            'OPENAI_API_KEY': 'key', **environment},
+            'volumes': [{'type': 'bind', 'source': '/srv/data', 'target': '/data'},
+                        {'type': 'bind', 'source': '/srv/pi', 'target': '/home/owner/.pi'},
+                        {'type': 'bind', 'source': '/srv/runtimes', 'target': '/opt/pi'}]}
+
+
+def test_model_preflight_mounts_the_target_workers_pi_read_only_and_passes_values_by_name(tmp_path):
+    args, env = deploy.model_preflight_command(
+        _worker(PI_EXTENSION='/home/owner/.pi/agent/npm/provider.ts', PI_RUNTIME='/opt/pi/1.8.0'), tmp_path, 'new-web')
+    assert args == ['docker', 'run', '--rm', '--network', 'none', '--user', '1000:1000', '-v', f'{tmp_path}:/data:ro',
+                    '-v', '/srv/pi:/home/owner/.pi:ro', '-v', '/srv/runtimes:/opt/pi:ro',
+                    '-e', 'OPENAI_API_KEY', '-e', 'PI_AGENT_DIR', '-e', 'PI_EXTENSION', '-e', 'PI_RUNTIME',
+                    'new-web', 'python', '-c', deploy.MODEL_PREFLIGHT]
+    assert env == {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': '/opt/pi/1.8.0', 'OPENAI_API_KEY': 'key',
+                   'PI_EXTENSION': '/home/owner/.pi/agent/npm/provider.ts'}
+    assert not any('key' == arg or 'secret' in arg for arg in args)
+    # An empty PI_RUNTIME follows current-version inside the agent directory's mount.
+    args, _ = deploy.model_preflight_command(_worker(), tmp_path, 'new-web')
+    assert [a for a in args if a.endswith(':ro')] == [f'{tmp_path}:/data:ro', '/srv/pi:/home/owner/.pi:ro']
+
+
+@pytest.mark.parametrize('environment, error', [
+    (dict(PI_AGENT_DIR=''), 'PI_AGENT_DIR'),
+    (dict(PI_AGENT_DIR='/root/.pi/agent'), '/root/.pi/agent'),
+    (dict(PI_EXTENSION='/elsewhere/provider.ts'), '/elsewhere/provider.ts'),
+    # A sibling path sharing the mount's prefix is not inside it.
+    (dict(PI_RUNTIME='/home/owner/.pi-old/1.7.0'), '/home/owner/.pi-old')])
+def test_model_preflight_refuses_pi_paths_outside_the_workers_binds(tmp_path, environment, error):
+    with pytest.raises(RuntimeError, match=error):
+        deploy.model_preflight_command(_worker(**environment), tmp_path, 'new-web')
+
+
+def _local_pi():
+    import subprocess
+    locate = subprocess.run(['node', '--input-type=module', '-e',
+                             "import { loadPi } from './agent-runner/runtime.ts'; console.log((await loadPi()).base);"],
+                            cwd=deploy.ROOT, capture_output=True, text=True, timeout=30)
+    if locate.returncode != 0 and 'ENOENT' in locate.stderr:
+        pytest.skip('local pi runtime unavailable in this environment')
+    assert locate.returncode == 0, locate.stderr
+    return locate.stdout.strip()
+
+
+def test_model_preflight_script_checks_the_effective_profile_without_writing_the_host_pi(tmp_path):
+    import subprocess
+    import sys
+    from a_share_research import model_profile
+    base = _local_pi()
+    data, source = tmp_path / 'data', tmp_path / 'pi-agent'
+    data.mkdir()
+    source.mkdir()
+    model = model_profile.PROFILE.roles['author'].model_dump() | {'provider': 'openai', 'model': 'gpt-4o'}
+    (data / 'models.json').write_text(json.dumps({'author': model, 'reviewer': model}))
+    (source / 'auth.json').write_text('{}')
+    source.chmod(0o500)  # Stands in for the read-only host mount: a lock or write here fails the check.
+    try:
+        def preflight(**environment):
+            result = subprocess.run([sys.executable, '-c', deploy.MODEL_PREFLIGHT], cwd=deploy.ROOT, capture_output=True,
+                                    text=True, timeout=60, env={'PATH': os.environ['PATH'], 'HOME': str(tmp_path),
+                                    'DATA_DIR': str(data), 'PI_AGENT_DIR': str(source), 'PI_RUNTIME': base, **environment})
+            assert result.returncode == 0, result.stderr
+            return json.loads(result.stdout)
+
+        ok = preflight(OPENAI_API_KEY='offline-test')
+        active = model_profile.load_active(override=data / 'models.json')
+        assert ok['ok'] is True and ok['override_active'] is True and ok['profile_sha256'] == active.sha256
+        assert ok['pi_version'] and ok['roles']['author']['model'] == 'gpt-4o'
+        missing = preflight()
+        assert missing['ok'] is False and missing['exit_code'] == 2
+        assert 'No configured credentials for author (openai/gpt-4o)' in missing['error']
+        assert sorted(p.name for p in source.iterdir()) == ['auth.json']
+    finally:
+        source.chmod(0o700)

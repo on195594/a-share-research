@@ -17,6 +17,9 @@ from a_share_research import db, deploy, service
 
 
 UP = ('docker', 'compose', 'up', '-d', '--no-build', '--no-deps', *deploy.COMPOSE_SERVICES)
+WORKER = {'environment': {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': '', 'PI_EXTENSION': ''},
+          'volumes': [{'type': 'bind', 'source': '/srv/data', 'target': '/data'},
+                      {'type': 'bind', 'source': '/home/owner/.pi', 'target': '/home/owner/.pi'}]}
 
 
 @pytest.fixture
@@ -62,6 +65,8 @@ def operations(tmp_path, monkeypatch, local_policy):
                 return f'{state.latest} latest'
             if args[:4] == ('docker', 'compose', 'config', '--hash'):
                 return f'{args[-1]} original'
+            if args == ('docker', 'compose', 'config', '--format', 'json'):
+                return json.dumps({'services': {'worker': WORKER}})
             if args[:2] == ('docker', 'tag'):
                 if args[3] == 'a-share-research-web:latest': state.latest = args[2]
                 return ''
@@ -118,7 +123,13 @@ def operations(tmp_path, monkeypatch, local_policy):
             schema = previous_schema if containers['web'] == 'old-web' and previous_schema is not None else len(db.MIGRATIONS)
             return dict(status='ready', schema_version=schema, database_ready=True)
 
+        def preflight(args, env):
+            state.events.append(('preflight', args[args.index('python') - 1]))
+            return subprocess.CompletedProcess(args, 0, json.dumps(state.preflight), '')
+
+        state.preflight = dict(ok=True, pi_version='1.8.0', profile_sha256='a' * 64, roles={})
         monkeypatch.setattr(deploy, 'release_lock', nullcontext)
+        monkeypatch.setattr(deploy, 'preflight_process', preflight)
         monkeypatch.setattr(deploy, 'run', run)
         monkeypatch.setattr(deploy, 'wait_ready', ready)
         monkeypatch.setattr(deploy, 'create_release_backup', create_backup)
@@ -159,6 +170,7 @@ def test_release_sequence_checks_env_stops_backs_up_migrates_and_verifies(operat
     assert migration[-2:] == ('a_share_research.db', 'migrate')
     ordered = [
         env_check,
+        ('preflight', 'new-web'),
         ('docker', 'compose', 'stop', '-t', '65', 'web'),
         ('docker', 'compose', 'stop', '-t', '30', 'worker', 'worker-fast'),
         ('backup',),
@@ -176,6 +188,7 @@ def test_release_sequence_checks_env_stops_backs_up_migrates_and_verifies(operat
     assert json.loads((state.evidence / 'release-state.json').read_text())['status'] == 'succeeded'
     manifest = json.loads((state.evidence / 'manifest.json').read_text())
     assert Path(manifest['backup']).exists()
+    assert json.loads((state.evidence / 'model-preflight.json').read_text())['pi_version'] == '1.8.0'
 
 
 @pytest.mark.parametrize('change', ['service', 'hash'])
@@ -245,6 +258,23 @@ def test_env_precheck_failure_aborts_before_stopping_containers(operations):
     assert all(state.running.values())
     assert ('backup',) not in state.events
     assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
+
+
+@pytest.mark.parametrize('reply, error', [
+    (dict(ok=False, exit_code=2, error='Incompatible pi 1.9.0: FileModelsStore is neither exported nor in '
+                                       'dist/core/models-store.js (ERR_MODULE_NOT_FOUND)'), 'FileModelsStore'),
+    (dict(ok=False, exit_code=2, error='No configured credentials for author (openai-codex/gpt-6.2-sol)'), 'author'),
+    (dict(ok=True), '输出无效')])
+def test_model_preflight_failure_aborts_before_stopping_containers(operations, reply, error):
+    state = operations()
+    state.preflight = reply
+    with pytest.raises(RuntimeError, match=error):
+        release(state)
+    assert all(state.running.values())
+    assert ('backup',) not in state.events
+    assert not any(e[:3] == ('docker', 'compose', 'stop') or e[:2] == ('docker', 'tag') for e in state.events)
+    if reply['ok'] is False:
+        assert json.loads((state.evidence / 'model-preflight.json').read_text())['error'] == reply['error']
 
 
 @pytest.mark.parametrize('failure', ['migration', 'invalid_schema', 'fast_image', 'slow_stopped'])

@@ -5,7 +5,7 @@ import type { McpClient } from "@earendil-works/pi-mcp";
 import { createRuntime, loadPi, resolveModels } from "./runtime.ts";
 import type { Pi } from "./runtime.ts";
 import { readProfile, RunnerError } from "./profile.ts";
-import type { Stage } from "./profile.ts";
+import type { Profile, Stage } from "./profile.ts";
 import { runResearch } from "./research.ts";
 import { runCapital } from "./batch.ts";
 
@@ -38,20 +38,39 @@ export async function withWorker(pi: Pi, input: Readable, output: Writable, work
   }
 }
 
+// Release preflight: resolves every role with credentials exactly as runs do, without a worker or model call.
+async function check(pi: Pi, profile: Profile) {
+  const runtime = await createRuntime(pi);
+  try {
+    const models = await resolveModels(pi, runtime, profile, { roles: ["author", "reviewer"], checkAuth: true });
+    const roles = Object.fromEntries(Object.entries(models).map(([role, { config, model_source, extension }]) =>
+      [role, { provider: config.provider, model: config.model, reasoning: config.reasoning, model_source, extension }]));
+    process.stdout.write(JSON.stringify({ pi_version: pi.version, profile_sha256: profile.sha256, roles }) + "\n");
+  } finally {
+    try {
+      await runtime.settleCredentialWrites();
+    } finally {
+      pi.ai.cleanupSessionResources();
+    }
+  }
+}
+
 async function main() {
   const [mode, ...argv] = process.argv.slice(2);
   const { values } = parseArgs({ args: argv, options: {
     profile: { type: "string" }, "run-id": { type: "string" }, "task-id": { type: "string" }, replay: { type: "string" },
   } });
   const positiveId = (value?: string) => /^\d+$/.test(value ?? "") && Number.isSafeInteger(Number(value)) && Number(value) > 0;
-  if (!values.profile || (mode !== "run" && mode !== "capital")
+  if (!values.profile || (mode !== "run" && mode !== "capital" && mode !== "check")
       || (mode === "run" && !positiveId(values["run-id"]))
       || (mode === "capital" && !positiveId(values["task-id"]))
+      || (mode === "check" && (values["run-id"] ?? values["task-id"] ?? values.replay) !== undefined)
       || (values.replay !== undefined && (mode !== "run" || !positiveId(values.replay)))) {
-    throw new RunnerError(2, "Expected run --run-id N [--replay N] or capital --task-id N, with --profile PATH");
+    throw new RunnerError(2, "Expected run --run-id N [--replay N], capital --task-id N or check, with --profile PATH");
   }
   const pi = await loadPi();
   const profile = await readProfile(values.profile, pi.schema);
+  if (mode === "check") return check(pi, profile);
   await withWorker(pi, process.stdin, process.stdout, async client => {
     const runtime = await createRuntime(pi);
     try {

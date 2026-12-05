@@ -12,6 +12,28 @@ import type { ModelConfig, Profile, Role } from "./profile.ts";
 
 const load = (path: string) => import(pathToFileURL(path).href);
 
+type ModelsStore = NonNullable<NonNullable<Parameters<typeof CodingAgent.ModelRuntime.create>[0]>["modelsStore"]>;
+type LoadExtensions = (paths: string[], cwd: string) => Promise<CodingAgent.LoadExtensionsResult>;
+
+// pi 1.8.0 exports neither the locked catalog file store nor the explicit extension loader, so these fall back
+// to its build layout. Checking them when pi loads turns a moved build file into a named failure on every run,
+// including the release preflight, instead of a module error when a run first needs the symbol.
+async function piSymbol<T>(codingAgent: typeof CodingAgent, base: string, file: string, name: string): Promise<T> {
+  const exported = (codingAgent as Record<string, unknown>)[name];
+  if (typeof exported === "function") return exported as T;
+  let value: unknown;
+  let reason = "not a function";
+  try {
+    value = (await load(join(base, "dist/core", file)))[name];
+  } catch (error) {
+    reason = (error as NodeJS.ErrnoException).code ?? "load failed";
+  }
+  if (typeof value !== "function") {
+    throw new RunnerError(2, `Incompatible pi ${codingAgent.VERSION}: ${name} is neither exported nor in dist/core/${file} (${reason})`);
+  }
+  return value as T;
+}
+
 export async function loadPi(agentDir = process.env.PI_AGENT_DIR || join(homedir(), ".pi/agent")) {
   process.env.PI_OFFLINE = "1";
   let base = process.env.PI_RUNTIME;
@@ -26,33 +48,37 @@ export async function loadPi(agentDir = process.env.PI_AGENT_DIR || join(homedir
     }
   } else {
     const install = join(agentDir, "install");
-    const version = (await readFile(join(install, "current-version"), "utf8")).trim();
+    let version;
+    try {
+      version = (await readFile(join(install, "current-version"), "utf8")).trim();
+    } catch (error) {
+      throw new RunnerError(2, `Cannot read pi current-version in ${install} (${(error as NodeJS.ErrnoException).code})`);
+    }
     if (!version || /[/\\]/.test(version) || version === "..") throw new RunnerError(2, "Invalid pi current-version");
     base = resolve(install, "releases", version, "node_modules/@earendil-works/pi-coding-agent");
   }
   const sibling = (name: string) => load(join(dirname(base), name, "dist/index.js"));
-  const codingAgent = await load(join(base, "dist/index.js")) as typeof CodingAgent;
-  return {
-    codingAgent,
-    core: await sibling("pi-agent-core") as typeof Core,
-    ai: await sibling("pi-ai") as typeof Ai,
-    mcp: await sibling("pi-mcp") as typeof Mcp,
-    schema: await sibling("pi-schema") as typeof Schema,
-    version: codingAgent.VERSION,
-    // The catalog file store and explicit extension loader have no public exports.
-    coding: (file: string) => load(join(base, "dist/core", file)),
-    base, agentDir,
-  };
+  let packages;
+  try {
+    packages = await Promise.all([load(join(base, "dist/index.js")), sibling("pi-agent-core"), sibling("pi-ai"),
+      sibling("pi-mcp"), sibling("pi-schema")]);
+  } catch (error) {
+    throw new RunnerError(2, `Cannot load pi packages from ${base} (${(error as NodeJS.ErrnoException).code ?? "load failed"})`);
+  }
+  const [codingAgent, core, ai, mcp, schema] = packages as [typeof CodingAgent, typeof Core, typeof Ai, typeof Mcp, typeof Schema];
+  const loader = () => piSymbol<LoadExtensions>(codingAgent, base, "extensions/loader.js", "loadExtensions");
+  const FileModelsStore = await piSymbol<new (path: string) => ModelsStore>(codingAgent, base, "models-store.js", "FileModelsStore");
+  if (process.env.PI_EXTENSION) await loader();
+  return { codingAgent, core, ai, mcp, schema, version: codingAgent.VERSION, FileModelsStore, loadExtensions: loader, base, agentDir };
 }
 export type Pi = Awaited<ReturnType<typeof loadPi>>;
 
 // ModelRuntime ignores modelsStorePath when modelsPath is null, so runs pass the locked file store explicitly:
 // the host pi shares this agent dir and may rewrite the catalog cache while a run starts.
 export async function createRuntime(pi: Pi): Promise<CodingAgent.ModelRuntime> {
-  const { FileModelsStore } = await pi.coding("models-store.js");
   return pi.codingAgent.ModelRuntime.create({
     modelsPath: null, refreshOnCreate: false, allowModelNetwork: false,
-    authPath: join(pi.agentDir, "auth.json"), modelsStore: new FileModelsStore(join(pi.agentDir, "models-store.json")),
+    authPath: join(pi.agentDir, "auth.json"), modelsStore: new pi.FileModelsStore(join(pi.agentDir, "models-store.json")),
   });
 }
 
@@ -89,8 +115,7 @@ export async function resolveModels(
     await refresh();
     let model = runtime.getModel(provider, config.model);
     if (!model && process.env.PI_EXTENSION) {
-      const { loadExtensions } = await pi.coding("extensions/loader.js");
-      const loaded = await loadExtensions([process.env.PI_EXTENSION], pi.base);
+      const loaded = await (await pi.loadExtensions())([process.env.PI_EXTENSION], pi.base);
       if (loaded.errors.length || loaded.extensions.some((ext: { tools: Map<string, unknown> }) => ext.tools.size)) {
         throw new RunnerError(2, `Cannot load PI_EXTENSION for ${role} (${label}) as a provider-only extension`);
       }

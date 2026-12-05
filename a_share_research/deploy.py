@@ -12,7 +12,7 @@ import subprocess
 import time
 from contextlib import closing, contextmanager
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
 
@@ -348,6 +348,87 @@ def _our_activation(activation, intent):
             and activation.get('activated_by') == 'local:deploy')
 
 
+# Runs in the target image. pi takes file locks beside auth.json and the catalog cache, so the runner reads private
+# copies; `install` stays a link into the read-only host mount, where current-version picks the release as in a run.
+MODEL_PREFLIGHT = '''
+import json, os, shutil, subprocess, tempfile
+from pathlib import Path
+from a_share_research import model_profile, runner_process
+os.umask(0o077)
+try:
+    active = model_profile.load_active()
+except (OSError, ValueError) as exc:
+    print(json.dumps(dict(ok=False, error=f'模型配置无效：{exc}'[:500]), ensure_ascii=False))
+    raise SystemExit
+source = Path(os.environ['PI_AGENT_DIR'])
+with tempfile.TemporaryDirectory() as agent:
+    agent = Path(agent)
+    for name in ('auth.json', 'models-store.json'):
+        if (source / name).is_file():
+            shutil.copyfile(source / name, agent / name)
+    (agent / 'install').symlink_to(source / 'install')
+    (agent / 'profile.json').write_bytes(active.raw)
+    result = subprocess.run(['node', str(runner_process.MAIN), 'check', '--profile', str(agent / 'profile.json')],
+                            env=runner_process._env(active.profile) | dict(PI_AGENT_DIR=str(agent)),
+                            capture_output=True, text=True, timeout=90)
+if result.returncode:
+    value = dict(ok=False, exit_code=result.returncode, error=runner_process._stderr_detail(result.stderr))
+else:
+    value = json.loads(result.stdout) | dict(override_active=active.override_used)
+    value['ok'] = value['profile_sha256'] == active.sha256
+    if not value['ok']:
+        value['error'] = 'runner 读到的配置档与生效配置档哈希不一致'
+print(json.dumps(value, ensure_ascii=False))
+'''
+
+
+def model_preflight_command(worker: dict, data: Path, image: str) -> tuple[list[str], dict[str, str]]:
+    """`docker run` of the runner check with the target worker's pi environment and its pi binds, read-only.
+
+    `worker` is the service from `docker compose config --format json`. Values travel in the returned
+    environment for `-e NAME`, never on the command line.
+    """
+    env = {name: value for name, value in (worker.get('environment') or {}).items()
+           if value is not None and (name.startswith('PI_') or name.endswith('_API_KEY'))}
+    if not env.get('PI_AGENT_DIR'):
+        raise RuntimeError('worker 未配置 PI_AGENT_DIR，无法预检宿主 pi')
+    binds = [volume for volume in worker.get('volumes') or [] if volume.get('type') == 'bind']
+    mounts = {}
+    for path in filter(None, (env['PI_AGENT_DIR'], env.get('PI_RUNTIME'), env.get('PI_EXTENSION'))):
+        covering = [volume for volume in binds if PurePosixPath(path).is_relative_to(volume['target'])]
+        if not covering:
+            raise RuntimeError(f'worker 挂载未覆盖 {path}，无法预检宿主 pi')
+        volume = max(covering, key=lambda volume: len(volume['target']))
+        mounts[volume['target']] = volume['source']
+    mounts.pop('/data', None)
+    return ['docker', 'run', '--rm', '--network', 'none', '--user', '1000:1000', '-v', f'{data}:/data:ro',
+            *(arg for target, source in sorted(mounts.items()) for arg in ('-v', f'{source}:{target}:ro')),
+            *(arg for name in sorted(env) for arg in ('-e', name)),
+            image, 'python', '-c', MODEL_PREFLIGHT], env
+
+
+def preflight_process(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
+    return subprocess.run(args, env=os.environ | env, capture_output=True, text=True, timeout=120, cwd=ROOT)
+
+
+def model_preflight(image: str, data: Path) -> dict:
+    """Resolve both roles with credentials in the target image against the host pi, as the next run would."""
+    worker = json.loads(compose('config', '--format', 'json'))['services']['worker']
+    args, env = model_preflight_command(worker, data, image)
+    try:
+        result = preflight_process(args, env)
+        if result.returncode:
+            raise ValueError
+        value = json.loads(result.stdout)
+        if not isinstance(value, dict) or type(value.get('ok')) is not bool or (
+                value['ok'] and not all(isinstance(value.get(k), str) for k in ('pi_version', 'profile_sha256'))):
+            raise ValueError
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        # The script reports runner failures on stdout; its own stderr may carry environment details.
+        raise RuntimeError('agent-runner 模型预检未完成或输出无效；发布中止，现有服务保持运行') from None
+    return value
+
+
 def describe(service: str) -> dict:
     container = json.loads(run("docker", "inspect", f"a-share-research-{service}"))[0]
     env = dict(item.split("=", 1) for item in container["Config"].get("Env") or [] if "=" in item)
@@ -457,6 +538,10 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
 
         run('docker', 'run', '--rm', '--network', 'none', '--env-file', '.env', images['web'],
             'python', '-c', 'from a_share_research.web import Settings; Settings.from_env()')
+        preflight = model_preflight(images['worker'], data)
+        save('model-preflight.json', preflight | dict(at=db.now()))
+        if not preflight['ok']:
+            raise RuntimeError(f"agent-runner 模型预检失败：{preflight.get('error')}；发布中止，现有服务保持运行")
         backup = data / f"backup-pre-{code}-{datetime.now(db.SHANGHAI):%Y%m%d-%H%M%S}.db"
         manifest = dict(code=revision, before=before, new=images, backup=str(backup),
                         backup_bundle=str(backup.with_suffix('.bundle')))
