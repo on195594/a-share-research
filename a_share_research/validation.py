@@ -652,6 +652,20 @@ def score_stances(pro, rows: list[dict], today: date) -> list[dict]:
     return rows
 
 
+def excess_returns(pro, database: str, today: date, contract: int | None = None) -> dict:
+    """V0: first report per company-month, plus the month's first stance report when it differs."""
+    eligible = _load_eligible_reports(database, contract)
+    stance_reports = _first_stance_per_month(eligible)
+    rows = score(pro, first_per_month(eligible), today)
+    by_id = {row["id"]: row for row in rows}
+    extra = [r for r in stance_reports if r["id"] not in by_id]
+    scored_extra = {row["id"]: row for row in score(pro, extra, today)} if extra else {}
+    stance_rows = [by_id[r["id"]] if r["id"] in by_id else scored_extra[r["id"]] for r in stance_reports]
+    summary = {"verdict": summarize(rows, "verdict"), "size": summarize(rows, "size"), "stance": summarize(stance_rows, "stance")}
+    return {"rows": rows, "summary": summary, "contracts": contract_counts(rows),
+            "stance_rows": stance_rows, "stance_contracts": contract_counts(stance_rows)}
+
+
 def _pct(v: float | None) -> str:
     return f"{v * 100:+.1f}%" if v is not None else "—"
 
@@ -767,9 +781,8 @@ def main() -> None:
                 json.dump(result, fh, ensure_ascii=False, indent=1, default=str)
         return
     pro, today = market.client(), datetime.now(SHANGHAI).date()
-    eligible = _load_eligible_reports(args.database, args.contract)
-    stance_reports = _first_stance_per_month(eligible)
     if args.stances:
+        stance_reports = _first_stance_per_month(_load_eligible_reports(args.database, args.contract))
         rows = score_stances(pro, score(pro, stance_reports, today), today)
         blind, aware = split_modes(rows)
         summary = summarize_stances(blind)
@@ -801,12 +814,8 @@ def main() -> None:
                 json.dump({"rows": rows, "summary": summary, **holdings, "profile_groups": profiles,
                            "contracts": contract_counts(rows)}, fh, ensure_ascii=False, indent=1, default=str)
         return
-    rows = score(pro, first_per_month(eligible), today)
-    by_id = {row["id"]: row for row in rows}
-    extra = [r for r in stance_reports if r["id"] not in by_id]
-    scored_extra = {row["id"]: row for row in score(pro, extra, today)} if extra else {}
-    stance_rows = [by_id[r["id"]] if r["id"] in by_id else scored_extra[r["id"]] for r in stance_reports]
-    summary = {"verdict": summarize(rows, "verdict"), "size": summarize(rows, "size"), "stance": summarize(stance_rows, "stance")}
+    result = excess_returns(pro, args.database, today, args.contract)
+    rows, stance_rows, summary = result["rows"], result["stance_rows"], result["summary"]
     lines = [f"V0 事后超额（基准 {BENCHMARK}，起点为报告完成后首个完整交易日收盘）", contract_line(rows), ""]
     for row in rows:
         latest = row["returns"].get("latest")
@@ -824,9 +833,7 @@ def main() -> None:
     log.info("\n%s", "\n".join(lines))
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump({"rows": rows, "summary": summary, "contracts": contract_counts(rows),
-                       "stance_rows": stance_rows, "stance_contracts": contract_counts(stance_rows)},
-                      fh, ensure_ascii=False, indent=1, default=str)
+            json.dump(result, fh, ensure_ascii=False, indent=1, default=str)
 
 
 if __name__ == "__main__":

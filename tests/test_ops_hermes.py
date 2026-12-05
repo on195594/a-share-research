@@ -8,16 +8,16 @@ import pytest
 from support.hermes import ROOT, SOURCE, load
 
 
-@pytest.mark.parametrize("name", ["ashare_schedule", "a-share-scoring"])
-def test_existing_scripts_import(name, monkeypatch):
+def test_existing_scripts_import(monkeypatch):
     monkeypatch.setattr(sys, "path", sys.path.copy())
-    assert callable(load(name).main)
+    assert callable(load("ashare_schedule").main)
 
 
 @pytest.fixture
 def installer_repo(tmp_path, monkeypatch):
     monkeypatch.setenv("A_SHARE_ADVISOR_STATE", str(tmp_path / "advisor"))
-    for job in ("stop-alert", "daily-brief", "benchmark", "annual-submit", "annual-status", "capital-decide"):
+    for job in ("stop-alert", "daily-brief", "benchmark", "annual-submit", "annual-status", "capital-decide",
+                "judgment-scoring"):
         monkeypatch.setenv("ASHARE_" + job.upper().replace("-", "_") + "_STATE", str(tmp_path / job / "state.json"))
     repo = tmp_path / "repo"
     shutil.copytree(SOURCE, repo / "ops/hermes", ignore=shutil.ignore_patterns("__pycache__"))

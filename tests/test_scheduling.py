@@ -135,7 +135,7 @@ def test_concurrent_duplicate_collects_once(context, stop_capture, monkeypatch):
     ('daily_brief', '2026-02-30'), ('daily_brief', '20261022'), ('daily_brief', '2026-10-23'),
     ('advisor_scan', '2026-10-23'), ('advisor_weekly', '2025-W53'), ('advisor_weekly', '2026-W44'),
     ('advisor_weekly', '2026-W1'), ('benchmark', '2026-9'), ('benchmark', '2026-11'),
-    ('annual_submit', '2026-11'),
+    ('annual_submit', '2026-11'), ('judgment_scoring', '2026-W44'), ('judgment_scoring', '2026-10-19'),
 ])
 def test_invalid_or_future_slots_write_nothing(context, job, slot):
     ctx, _ = context
@@ -147,7 +147,7 @@ def test_invalid_or_future_slots_write_nothing(context, job, slot):
 
 @pytest.mark.parametrize(('job', 'slot'), [('stop_alert', DAY + 'T10:20'),
                                           ('daily_brief', '2026-10-21'), ('advisor_scan', '2026-10-21'),
-                                          ('capital_decide', '2026-10-21')])
+                                          ('capital_decide', '2026-10-21'), ('judgment_scoring', '2026-W42')])
 def test_expired_before_collection(context, job, slot):
     ctx, _ = context
     stale = run(ctx, job, slot)
@@ -777,3 +777,67 @@ def test_http_concurrent_duplicate_returns_busy_without_starving_gate(policy_set
         first_result = first.result(timeout=5).json()['result']
         assert not first_result.get('isError')
         assert first_result['structuredContent']['data']['status'] == 'ready'
+
+
+def scoring_payload(matured):
+    """Structural scorer outputs: only the fields signature() and digest() read."""
+    v0 = {'rows': [{'source': 'manual', 'returns': {'20d': {}}}] * matured,
+          'summary': {'verdict': [{'source': 'manual', 'horizon': '20d', 'verdict': '值得深挖', 'n': matured,
+                                   'mean': .01, 'beat': .5, 'left_tail': 0.0}]}}
+    hypotheses = {'summary': {'h1': [], 'h3': []}}
+    return {'V0': v0, 'V1': {'summary': {'scored': 0, 'compared': 0, 'by_confidence': {}, 'beat_baseline': None}},
+            'H1': hypotheses, 'H3': hypotheses, 'A3': {'summary': []}}
+
+
+def test_judgment_scoring_runs_on_slow_worker_and_notifies_only_acked_changes(context, monkeypatch):
+    from a_share_research import judgment_scoring, worker
+    ctx, clock = context
+    conn = ctx.connection
+    outputs = []
+
+    def compute(database, today):
+        assert database == str(ctx.database.resolve())
+        outcome = outputs.pop(0)
+        if isinstance(outcome, Exception):
+            raise judgment_scoring.ScoringError('A3', outcome)
+        return outcome
+
+    monkeypatch.setattr(judgment_scoring, 'compute', compute)
+    first = run(ctx, 'judgment_scoring', '2026-W43')
+    # The web request only queues the week; nothing scores until the slow lane picks it up.
+    assert first['status'] == 'running' and run(ctx, 'judgment_scoring', '2026-W43')['status'] == 'running'
+    outputs.append(scoring_payload(1))
+    assert worker.run_once(conn, 'slow') and not outputs
+    ready = run(ctx, 'judgment_scoring', '2026-W43')
+    # No acknowledged baseline: the first run reports every cohort.
+    assert ready['status'] == 'ready' and ready['text'].startswith('【判断记分周报】2026-10-22\nV0 manual 20d')
+    assert ready['state']['V0'] == {'manual': {'20d': 1, '60d': 0, '120d': 0}}
+    assert not judgment_scoring.tick(conn)
+    ack(ctx, ready)
+
+    clock[0] = '2026-10-29T19:07:00+08:00'
+    run(ctx, 'judgment_scoring', '2026-W44')
+    outputs.append(scoring_payload(1))
+    worker.run_once(conn, 'slow')
+    silent = run(ctx, 'judgment_scoring', '2026-W44')
+    assert silent['status'] == 'ready' and silent['text'] == ''
+    ack(ctx, silent)
+
+    clock[0] = '2026-11-05T19:07:00+08:00'
+    run(ctx, 'judgment_scoring', '2026-W45')
+    outputs.append(RuntimeError('行情缺口'))
+    worker.run_once(conn, 'slow')
+    failed = run(ctx, 'judgment_scoring', '2026-W45')
+    assert failed['status'] == 'failed' and failed['state'] is None and failed['error_code'] == 'service_failure'
+    assert failed['error'] == 'A3 RuntimeError：行情缺口'
+    # Asking again reruns the slot as a new attempt; a stale result of the earlier attempt cannot land.
+    stale = conn.execute("SELECT * FROM scheduled_runs WHERE id=?", (failed['run_id'],)).fetchone()
+    retry = invoke(ctx, 'schedule_run', dict(job='judgment_scoring', slot='2026-W45'))['data']
+    assert retry['status'] == 'running' and retry['attempts'] == 2
+    outputs.append(scoring_payload(3))
+    judgment_scoring.execute(conn, stale)
+    assert run(ctx, 'judgment_scoring', '2026-W45')['status'] == 'running'
+    outputs.append(scoring_payload(3))
+    worker.run_once(conn, 'slow')
+    changed = run(ctx, 'judgment_scoring', '2026-W45')
+    assert changed['status'] == 'ready' and changed['text'].startswith('【判断记分周报】2026-11-05\nV0 manual 20d：值得深挖 n=3')

@@ -71,10 +71,10 @@ python -m a_share_research.policy.registry activate policy:IDENTITY \
 
 | 工具 | 输入与回执 |
 |---|---|
-| `schedule_run` | 传 `job`、`slot` 受理或查回（上海时间：止损 `stop_alert` 用 5 分钟整点 `YYYY-MM-DDTHH:MM`，日报 `daily_brief`、扫描 `advisor_scan` 与资金决定 `capital_decide` 用日期，周报 `advisor_weekly` 用 `YYYY-Www`，年度初筛发起 `annual_submit` 用日期，月度对比 `benchmark` 用 `YYYY-MM`，年度初筛状态 `annual_status` 用 `YYYY-MM-DDTHH`）。 |
+| `schedule_run` | 传 `job`、`slot` 受理或查回（上海时间：止损 `stop_alert` 用 5 分钟整点 `YYYY-MM-DDTHH:MM`，日报 `daily_brief`、扫描 `advisor_scan` 与资金决定 `capital_decide` 用日期，周报 `advisor_weekly` 与判断记分 `judgment_scoring` 用 `YYYY-Www`，年度初筛发起 `annual_submit` 用日期，月度对比 `benchmark` 用 `YYYY-MM`，年度初筛状态 `annual_status` 用 `YYYY-MM-DDTHH`）。 |
 | `schedule_ack` | 传 `run_id` 确认本 grant 的 `ready` 回执，可重复确认。 |
 
-扫描返回 `running` 与 `scan_id` 时按原时段轮询；就绪 `text` 为推送正文（空串静默），扫描/周报政策评估失败时保留已取得披露或周报内容。采集失败返回 `failed`、`error_code` 与脱敏 `error`，重试原时段重评。资金决定 `ready` 含快槽 `result.task_id`，脚本静默确认。送达与重试预算见[宿主与 Hermes 手册](../../ops/README.md#定时运行确认与记分预算)。
+扫描（带 `scan_id`）与判断记分返回 `running` 时按原时段轮询；就绪 `text` 为推送正文（空串静默），扫描/周报政策评估失败时保留已取得披露或周报内容。采集失败返回 `failed`、`error_code` 与脱敏 `error`，重试原时段重评。资金决定 `ready` 含快槽 `result.task_id`，脚本静默确认。送达与重试预算见[宿主与 Hermes 手册](../../ops/README.md#定时运行确认与记分预算)。
 
 ## 服务端监控与测算
 

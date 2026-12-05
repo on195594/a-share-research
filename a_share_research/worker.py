@@ -6,7 +6,8 @@ from datetime import datetime
 import logging
 import time
 
-from a_share_research import api_keys, capital_decide, consensus_backfill, db, event_discovery, price, research, screening, scans
+from a_share_research import (api_keys, capital_decide, consensus_backfill, db, event_discovery, judgment_scoring, price,
+                              research, screening, scans)
 
 log = logging.getLogger(__name__)
 
@@ -77,6 +78,8 @@ def run_once(conn, lane: str) -> bool:
     scan = conn.execute("SELECT id FROM scans WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
     if scan is not None:
         scans.execute(conn, scan["id"])
+        return True
+    if judgment_scoring.tick(conn):
         return True
     if screening.tick(conn):
         return True

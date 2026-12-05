@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from requests import RequestException
 
-from a_share_research import db, gate, scans, service
+from a_share_research import db, gate, judgment_scoring, scans, service
 from a_share_research.account.ledger import LedgerError
 from a_share_research.market import redact_error
 from a_share_research.policy import account_view, benchmark, monitor, registry, stop_alert
@@ -71,8 +71,12 @@ def _annual_status(conn, slot, previous):
 _SLOT_FORMAT = {
     'stop_alert': 'YYYY-MM-DDTHH:MM（5 分钟整点）', 'daily_brief': 'YYYY-MM-DD',
     'advisor_scan': 'YYYY-MM-DD', 'capital_decide': 'YYYY-MM-DD', 'benchmark': 'YYYY-MM', 'advisor_weekly': 'YYYY-Www',
+    'judgment_scoring': 'YYYY-Www',
     'annual_submit': 'YYYY-MM-DD', 'annual_status': 'YYYY-MM-DDTHH',
 }
+
+
+WEEKLY = ('advisor_weekly', 'judgment_scoring')
 
 
 def _slot_start(job, slot, now):
@@ -86,7 +90,7 @@ def _slot_start(job, slot, now):
             monthly = job == 'benchmark'
             day = date.fromisoformat(slot + '-01' if monthly else slot)
             start = datetime.combine(day, datetime.min.time())
-            if job == 'advisor_weekly':
+            if job in WEEKLY:
                 year, week, _ = day.isocalendar()
                 canonical = f'{year:04d}-W{week:02d}'
             else:
@@ -109,6 +113,8 @@ def _expired(row, start, now):
         return False
     if job == 'advisor_weekly':
         return now >= start + timedelta(weeks=1) and 'weekly' not in json.loads(row['result'] or '{}')
+    if job == 'judgment_scoring':
+        return now >= start + timedelta(weeks=1)
     return job in ('daily_brief', 'advisor_scan', 'capital_decide', 'annual_submit') and start.date() != now.date()
 
 
@@ -148,6 +154,9 @@ def _accept(ctx, job, slot, now):
             return row, start
         if _expired(row, start, now):
             _expire(conn, row)
+        elif row['job'] == judgment_scoring.JOB and row['status'] == 'failed' and not row['result']:
+            # The worker's failure reaches the caller once; asking again reruns the week.
+            conn.execute("UPDATE scheduled_runs SET result=? WHERE id=?", (gate.canonical({'reported': True}), row['id']))
         elif row['status'] == 'failed':
             conn.execute("""UPDATE scheduled_runs SET status='running',attempts=attempts+1,
                             activation_id=NULL,evaluation_id=NULL,finished_at=NULL,error_code=NULL,error=NULL,
@@ -309,6 +318,8 @@ def _advisor_body(job, result):
 def _complete(ctx, row, start):
     conn = ctx.connection
     job = row['job']
+    if job == judgment_scoring.JOB:
+        return  # The slow worker scores and finishes the row.
     state, result, text = {}, {}, ''
     error_code = error = evaluation_id = None
     try:

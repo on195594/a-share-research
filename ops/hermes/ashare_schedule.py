@@ -15,8 +15,10 @@ from zoneinfo import ZoneInfo
 JOBS = (
     'stop_alert', 'daily_brief', 'benchmark',
     'advisor_scan', 'advisor_weekly',
-    'annual_submit', 'annual_status', 'capital_decide',
+    'annual_submit', 'annual_status', 'capital_decide', 'judgment_scoring',
 )
+# The service queues these on a worker; schedule_run returns running until the result is ready.
+POLLED = ('advisor_scan', 'judgment_scoring')
 
 
 class ToolsError(ValueError):
@@ -100,7 +102,7 @@ def current_slot(job, now=None):
         return now.strftime('%Y-%m')
     if job == 'annual_status':
         return now.strftime('%Y-%m-%dT%H')
-    if job == 'advisor_weekly':
+    if job in ('advisor_weekly', 'judgment_scoring'):
         return now.strftime('%G-W%V')
     return now.date().isoformat()
 
@@ -137,7 +139,7 @@ def _call(name, arguments, deadline):
 
 def deliver(job, slot, *, stdout, deadline=None):
     if deadline is None:
-        deadline = time.monotonic() + (ADVISOR_SECONDS if job.startswith('advisor_') else POLICY_SECONDS)
+        deadline = time.monotonic() + (ADVISOR_SECONDS if job.startswith('advisor_') or job in POLLED else POLICY_SECONDS)
     last_char = ''
 
     def write(text, *, body=True):
@@ -164,7 +166,7 @@ def deliver(job, slot, *, stdout, deadline=None):
                 raise ToolsError('定时运行回执与本次时段不符')
             status = row.get('status')
             if status == 'running':
-                if job != 'advisor_scan':
+                if job not in POLLED:
                     raise ToolsError('该时段正在处理，请稍后用原时段查回')
                 if deadline - time.monotonic() <= 20:
                     raise ToolsError(f'本轮轮询时限已到，请查回运行 #{run_id}')

@@ -300,6 +300,11 @@ def diagnose(reports: list[dict], trade_days: list[str], market: dict, benchmark
             "summary": summarize(rows), "diagnostics": diagnostics(rows)}
 
 
+def compute(reports: list[dict], today: date) -> dict:
+    calendar, market, benchmark = load_market(market_gateway.client() if reports else None, reports, today)
+    return diagnose(reports, calendar, market, benchmark)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="A3：区间条件收益诊断（只读，不调用模型）")
     parser.add_argument("--database", required=True, help="app.db，只读打开")
@@ -311,8 +316,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     # Filter at load: another contract's report would otherwise replace the active one and cost market reads.
     reports = load_reports(args.database, args.contract)
-    calendar, market, benchmark = load_market(market_gateway.client() if reports else None, reports, datetime.now(SHANGHAI).date())
-    result = diagnose(reports, calendar, market, benchmark)
+    result = compute(reports, datetime.now(SHANGHAI).date())
     log.info("A3 区间条件收益诊断：%s 份有效报告%s，基准 %s，截至 %s", result["reports"],
              f"（知仓 {result['holdings_context_reports']} 份单列）" if "holdings_context_reports" in result else "",
              validation.BENCHMARK, result["benchmark_last"])

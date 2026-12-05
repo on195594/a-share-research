@@ -32,7 +32,7 @@ Web 承载网页和 MCP 双入口，与两个 worker 共用一个 SQLite 账本�
 | `policy/` | 管理版本、激活记录与评估回执。`policy/v0/` 提供 v0 规则与监控指南；政策身份（schema 3）只绑定 `RULES.md`、`guide/` 与参数，与业务代码和 `uv.lock` 解耦。 |
 | `gate.py` | 提供账户、政策与证据记录共用的规范 JSON 编码与哈希；严格解析拒绝重复键和非有限数字。 |
 | `tools/`、`skill/a-share/` | 服务端注册表定义工具名、参数、读写属性与权限；调度服务受理定时运行并按账本确认记录继承状态；统一分发外部 Agent Skill。 |
-| `ops/` | 客户端配置打包（`ops/clients/`）与 Hermes 定时脚本及安装（`ops/hermes/`）；业务脚本通过 `ashare` 调 `schedule_run` / `schedule_ack`，记分脚本仍在慢槽容器内执行。见[宿主与 Hermes 手册](ops/README.md)。 |
+| `ops/` | 客户端配置打包（`ops/clients/`）与 Hermes 定时脚本及安装（`ops/hermes/`）；全部脚本只通过 `ashare` 调 `schedule_run` / `schedule_ack`。见[宿主与 Hermes 手册](ops/README.md)。 |
 
 ## 进程、双入口与调度边界
 
@@ -42,7 +42,7 @@ Web 承载网页和 MCP 双入口，与两个 worker 共用一个 SQLite 账本�
 
 1. **单镜像三进程与单一 `.env`**
    - **合一 `web`** 同一镜像在 8620 提供 HTML 页面、OAuth 2.1 授权与 Streamable HTTP `/mcp`，宿主 8620 与兼容端口 8621（供本机 cron）均映射到此，共用一份私有 `.env`（端口、部署与回退见[部署手册](README.md#部署)）。账户表单校验同源与 CSRF，检查账本绑定，Multipart 流式读取凭证、限长核对哈希落盘，入账与净值调用进程内函数；`/mcp` 通过 `PUBLIC_BASE_URL` 校验 Host 与可选 Origin，拒绝 `owner` 角色凭据，每次调用按读写属性开独立 `ro`/`rw` SQLite 连接，账户表单与 MCP 的写入和采集经 `Gate` 共用 2 个并发名额，公网 502 或超时按原 `request_id` 幂等重试，重启 `web` 时 worker 在途任务继续运行。
-   - **快慢双 worker** 共用同一镜像与 `.env` 并挂载宿主 `~/.pi`，各自拥有独立 `SIGALRM`/`ITIMER_REAL` 定时器：慢槽 `worker`（`--lane slow`）依次处理深研、披露扫描和批次，空闲时补取 `report_rc`，在披露扫描优先窗口之外从最新冻结年度池运行[盈利拐点发现](a_share_research/event_discovery.py)，收盘后有剩余名额时为接近门槛的可交易候选补做盲研，将披露扫描的 PDF 下载解析与收盘决定隔离；快槽 `worker-fast`（`--lane fast`）推进资金决定、资金模拟记分与价格参考。每个研究或资金决定任务启动时读取生效配置，runner 无法解析角色模型时该任务失败。
+   - **快慢双 worker** 共用同一镜像与 `.env` 并挂载宿主 `~/.pi`，各自拥有独立 `SIGALRM`/`ITIMER_REAL` 定时器：慢槽 `worker`（`--lane slow`）依次处理深研、披露扫描、每周[判断记分](a_share_research/judgment_scoring.py)和批次，空闲时补取 `report_rc`，在披露扫描优先窗口之外从最新冻结年度池运行[盈利拐点发现](a_share_research/event_discovery.py)，收盘后有剩余名额时为接近门槛的可交易候选补做盲研，将披露扫描的 PDF 下载解析与收盘决定隔离；快槽 `worker-fast`（`--lane fast`）推进资金决定、资金模拟记分与价格参考。每个研究或资金决定任务启动时读取生效配置，runner 无法解析角色模型时该任务失败。
    - **任务与并发**：普通后台任务仅从 `queued` 状态原子领取，worker 只恢复本槽任务，CLI 自管任务留给原进程处理。PDF 提取在缓存未命中时全机最多并发一个，持锁后二次检查缓存。队位按槽计算，计入同槽各任务表阻塞。
 2. **外部鉴权与本机权限**
    - GitHub 所有者会话 8 小时到期，可在 `/connections` 启用“记住此设备 30 天”固定截止日恢复登录；过期表单须刷新重提，退出撤销当前设备及派生会话。

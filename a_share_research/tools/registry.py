@@ -128,7 +128,7 @@ class SubscriptionCodes(Arguments):
 
 class ScheduleRun(Arguments):
     job: Literal['stop_alert', 'daily_brief', 'benchmark', 'advisor_scan', 'advisor_weekly', 'capital_decide',
-                 'annual_submit', 'annual_status']
+                 'annual_submit', 'annual_status', 'judgment_scoring']
     slot: str = Field(min_length=1, max_length=16)
 
 
