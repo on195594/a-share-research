@@ -410,8 +410,12 @@ def capital_return_rows(statements: dict[str, pd.DataFrame], periods: list[str],
 
 # fina_mainbz type D item names vary by company (国内销售/国外销售, 中国大陆/其他地区, 华东/境外…).
 REGION_TOTAL = re.compile(r"^(地区|合计|总计|小计)$")
+# TuShare's own plug: always the region total minus the listed items, so the total check already measures it.
+REGION_PLUG = "合计特别调整"
+# Revenue outside the main business, listed beside regions: neither side, but part of the region total.
+NON_MAIN_BUSINESS = re.compile(r"^其他业务(收入)?$")
 REGION_ADJUSTMENT = re.compile(r"抵消|抵销|调整")
-DOMESTIC_NATIONAL = re.compile(r"^(国内|境内|中国境内|中国大陆|中国内地|大陆|内销)")
+DOMESTIC_NATIONAL = re.compile(r"^(国内|境内|中国境内|中国大陆|中国内地|大陆|内销)|^中国$")
 DOMESTIC_REGIONAL = re.compile(r"华东|华南|华北|华中|西南|西北|东北|省|自治区|^(北京|上海|天津|重庆)")
 OVERSEAS = re.compile(r"国外|境外|海外|外销|出口|国际|港澳台|香港|澳门|台湾|其他国家|美洲|欧洲|亚洲|非洲|大洋洲|北美|南美|拉美"
                       r"|亚太|东亚|东北亚|南亚|西亚|中亚|日本|韩国|美国|东南亚|中东|印度|俄罗斯")
@@ -425,12 +429,13 @@ REGION_TOTAL_MATCH = Decimal("0.01")
 def region_split(items: pd.DataFrame) -> tuple[dict | None, str | None]:
     """Domestic and overseas main-business sales and gross profit of one period, or why they stay blank.
 
-    A residual 其他/其他地区 counts as overseas only beside a nationwide domestic line; any other name,
-    an allocated elimination, a currency other than CNY, two versions of one item or a disagreeing total
-    leaves the period blank rather than guessing its side; an identical repeated row counts once.
+    A residual 其他/其他地区 counts as overseas only beside a nationwide domestic line; 其他业务 is on
+    neither side but counts toward the region total. Any other name, an allocated elimination, a currency
+    other than CNY, two versions of one item or a disagreeing total leaves the period blank rather than
+    guessing its side; an identical repeated row counts once.
     """
     sides = {"domestic": [], "overseas": []}
-    residual, total, seen = [], None, {}
+    residual, total, seen, other, plug = [], None, {}, Decimal(0), Decimal(0)
     for row in items.itertuples():
         name, sales = str(row.bz_item).strip(), row.bz_sales
         if pd.isna(sales):
@@ -446,6 +451,10 @@ def region_split(items: pd.DataFrame) -> tuple[dict | None, str | None]:
         seen[name] = (sales, profit)
         if REGION_TOTAL.match(name):
             total = sales
+        elif name == REGION_PLUG:
+            plug = sales
+        elif NON_MAIN_BUSINESS.match(name):
+            other += sales
         elif REGION_ADJUSTMENT.search(name):
             if sales:
                 return None, f"{name} 有金额，无法分摊到境内或境外"
@@ -475,8 +484,10 @@ def region_split(items: pd.DataFrame) -> tuple[dict | None, str | None]:
     combined = split["domestic"]["sales"] + split["overseas"]["sales"]
     if combined <= 0:
         return None, "地区收入合计不为正"
-    if total is not None and abs(combined - total) > abs(total) * REGION_TOTAL_MATCH:
-        return None, f"境内外合计 {combined} 元与地区合计 {total} 元不符，可能存在重分类"
+    if total is None and plug:
+        return None, f"{REGION_PLUG} {plug} 元而无地区合计，无法核对"
+    if total is not None and abs(combined + other - total) > abs(total) * REGION_TOTAL_MATCH:
+        return None, f"境内外与其他业务合计 {combined + other} 元与地区合计 {total} 元不符，可能存在重分类"
     split["combined"] = combined
     return split, None
 

@@ -343,6 +343,22 @@ def test_region_rows_count_an_identical_repeated_row_once_and_keep_overseas_conn
     assert rows['T.overseas_share']['values']['2025-12-31'] == '30.90'
 
 
+def test_region_rows_set_aside_other_business_and_tushare_plug():
+    # 格力 lists 内销/外销-主营业务, 其他业务 and TuShare's 合计特别调整 (= 地区 − items) beside 地区.
+    fin, regions = exposure('000651')
+    latest = regions['end_date'] == '2025-12-31'
+
+    def share(frame):
+        rows, gaps = material.region_rows(frame, fin['income'], '2026-12-05', '000651')
+        return next((r['values'] for r in rows if r['id'] == 'T.overseas_share'), {}).get('2025-12-31'), ' '.join(gaps)
+
+    assert share(regions) == ('17.80', '')
+    # 其他业务 counts toward the total: dropping it leaves a 9.7% hole that blanks the period.
+    assert share(regions[~(latest & (regions['bz_item'] == '其他业务'))])[0] is None
+    # The plug cannot be checked without the total it balances.
+    assert '无法核对' in share(regions[~(latest & (regions['bz_item'] == '地区'))])[1]
+
+
 def test_region_rows_are_not_forecast_or_trigger_metrics():
     fin, regions = exposure('002050')
     table = financial_table(fin, {}) + material.region_rows(regions, fin['income'], '2026-12-05', '002050')[0]
