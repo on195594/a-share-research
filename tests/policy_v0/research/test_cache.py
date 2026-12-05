@@ -110,3 +110,12 @@ def test_get_stop_loss_pct_all_six_frameworks(framework, expected):
     """穷举全部6个框架（4个有专属止损系数+2个走默认值），逐一核对
     get_stop_loss_pct()改读显式routing catalog前后输出完全一致。"""
     assert domain.get_stop_loss_pct(framework) == expected
+
+
+@pytest.mark.parametrize("framework,industry,expected", [
+    ("C资源", "化工原料", "A通用"), ("C", "水泥", "A通用"), ("F科技", "电气设备", "A通用"),
+    ("C资源", "铜", "C资源"), ("F科技", "软件服务", "F科技"), ("E消费", "乳制品", "E消费"),
+    ("D公用", "路桥", "D公用"), ("F科技", None, "F科技"), (None, "化工原料", None),
+])
+def test_valuation_framework_keeps_stop_only_industries_on_a(framework, industry, expected):
+    assert domain.valuation_framework(framework, industry) == expected

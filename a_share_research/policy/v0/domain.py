@@ -58,9 +58,20 @@ def infer_framework(industry: str | None) -> tuple[str, bool]:
     ):
         return "A通用", False
     for routing in framework_catalog.FRAMEWORK_ROUTING.values():
-        if any(keyword in industry for keyword in routing.industry_keywords):
+        if any(keyword in industry for keyword in routing.industry_keywords + routing.stop_only_keywords):
             return routing.portfolio_label, True
     return "A通用", True
+
+
+def valuation_framework(framework: str | None, industry: str | None) -> str | None:
+    """The framework whose valuation exits, Tier steps and C/D accumulation apply to a holding."""
+    label = FRAMEWORK_ALIASES.get(framework or "")
+    for routing in framework_catalog.FRAMEWORK_ROUTING.values():
+        if routing.portfolio_label == label and industry and any(
+            keyword in industry for keyword in routing.stop_only_keywords
+        ):
+            return "A通用"
+    return label
 
 
 def get_stop_loss_pct(framework: str) -> tuple[float, float]:

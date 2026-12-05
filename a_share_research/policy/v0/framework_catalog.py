@@ -11,6 +11,9 @@ class FrameworkRouting:
     portfolio_label: str
     industry_keywords: tuple[str, ...]
     stop_loss_pct: tuple[float, float] | None
+    # Industries that take this framework's stop width only; valuation exits, Tier steps and C/D
+    # accumulation stay on A通用 (owner decision 2026-12-05).
+    stop_only_keywords: tuple[str, ...] = ()
 
 
 FRAMEWORK_ROUTING = {
@@ -20,13 +23,13 @@ FRAMEWORK_ROUTING = {
         "C",
         "C资源",
         # Tushare stock_basic files metals and steel by product (铝, 黄金, 特种钢); SW level 1 says 有色金属/钢铁.
+        ("煤炭", "石油", "天然气", "有色金属", "铜", "铝", "铅锌", "黄金", "小金属", "钢铁", "普钢", "特种钢", "采矿"),
+        (0.82, 0.75),
         # Chemicals, building materials, paper and livestock feed are full Tushare labels: a bare 化工 would
         # also catch 化工机械 and 日用化工. 2022-2026 weekly drawdowns put these closer to C than to A
         # (evidence: industry-stop-hits-20261205).
-        ("煤炭", "石油", "天然气", "有色金属", "铜", "铝", "铅锌", "黄金", "小金属", "钢铁", "普钢", "特种钢", "采矿",
-         "焦炭加工", "钢加工", "矿物制品", "化工原料", "农药化肥", "化纤", "染料涂料", "塑料", "橡胶",
+        ("焦炭加工", "钢加工", "矿物制品", "化工原料", "农药化肥", "化纤", "染料涂料", "塑料", "橡胶",
          "水泥", "玻璃", "陶瓷", "其他建材", "造纸", "农业综合", "饲料", "渔业"),
-        (0.82, 0.75),
     ),
     "D": FrameworkRouting(
         "D",
@@ -39,12 +42,12 @@ FRAMEWORK_ROUTING = {
     "F": FrameworkRouting(
         "F",
         "F科技",
+        ("互联网", "软件", "科技", "半导体", "游戏", "通信"),
+        (0.80, 0.72),
         # Electronics, power equipment, innovative pharma and devices, aerospace/defense (Tushare 航空) and
         # equipment makers swing like the original tech labels; 化学制药 and 中成药 do not. Every caller passes
         # the stock_basic label, so no bare 电子: it would also catch any future label merely containing it.
-        ("互联网", "软件", "科技", "半导体", "游戏", "通信", "元器件", "IT设备", "电器仪表",
-         "电气设备", "航空", "生物制药", "医疗保健", "专用机械", "机械基件", "机床制造",
-         "汽车配件"),
-        (0.80, 0.72),
+        ("元器件", "IT设备", "电器仪表", "电气设备", "航空", "生物制药", "医疗保健", "专用机械", "机械基件",
+         "机床制造", "汽车配件"),
     ),
 }

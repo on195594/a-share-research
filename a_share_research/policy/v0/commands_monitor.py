@@ -356,6 +356,7 @@ def _check_monitor_holding(
     current: datetime,
     gaps: list[dict[str, Any]],
     escalations: list[dict[str, Any]],
+    industry: str | None = None,
 ) -> tuple[dict[str, Any], bool, bool, bool, bool, bool]:
     today = current.date()
     today_text = today.isoformat()
@@ -520,7 +521,7 @@ def _check_monitor_holding(
     # Route existing Step 4 entrances only; valuation/report evidence is
     # not in this snapshot and must be reviewed before advancing a tier.
     tier = holding["tier"]
-    framework = domain.FRAMEWORK_ALIASES.get(holding["framework"])
+    framework = domain.valuation_framework(holding["framework"], industry)
     exit_path = tier["exit_path"]
     tier_gap = None
     target_pct = None
@@ -648,6 +649,7 @@ def _check_monitor_holding(
         "reference_cost": holding["reference_cost"],
         "framework": holding["framework"],
         "framework_confident": holding["framework_confident"],
+        "valuation_framework": framework,
         "stop_loss_15": _number(holding["stop_loss_15"]),
         "stop_loss_20": _number(holding["stop_loss_20"]),
         "quote": quote_output,
@@ -687,6 +689,7 @@ def build_monitor_snapshot(
     conflicted = False
     trade_requested = False
     industry_context = _industry_context(industry_result)
+    industries = industry_result.value or {} if industry_result is not None else {}
 
     if holdings and industry_context["status"] in {"unavailable", "stale", "invalid"}:
         stale = stale or industry_context["status"] == "stale"
@@ -738,6 +741,7 @@ def build_monitor_snapshot(
             _check_monitor_holding(
                 holding, quotes.get(holding["code"]), duplicate_codes=duplicate_codes,
                 risk_value=risk_value, current=current, gaps=gaps, escalations=escalations,
+                industry=industries.get(holding["code"]),
             )
         )
         partial = partial or holding_partial
@@ -792,7 +796,7 @@ def build_monitor_snapshot(
         )
     concentration = _concentration(
         output_holdings,
-        industry_result.value or {} if industry_result is not None else {},
+        industries,
         (research_result or {}).get("exposures") or {},
         risk_value,
         limits,

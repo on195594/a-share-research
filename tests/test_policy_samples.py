@@ -33,8 +33,12 @@ def test_policy_sample(sample):
     if sample['action'] == 'policy.daily_brief':
         # The brief text is presentation (pinned in test_daily_brief); decisions and evidence stay exact.
         assert bool(result.pop('stdout')) == bool(expected.pop('stdout'))
-    # Samples predate the concentration check (pinned in test_concentration); the rest stays exact.
+    # Samples predate the concentration check (pinned in test_concentration) and valuation_framework
+    # (test_monitor_snapshot); the rest stays exact.
     for snapshot, recorded in ((result, expected), (result.get('snapshot') or {}, expected.get('snapshot') or {})):
         if 'concentration' not in recorded.get('account', {}):
             snapshot.get('account', {}).pop('concentration', None)
+        for holding, old in zip(snapshot.get('holdings', []), recorded.get('holdings', [])):
+            if 'valuation_framework' not in old:
+                assert holding.pop('valuation_framework') == holding['framework']
     assert result == expected

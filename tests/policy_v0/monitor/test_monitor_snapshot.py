@@ -898,3 +898,28 @@ def test_snapshot_l3_due_includes_evidence_cadence(
     ]
     assert len(due) == 1
     assert due[0]["evidence_cadence"] == cadence
+
+
+@pytest.mark.parametrize(
+    "framework,industry,valuation,reached",
+    [
+        # Real Tushare stock_basic labels: stop-only industries keep A通用 valuation and its Tier 1.
+        ("C资源", "化工原料", "A通用", True),
+        ("F科技", "电气设备", "A通用", True),
+        ("C资源", "铜", "C资源", False),
+        ("F科技", "软件服务", "F科技", True),
+    ],
+)
+def test_stop_only_industries_value_and_tier_as_a(framework, industry, valuation, reached,
+                                                   isolated_cache_database) -> None:
+    _seed_holding(isolated_cache_database, "600309")
+    with sqlite3.connect(isolated_cache_database) as conn:
+        conn.execute("UPDATE holdings SET framework=?", (framework,))
+    industry_result = SimpleNamespace(status="ok", value={"600309": industry}, error_code=None, freshness_days=1,
+                                      source="tushare.stock_basic", fetched_at="2026-10-23T12:09:36+08:00")
+    payload = commands_monitor.build_monitor_snapshot(
+        local_snapshot(isolated_cache_database), _quotes(["600309"], price=125), 300000,
+        industry_result=industry_result)
+    [holding] = payload["holdings"]
+    assert holding["framework"] == framework and holding["valuation_framework"] == valuation
+    assert any(e["reason_code"] == "tier_review_due" for e in payload["escalations"]) is reached

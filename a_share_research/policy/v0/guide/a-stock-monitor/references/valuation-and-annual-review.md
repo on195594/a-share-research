@@ -17,7 +17,7 @@
 
 ### 数据口径核对
 
-估值信号以当次最新研究取证与财务/行情表数据为准：
+估值信号以当次最新研究取证与财务/行情表数据为准。本步骤、[步骤 4](step4-tier-system.md) 与[步骤 3.5](step3.5-cd-accumulation.md) 的“框架”一律取快照 `valuation_framework`，`framework` 只决定止损宽度：按回撤深度借用 C/F 止损宽度的行业（化工、建材、电子、设备等，见 [framework_catalog.py](../../../framework_catalog.py) 的 `stop_only_keywords`）估值仍按 A 框架。
 - **A 框架**：仅使用有效 5 年窗口 `pe_percentile_5y`，不用 `pe_percentile_10y` 替代；
 - **C 框架**：结合最新分红预案/派息政策计算前瞻股息率，不用历史/trailing 股息率替代；
 - **E 框架**：按步骤 4 统一口径计算 PEG；
