@@ -182,6 +182,8 @@ def _l3_view(holding: dict[str, Any], today: date) -> tuple[dict, list[str], boo
     conditions = holding["l3_conditions"]
     gaps: list[str] = []
     unresolved = False
+    if holding["code"] == domain.BENCHMARK and not theses and not conditions:
+        return {"contract": "none", "thesis": None, "conditions": []}, gaps, unresolved
     if not theses:
         contract = "legacy"
         gaps.append("active thesis version missing")

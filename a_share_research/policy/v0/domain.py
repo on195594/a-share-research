@@ -14,6 +14,7 @@ DEFAULT_STOP_LOSS_PCT = (0.85, 0.80)
 # Idle-cash benchmark sleeve (CSI 800 ETF, portfolio-risk guide section 5): quasi-cash with no
 # single-stock framework, stop lines, stop-risk budget, L3 or concentration statistics.
 BENCHMARK = "515800"
+BENCHMARK_NAME = "中证800ETF"
 FRAMEWORK_ALIASES = {
     "A": "A通用",
     "A通用": "A通用",
@@ -134,6 +135,8 @@ def evaluate_holding_status(
     current = quote.price if quote else None
     if current is None:
         status, alert = "─ 无实时价格", False
+    elif code == BENCHMARK:
+        status, alert = f"基准仓，不设止损线，现价{current:.3f}", False
     elif quote.quote_date is not None and quote.quote_date != today:
         status = f"📋 上一交易日收盘价观察提醒（{quote.quote_date}收盘{current:.2f}，非当前价，请开盘后复核）"
         alert = False

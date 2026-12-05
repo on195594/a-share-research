@@ -219,7 +219,9 @@ def compare_plan(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scen
     sell_to_cash = None
     buy_vs_sell_to_cash_yuan = None
     if kind == 'sell_then_buy':
-        sell_legs = [portfolio_scenario.Leg('sell', leg['code'], leg['executed_shares']) for leg in executed_sells]
+        # Selling the sleeve only funds the buy, so the sell-to-cash counterfactual keeps it.
+        sell_legs = [portfolio_scenario.Leg('sell', leg['code'], leg['executed_shares'])
+                     for leg in executed_sells if leg['code'] != BENCHMARK]
         sell_ruling = rule(snapshot, parameters, sell_legs)
         horizon_override = Decimal(str(proposed['horizon_years'])) if proposed['horizon_years'] is not None else None
         sell_to_cash = _evaluate_ruling(snapshot, parameters, sell_ruling, cards,

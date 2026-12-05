@@ -6,7 +6,7 @@ import math
 from a_share_research.account.mirror import MANIFEST
 from a_share_research.account.positions import PositionEntry
 from a_share_research.account.reconciliation import Event, money
-from a_share_research.policy.v0.domain import BENCHMARK
+from a_share_research.policy.v0.domain import BENCHMARK, BENCHMARK_NAME
 
 
 def _amount(value):
@@ -109,11 +109,12 @@ def _project(openings, economic, records, entries, profiles, default_profile, cy
                     raise OpeningFrameworkError(key, entry.policy_identity, profile.get('stops', {}), cycle_id=cycle, code=event.code)
                 selected[cycle] = entry.policy_identity
             states[cycle] = dict.fromkeys(MANIFEST['holdings'])
-            states[cycle].update(id=_mapped(cycle_ids,cycle,'周期'),code=event.code,name=entry.name,
+            states[cycle].update(id=_mapped(cycle_ids,cycle,'周期'),code=event.code,
+                name=entry.name or (BENCHMARK_NAME if benchmark else None),
                 framework=None if benchmark else entry.framework,
                 framework_confident=0 if benchmark else int(entry.framework_confident),
                 initial_shares=event.shares,buy_date=event.occurred_at.date().isoformat(),
-                additions_since_main=None if benchmark else 0,shares=0)
+                additions_since_main=0,shares=0)
         row = states[cycle]
         if row['code'] != event.code or row['shares'] != before:
             raise ValueError('周期公司或步骤前股数不一致')

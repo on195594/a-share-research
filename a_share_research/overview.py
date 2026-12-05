@@ -582,6 +582,8 @@ def _announcements(events, reviews, path):
 
 
 def _company(conn, code, held, position, saved, history):
+    from a_share_research.policy.v0.domain import BENCHMARK
+    benchmark = code == BENCHMARK  # quasi-cash fund: no research report or position thesis to expect
     events = scans.events(conn, code=code)
     reviews = scans.event_reviews(conn, code, company_events=events, include_no_card=True)
     card = scans.card_or_none(conn, code, history=history, reviews=reviews)
@@ -596,7 +598,7 @@ def _company(conn, code, held, position, saved, history):
                         zone_note=card['current'].get('note'), path=f"/reports/{card['report_id']}")
         if card['check_failure']:
             gaps.append(card['check_failure']['reason'])
-    elif held:
+    elif held and not benchmark:
         gaps.append('暂无通过复核的研究报告')
     # Holdings-aware research sits beside the blind card; it never replaces it.
     aware = conn.execute(
@@ -611,7 +613,7 @@ def _company(conn, code, held, position, saved, history):
         gaps.append(failure['reason'])
 
     policy = _policy(saved, position) if position else None
-    if position and not position['theses']:
+    if position and not position['theses'] and not benchmark:
         gaps.append('本次持仓周期缺少在仓论点')
     if held and policy is None:
         gaps.append('本次持仓周期暂无可引用的监控评估')

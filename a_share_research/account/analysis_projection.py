@@ -10,6 +10,7 @@ import re
 import sqlite3
 
 from a_share_research import gate
+from a_share_research.core import boards
 from a_share_research.account.analysis import TABLES
 from a_share_research.account.analysis import baseline
 from a_share_research.account.mirror import MANIFEST
@@ -55,7 +56,8 @@ def install(conn: sqlite3.Connection, *, seal: bool = True, account_id: str | No
                     raise sqlite3.OperationalError(f'账户周期分析无法读取：{exc}') from None
                 continue
             if cycle['legacy_holding_id'] is None:
-                if exit_date is None:
+                # An exchange fund (the 515800 benchmark sleeve) has no company thesis to analyse.
+                if exit_date is None and not boards.exchange_fund(cycle['code']):
                     raise sqlite3.OperationalError(f'影子分析缺少账户周期 {cycle["cycle_id"]} 的基线')
                 snapshots[holding_id] = {table:[] for table in TABLES}
                 continue

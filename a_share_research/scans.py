@@ -304,8 +304,10 @@ def _holding_codes(conn, account_sources):
     if not account_sources:
         return ()
     from a_share_research.policy import account_view
+    from a_share_research.policy.v0.domain import BENCHMARK
 
-    return account_view.current_holding_codes(conn, allow_unconfigured=True)
+    # The benchmark sleeve is a fund: no company announcements or stock valuation to scan.
+    return [code for code in account_view.current_holding_codes(conn, allow_unconfigured=True) if code != BENCHMARK]
 
 
 def blind_card_codes(conn):

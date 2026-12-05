@@ -15,6 +15,8 @@ from a_share_research.core.market_data import MarketDataResult
 from a_share_research.core.providers import TushareFundamentalsProvider
 from a_share_research.policy import capture, registry
 from a_share_research.policy.v0 import account_store, commands_holdings, paths
+from a_share_research.policy.v0 import db as policy_db
+from a_share_research.policy.v0.domain import BENCHMARK_NAME
 from a_share_research.policy.v0.market_quotes import PriceQuote
 from a_share_research.policy.v0.portfolio_scenario import Leg, adjudicate
 from support.policy import scoped_parameters
@@ -691,6 +693,11 @@ def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
         ('executable', None), ('rejected', 'position_risk_limit'), ('executable', None)]
     assert '600991' in ruling['legs'][1]['detail'] and '515800' not in ruling['reductions']
 
+    # Every policy read (monitor, holdings check, daily brief) projects the ledger through this session.
+    with policy_db.read_only_db_session(tmp_path / 'app.db', account_id='fixture') as ro:
+        row = ro.execute("SELECT name, additions_since_main, stop_loss_20 FROM holdings WHERE code='515800'").fetchone()
+    assert row == (BENCHMARK_NAME, 0, None)
+
 
 def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
     parameters = scoped_parameters(max_position_risk_pct=6.0, max_portfolio_risk_pct=18.0,
@@ -728,6 +735,12 @@ def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
     # Selling the sleeve alone costs only its minimum commission and 10 bp slippage, with no stamp duty.
     alone = capital_material.rule(snapshot, parameters, [Leg('sell', '515800', 1000)], cards=cards)['comparison']['proposed']
     assert alone['comparable'] and alone['expected_net_diff_yuan'] == -6.11
+    # A switch that also releases sleeve lots is judged against selling only the stock to cash.
+    switch = [Leg('sell', '600981', 100), Leg('buy', '000982', 200, 'A通用')]
+    plain = capital_material.rule(snapshot, parameters, switch, cards=cards)['comparison']
+    mixed = capital_material.rule(snapshot, parameters, [Leg('sell', '515800', 3100), *switch], cards=cards)['comparison']
+    assert mixed['proposed']['kind'] == plain['proposed']['kind'] == 'sell_then_buy'
+    assert mixed['sell_to_cash'] == plain['sell_to_cash'] is not None
 
     # A minimal lot paid in cash must not be tested against needless sale costs at a budget edge.
     cash_only = replace(snapshot, cash=Decimal('1500'), total_assets=Decimal('15360'))

@@ -125,8 +125,8 @@ def evaluate(bundle: dict, parameters: dict) -> dict:
     monitor_input = parsed.model_dump(mode='json', exclude={'dividend_today', 'brief_today', 'dividends'})
     snapshot = evaluation.evaluate(monitor_input, parameters)
     try:
-        expected = sorted([(row['id'], row['code'], row['name'], row['shares']) for row in parsed.local['holdings']],
-                          key=lambda row: (row[1], row[0]))
+        expected = sorted([(row['id'], row['code'], row['name'], row['shares']) for row in parsed.local['holdings']
+                           if row['code'] != domain.BENCHMARK], key=lambda row: (row[1], row[0]))
     except (TypeError, KeyError):
         raise evaluation.EvaluationError('local holdings need identity, code, name and shares') from None
     if any(type(hid) is not int or hid < 1 or not isinstance(code, str) or not code
@@ -136,7 +136,7 @@ def evaluate(bundle: dict, parameters: dict) -> dict:
     actual = [(row.holding_id, row.code, row.name, row.current_shares) for row in parsed.dividends]
     if (len({row[0] for row in expected}) != len(expected)
             or actual != expected):
-        raise evaluation.EvaluationError('dividend checks must match every monitor holding in code/id order')
+        raise evaluation.EvaluationError('dividend checks must match every monitor stock holding in code/id order')
     findings, failures = [], []
     for holding in parsed.dividends:
         provider = holding.provider
@@ -176,7 +176,10 @@ def _dividend_response(code: str) -> dict:
 
 
 def _lifecycles(conn) -> tuple[list, dict]:
-    holdings = conn.execute('SELECT id,code,name,shares FROM holdings WHERE exit_date IS NULL ORDER BY code').fetchall()
+    # TuShare `dividend` covers stocks only; a distribution on the benchmark fund surfaces as a cash
+    # difference at the next broker reconciliation.
+    holdings = conn.execute('SELECT id,code,name,shares FROM holdings WHERE exit_date IS NULL AND code != ? ORDER BY code',
+                            (domain.BENCHMARK,)).fetchall()
     return holdings, {row[0]: commands_holdings._load_lifecycle_events(conn, row[0]) for row in holdings}
 
 

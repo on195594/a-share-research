@@ -911,6 +911,10 @@ def test_benchmark_sleeve_counts_as_quasi_cash_in_clean_fast_gate(
                WHERE code=?""",
             (domain.BENCHMARK,),
         )
+        # The sleeve has no thesis or L3 conditions, as the ledger projection opens it.
+        for table in ("holding_l3_conditions", "holding_thesis_versions"):
+            conn.execute(f"DELETE FROM {table} WHERE holding_id=(SELECT id FROM holdings WHERE code=?)",
+                         (domain.BENCHMARK,))
     mock_price_quotes(monkeypatch, _quotes)
 
     result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "3000000"])
