@@ -281,6 +281,28 @@ def financials(code: str, years: int = 7) -> dict[str, pd.DataFrame]:
     }
 
 
+def region_mix(code: str, years: int = 4) -> pd.DataFrame:
+    """Main-business revenue by region (TuShare fina_mainbz type D); an empty frame means none recorded."""
+    start = date(datetime.now(SHANGHAI).year - years, 1, 1).isoformat()
+    provider = TushareFinancialProvider()
+    return _frame(provider, provider.fetch_region_mix_history, code, start_date=start)
+
+
+def ownership(code: str) -> dict | None:
+    """Actual controller and its enterprise type as TuShare stock_basic registers them today."""
+    frame = market.query(market.client(), "stock_basic", ts_code=stock_codes.to_tushare_stock_code(code),
+                         fields="ts_code,act_name,act_ent_type")
+    if not {"act_name", "act_ent_type"} <= set(frame.columns) or len(frame) != 1:
+        raise SourceError("TuShare stock_basic 未返回唯一的实控人记录")
+    row = frame.iloc[0]
+    kind = row["act_ent_type"] if pd.notna(row["act_ent_type"]) and str(row["act_ent_type"]).strip() else None
+    if kind is None:
+        return None
+    name = row["act_name"] if pd.notna(row["act_name"]) and str(row["act_name"]).strip() else None
+    return {"controller": name, "type": str(kind).strip(), "source": {"provider": "TuShare", "api": "stock_basic",
+                                                                     "fields": ["act_name", "act_ent_type"]}}
+
+
 DIVIDEND_COLUMNS = {"div_proc", "end_date", "ex_date", "cash_div_tax", "stk_div"}
 
 

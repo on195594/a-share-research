@@ -24,8 +24,8 @@ log = logging.getLogger(__name__)
 TOOLS = [
     {"name": "industry_trend", "description": "按公司当前申万成分合成行业趋势与估值。code 为六位公司代码，level 默认 l2，可用 l1/l2/l3。返回近20/60/120交易日复权收益中位数、起点流通市值加权收益及剔除本公司后的加权收益、上涨家数占比、中证800价格指数同期收益、本公司收益；C.* 给出加权口径相对中证800的差及本公司相对行业中位数、相对同业加权的差。收益中位数与市值加权的中证800风格不同，二者之差不是超额。正PE_TTM中位数及近五年60个月末分位走缓存。X.* 保存成分、交易日、API参数及可复算输入；当前成分回看有幸存者偏差，缺失不填零，指数不含分红再投资。冷缓存约76次查询，可能超过一分钟；同日复用缓存。",
      "parameters": {"type": "object", "properties": {"code": {"type": "string"}, "level": {"type": "string", "enum": ["l1", "l2", "l3"]}}, "required": ["code"], "additionalProperties": False}},
-    {"name": "macro", "description": "查询最近已公布的宏观序列（缺失不填零）：pmi 制造业PMI，money M1/M2，financing 社融增量，lpr 贷款利率，shibor 拆借利率，cpi/ppi 价格同比环比。count 默认12，最多24期；月度键为YYYY-MM，日度键为YYYY-MM-DD；值与来源注册为可引用 X.* 行，也可交给 calculate。月度数据是当前可得版本，不代表当月已知。",
-     "parameters": {"type": "object", "properties": {"series": {"type": "string", "enum": ["pmi", "money", "financing", "lpr", "shibor", "cpi", "ppi"]},
+    {"name": "macro", "description": "查询最近已公布的宏观序列（缺失不填零）：pmi 制造业PMI，money M1/M2，financing 社融增量，lpr 贷款利率，shibor 拆借利率，cpi/ppi 价格同比环比，us_treasury 美国两年期与十年期国债收益率，usdcnh 美元兑离岸人民币（FXCM，无在岸中间价）。count 默认12，最多24期；月度键为YYYY-MM，日度键为YYYY-MM-DD；us_treasury 与 usdcnh 取每月最后一个观测日，count 按月计；值与来源注册为可引用 X.* 行，也可交给 calculate。月度数据是当前可得版本，不代表当月已知。",
+     "parameters": {"type": "object", "properties": {"series": {"type": "string", "enum": ["pmi", "money", "financing", "lpr", "shibor", "cpi", "ppi", "us_treasury", "usdcnh"]},
                     "count": {"type": "integer", "minimum": 1, "maximum": 24}}, "required": ["series"], "additionalProperties": False}},
     {"name": "commodities", "description": "查期货可用品种主力连续代码、名称及报价单位；exchange 可用 SHFE（如铝）、DCE（如LPG）、CZCE、INE（如原油）、GFEX（如碳酸锂）。按目录代码调用 commodity，不凭记忆猜代码。",
      "parameters": {"type": "object", "properties": {"exchange": {"type": "string", "enum": ["SHFE", "DCE", "CZCE", "INE", "GFEX"]}}, "required": [], "additionalProperties": False}},

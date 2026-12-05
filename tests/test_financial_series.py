@@ -7,7 +7,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from a_share_research import sources
+from a_share_research import material, sources
 from a_share_research.material import Material, financial_series, financial_table
 from a_share_research.reading import since_prior
 from a_share_research.research_tools import calculate
@@ -41,7 +41,8 @@ def test_q3_and_q4_match_real_single_quarter_statements_without_rounding_inputs(
                     else:
                         assert Decimal(value["value"]) == Decimal(str(row[field]))
         assert {r["id"] for r in series["balance"]["rows"]} == {
-            "cash", "interest_debt", "receivables", "inventory", "contract_liab", "goodwill", "equity_parent"}
+            "cash", "interest_debt", "receivables", "inventory", "contract_liab", "goodwill", "equity_parent",
+            "rd_capitalized"}
     assert cell(build(), "quarterly", "revenue", "2026-09-30")["display"] == "44.42"
     assert cell(build(), "quarterly", "net_profit", "2026-09-30")["display"] == "9.58"
 
@@ -230,3 +231,97 @@ def test_three_statement_rows_and_missing_components_from_real_disclosures():
             old = {k: v[v['end_date'] <= '2021-12-31'] for k, v in frames_dict.items()}
             total = next(r for r in financial_table(old, {}) if r['id'] == 'T.interest_debt')
             assert total['values'] == {'2021-12-31': '164.15'}
+
+
+EXPOSURE = json.loads((ROOT / 'tests/data/external-exposure-20261205.json').read_text())['companies']
+
+
+def exposure(code):
+    captured = EXPOSURE[code]
+    return {k: pd.DataFrame(captured[k]) for k in ('income', 'balance')}, pd.DataFrame(captured['fina_mainbz'])
+
+
+def test_research_input_rows_from_real_statements_and_blank_interest_stays_blank():
+    fin, _ = exposure('002050')
+    table = {r['id']: r for r in financial_table(fin, {})}
+    assert table['T.other_income']['values']['2025-12-31'] == '3.42'
+    assert table['T.credit_impairment']['values']['2025-12-31'] == '0.23'
+    assert table['T.asset_impairment']['values']['2025-12-31'] == '-1.23'
+    assert table['T.total_share']['values']['2025-03-31'] == '37.32' and table['T.total_share']['values']['2025-06-30'] == '41.47'
+    # 287,289,188.19 − 94,628,777.92 + 198,520,383.67 元 (三花 2026 Q3 cumulative)
+    assert table['T.fin_exp_other']['exact_values']['2026-09-30'] == '3.9118079394'
+    assert table['T.rd_capitalized']['values'] == {}
+    huadong, _ = exposure('000963')
+    rows = {r['id']: r for r in financial_table(huadong, {})}
+    assert rows['T.rd_capitalized']['values']['2026-09-30'] == '23.08' and rows['T.rd_exp']['values']['2025-12-31'] == '17.53'
+    assert '2026-03-31' not in rows['T.asset_impairment']['values']  # not disclosed that quarter, not zero
+    blank = fin['income'].copy()
+    blank.loc[blank['end_date'] == '2026-09-30', 'fin_exp_int_inc'] = None
+    mutated = {r['id']: r for r in financial_table({**fin, 'income': blank}, {})}
+    assert '2026-09-30' not in mutated['T.fin_exp_other']['values']
+
+
+def test_amount_series_leave_out_share_counts():
+    fin, _ = exposure('002050')
+    series = financial_series(fin, '002050', '2026-12-05')
+    ids = {row['id'] for row in series['balance']['rows']}
+    assert 'rd_capitalized' in ids and 'total_share' not in ids
+    assert 'fin_exp_other' in {row['id'] for row in series['annual']['rows']}
+
+
+def test_region_rows_normalize_real_name_variants():
+    expected = {'000963': ('2.58', '53.76', '31.79'), '002050': ('42.96', '31.19', '26.96'),
+                '601899': ('30.90', '45.28', '19.88')}  # 紫金: 中国大陆 + 其他地区
+    for code, (share, overseas, domestic) in expected.items():
+        fin, regions = exposure(code)
+        rows, gaps = material.region_rows(regions, fin['income'], '2026-12-05', code)
+        rows = {r['id']: r for r in rows}
+        assert not gaps
+        assert (rows['T.overseas_share']['values']['2025-12-31'], rows['T.overseas_margin']['values']['2025-12-31'],
+                rows['T.domestic_margin']['values']['2025-12-31']) == (share, overseas, domestic)
+        assert rows['T.overseas_share']['source']['api'] == 'fina_mainbz'
+    fin, regions = exposure('002050')
+    rows, _ = material.region_rows(regions, fin['income'], '2026-12-05', '002050')
+    assert list(rows[0]['values']) == ['2023-12-31', '2024-12-31', '2025-06-30', '2025-12-31', '2026-06-30']
+
+
+def test_region_rows_stay_blank_when_sides_are_ambiguous_or_unannounced():
+    fin, regions = exposure('601899')
+    latest = regions['end_date'] == '2025-12-31'
+
+    def gaps_for(frame, income=fin['income']):
+        rows, gaps = material.region_rows(frame, income, '2026-12-05', '601899')
+        values = next((r['values'] for r in rows if r['id'] == 'T.overseas_share'), {})
+        return '2025-12-31' in values, ' '.join(gaps)
+
+    renamed = regions.copy()
+    renamed.loc[latest & (renamed['bz_item'] == '中国大陆'), 'bz_item'] = '华东'
+    assert gaps_for(renamed) == (False, gaps_for(renamed)[1]) and '其他地区' in gaps_for(renamed)[1]
+    unknown = regions.copy()
+    unknown.loc[latest & (unknown['bz_item'] == '其他地区'), 'bz_item'] = '矿产业务'
+    assert gaps_for(unknown)[0] is False and '矿产业务' in gaps_for(unknown)[1]
+    total = regions.copy()
+    total.loc[latest & (total['bz_item'] == '地区'), 'bz_sales'] *= 1.05
+    assert gaps_for(total)[0] is False and '重分类' in gaps_for(total)[1]
+    twice = pd.concat([regions, regions[latest & (regions['bz_item'] == '其他地区')].assign(bz_sales=1.0)])
+    assert gaps_for(twice)[0] is False and '两个不同版本' in gaps_for(twice)[1]
+    adjusted = pd.concat([regions, regions[latest & (regions['bz_item'] == '地区')].assign(bz_item='分部间抵销', bz_sales=-1e9)])
+    assert gaps_for(adjusted)[0] is False
+    # The annual report is not yet in the income table: no region figure for that period.
+    assert gaps_for(regions, fin['income'][fin['income']['end_date'] != '2025-12-31']) == (False, '')
+    corrected = fin['income'].copy()
+    corrected.loc[corrected['end_date'] == '2025-06-30', 'f_ann_date'] = '2026-08-01'
+    assert gaps_for(regions, corrected)[0] is False
+
+
+def test_ownership_line_is_shown_only_when_recorded():
+    def material_with(**extra):
+        return Material(MATERIAL.code, MATERIAL.name, MATERIAL.doc, MATERIAL.pages, MATERIAL.raw_pages,
+                        MATERIAL.table, MATERIAL.market_date, {'gaps': [], **extra})
+
+    plain = material_with().prompt_block()
+    mat = material_with(ownership=EXPOSURE['601899']['ownership'])
+    block = mat.prompt_block()
+    assert '实际控制人：福建省上杭县财政局，企业性质：地方国企' in block and '实际控制人' not in plain
+    assert block.replace(block.splitlines()[1] + '\n', '', 1) == plain
+    assert Material.from_snapshot(mat.snapshot()).prompt_block() == block

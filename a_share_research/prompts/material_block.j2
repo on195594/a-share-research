@@ -1,5 +1,6 @@
 公司：{{ name }}（{{ code }}）
-
+{% if ownership %}实际控制人：{{ ownership.controller or "未登记名称" }}，企业性质：{{ ownership.type }}（TuShare stock_basic 取数日登记的当前属性，不代表历史各期，不可引证）
+{% endif %}
 ## 财务与行情表（程序从 TuShare 生成；行情为 {{ market_date }} 收盘）
 {% for row in table %}[{{ row.id }}] {{ row.label }}（{{ row.unit }}）：{{ row["values"].items() | map("join", " ") | join("；") or "缺失" }}{% if "note" in row %}（{{ row.note }}）{% endif %}{% if "basis_meta" in row %}{% include "market_basis.j2" %}{% endif %}{{ "\n" if not loop.last }}{% endfor %}
 

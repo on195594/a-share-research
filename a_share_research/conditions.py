@@ -18,7 +18,15 @@ MACRO = {
     "shibor": ("shibor", {"on": ("隔夜Shibor", "%"), "1w": ("一周Shibor", "%"), "3m": ("三个月Shibor", "%")}),
     "cpi": ("cn_cpi", {"nt_yoy": ("全国CPI同比", "%"), "nt_mom": ("全国CPI环比", "%")}),
     "ppi": ("cn_ppi", {"ppi_yoy": ("PPI同比", "%"), "ppi_mom": ("PPI环比", "%")}),
+    "us_treasury": ("us_tycr", {"y2": ("美国两年期国债收益率", "%"), "y10": ("美国十年期国债收益率", "%")}),
+    # Offshore CNH from FXCM: the only USD/RMB pair this account's fx_daily serves (no onshore or fixing rate).
+    "usdcnh": ("fx_daily", {"bid_close": ("美元兑离岸人民币USDCNH（FXCM买价收盘）", "人民币元/美元")}),
 }
+# Daily series: lookback in calendar days and date column; the rest are monthly with a YYYYMM `month` key.
+DAILY = {"lpr": (800, "date"), "shibor": (80, "date"), "us_treasury": (800, "date"), "usdcnh": (800, "trade_date")}
+# Long daily series return each month's last observation, so `count` spans months rather than days.
+MONTH_END = {"us_treasury", "usdcnh"}
+PARAMS = {"usdcnh": {"ts_code": "USDCNH.FXCM"}}
 EXCHANGES = {"SHFE": "SHF", "DCE": "DCE", "CZCE": "ZCE", "INE": "INE", "GFEX": "GFE"}
 
 
@@ -76,17 +84,25 @@ def macro(series, count=12):
         raise ValueError(f"series 可用 {', '.join(MACRO)}，count 须为 1–24")
     api, fields = MACRO[series]
     end = datetime.now(db.SHANGHAI).date() - timedelta(days=1)
-    monthly = series not in ("lpr", "shibor")
-    params = ({"start_m": (end - timedelta(days=800)).strftime("%Y%m"), "end_m": end.strftime("%Y%m")}
-              if monthly else {"start_date": (end - timedelta(days=800 if series == "lpr" else 80)).strftime("%Y%m%d"),
-                                   "end_date": end.strftime("%Y%m%d")})
-    key = "month" if monthly else "date"
+    if series in DAILY:
+        lookback, key = DAILY[series]
+        params = {**PARAMS.get(series, {}), "start_date": (end - timedelta(days=lookback)).strftime("%Y%m%d"),
+                  "end_date": end.strftime("%Y%m%d")}
+    else:
+        key = "month"
+        params = {"start_m": (end - timedelta(days=800)).strftime("%Y%m"), "end_m": end.strftime("%Y%m")}
     frame = query(api, **params)
     rows = series_rows(frame, api=api, params=params, key=key, fields=fields,
                        prefix=f"X.{api}", retrieved_at=db.now())
     for row in rows:
         for field in ("values", "exact_values"):
-            row[field] = dict(list(row[field].items())[-count:])
+            items = list(row[field].items())
+            if series in MONTH_END:
+                items = list({period[:7]: (period, value) for period, value in items}.values())
+            row[field] = dict(items[-count:])
+        if series in MONTH_END:
+            row["label"] += "（每月最后一个观测日）"
+            row["source"]["sampling"] = "month_end"
     return rows
 
 

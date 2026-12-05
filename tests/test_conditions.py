@@ -103,3 +103,27 @@ def test_pmi_fields_mean_what_their_labels_say():
     # NBS 2026-10 release: production 49.8, new orders 49.4; 50.2 and 48.4 are large and medium firms.
     by_label = {r['label']: r['values']['2026-10'] for r in rows('cn_pmi')}
     assert by_label == {'制造业PMI': '49.3', '制造业生产指数': '49.8', '制造业新订单指数': '49.4'}
+
+
+EXPOSURE = json.loads(Path(__file__).with_name('data').joinpath('external-exposure-20261205.json').read_text())['apis']
+
+
+@pytest.mark.parametrize('series', ['us_treasury', 'usdcnh'])
+def test_long_daily_series_keep_each_months_last_real_observation(series, monkeypatch):
+    api, fields = conditions.MACRO[series]
+    sample = EXPOSURE[api]
+    calls = []
+    monkeypatch.setattr(conditions, 'query', lambda name, **params: calls.append((name, params)) or pd.DataFrame(sample['rows']))
+    rows = conditions.macro(series, 2)
+    assert calls[0][0] == api and calls[0][1].get('ts_code') == ('USDCNH.FXCM' if series == 'usdcnh' else None)
+    key = 'date' if api == 'us_tycr' else 'trade_date'
+    for row in rows:
+        field = row['source']['field']
+        by_month = {}
+        for record in sorted(sample['rows'], key=lambda r: r[key]):
+            day = record[key]
+            by_month[day[:6]] = (f'{day[:4]}-{day[4:6]}-{day[6:]}', str(Decimal(str(record[field]))))
+        assert row['values'] == dict(list(by_month.values())[-2:]) == row['exact_values']
+        assert row['source']['sampling'] == 'month_end' and row['label'].endswith('（每月最后一个观测日）')
+    assert [r['id'] for r in rows] == [f'X.{api}.{f}' for f in fields]
+    assert '2026-11-30' in rows[0]['values']

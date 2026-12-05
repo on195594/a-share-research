@@ -36,6 +36,16 @@ METRICS = [
     ("goodwill", "商誉", "亿元", "balance", "goodwill", 1e8),
     ("equity_parent", "归属于母公司股东权益", "亿元", "balance", "total_hldr_eqy_exc_min_int", 1e8),
     ("bps", "每股净资产（各期期末股本口径，送转前后不可直接比较）", "元", "indicator", "bps", 1),
+    ("total_share", "期末总股本", "亿股", "balance", "total_share", 1e8),
+    ("rd_exp", "研发费用（利润表费用化部分）", "亿元", "income", "rd_exp", 1e8),
+    ("rd_capitalized", "开发支出（资产负债表上资本化、尚未转入无形资产的研发余额）", "亿元", "balance", "r_and_d", 1e8),
+    ("other_income", "其他收益（主要为与日常活动相关的政府补助）", "亿元", "income", "oth_income", 1e8),
+    ("asset_impairment", "资产减值损失（负数为损失）", "亿元", "income", "assets_impair_loss", 1e8),
+    ("credit_impairment", "信用减值损失（负数为损失）", "亿元", "income", "credit_impa_loss", 1e8),
+    ("interest_expense", "财务费用中的利息费用", "亿元", "income", "fin_exp_int_exp", 1e8),
+    ("interest_income", "财务费用中的利息收入", "亿元", "income", "fin_exp_int_inc", 1e8),
+    ("fin_exp_other", "财务费用中利息以外部分（财务费用 − 利息费用 + 利息收入；主要为汇兑净损益与手续费，正数为费用或汇兑损失）",
+     "亿元", "income", "fin_exp_other", 1e8),
 ]
 MARKET = [
     ("close", "收盘价", "元", 1),
@@ -117,6 +127,7 @@ class Material:
                     pending[key] = self.extra[key]
         return render_prompt(
             "material_block.j2", name=self.name, code=self.code, market_date=self.market_date, table=self.table,
+            ownership=self.extra.get("ownership"),
             holdings_snapshot=holdings_projection(self.extra.get("holdings_snapshot")),
             sources=json.dumps(evidence.projection(self.source_registry(), catalog=True), ensure_ascii=False),
             pending=json.dumps(pending, ensure_ascii=False) if pending is not None else None,
@@ -182,6 +193,9 @@ def _financial_metric(row, key: str, column: str) -> tuple[Decimal | None, list[
         columns = [("n_cashflow_act", 1), ("c_pay_acq_const_fiolta", -1)]
     elif key == "interest_debt":
         columns = [(c, 1) for c in ("st_borr", "non_cur_liab_due_1y", "lt_borr", "bond_payable")]
+    elif key == "fin_exp_other":
+        # All three lines must be disclosed: a blank interest line would pass interest off as exchange loss.
+        columns = [("fin_exp", 1), ("fin_exp_int_exp", -1), ("fin_exp_int_inc", 1)]
     elif key == "receivables" and _financial_value(row, column) is None:
         columns = [("notes_receiv", 1), ("accounts_receiv", 1)]
     values = [_financial_value(row, c) for c, _ in columns]
@@ -368,6 +382,108 @@ def capital_return_rows(statements: dict[str, pd.DataFrame], periods: list[str],
     return rows
 
 
+# fina_mainbz type D item names vary by company (国内销售/国外销售, 中国大陆/其他地区, 华东/境外…).
+REGION_TOTAL = re.compile(r"^(地区|合计|总计|小计)$")
+REGION_ADJUSTMENT = re.compile(r"抵消|抵销|调整")
+DOMESTIC_NATIONAL = re.compile(r"^(国内|境内|中国境内|中国大陆|中国内地|大陆|内销)")
+DOMESTIC_REGIONAL = re.compile(r"华东|华南|华北|华中|西南|西北|东北|省|自治区|^(北京|上海|天津|重庆)")
+OVERSEAS = re.compile(r"国外|境外|海外|外销|出口|国际|港澳台|香港|澳门|台湾|其他国家|美洲|欧洲|亚洲|非洲|大洋洲|北美|南美|拉美"
+                      r"|亚太|东亚|东北亚|南亚|西亚|中亚|日本|韩国|美国|东南亚|中东|印度|俄罗斯")
+RESIDUAL = re.compile(r"^其他(地区)?$")
+REGION_TOTAL_MATCH = Decimal("0.01")
+
+
+def region_split(items: pd.DataFrame) -> tuple[dict | None, str | None]:
+    """Domestic and overseas main-business sales and gross profit of one period, or why they stay blank.
+
+    A residual 其他/其他地区 counts as overseas only beside a nationwide domestic line; any other name,
+    an allocated elimination, a currency other than CNY, a repeated item or a disagreeing total leaves
+    the period blank rather than guessing its side.
+    """
+    sides = {"domestic": [], "overseas": []}
+    residual, total, seen = [], None, {}
+    for row in items.itertuples():
+        name, sales = str(row.bz_item).strip(), row.bz_sales
+        if pd.isna(sales):
+            continue
+        sales, profit = Decimal(str(sales)), Decimal(str(row.bz_profit)) if pd.notna(row.bz_profit) else None
+        currency = getattr(row, "curr_type", None)
+        if pd.notna(currency) and currency != "CNY":
+            return None, f"{name} 币种为 {currency}"
+        if name in seen and seen[name] != (sales, profit):
+            return None, f"{name} 同期出现两个不同版本"
+        seen[name] = (sales, profit)
+        if REGION_TOTAL.match(name):
+            total = sales
+        elif REGION_ADJUSTMENT.search(name):
+            if sales:
+                return None, f"{name} 有金额，无法分摊到境内或境外"
+        elif "内外" in name:
+            return None, f"{name} 同时含境内外"
+        elif DOMESTIC_NATIONAL.match(name):
+            sides["domestic"].append((name, sales, profit))
+        elif OVERSEAS.search(name):
+            sides["overseas"].append((name, sales, profit))
+        elif DOMESTIC_REGIONAL.search(name):
+            sides["domestic"].append((name, sales, profit))
+        elif RESIDUAL.match(name):
+            residual.append((name, sales, profit))
+        else:
+            return None, f"{name} 无法判定境内或境外"
+    if residual:
+        if not sides["domestic"] or any(not DOMESTIC_NATIONAL.match(n) for n, _, _ in sides["domestic"]):
+            return None, f"{'、'.join(n for n, _, _ in residual)} 无法判定境内或境外"
+        sides["overseas"] += residual
+    if not sides["domestic"] or not sides["overseas"]:
+        return None, "地区构成未同时列出境内与境外"
+    split = {side: {"sales": sum(s for _, s, _ in lines),
+                    "profit": sum(p for _, _, p in lines) if all(p is not None for _, _, p in lines) else None,
+                    "items": [n for n, _, _ in lines]} for side, lines in sides.items()}
+    combined = split["domestic"]["sales"] + split["overseas"]["sales"]
+    if combined <= 0:
+        return None, "地区收入合计不为正"
+    if total is not None and abs(combined - total) > abs(total) * REGION_TOTAL_MATCH:
+        return None, f"境内外合计 {combined} 元与地区合计 {total} 元不符，可能存在重分类"
+    split["combined"] = combined
+    return split, None
+
+
+def region_rows(regions: pd.DataFrame, income: pd.DataFrame, retrieved_at: str, code: str) -> tuple[list[dict], set[str]]:
+    """Overseas share and domestic/overseas gross margins for announced annual and interim periods.
+
+    fina_mainbz has no announcement date, so a period counts only once its income statement is in the
+    material, and not while that statement awaits a correction.
+    """
+    latest = _latest_rows(income, consolidated=True)
+    uncertain = _unreconciled_periods(latest)
+    announced = sorted(p for p in set(regions["end_date"].astype(str)) if p in latest.index and p not in uncertain)
+    periods = [p for p in announced if p.endswith("12-31")][-3:] + [p for p in announced if p.endswith("06-30")][-2:]
+    values = {key: {} for key in ("overseas_revenue", "overseas_share", "overseas_margin", "domestic_margin")}
+    gaps, items = set(), {}
+    for period in sorted(periods):
+        split, reason = region_split(regions[regions["end_date"].astype(str) == period])
+        if split is None:
+            gaps.add(f"{period}：主营构成按地区无法归一为境内/境外（{reason}），境外收入占比留空；请读定期报告分地区收入表")
+            continue
+        items[period] = {side: split[side]["items"] for side in ("domestic", "overseas")}
+        values["overseas_revenue"][period] = split["overseas"]["sales"] / Decimal("1e8")
+        values["overseas_share"][period] = split["overseas"]["sales"] / split["combined"] * 100
+        for side in ("overseas", "domestic"):
+            if split[side]["profit"] is not None and split[side]["sales"] > 0:
+                values[f"{side}_margin"][period] = split[side]["profit"] / split[side]["sales"] * 100
+    specs = [("overseas_revenue", "境外主营业务收入", "亿元"),
+             ("overseas_share", "境外收入占主营业务收入比例（境外 ÷（境内 + 境外））", "%"),
+             ("overseas_margin", "境外主营业务毛利率", "%"),
+             ("domestic_margin", "境内主营业务毛利率", "%")]
+    source = {"provider": "TuShare", "api": "fina_mainbz", "params": {"type": "D"}, "code": code,
+              "retrieved_at": retrieved_at, "items": items}
+    rows = [{"id": f"T.{key}", "label": label, "unit": unit,
+             "values": {p: f"{v:.2f}" for p, v in values[key].items()},
+             "exact_values": {p: str(v) for p, v in values[key].items()}, "source": source}
+            for key, label, unit in specs if values[key]]
+    return rows, gaps
+
+
 def dividend_status(ttm: dict | None, market: dict) -> str:
     """unavailable / conflict / same / differs: how M.dps_ttm ÷ M.close compares with the source yield."""
     if ttm is None:
@@ -455,9 +571,9 @@ def financial_series(fin: dict[str, pd.DataFrame], code: str, retrieved_at: str)
     result = {kind: {"periods": dates, "rows": []} for kind, dates in periods.items()}
     result["source"] = {"provider": "TuShare", "code": code, "retrieved_at": retrieved_at}
 
-    for key, label, _, statement, column, divisor in METRICS:
-        if divisor != 1e8:
-            continue  # Cumulative ratios are not quarterly flow measures.
+    for key, label, unit, statement, column, divisor in METRICS:
+        if unit != "亿元":
+            continue  # Ratios and share counts are not amounts; the page labels every series row 亿元.
         frame = latest.get(statement, pd.DataFrame())
         uncertain = _unreconciled_periods(frame) if statement in ("income", "cashflow") else {}
         versions = fin.get(statement, pd.DataFrame())
@@ -660,6 +776,17 @@ def gather(code: str) -> Material:
                           "source": {**reference["source"], "retrieved_at": retrieved_at}})
     except sources.SourceError as exc:
         gaps.add(str(exc))
+    try:
+        rows, region_gaps = region_rows(sources.region_mix(code), fin["income"], retrieved_at, annual.code)
+        table.extend(rows)
+        gaps |= region_gaps
+    except sources.SourceError as exc:
+        gaps.add(f"主营构成按地区未取得：{exc}")
+    try:
+        ownership = sources.ownership(code)
+    except sources.SourceError as exc:
+        ownership = None
+        gaps.add(f"实控人企业性质未取得：{exc}")
     if not (pages := mdna_pages(annual)):
         gaps.add(MDNA_GAP)
     return Material(
@@ -669,5 +796,6 @@ def gather(code: str) -> Material:
         extra={"catalog": {"D0" if d.url == annual.url else f"D{i + 1}": d.info()
                            for i, d in enumerate(docs)}, "sources": {},
                "gaps": sorted(gaps),
-               "series": financial_series(fin, annual.code, retrieved_at)},
+               "series": financial_series(fin, annual.code, retrieved_at),
+               **({"ownership": {**ownership, "retrieved_at": retrieved_at}} if ownership else {})},
     )

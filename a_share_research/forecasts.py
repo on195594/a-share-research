@@ -12,7 +12,7 @@ MIN_FORECASTS = 2
 QUARTER_ENDS = ("03-31", "06-30", "09-30", "12-31")
 # Rows whose values are point-in-time balances; every other 亿元 row is a cumulative flow within the year.
 BALANCES = {"T.cash", "T.interest_debt", "T.receivables", "T.inventory", "T.contract_liab", "T.goodwill",
-            "T.equity_parent", "T.minority_equity", "T.invested_capital"}
+            "T.equity_parent", "T.minority_equity", "T.invested_capital", "T.rd_capitalized"}
 
 
 def next_period(period: str) -> str:

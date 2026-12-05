@@ -174,7 +174,7 @@ def test_retrieved_methods_page_label_is_not_adoption():
 def test_release_method_cards_parse_multiline_sources_via_mcp(tmp_path, monkeypatch):
     root_cards = Path(__file__).resolve().parents[1] / "method-cards"
     cards = method_cards(root_cards)
-    assert len(cards) == 6 and all(card["source_urls"] for card in cards)
+    assert len(cards) == 7 and all(card["source_urls"] for card in cards)
     solvency = next(card for card in cards if card["card"] == "balance-sheet-solvency-and-distress-risk")
     assert len(solvency["source_urls"]) == 8
     assert solvency["source_urls"][0].endswith("/NewDistress.pdf")
@@ -200,3 +200,8 @@ def test_release_method_cards_parse_multiline_sources_via_mcp(tmp_path, monkeypa
             assert [card["card"] for card in found] == [
                 "competitive-advantage-period-and-capital-allocation"
             ]
+
+        for query in ("集采", "关税", "汇兑损益"):
+            found = invoke(ctx, "research_methods", {"query": query})["data"]["cards"]
+            assert [card["card"] for card in found] == ["china-policy-and-external-exposure"]
+            assert len(found[0]["source_urls"]) == 5
