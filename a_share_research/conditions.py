@@ -92,6 +92,11 @@ def macro(series, count=12):
         key = "month"
         params = {"start_m": (end - timedelta(days=800)).strftime("%Y%m"), "end_m": end.strftime("%Y%m")}
     frame = query(api, **params)
+    if api == "fx_daily" and not frame.empty:
+        # FXCM files a one-tick Friday row repeating Thursday's close; the Saturday row holds the week's real close.
+        if "tick_qty" not in frame.columns:
+            raise sources.SourceError("fx_daily 返回数据缺少 tick_qty；请记录数据缺口")
+        frame = frame[frame["tick_qty"] > 1]
     rows = series_rows(frame, api=api, params=params, key=key, fields=fields,
                        prefix=f"X.{api}", retrieved_at=db.now())
     for row in rows:

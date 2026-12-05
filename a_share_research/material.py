@@ -208,6 +208,28 @@ def _financial_metric(row, key: str, column: str) -> tuple[Decimal | None, list[
     return value, columns
 
 
+SHARE_COUNT_RANGE = (Decimal("0.5"), Decimal("2"))
+
+
+def _share_count_mismatches(statements: dict[str, pd.DataFrame], shares: dict[str, str]) -> list[str]:
+    """Periods whose balance-sheet share count disagrees with equity ÷ BPS beyond SHARE_COUNT_RANGE.
+
+    TuShare first-release rows for companies with a 0.1-yuan par value (601899) carry share capital in
+    yuan, 1/10 of the count, until update_flag=1 replaces them. Preferred shares or perpetual bonds move
+    the ratio by far less than the range.
+    """
+    balance, indicator = statements.get("balance", pd.DataFrame()), statements.get("indicator", pd.DataFrame())
+    out = []
+    for period, count in shares.items():
+        equity = _financial_value(balance.loc[period], "total_hldr_eqy_exc_min_int") if period in balance.index else None
+        bps = _financial_value(indicator.loc[period], "bps") if period in indicator.index else None
+        if equity and bps and equity > 0 and bps > 0:
+            ratio = Decimal(count) * Decimal("1e8") / (equity / bps)
+            if not SHARE_COUNT_RANGE[0] <= ratio <= SHARE_COUNT_RANGE[1]:
+                out.append(period)
+    return out
+
+
 def pb_basis(market: dict, statements: dict[str, pd.DataFrame], latest: str) -> dict:
     """Which period's book value reproduces the source PB, and whether the two share bases disagree."""
     basis = {"ratio": "pb", "latest_period": latest, "matched_period": None, "matched_by": None,
@@ -303,6 +325,10 @@ def financial_table(fin: dict[str, pd.DataFrame], market: dict, dividends: pd.Da
                               "本期未见同步版本，暂不作为可比数值；须补读披露核对。"
                            for p in periods if p in uncertain}:
             row["unavailable"] = unavailable
+        if key == "total_share":
+            for p in _share_count_mismatches(statements, exact_values):
+                del values[p], exact_values[p]
+                row.setdefault("unavailable", {})[p] = "期末总股本与归母权益 ÷ 每股净资产相差一倍以上，数据源版本有误；须核对定期报告股本。"
         table.append(row)
     table.extend(capital_return_rows(statements, periods, annual))
     ttm = dividend_ttm(dividends, str(market["trade_date"])) if market and dividends is not None else None
@@ -390,6 +416,9 @@ DOMESTIC_REGIONAL = re.compile(r"华东|华南|华北|华中|西南|西北|东�
 OVERSEAS = re.compile(r"国外|境外|海外|外销|出口|国际|港澳台|香港|澳门|台湾|其他国家|美洲|欧洲|亚洲|非洲|大洋洲|北美|南美|拉美"
                       r"|亚太|东亚|东北亚|南亚|西亚|中亚|日本|韩国|美国|东南亚|中东|印度|俄罗斯")
 RESIDUAL = re.compile(r"^其他(地区)?$")
+# 中国大陆以外 starts like a domestic name; 华东及海外 joins both sides. Connectors alone (其他国家和地区) are fine.
+REGION_NEGATION = re.compile(r"以外|之外|除")
+REGION_CONNECTOR = re.compile(r"及|和|与|、|/|\+")
 REGION_TOTAL_MATCH = Decimal("0.01")
 
 
@@ -397,8 +426,8 @@ def region_split(items: pd.DataFrame) -> tuple[dict | None, str | None]:
     """Domestic and overseas main-business sales and gross profit of one period, or why they stay blank.
 
     A residual 其他/其他地区 counts as overseas only beside a nationwide domestic line; any other name,
-    an allocated elimination, a currency other than CNY, a repeated item or a disagreeing total leaves
-    the period blank rather than guessing its side.
+    an allocated elimination, a currency other than CNY, two versions of one item or a disagreeing total
+    leaves the period blank rather than guessing its side; an identical repeated row counts once.
     """
     sides = {"domestic": [], "overseas": []}
     residual, total, seen = [], None, {}
@@ -410,16 +439,20 @@ def region_split(items: pd.DataFrame) -> tuple[dict | None, str | None]:
         currency = getattr(row, "curr_type", None)
         if pd.notna(currency) and currency != "CNY":
             return None, f"{name} 币种为 {currency}"
-        if name in seen and seen[name] != (sales, profit):
-            return None, f"{name} 同期出现两个不同版本"
+        if name in seen:
+            if seen[name] != (sales, profit):
+                return None, f"{name} 同期出现两个不同版本"
+            continue
         seen[name] = (sales, profit)
         if REGION_TOTAL.match(name):
             total = sales
         elif REGION_ADJUSTMENT.search(name):
             if sales:
                 return None, f"{name} 有金额，无法分摊到境内或境外"
-        elif "内外" in name:
-            return None, f"{name} 同时含境内外"
+        elif "内外" in name or REGION_NEGATION.search(name) or (
+                REGION_CONNECTOR.search(name) and OVERSEAS.search(name)
+                and (DOMESTIC_NATIONAL.match(name) or DOMESTIC_REGIONAL.search(name))):
+            return None, f"{name} 同时含境内外或以排除方式命名"
         elif DOMESTIC_NATIONAL.match(name):
             sides["domestic"].append((name, sales, profit))
         elif OVERSEAS.search(name):
@@ -477,9 +510,10 @@ def region_rows(regions: pd.DataFrame, income: pd.DataFrame, retrieved_at: str, 
              ("domestic_margin", "境内主营业务毛利率", "%")]
     source = {"provider": "TuShare", "api": "fina_mainbz", "params": {"type": "D"}, "code": code,
               "retrieved_at": retrieved_at, "items": items}
+    # Scoring rebuilds only financial_table, and fina_mainbz has no Q1/Q3: not a forecast or trigger metric.
     rows = [{"id": f"T.{key}", "label": label, "unit": unit,
              "values": {p: f"{v:.2f}" for p, v in values[key].items()},
-             "exact_values": {p: str(v) for p, v in values[key].items()}, "source": source}
+             "exact_values": {p: str(v) for p, v in values[key].items()}, "source": source, "scorable": False}
             for key, label, unit in specs if values[key]]
     return rows, gaps
 

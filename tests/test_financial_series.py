@@ -7,7 +7,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from a_share_research import material, sources
+from a_share_research import forecasts, material, sources, stance
 from a_share_research.material import Material, financial_series, financial_table
 from a_share_research.reading import since_prior
 from a_share_research.research_tools import calculate
@@ -238,7 +238,8 @@ EXPOSURE = json.loads((ROOT / 'tests/data/external-exposure-20261205.json').read
 
 def exposure(code):
     captured = EXPOSURE[code]
-    return {k: pd.DataFrame(captured[k]) for k in ('income', 'balance')}, pd.DataFrame(captured['fina_mainbz'])
+    return ({k: pd.DataFrame(captured[k]) for k in ('income', 'balance', 'indicator') if k in captured},
+            pd.DataFrame(captured['fina_mainbz']))
 
 
 def test_research_input_rows_from_real_statements_and_blank_interest_stays_blank():
@@ -259,6 +260,17 @@ def test_research_input_rows_from_real_statements_and_blank_interest_stays_blank
     blank.loc[blank['end_date'] == '2026-09-30', 'fin_exp_int_inc'] = None
     mutated = {r['id']: r for r in financial_table({**fin, 'income': blank}, {})}
     assert '2026-09-30' not in mutated['T.fin_exp_other']['values']
+
+
+def test_share_count_off_by_par_value_stays_blank():
+    # 紫金 first releases (update_flag=0) carry 0.1-yuan share capital in yuan: 1/10 of the count.
+    fin, _ = exposure('601899')
+    table = {r['id']: r for r in financial_table(fin, {})}
+    assert table['T.total_share']['values']['2025-09-30'] == '265.78'
+    first_release = fin['balance'][~((fin['balance']['end_date'] == '2025-09-30') & (fin['balance']['update_flag'] == '1'))]
+    row = next(r for r in financial_table({**fin, 'balance': first_release}, {}) if r['id'] == 'T.total_share')
+    assert '2025-09-30' not in row['values'] and '一倍以上' in row['unavailable']['2025-09-30']
+    assert row['values']['2025-06-30'] == '265.78'
 
 
 def test_amount_series_leave_out_share_counts():
@@ -312,6 +324,34 @@ def test_region_rows_stay_blank_when_sides_are_ambiguous_or_unannounced():
     corrected = fin['income'].copy()
     corrected.loc[corrected['end_date'] == '2025-06-30', 'f_ann_date'] = '2026-08-01'
     assert gaps_for(regions, corrected)[0] is False
+    for mixed in ('中国大陆以外地区', '中国大陆及港澳台'):
+        renamed = regions.copy()
+        renamed.loc[latest & (renamed['bz_item'] == '其他地区'), 'bz_item'] = mixed
+        assert gaps_for(renamed)[0] is False and mixed in gaps_for(renamed)[1]
+
+
+def test_region_rows_count_an_identical_repeated_row_once_and_keep_overseas_connectors():
+    fin, regions = exposure('601899')
+    latest = regions['end_date'] == '2025-12-31'
+    once = {r['id']: r for r in material.region_rows(regions, fin['income'], '2026-12-05', '601899')[0]}
+    twice = pd.concat([regions, regions[latest & (regions['bz_item'] == '其他地区')]])
+    rows = {r['id']: r for r in material.region_rows(twice, fin['income'], '2026-12-05', '601899')[0]}
+    assert rows['T.overseas_share']['values'] == once['T.overseas_share']['values']
+    renamed = regions.copy()
+    renamed.loc[latest & (renamed['bz_item'] == '其他地区'), 'bz_item'] = '其他国家和地区'
+    rows = {r['id']: r for r in material.region_rows(renamed, fin['income'], '2026-12-05', '601899')[0]}
+    assert rows['T.overseas_share']['values']['2025-12-31'] == '30.90'
+
+
+def test_region_rows_are_not_forecast_or_trigger_metrics():
+    fin, regions = exposure('002050')
+    table = financial_table(fin, {}) + material.region_rows(regions, fin['income'], '2026-12-05', '002050')[0]
+    period = forecasts.next_period(forecasts.base_period(table))
+    forecast = {'metric': 'T.overseas_share', 'period': period, 'low': 30, 'high': 35, 'confidence': 75}
+    assert any('T.overseas_share' not in p and p.startswith('forecast.metric') for p in forecasts.problems(forecast, table))
+    assert not forecasts.problems({**forecast, 'metric': 'T.other_income'}, table)
+    trigger = {'metric': 'T.domestic_margin', 'period': period, 'op': '>=', 'value': 30}
+    assert any(p.startswith('stance.add_trigger.metric') for p in stance.trigger_problems(trigger, table))
 
 
 def test_ownership_line_is_shown_only_when_recorded():

@@ -121,9 +121,13 @@ def test_long_daily_series_keep_each_months_last_real_observation(series, monkey
         field = row['source']['field']
         by_month = {}
         for record in sorted(sample['rows'], key=lambda r: r[key]):
+            if record.get('tick_qty') == 1:  # FXCM Friday residual repeating Thursday's close
+                continue
             day = record[key]
             by_month[day[:6]] = (f'{day[:4]}-{day[4:6]}-{day[6:]}', str(Decimal(str(record[field]))))
         assert row['values'] == dict(list(by_month.values())[-2:]) == row['exact_values']
         assert row['source']['sampling'] == 'month_end' and row['label'].endswith('（每月最后一个观测日）')
     assert [r['id'] for r in rows] == [f'X.{api}.{f}' for f in fields]
     assert '2026-11-30' in rows[0]['values']
+    if series == 'usdcnh':
+        assert list(rows[0]['values'])[-1] == '2026-12-03'

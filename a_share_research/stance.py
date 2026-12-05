@@ -124,7 +124,7 @@ def trigger_problems(trigger, table: list[dict]) -> list[str]:
     if not isinstance(trigger, dict) or set(trigger) != {"metric", "period", "op", "value"}:
         return ['add_trigger 检查点须为: {"metric": "T.* 行标识", "period": "下一期期间键", "op": ">= 或 <=", "value": 数字}']
     out = []
-    rows = {r["id"] for r in table if r["id"].startswith("T.")}
+    rows = set(forecasts.metric_rows(table))
     if not isinstance(trigger["metric"], str) or trigger["metric"] not in rows:
         out.append(f"stance.add_trigger.metric 须是资料财务表中的 T.* 行标识，可用：{'、'.join(sorted(rows))}")
     base = forecasts.base_period(table)
