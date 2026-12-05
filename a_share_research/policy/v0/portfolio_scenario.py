@@ -189,16 +189,14 @@ def compare(snapshot: dict, sales: dict[str, int], *, fees: float, cash: float |
         price, stop = quote.get("price"), holding.get("stop_loss_20")
         if (not risk_budget.valid_shares(shares) or quote.get("status") != "fresh"
                 or not quote.get("as_of") or not quote.get("source")
-                or not risk_budget.positive_number(price)
-                or code != domain.BENCHMARK and not risk_budget.positive_number(stop)):
+                or not risk_budget.positive_number(price) or not risk_budget.positive_number(stop)):
             raise ValueError(f"{code} 缺少快照当时的完整报价、股数或止损线")
         sold = sales.get(code, 0)
         if sold > shares:
             raise ValueError(f"{code} 指定卖出数量超过持仓；不代表已验证可卖数量")
         reference = holding.get("reference_cost")
-        original = commands_holdings.calculate_position_risk(shares, price, stop, total, reference, code=code)
-        remaining = commands_holdings.calculate_position_risk(shares - sold, price, stop, total - fees, reference,
-                                                              code=code)
+        original = commands_holdings.calculate_position_risk(shares, price, stop, total, reference)
+        remaining = commands_holdings.calculate_position_risk(shares - sold, price, stop, total - fees, reference)
         if shares == sold:
             remaining = {key: 0.0 for key in original}
         if any(original[key] is None for key in ("market_value", "stop_risk", "stop_risk_pct")):

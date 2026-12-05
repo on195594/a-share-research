@@ -24,7 +24,7 @@
 | 财报检查点作为首批参考 | [11-04 参考证据][reference] | [monitor_contract.py](monitor_contract.py) 的 `stance_add_trigger`、[monitor_research.py](monitor_research.py) 的 `_checkpoint_detail`；旧“等证据”保留兼容。 |
 | 治理红线：占款或违规担保停买 | 所有者 2026-11-15 决定保留 | [组合风险指南](guide/a-stock-monitor/references/portfolio-risk.md)“治理红线”条（Agent 核对官方披露，无程序门）。 |
 | 不可交易板块：保留研究、排除建议 | [11-04 板块权限][boards] | [boards.py](../../core/boards.py)、[risk_policy.py](risk_policy.py) 的 `untradable_boards`、[position_size.py](position_size.py)、[monitor_research.py](monitor_research.py)、[monitor_contract.py](monitor_contract.py)。 |
-| 闲置资金基准仓 `515800` | [组合风险指南](guide/a-stock-monitor/references/portfolio-risk.md)“闲置资金基准仓”条 | 按准现金处理（无框架与止损线、止损风险计 0，市值计入风险分母）；筹资仅使用可卖整手，先用账面现金，再补最少份额。规则由 [portfolio_scenario.py](portfolio_scenario.py)、[capital_material.py](../../capital_material.py) 及模拟复用；ETF 二级市场税费见 [trading_costs.py](../../core/trading_costs.py)；监控不要求论点与 L3（[commands_monitor.py](commands_monitor.py) 的 `_l3_view`），日报不做个股分红核对，扫描不纳入。 |
+| 闲置资金基准仓 `515800` | [组合风险指南](guide/a-stock-monitor/references/portfolio-risk.md)“闲置资金基准仓”条 | 按准现金处理（无框架与止损线、止损风险计 0，市值计入风险分母）；筹资仅使用可卖整手，先用账面现金，再补最少份额。规则由 [portfolio_scenario.py](portfolio_scenario.py)、[capital_material.py](../../capital_material.py) 及模拟复用；ETF 二级市场税费见 [trading_costs.py](../../core/trading_costs.py)；监控、止损检查与日报的持仓投影不含该仓（[account_store.py](account_store.py) 的 `install`），其交易事件仍计入账本收益；扫描不纳入。 |
 | 资金变动建议的宿主裁决 | [资金决定回路第 3、4 步](../../../ARCHITECTURE.md#资金决定回路) | [portfolio_scenario.py](portfolio_scenario.py) 的 `adjudicate`、[risk_policy.py](risk_policy.py) 提供 `drawdown_halt_amount` 与 `slippage_bps`；买入不另设试错本金上限（所有者 2026-12-01 决定）。 |
 
 ## 合仓保留与替换边界

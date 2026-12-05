@@ -9,7 +9,6 @@ import re
 from typing import Any
 
 from a_share_research.core import boards
-from a_share_research.policy.v0.domain import BENCHMARK
 from a_share_research.report import VERDICTS
 from a_share_research.stance import stance_add_trigger
 
@@ -663,8 +662,7 @@ def validate_monitor_snapshot(payload: object) -> dict[str, Any]:
                 f"holdings[{index}].code must be a six-digit string"
             )
         _nonempty(holding["name"], f"holdings[{index}].name")
-        if holding["code"] != BENCHMARK:  # the benchmark sleeve has no single-stock framework
-            _nonempty(holding["framework"], f"holdings[{index}].framework")
+        _nonempty(holding["framework"], f"holdings[{index}].framework")
         if type(holding["framework_confident"]) is not bool:
             raise MonitorContractError(
                 f"holdings[{index}].framework_confident must be a boolean"
@@ -866,7 +864,7 @@ def validate_monitor_snapshot(payload: object) -> dict[str, Any]:
                 )
             for field, number in (
                 ("price", quote.get("price")),
-                *(() if holding["code"] == BENCHMARK else (("stop_loss_20", holding.get("stop_loss_20")),)),
+                ("stop_loss_20", holding.get("stop_loss_20")),
             ):
                 if (
                     isinstance(number, bool)

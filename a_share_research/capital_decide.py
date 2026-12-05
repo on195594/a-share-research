@@ -48,7 +48,7 @@ def _inline_json_schema_defs(schema: dict) -> dict:
 EVALUATE_LEGS_SCHEMA = _inline_json_schema_defs(EvaluateLegsInput.model_json_schema())
 EVALUATE_LEGS = types.Tool(
     name='evaluate_legs',
-    description='只读试算交易腿的可执行性、止损风险及扣费后比较；单独买入个股可试算基准仓筹资，提交建议仍须列出全部交易腿。',
+    description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较；不冻结建议，但每次模型往返计入总调用轮数。',
     input_schema=EVALUATE_LEGS_SCHEMA,
 )
 
@@ -131,8 +131,6 @@ class CapitalSession:
                 path_prefix='legs',
             )
             legs = [Leg(**leg.model_dump()) for leg in parsed.legs]
-            if len(legs) == 1 and legs[0].side == 'buy':
-                legs = capital_material.cash_buy_legs(self.snapshot, self.parameters, legs[0])
             return _receipt(capital_material.rule(self.snapshot, self.parameters, legs, cards=self.cards))
         except ValidationError as exc:
             return _receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)

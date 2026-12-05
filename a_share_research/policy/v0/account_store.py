@@ -149,6 +149,9 @@ def install(conn, account_id, *, seal=True):
         result = project(conn,account_id)
     except ledger.LedgerError as exc:
         raise sqlite3.OperationalError(str(exc)) from None
+    # The quasi-cash benchmark sleeve is no stock holding: monitor, stop checks and daily brief skip it, while
+    # capture still values it into the risk denominator and its events stay in ledger performance.
+    result['holdings'] = [row for row in result['holdings'] if row['code'] != domain.BENCHMARK]
     for table in ('holdings','holding_events'):
         ddl = conn.execute("SELECT sql FROM main.sqlite_master WHERE type='table' AND name=?",(table,)).fetchone()[0]
         conn.execute(re.sub(r'^CREATE TABLE','CREATE TEMP TABLE',ddl,count=1,flags=re.IGNORECASE))

@@ -320,7 +320,7 @@ def _benchmark_sale_terms(snapshot: Snapshot, slippage: Decimal) -> tuple[int, D
 
 
 def cash_buy_legs(snapshot: Snapshot, parameters: dict, buy: portfolio_scenario.Leg) -> list[portfolio_scenario.Leg]:
-    """Expand a standalone buy preview; actual proposals must name every leg explicitly."""
+    """Prefix the fewest whole lots of the benchmark sleeve whose proceeds cover the buy's cash shortfall."""
     close = snapshot.holdings[buy.code].close if buy.code in snapshot.holdings else snapshot.candidate_closes.get(buy.code)
     if buy.code == BENCHMARK or close is None or not buy.shares or boards.whole_lots(buy.code, buy.shares) != buy.shares:
         return [buy]

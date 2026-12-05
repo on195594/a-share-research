@@ -66,24 +66,3 @@ def test_untradable_boards_and_decision_parameter_validation():
 def test_invalid_untradable_boards_fail_closed(bad):
     with pytest.raises(risk_policy.RiskPolicyError, match="untradable_boards"):
         risk_policy.untradable_boards(bad)
-
-
-def test_benchmark_sleeve_has_zero_stop_risk_without_a_stop_line():
-    from a_share_research.policy.v0.domain import BENCHMARK
-
-    risk = commands_holdings.calculate_position_risk(10000, 1.106, None, 100000, 1.1, code=BENCHMARK)
-    assert (risk["market_value"], risk["stop_risk"], risk["stop_risk_pct"], risk["stop_risk_unrealized_gain"]) == (
-        pytest.approx(11060), 0, 0, 0)
-    assert commands_holdings.calculate_position_risk(100, 30.0, None, 100000, code="600900")["stop_risk"] is None
-
-
-def test_benchmark_sleeve_status_has_no_stop_comparison_on_a_live_quote():
-    from datetime import datetime
-    from a_share_research.policy.v0 import domain
-    from a_share_research.policy.v0.market_quotes import PriceQuote
-
-    quote = PriceQuote(1.106, "2026-12-07", "10:15:00", "fixture")
-    for moment in ("2026-12-07T10:15:00+08:00", "2026-12-07T15:30:00+08:00"):
-        label, status, alert = domain.evaluate_holding_status(
-            domain.BENCHMARK, domain.BENCHMARK_NAME, None, None, quote, "2026-12-07", datetime.fromisoformat(moment))
-        assert (label, status, alert) == ("中证800ETF(515800)", "基准仓，不设止损线，现价1.106", False)

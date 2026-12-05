@@ -31,6 +31,7 @@ def collector(monkeypatch):
         yield (account_id, analysis)
     monkeypatch.setattr(capture.db, 'read_only_db_session', session)
     monkeypatch.setattr(capture, '_verify_ledger', lambda conn, database, source, *, verify_evidence: 100.0)
+    monkeypatch.setattr(capture, '_sleeve_shares', lambda conn, source: 0)
     def local(conn):
         assert conn == ('a', True)
         calls.append('local')
@@ -104,3 +105,17 @@ def test_policy_expiring_during_collection_is_not_returned(collector, monkeypatc
     with pytest.raises(ValueError, match='effective'):
         capture.collect(DATABASE, scoped_parameters(effective_to='2026-11-11T12:00:01+08:00'), source=SOURCE)
     assert collector == ['local', 'research', 'quotes']
+
+
+def test_benchmark_sleeve_counts_in_the_denominator_without_becoming_a_holding(collector, monkeypatch):
+    from a_share_research.policy.v0.market_quotes import PriceQuote
+    monkeypatch.setattr(capture, '_sleeve_shares', lambda conn, source: 1000)
+    asked = []
+    def quotes(codes, industry_cache):
+        asked.append(codes)
+        return {'515800': PriceQuote(1.1, NOW.date().isoformat(), NOW.strftime('%H:%M:%S'), 'fixture')}, None
+    monkeypatch.setattr(capture.commands_holdings, 'fetch_monitor_price_quotes', quotes)
+    bundle = capture.collect(DATABASE, scoped_parameters(), source=SOURCE)
+    assert asked == [['515800']] and bundle['quotes'] == {} and bundle['local']['holdings'] == []
+    assert bundle['portfolio_value'] == pytest.approx(1200.)
+    assert bundle['denominator_evidence']['ledger_cash'] == 100. and bundle['denominator_evidence']['benchmark_sleeve_shares'] == 1000

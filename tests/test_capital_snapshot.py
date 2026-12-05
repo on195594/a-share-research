@@ -16,7 +16,6 @@ from a_share_research.core.providers import TushareFundamentalsProvider
 from a_share_research.policy import capture, registry
 from a_share_research.policy.v0 import account_store, commands_holdings, paths
 from a_share_research.policy.v0 import db as policy_db
-from a_share_research.policy.v0.domain import BENCHMARK_NAME
 from a_share_research.policy.v0.market_quotes import PriceQuote
 from a_share_research.policy.v0.portfolio_scenario import Leg, adjudicate
 from support.policy import scoped_parameters
@@ -693,10 +692,11 @@ def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
         ('executable', None), ('rejected', 'position_risk_limit'), ('executable', None)]
     assert '600991' in ruling['legs'][1]['detail'] and '515800' not in ruling['reductions']
 
-    # Every policy read (monitor, holdings check, daily brief) projects the ledger through this session.
+    # Policy reads (monitor, holdings check, daily brief) see stocks only; ledger performance keeps the sleeve's events.
     with policy_db.read_only_db_session(tmp_path / 'app.db', account_id='fixture') as ro:
-        row = ro.execute("SELECT name, additions_since_main, stop_loss_20 FROM holdings WHERE code='515800'").fetchone()
-    assert row == (BENCHMARK_NAME, 0, None)
+        held = {code for (code,) in ro.execute('SELECT code FROM holdings WHERE exit_date IS NULL')}
+        traded = {code for (code,) in ro.execute('SELECT code FROM holding_events')}
+    assert '515800' not in held and held and '515800' in traded
 
 
 def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():

@@ -898,31 +898,3 @@ def test_snapshot_l3_due_includes_evidence_cadence(
     ]
     assert len(due) == 1
     assert due[0]["evidence_cadence"] == cadence
-
-
-def test_benchmark_sleeve_counts_as_quasi_cash_in_clean_fast_gate(
-    isolated_cache_database, monkeypatch, capsys
-) -> None:
-    for code, shares in [("600036", 500), ("600900", 800), (domain.BENCHMARK, 10000)]:
-        _seed_holding(isolated_cache_database, code, shares=shares)
-    with sqlite3.connect(isolated_cache_database) as conn:
-        conn.execute(
-            """UPDATE holdings SET framework=NULL, framework_confident=0, stop_loss_15=NULL, stop_loss_20=NULL
-               WHERE code=?""",
-            (domain.BENCHMARK,),
-        )
-        # The sleeve has no thesis or L3 conditions, as the ledger projection opens it.
-        for table in ("holding_l3_conditions", "holding_thesis_versions"):
-            conn.execute(f"DELETE FROM {table} WHERE holding_id=(SELECT id FROM holdings WHERE code=?)",
-                         (domain.BENCHMARK,))
-    mock_price_quotes(monkeypatch, _quotes)
-
-    result, payload = _run(isolated_cache_database, capsys, ["--portfolio-value", "3000000"])
-
-    assert result == 0
-    assert payload["stop_reason"] == "clean_fast_gate"
-    assert payload["escalations"] == [] and payload["data_gaps"] == []
-    sleeve, = (h for h in payload["holdings"] if h["code"] == domain.BENCHMARK)
-    assert (sleeve["market_value"], sleeve["stop_risk"]) == (1_000_000, 0)
-    # Only the two stocks carry stop risk: (100 - 80) per share.
-    assert payload["account"]["total_stop_risk"] == 1300 * 20

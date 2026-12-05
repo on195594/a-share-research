@@ -86,6 +86,13 @@ def _verify_ledger(conn: sqlite3.Connection, database: Path, source: dict, *, ve
     return float(cash)
 
 
+def _sleeve_shares(conn: sqlite3.Connection, source: dict) -> int:
+    """The quasi-cash sleeve is no policy holding (account_store.install), but its value stays in the denominator."""
+    shares, = conn.execute('SELECT json_extract(projection, ?) FROM main.account_books WHERE account_id=?',
+                           (f'$.positions."{domain.BENCHMARK}"', source['watermark']['account_id'])).fetchone()
+    return shares or 0
+
+
 @contextmanager
 def ledger_session[T](database: Path, parameters: dict, source: dict | None, read: Callable[[sqlite3.Connection], T],
                       *, include_analysis: bool = True,
@@ -117,8 +124,11 @@ def ledger_session[T](database: Path, parameters: dict, source: dict | None, rea
 def collect(database: Path, parameters: dict, *, source: dict | None = None, include_research: bool = True,
             verify_evidence: bool = True) -> dict:
     """Capture verified account inputs, stored research and bounded quotes as a replayable JSON bundle."""
-    with ledger_session(database, parameters, source, commands_monitor._load_monitor_local_snapshot,
-                        verify_evidence=verify_evidence) as (now, cash, local):
+    def read(conn):
+        return commands_monitor._load_monitor_local_snapshot(conn), _sleeve_shares(conn, source)
+
+    with ledger_session(database, parameters, source, read,
+                        verify_evidence=verify_evidence) as (now, cash, (local, sleeve)):
         # Own a JSON copy so collection cannot accidentally mutate the registered parameters.
         parameters = json.loads(gate.canonical(parameters))
         # ledger_session verified the originals on entry and re-checks the full source state on exit.
@@ -131,10 +141,14 @@ def collect(database: Path, parameters: dict, *, source: dict | None = None, inc
         if codes and os.environ.get('TUSHARE_TOKEN'):
             from a_share_research.core.providers import TushareFundamentalsProvider
             TushareFundamentalsProvider(cache_path=industry_cache).fetch_industry_map()
-        quotes, industry = commands_holdings.fetch_monitor_price_quotes(codes, industry_cache)
-        denominator = _ledger_denominator(parameters, now, source, cash, local['holdings'], quotes)
+        valued = [*local['holdings'], dict(code=domain.BENCHMARK, shares=sleeve)] if sleeve else local['holdings']
+        quotes, industry = commands_holdings.fetch_monitor_price_quotes([*codes, domain.BENCHMARK] if sleeve else codes,
+                                                                        industry_cache)
+        denominator = _ledger_denominator(parameters, now, source, cash, valued, quotes)
+        quotes = {code: quotes[code] for code in codes}
         denominator_evidence = denominator.denominator_evidence() | dict(
-            portfolio_value_source='ledger_cash_and_quotes', ledger_cash=cash, portfolio_value_recorded_at=now.isoformat())
+            portfolio_value_source='ledger_cash_and_quotes', ledger_cash=cash, benchmark_sleeve_shares=sleeve,
+            portfolio_value_recorded_at=now.isoformat())
         return evaluation.pack(dict(
             local=local, quotes=quotes, portfolio_value=denominator.portfolio_value,
             industry_result=industry, now=now, risk_policy=parameters,
