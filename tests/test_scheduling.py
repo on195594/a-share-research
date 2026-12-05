@@ -829,7 +829,7 @@ def test_judgment_scoring_runs_on_slow_worker_and_notifies_only_acked_changes(co
     worker.run_once(conn, 'slow')
     failed = run(ctx, 'judgment_scoring', '2026-W45')
     assert failed['status'] == 'failed' and failed['state'] is None and failed['error_code'] == 'service_failure'
-    assert failed['error'] == 'A3 RuntimeError：行情缺口'
+    assert failed['error'] == 'A3 RuntimeError'
     # Asking again reruns the slot as a new attempt; a stale result of the earlier attempt cannot land.
     stale = conn.execute("SELECT * FROM scheduled_runs WHERE id=?", (failed['run_id'],)).fetchone()
     retry = invoke(ctx, 'schedule_run', dict(job='judgment_scoring', slot='2026-W45'))['data']

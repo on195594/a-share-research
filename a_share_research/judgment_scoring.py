@@ -128,7 +128,8 @@ def compute(database: str, today) -> dict:
 
 class ScoringError(RuntimeError):
     def __init__(self, stage, exc):
-        super().__init__(f'{stage} {type(exc).__name__}：{market.redact_error(exc)}')
+        # Provider messages stay in the worker log; the delivered error names only the scorer and type.
+        super().__init__(f'{stage} {type(exc).__name__}')
 
 
 def _previous(conn, row) -> dict | None:
