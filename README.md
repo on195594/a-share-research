@@ -74,7 +74,7 @@ uv run python -m a_share_research.research_mcp --replay 1   # stdio 只读加载
 DATA_DIR=/path/to/data uv run python -m a_share_research.eval_report RUN_ID ...
 ```
 
-只读完整性巡检核对库内 JSON、哈希与关联，以及 `pdf/` 和已引用的 `account-evidence/` 原件（凭证目录可用 `--evidence-dir` 指定），有问题时以 1 退出；正式备份与恢复须用尚不存在的目标目录（默认包含同目录 `pdf/` 与 `account-evidence/`，可用 `--pdf-directory`/`--evidence-directory` 指定）。备份快照使用 DELETE 模式，恢复后须在切换数据前执行目标版本的 `migrate` 切回 WAL 并核对高水位与引用（[数据层治理](ARCHITECTURE.md#数据层与迁移治理)）：
+只读完整性巡检核对库内 JSON、哈希、外键与关联，以及 `pdf/` 和已引用的 `account-evidence/` 原件（凭证目录默认取库文件同目录，可用 `--evidence-dir` 指定），有问题时以 1 退出；正式备份与恢复须用尚不存在的目标目录（默认包含同目录 `pdf/` 与 `account-evidence/`，可用 `--pdf-directory`/`--evidence-directory` 指定）。备份快照使用 DELETE 模式，恢复后须在切换数据前执行目标版本的 `migrate` 切回 WAL 并核对高水位与引用（[数据层治理](ARCHITECTURE.md#数据层与迁移治理)）：
 
 ```bash
 docker exec a-share-research-worker python -m a_share_research.integrity

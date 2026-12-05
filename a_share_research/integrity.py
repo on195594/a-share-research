@@ -61,6 +61,11 @@ def _object(text: str | None) -> dict | None:
 def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
     problems = [f"SQLite integrity_check：{row[0]}" for row in conn.execute("PRAGMA integrity_check")
                 if row[0] != "ok"]
+    # capital_recommendations' references are generated from its JSON, which may be malformed; checked below.
+    for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"
+                                 " AND name != 'capital_recommendations' ORDER BY name").fetchall():
+        for row in conn.execute(f'PRAGMA foreign_key_check("{table}")'):
+            problems.append(f"{table} 第 {row[1]} 行：引用的 {row[2]} 记录不存在")
     materials: dict[int, str] = {}
     for run in conn.execute("SELECT id, identity, material FROM runs WHERE material IS NOT NULL ORDER BY id"):
         snapshot = _object(run["material"])
@@ -151,13 +156,11 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
 
 def _check_capital(conn: sqlite3.Connection, problems: list[str]) -> None:
     """v26–v29 decision tables. Generated columns are never read: they raise on malformed JSON."""
-    recommendations = set()
     if _columns(conn, "capital_recommendations"):
         identities = {row[0] for row in conn.execute("SELECT identity FROM policy_versions")}
         activations = {row[0] for row in conn.execute("SELECT id FROM policy_activations")}
         for row in conn.execute("SELECT id, content_hash, snapshot, proposal, ruling"
                                 " FROM capital_recommendations ORDER BY id"):
-            recommendations.add(row["id"])
             content = {field: _object(row[field]) for field in ("snapshot", "proposal", "ruling")}
             broken = [field for field, value in content.items() if value is None]
             if broken:
@@ -169,9 +172,10 @@ def _check_capital(conn: sqlite3.Connection, problems: list[str]) -> None:
                 matches = False
             if not matches:
                 problems.append(f"资金建议 {row['id']}：内容与写入时的哈希不符")
-            if content["snapshot"].get("identity") not in identities:
+            identity, activation = content["snapshot"].get("identity"), content["snapshot"].get("activation_id")
+            if not isinstance(identity, str) or identity not in identities:
                 problems.append(f"资金建议 {row['id']}：引用的政策身份不存在")
-            if content["snapshot"].get("activation_id") not in activations:
+            if type(activation) is not int or activation not in activations:
                 problems.append(f"资金建议 {row['id']}：引用的政策激活不存在")
     if _columns(conn, "capital_decision_tasks"):
         for row in conn.execute("SELECT id, status, recommendation_id, calls FROM capital_decision_tasks ORDER BY id"):
@@ -181,17 +185,12 @@ def _check_capital(conn: sqlite3.Connection, problems: list[str]) -> None:
                 calls = None
             if not isinstance(calls, list):
                 problems.append(f"资金决定任务 {row['id']}：calls 不是 JSON 数组")
-            if row["recommendation_id"] is None:
-                if row["status"] == "done":
-                    problems.append(f"资金决定任务 {row['id']}：已完成但未关联资金建议")
-            elif row["recommendation_id"] not in recommendations:
-                problems.append(f"资金决定任务 {row['id']}：关联的资金建议 {row['recommendation_id']} 不存在")
+            if row["recommendation_id"] is None and row["status"] == "done":
+                problems.append(f"资金决定任务 {row['id']}：已完成但未关联资金建议")
     if _columns(conn, "capital_simulations"):
         for row in conn.execute("SELECT recommendation_id, state FROM capital_simulations ORDER BY recommendation_id"):
             if _object(row["state"]) is None:
                 problems.append(f"资金建议 {row['recommendation_id']} 的模拟：state 不是 JSON 对象")
-            if row["recommendation_id"] not in recommendations:
-                problems.append(f"资金建议 {row['recommendation_id']} 的模拟：资金建议不存在")
     if _columns(conn, "scheduled_runs"):
         for row in conn.execute("SELECT id, state, result FROM scheduled_runs ORDER BY id"):
             for field in ("state", "result"):
@@ -232,7 +231,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--db", type=Path, default=db.DATA / "app.db")
     parser.add_argument("--pdf-dir", type=Path, default=db.DATA / "pdf")
-    parser.add_argument("--evidence-dir", type=Path, default=db.DATA / "account-evidence")
+    parser.add_argument("--evidence-dir", type=Path, help="default: account-evidence beside --db")
     args = parser.parse_args()
     problems, counts = check(args.db, args.pdf_dir, args.evidence_dir)
     print(json.dumps({"ok": not problems, "counts": counts, "problems": problems}, ensure_ascii=False, indent=2))

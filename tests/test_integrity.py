@@ -437,7 +437,16 @@ def test_decision_links_and_task_calls_are_listed(backup_source):
         conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)"
                      " VALUES('capital-orphan',1,'now','done','[]')")
         conn.execute("UPDATE scheduled_runs SET result = '[]'")
+        conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,recommendation_id,calls)"
+                     " VALUES('capital-dangling',1,'now','done',999,'[]')")
+        # An unhashable reference must be listed, not abort the check.
+        conn.executescript("DROP TRIGGER capital_recommendations_no_update;"
+                           "UPDATE capital_recommendations SET snapshot = json_set(snapshot, '$.identity', json('[1]'),"
+                           " '$.activation_id', json('{}'))")
     assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == [
+        'capital_decision_tasks 第 3 行：引用的 capital_recommendations 记录不存在',
+        f'资金建议 {rec}：内容与写入时的哈希不符', f'资金建议 {rec}：引用的政策身份不存在',
+        f'资金建议 {rec}：引用的政策激活不存在',
         '资金决定任务 1：calls 不是 JSON 数组', '资金决定任务 2：已完成但未关联资金建议',
         '定时任务 1：result 不是 JSON 对象']
 
@@ -448,12 +457,15 @@ def test_evidence_directory_option_and_pre_v8_pre_v25_backup(backup_source, tmp_
     database = directory / 'app.db'
 
     def run(evidence_dir):
-        monkeypatch.setattr('sys.argv', ['integrity', '--db', str(database), '--pdf-dir', str(directory / 'pdf'),
-                                         '--evidence-dir', str(evidence_dir)])
+        option = ['--evidence-dir', str(evidence_dir)] if evidence_dir else []
+        monkeypatch.setattr('sys.argv', ['integrity', '--db', str(database), '--pdf-dir', str(directory / 'pdf'), *option])
         with pytest.raises(SystemExit) as exit:
             integrity.main()
         return exit.value.code, json.loads(capsys.readouterr().out)
 
+    # Without the option a restored copy is checked against its own evidence, not the configured data directory's.
+    monkeypatch.setattr(db, 'DATA', tmp_path / 'production')
+    assert run(None) == (0, run(directory / 'account-evidence')[1])
     missing = tmp_path / 'no-evidence'
     code, report = run(missing)
     assert code == 1 and len(report['problems']) == 1
