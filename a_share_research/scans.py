@@ -21,6 +21,26 @@ RISK = re.compile(r'立案|行政处罚|监管工作函|监管函|问询函|关�
 GOVERNANCE = re.compile(r'资金占用|占用(?:上市)?公司资金|违规担保')
 # Policies, periodic fund-flow tables and no-occupation undertakings are routine filings.
 GOVERNANCE_ROUTINE = re.compile(r'制度|办法|规则|汇总表|专项说明|承诺函|不存在|其他关联资金往来')
+# Forced loss of a holder's stake: freezes, judicial sales, margin calls and pledge defaults.
+DISTRESS = re.compile(r'冻结|司法(?:拍卖|变卖|处置|执行)|强制(?:变卖|执行)|平仓|被动(?:减持|出售)|违约处置|质押[^，、]{0,6}违约')
+DISTRESS_ROUTINE = re.compile(r'结果|届满|完毕|终止|已完成|解冻|制度')
+# Releases and completed transfers close an earlier distress event; stripped before matching so a
+# new freeze named in the same title still counts.
+RELEASED = re.compile(r'解除[^，。暨被]{0,8}?冻结(?:[和及、](?:解除)?(?:司法)?再?轮候冻结)?'
+                      r'|(?:拍卖|变卖)[^、，暨及和]{0,6}?(?:完成过户|过户完成)')
+# Sell-down plans pre-disclosed by major holders, directors or executives.
+SELLDOWN = re.compile(r'拟减持|减持(?:公司)?(?:股份|股票)?计划')
+SELLDOWN_ROUTINE = re.compile(r'结果|届满|期满|完毕|完成|终止|未减持|不减持|未实施|进展|过半|触及|回购|员工持股|战略配售|资管计划')
+# Exchange rules require these notices only once provisions reach 10% of audited net profit.
+IMPAIRMENT = re.compile(r'计提[^，。；]{0,16}减值|商誉[^，。；]{0,6}减值[^，。；]{0,6}风险')
+IMPAIRMENT_ROUTINE = re.compile(r'制度|办法|规则|测试报告|评估报告|核查意见|说明|议案|收回')
+# Administered prices, trade remedies, sanctions and realized hedging losses; derivative progress
+# notices are due only once losses cross the exchange disclosure threshold.
+EXTERNAL = re.compile(r'集中带量采购|(?:药品|耗材|采购联盟)集中采购|集采|(?<!相)关税|反倾销|反补贴|出口管制|实体清单|制裁|电价'
+                      r'|(?:套期保值|衍生品)[^，。；]{0,10}(?:进展|亏损|损失)')
+EXTERNAL_ROUTINE = re.compile(r'制度|草案|合规政策|退税|发电量|补助|(?<!反)补贴')
+SIGNALS = ((GOVERNANCE, GOVERNANCE_ROUTINE, 3), (DISTRESS, DISTRESS_ROUTINE, 3), (SELLDOWN, SELLDOWN_ROUTINE, 2),
+           (IMPAIRMENT, IMPAIRMENT_ROUTINE, 2), (EXTERNAL, EXTERNAL_ROUTINE, 2))
 FORECAST = re.compile('业绩预告|业绩快报|业绩修正|业绩预亏|业绩预减|业绩预盈|业绩预增')
 PERIODIC = re.compile('年度报告|季度报告|年报|半年报|季报')
 PERIOD = re.compile(r'(\d{4})\s*年?\s*(前三季度|第?三季度?|半年度|上半年|第?一季度?|年度|全年)')
@@ -44,8 +64,10 @@ REVIEW_LABELS = {
 def classify(title: str) -> tuple[str, int] | None:
     if RISK.search(title):
         return 'major_risk', 2 if any(word in title for word in ('问询函', '关注函')) and '回复' in title else 3
-    if GOVERNANCE.search(title) and not GOVERNANCE_ROUTINE.search(title):
-        return 'major_risk', 3
+    open_title = RELEASED.sub('', title)
+    for signal, routine, severity in SIGNALS:
+        if signal.search(open_title) and not routine.search(title):
+            return 'major_risk', severity
     if FORECAST.search(title):
         return 'forecast', 2
     # Corrections have their own announcement identity and must remain discoverable.

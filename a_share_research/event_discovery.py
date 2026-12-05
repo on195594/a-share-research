@@ -31,6 +31,25 @@ MIN_YOY = 0.30
 MIN_ACCELERATION = 0.15
 MAX_DYNAMIC_PE = 60.0
 MAX_YOY_CAP = 3.0
+# Deducted (扣非) growth floor shared by reports and forecasts that quantify their one-off items.
+MIN_DEDUCTED_YOY = MIN_YOY * 0.5
+
+# Forecast notes quantify one-off items in free text. Comparatives use the same phrases, so a match is
+# skipped when the last period named before it in its sentence is the prior one; the first current amount wins.
+_NUM = r'(-?\d[\d,]*(?:\.\d+)?)\s*'
+_TO = r'(?:至|-|–|—|－|~|～|到)\s*'
+_DEDUCTED = r'扣除非经常性损益(?:后)?的?净利润'
+NONRECURRING_AMOUNT = re.compile(r'(?<!扣除)非经常性损益[^。；%]{0,30}?' + _NUM + r'(万元|亿元)?\s*(?:' + _TO + _NUM + r'(万元|亿元))?')
+DEDUCTED_AMOUNT = re.compile(_DEDUCTED + r'[^。；%]{0,20}?' + _NUM + r'(万元|亿元)(?:\s*' + _TO + _NUM + r'(万元|亿元))?')
+DEDUCTED_YOY = re.compile(_DEDUCTED + r'[^。；]{0,40}?(?:同比|[比较]上年同期)(增长|增加|上升|上涨|下降|减少|变动)\s*' + _NUM
+                          + r'%(?:\s*' + _TO + _NUM + r'%)?')
+PRIOR_PERIOD = re.compile(r'上年|去年|同期|上期')
+CURRENT_PERIOD = re.compile(r'本期|本报告期|报告期内|当期|本年|预计')
+# Unquantified one-off gains named as a main or large driver of the profit change.
+ONE_OFF_DRIVER = re.compile(r'资产处置|处置[^。；]{0,6}(?:资产|股权|子公司|土地)|(?:股权|资产|土地)转让|转让[^。；]{0,8}股权'
+                            r'|土地收储|拆迁补偿|搬迁补偿|政府补助|公允价值变动|执行款|债务重组|业绩补偿')
+ONE_OFF_WEIGHT = re.compile(r'主要|较大|大幅|显著')
+_WAN = {'万元': 1.0, '亿元': 1e4}
 
 CNINFO_PERIODIC_CATEGORY = sources.PERIODIC_CATEGORY
 CNINFO_SKIP_WORDS = (*sources.PERIODIC_SKIP_WORDS, "说明会")
@@ -310,6 +329,74 @@ def _latest_market_rows(
     return latest
 
 
+def _current_match(pattern: re.Pattern, text: str) -> re.Match | None:
+    starts = [0, *(i + 1 for i, ch in enumerate(text) if ch in "。；")]
+    for m in pattern.finditer(text):
+        prefix = text[max(b for b in starts if b <= m.start()):m.start()]
+        prior = [p.end() for p in PRIOR_PERIOD.finditer(prefix)]
+        current = [c.end() for c in CURRENT_PERIOD.finditer(prefix)]
+        if not prior or (current and current[-1] > prior[-1]):
+            return m
+    return None
+
+
+def _current_amount_wan(pattern: re.Pattern, text: str) -> float | None:
+    """Midpoint in 万元 of the first current-period amount; a bare number without a unit is unusable."""
+    if (m := _current_match(pattern, text)) is None:
+        return None
+    low, low_unit, high, high_unit = m.groups()
+    unit = high_unit or low_unit
+    if unit is None:
+        return None
+    values = [float(v.replace(',', '')) for v in (low, high) if v is not None]
+    return sum(values) / len(values) * _WAN[unit]
+
+
+def _prior_deducted_wan(u_row: dict, period: str) -> float | None:
+    """Prior full-year deducted profit from the frozen pool, when the forecast covers a full year."""
+    if not period.endswith("12-31"):
+        return None
+    years = [str(y) for y in u_row.get("years") or []]
+    prior = str(int(period[:4]) - 1)
+    if prior not in years:
+        return None
+    value = _finite((u_row.get("profit_dedt") or [])[years.index(prior)])
+    return None if value is None else value / 1e4
+
+
+def _forecast_text(row: dict) -> str:
+    return f"{row.get('change_reason') or ''}。{row.get('summary') or ''}"
+
+
+def forecast_deducted_yoy(row: dict, period: str, mid_wan: float, last_wan: float, u_row: dict) -> float | None:
+    """Deducted YoY a forecast states or implies, or None when its text gives no numbers.
+
+    The stated YoY wins; otherwise a stated deducted profit, or 归母 minus a stated non-recurring
+    amount, is set against the frozen prior deducted profit. Non-positive deducted profit is -inf and a
+    turnaround from a deducted loss is +inf.
+    """
+    text = _forecast_text(row)
+    if m := _current_match(DEDUCTED_YOY, text):
+        direction, low, high = m.groups()
+        values = [float(v.replace(',', '')) for v in (low, high) if v is not None]
+        return sum(values) / len(values) / 100 * (-1 if direction in ("下降", "减少") else 1)
+    deducted = _current_amount_wan(DEDUCTED_AMOUNT, text)
+    if deducted is None and (nonrecurring := _current_amount_wan(NONRECURRING_AMOUNT, text)) is not None:
+        deducted = mid_wan - nonrecurring
+    if deducted is None:
+        return None
+    if deducted <= 0:
+        return -math.inf
+    base = _prior_deducted_wan(u_row, period)
+    base = last_wan if base is None else base
+    return (deducted - base) / base if base > 0 else math.inf
+
+
+def forecast_one_off(row: dict) -> bool:
+    """A one-off gain named as a main or large driver of the change, without an amount."""
+    return any(ONE_OFF_DRIVER.search(s) and ONE_OFF_WEIGHT.search(s) for s in re.split(r'[。；]', _forecast_text(row)))
+
+
 def evaluate_forecast_rows(
     rows: list[dict],
     pool: dict[str, dict],
@@ -341,7 +428,16 @@ def evaluate_forecast_rows(
             profit_yi=((pmin + pmax) / 2.0) / 1e4, last_yi=last_wan / 1e4, min_profit_yi=pmin / 1e4,
             mv_yi_override=(mv_overrides or {}).get(code),
         ):
-            candidates.append(cand)
+            # A quantified deducted YoY is held to the report-path floor and caps the ranking strength.
+            deducted_yoy = forecast_deducted_yoy(row, period, (pmin + pmax) / 2.0, last_wan, pool[code])
+            if deducted_yoy is None:
+                candidates.append(cand | {"one_off": forecast_one_off(row)})
+            elif deducted_yoy >= MIN_DEDUCTED_YOY:
+                if deducted_yoy < cand["yoy"]:
+                    acceleration = deducted_yoy - _baseline_growth(pool[code])
+                    cand |= {"deducted_yoy": round(deducted_yoy, 4),
+                             "strength": _strength(deducted_yoy, acceleration, cand["dynamic_pe"])}
+                candidates.append(cand | {"one_off": False})
     return candidates
 
 
@@ -490,7 +586,7 @@ def evaluate_periodic_signal(
 
     if sq_dedt_prev > 0:
         dedt_yoy = (sq_dedt - sq_dedt_prev) / sq_dedt_prev
-        if dedt_yoy < MIN_YOY * 0.5:
+        if dedt_yoy < MIN_DEDUCTED_YOY:
             return None
 
     prior_q = _previous_quarter(period)
@@ -648,11 +744,14 @@ def report_rc_counts(rows: list[dict]) -> dict[str, int]:
 
 
 def rank_candidates(candidates: list[dict], rc_counts: dict[str, int] | None = None) -> list[dict]:
-    """Merge duplicates per company and rank by strength; low 90-day `report_rc` breaks ties ONLY."""
+    """Merge duplicates per company and rank by strength; low 90-day `report_rc` breaks ties ONLY.
+
+    Forecasts that name an unquantified main one-off driver rank after every clean candidate.
+    """
     rc_counts = rc_counts or {}
     merged = _dedup_candidates(candidates)
     ranked = [item | {"rc_count": rc_counts.get(item["code"], item.get("rc_count", 0))} for item in merged.values()]
-    return sorted(ranked, key=lambda c: (-round(c["strength"], 2), c["rc_count"], c["code"]))
+    return sorted(ranked, key=lambda c: (c.get("one_off", False), -round(c["strength"], 2), c["rc_count"], c["code"]))
 
 
 def discover(
@@ -868,7 +967,9 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
         return queued
     best = ranked[0]
     ann_compact = best["announced"].replace("-", "")
-    question = render_prompt("discovery_question.j2", event=best, trap=best["windfall"]).strip()
+    question = render_prompt(
+        "discovery_question.j2", event=best, trap=best["windfall"], one_off=best.get("one_off", False),
+    ).strip()
     run_id = service.submit(
         conn,
         best["code"],

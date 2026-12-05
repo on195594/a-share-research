@@ -445,3 +445,13 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
     picks = soup.find(attrs={'aria-label': 'AI 买入对比初筛池'}).table.tbody
     assert [[c.get_text(' ', strip=True) for c in r.find_all(['th', 'td'])] for r in picks.find_all('tr')][0] == [
         '000982', first_fill, '批次 7 S10 / SQ3 6 个月 2026-11-30', '+12.34%', '+5.00%', '+8.00%', '+7.34%']
+
+
+def test_external_shock_question_is_a_public_research_question(account):
+    _, _, snapshot = account
+    question = '行业监管定价、外部关税管制或汇率波动是否改变盈利与估值假设？'
+    proposal = rotation() | dict(research=[dict(code='600981', question=question)])
+    assert ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, []).research[0].question == question
+    with pytest.raises(ValueError, match='research_questions'):
+        ledger.validate_proposal(rotation() | dict(research=[dict(code='600981', question=question[:-1])]),
+                                 snapshot, snapshot.candidate_closes, [])

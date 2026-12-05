@@ -535,3 +535,54 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path):
     immediate_idx = statements.index("BEGIN IMMEDIATE")
     insert_idx = next(i for i, sql in enumerate(statements) if sql.startswith("INSERT INTO runs"))
     assert deferred_idx < first_commit < immediate_idx < insert_idx
+
+
+def test_forecast_one_off_profit_is_filtered_or_demoted_from_real_change_reasons():
+    rows = json.loads((DATA / "forecast-nonrecurring.json").read_text())["rows"]
+    # Pool and market values are labelled fixtures: flat history and a 20x PE keep every real forecast
+    # above the 归母 gate, so only the deducted-profit screen decides.
+    pool = {code[:6]: {"code": code, "name": code, "status": "ok", "total_mv_yi": 1.0, "growth": 0.0} for code in rows}
+    mv = {code[:6]: 20 * (row["net_profit_min"] + row["net_profit_max"]) / 2 / 1e4 for code, row in rows.items()}
+    days = sorted({row["ann_date"] for row in rows.values()})
+
+    def evaluate(pool):
+        cands = event_discovery.evaluate_forecast_rows(list(rows.values()), pool, {}, set(), days, mv_overrides=mv)
+        return {c["code"]: c for c in cands}
+
+    def screen(pool):
+        return {code: c["one_off"] for code, c in evaluate(pool).items()}
+
+    assert screen(pool) == {
+        # 300054 states 3,900万 of 7.15亿 is one-off; 002849 states deducted growth 71%-156%; 688363 only
+        # states last year's deducted profit, which must not be read as this year's.
+        "300054": False, "002849": False, "688363": False,
+        # Named main one-off drivers without an amount demote but stay eligible.
+        "000037": True, "002975": True,
+    }
+    # Rejected: 300809 and 300444 one-off amounts (亿元 range, 公允价值) leave deducted growth under the floor,
+    # 002370 and 000531 state falling deducted profit, 300442 states +5.7%-11.3%, 301616 states a deducted
+    # profit range of 9,100-10,100万 against 9,294万 last year, and 300771's 4,000万 one-off leaves +1%
+    # over last year's 归母.
+    # 300771's note says last year's 3,948万 归母 held 4,160万 one-off; the frozen prior deducted profit
+    # turns the same one-off into a turnaround from a loss.
+    with_prior = pool | {"300771": pool["300771"] | {"years": ["2023", "2024"], "profit_dedt": [None, (3947.9 - 4159.81) * 1e4]}}
+    assert screen(with_prior)["300771"] is False
+    # 300054 keeps its 归母 +37% for display but ranks on deducted (7.15亿 − 0.39亿) / 5.21亿 − 1 = +29.8%.
+    kept = evaluate(pool)["300054"]
+    assert kept["yoy"] == pytest.approx(71500 / 52069.65 - 1, rel=1e-3)
+    assert kept["deducted_yoy"] == pytest.approx(67600 / 52069.65 - 1, rel=1e-3)
+    assert kept["strength"] == pytest.approx(event_discovery._strength(kept["deducted_yoy"], kept["deducted_yoy"], 20.0), abs=1e-3)
+    # 002849 states deducted growth above its 归母 growth, so its strength stays on 归母.
+    assert "deducted_yoy" not in evaluate(pool)["002849"]
+
+
+def test_one_off_forecast_ranks_after_clean_candidates_and_flags_question():
+    from a_share_research.prompts import render_prompt
+
+    clean = {"code": "000001", "source": "forecast", "strength": 0.5, "rc_count": 0, "one_off": False}
+    one_off = {"code": "000002", "source": "forecast", "strength": 2.0, "rc_count": 0, "one_off": True}
+    periodic = {"code": "000003", "source": "periodic", "strength": 0.4, "rc_count": 0}
+    assert [c["code"] for c in event_discovery.rank_candidates([one_off, clean, periodic])] == ["000001", "000003", "000002"]
+    event = one_off | {"announced": "2026-01-23", "period": "2025-12-31", "yoy": 1.0, "acceleration": 1.0, "dynamic_pe": 20.0}
+    assert "一次性" in render_prompt("discovery_question.j2", event=event, trap=False, one_off=True)
+    assert "一次性" not in render_prompt("discovery_question.j2", event=event, trap=False, one_off=False)

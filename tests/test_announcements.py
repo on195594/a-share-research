@@ -82,3 +82,28 @@ def test_industrial_fulian_same_date_has_no_mismatch_notice():
         report["market_date"], report["price"],
     ))
     assert not notice.strip()
+
+
+RISK_TITLES = json.loads((Path(__file__).parent / "data/risk-announcements.json").read_text())["items"]
+
+
+@pytest.mark.parametrize("item", RISK_TITLES, ids=lambda item: item["raw"]["announcementTitle"])
+def test_risk_titles_and_routine_look_alikes(item):
+    from a_share_research import scans
+
+    title = item["raw"]["announcementTitle"]
+    assert scans.classify(title) == (tuple(item["expected"]) if item["expected"] else None)
+    events = scans.normalize_announcements([item["raw"]], item["code"])
+    assert [(e["kind"], e["severity"]) for e in events] == ([tuple(item["expected"])] if item["expected"] else [])
+
+
+def test_risk_signals_strip_only_released_freezes():
+    from a_share_research import scans
+
+    # Minimal marked variants of captured titles: a new freeze survives a release clause in the same title.
+    released = "关于控股股东部分股份解除司法冻结的公告"
+    assert scans.classify(released) is None
+    assert scans.classify(released.replace("的公告", "暨新增被轮候冻结的公告")) == ("major_risk", 3)
+    # Routine words veto the whole title, so a sell-down result never reads as a new plan.
+    assert scans.classify("关于控股股东减持股份计划公告") == ("major_risk", 2)
+    assert scans.classify("关于控股股东减持股份计划实施完毕的公告") is None
