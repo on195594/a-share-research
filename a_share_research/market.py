@@ -1,6 +1,7 @@
 """TuShare gateway: clients, raw-response cache and shared upstream pacing."""
 
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -321,6 +322,17 @@ def retrying_query(pro, api: str, **params) -> pd.DataFrame:
             if attempt == 2:
                 raise ScreenError(f"{api} {params.get('ts_code') or params.get('trade_date') or ''}: {exc}") from exc
             time.sleep(1 + attempt * 2)
+    raise AssertionError("unreachable")
+
+
+def full_table(pro, api: str, **params) -> pd.DataFrame:
+    """Every row of a whole-market endpoint indexed by ts_code; one page can be short of the market."""
+    rows = pd.DataFrame()
+    for offset in itertools.count(0, 5000):
+        page = retrying_query(pro, api, offset=offset, limit=5000, **params)
+        rows = pd.concat([rows, page.set_index("ts_code")], verify_integrity=True)
+        if len(page) < 5000:
+            return rows
     raise AssertionError("unreachable")
 
 

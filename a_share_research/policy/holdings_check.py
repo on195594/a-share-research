@@ -171,8 +171,14 @@ def collect(database: Path, parameters: dict, *, source: dict | None = None,
         if holdings:
             codes = [row[1] for row in holdings]
             quotes = market_quotes.fetch_current_price_quotes(codes)
-            # The v0 provider currently returns None. Retain that absence, never invent a market count.
-            market_snapshot = market_quotes.fetch_market_limit_down_snapshot()
+            # Only a second-stop break or an open P3 defer needs tradability and the market count.
+            deferred = {row[0] for row in defers}
+            today = now.date().isoformat()
+            review = [code for holding_id, code, *_, stop_loss_20 in holdings
+                      if holding_id in deferred or (quote := quotes.get(code)) is not None
+                      and quote.quote_date == today and stop_loss_20 is not None and quote.price <= stop_loss_20]
+            if review:
+                quotes, market_snapshot = market_quotes.fetch_stop_review(review, quotes, now)
         return evaluation.pack(dict(risk_policy=parameters, now=now, holdings=[list(row) for row in holdings],
                                     defers=[list(row) for row in defers], quotes=quotes,
                                     market_snapshot=market_snapshot))

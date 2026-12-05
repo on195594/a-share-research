@@ -1,9 +1,6 @@
 """Published opening conditions and total-return marks for both capital paths."""
 from decimal import Decimal
 from functools import cached_property
-from itertools import count
-
-import pandas as pd
 
 from a_share_research import capital_simulation, market, screening, stock_codes
 
@@ -23,14 +20,7 @@ class Session:
         self.pro, self.day = pro, day.replace('-', '')
 
     def _table(self, api, fields, **params):
-        # Whole-market results can exceed a page. Reject overlapping pages at the provider boundary.
-        rows = pd.DataFrame()
-        for offset in count(0, 5000):
-            page = market.retrying_query(self.pro, api, trade_date=self.day, fields=fields,
-                                         offset=offset, limit=5000, **params)
-            rows = pd.concat([rows, page.set_index('ts_code')], verify_integrity=True)
-            if len(page) < 5000:
-                return rows
+        return market.full_table(self.pro, api, trade_date=self.day, fields=fields, **params)
 
     @cached_property
     def stocks(self):

@@ -1,7 +1,7 @@
-"""Holdings check and state-machine tests, not market or investment evidence.
+"""Holdings check and state-machine tests, not investment evidence.
 
-The market snapshot provider currently returns None. The 500/501 values below
-are explicitly synthetic boundaries, not observations of a liquidity shock.
+The 500/501 values in ``market`` are explicitly synthetic boundaries; the archived
+samples below are counts computed from real TuShare and Sina captures.
 """
 from copy import deepcopy
 from dataclasses import asdict
@@ -36,7 +36,7 @@ def evaluate(value):
 
 
 def market(value, count):
-    value['market_snapshot'] = dict(limit_down_count=count, universe=5000, eligible_count=4800,
+    value['market_snapshot'] = dict(limit_down_count=count, universe=5000, eligible_count=4800, unresolved_count=0,
                                   coverage='full', status='final', source='official exchange', as_of=value['now'], is_final=True)
     return value
 
@@ -179,3 +179,49 @@ def test_json_evidence_nonfinite_result_rejected_at_evaluation_boundary():
     value['defers'][0][1] = json.dumps(dict(defer_started_at=START, original_price=float('nan')))
     with pytest.raises(ValueError, match='finite JSON'):
         evaluate(value)
+
+
+# Archived from real captures: market_quotes.fetch_stop_review over the TuShare
+# stk_limit/daily/suspend_d samples in tests/policy_v0/fixtures/tushare, and the Sina
+# close lines of 2026-12-04 in tests/policy_v0/fixtures/sina/20261204-close-review.txt.
+def _final(day, count, universe, eligible):
+    return dict(limit_down_count=count, universe=universe, eligible_count=eligible, unresolved_count=0,
+                coverage='full', status='final', sources=['tushare.stk_limit', 'tushare.daily'],
+                as_of=f'{day}T15:00:00+08:00', is_final=True)
+
+
+CLOSE_20261204 = _final('2026-12-04', 67, 5582, 5578)
+SHOCK_20250407 = _final('2025-04-07', 3038, 5406, 5391)
+SINA_20261204 = {
+    '600036': PriceQuote(42.18, '2026-12-04', '15:34:58', 'sina', False, False, 'trading', 42.05),
+    '000530': PriceQuote(12.91, '2026-12-04', '15:35:15', 'sina', False, True, 'trading', 14.34),
+    '603213': PriceQuote(14.75, '2026-12-04', '15:35:33', 'sina', True, False, 'suspended', 14.75),
+}
+
+
+def archived(now, code, stop_20, quote, snapshot):
+    value = bundle()
+    value.update(now=now, holdings=[[1, code, None, stop_20 * 1.25, stop_20 * 1.07, stop_20]],
+                 quotes={code: asdict(quote)}, market_snapshot=snapshot)
+    return evaluate(value)['checks'][0]
+
+
+def test_archived_normal_close_keeps_the_stop_executable():
+    check = archived('2026-12-04T16:00:00+08:00', '600036', 42.4, SINA_20261204['600036'], CLOSE_20261204)
+    assert (check['p3']['status'], check['p3']['reason_code']) == ('clear', 'stop_loss_20_clear')
+    assert '建议立即止损' in check['status'] and '暂不可执行' not in check['status']
+
+
+def test_archived_2025_04_07_shock_defers_for_24_hours():
+    # 600036 closed at 40.83 that day (TuShare daily).
+    quote = PriceQuote(40.83, '2025-04-07', '15:00:00', 'sina', False, False, 'trading')
+    check = archived('2025-04-07T16:00:00+08:00', '600036', 42.4, quote, SHOCK_20250407)
+    assert (check['p3']['status'], check['p3']['review_due']) == ('deferred', '2025-04-08T16:00:00+08:00')
+    assert 'P3:deferred(price_stop2_liquidity_defer)' in check['status'] and '建议立即止损' not in check['status']
+
+
+@pytest.mark.parametrize('code,stop_20', [('000530', 13.), ('603213', 15.)])
+def test_archived_locked_or_halted_holding_is_untradeable(code, stop_20):
+    check = archived('2026-12-04T16:00:00+08:00', code, stop_20, SINA_20261204[code], CLOSE_20261204)
+    assert (check['p3']['status'], check['p3']['action_eligible']) == ('untradeable', False)
+    assert 'P3:untradeable(quote_untradeable)' in check['status']

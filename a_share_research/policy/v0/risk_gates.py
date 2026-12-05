@@ -29,6 +29,16 @@ OFFICIAL_SOURCE_MARKERS = (
     "审计",
 )
 _UNTRUSTED_SOURCE_MARKERS = ("news", "search", "media", "雪球", "东方财富", "新闻")
+# Market snapshots this system computes against TuShare's published exchange limit
+# prices, admitted by exact source list so a free-form label cannot borrow them.
+# Only the published close may be final; a live Sina count holds for 120 seconds.
+COMPUTED_SNAPSHOT_SOURCES = {
+    ("tushare.stk_limit", "tushare.daily"): True,
+    ("tushare.stk_limit", "sina.hq"): False,
+}
+LIQUIDITY_SHOCK_LIMIT_DOWNS = 500
+# A live snapshot is fetched after the ledger moment, within the 25-second capture deadline.
+_CAPTURE_LAG_SECONDS = 30
 
 
 def _finite(value: Any) -> bool:
@@ -88,6 +98,16 @@ def market_snapshot_status(
         if universe is not None
         else False
     )
+    # Stocks whose state the source could not establish; they may still be limit-down.
+    unresolved = _number(snap.get("unresolved_count"))
+    unresolved_valid = (
+        unresolved is not None
+        and unresolved >= 0
+        and unresolved.is_integer()
+        and universe_valid
+        and eligible_valid
+        and unresolved <= universe - eligible
+    )
     sources = _sources(snap.get("sources", snap.get("source")))
     as_of = _parse_time(snap.get("as_of"))
     current = now or datetime.now(CST)
@@ -95,31 +115,32 @@ def market_snapshot_status(
         current = current.replace(tzinfo=CST)
     age = (current - as_of).total_seconds() if as_of else None
     final = bool(snap.get("is_final", snap.get("final")))
-    complete = (
+    computed = COMPUTED_SNAPSHOT_SOURCES.get(tuple(sources))
+    trusted = (computed is not None and (computed or not final)) or _official(sources)
+    fresh = as_of is not None and (
+        final
+        and as_of.date() == current.date()
+        or not final
+        and age is not None
+        and -_CAPTURE_LAG_SECONDS <= age <= 120
+    )
+    complete = bool(
         count_valid
         and universe_valid
         and eligible_valid
+        and unresolved_valid
+        # Unresolved stocks cannot move the count across the threshold.
+        and (
+            count > LIQUIDITY_SHOCK_LIMIT_DOWNS
+            or count + unresolved <= LIQUIDITY_SHOCK_LIMIT_DOWNS
+        )
         and bool(snap.get("coverage", snap.get("coverage_status")))
         and bool(snap.get("status", snap.get("snapshot_status")))
-        and bool(sources)
-        and _official(sources)
-        and as_of is not None
-        and (final or age is not None and 0 <= age <= 120)
+        and trusted
+        and fresh
     )
-    if final and as_of is not None and as_of.date() != current.date():
-        complete = False
     lower_bound_confirmed = bool(
-        count_valid
-        and count > 500
-        and _official(sources)
-        and as_of is not None
-        and (
-            final
-            and as_of.date() == current.date()
-            or not final
-            and age is not None
-            and 0 <= age <= 120
-        )
+        count_valid and count > LIQUIDITY_SHOCK_LIMIT_DOWNS and trusted and fresh
     )
     return {
         "status": "clear" if complete else "incomplete",

@@ -98,7 +98,10 @@ def test_ledger_capture_scopes_open_holdings_and_defers_without_writes(tmp_path,
             quote_calls.append(list(codes))
             return {code: None for code in codes}
         monkeypatch.setattr(market_quotes, 'fetch_current_price_quotes', quotes)
-        monkeypatch.setattr(market_quotes, 'fetch_market_limit_down_snapshot', lambda: market_calls.append(True))
+        def review(codes, quotes, current):
+            market_calls.append((codes, current))
+            return quotes, None
+        monkeypatch.setattr(market_quotes, 'fetch_stop_review', review)
         monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda *a, **kw: pytest.fail('no research capture'))
         monkeypatch.setattr(daily_brief, '_dividend_response', lambda *a: pytest.fail('no dividends capture'))
         source = monitor._source(conn, tmp_path)
@@ -109,7 +112,7 @@ def test_ledger_capture_scopes_open_holdings_and_defers_without_writes(tmp_path,
         assert len(value['defers']) == 1 and len(value['defers'][0]) == 3
         assert value['defers'][0][0] == value['holdings'][0][0]
         assert value['defers'][0][1:] == ['{}', '2026-11-03']
-        assert quote_calls == [['600001']] and market_calls == [True]
+        assert quote_calls == [['600001']] and market_calls == [(['600001'], now)]
         assert set(value['quotes']) == {'600001'} and 'fundamentals' not in value
         result = holdings_check.evaluate(value, scoped_parameters())
         assert result['status'] == 'ready' and result['exit_code'] == 0 and len(result['checks']) == 1
@@ -134,7 +137,7 @@ def test_empty_collector_skips_all_providers(policy_setup, monkeypatch):
     path, conn, _, manifest, _, _, _ = setup
     def forbidden(*args, **kwargs): pytest.fail('empty holdings must not acquire provider data')
     monkeypatch.setattr(market_quotes, 'fetch_current_price_quotes', forbidden)
-    monkeypatch.setattr(market_quotes, 'fetch_market_limit_down_snapshot', forbidden)
+    monkeypatch.setattr(market_quotes, 'fetch_stop_review', forbidden)
     monkeypatch.setattr(capture.monitor_research, 'fetch_cards', forbidden)
     monkeypatch.setattr(daily_brief, '_dividend_response', forbidden)
     before = list(conn.iterdump())
@@ -142,3 +145,23 @@ def test_empty_collector_skips_all_providers(policy_setup, monkeypatch):
     value = holdings_check.collect(path, manifest['parameters'], source=source)
     assert value['holdings'] == [] and value['quotes'] == {} and 'fundamentals' not in value
     assert value['market_snapshot'] is None and list(conn.iterdump()) == before
+
+
+def test_stop_review_runs_only_for_a_second_stop_break(tmp_path, monkeypatch):
+    from a_share_research.policy import capture
+    from a_share_research.policy.v0 import domain, market_quotes
+    for path, conn, _, _, _ in ledger_book(tmp_path):
+        now = datetime.fromisoformat('2026-11-02T10:00:00+08:00')
+        monkeypatch.setattr(domain, 'cst_now', lambda: now)
+        monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda *a, **kw: pytest.fail('no research capture'))
+        reviews = []
+        monkeypatch.setattr(market_quotes, 'fetch_stop_review',
+                            lambda codes, quotes, current: (reviews.append(codes), (quotes, None))[1])
+        source = monitor._source(conn, tmp_path)
+        for price, quote_date, expected in ((1e6, '2026-11-02', []), (0.01, '2026-10-30', []),
+                                            (0.01, '2026-11-02', [['600001']])):
+            quote = market_quotes.PriceQuote(price, quote_date, '10:00:00', 'sina')
+            monkeypatch.setattr(market_quotes, 'fetch_current_price_quotes', lambda codes: dict.fromkeys(codes, quote))
+            reviews.clear()
+            holdings_check.collect(path, scoped_parameters(), source=source)
+            assert reviews == expected
