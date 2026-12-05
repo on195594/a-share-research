@@ -35,6 +35,11 @@ def test_bse_920_uses_the_beijing_quote_prefix():
     assert [market_quotes.sina_query_prefix(c) for c in ("920189", "430570", "872925", "600036", "000001", "300750")] == ["bj", "bj", "bj", "sh", "sz", "sz"]
 
 
+def test_exchange_funds_use_their_exchange_quote_prefix():
+    # Verified 2026-12-05: hq.sinajs.cn returns the 515800 line only for sh515800, nothing for sz515800.
+    assert [market_quotes.sina_query_prefix(c) for c in ("515800", "588000", "159915")] == ["sh", "sh", "sz"]
+
+
 def test_is_a_share_trading_hours_boundaries():
     """A股交易时段边界：开盘前/开盘/午休/收盘/收盘后/周末"""
 

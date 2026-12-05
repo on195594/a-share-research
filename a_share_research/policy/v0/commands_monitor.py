@@ -306,14 +306,18 @@ def _check_monitor_holding(
     today_text = today.isoformat()
     partial = stale = conflicted = trade_requested = False
     code = holding["code"]
+    # The benchmark sleeve is quasi-cash: only its shares and quote count, at zero stop risk.
+    benchmark = code == domain.BENCHMARK
     required_fields = {
         "shares": risk_budget.valid_shares(holding["shares"]),
-        "framework": bool(holding["framework"] and holding["framework_confident"]),
-        "stop_loss_15": risk_budget.finite_number(holding["stop_loss_15"])
+        "framework": benchmark or bool(holding["framework"] and holding["framework_confident"]),
+        "stop_loss_15": not benchmark and risk_budget.finite_number(holding["stop_loss_15"])
         and holding["stop_loss_15"] > 0,
-        "stop_loss_20": risk_budget.finite_number(holding["stop_loss_20"])
+        "stop_loss_20": not benchmark and risk_budget.finite_number(holding["stop_loss_20"])
         and holding["stop_loss_20"] > 0,
     }
+    if benchmark:
+        required_fields = {"shares": required_fields["shares"]}
     for field, valid in required_fields.items():
         if not valid:
             partial = True
@@ -341,9 +345,10 @@ def _check_monitor_holding(
     risk = commands_holdings.calculate_position_risk(
         holding["shares"] if required_fields["shares"] and code not in duplicate_codes else None,
         current_price,
-        holding["stop_loss_20"] if required_fields["stop_loss_20"] else None,
+        holding["stop_loss_20"] if required_fields.get("stop_loss_20") else None,
         risk_value,
         holding["reference_cost"],
+        code=code,
     )
     if risk["stop_risk"] is None or (
         risk_value is not None and risk["stop_risk_pct"] is None
@@ -370,7 +375,7 @@ def _check_monitor_holding(
         if quote_valid and quote and risk_budget.finite_number(quote.industry_change_pct)
         else None
     )
-    if quote_valid and industry_change_pct is None:
+    if quote_valid and industry_change_pct is None and not benchmark:
         partial = True
         _add_gap(
             gaps,
@@ -385,7 +390,7 @@ def _check_monitor_holding(
     )
 
     p3 = {"status": "not_applicable", "reason_code": "stop_loss_20_not_triggered"}
-    if current_price is not None and required_fields["stop_loss_20"]:
+    if current_price is not None and required_fields.get("stop_loss_20"):
         if current_price <= holding["stop_loss_20"]:
             _add_escalation(
                 escalations,
@@ -434,10 +439,10 @@ def _check_monitor_holding(
                 trade_requested = True
     if (
         current_price is not None
-        and required_fields["stop_loss_15"]
+        and required_fields.get("stop_loss_15")
         and current_price <= holding["stop_loss_15"]
         and not (
-            required_fields["stop_loss_20"]
+            required_fields.get("stop_loss_20")
             and current_price <= holding["stop_loss_20"]
         )
     ):
@@ -447,7 +452,7 @@ def _check_monitor_holding(
             "price_stop_1",
             "current price reached the stored first stop line",
         )
-    if daily_change_pct is not None and daily_change_pct <= -3:
+    if daily_change_pct is not None and daily_change_pct <= -3 and not benchmark:
         _add_escalation(
             escalations,
             code,
@@ -471,7 +476,9 @@ def _check_monitor_holding(
     target_pct = None
     # Entry-time exit paths and valuation exemptions have no write entry;
     # any stored value or unexpected Tier status is unreconciled state and fails closed.
-    if (
+    if benchmark:
+        pass
+    elif (
         exit_path is not None
         or tier["exemption_framework"] is not None
         or any(
@@ -1073,7 +1080,8 @@ def format_daily_brief(snapshot: dict, extra: list[str], today: str) -> str:
         distance = _brief_stop_distance(item)
         stop_2 = item["stop_loss_20"]
         stop_text = (
-            "触及第二档" if price == stop_2
+            "基准仓" if item["code"] == domain.BENCHMARK
+            else "触及第二档" if price == stop_2
             else "已破第二档" if stop_2 is not None and price < stop_2
             else "止损线未设" if distance is None
             else "触及第一档" if distance == 0

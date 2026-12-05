@@ -6,7 +6,7 @@ from a_share_research import capital_simulation, market, screening, stock_codes
 
 
 def _symbol(code):
-    return f'{code}.SH' if code == capital_simulation.BENCHMARK else stock_codes.infer_ts_code(code)
+    return stock_codes.to_tushare_security_code(code)
 
 
 def _number(frame, symbol, field, day):

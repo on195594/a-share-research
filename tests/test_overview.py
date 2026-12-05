@@ -825,7 +825,7 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
         adopt_change=Decimal('400.00'),
         gap=Decimal('150.00'),
         known_differences=[
-            '闲置资金停放基准仓 515800',
+            '闲置现金模拟自动停放 515800，实盘未买入部分',
             '第二档价格自动模拟止损',
             '复权分红不含红利税',
             '次日开盘价滑点与盘中实际成交价差',

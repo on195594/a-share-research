@@ -20,6 +20,11 @@ def board(code: str) -> str:
 LOT = 100
 
 
+def exchange_fund(code: str) -> bool:
+    """Exchange-traded fund codes: Shanghai 51/56/58 and Shenzhen 159 (no A-share stock uses these)."""
+    return code.startswith(("51", "56", "58", "159"))
+
+
 def minimum(code: str) -> int:
     return 200 if board(code) == "STAR" else LOT
 

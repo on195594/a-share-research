@@ -7,6 +7,7 @@ from typing import Any
 
 import pandas as pd
 
+from a_share_research.core import boards
 from a_share_research.core.market_data import (
     EMPTY_RESPONSE,
     MISSING_COLUMNS,
@@ -22,7 +23,7 @@ from a_share_research.core.providers.tushare_common import (
     parse_date,
     schema_failure_result,
 )
-from a_share_research.stock_codes import to_tushare_stock_code
+from a_share_research.stock_codes import to_tushare_security_code
 
 DAILY_SOURCE = "tushare.daily"
 INDEX_DAILY_SOURCE = "tushare.index_daily"
@@ -59,7 +60,7 @@ class TushareMarketDataProvider(TushareProviderBase):
     def fetch_suspended_days(self, code: str, start_date: str, end_date: str) -> MarketDataResult[pd.DataFrame]:
         """Whole-day suspensions as `trade_date` rows (YYYYMMDD); an empty frame means none."""
         try:
-            ts_code = to_tushare_stock_code(code)
+            ts_code = to_tushare_security_code(code)
             start, end = parse_date(start_date), parse_date(end_date)
             if start > end:
                 raise ValueError("start_date must not be after end_date")
@@ -109,12 +110,12 @@ class TushareMarketDataProvider(TushareProviderBase):
 
     def _fetch_daily(self, code: str, start: date, end: date, purpose: str) -> MarketDataResult[pd.DataFrame]:
         try:
-            ts_code = to_tushare_stock_code(code)
+            ts_code = to_tushare_security_code(code)
         except ValueError as exc:
             return invalid_argument_result(DAILY_SOURCE, exc)
         return self._request_frame(
             DAILY_SOURCE,
-            "daily",
+            "fund_daily" if boards.exchange_fund(code) else "daily",
             {
                 "ts_code": ts_code,
                 "start_date": compact_date(start),

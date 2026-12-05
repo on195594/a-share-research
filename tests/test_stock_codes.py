@@ -2,7 +2,10 @@
 
 import pytest
 
-from a_share_research.stock_codes import infer_ts_code, normalize_key, parse_code, to_tushare_stock_code
+from a_share_research.core import boards
+from a_share_research.stock_codes import (
+    infer_ts_code, normalize_key, parse_code, to_tushare_security_code, to_tushare_stock_code,
+)
 
 
 @pytest.mark.parametrize("key,suffix", [
@@ -54,3 +57,17 @@ def test_explicit_suffix_is_preserved():
 def test_tushare_stock_code_supports_beijing_exchange() -> None:
     assert to_tushare_stock_code("920000") == "920000.BJ"
     assert to_tushare_stock_code("430047.BJ") == "430047.BJ"
+
+
+def test_exchange_funds_map_to_their_exchange_and_stay_out_of_stock_codes() -> None:
+    # Shanghai ETFs are 51/56/58xxxx, Shenzhen ETFs 159xxx; no A-share stock uses these prefixes.
+    funds = {"515800": "515800.SH", "510300": "510300.SH", "563300": "563300.SH", "588000": "588000.SH",
+             "159915": "159915.SZ"}
+    assert {code: to_tushare_security_code(code) for code in funds} == funds
+    assert all(boards.exchange_fund(code) for code in funds)
+    stocks = {"600900": "600900.SH", "000001": "000001.SZ", "300750": "300750.SZ", "688981": "688981.SH",
+              "920000": "920000.BJ"}
+    assert {code: to_tushare_security_code(code) for code in stocks} == stocks
+    assert not any(boards.exchange_fund(code) for code in stocks)
+    with pytest.raises(ValueError):
+        to_tushare_stock_code("515800")

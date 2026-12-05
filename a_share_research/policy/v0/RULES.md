@@ -24,6 +24,7 @@
 | 财报检查点作为首批参考 | [11-04 参考证据][reference] | [monitor_contract.py](monitor_contract.py) 的 `stance_add_trigger`、[monitor_research.py](monitor_research.py) 的 `_checkpoint_detail`；旧“等证据”保留兼容。 |
 | 治理红线：占款或违规担保停买 | 所有者 2026-11-15 决定保留 | [组合风险指南](guide/a-stock-monitor/references/portfolio-risk.md)“治理红线”条（Agent 核对官方披露，无程序门）。 |
 | 不可交易板块：保留研究、排除建议 | [11-04 板块权限][boards] | [boards.py](../../core/boards.py)、[risk_policy.py](risk_policy.py) 的 `untradable_boards`、[position_size.py](position_size.py)、[monitor_research.py](monitor_research.py)、[monitor_contract.py](monitor_contract.py)。 |
+| 闲置资金基准仓 `515800` | [组合风险指南](guide/a-stock-monitor/references/portfolio-risk.md)“闲置资金基准仓”条 | [domain.py](domain.py) 的 `BENCHMARK`；[account_projection.py](account_projection.py)、[commands_monitor.py](commands_monitor.py)、[portfolio_scenario.py](portfolio_scenario.py) 按准现金处理（无框架与止损线、止损风险计 0）；ETF 税费见 [trading_costs.py](../../core/trading_costs.py)。 |
 | 资金变动建议的宿主裁决 | [资金决定回路第 3、4 步](../../../ARCHITECTURE.md#资金决定回路) | [portfolio_scenario.py](portfolio_scenario.py) 的 `adjudicate`、[risk_policy.py](risk_policy.py) 提供 `drawdown_halt_amount` 与 `slippage_bps`；买入不另设试错本金上限（所有者 2026-12-01 决定）。 |
 
 ## 合仓保留与替换边界

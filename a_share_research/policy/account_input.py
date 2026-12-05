@@ -127,6 +127,7 @@ def _read(conn, directory, row, *, verify_evidence, require_v0_projection, gap_c
     from a_share_research.account import cycle_analysis, evidence, projection_ids
     from a_share_research.account.reconciliation import Event, Opening, identity, project, reconcile
     from a_share_research.policy.v0 import account_store
+    from a_share_research.policy.v0.domain import BENCHMARK
 
     if len(row)!=4 or row[0]!='ledger': raise AccountInputError('需要显式绑定的账本来源')
     binding=_json(row[3])
@@ -178,7 +179,8 @@ def _read(conn, directory, row, *, verify_evidence, require_v0_projection, gap_c
     unanalysed=[]
     for cycle in cost['cycles']:
         hid=ids[cycle['cycle_id']]
-        if cycle['exit_date'] is not None: continue
+        # The benchmark sleeve is quasi-cash with no thesis to analyse.
+        if cycle['exit_date'] is not None or cycle['code']==BENCHMARK: continue
         # A new cycle may await its analysis branch; display reads show it, monitoring refuses below.
         # Any saved revision makes it a branch that must verify, even if its baseline is gone.
         if cycle['legacy_holding_id'] is None and hid not in analysed:

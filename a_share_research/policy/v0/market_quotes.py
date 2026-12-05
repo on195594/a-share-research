@@ -44,7 +44,7 @@ class PriceQuote:
 def sina_query_prefix(code: str) -> str:
     return (
         "sh"
-        if code.startswith("6")
+        if code.startswith(("5", "6"))  # Shanghai stocks and funds
         else ("bj" if code.startswith(("4", "8", "920")) else "sz")
     )
 

@@ -19,8 +19,8 @@ from a_share_research.policy.v0 import (
 class Holding:
     shares: int
     sellable_shares: int
-    stop_loss_20: Decimal
-    framework: str
+    stop_loss_20: Decimal | None  # None only for the benchmark sleeve
+    framework: str | None
     suspended: bool = field(default=False, kw_only=True)
 
 
@@ -45,7 +45,7 @@ def _reduction(code: str, holding: Holding, close: Decimal, risk_per_share: Deci
 
     def within_budget(lots: int) -> bool:
         sold = lots * boards.LOT
-        proceeds = trading_costs.cash_delta("sell", sold, sell_price)
+        proceeds = trading_costs.cash_delta("sell", code, sold, sell_price)
         return (holding.shares - sold) * risk_per_share <= (risk_base - sold * close + proceeds) * single_fraction
 
     lots = range(minimum // boards.LOT, holding.shares // boards.LOT + 1)
@@ -80,7 +80,8 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
     slippage = Decimal(str(risk_policy["slippage_bps"]))
     sellable = {code: h.sellable_shares for code, h in holdings.items()}
     frameworks = {code: h.framework for code, h in holdings.items()}
-    per_share = {code: commands_holdings.stop_risk_per_share(closes[code], h.stop_loss_20)
+    per_share = {code: Decimal(0) if code == domain.BENCHMARK
+                 else commands_holdings.stop_risk_per_share(closes[code], h.stop_loss_20)
                  for code, h in holdings.items()}
     risks = {code: h.shares * per_share[code] for code, h in holdings.items()}
     initial_denominator = risk_denominator(total_assets, risk_policy)
@@ -108,7 +109,7 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
         if code not in closes:
             return 0, "missing_close", f"{code} 缺冻结时点收盘价，请补齐该价格后重算。"
         fill = trading_costs.fill_price(leg.side, closes[code], slippage)
-        delta = trading_costs.cash_delta(leg.side, shares, fill)
+        delta = trading_costs.cash_delta(leg.side, code, shares, fill)
         if cash + delta < 0:
             return 0, "insufficient_cash", f"{code} 该腿含滑点和税费需 {-delta:.2f} 元，可用 {cash:.2f} 元，缺 {-delta-cash:.2f} 元。"
         market_value = closes[code] * shares
@@ -117,6 +118,8 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
         if leg.side == "sell":
             sellable[code] -= shares
             risks[code] -= shares * per_share[code]
+        elif code == domain.BENCHMARK:  # quasi-cash: adds no stop risk and needs no framework
+            risks.setdefault(code, Decimal(0))
         else:
             framework = frameworks.get(code, leg.framework)
             if framework not in domain.FRAMEWORK_ALIASES:
@@ -186,14 +189,16 @@ def compare(snapshot: dict, sales: dict[str, int], *, fees: float, cash: float |
         price, stop = quote.get("price"), holding.get("stop_loss_20")
         if (not risk_budget.valid_shares(shares) or quote.get("status") != "fresh"
                 or not quote.get("as_of") or not quote.get("source")
-                or not risk_budget.positive_number(price) or not risk_budget.positive_number(stop)):
+                or not risk_budget.positive_number(price)
+                or code != domain.BENCHMARK and not risk_budget.positive_number(stop)):
             raise ValueError(f"{code} 缺少快照当时的完整报价、股数或止损线")
         sold = sales.get(code, 0)
         if sold > shares:
             raise ValueError(f"{code} 指定卖出数量超过持仓；不代表已验证可卖数量")
         reference = holding.get("reference_cost")
-        original = commands_holdings.calculate_position_risk(shares, price, stop, total, reference)
-        remaining = commands_holdings.calculate_position_risk(shares - sold, price, stop, total - fees, reference)
+        original = commands_holdings.calculate_position_risk(shares, price, stop, total, reference, code=code)
+        remaining = commands_holdings.calculate_position_risk(shares - sold, price, stop, total - fees, reference,
+                                                              code=code)
         if shares == sold:
             remaining = {key: 0.0 for key in original}
         if any(original[key] is None for key in ("market_value", "stop_risk", "stop_risk_pct")):

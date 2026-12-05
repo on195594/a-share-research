@@ -20,7 +20,7 @@ def quote(opened, close, *, upper=100, lower=1, adj=1, locked=False):
 def rotation(orders, *, cash=0, stop='5'):
     shares = 400
     labelled = [dict(code=c, side=s, shares=n, framework='A') for c, s, n in orders]
-    legs = [dict(code=c, side=s, index=i, executed_shares=n, cash_delta=float(cash_delta(s, n, D(10))))
+    legs = [dict(code=c, side=s, index=i, executed_shares=n, cash_delta=float(cash_delta(s, c, n, D(10))))
             for i, (c, s, n) in enumerate(orders)]
     rec = dict(snapshot=dict(cash=str(cash), total_assets=str(cash + shares * 10),
                              holdings={A: dict(shares=shares, close='10', framework='A', stop_loss_20=stop)}),
@@ -213,7 +213,7 @@ def test_single_trade_cash_delta_matches_ledger_reconciliation_to_the_fen():
             tax=stamp,
         )
         projected = project(opening, [event])
-        assert projected.cash - start_cash == cash_delta(side, shares, price)
+        assert projected.cash - start_cash == cash_delta(side, '601899', shares, price)
 
 
 def _controlled_subset_run(tmp_path, *, initial_cash: D, preopen_deposit: D, benchmark_open: D, benchmark_close: D):
@@ -241,8 +241,8 @@ def _controlled_subset_run(tmp_path, *, initial_cash: D, preopen_deposit: D, ben
         # Pre-open deposit and morning auction execution of sell 601600 400 + buy 601899 100 on 2026-11-13.
         sell_price = closes['601600'][date(2026, 11, 13)]
         buy_price = closes['601899'][date(2026, 11, 13)]
-        sell_delta = cash_delta('sell', 400, sell_price)
-        buy_delta = cash_delta('buy', 100, buy_price)
+        sell_delta = cash_delta('sell', '601600', 400, sell_price)
+        buy_delta = cash_delta('buy', '601899', 100, buy_price)
         sell_cost = 400 * sell_price - sell_delta
         buy_cost = -buy_delta - 100 * buy_price
         events = []
@@ -328,3 +328,19 @@ def test_idle_cash_parked_in_515800_causes_expected_divergence_from_account_nav(
     expected_gap = parked_shares * D('11.00') + D(parked[0]['cash_delta'])
     actual_gap = D(sim_state['result']['mark']['adopt_assets']) - D(nav_result['days'][-1]['total_assets'])
     assert actual_gap == expected_gap and actual_gap > 0
+
+
+def test_exchange_funds_pay_neither_stamp_duty_nor_transfer_fee():
+    from a_share_research.core import trading_costs
+    # 515800 at the 2026-12-04 close: 11,060 turnover pays only the 5-yuan minimum commission.
+    assert cash_delta('sell', sim.BENCHMARK, 10000, D('1.106')) == D('11055.00')
+    assert cash_delta('buy', sim.BENCHMARK, 10000, D('1.106')) == D('-11065.00')
+    # A stock of the same turnover still pays 0.11 transfer fee and 5.53 stamp duty on the sale.
+    assert cash_delta('sell', '600900', 100, D('110.60')) == D('11049.36')
+    assert cash_delta('buy', '600900', 100, D('110.60')) == D('-11065.11')
+    # Fewest whole lots whose proceeds cover the need; the whole holding when lots cannot.
+    price = D('1.106')
+    sale = trading_costs.covering_sale(sim.BENCHMARK, D('3000'), 10050, price)
+    assert cash_delta('sell', sim.BENCHMARK, sale, price) >= 3000 > cash_delta('sell', sim.BENCHMARK, sale - 100, price)
+    assert trading_costs.covering_sale(sim.BENCHMARK, D('11110'), 10050, price) == 10050
+    assert trading_costs.covering_sale(sim.BENCHMARK, D('20000'), 10050, price) is None

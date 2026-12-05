@@ -6,6 +6,7 @@ import math
 from a_share_research.account.mirror import MANIFEST
 from a_share_research.account.positions import PositionEntry
 from a_share_research.account.reconciliation import Event, money
+from a_share_research.policy.v0.domain import BENCHMARK
 
 
 def _amount(value):
@@ -59,6 +60,7 @@ def project(openings: dict[str, dict], economic: dict, records: list[dict],
 
     Economic steps own quantities and cost basis. Cash distributions alone do not imply
     ex-dividend policy adjustments. The caller binds profiles and immutable integer IDs.
+    The benchmark sleeve keeps its reference cost but no framework, stop lines or main-entry state.
     """
     with localcontext() as context:
         context.prec = 28
@@ -94,29 +96,35 @@ def _project(openings, economic, records, entries, profiles, default_profile, cy
             raise ValueError('经济步骤与事件类型不一致')
         before, after = step['before_shares'], step['after_shares']
         opening = cycle not in states
+        benchmark = event.code == BENCHMARK
         if opening:
             if event.kind != 'buy' or before != 0:
                 raise ValueError('新周期缺少开仓上下文')
             entry = entries.get(key) or PositionEntry()
-            profile = profiles.get(entry.policy_identity) if entry.policy_identity is not None else None
-            if not isinstance(profile, dict):
-                raise OpeningFrameworkError(key, entry.policy_identity, None, cycle_id=cycle, code=event.code)
-            if entry.framework not in profile.get('stops', {}):
-                raise OpeningFrameworkError(key, entry.policy_identity, profile.get('stops', {}), cycle_id=cycle, code=event.code)
-            selected[cycle] = entry.policy_identity
+            if not benchmark:
+                profile = profiles.get(entry.policy_identity) if entry.policy_identity is not None else None
+                if not isinstance(profile, dict):
+                    raise OpeningFrameworkError(key, entry.policy_identity, None, cycle_id=cycle, code=event.code)
+                if entry.framework not in profile.get('stops', {}):
+                    raise OpeningFrameworkError(key, entry.policy_identity, profile.get('stops', {}), cycle_id=cycle, code=event.code)
+                selected[cycle] = entry.policy_identity
             states[cycle] = dict.fromkeys(MANIFEST['holdings'])
             states[cycle].update(id=_mapped(cycle_ids,cycle,'周期'),code=event.code,name=entry.name,
-                framework=entry.framework,framework_confident=int(entry.framework_confident),
+                framework=None if benchmark else entry.framework,
+                framework_confident=0 if benchmark else int(entry.framework_confident),
                 initial_shares=event.shares,buy_date=event.occurred_at.date().isoformat(),
-                additions_since_main=0,shares=0)
+                additions_since_main=None if benchmark else 0,shares=0)
         row = states[cycle]
         if row['code'] != event.code or row['shares'] != before:
             raise ValueError('周期公司或步骤前股数不一致')
         reference_changed = event.kind in ('buy','adjustment') or key in distributions
-        parameters = _parameters(profiles, selected[cycle], row['framework']) if reference_changed else None
+        parameters = (_parameters(profiles, selected[cycle], row['framework'])
+                      if reference_changed and not benchmark else None)
         reference = money(row['reference_cost']) if row['reference_cost'] is not None else None
         notes = None
-        if event.kind == 'buy':
+        if event.kind == 'buy' and benchmark:
+            reference = event.price if before == 0 else (reference * before + event.price * event.shares) / after
+        elif event.kind == 'buy':
             added = event.shares * event.price + event.fees + event.tax
             if before == 0:
                 reference = event.price
@@ -152,8 +160,9 @@ def _project(openings, economic, records, entries, profiles, default_profile, cy
             if reference is None or reference <= 0:
                 raise ValueError('政策参考成本必须为正')
             row['reference_cost'] = _amount(reference)
-            row['stop_loss_15'] = round(_amount(reference) * _amount(parameters[0]), 3)
-            row['stop_loss_20'] = round(_amount(reference) * _amount(parameters[1]), 3)
+            if parameters is not None:
+                row['stop_loss_15'] = round(_amount(reference) * _amount(parameters[0]), 3)
+                row['stop_loss_20'] = round(_amount(reference) * _amount(parameters[1]), 3)
         row.update(shares=after,cost_price=_amount(money(step['after_cost'])),updated_at=created_at)
         if event.kind == 'sell' and after == 0:
             row.update(exit_date=event.occurred_at.date().isoformat(),exit_price=_amount(event.price))

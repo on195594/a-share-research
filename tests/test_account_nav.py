@@ -515,5 +515,5 @@ def test_nav_page_renders_execution_basis_gap_when_followed(web, book, bind_acco
     followed_text = BeautifulSoup(asyncio.run(visit()), 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
     assert '账本未匹配建议成交 0 笔' in followed_text
     assert '执行与模拟口径差' in followed_text
-    for gap_name in ('闲置资金停放基准仓 515800', '第二档价格自动模拟止损', '复权分红不含红利税', '次日开盘价滑点与盘中实际成交价差'):
+    for gap_name in ('闲置现金模拟自动停放 515800，实盘未买入部分', '第二档价格自动模拟止损', '复权分红不含红利税', '次日开盘价滑点与盘中实际成交价差'):
         assert gap_name in followed_text

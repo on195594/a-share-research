@@ -10,12 +10,16 @@ from a_share_research import capital_recommendations, capital_snapshot, db, read
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards, trading_costs
 from a_share_research.policy.v0 import domain, monitor_research, portfolio_scenario
+from a_share_research.policy.v0.domain import BENCHMARK
 
 DRIFT_PP = Decimal('0.03')
 COMPARISON_ASSUMPTIONS = [
     '预期收益按冻结收盘价下研究卡情景概率加权年化（expected_return）在同期限复利折算，非收益承诺。',
-    '卖出留现与换仓余钱按现金零息（0%）作基准，活期或基准仓实际收益未知。',
-    '已知成本含政策滑点、佣金（最低 5 元/笔）、过户费及卖出印花税；次日开盘价偏离、冲击成本与停牌/涨跌停未成交风险未知。',
+    f'卖出留现与换仓余钱按现金零息（0%）作基准；基准仓 {BENCHMARK} 是可随时卖出筹资的准现金，'
+    '买入或释放的部分与现金同按 0% 计、不估计 ETF 期望收益，其实际涨跌即释放的机会成本，未知。',
+    f'现金不足时按最少整手卖出基准仓 {BENCHMARK} 补足买入（funded_by=cash_and_benchmark），与模拟路径同一规则。',
+    '已知成本含政策滑点、佣金（最低 5 元/笔）、股票过户费及股票卖出印花税（交易所 ETF 免两者）；'
+    '次日开盘价偏离、冲击成本与停牌/涨跌停未成交风险未知。',
     '沿用估值卡冻结累计分红未付假设且不计红利税与再投资；同材料重跑存在约 ±3 个百分点期望年化漂移。',
 ]
 
@@ -36,7 +40,7 @@ def _max_buy_shares(code: str, close: Decimal, budget_cash: Decimal, slippage_bp
         return 0
     lot = boards.LOT
     lots = range(minimum // lot, int(budget_cash // (fill * lot)) + 1)
-    idx = bisect_right(lots, budget_cash, key=lambda n: -trading_costs.cash_delta('buy', n * lot, fill))
+    idx = bisect_right(lots, budget_cash, key=lambda n: -trading_costs.cash_delta('buy', code, n * lot, fill))
     return lots[idx - 1] * lot if idx else 0
 
 
@@ -62,7 +66,7 @@ def _evaluate_ruling(snapshot: Snapshot, parameters: dict, ruling: dict, cards: 
         close = closes[code]
         mv = close * shares
         fill = trading_costs.fill_price(side, close, slippage)
-        delta = trading_costs.cash_delta(side, shares, fill)
+        delta = trading_costs.cash_delta(side, code, shares, fill)
         turnover = trading_costs._cents(shares * fill)
         gross = trading_costs._cents(mv)
         leg_cost = (mv - delta) if side == 'sell' else (-delta - mv)
@@ -100,6 +104,8 @@ def _evaluate_ruling(snapshot: Snapshot, parameters: dict, ruling: dict, cards: 
         )
         return (dict(kind=kind) | out) if kind is not None else out
 
+    # The benchmark sleeve counts as cash: no card, no estimated return, never makes a plan incomparable.
+    benchmark_mv = net_mv.pop(BENCHMARK, Decimal(0))
     missing_codes = []
     horizons: dict[str, Decimal] = {}
     for code in sorted(net_mv):
@@ -112,7 +118,10 @@ def _evaluate_ruling(snapshot: Snapshot, parameters: dict, ruling: dict, cards: 
             horizons[code] = Decimal(str(card['horizon_years']))
 
     if cash_delta != 0:
-        unknowns.append('现金变动按零息（0%）作基准，活期或基准仓实际收益未知')
+        unknowns.append('现金变动按零息（0%）作基准，活期实际收益未知')
+    if benchmark_mv:
+        unknowns.append(f"基准仓 {BENCHMARK} {'买入' if benchmark_mv > 0 else '释放'} {abs(benchmark_mv):.2f} 元"
+                        '与现金同按 0% 计，未估计 ETF 期望收益，其实际涨跌为未计机会成本')
     unknowns.append('按冻结收盘价与政策滑点估算，次日开盘价偏离、冲击成本与停牌/涨跌停风险未知；预期收益来自情景测算，非收益承诺')
 
     base = dict(
@@ -123,7 +132,17 @@ def _evaluate_ruling(snapshot: Snapshot, parameters: dict, ruling: dict, cards: 
         known_cost_yuan=float(round(known_cost, 2)),
         fees_yuan=float(round(fees, 2)),
         slippage_yuan=float(round(slippage_yuan, 2)),
+        benchmark_delta_yuan=float(round(benchmark_mv, 2)),
     )
+    if not net_mv:  # benchmark only: the plan differs from keeping by its known cost alone
+        out = base | dict(
+            comparable=True, horizon_years=None if horizon_override is None else float(round(horizon_override, 2)),
+            annual_pre_cost_diff_yuan=0.0, annual_net_diff_first_year_yuan=float(round(-known_cost, 2)),
+            expected_pre_cost_diff_yuan=0.0, expected_net_diff_yuan=float(round(-known_cost, 2)),
+            expected_net_annualized_yuan=None, conservative_net_diff_yuan=float(round(-known_cost, 2)),
+            drift_3pp_yuan=0.0, unknowns=unknowns,
+        )
+        return (dict(kind=kind) | out) if kind is not None else out
     if missing_codes:
         out = base | dict(
             comparable=False, horizon_years=None,
@@ -186,7 +205,9 @@ def compare_plan(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scen
                  ruling: dict, cards: dict) -> dict:
     executed_sells = [leg for leg in ruling['legs'] if leg['side'] == 'sell' and leg['executed_shares'] > 0]
     executed_buys = [leg for leg in ruling['legs'] if leg['side'] == 'buy' and leg['executed_shares'] > 0]
-    if executed_sells and executed_buys:
+    if executed_buys and all(leg['code'] == BENCHMARK for leg in executed_sells):
+        kind = 'cash_buy'  # releasing the benchmark sleeve is funding at the cash basis, not a switch
+    elif executed_sells and executed_buys:
         kind = 'sell_then_buy'
     elif executed_sells:
         kind = 'sell_to_cash'
@@ -206,13 +227,18 @@ def compare_plan(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scen
         if proposed['comparable'] and sell_to_cash['comparable']:
             buy_vs_sell_to_cash_yuan = round(proposed['expected_net_diff_yuan'] - sell_to_cash['expected_net_diff_yuan'], 2)
     return dict(
-        basis=dict(cash_annual_return=0.0, slippage_bps=float(parameters['slippage_bps']), drift_pp=3.0),
+        basis=_basis(parameters),
         keep=dict(cash_yuan=float(round(snapshot.cash, 2)), total_assets_yuan=float(round(snapshot.total_assets, 2)),
                   expected_net_diff_yuan=0.0, conservative_net_diff_yuan=0.0, known_cost_yuan=0.0),
         sell_to_cash=sell_to_cash,
         proposed=proposed,
         buy_vs_sell_to_cash_yuan=buy_vs_sell_to_cash_yuan,
     )
+
+
+def _basis(parameters: dict) -> dict:
+    return dict(cash_annual_return=0.0, benchmark=BENCHMARK, benchmark_annual_return=None,
+                slippage_bps=float(parameters['slippage_bps']), drift_pp=3.0)
 
 
 def rule(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scenario.Leg], *,
@@ -255,7 +281,7 @@ def _opening(code, close, industry, total_assets, parameters):
     framework, confirmed = domain.infer_framework(industry)
     shares = boards.minimum(code)
     fill = trading_costs.fill_price('buy', close, Decimal(str(parameters['slippage_bps'])))
-    delta = trading_costs.cash_delta('buy', shares, fill)
+    delta = trading_costs.cash_delta('buy', code, shares, fill)
     if not confirmed:
         # A missing or unsupported industry only defaults to A通用; no framework means no new position.
         return dict(framework=None, shares=shares, cash_needed=float(-delta))
@@ -321,6 +347,30 @@ def _executable_buy_plan(snapshot: Snapshot, parameters: dict, pre_legs: list[po
     return best_shares, best_ruling, None
 
 
+def _cash_buy_plan(snapshot: Snapshot, parameters: dict, code: str, close: Decimal, framework: str
+                   ) -> tuple[int, list[portfolio_scenario.Leg], dict | None, dict | None]:
+    """The largest executable buy from book cash, topped up by the fewest whole lots of the benchmark sleeve."""
+    buy = lambda shares: portfolio_scenario.Leg('buy', code, shares, framework)
+    sleeve = snapshot.holdings.get(BENCHMARK)
+    release = sleeve.sellable_shares if sleeve is not None and code != BENCHMARK else 0
+    if not release:
+        shares, ruling, blocked = _executable_buy_plan(snapshot, parameters, [], code, close, framework, snapshot.cash)
+        return shares, [buy(shares)], ruling, blocked
+    slippage = Decimal(str(parameters['slippage_bps']))
+    sale_price = trading_costs.fill_price('sell', sleeve.close, slippage)
+    whole = [portfolio_scenario.Leg('sell', BENCHMARK, release)]
+    budget = snapshot.cash + trading_costs.cash_delta('sell', BENCHMARK, release, sale_price)
+    shares, ruling, blocked = _executable_buy_plan(snapshot, parameters, whole, code, close, framework, budget)
+    if not shares:
+        return 0, [], None, blocked
+    need = -trading_costs.cash_delta('buy', code, shares, trading_costs.fill_price('buy', close, slippage)) - snapshot.cash
+    if need <= 0:
+        return shares, [buy(shares)], rule(snapshot, parameters, [buy(shares)]), None
+    legs = [portfolio_scenario.Leg('sell', BENCHMARK, trading_costs.covering_sale(BENCHMARK, need, release, sale_price)),
+            buy(shares)]
+    return shares, legs, rule(snapshot, parameters, legs), None
+
+
 def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict, candidates: list[dict]) -> dict:
     cards = held_cards | {c['code']: c['card'] for c in candidates}
     slippage = Decimal(str(parameters['slippage_bps']))
@@ -364,7 +414,7 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
 
     sell_to_cash = []
     sellable_holdings: list[tuple[str, int, Decimal]] = []
-    for code in sorted(snapshot.holdings):
+    for code in sorted(snapshot.holdings.keys() - {BENCHMARK}):  # the sleeve funds cash buys instead
         holding = snapshot.holdings[code]
         sell_shares = boards.whole_lots(code, holding.sellable_shares)
         if not sell_shares:
@@ -390,16 +440,18 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
         buy_policy_status = dict(allowed=True, reason_code=None,
                                  detail='未触发停买线；新增买入腿仍须逐笔满足单股与组合止损风险上限。')
         for code, (close, framework, _, _) in selected_targets.items():
-            shares, ruling, blocked = _executable_buy_plan(snapshot, parameters, [], code, close, framework, snapshot.cash)
+            shares, legs, ruling, blocked = _cash_buy_plan(snapshot, parameters, code, close, framework)
             if shares > 0:
-                entry = dict(code=code, shares=shares, legs=[dict(side='buy', code=code, shares=shares, framework=framework)])
+                entry = dict(code=code, shares=shares, funded_by='cash_and_benchmark' if len(legs) > 1 else 'cash',
+                             legs=[dict(side=leg.side, code=leg.code, shares=leg.shares)
+                                   | ({'framework': leg.framework} if leg.side == 'buy' else {}) for leg in legs])
                 cash_buys.append(entry | _evaluate_ruling(snapshot, parameters, ruling, cards, kind='cash_buy'))
             elif blocked is not None:
                 blocked_buys.append(dict(kind='cash_buy', code=code, **blocked))
         cash_buys.sort(key=lambda item: (item['expected_net_diff_yuan'] is not None, item['expected_net_diff_yuan'] or 0.0), reverse=True)
 
         for h_code, sell_shares, h_close in sellable_holdings:
-            proceeds = trading_costs.cash_delta('sell', sell_shares, trading_costs.fill_price('sell', h_close, slippage))
+            proceeds = trading_costs.cash_delta('sell', h_code, sell_shares, trading_costs.fill_price('sell', h_close, slippage))
             sell_leg = [portfolio_scenario.Leg('sell', h_code, sell_shares)]
             for t_code, (t_close, t_framework, _, _) in selected_targets.items():
                 if t_code == h_code:
@@ -427,7 +479,7 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
         sell_then_buy.sort(key=lambda item: (item['expected_net_diff_yuan'] is not None, item['expected_net_diff_yuan'] or 0.0), reverse=True)
 
     return dict(
-        basis=dict(cash_annual_return=0.0, slippage_bps=float(slippage), drift_pp=3.0, assumptions=COMPARISON_ASSUMPTIONS),
+        basis=_basis(parameters) | dict(assumptions=COMPARISON_ASSUMPTIONS),
         keep=dict(cash_yuan=float(round(snapshot.cash, 2)), total_assets_yuan=float(round(snapshot.total_assets, 2)),
                   expected_net_diff_yuan=0.0, conservative_net_diff_yuan=0.0, known_cost_yuan=0.0),
         buy_policy_status=buy_policy_status,

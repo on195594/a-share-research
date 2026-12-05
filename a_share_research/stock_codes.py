@@ -2,6 +2,8 @@
 
 import re
 
+from a_share_research.core import boards
+
 KEY_PATTERN = r"^[0-9]{6}$"
 CODE_RE = re.compile(r"^([0-9]{6})(?:\.(SH|SZ|BJ))?$")
 KEY_RE = re.compile(KEY_PATTERN)
@@ -29,6 +31,14 @@ def infer_ts_code(code: str) -> str:
     if suffix is not None:
         return f"{key}.{suffix}"
     return to_tushare_stock_code(key)
+
+
+def to_tushare_security_code(code: str) -> str:
+    """A stock's code, or an exchange-traded fund's: Shanghai 5xxxxx, Shenzhen 159xxx."""
+    key = code.strip().upper()
+    if len(key) == 6 and key.isdigit() and boards.exchange_fund(key):
+        return f"{key}.SH" if key.startswith("5") else f"{key}.SZ"
+    return to_tushare_stock_code(code)
 
 
 def to_tushare_stock_code(code: str) -> str:

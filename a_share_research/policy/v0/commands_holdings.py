@@ -217,8 +217,13 @@ def calculate_position_risk(
     stop_loss_20: float | None,
     portfolio_value: float | None,
     reference_cost: float | None = None,
+    *,
+    code: str | None = None,
 ) -> dict[str, float | None]:
-    """Validate inputs once, preserving the existing second-stop risk formula."""
+    """Validate inputs once, preserving the existing second-stop risk formula.
+
+    The benchmark sleeve carries no stop line and counts at zero stop risk."""
+    benchmark = code == domain.BENCHMARK
     shares = shares if risk_budget.valid_shares(shares) else None
     current_price = (
         current_price if risk_budget.positive_number(current_price) else None
@@ -233,7 +238,8 @@ def calculate_position_risk(
         else None
     )
     stop_risk = (
-        stop_risk_per_share(current_price, stop_loss_20) * shares
+        0.0 if benchmark and current_price is not None and shares is not None
+        else stop_risk_per_share(current_price, stop_loss_20) * shares
         if current_price is not None and stop_loss_20 is not None and shares is not None
         else None
     )
@@ -243,7 +249,8 @@ def calculate_position_risk(
     # The part of stop_risk above the rule reference cost is unrealized gain that
     # would be given back; the rest is principal between that cost and the stop.
     unrealized_gain = (
-        max(current_price - max(reference_cost, stop_loss_20), 0) * shares
+        0.0 if benchmark and stop_risk is not None
+        else max(current_price - max(reference_cost, stop_loss_20), 0) * shares
         if stop_risk is not None and risk_budget.positive_number(reference_cost)
         else None
     )

@@ -11,6 +11,9 @@ _CST = timezone(timedelta(hours=8))
 _UTC = timezone.utc
 _UNSUPPORTED_FINANCIAL_KEYWORDS = ("保险", "券商", "证券")
 DEFAULT_STOP_LOSS_PCT = (0.85, 0.80)
+# Idle-cash benchmark sleeve (CSI 800 ETF, portfolio-risk guide section 5): quasi-cash with no
+# single-stock framework, stop lines, stop-risk budget, L3 or concentration statistics.
+BENCHMARK = "515800"
 FRAMEWORK_ALIASES = {
     "A": "A通用",
     "A通用": "A通用",

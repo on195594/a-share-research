@@ -66,3 +66,12 @@ def test_untradable_boards_and_decision_parameter_validation():
 def test_invalid_untradable_boards_fail_closed(bad):
     with pytest.raises(risk_policy.RiskPolicyError, match="untradable_boards"):
         risk_policy.untradable_boards(bad)
+
+
+def test_benchmark_sleeve_has_zero_stop_risk_without_a_stop_line():
+    from a_share_research.policy.v0.domain import BENCHMARK
+
+    risk = commands_holdings.calculate_position_risk(10000, 1.106, None, 100000, 1.1, code=BENCHMARK)
+    assert (risk["market_value"], risk["stop_risk"], risk["stop_risk_pct"], risk["stop_risk_unrealized_gain"]) == (
+        pytest.approx(11060), 0, 0, 0)
+    assert commands_holdings.calculate_position_risk(100, 30.0, None, 100000, code="600900")["stop_risk"] is None

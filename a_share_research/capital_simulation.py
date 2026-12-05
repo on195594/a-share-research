@@ -1,5 +1,5 @@
 """Daily, fee-inclusive attribution for one frozen capital recommendation."""
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
@@ -9,10 +9,9 @@ from pydantic import TypeAdapter
 
 from a_share_research.core import boards, trading_costs
 from a_share_research.policy.v0 import domain, lifecycle_projection
+from a_share_research.policy.v0.domain import BENCHMARK
 from a_share_research.screening_factors import _months_after
 
-
-BENCHMARK = '515800'
 CENT = Decimal('0.01')
 
 
@@ -181,7 +180,7 @@ class _Session:
     def trade(self, code, side, shares, source, framework=None):
         q = self.quotes[code]
         price = trading_costs.fill_price(side, q.open, self.slippage)
-        delta = trading_costs.cash_delta(side, shares, price)
+        delta = trading_costs.cash_delta(side, code, shares, price)
         self.path.cash += delta
         if side == 'sell':
             p = self.path.positions[code]
@@ -215,10 +214,8 @@ class _Session:
             return
         price = trading_costs.fill_price('sell', self.quotes[BENCHMARK].open, self.slippage)
         shares = self.path.positions[BENCHMARK].shares
-        quantities = [*range(100, shares, 100), shares]
-        index = bisect_left(quantities, need, key=lambda n: trading_costs.cash_delta('sell', n, price))
-        if index < len(quantities):
-            self.trade(BENCHMARK, 'sell', quantities[index], 'benchmark')
+        if (sale := trading_costs.covering_sale(BENCHMARK, need, shares, price)) is not None:
+            self.trade(BENCHMARK, 'sell', sale, 'benchmark')
         elif self.path.cash < 0:
             # Withdrawals are external facts even when the entire benchmark sleeve is insufficient.
             self.trade(BENCHMARK, 'sell', shares, 'benchmark')
@@ -245,7 +242,7 @@ class _Session:
                 reason = '止损减仓后可卖股数不足'
         if reason is None and side == 'buy':
             price = trading_costs.fill_price('buy', q.open, self.slippage)
-            cost = -trading_costs.cash_delta('buy', shares, price)
+            cost = -trading_costs.cash_delta('buy', code, shares, price)
             if code != BENCHMARK:
                 self.release_benchmark(cost - self.path.cash)
             if self.path.cash < cost:
@@ -266,7 +263,7 @@ class _Session:
             return
         price = trading_costs.fill_price('buy', q.open, self.slippage)
         lots = range(1, int(idle / (price * 100)) + 1)
-        count = bisect_right(lots, idle, key=lambda n: -trading_costs.cash_delta('buy', n * 100, price))
+        count = bisect_right(lots, idle, key=lambda n: -trading_costs.cash_delta('buy', BENCHMARK, n * 100, price))
         if count:
             self.trade(BENCHMARK, 'buy', count * 100, 'benchmark')
 

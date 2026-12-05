@@ -98,11 +98,13 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             if quote is None:
                 raise ValueError(f'{code} 缺少有效收盘价，无法冻结资金快照')
             shares = book.positions[code]
-            if row['framework'] is None or row['stop_loss_20'] is None:
+            benchmark = code == domain.BENCHMARK  # quasi-cash sleeve: no framework or stop line
+            if not benchmark and (row['framework'] is None or row['stop_loss_20'] is None):
                 raise ValueError(f'{code} 的持仓投影缺少框架或第二档参考止损线')
             holdings[code] = PricedHolding(shares=shares, sellable_shares=0 if quote.suspended else shares,
-                                           suspended=bool(quote.suspended), close=Decimal(str(quote.price)), framework=row['framework'],
-                                           stop_loss_20=Decimal(str(row['stop_loss_20'])))
+                                           suspended=bool(quote.suspended), close=Decimal(str(quote.price)),
+                                           framework=None if benchmark else row['framework'],
+                                           stop_loss_20=None if benchmark else Decimal(str(row['stop_loss_20'])))
         candidates = {}
         for code in sorted(set(candidate_codes) - holdings.keys()):
             quote = quotes[code]

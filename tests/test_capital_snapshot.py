@@ -655,3 +655,76 @@ def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind
         snapshot_y, _, material_y = capital_material.prepare(conn)
         assert snapshot_y.evidence_refs['monitor_evaluation_ids'] == [receipt_y['id']]
         assert material_y['monitor'] is not None and material_y['monitor']['over_budget'] == []
+
+
+def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
+    conn, _ = account
+    assistant = api_keys.authenticate(conn, api_keys.create(conn, 'sleeve ledger'))
+    directory = tmp_path / 'evidence'
+    sha = evidence.store(directory, b'fictional benchmark sleeve purchase')
+    # No position entry: the sleeve opens without a framework or policy profile.
+    batch = ledger.Batch(expected_version=1, evidence_hashes=[sha],
+        events=[Event(kind='buy', code='515800', shares=10000, price=Decimal('1.106'), fees=5,
+                      occurred_at='2026-12-01T14:00:00+08:00')],
+        snapshot=Snapshot(positions={'600991': 300, '600992': 100, '600993': 100, '600994': 100, '515800': 10000},
+                          market_values={'600991': 3000, '600992': 1100, '600993': 850, '600994': 600, '515800': 11060},
+                          cash=5310, total_assets=21920))
+    assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
+    fetch, closes = commands_holdings.fetch_monitor_price_quotes, nav.CloseHistory.closes
+    sleeve_quote = PriceQuote(1.106, '2026-12-01', '15:00:00', 'fixture')
+    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache: (
+        fetch([c for c in codes if c != '515800'], industry_cache)[0] | {'515800': sleeve_quote}, None))
+    monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: (
+        {DAYS[-1]: Decimal('1.106')} if code == '515800' else closes(self, code, start, end)))
+
+    frozen = capital_snapshot.freeze(conn, candidate_codes=('600995',))
+    sleeve = frozen.holdings['515800']
+    assert (sleeve.shares, sleeve.sellable_shares, sleeve.close, sleeve.framework, sleeve.stop_loss_20) == (
+        10000, 10000, Decimal('1.106'), None, None)
+    assert (frozen.cash, frozen.total_assets) == (5310, 21920)
+    ruling = adjudicate(frozen.holdings, {c: h.close for c, h in frozen.holdings.items()} | frozen.candidate_closes,
+                        [Leg('sell', '515800', 3000), Leg('buy', '600995', 100, 'A通用'), Leg('buy', '515800', 100)],
+                        cash=frozen.cash, total_assets=frozen.total_assets, risk_policy=PARAMETERS,
+                        pool_drawdown=frozen.pool_drawdown)
+    # 600991 is already over its single-stock budget, which blocks a stock buy but not the zero-risk sleeve.
+    assert [(leg['status'], leg['reason_code']) for leg in ruling['legs']] == [
+        ('executable', None), ('rejected', 'position_risk_limit'), ('executable', None)]
+    assert '600991' in ruling['legs'][1]['detail'] and '515800' not in ruling['reductions']
+
+
+def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
+    parameters = scoped_parameters(max_position_risk_pct=6.0, max_portfolio_risk_pct=18.0,
+                                   drawdown_halt_amount=15000, slippage_bps=10)
+    holdings = {'600981': capital_snapshot.PricedHolding(100, 100, Decimal('22.4'), 'A', Decimal('28.00')),
+                '515800': capital_snapshot.PricedHolding(10000, 10000, None, None, Decimal('1.106'))}
+    snapshot = capital_snapshot.Snapshot(
+        as_of=AS_OF, account_scope='sleeve', cash=Decimal('1000'), total_assets=Decimal('14860'),
+        holdings=holdings, candidate_closes={'000982': Decimal('14.59')},
+        pool_high_water=Decimal('14860'), pool_drawdown=Decimal('0'), identity='sleeve', activation_id=1,
+        evidence_refs={})
+    cards = {'600981': {'card_status': '有效', 'expected_return': 0.04, 'conservative_return': -0.02, 'horizon_years': 2.41},
+             '000982': {'card_status': '有效', 'expected_return': 0.1085, 'conservative_return': 0.01, 'horizon_years': 2.41}}
+    candidates = [dict(code='000982', ready=True, card=cards['000982'], opening=dict(framework='A通用'))]
+
+    material = capital_material._material_comparisons(snapshot, parameters, {'600981': cards['600981']}, candidates)
+    plan, = material['cash_buys']
+    sale, buy = plan['legs']
+    # 300 shares is the position-risk cap; 1,000 cash plus 3,100 sleeve shares cover it, 3,000 would not.
+    assert (plan['funded_by'], sale, buy) == ('cash_and_benchmark', dict(side='sell', code='515800', shares=3100),
+                                              dict(side='buy', code='000982', shares=300, framework='A通用'))
+    assert plan['comparable'] and plan['benchmark_delta_yuan'] == -3428.6
+    assert any('515800 释放 3428.60 元' in u and '未估计 ETF 期望收益' in u for u in plan['unknowns'])
+    # Funding the same buy from cash alone runs short, and a switch never sells the sleeve.
+    legs = [Leg('sell', '515800', 3000), Leg('buy', '000982', 300, 'A通用')]
+    assert capital_material.rule(snapshot, parameters, legs)['legs'][1]['reason_code'] == 'insufficient_cash'
+    assert [p['code'] for p in material['sell_to_cash']] == ['600981']
+    assert {p['sell_code'] for p in material['sell_then_buy']} == {'600981'}
+    assert material['basis']['benchmark'] == '515800' and material['basis']['benchmark_annual_return'] is None
+
+    # The model's own evaluate_legs call on the plan reads it as a cash buy, not a switch out of an unpriced fund.
+    comparison = capital_material.rule(snapshot, parameters, [Leg(**leg) for leg in plan['legs']], cards=cards)['comparison']
+    assert comparison['proposed']['kind'] == 'cash_buy' and comparison['sell_to_cash'] is None
+    assert comparison['proposed']['expected_net_diff_yuan'] == plan['expected_net_diff_yuan'] > 0
+    # Selling the sleeve alone costs only its minimum commission and 10 bp slippage, with no stamp duty.
+    alone = capital_material.rule(snapshot, parameters, [Leg('sell', '515800', 1000)], cards=cards)['comparison']['proposed']
+    assert alone['comparable'] and alone['expected_net_diff_yuan'] == -6.11
