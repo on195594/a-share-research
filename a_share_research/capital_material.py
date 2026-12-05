@@ -310,15 +310,39 @@ def _summary(conn, card):
         'hurdle_price': ready_set.hurdle_price(card)}
 
 
+def _benchmark_sale_terms(snapshot: Snapshot, slippage: Decimal) -> tuple[int, Decimal]:
+    sleeve = snapshot.holdings.get(BENCHMARK)
+    if sleeve is None or sleeve.suspended:
+        return 0, Decimal(0)
+    return boards.whole_lots(BENCHMARK, sleeve.sellable_shares), trading_costs.fill_price('sell', sleeve.close, slippage)
+
+
+def cash_buy_legs(snapshot: Snapshot, parameters: dict, buy: portfolio_scenario.Leg) -> list[portfolio_scenario.Leg]:
+    """Expand a standalone buy preview; actual proposals must name every leg explicitly."""
+    close = snapshot.holdings[buy.code].close if buy.code in snapshot.holdings else snapshot.candidate_closes.get(buy.code)
+    if buy.code == BENCHMARK or close is None or not buy.shares or boards.whole_lots(buy.code, buy.shares) != buy.shares:
+        return [buy]
+    slippage = Decimal(str(parameters['slippage_bps']))
+    fill = trading_costs.fill_price('buy', close, slippage)
+    need = -trading_costs.cash_delta('buy', buy.code, buy.shares, fill) - snapshot.cash
+    if need > 0:
+        available, price = _benchmark_sale_terms(snapshot, slippage)
+        if (shares := trading_costs.covering_sale(BENCHMARK, need, available, price)) is not None:
+            return [portfolio_scenario.Leg('sell', BENCHMARK, shares), buy]
+    return [buy]
+
+
 def _executable_buy_plan(snapshot: Snapshot, parameters: dict, pre_legs: list[portfolio_scenario.Leg],
                          code: str, close: Decimal, framework: str,
-                         budget_cash: Decimal) -> tuple[int, dict | None, dict | None]:
+                         budget_cash: Decimal, *, fund_with_benchmark: bool = False) -> tuple[int, dict | None, dict | None]:
     max_shares = _max_buy_shares(code, close, budget_cash, Decimal(str(parameters['slippage_bps'])))
     if not max_shares:
         return 0, None, None
 
     def try_buy(shares: int) -> dict:
-        return rule(snapshot, parameters, [*pre_legs, portfolio_scenario.Leg('buy', code, shares, framework)])
+        buy = portfolio_scenario.Leg('buy', code, shares, framework)
+        legs = cash_buy_legs(snapshot, parameters, buy) if fund_with_benchmark else [*pre_legs, buy]
+        return rule(snapshot, parameters, legs)
 
     max_ruling = try_buy(max_shares)
     if all(leg['status'] == 'executable' for leg in max_ruling['legs']):
@@ -350,25 +374,15 @@ def _executable_buy_plan(snapshot: Snapshot, parameters: dict, pre_legs: list[po
 def _cash_buy_plan(snapshot: Snapshot, parameters: dict, code: str, close: Decimal, framework: str
                    ) -> tuple[int, list[portfolio_scenario.Leg], dict | None, dict | None]:
     """The largest executable buy from book cash, topped up by the fewest whole lots of the benchmark sleeve."""
-    buy = lambda shares: portfolio_scenario.Leg('buy', code, shares, framework)
-    sleeve = snapshot.holdings.get(BENCHMARK)
-    release = sleeve.sellable_shares if sleeve is not None and code != BENCHMARK else 0
-    if not release:
-        shares, ruling, blocked = _executable_buy_plan(snapshot, parameters, [], code, close, framework, snapshot.cash)
-        return shares, [buy(shares)], ruling, blocked
-    slippage = Decimal(str(parameters['slippage_bps']))
-    sale_price = trading_costs.fill_price('sell', sleeve.close, slippage)
-    whole = [portfolio_scenario.Leg('sell', BENCHMARK, release)]
-    budget = snapshot.cash + trading_costs.cash_delta('sell', BENCHMARK, release, sale_price)
-    shares, ruling, blocked = _executable_buy_plan(snapshot, parameters, whole, code, close, framework, budget)
-    if not shares:
-        return 0, [], None, blocked
-    need = -trading_costs.cash_delta('buy', code, shares, trading_costs.fill_price('buy', close, slippage)) - snapshot.cash
-    if need <= 0:
-        return shares, [buy(shares)], rule(snapshot, parameters, [buy(shares)]), None
-    legs = [portfolio_scenario.Leg('sell', BENCHMARK, trading_costs.covering_sale(BENCHMARK, need, release, sale_price)),
-            buy(shares)]
-    return shares, legs, rule(snapshot, parameters, legs), None
+    budget = snapshot.cash
+    release, sale_price = _benchmark_sale_terms(snapshot, Decimal(str(parameters['slippage_bps'])))
+    funded = release > 0 and code != BENCHMARK
+    if funded:
+        budget += max(Decimal(0), trading_costs.cash_delta('sell', BENCHMARK, release, sale_price))
+    shares, ruling, blocked = _executable_buy_plan(snapshot, parameters, [], code, close, framework, budget,
+                                                 fund_with_benchmark=funded)
+    legs = cash_buy_legs(snapshot, parameters, portfolio_scenario.Leg('buy', code, shares, framework)) if shares else []
+    return shares, legs, ruling, blocked
 
 
 def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict, candidates: list[dict]) -> dict:

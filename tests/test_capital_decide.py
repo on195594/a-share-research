@@ -135,6 +135,32 @@ def test_evaluate_legs_schema_inlines_the_leg_without_changing_its_constraints()
     assert capital_decide.EVALUATE_LEGS_SCHEMA == expected
 
 
+def test_single_buy_preview_expands_benchmark_funding_without_adding_a_frozen_leg(ready_account):
+    ctx, _ = ready_account
+    snapshot, params, material = capital_material.prepare(ctx.connection)
+    code = '601899'
+    assert code in snapshot.ready_codes
+    sleeve = capital_recommendations.PricedHolding(20000, 20000, None, None, Decimal('1.106'))
+    snapshot = replace(snapshot, holdings={'515800': sleeve}, cash=Decimal('1000'), total_assets=Decimal('23120'))
+    task = dict(id=1, request_id='trial', created_by=ctx.principal.key_id)
+    session = capital_decide.CapitalSession(ctx.connection, task, snapshot, params, material,
+                                            active_profile=capital_decide.model_profile.load_active())
+    session.attempt = 1
+    leg = dict(side='buy', code=code, shares=100, framework='C')
+    trial = session._evaluate_legs(dict(legs=[leg])).structured_content
+    assert [(l['side'], l['code'], l['status']) for l in trial['legs']] == [
+        ('sell', '515800', 'executable'), ('buy', code, 'executable')]
+    assert trial['comparison']['proposed']['comparable']
+    assert trial['comparison']['basis']['benchmark_annual_return'] is None
+    assert trial['legs'][0]['position_stop_risk_pct'] == 0
+
+    change = buy(100)
+    change['holdings'] = {'515800': dict(action='keep', reason='只在有买入用途时释放')}
+    reply = session._submit(change)
+    assert reply.is_error and reply.structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
+    assert ctx.connection.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 0
+
+
 def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeypatch):
     ctx, owner = account
     conn = ctx.connection

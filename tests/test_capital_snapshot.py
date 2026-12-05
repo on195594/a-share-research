@@ -728,3 +728,18 @@ def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
     # Selling the sleeve alone costs only its minimum commission and 10 bp slippage, with no stamp duty.
     alone = capital_material.rule(snapshot, parameters, [Leg('sell', '515800', 1000)], cards=cards)['comparison']['proposed']
     assert alone['comparable'] and alone['expected_net_diff_yuan'] == -6.11
+
+    # A minimal lot paid in cash must not be tested against needless sale costs at a budget edge.
+    cash_only = replace(snapshot, cash=Decimal('1500'), total_assets=Decimal('15360'))
+    edge_limits = parameters | {'max_position_risk_pct': 3.649}
+    lot = Leg('buy', '000982', 100, 'A通用')
+    whole = Leg('sell', '515800', 10000)
+    assert capital_material.rule(cash_only, edge_limits, [lot])['legs'][-1]['status'] == 'executable'
+    assert capital_material.rule(cash_only, edge_limits, [whole, lot])['legs'][-1]['reason_code'] == 'position_risk_limit'
+    assert capital_material._cash_buy_plan(cash_only, edge_limits, lot.code, Decimal('14.59'), lot.framework)[:2] == (100, [lot])
+
+    sleeve = holdings['515800']
+    for blocked in (replace(sleeve, sellable_shares=3099), replace(sleeve, suspended=True)):
+        untradeable = replace(snapshot, holdings=holdings | {'515800': blocked})
+        requested = Leg('buy', '000982', 300, 'A通用')
+        assert capital_material.cash_buy_legs(untradeable, parameters, requested) == [requested]

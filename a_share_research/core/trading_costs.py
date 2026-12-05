@@ -26,7 +26,8 @@ def cash_delta(side: Side, code: str, shares: int, price: Decimal) -> Decimal:
     """Settle one proposed fill at its slippage-adjusted price, in CNY."""
     turnover = _cents(shares * price)
     fees = max(MIN_COMMISSION, _cents(turnover * Decimal(str(COMMISSION_RATE))))
-    # Exchange-traded funds pay neither stamp duty nor the CSDC transfer fee.
+    # SSE ETF guidance and CSDC's Shanghai schedule (2026-12-01): secondary-market
+    # ETF fills pay neither stamp duty nor stock transfer fees. Basket transfers on creation/redemption are separate.
     stock = not boards.exchange_fund(code)
     if stock:
         fees += _cents(turnover * TRANSFER_FEE_RATE)
@@ -36,7 +37,7 @@ def cash_delta(side: Side, code: str, shares: int, price: Decimal) -> Decimal:
 
 
 def covering_sale(code: str, need: Decimal, shares: int, price: Decimal) -> int | None:
-    """Fewest shares, in whole lots or the whole holding, whose net proceeds cover ``need``."""
+    """Fewest shares, in whole lots or the whole supplied holding, whose net proceeds cover ``need``."""
     quantities = [*range(boards.LOT, shares, boards.LOT), shares]
     index = bisect_left(quantities, need, key=lambda n: cash_delta("sell", code, n, price))
     return quantities[index] if index < len(quantities) else None
