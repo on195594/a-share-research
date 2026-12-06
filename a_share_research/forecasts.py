@@ -38,16 +38,11 @@ def _number(value) -> Decimal | None:
     return number if number.is_finite() else None
 
 
-def metric_rows(table: list[dict]) -> dict[str, dict]:
-    """T.* rows a forecast or add-trigger may name: those scoring can rebuild later."""
-    return {r["id"]: r for r in table if r["id"].startswith("T.") and r.get("scorable", True)}
-
-
 def problems(forecast, table: list[dict]) -> list[str]:
     """Why one forecast object is malformed; empty when it can be scored mechanically later."""
     if not isinstance(forecast, dict):
         return ["forecast 必须是对象"]
-    rows = metric_rows(table)
+    rows = {r["id"]: r for r in table if r["id"].startswith("T.")}
     out = []
     metric = forecast.get("metric")
     if metric not in rows:

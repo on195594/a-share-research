@@ -1,6 +1,5 @@
 """Optional Research card projection and review prompts; no valuation formulas."""
 
-import logging
 import sqlite3
 from datetime import date, datetime
 from decimal import Decimal
@@ -38,15 +37,6 @@ def fetch_cards(database: Path, *, skip: bool = False, verify_evidence: bool = T
     except ValueError as exc:
         return {"status": "unavailable", "reason": str(exc)[:700]}
     result = {"status": "ok", "cards": payload["cards"], "missing": payload["missing"]}
-    try:
-        exposures = research_client.read_overseas_shares(
-            database, {card["code"]: card["report_id"] for card in payload["cards"]})
-    except sqlite3.Error as exc:
-        # The cards stand without it; the external-demand check then reads every holding as unverified.
-        logging.getLogger(__name__).warning("Could not read overseas revenue shares: %s", exc)
-    else:
-        if exposures:
-            result["exposures"] = exposures
     if payload.get("holdings_available") is False:
         result["reason"] = "未能核实持仓范围，本次仅读取显式订阅的论点卡"
     return result

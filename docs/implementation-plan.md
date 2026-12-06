@@ -40,7 +40,7 @@
 
 `web`、`worker` 与 `worker-fast` 使用同一镜像与私有 `.env`；`PI_RUNTIME` 留空跟随宿主 `current-version`（当前 `1.8.0`，保留 `releases/1.7.0` 供回退）。宿主 Nginx 的 `/mcp` 指向 `a-share-research-web:8620`，`127.0.0.1:8621` 保留给本机客户端。
 
-生产数据库为 **v30**（12-04 由 `5a7050c` 发布；`_migrate_v30` 从前驱 v29 `02530fe` 依次删除无业务引用的子表 `progress_calls` 和父表 `research_progress`，并校验全库外键）。判断契约 **23**（12-05 预载研发、补助、利息、总股本、境内外收入结构、实控人性质与美债、离岸人民币序列，新增“国内政策定价与外部敞口”方法卡）随下次例行发布上线，上线后一周内跑一次 11 家固定评估集观察；前驱契约 22 于 12-04 随 `25c3e39` 发布，各契约口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录 `release-state.json`。模型只经 `agent-runner/` 调用，默认配置在[模型配置档](../a_share_research/model_profile.json)，线上经 `DATA_DIR/models.json` 热覆写角色模型；各次研究使用的模型与记分分组以 `runs.identity` 为准。机械初筛与模拟入场不调用模型，`screen-v1.6` 年度批次冻结后对缺有效盲卡的可交易候选排入单股盲研。
+生产数据库为 **v30**（12-04 由 `5a7050c` 发布；`_migrate_v30` 从前驱 v29 `02530fe` 依次删除无业务引用的子表 `progress_calls` 和父表 `research_progress`，并校验全库外键）。判断契约 **23**（12-05 预载研发、补助、利息、总股本、分地区主营构成原表、实控人性质与美债、离岸人民币序列，新增“国内政策定价与外部敞口”方法卡）随下次例行发布上线，上线后一周内跑一次 11 家固定评估集观察；前驱契约 22 于 12-04 随 `25c3e39` 发布，各契约口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录 `release-state.json`。模型只经 `agent-runner/` 调用，默认配置在[模型配置档](../a_share_research/model_profile.json)，线上经 `DATA_DIR/models.json` 热覆写角色模型；各次研究使用的模型与记分分组以 `runs.identity` 为准。机械初筛与模拟入场不调用模型，`screen-v1.6` 年度批次冻结后对缺有效盲卡的可交易候选排入单股盲研。
 
 生效政策以只读查询 [`policy_current`](../a_share_research/tools/README.md#政策登记与切换) 为准（`ashare --config <client.json> call policy_current`，配置见[客户端手册](../ops/README.md#cli-与退出码)），核对历史发布状态看该次 `release-state.json`。
 
@@ -69,5 +69,5 @@
 - **契约 22 与资金决定试算**：上线后一周内按契约分组观察自然重跑稳定性与格式失败率，跑一次完整评估集对照。控制工具的 strict 状态由 runner 测试按 pi 1.8.0 `convertResponsesTools` 钉住：资金决定 `evaluate_legs` 与 `submit_proposal`（持仓按本次冻结快照固定为必填键）以 strict 发出；研究取证工具除 `valuation`（自由对象参数，strict 转换会封成空对象且 Codex 拒收）外均为 strict；研究三个提交工具的对象联合（`oneOf`）在 pi 1.8.0 没有 strict 形式，仍为普通调用、由宿主校验纠正。12-04 核对：11-20 以来 46 次研究的 148 次提交调用未见格式拒绝，拍平联合要改契约且每份草稿多出约 365 个 null 键，暂不做。
 - **报告阅读与复核**：在手机及 Safari 观察生产性能与两分钟可读性；以生产原始单股研究为分母核对复核通过率、失败分类、修正轮数与跨公司缓存命中，抽查引文核验、否定词密度、`open_questions` 及首批接续报告对风险事件的公告引用与 `unable`/`open` 比例。
 - **事件驱动慢车道**：12 月初在线只读探测时巨潮窗口暂未新增定期报告披露，待预告、快报与年报披露季在生产日志观察真实触发入队样本及 `2027-03-01` 来源漏斗对比。
-- **行业与外需集中提示**：契约 23 发布且持仓重跑出带 `T.overseas_share` 的报告后，核对监控评估按真实境外占比计算外需集中、无该行的持仓列为未核实；首次越线时核对监控快照与盘后简报的提示行。
+- **行业集中提示**：首次越线时核对监控快照 `account.concentration` 与盘后简报的行业集中提示行；外需与地缘关税集中由监控 Agent 在组合复盘/换仓、加仓定仓时读持仓研究报告判断。
 - **数据缺口**：上游额度恢复后核对卖方覆盖窗口，行情可用时复核监控评估行业涨跌幅缺口；逐值公告映射、历史估值水位、波动与行业背景按实际研究缺口决定是否扩展。

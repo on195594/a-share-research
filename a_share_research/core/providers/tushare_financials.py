@@ -79,7 +79,7 @@ INCOME_FIELDS = (
     "update_flag,oth_income,credit_impa_loss"
 )
 MAINBZ_SOURCE = "tushare.fina_mainbz"
-MAINBZ_REQUIRED_COLUMNS = {"ts_code", "end_date", "bz_item", "bz_sales", "bz_profit"}
+MAINBZ_REQUIRED_COLUMNS = {"ts_code", "end_date", "bz_item", "bz_sales", "bz_profit", "curr_type"}
 FINA_INDICATOR_FIELDS = (
     "ts_code,ann_date,end_date,update_flag,roe_waa,netprofit_yoy,"
     "debt_to_assets,grossprofit_margin,bps,or_yoy,dt_netprofit_yoy,profit_dedt"

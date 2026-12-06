@@ -26,13 +26,10 @@ _ACTIONS = {"review", "reduce", "exit"}
 
 
 _REASON_ORDER = {reason: index for index, reason in enumerate(monitor_contract.ESCALATION_REASON_ORDER)}
-# Concentration thresholds (portfolio-risk guide section 4): an industry's stop risk above half the
-# portfolio stop-risk budget or its weight in stock value; overseas revenue share and the stock-value
-# weight of holdings at or above it.
+# Industry concentration thresholds (portfolio-risk guide section 4): an industry's stop risk above half
+# the portfolio stop-risk budget or its weight in stock value.
 _INDUSTRY_RISK_BUDGET_SHARE = 0.5
 _INDUSTRY_WEIGHT_PCT = 45
-_OVERSEAS_SHARE_PCT = 30
-_EXTERNAL_WEIGHT_PCT = 50
 
 
 def _number(value: Any) -> float | None:
@@ -292,15 +289,13 @@ def _industry_context(
 def _concentration(
     holdings: list[dict[str, Any]],
     industries: dict[str, str],
-    exposures: dict[str, dict],
     risk_value: float | None,
     limits: dict,
 ) -> list[dict[str, Any]]:
-    """Industry and external-demand concentration warnings; empty in the normal state.
+    """Industry concentration warnings; empty in the normal state.
 
     A share is computed only when every term is known: an unpriced holding would shrink the stock-value
     denominator and a missing stop line would understate the risk, so either check stays silent instead.
-    The guide puts the external-demand warning first.
     """
     def share(members: list[dict], field: str, denominator: float | None) -> float | None:
         values = [h[field] for h in members]
@@ -311,15 +306,6 @@ def _concentration(
     budget = limits["max_portfolio_risk_pct"]  # null while the policy awaits an account scope
     risk_limit = budget * _INDUSTRY_RISK_BUDGET_SHARE if budget is not None and risk_value is not None else None
     warnings = []
-    high = [h for h in holdings if h["code"] in exposures
-            and exposures[h["code"]]["overseas_share"] >= _OVERSEAS_SHARE_PCT]
-    weight = share(high, "market_value", stock_value)
-    if weight is not None and weight >= _EXTERNAL_WEIGHT_PCT:
-        warnings.append({
-            "kind": "external_demand", "codes": [h["code"] for h in high], "stock_value_pct": weight,
-            "overseas_share_pct": {h["code"]: exposures[h["code"]]["overseas_share"] for h in high},
-            "unverified": [h["code"] for h in holdings if h["code"] not in exposures],
-        })
     groups: dict[str, list[dict]] = {}
     for holding in holdings:
         if industry := industries.get(holding["code"]):
@@ -797,7 +783,6 @@ def build_monitor_snapshot(
     concentration = _concentration(
         output_holdings,
         industries,
-        (research_result or {}).get("exposures") or {},
         risk_value,
         limits,
     )
@@ -1066,7 +1051,7 @@ def _brief_signals(snapshot: dict, today: str) -> dict[str | None, dict[str, lis
 
 
 def _brief_concentration(item: dict, names: dict[str, str | None]) -> str:
-    """Industry warnings only: the brief reads no research cards, so it never carries the external-demand one."""
+    """Format one industry concentration warning for the daily brief."""
     members = "、".join(names.get(code) or code for code in item["codes"])
     parts = [] if item["stock_value_pct"] is None else [f"占股票市值 {item['stock_value_pct']:.0f}%"]
     if item["stop_risk_pct"] is not None:

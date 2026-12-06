@@ -128,6 +128,7 @@ class Material:
         return render_prompt(
             "material_block.j2", name=self.name, code=self.code, market_date=self.market_date, table=self.table,
             ownership=self.extra.get("ownership"),
+            region_mix=self.extra.get("region_mix"),
             holdings_snapshot=holdings_projection(self.extra.get("holdings_snapshot")),
             sources=json.dumps(evidence.projection(self.source_registry(), catalog=True), ensure_ascii=False),
             pending=json.dumps(pending, ensure_ascii=False) if pending is not None else None,
@@ -408,125 +409,68 @@ def capital_return_rows(statements: dict[str, pd.DataFrame], periods: list[str],
     return rows
 
 
-# fina_mainbz type D item names vary by company (国内销售/国外销售, 中国大陆/其他地区, 华东/境外…).
-REGION_TOTAL = re.compile(r"^(地区|合计|总计|小计)$")
-# TuShare's own plug: always the region total minus the listed items, so the total check already measures it.
-REGION_PLUG = "合计特别调整"
-# Revenue outside the main business, listed beside regions: neither side, but part of the region total.
-NON_MAIN_BUSINESS = re.compile(r"^其他业务(收入)?$")
-REGION_ADJUSTMENT = re.compile(r"抵消|抵销|调整")
-DOMESTIC_NATIONAL = re.compile(r"^(国内|境内|中国境内|中国大陆|中国内地|大陆|内销)|^中国$")
-DOMESTIC_REGIONAL = re.compile(r"华东|华南|华北|华中|西南|西北|东北|省|自治区|^(北京|上海|天津|重庆)")
-OVERSEAS = re.compile(r"国外|境外|海外|外销|出口|国际|港澳台|香港|澳门|台湾|其他国家|美洲|欧洲|亚洲|非洲|大洋洲|北美|南美|拉美"
-                      r"|亚太|东亚|东北亚|南亚|西亚|中亚|日本|韩国|美国|东南亚|中东|印度|俄罗斯")
-RESIDUAL = re.compile(r"^其他(地区)?$")
-# 中国大陆以外 starts like a domestic name; 华东及海外 joins both sides. Connectors alone (其他国家和地区) are fine.
-REGION_NEGATION = re.compile(r"以外|之外|除")
-REGION_CONNECTOR = re.compile(r"及|和|与|、|/|\+")
-REGION_TOTAL_MATCH = Decimal("0.01")
+def _region_amount(raw) -> Decimal | None:
+    if raw is None or pd.isna(raw) or isinstance(raw, bool):
+        return None
+    value = Decimal(str(raw))
+    return value if value.is_finite() else None
 
 
-def region_split(items: pd.DataFrame) -> tuple[dict | None, str | None]:
-    """Domestic and overseas main-business sales and gross profit of one period, or why they stay blank.
+def _format_yi(value: Decimal | None) -> str | None:
+    """Exact 亿元 string: the snapshot keeps every digit so ratios recompute; only the prompt rounds."""
+    return None if value is None else f"{value / Decimal('1e8'):f}"
 
-    A residual 其他/其他地区 counts as overseas only beside a nationwide domestic line; 其他业务 is on
-    neither side but counts toward the region total. Any other name, an allocated elimination, a currency
-    other than CNY, two versions of one item or a disagreeing total leaves the period blank rather than
-    guessing its side; an identical repeated row counts once.
+
+def region_table(regions: pd.DataFrame, income: pd.DataFrame, retrieved_at: str, code: str) -> dict | None:
+    """Cleaned raw TuShare fina_mainbz (type D) region mix for announced annual and interim periods.
+
+    fina_mainbz has no announcement date, so a period counts only once its consolidated income statement
+    is in the material and not awaiting a correction. Keeps CNY rows only and drops exact duplicate rows;
+    no domestic/overseas classification, ratio calculation or total reconciliation.
     """
-    sides = {"domestic": [], "overseas": []}
-    residual, total, seen, other, plug = [], None, {}, Decimal(0), Decimal(0)
-    for row in items.itertuples():
-        name, sales = str(row.bz_item).strip(), row.bz_sales
-        if pd.isna(sales):
-            continue
-        sales, profit = Decimal(str(sales)), Decimal(str(row.bz_profit)) if pd.notna(row.bz_profit) else None
-        currency = getattr(row, "curr_type", None)
-        if pd.notna(currency) and currency != "CNY":
-            return None, f"{name} 币种为 {currency}"
-        if name in seen:
-            if seen[name] != (sales, profit):
-                return None, f"{name} 同期出现两个不同版本"
-            continue
-        seen[name] = (sales, profit)
-        if REGION_TOTAL.match(name):
-            total = sales
-        elif name == REGION_PLUG:
-            plug = sales
-        elif NON_MAIN_BUSINESS.match(name):
-            other += sales
-        elif REGION_ADJUSTMENT.search(name):
-            if sales:
-                return None, f"{name} 有金额，无法分摊到境内或境外"
-        elif "内外" in name or REGION_NEGATION.search(name) or (
-                REGION_CONNECTOR.search(name) and OVERSEAS.search(name)
-                and (DOMESTIC_NATIONAL.match(name) or DOMESTIC_REGIONAL.search(name))):
-            return None, f"{name} 同时含境内外或以排除方式命名"
-        elif DOMESTIC_NATIONAL.match(name):
-            sides["domestic"].append((name, sales, profit))
-        elif OVERSEAS.search(name):
-            sides["overseas"].append((name, sales, profit))
-        elif DOMESTIC_REGIONAL.search(name):
-            sides["domestic"].append((name, sales, profit))
-        elif RESIDUAL.match(name):
-            residual.append((name, sales, profit))
-        else:
-            return None, f"{name} 无法判定境内或境外"
-    if residual:
-        if not sides["domestic"] or any(not DOMESTIC_NATIONAL.match(n) for n, _, _ in sides["domestic"]):
-            return None, f"{'、'.join(n for n, _, _ in residual)} 无法判定境内或境外"
-        sides["overseas"] += residual
-    if not sides["domestic"] or not sides["overseas"]:
-        return None, "地区构成未同时列出境内与境外"
-    split = {side: {"sales": sum(s for _, s, _ in lines),
-                    "profit": sum(p for _, _, p in lines) if all(p is not None for _, _, p in lines) else None,
-                    "items": [n for n, _, _ in lines]} for side, lines in sides.items()}
-    combined = split["domestic"]["sales"] + split["overseas"]["sales"]
-    if combined <= 0:
-        return None, "地区收入合计不为正"
-    if total is None and plug:
-        return None, f"{REGION_PLUG} {plug} 元而无地区合计，无法核对"
-    if total is not None and abs(combined + other - total) > abs(total) * REGION_TOTAL_MATCH:
-        return None, f"境内外与其他业务合计 {combined + other} 元与地区合计 {total} 元不符，可能存在重分类"
-    split["combined"] = combined
-    return split, None
-
-
-def region_rows(regions: pd.DataFrame, income: pd.DataFrame, retrieved_at: str, code: str) -> tuple[list[dict], set[str]]:
-    """Overseas share and domestic/overseas gross margins for announced annual and interim periods.
-
-    fina_mainbz has no announcement date, so a period counts only once its income statement is in the
-    material, and not while that statement awaits a correction.
-    """
+    if regions.empty:
+        return None
     latest = _latest_rows(income, consolidated=True)
     uncertain = _unreconciled_periods(latest)
     announced = sorted(p for p in set(regions["end_date"].astype(str)) if p in latest.index and p not in uncertain)
-    periods = [p for p in announced if p.endswith("12-31")][-3:] + [p for p in announced if p.endswith("06-30")][-2:]
-    values = {key: {} for key in ("overseas_revenue", "overseas_share", "overseas_margin", "domestic_margin")}
-    gaps, items = set(), {}
-    for period in sorted(periods):
-        split, reason = region_split(regions[regions["end_date"].astype(str) == period])
-        if split is None:
-            gaps.add(f"{period}：主营构成按地区无法归一为境内/境外（{reason}），境外收入占比留空；请读定期报告分地区收入表")
-            continue
-        items[period] = {side: split[side]["items"] for side in ("domestic", "overseas")}
-        values["overseas_revenue"][period] = split["overseas"]["sales"] / Decimal("1e8")
-        values["overseas_share"][period] = split["overseas"]["sales"] / split["combined"] * 100
-        for side in ("overseas", "domestic"):
-            if split[side]["profit"] is not None and split[side]["sales"] > 0:
-                values[f"{side}_margin"][period] = split[side]["profit"] / split[side]["sales"] * 100
-    specs = [("overseas_revenue", "境外主营业务收入", "亿元"),
-             ("overseas_share", "境外收入占主营业务收入比例（境外 ÷（境内 + 境外））", "%"),
-             ("overseas_margin", "境外主营业务毛利率", "%"),
-             ("domestic_margin", "境内主营业务毛利率", "%")]
-    source = {"provider": "TuShare", "api": "fina_mainbz", "params": {"type": "D"}, "code": code,
-              "retrieved_at": retrieved_at, "items": items}
-    # Scoring rebuilds only financial_table, and fina_mainbz has no Q1/Q3: not a forecast or trigger metric.
-    rows = [{"id": f"T.{key}", "label": label, "unit": unit,
-             "values": {p: f"{v:.2f}" for p, v in values[key].items()},
-             "exact_values": {p: str(v) for p, v in values[key].items()}, "source": source, "scorable": False}
-            for key, label, unit in specs if values[key]]
-    return rows, gaps
+    periods = sorted([p for p in announced if p.endswith("12-31")][-3:] + [p for p in announced if p.endswith("06-30")][-2:])
+    entries = []
+    for period in periods:
+        seen = set()
+        rows = []
+        for row in regions[regions["end_date"].astype(str) == period].itertuples():
+            raw_item = getattr(row, "bz_item", None)
+            name = str(raw_item).strip() if pd.notna(raw_item) else ""
+            raw_currency = getattr(row, "curr_type", None)
+            currency = str(raw_currency).strip().upper() if pd.notna(raw_currency) else ""
+            if not name or currency != "CNY":
+                continue
+            sales = _region_amount(getattr(row, "bz_sales", None))
+            cost = _region_amount(getattr(row, "bz_cost", None))
+            profit = _region_amount(getattr(row, "bz_profit", None))
+            if sales is None and cost is None and profit is None:
+                continue
+            key = (name, sales, cost, profit, currency)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append({
+                "item": name,
+                "sales": _format_yi(sales),
+                "cost": _format_yi(cost),
+                "profit": _format_yi(profit),
+                "currency": currency,
+            })
+        if rows:
+            entries.append({"period": period, "rows": rows})
+    if not entries:
+        return None
+    return {
+        "source": {"provider": "TuShare", "api": "fina_mainbz", "params": {"type": "D"},
+                   "code": code, "retrieved_at": retrieved_at},
+        "unit": "亿元",
+        "periods": entries,
+    }
 
 
 def dividend_status(ttm: dict | None, market: dict) -> str:
@@ -822,10 +766,11 @@ def gather(code: str) -> Material:
     except sources.SourceError as exc:
         gaps.add(str(exc))
     try:
-        rows, region_gaps = region_rows(sources.region_mix(code), fin["income"], retrieved_at, annual.code)
-        table.extend(rows)
-        gaps |= region_gaps
+        region_mix = region_table(sources.region_mix(code), fin["income"], retrieved_at, annual.code)
+        if region_mix is None:
+            gaps.add("主营构成按地区未取得：TuShare fina_mainbz 无已公告人民币记录；请读定期报告分地区收入表")
     except sources.SourceError as exc:
+        region_mix = None
         gaps.add(f"主营构成按地区未取得：{exc}")
     try:
         ownership = sources.ownership(code)
@@ -842,5 +787,6 @@ def gather(code: str) -> Material:
                            for i, d in enumerate(docs)}, "sources": {},
                "gaps": sorted(gaps),
                "series": financial_series(fin, annual.code, retrieved_at),
+               **({"region_mix": region_mix} if region_mix else {}),
                **({"ownership": {**ownership, "retrieved_at": retrieved_at}} if ownership else {})},
     )

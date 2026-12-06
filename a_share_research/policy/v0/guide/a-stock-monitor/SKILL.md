@@ -18,7 +18,7 @@ license: Proprietary
 
 1. 先核对用户最新持仓/成交与快照是否一致；存在股数、清仓或账户范围差异时，转 `references/data-operations.md` 对账。
 2. 缺少 required 数据时执行 fail-closed：不得输出“确定性无动作 / 继续持有 / 仓位不变”，冻结相关交易与风险变更，点名最小补数动作。
-3. 快照满足干净快速路径（`stop_reason=clean_fast_gate`）且无账户差异时，直接完成默认交付并结束；`account.concentration` 非空时先按 `references/portfolio-risk.md` 的“行业与外需集中”条输出提示。
+3. 快照满足干净快速路径（`stop_reason=clean_fast_gate`）且无账户差异时，直接完成默认交付并结束；`account.concentration`（仅行业集中提示）非空时先按 `references/portfolio-risk.md` 的“行业集中”条输出提示。
 4. 存在 `escalations`、数据缺口或账户差异时，仅针对相关持仓和原因加载 Level 2 参考资料。
 
 ### Level 2：按需加载参考资料
@@ -32,7 +32,7 @@ license: Proprietary
 | C/D 框架轻仓试探加仓复核 | `references/step3.5-cd-accumulation.md` |
 | A/E/F 框架 Tier 分批止盈与补仓复核 | `references/step4-tier-system.md` |
 | 账户差异、已成交补账或结构化状态更新 | `references/data-operations.md` |
-| `risk_budget_exceeded`、`account.concentration` 非空、组合复盘/换仓、加仓定仓或卖出情景 | `references/portfolio-risk.md` |
+| `risk_budget_exceeded`、`account.concentration`（行业集中）非空、组合复盘/换仓、加仓定仓或卖出情景 | `references/portfolio-risk.md` |
 | Research 报告、论点卡读取与追问纠错 | `references/research-service.md` |
 
 关键升级项语义：

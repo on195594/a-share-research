@@ -7,7 +7,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from a_share_research import forecasts, material, sources, stance
+from a_share_research import material, sources
 from a_share_research.material import Material, financial_series, financial_table
 from a_share_research.reading import since_prior
 from a_share_research.research_tools import calculate
@@ -281,93 +281,71 @@ def test_amount_series_leave_out_share_counts():
     assert 'fin_exp_other' in {row['id'] for row in series['annual']['rows']}
 
 
-def test_region_rows_normalize_real_name_variants():
-    expected = {'000963': ('2.58', '53.76', '31.79'), '002050': ('42.96', '31.19', '26.96'),
-                '601899': ('30.90', '45.28', '19.88')}  # 紫金: 中国大陆 + 其他地区
-    for code, (share, overseas, domestic) in expected.items():
-        fin, regions = exposure(code)
-        rows, gaps = material.region_rows(regions, fin['income'], '2026-12-05', code)
-        rows = {r['id']: r for r in rows}
-        assert not gaps
-        assert (rows['T.overseas_share']['values']['2025-12-31'], rows['T.overseas_margin']['values']['2025-12-31'],
-                rows['T.domestic_margin']['values']['2025-12-31']) == (share, overseas, domestic)
-        assert rows['T.overseas_share']['source']['api'] == 'fina_mainbz'
-    fin, regions = exposure('002050')
-    rows, _ = material.region_rows(regions, fin['income'], '2026-12-05', '002050')
-    assert list(rows[0]['values']) == ['2023-12-31', '2024-12-31', '2025-06-30', '2025-12-31', '2026-06-30']
+def _rounded(rows):
+    return [{**r, **{k: f"{Decimal(r[k]):.2f}" for k in ('sales', 'cost', 'profit') if r[k] is not None}} for r in rows]
 
 
-def test_region_rows_stay_blank_when_sides_are_ambiguous_or_unannounced():
+def test_region_table_keeps_raw_rows_and_cleans_unannounced_currency_and_duplicates():
+    fin_002050, regions_002050 = exposure('002050')
+    raw_002050 = material.region_table(regions_002050, fin_002050['income'], '2026-12-05', '002050')
+    assert raw_002050['source']['api'] == 'fina_mainbz' and raw_002050['source']['params'] == {'type': 'D'}
+    assert [e['period'] for e in raw_002050['periods']] == [
+        '2023-12-31', '2024-12-31', '2025-06-30', '2025-12-31', '2026-06-30'
+    ]
+    latest_002050 = next(e['rows'] for e in raw_002050['periods'] if e['period'] == '2025-12-31')
+    assert _rounded(latest_002050) == [
+        {'item': '地区', 'sales': '310.12', 'cost': '220.87', 'profit': '89.24', 'currency': 'CNY'},
+        {'item': '国外销售', 'sales': '133.23', 'cost': '91.69', 'profit': '41.55', 'currency': 'CNY'},
+        {'item': '国内销售', 'sales': '176.88', 'cost': '129.19', 'profit': '47.69', 'currency': 'CNY'},
+    ]
+    # The snapshot keeps the exact 亿元 amount so a ratio recomputes from it without rounding drift.
+    raw_overseas = regions_002050[(regions_002050['end_date'] == '2025-12-31') & (regions_002050['bz_item'] == '国外销售')]
+    assert Decimal(latest_002050[1]['sales']) * Decimal('1e8') == Decimal(str(raw_overseas['bz_sales'].iloc[0]))
+    # 000651 keeps raw lines verbatim (including 其他业务 and 合计特别调整 with null cost/profit).
+    fin_000651, regions_000651 = exposure('000651')
+    raw_000651 = material.region_table(regions_000651, fin_000651['income'], '2026-12-05', '000651')
+    rows_000651 = next(e['rows'] for e in raw_000651['periods'] if e['period'] == '2025-12-31')
+    assert [r['item'] for r in rows_000651] == ['外销-主营业务', '地区', '合计特别调整', '内销-主营业务', '其他业务']
+    plug = next(r for r in rows_000651 if r['item'] == '合计特别调整')
+    assert _rounded([plug])[0] == {'item': '合计特别调整', 'sales': '6.71', 'cost': None, 'profit': None, 'currency': 'CNY'}
+
+    # Prompt rendering and snapshot round-trip stay non-T.* and preserve raw rows.
+    mat = Material(MATERIAL.code, MATERIAL.name, MATERIAL.doc, MATERIAL.pages, MATERIAL.raw_pages,
+                   MATERIAL.table, MATERIAL.market_date, {'gaps': [], 'region_mix': raw_002050})
+    block = mat.prompt_block()
+    assert '## 主营构成（按地区，TuShare fina_mainbz 原表' in block
+    assert '国外销售（收入 133.23 亿元，成本 91.69 亿元，毛利 41.55 亿元，CNY）' in block
+    assert Material.from_snapshot(mat.snapshot()).prompt_block() == block
+
+    # Cleaning rules on real 601899 capture with explicit minimal mutations:
     fin, regions = exposure('601899')
     latest = regions['end_date'] == '2025-12-31'
+    baseline = material.region_table(regions, fin['income'], '2026-12-05', '601899')
+    assert [e['period'] for e in baseline['periods']] == ['2023-12-31', '2024-12-31', '2025-12-31']
 
-    def gaps_for(frame, income=fin['income']):
-        rows, gaps = material.region_rows(frame, income, '2026-12-05', '601899')
-        values = next((r['values'] for r in rows if r['id'] == 'T.overseas_share'), {})
-        return '2025-12-31' in values, ' '.join(gaps)
-
-    renamed = regions.copy()
-    renamed.loc[latest & (renamed['bz_item'] == '中国大陆'), 'bz_item'] = '华东'
-    assert gaps_for(renamed) == (False, gaps_for(renamed)[1]) and '其他地区' in gaps_for(renamed)[1]
-    unknown = regions.copy()
-    unknown.loc[latest & (unknown['bz_item'] == '其他地区'), 'bz_item'] = '矿产业务'
-    assert gaps_for(unknown)[0] is False and '矿产业务' in gaps_for(unknown)[1]
-    total = regions.copy()
-    total.loc[latest & (total['bz_item'] == '地区'), 'bz_sales'] *= 1.05
-    assert gaps_for(total)[0] is False and '重分类' in gaps_for(total)[1]
-    twice = pd.concat([regions, regions[latest & (regions['bz_item'] == '其他地区')].assign(bz_sales=1.0)])
-    assert gaps_for(twice)[0] is False and '两个不同版本' in gaps_for(twice)[1]
-    adjusted = pd.concat([regions, regions[latest & (regions['bz_item'] == '地区')].assign(bz_item='分部间抵销', bz_sales=-1e9)])
-    assert gaps_for(adjusted)[0] is False
-    # The annual report is not yet in the income table: no region figure for that period.
-    assert gaps_for(regions, fin['income'][fin['income']['end_date'] != '2025-12-31']) == (False, '')
+    # 1) Unannounced or unreconciled periods are excluded.
+    without_2025 = material.region_table(regions, fin['income'][fin['income']['end_date'] != '2025-12-31'],
+                                         '2026-12-05', '601899')
+    assert [e['period'] for e in without_2025['periods']] == ['2023-12-31', '2024-12-31']
     corrected = fin['income'].copy()
     corrected.loc[corrected['end_date'] == '2025-06-30', 'f_ann_date'] = '2026-08-01'
-    assert gaps_for(regions, corrected)[0] is False
-    for mixed in ('中国大陆以外地区', '中国大陆及港澳台'):
-        renamed = regions.copy()
-        renamed.loc[latest & (renamed['bz_item'] == '其他地区'), 'bz_item'] = mixed
-        assert gaps_for(renamed)[0] is False and mixed in gaps_for(renamed)[1]
+    assert '2025-12-31' not in [e['period'] for e in material.region_table(regions, corrected, '2026-12-05', '601899')['periods']]
 
+    # 2) Non-CNY rows are dropped while CNY rows remain.
+    non_cny = regions.copy()
+    non_cny.loc[latest & (non_cny['bz_item'] == '其他地区'), 'curr_type'] = 'USD'
+    rows_non_cny = next(e['rows'] for e in material.region_table(non_cny, fin['income'], '2026-12-05', '601899')['periods']
+                        if e['period'] == '2025-12-31')
+    assert [r['item'] for r in rows_non_cny] == ['地区', '中国大陆']
 
-def test_region_rows_count_an_identical_repeated_row_once_and_keep_overseas_connectors():
-    fin, regions = exposure('601899')
-    latest = regions['end_date'] == '2025-12-31'
-    once = {r['id']: r for r in material.region_rows(regions, fin['income'], '2026-12-05', '601899')[0]}
-    twice = pd.concat([regions, regions[latest & (regions['bz_item'] == '其他地区')]])
-    rows = {r['id']: r for r in material.region_rows(twice, fin['income'], '2026-12-05', '601899')[0]}
-    assert rows['T.overseas_share']['values'] == once['T.overseas_share']['values']
-    renamed = regions.copy()
-    renamed.loc[latest & (renamed['bz_item'] == '其他地区'), 'bz_item'] = '其他国家和地区'
-    rows = {r['id']: r for r in material.region_rows(renamed, fin['income'], '2026-12-05', '601899')[0]}
-    assert rows['T.overseas_share']['values']['2025-12-31'] == '30.90'
-
-
-def test_region_rows_set_aside_other_business_and_tushare_plug():
-    # 格力 lists 内销/外销-主营业务, 其他业务 and TuShare's 合计特别调整 (= 地区 − items) beside 地区.
-    fin, regions = exposure('000651')
-    latest = regions['end_date'] == '2025-12-31'
-
-    def share(frame):
-        rows, gaps = material.region_rows(frame, fin['income'], '2026-12-05', '000651')
-        return next((r['values'] for r in rows if r['id'] == 'T.overseas_share'), {}).get('2025-12-31'), ' '.join(gaps)
-
-    assert share(regions) == ('17.80', '')
-    # 其他业务 counts toward the total: dropping it leaves a 9.7% hole that blanks the period.
-    assert share(regions[~(latest & (regions['bz_item'] == '其他业务'))])[0] is None
-    # The plug cannot be checked without the total it balances.
-    assert '无法核对' in share(regions[~(latest & (regions['bz_item'] == '地区'))])[1]
-
-
-def test_region_rows_are_not_forecast_or_trigger_metrics():
-    fin, regions = exposure('002050')
-    table = financial_table(fin, {}) + material.region_rows(regions, fin['income'], '2026-12-05', '002050')[0]
-    period = forecasts.next_period(forecasts.base_period(table))
-    forecast = {'metric': 'T.overseas_share', 'period': period, 'low': 30, 'high': 35, 'confidence': 75}
-    assert any('T.overseas_share' not in p and p.startswith('forecast.metric') for p in forecasts.problems(forecast, table))
-    assert not forecasts.problems({**forecast, 'metric': 'T.other_income'}, table)
-    trigger = {'metric': 'T.domestic_margin', 'period': period, 'op': '>=', 'value': 30}
-    assert any(p.startswith('stance.add_trigger.metric') for p in stance.trigger_problems(trigger, table))
+    # 3) Exact duplicate rows collapse to one; distinct amounts with the same item stay untouched.
+    duplicated = pd.concat([regions, regions[latest & (regions['bz_item'] == '其他地区')]], ignore_index=True)
+    assert material.region_table(duplicated, fin['income'], '2026-12-05', '601899') == baseline
+    distinct = pd.concat([regions, regions[latest & (regions['bz_item'] == '其他地区')].assign(bz_sales=1e8)],
+                         ignore_index=True)
+    rows_distinct = next(e['rows'] for e in material.region_table(distinct, fin['income'], '2026-12-05', '601899')['periods']
+                         if e['period'] == '2025-12-31')
+    assert [r['sales'] for r in _rounded(rows_distinct) if r['item'] == '其他地区'] == ['1078.70', '1.00']
 
 
 def test_ownership_line_is_shown_only_when_recorded():
