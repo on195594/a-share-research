@@ -40,7 +40,7 @@
 
 `web`、`worker` 与 `worker-fast` 使用同一镜像与私有 `.env`；`PI_RUNTIME` 留空跟随宿主 `current-version`（当前 `1.8.0`，保留 `releases/1.7.0` 供回退）。宿主 Nginx 的 `/mcp` 指向 `a-share-research-web:8620`，`127.0.0.1:8621` 保留给本机客户端。
 
-生产数据库为 **v30**（12-04 由 `5a7050c` 发布；`_migrate_v30` 从前驱 v29 `02530fe` 依次删除无业务引用的子表 `progress_calls` 和父表 `research_progress`，并校验全库外键）。判断契约 **23**（12-05 预载研发、补助、利息、总股本、分地区主营构成原表、实控人性质与美债、离岸人民币序列，新增“国内政策定价与外部敞口”方法卡）随下次例行发布上线，上线后一周内跑一次 11 家固定评估集观察；前驱契约 22 于 12-04 随 `25c3e39` 发布，各契约口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录 `release-state.json`。模型只经 `agent-runner/` 调用，默认配置在[模型配置档](../a_share_research/model_profile.json)，线上经 `DATA_DIR/models.json` 热覆写角色模型；各次研究使用的模型与记分分组以 `runs.identity` 为准。机械初筛与模拟入场不调用模型，`screen-v1.6` 年度批次冻结后对缺有效盲卡的可交易候选排入单股盲研。
+生产数据库为 **v30**（12-04 由 `5a7050c` 发布；`_migrate_v30` 从前驱 v29 `02530fe` 依次删除无业务引用的子表 `progress_calls` 和父表 `research_progress`，并校验全库外键）。判断契约 **23**（预载研发、补助、利息、总股本、分地区主营构成原表、实控人性质与美债、离岸人民币序列，新增“国内政策定价与外部敞口”方法卡）12-06 随 `8e9f84d` 发布；同日 11 家固定评估集支持范围 10/10 完成、立场动作与前次一致，方法卡检索率偏低（4/10）留作改进线索，证据 `evalset-8e9f84d-20261206/`；前驱契约 22 于 12-04 随 `25c3e39` 发布，各契约口径见 [`contract.py`](../a_share_research/contract.py)，逐次切换见发布证据目录 `release-state.json`。模型只经 `agent-runner/` 调用，默认配置在[模型配置档](../a_share_research/model_profile.json)，线上经 `DATA_DIR/models.json` 热覆写角色模型；各次研究使用的模型与记分分组以 `runs.identity` 为准。机械初筛与模拟入场不调用模型，`screen-v1.6` 年度批次冻结后对缺有效盲卡的可交易候选排入单股盲研。
 
 生效政策以只读查询 [`policy_current`](../a_share_research/tools/README.md#政策登记与切换) 为准（`ashare --config <client.json> call policy_current`，配置见[客户端手册](../ops/README.md#cli-与退出码)），核对历史发布状态看该次 `release-state.json`。
 
