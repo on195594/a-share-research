@@ -1,22 +1,19 @@
 # a-share-research
 
-所有者在 Web 上提交 A 股公司和问题，阅读带原文出处的研究报告、跟踪判断，并用券商凭证核对账户。外部 Agent、CLI 和 Hermes 通过 MCP 访问同一服务。真实交易和投资政策由所有者决定。[产品说明](PRODUCT.md) · [系统架构](ARCHITECTURE.md) · [开发规则](AGENTS.md) · [实施计划](docs/implementation-plan.md)
+所有者通过 Web 提交 A 股公司与研究问题、阅读带一手原文引证的研究报告、查看收盘资金决定，并凭券商原件核对账户与单位净值；外部 Agent、CLI 与 Hermes 经 Streamable HTTP MCP 访问同一服务。真实交易与投资政策由所有者决定。
 
-## 项目目录
+[产品与界面设计](DESIGN.md) · [系统架构](ARCHITECTURE.md) · [Agent 规则](AGENTS.md) · [研究规范](docs/research.md) · [初筛与判断验证](docs/judgment-validation.md) · [实施计划](docs/implementation-plan.md)
+
+## 项目目录与本地运行
 
 | 路径 | 职责 |
 |---|---|
-| `a_share_research/` | Web/鉴权、资金决定、研究复核、初筛记分与运维主代码（逐模块归属见[系统架构](ARCHITECTURE.md#能力与状态归属)），及 `core/`、`account/`、`policy/`、`tools/` 子包（[Provider 接口](a_share_research/core/PROVIDERS.md)、[工具手册](a_share_research/tools/README.md)）。 |
-| `agent-runner/` | worker 的 Node 24 TypeScript 子进程，经宿主 pi 执行研究、复核、修补与资金决定。 |
-| `method-cards/`、`skill/`、`scripts/` | 精简方法卡运行目录、外部 Agent Skill（`skill/a-share/SKILL.md`）、本机 MCP 客户端（`scripts/ashare.py`）与稳定性脚本（`scripts/stability.py`）。 |
-| `compose.yaml`、`ops/` | 三服务单镜像部署配置，以及[宿主客户端与 Hermes 手册](ops/README.md)。 |
-| `docs/`、`tests/` | [研究规范](docs/research.md)、[候选初筛与判断验证](docs/judgment-validation.md)、[实施计划](docs/implementation-plan.md)与回归测试（[测试说明](tests/README.md)）。 |
+| `a_share_research/` | Web/OAuth/MCP 入口、资金决定、研究复核、初筛记分与运维主代码，含 `core/`、`account/`、`policy/`、`tools/` 子包（见[能力归属](ARCHITECTURE.md#能力与状态归属)）。 |
+| `agent-runner/` | Node 24 TypeScript 子进程，加载宿主 pi 运行研究、复核、修补与资金决定。 |
+| `method-cards/`、`skill/`、`scripts/` | 运行方法卡、可分发 `a-share` Skill、标准库 MCP 客户端 `ashare.py` 与稳定性测量 `stability.py`。 |
+| `compose.yaml`、`ops/`、`docs/`、`tests/` | 单镜像三进程编排、宿主客户端打包与 Hermes 定时脚本、专题规范与实施计划、回归测试套件。 |
 
-## 运行
-
-准备 Python ≥3.13、uv、Node.js 24、本机 pi、`pdftotext` 和 `poppler-data`，从仓库根目录执行 `uv sync`。按 [.env.example](.env.example) 准备权限为 `0600` 的 `.env`（供 Web 与两槽共用），填写行情凭据、pi 配置、`PUBLIC_BASE_URL`、≥32 字符 `SESSION_SECRET` 及 GitHub 登录配置（`GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`GITHUB_USER_ID`）。本机开发可设 `PUBLIC_BASE_URL=http://127.0.0.1:8610` 与 `DEV_LOGIN=1`。`DATA_DIR` 默认 `./data`，开发与验收使用独立目录。
-
-空库、旧库或恢复副本须先显式迁移，再分别在三个终端启动 Web（同端口提供页面、OAuth 与 `/mcp`）、慢槽与快槽，或直接发起研究：
+准备 Python ≥3.13、`uv`、Node.js 24、本机 `pi`、`pdftotext` 与 `poppler-data`，执行 `uv sync`。按 [`.env.example`](.env.example) 创建 `0600` `.env`，配置 TuShare 凭据、pi 路径、`PUBLIC_BASE_URL`、≥32 字符 `SESSION_SECRET` 及 GitHub OAuth 参数（本地开发可设 `PUBLIC_BASE_URL=http://127.0.0.1:8610`、`DEV_LOGIN=1` 与独立 `DATA_DIR`）。显式迁移数据库后启动服务或直接运行单股研究：
 
 ```bash
 uv run --env-file .env python -m a_share_research.db migrate
@@ -26,101 +23,98 @@ uv run --env-file .env python -m a_share_research.worker --lane fast
 uv run --env-file .env python -m a_share_research.research 600519 --question '最新财报改变了什么？'
 ```
 
-在 Web「设置」页切换模型后，页面会将配置写入 `DATA_DIR/models.json`，从下一个任务起生效，删除该文件即可恢复[内置默认配置](a_share_research/model_profile.json)。
+- **模型热切换与缓存**：Web「设置」页修改角色模型会写入 `DATA_DIR/models.json` 并自下一任务生效，删除该文件即恢复[内置配置](a_share_research/model_profile.json)。设 `TUSHARE_CACHE=0` 可旁路 `DATA_DIR/tushare_cache.db` 直接回源查询。
+- **浏览器验收会话**：签发短期 `0600` Playwright `storageState` 在桌面与手机尺寸验收页面与账本流程，结束后退出并清理临时目录：
+  ```bash
+  release_browser_dir=$(mktemp -d /tmp/a-share-browser.XXXXXX)
+  uv run --env-file .env python -m a_share_research.login_token --minutes 15 --storage-state "$release_browser_dir/state.json"
+  ```
 
-初筛历史行情与财报复用 `DATA_DIR/tushare_cache.db`；设 `TUSHARE_CACHE=0` 旁路该库直接重查上游（不刷新已有条目）。
+## Web、MCP 接入与宿主客户端
 
-### 浏览器验收会话
-
-开发验收使用本机实例的 `.env`、`PUBLIC_BASE_URL` 和开发数据副本。签发短期 `0600` 会话文件传给 Playwright `storageState`，以桌面和手机尺寸核对登录、首屏、报告阅读及绑定账本的凭证上传、入账回执与 `/account/nav`；验收后在页面退出并删除临时会话文件：
-
-```bash
-release_browser_dir=$(mktemp -d /tmp/a-share-browser.XXXXXX)
-uv run --env-file .env python -m a_share_research.login_token \
-  --minutes 15 --storage-state "$release_browser_dir/state.json"
-```
-
-## Web 与 MCP 接入
-
-在 Web `/connections` 复制 MCP 地址、登记 OAuth 回调、管理授权并下载 `a-share` Skill；支持 OAuth 的网页客户端连接 `https://stock.keyi.win/mcp` 登录授权。生效政策身份、参数与范围在 `/policy` 查看，所有者可在同页调整风险参数并即时启用；登记与切换见[本地政策命令](a_share_research/tools/README.md#政策登记与切换)。
-
-从 `/portfolio/overview` 进入账户操作：先在 `/account/evidence` 上传原图或交割单（≤20 MiB），再到 `/account/ledger/new` 提交成交与期末快照并核对回执（结果未知先查最近回执再用原号与原内容恢复）；`/account/nav` 逐日显示单位净值及相对中证 800 全收益的超额。
-
-本机宿主使用原生 HTTP MCP，在持有实例数据目录的宿主为各客户端签发独立 PAT（仅显示一次明文）或管理网页审计主体 `web-owner-proxy`（`enable`/`disable` 启停、`strip-token` 清旧 Bearer 摘要）：
+`web` 在 `/mcp` 提供 Streamable HTTP MCP（资源地址 `PUBLIC_BASE_URL` + `/mcp`，Host/Origin 失配返回 421；`/health` 查存活，`/ready` 只读校验 schema 版本、WAL 与凭据状态，未就绪返回 503；每次调用写脱敏 `mcp_call` 日志）。网页 `/connections` 用于复制地址、管理 OAuth 2.1 客户端授权与下载 Skill；本机也可为各宿主签发独立 PAT 或管理网页审计主体 `web-owner-proxy`：
 
 ```bash
 DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys create CLIENT
 DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys list
 DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys revoke 授权编号
-uv run --env-file .env python -m a_share_research.api_keys web-proxy enable
+uv run --env-file .env python -m a_share_research.api_keys web-proxy enable   # 支持 enable / disable / strip-token
 ```
 
-`ashare` 读取私有配置 `~/.config/ashare/client.json`（可用 `--config` 指定），安装与退出码见[宿主与 Hermes 手册](ops/README.md#cli-与退出码)，业务参数见[工具手册](a_share_research/tools/README.md)：
+生成各宿主（Claude Code、Codex、Hermes、AGY、pi 1.8.0）的隔离配置包：
+
+```bash
+python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /home/lin --mcp-url https://stock.keyi.win/mcp
+```
+
+按生成的 `manifest.json` 核对哈希并备份原配置后，将 `bin/ashare`（`0700`）装入 `~/.local/bin/ashare`，将 `skill/a-share/SKILL.md` 与对应 `configs/*` 合入各宿主配置并设置 `ASHARE_{HOST}_ASSISTANT_TOKEN`（pi 同机已装 Codex `~/.agents/skills/a-share/` 时自动复用发现，配置启用后执行 `/reload`），调用 `research_card` 完成验权。
+
+### CLI 与退出码
+
+`ashare` 默认读取 `0600` `~/.config/ashare/client.json`（Hermes 用 `hermes-assistant.json`，本机 cron 可加 `"connect": "http://127.0.0.1:8621"` 直连回环端口；大文件支持 `--json - < upload.json` 标准输入，≤28 MiB）：
 
 ```bash
 ashare tools
 ashare call research_card --json '{"code":"600519"}'
 ```
 
-## 运行身份与材料重放
+| 退出码 | 含义与恢复方式 | Hermes 定时脚本动作 |
+|---|---|---|
+| `0` | 成功返回 `result.data` 至 stdout | 处理状态、输出非空正文并调 `schedule_ack` |
+| `21` | 限流、满槽（`busy`）或暂未受理 | 预算内按原时段或 `run_id` 重试 |
+| `22` | 502、超时或断连，结果待确认 | 按原身份与 `request_id`/时段查回回执 |
+| `20` | 生效政策已切换且原请求未落库 | 交互调用重读 `policy_current`；定时按失败结束 |
+| `23` / `1` | 回执超 64 MiB 上限 / 凭据或参数错误（见 stderr） | 按失败结束并核查配置参数 |
 
-运行身份、调用记录与方法卡目录见[系统架构](ARCHITECTURE.md#研究与模型调用)与[方法库](docs/research.md#方法库与评估集)。`--replay` 按原任务编号复用哈希匹配的材料重新成文与复核；单股 CLI 结束时输出调用报表到 `~/.local/share/a-share-research-evaluations/eval-reports/`（可用 `EVAL_REPORT_DIR` 覆盖）。
+## 工具契约、账户对账与政策操作
+
+所有工具的完整名称、输入输出 Schema、读写属性与错误码以 [`a_share_research/tools/registry.py`](a_share_research/tools/registry.py) 单源定义为准，运行时通过 `ashare tools` 或 MCP `tools/list` 实时获取：
+
+- **研究、初筛、扫描与资金决定**：涵盖检索与读卡（`research_search`、`research_cards`、`research_card`、`research_report`、`research_reports`、`research_methods`、`research_method`、`research_company_lookup`；`compact=false` 展开原文或明细）、研究与纠错受理（`research_request` 支持 `holdings_context=true`、`research_feedback`、`research_status`、`research_queue`、`research_retry`）、短期价格参考（`research_price_request`、`research_price`）、年度批次（`research_batch*`）、扫描与订阅（`research_scan_*`、`research_subscriptions*`）及收盘资金决定与模拟记分（`capital_decision_request`、`capital_recommendation`、`capital_scores`）。写请求均按调用凭据与 `request_id` 幂等复用。
+
+### 账户凭证、周期分析与净值
+
+账户工具默认绑定唯一有效账本（Web 对应 `/portfolio/overview`、`/account/evidence`、`/account/ledger/new`、`/account/nav`）：
+1. **存证与对账入账**：先经 `account_evidence` 上传原件（≤20 MiB，按 SHA-256 去重，`account_evidence_recent` 查最近哈希），再读 `account_state` 核对版本、股数与现金。具备完整凭证时用 `account_submit` 提交预期版本、流水事件（含现金收益 `cash_income`、新开仓 `position_entries`、分红绑定 `position_dividends`、每股除权 `position_distributions`，更正通过 `void_event_ids` 作废原事件并重提）与期末快照，核查 `posted` 回执（结果未明时用 `account_receipt` 查回）；仅资产截图用 `account_observe` 记录观察。
+2. **周期分析与单位净值**：用 `account_cycle_analysis_initialize` / `current` / `history` / `update` 管理持仓周期的论点、L3、预警与 Tier；`account_nav` 按交易时段修正 Dietz 即时计算相对 `H00906.CSI` 全收益的区间与逐日净值；`account_research_coverage` 对照成交指定报告与当时可查报告。
+
+### 政策登记、监控与测算
+
+Web `/policy` 支持查看生效政策并按 CAS 微调风险参数即时启用（主体 `web:owner`）；命令行登记与激活在实例主机直接运行（主体 `local:deploy`）：
 
 ```bash
-DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.db migrate
-DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.research
-DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.research --replay 1
-uv run python -m a_share_research.research_mcp --replay 1   # stdio 只读加载供开发 MCP 调试
-DATA_DIR=/path/to/data uv run python -m a_share_research.eval_report RUN_ID ...
+python -m a_share_research.policy.registry register --parameters /private/effective-parameters.json
+python -m a_share_research.policy.registry current
+python -m a_share_research.policy.registry activate policy:IDENTITY --expected-id 0 --request-id unique-id --reason '切换依据'
 ```
 
-只读完整性巡检核对库内 JSON、哈希、外键与关联，以及 `pdf/` 和已引用的 `account-evidence/` 原件（凭证目录默认取库文件同目录，可用 `--evidence-dir` 指定），有问题时以 1 退出；正式备份与恢复须用尚不存在的目标目录（默认包含同目录 `pdf/` 与 `account-evidence/`，可用 `--pdf-directory`/`--evidence-directory` 指定）。备份快照使用 DELETE 模式，恢复后须在切换数据前执行目标版本的 `migrate` 切回 WAL 并核对高水位与引用（[数据层治理](ARCHITECTURE.md#数据层与迁移治理)）：
+MCP 侧先调 `policy_current` 取 `expected_activation_id`（指南用 `policy_guide` 读取，历史评估查 `policy_evaluation`），再以新 `request_id` 调用 `policy_monitor` 或 `policy_holdings_check` 隔离采集评估；`policy_position_size` 与 `policy_portfolio_scenario` 基于指定 `monitor_evaluation_id` 试算定仓与静态卖出情景。
+
+## 重放、备份、初筛与记分命令
 
 ```bash
+# 材料重放、调用报表、只读完整性巡检与备份恢复（恢复后须执行目标版本 migrate 切回 WAL）
+DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.research --replay 1
+DATA_DIR=/path/to/data uv run python -m a_share_research.eval_report RUN_ID
 docker exec a-share-research-worker python -m a_share_research.integrity
 uv run python -m a_share_research.backup create /absolute/data/app.db /absolute/private/new-backup
 uv run python -m a_share_research.backup verify /absolute/private/new-backup
 uv run python -m a_share_research.backup restore /absolute/private/new-backup /absolute/private/new-recovery
 uv run python -m a_share_research.db migrate --database /absolute/private/new-recovery/app.db
-```
 
-## 候选初筛
-
-网页“候选库 → 年度基线”查看各批冻结记录，MCP `research_batch_annual_request` 与 `research_batch_request` 在年度窗口内受理。单独初筛或执行确定性回测（复用输出目录接口缓存，完整重取须换新目录并设 `TUSHARE_CACHE=0`）：
-
-```bash
+# 独立初筛、历史回测、前瞻判断记分（--forecasts/--stances/--hypotheses/--agenda/--frozen）、稳定性与区间诊断
 uv run --env-file .env python -m a_share_research.screening
 uv run --env-file .env python -m a_share_research.backtest --out DIR --start 201601 --end 202510
-```
-
-### 判断记分
-
-`validation` 只读打开 `--database`（临时 `DATA_DIR` 存行情缓存）：默认事后超额，`--forecasts` 评预测，`--stances` 看立场与等待代价，`--hypotheses` 查避坑与速度，`--agenda` 看议程统计；`--forecasts --frozen` 只读冻结数据不联网。稳定性脚本支持自然重跑与 `--runs` 主动实验，见[判断验证](docs/judgment-validation.md)。
-
-```bash
 score_dir=$(mktemp -d)
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.validation --database /path/to/app.db --stances
-uv run python -m a_share_research.validation --database /path/to/app.db --forecasts --frozen --html review.html --json review.json
 uv run python scripts/stability.py --db /path/to/app.db
-```
-
-### 卖方覆盖补取与区间诊断
-
-```bash
 docker exec a-share-research-worker python -m a_share_research.consensus_backfill
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --database /path/to/app.db
 ```
 
-## 部署
+## 部署、政策激活与回退
 
-`web`、`worker`（慢槽）与 `worker-fast`（快槽）共用同一镜像 `a-share-research-web:<commit>`、`.env` 与 `DATA_DIR`（默认 `/home/lin/a-share-research-data`），镜像 `/method-cards` 来自构建提交。生产基线见[当前部署](docs/implementation-plan.md#当前部署)。
-
-- `web` 监听 8620（提供页面、OAuth 与 `/mcp`），宿主映射 `127.0.0.1:8620:8620` 与 `127.0.0.1:8621:8620`（两端口 `/ready` 查同一进程，本机 cron 沿用 8621）。Compose 将 Web 的 `PI_AGENT_DIR` 置空。两槽 worker 挂载宿主 `~/.pi` 并从 `.env` 读取 `PI_AGENT_DIR=/home/lin/.pi/agent`。`PI_RUNTIME` 留空跟随 `current-version`，仅排查回归时临时指向固定版本。
-- `PUBLIC_BASE_URL=https://stock.keyi.win`。Nginx 经 `nginx-network` 将精确 `location = /mcp` 转至 `http://a-share-research-web:8620`（保留路径、公网 Host、Authorization 与 `28m` 请求体上限）；精确 `location = /account/evidence` 沿用 `location /` 的代理配置并将 `client_max_body_size` 设为 `28m`。
-
-### 发布与政策激活
-
-按[开发规则](AGENTS.md#验证与交付)验证后，在与 `origin/main` 同步的 `HEAD` 上从仓库根目录执行固定入口（改 `compose.yaml`、`.env` 等配置或门禁参数加 `--allow-config`；仅在所有者当次明确授权放行待入场 `step` 为空冻结批次时加 `--allow-frozen-entry`）：
+生产三容器（`web` 映射 `127.0.0.1:8620/8621:8620`，两槽 worker 挂载 `~/.pi`）共用镜像 `a-share-research-web:<commit>`、`.env` 与 `/home/lin/a-share-research-data`，Nginx 转发 `https://stock.keyi.win`（`/mcp` 与 `/account/evidence` 请求体上限 `28m`）。在与 `origin/main` 同步的 `HEAD` 上执行固定发布入口（改配置加 `--allow-config`；仅预览政策差异加 `--plan-policy`）：
 
 ```bash
 set -o pipefail
@@ -130,26 +124,27 @@ uv run python -m a_share_research.deploy "$release_code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$release_code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-1. **预检与冻结保护**：检查空闲、冻结政策计划并用目标镜像与 `.env` 预检 Web 配置；再以目标镜像只读挂载 worker 的宿主 `~/.pi` 与 `DATA_DIR`，运行 `agent-runner check` 解析生效配置档两个角色的模型与凭据，结果（`pi_version`、`profile_sha256`）写入 `model-preflight.json`，失败即中止且不停服（回退到早于 `HEAD` 的提交时跳过）。生产到目标提交改动 `deploy.ENTRY_PATHS` 或配置时拦截仅待入场冻结批次（取不到生产提交同拦）；`step='entry'` 与其他在途任务一律拦截。结果写入 `release-state.json` 的 `frozen_batches_held` 与 `allow_frozen_entry`。
-2. **停服与备份**：停下现有服务复查空闲后备份 SQLite 与原始证据，为旧镜像打 `rollback-<code>` 标签（任一步失败则重启原容器）。
-3. **迁移与启服**：目标镜像执行 `python -m a_share_research.db migrate` 后启动三容器，保留已撤销网页主体停用状态。
-4. **验收与轮替**：核对 8620/8621 `/ready`（`web-ready.json`）、两槽运行状态与政策门禁（`release-state.json`），全部就绪后轮替保留最近三份发布备份及当前加两级回退镜像（`manifest.json`）。
+发布工具依次完成：① 空闲与 `ENTRY_PATHS` 冻结批次检查、Web 配置及 `agent-runner check` 角色模型预检；② 停服复查、SQLite 与原件备份及 `rollback-<code>` 镜像打标；③ 目标镜像 `db migrate` 与三容器启动；④ 8620/8621 `/ready`、双槽与政策自动激活验收（身份变化时以 `local:deploy` 沿用原参数激活），并轮替保留最近 3 份备份与两级回退镜像。同库版本回退直接用同一入口重发目标提交镜像；跨数据库版本回退见[实施计划](docs/implementation-plan.md#当前部署)。
 
-发布要求已有有效的激活政策。目标镜像的政策身份变化时，工具按常设授权以 `local:deploy` 沿用原参数与前驱激活编号生成激活意图。激活回执丢失时按原请求重试，再核对当前激活记录。可用以下命令只读预览政策差异与计划。
+## Hermes 定时任务与同步
 
-```bash
-uv run python -m a_share_research.deploy "$release_code" "<新的私有计划目录>" --plan-policy
-```
-
-### 回退
-
-同一拓扑用固定发布入口重新发布目标提交镜像；迁移已开始须先核对库版本。新服务启动、就绪或政策门禁失败时，工具停止新服务并保留发布前备份。
-
-### 服务端与宿主客户端同步顺序
-
-先发布服务端，再核对同版本 MCP CLI 与 Hermes 专属 PAT，最后同步宿主脚本（与镜像发布分开执行，见[宿主与 Hermes 手册](ops/README.md#hermes-定时任务与安装)）：
+服务端发版并核对 CLI/PAT 后，同步安装 `ops/hermes/` 定时脚本（新增采集任务避开 09–15 点 5 分钟整点以留足 25 秒采集余量）：
 
 ```bash
 python3 ops/hermes/install.py --apply
 python3 ops/hermes/install.py --check
 ```
+
+脚本按上海时间计算 `slot` 调 `schedule_run(job, slot)` 受理或查回，输出非空 `text` 后调 `schedule_ack(run_id)` 确认去重（重试预算见 [`ashare_schedule.py`](ops/hermes/ashare_schedule.py)，宿主 `cron.script_timeout_seconds=600`）：
+
+| 任务（`job`） | Hermes ID / 脚本 | 调度（上海时间） | 输出与确认语义 |
+|---|---|---|---|
+| `stop_alert` | `ca568f56d9ef` · `a-stock-stop-alert.sh` | 工作日 09–15 点每 5 分钟 | 同日按标的继承已确认最高止损档；超 15 分钟静默过期 |
+| `daily_brief` | `7ab0ded3121c` · `a-stock-daily-brief.sh` | 工作日 15:37 | 输出持仓与分红核查；跨日未就绪返回 `expired` |
+| `benchmark` | `93c4f5a4d0fc` · `a-stock-benchmark-monthly.sh` | 每月 1 日 09:02 | 截至首次受理日与请求月末较早者，对比双全收益基准 |
+| `advisor_scan` | `fbb0cbf6ee60` · `a-share-advisor.sh` | 工作日 20:37 | 跨日先补待送披露，再评当日公告扫描与建仓机会 |
+| `capital_decide` | `a4330a913b63` · `a-share-capital-decide.sh` | 工作日 21:07 | 记录快槽 `task_id` 并静默确认（新入账支持重算） |
+| `advisor_weekly` | `7845e96f4184` · `a-share-advisor-weekly.sh` | 周日 18:07 | 汇总研究状态、披露缺口与换仓复核，机会与扫描共享去重 |
+| `annual_submit` | `3d8b860808e4` · `a-share-annual-submit.sh` | 每日 20:00 | 在年度窗口内静默建批或复用当年有效批次 |
+| `annual_status` | `112633a18054` · `a-share-annual-status.sh` | 每日 20:30 | 初筛失败、盲研提交缺口或超 48 小时未完成时推送一次 |
+| `judgment_scoring` | `2c0e2f798501` · `a-share-scoring.sh` | 周日 19:07 | 慢槽串行算 V0/V1/H1/H3/A3，成熟样本数变化时推送摘要 |
