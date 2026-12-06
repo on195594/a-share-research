@@ -63,7 +63,7 @@
 
 **基本面止损（配置型持仓优先，按快照 `valuation_framework` 判定，`framework` 只决定止损宽度）**：
 - `valuation_framework` 为 C：商品逻辑根本破坏 → 考虑清仓；分红能力下修 >30% 且无回升迹象 → 触发复查。
-- `valuation_framework` 为 D：股息率 vs 国债溢价跌破 100bps → 考虑减仓。
+- `valuation_framework` 为 D：股息率 vs 十年期国债溢价跌破 100bps → 考虑减仓；系统未预载中国国债收益率序列时，不得凭模型记忆填数，须在监控结论标为待核实当前十年期国债收益率后再判。
 - 全框架：ROE 连续 2 季下滑 >3pts → 黄色预警；核心业务逻辑证伪 → 红色预警。
 
 **价格止损（交易型持仓，`valuation_framework` 为 C 的持仓先过前置检查）**：
