@@ -187,7 +187,7 @@ def compare(snapshot: dict, sales: dict[str, int], *, fees: float, cash: float |
     for holding in holdings:
         code, shares, quote = holding["code"], holding.get("shares"), holding["quote"]
         price, stop = quote.get("price"), holding.get("stop_loss_20")
-        if (not risk_budget.valid_shares(shares) or quote.get("status") != "fresh"
+        if (not risk_budget.valid_shares(shares) or quote.get("status") not in {"fresh", "prior_close"}
                 or not quote.get("as_of") or not quote.get("source")
                 or not risk_budget.positive_number(price) or not risk_budget.positive_number(stop)):
             raise ValueError(f"{code} 缺少快照当时的完整报价、股数或止损线")

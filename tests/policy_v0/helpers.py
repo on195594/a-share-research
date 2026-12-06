@@ -13,7 +13,7 @@ def mock_price_quotes(monkeypatch, fetch):
     monkeypatch.setattr(
         commands_holdings,
         "fetch_monitor_price_quotes",
-        lambda codes, industry_cache: (fetch(codes), None),
+        lambda codes, industry_cache, quote_day=None: (fetch(codes), None),
     )
 
 

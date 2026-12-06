@@ -301,7 +301,7 @@ def ledger_monitor(bound_book, monkeypatch):
     monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
     monkeypatch.setattr(capture.domain,'cst_now',lambda:NOW)
     monkeypatch.setattr(capture.monitor_research,'fetch_cards',lambda database,*,verify_evidence:{'status':'not_configured','cards':[]})
-    monkeypatch.setattr(capture.commands_holdings,'fetch_monitor_price_quotes',lambda codes,industry_cache:({code:None for code in codes},None))
+    monkeypatch.setattr(capture.commands_holdings,'fetch_monitor_price_quotes',lambda codes,industry_cache,quote_day=None:({code:None for code in codes},None))
     calls=[]
     def collect(database,parameters,*,source,verify_evidence=True):
         assert not conn.in_transaction

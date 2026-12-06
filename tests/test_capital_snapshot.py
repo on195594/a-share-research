@@ -92,8 +92,8 @@ def account(tmp_path, bind_account, monkeypatch):
                                       ('600996', 12), ('600997', 10), ('600998', 10)]}
         quotes['600992'] = None
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache: ({code: quotes[code] for code in codes}, None))
-        monkeypatch.setattr(capture, 'last_close', lambda code, current: PriceQuote(
+                            lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, None))
+        monkeypatch.setattr(capture, 'last_close', lambda code, current, quote_day=None: PriceQuote(
             11, '2026-11-30', '15:00:00', 'daily', suspended=True))
         monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
         yield conn, owner
@@ -103,7 +103,7 @@ def industries(monkeypatch, mapping):
     # The Tushare stock_basic map read with the quotes; labels below are real ones from the production cache.
     fetch = commands_holdings.fetch_monitor_price_quotes
     result = MarketDataResult(mapping, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
-    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache: (fetch(codes, industry_cache)[0], result))
+    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None: (fetch(codes, industry_cache)[0], result))
 
 
 def test_quotes_read_the_industry_cache_beside_the_database(tmp_path, monkeypatch):
@@ -148,7 +148,7 @@ def test_frozen_capital_and_ruling_inputs(account):
 
 
 def test_missing_suspended_close_prevents_freeze(account, monkeypatch):
-    monkeypatch.setattr(capture, 'last_close', lambda code, current: None)
+    monkeypatch.setattr(capture, 'last_close', lambda code, current, quote_day=None: None)
     with pytest.raises(ValueError, match='600992.*收盘价'):
         capital_snapshot.freeze(account[0])
 
@@ -192,7 +192,7 @@ def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatc
                               market_values={'600991': 3000, '600992': 1100, '600993': 850, '600994': 600, '600995': 700},
                               cash=15673, total_assets=21923))
 
-        def fetch_and_buy(codes, industry_cache):
+        def fetch_and_buy(codes, industry_cache, quote_day=None):
             batches.append(codes)
             if len(batches) == 1:
                 receipt = ledger.submit(writer, assistant, 'fixture', batch, directory)
@@ -217,7 +217,7 @@ def test_policy_switch_during_quotes(account, tmp_path, monkeypatch, switches):
         new_policy = registry.register(writer, parameters)
         old_policy = registry._current(writer)
 
-        def fetch_and_switch(codes, industry_cache):
+        def fetch_and_switch(codes, industry_cache, quote_day=None):
             nonlocal calls
             calls += 1
             if calls <= switches:
@@ -406,7 +406,7 @@ def test_returns_roll_to_frozen_closes_and_stay_empty_without_one_or_under_revie
                  (AS_OF.isoformat(), AS_OF.isoformat(), json.dumps(dict(failures=[dict(stage='announcements', code='600993')]))))
     conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3) VALUES ('frozen',?,'20261201','{}',?,'[]','[]','[]')""",
                  (AS_OF.isoformat(), '[{"code":"600996.SH","name":"有价"},{"code":"600999.SH","name":"缺价"}]'))
-    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache: (
+    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None: (
         {code: PriceQuote(price, '2026-12-01', '15:00:00', 'fixture') if price else None
          for code, price in (dict.fromkeys(codes) | {'600991': 10, '600993': 8.5, '600994': 6, '600996': 31.5}).items()}, None))
 
@@ -560,7 +560,7 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
                   '600995': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
         industries_result = MarketDataResult({'600995': '电气设备'}, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache: ({c: quotes[c] for c in codes}, industries_result))
+                            lambda codes, industry_cache, quote_day=None: ({c: quotes[c] for c in codes}, industries_result))
 
         # 1. Real monitoring path (policy/capture.py + policy/evaluation.py).
         row = conn.execute('SELECT mode,source_sha256,updated_at,watermark FROM account_source WHERE id=1').fetchone()
@@ -631,7 +631,7 @@ def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind
         monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
         quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache: ({c: quotes[c] for c in codes}, None))
+                            lambda codes, industry_cache, quote_day=None: ({c: quotes[c] for c in codes}, None))
         monkeypatch.setattr(policy_monitor, 'capture',
                             lambda database, parameters, **kwargs: capture.collect(database, parameters, include_research=False, **kwargs))
 
@@ -673,7 +673,7 @@ def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
     assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
     fetch, closes = commands_holdings.fetch_monitor_price_quotes, nav.CloseHistory.closes
     sleeve_quote = PriceQuote(1.106, '2026-12-01', '15:00:00', 'fixture')
-    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache: (
+    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None: (
         fetch([c for c in codes if c != '515800'], industry_cache)[0] | {'515800': sleeve_quote}, None))
     monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: (
         {DAYS[-1]: Decimal('1.106')} if code == '515800' else closes(self, code, start, end)))

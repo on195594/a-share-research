@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +15,11 @@ from a_share_research.policy.v0 import (
     db,
     domain,
     market_quotes,
+    portfolio_scenario,
+    position_size,
+    risk_budget,
 )
+from a_share_research.policy.v0.risk_policy import RiskParameters
 from policy_v0.helpers import mock_price_quotes
 from support.policy_replay import _quotes, _run, _seed_holding, local_snapshot
 
@@ -923,3 +928,88 @@ def test_stop_only_industries_value_and_tier_as_a(framework, industry, valuation
     [holding] = payload["holdings"]
     assert holding["framework"] == framework and holding["valuation_framework"] == valuation
     assert any(e["reason_code"] == "tier_review_due" for e in payload["escalations"]) is reached
+
+
+SUNDAY = datetime.fromisoformat("2026-12-06T10:00:00+08:00")
+FRIDAY = "2026-12-04"
+
+
+def _friday_quote(price: float, quote_time: str = "15:00:03") -> market_quotes.PriceQuote:
+    return market_quotes.PriceQuote(
+        price, FRIDAY, quote_time, "sina", previous_close=100, industry_change_pct=0,
+        industry_source="sina.industry_mean", industry_as_of=f"{FRIDAY}T{quote_time}+08:00",
+    )
+
+
+def _session_snapshot(database: Path, monkeypatch, quote, *, now=SUNDAY, quote_day=FRIDAY, **seed) -> dict:
+    monkeypatch.setattr(domain, "cst_today", lambda: now.date().isoformat())
+    _seed_holding(database, shares=500, **seed)
+    # Ledger-style denominator as capture records it: scoped and dated at the quoted close.
+    params = RiskParameters(1_000_000, risk_budget.policy(), account_scope="structural-scope",
+                            portfolio_value_as_of=f"{FRIDAY}T15:00:03+08:00")
+    return commands_monitor.build_monitor_snapshot(
+        local_snapshot(database), {"600036": quote}, params.portfolio_value,
+        risk_policy=params.risk_policy, denominator_evidence=params.denominator_evidence(),
+        research_result={"status": "not_configured"}, now=now, quote_day=quote_day,
+    )
+
+
+def test_weekend_prior_close_restores_risk_view_without_clean_gate(isolated_cache_database, monkeypatch) -> None:
+    payload = _session_snapshot(isolated_cache_database, monkeypatch, _friday_quote(100))
+
+    assert payload["data_status"] == "complete" and payload["valuation_status"] == "exact"
+    assert payload["holdings"][0]["quote"]["status"] == "prior_close"
+    assert payload["quote_coverage"]["complete"] is True
+    assert payload["review_status"] == "review_required"
+    assert payload["action_status"] == "review_candidate"
+    assert payload["stop_reason"] is None and payload["manifest"]["stop_reason"] is None
+    account = payload["account"]
+    assert account["denominator_status"] == "explicit" and account["denominator_requires_review"] is False
+    assert account["total_stop_risk"] == pytest.approx(500 * 20)
+    sizing = position_size.size(payload, "600900", 50.0, "A")
+    assert sizing["max_shares"] > 0 and sizing["portfolio_value"] == 1_000_000
+    scenario = portfolio_scenario.compare(payload, {"600036": 100}, fees=5.0)
+    assert scenario["after"]["total_stop_risk"] == pytest.approx(400 * 20)
+
+
+def test_weekend_close_below_second_stop_waits_for_the_session(isolated_cache_database, monkeypatch) -> None:
+    payload = _session_snapshot(isolated_cache_database, monkeypatch, _friday_quote(79))
+
+    assert any(item["reason_code"] == "price_stop_2" and item["candidate"] == "trade"
+               for item in payload["escalations"])
+    assert payload["action_status"] == "review_candidate"
+    assert payload["requires_user_confirmation"] is False
+    assert payload["stop_reason"] is None
+
+
+@pytest.mark.parametrize("now, action", [
+    (SUNDAY, "review_candidate"),
+    (datetime.fromisoformat(f"{FRIDAY}T15:30:00+08:00"), "trade_candidate"),
+])
+def test_closed_market_never_forms_a_trade_candidate(isolated_cache_database, monkeypatch, now, action) -> None:
+    payload = _session_snapshot(isolated_cache_database, monkeypatch, _friday_quote(100), now=now,
+                                l3_status="triggered", l3_action="exit")
+
+    assert payload["data_status"] == "complete"
+    assert [(item["reason_code"], item["candidate"]) for item in payload["escalations"]] == [("l3_candidate", "trade")]
+    assert payload["action_status"] == action
+    assert payload["requires_user_confirmation"] is (action == "trade_candidate")
+
+
+@pytest.mark.parametrize("now, quote_day, quote_time, status", [
+    # Sunday capture of an unfinished Friday session.
+    (SUNDAY, FRIDAY, "14:30:00", "unavailable"),
+    # Monday after the open: Friday's close is no longer the current session.
+    (datetime.fromisoformat("2026-12-07T10:00:00+08:00"), "2026-12-07", "15:00:03", "stale"),
+])
+def test_prior_session_rejects_unfinished_or_superseded_quotes(
+    isolated_cache_database, monkeypatch, now, quote_day, quote_time, status
+) -> None:
+    payload = _session_snapshot(isolated_cache_database, monkeypatch, _friday_quote(100, quote_time),
+                                now=now, quote_day=quote_day)
+
+    assert payload["holdings"][0]["quote"]["status"] == status
+    assert payload["holdings"][0]["quote"]["price"] is None
+    assert any(item["reason_code"] == "quote_gap" for item in payload["escalations"])
+    assert payload["review_status"] in {"review_required", "blocked"}
+    assert payload["stop_reason"] is None

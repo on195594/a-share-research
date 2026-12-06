@@ -343,9 +343,12 @@ def _check_monitor_holding(
     gaps: list[dict[str, Any]],
     escalations: list[dict[str, Any]],
     industry: str | None = None,
+    quote_day: str | None = None,
 ) -> tuple[dict[str, Any], bool, bool, bool, bool, bool]:
     today = current.date()
     today_text = today.isoformat()
+    # Quotes are checked against their session; alerts and L3 dates stay on the calendar day.
+    expected_quote_day = quote_day or today_text
     partial = stale = conflicted = trade_requested = False
     code = holding["code"]
     required_fields = {
@@ -361,14 +364,17 @@ def _check_monitor_holding(
             partial = True
             _add_gap(gaps, code, field, f"reconcile holding {field}")
 
-    quote_valid = risk_budget.valid_quote(quote, today_text)
+    # A prior-session quote stands in only as that session's completed close.
+    quote_valid = risk_budget.valid_quote(quote, expected_quote_day) and (
+        expected_quote_day == today_text or (quote.quote_time or "") >= "15:00:00"
+    )
     if quote and quote.conflicted:
         conflicted = True
         _add_escalation(
             escalations, code, "data_conflict", "quote sources conflict"
         )
         _add_gap(gaps, code, "quote", "resolve quote source conflict")
-    elif quote and quote.quote_date and quote.quote_date != today_text:
+    elif quote and quote.quote_date and quote.quote_date != expected_quote_day:
         stale = True
         _add_escalation(escalations, code, "quote_gap", "quote is stale")
         _add_gap(gaps, code, "quote", "refresh the current quote")
@@ -608,10 +614,10 @@ def _check_monitor_holding(
         "status": (
             "conflicted"
             if quote and quote.conflicted
-            else "fresh"
+            else ("fresh" if expected_quote_day == today_text else "prior_close")
             if quote_valid
             else "stale"
-            if quote and quote.quote_date and quote.quote_date != today_text
+            if quote and quote.quote_date and quote.quote_date != expected_quote_day
             else "unavailable"
         ),
         "price": current_price,
@@ -660,11 +666,15 @@ def build_monitor_snapshot(
     denominator_evidence: dict | None = None,
     account_scope_required: bool = False,
     research_result: dict | None = None,
+    quote_day: str | None = None,
 ) -> dict[str, Any]:
     """Purely combine one local snapshot and one shared quote snapshot."""
     portfolio_value = portfolio_value if risk_budget.positive_number(portfolio_value) else None
     limits = risk_policy if risk_policy is not None else risk_budget.policy()
     current = now or domain.cst_now()
+    # Off-session captures value holdings at the last completed close: visible for review and
+    # sizing, never a clean pass or a trade candidate before the next session can be checked.
+    prior_session = quote_day is not None and quote_day != current.date().isoformat()
     holdings = local["holdings"]
     escalations: list[dict[str, Any]] = []
     gaps: list[dict[str, Any]] = []
@@ -727,7 +737,7 @@ def build_monitor_snapshot(
             _check_monitor_holding(
                 holding, quotes.get(holding["code"]), duplicate_codes=duplicate_codes,
                 risk_value=risk_value, current=current, gaps=gaps, escalations=escalations,
-                industry=industries.get(holding["code"]),
+                industry=industries.get(holding["code"]), quote_day=quote_day,
             )
         )
         partial = partial or holding_partial
@@ -792,13 +802,14 @@ def build_monitor_snapshot(
     )
     if data_status in {"stale", "unavailable", "conflicted"}:
         review_status = "blocked"
-    elif data_status == "partial" or escalations or budget["risk_budget_status"] is None:
+    elif (data_status == "partial" or escalations or budget["risk_budget_status"] is None
+          or prior_session):
         review_status = "review_required"
     else:
         review_status = "cleared"
     action_status = (
         "trade_candidate"
-        if trade_requested and data_status == "complete"
+        if trade_requested and data_status == "complete" and not prior_session
         else "review_candidate"
         if review_status != "cleared"
         else "no_action"
@@ -812,6 +823,7 @@ def build_monitor_snapshot(
         and quote_complete
         and not escalations
         and not gaps
+        and not prior_session
     )
     stop_reason = "clean_fast_gate" if clean else None
     payload = {

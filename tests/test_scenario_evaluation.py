@@ -125,3 +125,17 @@ def test_registered_parameters_must_match(snapshot):
     parameters = deepcopy(value['risk_policy']) | {'policy_id': 'other'}
     with pytest.raises(ValueError, match='registered parameters'):
         derived.evaluate_scenario(value, parameters)
+
+
+def test_prior_close_snapshot_is_compared_but_cannot_keep_the_clean_gate(snapshot):
+    # Weekend variant of the captured fixture: same prices, labelled as the prior session's close.
+    for holding in snapshot['holdings']:
+        holding['quote']['status'] = 'prior_close'
+    with pytest.raises(ValueError, match='fresh holding quotes'):
+        evaluate(bundle(snapshot))
+    snapshot.update(review_status='review_required', action_status='review_candidate', stop_reason=None)
+    snapshot['manifest']['stop_reason'] = None
+    result = evaluate(bundle(snapshot))
+    assert result['status'] == 'ready'
+    assert result['scenario']['after']['portfolio_value'] == 99995
+    assert result['scenario']['source_review_status'] == 'review_required'

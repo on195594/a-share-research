@@ -672,7 +672,7 @@ def test_ledger_capture_keeps_full_event_rows_and_provider_failure(tmp_path, mon
         now = datetime.fromisoformat('2026-11-02T15:35:00+08:00')
         monkeypatch.setattr(domain, 'cst_now', lambda: now)
         monkeypatch.setattr(domain, 'cst_today', lambda: now.date().isoformat())
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache: ({c: None for c in codes}, None))
+        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None: ({c: None for c in codes}, None))
         monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda *a, **kw: pytest.fail('daily must not acquire research'))
         calls = []
         def unavailable(code):

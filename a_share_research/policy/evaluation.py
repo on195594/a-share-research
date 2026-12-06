@@ -4,7 +4,7 @@ This module neither acquires facts nor opens an account. Results retain monitor-
 semantics; persistence and the policy identity are owned by the caller.
 """
 from dataclasses import asdict, fields, is_dataclass, MISSING
-from datetime import datetime
+from datetime import date, datetime
 import json
 from typing import get_type_hints
 
@@ -128,6 +128,8 @@ class Bundle(BaseModel):
     denominator_evidence: dict
     account_scope_required: bool
     research_result: dict
+    # Session the quotes belong to; None (older captures) means the capture day.
+    quote_day: str | None = None
 
 
 def validate_bundle(bundle: dict, parameters: dict, model_cls, *, cst: bool = False):
@@ -140,6 +142,14 @@ def validate_bundle(bundle: dict, parameters: dict, model_cls, *, cst: bool = Fa
     now = _time(parsed.now, 'now')
     if cst:
         now = now.astimezone(domain._CST)
+    quote_day = getattr(parsed, 'quote_day', None)
+    if quote_day is not None:
+        try:
+            day = date.fromisoformat(quote_day) if len(quote_day) == 10 else None
+        except ValueError:
+            day = None
+        if day is None or day.isoformat() != quote_day or day > now.astimezone(domain._CST).date():
+            raise EvaluationError('quote_day must be a YYYY-MM-DD session no later than the capture day')
     if account_input.policy_window_status(parameters, now) is not None:
         raise EvaluationError('registered policy is not effective at the captured evaluation time')
     return parsed, now
@@ -162,7 +172,7 @@ def evaluate(bundle: dict, parameters: dict) -> dict:
         return commands_monitor.build_monitor_snapshot(local, quotes, parsed.portfolio_value,
             industry_result=industry, now=current, risk_policy=parsed.risk_policy,
             denominator_evidence=parsed.denominator_evidence, account_scope_required=parsed.account_scope_required,
-            research_result=parsed.research_result)
+            research_result=parsed.research_result, quote_day=parsed.quote_day)
     except (TypeError, KeyError, AttributeError) as exc:
         raise EvaluationError(f'invalid monitor input structure: {exc}') from None
 

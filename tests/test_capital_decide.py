@@ -69,7 +69,7 @@ def account(tmp_path, bind_account, monkeypatch):
         industries = MarketDataResult({code: '电气设备' for code in ('600991', '600993', '000994')}, 'ok',
                                       'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache: ({code: quote for code in codes}, industries))
+                            lambda codes, industry_cache, quote_day=None: ({code: quote for code in codes}, industries))
         yield Context(conn, tmp_path / 'app.db', assistant), owner
 
 
@@ -80,7 +80,7 @@ def ready_account(account, monkeypatch):
         publish_sample(ctx.connection, report)
     fetch = commands_holdings.fetch_monitor_price_quotes
 
-    def prices(codes, industry_cache):
+    def prices(codes, industry_cache, quote_day=None):
         quotes, industries = fetch(codes, industry_cache)
         for report in SAMPLES[:2]:
             quotes[report['code'][:6]] = PriceQuote(report['body']['valuation_calc']['close'], CLOSE.date().isoformat(),
@@ -625,7 +625,7 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
                   '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture')}
         industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache: ({code: quotes[code] for code in codes}, industries))
+                            lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
 
         ctx = Context(conn, tmp_path / 'app.db', assistant)
         invoke(ctx, 'capital_decision_request', {})
@@ -709,7 +709,7 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
                   '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture')}
         industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache: ({code: quotes[code] for code in codes}, industries))
+                            lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
 
         ctx = Context(conn, tmp_path / 'app.db', assistant)
         invoke(ctx, 'capital_decision_request', {})
@@ -865,7 +865,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
         quotes['002946'] = PriceQuote(SAMPLES[1]['body']['valuation_calc']['close'], CLOSE.date().isoformat(), '15:00:00', 'captured report close')
         industries = MarketDataResult({'601899': '铜', '002946': '食品'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache: ({code: quotes[code] for code in codes}, industries))
+                            lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
 
         ctx = Context(conn, tmp_path / 'app.db', assistant)
         invoke(ctx, 'capital_decision_request', {})

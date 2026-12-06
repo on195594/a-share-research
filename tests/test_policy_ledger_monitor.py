@@ -123,7 +123,7 @@ def test_source_change_during_quote_collection_is_rejected(ledger_monitor,monkey
     book,_,_,_=configured
     path,conn,_,_,_=book
     source=monitor._source(conn,path.parent)
-    def quotes(codes, industry_cache):
+    def quotes(codes, industry_cache, quote_day=None):
         observe(book)
         return {code:None for code in codes},None
     monkeypatch.setattr(capture.commands_holdings,'fetch_monitor_price_quotes',quotes)
@@ -180,7 +180,7 @@ def test_concurrent_captures_of_two_ledgers_never_cross(ledger_monitor, monkeypa
         overlap.wait()  # both TEMP projections are open at once
         return snapshot(projected)
 
-    def quotes(codes, industry_cache):
+    def quotes(codes, industry_cache, quote_day=None):
         overlap.wait()  # both captures are past their reads and between source checks
         return {code: None for code in codes}, None
 
@@ -259,7 +259,7 @@ def test_ledger_valuation_uses_same_batch_closing_quotes(ledger_monitor, monkeyp
     def account_at(stamp, request_id):
         quote = PriceQuote(120., stamp.date().isoformat(), stamp.time().isoformat(), source='sina')
         monkeypatch.setattr(capture.commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache: ({'600001': quote}, None))
+                            lambda codes, industry_cache, quote_day=None: ({'600001': quote}, None))
         return run(ledger_monitor, request_id)['result']['account']
 
     account = account_at(close, 'closing-quote')

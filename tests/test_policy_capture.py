@@ -40,7 +40,7 @@ def collector(monkeypatch):
         assert database == DATABASE and verify_evidence is False
         calls.append('research')
         return {'status': 'not_configured', 'cards': []}
-    def quotes(codes, industry_cache):
+    def quotes(codes, industry_cache, quote_day=None):
         assert codes == [] and industry_cache.parent.parent.parent == DATABASE.parent
         calls.append('quotes')
         return {}, None
@@ -111,7 +111,7 @@ def test_benchmark_sleeve_counts_in_the_denominator_without_becoming_a_holding(c
     from a_share_research.policy.v0.market_quotes import PriceQuote
     monkeypatch.setattr(capture, '_sleeve_shares', lambda conn, source: 1000)
     asked = []
-    def quotes(codes, industry_cache):
+    def quotes(codes, industry_cache, quote_day=None):
         asked.append(codes)
         return {'515800': PriceQuote(1.1, NOW.date().isoformat(), NOW.strftime('%H:%M:%S'), 'fixture')}, None
     monkeypatch.setattr(capture.commands_holdings, 'fetch_monitor_price_quotes', quotes)
@@ -119,3 +119,86 @@ def test_benchmark_sleeve_counts_in_the_denominator_without_becoming_a_holding(c
     assert asked == [['515800']] and bundle['quotes'] == {} and bundle['local']['holdings'] == []
     assert bundle['portfolio_value'] == pytest.approx(1200.)
     assert bundle['denominator_evidence']['ledger_cash'] == 100. and bundle['denominator_evidence']['benchmark_sleeve_shares'] == 1000
+
+
+class Calendar:
+    """Cached SSE calendar stand-in: Friday 2026-12-04 is the last session before the weekend."""
+
+    def __init__(self, status='ok', empty=False):
+        self.status, self.empty, self.calls = status, empty, []
+
+    def fetch_trading_calendar(self, start, end):
+        import pandas as pd
+        from a_share_research.core.market_data import MarketDataResult
+        self.calls.append((start, end))
+        if self.status != 'ok':
+            return MarketDataResult(None, 'failed', 'tushare.trade_cal', NOW.isoformat(), error_code='TIMEOUT')
+        days = pd.date_range(start, end).date
+        frame = pd.DataFrame({'cal_date': days, 'is_open': ['1' if day.weekday() < 5 else '0' for day in days]})
+        return MarketDataResult(frame.iloc[:0] if self.empty else frame, 'ok', 'tushare.trade_cal', NOW.isoformat())
+
+
+@pytest.mark.parametrize('stamp, expected', [
+    ('2026-12-06T10:00:00+08:00', '2026-12-04'),  # Sunday
+    ('2026-12-07T09:25:00+08:00', '2026-12-04'),  # Monday call auction, before the open
+    ('2026-12-07T09:30:00+08:00', '2026-12-07'),
+    ('2026-12-07T16:00:00+08:00', '2026-12-07'),
+])
+def test_quote_day_is_the_last_session_until_the_open(monkeypatch, stamp, expected):
+    calendar = Calendar()
+    monkeypatch.setenv('TUSHARE_TOKEN', 'structural')
+    monkeypatch.setattr(capture.market, 'market_data_provider', lambda: calendar)
+    assert capture._quote_day(datetime.fromisoformat(stamp)) == expected
+    assert [end for _, end in calendar.calls] == [stamp[:10]]
+
+
+@pytest.mark.parametrize('calendar', [Calendar(status='failed'), Calendar(empty=True), None])
+def test_quote_day_falls_back_to_the_calendar_day(monkeypatch, calendar):
+    if calendar is None:
+        monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
+    else:
+        monkeypatch.setenv('TUSHARE_TOKEN', 'structural')
+    monkeypatch.setattr(capture.market, 'market_data_provider', lambda: calendar or pytest.fail('no token, no calendar'))
+    assert capture._quote_day(datetime.fromisoformat('2026-12-06T10:00:00+08:00')) == '2026-12-06'
+
+
+@pytest.mark.parametrize('stamp, quote_day, quote_time, accepted', [
+    ('2026-12-06T10:00:00+08:00', '2026-12-04', '15:00:03', True),
+    ('2026-12-06T10:00:00+08:00', '2026-12-04', '14:30:00', False),  # unfinished Friday session
+    ('2026-12-07T10:00:00+08:00', '2026-12-07', '15:00:03', False),  # Friday close after Monday's open
+    ('2026-12-06T10:00:00+08:00', '2026-12-06', '15:00:03', False),  # calendar unavailable
+])
+def test_holding_quote_values_only_the_completed_quote_session(stamp, quote_day, quote_time, accepted):
+    from a_share_research.policy.v0.market_quotes import PriceQuote
+    quote = PriceQuote(10., '2026-12-04', quote_time, 'sina')
+    assert (capture.holding_quote('600001', quote, datetime.fromisoformat(stamp), quote_day) is quote) is accepted
+
+
+@pytest.mark.parametrize('quote_time, value', [('15:00:03', 1200.), ('14:30:00', None)])
+def test_weekend_collection_values_friday_close_and_records_its_session(collector, monkeypatch, quote_time, value):
+    from a_share_research.policy.v0.market_quotes import PriceQuote
+    sunday = datetime.fromisoformat('2026-12-06T10:00:00+08:00')
+    monkeypatch.setattr(capture.domain, 'cst_now', lambda: sunday)
+    monkeypatch.setenv('TUSHARE_TOKEN', 'structural')
+    monkeypatch.setattr(capture.market, 'market_data_provider', Calendar)
+    monkeypatch.setattr(capture, '_sleeve_shares', lambda conn, source: 1000)
+    asked = []
+    def quotes(codes, industry_cache, quote_day=None):
+        asked.append(quote_day)
+        return {'515800': PriceQuote(1.1, '2026-12-04', quote_time, 'sina')}, None
+    monkeypatch.setattr(capture.commands_holdings, 'fetch_monitor_price_quotes', quotes)
+    bundle = capture.collect(DATABASE, scoped_parameters(), source=SOURCE)
+    assert asked == ['2026-12-04'] and bundle['quote_day'] == '2026-12-04'
+    assert bundle['portfolio_value'] == (None if value is None else pytest.approx(value))
+    evaluation.Bundle.model_validate(bundle)
+
+
+def test_replayed_quote_day_must_be_an_iso_session_not_after_capture():
+    parameters = scoped_parameters()
+    base = dict(local={'holdings': [], 'closed_count': 0}, quotes={}, portfolio_value=100., industry_result=None,
+                now=NOW.isoformat(), risk_policy=parameters, denominator_evidence={}, account_scope_required=False,
+                research_result={'status': 'not_configured'})
+    assert evaluation.validate_bundle(base | {'quote_day': '2026-11-10'}, parameters, evaluation.Bundle)[0].quote_day
+    for bad in ('20261110', '2026-11-12', '2026-1-10', '2026-11-10T00:00'):
+        with pytest.raises(evaluation.EvaluationError, match='quote_day'):
+            evaluation.validate_bundle(base | {'quote_day': bad}, parameters, evaluation.Bundle)

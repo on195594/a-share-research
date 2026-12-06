@@ -34,11 +34,16 @@ _MONITOR_SYMBOL_LIMIT = 3 * market_quotes.SINA_BATCH_SIZE
 def fetch_monitor_price_quotes(
     codes: list[str],
     industry_cache: Path,
+    *,
+    quote_day: str | None = None,
 ) -> tuple[
     dict[str, PriceQuote | None],
     MarketDataResult[dict[str, str]] | None,
 ]:
-    """Fetch holdings and same-industry constituents in a bounded number of quote requests."""
+    """Fetch holdings and same-industry constituents in a bounded number of quote requests.
+
+    ``quote_day`` is the session the quotes must belong to (capture resolves the prior session
+    outside trading hours); it defaults to the calendar day."""
     if not codes:
         return {}, None
     codes = sorted(set(codes))
@@ -67,7 +72,7 @@ def fetch_monitor_price_quotes(
     request_codes = expanded_codes
     raw = market_quotes.fetch_sina_batch_quotes(request_codes)
 
-    today = domain.cst_today()
+    target_day = quote_day or domain.cst_today()
     changes: dict[str, list[float]] = {
         industry: [] for industry in requested_industries
     }
@@ -81,7 +86,7 @@ def fetch_monitor_price_quotes(
                 continue
             price, quote_date, quote_time, previous_close = value
             if (
-                quote_date == today
+                quote_date == target_day
                 and quote_time
                 and math.isfinite(price)
                 and previous_close is not None
@@ -105,7 +110,7 @@ def fetch_monitor_price_quotes(
         if expected and len(values) / expected >= 0.8:
             industry_quotes[industry] = (
                 sum(values) / len(values),
-                f"{today}T{max(industry_times[industry])}+08:00",
+                f"{target_day}T{max(industry_times[industry])}+08:00",
             )
 
     result: dict[str, PriceQuote | None] = {}

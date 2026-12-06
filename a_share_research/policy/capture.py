@@ -5,7 +5,7 @@ This module never selects another policy or writes account state.
 """
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 import json
 import os
 from pathlib import Path
@@ -35,10 +35,32 @@ def _current_policy(parameters: dict, current: datetime) -> None:
         raise CaptureError('selected policy is not currently effective and confirmed')
 
 
-def last_close(code: str, current: datetime) -> commands_holdings.PriceQuote | None:
+def _quote_day(current: datetime) -> str:
+    """The session quotes must belong to: today from the 09:30 open, otherwise the last completed session.
+
+    Without a calendar answer this stays on the calendar day, so off-session quotes remain stale.
+    """
+    today = current.date()
+    if os.environ.get('TUSHARE_TOKEN'):
+        result = market.market_data_provider().fetch_trading_calendar((today - timedelta(days=40)).isoformat(),
+                                                                       today.isoformat())
+        if result.status == 'ok' and result.value is not None and not result.value.empty:
+            open_days = set(result.value.loc[result.value['is_open'].eq('1'), 'cal_date'])
+            if today in open_days and current.time() >= time(9, 30):
+                return today.isoformat()
+            prior = [day for day in open_days if day < today]
+            if prior:
+                return max(prior).isoformat()
+    return today.isoformat()
+
+
+def last_close(code: str, current: datetime, quote_day: str | None = None) -> commands_holdings.PriceQuote | None:
     """Use cached unadjusted daily bars through the latest completed session, including long suspensions."""
     provider = market.market_data_provider()
     end = latest_close_day(current)
+    if quote_day is not None:
+        # Before today's close the quote session can be today, whose daily bar does not exist yet.
+        end = min(end, date.fromisoformat(quote_day))
     for start in (end - timedelta(days=_RECENT_CLOSE_DAYS), _FIRST_SESSION):
         bars = provider.fetch_daily_bars(code, start.isoformat(), end.isoformat())
         if bars.value is not None and not bars.value.empty:
@@ -49,23 +71,28 @@ def last_close(code: str, current: datetime) -> commands_holdings.PriceQuote | N
     return None
 
 
-def holding_quote(code: str, quote: commands_holdings.PriceQuote | None,
-                  current: datetime) -> commands_holdings.PriceQuote | None:
+def holding_quote(code: str, quote: commands_holdings.PriceQuote | None, current: datetime,
+                  quote_day: str | None = None) -> commands_holdings.PriceQuote | None:
     if quote is None:
-        return last_close(code, current)
-    if risk_budget.valid_quote(quote, current.date().isoformat()) and (current.hour < 15 or quote.quote_time >= '15:00:00'):
+        return last_close(code, current, quote_day)
+    today = current.date().isoformat()
+    target_day = quote_day or today
+    # A prior-session quote values the account only as that session's completed close.
+    intraday = target_day == today and current.hour < 15
+    if risk_budget.valid_quote(quote, target_day) and (intraday or quote.quote_time >= '15:00:00'):
         return quote
     return None
 
 
 def _ledger_denominator(parameters: dict, current: datetime, source: dict, cash: float, holdings: list[dict],
-                        quotes: dict[str, commands_holdings.PriceQuote | None]) -> risk_policy.RiskParameters:
+                        quotes: dict[str, commands_holdings.PriceQuote | None],
+                        quote_day: str | None = None) -> risk_policy.RiskParameters:
     scope = source['watermark']['account_scope']
     stock_value = 0.0
     quote_times = []
     for holding in holdings:
         code = holding['code']
-        quote = holding_quote(code, quotes[code], current)
+        quote = holding_quote(code, quotes[code], current, quote_day)
         if quote is None:
             return risk_policy.RiskParameters(None, parameters, account_scope=scope)
         stock_value += holding['shares'] * quote.price
@@ -142,15 +169,16 @@ def collect(database: Path, parameters: dict, *, source: dict | None = None, inc
             from a_share_research.core.providers import TushareFundamentalsProvider
             TushareFundamentalsProvider(cache_path=industry_cache).fetch_industry_map()
         valued = [*local['holdings'], dict(code=domain.BENCHMARK, shares=sleeve)] if sleeve else local['holdings']
+        quote_day = _quote_day(now) if codes or sleeve else now.date().isoformat()
         quotes, industry = commands_holdings.fetch_monitor_price_quotes([*codes, domain.BENCHMARK] if sleeve else codes,
-                                                                        industry_cache)
-        denominator = _ledger_denominator(parameters, now, source, cash, valued, quotes)
+                                                                        industry_cache, quote_day=quote_day)
+        denominator = _ledger_denominator(parameters, now, source, cash, valued, quotes, quote_day)
         quotes = {code: quotes[code] for code in codes}
         denominator_evidence = denominator.denominator_evidence() | dict(
             portfolio_value_source='ledger_cash_and_quotes', ledger_cash=cash, benchmark_sleeve_shares=sleeve,
             portfolio_value_recorded_at=now.isoformat())
         return evaluation.pack(dict(
             local=local, quotes=quotes, portfolio_value=denominator.portfolio_value,
-            industry_result=industry, now=now, risk_policy=parameters,
+            industry_result=industry, now=now, quote_day=quote_day, risk_policy=parameters,
             denominator_evidence=denominator_evidence,
             account_scope_required=denominator.account_scope_required, research_result=research))
