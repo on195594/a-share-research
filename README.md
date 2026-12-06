@@ -13,7 +13,7 @@
 | `method-cards/`、`skill/`、`scripts/` | 运行方法卡、可分发 `a-share` Skill、标准库 MCP 客户端 `ashare.py` 与稳定性测量 `stability.py`。 |
 | `compose.yaml`、`ops/`、`docs/`、`tests/` | 单镜像三进程编排、宿主客户端打包与 Hermes 定时脚本、专题规范与实施计划、回归测试套件。 |
 
-准备 Python ≥3.13、`uv`、Node.js 24、本机 `pi`、`pdftotext` 与 `poppler-data`，执行 `uv sync`。按 [`.env.example`](.env.example) 创建 `0600` `.env`，配置 TuShare 凭据、pi 路径、`PUBLIC_BASE_URL`、≥32 字符 `SESSION_SECRET` 及 GitHub OAuth 参数（本地开发可设 `PUBLIC_BASE_URL=http://127.0.0.1:8610`、`DEV_LOGIN=1` 与独立 `DATA_DIR`）。显式迁移数据库后启动服务或直接运行单股研究：
+准备 Python ≥3.13、`uv`、Node.js 24、本机 `pi`、`pdftotext` 与 `poppler-data`，执行 `uv sync`。按 [`.env.example`](.env.example) 创建 `0600` `.env`，配置 TuShare 凭据、pi 路径、`PUBLIC_BASE_URL`、≥32 字符 `SESSION_SECRET` 及 GitHub OAuth 参数（本地开发可设 `PUBLIC_BASE_URL=http://127.0.0.1:8610`、`DEV_LOGIN=1` 与独立 `DATA_DIR`）。显式迁移数据库后启动服务、运行单股研究或跑固定评估集：
 
 ```bash
 uv run --env-file .env python -m a_share_research.db migrate
@@ -21,6 +21,7 @@ uv run --env-file .env uvicorn a_share_research.web:app --port 8610
 uv run --env-file .env python -m a_share_research.worker --lane slow
 uv run --env-file .env python -m a_share_research.worker --lane fast
 uv run --env-file .env python -m a_share_research.research 600519 --question '最新财报改变了什么？'
+DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.research   # 无参数运行固定评估集
 ```
 
 - **模型热切换与缓存**：Web「设置」页修改角色模型会写入 `DATA_DIR/models.json` 并自下一任务生效，删除该文件即恢复[内置配置](a_share_research/model_profile.json)。设 `TUSHARE_CACHE=0` 可旁路 `DATA_DIR/tushare_cache.db` 直接回源查询。
@@ -93,8 +94,9 @@ MCP 侧先调 `policy_current` 取 `expected_activation_id`（指南用 `policy_
 ## 重放、备份、初筛与记分命令
 
 ```bash
-# 材料重放、调用报表、只读完整性巡检与备份恢复（恢复后须执行目标版本 migrate 切回 WAL）
+# 材料重放（整跑或 stdio MCP 单跑）、调用报表、只读巡检与备份恢复（恢复后须执行目标版本 migrate 切回 WAL）
 DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.research --replay 1
+DATA_DIR=/tmp/research-eval uv run python -m a_share_research.research_mcp --replay 1
 DATA_DIR=/path/to/data uv run python -m a_share_research.eval_report RUN_ID
 docker exec a-share-research-worker python -m a_share_research.integrity
 uv run python -m a_share_research.backup create /absolute/data/app.db /absolute/private/new-backup
@@ -106,6 +108,7 @@ uv run python -m a_share_research.db migrate --database /absolute/private/new-re
 uv run --env-file .env python -m a_share_research.screening
 uv run --env-file .env python -m a_share_research.backtest --out DIR --start 201601 --end 202510
 score_dir=$(mktemp -d)
+DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.validation --database /path/to/app.db --forecasts --frozen --html review.html --json review.json
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.validation --database /path/to/app.db --stances
 uv run python scripts/stability.py --db /path/to/app.db
 docker exec a-share-research-worker python -m a_share_research.consensus_backfill
@@ -137,14 +140,14 @@ python3 ops/hermes/install.py --check
 
 脚本按上海时间计算 `slot` 调 `schedule_run(job, slot)` 受理或查回，输出非空 `text` 后调 `schedule_ack(run_id)` 确认去重（重试预算见 [`ashare_schedule.py`](ops/hermes/ashare_schedule.py)，宿主 `cron.script_timeout_seconds=600`）：
 
-| 任务（`job`） | Hermes ID / 脚本 | 调度（上海时间） | 输出与确认语义 |
+| 任务（`job`） | Hermes ID / 脚本 | 调度与 `slot`（上海时间） | 输出与确认语义 |
 |---|---|---|---|
-| `stop_alert` | `ca568f56d9ef` · `a-stock-stop-alert.sh` | 工作日 09–15 点每 5 分钟 | 同日按标的继承已确认最高止损档；超 15 分钟静默过期 |
-| `daily_brief` | `7ab0ded3121c` · `a-stock-daily-brief.sh` | 工作日 15:37 | 输出持仓与分红核查；跨日未就绪返回 `expired` |
-| `benchmark` | `93c4f5a4d0fc` · `a-stock-benchmark-monthly.sh` | 每月 1 日 09:02 | 截至首次受理日与请求月末较早者，对比双全收益基准 |
-| `advisor_scan` | `fbb0cbf6ee60` · `a-share-advisor.sh` | 工作日 20:37 | 跨日先补待送披露，再评当日公告扫描与建仓机会 |
-| `capital_decide` | `a4330a913b63` · `a-share-capital-decide.sh` | 工作日 21:07 | 记录快槽 `task_id` 并静默确认（新入账支持重算） |
-| `advisor_weekly` | `7845e96f4184` · `a-share-advisor-weekly.sh` | 周日 18:07 | 汇总研究状态、披露缺口与换仓复核，机会与扫描共享去重 |
-| `annual_submit` | `3d8b860808e4` · `a-share-annual-submit.sh` | 每日 20:00 | 在年度窗口内静默建批或复用当年有效批次 |
-| `annual_status` | `112633a18054` · `a-share-annual-status.sh` | 每日 20:30 | 初筛失败、盲研提交缺口或超 48 小时未完成时推送一次 |
-| `judgment_scoring` | `2c0e2f798501` · `a-share-scoring.sh` | 周日 19:07 | 慢槽串行算 V0/V1/H1/H3/A3，成熟样本数变化时推送摘要 |
+| `stop_alert` | `ca568f56d9ef` · `a-stock-stop-alert.sh` | 工作日 09–15 点每 5 分钟 · `YYYY-MM-DDTHH:MM` | 同日按标的继承已确认最高止损档；超 15 分钟静默过期 |
+| `daily_brief` | `7ab0ded3121c` · `a-stock-daily-brief.sh` | 工作日 15:37 · `YYYY-MM-DD` | 输出持仓与分红核查；跨日未就绪返回 `expired` |
+| `benchmark` | `93c4f5a4d0fc` · `a-stock-benchmark-monthly.sh` | 每月 1 日 09:02 · `YYYY-MM` | 截至首次受理日与请求月末较早者，对比双全收益基准 |
+| `advisor_scan` | `fbb0cbf6ee60` · `a-share-advisor.sh` | 工作日 20:37 · `YYYY-MM-DD` | 跨日先补待送披露，再评当日公告扫描与建仓机会 |
+| `capital_decide` | `a4330a913b63` · `a-share-capital-decide.sh` | 工作日 21:07 · `YYYY-MM-DD` | 记录快槽 `task_id` 并静默确认（新入账支持重算） |
+| `advisor_weekly` | `7845e96f4184` · `a-share-advisor-weekly.sh` | 周日 18:07 · `GGGG-Www` | 汇总研究状态、披露缺口与换仓复核，机会与扫描共享去重 |
+| `annual_submit` | `3d8b860808e4` · `a-share-annual-submit.sh` | 每日 20:00 · `YYYY-MM-DD` | 在年度窗口内静默建批或复用当年有效批次 |
+| `annual_status` | `112633a18054` · `a-share-annual-status.sh` | 每日 20:30 · `YYYY-MM-DDTHH` | 初筛失败、盲研提交缺口或超 48 小时未完成时推送一次 |
+| `judgment_scoring` | `2c0e2f798501` · `a-share-scoring.sh` | 周日 19:07 · `GGGG-Www` | 慢槽串行算 V0/V1/H1/H3/A3，成熟样本数变化时推送摘要 |

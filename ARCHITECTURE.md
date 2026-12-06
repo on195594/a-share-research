@@ -16,7 +16,7 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 
 | 模块 | 职责与状态归属 |
 |---|---|
-| `core/`、`market.py`、`sources.py` | TuShare Provider、行情网关、公告与卖方预测采集、代码规范化与确定性计算。 |
+| `core/`、`market.py`、`sources.py` | TuShare Provider、行情网关、公告与卖方预测采集、代码规范化（[`stock_codes.py`](a_share_research/stock_codes.py)）与确定性计算。 |
 | `capital_*.py` | 冻结账户与行情快照、组装候选材料、驱动 `capital_decide` 裁决、维护建议账本与双路径模拟记分。 |
 | `screening*.py`、`batches.py`、`event_discovery.py`、`ready_set.py`、`candidates.py`、`backtest.py`、`validation.py`、`hypotheses.py`、`forecasts.py`、`stance.py`、`agenda.py`、`zones.py` | 年度双组初筛、机械基线跟踪、慢槽事件驱动发现、同期双盲研就绪判定、候选库、历史回测与 V0–V5/A3 前瞻记分。 |
 | `research.py`、`research_mcp.py`、`research_tools.py`、`runner_process.py`、`prompts.py`、`drafts.py`、`checking.py`、`reviewing.py` | 冻结研究身份与材料、披露解析与计算、启动 runner、渲染 `prompts/` 模板、原子合并补丁、机械核验引文算式与跨轮复核决议。 |
@@ -41,11 +41,11 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 `a_share_research.core.providers` 统一返回 `MarketDataResult`（按构造参数、`TUSHARE_TOKEN`、`env_path` 取凭据，共享进程级 180 次/分钟限流器，连接/超时重试一次，错误脱敏见 [`market_data.py`](a_share_research/core/market_data.py)）；业务模块统一经 [`market.py`](a_share_research/market.py) 网关访问并校验缓存（定义见 `test_layering.py`）：
 
 - **行业、日线与日历**：行业映射默认缓存 30 天（容器内固定落 `DATA_DIR/.cache/a_stock_lib/tushare_industry_map.json`）；历史行情与申万成分按接口参数缓存，当日及未来截止实时回源。停牌仅认 `suspend_type=S` 且 `suspend_timing` 为空的全天停牌；开闭市与净值基准缺口以上交所 `trade_cal` 为准；`fetch_close_price` 回溯 10 个自然日内最近收盘（非当日标 `NEAREST_AVAILABLE_PRICE`）。
-- **财务、估值、分红与宏观**：三大报表 `source_as_of` 优先取 `f_ann_date`，利润表按显式 `INCOME_FIELDS` 取数；`fina_mainbz`（`type='D'`）按已公告人民币去重原表预载；`stock_basic` 实控人性质作静态参考；分红生效日优先取 `imp_ann_date`。宏观序列（[`conditions.MACRO`](a_share_research/conditions.py)）按月末最后观测日采样 `us_tycr`（美债 2Y/10Y）与 `fx_daily`（`USDCNH.FXCM`，按 `tick_qty > 1` 过滤周末残行）。
+- **财务、估值、分红与宏观**：三大报表（[`tushare_financials.py`](a_share_research/core/providers/tushare_financials.py)）`source_as_of` 优先取 `f_ann_date`，利润表按显式 `INCOME_FIELDS` 取数；`fina_mainbz`（`type='D'`）按已公告人民币去重原表预载；`stock_basic` 实控人性质作静态参考；分红生效日优先取 `imp_ann_date`。宏观序列（[`conditions.MACRO`](a_share_research/conditions.py)）按月末最后观测日采样 `us_tycr`（美债 2Y/10Y）与 `fx_daily`（`USDCNH.FXCM`，按 `tick_qty > 1` 过滤周末残行）。
 
 ## 研究与模型调用
 
-- **冻结身份与无状态 stdio MCP**：`research.execute` 与 `capital_decide` 启动时冻结判断契约、生效配置档（内置档叠加可选 `DATA_DIR/models.json`）及 `profile_sha256`，保存材料快照后启动 `node agent-runner/main.ts`（经 `research://run/context` 或 `capital://task/context` 校验任务与哈希）。
+- **冻结身份与无状态 stdio MCP**：`research.execute` 与 `capital_decide` 启动时冻结判断契约、生效配置档（[`model_profile.json`](a_share_research/model_profile.json) 叠加可选 `DATA_DIR/models.json`）及 `profile_sha256`，保存材料快照后启动 `node agent-runner/main.ts`（经 `research://run/context` 或 `capital://task/context` 校验任务与哈希）。
 - **服务端提示缓存与容错**：研究 `*_system.j2` 保持零动态变量，与工具声明组成静态 `SystemMessage` 并按 `{ system, tools }` 生成 `sessionId` 跨公司共享缓存；动态材料与 schema 放入用户消息。工具调用响应截断时各阶段享有一次回退重发机会；`--replay` 按原任务材料哈希重跑成文与复核。
 
 ## 状态与定时运行边界
@@ -55,5 +55,5 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 
 ## 数据层与迁移治理
 
-- **标识、布局与选样常量**：带股票代码的表统一设六位数字生成列 `company_key`（查询前调 `stock_codes.normalize_key`）；大字段（`request`/`identity`/`material`/`body`/`response`/`prompt`）置表尾，`runs.id` 与 `reports.id` 用 `AUTOINCREMENT`。通用查询复用 `db.RESEARCH_ORIGINAL` 与 `db.FORMAL_REPORT`，冻结记分保持 [`validation.py`](a_share_research/validation.py) 原选样语义。
+- **标识、布局与选样常量**：带股票代码的表统一设六位数字生成列 `company_key`（查询前调 [`stock_codes.normalize_key`](a_share_research/stock_codes.py)）；大字段（`request`/`identity`/`material`/`body`/`response`/`prompt`）置表尾，`runs.id` 与 `reports.id` 用 `AUTOINCREMENT`。通用查询复用 `db.RESEARCH_ORIGINAL` 与 `db.FORMAL_REPORT`，冻结记分保持 [`validation.py`](a_share_research/validation.py) 原选样语义。
 - **可重入迁移与恢复校准**：`db.migrate()` 在事务内逐版升级、核对 `table_xinfo` 生成列、索引、外键、`integrity_check` 与非生成列逐行一致性，并在生产副本验证回退镜像兼容。从旧备份恢复时先排空停服，记录现库 `runs`/`reports` 序列高水位与账本引用报告号，在独立恢复目录执行目标版本 `migrate` 切回 WAL 并抬齐序列高水位、核实报告引用完整后再切换 `DATA_DIR`。
