@@ -159,6 +159,9 @@ def evaluate(bundle: dict, parameters: dict) -> dict:
     """Return the unchanged monitor-v1 result for one explicit, fixed JSON input."""
     try:
         parsed, current = validate_bundle(bundle, parameters, Bundle)
+        if parsed.quote_day is not None:
+            # quote_day is a Shanghai session; the snapshot's calendar day must be too.
+            current = current.astimezone(domain._CST)
         if parameters['source'] == 'not_applied_account_scope_required' and not parsed.account_scope_required:
             raise EvaluationError('unapplied policy requires account_scope_required=true')
         local = parsed.local

@@ -1013,3 +1013,22 @@ def test_prior_session_rejects_unfinished_or_superseded_quotes(
     assert any(item["reason_code"] == "quote_gap" for item in payload["escalations"])
     assert payload["review_status"] in {"review_required", "blocked"}
     assert payload["stop_reason"] is None
+
+
+def test_prior_session_industry_mean_counts_only_closes(monkeypatch) -> None:
+    class FakeProvider:
+        def __init__(self, cache_path):
+            pass
+
+        def read_cached_industry_map(self):
+            return SimpleNamespace(status="ok", value={"600036": "fixture", "600000": "fixture"})
+
+    monkeypatch.setattr(commands_holdings, "TushareFundamentalsProvider", FakeProvider)
+    monkeypatch.setattr(domain, "cst_today", lambda: SUNDAY.date().isoformat())
+    # 600000 stopped trading at 14:30 on Friday; its +10% is no close and must not enter the mean.
+    monkeypatch.setattr(commands_holdings.market_quotes, "fetch_sina_batch_quotes", lambda codes: {
+        "600036": (100.0, FRIDAY, "15:00:03", 100.0),
+        "600000": (110.0, FRIDAY, "14:30:00", 100.0),
+    })
+    quotes, _ = commands_holdings.fetch_monitor_price_quotes(["600036"], INDUSTRY_CACHE, quote_day=FRIDAY)
+    assert quotes["600036"].industry_change_pct is None

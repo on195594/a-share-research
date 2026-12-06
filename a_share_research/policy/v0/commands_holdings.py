@@ -73,6 +73,8 @@ def fetch_monitor_price_quotes(
     raw = market_quotes.fetch_sina_batch_quotes(request_codes)
 
     target_day = quote_day or domain.cst_today()
+    # A prior session's industry mean, like its holding quotes, counts only completed closes.
+    earliest_time = "15:00:00" if target_day != domain.cst_today() else ""
     changes: dict[str, list[float]] = {
         industry: [] for industry in requested_industries
     }
@@ -88,6 +90,7 @@ def fetch_monitor_price_quotes(
             if (
                 quote_date == target_day
                 and quote_time
+                and quote_time >= earliest_time
                 and math.isfinite(price)
                 and previous_close is not None
                 and math.isfinite(previous_close)

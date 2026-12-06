@@ -202,3 +202,14 @@ def test_replayed_quote_day_must_be_an_iso_session_not_after_capture():
     for bad in ('20261110', '2026-11-12', '2026-1-10', '2026-11-10T00:00'):
         with pytest.raises(evaluation.EvaluationError, match='quote_day'):
             evaluation.validate_bundle(base | {'quote_day': bad}, parameters, evaluation.Bundle)
+
+
+def test_replay_reads_the_capture_day_in_shanghai_time():
+    parameters = scoped_parameters()
+    base = dict(local={'holdings': [], 'closed_count': 0}, quotes={}, portfolio_value=100., industry_result=None,
+                risk_policy=parameters, denominator_evidence={}, account_scope_required=False,
+                research_result={'status': 'not_configured'}, quote_day='2026-11-10')
+    # 2026-11-10T18:00Z is 2026-11-11 02:00 in Shanghai: a prior-session capture in either spelling.
+    for now in ('2026-11-11T02:00:00+08:00', '2026-11-10T18:00:00+00:00'):
+        snapshot = evaluation.evaluate(base | {'now': now}, parameters)
+        assert snapshot['as_of'].startswith('2026-11-11T02:00') and snapshot['stop_reason'] is None
