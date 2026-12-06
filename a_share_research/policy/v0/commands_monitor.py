@@ -26,7 +26,7 @@ _ACTIONS = {"review", "reduce", "exit"}
 
 
 _REASON_ORDER = {reason: index for index, reason in enumerate(monitor_contract.ESCALATION_REASON_ORDER)}
-# Industry concentration thresholds (portfolio-risk guide section 4): an industry's stop risk above half
+# Industry concentration thresholds (portfolio-risk guide section 2): an industry's stop risk above half
 # the portfolio stop-risk budget or its weight in stock value.
 _INDUSTRY_RISK_BUDGET_SHARE = 0.5
 _INDUSTRY_WEIGHT_PCT = 45

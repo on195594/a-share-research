@@ -1,6 +1,6 @@
 # 估值退出、分档加减仓与 12 个月复查
 
-覆盖 Research `review_prompts` 转述、框架估值与技术退出（步骤 3）、C/D 试探加仓（步骤 3.5）、A/E/F Tier 止盈补仓（步骤 4）及 12 个月复查（步骤 5）。以下所有框架判断统一读取快照 `valuation_framework`（`framework` 仅决定止损宽度，`stop_only_keywords` 行业估值仍按 A 框架）；动作优先级以快照与 [决策表](decision-table.json) 为准。
+覆盖 Research `review_prompts` 转述、框架估值与技术退出（步骤 3）、C/D 试探加仓（步骤 3.5）、A/E/F Tier 止盈补仓（步骤 4）及 12 个月复查（步骤 5）。以下所有框架判断统一读取快照 `valuation_framework`（`framework` 仅决定止损宽度，[`stop_only_keywords`](../../../framework_catalog.py) 行业估值仍按 A 框架）；动作优先级以快照与 [决策表](decision-table.json) 为准。
 
 ## 一、Research 研究提醒（`review_prompts`）
 

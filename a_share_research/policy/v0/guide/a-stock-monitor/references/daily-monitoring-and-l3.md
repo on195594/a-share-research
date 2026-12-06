@@ -5,7 +5,7 @@
 ## 一、日常异动与 Research 协作
 
 - **异动归因**：季报或重大事项期检索最新公告与减持进展。单日跌幅 ≥3% 或跑输同日行业指数 ≥2pts 时，结合公告与同日板块表现归类为**已公告利空**、**行业同步**或**暂无公开原因**（给出次日开盘前复核节点，缺板块对比时注明次日补查）；归因用于辅助复盘，快照已触发的规则照常执行。
-- **论点卡与报告时效**：直接复用 `policy_monitor` 快照中的 `research` 与 `review_prompts`。卡片标“待复核”（或触发 `research_thesis_review`）时，从 `pending_events` 列出待核事件并按 `report_id` 调 `research_report` 核对原报告证据，暂停引用该卡估值区间（独立止损 `trade_candidate` 照常保留）。先读 `compact=true` 摘要，核对原文页或财务表时切 `compact=false`；以 `evidence.market_date`、`announcement_searches.until` 与财报期判断时效，保留 `open_questions`、报告 ID 及页码/期间出处。
+- **论点卡与报告时效**：直接复用 `policy_monitor` 快照中的 `research` 与 `review_prompts`。卡片标“待复核”（或触发 `research_thesis_review`）时，从 `pending_events` 列出待核事件并按 `report_id` 调 `research_report` 核对原报告证据，暂停引用该卡估值区间（独立止损 `trade_candidate` 照常保留）。先读 `compact=true` 摘要，核对原文页或财务表时切 `compact=false`：区分报告形成日边界（`valuation_calc.boundary`）与最新收盘滚动边界（`current.valuation.boundary`），以 `evidence.market_date`、`announcement_searches.until` 与财报期判断时效，续研报告核对 `continuation.baseline_status`（`previous_checkpoints`、`table_changes`），未通过报告读取 `diagnostics.problems`、`gaps` 与 `next_step`，完整保留 `open_questions`、报告 ID 及页码/期间出处。
 - **发起研究与纠错**：遇新披露、关键缺口或实质错误时，调用 `research_request`（接续传 `parent_report_id`）或 `research_feedback`（填段落或下标 `location`），仅传入公开研究问题与证据并返回 `run_id` 及进度链接，待复核通过后引用新报告。`stance_add_trigger` 作为首批建仓后的加仓参考检查点（定仓见 [组合风险指南](portfolio-risk.md)）。
 
 ## 二、C 框架止损前置检查
@@ -43,4 +43,4 @@
 ## 四、活动预警与步骤 2.5 L3 主动核查
 
 - **活动预警**：按 `account_cycle_analysis_current` 的 `reason_code` 与 `active / pending / resolved` 管理。黄色预警含 ROE 降 >3pts、再融资摊薄、核心高管离职、机构持续减仓；红色预警含 ≥2 项 `holding_deterioration` 黄色预警并存、商誉减值、大股东减持（`entry_valuation` 与 `unverified` 单独列示）。核查后列出状态更新载荷待确认，证据待补时保持 `pending`。
-- **步骤 2.5 L3 核查**：季报后或行业巨变时按 `evidence_cadence` 核查活动论文全部 L3（季报裁定 `quarterly`/`event`，`semiannual`/`annual` 保持检查点，`unspecified` 先确认分类）。财务数据取已复核财务表（`T.roe` 为累计口径，按同期累计对比；资产负债表以 `yoy_same_period_end` 为主）或程序计算。逐条标 `triggered`、`not_triggered`、`watch`（维持当前敞口）或 `pending`（列缺项与复查日）；历史版本文本缺失时先从存档恢复或显式标为“新设监控条件（附待补项与临时出场规则）”再下结论。建议等待财报时同步给出至少 2 项关键 L3 的三态判断树（达标 / 跌破 / 中间复查）。
+- **步骤 2.5 L3 核查**：季报后或行业巨变时按 `evidence_cadence` 核查活动论文全部 L3（季报裁定 `quarterly`/`event`，`semiannual`/`annual` 保持检查点，`unspecified` 先确认分类）。财务数据取已复核财务表（`T.roe` 为累计口径，按同期累计对比；资产负债表以 `yoy_same_period_end` 为主）或程序计算。逐条标 `triggered`、`not_triggered`、`watch`（暂停该股新增仓位并列 `next_review`）或 `pending`（列缺项与复查日）；历史版本文本缺失时先从存档恢复或显式标为“新设监控条件（附待补项与临时出场规则）”再下结论。建议等待财报时同步给出至少 2 项关键 L3 的三态判断树（达标 / 跌破 / 中间复查）。

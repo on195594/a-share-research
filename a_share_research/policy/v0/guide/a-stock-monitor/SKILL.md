@@ -12,7 +12,7 @@ license: Proprietary
 
 - **持仓速查**：调用 `account_positions`、`account_state` 或 `account_portfolio_overview`，如实列出数据缺口。
 - **静态卖出测算**：用户指定代码、卖出股数与费用时，基于本轮完整监控快照调用 `policy_portfolio_scenario`（见 `references/portfolio-risk.md`）；意图待明确时先确认属假设计算还是减仓复核。
-- **常规监控**：先调 `policy_current` 获取 `activation.id` 作为 `expected_activation_id`，再调 `policy_monitor` 采集本轮 `monitor-v1` 快照（历史总览仅作查阅）。
+- **常规监控**：先调 `policy_current` 获取 `activation.id` 作为 `expected_activation_id`，再调 `policy_monitor` 采集本轮 `monitor-v1` 快照（历史总览仅作查阅）。持仓报价、止损线、风险预算与动作状态统一以本轮快照为准；`review_prompts` 仅作复核线索，保持快照原有 `action_status` 与 `escalations`，仓位与卖出情景统一调用专用工具试算。
 
 围绕快照结构化字段依次推进：
 1. **核对账实一致**：持仓股数、清仓状态或账户范围与用户最新说明存在差异时，按 `references/portfolio-risk.md` 对账入账。
@@ -31,7 +31,7 @@ license: Proprietary
 | `risk_budget_exceeded`、`account.concentration`、组合复盘/换仓、定仓、卖出情景、账户对账或状态写入 | `references/portfolio-risk.md` |
 
 关键升级项语义：
-- **`l3_watch`**：已核实观察态，维持当前风险敞口并在首屏列出 `next_review` 复核节点。
+- **`l3_watch`**：已核实观察态，暂停该股新增仓位并在首屏列出 `next_review` 复核节点。
 - **`research_thesis_review`**：将干净路径 `no_action` 升级为 `review_candidate`，同时保留独立止损形成的 `trade_candidate`，沿用快照止损、预算与 L3 状态核查公开证据。
 - **`risk_budget_exceeded`**：`code=null` 为组合级复核，基于快照 `principal`/`unrealized_gain`、`denominator_components` 与 `data_gaps` 输出只读归因，调仓方案由所有者决定。
 
