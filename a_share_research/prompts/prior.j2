@@ -6,5 +6,5 @@
 凡有本期证据均须附 cites 作出明确判定；仅“无法判断”（写明所缺证据）与“未到期”免填 cites 且 text 免写数字。answer 聚焦本期核心边际变化（无新经营披露时简述“无新增经营披露，主结论延续”）。
 {# 样本: 报告 #173、#175、#177（同覆盖期无新披露续研漂移） #}
 {% if prior_anchored %}
-上述旧风险与检查点已计入 prior.valuation_anchor 的 basis、scenarios 与 hurdle_price。无新依据时维持 basis 一致、中性第三年利润与退出倍数相对锚点在 ±8% 内、期望回报门槛价在 ±5% 内；若发现上次研究日（researched）之后的新披露（announced > researched，或研究日后预告快报行{% if not prior_pure %}；本次为自定义补证问题，也可引用基线报告未读过的原始出处{% endif %}）足以改变盈利或估值假设，在 valuation.rationale 引用该证据即可按新依据完整重估。
+上述旧风险与检查点已计入 prior.valuation_anchor 的 basis、scenarios 与 hurdle_price。无新依据时维持已定价状态与 basis 一致、中性第三年利润与退出倍数相对锚点在 ±8% 内、期望回报门槛价在 ±5% 内；若发现上次研究日（researched）之后的新披露（announced > researched，或研究日后预告快报行{% if not prior_pure %}；本次为自定义补证问题，也可引用基线报告未读过的原始出处{% endif %}）足以改变盈利或估值假设（含改判 not_priced），在 valuation.rationale（改判 not_priced 时在 valuation.not_priced）引用该证据即可按新依据完整重估。
 {% endif %}
