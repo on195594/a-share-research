@@ -62,7 +62,7 @@ def test_hash_once_across_real_collector_then_detect_tamper_at_next_entry(tmp_pa
         assert conn.execute('SELECT COUNT(*) FROM policy_evaluations').fetchone()[0] == 1
 
 
-def test_ledger_collection_reads_scoped_projection_and_never_legacy_asset_file(ledger_monitor,monkeypatch):
+def test_ledger_collection_reads_scoped_projection_and_never_legacy_asset_file(ledger_monitor):
     configured = ledger_monitor
     book,_,_,calls=configured
     path,conn,principal,_,_=book

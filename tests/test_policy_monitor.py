@@ -214,7 +214,7 @@ def test_capture_deadline_returns_504_without_waiting_for_the_collector(monkeypa
 
 
 @pytest.mark.parametrize('failure', [ValueError, OSError, sqlite3.OperationalError])
-def test_collector_failure_never_echoes_details(monkeypatch, caplog, failure):
+def test_collector_failure_never_echoes_details(caplog, failure):
     def collect():
         raise failure('private-provider-detail')
     with pytest.raises(registry.PolicyError) as error:

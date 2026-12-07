@@ -7,6 +7,7 @@ from a_share_research import api_keys, db
 from a_share_research.account import evidence, ledger, position_store, positions
 from a_share_research.account.mirror import MANIFEST
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
+from support.accounts import submit
 
 
 def insert(conn, table, row):
@@ -76,10 +77,6 @@ def batch(book, events, *, version=0, shares=200, cash='8800', entries=None, voi
     return ledger.Batch(expected_version=version,events=events,void_event_ids=list(voids),
         evidence_hashes=[book[3]],position_entries=entries or {},
         snapshot=Snapshot(positions=holding,cash=cash,market_values=values,total_assets=Decimal(cash)+sum(values.values())))
-
-
-def submit(book, value):
-    return ledger.submit(book[0],book[1],'a',value,book[2])
 
 
 def state(book):

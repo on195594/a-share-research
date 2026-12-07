@@ -14,7 +14,7 @@ import type { AssistantMessage, JsonObject, Message } from "@earendil-works/pi-a
 import type * as Responses from "@earendil-works/pi-ai/api/openai-responses-shared";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
-import { runCapital } from "../batch.ts";
+import { runCapital } from "../capital.ts";
 import { withWorker } from "../main.ts";
 import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";

@@ -5,7 +5,6 @@ import json
 import re
 
 from a_share_research.evidence import citation_errors
-from a_share_research.prompts import render_prompt
 
 
 class ReviewFormatError(ValueError):
@@ -218,6 +217,3 @@ def legacy_issue_view(issues):
     """An old opinion has no reliable resolution state; do not backfill one."""
     return [issue_view(i) | {"status": i["status"] if isinstance(i.get("status"), str) else "not_recorded"}
             for i in issues if isinstance(i, dict)]
-
-
-PROTOCOL = render_prompt("protocol.j2")

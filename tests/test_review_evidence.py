@@ -11,12 +11,15 @@ from a_share_research.evidence import (EvidenceError, source_registry, projectio
 from a_share_research.material import Material
 from a_share_research.checking import check
 from a_share_research.drafts import _verified_facts
-from a_share_research.reviewing import ReviewLedger, ReviewFormatError, digest, legacy_issue_view, PROTOCOL
+from a_share_research.prompts import render_prompt
+from a_share_research.reviewing import ReviewLedger, ReviewFormatError, digest, legacy_issue_view
 from a_share_research.research_tools import record_stop
 from a_share_research import service, db, evidence
 from support.reports import MATERIAL, SALES, report
 from support.templates import ENV
 from support.continuation import load
+
+PROTOCOL = render_prompt("protocol.j2")
 
 DATA = Path(__file__).parent / "data"
 RECORDS = json.loads((DATA / "continuation-records.json").read_text())["records"]

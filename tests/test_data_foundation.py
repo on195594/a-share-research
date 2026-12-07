@@ -242,14 +242,6 @@ def test_scan_api_rows_keep_their_published_fields(tmp_path):
 
 
 @pytest.fixture
-def conn(tmp_path):
-    connection = db.migrate_database(tmp_path / 'foundation.db')
-    load(connection)
-    yield connection
-    connection.close()
-
-
-@pytest.fixture
 def scan_event(conn):
     document = VALUATION_BODY['document']
     scan = scans.submit(conn)

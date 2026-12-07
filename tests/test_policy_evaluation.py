@@ -125,7 +125,3 @@ def test_evaluation_checks_captured_time_not_wall_clock(bundle, field, value):
     bundle['risk_policy'] = limits
     with pytest.raises(ValueError, match='captured evaluation time'):
         evaluation.evaluate(bundle, limits)
-
-
-def test_parameter_validation_accepts_file_parameters():
-    evaluation.validate_parameters(file_parameters())

@@ -5,8 +5,12 @@ import sqlite3
 import pytest
 from pydantic import ValidationError
 
+from a_share_research import gate
 from a_share_research.account import analysis, cycle_analysis, evidence, ledger
-from support.account_analysis import append, legacy_rows, request, start_cycle
+from a_share_research.policy.v0 import db as policy_db
+from support.account_analysis import (append, historical_revision, legacy_holding, legacy_rows,
+                                      request, seed_legacy_baseline, start_cycle)
+from support.policy_replay import local_snapshot
 
 
 def test_cycle_import_retains_missing_legacy_fields(branch):
@@ -117,3 +121,120 @@ def test_integrity_detects_corrupt_history(branch, column, value, match):
     conn.execute('DROP TRIGGER account_analysis_no_update')
     conn.execute(f'UPDATE account_analysis_history SET {column}=? WHERE id=?', (value, result['revision_id']))
     assert any(match in item for item in analysis.inspect(conn))
+
+
+def _historical_rebase(branch):
+    conn, principal, _, sha = branch
+    bases = [seed_legacy_baseline(conn, principal, hid) for hid in (1, 2)]
+    choices = [dict(holding_id=base['holding_id'], expected_version=0,
+                    legacy_hash=gate.digest(base['snapshot']), select='legacy') for base in bases]
+    rebase = dict(choices=choices, evidence_hashes=[sha], reason='Structural mirror reconciliation')
+    revisions = []
+    for base in bases:
+        holding = legacy_holding(conn, base['holding_id'])
+        envelope = dict(rebase=rebase, rebase_hash=gate.digest(rebase), legacy_snapshot=base['snapshot'])
+        revisions.append(analysis.insert_revision(conn, holding, 1, base['revision_id'], 'legacy_rebase',
+                         principal, envelope, [sha], base['snapshot'], account_id='', cycle_id=''))
+    return revisions
+
+
+def _seed_all_legacy(branch):
+    conn, principal, *_ = branch
+    for (identity,) in conn.execute('SELECT id FROM holdings').fetchall():
+        seed_legacy_baseline(conn, principal, identity)
+
+
+def _projected_session(tmp_path):
+    return policy_db.read_only_db_session(tmp_path / 'app.db', analysis=True)
+
+
+def _projected_rows(conn, prefix=''):
+    return {table: [tuple(r) for r in conn.execute(f'SELECT * FROM {prefix}{table} ORDER BY 1')]
+            for table in analysis.TABLES}
+
+
+def test_integrity_detects_tampered_rebase_even_if_envelope_hash_is_recomputed(branch):
+    conn, *_ = branch
+    first, _ = _historical_rebase(branch)
+    assert analysis.inspect(conn) == []
+    assert analysis.baseline(conn, 1) == first['snapshot']
+    row = conn.execute('SELECT request FROM account_analysis_history WHERE id=?', (first['revision_id'],)).fetchone()
+    envelope = json.loads(row[0])
+    envelope['legacy_snapshot']['holding_l3_conditions'][0]['evidence'] = 'Structural corruption'
+    conn.execute('DROP TRIGGER account_analysis_no_update')
+    conn.execute('UPDATE account_analysis_history SET request=?,request_hash=? WHERE id=?',
+                 (gate.canonical(envelope), gate.digest(envelope), first['revision_id']))
+    assert any('基线协调' in problem for problem in analysis.inspect(conn))
+    with pytest.raises(ledger.LedgerError, match='基线记录损坏'):
+        analysis.baseline(conn, 1)
+
+
+def test_incomplete_multi_holding_receipt_is_detected(branch):
+    conn, *_ = branch
+    _, second = _historical_rebase(branch)
+    conn.execute('DROP TRIGGER account_analysis_no_delete')
+    conn.execute('DELETE FROM account_analysis_history WHERE id=?', (second['revision_id'],))
+    assert any('缺少持仓周期回执' in item for item in analysis.inspect(conn))
+
+
+def test_baseline_projection_preserves_columns_rows_indexes_and_monitor_input(branch, tmp_path):
+    conn, *_ = branch
+    _seed_all_legacy(branch)
+    normal = local_snapshot(tmp_path / 'app.db')
+    with _projected_session(tmp_path) as projected:
+        assert _projected_rows(projected) == _projected_rows(conn)
+        for table in analysis.TABLES:
+            assert [tuple(r) for r in projected.execute(f'PRAGMA table_xinfo({table})')] == [
+                tuple(r) for r in conn.execute(f'PRAGMA table_xinfo({table})')]
+        indexes = list(projected.execute('PRAGMA index_list(holding_thesis_versions)'))
+        assert any(r[1] == 'idx_thesis_one_active_per_holding' and r[2] and r[4] for r in indexes)
+        assert projected.in_transaction
+    assert local_snapshot(tmp_path / 'app.db', analysis=True) == normal
+
+
+def test_latest_shadow_visible_with_legacy_unchanged_and_all_connections_readonly(branch, tmp_path):
+    conn, principal, directory, *_ = branch
+    _seed_all_legacy(branch)
+    before = _projected_rows(conn)
+    historical_revision(branch, 1, request(branch))
+    with _projected_session(tmp_path) as projected:
+        assert projected.execute('SELECT status FROM holding_l3_conditions WHERE id=1').fetchone()[0] == 'watch'
+        assert projected.execute('SELECT status FROM main.holding_l3_conditions WHERE id=1').fetchone()[0] == 'pending'
+        for statement in ('DELETE FROM holdings', 'DELETE FROM main.holding_l3_conditions',
+                          'DELETE FROM temp.holding_l3_conditions', 'CREATE TEMP TABLE bypass(id)'):
+            with pytest.raises(sqlite3.OperationalError):
+                projected.execute(statement)
+    assert _projected_rows(conn) == before
+    with policy_db.read_only_db_session(tmp_path / 'app.db') as normal:
+        assert normal.execute('SELECT status FROM holding_l3_conditions WHERE id=1').fetchone()[0] == 'pending'
+        assert normal.execute('SELECT count(*) FROM sqlite_temp_master').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('change,match', [
+    ('missing', '缺少'), ('drift', '基线已变化'), ('company', '公司身份'), ('hash', '哈希'),
+])
+def test_invalid_shadow_refuses_to_return_connection(branch, tmp_path, change, match):
+    conn, principal, *_ = branch
+    if change == 'missing':
+        seed_legacy_baseline(conn, principal, 1)
+    else:
+        _seed_all_legacy(branch)
+        if change == 'drift':
+            conn.execute("UPDATE holding_l3_conditions SET evidence='Changed structural mirror' WHERE id=1")
+        elif change == 'company':
+            conn.execute("UPDATE holdings SET code='600003' WHERE id=1")
+        else:
+            conn.execute('DROP TRIGGER account_analysis_no_update')
+            conn.execute("UPDATE account_analysis_history SET snapshot_hash='bad' WHERE holding_id=1")
+    with pytest.raises(sqlite3.OperationalError, match=match):
+        with _projected_session(tmp_path):
+            pytest.fail('invalid projection must not yield a connection')
+
+
+def test_closed_holdings_keep_legacy_even_if_shadow_history_exists(branch, tmp_path):
+    conn, principal, directory, *_ = branch
+    _seed_all_legacy(branch)
+    historical_revision(branch, 1, request(branch))
+    conn.execute("UPDATE holdings SET exit_date='2026-11-11' WHERE id=1")
+    with _projected_session(tmp_path) as projected:
+        assert _projected_rows(projected) == _projected_rows(conn)

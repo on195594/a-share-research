@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from a_share_research import gate
@@ -53,29 +52,6 @@ class RiskParameters:
             evidence["portfolio_value_source"] = self.portfolio_value_source
             evidence["portfolio_value_recorded_at"] = self.portfolio_value_recorded_at
         return evidence
-
-    def denominator_source(self) -> str | None:
-        if self.portfolio_value is None:
-            return None
-        return self.portfolio_value_source + (
-            "+policy_file" if self.off_account_strategy_cash else ""
-        )
-
-
-def _nonempty(value: object, field: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise RiskPolicyError(f"{field} must be a non-empty string")
-    return value.strip()
-
-
-def _timestamp(value: object, field: str) -> datetime:
-    try:
-        result = datetime.fromisoformat(_nonempty(value, field))
-    except ValueError as exc:
-        raise RiskPolicyError(f"{field} must be an ISO-8601 timestamp") from exc
-    if result.tzinfo is None or result.utcoffset() is None:
-        raise RiskPolicyError(f"{field} must be timezone-aware")
-    return result
 
 
 def _limit(value: object, field: str) -> float:

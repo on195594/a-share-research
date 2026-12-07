@@ -24,7 +24,7 @@ export async function runCapital(client: McpClient, pi: Pi, models: Models, prof
   const evaluateDeclared = catalog.find(tool => tool.name === "evaluate_legs");
   if (!evaluateDeclared) throw new RunnerError(1, "Missing evaluate_legs");
   if (task.max_attempts > limits.capital_decision_attempts) {
-    throw new RunnerError(4, "Comparison attempt limit reached");
+    throw new RunnerError(4, "Capital attempt limit reached");
   }
   const roleName = profile.role_for.capital_decide;
   const resolvedRole = models[roleName];
@@ -39,7 +39,7 @@ export async function runCapital(client: McpClient, pi: Pi, models: Models, prof
 
   function fail(error: unknown) {
     if (!(error instanceof RunnerError)) console.error(error);
-    fatal = error instanceof RunnerError ? error : new RunnerError(1, "Comparison MCP or agent failed");
+    fatal = error instanceof RunnerError ? error : new RunnerError(1, "Capital MCP or agent failed");
     sealed = true;
     agent.abort();
   }
@@ -93,7 +93,7 @@ export async function runCapital(client: McpClient, pi: Pi, models: Models, prof
     streamFn(_model, context, options = {}) {
       const timeoutMs = Math.min(limits.model_call_seconds * 1000, deadline - performance.now());
       if (callsLeft <= 0 || timeoutMs <= 0) {
-        fail(new RunnerError(4, "Comparison attempt or time limit reached"));
+        fail(new RunnerError(4, "Capital attempt or time limit reached"));
         throw fatal;
       }
       callsLeft--;

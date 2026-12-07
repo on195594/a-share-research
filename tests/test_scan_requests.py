@@ -17,50 +17,41 @@ REQUESTER = 'key:' + 'a' * 64
 OTHER_REQUESTER = 'agent:' + 'b' * 64
 
 
-@pytest.fixture
-def conn(tmp_path):
-    connection = db.migrate_database(tmp_path / 'scan-requests.db')
-    try:
-        yield connection
-    finally:
-        connection.close()
-
-
 @pytest.mark.parametrize('status', ['queued', 'running', 'done', 'failed'])
-def test_retry_returns_original_scan_in_every_status(conn, status):
-    scan_id = scans.submit_request(conn, REQUESTER, 'durable-1')
-    conn.execute('UPDATE scans SET status=? WHERE id=?', (status, scan_id))
-    before = [tuple(row) for row in conn.execute('SELECT * FROM scan_requests')]
-    assert scans.submit_request(conn, REQUESTER, 'durable-1') == scan_id
-    assert conn.execute('SELECT count(*) FROM scans').fetchone()[0] == 1
-    assert [tuple(row) for row in conn.execute('SELECT * FROM scan_requests')] == before
+def test_retry_returns_original_scan_in_every_status(scan_db, status):
+    scan_id = scans.submit_request(scan_db, REQUESTER, 'durable-1')
+    scan_db.execute('UPDATE scans SET status=? WHERE id=?', (status, scan_id))
+    before = [tuple(row) for row in scan_db.execute('SELECT * FROM scan_requests')]
+    assert scans.submit_request(scan_db, REQUESTER, 'durable-1') == scan_id
+    assert scan_db.execute('SELECT count(*) FROM scans').fetchone()[0] == 1
+    assert [tuple(row) for row in scan_db.execute('SELECT * FROM scan_requests')] == before
 
 
-def test_identity_scope_and_active_scan_reuse_are_independent(conn):
-    original = scans.submit_request(conn, REQUESTER, 'same-key')
-    conn.execute("UPDATE scans SET status='done' WHERE id=?", (original,))
-    other = scans.submit_request(conn, OTHER_REQUESTER, 'same-key')
+def test_identity_scope_and_active_scan_reuse_are_independent(scan_db):
+    original = scans.submit_request(scan_db, REQUESTER, 'same-key')
+    scan_db.execute("UPDATE scans SET status='done' WHERE id=?", (original,))
+    other = scans.submit_request(scan_db, OTHER_REQUESTER, 'same-key')
     assert other != original
     # An unrelated active scan must not replace the original request's terminal result.
-    assert scans.submit_request(conn, REQUESTER, 'same-key') == original
-    assert scans.submit_request(conn, REQUESTER, 'next-key') == other
-    assert scans.submit(conn) == other  # Legacy submissions retain single-active semantics.
-    assert conn.execute('SELECT count(*) FROM scans').fetchone()[0] == 2
-    assert conn.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == 3
+    assert scans.submit_request(scan_db, REQUESTER, 'same-key') == original
+    assert scans.submit_request(scan_db, REQUESTER, 'next-key') == other
+    assert scans.submit(scan_db) == other  # Legacy submissions retain single-active semantics.
+    assert scan_db.execute('SELECT count(*) FROM scans').fetchone()[0] == 2
+    assert scan_db.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == 3
 
 
 @pytest.mark.parametrize('active', [False, True])
-def test_mapping_failure_rolls_back_without_orphaning_a_scan(conn, active):
+def test_mapping_failure_rolls_back_without_orphaning_a_scan(scan_db, active):
     if active:
-        scans.submit(conn)
-    before = [tuple(row) for row in conn.execute('SELECT * FROM scans')]
-    conn.execute("CREATE TRIGGER reject_request BEFORE INSERT ON scan_requests "
-                 "BEGIN SELECT RAISE(ABORT, 'injected mapping failure'); END")
+        scans.submit(scan_db)
+    before = [tuple(row) for row in scan_db.execute('SELECT * FROM scans')]
+    scan_db.execute("CREATE TRIGGER reject_request BEFORE INSERT ON scan_requests "
+                    "BEGIN SELECT RAISE(ABORT, 'injected mapping failure'); END")
     with pytest.raises(sqlite3.IntegrityError, match='injected mapping failure'):
-        scans.submit_request(conn, REQUESTER, 'rejected')
-    assert not conn.in_transaction
-    assert [tuple(row) for row in conn.execute('SELECT * FROM scans')] == before
-    assert conn.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == 0
+        scans.submit_request(scan_db, REQUESTER, 'rejected')
+    assert not scan_db.in_transaction
+    assert [tuple(row) for row in scan_db.execute('SELECT * FROM scans')] == before
+    assert scan_db.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == 0
 
 
 def test_concurrent_requests_and_restart_recover_a_completed_scan(tmp_path):
@@ -94,28 +85,28 @@ def test_concurrent_requests_and_restart_recover_a_completed_scan(tmp_path):
 
 
 @pytest.mark.parametrize('request_id', ['', 'x' * 129, '-first', 'has space', 'slash/key', '中文', 'line\n', None, 1])
-def test_invalid_request_keys_do_not_write(conn, request_id):
+def test_invalid_request_keys_do_not_write(scan_db, request_id):
     with pytest.raises(service.RequestError) as exc:
-        scans.submit_request(conn, REQUESTER, request_id)
+        scans.submit_request(scan_db, REQUESTER, request_id)
     assert exc.value.status == 400
-    assert conn.execute('SELECT count(*) FROM scans').fetchone()[0] == 0
-    assert conn.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == 0
+    assert scan_db.execute('SELECT count(*) FROM scans').fetchone()[0] == 0
+    assert scan_db.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == 0
 
 
 @pytest.mark.parametrize('requester', ['', 'key:' + 'a' * 63, 'key:' + 'A' * 64,
                                      'cookie:' + 'a' * 64, 'agent:' + 'g' * 64, 'grant:0', 'grant:01', None])
-def test_invalid_requesters_do_not_write(conn, requester):
+def test_invalid_requesters_do_not_write(scan_db, requester):
     with pytest.raises(service.RequestError) as exc:
-        scans.submit_request(conn, requester, 'valid-key')
+        scans.submit_request(scan_db, requester, 'valid-key')
     assert exc.value.status == 400
-    assert conn.execute('SELECT count(*) FROM scans').fetchone()[0] == 0
+    assert scan_db.execute('SELECT count(*) FROM scans').fetchone()[0] == 0
 
 
-def test_request_key_boundary_and_punctuation(conn):
+def test_request_key_boundary_and_punctuation(scan_db):
     key = 'A' + '._:-0' * 25 + 'xy'
     assert len(key) == 128
-    scan_id = scans.submit_request(conn, OTHER_REQUESTER, key)
-    assert scans.submit_request(conn, OTHER_REQUESTER, key) == scan_id
+    scan_id = scans.submit_request(scan_db, OTHER_REQUESTER, key)
+    assert scans.submit_request(scan_db, OTHER_REQUESTER, key) == scan_id
 
 
 @pytest.fixture

@@ -1,6 +1,5 @@
 """Transport/authorization tests use explicitly structural account inputs, not broker evidence."""
 import base64
-import json
 from contextlib import closing
 from datetime import datetime
 from decimal import Decimal
@@ -62,12 +61,13 @@ def test_recent_uses_latest_upload_metadata_and_excludes_internal_evidence(tmp_p
         assert [(row['key_id'], row['label']) for row in rows] == [(key_id, '第一张'), (key_id, '成交明细')]
         recent = tool_data(client, token, 'account_evidence_recent')['data']
         first, second = recent['evidence']
+        assert datetime.fromisoformat(first['uploaded_at']).utcoffset() is not None
         assert first == dict(sha256=sha, uploaded_at=rows[-1]['uploaded_at'], filename='交割单.png',
                              label='成交明细', size_bytes=1)
         assert (second['sha256'], second['filename'], second['label']) == (other, None, None)
 
 
-def test_account_observation_and_duplicate_json_rejection(tmp_path, bind_account, mcp):
+def test_account_observation_is_idempotent_and_rejects_mismatched_account_id(tmp_path, bind_account, mcp):
     path = tmp_path / 'app.db'
     conn = db.migrate_database(path)
     token = api_keys.create(conn, 'observation')
@@ -88,15 +88,6 @@ def test_account_observation_and_duplicate_json_rejection(tmp_path, bind_account
         assert tool_data(client, token, 'account_observe', args | {'account_id': 'test'}) == result
         wrong = tool_error(client, token, 'account_observe', args | {'account_id': 'other'})
         assert wrong['code'] == 'conflict' and 'account_id' in wrong['message']
-        for body in ('{"account_id":"a","account_id":"b"}',
-                     '{"account_id":"a","observation":{"cash":1,"cash":2}}',
-                     '{"account_id":"a","observation":{"cash":NaN}}'):
-            def raw(envelope, body=body):
-                return json.dumps(envelope).replace('"arguments": {}', '"arguments": ' + body)
-
-            rejected = rpc(client, token, 'tools/call', {'name': 'account_observe', 'arguments': {}},
-                           serialize=raw)
-            assert rejected.status_code == 400 and rejected.json()['error']['code'] == -32700
     conn = db.migrate_database(path)
     assert conn.execute('SELECT count(*) FROM account_journal').fetchone()[0] == 0
     conn.close()

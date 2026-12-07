@@ -179,7 +179,7 @@ def _estimate_announced(ref: str, rows: dict[str, dict]) -> str | None:
     return _valid_iso_date(parts[4]) if len(parts) >= 5 else None
 
 
-def _has_revaluation_evidence(cites: list[dict], material: Material, prior: dict, anchor: dict) -> bool:
+def _has_revaluation_evidence(cites: list[dict], material: Material, anchor: dict) -> bool:
     """True when cites reference post-prior disclosures/estimates (or unread sources on custom questions)."""
     rows = {r["id"]: r for r in material.table}
     researched = _valid_iso_date(anchor.get("researched"))
@@ -238,7 +238,7 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
             c for c in ((value.get("not_priced") or {}).get("cites") or [])
             if isinstance(c, dict)
         ]
-        if _has_revaluation_evidence(not_priced_cites, material, prior, anchor):
+        if _has_revaluation_evidence(not_priced_cites, material, anchor):
             return []
         researched = anchor.get("researched") or "上次研究日"
         evidence_hint = (
@@ -308,7 +308,7 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
         if isinstance(item, dict) and isinstance(item.get("cites"), list)
         for c in item["cites"] if isinstance(c, dict)
     ]
-    if _has_revaluation_evidence(rationale_cites, material, prior, anchor):
+    if _has_revaluation_evidence(rationale_cites, material, anchor):
         return []
 
     researched = anchor.get("researched") or "上次研究日"

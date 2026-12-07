@@ -668,7 +668,7 @@ def test_mcp_auth_single_active_and_weekly_tool(tmp_path, mcp_app):
 
 
 def test_owner_and_assistant_weekly_read_holdings_and_blind_scope_excludes_them(web, bound_book, tmp_path,  # noqa: F811
-                                                                                monkeypatch, mcp_app):
+                                                                                mcp_app):
     from support.mcp import tool_data
 
     blind = scans.weekly(web.conn, account_sources=False)

@@ -113,12 +113,3 @@ def test_invalid_storage_state_request_creates_no_session_or_file(tmp_path, monk
         login_token.main()
     assert error.value.code == 2
     assert not destination.exists() and not (tmp_path / "app.db").exists()
-
-
-def test_agent_flag_is_retired_without_creating_database(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "DATA", tmp_path)
-    monkeypatch.setattr(sys, "argv", ["login_token", "--agent"])
-    with pytest.raises(SystemExit) as error:
-        login_token.main()
-    assert error.value.code == 2
-    assert not (tmp_path / "app.db").exists()

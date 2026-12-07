@@ -190,12 +190,3 @@ def met(trigger: dict, actual) -> bool | None:
     if actual is None or not actual.is_finite() or threshold is None:
         return None
     return actual >= threshold if trigger["op"] == ">=" else actual <= threshold
-
-
-def describe(stance: dict, table: list[dict]) -> str:
-    """One human line for pages and notices; the program's own price is shown separately."""
-    if stance.get("action") != "等证据":
-        return stance.get("action", "")
-    t = stance["trigger"]
-    row = next((r for r in table if r["id"] == t["metric"]), {})
-    return f"等证据：{t['period']} {row.get('label', t['metric'])} {t['op'].replace('>=', '≥').replace('<=', '≤')} {t['value']:g}{row.get('unit', '')}"

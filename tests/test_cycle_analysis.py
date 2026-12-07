@@ -219,7 +219,7 @@ def reopen_for_projection(book):
     return position_store.state(book[0], book[1], 'a')['projection']['cycles'][-1]['cycle_id']
 
 
-def test_combined_projection_refuses_new_cycle_until_explicit_analysis_baseline(policy_book, tmp_path, monkeypatch):
+def test_combined_projection_refuses_new_cycle_until_explicit_analysis_baseline(policy_book, tmp_path):
     book = policy_book
     import sqlite3
     from support.policy_replay import local_snapshot
@@ -254,7 +254,7 @@ def test_combined_projection_refuses_new_cycle_until_explicit_analysis_baseline(
     assert legacy_rows(book[0]) == before
 
 
-def test_scoped_seed_projection_stays_independent_of_later_legacy_revision(policy_book, tmp_path, monkeypatch):
+def test_scoped_seed_projection_stays_independent_of_later_legacy_revision(policy_book, tmp_path):
     book = policy_book
     book[0].execute("INSERT INTO holding_tier_state(holding_id,updated_at) VALUES (1,'2026-11-01')")
     old = seed_legacy_baseline(book[0], book[1], 1)
@@ -270,7 +270,7 @@ def test_scoped_seed_projection_stays_independent_of_later_legacy_revision(polic
     assert analysis.inspect(book[0]) == []
 
 
-def test_combined_seed_without_scoped_baseline_uses_legacy_analysis(policy_book, tmp_path, monkeypatch):
+def test_combined_seed_without_scoped_baseline_uses_legacy_analysis(policy_book, tmp_path):
     book = policy_book
     book[0].execute("INSERT INTO holding_tier_state(holding_id,updated_at) VALUES (1,'2026-11-01')")
     seed_legacy_baseline(book[0], book[1], 1)

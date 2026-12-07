@@ -5,16 +5,8 @@ import json
 import pytest
 
 from a_share_research import db, reading
-from support.continuation import BODY, load, RECORDS
+from support.continuation import BODY, RECORDS
 from support.templates import render
-
-
-@pytest.fixture
-def conn(tmp_path):
-    connection = db.migrate_database(tmp_path / 'attention.db')
-    load(connection)
-    yield connection
-    connection.close()
 
 
 def test_completed_requests_and_ordinary_risks_do_not_become_tasks(conn):

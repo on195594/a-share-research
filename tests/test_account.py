@@ -15,44 +15,45 @@ from support.accounts import batch, buy, submit
 from support.delivery import SUCCESS, saved
 
 
-@pytest.fixture
-def conn(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    yield conn
-    conn.close()
-
-
-def test_mirror_helper_reports_target_directory_and_rejects_mirror_source(conn, tmp_path):
-    assert mirror.target_directory(conn) == tmp_path
+def test_mirror_helper_reports_target_directory_and_rejects_mirror_source(scan_db, tmp_path):
+    assert mirror.target_directory(scan_db) == tmp_path
     assert "holdings" in mirror.MANIFEST
-    conn.execute("INSERT INTO account_source VALUES (1, 'mirror', ?, ?, '{}')", ("0" * 64, db.now()))
-    principal = api_keys.authenticate(conn, api_keys.create(conn, "mirror-rejected"))
+    scan_db.execute("INSERT INTO account_source VALUES (1, 'mirror', ?, ?, '{}')", ("0" * 64, db.now()))
+    principal = api_keys.authenticate(scan_db, api_keys.create(scan_db, "mirror-rejected"))
     with pytest.raises(registry.PolicyError, match="已核对") as monitor_err:
-        monitor._source(conn, tmp_path)
+        monitor._source(scan_db, tmp_path)
     assert monitor_err.value.status == 409
     with pytest.raises(registry.PolicyError, match="已核对") as view_err:
-        account_view.current(conn, principal, tmp_path / "app.db")
+        account_view.current(scan_db, principal, tmp_path / "app.db")
     assert view_err.value.status == 409
 
 
-def test_account_tables_reject_what_the_old_schema_rejected(conn):
+def test_account_tables_reject_what_the_old_schema_rejected(scan_db):
     with pytest.raises(sqlite3.IntegrityError):
-        conn.execute("INSERT INTO holding_events (holding_id, code, event_type, event_date, created_at)"
-                     " VALUES (1, '600519', 'transfer', '2026-10-08', 'now')")
-    conn.execute("INSERT INTO holding_thesis_versions (holding_id, version, l1, l2, rewrite_reason, status, created_at)"
-                 " VALUES (1, 1, 'a', 'b', 'c', 'active', 'now')")
+        scan_db.execute("INSERT INTO holding_events (holding_id, code, event_type, event_date, created_at)"
+                        " VALUES (1, '600519', 'transfer', '2026-10-08', 'now')")
+    scan_db.execute("INSERT INTO holding_thesis_versions (holding_id, version, l1, l2, rewrite_reason, status, created_at)"
+                    " VALUES (1, 1, 'a', 'b', 'c', 'active', 'now')")
     with pytest.raises(sqlite3.IntegrityError):  # one active thesis per holding
-        conn.execute("INSERT INTO holding_thesis_versions (holding_id, version, l1, l2, rewrite_reason, status,"
-                     " created_at) VALUES (1, 2, 'a', 'b', 'c', 'active', 'now')")
+        scan_db.execute("INSERT INTO holding_thesis_versions (holding_id, version, l1, l2, rewrite_reason, status,"
+                        " created_at) VALUES (1, 2, 'a', 'b', 'c', 'active', 'now')")
+    condition_id = scan_db.execute(
+        "INSERT INTO holding_l3_conditions (holding_id, condition_text, created_at, updated_at)"
+        " VALUES (1, '旧条件', 'now', 'now')"
+    ).lastrowid
+    assert scan_db.execute("SELECT evidence_cadence FROM holding_l3_conditions").fetchone()[0] == "unspecified"
+    for invalid in (None, "monthly"):
+        with pytest.raises(sqlite3.IntegrityError):
+            scan_db.execute("UPDATE holding_l3_conditions SET evidence_cadence=? WHERE id=?", (invalid, condition_id))
 
 
-def test_policy_activations_only_append(conn):
-    conn.execute("INSERT INTO policy_activations (policy, activated_at, activated_by, identity)"
-                 " VALUES ('v0', ?, 'owner', '{}')", (db.now(),))
+def test_policy_activations_only_append(scan_db):
+    scan_db.execute("INSERT INTO policy_activations (policy, activated_at, activated_by, identity)"
+                    " VALUES ('v0', ?, 'owner', '{}')", (db.now(),))
     for statement in ("UPDATE policy_activations SET policy = 'v1'", "DELETE FROM policy_activations"):
         with pytest.raises(sqlite3.IntegrityError, match="append-only"):
-            conn.execute(statement)
-    assert [row[0] for row in conn.execute("SELECT policy FROM policy_activations")] == ["v0"]
+            scan_db.execute(statement)
+    assert [row[0] for row in scan_db.execute("SELECT policy FROM policy_activations")] == ["v0"]
 
 
 def test_research_coverage_uses_only_effective_bound_trades_at_their_execution_time(book, monkeypatch):  # noqa: F811

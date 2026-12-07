@@ -16,10 +16,6 @@ OPPORTUNITY_NOTE = ("注：机会来自研究立场与按情景概率加权的�
                     "建仓前通过 a-share 读取生效政策，按风险预算核对仓位，再由所有者决定是否下单。")
 
 
-def pct(value) -> str:
-    return "—" if value is None else f"{value * 100:+.1f}%"
-
-
 def card_line(card: dict | None, *, summary: bool = True) -> str:
     if not card:
         return "暂无可用研究，不能据此判断估值"

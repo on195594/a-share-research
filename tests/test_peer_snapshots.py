@@ -301,8 +301,7 @@ def test_missing_fetch_dates_and_untrusted_long_names_render_as_text():
     assert 'href="#financial"' in panel(body) and 'href="#answer"' not in panel(body)
 
 
-def test_report_route_is_read_only_and_failed_or_nonpeer_reports_hide_panel(feedback_web):
-    web = feedback_web
+def test_report_route_is_read_only_and_failed_or_nonpeer_reports_hide_panel(web):
     request, _ = browser_request(web)
     before = web.conn.total_changes
     response = web.report_page(request, 8)

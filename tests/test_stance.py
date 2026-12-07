@@ -120,12 +120,10 @@ def test_trigger_met_against_disclosed_text_values():
     assert stance.met(up, None) is None and stance.met(up, 'n/a') is None and stance.met(up, True) is None
 
 
-def test_patch_publish_review_target_and_describe():
+def test_patch_publish_and_review_target():
     merged = drafts.merge_repair_patch(report(), {'stance': deepcopy(EVIDENCE)}, [], MATERIAL)
     assert merged['stance'] == EVIDENCE and drafts.published(merged)['stance'] == EVIDENCE
     assert reviewing.target_exists('stance', merged)
-    assert stance.describe(EVIDENCE, BODY['table']).startswith('等证据：2026-09-30 ')
-    assert '≥ 0' in stance.describe(EVIDENCE, BODY['table'])
 
 
 def test_add_checkpoint_only_belongs_to_now_and_is_optional():

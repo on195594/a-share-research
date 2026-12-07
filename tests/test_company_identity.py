@@ -3,9 +3,11 @@
 Code-form and review-status changes below are isolated test variants of those records.
 """
 
+from datetime import date
 import importlib
 import json
 from pathlib import Path
+import sqlite3
 import sys
 
 from fastapi.testclient import TestClient
@@ -13,7 +15,13 @@ import pytest
 
 import a_share_research
 from a_share_research import db, price, reading, service
+from a_share_research.companies import due_report
 from support.continuation import load
+
+COVERAGE_REPORTS = {
+    r["id"]: r
+    for r in json.loads((Path(__file__).resolve().parents[1] / "tests/data/report-coverage.json").read_text())["reports"]
+}
 
 
 @pytest.fixture
@@ -157,3 +165,29 @@ def test_failed_latest_report_leaves_home_and_links_to_last_passed_on_the_compan
     assert card["summary"] == "" and card["verdict"] is None
     assert "上次通过的判断：" in response.text
     assert 'href="/reports/37"' in response.text
+
+
+def _coverage(report: dict) -> str:
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE reports (period TEXT, body TEXT)")
+    connection.execute("INSERT INTO reports VALUES (?, ?)", (report["period"], json.dumps({"table": report["table"]})))
+    return connection.execute(f"SELECT {db.COVERAGE} FROM reports r").fetchone()[0]
+
+
+def test_early_reports_cover_their_newer_financial_table():
+    # 茅台, 五粮液 and 比亚迪 recorded the prior annual report as period while their tables held the half year.
+    for report_id in (5, 6, 7):
+        assert COVERAGE_REPORTS[report_id]["period"] == "2025-12-31"
+        assert _coverage(COVERAGE_REPORTS[report_id]) == "2026-06-30"
+    assert _coverage(COVERAGE_REPORTS[37]) == "2026-06-30"
+    assert _coverage(COVERAGE_REPORTS[35]) == "2026-09-30"
+
+
+def test_due_report_follows_statutory_deadlines():
+    assert due_report(date(2026, 10, 27)) == ("2026-06-30", "2026 年半年报")
+    assert due_report(date(2026, 10, 31)) == ("2026-06-30", "2026 年半年报")  # the deadline day itself is allowed
+    assert due_report(date(2026, 11, 1)) == ("2026-09-30", "2026 年三季报")
+    # Annual and first-quarter reports share 04-30; until then the third quarter stays the latest due.
+    assert due_report(date(2027, 4, 30)) == ("2026-09-30", "2026 年三季报")
+    assert due_report(date(2027, 5, 1)) == ("2027-03-31", "2027 年一季报")
+    assert due_report(date(2027, 9, 1)) == ("2027-06-30", "2027 年半年报")

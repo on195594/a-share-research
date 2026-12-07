@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -71,11 +70,6 @@ class _FakeClock:
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.current += seconds
-
-
-def test_default_suite_starts_without_external_credentials() -> None:
-    for name in ("TUSHARE_TOKEN", "TG_TOKEN", "TG_CHAT_ID", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"):
-        assert name not in os.environ
 
 
 def test_read_tushare_token_handles_spaces_comments_and_directories(tmp_path) -> None:

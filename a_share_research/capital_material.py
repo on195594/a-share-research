@@ -201,8 +201,7 @@ def _evaluate_ruling(snapshot: Snapshot, parameters: dict, ruling: dict, cards: 
     return (dict(kind=kind) | out) if kind is not None else out
 
 
-def compare_plan(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scenario.Leg],
-                 ruling: dict, cards: dict) -> dict:
+def compare_plan(snapshot: Snapshot, parameters: dict, ruling: dict, cards: dict) -> dict:
     executed_sells = [leg for leg in ruling['legs'] if leg['side'] == 'sell' and leg['executed_shares'] > 0]
     executed_buys = [leg for leg in ruling['legs'] if leg['side'] == 'buy' and leg['executed_shares'] > 0]
     if executed_buys and all(leg['code'] == BENCHMARK for leg in executed_sells):
@@ -250,7 +249,7 @@ def rule(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scenario.Leg
         snapshot.holdings, closes, legs, cash=snapshot.cash, total_assets=snapshot.total_assets,
         risk_policy=parameters, pool_drawdown=snapshot.pool_drawdown)
     if cards is not None and legs:
-        result['comparison'] = compare_plan(snapshot, parameters, legs, result, cards)
+        result['comparison'] = compare_plan(snapshot, parameters, result, cards)
     return result
 
 

@@ -7,7 +7,7 @@ import type { Pi } from "./runtime.ts";
 import { readProfile, RunnerError } from "./profile.ts";
 import type { Profile, Stage } from "./profile.ts";
 import { runResearch } from "./research.ts";
-import { runCapital } from "./batch.ts";
+import { runCapital } from "./capital.ts";
 
 export async function withWorker(pi: Pi, input: Readable, output: Writable, work: (client: McpClient) => Promise<void>,
                                  requestTimeoutMs: number) {

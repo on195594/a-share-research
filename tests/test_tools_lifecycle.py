@@ -138,6 +138,7 @@ def test_full_gate_admits_reads_and_discovery_but_rejects_writes_and_collectors(
         finally:
             release.set()
         assert all(not write.result()['result'].get('isError') for write in writes)
+        assert 'cards' in tool_data(client, token, collecting.name)['data']
 
 
 def test_unhandled_tool_failure_also_releases_gate(database, monkeypatch, caplog, mcp_app):

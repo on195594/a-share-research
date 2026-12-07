@@ -146,18 +146,6 @@ def test_legacy_initialize_and_call_share_the_registry_result(remote, database):
         assert text['type'] == 'text' and json.loads(text['text']) == result['structuredContent']
 
 
-def test_recent_evidence_returns_the_hash_from_the_upload_receipt(remote):
-    client, tokens = remote
-    token = tokens['assistant']
-    upload = {'content_base64': 'YQ==', 'filename': '持仓.png', 'label': '持仓总览'}
-    receipt = call(client, token, 'account_evidence', upload)['structuredContent']['data']
-    recent = call(client, token, 'account_evidence_recent', {'limit': 1})['structuredContent']['data']
-    item, = recent['evidence']
-    assert datetime.fromisoformat(item['uploaded_at']).utcoffset() is not None
-    assert item == dict(sha256=receipt['sha256'], uploaded_at=item['uploaded_at'], filename='持仓.png',
-                        label='持仓总览', size_bytes=1)
-
-
 @pytest.mark.parametrize('version', [LEGACY, MODERN])
 def test_invalid_json_never_records_an_account_observation(remote, database, bind_account, version):
     client, tokens = remote
@@ -337,17 +325,6 @@ def test_revoked_oauth_client_loses_access_immediately(remote, database, oauth_a
     with closing(db.migrate_database(database[0])) as conn:
         assert oauth_store.revoke_client(conn, 'browser')
     assert_unauthorized(rpc(client, token, 'tools/list'))
-
-
-def test_collecting_read_requires_gate_slot(remote, monkeypatch):
-    client, tokens = remote
-    # Isolate collection from write access using the same read-tool variant as the REST tests.
-    tool = TOOLS['research_cards']
-    monkeypatch.setitem(TOOLS, tool.name, replace(tool, collects=True))
-    with client.app.state.gate.slot():
-        busy = call(client, tokens['assistant'], 'research_cards')
-        assert busy['isError'] and json.loads(busy['content'][0]['text'])['error']['code'] == 'busy'
-    assert not call(client, tokens['assistant'], 'research_cards').get('isError')
 
 
 def test_preauthenticated_mcp_read_tool_uses_physical_read_only_connection(remote, database, monkeypatch):

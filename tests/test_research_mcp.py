@@ -4,7 +4,7 @@ import asyncio
 import gzip
 import hashlib
 import json
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -17,10 +17,13 @@ from a_share_research import db, research_mcp
 from a_share_research.drafts import program_valuation
 from a_share_research.evidence import EvidenceError
 from a_share_research.material import Material, replay_material
+from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import AcquisitionStop, ModelError, ResearchSession, repair_prompt
-from a_share_research.reviewing import PROTOCOL, ReviewLedger, digest
+from a_share_research.reviewing import ReviewLedger, digest
 from support.reports import report
 from support.valuation import STORED, with_probabilities
+
+PROTOCOL = render_prompt("protocol.j2")
 
 pytestmark = pytest.mark.anyio
 
@@ -38,12 +41,6 @@ CONTROL_TOOLS = {"submit_draft", "submit_patch", "review_decide", "record_call"}
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
-
-
-@pytest.fixture
-def conn(tmp_path):
-    with closing(db.migrate_database(tmp_path / "app.db")) as connection:
-        yield connection
 
 
 def bind(conn, *, replay=False):
@@ -102,8 +99,8 @@ def test_unpriced_draft_and_prior_status_patch_accept_uncited_open_items():
     })
 
 
-async def test_discovery_calculation_and_failed_cache_unlock(conn):
-    run = bind(conn)
+async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
+    run = bind(scan_db)
     args = {"label": "经营现金流差额", "operation": "difference",
             "left": {"ref": "T.op_cash", "period": "2025-12-31"},
             "right": {"ref": "T.op_cash", "period": "2024-12-31"}}
@@ -140,7 +137,7 @@ async def test_discovery_calculation_and_failed_cache_unlock(conn):
         for _ in range(2):
             await client.send_request(stop, types.EmptyResult)
 
-    saved = replay_material(conn, run.run_id)
+    saved = replay_material(scan_db, run.run_id)
     assert saved.table[-1] == ratio.structured_content["result"]
     assert [t["error"] for t in saved.extra["tools"]] == [False, True, False, False]
     assert not saved.extra["gaps"]
@@ -148,8 +145,8 @@ async def test_discovery_calculation_and_failed_cache_unlock(conn):
 
 
 @pytest.mark.parametrize("defect", ["draft_hash", "issue_location"])
-async def test_replay_repair_and_review_bound_to_frozen_material(conn, defect):
-    run = bind(conn, replay=True)
+async def test_replay_repair_and_review_bound_to_frozen_material(scan_db, defect):
+    run = bind(scan_db, replay=True)
     good = draft()
     prices = program_valuation(good, run.material)
     assert "hurdle_price" in prices
@@ -184,11 +181,11 @@ async def test_replay_repair_and_review_bound_to_frozen_material(conn, defect):
         assert not accepted.is_error and accepted.structured_content["status"] == "complete"
     assert run.result() == {"draft": good, "reviewed": True, "problems": []}
     assert run.material.snapshot()["sha256"] == FROZEN_HASH
-    assert replay_material(conn, run.run_id).snapshot()["sha256"] == FROZEN_HASH
+    assert replay_material(scan_db, run.run_id).snapshot()["sha256"] == FROZEN_HASH
 
 
-async def test_structurally_invalid_drafts_are_rejected_before_checking(conn):
-    run = bind(conn, replay=True)
+async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db):
+    run = bind(scan_db, replay=True)
     good = draft()
     business = good["business"][0]
     cite = business["cites"][0]
@@ -219,8 +216,8 @@ async def test_structurally_invalid_drafts_are_rejected_before_checking(conn):
             assert run.draft is None and run.stage == "compose"
 
 
-async def test_invalid_operations_and_wrong_section_entries_are_rejected_atomically(conn):
-    run = bind(conn, replay=True)
+async def test_invalid_operations_and_wrong_section_entries_are_rejected_atomically(scan_db):
+    run = bind(scan_db, replay=True)
     good = draft()
     original = good | {"summary": good["summary"].replace("1720.54", "9120.54")}
     async with connected(run) as client:
@@ -245,8 +242,8 @@ async def test_invalid_operations_and_wrong_section_entries_are_rejected_atomica
             assert run.draft == original and run.stage == "repair"
 
 
-async def test_null_patch_and_forged_issue_id_cannot_change_the_bound_draft(conn):
-    run = bind(conn, replay=True)
+async def test_null_patch_and_forged_issue_id_cannot_change_the_bound_draft(scan_db):
+    run = bind(scan_db, replay=True)
     good = draft()
     decision = {"version": 1, "draft_sha256": digest(good), "material_sha256": FROZEN_HASH,
                 "issues": [], "resolutions": [], "risk_resolutions": []}
@@ -290,8 +287,8 @@ async def test_null_patch_and_forged_issue_id_cannot_change_the_bound_draft(conn
         assert [p["id"] for p in run.ledger.pending()] == [issue_id]
 
 
-async def test_replay_eof_detects_changed_evidence(conn):
-    run = bind(conn, replay=True)
+async def test_replay_eof_detects_changed_evidence(scan_db):
+    run = bind(scan_db, replay=True)
     with pytest.raises(EvidenceError):
         async with connected(run) as client:
             await client.list_tools()
@@ -299,8 +296,8 @@ async def test_replay_eof_detects_changed_evidence(conn):
             del run.material.pages[9]
 
 
-async def test_source_conflict_disconnects_and_keeps_held_page(conn):
-    run = bind(conn)
+async def test_source_conflict_disconnects_and_keeps_held_page(scan_db):
+    run = bind(scan_db)
     material = run.material
     # A fetched copy now presents page 10 as page 9. The held evidence is intact.
     material.doc.pages = [material.pages.get(i, "") for i in range(1, max(material.pages) + 1)]
@@ -315,15 +312,15 @@ async def test_source_conflict_disconnects_and_keeps_held_page(conn):
             except MCPError as exc:
                 disconnect = exc.code
     assert disconnect == types.CONNECTION_CLOSED and run.failure["category"] == "source_input"
-    identity = conn.execute("SELECT identity FROM runs WHERE id=?", (run.run_id,)).fetchone()[0]
+    identity = scan_db.execute("SELECT identity FROM runs WHERE id=?", (run.run_id,)).fetchone()[0]
     assert json.loads(identity)["failure"] == run.failure
-    saved = replay_material(conn, run.run_id)
+    saved = replay_material(scan_db, run.run_id)
     assert saved.source_registry() == before
     assert len(saved.extra["tools"]) == 1 and saved.extra["tools"][0]["error"]
 
 
-async def test_mechanical_source_conflict_returns_failed_report(conn):
-    run = bind(conn)
+async def test_mechanical_source_conflict_returns_failed_report(scan_db):
+    run = bind(scan_db)
     # A misbound catalog entry is discovered by the mechanical check itself.
     run.material.extra["catalog"]["D0"]["period"] = "2024-12-31"
     async with connected(run) as client:
@@ -333,8 +330,8 @@ async def test_mechanical_source_conflict_returns_failed_report(conn):
     assert not final["reviewed"] and final["problems"][0]["type"] == "source_input"
 
 
-async def test_runner_audit_round_trip_including_failed_completion(conn):
-    run = bind(conn)
+async def test_runner_audit_round_trip_including_failed_completion(scan_db):
+    run = bind(scan_db)
     async with connected(run) as client:
         block = run.material.prompt_block()
         messages = [{"role": "user", "content": block}]
@@ -355,8 +352,8 @@ async def test_runner_audit_round_trip_including_failed_completion(conn):
 
     for call_id, sent in ((first, messages), (second, next_messages)):
         prompt = json.dumps({"messages": sent, "tools": tools}, ensure_ascii=False)
-        assert db.call_prompt(conn, call_id) == prompt
-        row = conn.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
+        assert db.call_prompt(scan_db, call_id) == prompt
+        row = scan_db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
         assert row["run_id"] == run.run_id and row["step"] == "explore" and row["seconds"] == 0.125
         assert json.loads(row["usage"]) == payload["usage"]
         audit = json.loads(row["identity"])
@@ -368,8 +365,8 @@ async def test_runner_audit_round_trip_including_failed_completion(conn):
             assert row["error"] and "private provider detail" not in row["error"]
 
 
-async def test_terminal_model_error_preserves_the_last_provider_attempt(conn):
-    run = bind(conn)
+async def test_terminal_model_error_preserves_the_last_provider_attempt(scan_db):
+    run = bind(scan_db)
     async with connected(run) as client:
         context = json.loads((await client.read_resource("research://run/context")).contents[0].text)
         call = await client.call_tool("record_call", {
@@ -378,9 +375,9 @@ async def test_terminal_model_error_preserves_the_last_provider_attempt(conn):
             "stop_reason": "error", "error_kind": "provider_error",
         })
         assert not call.is_error and run.last_error_kind == "provider_error"
-        rows = conn.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,)).fetchall()
+        rows = scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,)).fetchall()
         assert len(rows) == 1 and "provider_error" in rows[0]["error"]
         request = types.Request[ModelError, str](method="research/model_error", params=ModelError(kind="timeout"))
         await client.send_request(request, types.EmptyResult)
         assert run.last_error_kind == "timeout"
-        assert conn.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,)).fetchall() == rows
+        assert scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,)).fetchall() == rows

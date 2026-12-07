@@ -4,16 +4,8 @@ import json
 import pytest
 
 from a_share_research import db, reading, service
-from support.continuation import BODY, RECORDS, load
+from support.continuation import BODY, RECORDS
 from support.templates import ENV
-
-
-@pytest.fixture
-def conn(tmp_path):
-    connection = db.migrate_database(tmp_path / "app.db")
-    load(connection)
-    yield connection
-    connection.close()
 
 
 def text_of(report_id, section="risks", index=0):

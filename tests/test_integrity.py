@@ -4,6 +4,7 @@ Inputs are a real cninfo PDF (工业富联 2026-045 buyback announcement) and th
 贵州茅台 excerpts; corruption is injected by editing bytes or rows, never by mocking.
 """
 
+from copy import deepcopy
 import hashlib
 import json
 import sqlite3
@@ -12,13 +13,14 @@ from pathlib import Path
 import pytest
 
 from a_share_research import db, integrity, price, sources
+from a_share_research.evidence import material_hash
+from a_share_research.material import Material
 from a_share_research.model_profile import judgment_identity
 from a_share_research.research import publish
-from a_share_research.evidence import material_hash
-from support.reports import MATERIAL
-from support.continuation import RECORDS
 from support.backup import PDF, SHA, research_db
+from support.continuation import BODY, RECORDS
 from support.market_replay import PRICE_DATA as PRICES
+from support.reports import MATERIAL
 
 
 def stored(tmp_path: Path) -> Path:
@@ -479,3 +481,35 @@ def test_evidence_directory_option_and_pre_v8_pre_v25_backup(backup_source, tmp_
                       for column in ('s10', 'sq3', 'sl3', 'coverage', 'small_selection')))
     code, report = run(directory / 'account-evidence')
     assert (code, report['problems'], report['counts']['account_evidence']) == (0, [], 1)
+
+
+@pytest.mark.parametrize('change', ['page', 'raw_page', 'table_value', 'table_order',
+                                   'mapping_order', 'document', 'extra', 'remove_extra'])
+def test_snapshot_hash_tracks_nested_edits_and_order(change):
+    material = Material.from_snapshot(deepcopy(MATERIAL.snapshot()))
+    material.extra = {'prior': deepcopy(BODY[39]['prior'])}
+    before = deepcopy(material.snapshot())
+    if change == 'page':
+        material.pages[9] = material.pages[10]
+    elif change == 'raw_page':
+        material.raw_pages[9] = material.pages[9]
+    elif change == 'table_value':
+        values = material.table[0]['values']
+        values['2025-12-31'] = values['2024-12-31']
+    elif change == 'table_order':
+        material.table.reverse()
+    elif change == 'mapping_order':
+        material.pages[9] = material.pages.pop(9)
+    elif change == 'document':
+        material.doc.url = BODY[39]['document']['url']
+    elif change == 'extra':
+        material.extra['prior'].pop('question_added')
+    else:
+        material.extra.clear()
+    after = material.snapshot()
+    assert before['sha256'] == material_hash(before['data'])
+    assert after['sha256'] == material_hash(after['data']) != before['sha256']
+    assert after['version'] == (2 if material.extra else 1)
+    restored = Material.from_snapshot(json.loads(json.dumps(after)))
+    assert restored.snapshot()['sha256'] == after['sha256']
+    assert material.snapshot() == after
