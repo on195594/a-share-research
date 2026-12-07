@@ -91,8 +91,8 @@
       <li><a href="#financial">财务与走势</a></li>
       {% if comparison and comparison.old %}<li><a href="#comparison">前后对照</a></li>{% endif %}
       {% if report.passed and body.valuation %}<li><a href="#valuation">情景测算</a></li>{% endif %}
-      {% if content.checkpoints %}<li><a href="#checkpoints">下期检查点<small class="num">{{ content.checkpoints | length }}</small></a></li>{% endif %}
-      {% if content.prior_status %}<li><a href="#prior-status">旧议程状态<small class="num">{{ content.prior_status | length }}</small></a></li>{% endif %}
+      {% if content.checkpoints %}<li><a href="#checkpoints">检查点<small class="num">{{ content.checkpoints | length }}</small></a></li>{% endif %}
+      {% if content.prior_status %}<li><a href="#prior-status">旧议程<small class="num">{{ content.prior_status | length }}</small></a></li>{% endif %}
       {% if purpose != 'diagnostic' %}
       {% if report.passed %}<li><a href="#price">价格参考</a></li>{% endif %}
       <li><a href="#more">继续研究</a></li>

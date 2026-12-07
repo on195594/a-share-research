@@ -1,6 +1,7 @@
 """Display formats for owner-facing HTML."""
 import re
 from decimal import Decimal
+from markupsafe import Markup, escape
 
 from a_share_research import reading
 from a_share_research.scans import instant
@@ -293,7 +294,19 @@ def monitor_page(policy: dict) -> dict:
                         'holdings': holdings, 'prior_close': prior_close}
 
 
-FILTERS = dict(monitor_page=monitor_page, monitor_status=monitor_status, receipt_status=receipt_status,
+
+
+def highlight_terms(text: str, query: str) -> Markup:
+    """Wrap whitespace-separated query terms in <mark> tags after escaping HTML."""
+    escaped = str(escape(text or ""))
+    terms = sorted({t for t in (query or "").split() if t}, key=len, reverse=True)
+    if not terms or not escaped:
+        return Markup(escaped)
+    pattern = re.compile("|".join(re.escape(str(escape(t))) for t in terms), re.IGNORECASE)
+    return Markup(pattern.sub(lambda m: f'<mark class="hit-mark">{m.group(0)}</mark>', escaped))
+
+
+FILTERS = dict(highlight_terms=highlight_terms, monitor_page=monitor_page, monitor_status=monitor_status, receipt_status=receipt_status,
                receipt_changes=receipt_changes,
                shanghai_minute=shanghai_minute, decimal_format=decimal_format,
                monitor_lines=monitor_lines, without_verdict=reading.without_verdict)
