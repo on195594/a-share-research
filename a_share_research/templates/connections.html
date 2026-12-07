@@ -113,6 +113,14 @@
 
 <section class="device-preferences" aria-labelledby="device-heading">
   <h2 id="device-heading">此设备</h2>
+  <div id="theme-switcher" class="theme-switcher" hidden>
+    <span class="theme-label">界面外观</span>
+    <div class="filter-group" role="group" aria-label="界面外观">
+      <button type="button" data-theme-choice="auto">跟随系统</button>
+      <button type="button" data-theme-choice="light">浅色</button>
+      <button type="button" data-theme-choice="dark">夜间案头</button>
+    </div>
+  </div>
   {% if device_until %}<p>已记住此设备，至 {{ device_until }}（北京时间）；退出即取消。</p>
   {% else %}<form method="post" action="/auth/remember-device"><input type="hidden" name="return_path" value="{{ request.url.path }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link" type="submit">记住此设备 30 天</button><span>仅在自己的设备启用</span></form>{% endif %}
 </section>

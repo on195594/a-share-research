@@ -11,7 +11,7 @@
 <dl class="stat-cards">
   <div><dt>账户</dt><dd class="num">{{ head.account_return|decimal_format('+.2%') }}</dd></div>
   <div><dt>基准</dt><dd class="num">{{ head.benchmark_return|decimal_format('+.2%') }}</dd></div>
-  <div><dt>超额</dt><dd class="num">{{ head.excess_percentage_points|decimal_format('+.2f') }}</dd><dd class="small muted">个百分点</dd></div>
+  <div><dt>超额</dt><dd class="num{{ ' pos' if head.excess_percentage_points|float > 0 else (' flag' if head.excess_percentage_points|float < 0 else '') }}">{{ head.excess_percentage_points|decimal_format('+.2f') }}</dd><dd class="small muted">个百分点</dd></div>
 </dl>
 {% endif %}
 <p class="small muted">{% if head %}{{ head.label }} {{ head.start }} 至 {{ head.end }} · {% endif %}单位净值截至 {{ view.as_of }} 收盘 · 基准为 {{ view.benchmark }} 全收益{% if view.days %} · 总资产 <span class="num">{{ view.days[-1].total_assets|decimal_format(',.2f') }}</span> 元{% endif %}</p>
@@ -71,7 +71,7 @@
   {% if scores.totals %}
   <dl class="stat-cards" aria-label="建议增值合计">
   {% for origin, label in origins if origin in scores.totals %}{% set total = scores.totals[origin] %}{% set means = means_by.get(origin, {}) %}
-    <div><dt>{{ label }} · 至今</dt><dd class="num">{% if 'latest' in total %}{{ total.latest|decimal_format('+,.2f') }}{% else %}—{% endif %}</dd>
+    <div><dt>{{ label }} · 至今</dt><dd class="num{% if 'latest' in total and total.latest|float > 0 %} pos{% elif 'latest' in total and total.latest|float < 0 %} flag{% endif %}">{% if 'latest' in total %}{{ total.latest|decimal_format('+,.2f') }}{% else %}—{% endif %}</dd>
       {%- if 'latest' in means %}<dd class="small muted">单条加权均值 {{ means.latest|decimal_format('+.2f') }}%</dd>{% endif %}
       {%- for key, hlabel in horizons if key in total %}<dd class="small muted">{{ hlabel }} {{ total[key]|decimal_format('+,.2f') }}{% if key in means %}（{{ means[key]|decimal_format('+.2f') }}%）{% endif %}</dd>{% endfor %}</div>
   {% endfor %}

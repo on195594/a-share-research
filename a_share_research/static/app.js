@@ -1,6 +1,39 @@
 // Progressive enhancement only: every page works without this script.
 "use strict";
 
+// Local appearance preference (auto / light / dark); obeys CSP default-src 'self'.
+const THEME_KEY = "asr-theme";
+function applyTheme(mode) {
+  if (mode === "light" || mode === "dark") document.documentElement.dataset.theme = mode;
+  else delete document.documentElement.dataset.theme;
+}
+try {
+  applyTheme(localStorage.getItem(THEME_KEY) || "auto");
+} catch { /* storage blocked */ }
+
+const themeSwitcher = document.getElementById("theme-switcher");
+if (themeSwitcher) {
+  themeSwitcher.hidden = false;
+  const buttons = [...themeSwitcher.querySelectorAll("[data-theme-choice]")];
+  const syncTheme = (mode) => {
+    buttons.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.themeChoice === mode)));
+  };
+  let initial = "auto";
+  try { initial = localStorage.getItem(THEME_KEY) || "auto"; } catch { /* ignore */ }
+  syncTheme(initial);
+  buttons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.themeChoice;
+      applyTheme(mode);
+      syncTheme(mode);
+      try {
+        if (mode === "auto") localStorage.removeItem(THEME_KEY);
+        else localStorage.setItem(THEME_KEY, mode);
+      } catch { /* ignore */ }
+    });
+  });
+}
+
 const copyMcp = document.getElementById("copy-mcp");
 if (copyMcp && navigator.clipboard?.writeText) {
   copyMcp.hidden = false;
@@ -133,46 +166,51 @@ tocLists.forEach((toc) => {
 });
 window.addEventListener("resize", () => tocLists.forEach(markTocOverflow));
 
-// Sticky chapter index: highlight the chapter currently in view.
+// Sticky chapter index: highlight the chapter currently in view using scroll position.
 const tocLinks = [...document.querySelectorAll(".toc a[href^='#']")];
-if (tocLinks.length && "IntersectionObserver" in window) {
+if (tocLinks.length) {
   const byId = new Map(tocLinks.map((a) => [a.getAttribute("href").slice(1), a]));
   const targets = [...byId.keys()].map((id) => document.getElementById(id)).filter(Boolean);
-  const idOf = new Map(targets.map((el) => [el.closest("section") || el, el.id]));
+  const stickyNav = tocLinks[0].closest("nav");
+  let lockedUntil = 0;
+  let rafId = 0;
   const activate = (id) => {
     if (!id) return;
     tocLinks.forEach((a) => {
       const on = a.getAttribute("href") === `#${id}`;
       a.classList.toggle("active", on);
       const toc = a.closest(".toc");
-      // Keep the highlighted chapter inside a sideways-scrolling index.
       if (on && toc && toc.scrollWidth > toc.clientWidth) {
         const left = a.offsetLeft - toc.offsetLeft;
-        // The right-edge fade (32px, see .toc.more-right) hides what sits under it.
         const fade = left + a.offsetWidth < toc.scrollWidth - 2 ? 32 : 0;
         if (left < toc.scrollLeft || left + a.offsetWidth > toc.scrollLeft + toc.clientWidth - fade) toc.scrollLeft = Math.max(0, left - 20);
       }
     });
   };
-  tocLinks.forEach((a) => {
-    a.addEventListener("click", () => activate(a.getAttribute("href").slice(1)));
-  });
-  const observer = new IntersectionObserver(
-    (entries) => {
-      if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4 && targets.length) {
-        return activate(targets[targets.length - 1].id);
-      }
-      const visible = entries.filter((e) => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-      if (visible.length) activate(idOf.get(visible[0].target));
-    },
-    { rootMargin: "-60px 0px -65% 0px", threshold: 0 }
-  );
-  idOf.forEach((_, node) => observer.observe(node));
-  window.addEventListener("scroll", () => {
-    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4 && targets.length) {
-      activate(targets[targets.length - 1].id);
+  const syncActive = () => {
+    rafId = 0;
+    if (!targets.length || performance.now() < lockedUntil) return;
+    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) {
+      return activate(targets[targets.length - 1].id);
     }
+    const offset = (stickyNav?.offsetHeight || 48) + 28;
+    let current = targets[0].id;
+    for (const el of targets) {
+      if (el.getBoundingClientRect().top <= offset) current = el.id;
+      else break;
+    }
+    activate(current);
+  };
+  tocLinks.forEach((a) => {
+    a.addEventListener("click", () => {
+      lockedUntil = performance.now() + 350;
+      activate(a.getAttribute("href").slice(1));
+    });
+  });
+  window.addEventListener("scroll", () => {
+    if (!rafId) rafId = requestAnimationFrame(syncActive);
   }, { passive: true });
+  syncActive();
 }
 
 // Elapsed timers count locally between server updates.
@@ -187,10 +225,8 @@ function tick() {
 
 // Pages in progress poll themselves instead of reloading: the server-rendered <main> is swapped
 // only when its data-key changes, keeping scroll position, opened <details> and keyboard focus.
-// Polling pauses while the tab is hidden. The page also carries a plain meta refresh, so it keeps
-// updating when this script is disabled or fails to load; once the script is running it cancels
-// that refresh. Removing the <meta> does not cancel it; window.stop() does, and is only safe
-// after load, when nothing else is in flight.
+// Polling pauses while the tab is hidden. The page also carries a plain meta refresh inside
+// <noscript>, so it keeps updating when this script is disabled or fails to load.
 const main = document.querySelector("main[data-refresh]");
 if (main) {
   const every = Number(main.dataset.refresh) * 1000;
@@ -253,7 +289,6 @@ if (main) {
   }
 
   const start = () => {
-    window.stop();
     tick();
     setInterval(tick, 1000);
     document.addEventListener("visibilitychange", () => (document.hidden ? schedule() : poll()));
