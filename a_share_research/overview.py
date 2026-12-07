@@ -509,10 +509,10 @@ def receipt_detail(conn, receipt_id):
     return json.loads(row[0])
 
 
-def receipt_names(conn, receipt):
-    """Names for the codes a receipt touched: ledger records first, then saved research."""
-    codes = receipt['before']['positions'].keys() | receipt['after']['positions'].keys()
-    names = {k: v for k, v in holding_names(conn, receipt['account_id']).items() if k in codes}
+def code_names(conn, account_id, codes):
+    """Names for account codes: ledger records first, then saved research."""
+    codes = set(codes)
+    names = {k: v for k, v in holding_names(conn, account_id).items() if k in codes}
     if missing := sorted(codes - names.keys()):
         names.update(conn.execute(f"""SELECT company_key, max(name) FROM reports
             WHERE company_key IN ({','.join('?' * len(missing))}) GROUP BY company_key""", missing))

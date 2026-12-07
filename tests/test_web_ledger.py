@@ -46,7 +46,9 @@ def show(web, owner_request):
 def test_trade_prefill_and_lost_result_replay_after_ledger_version_changes(web, account, show, monkeypatch, loss):
     conn, principal, directory, sha = account
     page = show()
-    assert '成交前现金 59950' in page.text and '600519 · 100 股' in page.text
+    # Holdings carry the ledger's company name wherever the form names them.
+    assert '成交前现金 59950' in page.text and '贵州茅台 · 100 股' in page.text
+    assert '贵州茅台 600519 期末股数' in page.text and 'data-name="贵州茅台"' in page.text
     assert '成交凭证.pdf' in page.text and sha in page.text
     fields = dict(page.context['fields'])
     assert fields['expected_version'] == '1' and fields['ending.600519'] == '100'

@@ -235,12 +235,15 @@ async def ledger_page(request, session, enabled: bool, render, form=None, *, con
     recent_shas = {item['sha256'] for item in recent}
     recent.extend({'sha256': sha} for sha in selected if sha not in recent_shas)
     holdings = {key.removeprefix('opening.'): fields[key] for key in fields if key.startswith('opening.')}
+    from a_share_research import overview
+
+    names = overview.code_names(connection, fields.get('account_id', ''), holdings) if holdings else {}
     profiles = []
     if enabled and fields.get('cost_basis') == '1':
         from a_share_research.policy import presentation
 
         profiles = presentation.registered_profiles(connection)
     return render(request, 'ledger_new.html', session, profiles=profiles, enabled=enabled, configured=configured,
-                  fields=fields, holdings=holdings, selected=selected, recent=recent, errors=errors,
+                  fields=fields, holdings=holdings, names=names, selected=selected, recent=recent, errors=errors,
                   receipt=receipt, fresh_version=fresh_version, restored=restored, fresh=form is None,
                   retry_only=retry_only)

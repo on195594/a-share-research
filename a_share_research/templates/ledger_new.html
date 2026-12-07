@@ -18,7 +18,7 @@
 {% if restored %}<p class="notice" role="status">已恢复本机草稿。{% if fresh_version is not none and fields.expected_version != fresh_version %}草稿基于旧版本 {{ fields.expected_version }}，当前版本为 {{ fresh_version }}。若上次提交结果未知，请原样重试。{% endif %}</p>{% endif %}
 {% if fields.account_id %}
 <p class="muted">账户 {{ fields.account_id }} · 账本版本 {{ fields.expected_version }} · 成交前现金 {{ fields.opening_cash }} 元</p>
-{% if holdings %}<p class="small">成交前持仓　{% for code, qty in holdings.items() %}{{ code }} · {{ qty }} 股{% if not loop.last %}，{% endif %}{% endfor %}</p>{% endif %}
+{% if holdings %}<p class="small">成交前持仓　{% for code, qty in holdings.items() %}{{ names.get(code) or code }} · {{ qty }} 股{% if not loop.last %}，{% endif %}{% endfor %}</p>{% endif %}
 {% endif %}
 {% if retry_only %}
 <p class="notice">请求 {{ fields.request_id }} 尚待确认。原单已保留，可重试并查回回执。</p>
@@ -40,7 +40,8 @@
     <label for="trade-kind">买卖方向</label>
     <select id="trade-kind" name="kind"><option value="buy"{% if fields.kind == 'buy' %} selected{% endif %}>买入</option><option value="sell"{% if fields.kind == 'sell' %} selected{% endif %}>卖出</option></select>
     {{ input('code','证券代码','text','inputmode="numeric" pattern="[0-9]{6}" maxlength="6" list="held-codes" required') }}
-    <datalist id="held-codes">{% for code, qty in holdings.items() %}<option value="{{ code }}">{{ qty }} 股</option>{% endfor %}</datalist>
+    <p class="hint" id="ledger-code-name" aria-live="polite" hidden></p>
+    <datalist id="held-codes">{% for code, qty in holdings.items() %}<option value="{{ code }}">{% if names.get(code) %}{{ names[code] }} · {% endif %}{{ qty }} 股</option>{% endfor %}</datalist>
     {{ input('occurred_at','成交日期和时间（北京时间）','datetime-local','step="1" required') }}
     <div class="field-pair">
       <div>{{ input('shares','成交股数','number','min="1" step="1" inputmode="numeric" required') }}</div>
@@ -84,9 +85,9 @@
       <div>{{ input('trade_value','期末市值（元）','number','min="0" step="any" inputmode="decimal" required') }}</div>
     </div>
     {% for code, qty in holdings.items() %}
-    <div class="field-pair" data-holding="{{ code }}">
+    <div class="field-pair" data-holding="{{ code }}" data-name="{{ names.get(code, '') }}">
       <input type="hidden" name="opening.{{ code }}" value="{{ qty }}">
-      <div>{{ input('ending.' + code,code + ' 期末股数','number','min="0" step="1" inputmode="numeric"') }}</div>
+      <div>{{ input('ending.' + code,(names[code] ~ ' ' if names.get(code) else '') ~ code + ' 期末股数','number','min="0" step="1" inputmode="numeric"') }}</div>
       <div>{{ input('value.' + code,'期末市值（元）','number','min="0" step="any" inputmode="decimal"') }}</div>
     </div>
     {% endfor %}

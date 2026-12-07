@@ -121,6 +121,12 @@
     const shares = number("shares");
     const old = rows.find((row) => row.dataset.holding === code);
     for (const row of rows) row.hidden = row === old;
+    // Held codes echo the company name, so a mistyped code shows before submit.
+    const named = document.getElementById("ledger-code-name");
+    if (named) {
+      named.hidden = !old;
+      named.textContent = old ? `${old.dataset.name || code} · 成交前持仓 ${field("opening." + code).value} 股` : "";
+    }
     const context = document.getElementById("ledger-entry");
     if (context) {
       context.hidden = Boolean(old) || sign < 0;

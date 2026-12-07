@@ -747,7 +747,8 @@ def monitor_detail(request: Request, evaluation_id: int):
 def receipt_detail(request: Request, receipt_id: int):
     overview = _overview()
     return _owner_read(request, "receipt_detail.html", overview.receipt_detail, receipt_id,
-                       extra=lambda conn, view: {"names": overview.receipt_names(conn, view)})
+                       extra=lambda conn, view: {"names": overview.code_names(
+                           conn, view["account_id"], view["before"]["positions"].keys() | view["after"]["positions"].keys())})
 
 
 async def _account_form(request: Request, page):
