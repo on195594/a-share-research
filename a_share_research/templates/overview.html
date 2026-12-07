@@ -17,7 +17,7 @@
   <a class="btn secondary" href="/account/nav">账户收益</a>
   <a class="btn secondary" href="/policy">投资政策</a></nav>
 
-{# Level 2: everything that waits on the owner, account-level first, then a pointer to each holding's own items. #}
+{# Level 2: everything that waits on the owner, unposted receipts and account gaps first, then current monitor alerts. #}
 {% set receipt = account.latest_receipt if account else none %}
 {% set unposted = receipt if receipt and receipt.status != 'posted' else none %}
 {# attention is None once the ledger is newer than the evaluation; the policy link above carries that warning. #}
@@ -33,8 +33,10 @@
   {% if unposted %}<li><a href="{{ unposted.path }}">对账回执 #{{ unposted.id }}</a> <span class="nowrap">{{ unposted.status|receipt_status }}，未入账</span>
     <time class="small muted">{{ unposted.created_at|shanghai_minute }}</time></li>{% endif %}
   {% for gap in view.gaps %}<li>{{ gap }}</li>{% endfor %}
-  {% for item in alerts.urgent if alerts %}<li><strong class="flag">{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</strong></li>{% endfor %}
-  {% for item in alerts.review if alerts %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
+  {% if alerts %}
+    {% for item in alerts.urgent %}<li><strong class="flag">{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</strong></li>{% endfor %}
+    {% for item in alerts.review %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
+  {% endif %}
 </ul>
 {% elif view.holdings is not none %}<p class="muted">暂无待处理事项</p>
 {% endif %}
@@ -47,7 +49,7 @@
 <h2 id="portfolio-holdings">持仓 {{ view.holdings|length }} 家</h2>
 <ul class="holdings" id="holdings">
 {% for company in view.holdings %}
-{{ holding_row(company) }}
+{{ holding_row(company, stale=alerts is none) }}
 {% endfor %}
 </ul>
 </section>

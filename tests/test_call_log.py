@@ -78,7 +78,9 @@ def test_integrity_reports_a_broken_chain(tmp_path):
     conn.execute("DELETE FROM calls WHERE id = ?", (first,))
     conn.close()
     problems, _ = integrity.check(path, tmp_path / "pdf")
-    assert problems == [f"模型调用 {first + 1}：提示无法还原（前一轮或共享块缺失）", f"模型调用 {first + 2}：提示无法还原（前一轮或共享块缺失）"]
+    assert problems == [f"calls 第 {first + 1} 行：引用的 calls 记录不存在",
+                        f"模型调用 {first + 1}：提示无法还原（前一轮或共享块缺失）",
+                        f"模型调用 {first + 2}：提示无法还原（前一轮或共享块缺失）"]
 
 
 BLOCK = json.loads(PROMPTS[0])["messages"][0]["content"].split("\n# 起始材料\n", 1)[1].split("\n# 补证与引用", 1)[0].rstrip("\n")

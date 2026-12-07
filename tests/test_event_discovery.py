@@ -597,6 +597,11 @@ def test_forecast_deducted_yoy_reads_losses_changes_and_comparatives():
     assert deducted("扣除非经常性损益后的净利润同比下降约40%。") == pytest.approx(-0.4)
     assert deducted("报告期内，归属于上市公司股东的净利润比上年同期增长150%，"
                     "扣除非经常性损益后的净利润比上年同期下降30%。") == pytest.approx(-0.3)
+    # Short/missing profit_dedt series must fall back to last_wan rather than raising IndexError.
+    assert event_discovery.forecast_deducted_yoy(
+        {"change_reason": "非经常性损益为亏损约3,000万元。"}, "2025-12-31", 12000.0, 10000.0,
+        {"years": ["2024"], "profit_dedt": []},
+    ) == pytest.approx(0.5)
     # 688363 with its stated deducted YoY cut: only last year's deducted profit remains, which is no current figure.
     note = rows["688363.SH"]["change_reason"]
     cut = note.replace("，归属于母公司所有者的扣除非经常性损益的净利润同比增长55.68%到102.29%", "")

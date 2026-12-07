@@ -629,7 +629,7 @@ def _company(conn, code, held, position, saved, history):
     policy = _policy(saved, position) if position else None
     if position and not position['theses'] and not benchmark:
         gaps.append('本次持仓周期缺少在仓论点')
-    if held and policy is None:
+    if held and policy is None and not benchmark:
         gaps.append('本次持仓周期暂无可引用的监控评估')
     return dict(code=code, name=card['name'] if card else (position or {}).get('name'), path=path,
                 evidence_path=f'/stock/{code}/overview#evidence-{code}',

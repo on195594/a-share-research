@@ -504,6 +504,35 @@ def test_trade_receipt_shows_changes_and_retires_alerts_of_the_older_evaluation(
     assert '持仓与现金未变' in unchanged
 
 
+def test_benchmark_holding_is_exempt_from_missing_evaluation_gap_and_missing_cards(ledger_monitor):
+    from decimal import Decimal
+    from a_share_research.account import ledger as acct_ledger
+    from a_share_research.account.reconciliation import Snapshot
+
+    configured = ledger_monitor
+    (_, conn, principal, directory, sha), _, _, _ = configured
+    bought = acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
+        expected_version=0,
+        events=[event(code='515800', shares=100, price='1', broker_id='buy-515800', occurred_at='2026-11-03T10:00:00+08:00')],
+        evidence_hashes=[sha],
+        snapshot=Snapshot(
+            positions={'600001': 100, '515800': 100},
+            cash='9900',
+            market_values={'600001': Decimal('1000'), '515800': Decimal('100')},
+            total_assets=Decimal('11000'),
+        ),
+    ), directory)
+    assert bought['status'] == 'posted', bought
+    save_monitor(configured)
+
+    sleeve_company = overview.company_overview(conn, '515800')
+    assert sleeve_company['held'] is True and sleeve_company['gaps'] == []
+    portfolio = overview.portfolio_overview(conn)
+    sleeve_row = next(h for h in portfolio['holdings'] if h['code'] == '515800')
+    assert sleeve_row['gaps'] == []
+    assert service.company_cards(conn, holdings=True)['missing'] == [{'code': '600001', 'origin': 'external'}]
+
+
 def test_overview_uses_ledger_projection_while_policy_capture_verifies_evidence(ledger_monitor):
     configured = ledger_monitor
     from a_share_research.policy.registry import PolicyError
@@ -533,7 +562,7 @@ def test_overview_uses_ledger_projection_while_policy_capture_verifies_evidence(
 def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     # Shape of evaluations 1054 and 1433: a stop line hit, holding-level reviews and an L3 condition only under watch.
     # The portfolio page, the home page and MCP read one grouping, so the watch item must not count as to-do.
-    from support.templates import render as render_template
+    from support.templates import ENV as TEMPLATE_ENV, render as render_template
     from a_share_research import overview
     result = {'action_status': 'review_candidate', 'review_status': 'review_required', 'data_status': 'partial',
               'holdings': [{'code': '601899', 'name': '紫金矿业'}, {'code': '000963', 'name': '华东医药'},
@@ -561,8 +590,17 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     # A ledger newer than the evaluation: current holdings no longer match it, so its alerts are not repeated.
     ledger = {'mode': 'ledger', 'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
               'latest_receipt': None, 'last_receipt': None}
-    newer = render_template('overview.html', view=view | {'account': ledger, 'attention': None}, session=None)
-    assert '华东医药 · ' not in newer and '账本已更新到版本 6' in newer
+    stale_view = view | {
+        'account': ledger, 'attention': None,
+        'holdings': [view['holdings'][0], held | {'code': '000963', 'name': '华东医药', 'policy': policy | {'stop_risk_pct': None, 'escalations': [result['escalations'][1]]}}],
+    }
+    newer = render_template('overview.html', view=stale_view, session=None)
+    assert '华东医药 · ' not in newer and 'price at stop 1' not in newer and '账本已更新到版本 6' in newer
+    stale_link = TEMPLATE_ENV.from_string(
+        "{% from '_overview.html' import stock_overview_link %}{{ stock_overview_link(company) }}"
+    ).render(company=held | {'code': '000963', 'account': ledger,
+                             'policy': policy | {'escalations': [result['escalations'][1]]}})
+    assert '总览有待核对项' not in stale_link
     # A trade the ledger refused is the owner's to fix, so it leads the list rather than sitting in the footer.
     refused = {'id': 9, 'status': 'missing_material', 'created_at': '2026-12-03T14:27:32+08:00', 'path': '/account/receipts/9'}
     unposted = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', render_template('overview.html', session=None, view=view | {
@@ -873,3 +911,47 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
         ],
     )
     assert activity['execution_basis_gap_reason'] is None
+
+
+def test_monitor_attention_and_detail_surface_concentration_and_prior_close():
+    from support.templates import render as render_template
+    from a_share_research import overview, template_filters
+
+    conc = {'kind': 'industry', 'industry': '电气设备', 'codes': ['002050', '603606'],
+            'stock_value_pct': 46.2, 'stop_risk_pct': 9.4, 'stop_risk_limit_pct': 9.0}
+    result = {
+        'as_of': '2026-12-06T22:03:48+08:00',
+        'action_status': 'review_candidate', 'data_status': 'partial', 'review_status': 'review_required',
+        'account': {'portfolio_value': 100000.0, 'ledger_cash': 10000.0, 'total_stop_risk_pct': 12.0,
+                    'risk_policy': {'max_portfolio_risk_pct': 18}, 'portfolio_value_as_of': '2026-12-04T15:35:00+08:00',
+                    'concentration': [conc]},
+        'holdings': [
+            {'code': '002050', 'name': '三花智控', 'quote': {'price': 32.0, 'status': 'prior_close'},
+             'stop_loss_15': 28.0, 'stop_loss_20': 26.0, 'stop_risk_pct': 5.0, 'portfolio_weight_pct': 25.0},
+            {'code': '603606', 'name': '东方电缆', 'quote': {'price': 34.0, 'status': 'prior_close'},
+             'stop_loss_15': 30.0, 'stop_loss_20': 28.0, 'stop_risk_pct': 4.4, 'portfolio_weight_pct': 21.2},
+        ],
+        'data_gaps': [],
+        'escalations': [{'code': '603606', 'reason_code': 'l3_watch',
+                         'detail': 'L3 condition 35 is watch (as_of 2026-10-30, next_review 2027-04-30); no new risk'}],
+        'review_prompts': [],
+    }
+    page = template_filters.monitor_page(result)
+    assert page['prior_close'] is True
+    assert page['watch'][0] == ('三花智控、东方电缆', '行业集中 电气设备：占股票市值 46%，止损风险 9.4% / 提示线 9%')
+    assert page['watch'][1][0] == '东方电缆'
+    alerts = overview.attention({'result': result})
+    assert alerts['watch'][0] == {'who': '三花智控、东方电缆', 'text': '行业集中 电气设备：占股票市值 46%，止损风险 9.4% / 提示线 9%'}
+
+    view = {'id': 1410, 'identity': 'policy:test', 'activation_id': 51, 'request_id': 'req-1410',
+            'created_at': '2026-12-06T22:03:48+08:00', 'capture_context': {'source': {'account_version': 5}},
+            'result': result}
+    detail_html = render_template('monitor_detail.html', view=view, session=None)
+    assert '休市或开盘前按最近已完成交易日收盘价计价，须待开市取得当日行情后再复核' in detail_html
+    assert '三花智控、东方电缆 · 行业集中 电气设备' in detail_html
+
+    fresh_result = result | {'holdings': [h | {'quote': {'price': 32.0, 'status': 'fresh'}} for h in result['holdings']]}
+    assert template_filters.monitor_page(fresh_result)['prior_close'] is False
+    fresh_html = render_template('monitor_detail.html', view=view | {'result': fresh_result}, session=None)
+    assert '休市或开盘前按最近已完成交易日收盘价计价' not in fresh_html
+

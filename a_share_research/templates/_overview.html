@@ -1,8 +1,9 @@
 {% from "_card.html" import badge %}
 
 {% macro stock_overview_link(company) %}
+{% set policy_current = company.policy and not (company.account and company.account.mode == 'ledger' and company.account.version != company.policy.account_version) %}
 {% set needs_review = company.gaps or company.announcements|selectattr('unresolved')|first
-    or (company.policy and (company.policy.data_gaps or company.policy.escalations)) %}
+    or (policy_current and (company.policy.data_gaps or company.policy.escalations)) %}
 {% if company.held or needs_review %}
 <p class="notice">{% if company.held %}当前持仓{% if company.position %} · {{ company.position.shares }} 股{% endif %}。{% endif %}
   {% if needs_review %}总览有待核对项。{% endif %}
@@ -91,9 +92,9 @@
 </div>
 {% endmacro %}
 
-{% macro holding_row(company) %}
+{% macro holding_row(company, stale=false) %}
 {% set r = company.research %}
-{% set lines = company.policy | monitor_lines(company.code) if company.policy else [] %}
+{% set lines = [] if stale else (company.policy | monitor_lines(company.code) if company.policy else []) %}
 {% set pending = company.announcements | selectattr('unresolved') | list %}
 <li class="holding" id="evidence-{{ company.code }}">
   <div class="holding-head">

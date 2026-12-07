@@ -225,6 +225,20 @@ _URGENT = ('price_stop_2', 'price_stop_1', 'risk_budget_exceeded', 'daily_drop')
 _WATCH = 'l3_watch'
 
 
+def _concentration_lines(policy: dict, names: dict[str, str]) -> list[tuple[str, str]]:
+    """Render account-level concentration warnings as watch lines, matching the daily brief."""
+    out = []
+    for item in (policy.get('account') or {}).get('concentration') or []:
+        who = '、'.join(names.get(code, code) for code in item.get('codes') or [])
+        parts = ([] if item.get('stock_value_pct') is None
+                 else [f"占股票市值 {item['stock_value_pct']:.0f}%"])
+        if item.get('stop_risk_pct') is not None and item.get('stop_risk_limit_pct') is not None:
+            parts.append(f"止损风险 {item['stop_risk_pct']:.1f}% / 提示线 {item['stop_risk_limit_pct']:g}%")
+        label = f"行业集中 {item['industry']}" if item.get('industry') else item.get('kind', '集中度')
+        out.append((who, f"{label}：{'，'.join(parts)}" if parts else label))
+    return out
+
+
 def monitor_attention(policy: dict) -> dict:
     """Alerts by urgency: stop lines and risk limits first, then reviews and data gaps; watch-only items apart."""
     names = _names(policy)
@@ -238,7 +252,7 @@ def monitor_attention(policy: dict) -> dict:
                           key=lambda e: _URGENT.index(e['reason_code'])))
     review = lines([e for e in escalations if e['reason_code'] not in _URGENT and e['reason_code'] != _WATCH],
                    policy.get('data_gaps') or [])
-    watch = lines([e for e in escalations if e['reason_code'] == _WATCH])
+    watch = _concentration_lines(policy, names) + lines([e for e in escalations if e['reason_code'] == _WATCH])
     # The monitor marks a pending L3 condition as partial data without recording a gap; name it here.
     unverified = [] if policy.get('data_gaps') else list(dict.fromkeys(
         names.get(e['code'], e['code']) for e in escalations if e['reason_code'] == 'l3_candidate'))
@@ -274,11 +288,12 @@ def monitor_page(policy: dict) -> dict:
                          'stop_risk_pct': h.get('stop_risk_pct'), 'weight_pct': h.get('portfolio_weight_pct')})
     # Closest to (or furthest through) the first stop line first; unpriced rows last.
     holdings.sort(key=lambda h: (h['distance_pct'] is None, h['distance_pct'] or 0))
+    prior_close = any((h.get('quote') or {}).get('status') == 'prior_close' for h in policy.get('holdings') or [])
     return attention | {'figures': account_figures(policy['account']), 'switches': switches, 'prompts': prompts,
-                        'holdings': holdings}
+                        'holdings': holdings, 'prior_close': prior_close}
 
 
 FILTERS = dict(monitor_page=monitor_page, monitor_status=monitor_status, receipt_status=receipt_status,
                receipt_changes=receipt_changes,
-               shanghai_minute=shanghai_minute, decimal_format=decimal_format, monitor_gap=monitor_gap,
-               monitor_lines=monitor_lines, monitor_prompts=monitor_prompts, without_verdict=reading.without_verdict)
+               shanghai_minute=shanghai_minute, decimal_format=decimal_format,
+               monitor_lines=monitor_lines, without_verdict=reading.without_verdict)

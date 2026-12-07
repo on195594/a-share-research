@@ -612,6 +612,7 @@ def _company_cards(conn, holdings, *, verify_evidence: bool):
     result = {'version': VERSION}
     if holdings:
         from a_share_research.policy import account_view, registry
+        from a_share_research.policy.v0.domain import BENCHMARK
 
         try:
             holding_codes = account_view.current_holding_codes(conn, verify_evidence=verify_evidence)
@@ -621,7 +622,9 @@ def _company_cards(conn, holdings, *, verify_evidence: bool):
         else:
             result['holdings_available'] = True
             for code in holding_codes:
-                scope.setdefault(stock_codes.normalize_key(code), 'external')
+                key = stock_codes.normalize_key(code)
+                if key != BENCHMARK:
+                    scope.setdefault(key, 'external')
             for code in scans.blind_card_codes(conn):
                 scope.setdefault(code, 'card')
     cards, missing = [], []

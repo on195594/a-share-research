@@ -473,6 +473,9 @@ def test_batch_hints_link_to_methods_and_count_cyclical_seats(reading_server):
     conn.execute("UPDATE batches SET coverage='{}' WHERE id=?", (batch_id,))
     html = client.get(f'/batches/{batch_id}').text
     assert '本批冻结时未记录' in html and '尚未记录（冻结时保存）' not in html
+    conn.execute("UPDATE batches SET status='failed', error='上游超时' WHERE id=?", (batch_id,))
+    failed_html = client.get(f'/batches/{batch_id}').text
+    assert '失败：上游超时' in failed_html and '没有完成：' not in failed_html
 
 
 def test_method_page_requires_login_and_serves_reviewed_cards(reading_server, monkeypatch):

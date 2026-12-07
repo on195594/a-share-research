@@ -13,7 +13,7 @@
   <p class="meta">{% if batch.as_of %}<span class="date">基准日 {{ b.day(batch.as_of) }}</span> · {% endif %}规则 {{ batch.rule.version }}{% if batch.frozen_at %} · <span class="date">冻结于 {{ batch.frozen_at[:16].replace("T", " ") }}</span>{% endif %}</p>
 
   {% if batch.status == "failed" %}
-    <p class="notice caution" role="alert">没有完成：{{ batch.error }}</p>
+    <p class="notice caution" role="alert">{{ b.batch_status.failed }}：{{ batch.error }}</p>
     <p><a href="/batches">返回年度基线</a></p>
   {% elif batch.status in ("queued", "screening") %}
     <p class="notice" role="status">{{ b.batch_status[batch.status] }}：逐家取近 4 年财务和审计意见，约 {{ "40–60" if dual else "20–30" }} 分钟。页面每 15 秒自动刷新，可以离开。</p>

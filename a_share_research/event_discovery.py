@@ -383,7 +383,11 @@ def _prior_deducted_wan(u_row: dict, period: str) -> float | None:
     prior = str(int(period[:4]) - 1)
     if prior not in years:
         return None
-    value = _finite((u_row.get("profit_dedt") or [])[years.index(prior)])
+    idx = years.index(prior)
+    series = u_row.get("profit_dedt") or []
+    if idx >= len(series):
+        return None
+    value = _finite(series[idx])
     return None if value is None else value / 1e4
 
 

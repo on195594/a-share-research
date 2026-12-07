@@ -322,7 +322,7 @@ def test_scan_polls_one_request_and_only_inherits_acked_current_keys(context, po
     assert scan('2026-11-08', [card])['result']['opportunities'] == first['result']['opportunities']
 
 
-def test_weekly_filters_current_comparisons_separately(context, policy_setup, monkeypatch):
+def test_weekly_filters_current_comparisons_separately(context, policy_setup):
     ctx, clock = context
     payload = json.loads((CARDS / 'research-cards.json').read_text())['response']
     for item in payload['cards']:

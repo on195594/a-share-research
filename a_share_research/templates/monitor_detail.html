@@ -7,6 +7,7 @@
 {# Level 1: verdict, then the account figures this evaluation valued. #}
 <p class="small muted">评估于 {{ result.as_of|shanghai_minute }}{% if page.figures.priced_at %} · 行情截至 {{ page.figures.priced_at|shanghai_minute }}{% endif %}</p>
 <p><strong>{{ result|monitor_status }}</strong>
+  {%- if page.prior_close %}<br><span class="small muted">休市或开盘前按最近已完成交易日收盘价计价，须待开市取得当日行情后再复核</span>{% endif %}
   {%- if result.data_status == 'partial' and page.unverified %}<br><span class="small">资料不完整的原因：{{ page.unverified|join('、') }}的 L3 条件尚待核实</span>{% endif %}</p>
 {{ stat_cards(page.figures) }}
 

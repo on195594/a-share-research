@@ -85,8 +85,8 @@ def test_open_questions_publish_the_report_with_named_gaps(tmp_path, monkeypatch
     assert [q["type"] for q in body["open_questions"]] == ["question"] * len(problems)
     from a_share_research import db, service
     conn = db.migrate_database(tmp_path / "isolated.db")
-    conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}',?,?)",
-                 (db.now(), json.dumps({"codes": [body["code"]]}), db.now()))
+    conn.execute("INSERT INTO subscriptions(code, origin, added_at) VALUES (?, 'external', ?)",
+                 (body["code"], db.now()))
     conn.execute('PRAGMA query_only=ON')
     before = conn.total_changes
     card = service.company_card(conn, body["code"][:6])
