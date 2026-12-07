@@ -435,6 +435,9 @@ def test_held_company_without_research_links_to_saved_records_and_evidence(ledge
     assert latest['id'] == rejected['receipt_id'] and latest['id'] != posted['receipt_id']
     # MCP readers get the same wording the pages show, not just the raw codes.
     assert latest['status_text'] == '对账冲突' and view['attention'].keys() == {'urgent', 'review', 'watch'}
+    assert view['policy']['status_text'] == template_filters.monitor_status(evaluation['result'])
+    # The home page shows the same alerts while the evaluation matches the ledger.
+    assert overview.portfolio_alerts(conn)['path'] == evaluation_path
 
     for endpoint, path, args, data in (
         (web.portfolio_overview, portfolio_path, (), view),
@@ -474,6 +477,31 @@ def test_held_company_without_research_links_to_saved_records_and_evidence(ledge
         assert 'href="?format=json"' in page and '<pre' not in page
         response = endpoint(owner_request(path, query='format=json'), record_id)
         assert response.media_type == 'application/json' and json.loads(response.body) == original
+
+
+def test_trade_receipt_shows_changes_and_retires_alerts_of_the_older_evaluation(ledger_monitor, web, owner_request):
+    configured = ledger_monitor
+    (database, conn, principal, directory, sha), _, _, _ = configured
+    book = conn, principal, directory, sha
+    assert submit(book, batch(book, [], shares=100, cash='10000'))['status'] == 'posted'
+    save_monitor(configured)
+    ctx = Context(conn, database, principal)
+    assert overview.portfolio_alerts(conn) is not None
+    assert invoke(ctx, 'account_portfolio_overview', {})['data']['attention'] is not None
+    bought = submit(book, batch(book, [event(shares=100, price='12', broker_id='second-buy',
+                                             occurred_at='2026-11-03T10:00:00+08:00')], cash='8800'))
+    assert bought['status'] == 'posted', bought
+    # A snapshot-only receipt keeps version 0, which the evaluation priced; after the trade its alerts no longer describe the holdings, on any surface.
+    assert overview.portfolio_alerts(conn) is None
+    assert invoke(ctx, 'account_portfolio_overview', {})['data']['attention'] is None
+    page = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', html(web.receipt_detail(
+        owner_request(f"/account/receipts/{bought['receipt_id']}"), bought['receipt_id']))))
+    assert '600001 100 股 200 股 +100 股' in page and '现金（元） 10,000.00 8,800.00 -1,200.00' in page
+    # A receipt that moved neither shares nor cash says so instead of listing zero rows.
+    same = submit(book, batch(book, [], version=bought['version'], cash='8800'))
+    assert same['status'] == 'posted'
+    unchanged = html(web.receipt_detail(owner_request(f"/account/receipts/{same['receipt_id']}"), same['receipt_id']))
+    assert '持仓与现金未变' in unchanged
 
 
 def test_overview_uses_ledger_projection_while_policy_capture_verifies_evidence(ledger_monitor):
@@ -533,14 +561,14 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     # A ledger newer than the evaluation: current holdings no longer match it, so its alerts are not repeated.
     ledger = {'mode': 'ledger', 'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
               'latest_receipt': None, 'last_receipt': None}
-    newer = render_template('overview.html', view=view | {'account': ledger}, session=None)
+    newer = render_template('overview.html', view=view | {'account': ledger, 'attention': None}, session=None)
     assert '华东医药 · ' not in newer and '账本已更新到版本 6' in newer
     # A trade the ledger refused is the owner's to fix, so it leads the list rather than sitting in the footer.
     refused = {'id': 9, 'status': 'missing_material', 'created_at': '2026-12-03T14:27:32+08:00', 'path': '/account/receipts/9'}
     unposted = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', render_template('overview.html', session=None, view=view | {
         'account': ledger | {'version': 5, 'latest_receipt': refused,
                              'last_receipt': {'id': 8, 'created_at': '2026-12-01T11:48:40+08:00', 'path': '/account/receipts/8'}}})))
-    assert unposted.index('待处理') < unposted.index('对账回执 #9 缺少材料，未入账') < unposted.index('华东医药 · ')
+    assert unposted.index('待处理 3 项') < unposted.index('对账回执 #9 缺少材料，未入账') < unposted.index('华东医药 · ')
     view['policy'] = policy | {'figures': {'total_assets': 98424.53, 'cash': 12665.53, 'cash_pct': 12.868,
                                            'stop_risk_pct': 14.0898, 'stop_risk_limit_pct': 18, 'priced_at': None}}
     view['attention'] = {'urgent': [], 'review': [], 'watch': []}

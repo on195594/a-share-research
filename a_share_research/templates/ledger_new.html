@@ -85,7 +85,7 @@
       <div>{{ input('trade_value','期末市值（元）','number','min="0" step="any" inputmode="decimal" required') }}</div>
     </div>
     {% for code, qty in holdings.items() %}
-    <div class="field-pair" data-holding="{{ code }}" data-name="{{ names.get(code, '') }}">
+    <div class="field-pair" data-holding="{{ code }}" data-name="{{ names.get(code) or '' }}">
       <input type="hidden" name="opening.{{ code }}" value="{{ qty }}">
       <div>{{ input('ending.' + code,(names[code] ~ ' ' if names.get(code) else '') ~ code + ' 期末股数','number','min="0" step="1" inputmode="numeric"') }}</div>
       <div>{{ input('value.' + code,'期末市值（元）','number','min="0" step="any" inputmode="decimal"') }}</div>

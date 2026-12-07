@@ -4,7 +4,7 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.requests import Request
 
-from a_share_research import reading, template_filters
+from a_share_research import batches, reading, template_filters
 from a_share_research.evidence import report_source_view, citation_link
 
 TEMPLATES = Path(__file__).resolve().parents[2] / "a_share_research/templates"
@@ -14,7 +14,7 @@ ENV.globals["asset_version"] = "test"
 # web.py renders through TemplateResponse, which always supplies request to base.html.
 ENV.globals["request"] = Request({"type": "http", "path": "/", "query_string": b"", "headers": []})
 ENV.globals.update(report_source_view=report_source_view, citation_link=citation_link,
-                   stance_decision=reading.stance_decision)
+                   stance_decision=reading.stance_decision, batch_status_labels=batches.STATUS_LABELS)
 
 
 def render(name: str, **context) -> str:

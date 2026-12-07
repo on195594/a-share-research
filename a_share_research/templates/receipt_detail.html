@@ -28,7 +28,7 @@
       <td class="num" data-label="变动">{{ '%+d'|format(p.after - p.before) }} 股</td></tr>
   {% endfor %}
   {% if changes.cash %}
-    <tr><th>现金</th><td class="num" data-label="入账前">{{ changes.cash.before|decimal_format(',.2f') }}</td>
+    <tr><th>现金（元）</th><td class="num" data-label="入账前">{{ changes.cash.before|decimal_format(',.2f') }}</td>
       <td class="num" data-label="入账后">{{ changes.cash.after|decimal_format(',.2f') }}</td>
       <td class="num" data-label="变动">{{ (changes.cash.after - changes.cash.before)|decimal_format('+,.2f') }}</td></tr>
   {% endif %}

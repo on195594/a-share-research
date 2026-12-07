@@ -22,11 +22,11 @@ def holding_names(conn: sqlite3.Connection, account_id: str) -> dict:
     return dict(conn.execute("""
         SELECT h.value ->> '$.code', h.value ->> '$.name'
         FROM policy_v0_account_openings o, json_each(o.snapshot, '$.holdings') h
-        WHERE o.account_id=? AND h.value ->> '$.name' IS NOT NULL
+        WHERE o.account_id=? AND h.value ->> '$.name' != ''
         UNION ALL
         SELECT c.value ->> '$.code', c.value ->> '$.name'
         FROM account_position_books p, json_each(p.projection, '$.cycles') c
-        WHERE p.account_id=? AND c.value ->> '$.name' IS NOT NULL
+        WHERE p.account_id=? AND c.value ->> '$.name' != ''
     """, (account_id, account_id)))
 
 
@@ -515,7 +515,7 @@ def code_names(conn, account_id, codes):
     names = {k: v for k, v in holding_names(conn, account_id).items() if k in codes}
     if missing := sorted(codes - names.keys()):
         names.update(conn.execute(f"""SELECT company_key, max(name) FROM reports
-            WHERE company_key IN ({','.join('?' * len(missing))}) GROUP BY company_key""", missing))
+            WHERE company_key IN ({','.join('?' * len(missing))}) AND name != '' GROUP BY company_key""", missing))
     return names
 
 
@@ -683,24 +683,31 @@ def _overview(conn, code=None, *, history=None):
         if holdings:
             # Largest position first; holdings the evaluation could not weigh go last, by code.
             holdings.sort(key=lambda c: -((c['policy'] or {}).get('weight_pct') or -1))
-        return dict(account=account, policy=_policy(saved), attention=attention(saved), gaps=account_gaps,
+        return dict(account=account, policy=_policy(saved), attention=current_attention(conn, saved), gaps=account_gaps,
                     holdings=holdings)
 
 
 def portfolio_alerts(conn):
-    """The latest evaluation's alerts for the home page; None when no bound evaluation can be read."""
+    """The latest evaluation's alerts for the home page; None when none still describe the ledger."""
     try:
         saved = _saved_monitor(conn)
     except policies.PolicyError:
         return None
+    if (alerts := current_attention(conn, saved)) is None:
+        return None
+    return alerts | {'path': f"/policy/evaluations/{saved['id']}", 'as_of': saved['result']['as_of']}
+
+
+def current_attention(conn, saved):
+    """Alerts of an evaluation that still matches the ledger; an older one no longer describes current holdings."""
     if saved is None:
         return None
-    # Same rule as the portfolio page: an evaluation older than the ledger no longer describes current holdings.
     source = saved['capture_context']['source']
     book = conn.execute('SELECT version FROM account_books WHERE account_id=?',
                         (source['watermark']['account_id'],)).fetchone()
-    return attention(saved) | {'path': f"/policy/evaluations/{saved['id']}", 'as_of': saved['result']['as_of'],
-                               'stale': book is not None and book[0] != source['account_version']}
+    if book is None or book[0] != source['account_version']:
+        return None
+    return attention(saved)
 
 
 def attention(saved):

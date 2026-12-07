@@ -35,7 +35,9 @@ def receipt_changes(receipt: dict) -> dict:
                  for code in sorted(held[0].keys() | held[1].keys()) if held[0].get(code, 0) != held[1].get(code, 0)]
     cash = None
     if before.get('cash') is not None and after.get('cash') is not None:
-        cash = {'before': Decimal(before['cash']), 'after': Decimal(after['cash'])}
+        cash = {'before': Decimal(str(before['cash'])), 'after': Decimal(str(after['cash']))}
+        if cash['before'] == cash['after']:
+            cash = None
     return {'cash': cash, 'positions': positions}
 
 

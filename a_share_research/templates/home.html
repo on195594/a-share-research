@@ -143,7 +143,7 @@
 </section>
 
 {# The latest monitor evaluation's open items, in the evaluation page's urgency order; watch-only items stay there. #}
-{% if alerts and not alerts.stale and (alerts.urgent or alerts.review) %}
+{% if alerts and (alerts.urgent or alerts.review) %}
 <section class="home-alerts" aria-labelledby="alerts-title">
   <h2 id="alerts-title">组合提醒 <span class="small muted">{{ alerts.urgent|length + alerts.review|length }} 项</span></h2>
   <ul class="facts">

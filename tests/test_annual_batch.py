@@ -94,6 +94,7 @@ def test_annual_tool_replays_existing_batch_and_preserves_conflict(tmp_path, ann
         result = invoke(ctx, 'research_batch_annual_request', {'year': year})['data']
         assert not result['created'] and result['batch_id'] == original
         assert result['status'] == 'queued' and result['path'] == f'/batches/{original}'
+        assert result['status_text'] == '排队中'
         with pytest.raises(ToolError) as error:
             invoke(ctx, 'research_batch_annual_request', {'year': '2020'})
         assert (error.value.status, error.value.code) == (409, 'conflict')

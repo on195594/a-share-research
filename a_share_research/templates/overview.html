@@ -20,13 +20,13 @@
 {# Level 2: everything that waits on the owner, account-level first, then a pointer to each holding's own items. #}
 {% set receipt = account.latest_receipt if account else none %}
 {% set unposted = receipt if receipt and receipt.status != 'posted' else none %}
-{# A ledger newer than the evaluation: current holdings no longer match it, so the policy link above carries the warning instead. #}
-{% set evaluated_current = policy and not (account and account.mode == 'ledger' and account.version != policy.account_version) %}
-{% set alerts = view.attention if evaluated_current and view.attention else none %}
+{# attention is None once the ledger is newer than the evaluation; the policy link above carries that warning. #}
+{% set alerts = view.attention %}
 {% set urgent_count = alerts.urgent|length if alerts else 0 %}
 {% set review_count = alerts.review|length if alerts else 0 %}
+{% set todo_count = (1 if unposted else 0) + view.gaps|length + urgent_count + review_count %}
 <section class="portfolio-todo" aria-labelledby="portfolio-todo">
-<h2 id="portfolio-todo">待处理{% if urgent_count + review_count %} <span class="small muted">{{ urgent_count + review_count }} 项</span>{% endif %}</h2>
+<h2 id="portfolio-todo">待处理{% if todo_count %} <span class="small muted">{{ todo_count }} 项</span>{% endif %}</h2>
 {% if view.holdings is none %}<p class="flag">持仓范围尚未核实</p>{% endif %}
 {% if unposted or view.gaps or urgent_count or review_count %}
 <ul class="facts">
