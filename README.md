@@ -81,12 +81,14 @@ ashare call research_card --json '{"code":"600519"}'
 
 ### 政策登记、监控与测算
 
-Web `/policy` 支持查看生效政策并按 CAS 微调风险参数即时启用（主体 `web:owner`）；命令行登记与激活在实例主机直接运行（主体 `local:deploy`）：
+Web `/policy` 支持查看生效政策并按 CAS 微调风险参数即时启用（主体 `web:owner`）；在实例主机上将 `DATA_DIR` 指向已迁移的目标实例后，可通过 CLI 登记和激活（主体 `local:deploy`）。先核对 `current` 输出的当前身份，`--expected-id` 使用其中的 `activation.id`；仅在首次激活、`activation` 为 `null` 时使用 `0`：
 
 ```bash
+export DATA_DIR=/path/to/migrated-data   # 目标已迁移实例目录
 python -m a_share_research.policy.registry register --parameters /private/effective-parameters.json
-python -m a_share_research.policy.registry current
-python -m a_share_research.policy.registry activate policy:IDENTITY --expected-id 0 --request-id unique-id --reason '切换依据'
+python -m a_share_research.policy.registry current &&
+  read -r -p '核对后输入 activation.id（首次为 0）：' expected_id &&
+  python -m a_share_research.policy.registry activate policy:IDENTITY --expected-id "$expected_id" --request-id unique-id --reason '切换依据'
 ```
 
 MCP 侧先调 `policy_current` 取 `expected_activation_id`（指南用 `policy_guide` 读取，历史评估查 `policy_evaluation`），再以新 `request_id` 调用 `policy_monitor` 或 `policy_holdings_check` 隔离采集评估；`policy_position_size` 与 `policy_portfolio_scenario` 基于指定 `monitor_evaluation_id` 试算定仓与静态卖出情景。

@@ -27,4 +27,4 @@ description: 通过统一 A 股服务读取研究报告与论点卡、处理账�
 - **账户凭证、对账与净值**：
   - 账户工具默认作用于唯一绑定账本。先经 `account_evidence` 上传原图或交割单并由 `account_evidence_recent` 取 SHA-256：成交要素齐备时展示拟入账事件与期末快照（券商未单列佣金税费按现金差额推算填入 `fees`，股票卖出印花税按 0.5‰ 填 `tax` 并注明推算），获用户确认后调 `account_submit`；仅有资产汇总截图时核对时序后调 `account_observe`。
   - 区间单位净值与基准对比调 `account_nav`（留意 `gaps` 截至日）；持仓周期论点、L3、预警与 Tier 经 `account_cycle_analysis_current/history` 读取，确认后按预期版本与证据调 `account_cycle_analysis_initialize/update`。
-- **异常恢复**：`invalid_arguments` 按字段路径修正重提；`conflict` 核对原请求与账本状态；`busy`、`unavailable`、`auth_unavailable`、`service_failure` 稍后按原参数重试；502、超时或断连先查回执确认是否已落库，再决定原号重查或新建 `request_id`。
+- **异常恢复**：`invalid_arguments` 按字段路径修正重提；`conflict` 核对原请求与账本状态；`busy`、`unavailable`、`auth_unavailable`、`service_failure` 稍后按原凭据、参数与 `request_id` 重试；502、超时或断连结果未知，先查回执；同一逻辑请求始终沿用原凭据、参数与 `request_id` 查回或重试，只有真正新任务才新建 `request_id`。

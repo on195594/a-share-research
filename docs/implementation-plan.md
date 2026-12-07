@@ -31,7 +31,7 @@
 
 生产拓扑与固定发布命令见 [README 部署章节](../README.md#部署政策激活与回退)，生效政策通过 `ashare call policy_current` 查询，角色模型通过 `DATA_DIR/models.json` 热覆写（研究记录以 `runs.identity` 为准）。
 
-- **数据库与契约基线**：生产数据库为 **v30**（`5a7050c` 起移除退役表 `progress_calls` 与 `research_progress` 并核验全库外键；库内含 `holdings_context=1` 记录，知仓隔离门禁常驻保留）。判断契约当前为 **24**（`628a7e7`；前驱契约 23 随 `8e9f84d` 发布并通过 10/10 评估集，历次变更见 [`contract.py`](../a_share_research/contract.py)）。同属 v30 的版本回退直接通过固定发布入口重发目标提交镜像即可无损完成。
+- **数据库与契约基线**：生产数据库为 **v30**（`5a7050c` 起移除退役表 `progress_calls` 与 `research_progress` 并核验全库外键；库内含 `holdings_context=1` 记录，知仓隔离门禁常驻保留）。生产提交为 `88738a3`，运行判断契约 **23**（随 `8e9f84d` 发布，固定评估集 10/10 通过）。仓库契约 **24** 已合入，尚未部署；历次变更见 [`contract.py`](../a_share_research/contract.py)。同属 v30 的版本回退直接通过固定发布入口重发目标提交镜像即可无损完成。
 - **跨数据库版本回退（v30 → v29）**：恢复旧备份会回退备份后的新写入，须经所有者确认影响范围后依次执行：
   1. 选用升级前备份包恢复至全新私有目录：`uv run python -m a_share_research.backup restore <backup-pre-*.bundle> /absolute/private/new-recovery`。
   2. 使用保留的 v29 镜像（替换 `<v29_short>`）将恢复库从 DELETE 切回 WAL 并完成完整性巡检（避免在 v30 工作区直接运行 `migrate` 升回 v30）：
