@@ -7,7 +7,7 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 1. **同刻快照与风险分母**：收盘行情、披露与成交凭证汇入账本后，宿主按同一时点冻结持仓（按次日开盘 T+1 口径算可卖股数，停牌股可卖为 0）、账内现金、板块权限与研究证据；持仓按收盘价重估，加上账内现金与政策确认的账户外策略现金（`off_account_strategy_cash`，仅入分母）构成风险预算分母。
 2. **AI 自主判断与认知隔离**：`capital_decide` 读取脱敏账户快照，在政策与可执行边界内以提升扣费后风险调整收益为目标，统一比较“不动”“仅卖留现”“卖后再买”与现金买入方案（存量仓位或预算超限仅作参考，维持现状即为完整答案）。建议冻结后，宿主将随附的公开补证请求（至多 2 家本次持仓或候选，问题取卡片 `gaps` 或预设公开问题，见 [`capital_recommendations.py`](a_share_research/capital_recommendations.py)）排入盲深研队列，保持盲研究与账户状态严格隔离。
 3. **宿主可行性裁决与基准仓筹资**：非持仓买入腿须属于[同期盲研就绪名单](docs/judgment-validation.md#同期盲研与开仓就绪)并沿用材料 `opening` 按 TuShare 行业缓存给定的开盘框架（缺行业或未支持行业仅开放补证研究）。宿主统一校验现金、整手单位、T+1 回款（换仓先卖后买）、停牌、板块权限、交易税费（交易所 ETF 免印花税与过户费）及滑点，并对采纳方案与至多 4 个备选方案 `alternatives` 重算扣费净值对照。中证 800 ETF（`515800`）作为准现金基准仓（0 止损风险、市值入分母、与现金同按 0% 零息基准计）：现金买入不足时按最少可卖整手补足，最终提交须显式列出全部交易腿。
-4. **止损预算与回撤门禁**：宿主按分母核算参考止损线损失预算（上限见 [`risk_policy.py`](a_share_research/policy/v0/risk_policy.py) 与 [`portfolio_scenario.py`](a_share_research/policy/v0/portfolio_scenario.py)）：存量超限给出参考减仓股数；新增买入腿严格服从单股/组合止损上限与回撤停买线 `drawdown_halt`。
+4. **止损预算与回撤门禁**：宿主按分母核算参考止损线损失预算（上限见 [`risk_policy.py`](a_share_research/policy/v0/risk_policy.py) 与 [`portfolio_scenario.py`](a_share_research/policy/v0/portfolio_scenario.py)）：存量超限给出参考减仓股数；新增买入腿严格服从单股/组合止损上限与回撤停买线 `drawdown_halt_amount`。
 5. **建议账本与双路径模拟**：宿主在同一事务内保存脱敏快照、提案与裁决（按 `request_id` 幂等，同收盘日账本有新入账时支持追加重算任务，模拟与记分取同日最新建议）。模型仅使用受严格解码约束的只读试算 `evaluate_legs` 与提交 `submit_proposal`（持仓键按快照闭合，宿主兜底校验）。`worker-fast` 按交易日推进“采纳建议”与“维持原状”双路径模拟，执行相同硬风控、滑点税费与外部出入金时点，在首笔成交满 3、6（主）、12 个月首个交易日冻结差额，并对买入个股同步对比同批次等权池收益（见 [`capital_scoring.py`](a_share_research/capital_scoring.py)）。
 
 ## 能力与状态归属
@@ -16,14 +16,15 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 
 | 模块 | 职责与状态归属 |
 |---|---|
-| `core/`、`market.py`、`sources.py` | TuShare Provider、行情网关、公告与卖方预测采集、代码规范化（[`stock_codes.py`](a_share_research/stock_codes.py)）与确定性计算。 |
+| `core/`、`market.py`、`sources.py`、`conditions.py`、`companies.py`、`industry.py`、`price.py`、`consensus_backfill.py` | TuShare Provider、行情与宏观网关、公告与卖方预测采集、公司目录与行业分类、代码规范化（[`stock_codes.py`](a_share_research/stock_codes.py)）与确定性计算。 |
 | `capital_*.py` | 冻结账户与行情快照、组装候选材料、驱动 `capital_decide` 裁决、维护建议账本与双路径模拟记分。 |
-| `screening*.py`、`batches.py`、`event_discovery.py`、`ready_set.py`、`candidates.py`、`backtest.py`、`validation.py`、`hypotheses.py`、`forecasts.py`、`stance.py`、`agenda.py`、`zones.py` | 年度双组初筛、机械基线跟踪、慢槽事件驱动发现、同期双盲研就绪判定、候选库、历史回测与 V0–V5/A3 前瞻记分。 |
-| `research.py`、`research_mcp.py`、`research_tools.py`、`runner_process.py`、`prompts.py`、`drafts.py`、`checking.py`、`reviewing.py` | 冻结研究身份与材料、披露解析与计算、启动 runner、渲染 `prompts/` 模板、原子合并补丁、机械核验引文算式与跨轮复核决议。 |
+| `screening*.py`、`batches.py`、`event_discovery.py`、`ready_set.py`、`candidates.py`、`backtest.py`、`validation.py`、`judgment_scoring.py`、`hypotheses.py`、`forecasts.py`、`stance.py`、`agenda.py`、`zones.py` | 年度双组初筛、机械基线跟踪、慢槽事件驱动发现、同期双盲研就绪判定、候选库、历史回测与 V0–V5/A3 前瞻记分。 |
+| `research.py`、`research_mcp.py`、`research_tools.py`、`runner_process.py`、`material.py`、`evidence.py`、`report.py`、`valuation.py`、`scans.py`、`disclosure_checks.py`、`prompts.py`、`drafts.py`、`checking.py`、`reviewing.py`、`contract.py`、`model_profile.py`、`eval_report.py` | 冻结研究身份、契约与模型配置、采集研究材料与证据、披露扫描与核对、启动 runner、渲染 `prompts/` 模板、原子合并补丁、机械核验引文算式与跨轮复核决议。 |
 | `agent-runner/` | Node 24 TypeScript 子进程，加载宿主 pi `ModelRuntime` 按角色阶段调度模型、工具与调用上限，仅在子进程内存维护对话。 |
 | `account/`、`overview.py`、`reading.py` | 凭证存储、账本事件、资产观察、对账回执、即时修正 Dietz 净值（`core/account_nav.py`）、周期分析（论点/L3/预警/Tier）及公司/组合/报告检索视图。 |
 | `policy/`、`gate.py` | 政策版本、激活记录与评估回执；`policy/v0/` 维护规则索引与监控指南，政策身份（schema 3）仅绑定 `RULES.md`、`guide/` 与参数；`gate.py` 提供严格规范 JSON 编码与哈希。 |
-| `tools/`、`skill/a-share/`、`ops/` | 统一工具注册表、权限控制与 `scheduled_runs` 定时服务；分发外部 Skill、客户端配置包与 Hermes 调度脚本。 |
+| `web.py`、`web_account.py`、`oauth.py`、`oauth_store.py`、`api_keys.py`、`login_token.py`、`charts.py`、`template_filters.py`、`worker.py`、`service.py`、`db.py`、`deploy.py`、`backup.py`、`integrity.py` | Web HTML/OAuth/PAT 鉴权与页面渲染、快慢双槽 worker 调度、共享 `service` 受理、SQLite 迁移、备份/完整性巡检与发布脚本。 |
+| `tools/`、`skill/a-share/`、`skill_bundle.py`、`ops/` | 统一工具注册表、权限控制与 `scheduled_runs` 定时服务；构建分发外部 Skill、客户端配置包与 Hermes 调度脚本。 |
 
 ## 进程、双入口与调度边界
 

@@ -61,7 +61,7 @@ ashare call research_card --json '{"code":"600519"}'
 
 | 退出码 | 含义与恢复方式 | Hermes 定时脚本动作 |
 |---|---|---|
-| `0` | 成功返回 `result.data` 至 stdout | 处理状态、输出非空正文并调 `schedule_ack` |
+| `0` | 成功返回 JSON 封套 `{"ok": true, "result": {"data": ...}}`（`ashare tools` 返回 `{"tools": [...]}`）至 stdout | 处理状态、输出非空正文并调 `schedule_ack` |
 | `21` | 限流、满槽（`busy`）或暂未受理 | 预算内按原时段或 `run_id` 重试 |
 | `22` | 502、超时或断连，结果待确认 | 按原身份与 `request_id`/时段查回回执 |
 | `20` | 生效政策已切换且原请求未落库 | 交互调用重读 `policy_current`；定时按失败结束 |
