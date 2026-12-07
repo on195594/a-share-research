@@ -258,3 +258,22 @@ def test_agenda_cli_reads_real_history_without_market_data(tmp_path):
     result = validation.score_agenda(loaded)  # no recorded status yet, so no provider is touched
     assert result["rows"] == [] and result["unrecorded"] == len(loaded)
     assert "入样 0 份" in validation.agenda_lines(result)[0]
+
+
+def test_agenda_lines_formats_pooled_returns_without_profile_sha256():
+    result = {
+        "rows": [{"id": 1, "code": "600519", "source": "active", "contract": 24,
+                  "profile_sha256": "abc", "input_mode": "blind"}],
+        "unrecorded": 0, "reruns": 0,
+        "tally": {"counts": {"risks": {"已缓解": 1}, "checkpoints": {"未触发": 1}},
+                  "occurred": 0.0, "triggered": 0.0,
+                  "per_report": [{"id": 1, "code": "600519", "items": 2, "unknown": 0.0}]},
+        "profile_groups": [{"contract": 24, "profile_sha256": "abc", "input_mode": "blind",
+                            "tally": {"occurred": 0.0, "triggered": 0.0}}],
+        "groups": {"全部判定且无此类事项": {"reports": 1, "scored": 1, "pending_entry": 0, "no_market_data": 0}},
+        "returns": validation.summarize(
+            [{"source": "active", "group": "全部判定且无此类事项", "input_mode": "blind",
+              "returns": {"20d": {"excess": 0.025}}}], "group"),
+    }
+    lines = validation.agenda_lines(result)
+    assert any("active·全部判定且无此类事项 20d：n=1" in line for line in lines)

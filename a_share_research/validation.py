@@ -570,7 +570,7 @@ def agenda_lines(result: dict) -> list[str]:
         lines.append(f"{name}：{group['reports']} 份，可记分 {group['scored']}，待入场 {group['pending_entry']}，"
                      f"缺行情 {group['no_market_data']}")
     for s in result["returns"]:
-        lines.append(f"配置档 {s['profile_sha256']} {s['source']}·{s['group']} {s['horizon']}：n={s['n']} 平均超额 {_pct(s['mean'])} "
+        lines.append(f"{s['source']}{_mode_suffix(s)}·{s['group']} {s['horizon']}：n={s['n']} 平均超额 {_pct(s['mean'])} "
                      f"中位 {_pct(s['median'])} 跑赢 {s['beat']:.0%} 左尾 {s['left_tail']:.0%}")
     return lines
 
