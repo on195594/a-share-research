@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_overview.html" import company_body, holding_row, monitor_status, policy_link, receipt_status, stat_cards %}
+{% from "_overview.html" import company_body, holding_row, policy_link, stat_cards %}
 {% set portfolio = view.holdings is defined %}
 {% block title %}{{ '我的组合' if portfolio else (view.name or view.code) ~ ' · 公司总览' }}{% endblock %}
 {% block main %}
@@ -12,32 +12,33 @@
 {% set figures = policy.figures if policy and policy.figures is defined else none %}
 {{ stat_cards(figures) }}
 {% if policy %}<div class="small muted">{{ policy_link(policy, account) }}</div>{% endif %}
-<div class="actions portfolio-actions"><a class="link" href="/account/ledger/new">记一笔成交</a>
-  <a class="link" href="/account/evidence">上传凭证</a>
-  <a class="link" href="/account/nav">账户收益</a>
-  <a class="link" href="/policy">投资政策</a></div>
+<nav class="actions portfolio-actions" aria-label="账户操作"><a class="btn secondary" href="/account/ledger/new">记一笔成交</a>
+  <a class="btn secondary" href="/account/evidence">上传凭证</a>
+  <a class="btn secondary" href="/account/nav">账户收益</a>
+  <a class="btn secondary" href="/policy">投资政策</a></nav>
 
 {# Level 2: everything that waits on the owner, account-level first, then a pointer to each holding's own items. #}
 {% set receipt = account.latest_receipt if account else none %}
 {% set unposted = receipt if receipt and receipt.status != 'posted' else none %}
 {# A ledger newer than the evaluation: current holdings no longer match it, so the policy link above carries the warning instead. #}
 {% set evaluated_current = policy and not (account and account.mode == 'ledger' and account.version != policy.account_version) %}
-{% set ns = namespace(flagged=[]) %}
-{% if evaluated_current %}{% for company in view.holdings or [] %}{% set n = company.policy | monitor_lines(company.code) | length if company.policy else 0 %}{% if n %}{% set ns.flagged = ns.flagged + [(company, n)] %}{% endif %}{% endfor %}{% endif %}
-{% set account_lines = policy | monitor_lines if policy and (policy.escalations or policy.data_gaps) else [] %}
+{% set alerts = view.attention if evaluated_current and view.attention else none %}
+{% set urgent_count = alerts.urgent|length if alerts else 0 %}
+{% set review_count = alerts.review|length if alerts else 0 %}
 <section class="portfolio-todo" aria-labelledby="portfolio-todo">
-<h2 id="portfolio-todo">待处理{% if policy %} <span class="small muted">{{ monitor_status(policy) }}</span>{% endif %}</h2>
+<h2 id="portfolio-todo">待处理{% if urgent_count + review_count %} <span class="small muted">{{ urgent_count + review_count }} 项</span>{% endif %}</h2>
 {% if view.holdings is none %}<p class="flag">持仓范围尚未核实</p>{% endif %}
-{% if unposted or view.gaps or account_lines or ns.flagged %}
+{% if unposted or view.gaps or urgent_count or review_count %}
 <ul class="facts">
-  {% if unposted %}<li><a href="{{ unposted.path }}">对账回执 #{{ unposted.id }}</a> <span class="nowrap">{{ receipt_status(unposted.status) }}，未入账</span>
+  {% if unposted %}<li><a href="{{ unposted.path }}">对账回执 #{{ unposted.id }}</a> <span class="nowrap">{{ unposted.status|receipt_status }}，未入账</span>
     <time class="small muted">{{ unposted.created_at|shanghai_minute }}</time></li>{% endif %}
   {% for gap in view.gaps %}<li>{{ gap }}</li>{% endfor %}
-  {% for who, text in account_lines %}<li>{% if who %}{{ who }} · {% endif %}{{ text }}</li>{% endfor %}
-  {% if ns.flagged %}<li>持仓待复核：{% for company, n in ns.flagged %}<a href="#evidence-{{ company.code }}">{{ company.name or company.code }} {{ n }} 项</a>{{ '、' if not loop.last }}{% endfor %}</li>{% endif %}
+  {% for item in alerts.urgent if alerts %}<li><strong class="flag">{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</strong></li>{% endfor %}
+  {% for item in alerts.review if alerts %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
 </ul>
 {% elif view.holdings is not none %}<p class="muted">暂无待处理事项</p>
 {% endif %}
+{% if alerts and alerts.watch %}<p class="small muted">观察中：{% for item in alerts.watch %}{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}{{ '；' if not loop.last }}{% endfor %}</p>{% endif %}
 </section>
 
 {# Level 3: one row per holding, largest first; thesis and settled announcements live on the company overview. #}

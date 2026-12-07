@@ -1,5 +1,4 @@
 {% extends "base.html" %}
-{% from "_overview.html" import receipt_status %}
 {% macro input(name, label, type='text', attrs='') %}
 <label for="ledger-{{ name }}">{{ label }}</label>
 <div class="row"><input id="ledger-{{ name }}" name="{{ name }}" type="{{ type }}" value="{{ fields.get(name, '') }}" {{ attrs|safe }}></div>
@@ -11,7 +10,7 @@
 {% if not configured %}<p class="notice caution">Web 账户写入未启用</p>{% endif %}
 {% for error in errors %}<p class="notice caution" role="alert">{{ error }}</p>{% endfor %}
 {% if receipt %}
-<div class="notice caution" role="alert"><strong>{{ receipt_status(receipt.status) }}</strong>
+<div class="notice caution" role="alert"><strong>{{ receipt.status|receipt_status }}</strong>
   <ul>{% for problem in receipt.problems %}<li>{{ problem.field }} · 应为 {{ problem.expected }}{% if 'actual' in problem %}，实际为 {{ problem.actual }}{% endif %}</li>{% endfor %}</ul>
   <a href="/account/receipts/{{ receipt.receipt_id }}">查看回执 #{{ receipt.receipt_id }}</a>
 </div>

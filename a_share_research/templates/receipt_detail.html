@@ -1,12 +1,11 @@
 {% extends "_record.html" %}
-{% from "_overview.html" import receipt_status %}
 {% block heading %}对账回执 #{{ view.receipt_id }}{% endblock %}
 {% block record %}
 {% if view.status == 'posted' and request is defined and request.query_params.get('request') %}
 <span hidden id="ledger-posted" data-account="{{ view.account_id }}" data-version="{{ view.version }}" data-request="{{ request.query_params.get('request') }}"></span>
 <script src="/static/ledger.js?v={{ asset_version }}" defer></script>
 {% endif %}
-<p><strong>{{ receipt_status(view.status) }}</strong> · 账户 {{ view.account_id }} · 版本 {{ view.version }}{% if view.key_id is defined %} · 写入授权 #{{ view.key_id }}{% endif %}</p>
+<p><strong{% if view.status != 'posted' %} class="flag"{% endif %}>{{ view.status|receipt_status }}</strong> · 账本版本 {{ view.version }}</p>
 {% if view.problems %}
 <h2>对账待核项</h2>
 <ul class="facts">{% for item in view.problems %}
@@ -14,10 +13,29 @@
     {{ item.actual|shanghai_minute if item.field in ('occurred_at', 'snapshot.portfolio_value_as_of') else item.actual }}{% endif %}</li>
 {% endfor %}</ul>
 {% endif %}
-<dl class="snapshot">
-  <div><dt>新增事件</dt><dd>{{ view.added }}</dd></div>
-  <div><dt>重复事件</dt><dd>{{ view.duplicates }}</dd></div>
-  <div><dt>作废事件</dt><dd>{{ view.voided }}</dd></div>
-</dl>
+
+{# What this receipt changed in the ledger; a receipt that was not posted left the ledger as it was. #}
+{% if view.status == 'posted' %}
+{% set changes = view|receipt_changes %}
+<h2>本次变动</h2>
+{% if changes.cash or changes.positions %}
+<table class="stack-table">
+  <thead><tr><th>项目</th><th class="num">入账前</th><th class="num">入账后</th><th class="num">变动</th></tr></thead>
+  <tbody>
+  {% for p in changes.positions %}
+    <tr><th><a href="/stock/{{ p.code }}/overview">{{ names.get(p.code) or p.code }}</a>{% if names.get(p.code) %} <span class="code">{{ p.code }}</span>{% endif %}</th>
+      <td class="num" data-label="入账前">{{ p.before }} 股</td><td class="num" data-label="入账后">{{ p.after }} 股</td>
+      <td class="num" data-label="变动">{{ '%+d'|format(p.after - p.before) }} 股</td></tr>
+  {% endfor %}
+  {% if changes.cash %}
+    <tr><th>现金</th><td class="num" data-label="入账前">{{ changes.cash.before|decimal_format(',.2f') }}</td>
+      <td class="num" data-label="入账后">{{ changes.cash.after|decimal_format(',.2f') }}</td>
+      <td class="num" data-label="变动">{{ (changes.cash.after - changes.cash.before)|decimal_format('+,.2f') }}</td></tr>
+  {% endif %}
+  </tbody>
+</table>
+{% else %}<p class="muted">持仓与现金未变</p>{% endif %}
+{% endif %}
+<p class="small muted">新增事件 {{ view.added }} · 重复 {{ view.duplicates }} · 作废 {{ view.voided }}{% if view.evidence_hashes %} · 凭证 {{ view.evidence_hashes|length }} 份{% endif %}</p>
 <div class="actions"><a class="link" href="/account/nav">查看账户收益</a></div>
 {% endblock %}

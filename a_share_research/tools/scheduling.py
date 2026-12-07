@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from requests import RequestException
 
-from a_share_research import db, gate, judgment_scoring, scans, service
+from a_share_research import batches, db, gate, judgment_scoring, scans, service
 from a_share_research.account.ledger import LedgerError
 from a_share_research.market import redact_error
 from a_share_research.policy import account_view, benchmark, monitor, registry, stop_alert
@@ -18,13 +18,11 @@ from a_share_research.tools import advisor_text
 from a_share_research.tools.registry import Context, ToolError, domain_error
 
 log = logging.getLogger(__name__)
-_BATCH_LABELS = {'queued': '排队中', 'screening': '初筛中',
-                 'frozen': '已冻结', 'tracking': '跟踪中', 'closed': '已结束', 'failed': '失败'}
 
 
 def _describe_batch(batch):
     status = batch['status']
-    return f"批次 #{batch['id']}（{_BATCH_LABELS.get(status, status)}）"
+    return f"批次 #{batch['id']}（{batches.STATUS_LABELS.get(status, status)}）"
 
 
 def _batch_event(batch, now):

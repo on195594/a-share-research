@@ -142,6 +142,18 @@
   {% endif %}
 </section>
 
+{# The latest monitor evaluation's open items, in the evaluation page's urgency order; watch-only items stay there. #}
+{% if alerts and not alerts.stale and (alerts.urgent or alerts.review) %}
+<section class="home-alerts" aria-labelledby="alerts-title">
+  <h2 id="alerts-title">组合提醒 <span class="small muted">{{ alerts.urgent|length + alerts.review|length }} 项</span></h2>
+  <ul class="facts">
+    {% for item in alerts.urgent %}<li><strong class="flag">{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</strong></li>{% endfor %}
+    {% for item in alerts.review %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
+  </ul>
+  <p class="small muted"><a href="{{ alerts.path }}">监控评估</a> · 评估于 {{ alerts.as_of|shanghai_minute }} · <a href="/portfolio/overview">我的组合</a></p>
+</section>
+{% endif %}
+
 {% if active or pending or stale %}
 <section aria-labelledby="attention">
   <h2 id="attention" tabindex="-1">待处理事项</h2>

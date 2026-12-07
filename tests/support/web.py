@@ -15,10 +15,10 @@ def legacy_web_proxy(conn, token):
     return api_keys.Principal(key_id, 'assistant')
 
 
-def page_request(path, *, cookie="", accept="text/html"):
+def page_request(path, *, cookie="", accept="text/html", query=""):
     headers = [(b"cookie", cookie.encode()), (b"accept", accept.encode())]
     return Request({"type": "http", "method": "GET", "path": path, "headers": headers,
-                    "query_string": b"", "scheme": "http", "server": ("localhost", 80)})
+                    "query_string": query.encode(), "scheme": "http", "server": ("localhost", 80)})
 
 
 def browser_request(web):

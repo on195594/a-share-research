@@ -127,7 +127,6 @@ class ThreadLocalConnectionProxy:
 settings = Settings.from_env()
 pages = APIRouter()
 templates = Jinja2Templates(directory=HERE / "templates")
-templates.env.filters["record_json"] = lambda value: json.dumps(value, ensure_ascii=False, indent=2)
 templates.env.filters.update(template_filters.FILTERS)
 # Busts browser caches of the stylesheet and script on each deploy that changes them.
 ASSET_VERSION = hashlib.sha256(b"".join(path.read_bytes() for path in sorted((HERE / "static").iterdir())
@@ -137,6 +136,7 @@ templates.env.globals["funnel_chart"] = charts.funnel
 templates.env.globals["citation_link"] = citation_link
 templates.env.globals["report_source_view"] = report_source_view
 templates.env.globals["stance_decision"] = reading.stance_decision
+templates.env.globals["batch_status_labels"] = batches.STATUS_LABELS
 conn = ThreadLocalConnectionProxy()
 
 
@@ -689,7 +689,10 @@ def disconnect_grant(request: Request, grant_id: int, csrf: str = Form("")):
 # ---------- pages ----------
 
 def _prefers_json(request: Request) -> bool:
-    # These owner pages default to HTML. Clients may explicitly prefer the original JSON view.
+    # These owner pages default to HTML. Clients may explicitly prefer the original JSON view;
+    # ?format=json lets a plain link open it without inlining a large record into the page.
+    if request.query_params.get("format") == "json":
+        return True
     weights = {}
     for item in request.headers.get("accept", "").lower().split(","):
         media_type, *params = (part.strip() for part in item.split(";"))
@@ -701,7 +704,7 @@ def _prefers_json(request: Request) -> bool:
     return weights.get("application/json", 0) > weights.get("text/html", 0)
 
 
-def _owner_read(request, template, read, *args):
+def _owner_read(request, template, read, *args, extra=None):
     conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
@@ -712,7 +715,8 @@ def _owner_read(request, template, read, *args):
         response = (JSONResponse({"detail": str(exc)}, status_code=exc.status) if as_json else
                     message(request, session, "无法读取记录", str(exc), exc.status))
     else:
-        response = JSONResponse(view) if as_json else render(request, template, session, view=view)
+        response = JSONResponse(view) if as_json else render(request, template, session, view=view,
+                                                              **(extra(conn, view) if extra else {}))
     if template is not None:
         response.headers["Vary"] = "Accept"
     return response
@@ -741,7 +745,9 @@ def monitor_detail(request: Request, evaluation_id: int):
 
 @pages.get("/account/receipts/{receipt_id}")
 def receipt_detail(request: Request, receipt_id: int):
-    return _owner_read(request, "receipt_detail.html", _overview().receipt_detail, receipt_id)
+    overview = _overview()
+    return _owner_read(request, "receipt_detail.html", overview.receipt_detail, receipt_id,
+                       extra=lambda conn, view: {"names": overview.receipt_names(conn, view)})
 
 
 async def _account_form(request: Request, page):
@@ -877,6 +883,7 @@ def home_page(request: Request, session: str, status: int = 200, **context) -> H
     overview = _overview()
     with db.transaction(conn, immediate=False):
         capital = overview.capital_recommendation(conn, overview.bound_scope(conn))
+        alerts = overview.portfolio_alerts(conn)
     latest = reading.latest_reports(conn, include_checkpoint=False)
     companies = [r for r in latest if r["own"]]
     pending, pending_more = reading.pending_reviews(conn)
@@ -884,7 +891,7 @@ def home_page(request: Request, session: str, status: int = 200, **context) -> H
     cards = reading.report_cards(conn, companies, {})
     listed = {r['id'] for r in pending}
     due = company_data.due_report(datetime.now(db.SHANGHAI).date())
-    return render(request, "home.html", session, status, companies=cards, **capital,
+    return render(request, "home.html", session, status, companies=cards, **capital, alerts=alerts,
                   capital_actions=_holdings_actions(request),
                   stale=[c for c in cards if c["coverage"] and c["coverage"] < due[0]], due=due,
                   pending=pending, pending_more=pending_more,

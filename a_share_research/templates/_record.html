@@ -4,10 +4,7 @@
 <div class="record-detail">
 <h1>{% block heading %}{% endblock %}</h1>
 {% block record %}{% endblock %}
-<details class="block policy-details">
-  <summary>查看完整记录与原始字段</summary>
-  <pre class="policy-json">{{ view|record_json }}</pre>
-</details>
-<p class="actions"><a class="link" href="/portfolio/overview">返回组合总览</a></p>
+<p class="actions"><a class="link" href="/portfolio/overview">返回组合总览</a>
+  <a class="link muted" href="?format=json" rel="nofollow">完整记录（JSON）</a></p>
 </div>
 {% endblock %}

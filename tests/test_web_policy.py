@@ -100,7 +100,7 @@ def test_owner_adjusts_parameters_on_web_with_compare_and_swap(server):
                             'drawdown_halt_amount':'policy_file','slippage_bps':'policy_file','untradable_boards':'policy_file'})
     client.post(url+'/auth/dev',headers={'Origin':url})
     page=client.get(url+'/policy')
-    assert '高点回落停止新增风险' in page.text and '15000 元' in page.text and '每边 10 bp' in page.text
+    assert '高点回落停止新增风险' in page.text and '15,000 元' in page.text and '每边 10 bp' in page.text
     assert '回撤观察目标' not in page.text
     form=_adjust_form(page)|dict(max_position_risk_pct='3',max_portfolio_risk_pct='8',drawdown_halt_amount='20000',
                                    slippage_bps='10',off_account_strategy_cash='',untradable_boards=['STAR','BSE'])

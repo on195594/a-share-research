@@ -336,7 +336,8 @@ def _batch_list(ctx: Context, args: Arguments) -> Payload:
 def _batch_summary(batch: dict) -> dict:
     from a_share_research import batches
     created = datetime.fromisoformat(batch['created_at']).astimezone(db.SHANGHAI)
-    summary = dict(batch_id=batch['id'], status=batch['status'], error=(batch['error'] or '')[:240] or None,
+    summary = dict(batch_id=batch['id'], status=batch['status'], status_text=batches.STATUS_LABELS.get(batch['status']),
+                   error=(batch['error'] or '')[:240] or None,
                    created_at=batch['created_at'], as_of=batch['as_of'], frozen_at=batch['frozen_at'],
                    path=f"/batches/{batch['id']}")
     if batch['rule'].get('version') == batches.ANNUAL_VERSION:
@@ -393,8 +394,10 @@ def _annual_batch(ctx: Context, year: str, *, submit: bool = False, compact: boo
                                     'gaps': ['该年度尚无批次']})
     gaps = [batch['error'][:240]] if batch['error'] else []
     gaps.extend(batch['research_gaps'])
-    data.update(batch_id=batch['id'], status=batch['status'], path=f"/batches/{batch['id']}", gaps=gaps,
-                created_at=batch['created_at'], frozen_at=batch['frozen_at'], as_of=batch['as_of'])
+    from a_share_research import batches
+    data.update(batch_id=batch['id'], status=batch['status'], status_text=batches.STATUS_LABELS.get(batch['status']),
+                path=f"/batches/{batch['id']}", gaps=gaps, created_at=batch['created_at'],
+                frozen_at=batch['frozen_at'], as_of=batch['as_of'])
     return Payload(data=data)
 
 

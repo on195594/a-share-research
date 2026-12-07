@@ -433,6 +433,8 @@ def test_held_company_without_research_links_to_saved_records_and_evidence(ledge
     receipt_path = view['account']['last_receipt']['path']
     latest = view['account']['latest_receipt']
     assert latest['id'] == rejected['receipt_id'] and latest['id'] != posted['receipt_id']
+    # MCP readers get the same wording the pages show, not just the raw codes.
+    assert latest['status_text'] == '对账冲突' and view['attention'].keys() == {'urgent', 'review', 'watch'}
 
     for endpoint, path, args, data in (
         (web.portfolio_overview, portfolio_path, (), view),
@@ -461,9 +463,17 @@ def test_held_company_without_research_links_to_saved_records_and_evidence(ledge
     monitor = html(web.monitor_detail(owner_request(evaluation_path), evaluation['id']))
     assert evaluation['request_id'] in monitor and evaluation['identity'] in monitor
     receipt = html(web.receipt_detail(owner_request(latest['path']), latest['id']))
-    assert rejected['request_hash'] in receipt and sha in receipt
-    for page, original in ((monitor, evaluation), (receipt, rejected)):
-        assert json.loads(re.search(r'<pre[^>]*>(.*?)</pre>', page, re.S)[1]) == original
+    assert '本次变动' not in receipt  # a refused receipt changed nothing
+    changed = html(web.receipt_detail(owner_request(receipt_path), posted['receipt_id']))
+    assert '本次变动' in changed and '现金' in changed
+    # The full stored record is one link away, not inlined into the page.
+    for endpoint, path, record_id, page, original in (
+        (web.monitor_detail, evaluation_path, evaluation['id'], monitor, evaluation),
+        (web.receipt_detail, latest['path'], latest['id'], receipt, rejected),
+    ):
+        assert 'href="?format=json"' in page and '<pre' not in page
+        response = endpoint(owner_request(path, query='format=json'), record_id)
+        assert response.media_type == 'application/json' and json.loads(response.body) == original
 
 
 def test_overview_uses_ledger_projection_while_policy_capture_verifies_evidence(ledger_monitor):
@@ -492,48 +502,51 @@ def test_overview_uses_ledger_projection_while_policy_capture_verifies_evidence(
     assert stale['held'] is None and stale['account_gaps']
 
 
-def test_portfolio_status_names_the_holdings_behind_it():
-    # Shape of evaluation 1054: the account is partial only through a holding-level L3 item, and
-    # holding-level items are listed under each holding, so the status line must point to them.
+def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
+    # Shape of evaluations 1054 and 1433: a stop line hit, holding-level reviews and an L3 condition only under watch.
+    # The portfolio page, the home page and MCP read one grouping, so the watch item must not count as to-do.
     from support.templates import render as render_template
-    policy = {'path': '/policy/evaluations/1054', 'as_of': '2026-11-30T16:39:23+08:00', 'account_version': 5,
-              'action_status': 'review_candidate', 'review_status': 'review_required', 'data_status': 'partial',
+    from a_share_research import overview
+    result = {'action_status': 'review_candidate', 'review_status': 'review_required', 'data_status': 'partial',
+              'holdings': [{'code': '601899', 'name': '紫金矿业'}, {'code': '000963', 'name': '华东医药'},
+                           {'code': '603606', 'name': '东方电缆'}],
+              'data_gaps': [], 'escalations': [
+                  {'candidate': 'review', 'code': '601899', 'reason_code': 'l3_candidate',
+                   'detail': 'L3 state requires verification (versioned)'},
+                  {'candidate': 'action', 'code': '000963', 'reason_code': 'price_stop_1', 'detail': 'price at stop 1'},
+                  {'candidate': 'review', 'code': '603606', 'reason_code': 'l3_watch', 'detail': 'watch'}]}
+    alerts = overview.attention({'result': result})
+    assert [a['who'] for a in alerts['urgent']] == ['华东医药'] and [a['who'] for a in alerts['review']] == ['紫金矿业']
+    assert [a['who'] for a in alerts['watch']] == ['东方电缆']
+    policy = {'path': '/policy/evaluations/1433', 'as_of': '2026-12-07T10:29:12+08:00', 'account_version': 5,
               'escalations': [], 'data_gaps': []}
     held = {'policy': None, 'research': None, 'held': True, 'position': None, 'gaps': [], 'announcements': [],
             'evidence_path': '/stock/x/overview'}
-    escalations = [{'candidate': 'review', 'code': '601899', 'reason_code': 'l3_candidate',
-                    'detail': 'L3 state requires verification (versioned)'},
-                   {'candidate': 'review', 'code': '601899', 'reason_code': 'relative_underperformance',
-                    'detail': 'relative change -3.06pts is at or below -2pts'}]
-    # A holding evaluated with nothing to review must not be named with "0 项".
     view = {'holdings': [held | {'code': '002050', 'name': '三花智控', 'policy': policy | {'stop_risk_pct': None}},
-                         held | {'code': '601899', 'name': '紫金矿业',
-                                 'policy': policy | {'escalations': escalations, 'stop_risk_pct': None}}],
-            'policy': policy, 'account': None, 'gaps': []}
+                         held | {'code': '601899', 'name': '紫金矿业', 'policy': policy | {'stop_risk_pct': None}}],
+            'policy': policy, 'attention': alerts, 'account': None, 'gaps': []}
     page = re.sub(r'\s+', ' ', unescape(render_template('overview.html', view=view, session=None)))
-    # Levels in order: account actions, then what waits on the owner, then the holdings.
+    # Levels in order: account actions, then what waits on the owner (stop lines first), then the holdings.
     todo = page.index('>待处理')
-    assert page.index('记一笔成交') < todo < page.index('待复核 · 资料不完整') < page.index('持仓 2 家')
-    reason = re.search(r'持仓待复核：(.*?)</li>', page[todo:]).group(1)
-    assert re.sub(r'<[^>]+>', '', reason) == '紫金矿业 2 项'
-    assert 'href="#evidence-601899"' in reason and 'id="evidence-601899"' in page
-    # A ledger newer than the evaluation: current holdings no longer match it, so no names.
+    assert page.index('记一笔成交') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < page.index('持仓 2 家')
+    assert re.search(r'待处理 <span[^>]*>2 项', page) and page.index('观察中：东方电缆') > page.index('紫金矿业 · ')
+    # A ledger newer than the evaluation: current holdings no longer match it, so its alerts are not repeated.
     ledger = {'mode': 'ledger', 'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
               'latest_receipt': None, 'last_receipt': None}
     newer = render_template('overview.html', view=view | {'account': ledger}, session=None)
-    assert '持仓待复核' not in newer and '账本已更新到版本 6' in newer
+    assert '华东医药 · ' not in newer and '账本已更新到版本 6' in newer
     # A trade the ledger refused is the owner's to fix, so it leads the list rather than sitting in the footer.
     refused = {'id': 9, 'status': 'missing_material', 'created_at': '2026-12-03T14:27:32+08:00', 'path': '/account/receipts/9'}
     unposted = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', render_template('overview.html', session=None, view=view | {
         'account': ledger | {'version': 5, 'latest_receipt': refused,
                              'last_receipt': {'id': 8, 'created_at': '2026-12-01T11:48:40+08:00', 'path': '/account/receipts/8'}}})))
-    assert unposted.index('待处理') < unposted.index('对账回执 #9 缺少材料，未入账') < unposted.index('持仓待复核') < unposted.index('回执 #8')
-    view['policy'] = policy | {'action_status': 'no_action', 'review_status': 'cleared', 'data_status': 'complete',
-                               'figures': {'total_assets': 98424.53, 'cash': 12665.53, 'cash_pct': 12.868,
+    assert unposted.index('待处理') < unposted.index('对账回执 #9 缺少材料，未入账') < unposted.index('华东医药 · ')
+    view['policy'] = policy | {'figures': {'total_assets': 98424.53, 'cash': 12665.53, 'cash_pct': 12.868,
                                            'stop_risk_pct': 14.0898, 'stop_risk_limit_pct': 18, 'priced_at': None}}
+    view['attention'] = {'urgent': [], 'review': [], 'watch': []}
     view['holdings'] = view['holdings'][:1]
     calm = re.sub(r'\s+', ' ', render_template('overview.html', view=view, session=None))
-    assert '持仓待复核' not in calm and '暂无待处理事项' in calm
+    assert '暂无待处理事项' in calm
     assert '98,425' in calm and '占 12.9%' in calm and '14.1%' in calm and '上限 18%' in calm
 
 

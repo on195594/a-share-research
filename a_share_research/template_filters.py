@@ -6,6 +6,39 @@ from a_share_research import reading
 from a_share_research.scans import instant
 
 
+RECEIPT_STATUS = {'posted': '已入账', 'conflict': '对账冲突', 'missing_material': '缺少材料',
+                  'service_failure': '入账服务失败'}
+_ACTION_STATUS = {'no_action': '暂无动作', 'review_candidate': '待复核', 'trade_candidate': '有待确认的交易候选'}
+_DATA_STATUS = {'complete': '资料完整', 'partial': '资料不完整', 'stale': '资料过期', 'unavailable': '资料不可用',
+                'conflicted': '资料有冲突'}
+_REVIEW_STATUS = {'cleared': '复核已通过', 'review_required': '需要复核', 'blocked': '复核受阻'}
+
+
+def receipt_status(status: str) -> str:
+    return RECEIPT_STATUS.get(status, status)
+
+
+def monitor_status(policy: dict) -> str:
+    """One line for a saved evaluation's three states; the review state is dropped when it repeats the action."""
+    parts = [_ACTION_STATUS.get(policy['action_status'], policy['action_status']),
+             _DATA_STATUS.get(policy['data_status'], policy['data_status'])]
+    if not (policy['review_status'] == 'review_required' and policy['action_status'] == 'review_candidate'):
+        parts.append(_REVIEW_STATUS.get(policy['review_status'], policy['review_status']))
+    return ' · '.join(parts)
+
+
+def receipt_changes(receipt: dict) -> dict:
+    """What a receipt moved: cash before and after, and every position whose share count changed."""
+    before, after = receipt['before'], receipt['after']
+    held = before['positions'], after['positions']
+    positions = [{'code': code, 'before': held[0].get(code, 0), 'after': held[1].get(code, 0)}
+                 for code in sorted(held[0].keys() | held[1].keys()) if held[0].get(code, 0) != held[1].get(code, 0)]
+    cash = None
+    if before.get('cash') is not None and after.get('cash') is not None:
+        cash = {'before': Decimal(before['cash']), 'after': Decimal(after['cash'])}
+    return {'cash': cash, 'positions': positions}
+
+
 def shanghai_minute(value: str) -> str:
     # Legacy thesis records may carry only a date.
     return value if len(value) == 10 else instant(value).strftime('%Y-%m-%d %H:%M')
@@ -190,10 +223,8 @@ _URGENT = ('price_stop_2', 'price_stop_1', 'risk_budget_exceeded', 'daily_drop')
 _WATCH = 'l3_watch'
 
 
-def monitor_page(policy: dict) -> dict:
-    """One saved evaluation arranged for reading: alerts by urgency, switch comparisons, distance to stop lines."""
-    from a_share_research.overview import account_figures
-
+def monitor_attention(policy: dict) -> dict:
+    """Alerts by urgency: stop lines and risk limits first, then reviews and data gaps; watch-only items apart."""
     names = _names(policy)
     escalations = policy.get('escalations') or []
 
@@ -209,6 +240,15 @@ def monitor_page(policy: dict) -> dict:
     # The monitor marks a pending L3 condition as partial data without recording a gap; name it here.
     unverified = [] if policy.get('data_gaps') else list(dict.fromkeys(
         names.get(e['code'], e['code']) for e in escalations if e['reason_code'] == 'l3_candidate'))
+    return {'urgent': urgent, 'review': review, 'watch': watch, 'unverified': unverified}
+
+
+def monitor_page(policy: dict) -> dict:
+    """One saved evaluation arranged for reading: alerts by urgency, switch comparisons, distance to stop lines."""
+    from a_share_research.overview import account_figures
+
+    names = _names(policy)
+    attention = monitor_attention(policy)
     switches = []
     for prompt in policy.get('review_prompts') or []:
         comparisons = prompt['evidence'].get('comparisons') if prompt['kind'] == 'opportunity_cost' else None
@@ -232,9 +272,11 @@ def monitor_page(policy: dict) -> dict:
                          'stop_risk_pct': h.get('stop_risk_pct'), 'weight_pct': h.get('portfolio_weight_pct')})
     # Closest to (or furthest through) the first stop line first; unpriced rows last.
     holdings.sort(key=lambda h: (h['distance_pct'] is None, h['distance_pct'] or 0))
-    return {'figures': account_figures(policy['account']), 'urgent': urgent, 'review': review, 'watch': watch,
-            'unverified': unverified, 'switches': switches, 'prompts': prompts, 'holdings': holdings}
+    return attention | {'figures': account_figures(policy['account']), 'switches': switches, 'prompts': prompts,
+                        'holdings': holdings}
 
 
-FILTERS = dict(monitor_page=monitor_page, shanghai_minute=shanghai_minute, decimal_format=decimal_format, monitor_gap=monitor_gap,
+FILTERS = dict(monitor_page=monitor_page, monitor_status=monitor_status, receipt_status=receipt_status,
+               receipt_changes=receipt_changes,
+               shanghai_minute=shanghai_minute, decimal_format=decimal_format, monitor_gap=monitor_gap,
                monitor_lines=monitor_lines, monitor_prompts=monitor_prompts, without_verdict=reading.without_verdict)

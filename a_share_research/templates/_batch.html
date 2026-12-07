@@ -1,6 +1,4 @@
-{% set batch_status = {
-  "queued": "排队中", "screening": "全市场初筛中",
-  "frozen": "已冻结，等待入场", "tracking": "模拟跟踪中", "closed": "模拟结束", "failed": "没有完成"} %}
+{% set batch_status = batch_status_labels %}
 {% macro batch_title(batch) %}{% if batch.rule.version == "screen-v1.6" %}{{ batch.created_at[:4] }} 年基线{% else %}{{ batch.created_at[:10] }} 初筛批次{% endif %}{% endmacro %}
 {% macro day(d) %}{{ d[:4] }}-{{ d[4:6] }}-{{ d[6:] }}{% endmacro %}
 {% macro pct(v) %}{% if v is none %}—{% else %}{{ "%+.2f" | format(v * 100) }}%{% endif %}{% endmacro %}

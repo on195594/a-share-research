@@ -509,6 +509,16 @@ def receipt_detail(conn, receipt_id):
     return json.loads(row[0])
 
 
+def receipt_names(conn, receipt):
+    """Names for the codes a receipt touched: ledger records first, then saved research."""
+    codes = receipt['before']['positions'].keys() | receipt['after']['positions'].keys()
+    names = {k: v for k, v in holding_names(conn, receipt['account_id']).items() if k in codes}
+    if missing := sorted(codes - names.keys()):
+        names.update(conn.execute(f"""SELECT company_key, max(name) FROM reports
+            WHERE company_key IN ({','.join('?' * len(missing))}) GROUP BY company_key""", missing))
+    return names
+
+
 def _receipt_refs(conn, account_id):
     query = 'SELECT id, created_at, status FROM account_batches WHERE account_id=?'
     order = ' ORDER BY id DESC LIMIT 1'
@@ -516,8 +526,10 @@ def _receipt_refs(conn, account_id):
     posted = latest
     if latest and latest['status'] != 'posted':
         posted = conn.execute(query + " AND status='posted'" + order, (account_id,)).fetchone()
+    from a_share_research.template_filters import receipt_status
     return {
-        'latest_receipt': dict(latest, path=f"/account/receipts/{latest['id']}") if latest else None,
+        'latest_receipt': dict(latest, path=f"/account/receipts/{latest['id']}",
+                               status_text=receipt_status(latest['status'])) if latest else None,
         'last_receipt': {'id': posted['id'], 'created_at': posted['created_at'],
                          'path': f"/account/receipts/{posted['id']}"} if posted else None,
     }
@@ -531,7 +543,9 @@ def _policy(saved, holding=None):
     reference.update(as_of=result['as_of'], account_version=saved['capture_context']['source']['account_version'],
                      path=f"/policy/evaluations/{saved['id']}", policy_path='/policy')
     if holding is None:
+        from a_share_research.template_filters import monitor_status
         return reference | {k: result[k] for k in ('action_status', 'review_status', 'data_status')} | {
+            'status_text': monitor_status(result),
             'escalations': [e for e in result['escalations'] if e['code'] is None],
             'data_gaps': [g for g in result['data_gaps'] if g['code'] is None],
             'figures': account_figures(result['account'])}
@@ -669,7 +683,33 @@ def _overview(conn, code=None, *, history=None):
         if holdings:
             # Largest position first; holdings the evaluation could not weigh go last, by code.
             holdings.sort(key=lambda c: -((c['policy'] or {}).get('weight_pct') or -1))
-        return dict(account=account, policy=_policy(saved), gaps=account_gaps, holdings=holdings)
+        return dict(account=account, policy=_policy(saved), attention=attention(saved), gaps=account_gaps,
+                    holdings=holdings)
+
+
+def portfolio_alerts(conn):
+    """The latest evaluation's alerts for the home page; None when no bound evaluation can be read."""
+    try:
+        saved = _saved_monitor(conn)
+    except policies.PolicyError:
+        return None
+    if saved is None:
+        return None
+    # Same rule as the portfolio page: an evaluation older than the ledger no longer describes current holdings.
+    source = saved['capture_context']['source']
+    book = conn.execute('SELECT version FROM account_books WHERE account_id=?',
+                        (source['watermark']['account_id'],)).fetchone()
+    return attention(saved) | {'path': f"/policy/evaluations/{saved['id']}", 'as_of': saved['result']['as_of'],
+                               'stale': book is not None and book[0] != source['account_version']}
+
+
+def attention(saved):
+    """The saved evaluation's alerts grouped by urgency, worded as the evaluation page words them."""
+    if saved is None:
+        return None
+    from a_share_research.template_filters import monitor_attention
+    groups = monitor_attention(saved['result'])
+    return {k: [{'who': who, 'text': text} for who, text in groups[k]] for k in ('urgent', 'review', 'watch')}
 
 
 def company_overview(conn: sqlite3.Connection, code: str, *, history=None) -> dict:

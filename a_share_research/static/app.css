@@ -470,7 +470,12 @@ details.attention-group { margin-top: 14px; }
 .stat-cards dt { color: var(--muted); font-size: var(--text-sm); }
 .stat-cards dd { margin: 2px 0 0; }
 .stat-cards dd.num { font-size: var(--text-heading); font-weight: 700; color: var(--accent); }
-.portfolio-actions { margin: 4px 0 0; gap: 0 14px; }
+.portfolio-actions { margin: 12px 0 0; gap: 8px; }
+.portfolio-actions .btn { min-height: 44px; padding: 8px 14px; font-size: var(--text-sm); }
+@media (max-width: 540px) { .portfolio-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.overview-summary { margin: 12px 0 0; }
+.overview-facts .block { display: block; margin-top: 4px; }
+.record-detail tbody th a { display: inline-block; padding: 6px 0; }
 .portfolio-todo time, .portfolio-todo .nowrap { white-space: nowrap; }
 .portfolio-todo h2 .small { font-weight: 400; margin-left: 4px; }
 .overview-account {

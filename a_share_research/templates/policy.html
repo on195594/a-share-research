@@ -18,7 +18,7 @@
   <dl class="policy-rules">
     <div><dt>单一持仓参考风险预算</dt><dd>{% if parameters.get('max_position_risk_pct') is not none %}{{ parameters.max_position_risk_pct }}%{% else %}未记录{% endif %}</dd></div>
     <div><dt>组合参考风险预算</dt><dd>{% if parameters.get('max_portfolio_risk_pct') is not none %}{{ parameters.max_portfolio_risk_pct }}%{% else %}未记录{% endif %}</dd></div>
-    {% if 'drawdown_halt_amount' in parameters %}<div><dt>高点回落停止新增风险</dt><dd>{{ parameters.drawdown_halt_amount }} 元</dd></div>
+    {% if 'drawdown_halt_amount' in parameters %}<div><dt>高点回落停止新增风险</dt><dd>{{ parameters.drawdown_halt_amount|decimal_format(',f') }} 元</dd></div>
     <div><dt>滑点</dt><dd>每边 {{ parameters.slippage_bps }} bp</dd></div>{% endif %}
     {% if parameters.get('drawdown_observation_target_pct') is not none %}<div><dt>回撤观察目标</dt><dd>{{ parameters.drawdown_observation_target_pct }}%</dd></div>{% endif %}
     {% if 'untradable_boards' in parameters %}<div><dt>不可交易板块</dt><dd>{% for board in parameters.untradable_boards %}{{ boards.get(board, board) }}{{ '、' if not loop.last else '' }}{% else %}未设置{% endfor %}</dd></div>{% endif %}

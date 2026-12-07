@@ -1,12 +1,12 @@
 {% extends "_record.html" %}
-{% from "_overview.html" import monitor_status, stat_cards %}
+{% from "_overview.html" import stat_cards %}
 {% block heading %}监控评估 #{{ view.id }}{% endblock %}
 {% block record %}
 {% set result = view.result %}
 {% set page = result|monitor_page %}
 {# Level 1: verdict, then the account figures this evaluation valued. #}
 <p class="small muted">评估于 {{ result.as_of|shanghai_minute }}{% if page.figures.priced_at %} · 行情截至 {{ page.figures.priced_at|shanghai_minute }}{% endif %}</p>
-<p><strong>{{ monitor_status(result) }}</strong>
+<p><strong>{{ result|monitor_status }}</strong>
   {%- if result.data_status == 'partial' and page.unverified %}<br><span class="small">资料不完整的原因：{{ page.unverified|join('、') }}的 L3 条件尚待核实</span>{% endif %}</p>
 {{ stat_cards(page.figures) }}
 
@@ -52,6 +52,7 @@
   <dl class="policy-facts">
     <div><dt>账户版本</dt><dd>{{ view.capture_context.source.account_version }}</dd></div>
     <div><dt>评估采用的政策身份</dt><dd>{{ view.identity }} · 启用编号 {{ view.activation_id }}</dd></div>
+    <div><dt>请求编号</dt><dd>{{ view.request_id }}</dd></div>
     <div><dt>保存时间</dt><dd>{{ view.created_at|shanghai_minute }}</dd></div>
   </dl>
 </details>

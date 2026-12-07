@@ -4,6 +4,9 @@ import json
 
 
 ENTERED = ("tracking", "closed")
+# One wording for the batch pages and the scheduled pushes that name a batch.
+STATUS_LABELS = {"queued": "排队中", "screening": "全市场初筛中", "frozen": "已冻结，等待入场",
+                 "tracking": "模拟跟踪中", "closed": "模拟结束", "failed": "失败"}
 ANNUAL_VERSION = "screen-v1.6"
 MECHANICAL_VERSIONS = {"screen-v1.4", "screen-v1.5", ANNUAL_VERSION}
 # Worker projection: retain raw JSON for CAS, omit detail-only universe and coverage.
