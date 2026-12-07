@@ -1,10 +1,11 @@
 {% extends "base.html" %}
 {% from "_charts.html" import verdict_pips %}
 {% block title %}研究库 · 个股研究{% endblock %}
+{% block body_attrs %} class="page-medium"{% endblock %}
 {% block main %}
 <h1>研究库</h1>
 <p class="muted">搜索只读取已有研究，不会启动新任务。</p>
-<form method="get" action="/research-library#results" class="search" role="search" autocomplete="off" data-library-search>
+<form method="get" action="/research-library" class="search" role="search" autocomplete="off" data-library-search>
   {% if history %}<input type="hidden" name="history" value="true">{% endif %}
   {% if whole_library %}<input type="hidden" name="scope" value="all">{% endif %}
   <label for="search-query">搜公司或研究内容</label>
@@ -13,7 +14,7 @@
 </form>
 <p class="hint">多个词用空格隔开，须全部出现；含公司名时只搜这家，如“紫金 现金流”。{% if q %}<a href="/research-library">清空查询</a>{% else %}留空查看全部。{% endif %}</p>
 {% if history or whole_library %}<p class="hint">当前范围：{{ '全库' if whole_library else '自动识别公司' }}{{ ' · 包括旧报告' if history else ' · 最近通过报告' }}。修改关键词后保留此范围；清空查询可重置。</p>{% endif %}
-<h2 id="results" tabindex="-1">{{ '“' ~ q ~ '”的结果' if q else '全部已有研究' }} · 第 {{ page }} 页</h2>
+<h2 id="results" tabindex="-1">{{ '“' ~ q ~ '”的结果' if q else '全部已有研究' }} · 第 {{ page }} 页{% if hits %} <span class="small muted">（本页 {{ hits | length }} 条片段，涉及 {{ hits | map(attribute="code") | unique | list | length }} 家公司）</span>{% endif %}</h2>
 {% if error %}<p role="alert" class="notice caution">{{ error }}</p>{% endif %}
 {% if scope_company %}<p class="hint">研究内容只搜了 {{ scope_company.name or scope_company.code }}。<a href="{{ all_url }}#results">改搜全库</a></p>{% endif %}
 {% if companies %}
@@ -36,10 +37,13 @@
 <p class="hint">结果是线索，以报告出处为准。{% if history %}已包括每家公司的旧报告，<a href="{{ history_url }}#results">只看最新</a>{% else %}只查每家公司最近通过复核的报告，<a href="{{ history_url }}#results">包括旧报告</a>{% endif %}。</p>
 <ul class="list companies">
 {% for hit in hits %}
-<li>
+{% set same_company = loop.previtem is defined and loop.previtem.code == hit.code %}
+<li{% if same_company %} class="hit-cont"{% endif %}>
+  {% if not same_company %}
   <a class="company" href="/stock/{{ hit.code }}"><strong>{{ hit.name or hit.code }}</strong> <span class="code">{{ hit.code }}</span></a>
   {% if hit.latest and not hit.latest.passed and hit.latest.id != hit.report_id %}<p class="notice caution">最新正式报告 <a href="/reports/{{ hit.latest.id }}">{{ hit.latest.created_at[:10] }} · 复核未通过</a>；当前结果来自{{ '历史通过报告' if history else '最近通过报告' }}。</p>{% endif %}
-  <p>{{ hit.text }}</p>
+  {% endif %}
+  <p>{{ hit.text | highlight_terms(q) }}</p>
   <p class="small"><a href="{{ hit.url }}">{{ hit.label }}</a> · <span class="date">资料至 {{ hit.period or '未记录' }}</span> · <span class="date">研究于 {{ hit.created_at[:10] }}</span></p>
 </li>
 {% endfor %}

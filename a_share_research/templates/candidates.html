@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}候选库{% endblock %}
+{% block body_attrs %} class="page-medium"{% endblock %}
 {% macro companies(rows) %}
 <ul class="holdings candidate-library">
   {% for c in rows %}
@@ -17,7 +18,7 @@
     <p class="holding-facts num">
       <span>{% if c.close is not none %}<time datetime="{{ c.close_date }}">{{ c.close_date }}</time> 收盘 {{ c.close|decimal_format('.2f') }} 元{% else %}暂无收盘价{% endif %}</span>
       <span>门槛 {% for price in c.thresholds %}{{ price|decimal_format('.2f') ~ ' 元' if price is not none else '未定价' }}{{ ' / ' if not loop.last }}{% else %}未记录{% endfor %}</span>
-      {% if c.distance is not none %}<span>{% if c.distance == 0 %}正好达到门槛{% else %}{{ '低于' if c.distance < 0 else '高于' }}{{ '较低' if c.thresholds|length > 1 }}门槛 {{ (c.distance|abs * 100)|decimal_format('.1f') }}%{% endif %}</span>{% endif %}
+      {% if c.distance is not none %}<span{% if c.distance <= 0 %} class="pos"{% endif %}>{% if c.distance == 0 %}正好达到门槛{% else %}{{ '低于' if c.distance < 0 else '高于' }}{{ '较低' if c.thresholds|length > 1 }}门槛 {{ (c.distance|abs * 100)|decimal_format('.1f') }}%{% endif %}</span>{% endif %}
     </p>
     {% if c.card %}
     <p class="holding-stance">{{ c.card.summary or '卡片未记录一句话理由。' }}</p>
@@ -28,9 +29,25 @@
 </ul>
 {% endmacro %}
 {% block main %}
-<section class="narrow">
-  <h1>候选库</h1>
-  <p><a href="/batches">查看年度基线</a></p>
+<section>
+  <div class="page-head">
+    <h1>候选库</h1>
+    <a class="btn secondary btn-compact" href="/batches">查看年度基线</a>
+  </div>
+  {% set cur_filter = active_filter | default('all') %}
+  {% set cur_sort = active_sort | default('default') %}
+  {% set cur_counts = counts | default({}) %}
+  <nav class="filter-bar" aria-label="筛选与排序">
+    <div class="filter-group">
+      <a href="/candidates?filter=all&sort={{ cur_sort }}"{% if cur_filter == 'all' %} aria-current="true"{% endif %}>全部{% if cur_counts %} <small class="num">{{ cur_counts.all }}</small>{% endif %}</a>
+      <a href="/candidates?filter=unheld&sort={{ cur_sort }}"{% if cur_filter == 'unheld' %} aria-current="true"{% endif %}>仅未持仓{% if cur_counts %} <small class="num">{{ cur_counts.unheld }}</small>{% endif %}</a>
+      <a href="/candidates?filter=below&sort={{ cur_sort }}"{% if cur_filter == 'below' %} aria-current="true"{% endif %}>低于门槛{% if cur_counts %} <small class="num">{{ cur_counts.below }}</small>{% endif %}</a>
+    </div>
+    <div class="filter-group">
+      <a href="/candidates?filter={{ cur_filter }}&sort=default"{% if cur_sort == 'default' %} aria-current="true"{% endif %}>默认排序</a>
+      <a href="/candidates?filter={{ cur_filter }}&sort=distance"{% if cur_sort == 'distance' %} aria-current="true"{% endif %}>按距门槛排序</a>
+    </div>
+  </nav>
   {% for gap in gaps %}<p class="flag">{{ gap }}</p>{% endfor %}
   <h2>持仓与接近门槛的公司</h2>
   <p class="small muted">默认列出全部持仓，以及收盘价低于门槛或至多高出 {{ near_pct }}% 的候选。两张卡取较低门槛。</p>
