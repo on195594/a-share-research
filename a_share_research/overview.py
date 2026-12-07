@@ -695,7 +695,8 @@ def portfolio_alerts(conn):
         return None
     if (alerts := current_attention(conn, saved)) is None:
         return None
-    return alerts | {'path': f"/policy/evaluations/{saved['id']}", 'as_of': saved['result']['as_of']}
+    return alerts | {'path': f"/policy/evaluations/{saved['id']}", 'as_of': saved['result']['as_of'],
+                     'figures': account_figures(saved['result']['account'])}
 
 
 def current_attention(conn, saved):
