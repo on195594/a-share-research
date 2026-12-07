@@ -39,6 +39,7 @@
 {% macro company_body(company) %}
 {% set r = company.research %}
 {% set account = company.account %}
+{% set policy_current = company.policy and not (account and account.mode == 'ledger' and account.version != company.policy.account_version) %}
 {% if r %}
 <p class="overview-summary">{% if r.verdict %}{{ badge(r.verdict) }}{% endif %} {{ (r.summary or '') | without_verdict(r.verdict) }}</p>
 {% elif not company.held %}
@@ -57,8 +58,8 @@
   {% endif %}
   {% if company.policy %}
   <div><dt>监控评估</dt><dd><a href="{{ company.policy.path }}">评估于 {{ company.policy.as_of|shanghai_minute }}</a>
-    {%- if company.policy.stop_risk_pct is not none %} · 止损风险占组合 <span class="num">{{ company.policy.stop_risk_pct|decimal_format('.2f') }}%</span>{% endif %}
-    {% if account and account.mode == 'ledger' and account.version != company.policy.account_version %}<strong class="flag block">评估基于账户版本 {{ company.policy.account_version }}，账本已更新到版本 {{ account.version }}</strong>{% endif %}</dd></div>
+    {%- if policy_current and company.policy.stop_risk_pct is not none %} · 止损风险占组合 <span class="num">{{ company.policy.stop_risk_pct|decimal_format('.2f') }}%</span>{% endif %}
+    {% if not policy_current %}<strong class="flag block">评估基于账户版本 {{ company.policy.account_version }}，账本已更新到版本 {{ account.version }}</strong>{% endif %}</dd></div>
   {% endif %}
   <div><dt>账户来源</dt><dd>{% if account %}<a href="{{ account.path }}">{{ '绑定账本' if account.mode == 'ledger' else '已核实镜像' }}</a> · 登记于 {{ account.source_updated_at|shanghai_minute }}
     {% if account.latest_receipt %}<span class="block">最近对账 <a href="{{ account.latest_receipt.path }}">回执 #{{ account.latest_receipt.id }}</a> · {{ account.latest_receipt.status|receipt_status }} · {{ account.latest_receipt.created_at|shanghai_minute }}
@@ -75,12 +76,12 @@
 {% for thesis in company.position.theses %}<p>版本 {{ thesis.version }} · {{ thesis.created_at|shanghai_minute }}</p>
   <p>{{ thesis.l1 }}</p><p>{{ thesis.l2 }}</p>{% endfor %}</details>
 {% endif %}
-{% set has_evidence = company.gaps or (company.policy and (company.policy.data_gaps or company.policy.escalations)) or company.announcements %}
+{% set has_evidence = company.gaps or (policy_current and (company.policy.data_gaps or company.policy.escalations)) or company.announcements %}
 <div id="evidence-{{ company.code }}">
 {% if has_evidence %}
   <h3>待补证据与公告</h3>
   {% if company.gaps %}<ul class="facts">{% for gap in company.gaps %}<li>{{ gap }}</li>{% endfor %}</ul>{% endif %}
-  {{ monitor_items(company.policy, company.code) }}
+  {% if policy_current %}{{ monitor_items(company.policy, company.code) }}{% endif %}
   {% if company.announcements %}<ul class="list">{% for event in company.announcements %}
     <li>{% if event.source_url %}<a href="{{ event.source_url }}" rel="noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}
     <p class="small muted">{{ event.announced }} · {{ event.review.label if event.review else ('缺少研究卡' if event.action == 'no_card' else '暂无复核记录') }}
@@ -102,7 +103,7 @@
     {% if r and r.verdict %}{{ badge(r.verdict) }}{% endif %}
   </div>
   <p class="holding-facts">
-    {%- set p = company.policy %}
+    {%- set p = none if stale else company.policy %}
     {%- if company.position %}<span>{{ company.position.shares }} 股</span>{% endif %}
     {%- if p and p.weight_pct is number %}<span>占 <span class="num">{{ p.weight_pct|decimal_format('.1f') }}%</span></span>{% endif %}
     {%- if p and p.gain_pct is number %}<span>较成本 <span class="num">{{ p.gain_pct|decimal_format('+.1f') }}%</span></span>{% endif %}

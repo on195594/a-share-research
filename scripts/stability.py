@@ -102,7 +102,7 @@ def _explore_model(conn, run_id: int) -> str | None:
 
 def observed(conn, since: str, code: str | None) -> dict:
     rows = conn.execute(
-        "SELECT r.id, r.code, r.created_at, r.body, c.identity, json_extract(u.identity, '$.profile_sha256') AS profile, "
+        "SELECT r.id, r.code, r.verdict, r.created_at, r.body, c.identity, json_extract(u.identity, '$.profile_sha256') AS profile, "
         "json_extract(u.identity, '$.code_commit') AS code_commit, "
         "json_extract(u.identity, '$.contract') AS contract, "
         "COALESCE(json_extract(u.request, '$.holdings_context'), 0) = 1 AS holdings "
@@ -121,7 +121,7 @@ def observed(conn, since: str, code: str | None) -> dict:
         groups.setdefault((company_key(row['code']) or row['code'], body.get('period'), row['profile'] or '未记录',
                            contract, mode), []).append(dict(
             report=row['id'], date=row['created_at'][:10], code_commit=row['code_commit'], model=((_object(row['identity']) or {}).get('actual') or {}).get('model'),
-            close=(body.get('valuation_calc') or {}).get('close'), action=body['stance'].get('action'),
+            close=(body.get('valuation_calc') or {}).get('close'), verdict=row['verdict'], action=body['stance'].get('action'),
             hurdle=hurdle_of(body)))
     result = []
     for (company, period, profile, contract, mode), items in groups.items():
@@ -228,21 +228,21 @@ def trial(conn, run_id: int) -> dict:
     """One listed run with its outcome, stance, hurdle, configuration and control values."""
     run = conn.execute('SELECT * FROM runs WHERE id = ?', (run_id,)).fetchone()
     if run is None:
-        return dict(run=run_id, code=None, status=None, report=None, outcome='missing', reason='数据库中没有该任务')
+        return dict(run=run_id, code=None, status=None, report=None, verdict=None, outcome='missing', reason='数据库中没有该任务')
     columns = set(run.keys())
     request = _object(run['request'] or '{}') if 'request' in columns else None
     identity = _object(run['identity']) if 'identity' in columns else None
     identity = identity or {}
     snapshot = _object(run['material']) if 'material' in columns else None
     data = (snapshot or {}).get('data') if isinstance((snapshot or {}).get('data'), dict) else {}
-    report = conn.execute('SELECT id, passed, body FROM reports WHERE run_id = ?', (run_id,)).fetchone()
+    report = conn.execute('SELECT id, passed, verdict, body FROM reports WHERE run_id = ?', (run_id,)).fetchone()
     body: dict = dict(report_body.load(report['body'])) if report else {}
     calc = body.get('valuation_calc') if isinstance(body.get('valuation_calc'), dict) else {}
     judgment = body.get('judgment') or {}
     replay = run['replay_of'] if 'replay_of' in columns else identity.get('replay_of')
     kind = run['kind'] if 'kind' in columns else 'research'
     record = dict(run=run_id, code=company_key(run['code']), status=run['status'], period=body.get('period'),
-                  report=report['id'] if report else None, outcome=None, action=None, hurdle=None,
+                  report=report['id'] if report else None, verdict=None, outcome=None, action=None, hurdle=None,
                   config=dict(application_sha256=identity.get('application_sha256'), code_commit=identity.get('code_commit'),
                               profile_sha256=identity.get('profile_sha256') or '未记录',
                               **({'input_mode': 'holdings_context'} if (request or {}).get('holdings_context') else {}),
@@ -262,13 +262,14 @@ def trial(conn, run_id: int) -> dict:
                              or ('已完成但没有报告' if run['status'] == 'done' else f"状态 {run['status']}"))
     if not report['passed']:
         return record | dict(outcome='unpassed', reason=(body.get('failure') or {}).get('category'))
+    verdict = report['verdict']
     if not action:
-        return record | dict(outcome='no_stance')
+        return record | dict(outcome='no_stance', verdict=verdict)
     hurdle = _price(hurdle_of(body))
     if not calc or calc.get('not_priced') or 'error' in calc or hurdle is None:
-        return record | dict(outcome='not_priced', action=action,
+        return record | dict(outcome='not_priced', action=action, verdict=verdict,
                              reason='not_priced' if calc.get('not_priced') else calc.get('error') or '无可用门槛价')
-    return record | dict(outcome='priced', action=action, hurdle=hurdle)
+    return record | dict(outcome='priced', action=action, verdict=verdict, hurdle=hurdle)
 
 
 def _control(values: list) -> dict:
@@ -335,6 +336,8 @@ def _profile_summary(records: list[dict]) -> tuple[dict, list[dict]]:
         judged = [item for item in items if item['action']]
         actions = [item['action'] for item in judged]
         counts = Counter(actions)
+        verdicts = [item['verdict'] for item in judged if item.get('verdict') is not None]
+        verdict_counts = Counter(verdicts)
         controls = {name: _control([item['controls'][name] for item in judged]) for name in CONTROLS}
         pairs = len(actions) * (len(actions) - 1) // 2
         agreeing = sum(n * (n - 1) // 2 for n in counts.values())
@@ -343,6 +346,8 @@ def _profile_summary(records: list[dict]) -> tuple[dict, list[dict]]:
             outcomes={o: n for o in OUTCOMES if (n := sum(item['outcome'] == o for item in items))},
             actions=dict(counts), agreement=round(agreeing / pairs, 3) if pairs else None,
             flips=sum(a != b for a, b in zip(actions, actions[1:])),
+            verdicts=dict(verdict_counts),
+            verdict_flips=sum(a != b for a, b in zip(verdicts, verdicts[1:])),
             hurdle=spread([item['hurdle'] for item in items if item['outcome'] == 'priced']),
             controls=controls, controlled=all(c['same'] for c in controls.values())))
     configs = sorted({json.dumps(r['config'], ensure_ascii=False, sort_keys=True) for r in records})
@@ -361,6 +366,7 @@ def _profile_summary(records: list[dict]) -> tuple[dict, list[dict]]:
         outcomes={o: n for o in OUTCOMES if (n := sum(r['outcome'] == o for r in records))},
         companies=len(split),
         with_disagreement=sum(1 for a in agreements if a < 1),
+        with_verdict_disagreement=sum(1 for g in comparable if len(g['verdicts']) > 1),
         median_agreement=statistics.median(agreements) if agreements else None,
         compared=len(ranges), median_range_pct=statistics.median(ranges) if ranges else None,
         uncontrolled={(g['code'] if split[g['code']] == 1 else f"{g['code']}@{g['period']}"):

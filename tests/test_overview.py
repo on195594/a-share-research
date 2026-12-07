@@ -587,15 +587,26 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     todo = page.index('>待处理')
     assert page.index('记一笔成交') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < page.index('持仓 2 家')
     assert re.search(r'待处理 <span[^>]*>2 项', page) and page.index('观察中：东方电缆') > page.index('紫金矿业 · ')
-    # A ledger newer than the evaluation: current holdings no longer match it, so its alerts are not repeated.
+    # A ledger newer than the evaluation: current holdings no longer match it, so its alerts and stale metrics are hidden.
     ledger = {'mode': 'ledger', 'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
               'latest_receipt': None, 'last_receipt': None}
-    stale_view = view | {
-        'account': ledger, 'attention': None,
-        'holdings': [view['holdings'][0], held | {'code': '000963', 'name': '华东医药', 'policy': policy | {'stop_risk_pct': None, 'escalations': [result['escalations'][1]]}}],
+    stale_company = held | {
+        'code': '000963', 'name': '华东医药', 'position': {'shares': 500, 'buy_date': '2026-10-15'},
+        'policy': policy | {'weight_pct': 25.0, 'gain_pct': 12.3, 'stop_risk_pct': 4.56, 'escalations': [result['escalations'][1]]},
     }
+    stale_view = view | {'account': ledger, 'attention': None, 'holdings': [view['holdings'][0], stale_company]}
     newer = render_template('overview.html', view=stale_view, session=None)
-    assert '华东医药 · ' not in newer and 'price at stop 1' not in newer and '账本已更新到版本 6' in newer
+    assert '500 股' in newer and '账本已更新到版本 6' in newer
+    for leak in ('华东医药 · ', 'price at stop 1', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%'):
+        assert leak not in newer
+    stale_detail = render_template('overview.html', view=stale_company | {'account': ledger, 'account_gaps': []}, session=None)
+    assert '账本已更新到版本 6' in stale_detail and '暂无待补证据与公告记录' in stale_detail
+    for leak in ('price at stop 1', '4.56%', '<h3>待补证据与公告</h3>'):
+        assert leak not in stale_detail
+    current_detail = render_template(
+        'overview.html', view=stale_company | {'account': ledger | {'version': 5}, 'account_gaps': []}, session=None,
+    )
+    assert '4.56%' in current_detail and '<h3>待补证据与公告</h3>' in current_detail and 'price at stop 1' in current_detail
     stale_link = TEMPLATE_ENV.from_string(
         "{% from '_overview.html' import stock_overview_link %}{{ stock_overview_link(company) }}"
     ).render(company=held | {'code': '000963', 'account': ledger,

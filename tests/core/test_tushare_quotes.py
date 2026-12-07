@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -236,3 +237,8 @@ def test_nearest_close_never_uses_unbounded_or_future_price(frame, error):
     result = TushareMarketDataProvider(token="fake-token", client=Client(frame)).fetch_close_price("600036", "2026-06-27")
     assert result.status == "failed" and result.value is None
     assert result.error_code == error
+
+
+def test_default_suite_starts_without_external_credentials() -> None:
+    for name in ("TUSHARE_TOKEN", "TG_TOKEN", "TG_CHAT_ID", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"):
+        assert name not in os.environ

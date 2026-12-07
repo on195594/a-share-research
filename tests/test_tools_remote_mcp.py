@@ -158,9 +158,14 @@ def test_invalid_json_never_records_an_account_observation(remote, database, bin
                           datetime(2026, 11, 1), directory, sha, tolerance=Decimal(0))
         bind_account(conn, 'test')
         args = dict(evidence_hash=sha, observation={'observed_at': '2026-11-11T15:00:00+08:00', 'cash': '100'})
-        for field in ['"cash": "5", "cash": "100"', '"cash": NaN', '"cash": 1e999']:
-            def invalid(envelope):
-                return json.dumps(envelope).replace('"cash": "100"', field)
+        for target, fragment in (
+            ('"cash": "100"', '"cash": "5", "cash": "100"'),
+            ('"cash": "100"', '"cash": NaN'),
+            ('"cash": "100"', '"cash": 1e999'),
+            ('"evidence_hash":', '"account_id": "a", "account_id": "b", "evidence_hash":'),
+        ):
+            def invalid(envelope, target=target, fragment=fragment):
+                return json.dumps(envelope).replace(target, fragment)
 
             response = rpc(client, token, 'tools/call', {'name': 'account_observe', 'arguments': args},
                            version=version, serialize=invalid)

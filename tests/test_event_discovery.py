@@ -242,6 +242,7 @@ def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, mo
 
     monkeypatch.setattr(event_discovery, "fetch_cninfo_periodic", lambda day_iso, **kw: ([], False))
     monkeypatch.setattr(market, "cached_response", lambda api, params: None)
+    monkeypatch.setattr(sources, "announcements", lambda code, days=14: ([], {}))
     now = datetime.fromisoformat("2026-12-02T18:00:00+08:00")
     pro = StubPro()
 
@@ -279,15 +280,22 @@ def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, mo
 def test_tick_propagates_unexpected_error_to_worker_slow_lane(conn, monkeypatch):
     _seed_batch(conn, [{"code": "000001.SZ", "name": "样本", "status": "ok", "total_mv_yi": 100.0, "growth": 0.05}])
     monkeypatch.setattr(consensus_backfill, "tick", lambda: False)
+    monkeypatch.setattr(worker.screening, "tick", lambda connection: False)
+    monkeypatch.setattr(worker.judgment_scoring, "tick", lambda connection: False)
+    monkeypatch.setattr(event_discovery, "DISCLOSURE_PRIORITY_HOUR", -1)
     monkeypatch.setattr(event_discovery, "recent_trade_days", lambda pro, at: (_ for _ in ()).throw(RuntimeError("boom")))
     with pytest.raises(RuntimeError, match="boom"):
         event_discovery.tick(conn, now=datetime.fromisoformat("2026-12-02T18:00:00+08:00"), pro=object())
     event_discovery.reset_cooldown()
-    monkeypatch.setattr(
-        event_discovery, "tick",
-        lambda connection: (_ for _ in ()).throw(RuntimeError("boom")),
-    )
+    called = []
+
+    def fail(connection):
+        called.append(True)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(event_discovery, "tick", fail)
     assert worker.run_once(conn, "slow") is False
+    assert called == [True]
 
 
 def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn, tmp_path, monkeypatch):
@@ -540,9 +548,15 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path):
 
 def test_forecast_one_off_profit_is_filtered_or_demoted_from_real_change_reasons():
     rows = json.loads((DATA / "forecast-nonrecurring.json").read_text())["rows"]
-    # Pool and market values are labelled fixtures: flat history and a 20x PE keep every real forecast
-    # above the 归母 gate, so only the deducted-profit screen decides.
-    pool = {code[:6]: {"code": code, "name": code, "status": "ok", "total_mv_yi": 1.0, "growth": 0.0} for code in rows}
+    # Pool and market values are labelled fixtures: flat history, a 20x PE, and matching prior deducted profit
+    # keep every real forecast above the 归母 gate, so only the deducted-profit screen decides.
+    pool = {
+        code[:6]: {
+            "code": code, "name": code, "status": "ok", "total_mv_yi": 1.0, "growth": 0.0,
+            "years": ["2024"], "profit_dedt": [row["last_parent_net"] * 1e4],
+        }
+        for code, row in rows.items()
+    }
     mv = {code[:6]: 20 * (row["net_profit_min"] + row["net_profit_max"]) / 2 / 1e4 for code, row in rows.items()}
     days = sorted({row["ann_date"] for row in rows.values()})
 
@@ -597,15 +611,141 @@ def test_forecast_deducted_yoy_reads_losses_changes_and_comparatives():
     assert deducted("扣除非经常性损益后的净利润同比下降约40%。") == pytest.approx(-0.4)
     assert deducted("报告期内，归属于上市公司股东的净利润比上年同期增长150%，"
                     "扣除非经常性损益后的净利润比上年同期下降30%。") == pytest.approx(-0.3)
-    # Short/missing profit_dedt series must fall back to last_wan rather than raising IndexError.
+    # Missing/short profit_dedt or non-annual periods return None rather than falling back to 归母.
     assert event_discovery.forecast_deducted_yoy(
         {"change_reason": "非经常性损益为亏损约3,000万元。"}, "2025-12-31", 12000.0, 10000.0,
         {"years": ["2024"], "profit_dedt": []},
-    ) == pytest.approx(0.5)
+    ) is None
+    cross_basis_row = {"change_reason": "非经常性损益约2,000万元。"}
+    assert event_discovery.forecast_deducted_yoy(
+        cross_basis_row, "2025-12-31", 15000.0, 10000.0, {"years": ["2024"], "profit_dedt": []}
+    ) is None
+    assert event_discovery.forecast_deducted_yoy(
+        cross_basis_row, "2025-09-30", 15000.0, 10000.0, {"years": ["2024"], "profit_dedt": [15000 * 1e4]}
+    ) is None
+    assert event_discovery.forecast_deducted_yoy(
+        cross_basis_row, "2025-12-31", 15000.0, 10000.0, {"years": ["2024"], "profit_dedt": [15000 * 1e4]}
+    ) == pytest.approx((13000.0 - 15000.0) / 15000.0)
+    assert event_discovery.evaluate_forecast_rows(
+        [{"ts_code": "000001.SZ", "ann_date": "20260120", "end_date": "20251231", "type": "预增",
+          "net_profit_min": 14500.0, "net_profit_max": 15500.0, "last_parent_net": 10000.0,
+          "change_reason": "非经常性损益约2,000万元。"}],
+        {"000001": {"code": "000001.SZ", "name": "样本", "status": "ok", "total_mv_yi": 30.0, "growth": 0.0,
+                    "years": ["2024"], "profit_dedt": [15000 * 1e4]}},
+        {}, set(), "20260120",
+    ) == []
+    # Current non-positive deducted profit still rejects as -inf even without a prior deducted figure,
+    # and explicitly stated deducted YoY still works without a same-basis prior.
+    for period, series in (("2025-12-31", []), ("2025-09-30", [10000 * 1e4])):
+        no_prior = {"years": ["2024"], "profit_dedt": series}
+        assert event_discovery.forecast_deducted_yoy(
+            {"change_reason": "扣除非经常性损益后的净利润为亏损：2,000万元–3,000万元。"}, period, 12000.0, 10000.0, no_prior
+        ) == -math.inf
+        assert event_discovery.forecast_deducted_yoy(
+            {"change_reason": "非经常性损益对净利润影响约1.5亿元。"}, period, 12000.0, 10000.0, no_prior
+        ) == -math.inf
+        assert event_discovery.forecast_deducted_yoy(
+            {"change_reason": "扣除非经常性损益后的净利润同比下降约40%。"}, period, 12000.0, 10000.0, no_prior
+        ) == pytest.approx(-0.4)
     # 688363 with its stated deducted YoY cut: only last year's deducted profit remains, which is no current figure.
     note = rows["688363.SH"]["change_reason"]
     cut = note.replace("，归属于母公司所有者的扣除非经常性损益的净利润同比增长55.68%到102.29%", "")
     assert cut != note and deducted(cut) is None
+
+
+def test_forecast_handles_null_trailing_profit_dedt_without_crashing():
+    pool = {
+        "000001": {"code": "000001.SZ", "name": "空扣非尾值", "status": "ok",
+                   "total_mv_yi": 40.0, "growth": 0.05, "years": ["2023", "2024"], "profit_dedt": [None]},
+    }
+    rows = [
+        {"ts_code": "000001.SZ", "ann_date": "20260120", "end_date": "20251231", "type": "预增",
+         "net_profit_min": 20000.0, "net_profit_max": 20000.0, "last_parent_net": 10000.0, "update_flag": "0"},
+        {"ts_code": "000001.SZ", "ann_date": "20260715", "end_date": "20260630", "type": "预增",
+         "net_profit_min": 12000.0, "net_profit_max": 12000.0, "last_parent_net": 5000.0, "update_flag": "0"},
+    ]
+    cands = event_discovery.evaluate_forecast_rows(rows, pool, {}, set(), ["20260120", "20260715"])
+    assert {(c["code"], c["period"]) for c in cands} == {("000001", "2025-12-31"), ("000001", "2026-06-30")}
+
+
+def test_tick_freezes_trigger_event_for_first_discovery_forecast_and_express(conn, monkeypatch):
+    from a_share_research import material as mat_mod, research, stock_codes
+    from a_share_research.sources import Document
+
+    captures = json.loads((DATA / "disclosure-checks.json").read_text())["tushare"]
+    forecast_row = json.loads((DATA / "forecast-nonrecurring.json").read_text())["rows"]["300054.SZ"]
+    express_row = captures["express"]["605016.SH"][0]
+    _seed_batch(conn, [
+        {"code": "605016.SH", "name": "百龙创园", "status": "ok", "total_mv_yi": 80.0, "growth": 0.15,
+         "years": ["2024"], "profit_dedt": [2.4e8]},
+        {"code": "300054.SZ", "name": "鼎龙股份", "status": "ok", "total_mv_yi": 143.0, "growth": 0.05,
+         "years": ["2024"], "profit_dedt": [forecast_row["last_parent_net"] * 1e4]},
+    ])
+    cninfo_docs = {
+        "605016": [Document("605016.SH", "百龙创园", "2025年度业绩快报公告", "", "2026-01-23",
+                            "https://static.cninfo.com.cn/finalpage/2026-01-23/express.PDF")],
+        "300054": [Document("300054.SZ", "鼎龙股份", "2025年度业绩预告", "", "2026-01-20",
+                            "https://static.cninfo.com.cn/finalpage/2026-01-20/forecast.PDF")],
+    }
+    monkeypatch.setattr(event_discovery, "fetch_cninfo_periodic", lambda day_iso, **kw: ([], False))
+    monkeypatch.setattr(market, "cached_response", lambda api, params: None)
+    monkeypatch.setattr(sources, "announcements", lambda code, days=14: (cninfo_docs.get(code, []), {}))
+
+    class DiscoveryPro:
+        def query(self, api, **params):
+            if api == "trade_cal":
+                return pd.DataFrame({"cal_date": ["20260120", "20260122", "20260123"]})
+            if api == "express":
+                if params.get("ann_date") == "20260123" or params.get("ts_code") == "605016.SH":
+                    return pd.DataFrame([express_row])
+                return pd.DataFrame()
+            if api == "forecast":
+                if params.get("ann_date") == "20260120" or params.get("ts_code") == "300054.SZ":
+                    return pd.DataFrame([forecast_row])
+                return pd.DataFrame()
+            if api == "income":
+                return pd.DataFrame(captures["income"].get(params.get("ts_code"), []))
+            return pd.DataFrame()
+
+    pro = DiscoveryPro()
+    monkeypatch.setattr(market, "client", lambda: pro)
+    now = datetime.fromisoformat("2026-01-23T18:00:00+08:00")
+    assert event_discovery.tick(conn, now=now, pro=pro) is True
+    event_discovery.reset_cooldown()
+    assert event_discovery.tick(conn, now=now, pro=pro) is True
+
+    rows = conn.execute("SELECT code, request FROM runs WHERE kind='research' ORDER BY id").fetchall()
+    assert [r["code"] for r in rows] == ["605016", "300054"]
+    for row, expected_prefix in zip(rows, ("X.express.605016.", "X.forecast.300054.")):
+        frozen = json.loads(row["request"])["events"]
+        assert len(frozen) == 1 and frozen[0]["id"] == 0 and frozen[0]["kind"] == "forecast"
+        ts_code = stock_codes.to_tushare_stock_code(row["code"])
+        report_doc = Document(ts_code, row["code"], "2025年半年度报告", "2025-06-30", "2025-08-20", "")
+        mat = mat_mod.Material(row["code"], row["code"], report_doc, {}, {}, [], "2026-01-23",
+                               {"catalog": {"D0": report_doc.info()}, "gaps": []})
+        listed = research.scan_events(conn, mat, frozen)
+        assert len(listed) == 1 and listed[0]["disclosure_facts"]["rows"]
+        assert any(r["id"].startswith(expected_prefix) for r in mat.table)
+
+    # Deduplicates synthetic id=0 trigger event against an open scan_events row sharing the same URL.
+    scan_id = conn.execute("INSERT INTO scans(status, requested_at) VALUES ('done', ?)", (db.now(),)).lastrowid
+    conn.execute(
+        "INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at, action) "
+        "VALUES (?, '605016', 'k1', '2025年度业绩快报公告', '2026-01-23', ?, 'forecast', 2, ?, 'deferred')",
+        (scan_id, cninfo_docs["605016"][0].url, db.now()),
+    )
+    frozen_express = json.loads(rows[0]["request"])["events"]
+    doc = Document("605016.SH", "百龙创园", "2025年半年度报告", "2025-06-30", "2025-08-20", "")
+    mat = mat_mod.Material("605016", "百龙创园", doc, {}, {}, [], "2026-01-23",
+                           {"catalog": {"D0": doc.info()}, "gaps": []})
+    deduped = research.scan_events(conn, mat, frozen_express)
+    assert len(deduped) == 1 and deduped[0]["id"] > 0
+
+    # Transient cninfo lookup failure must not block queuing a discovered candidate.
+    assert event_discovery._trigger_events(
+        {"code": "605016", "source": "express", "period": "2025-12-31", "announced": "2026-01-23"},
+        announcements=lambda code, days=14: (_ for _ in ()).throw(RuntimeError("cninfo down")),
+    ) == []
 
 
 def test_one_off_forecast_ranks_after_clean_candidates_and_flags_question():

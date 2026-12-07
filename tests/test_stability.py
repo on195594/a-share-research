@@ -112,7 +112,7 @@ def _material(sample: dict, *, prior: int | None = 37, market_date: str | None =
     return {'version': 2, 'sha256': 'variant', 'data': data}
 
 
-def _trial(conn, run_id: int, sample: dict, *, status='done', passed=1, body=None, app='a' * 64, **material) -> None:
+def _trial(conn, run_id: int, sample: dict, *, status='done', passed=1, verdict=None, body=None, app='a' * 64, **material) -> None:
     identity = {'application_sha256': app} | ({'failure': {'category': 'model_error'}} if status == 'failed' else {})
     conn.execute('INSERT INTO runs (id, code, kind, status, request, created_at, identity, material) '
                  "VALUES (?, ?, 'research', ?, ?, '2026-11-05T16:00:00+08:00', ?, ?)",
@@ -122,9 +122,9 @@ def _trial(conn, run_id: int, sample: dict, *, status='done', passed=1, body=Non
         return
     body = body or {'period': '2026-09-30', 'stance': {'action': sample['action']},
                     'valuation_calc': sample['valuation_calc'], 'prior': {'report_id': material.get('prior', 37)}}
-    conn.execute("INSERT INTO reports (id, run_id, code, period, passed, created_at, body) "
-                 "VALUES (?, ?, ?, '2026-09-30', ?, '2026-11-05T17:00:00+08:00', ?)",
-                 (run_id, run_id, sample['code'], passed, json.dumps(body, ensure_ascii=False)))
+    conn.execute("INSERT INTO reports (id, run_id, code, period, passed, verdict, created_at, body) "
+                 "VALUES (?, ?, ?, '2026-09-30', ?, ?, '2026-11-05T17:00:00+08:00', ?)",
+                 (run_id, run_id, sample['code'], passed, verdict, json.dumps(body, ensure_ascii=False)))
 
 
 def test_experiment_counts_only_listed_runs_with_every_outcome(tmp_path):
@@ -288,3 +288,30 @@ def test_stability_partitions_contract_mode_and_period_for_the_same_profile(tmp_
         assert {(g['contract'], g['input_mode'], g['period']) for g in rows} == set(groups)
     assert len(active['profiles']) == len(observed['profiles']) == 3
     assert 'median_range_pct' not in observed['summary']
+
+
+def test_stability_tracks_verdicts_without_conflating_with_stance(tmp_path):
+    stability = _load()
+    database = tmp_path / 'verdicts.db'
+    conn = db.migrate_database(database)
+    _trial(conn, 201, SAMPLES[116], verdict='值得继续研究')
+    _trial(conn, 202, SAMPLES[116], verdict='需要谨慎')
+    _trial(conn, 203, SAMPLES[118], verdict='需要谨慎')
+    _trial(conn, 204, SAMPLES[118], verdict='需要谨慎')
+    _trial(conn, 9001, SAMPLES[116], status='failed')
+    _trial(conn, 9002, SAMPLES[116], passed=0, verdict='不值得研究')
+    conn.commit()
+    observed = stability.observed(conn, '2026-11-01', None)
+    conn.close()
+    assert observed['summary'] == {'companies': 2, 'groups': 2, 'with_flip': 0, 'median_range_pct': 0.0}
+    assert [r['verdict'] for r in observed['groups'][1]['reports']] == ['值得继续研究', '需要谨慎']
+
+    exp = stability.experiment([(database, r) for r in (201, 202, 203, 204, 9001, 9002)])
+    by_run = {r['run']: r for r in exp['runs']}
+    assert by_run[201]['verdict'] == '值得继续研究' and by_run[202]['verdict'] == '需要谨慎'
+    assert by_run[9001]['verdict'] is None and by_run[9002]['verdict'] is None
+    assert exp['summary']['with_disagreement'] == 0 and exp['summary']['with_verdict_disagreement'] == 1
+    cable, catl = exp['companies']
+    assert (cable['code'], catl['code']) == ('603606', '300750')
+    assert (catl['verdicts'], catl['verdict_flips']) == ({'需要谨慎': 2}, 0)
+    assert (cable['verdicts'], cable['verdict_flips']) == ({'值得继续研究': 1, '需要谨慎': 1}, 1)

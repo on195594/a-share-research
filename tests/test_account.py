@@ -13,6 +13,7 @@ from a_share_research.policy import account_view, monitor, registry
 from a_share_research.tools.registry import Context, ToolError, invoke
 from support.accounts import batch, buy, submit
 from support.delivery import SUCCESS, saved
+from policy_v0.helpers import seed_position
 
 
 def test_mirror_helper_reports_target_directory_and_rejects_mirror_source(scan_db, tmp_path):
@@ -29,17 +30,19 @@ def test_mirror_helper_reports_target_directory_and_rejects_mirror_source(scan_d
 
 
 def test_account_tables_reject_what_the_old_schema_rejected(scan_db):
+    holding_id = seed_position(scan_db, "000963", 30, 800)
+    assert scan_db.execute("SELECT COUNT(*) FROM holding_thesis_versions").fetchone()[0] == 0
     with pytest.raises(sqlite3.IntegrityError):
         scan_db.execute("INSERT INTO holding_events (holding_id, code, event_type, event_date, created_at)"
-                        " VALUES (1, '600519', 'transfer', '2026-10-08', 'now')")
+                        " VALUES (?, '600519', 'transfer', '2026-10-08', 'now')", (holding_id,))
     scan_db.execute("INSERT INTO holding_thesis_versions (holding_id, version, l1, l2, rewrite_reason, status, created_at)"
-                    " VALUES (1, 1, 'a', 'b', 'c', 'active', 'now')")
+                    " VALUES (?, 1, 'a', 'b', 'c', 'active', 'now')", (holding_id,))
     with pytest.raises(sqlite3.IntegrityError):  # one active thesis per holding
         scan_db.execute("INSERT INTO holding_thesis_versions (holding_id, version, l1, l2, rewrite_reason, status,"
-                        " created_at) VALUES (1, 2, 'a', 'b', 'c', 'active', 'now')")
+                        " created_at) VALUES (?, 2, 'a', 'b', 'c', 'active', 'now')", (holding_id,))
     condition_id = scan_db.execute(
         "INSERT INTO holding_l3_conditions (holding_id, condition_text, created_at, updated_at)"
-        " VALUES (1, '旧条件', 'now', 'now')"
+        " VALUES (?, '旧条件', 'now', 'now')", (holding_id,),
     ).lastrowid
     assert scan_db.execute("SELECT evidence_cadence FROM holding_l3_conditions").fetchone()[0] == "unspecified"
     for invalid in (None, "monthly"):

@@ -273,7 +273,8 @@ def _eval_cumulative_inflection(
         return None
 
     dedt_series = u_row.get("profit_dedt") or []
-    last_annual_yi = (_finite(dedt_series[-1]) / 1e8) if dedt_series else None
+    last_dedt = _finite(dedt_series[-1]) if dedt_series else None
+    last_annual_yi = (last_dedt / 1e8) if last_dedt is not None else None
     q_num = QUARTER_INDEX[period[5:]]
     if q_num == 4:
         implied_annual_yi = profit_yi
@@ -396,11 +397,12 @@ def _forecast_text(row: dict) -> str:
 
 
 def forecast_deducted_yoy(row: dict, period: str, mid_wan: float, last_wan: float, u_row: dict) -> float | None:
-    """Deducted YoY a forecast states or implies, or None when its text gives no numbers.
+    """Deducted YoY a forecast states or implies, or None when its text or same-basis prior gives no answer.
 
     The stated YoY wins; otherwise a stated deducted profit, or 归母 minus a stated non-recurring
     amount, is set against the frozen prior deducted profit. A stated change of either is applied to last
-    year's figures. Non-positive deducted profit is -inf and a turnaround from a deducted loss is +inf.
+    year's figures. Non-positive deducted profit is -inf even without a prior deducted figure, a turnaround
+    from a deducted loss is +inf, and missing a same-basis prior returns None instead of falling back to 归母.
     """
     text = _forecast_text(row)
     if m := next(_current_matches(DEDUCTED_YOY, text), None):
@@ -408,12 +410,19 @@ def forecast_deducted_yoy(row: dict, period: str, mid_wan: float, last_wan: floa
         values = [float(v.replace(',', '')) for v in (low, high) if v is not None]
         return sum(values) / len(values) / 100 * (-1 if direction in ("下降", "减少") else 1)
     base = _prior_deducted_wan(u_row, period)
-    base = last_wan if base is None else base
     if found := _current_amount_wan(DEDUCTED_AMOUNT, text):
         amount, change = found
+        if not change and amount <= 0:
+            return -math.inf
+        if base is None:
+            return None
         deducted = base + amount if change else amount
     elif found := _current_amount_wan(NONRECURRING_AMOUNT, text):
         amount, change = found
+        if not change and mid_wan - amount <= 0:
+            return -math.inf
+        if base is None:
+            return None
         deducted = base + (mid_wan - last_wan) - amount if change else mid_wan - amount
     else:
         return None
@@ -959,6 +968,31 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
         return True
 
 
+def _trigger_events(best: dict, *, announcements=None, as_of: date | None = None) -> list[dict]:
+    """Best-effort lookup of the cninfo announcement matching a Signal A forecast or express trigger."""
+    if best.get("source") not in ("forecast", "express"):
+        return []
+    days = max(14, min(550, (as_of - date.fromisoformat(best["announced"])).days + 5)) if as_of is not None else 14
+    try:
+        docs, _ = (announcements or sources.announcements)(best["code"], days=days)
+    except Exception as exc:
+        log.warning("event_discovery cninfo lookup %s %s failed: %s", best["code"], best["announced"], market.redact_error(exc))
+        return []
+    matches = [
+        doc for doc in docs
+        if doc.url
+        and doc.announced == best["announced"]
+        and (classified := scans.classify(doc.title)) is not None
+        and classified[0] == "forecast"
+        and material.estimate_source(doc.title) == best["source"]
+        and scans.period_of(doc.title) == best["period"]
+    ]
+    if not matches:
+        return []
+    chosen = max(matches, key=lambda d: (any(w in d.title for w in ("修正", "修订", "更新", "更正")), d.url))
+    return [{"id": 0, "code": best["code"], "title": chosen.title, "announced": chosen.announced, "url": chosen.url, "kind": "forecast"}]
+
+
 def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
     """Queue at most one research run per idle tick within the shared daily allowance."""
     global _next_tick
@@ -1001,6 +1035,7 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
     question = render_prompt(
         "discovery_question.j2", event=best, trap=best["windfall"], one_off=best.get("one_off", False),
     ).strip()
+    frozen_events = _trigger_events(best, as_of=at.date())
     run_id = service.submit(
         conn,
         best["code"],
@@ -1008,6 +1043,7 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
         name=best["name"],
         question=question,
         requester=REQUESTER,
+        events=frozen_events or None,
     )
     _next_tick = time.monotonic() + AFTER_QUEUE_COOLDOWN_SECONDS
     log.info(

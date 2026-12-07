@@ -208,7 +208,10 @@ def scan_events(conn, material: Material, frozen: list[dict]) -> list[dict]:
     from a_share_research import scans
     merged = {e["id"]: e for e in frozen}
     for event in scans.open_events(conn, material.code):
-        merged.setdefault(event["id"], scans.event_context(event))
+        ctx = scans.event_context(event)
+        if ctx.get("url"):
+            merged = {k: v for k, v in merged.items() if not (k == 0 and v.get("url") == ctx["url"])}
+        merged.setdefault(ctx["id"], ctx)
     if not merged:
         return []
     catalog = material.extra["catalog"]

@@ -96,11 +96,12 @@ BATCH_QUESTION = "候选初筛深挖：从 6–12 个月持有角度，回报来
 
 
 def source(request: dict) -> str | None:
-    """'batch' for screening deep dives, 'active' for owner/agent blind research, 'holdings_context' for
-    research that saw a frozen position snapshot, None for feedback checks.
+    """'batch' for historical BATCH_QUESTION deep dives, 'active' for standard blind research
+    (owner, screening-batch seat fills, event-discovery, capital-decision, ready), 'holdings_context'
+    for research that saw a frozen position snapshot, None for feedback checks.
 
-    Holdings-aware research is its own source, so first-report dedup and every summary keyed by source
-    never let it take or share a blind sample's slot.
+    Scoring groups by research style rather than discovery channel provenance (`candidates._sources`),
+    and isolates holdings-aware research so first-report dedup never shares a blind sample's slot.
     """
     if request.get("feedback"):
         return None
