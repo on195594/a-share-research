@@ -13,30 +13,46 @@
 | `method-cards/`、`skill/`、`scripts/` | 运行方法卡、可分发 `a-share` Skill、标准库 MCP 客户端 `ashare.py` 与稳定性测量 `stability.py`。 |
 | `compose.yaml`、`ops/`、`docs/`、`tests/` | 单镜像三进程编排、宿主客户端打包与 Hermes 定时脚本、专题规范与实施计划、回归测试套件。 |
 
-准备 Python ≥3.13、`uv`、Node.js 24、本机 `pi`、`pdftotext` 与 `poppler-data`，执行 `uv sync`。按 [`.env.example`](.env.example) 创建 `0600` `.env`，配置 TuShare 凭据、pi 路径、`PUBLIC_BASE_URL`、≥32 字符 `SESSION_SECRET` 及 GitHub OAuth 参数（本地开发可设 `PUBLIC_BASE_URL=http://127.0.0.1:8610`、`DEV_LOGIN=1` 与独立 `DATA_DIR`）。显式迁移数据库后启动服务、运行单股研究或跑固定评估集：
+准备 Python ≥3.13、`uv`、Node.js 24、本机 pi、`pdftotext` 与 `poppler-data`，执行 `uv sync`。非生产进程一律显式使用独立 `DATA_DIR`；开发 Web **禁止加载生产 `--env-file .env`**。在独立 shell 启动回环实例（另开进程时沿用同一组开发环境变量；行情令牌按需单独注入）：
 
 ```bash
-uv run --env-file .env python -m a_share_research.db migrate
-uv run --env-file .env uvicorn a_share_research.web:app --port 8610
-uv run --env-file .env python -m a_share_research.worker --lane slow
-uv run --env-file .env python -m a_share_research.worker --lane fast
-uv run --env-file .env python -m a_share_research.research 600519 --question '最新财报改变了什么？'
-DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.research   # 无参数运行固定评估集
+umask 077
+work=$(mktemp -d)
+export DATA_DIR="$work/data" EVAL_REPORT_DIR="$work/eval" REPORT_RC_DAILY_BUDGET=0
+export PUBLIC_BASE_URL=http://127.0.0.1:8610 DEV_LOGIN=1
+export SESSION_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+uv run python -m a_share_research.db migrate
+uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 ```
 
-- **模型热切换与缓存**：Web「设置」页修改角色模型会写入 `DATA_DIR/models.json` 并自下一任务生效，删除该文件即恢复[内置配置](a_share_research/model_profile.json)。设 `TUSHARE_CACHE=0` 可关闭行情响应缓存（`report_rc` 每日预算与冷却仍记录于 `DATA_DIR/tushare_cache.db`）。
-- **浏览器验收会话**：签发短期 `0600` Playwright `storageState` 在桌面与手机尺寸验收页面与账本流程，结束后退出并清理临时目录：
+按需运行 `uv run python -m a_share_research.worker --lane slow`（或 `fast`）、`uv run python -m a_share_research.research 600519 --question '最新财报改变了什么？'`；无参数运行固定评估集。非归档单股与回放的 `EVAL_REPORT_DIR` 须留在会话目录。优先 `--replay`；实时行情或以 SQLite 只读在线备份复制行情缓存时避开盘中与[定时窗口](#hermes-定时任务与同步)，不专测 `report_rc` 的在线验证设 `REPORT_RC_DAILY_BUDGET=0`。`TUSHARE_CACHE=0` 仅关闭响应缓存，不关闭日预算与冷却。不得裸 `cp` 运行中的生产数据库。
+
+- **离线 pi 预检**：发布/热覆写入口自动隔离。手工检查同一份合并配置时，用私有副本，不在宿主状态目录直接跑：
   ```bash
-  release_browser_dir=$(mktemp -d /tmp/a-share-browser.XXXXXX)
-  uv run --env-file .env python -m a_share_research.login_token --minutes 15 --storage-state "$release_browser_dir/state.json"
+  (
+    set -e
+    umask 077
+    source_pi=${PI_AGENT_DIR:-$HOME/.pi/agent}
+    agent=$(mktemp -d)
+    trap 'rm -rf -- "$agent"' EXIT
+    for name in auth.json models-store.json; do
+      if test -f "$source_pi/$name"; then install -m 600 "$source_pi/$name" "$agent/$name"; fi
+    done
+    ln -s "$source_pi/install" "$agent/install"
+    uv run python -c 'import sys; from a_share_research.model_profile import load_active; sys.stdout.buffer.write(load_active().raw)' > "$agent/profile.json"
+    PI_AGENT_DIR="$agent" PI_OFFLINE=1 node agent-runner/main.ts check --profile "$agent/profile.json"
+  )
   ```
+- **在线模型验证**：OAuth（如 `openai-codex`）必须使用带锁的宿主 `PI_AGENT_DIR`，**禁止克隆 `auth.json` 至丢弃式目录**；使用独立静态 `*_API_KEY` 时可用空 `0700` 临时目录，仅软链宿主 `install`。不混用两种配方，验证后仅清理本次副本。
+- **模型热覆写**：所有者仍可在 Web 设置角色。运维先将候选 JSON 私下放到 worker 可读位置（非生效路径），执行 `docker compose exec -T worker python -m a_share_research.model_profile --apply /data/candidate.json`。同构隔离环境用同一模块入口；`--file` 仅预览。程序合并[默认档](a_share_research/model_profile.json)、离线预检、在数据库写锁内拒绝在途研究，以 `0600` 备份原文件至同目录 `models-backup-*.json`，再原子替换，下次任务生效。回切旧配置用备份走同一入口；无覆写时使用默认档。
+- **靶向回归**：在独立数据目录以 `nice -n 15 uv run pytest -x -q <测试路径>` 运行对应 `tests/test_<模块>*.py`、`tests/core/`、`tests/policy_v0/` 或 `tests/test_layering.py`。跨模块跑 `nice -n 15 uv run --no-sync --offline pytest -x -q tests/`；涉及 runner 或协议跑 `nice -n 15 node --test 'agent-runner/tests/*.test.ts'`。
 
 ## Web、MCP 接入与宿主客户端
 
 `web` 在 `/mcp` 提供 Streamable HTTP MCP（资源地址 `PUBLIC_BASE_URL` + `/mcp`，Host/Origin 失配返回 421；`/health` 查存活，`/ready` 只读校验 schema 版本、WAL 与凭据状态，未就绪返回 503；每次调用写脱敏 `mcp_call` 日志）。网页 `/connections` 用于复制地址、管理 OAuth 2.1 客户端授权与下载 Skill；本机也可为各宿主签发独立 PAT 或管理网页审计主体 `web-owner-proxy`：
 
 ```bash
-DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys create CLIENT
+DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys create CLIENT --output-file /absolute/private/client.pat
 DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys list
 DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys revoke 授权编号
 uv run --env-file .env python -m a_share_research.api_keys web-proxy enable   # 支持 enable / disable / strip-token
@@ -48,7 +64,7 @@ uv run --env-file .env python -m a_share_research.api_keys web-proxy enable   # 
 python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /home/lin --mcp-url https://stock.keyi.win/mcp
 ```
 
-按生成的 `manifest.json` 核对哈希并备份原配置后，将 `bin/ashare`（`0700`）装入 `~/.local/bin/ashare`，将 `skill/a-share/SKILL.md` 与对应 `configs/*` 合入各宿主配置并设置 `ASHARE_{HOST}_ASSISTANT_TOKEN`（pi 同机已装 Codex `~/.agents/skills/a-share/` 时自动复用发现，配置启用后执行 `/reload`），调用 `research_card` 完成验权。
+生成前须提交打包输入；按生成的 `manifest.json` 与已安装产物核对哈希，存在差异时备份原配置、避开定时窗口并以同目录临时文件原子替换：将 `bin/ashare`（`0700`）装入 `~/.local/bin/ashare`，将 `skill/a-share/SKILL.md` 与对应 `configs/*` 合入各宿主配置并设置 `ASHARE_{HOST}_ASSISTANT_TOKEN`（pi 同机已装 Codex `~/.agents/skills/a-share/` 时自动复用发现，配置启用后执行 `/reload`），调用 `research_card` 完成验权。
 
 ### CLI 与退出码
 
@@ -71,7 +87,7 @@ ashare call research_card --json '{"code":"600519"}'
 
 所有工具的完整名称、输入输出 Schema、读写属性与错误码以 [`a_share_research/tools/registry.py`](a_share_research/tools/registry.py) 单源定义为准，运行时通过 `ashare tools` 或 MCP `tools/list` 实时获取（`errors` 字段仅列通用基础错误码，运行时还可能返回 `policy_activation_changed`、并发控制错误或 `service_failure`）：
 
-- **研究、初筛、扫描与资金决定**：涵盖检索与读卡（`research_search`、`research_cards`、`research_card`、`research_report`、`research_reports`、`research_methods`、`research_method`、`research_company_lookup`；`compact=false` 展开原文或明细）、研究与纠错受理（`research_request` 支持 `holdings_context=true`、`research_feedback`、`research_status`、`research_queue`、`research_retry`）、短期价格参考（`research_price_request`、`research_price`）、年度批次（`research_batch*`）、扫描与订阅（`research_scan_*`、`research_subscriptions*`）及收盘资金决定与模拟记分（`capital_decision_request`、`capital_recommendation`、`capital_scores`）。支持 `request_id` 的写请求按调用凭据与 `request_id` 幂等复用；无 `request_id` 的工具按各自业务键复用或覆盖（如 `capital_decision_request` 按资金范围/收盘日/账本版本、`research_retry` 按 `run_id`、`research_subscriptions_replace` 按 `codes`），`account_evidence` 标为非幂等写入（重复上传复用文件哈希但会新增上传记录）。
+- **研究、初筛、扫描与资金决定**：涵盖检索与读卡（`research_search`、`research_cards`、`research_card`、`research_report`、`research_reports`、`research_methods`、`research_method`、`research_company_lookup`；`compact=false` 展开原文或明细）、研究与纠错受理（`research_request` 支持 `holdings_context=true`、`research_feedback`、`research_status`、`research_queue`、`research_retry`）、短期价格参考（`research_price_request`、`research_price`）、年度批次（`research_batch*`）、扫描与订阅（`research_scan_*`、`research_subscriptions*`）及收盘资金决定与模拟记分（`capital_decision_request`、`capital_recommendation`、`capital_scores`）。支持 `request_id` 的写请求仅在同一未轮换、未 `strip-token` 的凭据下按 `request_id` 幂等复用；轮换或剥离 bearer 后先查旧回执，不能换身份盲重试；无 `request_id` 的工具按各自业务键复用或覆盖（如 `capital_decision_request` 按资金范围/收盘日/账本版本、`research_retry` 按 `run_id`、`research_subscriptions_replace` 按 `codes`），`account_evidence` 标为非幂等写入（重复上传复用文件哈希但会新增上传记录）。
 
 ### 账户凭证、周期分析与净值
 
@@ -96,9 +112,10 @@ MCP 侧先调 `policy_current` 读取当前 `activation.id`，作为后续请求
 ## 重放、备份、初筛与记分命令
 
 ```bash
+# 本地示例沿用上方独立 DATA_DIR/EVAL_REPORT_DIR；先准备隔离材料副本。
 # 材料重放（整跑或 stdio MCP 单跑）、调用报表、只读巡检与备份恢复（恢复后须执行目标版本 migrate 切回 WAL）
-DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.research --replay 1
-DATA_DIR=/tmp/research-eval uv run python -m a_share_research.research_mcp --replay 1
+uv run python -m a_share_research.research --replay 1
+uv run python -m a_share_research.research_mcp --replay 1
 DATA_DIR=/path/to/data uv run python -m a_share_research.eval_report RUN_ID
 docker exec a-share-research-worker python -m a_share_research.integrity
 uv run python -m a_share_research.backup create /absolute/data/app.db /absolute/private/new-backup
@@ -122,14 +139,38 @@ DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --
 生产三容器（`web` 映射 `127.0.0.1:8620/8621:8620`，两槽 worker 挂载 `~/.pi`）共用镜像 `a-share-research-web:<commit>`、`.env` 与 `/home/lin/a-share-research-data`，Nginx 转发 `https://stock.keyi.win`（`/mcp` 与 `/account/evidence` 请求体上限 `28m`）。在与 `origin/main` 同步的 `HEAD` 上执行固定发布入口（改配置加 `--allow-config`；仅预览政策差异加 `--plan-policy`）：
 
 ```bash
-set -o pipefail
-release_code=$(git rev-parse --short HEAD)
-git archive "$release_code" | docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t "a-share-research-web:$release_code" -
+set -e -o pipefail
+git fetch origin main
+revision=$(git rev-parse HEAD)
+test "$revision" = "$(git rev-parse origin/main)"
+release_code=$(git rev-parse --short "$revision")
+git archive "$revision" | docker build --build-arg GIT_COMMIT="$revision" -t "a-share-research-web:$release_code" -
+git fetch origin main
+test "$revision" = "$(git rev-parse HEAD)" && test "$revision" = "$(git rev-parse origin/main)" || exit 1
 uv run python -m a_share_research.deploy "$release_code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$release_code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-发布工具依次完成：① 空闲与 `ENTRY_PATHS` 冻结批次检查、Web 配置及角色模型预检（切换到 `HEAD` 时执行 `agent-runner check`，重发历史镜像或镜像/政策未变化时跳过）；② 停服复查、SQLite 与原件备份及 `rollback-<code>` 镜像打标；③ 目标镜像 `db migrate` 与三容器启动；④ 8620/8621 `/ready`、双槽与政策自动激活验收（身份变化时以 `local:deploy` 沿用原参数激活），并轮替保留最近 3 份备份与两级回退镜像。同库版本回退直接用同一入口重发目标提交镜像；跨数据库版本回退见[实施计划](docs/implementation-plan.md#当前部署)。
+发布工具依次完成：① 空闲与 `ENTRY_PATHS` 冻结批次检查、Web 配置及角色模型预检（切换到 `HEAD` 时执行 `agent-runner check`，重发历史镜像或镜像/政策未变化时跳过）；② 停服复查、SQLite 与原件备份及 `rollback-<code>` 镜像打标；③ 目标镜像 `db migrate` 与三容器启动；④ 8620/8621 `/ready`、双槽与政策自动激活验收（身份变化时以 `local:deploy` 沿用原参数激活），并轮替保留最近 3 份备份与两级回退镜像。若构建期间主线前进，重新核对区间、构建，不得用回退开关绕过预检。
+
+**故障恢复**：先确认 `.git/ashare-deploy.lock` 未被持有，核查最新发布目录的 `release-state.json`、实际容器、备份 manifest 与 `PRAGMA user_version`。迁移前中止并成功重启原容器为 `aborted_restarted`；迁移/启动/验收失败且已停服为 `failed_offline`。若 `restart_failed`、`stop_failed`，或进程被强杀/主机掉电只留下 `switching`，不能据此判定运行态；锁空闲且部分存活时只可先 `docker compose stop` 收敛至全停服，再恢复。禁止在发布工具外 `docker compose up -d`。
+
+- schema 未递增：重发已验证的上一生产镜像，历史提交必须显式加 `--rollback`；配置差异另加 `--allow-config`。若跟踪的 Compose 变更有误，先推送 `git revert` 恢复配置，再走固定入口；若仅同提交 `.env` 配置错误，恢复事前 `0600` 私有备份，在现有容器全停服且均属 HEAD 时以 `--recover-offline --allow-config` 重发 HEAD，仍须模型预检。
+- schema 已递增：旧镜像不能直开，须获当次授权才可恢复备份/切换生产数据目录，按[跨版本回退](docs/implementation-plan.md#当前部署)用**目标旧版本**恢复，禁止对恢复副本跑新版迁移。若需超过自动轮替窗口长期留存，预先把已核验的完整备份（含原件 bundle）另存 `DATA_DIR` 外，将旧镜像打入独立仓库名或用 `docker save` 归档。
+- **凭据与只读验收**：按[客户端命令](#webmcp-接入与宿主客户端)用 `api_keys create CLIENT --output-file <新路径>` 签发 PAT（独占创建 `0600` 文件，不输出 bearer）。轮换/撤销在用 Hermes PAT 或停用网页代理前，核对 `scheduled_runs` 去重和代理影响。
+- 发布后只读验收：在主机生产运维 shell 指定正确的生产 `DATA_DIR` 与 `PUBLIC_BASE_URL`（不是开发登录），在独立子 shell 执行下例。桌面/手机均只访只读页；验收会话禁止表单、授权及其他写请求。用毕或异常时用 CLI 吊销，再删除本次临时状态；旧版签发的普通会话仍须按原方式登出或等其过期。
+
+```bash
+(
+  set -e
+  umask 077
+  state_dir=$(mktemp -d)
+  state="$state_dir/state.json"
+  uv run python -m a_share_research.login_token --minutes 15 --storage-state "$state"
+  trap 'uv run python -m a_share_research.login_token revoke --storage-state "$state" && rm -f "$state" && rmdir "$state_dir"' EXIT
+  # 在此使用 "$state" 完成只读浏览器验收；不得输出文件或 cookie。
+)
+```
 
 ## Hermes 定时任务与同步
 

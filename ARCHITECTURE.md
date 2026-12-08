@@ -57,4 +57,4 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 ## 数据层与迁移治理
 
 - **标识、布局与选样常量**：带股票代码的表以六位数字 `company_key` 关联公司（含 `code` 表按需设生成列，`account_journal` 与 `account_analysis_history` 等为普通 `TEXT` 列；查询前调 [`stock_codes.normalize_key`](a_share_research/stock_codes.py)）；大字段（`request`/`identity`/`material`/`body`/`response`/`prompt`）置表尾，`runs.id` 与 `reports.id` 用 `AUTOINCREMENT`。通用查询复用 `db.RESEARCH_ORIGINAL` 与 `db.FORMAL_REPORT`，冻结记分保持 [`validation.py`](a_share_research/validation.py) 原选样语义。
-- **可重入迁移与恢复校准**：`db.migrate()` 在事务内逐版升级并更新 `user_version`（特定表重构迁移按需核对表结构、重建索引与检查外键）；全库 `PRAGMA integrity_check`、外键及原件巡检由 [`integrity.py`](a_share_research/integrity.py) 承担，回退镜像兼容在发版前用生产副本预演验证。从旧备份恢复时先排空停服，记录现库 `runs`/`reports` 序列高水位与账本引用报告号，在独立恢复目录执行目标版本 `migrate` 切回 WAL 并抬齐序列高水位、核实报告引用完整后再切换 `DATA_DIR`。
+- **可重入迁移与恢复校准**：`db.migrate()` 只升不降，在事务内逐版升级并更新 `user_version`；schema 递增后旧镜像不能直接打开新库，跨版本回退须使用兼容备份，禁止对恢复副本运行新版迁移。特定表重构迁移按需核对表结构、重建索引与检查外键；全库 `PRAGMA integrity_check`、外键及原件巡检由 [`integrity.py`](a_share_research/integrity.py) 承担，回退镜像兼容在发版前用生产副本预演验证。从旧备份恢复时先排空停服，记录现库 `runs`/`reports` 序列高水位与账本引用报告号，在独立恢复目录执行目标版本 `migrate` 切回 WAL 并抬齐序列高水位、核实报告引用完整后再切换 `DATA_DIR`。
