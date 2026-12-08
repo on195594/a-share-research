@@ -136,7 +136,7 @@ DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --
 
 ## 部署、政策激活与回退
 
-生产三容器（`web` 映射 `127.0.0.1:8620/8621:8620`，两槽 worker 挂载 `~/.pi`）共用镜像 `a-share-research-web:<commit>`、`.env` 与 `/home/lin/a-share-research-data`，Nginx 转发 `https://stock.keyi.win`（`/mcp` 与 `/account/evidence` 请求体上限 `28m`）。在与 `origin/main` 同步的 `HEAD` 上执行固定发布入口（改配置加 `--allow-config`；仅预览政策差异加 `--plan-policy`）：
+生产三容器（`web` 映射 `127.0.0.1:8620/8621:8620`，两槽 worker 挂载 `~/.pi`）共用镜像 `a-share-research-web:<commit>`、`.env` 与 `/home/lin/a-share-research-data`，Nginx 转发 `https://stock.keyi.win`（`/mcp` 与 `/account/evidence` 请求体上限 `28m`）。从干净的生产运维 shell（不继承开发用 `DATA_DIR` 等 Compose 覆盖变量）在与 `origin/main` 同步的 `HEAD` 上执行固定发布入口；意外命中配置门禁先核对三服务配置哈希，不要盲加开关（改配置加 `--allow-config`；仅预览政策差异加 `--plan-policy`）：
 
 ```bash
 set -e -o pipefail
