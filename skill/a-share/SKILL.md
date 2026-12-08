@@ -5,7 +5,7 @@ description: 通过统一 A 股服务读取研究报告与论点卡、处理账�
 
 # A 股服务入口
 
-沿用宿主已配置的服务与私有凭据，先通过 MCP `tools/list`（CLI 执行 `ashare --config <私有配置> tools`）发现当前授权可见的工具及 `input_schema`，以实时发现结果为准组织调用。凭据令牌始终保存在私有配置文件中。服务连接、鉴权或数据存在缺口时，直接根据回执错误码说明缺失项与恢复步骤。
+沿用宿主已配置的服务与私有凭据，先通过 MCP `tools/list`（返回 `inputSchema`/`outputSchema`）或 CLI `ashare --config <私有配置> tools`（映射为 `input_schema`/`output_schema`）发现当前授权可见的工具与参数约束，以实时发现结果为准组织调用。凭据令牌由宿主配置管理（原生 MCP 配置通过环境变量引用，CLI 存于私有 JSON 配置文件中），勿在输出或命令参数中明文回显。服务连接、鉴权或数据存在缺口时，直接根据回执错误码说明缺失项与恢复步骤。
 
 ## 核心不变量与表达原则
 
@@ -25,6 +25,6 @@ description: 通过统一 A 股服务读取研究报告与论点卡、处理账�
   - 组合与公司全景先读 `account_portfolio_overview`、`research_company_overview`。
   - 持仓监控先调 `policy_current` 确认生效身份，再用 `policy_guide` 按需加载对应监控指南，结合 `as_of`、`data_status` 与缺口解读快照。
 - **账户凭证、对账与净值**：
-  - 账户工具默认作用于唯一绑定账本。先经 `account_evidence` 上传原图或交割单并由 `account_evidence_recent` 取 SHA-256：成交要素齐备时展示拟入账事件与期末快照（券商未单列佣金税费按现金差额推算填入 `fees`，股票卖出印花税按 0.5‰ 填 `tax` 并注明推算），获用户确认后调 `account_submit`；仅有资产汇总截图时核对时序后调 `account_observe`。
+  - 账户工具默认作用于唯一绑定账本。先经 `account_evidence` 上传原图或交割单并由 `account_evidence_recent` 取 SHA-256：成交要素齐备时展示拟入账事件与期末快照（券商未单列佣金税费按现金差额推算填入 `fees`，股票卖出印花税按 `2023-08-28`（上海时间）起 0.5‰、此前 1‰ 填 `tax` 并注明推算），获用户确认后调 `account_submit`；仅有资产汇总截图时核对时序后调 `account_observe`。
   - 区间单位净值与基准对比调 `account_nav`（留意 `gaps` 截至日）；持仓周期论点、L3、预警与 Tier 经 `account_cycle_analysis_current/history` 读取，确认后按预期版本与证据调 `account_cycle_analysis_initialize/update`。
-- **异常恢复**：`invalid_arguments` 按字段路径修正重提；`conflict` 核对原请求与账本状态；`busy`、`unavailable`、`auth_unavailable`、`service_failure` 稍后按原凭据、参数与 `request_id` 重试；502、超时或断连结果未知，先查回执；同一逻辑请求始终沿用原凭据、参数与 `request_id` 查回或重试，只有真正新任务才新建 `request_id`。
+- **异常恢复**：`invalid_arguments` 按字段路径修正重提；`conflict` 核对原请求与账本状态；`busy`、`unavailable`、`auth_unavailable`、`service_failure` 稍后按原凭据与原参数重试；502、超时或断连结果未知时先查回执。仅在工具 schema 声明接受 `request_id` 时沿用原 `request_id` 查回或重试（无 `request_id` 参数的工具如 `capital_decision_request`、`research_retry`、`schedule_ack` 勿附加该字段，否则会因禁止额外字段报错；`account_evidence` 为非幂等写入，断连后先用 `account_evidence_recent` 核查，避免直接重传新增重复记录），只有真正新任务才新建 `request_id`。

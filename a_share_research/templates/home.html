@@ -55,7 +55,7 @@
     {% for change in recommendation.changes %}
     <div class="capital-change">
       {% for leg in change.legs %}
-      <h2>{{ '买入' if leg.side == 'buy' else '卖出' }} {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股 <a class="code" href="/stock/{{ leg.code }}/overview">{{ leg.code }}</a></h2>
+      <h2>{{ '买入' if leg.side == 'buy' else '卖出' }} {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %} <a class="code" href="/stock/{{ leg.code }}/overview">{{ leg.code }}</a></h2>
       {% if leg.status != 'executable' %}<p class="flag">{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endif %}
       {% endfor %}
       <p><strong>资金去向</strong> · {{ change.funding_source }} → {{ change.destination }}</p>
@@ -81,7 +81,7 @@
       <p class="small muted">{{ plan_basis() }}</p>
       {% for alt in recommendation.alternatives %}
       <div class="plan">
-        <p><strong>{% for leg in alt.legs %}{% if not loop.first %} → {% endif %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.name or leg.code }} <span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% endfor %}</strong></p>
+        <p><strong>{% for leg in alt.legs %}{% if not loop.first %} → {% endif %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.name or leg.code }} <span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}{% endfor %}</strong></p>
         {% for leg in alt.legs if leg.status != 'executable' %}<p class="flag">{{ leg.name or leg.code }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endfor %}
         {{ plan_figures(alt.plan, recommendation.unknowns) }}
         <p class="plan-verdict"><strong>未采纳</strong> · {{ alt.verdict }}</p>

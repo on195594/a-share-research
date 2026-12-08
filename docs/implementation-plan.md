@@ -7,13 +7,13 @@
 | 候选发现与年度池 | 2027-05（当年 5 月第 3 个上交所交易日，由交易日历动态确定）首个 `screen-v1.6` 年度批 | 验证 5–11 月年度唯一受理窗口、高基期低 PE 席位跳过、Q20/S10 缺卡自动排入盲研及缺口异常通知；批次 1–3 按原规则跟踪至到期结案（见[初筛与验证](judgment-validation.md)）。 |
 | 顾问通知与披露锚点 | 2027-01 年报预告季 | 结合真实通知量校准冷却与日名额；首个真实预告/快报到达后核对 `X.forecast`/`X.express` 锚点匹配、机械判定与报表窗口缺值。 |
 | 方法库与契约演进 | 2027-01-01 及后续模型升级 | 契约 24 已解除探索阶段对方法卡与工具检索的抑制并统一 7 张纯文本运行卡关键词；观察生产单股研究的方法卡命中率变化，并在 E 类模型升级后重跑 `{# 样本: … #}` 案例消融冗余提示词脚手架。 |
-| 判断验证（V0–V5 / A3） | 2027-01 起新披露及 2026 年报季 | 2026 年报披露后首次结算 V1 预测与 V5 议程状态（抽查 `unable` 占比及已关闭议程终止继承情况）；跟踪 H3 披露响应超额，待 A3 满 60 条 120 日观测后对照 v1、模型概率 v2 与 25/50/25 固定权重。 |
-| 资金决定三月期复盘 | 2027-03-01（建议 #1 满三个月） | 核查四项指标：AI 自主增值合计（宿主减仓单列）、买入个股对比同批初筛池收益、来源漏斗（按 `event-discovery` 与 `screening-batch` 对比补证 → 通过报告 → 进入建议转化率）、账户相对中证 800 全收益与最大回撤。满 6 个到期批次前保持初筛因子稳定。 |
+| 判断验证（V0–V5 / A3） | 2027-01 起新披露及 2026 年报季 | 2026 年报披露后首次结算 V1 预测与 V5 议程状态（抽查 `unable` 占比及已关闭议程终止继承情况）；跟踪 H3 披露响应超额，待 A3 满 60 条 120 日观测后对照 v1 与 v2。 |
+| 资金决定三月期复盘 | 2027-03-01（建议 #1 满三个月） | 核查四项指标：AI 自主增值合计（宿主减仓单列）、买入个股对比同批初筛池收益、来源漏斗（按 `event-discovery` 与 `screening-batch` 对比补证 → 通过报告 → 进入建议转化率）、账户相对中证 800 全收益表现。满 6 个到期批次前保持初筛因子稳定。 |
 | 立场与等待代价（V4） | 2027-05 首批等价格样本到期 | 对比 ±5% 边界与非边界样本、`add_trigger` 参考检查点区分力及过期未触发等待代价。 |
 
 ### 范围边界
 
-银行、保险与券商暂未纳入研究范围；后续若扩展金融行业，先建立专属财务表口径与每细分两家公司的评估子集。
+金融类公司暂未纳入研究范围（具体按非一般工商企业报表口径与金融行业/名称规则排除，以 [`companies.py`](../a_share_research/companies.py)、[`material.py`](../a_share_research/material.py) 与 [`screening_factors.py`](../a_share_research/screening_factors.py) 为准）；后续若扩展金融行业，先建立专属财务表口径与每细分两家公司的评估子集。
 
 ## 已交付里程碑
 
@@ -41,7 +41,7 @@
      docker run --rm --network none --user 1000:1000 -v /absolute/private/new-recovery:/data -e DATA_DIR=/data a-share-research-web:<v29_short> python -m a_share_research.db migrate --database /data/app.db
      docker run --rm --network none --user 1000:1000 -v /absolute/private/new-recovery:/data -e DATA_DIR=/data a-share-research-web:<v29_short> python -m a_share_research.integrity --db /data/app.db --pdf-dir /data/pdf
      ```
-  3. 排空并停止三容器，按[数据层治理](../ARCHITECTURE.md#数据层与迁移治理)抬齐 `runs`/`reports` 序列高水位并核实账本报告引用，按需复制 `models.json` 后原子切换生产 `DATA_DIR`。
+  3. 排空并停止三容器，按[数据层治理](../ARCHITECTURE.md#数据层与迁移治理)抬齐 `runs`/`reports` 序列高水位并核实账本报告引用，按需复制 `models.json` 后原子切换生产 `DATA_DIR`（注：`deploy()` 从已有 `a-share-research-web` 容器的 `/data` 挂载源确定预检、备份与迁移目录，并非从新 Compose 配置读取；因此建议将恢复目录原地切回原生产 `DATA_DIR` 路径后再重发目标 v29 镜像，若更改了 Compose 绑定路径则须同步加 `--allow-config` 且先确保挂载路径一致）。
   4. 按[固定发布入口](../README.md#部署政策激活与回退)重发目标 v29 镜像并验收就绪。
 
 ## 待真实事件的观察

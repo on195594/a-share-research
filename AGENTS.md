@@ -30,7 +30,7 @@
 - 端到端主导设计、编码、文档、验证与仓库提交推送；可自主从生产报告、缺口与复核记录识别改进项，调整提示词、研究工具、机械核验、方法卡与运行上限，支持按清晰边界委派子任务并对结果负责。
 - 使用 `uv add` / `uv remove` 管理依赖并提交 `uv.lock`；按需运行真实付费行情与模型研究任务。
 - 启动与停止本机开发实例（固定 `--port 8610`，按 `ss -ltnp` 查到的自身 PID 停止）；常规运维 Web 与 MCP 双入口。
-- 例行发布与数据库迁移：通过 [README 固定入口](README.md#部署政策激活与回退)执行（含表列重构、数据迁移、compose/环境配置与端口变更，配置变更加 `--allow-config`；政策身份变化时由工具以 `local:deploy` 沿用原参数激活并在失败时恢复前驱）。
+- 例行发布与数据库迁移：通过 [README 固定入口](README.md#部署政策激活与回退)执行（含表列重构、数据迁移、compose/环境配置与端口变更，配置变更加 `--allow-config`；政策身份变化时由工具以 `local:deploy` 沿用原参数激活；迁移前失败自动重启原容器，若激活后复核失败则停服报错并人工核查恢复）。
 
 **需当次明确授权**：
 - 切换公网域名或 Nginx 拓扑、新增生产常驻服务、操作已归档 `a-stock-tracker` 资产；
@@ -41,7 +41,7 @@
 
 - **分层与配置**：Python 代码位于 `a_share_research/` 并使用绝对导入（依赖方向见[能力与状态归属](ARCHITECTURE.md#能力与状态归属)）。模型调用统一经 `agent-runner/`（默认配置见 [`model_profile.json`](a_share_research/model_profile.json)，线上支持 `DATA_DIR/models.json` 热覆写 `author`/`reviewer`）；提示词模板集中于 `a_share_research/prompts/`，Python 负责类型化事实、参数开关与确定性校验。凭据存于 `0600` 私有环境文件或宿主 pi 存储。
 - **单源与前向演进**：共享规则与常量（整手单位、税费、估值参数、公告解析）单一定义、多处复用；出现问题直接前向修复或回退提交，保持已冻结报告与记分样本可读可算。外部行情与披露在接入边界清洗收敛，核心计算与核对保持纯函数，后台统一使用 `logging` 记录日志并让异常在边界显式暴露。注释仅解释代码外的原因、不变量与外部约束。
-- **数据与幂等**：空库、旧库及恢复副本先执行 `python -m a_share_research.db migrate`；新表使用 `company_key` 关联公司，迁移保持事务内可重入并兼容回退镜像（见[数据层治理](ARCHITECTURE.md#数据层与迁移治理)）。重复提交或重试按 `request_id` 原子复用已有结果。评估产物与临时副本存放于会话临时目录或 `~/.local/share/a-share-research-evaluations/`，验收完毕及时清理临时库与 PDF 副本。
+- **数据与幂等**：空库、旧库及恢复副本先执行 `python -m a_share_research.db migrate`；新表使用 `company_key` 关联公司，迁移保持事务内可重入并兼容回退镜像（见[数据层治理](ARCHITECTURE.md#数据层与迁移治理)）。支持 `request_id` 的写接口按调用凭据与 `request_id` 原子复用已有结果（非幂等工具如 `account_evidence` 或按业务键复用的接口以 [`registry.py`](a_share_research/tools/registry.py) 声明为准）。评估产物与临时副本存放于会话临时目录或 `~/.local/share/a-share-research-evaluations/`，验收完毕及时清理临时库与 PDF 副本。
 
 ## 命令与测试
 

@@ -258,6 +258,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     html = BeautifulSoup(response.body, 'html.parser')
     panel = html.find('h1', string='资金决定').parent
     text = panel.get_text(' ', strip=True)
+    assert '买入 丙公司 10000 股（已拒绝）' in text
     assert '卖出 甲公司 100 股' in text and '已调整' in text and '已拒绝' in text
     assert adjusted['detail'] in text and rejected['detail'] in text and text.count('已过有效期') == 1
     assert '快照后已入账 1 笔成交，本建议未计入，可按最新账本重算' in text

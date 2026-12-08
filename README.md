@@ -24,7 +24,7 @@ uv run --env-file .env python -m a_share_research.research 600519 --question '�
 DATA_DIR=/tmp/research-eval uv run --env-file .env python -m a_share_research.research   # 无参数运行固定评估集
 ```
 
-- **模型热切换与缓存**：Web「设置」页修改角色模型会写入 `DATA_DIR/models.json` 并自下一任务生效，删除该文件即恢复[内置配置](a_share_research/model_profile.json)。设 `TUSHARE_CACHE=0` 可旁路 `DATA_DIR/tushare_cache.db` 直接回源查询。
+- **模型热切换与缓存**：Web「设置」页修改角色模型会写入 `DATA_DIR/models.json` 并自下一任务生效，删除该文件即恢复[内置配置](a_share_research/model_profile.json)。设 `TUSHARE_CACHE=0` 可关闭行情响应缓存（`report_rc` 每日预算与冷却仍记录于 `DATA_DIR/tushare_cache.db`）。
 - **浏览器验收会话**：签发短期 `0600` Playwright `storageState` 在桌面与手机尺寸验收页面与账本流程，结束后退出并清理临时目录：
   ```bash
   release_browser_dir=$(mktemp -d /tmp/a-share-browser.XXXXXX)
@@ -61,7 +61,7 @@ ashare call research_card --json '{"code":"600519"}'
 
 | 退出码 | 含义与恢复方式 | Hermes 定时脚本动作 |
 |---|---|---|
-| `0` | 成功返回 JSON 封套 `{"ok": true, "result": {"data": ...}}`（`ashare tools` 返回 `{"tools": [...]}`）至 stdout | 处理状态、输出非空正文并调 `schedule_ack` |
+| `0` | 成功返回 JSON 封套 `{"ok": true, "result": ...}`（多数工具为 `result.data`，`account_research_coverage` 为 `result.rows`；`ashare tools` 返回 `{"tools": [...]}`）至 stdout | 处理状态、输出非空正文并调 `schedule_ack` |
 | `21` | 限流、满槽（`busy`）或暂未受理 | 预算内按原时段或 `run_id` 重试 |
 | `22` | 502、超时或断连，结果待确认 | 按原身份与 `request_id`/时段查回回执 |
 | `20` | 生效政策已切换且原请求未落库 | 交互调用重读 `policy_current`；定时按失败结束 |
@@ -69,9 +69,9 @@ ashare call research_card --json '{"code":"600519"}'
 
 ## 工具契约、账户对账与政策操作
 
-所有工具的完整名称、输入输出 Schema、读写属性与错误码以 [`a_share_research/tools/registry.py`](a_share_research/tools/registry.py) 单源定义为准，运行时通过 `ashare tools` 或 MCP `tools/list` 实时获取：
+所有工具的完整名称、输入输出 Schema、读写属性与错误码以 [`a_share_research/tools/registry.py`](a_share_research/tools/registry.py) 单源定义为准，运行时通过 `ashare tools` 或 MCP `tools/list` 实时获取（`errors` 字段仅列通用基础错误码，运行时还可能返回 `policy_activation_changed`、并发控制错误或 `service_failure`）：
 
-- **研究、初筛、扫描与资金决定**：涵盖检索与读卡（`research_search`、`research_cards`、`research_card`、`research_report`、`research_reports`、`research_methods`、`research_method`、`research_company_lookup`；`compact=false` 展开原文或明细）、研究与纠错受理（`research_request` 支持 `holdings_context=true`、`research_feedback`、`research_status`、`research_queue`、`research_retry`）、短期价格参考（`research_price_request`、`research_price`）、年度批次（`research_batch*`）、扫描与订阅（`research_scan_*`、`research_subscriptions*`）及收盘资金决定与模拟记分（`capital_decision_request`、`capital_recommendation`、`capital_scores`）。写请求均按调用凭据与 `request_id` 幂等复用。
+- **研究、初筛、扫描与资金决定**：涵盖检索与读卡（`research_search`、`research_cards`、`research_card`、`research_report`、`research_reports`、`research_methods`、`research_method`、`research_company_lookup`；`compact=false` 展开原文或明细）、研究与纠错受理（`research_request` 支持 `holdings_context=true`、`research_feedback`、`research_status`、`research_queue`、`research_retry`）、短期价格参考（`research_price_request`、`research_price`）、年度批次（`research_batch*`）、扫描与订阅（`research_scan_*`、`research_subscriptions*`）及收盘资金决定与模拟记分（`capital_decision_request`、`capital_recommendation`、`capital_scores`）。支持 `request_id` 的写请求按调用凭据与 `request_id` 幂等复用；无 `request_id` 的工具按各自业务键复用或覆盖（如 `capital_decision_request` 按资金范围/收盘日/账本版本、`research_retry` 按 `run_id`、`research_subscriptions_replace` 按 `codes`），`account_evidence` 标为非幂等写入（重复上传复用文件哈希但会新增上传记录）。
 
 ### 账户凭证、周期分析与净值
 
@@ -91,7 +91,7 @@ python -m a_share_research.policy.registry current &&
   python -m a_share_research.policy.registry activate policy:IDENTITY --expected-id "$expected_id" --request-id unique-id --reason '切换依据'
 ```
 
-MCP 侧先调 `policy_current` 取 `expected_activation_id`（指南用 `policy_guide` 读取，历史评估查 `policy_evaluation`），再以新 `request_id` 调用 `policy_monitor` 或 `policy_holdings_check` 隔离采集评估；`policy_position_size` 与 `policy_portfolio_scenario` 基于指定 `monitor_evaluation_id` 试算定仓与静态卖出情景。
+MCP 侧先调 `policy_current` 读取当前 `activation.id`，作为后续请求的 `expected_activation_id`（指南用 `policy_guide` 读取，历史评估查 `policy_evaluation`），再以新 `request_id` 调用 `policy_monitor` 或 `policy_holdings_check` 隔离采集评估；`policy_position_size` 与 `policy_portfolio_scenario` 基于指定 `monitor_evaluation_id` 试算定仓与静态卖出情景。
 
 ## 重放、备份、初筛与记分命令
 
@@ -129,7 +129,7 @@ uv run python -m a_share_research.deploy "$release_code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$release_code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-发布工具依次完成：① 空闲与 `ENTRY_PATHS` 冻结批次检查、Web 配置及 `agent-runner check` 角色模型预检；② 停服复查、SQLite 与原件备份及 `rollback-<code>` 镜像打标；③ 目标镜像 `db migrate` 与三容器启动；④ 8620/8621 `/ready`、双槽与政策自动激活验收（身份变化时以 `local:deploy` 沿用原参数激活），并轮替保留最近 3 份备份与两级回退镜像。同库版本回退直接用同一入口重发目标提交镜像；跨数据库版本回退见[实施计划](docs/implementation-plan.md#当前部署)。
+发布工具依次完成：① 空闲与 `ENTRY_PATHS` 冻结批次检查、Web 配置及角色模型预检（切换到 `HEAD` 时执行 `agent-runner check`，重发历史镜像或镜像/政策未变化时跳过）；② 停服复查、SQLite 与原件备份及 `rollback-<code>` 镜像打标；③ 目标镜像 `db migrate` 与三容器启动；④ 8620/8621 `/ready`、双槽与政策自动激活验收（身份变化时以 `local:deploy` 沿用原参数激活），并轮替保留最近 3 份备份与两级回退镜像。同库版本回退直接用同一入口重发目标提交镜像；跨数据库版本回退见[实施计划](docs/implementation-plan.md#当前部署)。
 
 ## Hermes 定时任务与同步
 
