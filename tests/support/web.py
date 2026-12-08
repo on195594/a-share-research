@@ -5,7 +5,6 @@ import hashlib
 from starlette.requests import Request
 
 from a_share_research import api_keys, db
-from a_share_research.login_token import mint
 
 
 def legacy_web_proxy(conn, token):
@@ -22,6 +21,8 @@ def page_request(path, *, cookie="", accept="text/html", query=""):
 
 
 def browser_request(web):
-    token = mint(web.conn, 1)
+    session = page_request("/")
+    web.start_session(session)
+    token = session.state.session_token
     return Request({'type': 'http', 'method': 'POST', 'scheme': 'http', 'path': '/', 'query_string': b'',
                     'headers': [(b'cookie', f'session={token}'.encode())], 'server': ('127.0.0.1', 8627)}), web.csrf_token(web._hash(token))

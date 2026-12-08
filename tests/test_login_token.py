@@ -33,10 +33,12 @@ def test_minted_session_is_accepted_until_it_expires(tmp_path, monkeypatch, caps
     monkeypatch.setenv("DEV_LOGIN", "1")
     monkeypatch.setenv("PUBLIC_BASE_URL", "http://127.0.0.1:8617")
     monkeypatch.setenv("SESSION_SECRET", "local-login-token-" * 3)
-    monkeypatch.setattr(sys, "argv", ["login_token", "--minutes", "1"])
+    destination = tmp_path / "session.json"
+    monkeypatch.setattr(sys, "argv", ["login_token", "--minutes", "1", "--storage-state", str(destination)])
     db.migrate_database().close()
     login_token.main()
-    token = capsys.readouterr().out.strip()
+    token = json.loads(destination.read_text())["cookies"][0]["value"]
+    assert capsys.readouterr().out == ""
 
     monkeypatch.delitem(sys.modules, "a_share_research.web", raising=False)
     from a_share_research import web
@@ -122,3 +124,25 @@ def test_agent_flag_is_retired_without_creating_database(tmp_path, monkeypatch):
         login_token.main()
     assert error.value.code == 2
     assert not (tmp_path / "app.db").exists()
+
+
+def test_readonly_cookie_cannot_write_or_upgrade_and_revoke_invalidates_copy(web, tmp_path, monkeypatch):
+    destination = tmp_path / "state"
+    monkeypatch.setattr(sys, "argv", ["login_token", "--storage-state", str(destination)])
+    login_token.main()
+    token = json.loads(destination.read_text())["cookies"][0]["value"]
+    with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as client:
+        client.cookies.set("session", token)
+        assert client.get("/connections").status_code == 200
+        headers = {"origin": web.settings.base_url}
+        csrf = web.csrf_token(web._hash(token))
+        for path in ("/connections/models", "/auth/remember-device", "/auth/dev", "/oauth/authorize"):
+            assert client.post(path, headers=headers, data={"csrf": csrf}).status_code == 403
+        for path in ("/auth/github", "/oauth/authorize", "/oauth_callback", "/account/evidence", "/account/ledger/new"):
+            assert client.get(path).status_code == 403
+        client.cookies.set("session", token.removeprefix(login_token.READONLY_PREFIX))
+        assert client.get("/connections").status_code == 303
+        client.cookies.set("session", token)
+        monkeypatch.setattr(sys, "argv", ["login_token", "revoke", "--storage-state", str(destination)])
+        login_token.main()
+        assert client.get("/connections").status_code == 303

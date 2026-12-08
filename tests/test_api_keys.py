@@ -11,10 +11,16 @@ from support.web import legacy_web_proxy
 
 def test_key_cli_lists_only_metadata_and_revokes_by_stable_id(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(db, "DATA", tmp_path)
-    monkeypatch.setattr(sys, "argv", ["api_keys", "create", "skills-runtime"])
+    destination = tmp_path / "pat"
+    monkeypatch.setattr(sys, "argv", ["api_keys", "create", "skills-runtime", "--output-file", str(destination)])
     conn = db.migrate_database()
     api_keys.main()
-    token = capsys.readouterr().out.strip()
+    assert capsys.readouterr().out == ""
+    token = destination.read_text().strip()
+    assert destination.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(FileExistsError):
+        api_keys.main()
+    assert conn.execute("SELECT count(*) FROM api_keys").fetchone()[0] == 1
     row = conn.execute("SELECT * FROM api_keys").fetchone()
     assert row["token_hash"] == hashlib.sha256(token.encode()).hexdigest()
     assert token not in tuple(row)

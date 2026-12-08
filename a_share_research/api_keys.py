@@ -3,9 +3,11 @@
 import argparse
 import hashlib
 import json
+import os
 import secrets
 import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from a_share_research import db
@@ -151,8 +153,9 @@ def revoke(conn: sqlite3.Connection, key_id: int) -> bool:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    create_parser = actions.add_parser("create", help="创建 Key，只输出一次明文")
+    create_parser = actions.add_parser("create", help="创建 Key 并写入私有文件")
     create_parser.add_argument("name")
+    create_parser.add_argument("--output-file", type=Path, required=True)
     create_parser.add_argument("--role", choices=("assistant", "owner"), default="assistant")
     actions.add_parser("list", help="列出有效 Key 的编号、名称与创建时间")
     actions.add_parser("revoke", help="按编号撤销 Key").add_argument("id", type=int)
@@ -162,11 +165,15 @@ def main() -> None:
     conn = db.open()
     try:
         if args.action == "create":
+            fd = os.open(args.output_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
-                token = create(conn, args.name, role=args.role)
-            except ValueError as exc:
-                parser.error(str(exc))
-            print(token)
+                with os.fdopen(fd, "w") as file, db.transaction(conn):
+                    file.write(create(conn, args.name, role=args.role) + "\n")
+                    file.flush()
+                    os.fsync(file.fileno())
+            except BaseException:
+                args.output_file.unlink()
+                raise
         elif args.action == "list":
             rows = conn.execute("SELECT id, name, created_at, role FROM api_keys WHERE kind='pat' "
                                 "AND revoked_at IS NULL ORDER BY id").fetchall()

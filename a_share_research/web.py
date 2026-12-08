@@ -33,6 +33,7 @@ from a_share_research import report as report_body
 from a_share_research import charts, db, batches, companies as company_data, service, reading
 from a_share_research import stock_codes, api_keys, oauth, oauth_store, skill_bundle, template_filters
 from a_share_research import web_account
+from a_share_research.login_token import READONLY_PREFIX
 from a_share_research.tools.control import Gate
 from a_share_research.tools.remote_mcp import mcp_router
 from a_share_research.evidence import report_source_view, citation_link
@@ -173,9 +174,13 @@ async def guard(request: Request, call_next):
     machine = path.startswith("/.well-known/") or path in ("/oauth/token", "/mcp")
     if request.method not in ("GET", "HEAD") and not machine and not same_origin(request):
         return Response("Cross-origin request refused", status_code=403, media_type="text/plain")
+    readonly = request.cookies.get(SESSION_COOKIE, "").startswith(READONLY_PREFIX)
+    if readonly and (request.method not in ("GET", "HEAD") or path.startswith(("/auth/", "/oauth/"))
+                     or path in ("/oauth_callback", "/mcp", "/account/evidence", "/account/ledger/new")):
+        return Response("Read-only browser session", status_code=403, media_type="text/plain")
     # Restore only safe page reads, never use a device cookie as API/write authorization.
     restored = None
-    if (not machine and not probe and request.method in ("GET", "HEAD") and not path.startswith(("/static/", "/auth/"))
+    if (not readonly and not machine and not probe and request.method in ("GET", "HEAD") and not path.startswith(("/static/", "/auth/"))
             and path != "/oauth_callback"
             and DEVICE_TOKEN.fullmatch(request.cookies.get(DEVICE_COOKIE, ""))):
         restored = await run_in_threadpool(restore_device, request)
