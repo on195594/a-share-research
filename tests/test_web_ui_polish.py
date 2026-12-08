@@ -63,3 +63,46 @@ def test_home_rail_skips_figures_the_evaluation_could_not_value():
     alerts['figures'] |= {'total_assets': Decimal('1234567.8'), 'stop_risk_pct': Decimal('3.25')}
     html = render('home.html', alerts=alerts, **base)
     assert '1,234,568<small>元</small>' in html and '3.2<small>%</small>' in html and '评估于 2026-12-07 15:00' in html
+
+
+def test_stylesheet_preserves_full_card_thesis_touch_targets_and_control_contrast():
+    from pathlib import Path
+    import re
+    css = Path(__file__).resolve().parents[1].joinpath("a_share_research/static/app.css").read_text()
+    # Home summary cards must never line-clamp .card-thesis (full sentence stays visible; .card-keys aligns bottom).
+    assert ".cards .card-thesis" not in css
+    assert ".cards .card-keys { margin-top: auto; }" in css
+    # Interactive controls (.cite-toggle, .btn-compact, .filter-group) must meet the >=44px touch target floor.
+    for selector in (r"\.cite-toggle\s*\{[^}]*\}", r"\.btn-compact\s*\{[^}]*\}", r"\.filter-group a,\s*\.filter-group button\s*\{[^}]*\}"):
+        block = re.search(selector, css)
+        assert block and "min-height: 44px;" in block.group(0), selector
+    # Non-text control borders/pips meet >=3:1 contrast on both light (#F4F6F8) and dark (#0E141B / #151F2B) surfaces.
+    assert "--control: #7E8E9F;" in css and "--control: #607791;" in css
+
+
+def test_medium_width_layout_and_signed_excess_on_portfolio_subpages():
+    nav_html = render(
+        "nav.html",
+        error=None,
+        start="",
+        end="",
+        scores={"rows": []},
+        view={
+            "as_of": "2026-12-07",
+            "benchmark": "中证800",
+            "basis": "按单位净值计",
+            "gaps": [],
+            "days": [{"date": "2026-12-07", "total_assets": "100000.00", "flow": "0", "nav": "1.0500", "benchmark": "5000.00"}],
+            "periods": [
+                {"label": "开户以来", "start": "2026-01-01", "end": "2026-12-07",
+                 "account_return": Decimal("0.05"), "benchmark_return": Decimal("0.02"), "excess_percentage_points": Decimal("3.00")},
+                {"label": "近3月", "start": "2026-09-07", "end": "2026-12-07",
+                 "account_return": Decimal("0.03"), "benchmark_return": Decimal("0.01"), "excess_percentage_points": Decimal("2.00")},
+                {"label": "近1月", "start": "2026-11-07", "end": "2026-12-07",
+                 "account_return": Decimal("-0.01"), "benchmark_return": Decimal("0.01"), "excess_percentage_points": Decimal("-2.00")},
+            ],
+        },
+    )
+    assert '<body class="page-medium">' in nav_html
+    assert '<td class="num pos">+2.00</td>' in nav_html
+    assert '<td class="num flag">-2.00</td>' in nav_html

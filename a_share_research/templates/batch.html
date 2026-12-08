@@ -5,6 +5,7 @@
 {% set refresh = 15 if busy else none %}
 {% set refresh_key = batch.updated_at %}
 {% block title %}{{ b.batch_title(batch) }} · 年度基线{% endblock %}
+{% block body_attrs %} class="page-medium"{% endblock %}
 {% block main %}
 {% set dual = "small" in (batch.get("rule") or {}) %}
 {% set coverage = batch.get("coverage") %}
