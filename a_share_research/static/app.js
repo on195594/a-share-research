@@ -180,20 +180,24 @@ if (tocLinks.length) {
       if (on && toc && toc.scrollWidth > toc.clientWidth) {
         const left = a.offsetLeft - toc.offsetLeft;
         const fade = left + a.offsetWidth < toc.scrollWidth - 2 ? 32 : 0;
-        if (left < toc.scrollLeft || left + a.offsetWidth > toc.scrollLeft + toc.clientWidth - fade) toc.scrollLeft = Math.max(0, left - 20);
+        if (left < toc.scrollLeft) {
+          toc.scrollLeft = Math.max(0, left - 20);
+        } else if (left + a.offsetWidth > toc.scrollLeft + toc.clientWidth - fade) {
+          toc.scrollLeft = Math.min(toc.scrollWidth - toc.clientWidth, left + a.offsetWidth - toc.clientWidth + fade + 12);
+        }
+        markTocOverflow(toc);
       }
     });
   };
   const syncActive = () => {
     rafId = 0;
     if (!targets.length || performance.now() < lockedUntil) return;
-    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) {
-      return activate(targets[targets.length - 1].id);
-    }
     const offset = (stickyNav?.offsetHeight || 48) + 28;
+    const atBottom = window.innerHeight + Math.ceil(window.scrollY) >= document.documentElement.scrollHeight - 24;
     let current = targets[0].id;
     for (const el of targets) {
-      if (el.getBoundingClientRect().top <= offset) current = el.id;
+      const top = el.getBoundingClientRect().top;
+      if (top <= offset || (atBottom && top < window.innerHeight * 0.75)) current = el.id;
       else break;
     }
     activate(current);

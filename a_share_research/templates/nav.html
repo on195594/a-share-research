@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}账户收益 · 我的组合{% endblock %}
+{% block body_attrs %} class="page-medium"{% endblock %}
 {% block main %}
 <div class="overview">
 <h1>账户收益</h1>
@@ -24,7 +25,7 @@
     <tr><th scope="row">{{ p.label }}<br><span class="small muted">{{ p.start }} 至 {{ p.end }}</span></th>
       <td class="num">{{ p.account_return|decimal_format('+.2%') }}</td>
       <td class="num">{{ p.benchmark_return|decimal_format('+.2%') }}</td>
-      <td class="num">{{ p.excess_percentage_points|decimal_format('+.2f') }}</td></tr>
+      <td class="num{{ ' pos' if p.excess_percentage_points|float > 0 else (' flag' if p.excess_percentage_points|float < 0 else '') }}">{{ p.excess_percentage_points|decimal_format('+.2f') }}</td></tr>
   {% endfor %}
   </tbody>
 </table>
