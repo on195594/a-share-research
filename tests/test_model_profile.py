@@ -312,3 +312,33 @@ def test_runner_stderr_is_logged_on_success_and_failure(monkeypatch, caplog):
     assert run_exc.value.kind == "provider_error"
     warn_logs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any("exit 3" in msg and "runner failure diagnostic" in msg for msg in warn_logs)
+
+
+def test_apply_stages_checked_bytes_and_preserves_override_on_failure(tmp_path, monkeypatch):
+    target = _override_file()
+    conn = db.migrate_database()
+    run = db.create_run(conn, MATERIAL.code)
+    target.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump()}))
+    original = target.read_bytes()
+    candidate = tmp_path / "candidate"
+    candidate.write_text(json.dumps({"reviewer": PROFILE.roles["reviewer"].model_dump() | {"reasoning":"low"}}))
+    checked = model_profile.load_active(override=candidate)
+    def preflight(active):
+        assert active == checked
+        return dict(ok=True)
+    monkeypatch.setattr(runner_process, "check_profile", preflight)
+    conn.execute("UPDATE runs SET status='running' WHERE id=?", (run,))
+    with pytest.raises(ValueError, match="running"):
+        model_profile.apply_override(candidate)
+    conn.execute("UPDATE runs SET status='done' WHERE id=?", (run,))
+    monkeypatch.setattr(runner_process,"check_profile",lambda _: dict(ok=False,error="offline refusal"))
+    with pytest.raises(ValueError, match="offline refusal"):
+        model_profile.apply_override(candidate)
+    assert target.read_bytes() == original and not list(target.parent.glob("models-backup-*"))
+    monkeypatch.setattr(runner_process, "check_profile", preflight)
+    model_profile.main(["--apply", str(candidate)])
+    backup, = target.parent.glob("models-backup-*")
+    assert backup.stat().st_mode & 0o777 == 0o600 and backup.read_bytes() == original
+    assert model_profile.load_active() == checked and target.read_bytes() == candidate.read_bytes()
+    assert not list(target.parent.glob(".models-*"))
+    conn.close()

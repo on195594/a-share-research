@@ -250,6 +250,7 @@ def test_interrupted_stop_or_backup_restores_running_containers(operations, fail
     assert ('docker', 'compose', 'start', 'web', 'worker') in state.events
     assert all(state.running.values())
     assert not any(e[:2] == ('docker', 'tag') for e in state.events)
+    assert json.loads((state.evidence / 'release-state.json').read_text())['status'] == 'aborted_restarted'
 
 
 def test_env_precheck_failure_aborts_before_stopping_containers(operations):
@@ -285,7 +286,7 @@ def test_wrong_schema_or_worker_does_not_pass_release_gates(operations, failure)
         release(state)
     assert not any(state.running.values())
     assert (UP not in state.events) == (failure in ('migration', 'invalid_schema'))
-    assert json.loads((state.evidence / 'release-state.json').read_text())['status'] != 'succeeded'
+    assert json.loads((state.evidence / 'release-state.json').read_text())['status'] == 'failed_offline'
     assert not (state.evidence / 'policy-gate.json').exists()
 
 
@@ -339,7 +340,9 @@ def test_rollback_uses_restored_or_current_policy(operations, offline):
         with pytest.raises(RuntimeError, match='wal'):
             db.open(local.database)
     rollback = state.evidence.parent / 'rollback'
-    deploy.deploy('previous', rollback)
+    with pytest.raises(RuntimeError, match='--rollback'):
+        deploy.deploy('previous', rollback)
+    deploy.deploy('previous', rollback, rollback=True)
     assert all(state.running.values()) and set(state.containers.values()) == {'old-web'}
     assert local.count() == (1 if offline else 3)
     assert json.loads((rollback / 'policy-gate.json').read_text())['installed']
@@ -350,7 +353,7 @@ def test_offline_rollback_and_repeat_verify_previous_schema(operations):
     state.containers.update(dict.fromkeys(deploy.COMPOSE_SERVICES, 'new-web'))
     state.running = dict.fromkeys(deploy.COMPOSE_SERVICES, False)
     rollback = state.evidence.parent / 'rollback'
-    deploy.deploy('previous', rollback)
+    deploy.deploy('previous', rollback, rollback=True)
     assert state.expected_schemas == [29, 29]
     assert all(state.running.values()) and set(state.containers.values()) == {'old-web'}
     # The previous image may predate the runner's check mode; it already ran on this host.
@@ -360,7 +363,7 @@ def test_offline_rollback_and_repeat_verify_previous_schema(operations):
 
     state.events.clear()
     state.expected_schemas.clear()
-    deploy.deploy('previous', state.evidence.parent / 'repeat-rollback')
+    deploy.deploy('previous', state.evidence.parent / 'repeat-rollback', rollback=True)
     assert state.expected_schemas == [29, 29]
     assert UP not in state.events and ('backup',) not in state.events
 
@@ -373,3 +376,17 @@ def test_post_switch_activation_failure_stops_new_containers(operations):
         deploy.deploy('revision', state.evidence)
     assert local.count() == 1 and not any(state.running.values())
     assert not (state.evidence / 'policy-gate.json').exists()
+
+
+def test_recover_offline_requires_config_and_rechecks_head(operations):
+    state = operations()
+    with pytest.raises(RuntimeError, match='--recover-offline'):
+        release(state, recover_offline=True, allow_config=True)
+    state.running = dict.fromkeys(state.running, False)
+    with pytest.raises(RuntimeError, match='--allow-config'):
+        release(state, recover_offline=True)
+    with pytest.raises(RuntimeError, match='跨提交'):
+        release(state, recover_offline=True, allow_config=True)
+    state.commit = 'revision'
+    release(state, recover_offline=True, allow_config=True)
+    assert all(state.running.values()) and (state.evidence / 'model-preflight.json').exists()

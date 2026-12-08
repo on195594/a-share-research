@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import platform
+import tempfile
+from contextlib import closing
 from functools import cache
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, get_args
@@ -161,14 +163,48 @@ def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | Non
         "effective_model_call_limit": effective_model_call_limit}
 
 
+def apply_override(candidate: Path) -> ActiveProfile:
+    """Run in the worker environment; check and publish exactly the bytes that were staged."""
+    from a_share_research.runner_process import check_profile
+
+    target = override_path()
+    raw = candidate.read_bytes()
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".models-", delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        staged.write_bytes(raw)
+        active = load_active(override=staged)
+        check = check_profile(active)
+        if not check["ok"]:
+            raise ValueError(f"模型预检失败：{check['error']}")
+        # Serialize the final check and replace with workers claiming queued runs.
+        with closing(db.open()) as conn, db.transaction(conn):
+            if conn.execute("SELECT 1 FROM runs WHERE status='running' LIMIT 1").fetchone():
+                raise ValueError("存在 running 研究任务；未替换配置")
+            if staged.stat().st_uid != 1000:
+                os.chown(staged, 1000, 1000)
+            if target.exists():
+                old = target.read_bytes()
+                with tempfile.NamedTemporaryFile(dir=target.parent, prefix="models-backup-", suffix=".json", delete=False) as backup:
+                    backup.write(old)
+                    backup.flush()
+                    os.fsync(backup.fileno())
+            os.replace(staged, target)
+        return active
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Inspect the model configuration.")
-    parser.add_argument("--file", type=Path, help="models.json override file to inspect")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--file", type=Path, help="models.json override file to inspect")
+    group.add_argument("--apply", type=Path, help="preflight and atomically install an override in the worker environment")
     args = parser.parse_args(argv)
     if args.file is not None and not args.file.exists():
         parser.exit(1, f"候选模型配置文件不存在：{args.file}\n")
     try:
-        active = load_active(override=args.file)
+        active = apply_override(args.apply) if args.apply is not None else load_active(override=args.file)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"模型配置无效：{exc}\n")
     target = args.file if args.file is not None else override_path()

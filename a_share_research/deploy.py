@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import time
@@ -57,10 +58,14 @@ def idle(database: Path, hold_frozen: bool = True) -> None:
         scans = conn.execute("SELECT id FROM scans WHERE status IN ('queued','running')").fetchall()
         # The initial release checks the predecessor database before migration.
         capital = []
-        if conn.execute("PRAGMA user_version").fetchone()[0] >= 28:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        scoring = []
+        if version >= 26:
+            scoring = conn.execute("SELECT id FROM scheduled_runs WHERE job='judgment_scoring' AND status='running'").fetchall()
+        if version >= 28:
             capital = conn.execute("SELECT id FROM capital_decision_tasks WHERE status IN ('queued','running')").fetchall()
-    if active or busy or scans or capital:
-        raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans} 或资金决定 {capital} 尚未空闲")
+    if active or busy or scans or capital or scoring:
+        raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans}、资金决定 {capital} 或判断记分 {scoring} 尚未空闲")
 
 
 KEEP_BACKUPS = 3
@@ -351,33 +356,13 @@ def _our_activation(activation, intent):
 # Runs in the target image. pi takes file locks beside auth.json and the catalog cache, so the runner reads private
 # copies; `install` stays a link into the read-only host mount, where current-version picks the release as in a run.
 MODEL_PREFLIGHT = '''
-import json, os, shutil, subprocess, tempfile
-from pathlib import Path
+import json
 from a_share_research import model_profile, runner_process
-os.umask(0o077)
 try:
     active = model_profile.load_active()
+    value = runner_process.check_profile(active)
 except (OSError, ValueError) as exc:
-    print(json.dumps(dict(ok=False, error=f'模型配置无效：{exc}'[:500]), ensure_ascii=False))
-    raise SystemExit
-source = Path(os.environ['PI_AGENT_DIR'])
-with tempfile.TemporaryDirectory() as agent:
-    agent = Path(agent)
-    for name in ('auth.json', 'models-store.json'):
-        if (source / name).is_file():
-            shutil.copyfile(source / name, agent / name)
-    (agent / 'install').symlink_to(source / 'install')
-    (agent / 'profile.json').write_bytes(active.raw)
-    result = subprocess.run(['node', str(runner_process.MAIN), 'check', '--profile', str(agent / 'profile.json')],
-                            env=runner_process._env(active.profile) | dict(PI_AGENT_DIR=str(agent)),
-                            capture_output=True, text=True, timeout=90)
-if result.returncode:
-    value = dict(ok=False, exit_code=result.returncode, error=runner_process._stderr_detail(result.stderr))
-else:
-    value = json.loads(result.stdout) | dict(override_active=active.override_used)
-    value['ok'] = value['profile_sha256'] == active.sha256
-    if not value['ok']:
-        value['error'] = 'runner 读到的配置档与生效配置档哈希不一致'
+    value = dict(ok=False, error=f'模型配置无效：{exc}'[:500])
 print(json.dumps(value, ensure_ascii=False))
 '''
 
@@ -489,15 +474,17 @@ def compose(*args):
 
 
 def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_entry: bool = False,
-           plan_policy: bool = False) -> None:
+           plan_policy: bool = False, rollback: bool = False, recover_offline: bool = False) -> None:
     with release_lock():
         revision = run('git', 'rev-parse', f'{code}^{{commit}}')
         head = run('git', 'rev-parse', 'HEAD')
         if (head != run('git', 'rev-parse', 'origin/main') or not revision.startswith(code)
                 or run('git', 'merge-base', revision, head) != revision):
             raise RuntimeError('须在 origin/main 的 HEAD 上按已推送的提交号发布预构建镜像')
+        if rollback != (revision != head):
+            raise RuntimeError('仅历史提交回退须显式指定 --rollback')
         if run('git', 'status', '--porcelain', '--', 'a_share_research', 'agent-runner', 'Dockerfile', 'compose.yaml', 'method-cards',
-               'pyproject.toml', 'uv.lock'):
+               'pyproject.toml', 'uv.lock', 'skill', 'README.md', '.dockerignore'):
             raise RuntimeError('应用或部署文件有未提交修改')
         existing_services = tuple(s for s in COMPOSE_SERVICES if container_exists(s))
         if not {'web', 'worker'}.issubset(existing_services):
@@ -505,8 +492,12 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
         images = release_images(code)
         before = {s: describe(s) for s in existing_services}
         offline = not any(info['running'] for info in before.values())
-        if not all(info['running'] for info in before.values()) and not (offline and revision != head and not plan_policy):
-            raise RuntimeError('现有服务未同时运行；恢复发布前备份后，可在全部停服时重新发布上一个提交的镜像')
+        if recover_offline and not (offline and allow_config and not rollback and not plan_policy):
+            raise RuntimeError('--recover-offline 仅限全停服时用 --allow-config 恢复 HEAD 配置')
+        if recover_offline and any(info['commit'] != revision for info in before.values()):
+            raise RuntimeError('--recover-offline 不得跨提交恢复配置')
+        if not all(info['running'] for info in before.values()) and not (offline and (rollback or recover_offline) and not plan_policy):
+            raise RuntimeError('现有服务未同时运行；全停服时须显式回退或恢复配置')
         config_changed = existing_services != COMPOSE_SERVICES or any(
             compose('config', '--hash', s).split() != [s, before[s]['config_hash']] for s in existing_services)
         if config_changed and not allow_config:
@@ -546,7 +537,7 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
             preflight = model_preflight(images['worker'], data)
             save('model-preflight.json', preflight | dict(at=db.now()))
             if not preflight['ok']:
-                raise RuntimeError(f"agent-runner 模型预检失败：{preflight.get('error')}；发布中止，现有服务保持运行")
+                raise RuntimeError(f"agent-runner 模型预检失败：{preflight.get('error')}；未切换服务")
         backup = data / f"backup-pre-{code}-{datetime.now(db.SHANGHAI):%Y%m%d-%H%M%S}.db"
         manifest = dict(code=revision, before=before, new=images, backup=str(backup),
                         backup_bundle=str(backup.with_suffix('.bundle')))
@@ -563,23 +554,38 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
             run('docker', 'tag', images['web'], f'{IMAGE_REPOSITORY}:latest')
         except BaseException:
             # Before migration the retained containers can reopen their original database.
-            if not offline:
-                compose('start', *existing_services)
+            status = 'failed_offline'
+            try:
+                if not offline:
+                    status = 'restart_failed'
+                    compose('start', *existing_services)
+                    status = 'aborted_restarted'
+            finally:
+                save('release-state.json', state | dict(status=status))
             raise
 
-        output = run('docker', 'run', '--rm', '--user', '1000:1000', '-v', f'{data}:/data', '-e', 'DATA_DIR=/data',
-                     images['web'], 'python', '-m', 'a_share_research.db', 'migrate')
         try:
+            output = run('docker', 'run', '--rm', '--user', '1000:1000', '-v', f'{data}:/data', '-e', 'DATA_DIR=/data',
+                         images['web'], 'python', '-m', 'a_share_research.db', 'migrate')
             migrated_schema = json.loads(output)['schema_version']
             if type(migrated_schema) is not int or migrated_schema < 1:
                 raise ValueError
         except (ValueError, TypeError, KeyError):
+            save('release-state.json', state | dict(status='failed_offline'))
             raise RuntimeError('数据库迁移输出缺少有效 schema_version') from None
+        except BaseException:
+            save('release-state.json', state | dict(status='failed_offline'))
+            raise
         try:
             compose('up', '-d', '--no-build', '--no-deps', *COMPOSE_SERVICES)
             verify_release(expected_schema=migrated_schema)
         except BaseException:
-            compose('stop', '-t', '65', *COMPOSE_SERVICES)
+            try:
+                compose('stop', '-t', '65', *COMPOSE_SERVICES)
+            except BaseException:
+                save('release-state.json', state | dict(status='stop_failed'))
+                raise
+            save('release-state.json', state | dict(status='failed_offline'))
             raise
         manifest.update(pruned_backups=prune_backups(data), pruned_images=prune_images(images))
         save('manifest.json', manifest)
@@ -590,16 +596,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('code', help='short commit used as the prebuilt image tag')
     parser.add_argument('evidence', type=Path, help='new private directory for release evidence')
+    parser.add_argument('--rollback', action='store_true', help='release an earlier commit instead of HEAD')
+    parser.add_argument('--recover-offline', action='store_true', help='recover HEAD configuration while fully stopped')
     parser.add_argument('--plan-policy', action='store_true', help='read-only exact candidate and diff; no pause/switch/activation')
     parser.add_argument("--allow-config", action="store_true",
                         help="allow authorized Compose or environment configuration changes")
     parser.add_argument("--allow-frozen-entry", action="store_true",
                         help="allow authorized release across entry-path or config changes while a frozen batch awaits entry")
     args = parser.parse_args()
+    def interrupt(_signum, _frame):
+        raise KeyboardInterrupt("发布被终止")
+
+    signal.signal(signal.SIGTERM, interrupt)
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     deploy(args.code, args.evidence, allow_config=args.allow_config, allow_frozen_entry=args.allow_frozen_entry,
-           plan_policy=args.plan_policy)
+           plan_policy=args.plan_policy, rollback=args.rollback, recover_offline=args.recover_offline)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 """Worker-owned lifetime, pipes and failure mapping for the pi agent process."""
+import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -11,7 +13,7 @@ from pathlib import Path
 
 import anyio
 
-from a_share_research.model_profile import ModelProfile, PROFILE_PATH
+from a_share_research.model_profile import ActiveProfile, ModelProfile, PROFILE_PATH
 from a_share_research.research_mcp import ResearchSession, serve_stdio
 
 MAIN = Path(__file__).resolve().parents[1] / "agent-runner" / "main.ts"
@@ -86,6 +88,29 @@ def _stderr_detail(stderr: str) -> str:
     lines = [line.strip() for line in stderr.splitlines()
              if line.strip() and not line.lstrip().startswith(("(node:", "(Use `node "))]
     return lines[-1][:240] if lines else ""
+
+
+def check_profile(active: ActiveProfile) -> dict:
+    """Resolve the merged profile offline, with private disposable pi state (never run a model here)."""
+    source = Path(os.environ["PI_AGENT_DIR"]).resolve()
+    with tempfile.TemporaryDirectory() as directory:
+        agent = Path(directory)
+        for name in ("auth.json", "models-store.json"):
+            if (source / name).is_file():
+                shutil.copyfile(source / name, agent / name)
+                (agent / name).chmod(0o600)
+        (agent / "install").symlink_to(source / "install")
+        profile = agent / "profile.json"
+        profile.write_bytes(active.raw)
+        result = subprocess.run(_command("check", profile_path=profile),
+                                env=_env(active.profile) | {"PI_AGENT_DIR": directory},
+                                capture_output=True, text=True, timeout=90)
+    if result.returncode:
+        return dict(ok=False, exit_code=result.returncode, error=_stderr_detail(result.stderr))
+    value = json.loads(result.stdout)
+    if value["profile_sha256"] != active.sha256:
+        return dict(ok=False, error="runner 读到的配置档与生效配置档哈希不一致")
+    return value | dict(ok=True, override_active=active.override_used)
 
 
 def _check_exit(code: int, model_error: str | None = None, stderr: str = ""):
