@@ -294,3 +294,67 @@ def test_retry_run_preserves_independent_flag_and_omits_it_for_ordinary_runs(tmp
     assert retried_req == ready_req
     conn.close()
 
+
+
+@pytest.mark.parametrize("original_independent", [False, True])
+def test_retry_run_reuses_an_existing_retry_across_independent_serialization(tmp_path, original_independent):
+    # Contract 24 images omit "independent" while 25+ write it, so a retry created on one side of a
+    # rollback or upgrade carries a request the other side would rebuild differently.
+    conn = db.migrate_database(tmp_path / "retry-crossversion.db")
+    original = service.submit(conn, "600519", "ready:600519:2026-09-30", independent=original_independent)
+    db.update_run(conn, original, status="failed")
+    other_version = {"question": "", "parent_report_id": None, "feedback": None}
+    if not original_independent:
+        other_version["independent"] = True
+    retried = db.create_run(conn, "600519", f"web-retry:{original}", request=other_version)
+    conn.execute("INSERT INTO scans(id, status, requested_at) VALUES (1, 'done', ?)", (db.now(),))
+    conn.execute("INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at,"
+                 " action, run_id) VALUES (1, '600519', 'doc', '公告', '2026-12-01', 'https://example.invalid/a.pdf',"
+                 " 'major_risk', 2, ?, 'queued_review', ?)", (db.now(), original))
+    runs = conn.execute("SELECT count(*) FROM runs").fetchone()[0]
+
+    assert service.retry_run(conn, original) == retried
+    assert service.retry_run(conn, original) == retried
+    assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == runs
+    assert conn.execute("SELECT run_id FROM scan_events").fetchone()[0] == retried
+    assert json.loads(conn.execute("SELECT request FROM runs WHERE id=?", (retried,)).fetchone()[0]) == other_version
+    conn.close()
+
+
+@pytest.mark.parametrize("owner", ["price", "other_company"])
+def test_retry_run_rejects_a_retry_key_owned_by_another_task(tmp_path, owner):
+    conn = db.migrate_database(tmp_path / "retry-owner.db")
+    original = service.submit(conn, "600519", "blind-600519")
+    db.update_run(conn, original, status="failed")
+    key = f"web-retry:{original}"
+    if owner == "price":
+        db.create_run(conn, "600519", key, kind="price")
+    else:
+        service.submit(conn, "000858", key)
+    with pytest.raises(service.RequestError, match="重试编号已用于不同任务") as error:
+        service.retry_run(conn, original)
+    assert error.value.status == 409
+    conn.close()
+
+
+def test_ordinary_submit_still_rejects_a_reused_request_id_with_different_content(tmp_path):
+    conn = db.migrate_database(tmp_path / "submit-conflict.db")
+    service.submit(conn, "600519", "same-id", question="现金流")
+    with pytest.raises(service.RequestError, match="请求编号已用于不同内容") as error:
+        service.submit(conn, "600519", "same-id", question="现金流", independent=True)
+    assert error.value.status == 409
+    with pytest.raises(service.RequestError, match="请求编号已用于不同内容"):
+        service.submit(conn, "600519", "same-id", question="分红")
+    conn.close()
+
+
+@pytest.mark.parametrize("extra", [{"parent_report_id": 11}, {"feedback": {"location": "summary", "text": "核查"}},
+                                   {"holdings_context": True}])
+def test_independent_submit_rejects_prior_feedback_or_holdings_inputs(tmp_path, extra):
+    conn = db.migrate_database(tmp_path / "independent-guard.db")
+    load(conn)
+    with pytest.raises(service.RequestError, match="独立盲研不能同时指定") as error:
+        service.submit(conn, "600519", "ready:600519:guard", independent=True, **extra)
+    assert error.value.status == 400
+    assert conn.execute("SELECT count(*) FROM runs WHERE request_id='ready:600519:guard'").fetchone()[0] == 0
+    conn.close()

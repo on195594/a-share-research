@@ -287,6 +287,8 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
         raise RequestError("需要 6 位公司代码、1–128 字请求编号；问题不超过 4000 字")
     code = valid_code
     question = question.strip()
+    if independent and (parent_report_id is not None or feedback is not None or holdings_context is True):
+        raise RequestError("独立盲研不能同时指定前序报告、反馈核查或知仓上下文", 400)
     if parent_report_id is not None:
         parent = conn.execute(
             f"SELECT r.company_key, r.name, r.passed, r.body, u.status, u.kind, {db.INPUT_MODE} AS input_mode"
@@ -406,18 +408,26 @@ def retry_view(run) -> dict:
 
 def retry_run(conn, run_id: int) -> int:
     """Retry the saved task once, even across refreshed pages or concurrent clicks."""
-    run = conn.execute('SELECT kind, code, name, status, replay_of, request FROM runs WHERE id=?', (run_id,)).fetchone()
+    run = conn.execute('SELECT kind, code, company_key, name, status, replay_of, request FROM runs WHERE id=?',
+                       (run_id,)).fetchone()
     if run is None:
         raise RequestError('任务不存在', 404)
     if run['status'] != 'failed' or run['replay_of'] is not None or run['kind'] not in ('research', 'price'):
         raise RequestError('仅支持重试已失败的研究或价格参考', 409)
     key = f'web-retry:{run_id}'
     with db.transaction(conn):
+        previous = conn.execute('SELECT id, kind, code, company_key FROM runs WHERE request_id=?', (key,)).fetchone()
         if run['kind'] == 'price':
-            previous = conn.execute('SELECT id, kind, code FROM runs WHERE request_id=?', (key,)).fetchone()
             if previous and (previous['kind'] != 'price' or previous['code'] != run['code']):
                 raise RequestError('重试编号已用于不同任务', 409)
             return submit_price(conn, run['code'], key)
+        if previous is not None:
+            # The retry key is owned by run_id, so an existing research retry is this task's receipt even when
+            # another version serialized its request differently (e.g. independent before and after contract 25).
+            if previous['kind'] != 'research' or previous['company_key'] != run['company_key']:
+                raise RequestError('重试编号已用于不同任务', 409)
+            conn.execute('UPDATE scan_events SET run_id=? WHERE run_id=?', (previous['id'], run_id))
+            return previous['id']
         payload = json.loads(run['request'] or '{}') or {}
         retried = submit(conn, run['code'], key, name=run['name'], question=payload.get('question') or '',
                          parent_report_id=payload.get('parent_report_id'), feedback=payload.get('feedback'),

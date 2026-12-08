@@ -960,8 +960,14 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
         return False
     code, request_id, name = candidate
     with db.transaction(conn):
+        # Holdings, board permissions and exclusions may change while the scan ran outside the write lock.
+        # The evidence files were verified above; this recheck only reads the locked snapshot.
+        untradable = service.research_untradable_boards(conn)
+        account = service.verified_research_account(conn, verify_evidence=False)
+        held = set(ledger.holding_codes(conn, account))
         _, active = excluded_companies(conn)
-        if code in active or conn.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone():
+        if (code in held or code in active or not boards.advisable(code, untradable)
+                or conn.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone()):
             return False
         run_id = service.submit(conn, code, request_id, name=name, independent=True)
         log.info("event_discovery queued blind rerun %s for %s on %s", run_id, request_id, day)

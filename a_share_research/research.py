@@ -358,10 +358,11 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                 material.extra["holdings_snapshot"] = request["holdings_snapshot"]
             material.extra["question"] = request.get("question", "")
             material.extra["feedback"] = request.get("feedback")
-            material.extra["context"] = _research_context(conn, material.code, request.get("parent_report_id"),
-                                                          holdings=holdings)
+            independent = request.get("independent") is True
+            material.extra["context"] = [] if independent else _research_context(
+                conn, material.code, request.get("parent_report_id"), holdings=holdings)
             if not (request.get("parent_report_id") or request.get("feedback")):
-                if not request.get("independent") and (prior := _prior_report(conn, material.code, run_id, holdings=holdings)):
+                if not independent and (prior := _prior_report(conn, material.code, run_id, holdings=holdings)):
                     material.extra["prior"] = prior
                     material.extra["prior_source_urls"] = _prior_source_urls(conn, prior["report_id"])
                     if not material.extra["question"]:

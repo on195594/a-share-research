@@ -3,6 +3,7 @@
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime
+from decimal import Decimal
 import json
 import math
 from pathlib import Path
@@ -514,7 +515,7 @@ def test_fetch_cninfo_periodic_reports_truncation():
     assert len(rows) == 2 and truncated is True
 
 
-def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path):
+def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path, monkeypatch):
     fixture = DATA.parent / "policy_v0/fixtures/monitor/research-card-stance.json"
     card = json.loads(fixture.read_text())["card"]
     code = card["code"]
@@ -532,7 +533,14 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path):
         def query(self, api, **params):
             return pd.DataFrame([dict(ts_code=f"{code}.SH", trade_date=params["trade_date"], close=current["last_close"])])
 
-    statements = []
+    statements, accounts_read = [], []
+    resolve = service.verified_research_account
+
+    def spy(connection, **kwargs):
+        accounts_read.append((len(statements), kwargs.get("verify_evidence", True)))
+        return resolve(connection, **kwargs)
+
+    monkeypatch.setattr(service, "verified_research_account", spy)
     conn.set_trace_callback(statements.append)
     try:
         assert event_discovery._queue_ready(conn, [code], day, Replay()) is True
@@ -544,6 +552,58 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path):
     immediate_idx = statements.index("BEGIN IMMEDIATE")
     insert_idx = next(i for i, sql in enumerate(statements) if sql.startswith("INSERT INTO runs"))
     assert deferred_idx < first_commit < immediate_idx < insert_idx
+    # Evidence files are read outside the write lock; the locked recheck only reads the database.
+    (scan_at, scan_verify), (lock_at, lock_verify) = accounts_read
+    assert deferred_idx < scan_at <= first_commit and scan_verify is True
+    assert immediate_idx < lock_at <= insert_idx and lock_verify is False
+
+
+@pytest.mark.parametrize("change", ["held", "board"])
+def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_path, monkeypatch, change):
+    from a_share_research import ready_set
+
+    fixture = DATA.parent / "policy_v0/fixtures/monitor/research-card-stance.json"
+    card = json.loads(fixture.read_text())["card"]
+    code = card["code"]
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-recheck"))
+    bind_empty_ledger(conn, principal, tmp_path)
+    activation, _ = registry._active_policy(conn)
+    registry.adjust(conn, {"untradable_boards": ["BSE"]}, expected_id=activation["id"], request_id="star-ok")
+    current = card["current"]
+    body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
+    run = db.create_run(conn, code, status="done")
+    db.save_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
+    day = datetime.fromisoformat(current["last_close_date"]).date()
+    price = current["last_close"]
+
+    class Replay:
+        def query(self, api, **params):
+            return pd.DataFrame([dict(ts_code=f"{code}.SH", trade_date=params["trade_date"], close=price)])
+
+    within = ready_set.within_distance
+    committed = []
+
+    def concurrent_commit(*args):
+        # Another writer commits while _queue_ready still reads its earlier snapshot.
+        if not committed:
+            with closing(db.migrate_database(tmp_path / "app.db")) as other:
+                if change == "held":
+                    sha = other.execute("SELECT opening_evidence FROM account_books").fetchone()[0]
+                    book = other, principal, tmp_path / "account-evidence", sha
+                    batch = accounts.batch(book, events=[accounts.buy(code=code, price=str(price))],
+                                           positions={code: 100}, cash=str(10000 - 100 * Decimal(str(price))))
+                    assert accounts.submit(book, batch)["status"] == "posted"
+                else:
+                    latest, _ = registry._active_policy(other)
+                    registry.adjust(other, {"untradable_boards": ["STAR"]}, expected_id=latest["id"],
+                                    request_id="star-blocked")
+            committed.append(change)
+        return within(*args)
+
+    monkeypatch.setattr(ready_set, "within_distance", concurrent_commit)
+    assert event_discovery._queue_ready(conn, [code], day, Replay()) is False
+    assert committed == [change]
+    assert conn.execute("SELECT count(*) FROM runs WHERE request_id GLOB 'ready:*'").fetchone()[0] == 0
 
 
 def test_forecast_one_off_profit_is_filtered_or_demoted_from_real_change_reasons():

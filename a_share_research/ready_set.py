@@ -64,5 +64,6 @@ def period_cards(conn: sqlite3.Connection, card: dict, day: date) -> list[dict]:
         fields = stance.stance_summary({'stance_calc': frozen}, {})
         result.append(dict(report_id=row['id'], period=row['period'], stance_action=fields['stance_action'],
                            threshold=_threshold(fields, hurdle, day)))
-    # Readiness compares the two newest independent runs; older same-period runs predate the latest contract.
+    # Readiness compares the two newest formal runs in the latest coverage period; which runs were independent
+    # or under which contract is not checked here.
     return result[:2]

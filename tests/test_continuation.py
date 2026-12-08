@@ -313,7 +313,7 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(t
     conn.close()
 
 
-def test_independent_blind_rerun_skips_prior_but_keeps_corrections_and_events(tmp_path, monkeypatch):
+def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(tmp_path, monkeypatch):
     from copy import deepcopy
     from a_share_research import research, service
     from support.reports import MATERIAL
@@ -338,6 +338,7 @@ def test_independent_blind_rerun_skips_prior_but_keeps_corrections_and_events(tm
     def reviewed(session, *, replay_of):
         extra = session.material.extra
         seen["extra"] = deepcopy(extra)
+        seen["prompt"] = session.material.prompt_block()
         draft = report(answer=report()["risks"])
         receipt = session._submit(draft)
         assert receipt["status"] == "review", receipt
@@ -349,14 +350,31 @@ def test_independent_blind_rerun_skips_prior_but_keeps_corrections_and_events(tm
     monkeypatch.setattr(research.runner_process, "run_research", reviewed)
     research.execute(conn, run_id)
     body = json.loads(conn.execute("SELECT body FROM reports WHERE run_id=?", (run_id,)).fetchone()[0])
+    status, = conn.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()
+    passed, = conn.execute("SELECT passed FROM reports WHERE run_id=?", (run_id,)).fetchone()
+    ordinary = _research_context(conn, "600519", None)
     conn.close()
 
+    assert (status, passed) == ("done", 1)
     assert "prior" not in seen["extra"]
     assert "prior_source_urls" not in seen["extra"]
     assert "prior" not in body
-    assert 12 in [entry["report_id"] for entry in seen["extra"]["context"]]
+    assert seen["extra"]["context"] == []
     assert [e["url"] for e in seen["extra"]["events"]] == ["https://static.cninfo.com.cn/finalpage/2026-12-01/open.pdf"]
     assert seen["extra"]["question"] == research.EVENT_QUESTION
+    prompt = seen["prompt"]
+    # Pending scan events reach the model.
+    for kept in ("重大进展公告", "https://static.cninfo.com.cn/finalpage/2026-12-01/open.pdf"):
+        assert kept in prompt, kept
+    # Prior report judgment, feedback narrative, cherry-picked quotes and agenda do not.
+    for dropped in ("需要谨慎", "反馈部分成立", "预收支持减弱", "请核查这条结论是否把证据边界收得过紧",
+                    "98,421,697,395.39", "claims_to_recheck", "prior_agenda"):
+        assert dropped not in prompt, dropped
+    # Ordinary continuation keeps the full correction for rechecking.
+    full = next(entry for entry in ordinary if entry["report_id"] == 12)
+    assert full["claims_to_recheck"]["summary"] == BODY[12]["summary"]
+    assert full["claims_to_recheck"]["answer"] == BODY[12]["answer"]
+    assert full["request"]["feedback"]["text"].startswith("请核查这条结论是否把证据边界收得过紧")
 
 
 
