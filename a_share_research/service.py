@@ -277,7 +277,8 @@ def request_feedback(conn, requester: str, report_id: int, request_id: str, loca
 def submit(conn, code: str, request_id: str, *, name: str | None = None,
            question: str = "", parent_report_id: int | None = None, feedback: dict | None = None,
            events: list[dict] | None = None, requester: str | None = None, company_query: str | None = None,
-           holdings_context: bool | None = None, holdings_snapshot: dict | None = None) -> int:
+           holdings_context: bool | None = None, holdings_snapshot: dict | None = None,
+           independent: bool = False) -> int:
     """Queue one research run. holdings_context=None follows the parent for feedback and is blind otherwise;
     a holdings-aware run freezes the target's position in the same write transaction unless a retry passes
     the original snapshot."""
@@ -335,6 +336,8 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
         request["holdings_context"] = True
     elif holdings_snapshot is not None:
         raise RequestError("盲研究不能携带持仓快照")
+    if independent:
+        request["independent"] = True
     # Only a freshly captured snapshot needs a write transaction around the account read.
     capture = holdings_context and holdings_snapshot is None
     with db.transaction(conn) if capture and not conn.in_transaction else nullcontext():
@@ -420,7 +423,8 @@ def retry_run(conn, run_id: int) -> int:
                          parent_report_id=payload.get('parent_report_id'), feedback=payload.get('feedback'),
                          events=payload.get('events'),
                          holdings_context=None if payload.get('feedback') else payload.get('holdings_context') is True,
-                         holdings_snapshot=payload.get('holdings_snapshot'))
+                         holdings_snapshot=payload.get('holdings_snapshot'),
+                         independent=payload.get('independent') is True)
         # Scan events follow the retry, so their pending state tracks the task that can still finish.
         conn.execute('UPDATE scan_events SET run_id=? WHERE run_id=?', (retried, run_id))
         return retried

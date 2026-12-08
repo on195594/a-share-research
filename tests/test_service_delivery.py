@@ -275,3 +275,22 @@ def test_compact_existing_fields_keep_their_captured_values(records):
         actual = service.report_view(records, row["id"], compact=True)["report"]
         assert {k: actual[k] for k in legacy if k in actual} == {k: original[k] for k in legacy if k in original}
         assert set(actual) - set(legacy) <= {"judgment", "schema_version"}
+
+
+def test_retry_run_preserves_independent_flag_and_omits_it_for_ordinary_runs(tmp_path):
+    conn = db.migrate_database(tmp_path / "retry-independent.db")
+    ordinary = service.submit(conn, "600519", "ordinary-blind")
+    ordinary_req = json.loads(conn.execute("SELECT request FROM runs WHERE id=?", (ordinary,)).fetchone()[0])
+    assert "independent" not in ordinary_req
+
+    ready_run = service.submit(conn, "600519", "ready:600519:2026-09-30", independent=True)
+    ready_req = json.loads(conn.execute("SELECT request FROM runs WHERE id=?", (ready_run,)).fetchone()[0])
+    assert ready_req["independent"] is True
+
+    db.update_run(conn, ready_run, status="failed")
+    retried = service.retry_run(conn, ready_run)
+    assert service.retry_run(conn, ready_run) == retried
+    retried_req = json.loads(conn.execute("SELECT request FROM runs WHERE id=?", (retried,)).fetchone()[0])
+    assert retried_req == ready_req
+    conn.close()
+

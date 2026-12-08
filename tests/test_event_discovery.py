@@ -338,7 +338,7 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
     assert tick()
     request_id = f"ready:{code}:{report['period']}"
     rerun = conn.execute("SELECT id,request FROM runs WHERE request_id=?", (request_id,)).fetchone()
-    assert json.loads(rerun["request"]) == {"question": "", "parent_report_id": None, "feedback": None}
+    assert json.loads(rerun["request"]) == {"question": "", "parent_report_id": None, "feedback": None, "independent": True}
     db.update_run(conn, rerun["id"], status="failed")
     assert not tick()
     # Both discovery paths consume the same daily allowance, even after a failed run or worker restart.

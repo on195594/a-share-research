@@ -963,7 +963,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
         _, active = excluded_companies(conn)
         if code in active or conn.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone():
             return False
-        run_id = service.submit(conn, code, request_id, name=name)
+        run_id = service.submit(conn, code, request_id, name=name, independent=True)
         log.info("event_discovery queued blind rerun %s for %s on %s", run_id, request_id, day)
         return True
 

@@ -313,3 +313,50 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(t
     conn.close()
 
 
+def test_independent_blind_rerun_skips_prior_but_keeps_corrections_and_events(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from a_share_research import research, service
+    from support.reports import MATERIAL
+
+    conn = db.migrate_database(tmp_path / "independent.db")
+    load(conn)
+    conn.execute(
+        "INSERT INTO scans(id, status, requested_at, finished_at) VALUES (1, 'done', '2026-12-01T18:00:00+08:00', '2026-12-01T18:05:00+08:00')"
+    )
+    conn.execute(
+        "INSERT INTO scan_events(id, scan_id, code, doc_key, title, announced, url, kind, severity, detected_at, action)"
+        " VALUES (1, 1, '600519', 'doc-open-600519', '贵州茅台酒股份有限公司重大进展公告', '2026-12-01',"
+        " 'https://static.cninfo.com.cn/finalpage/2026-12-01/open.pdf', 'major_risk', 2, '2026-12-01T18:05:00+08:00', 'queued_review')"
+    )
+    conn.commit()
+    run_id = service.submit(conn, "600519", "ready:600519:2026-09-30", independent=True)
+    material = deepcopy(MATERIAL)
+    material.extra["catalog"] = {"D0": material.doc.info()}
+    snapshot = material.snapshot()
+    seen = {}
+
+    def reviewed(session, *, replay_of):
+        extra = session.material.extra
+        seen["extra"] = deepcopy(extra)
+        draft = report(answer=report()["risks"])
+        receipt = session._submit(draft)
+        assert receipt["status"] == "review", receipt
+        session._review(dict(version=1, draft_sha256=research.digest(draft),
+                             material_sha256=session.material.snapshot()["sha256"],
+                             issues=[], resolutions=[], risk_resolutions=[]))
+
+    monkeypatch.setattr(research, "gather", lambda code: research.Material.from_snapshot(deepcopy(snapshot)))
+    monkeypatch.setattr(research.runner_process, "run_research", reviewed)
+    research.execute(conn, run_id)
+    body = json.loads(conn.execute("SELECT body FROM reports WHERE run_id=?", (run_id,)).fetchone()[0])
+    conn.close()
+
+    assert "prior" not in seen["extra"]
+    assert "prior_source_urls" not in seen["extra"]
+    assert "prior" not in body
+    assert 12 in [entry["report_id"] for entry in seen["extra"]["context"]]
+    assert [e["url"] for e in seen["extra"]["events"]] == ["https://static.cninfo.com.cn/finalpage/2026-12-01/open.pdf"]
+    assert seen["extra"]["question"] == research.EVENT_QUESTION
+
+
+
