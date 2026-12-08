@@ -525,17 +525,19 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             card = scans.card_or_none(conn, code, history=history)
             if card is None or card['status'] != '有效':
                 continue
-            period_cards = ready_set.period_cards(conn, card, snapshot.as_of.date())
-            thresholds = [c['threshold'] for c in period_cards]
+            evidence = ready_set.period_evidence(conn, card, snapshot.as_of.date())
+            thresholds = [c['threshold'] for c in evidence.cards]
             close = snapshot.candidate_closes.get(code)
             candidate = dict(code=code, name=card['name'], card=_summary(conn, card),
-                             ready=ready_set.is_ready(period_cards, close), thresholds=thresholds)
+                             ready=evidence.is_ready(close), thresholds=thresholds)
+            if len(evidence.cards) == 2:
+                candidate.update(confirmation=evidence.status, period_cards=evidence.cards)
             if close is not None:
                 candidate['opening'] = _opening(code, close, snapshot.candidate_industries.get(code), snapshot.total_assets, parameters)
                 if reason := monitor_research._opportunity(monitor_research._row(code, card), snapshot.as_of.date()):
                     candidate['reason'] = reason
             candidates.append(candidate)
-            report_ids.extend([c['report_id'] for c in period_cards] or [card['report_id']])
+            report_ids.extend([c['report_id'] for c in evidence.cards] or [card['report_id']])
         selected = {c['code'] for c in candidates}
         snapshot = replace(snapshot, ready_codes=tuple(c['code'] for c in candidates if c['ready']),
                            candidate_closes={c: v for c, v in snapshot.candidate_closes.items() if c in selected},

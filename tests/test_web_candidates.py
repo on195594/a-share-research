@@ -70,9 +70,10 @@ def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(
 
     primary = row('601899')
     assert not primary.find_parent('details') and primary.select_one(f'a[href="/reports/{report}"]')
-    for expected in ('来源 · 年度池', '开仓就绪', repeat['body']['summary'], repeat['body']['risks'][0]['text'],
+    for expected in ('来源 · 年度池', '缺独立二检', '未就绪', repeat['body']['summary'], repeat['body']['risks'][0]['text'],
                      '30.30 元 / 29.79 元', '低于较低门槛 1.8%', '收盘 29.25 元', '2026-11-04', '盲研卡 2026-11-05'):
         assert expected in primary.get_text(' ', strip=True)
+    assert '开仓就绪' not in primary.get_text()
     assert len(page.select('main a[href="/stock/601899/overview"]')) == 1
     assert '暂无盲研卡' in row('603606').text and not row('603606').find_parent('details')
     for code, label in [('002946', '事件发现'), ('600519', '所有者'), ('688578', '资金补证')]:
@@ -117,7 +118,7 @@ def test_candidate_library_collapses_price_deferred_untradable_and_pre_stance_ne
     publish(conn, repeat, 'older-2:601899')
     legacy_601899 = repeat | {'body': {k: v for k, v in repeat['body'].items() if k != 'stance_calc'}}
     latest_id = publish(conn, legacy_601899, 'newest-pre-stance:601899')
-    assert ready_set.period_cards(conn, {'code': '601899', 'report_id': latest_id}, date(2026, 11, 5)) == []
+    assert ready_set.period_evidence(conn, {'code': '601899', 'report_id': latest_id}, date(2026, 11, 5)).cards == []
 
     # (a) Non-held price-deferred card (待复核 without announcement failure) stays collapsed in 其余候选.
     publish(conn, milk, 'milk:002946')

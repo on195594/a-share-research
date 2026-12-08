@@ -7,11 +7,12 @@
   <li class="holding">
     <div class="holding-head">
       <h3><a class="company" href="/stock/{{ c.code }}/overview">{{ c.name or c.code }}</a>{% if c.name %} <span class="code">{{ c.code }}</span>{% endif %}</h3>
-      {% if c.held %}<strong>已持仓</strong>{% elif c.ready %}<strong>开仓就绪</strong>{% elif c.ready is none %}<span class="muted">就绪状态待核实</span>{% else %}<span class="muted">未就绪</span>{% endif %}
+      {% if c.held %}<strong>已持仓</strong>{% elif c.ready %}<strong>开仓就绪</strong>{% elif c.ready is none %}<span class="muted">就绪状态待核实</span>{% else %}<span class="muted">未就绪{% if c.confirmation == '缺独立二检' %} · 缺独立二检{% endif %}</span>{% endif %}
     </div>
     <p class="holding-facts">
       {% if c.source %}<span>来源 · {{ c.source }}</span>{% endif %}
       {% if c.card %}<a href="/reports/{{ c.card.report_id }}">盲研卡 <time datetime="{{ c.card.created_at[:10] }}">{{ c.card.created_at[:10] }}</time></a>{% else %}<span>暂无盲研卡</span>{% endif %}
+      {% if c.confirmation == '已独立二检' and not c.held %}<span>独立二检 · run {{ c.pair[0].run_id }} · 契约 {{ c.pair[0].contract }}</span>{% endif %}
       {% if c.card and c.card.status == '待复核' %}<span class="flag">卡片待复核</span>{% endif %}
       {% if c.blocked_board %}<span class="flag">{{ c.blocked_board }}不可交易</span>{% endif %}
     </p>

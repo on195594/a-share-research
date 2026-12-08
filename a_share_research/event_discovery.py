@@ -946,19 +946,17 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
             card = scans.card_or_none(conn, code, history=history)
             if card is None or card["status"] != "有效":
                 continue
-            cards = ready_set.period_cards(conn, card, day)
-            if len(cards) != 1 or cards[0]["stance_action"] == "回避":
+            evidence = ready_set.period_evidence(conn, card, day)
+            if not evidence.auto_check_due(close):
                 continue
-            if not ready_set.within_distance(close, cards[0]["threshold"], ready_set.RERUN_DISTANCE):
-                continue
-            request_id = f"ready:{code}:{cards[0]['period']}"
+            request_id = f"ready:{code}:{evidence.cards[0]['period']}"
             if conn.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone():
                 continue
-            candidate = (code, request_id, card["name"])
+            candidate = (code, request_id, card["name"], card["report_id"])
             break
     if candidate is None:
         return False
-    code, request_id, name = candidate
+    code, request_id, name, first_report = candidate
     with db.transaction(conn):
         # Holdings, board permissions and exclusions may change while the scan ran outside the write lock.
         # The evidence files were verified above; this recheck only reads the locked snapshot.
@@ -968,6 +966,10 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
         _, active = excluded_companies(conn)
         if (code in held or code in active or not boards.advisable(code, untradable)
                 or conn.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone()):
+            return False
+        # A second publication or unresolved disclosure can also land between the two transactions.
+        latest = scans.card_or_none(conn, code)
+        if latest is None or latest['report_id'] != first_report or latest['status'] != '有效':
             return False
         run_id = service.submit(conn, code, request_id, name=name, independent=True)
         log.info("event_discovery queued blind rerun %s for %s on %s", run_id, request_id, day)

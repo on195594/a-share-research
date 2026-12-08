@@ -558,7 +558,7 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path, m
     assert immediate_idx < lock_at <= insert_idx and lock_verify is False
 
 
-@pytest.mark.parametrize("change", ["held", "board"])
+@pytest.mark.parametrize("change", ["held", "board", "second_card"])
 def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_path, monkeypatch, change):
     from a_share_research import ready_set
 
@@ -593,6 +593,9 @@ def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_pat
                     batch = accounts.batch(book, events=[accounts.buy(code=code, price=str(price))],
                                            positions={code: 100}, cash=str(10000 - 100 * Decimal(str(price))))
                     assert accounts.submit(book, batch)["status"] == "posted"
+                elif change == "second_card":
+                    second = db.create_run(other, code, status="done")
+                    db.save_report(other, second, code, card["name"], card["period"], True, card["verdict"], body)
                 else:
                     latest, _ = registry._active_policy(other)
                     registry.adjust(other, {"untradable_boards": ["STAR"]}, expected_id=latest["id"],

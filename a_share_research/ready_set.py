@@ -1,8 +1,10 @@
 """Frozen blind-card thresholds for candidate discovery and new positions."""
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 import json
 import sqlite3
+from typing import Literal
 
 from a_share_research import db, stance, valuation
 
@@ -32,38 +34,70 @@ def within_distance(close, threshold, distance: Decimal) -> bool:
     return price is not None and price > 0 and limit is not None and limit > 0 and price <= limit * (1 + distance)
 
 
-def is_ready(cards: list[dict], close) -> bool:
-    return len(cards) >= 2 and all(
-        card['stance_action'] != '回避' and within_distance(close, card['threshold'], Decimal(0))
-        for card in cards)
+@dataclass
+class PeriodEvidence:
+    cards: list[dict]
+    status: Literal['无卡', '单卡待二检', '缺独立二检', '已独立二检']
+
+    def is_ready(self, close) -> bool:
+        return self.status == '已独立二检' and all(
+            c['stance_action'] in ('等价格', '现在分批') and within_distance(close, c['threshold'], Decimal(0))
+            for c in self.cards)
+
+    def auto_check_due(self, close) -> bool:
+        # A missing confirmation on an existing pair is not permission to buy another study.
+        return (self.status == '单卡待二检' and self.cards[0]['stance_action'] in ('等价格', '现在分批')
+                and within_distance(close, self.cards[0]['threshold'], RERUN_DISTANCE))
 
 
-def period_cards(conn: sqlite3.Connection, card: dict, day: date) -> list[dict]:
+def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> PeriodEvidence:
     """The two newest formal blind runs with a stance on the newest coverage, newest first."""
+    if card is None:
+        return PeriodEvidence([], '无卡')
     rows = conn.execute(f"""
         WITH formal AS (
             SELECT r.id, r.created_at, coalesce(r.coverage,r.period) AS period
             FROM reports r JOIN runs u ON u.id=r.run_id
             WHERE r.company_key=? AND {db.BLIND_FORMAL_REPORT}
         )
-        SELECT f.id, f.period, json_extract(r.body, '$.stance_calc', '$.valuation_calc.v2.support_below') AS inputs
-        FROM formal f JOIN reports r ON r.id=f.id
+        SELECT f.id, f.period, u.id AS run_id, u.created_at AS requested_at, u.finished_at,
+               json_type(u.request, '$.independent') AS independent, json_extract(u.identity, '$.contract') AS contract,
+               json_extract(r.body, '$.stance_calc', '$.valuation_calc.v2.support_below', '$.market_date', '$.material_sha256') AS inputs
+        FROM formal f JOIN reports r ON r.id=f.id JOIN runs u ON u.id=r.run_id
         WHERE f.period=(SELECT max(period) FROM formal)
         ORDER BY f.created_at DESC, f.id DESC
         """, (card['code'],)).fetchall()
     if not rows or not rows[0]['period'] or rows[0]['id'] != card['report_id']:
-        return []
+        return PeriodEvidence([], '无卡')
     result = []
     for row in rows:
-        frozen, hurdle = json.loads(row['inputs'])
+        frozen, hurdle, market_date, material_sha256 = json.loads(row['inputs'])
         if frozen is None:
             if row['id'] == card['report_id']:
-                return []
+                return PeriodEvidence([], '无卡')
             # Reports before the stance contract carry no threshold and cannot confirm or block readiness.
             continue
         fields = stance.stance_summary({'stance_calc': frozen}, {})
-        result.append(dict(report_id=row['id'], period=row['period'], stance_action=fields['stance_action'],
-                           threshold=_threshold(fields, hurdle, day)))
-    # Readiness compares the two newest formal runs in the latest coverage period; which runs were independent
-    # or under which contract is not checked here.
-    return result[:2]
+        result.append(dict(report_id=row['id'], run_id=row['run_id'], contract=row['contract'], period=row['period'],
+                           market_date=market_date, material_sha256=material_sha256,
+                           stance_action=fields['stance_action'], threshold=_threshold(fields, hurdle, day)))
+        if len(result) == 1:
+            continue
+        newest = rows[0]
+        # Run timestamps are canonical Shanghai ISO seconds. A tie cannot prove the required order.
+        confirmed = (newest['independent'] == 'true' and newest['contract'] == 26 and row['finished_at'] is not None
+                     and newest['requested_at'] > row['finished_at'])
+        if confirmed:
+            # Each report binds to its own frozen input, not to the other run's material or market day.
+            bound = conn.execute("""
+                SELECT count(*) FROM reports r JOIN runs u ON u.id=r.run_id
+                WHERE r.id IN (?, ?) AND length(json_extract(r.body,'$.material_sha256'))=64
+                  AND json_extract(r.body,'$.material_sha256')=json_extract(u.identity,'$.material_sha256')
+                  AND json_extract(r.body,'$.material_sha256')=json_extract(u.material,'$.sha256')
+                  AND (r.id != ? OR (json_type(u.material,'$.data.extra.context')='array'
+                       AND json_array_length(u.material,'$.data.extra.context')=0
+                       AND json_extract(u.material,'$.data.extra.prior') IS NULL))
+                """, (newest['id'], row['id'], newest['id'])).fetchone()[0]
+            confirmed = bound == 2
+        return PeriodEvidence(result, '已独立二检' if confirmed else '缺独立二检')
+    return PeriodEvidence(result, '单卡待二检')

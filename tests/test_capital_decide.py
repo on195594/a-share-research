@@ -11,9 +11,10 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
-from a_share_research import api_keys, capital_decide, capital_material, capital_recommendations, capital_scoring, db, deploy, market, overview, ready_set, service
+from a_share_research import api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, db, deploy, market, overview, ready_set, service
 from a_share_research.account import evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Opening
+from a_share_research.evidence import material_hash
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import registry
 from a_share_research.policy.v0 import account_store, commands_holdings, domain
@@ -32,7 +33,18 @@ SAMPLES = json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20
 def publish_sample(conn, report, *, request=None):
     code = report['code'][:6]
     run = db.create_run(conn, code, status='done', request=request)
-    db.save_report(conn, run, code, report['name'], report['period'], True, report['verdict'], report['body'])
+    # Structural provenance for captured judgments: not an assertion about the historical author's input.
+    data = dict(market_date=report['body']['market_date'], capture=report['id'], extra={'context': []})
+    db.update_run(conn, run, created_at=report['created_at'], finished_at=report['finished_at'], identity='{"contract":26}')
+    sha = db.save_material(conn, run, dict(version=1, data=data, sha256=material_hash(data)))
+    db.save_report(conn, run, code, report['name'], report['period'], True, report['verdict'],
+                   report['body'] | dict(material_sha256=sha))
+    return run
+
+
+def publish_confirmed_zijin(conn):
+    publish_sample(conn, SAMPLES[0])
+    return publish_sample(conn, SAMPLES[2], request={'independent': True})
 
 
 def buy(shares, valid_until='2026-12-07'):
@@ -47,7 +59,7 @@ def account(tmp_path, bind_account, monkeypatch):
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         owner = api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
         assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
-        directory = tmp_path / 'evidence'
+        directory = tmp_path / 'account-evidence'
         sha = evidence.store(directory, b'fictional opening')
         ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=15000),
                           CLOSE.replace(hour=9), directory, sha, tolerance=Decimal(0))
@@ -76,8 +88,7 @@ def account(tmp_path, bind_account, monkeypatch):
 @pytest.fixture
 def ready_account(account, monkeypatch):
     ctx, _ = account
-    for report in (SAMPLES[0], SAMPLES[2]):
-        publish_sample(ctx.connection, report)
+    publish_confirmed_zijin(ctx.connection)
     fetch = commands_holdings.fetch_monitor_price_quotes
 
     def prices(codes, industry_cache, quote_day=None):
@@ -270,7 +281,7 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
     assert confirmed['thresholds'] == z_prices and confirmed['ready']
     first = candidate('002946')
     assert first['thresholds'] == [m_price] and not first['ready']
-    publish_sample(conn, milk_repeat)
+    publish_sample(conn, milk_repeat, request={'independent': True})
     second = candidate('002946')
     assert second['thresholds'] == [milk_repeat['body']['stance_calc']['price'], m_price]
     assert not second['ready']  # The captured 16.90 close is between the two thresholds.
@@ -301,11 +312,58 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
     publish_sample(conn, zijin | {'period': '2026-12-31'})
     current = candidate('601899')
     assert not current['ready'] and current['thresholds'] == z_prices[-1:]
-    publish_sample(conn, zijin_repeat | {'period': '2026-12-31'})
+    publish_sample(conn, zijin_repeat | {'period': '2026-12-31'}, request={'independent': True})
     assert candidate('601899')['ready']
     # A priced first card cannot substitute for missing pricing on another run in the same period.
     publish_sample(conn, zijin | {'period': '2026-12-31', 'body': zijin['body'] | {'valuation_calc': None}})
     assert not candidate('601899')['ready']
+
+
+@pytest.mark.parametrize('invalid', ['ordinary', 'contract25', 'unknown_contract', 'overlap', 'tie',
+                                      'unbound_first', 'unbound_second', 'inherited', 'later_ordinary'])
+def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, invalid):
+    (ctx, _) = ready_account
+    conn = ctx.connection
+    code = '601899'
+    close = SAMPLES[0]['body']['valuation_calc']['close']
+    conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
+                 (code, db.now(), close, CLOSE.date().isoformat()))
+
+    def check(confirmed):
+        library = candidates.library(conn)
+        assert not library['gaps'], library['gaps']
+        row, = (x for x in library['visible'] if x['code'] == code)
+        snapshot, _, material = capital_material.prepare(conn)
+        item, = (x for x in material['candidates'] if x['code'] == code)
+        assert row['pair'] == item['period_cards']
+        assert row['ready'] is item['ready'] is confirmed
+        assert (code in snapshot.ready_codes) is confirmed
+        assert row['confirmation'] == item['confirmation'] == ('已独立二检' if confirmed else '缺独立二检')
+        assert len(item['thresholds']) == 2 and min(item['thresholds']) >= close
+        return row['pair']
+
+    second, first = check(True)
+    assert second['material_sha256'] != first['material_sha256']
+    assert second['contract'] == 26
+    run = second['run_id']
+    if invalid == 'ordinary':
+        db.update_run(conn, run, request='{}')
+    elif invalid in ('contract25', 'unknown_contract'):
+        conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', ?) WHERE id=?",
+                     (25 if invalid == 'contract25' else None, run))
+    elif invalid in ('overlap', 'tie'):
+        finish = datetime.fromisoformat(SAMPLES[0]['finished_at'])
+        db.update_run(conn, run, created_at=(finish - timedelta(seconds=invalid == 'overlap')).isoformat())
+    elif invalid in ('unbound_first', 'unbound_second'):
+        db.update_run(conn, first['run_id'] if invalid == 'unbound_first' else run, material=None)
+    elif invalid == 'inherited':
+        # Even matching hashes and a C26 flag cannot confirm a snapshot that actually carried prior.
+        data = dict(extra={'prior': {'report_id': first['report_id']}, 'context': []})
+        sha = db.save_material(conn, run, dict(version=2, data=data, sha256=material_hash(data)))
+        conn.execute("UPDATE reports SET body=json_set(body,'$.material_sha256',?) WHERE run_id=?", (sha, run))
+    else:
+        publish_sample(conn, SAMPLES[2])  # no cherry-picking the older, qualified second check
+    check(False)
 
 
 def test_frozen_wait_price_and_v2_hurdle_distance_boundaries():
@@ -399,7 +457,7 @@ def post_transfer(ctx, version, events, void_ids, cash):
     sha, = ctx.connection.execute('SELECT opening_evidence FROM account_books').fetchone()
     posted = ledger.submit(ctx.connection, ctx.principal, 'fictional-asset-book', dict(
         expected_version=version, evidence_hashes=[sha], events=events, void_event_ids=void_ids,
-        snapshot=dict(positions={}, market_values={}, cash=cash, total_assets=cash)), ctx.database.parent / 'evidence')
+        snapshot=dict(positions={}, market_values={}, cash=cash, total_assets=cash)), ctx.database.parent / 'account-evidence')
     assert posted['status'] == 'posted'
 
 
@@ -612,8 +670,7 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
         run = db.create_run(conn, '600990', status='done')
         db.save_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
-        for report in (SAMPLES[0], SAMPLES[2]):
-            publish_sample(conn, report)
+        publish_confirmed_zijin(conn)
         conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
             VALUES ('frozen',?,'20261127','{}','["601899.SH"]',
                     '[{"code":"601899.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
@@ -696,8 +753,7 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
         run = db.create_run(conn, '600990', status='done')
         db.save_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
-        for report in (SAMPLES[0], SAMPLES[2]):
-            publish_sample(conn, report)
+        publish_confirmed_zijin(conn)
         conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
             VALUES ('frozen',?,'20261127','{}','["601899.SH"]',
                     '[{"code":"601899.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
@@ -850,8 +906,8 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
         for code in ('600990', '600992'):
             run = db.create_run(conn, code, status='done')
             db.save_report(conn, run, code, '样本' + code, real_report['period'], True, real_report['verdict'], real_report['body'])
-        for report in (SAMPLES[0], SAMPLES[2], SAMPLES[1]):
-            publish_sample(conn, report)
+        publish_confirmed_zijin(conn)
+        publish_sample(conn, SAMPLES[1])
         conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
             VALUES ('frozen',?,'20261127','{}','["601899.SH"]',
                     '[{"code":"601899.SH","name":"候选"},{"code":"600992.SH","name":"无行业"}]','[]','[]')""", (CLOSE.isoformat(),))
@@ -1000,7 +1056,7 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
                                   cash=Decimal('13995'), total_assets=Decimal('14995')),
             position_entries={'0': dict(framework='A通用', policy_identity=profile_id)},
         ),
-        ctx.database.parent / 'evidence',
+        ctx.database.parent / 'account-evidence',
     )
     assert posted['status'] == 'posted'
     view_before = overview.capital_recommendation(conn, 'structural-scope')

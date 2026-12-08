@@ -74,9 +74,9 @@ def library(conn: sqlite3.Connection) -> dict:
                 continue
             quote = history.close(code)
             close = quote['last_close']
-            cards = ready_set.period_cards(conn, card, day) if card else []
-            thresholds = [c['threshold'] for c in cards]
-            if not cards and card and (single := ready_set.card_threshold(card, day)) is not None:
+            evidence = ready_set.period_evidence(conn, card, day)
+            thresholds = [c['threshold'] for c in evidence.cards]
+            if not evidence.cards and card and (single := ready_set.card_threshold(card, day)) is not None:
                 # A pre-stance card can still have a frozen hurdle, but cannot confirm a new position.
                 thresholds = [single]
             limit = min(thresholds) if thresholds and None not in thresholds else None
@@ -85,8 +85,9 @@ def library(conn: sqlite3.Connection) -> dict:
             row = dict(code=code, name=card['name'] if card else names.get(code), held=code in held,
                        card=card, source=sources.get(code), thresholds=thresholds,
                        close=close, close_date=quote['last_close_date'], distance=distance,
+                       confirmation=evidence.status, pair=evidence.cards,
                        blocked_board=boards.LABELS[boards.board(code)] if untradable else None,
-                       ready=None if gaps or code in held else valid and not untradable and ready_set.is_ready(cards, close))
+                       ready=None if gaps or code in held else valid and not untradable and evidence.is_ready(close))
             near = valid and not untradable and ready_set.within_distance(close, limit, ready_set.RERUN_DISTANCE)
             (visible if code in held or near else rest).append(row)
     return dict(visible=visible, rest=rest, gaps=gaps, near_pct=int(100 * ready_set.RERUN_DISTANCE))
