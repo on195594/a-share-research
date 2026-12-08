@@ -388,5 +388,18 @@ def test_recover_offline_requires_config_and_rechecks_head(operations):
     with pytest.raises(RuntimeError, match='跨提交'):
         release(state, recover_offline=True, allow_config=True)
     state.commit = 'revision'
+    state.containers.update(dict.fromkeys(deploy.COMPOSE_SERVICES, 'new-web'))
     release(state, recover_offline=True, allow_config=True)
     assert all(state.running.values()) and (state.evidence / 'model-preflight.json').exists()
+    assert not any(e[:2] == ('docker', 'tag') and e[3] == 'a-share-research-web:rollback-revision' for e in state.events)
+    assert ('docker', 'tag', 'new-web', 'a-share-research-web:latest') in state.events
+
+
+def test_online_same_image_config_change_keeps_rollback_tag(operations):
+    state = operations()
+    state.containers.update(dict.fromkeys(deploy.COMPOSE_SERVICES, 'new-web'))
+    state.hashes['worker-fast'] = 'changed'
+    release(state, allow_config=True)
+    assert all(state.running.values())
+    assert not any(e[:2] == ('docker', 'tag') and e[3] == 'a-share-research-web:rollback-revision' for e in state.events)
+    assert ('docker', 'tag', 'new-web', 'a-share-research-web:latest') in state.events

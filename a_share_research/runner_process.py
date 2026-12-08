@@ -92,22 +92,39 @@ def _stderr_detail(stderr: str) -> str:
 
 def check_profile(active: ActiveProfile) -> dict:
     """Resolve the merged profile offline, with private disposable pi state (never run a model here)."""
-    source = Path(os.environ["PI_AGENT_DIR"]).resolve()
+    configured = os.environ.get("PI_AGENT_DIR")
+    if configured is None:
+        source = (Path.home() / ".pi" / "agent").resolve()
+    elif not configured.strip():
+        raise ValueError("PI_AGENT_DIR 不能为空")
+    else:
+        source = Path(configured).resolve()
+    if not source.is_dir():
+        raise ValueError(f"PI_AGENT_DIR 目录不存在：{source}")
     with tempfile.TemporaryDirectory() as directory:
         agent = Path(directory)
         for name in ("auth.json", "models-store.json"):
             if (source / name).is_file():
                 shutil.copyfile(source / name, agent / name)
                 (agent / name).chmod(0o600)
-        (agent / "install").symlink_to(source / "install")
+        if (source / "install").exists():
+            (agent / "install").symlink_to(source / "install")
         profile = agent / "profile.json"
         profile.write_bytes(active.raw)
-        result = subprocess.run(_command("check", profile_path=profile),
-                                env=_env(active.profile) | {"PI_AGENT_DIR": directory},
-                                capture_output=True, text=True, timeout=90)
+        try:
+            result = subprocess.run(_command("check", profile_path=profile),
+                                    env=_env(active.profile) | {"PI_AGENT_DIR": directory},
+                                    capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            return dict(ok=False, error="agent-runner 模型预检超时")
     if result.returncode:
         return dict(ok=False, exit_code=result.returncode, error=_stderr_detail(result.stderr))
-    value = json.loads(result.stdout)
+    try:
+        value = json.loads(result.stdout)
+    except ValueError:
+        return dict(ok=False, error="agent-runner 模型预检输出不是有效 JSON")
+    if not isinstance(value, dict) or not isinstance(value.get("profile_sha256"), str):
+        return dict(ok=False, error="agent-runner 模型预检输出缺少有效 profile_sha256")
     if value["profile_sha256"] != active.sha256:
         return dict(ok=False, error="runner 读到的配置档与生效配置档哈希不一致")
     return value | dict(ok=True, override_active=active.override_used)

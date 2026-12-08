@@ -126,10 +126,15 @@ def test_agent_flag_is_retired_without_creating_database(tmp_path, monkeypatch):
     assert not (tmp_path / "app.db").exists()
 
 
-def test_readonly_cookie_cannot_write_or_upgrade_and_revoke_invalidates_copy(web, tmp_path, monkeypatch):
+def test_readonly_cookie_cannot_write_or_upgrade_and_revoke_invalidates_copy(web, tmp_path, monkeypatch, caplog):
+    import logging
+    from contextlib import contextmanager
+
+    caplog.set_level(logging.INFO, logger=login_token.__name__)
     destination = tmp_path / "state"
     monkeypatch.setattr(sys, "argv", ["login_token", "--storage-state", str(destination)])
     login_token.main()
+    assert any("login_token revoke" in rec.getMessage() and "log out" not in rec.getMessage() for rec in caplog.records)
     token = json.loads(destination.read_text())["cookies"][0]["value"]
     with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as client:
         client.cookies.set("session", token)
@@ -146,3 +151,25 @@ def test_readonly_cookie_cannot_write_or_upgrade_and_revoke_invalidates_copy(web
         monkeypatch.setattr(sys, "argv", ["login_token", "revoke", "--storage-state", str(destination)])
         login_token.main()
         assert client.get("/connections").status_code == 303
+
+    failed = tmp_path / "failed-state"
+    closed = []
+    real_fdopen = __import__("os").fdopen
+
+    def tracked_fdopen(fd, *args, **kwargs):
+        stream = real_fdopen(fd, *args, **kwargs)
+        orig_close = stream.close
+        stream.close = lambda: (closed.append(fd), orig_close())[1]
+        return stream
+
+    @contextmanager
+    def failing_tx(_conn):
+        raise RuntimeError("lock busy")
+        yield
+
+    monkeypatch.setattr("os.fdopen", tracked_fdopen)
+    monkeypatch.setattr(db, "transaction", failing_tx)
+    monkeypatch.setattr(sys, "argv", ["login_token", "--storage-state", str(failed)])
+    with pytest.raises(RuntimeError, match="lock busy"):
+        login_token.main()
+    assert len(closed) == 1 and not failed.exists()

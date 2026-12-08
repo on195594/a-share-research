@@ -44,7 +44,7 @@ uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
   )
   ```
 - **在线模型验证**：OAuth（如 `openai-codex`）必须使用带锁的宿主 `PI_AGENT_DIR`，**禁止克隆 `auth.json` 至丢弃式目录**；使用独立静态 `*_API_KEY` 时可用空 `0700` 临时目录，仅软链宿主 `install`。不混用两种配方，验证后仅清理本次副本。
-- **模型热覆写**：所有者仍可在 Web 设置角色。运维先将候选 JSON 私下放到 worker 可读位置（非生效路径），执行 `docker compose exec -T worker python -m a_share_research.model_profile --apply /data/candidate.json`。同构隔离环境用同一模块入口；`--file` 仅预览。程序合并[默认档](a_share_research/model_profile.json)、离线预检、在数据库写锁内拒绝在途研究，以 `0600` 备份原文件至同目录 `models-backup-*.json`，再原子替换，下次任务生效。回切旧配置用备份走同一入口；无覆写时使用默认档。
+- **模型热覆写**：所有者仍可在 Web 设置角色。运维先将候选 JSON 私下放到 worker 可读位置（非生效路径），执行 `docker compose exec -T worker python -m a_share_research.model_profile --apply /data/candidate.json`。同构隔离环境用同一模块入口；`--file` 仅预览。程序合并[默认档](a_share_research/model_profile.json)、离线预检、在数据库写锁内拒绝在途研究与资金决定任务，以 `0600` 备份原文件至同目录 `models-backup-*.json`，再原子替换 `models.json`（若候选与默认档一致则移除覆写文件恢复默认），下次任务生效。回切旧配置用备份走同一入口；无覆写时使用默认档。
 - **靶向回归**：在独立数据目录以 `nice -n 15 uv run pytest -x -q <测试路径>` 运行对应 `tests/test_<模块>*.py`、`tests/core/`、`tests/policy_v0/` 或 `tests/test_layering.py`。跨模块跑 `nice -n 15 uv run --no-sync --offline pytest -x -q tests/`；涉及 runner 或协议跑 `nice -n 15 node --test 'agent-runner/tests/*.test.ts'`。
 
 ## Web、MCP 接入与宿主客户端
@@ -155,7 +155,7 @@ uv run python -m a_share_research.deploy "$release_code" \
 
 **故障恢复**：先确认 `.git/ashare-deploy.lock` 未被持有，核查最新发布目录的 `release-state.json`、实际容器、备份 manifest 与 `PRAGMA user_version`。迁移前中止并成功重启原容器为 `aborted_restarted`；迁移/启动/验收失败且已停服为 `failed_offline`。若 `restart_failed`、`stop_failed`，或进程被强杀/主机掉电只留下 `switching`，不能据此判定运行态；锁空闲且部分存活时只可先 `docker compose stop` 收敛至全停服，再恢复。禁止在发布工具外 `docker compose up -d`。
 
-- schema 未递增：重发已验证的上一生产镜像，历史提交必须显式加 `--rollback`；配置差异另加 `--allow-config`。若跟踪的 Compose 变更有误，先推送 `git revert` 恢复配置，再走固定入口；若仅同提交 `.env` 配置错误，恢复事前 `0600` 私有备份，在现有容器全停服且均属 HEAD 时以 `--recover-offline --allow-config` 重发 HEAD，仍须模型预检。
+- schema 未递增：重发已验证的上一生产镜像，历史提交必须显式加 `--rollback`；配置差异另加 `--allow-config`。若跟踪的 Compose 变更有误，先推送 `git revert` 恢复配置：若服务仍在线，按常规入口加 `--allow-config` 构建发布恢复后的 `HEAD`；若已全停服（`failed_offline`），先用 `--rollback --allow-config` 重发上一已验证生产提交恢复在线，再按常规入口发布 `HEAD`（全停服禁止直接推进新 `HEAD`，`--recover-offline` 也不得跨提交）。若仅同提交 `.env` 配置错误，恢复事前 `0600` 私有备份，在现有容器全停服且均属 HEAD 时以 `--recover-offline --allow-config` 重发 HEAD，仍须模型预检。
 - schema 已递增：旧镜像不能直开，须获当次授权才可恢复备份/切换生产数据目录，按[跨版本回退](docs/implementation-plan.md#当前部署)用**目标旧版本**恢复，禁止对恢复副本跑新版迁移。若需超过自动轮替窗口长期留存，预先把已核验的完整备份（含原件 bundle）另存 `DATA_DIR` 外，将旧镜像打入独立仓库名或用 `docker save` 归档。
 - **凭据与只读验收**：按[客户端命令](#webmcp-接入与宿主客户端)用 `api_keys create CLIENT --output-file <新路径>` 签发 PAT（独占创建 `0600` 文件，不输出 bearer）。轮换/撤销在用 Hermes PAT 或停用网页代理前，核对 `scheduled_runs` 去重和代理影响。
 - 发布后只读验收：在主机生产运维 shell 指定正确的生产 `DATA_DIR` 与 `PUBLIC_BASE_URL`（不是开发登录），在独立子 shell 执行下例。桌面/手机均只访只读页；验收会话禁止表单、授权及其他写请求。用毕或异常时用 CLI 吊销，再删除本次临时状态；旧版签发的普通会话仍须按原方式登出或等其过期。

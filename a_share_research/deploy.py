@@ -550,7 +550,8 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
                 compose('stop', '-t', '30', *(s for s in existing_services if s != 'web'))
             idle(database, hold_frozen)
             manifest['backup_counts'] = create_release_backup(database, backup)
-            run('docker', 'tag', before['web']['image'], f'{IMAGE_REPOSITORY}:rollback-{code}')
+            if before['web']['image'] != images['web']:
+                run('docker', 'tag', before['web']['image'], f'{IMAGE_REPOSITORY}:rollback-{code}')
             run('docker', 'tag', images['web'], f'{IMAGE_REPOSITORY}:latest')
         except BaseException:
             # Before migration the retained containers can reopen their original database.

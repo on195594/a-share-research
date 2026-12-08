@@ -49,6 +49,13 @@ def test_key_cli_lists_only_metadata_and_revokes_by_stable_id(tmp_path, monkeypa
             api_keys.create(conn, name)
     with pytest.raises(ValueError, match="web-owner-proxy 为系统保留审计主体，请用 web-proxy enable"):
         api_keys.create(conn, f" {api_keys.WEB_PROXY_NAME} ")
+    for invalid in ("", api_keys.WEB_PROXY_NAME):
+        rejected = tmp_path / f"rejected-{len(invalid)}"
+        monkeypatch.setattr(sys, "argv", ["api_keys", "create", invalid, "--output-file", str(rejected)])
+        with pytest.raises(SystemExit) as bad:
+            api_keys.main()
+        assert bad.value.code == 2 and not rejected.exists()
+    assert conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0] == 2
     conn.close()
 
 

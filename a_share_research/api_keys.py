@@ -1,4 +1,4 @@
-"""Manage persistent research API keys locally; only creation prints the secret."""
+"""Manage persistent API keys locally; creation writes the bearer to a private 0600 file."""
 
 import argparse
 import hashlib
@@ -129,7 +129,7 @@ def enable_web_proxy(conn: sqlite3.Connection) -> int:
                             (WEB_PROXY_NAME, db.now())).lastrowid
 
 
-def create(conn, name: str, *, role: Role = "assistant") -> str:
+def _validate_create(name: str, role: Role) -> str:
     if role == "research":
         raise ValueError("不再支持创建 research 角色 Key")
     if role not in ROLES:
@@ -139,6 +139,11 @@ def create(conn, name: str, *, role: Role = "assistant") -> str:
         raise ValueError("Key 名称须为 1–80 个可打印字符")
     if name == WEB_PROXY_NAME:
         raise ValueError("web-owner-proxy 为系统保留审计主体，请用 web-proxy enable")
+    return name
+
+
+def create(conn, name: str, *, role: Role = "assistant") -> str:
+    name = _validate_create(name, role)
     token = "asr_" + secrets.token_urlsafe(32)
     conn.execute("INSERT INTO api_keys (name, token_hash, created_at, role) VALUES (?, ?, ?, ?)",
                  (name, hashlib.sha256(token.encode()).hexdigest(), db.now(), role))
@@ -165,6 +170,10 @@ def main() -> None:
     conn = db.open()
     try:
         if args.action == "create":
+            try:
+                _validate_create(args.name, args.role)
+            except ValueError as exc:
+                parser.error(str(exc))
             fd = os.open(args.output_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 with os.fdopen(fd, "w") as file, db.transaction(conn):
@@ -172,7 +181,7 @@ def main() -> None:
                     file.flush()
                     os.fsync(file.fileno())
             except BaseException:
-                args.output_file.unlink()
+                args.output_file.unlink(missing_ok=True)
                 raise
         elif args.action == "list":
             rows = conn.execute("SELECT id, name, created_at, role FROM api_keys WHERE kind='pat' "

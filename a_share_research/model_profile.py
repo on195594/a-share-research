@@ -169,30 +169,49 @@ def apply_override(candidate: Path) -> ActiveProfile:
 
     target = override_path()
     raw = candidate.read_bytes()
-    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".models-", delete=False) as tmp:
-        staged = Path(tmp.name)
+    staged: Path | None = None
     try:
-        staged.write_bytes(raw)
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".models-", delete=False) as tmp:
+            staged = Path(tmp.name)
+            tmp.write(raw)
+            tmp.flush()
+            os.fsync(tmp.fileno())
         active = load_active(override=staged)
         check = check_profile(active)
         if not check["ok"]:
             raise ValueError(f"模型预检失败：{check['error']}")
-        # Serialize the final check and replace with workers claiming queued runs.
+        # Serialize the final check and replace with workers claiming queued runs or capital decisions.
         with closing(db.open()) as conn, db.transaction(conn):
             if conn.execute("SELECT 1 FROM runs WHERE status='running' LIMIT 1").fetchone():
                 raise ValueError("存在 running 研究任务；未替换配置")
-            if staged.stat().st_uid != 1000:
-                os.chown(staged, 1000, 1000)
+            if conn.execute("SELECT 1 FROM capital_decision_tasks WHERE status='running' LIMIT 1").fetchone():
+                raise ValueError("存在 running 资金决定任务；未替换配置")
             if target.exists():
                 old = target.read_bytes()
-                with tempfile.NamedTemporaryFile(dir=target.parent, prefix="models-backup-", suffix=".json", delete=False) as backup:
-                    backup.write(old)
-                    backup.flush()
-                    os.fsync(backup.fileno())
-            os.replace(staged, target)
+                backup_path: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(dir=target.parent, prefix="models-backup-", suffix=".json",
+                                                     delete=False) as backup:
+                        backup_path = Path(backup.name)
+                        backup.write(old)
+                        backup.flush()
+                        os.fsync(backup.fileno())
+                    if os.geteuid() == 0 and backup_path.stat().st_uid != 1000:
+                        os.chown(backup_path, 1000, 1000)
+                except BaseException:
+                    if backup_path is not None:
+                        backup_path.unlink(missing_ok=True)
+                    raise
+            if active.override_used:
+                if os.geteuid() == 0 and staged.stat().st_uid != 1000:
+                    os.chown(staged, 1000, 1000)
+                os.replace(staged, target)
+            else:
+                target.unlink(missing_ok=True)
         return active
     finally:
-        staged.unlink(missing_ok=True)
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> None:

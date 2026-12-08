@@ -47,17 +47,21 @@ def main() -> None:
             # Exclusive creation keeps an existing credential file intact.
             descriptor = os.open(args.storage_state, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
-                with db.transaction(conn), os.fdopen(descriptor, "w") as file:
+                with os.fdopen(descriptor, "w") as file, db.transaction(conn):
                     token = mint(conn, args.minutes)
                     cookie = {"name": "session", "value": token, "domain": origin.hostname, "path": "/",
                               "httpOnly": True, "secure": origin.scheme == "https", "sameSite": "Lax",
                               "expires": time.time() + args.minutes * 60}
                     json.dump({"cookies": [cookie], "origins": []}, file)
                     file.flush()
+                    os.fsync(file.fileno())
             except BaseException:
-                args.storage_state.unlink()
+                args.storage_state.unlink(missing_ok=True)
                 raise
-            logging.getLogger(__name__).info("Browser state saved to %s; log out and remove it after use", args.storage_state)
+            logging.getLogger(__name__).info(
+                "Browser state saved to %s; revoke with login_token revoke and remove it after use",
+                args.storage_state,
+            )
 
     finally:
         conn.close()
