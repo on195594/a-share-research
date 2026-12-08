@@ -1,15 +1,12 @@
 // Progressive enhancement only: every page works without this script.
 "use strict";
 
-// Local appearance preference (auto / light / dark); obeys CSP default-src 'self'.
+// Local appearance preference (auto / light / dark); theme.js applies the stored choice before paint.
 const THEME_KEY = "asr-theme";
 function applyTheme(mode) {
   if (mode === "light" || mode === "dark") document.documentElement.dataset.theme = mode;
   else delete document.documentElement.dataset.theme;
 }
-try {
-  applyTheme(localStorage.getItem(THEME_KEY) || "auto");
-} catch { /* storage blocked */ }
 
 const themeSwitcher = document.getElementById("theme-switcher");
 if (themeSwitcher) {
@@ -225,8 +222,10 @@ function tick() {
 
 // Pages in progress poll themselves instead of reloading: the server-rendered <main> is swapped
 // only when its data-key changes, keeping scroll position, opened <details> and keyboard focus.
-// Polling pauses while the tab is hidden. The page also carries a plain meta refresh inside
-// <noscript>, so it keeps updating when this script is disabled or fails to load.
+// Polling pauses while the tab is hidden. The page also carries a plain meta refresh, so it keeps
+// updating when this script is disabled or fails to load; once the script is running it cancels
+// that refresh. Removing the <meta> does not cancel it; window.stop() does, and is only safe
+// after load, when nothing else is in flight.
 const main = document.querySelector("main[data-refresh]");
 if (main) {
   const every = Number(main.dataset.refresh) * 1000;
@@ -289,6 +288,7 @@ if (main) {
   }
 
   const start = () => {
+    window.stop();
     tick();
     setInterval(tick, 1000);
     document.addEventListener("visibilitychange", () => (document.hidden ? schedule() : poll()));

@@ -41,7 +41,7 @@
     <div class="filter-group">
       <a href="/candidates?filter=all&sort={{ cur_sort }}"{% if cur_filter == 'all' %} aria-current="true"{% endif %}>全部{% if cur_counts %} <small class="num">{{ cur_counts.all }}</small>{% endif %}</a>
       <a href="/candidates?filter=unheld&sort={{ cur_sort }}"{% if cur_filter == 'unheld' %} aria-current="true"{% endif %}>仅未持仓{% if cur_counts %} <small class="num">{{ cur_counts.unheld }}</small>{% endif %}</a>
-      <a href="/candidates?filter=below&sort={{ cur_sort }}"{% if cur_filter == 'below' %} aria-current="true"{% endif %}>低于门槛{% if cur_counts %} <small class="num">{{ cur_counts.below }}</small>{% endif %}</a>
+      <a href="/candidates?filter=below&sort={{ cur_sort }}"{% if cur_filter == 'below' %} aria-current="true"{% endif %}>已达门槛{% if cur_counts %} <small class="num">{{ cur_counts.below }}</small>{% endif %}</a>
     </div>
     <div class="filter-group">
       <a href="/candidates?filter={{ cur_filter }}&sort=default"{% if cur_sort == 'default' %} aria-current="true"{% endif %}>默认排序</a>

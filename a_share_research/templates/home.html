@@ -144,7 +144,7 @@
   {% endif %}
 </section>
 
-{% if alerts and alerts.figures %}
+{% if alerts and alerts.figures.total_assets is not none %}
 {% set f = alerts.figures %}
 <section class="rail-summary" aria-labelledby="rail-portfolio-title">
   <div class="rail-summary-head">
@@ -156,6 +156,7 @@
     <div><dt>现金占比</dt><dd class="num">{% if f.cash_pct is not none %}{{ f.cash_pct|decimal_format('.1f') }}<small>%</small>{% else %}—{% endif %}</dd></div>
     <div><dt>止损风险</dt><dd class="num">{% if f.stop_risk_pct is not none %}{{ f.stop_risk_pct|decimal_format('.1f') }}<small>%</small>{% else %}—{% endif %}</dd></div>
   </dl>
+  <p class="small muted">当前持仓 · 评估于 {{ alerts.as_of|shanghai_minute }}</p>
 </section>
 {% endif %}
 

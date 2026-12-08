@@ -294,16 +294,16 @@ def monitor_page(policy: dict) -> dict:
                         'holdings': holdings, 'prior_close': prior_close}
 
 
-
-
 def highlight_terms(text: str, query: str) -> Markup:
-    """Wrap whitespace-separated query terms in <mark> tags after escaping HTML."""
-    escaped = str(escape(text or ""))
-    terms = sorted({t for t in (query or "").split() if t}, key=len, reverse=True)
-    if not terms or not escaped:
-        return Markup(escaped)
-    pattern = re.compile("|".join(re.escape(str(escape(t))) for t in terms), re.IGNORECASE)
-    return Markup(pattern.sub(lambda m: f'<mark class="hit-mark">{m.group(0)}</mark>', escaped))
+    """Wrap whitespace-separated query terms in <mark>, escaping every piece of the raw text."""
+    text = text or ""
+    terms = sorted(set((query or "").split()), key=len, reverse=True)
+    if not terms:
+        return escape(text)
+    # Match the raw text, not its escaped form, so a term never lands inside an entity like &amp;.
+    parts = re.split(f"({'|'.join(map(re.escape, terms))})", text, flags=re.IGNORECASE)
+    return Markup("").join(Markup('<mark class="hit-mark">{}</mark>').format(part) if index % 2 else escape(part)
+                           for index, part in enumerate(parts))
 
 
 FILTERS = dict(highlight_terms=highlight_terms, monitor_page=monitor_page, monitor_status=monitor_status, receipt_status=receipt_status,

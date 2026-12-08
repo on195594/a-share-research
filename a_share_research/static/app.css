@@ -1166,7 +1166,10 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
     gap: 28px;
     align-items: start;
   }
-  .home-rail { position: sticky; top: 20px; }
+  /* A rail taller than the viewport scrolls on its own instead of hiding its tail until the page ends;
+     the 6px gutter keeps :focus-visible rings (2.5px + 2px offset) inside the scroll clip. */
+  .home-rail { position: sticky; top: 14px; max-height: calc(100vh - 28px); overflow-y: auto; overscroll-behavior: contain;
+               padding: 6px; margin: -6px; }
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .card { display: flex; flex-direction: column; }
   .cards .card-thesis {
