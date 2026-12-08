@@ -192,12 +192,14 @@ if (tocLinks.length) {
   const syncActive = () => {
     rafId = 0;
     if (!targets.length || performance.now() < lockedUntil) return;
+    // A short final chapter never reaches the offset line, so the page bottom selects it.
+    if (window.innerHeight + Math.ceil(window.scrollY) >= document.documentElement.scrollHeight - 24) {
+      return activate(targets[targets.length - 1].id);
+    }
     const offset = (stickyNav?.offsetHeight || 48) + 28;
-    const atBottom = window.innerHeight + Math.ceil(window.scrollY) >= document.documentElement.scrollHeight - 24;
     let current = targets[0].id;
     for (const el of targets) {
-      const top = el.getBoundingClientRect().top;
-      if (top <= offset || (atBottom && top < window.innerHeight * 0.75)) current = el.id;
+      if (el.getBoundingClientRect().top <= offset) current = el.id;
       else break;
     }
     activate(current);
