@@ -716,7 +716,7 @@ def _owner_read(request, template, read, *args, extra=None):
                     message(request, session, "无法读取记录", str(exc), exc.status))
     else:
         response = JSONResponse(view) if as_json else render(request, template, session, view=view,
-                                                              **(extra(conn, view) if extra else {}))
+                                                             **(extra(conn, view) if extra else {}))
     if template is not None:
         response.headers["Vary"] = "Accept"
     return response
@@ -1203,12 +1203,33 @@ def method_page(request: Request, slug: str):
 
 # ---------- candidate batches ----------
 
+def _filter_candidates(rows: list[dict], filt: str, sort: str) -> list[dict]:
+    if filt == "unheld":
+        rows = [r for r in rows if not r["held"]]
+    elif filt == "below":
+        rows = [r for r in rows if r["distance"] is not None and r["distance"] <= 0]
+    if sort == "distance":
+        rows = sorted(rows, key=lambda r: (r["distance"] is None, r["distance"] if r["distance"] is not None else 0, r["code"]))
+    return rows
+
+
 @pages.get("/candidates")
-def candidate_library(request: Request):
+def candidate_library(request: Request, filter: str = "all", sort: str = "default"):
     if not (session := current_session(request)):
         return login_required()
     from a_share_research import candidates
-    return render(request, "candidates.html", session, **candidates.library(_page_conn(request)))
+    filt = filter if filter in ("all", "unheld", "below") else "all"
+    sort_by = sort if sort in ("default", "distance") else "default"
+    data = candidates.library(_page_conn(request))
+    all_rows = data["visible"] + data["rest"]
+    counts = {
+        "all": len(all_rows),
+        "unheld": sum(1 for r in all_rows if not r["held"]),
+        "below": sum(1 for r in all_rows if r["distance"] is not None and r["distance"] <= 0),
+    }
+    data["visible"] = _filter_candidates(data["visible"], filt, sort_by)
+    data["rest"] = _filter_candidates(data["rest"], filt, sort_by)
+    return render(request, "candidates.html", session, **data, active_filter=filt, active_sort=sort_by, counts=counts)
 
 
 @pages.get("/batches")

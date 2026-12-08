@@ -2,6 +2,7 @@
 {% from "_overview.html" import company_body, holding_row, policy_link, stat_cards %}
 {% set portfolio = view.holdings is defined %}
 {% block title %}{{ '我的组合' if portfolio else (view.name or view.code) ~ ' · 公司总览' }}{% endblock %}
+{% block body_attrs %}{% if portfolio %} class="page-medium"{% endif %}{% endblock %}
 {% block main %}
 <div class="overview">
 {% if portfolio %}

@@ -36,7 +36,7 @@
       {% endfor %}
     </ol>
     {% endif %}
-    <p class="muted">已用 <span data-elapsed="{{ elapsed }}" class="num">{{ elapsed // 60 }} 分 {{ elapsed % 60 }} 秒</span>，页面每 4 秒自动刷新。{% if run.kind == 'diagnostic' %}任务在后台运行，可稍后通过本页查看。{% else %}任务在后台安全运行，你可以离开页面，稍后从首页“待处理事项”进入查看。{% endif %}</p>
+    <p class="muted">已用 <span data-elapsed="{{ elapsed }}" class="num">{{ elapsed // 60 }} 分 {{ elapsed % 60 }} 秒</span>{% if run.kind != 'price' %}（通常约 2–4 分钟）{% endif %}，页面每 4 秒自动同步。{% if run.kind == 'diagnostic' %}任务在后台运行，可稍后通过本页查看。{% else %}任务在后台安全运行，你可以离开页面，稍后从首页“待处理事项”进入查看。{% endif %}</p>
   {% else %}
     <p class="notice caution" role="alert">没有完成：{{ run.error }}</p>
     {% if diagnostics and diagnostics.failure %}

@@ -69,8 +69,10 @@
     {% if cmp %}
     <section class="decision-plans" aria-labelledby="plans-title">
       <h2 id="plans-title">方案对照 <span class="small muted">{{ plan_basis() }}</span></h2>
+      <div class="{{ 'plan-compare' if cmp.sell_to_cash else '' }}">
       <div class="plan"><p><strong>本建议</strong></p>{{ plan_figures(cmp.proposed, recommendation.unknowns) }}</div>
       {% if cmp.sell_to_cash %}<div class="plan"><p><strong>仅卖留现</strong>（同样卖出，不买入）</p>{{ plan_figures(cmp.sell_to_cash, recommendation.unknowns) }}</div>{% endif %}
+      </div>
     </section>
     {% endif %}
     {% if recommendation.alternatives %}
@@ -141,6 +143,21 @@
   </div>
   {% endif %}
 </section>
+
+{% if alerts and alerts.figures %}
+{% set f = alerts.figures %}
+<section class="rail-summary" aria-labelledby="rail-portfolio-title">
+  <div class="rail-summary-head">
+    <h2 id="rail-portfolio-title">组合水位</h2>
+    <a class="small" href="/portfolio/overview">我的组合</a>
+  </div>
+  <dl class="stat-cards rail-stats">
+    <div><dt>总资产</dt><dd class="num">{{ f.total_assets|decimal_format(',.0f') }}<small>元</small></dd></div>
+    <div><dt>现金占比</dt><dd class="num">{% if f.cash_pct is not none %}{{ f.cash_pct|decimal_format('.1f') }}<small>%</small>{% else %}—{% endif %}</dd></div>
+    <div><dt>止损风险</dt><dd class="num">{% if f.stop_risk_pct is not none %}{{ f.stop_risk_pct|decimal_format('.1f') }}<small>%</small>{% else %}—{% endif %}</dd></div>
+  </dl>
+</section>
+{% endif %}
 
 {# The latest monitor evaluation's open items, in the evaluation page's urgency order; watch-only items stay there. #}
 {% if alerts and (alerts.urgent or alerts.review) %}
