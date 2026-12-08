@@ -3,6 +3,8 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tomllib
 
 import pytest
@@ -12,6 +14,26 @@ prepare=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prepare)
 
 MCP_URL = 'https://research.example:8443/mcp'
+
+
+@pytest.fixture(autouse=True)
+def bundle_repo(tmp_path, monkeypatch):
+    root = tmp_path / 'repo'
+    for name in ('scripts/ashare.py', 'skill/a-share/SKILL.md', 'ops/clients/prepare.py'):
+        (root/name).parent.mkdir(parents=True)
+        shutil.copyfile(prepare.ROOT/name, root/name)
+    subprocess.run(['git','init','-q',root],check=True)
+    subprocess.run(['git','add','.'],cwd=root,check=True)
+    subprocess.run(['git','-c','user.name=test','-c','user.email=test@localhost','commit','-qm','baseline'],cwd=root,check=True)
+    monkeypatch.setattr(prepare,'ROOT',root)
+    return root
+
+
+def test_dirty_bundle_inputs_refused_before_output(tmp_path, bundle_repo):
+    (bundle_repo/'skill/uncommitted').touch()
+    with pytest.raises(ValueError, match='未提交'):
+        prepare.prepare(tmp_path/'out',tmp_path/'home',MCP_URL)
+    assert not (tmp_path/'out').exists()
 
 
 def test_bundle_is_parseable_disabled_and_keeps_host_state_untouched(tmp_path):

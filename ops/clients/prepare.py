@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 from urllib.parse import urlsplit
 
 
@@ -30,6 +31,10 @@ def prepare(output: Path, home: Path, mcp_url: str) -> dict:
     if any(output.is_relative_to(home/path) for path in
            ('.agents','.claude','.codex','.pi','.hermes','.gemini','.local/bin','.config/ashare')):
         raise ValueError('准备目录不能位于宿主自动加载或客户端安装目录')
+    dirty = subprocess.check_output(['git','status','--porcelain','-uall','--',
+                                     'ops/clients','scripts/ashare.py','skill'],cwd=ROOT)
+    if dirty:
+        raise ValueError('客户端打包输入有未提交修改；请先提交')
     output.mkdir(mode=0o700,parents=False,exist_ok=False)
     client=home/'.local/bin/ashare'
     hashes={}
@@ -83,7 +88,7 @@ def main():
     args=parser.parse_args()
     try:
         result=prepare(args.output,args.home,args.mcp_url)
-    except (OSError,ValueError) as exc:
+    except (OSError,ValueError,subprocess.CalledProcessError) as exc:
         parser.exit(1,f'准备失败：{exc}\n')
     print(json.dumps(dict(status=result['status'],output=str(args.output)),ensure_ascii=False))
 
