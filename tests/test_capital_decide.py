@@ -11,7 +11,7 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
-from a_share_research import api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, db, deploy, market, overview, ready_set, service
+from a_share_research import api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract, db, deploy, market, overview, ready_set, service
 from a_share_research.account import evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Opening
 from a_share_research.evidence import material_hash
@@ -319,9 +319,14 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
     assert not candidate('601899')['ready']
 
 
-@pytest.mark.parametrize('invalid', ['ordinary', 'contract25', 'unknown_contract', 'overlap', 'tie',
-                                      'unbound_first', 'unbound_second', 'inherited', 'later_ordinary'])
-def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, invalid):
+@pytest.mark.parametrize('variant, confirmed', [
+    ('ordinary', False), ('contract25', False), ('unknown_contract', False), ('boolean_contract', False),
+    ('unreviewed_successor', False), ('reviewed_successor', True), ('overlap', False), ('tie', False),
+    ('unbound_first', False), ('unbound_second', False), ('inherited', False), ('feedback_context', False),
+    ('later_ordinary', False),
+])
+def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, monkeypatch, variant, confirmed):
+    """Exercise constructed independence evidence, not the historical Zijin runs' provenance."""
     (ctx, _) = ready_account
     conn = ctx.connection
     code = '601899'
@@ -346,32 +351,39 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, inva
     assert second['material_sha256'] != first['material_sha256']
     assert second['contract'] == 26
     run = second['run_id']
-    # Forward compatibility: contracts >= 26 remain confirmed, while boolean JSON true is rejected.
-    conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', 27) WHERE id=?", (run,))
-    upgraded, _ = check(True)
-    assert upgraded['contract'] == 27
-    conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', json('true')) WHERE id=?", (run,))
-    check(False)
-    conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', 26) WHERE id=?", (run,))
-    check(True)
-    if invalid == 'ordinary':
+    if variant == 'ordinary':
         db.update_run(conn, run, request='{}')
-    elif invalid in ('contract25', 'unknown_contract'):
+    elif variant == 'boolean_contract':
+        conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', json('true')) WHERE id=?", (run,))
+    elif variant in ('contract25', 'unknown_contract', 'unreviewed_successor', 'reviewed_successor'):
+        successor = contract.JUDGMENT_CONTRACT + 1
+        version = {'contract25': 25, 'unknown_contract': None}.get(variant, successor)
+        if version == successor:
+            monkeypatch.setattr(contract, 'JUDGMENT_CONTRACT', successor)
+            assert check(True) == [second, first]  # a version bump alone must keep the historical C26 pair
+        if variant == 'reviewed_successor':
+            monkeypatch.setattr(contract, 'INDEPENDENT_SECOND_CHECK_CONTRACTS',
+                                contract.INDEPENDENT_SECOND_CHECK_CONTRACTS | {successor})
+            assert check(True) == [second, first]  # admitting the successor must keep the C26 pair too
         conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', ?) WHERE id=?",
-                     (25 if invalid == 'contract25' else None, run))
-    elif invalid in ('overlap', 'tie'):
+                     (version, run))
+    elif variant in ('overlap', 'tie'):
         finish = datetime.fromisoformat(SAMPLES[0]['finished_at'])
-        db.update_run(conn, run, created_at=(finish - timedelta(seconds=invalid == 'overlap')).isoformat())
-    elif invalid in ('unbound_first', 'unbound_second'):
-        db.update_run(conn, first['run_id'] if invalid == 'unbound_first' else run, material=None)
-    elif invalid == 'inherited':
-        # Even matching hashes and a C26 flag cannot confirm a snapshot that actually carried prior.
-        data = dict(extra={'prior': {'report_id': first['report_id']}, 'context': []})
+        db.update_run(conn, run, created_at=(finish - timedelta(seconds=variant == 'overlap')).isoformat())
+    elif variant in ('unbound_first', 'unbound_second'):
+        db.update_run(conn, first['run_id'] if variant == 'unbound_first' else run, material=None)
+    elif variant in ('inherited', 'feedback_context'):
+        # Matching hashes and an admitted contract cannot replace isolation of prior and feedback.
+        prior = {'report_id': first['report_id']}
+        data = dict(extra=({'prior': prior, 'context': []} if variant == 'inherited' else {'context': [prior]}))
         sha = db.save_material(conn, run, dict(version=2, data=data, sha256=material_hash(data)))
         conn.execute("UPDATE reports SET body=json_set(body,'$.material_sha256',?) WHERE run_id=?", (sha, run))
     else:
-        publish_sample(conn, SAMPLES[2])  # no cherry-picking the older, qualified second check
-    check(False)
+        assert variant == 'later_ordinary'
+        later = publish_sample(conn, SAMPLES[2])
+    pair = check(confirmed)
+    if variant == 'later_ordinary':
+        assert [card['run_id'] for card in pair] == [later, run]
 
 
 def test_intervening_major_risk_or_forecast_invalidates_older_first_card_until_rechecked(ready_account, monkeypatch):
@@ -463,7 +475,7 @@ def test_intervening_major_risk_or_forecast_invalidates_older_first_card_until_r
     }
     r3_data = dict(market_date='2026-11-20', capture='r3', extra={'context': []})
     db.update_run(conn, r3_run, status='done', created_at='2026-11-20T11:00:00+08:00',
-                  finished_at='2026-11-20T11:25:00+08:00', identity='{"contract":27}')
+                  finished_at='2026-11-20T11:25:00+08:00', identity='{"contract":26}')
     r3_sha = db.save_material(conn, r3_run, dict(version=1, data=r3_data, sha256=material_hash(r3_data)))
     db.save_report(conn, r3_run, code, SAMPLES[2]['name'], SAMPLES[2]['period'], True, SAMPLES[2]['verdict'],
                    SAMPLES[2]['body'] | dict(material_sha256=r3_sha))

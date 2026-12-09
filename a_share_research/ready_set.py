@@ -6,9 +6,8 @@ import json
 import sqlite3
 from typing import Literal
 
-from a_share_research import db, scans, stance, stock_codes, valuation
+from a_share_research import contract, db, scans, stance, stock_codes, valuation
 
-MIN_INDEPENDENT_CONTRACT = 26
 # Reserve the second run for a candidate approaching its buy price.
 RERUN_DISTANCE = Decimal('0.10')
 # Refresh disclosures in a wider band so research can finish before the price reaches the buy range.
@@ -106,9 +105,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
         newest = rows[0]
         # Run timestamps are canonical Shanghai ISO seconds. A tie cannot prove the required order.
         confirmed = (newest['independent'] == 'true'
-                     and isinstance(newest['contract'], int)
-                     and not isinstance(newest['contract'], bool)
-                     and newest['contract'] >= MIN_INDEPENDENT_CONTRACT
+                     and contract.supports_independent_second_check(newest['contract'])
                      and row['finished_at'] is not None
                      and newest['requested_at'] > row['finished_at'])
         if confirmed:

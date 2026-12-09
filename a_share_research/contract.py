@@ -1,6 +1,16 @@
 """判断口径有实质变化时手动加 1，并在 CHANGES 记一行。"""
 
 JUDGMENT_CONTRACT = 26
+
+# Admit a version only after verifying the independent request and frozen input
+# isolation semantics. A new JUDGMENT_CONTRACT does not inherit admission.
+INDEPENDENT_SECOND_CHECK_CONTRACTS: frozenset[int] = frozenset({26})
+
+
+def supports_independent_second_check(version: object) -> bool:
+    return type(version) is int and version in INDEPENDENT_SECOND_CHECK_CONTRACTS
+
+
 CHANGES = [
     (26, "2026-12-08", "同期双盲研开仓补卡（ready:*，runs.request.independent=true）同步跳过同公司纠错上下文（context=[]），仅保留鲜活取材、方法库与未核验披露事件扫描，彻底隔离历史判断；常规续研、估值、立场与记分规则不变，历史判断保持原版本。"),
     (25, "2026-12-08", "同期双盲研开仓补卡（ready:*，runs.request.independent=true）跳过前序议程与 valuation_anchor 独立评估，保留纠错上下文与未核验披露事件扫描；常规同覆盖期续研、估值、立场与记分规则不变，历史判断保持原版本。"),
