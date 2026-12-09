@@ -44,7 +44,7 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 
 ## 行情网关与 TuShare Provider
 
-`a_share_research.core.providers` 统一返回 `MarketDataResult`（按构造参数、`TUSHARE_TOKEN`、`env_path` 取凭据，共享进程级 180 次/分钟限流器，连接/超时重试一次，错误脱敏见 [`market_data.py`](a_share_research/core/market_data.py)）。新增业务取数经 [`market.py`](a_share_research/market.py) 复用网关缓存与校验。[分层测试](tests/test_layering.py) 限定网关外六个模块的 Provider 导入，白名单只减不增。[`sources.py`](a_share_research/sources.py) 的财务与分红直接取数，绕过网关响应缓存；`research.py` 只导入异常类型。
+`a_share_research.core.providers` 统一返回 `MarketDataResult`（按构造参数、`TUSHARE_TOKEN` 取凭据，共享进程级 180 次/分钟限流器，连接/超时重试一次，错误码见 [`market_data.py`](a_share_research/core/market_data.py)，凭据脱敏见 [`tushare_common.py`](a_share_research/core/providers/tushare_common.py)）。新增业务取数经 [`market.py`](a_share_research/market.py) 复用网关缓存与校验。[分层测试](tests/test_layering.py) 限定网关外六个模块的 Provider 导入，白名单只减不增。[`sources.py`](a_share_research/sources.py) 的财务与分红直接取数，绕过网关响应缓存；`research.py` 只导入异常类型。
 
 - **行业、日线与日历**：行业映射默认缓存 30 天（容器内固定落 `DATA_DIR/.cache/a_stock_lib/tushare_industry_map.json`）；历史行情按接口参数缓存、当日及未来截止实时回源（申万成分等条件类接口按当日快照键缓存，详见 `market.py`）。Provider 的全天停牌记录仅取 `suspend_type=S` 且 `suspend_timing` 为空的行；开闭市与净值基准缺口以上交所 `trade_cal` 为准；`fetch_close_price` 回溯 10 个自然日内最近收盘（非目标日标 `NEAREST_AVAILABLE_PRICE`）；资金快照缺报价时另按上文持仓规则回溯。
 - **财务、估值、分红与宏观**：三大报表（[`tushare_financials.py`](a_share_research/core/providers/tushare_financials.py)）`source_as_of` 优先取 `f_ann_date`，利润表按显式 `INCOME_FIELDS` 取数；`fina_mainbz`（`type='D'`）按已公告人民币去重原表预载；`stock_basic` 实控人性质作静态参考；分红生效日优先取 `imp_ann_date`。宏观序列（[`conditions.MACRO`](a_share_research/conditions.py)）按月末最后观测日采样 `us_tycr`（美债 2Y/10Y）与 `fx_daily`（`USDCNH.FXCM`，按 `tick_qty > 1` 过滤 FXCM 周五单笔重复残行，保留周六当周真实收盘行）。
