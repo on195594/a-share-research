@@ -6,8 +6,9 @@ import json
 import sqlite3
 from typing import Literal
 
-from a_share_research import db, stance, valuation
+from a_share_research import db, scans, stance, stock_codes, valuation
 
+MIN_INDEPENDENT_CONTRACT = 26
 # Reserve the second run for a candidate approaching its buy price.
 RERUN_DISTANCE = Decimal('0.10')
 # Refresh disclosures in a wider band so research can finish before the price reaches the buy range.
@@ -32,6 +33,25 @@ def within_distance(close, threshold, distance: Decimal) -> bool:
     price = valuation.finite_number(close)
     limit = valuation.finite_number(threshold)
     return price is not None and price > 0 and limit is not None and limit > 0 and price <= limit * (1 + distance)
+
+
+def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_report_id: int,
+                                 older_period: str, older_finished_at: str | None) -> bool:
+    if older_finished_at is None:
+        return True
+    company_key = stock_codes.normalize_key(code)
+    items = [
+        e for e in scans.events(conn, code=company_key)
+        if e['severity'] >= 2
+        and e['kind'] in ('major_risk', 'forecast')
+        and e['action'] in ('deferred', 'queued_review', 'covered')
+        and e['announced'] >= older_period
+    ]
+    if not items:
+        return False
+    row = conn.execute("SELECT body FROM reports WHERE id = ?", (older_report_id,)).fetchone()
+    older_body = json.loads(row['body']) if row and row['body'] else {}
+    return any(scans.event_evidence(older_body, e)['state'] not in scans.RESOLVED for e in items)
 
 
 @dataclass
@@ -85,7 +105,11 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
             continue
         newest = rows[0]
         # Run timestamps are canonical Shanghai ISO seconds. A tie cannot prove the required order.
-        confirmed = (newest['independent'] == 'true' and newest['contract'] == 26 and row['finished_at'] is not None
+        confirmed = (newest['independent'] == 'true'
+                     and isinstance(newest['contract'], int)
+                     and not isinstance(newest['contract'], bool)
+                     and newest['contract'] >= MIN_INDEPENDENT_CONTRACT
+                     and row['finished_at'] is not None
                      and newest['requested_at'] > row['finished_at'])
         if confirmed:
             # Each report binds to its own frozen input, not to the other run's material or market day.
@@ -99,5 +123,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
                        AND json_extract(u.material,'$.data.extra.prior') IS NULL))
                 """, (newest['id'], row['id'], newest['id'])).fetchone()[0]
             confirmed = bound == 2
+        if confirmed and _older_missed_material_event(conn, card['code'], row['id'], row['period'], row['finished_at']):
+            confirmed = False
         return PeriodEvidence(result, '已独立二检' if confirmed else '缺独立二检')
     return PeriodEvidence(result, '单卡待二检')
