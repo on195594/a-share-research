@@ -7,7 +7,7 @@
   <li class="holding">
     <div class="holding-head">
       <h3><a class="company" href="/stock/{{ c.code }}/overview">{{ c.name or c.code }}</a>{% if c.name %} <span class="code">{{ c.code }}</span>{% endif %}</h3>
-      {% if c.held %}<strong>已持仓</strong>{% elif c.ready %}<strong>开仓就绪</strong>{% elif c.ready is none %}<span class="muted">就绪状态待核实</span>{% else %}<span class="muted">未就绪{% if c.confirmation == '缺独立二检' %} · 缺独立二检{% endif %}</span>{% endif %}
+      {% if c.held %}<strong>已持仓</strong>{% elif c.ready %}<strong>开仓就绪</strong>{% elif c.ready is none %}<span class="muted">就绪状态待核实</span>{% else %}<span class="muted">未就绪{% if c.confirmation == '缺独立二检' %} · 缺独立二检{% elif c.confirmation == '首卡未覆盖重大披露' %} · 首卡未覆盖重大披露，需再做独立二检{% endif %}</span>{% endif %}
     </div>
     <p class="holding-facts">
       {% if c.source %}<span>来源 · {{ c.source }}</span>{% endif %}

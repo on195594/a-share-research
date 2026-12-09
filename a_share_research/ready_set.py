@@ -34,10 +34,9 @@ def within_distance(close, threshold, distance: Decimal) -> bool:
     return price is not None and price > 0 and limit is not None and limit > 0 and price <= limit * (1 + distance)
 
 
-def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_report_id: int,
-                                 older_period: str, older_finished_at: str | None) -> bool:
-    if older_finished_at is None:
-        return True
+def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_report_id: int, older_period: str) -> bool:
+    # The card status only proves some later report settled each event; a confirming pair also needs the
+    # older judgment itself to have read it, so a card made before a material disclosure cannot vote.
     company_key = stock_codes.normalize_key(code)
     items = [
         e for e in scans.events(conn, code=company_key)
@@ -56,7 +55,7 @@ def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_repo
 @dataclass
 class PeriodEvidence:
     cards: list[dict]
-    status: Literal['无卡', '单卡待二检', '缺独立二检', '已独立二检']
+    status: Literal['无卡', '单卡待二检', '缺独立二检', '首卡未覆盖重大披露', '已独立二检']
 
     def is_ready(self, close) -> bool:
         return self.status == '已独立二检' and all(
@@ -120,7 +119,10 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
                        AND json_extract(u.material,'$.data.extra.prior') IS NULL))
                 """, (newest['id'], row['id'], newest['id'])).fetchone()[0]
             confirmed = bound == 2
-        if confirmed and _older_missed_material_event(conn, card['code'], row['id'], row['period'], row['finished_at']):
-            confirmed = False
-        return PeriodEvidence(result, '已独立二检' if confirmed else '缺独立二检')
+        if not confirmed:
+            return PeriodEvidence(result, '缺独立二检')
+        if _older_missed_material_event(conn, card['code'], row['id'], row['period']):
+            # Another independent check pairs with the current newer card, which must itself have read the event.
+            return PeriodEvidence(result, '首卡未覆盖重大披露')
+        return PeriodEvidence(result, '已独立二检')
     return PeriodEvidence(result, '单卡待二检')

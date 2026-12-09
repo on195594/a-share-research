@@ -386,7 +386,7 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, monk
         assert [card['run_id'] for card in pair] == [later, run]
 
 
-def test_intervening_major_risk_or_forecast_invalidates_older_first_card_until_rechecked(ready_account, monkeypatch):
+def test_material_event_missed_by_older_card_blocks_pair_until_rechecks_cover_it(ready_account, monkeypatch):
     from a_share_research import companies
 
     (ctx, _) = ready_account
@@ -456,7 +456,7 @@ def test_intervening_major_risk_or_forecast_invalidates_older_first_card_until_r
     )
     assert check_state()[:2] == ('已独立二检', True)
 
-    # Material mid-quarter event (severity=3 major_risk / severity=2 forecast) cited by R2 ('covered') but missed by R1 -> '缺独立二检'.
+    # Material mid-quarter event (severity=3 major_risk / severity=2 forecast) cited by R2 ('covered') but missed by R1.
     risk_url = 'https://static.cninfo.com.cn/finalpage/2026-11-18/major-risk-601899.PDF'
     cite_event(second['report_id'], 'S2', risk_url, '关于收到监管问询函的公告', '2026-11-18')
     conn.execute(
@@ -465,28 +465,54 @@ def test_intervening_major_risk_or_forecast_invalidates_older_first_card_until_r
         (scan_id, f'{code}.SH', risk_url),
     )
     assert service.company_card(conn, code)['status'] == '有效'
-    assert check_state()[:2] == ('缺独立二检', False)
+    assert check_state()[:2] == ('首卡未覆盖重大披露', False)
 
-    # Owner explicitly queues an independent blind recheck R3 (question="") via service.request_research(..., independent=True).
-    receipt = service.request_research(conn, 'owner-recheck', 'recheck-601899-r3', code, independent=True)
-    r3_run = receipt['run_id']
-    assert json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (r3_run,)).fetchone()[0]) == {
-        'question': '', 'parent_report_id': None, 'feedback': None, 'independent': True,
-    }
-    r3_data = dict(market_date='2026-11-20', capture='r3', extra={'context': []})
-    db.update_run(conn, r3_run, status='done', created_at='2026-11-20T11:00:00+08:00',
-                  finished_at='2026-11-20T11:25:00+08:00', identity='{"contract":26}')
-    r3_sha = db.save_material(conn, r3_run, dict(version=1, data=r3_data, sha256=material_hash(r3_data)))
-    db.save_report(conn, r3_run, code, SAMPLES[2]['name'], SAMPLES[2]['period'], True, SAMPLES[2]['verdict'],
-                   SAMPLES[2]['body'] | dict(material_sha256=r3_sha))
-    r3_report = conn.execute('SELECT id FROM reports WHERE run_id=?', (r3_run,)).fetchone()[0]
-    conn.execute("UPDATE reports SET created_at='2026-11-20T11:25:00+08:00' WHERE id=?", (r3_report,))
-    cite_event(r3_report, 'S1', weekend_url, '2026年全年业绩预告', '2026-11-07')
-    cite_event(r3_report, 'S2', risk_url, '关于收到监管问询函的公告', '2026-11-18')
+    events = [('S1', weekend_url, '2026年全年业绩预告', '2026-11-07'),
+              ('S2', risk_url, '关于收到监管问询函的公告', '2026-11-18')]
 
+    def independent_recheck(label: str, day: str) -> int:
+        # Owner explicitly queues an independent blind recheck (question="") that reads every event so far.
+        receipt = service.request_research(conn, 'owner-recheck', f'recheck-{code}-{label}', code, independent=True)
+        run = receipt['run_id']
+        assert json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (run,)).fetchone()[0]) == {
+            'question': '', 'parent_report_id': None, 'feedback': None, 'independent': True,
+        }
+        data = dict(market_date=day, capture=label, extra={'context': []})
+        db.update_run(conn, run, status='done', created_at=f'{day}T11:00:00+08:00',
+                      finished_at=f'{day}T11:25:00+08:00', identity='{"contract":26}')
+        sha = db.save_material(conn, run, dict(version=1, data=data, sha256=material_hash(data)))
+        db.save_report(conn, run, code, SAMPLES[2]['name'], SAMPLES[2]['period'], True, SAMPLES[2]['verdict'],
+                       SAMPLES[2]['body'] | dict(material_sha256=sha))
+        report = conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
+        conn.execute('UPDATE reports SET created_at=? WHERE id=?', (f'{day}T11:25:00+08:00', report))
+        for key, url, title, announced in events:
+            cite_event(report, key, url, title, announced)
+        return report
+
+    # Event between the cards: R2 already read it, so one recheck pairs with R2 and restores readiness.
+    r3_report = independent_recheck('r3', '2026-11-20')
     final_confirmation, final_ready, pair = check_state()
     assert (final_confirmation, final_ready) == ('已独立二检', True)
     assert [card['report_id'] for card in pair] == [r3_report, second['report_id']]
+
+    # Constructed variant: an event announced after both R2 and R3 first leaves the card pending review.
+    late_url = 'https://static.cninfo.com.cn/finalpage/2026-11-21/late-risk-601899.PDF'
+    conn.execute(
+        "INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at, action) "
+        "VALUES (?, ?, 'doc-risk-1121', '关于收到立案告知书的公告', '2026-11-21', ?, 'major_risk', 3, '2026-11-21T20:30:00+08:00', 'covered')",
+        (scan_id, f'{code}.SH', late_url),
+    )
+    assert service.company_card(conn, code)['status'] == '待复核'
+    events.append(('S3', late_url, '关于收到立案告知书的公告', '2026-11-21'))
+    # The first recheck settles the card, but pairs with R3, which predates the event.
+    r4_report = independent_recheck('r4', '2026-11-23')
+    assert service.company_card(conn, code)['status'] == '有效'
+    assert check_state()[:2] == ('首卡未覆盖重大披露', False)
+    # A second recheck pairs with R4, which read the event.
+    r5_report = independent_recheck('r5', '2026-11-24')
+    final_confirmation, final_ready, pair = check_state()
+    assert (final_confirmation, final_ready) == ('已独立二检', True)
+    assert [card['report_id'] for card in pair] == [r5_report, r4_report]
 
 
 def test_frozen_wait_price_and_v2_hurdle_distance_boundaries():

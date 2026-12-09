@@ -36,7 +36,7 @@ class ResearchRequest(BaseModel):
     holdings_context: bool = False
     independent: bool = Field(
         default=False,
-        description="仅在候选处于‘缺独立二检’需补做无议题开仓盲研二检时设为 true（须保持 question 为空，且不得与 parent_report_id 或 holdings_context 同时使用），常规研究勿传",
+        description="仅在候选处于‘缺独立二检’或‘首卡未覆盖重大披露’需补做无议题开仓盲研二检时设为 true（须保持 question 为空，且不得与 parent_report_id 或 holdings_context 同时使用），常规研究勿传",
     )
 
 
@@ -301,10 +301,6 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
         raise RequestError("需要 6 位公司代码、1–128 字请求编号；问题不超过 4000 字")
     code = valid_code
     question = question.strip()
-    scoped_id = _request_key(requester, request_id) if requester is not None else request_id
-    if independent and question:
-        if conn.execute("SELECT 1 FROM runs WHERE request_id=?", (scoped_id,)).fetchone() is not None:
-            raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
     _validate_independent(independent, question=question, parent_report_id=parent_report_id,
                           feedback=feedback, holdings_context=holdings_context)
     if parent_report_id is not None:
