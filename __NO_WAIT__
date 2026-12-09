@@ -1,0 +1,86 @@
+"""Release a prebuilt local image for a commit on origin/main."""
+
+import argparse
+import fcntl
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import time
+from contextlib import closing, contextmanager
+from datetime import datetime
+from pathlib import Path, PurePosixPath
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, build_opener
+
+from a_share_research import backup as recovery, db
+
+ROOT = Path(__file__).resolve().parents[1]
+IMAGE_REPOSITORY = "a-share-research-web"
+COMPOSE_SERVICES = ("web", "worker", "worker-fast")
+log = logging.getLogger(__name__)
+
+
+def run(*args):
+    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+
+
+# A frozen batch only waits for the slow worker to price its entry; a release can change that result only
+# through these paths (entry prices, trading days, benchmarks, marks or the stored batch). worker.py merely
+# schedules the tick: a late tick still prices the first session after freezing. Compose and environment
+# changes (e.g. the slow lane's command) are held through the config hash instead.
+ENTRY_PATHS = ('a_share_research/screening*.py', 'a_share_research/batches.py', 'a_share_research/market.py',
+               'a_share_research/db.py', 'a_share_research/core', ':(exclude)*.md')
+
+
+def entry_code_changed(running: str | None, revision: str) -> bool:
+    """True unless git proves the release leaves every entry path untouched."""
+    if not running:
+        return True
+    try:
+        return bool(run('git', 'diff', '--name-only', running, revision, '--', *ENTRY_PATHS))
+    except subprocess.CalledProcessError:
+        return True
+
+
+def idle(database: Path, hold_frozen: bool = True) -> None:
+    """`hold_frozen=False` lets a frozen batch awaiting entry through; one whose entry is being priced
+    (step 'entry') and every other batch step still block."""
+    waiting = "" if hold_frozen else " AND NOT (status = 'frozen' AND step IS NULL)"
+    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
+        active = conn.execute("SELECT id FROM runs WHERE status IN ('queued','running')").fetchall()
+        busy = conn.execute("SELECT id FROM batches WHERE status NOT IN ('failed','done','closed')"
+                            " AND (status != 'tracking' OR step IS NOT NULL)" + waiting).fetchall()
+        scans = conn.execute("SELECT id FROM scans WHERE status IN ('queued','running')").fetchall()
+        # The initial release checks the predecessor database before migration.
+        capital = []
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        scoring = []
+        if version >= 26:
+            scoring = conn.execute("SELECT id FROM scheduled_runs WHERE job='judgment_scoring' AND status='running'").fetchall()
+        if version >= 28:
+            capital = conn.execute("SELECT id FROM capital_decision_tasks WHERE status IN ('queued','running')").fetchall()
+    if active or busy or scans or capital or scoring:
+        raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans}、资金决定 {capital} 或判断记分 {scoring} 尚未空闲")
+
+
+KEEP_BACKUPS = 3
+
+
+def prune_backups(data: Path, keep: int = KEEP_BACKUPS) -> list[str]:
+    """Keep the newest release backups (owner's standing rule, 10-31); never touches app.db."""
+    backups = sorted(data.glob("backup-pre-*.db"), key=lambda path: path.stat().st_mtime, reverse=True)
+    removed = []
+    for old in backups[keep:]:
+        bundle = old.with_suffix('.bundle')
+        if bundle.exists() or bundle.is_symlink():
+            try:
+                checked = recovery.verify(bundle)
+                if recovery._copy(old) != checked['manifest']['files']['app.db']:
+                    raise recovery.BackupError('独立数据库与备份包不匹配')
+            except (recovery.BackupError, OSLibraryError if False else OSError) as exc:
+                pass
