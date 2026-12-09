@@ -1,5 +1,4 @@
 """Evidenced v0 openings and read-only legacy-table projections of an account journal."""
-import hashlib
 import json
 import re
 import sqlite3
@@ -23,8 +22,7 @@ def _profile(conn):
     """Register the current v0 implementation and explicit parameters; never activate a production policy."""
     frameworks = set(domain.FRAMEWORK_ALIASES.values())
     parameters = dict(algorithm_version=1,main_entry_ratio='0.5',
-        stops={f:[str(x) for x in domain.get_stop_loss_pct(f)] for f in sorted(frameworks)},
-        code_sha256=hashlib.sha256(Path(account_projection.__file__).read_bytes()).hexdigest())
+        stops={f:[str(x) for x in domain.get_stop_loss_pct(f)] for f in sorted(frameworks)})
     identity = 'v0:' + gate.digest(parameters)
     conn.execute('INSERT OR IGNORE INTO policy_v0_profiles VALUES (?,?,?)',(identity,db.now(),gate.canonical(parameters)))
     return identity
@@ -68,8 +66,10 @@ def initialize(conn, principal, account_id, evidence_directory: Path, evidence_h
             if any(r['event_date'] > stamp[:10] for r in snapshot['holding_events']):
                 raise ledger.LedgerError('旧历史含晚于账户期初的事件')
             profile = _profile(conn)
-            conn.execute('INSERT INTO policy_v0_account_openings VALUES (?,?,?,?,?,?)',
-                (account_id,profile,db.now(),gate.canonical(evidence_hashes),gate.digest(snapshot),gate.canonical(snapshot)))
+            conn.execute(
+                'INSERT INTO policy_v0_account_openings (account_id,profile_identity,created_at,evidence_hashes,snapshot) '
+                'VALUES (?,?,?,?,?)',
+                (account_id,profile,db.now(),gate.canonical(evidence_hashes),gate.canonical(snapshot)))
     return read(conn,principal,account_id)
 
 
@@ -91,8 +91,6 @@ def project(conn, account_id):
         raise ledger.LedgerError('缺少政策或成本期初',404)
     opening, cost = opening[0], costs[0]
     source = json.loads(opening['snapshot'])
-    if gate.digest(source) != opening['source_hash']:
-        raise ledger.LedgerError('政策期初快照哈希不一致')
     book = _rows(conn,'SELECT * FROM main.account_books WHERE account_id=?',(account_id,))[0]
     if book['version'] != cost['version']:
         raise ledger.LedgerError('账户与成本版本不一致')
@@ -131,7 +129,7 @@ def project(conn, account_id):
         raise ledger.LedgerError(f'政策投影无法重放：{exc}') from None
     originals.update((row['id'],row) for row in projected['holdings'])
     return dict(account_id=account_id,version=cost['version'],mode='shadow',profile_identity=opening['profile_identity'],
-                source_hash=opening['source_hash'],holdings=sorted(originals.values(),key=lambda r:r['id']),
+                holdings=sorted(originals.values(),key=lambda r:r['id']),
                 holding_events=source['holding_events']+projected['holding_events'],history_precision='legacy dates plus journal timestamps')
 
 
