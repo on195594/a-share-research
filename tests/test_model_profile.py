@@ -382,6 +382,7 @@ def test_apply_override_chown_depends_on_root_euid(tmp_path, monkeypatch):
     assert chowns == []
 
     monkeypatch.setattr(os, "geteuid", lambda: 0)
+    candidate.write_text(json.dumps({"reviewer": PROFILE.roles["reviewer"].model_dump() | {"reasoning": "medium"}}))
     real_stat = Path.stat
     monkeypatch.setattr(Path, "stat", lambda self, *a, **kw: type("Stat", (), {"st_uid": 0, "st_mode": 0o600})()
                         if self.parent == target.parent and (self.name.startswith(".models-") or self.name.startswith("models-backup-"))
@@ -414,3 +415,73 @@ def test_check_profile_validates_pi_dir_and_catches_timeout(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="超时"):
         model_profile.apply_override(candidate)
     assert not _override_file().exists()
+
+
+def test_publish_override_locked_permissions_backup_and_resumed_run_guard(tmp_path):
+    import os
+
+    conn = db.migrate_database(tmp_path / "isolated.db")
+    target = tmp_path / "models.json"
+    raw1 = (json.dumps({"author": PROFILE.roles["author"].model_dump() | {"reasoning": "high"}}, indent=2) + "\n").encode("utf-8")
+    raw2 = (json.dumps({"reviewer": PROFILE.roles["reviewer"].model_dump() | {"reasoning": "low"}}, indent=2) + "\n").encode("utf-8")
+
+    old_umask = os.umask(0o022)
+    try:
+        active1 = model_profile.publish_override_locked(conn, raw1, target=target)
+        assert active1.override_used is True
+        assert target.read_bytes() == raw1
+        assert (target.stat().st_mode & 0o777) == 0o600
+        assert list(tmp_path.glob("models-backup-*.json")) == []
+        assert list(tmp_path.glob(".models-*")) == []
+
+        # Idempotent publish of identical bytes produces no redundant backup.
+        assert model_profile.publish_override_locked(conn, raw1, target=target) == active1
+        assert list(tmp_path.glob("models-backup-*.json")) == []
+
+        # Updating to distinct bytes creates a 0600 backup of raw1 and atomically replaces models.json with 0600.
+        active2 = model_profile.publish_override_locked(conn, raw2, target=target)
+        assert active2.override_used is True and target.read_bytes() == raw2
+        assert (target.stat().st_mode & 0o777) == 0o600
+        backup1, = tmp_path.glob("models-backup-*.json")
+        assert (backup1.stat().st_mode & 0o777) == 0o600 and backup1.read_bytes() == raw1
+
+        # Plain queued run (step=None) does NOT block switching; running and queued+resumed runs DO block.
+        plain_queued = db.create_run(conn, MATERIAL.code, request_id="plain-q", status="queued")
+        assert model_profile.publish_override_locked(conn, raw2, target=target) == active2
+        db.update_run(conn, plain_queued, status="done")
+
+        guarded_run = db.create_run(conn, MATERIAL.code, request_id="in-flight", status="running")
+        with pytest.raises(model_profile.InFlightTaskError, match="running"):
+            model_profile.publish_override_locked(conn, raw1, target=target)
+        assert target.read_bytes() == raw2
+
+        db.update_run(conn, guarded_run, status="queued", step="resumed")
+        with pytest.raises(model_profile.InFlightTaskError):
+            model_profile.publish_override_locked(conn, raw1, target=target)
+        with pytest.raises(model_profile.InFlightTaskError):
+            model_profile.publish_override_locked(conn, None, target=target)
+        assert target.read_bytes() == raw2
+        assert len(list(tmp_path.glob("models-backup-*.json"))) == 1
+        assert list(tmp_path.glob(".models-*")) == []
+        db.update_run(conn, guarded_run, status="done", step=None)
+
+        # Running capital decision task also blocks both update and reset.
+        key_id = conn.execute("INSERT INTO api_keys(name,token_hash,created_at) VALUES('cap','cap','now')").lastrowid
+        conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
+                     "VALUES('cap-lock',?,'now','running','[]')", (key_id,))
+        with pytest.raises(model_profile.InFlightTaskError, match="资金决定"):
+            model_profile.publish_override_locked(conn, None, target=target)
+        assert target.read_bytes() == raw2
+        conn.execute("UPDATE capital_decision_tasks SET status='done'")
+
+        # Reset (raw_bytes=None) backs up raw2 at 0600 before unlinking models.json.
+        reset_active = model_profile.publish_override_locked(conn, None, target=target)
+        assert reset_active.override_used is False and not target.exists()
+        backups = sorted(tmp_path.glob("models-backup-*.json"), key=lambda p: p.stat().st_mtime_ns)
+        assert len(backups) == 2
+        assert all((b.stat().st_mode & 0o777) == 0o600 for b in backups)
+        assert {b.read_bytes() for b in backups} == {raw1, raw2}
+        assert list(tmp_path.glob(".models-*")) == []
+    finally:
+        os.umask(old_umask)
+        conn.close()

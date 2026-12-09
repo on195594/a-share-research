@@ -1006,3 +1006,138 @@ for (const kind of ["research", "capital"] as const) {
     assert.equal(code, 0, stderr);
   });
 }
+
+test("SIGTERM aborts in-flight streaming immediately and drains settleCredentialWrites and cleanupSessionResources", async (t) => {
+  // 1. Direct AbortSignal wiring for both runResearch and runCapital aborts active streams immediately.
+  const researchAbort = new AbortController();
+  const rRequests: Request[] = [];
+  const rEvents: string[] = [];
+  const rContext = {
+    run_id: 1, mode: "run", effective_model_call_limit: 10, remaining_ms: 60_000,
+    profile_sha256: profile.sha256, system_prompt: "author", prompt: "research", output_schema: "{}",
+  };
+  const researchRun = overPipe(async ({ id, method, params }) => {
+    if (id === undefined) return;
+    if (method === "server/discover") return { jsonrpc: "2.0", id, result: discovery };
+    if (method === "resources/read") return { jsonrpc: "2.0", id, result: { contents: [{ uri: params.uri, text: JSON.stringify(rContext) }] } };
+    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: [...controls, ...evidence]
+      .map(name => ({ name, description: name, inputSchema: { type: "object", properties: {} } })) } };
+    if (method === "tools/call") return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "{}" }], structuredContent: { call_id: 1 }, isError: false } };
+    return { jsonrpc: "2.0", id, result: {} };
+  }, client => runResearch(client, pi, models, profile, fakeStream([{ waitForAbort: true }], rRequests), 1, researchAbort.signal), rEvents);
+  while (rRequests.length === 0) await setImmediate();
+  researchAbort.abort();
+  await assert.rejects(researchRun, { code: 143, message: "SIGTERM" });
+
+  const capitalAbort = new AbortController();
+  const cRequests: Request[] = [];
+  const cEvents: string[] = [];
+  const capitalTask = {
+    task_id: 1, profile_sha256: profile.sha256, max_attempts: 2, remaining_ms: 60_000,
+    system_prompt: "capital", prompt: "decide",
+  };
+  const capitalRun = overPipe(async ({ id, method, params }) => {
+    if (id === undefined) return;
+    if (method === "server/discover") return { jsonrpc: "2.0", id, result: discovery };
+    if (method === "resources/read") return { jsonrpc: "2.0", id, result: { contents: [{ uri: params.uri, text: JSON.stringify(capitalTask) }] } };
+    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: ["evaluate_legs", "submit_proposal", "record_call"]
+      .map(name => ({ name, description: name, inputSchema: { type: "object", properties: {} } })) } };
+    if (method === "tools/call") return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "{}" }], structuredContent: { attempt: 1 }, isError: false } };
+  }, client => runCapital(client, pi, models, profile, fakeStream([{ waitForAbort: true }], cRequests), 1, capitalAbort.signal), cEvents);
+  while (cRequests.length === 0) await setImmediate();
+  capitalAbort.abort();
+  await assert.rejects(capitalRun, { code: 143, message: "SIGTERM" });
+
+  // 2. End-to-end subprocess SIGTERM test against real PI_RUNTIME verifying main.ts drains settleCredentialWrites() & cleanupSessionResources().
+  const sigDir = await mkdtemp(join(tmpdir(), "pi-sigterm-"));
+  t.after(() => rm(sigDir, { recursive: true, force: true }));
+  const traceFile = join(sigDir, "drain-trace.log");
+  const startedFile = join(sigDir, "stream-started.flag");
+  const preloadPath = join(sigDir, "preload.mjs");
+  const realPkg = (pkg: string, file: string) => JSON.stringify(pathToFileURL(join(dirname(pi.base), pkg, "dist", file)).href);
+
+  await writeFile(preloadPath, `
+import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
+import { ModelRuntime } from ${realPkg("pi-coding-agent", "index.js")};
+import { createAssistantMessageEventStream, fauxAssistantMessage, registerSessionResourceCleanup } from ${realPkg("pi-ai", "index.js")};
+
+registerSessionResourceCleanup(() => {
+  appendFileSync(${JSON.stringify(traceFile)}, "cleanupSessionResources\\n");
+});
+
+const origSettle = ModelRuntime.prototype.settleCredentialWrites;
+ModelRuntime.prototype.settleCredentialWrites = async function() {
+  await origSettle.call(this);
+  await appendFile(${JSON.stringify(traceFile)}, "settleCredentialWrites\\n");
+};
+
+ModelRuntime.prototype.streamSimple = function(model, _context, options) {
+  const stream = createAssistantMessageEventStream();
+  writeFileSync(${JSON.stringify(startedFile)}, "1");
+  options?.signal?.addEventListener("abort", () => {
+    appendFileSync(${JSON.stringify(traceFile)}, "streamAborted\\n");
+    stream.push({
+      type: "error",
+      reason: "aborted",
+      error: { ...fauxAssistantMessage("", { stopReason: "aborted" }), api: model.api, provider: model.provider, model: model.id },
+    });
+  }, { once: true });
+  return stream;
+};
+`);
+
+  const sigRunContext = {
+    run_id: 1, mode: "run", effective_model_call_limit: 10, remaining_ms: 60_000,
+    profile_sha256: profile.sha256, system_prompt: "author", prompt: "analyze", output_schema: "{}",
+  };
+
+  const child = spawn(process.execPath, ["--import", pathToFileURL(preloadPath).href, "agent-runner/main.ts", "run", "--run-id", "1", "--profile", profilePath], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: {
+      PATH: process.env.PATH,
+      PI_RUNTIME: pi.base,
+      PI_AGENT_DIR: sigDir,
+      OPENAI_API_KEY: "offline-test",
+    },
+  });
+  const closed = once(child, "close");
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const rl = createInterface({ input: child.stdout });
+  rl.on("line", line => {
+    const { id, method, params } = JSON.parse(line) as RpcRequest;
+    if (id === undefined) return;
+    let result: unknown;
+    if (method === "server/discover") result = discovery;
+    else if (method === "resources/read") result = { contents: [{ uri: params.uri, text: JSON.stringify(sigRunContext) }] };
+    else if (method === "tools/list") result = { tools: [...controls, ...evidence].map(name => ({
+      name, description: name, inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    })) };
+    else if (method === "tools/call") result = { content: [{ type: "text", text: "{}" }], structuredContent: { call_id: 1 }, isError: false };
+    else if (method.startsWith("research/")) result = {};
+    if (!child.stdin.destroyed) child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+  });
+
+  // Wait until the child enters streamSimple, then send SIGTERM.
+  const waitDeadline = Date.now() + 10_000;
+  while (Date.now() < waitDeadline) {
+    assert.equal(child.exitCode, null, `Child exited prematurely with ${child.exitCode}: ${stderr}`);
+    try {
+      if ((await readFile(startedFile, "utf8")) === "1") break;
+    } catch {}
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const sentAt = performance.now();
+  child.kill("SIGTERM");
+  const [exitCode] = await closed;
+  rl.close();
+  child.stdin.destroy();
+  const elapsedMs = performance.now() - sentAt;
+
+  assert.equal(exitCode, 143, stderr);
+  assert.equal(stderr, "");
+  assert.ok(elapsedMs < 5_000, `Expected fast SIGTERM drain, took ${elapsedMs}ms`);
+  const trace = (await readFile(traceFile, "utf8")).trim().split("\n");
+  assert.deepEqual(trace, ["streamAborted", "settleCredentialWrites", "cleanupSessionResources"]);
+});
