@@ -762,9 +762,9 @@ test("model resolution ignores agentDir/extensions and audits the explicitly loa
   assert.equal(resolved.author!.extension, null);
   assert.equal(resolved.reviewer!.model.id, "offline-review");
   assert.equal(resolved.reviewer!.model_source, "extension");
-  assert.equal(resolved.reviewer!.extension!.sha256, sha256(await readFile(extension)));
+  assert.deepEqual(resolved.reviewer!.extension, { path: extension });
 
-  // Audit records emitted during review carry the resolved extension source and SHA.
+  // Audit records emitted during review carry the resolved extension source and path.
   const audits: JsonObject[] = [];
   const requests: Request[] = [];
   const events: string[] = [];
@@ -784,9 +784,9 @@ test("model resolution ignores agentDir/extensions and audits the explicitly loa
       return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: false } };
     }
   }, client => runResearch(client, pi, resolved, extProfile, fakeStream([["submit_draft"], ["review_decide"]], requests), 1), events);
-  const reviewAudit = audits.find(a => a.step === "review") as { identity: { model_source: string; extension: { sha256: string } } };
+  const reviewAudit = audits.find(a => a.step === "review") as { identity: { model_source: string; extension: { path: string } } };
   assert.equal(reviewAudit.identity.model_source, "extension");
-  assert.equal(reviewAudit.identity.extension.sha256, sha256(await readFile(extension)));
+  assert.deepEqual(reviewAudit.identity.extension, { path: extension });
 });
 
 async function runCliWithMcp(args: string[], env: Record<string, string | undefined>,
