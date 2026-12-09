@@ -208,7 +208,7 @@ def test_pkce_exchange_binds_inputs_and_refresh_rotates_with_same_grant(web, bro
     token_request(browser, exchange, error="invalid_grant")
 
     resource = params["resource"]
-    grant_id = oauth_store.token_grant(web.conn, tokens["access_token"], kind="access", resource=resource)
+    grant_id = oauth_store.token_grant(web.conn, tokens["access_token"], resource=resource)
     assert grant_id is not None
     refresh = {"grant_type": "refresh_token", "client_id": "browser", "refresh_token": tokens["refresh_token"],
                "resource": resource, "scope": scope}
@@ -223,8 +223,8 @@ def test_pkce_exchange_binds_inputs_and_refresh_rotates_with_same_grant(web, bro
     rotated = accepted.json()
     assert "scope" not in rotated
     assert rotated["refresh_token"] != tokens["refresh_token"] and rotated["access_token"] != tokens["access_token"]
-    for kind in ("access", "refresh"):
-        assert oauth_store.token_grant(web.conn, rotated[kind + "_token"], kind=kind, resource=resource) == grant_id
+    assert oauth_store.token_grant(web.conn, rotated["access_token"], resource=resource) == grant_id
+    assert oauth_store.token_grant(web.conn, rotated["refresh_token"], resource=resource) is None
     token_request(browser, refresh, error="invalid_grant")
 
 
@@ -268,7 +268,7 @@ def test_owner_registration_and_revocation_stop_existing_credentials(web, browse
     tokens = token_request(browser, code_request(browser, params))
     pending = code_request(browser, params)
     resource = params["resource"]
-    grant_id = oauth_store.token_grant(web.conn, tokens["access_token"], kind="access", resource=resource)
+    grant_id = oauth_store.token_grant(web.conn, tokens["access_token"], resource=resource)
     grant_ids = [row[0] for row in web.conn.execute("SELECT id FROM api_keys WHERE client=?", (client_id,))]
     assert grant_id in grant_ids
     if revoke == "client":
@@ -286,7 +286,7 @@ def test_owner_registration_and_revocation_stop_existing_credentials(web, browse
             assert browser.post(action, data={"csrf": csrf}).status_code == 303
             assert action not in browser.get("/connections").text
         assert web.conn.execute("SELECT revoked_at FROM api_keys WHERE id=?", (grant_id,)).fetchone()[0]
-    assert oauth_store.token_grant(web.conn, tokens["access_token"], kind="access", resource=resource) is None
+    assert oauth_store.token_grant(web.conn, tokens["access_token"], resource=resource) is None
     token_request(browser, pending, error="invalid_grant")
     token_request(browser, {"grant_type": "refresh_token", "client_id": client_id, "resource": resource,
                             "refresh_token": tokens["refresh_token"]}, error="invalid_grant")
@@ -322,7 +322,7 @@ def test_management_only_revokes_mcp_grants_and_checks_registration(web, browser
     owner_key = api_keys.authenticate(web.conn, owner)
     assert browser.post(url.format(owner_key.key_id), data={"csrf": csrf}).status_code == 303
     assert api_keys.authenticate(web.conn, owner) == owner_key
-    assert api_keys.is_active(web.conn, owner_key.key_id, "owner")
+    assert api_keys.is_active(web.conn, owner_key.key_id)
     action = url.format(api_keys.authenticate(web.conn, mcp).key_id)
     assert browser.post(action).status_code == 403
     assert browser.post(action, data={"csrf": csrf}).status_code == 303

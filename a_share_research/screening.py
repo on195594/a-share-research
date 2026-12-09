@@ -101,7 +101,7 @@ def momentum(pro, as_of: str, codes: list[str], rule: dict = RULE) -> dict:
     return out
 
 
-def screen(as_of: str | None = None, workers: int = 4, rule: dict = NEW_RULE) -> dict:
+def screen(rule: dict = NEW_RULE) -> dict:
     """Freeze U, Q20 and S10 using the annual rule saved at admission."""
     if rule.get("version") != ANNUAL_VERSION or rule.get("industry") != "SW2021 L1":
         raise ScreenError("不支持的初筛规则版本或行业分类")
@@ -110,7 +110,7 @@ def screen(as_of: str | None = None, workers: int = 4, rule: dict = NEW_RULE) ->
     if not isinstance(rule.get("small"), dict) or not isinstance(rule.get("cyclical_industries"), list):
         raise ScreenError("缺少小市值组规则或周期行业列表")
     pro = market.client()
-    as_of = as_of or latest_session(pro)
+    as_of = latest_session(pro)
     start = _compact(datetime.strptime(as_of, "%Y%m%d").date() - timedelta(days=60))
     days = [d for d in market.trade_days(pro, start, as_of)][-rule["amount_days"]:]
     basic = market.retrying_query(pro, "stock_basic", list_status="L", fields="ts_code,name,industry,market,list_date")
@@ -151,7 +151,7 @@ def screen(as_of: str | None = None, workers: int = 4, rule: dict = NEW_RULE) ->
             return base | {"status": "gap", "reason": f"取数失败：{exc}"}
 
     started = time.monotonic()
-    with ThreadPoolExecutor(workers) as pool:
+    with ThreadPoolExecutor(4) as pool:
         companies = list(pool.map(company, eligible.itertuples(index=False)))
     if not any(c["status"] == "ok" for c in companies):
         raise ScreenError("没有合格候选")
@@ -293,8 +293,6 @@ def benchmark_prices(pro, start: str, end: str, field: str, benchmarks: dict) ->
             if not all(_positive(v) for v in (last["pre_close"], price["open"], price["pre_close"])):
                 raise ScreenError(f"{code} {end} 的开盘计算点位无效")
             value = benchmark_entry_point(last["pre_close"], price["open"], price["pre_close"])
-        if not _positive(value):
-            raise ScreenError(f"{code} {end} 的计算点位无效")
         out[code] = {"date": str(last["trade_date"]), "value": value}
     return out
 

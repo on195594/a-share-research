@@ -156,12 +156,9 @@ def market_snapshot_status(
     }
 
 
-def liquidity_shock_gate(
-    payload: Mapping[str, Any] | None = None, **kwargs: Any
-) -> dict[str, Any]:
+def liquidity_shock_gate(payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Pure P3 one-shot defer state machine for a second-stop candidate."""
     data: dict[str, Any] = dict(payload or {})
-    data.update(kwargs)
     if not data.get("stop_loss_triggered"):
         return {
             "status": "not_applicable",
@@ -249,22 +246,11 @@ def liquidity_shock_gate(
             else "stop_loss_20_reconfirmed",
         )
         return result
-    if not market["complete"] and not market["lower_bound_confirmed"]:
+    if not market["complete"]:
         return {
             "status": "incomplete",
             "action_eligible": False,
             "reason_code": "market_snapshot_incomplete",
-        }
-    if market["lower_bound_confirmed"]:
-        return {
-            "status": "deferred",
-            "action_eligible": False,
-            "reason_code": "price_stop2_liquidity_defer",
-            "defer_started_at": now.isoformat(),
-            "review_due": (now + timedelta(hours=24)).isoformat(),
-            "original_price": price,
-            "original_stop_loss_20": line,
-            "market_snapshot": data.get("market_snapshot"),
         }
     if (
         quote.get("suspended") is None

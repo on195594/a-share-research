@@ -46,24 +46,15 @@ def active_wait_price(row: dict, snapshot_date: date) -> float | None:
     return None
 
 
-def hurdle_margin(valuation_calc) -> float | None:
-    """Close relative to the v2 expected-return hurdle price (close / hurdle - 1), or None when not priced."""
+def on_boundary(valuation_calc) -> bool | None:
+    """True when the close sits within BOUNDARY of the hurdle; None when there is no priced hurdle."""
     calc = valuation_calc if isinstance(valuation_calc, dict) else {}
     v2 = calc.get("v2") if isinstance(calc.get("v2"), dict) else {}
     close, hurdle = calc.get("close"), v2.get("support_below")
     if not all(isinstance(v, int | float) and not isinstance(v, bool) and v > 0 for v in (close, hurdle)):
         return None
-    return close / hurdle - 1
-
-
-def on_boundary(valuation_calc) -> bool | None:
-    """True when the close sits within BOUNDARY of the hurdle; None when there is no priced hurdle."""
-    margin = hurdle_margin(valuation_calc)
-    if margin is None:
-        return None
-    calc = valuation_calc
     # Decimal on the shown values keeps the band edge exact (105 vs 100 is on it, not 5.000…04% off).
-    return abs(Decimal(str(calc["close"])) / Decimal(str(calc["v2"]["support_below"])) - 1) <= BOUNDARY
+    return abs(Decimal(str(close)) / Decimal(str(hurdle)) - 1) <= BOUNDARY
 
 
 def flip_distance(valuation_calc) -> float | None:
@@ -183,10 +174,7 @@ def problems(stance, table: list[dict], value, market_date: str) -> list[str]:
 def met(trigger: dict, actual) -> bool | None:
     """Whether a disclosed table value (stored as text) satisfies an evidence trigger; None if absent."""
     threshold = _number(trigger["value"])
-    try:
-        actual = Decimal(str(actual)) if actual is not None and not isinstance(actual, bool) else None
-    except InvalidOperation:
-        actual = None
-    if actual is None or not actual.is_finite() or threshold is None:
+    actual = valuation.finite_number(actual)
+    if actual is None or threshold is None:
         return None
     return actual >= threshold if trigger["op"] == ">=" else actual <= threshold

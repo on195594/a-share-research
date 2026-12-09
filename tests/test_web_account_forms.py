@@ -50,7 +50,8 @@ def test_multipart_preserves_files_labels_and_individual_results(web, browser, u
     for row, p in zip(records, CAPTURES, strict=True):
         sha = hashlib.sha256(p.read_bytes()).hexdigest()
         assert row["sha256"] == sha and body.count(sha[:12]) >= 2
-        assert evidence.read(web.app.state.database.parent / 'account-evidence', sha) == p.read_bytes()
+        assert evidence.verify(web.app.state.database.parent / 'account-evidence', sha) is True
+        assert (web.app.state.database.parent / 'account-evidence' / sha).read_bytes() == p.read_bytes()
 
 
 def test_twenty_mib_pdf_reaches_store_and_larger_or_empty_files_leave_no_record(web, upload, browser):
@@ -64,7 +65,8 @@ def test_twenty_mib_pdf_reaches_store_and_larger_or_empty_files_leave_no_record(
     path = "/account/evidence"
     result = client.post(path, data=fields, files={'files': ('boundary.pdf', large, 'application/pdf')})
     assert result.status_code == 200 and '上传成功' in result.text and sha[:12] in result.text
-    assert evidence.read(web.app.state.database.parent / 'account-evidence', sha) == large
+    assert evidence.verify(web.app.state.database.parent / 'account-evidence', sha) is True
+    assert (web.app.state.database.parent / 'account-evidence' / sha).read_bytes() == large
     for data, message in ((large + b'\n', '超过单份大小上限'), (b'', '文件为空')):
         failed = client.post(path, data=fields, files={'files': ('invalid.pdf', data, 'application/pdf')})
         assert '上传失败' in failed.text and message in failed.text

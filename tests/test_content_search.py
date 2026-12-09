@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from a_share_research import db, reading, service
+from a_share_research import reading, service
 from support.continuation import BODY, RECORDS
 from support.templates import ENV
 
@@ -143,7 +143,7 @@ def test_latest_metadata_has_uniform_mapping_type(conn):
     results = [reading.library_results(conn, query) for query in ("现金流", "东方电缆 现金流")]
     assert all(result["hits"] for result in results)
     assert all(isinstance(hit["latest"], dict) for result in results for hit in result["hits"])
-    assert all(hit["latest"]["checkpoint"] is None for result in results for hit in result["hits"])
+    assert all("checkpoint" not in hit["latest"] for result in results for hit in result["hits"])
 
 
 def test_item_link_points_at_the_claim_or_the_stance():
@@ -209,15 +209,15 @@ def test_library_answers_one_query_from_both_sides(conn):
 
 
 def test_tool_search_recognizes_the_same_company_and_links_to_its_matching_claim(conn):
-    library = service.research_search(conn, "东方电缆 现金流", library=True)
+    library = service.research_search(conn, "东方电缆 现金流")
     assert [company["report_id"] for company in library["companies"]] == [39]
     assert library["items"] and {item["code"] for item in library["items"]} == {"603606.SH"}
-    hits = service.research_search(conn, "现金流", code="603606")["items"]
+    hits, _ = reading.search_items(conn, "现金流", code="603606")
     for item, hit in zip(library["items"], hits, strict=True):
         assert item["path"] == reading.item_link(hit["report_id"], hit["location"])
         assert hit["text"].startswith(item["excerpt"].removesuffix("…"))
     assert library["path"] == "/research-library?q=%E4%B8%9C%E6%96%B9%E7%94%B5%E7%BC%86+%E7%8E%B0%E9%87%91%E6%B5%81&page=1"
-    filtered = service.research_search(conn, "现金流", code="603606", library=True)
+    filtered = service.research_search(conn, "现金流", code="603606")
     assert filtered["items"] and "path" not in filtered
 
 

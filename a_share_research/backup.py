@@ -20,7 +20,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 
-from a_share_research import db, integrity
+from a_share_research import db, gate, integrity
 from a_share_research.account import evidence
 
 log = logging.getLogger(__name__)
@@ -305,16 +305,9 @@ def create(database: Path, destination: Path, *, pdf_directory: Path | None = No
 
 
 def _read_manifest(directory):
-    def unique(pairs):
-        result = {}
-        for key,value in pairs:
-            if key in result:
-                raise BackupError('备份清单包含重复键')
-            result[key] = value
-        return result
     with _regular(directory/'manifest.json') as stream:
         try:
-            manifest = Manifest.model_validate(json.loads(stream.read(),object_pairs_hook=unique))
+            manifest = Manifest.model_validate(gate.loads_strict(stream.read()))
         except ValueError as exc:
             raise BackupError('备份清单格式无效') from exc
     if 'app.db' not in manifest.files:

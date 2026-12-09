@@ -80,20 +80,18 @@ def test_card_renders_standalone_with_report_dates():
     assert '财务概览' in str(CARD.full_card(card))
 
 
-def test_report_cards_match_cards_and_link_last_passed_report(tmp_path):
+def test_report_cards_match_cards(tmp_path):
     conn = db.migrate_database(tmp_path / 'cards.db')
     try:
         load(conn)
-        reports = reading.latest_reports(conn, include_checkpoint=False)
-        passed = {r['code']: r for r in reading.latest_reports(conn, passed=True, include_checkpoint=False)}
-        cards = reading.report_cards(conn, reports, passed)
+        reports = reading.latest_reports(conn)
+        cards = reading.report_cards(conn, reports)
         assert len(cards) == len(reports) > 0
         for item, report in zip(cards, reports):
-            previous = None if report['passed'] else passed.get(report['code'])
-            assert item == reading.card(report, BODY[report['id']], previous) | {
+            assert item == reading.card(report, BODY[report['id']]) | {
                 'from_batch': report['from_batch'], 'check_failure': None}
-            assert item['last_passed'] == (dict(previous) if previous else None)
-        assert reading.report_cards(conn, [], {}) == []
+            assert item['last_passed'] is None
+        assert reading.report_cards(conn, []) == []
     finally:
         conn.close()
 

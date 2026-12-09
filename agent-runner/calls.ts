@@ -5,7 +5,7 @@ import type {
 import { RunnerError, sha256 } from "./profile.ts";
 import type { Pi, ResolvedRole } from "./runtime.ts";
 
-export type ErrorKind = "timeout" | "provider_error" | "pi_runtime" | "incomplete:length" | "incomplete"
+type ErrorKind = "timeout" | "provider_error" | "pi_runtime" | "incomplete:length" | "incomplete"
   | "empty_output" | "invalid_output";
 
 interface TruncationRecovery {
@@ -43,7 +43,7 @@ interface Invocation {
 }
 
 // Each retry is another provider request: the caller grants how many it can pay for and is charged before each one.
-export interface RetryBudget {
+interface RetryBudget {
   available: () => number;
   consume: () => void;
 }
@@ -84,12 +84,12 @@ async function attempt({ pi, stream, role, context, options, recovery }: Invocat
   return { call, message: response };
 }
 
-export type Call = Awaited<ReturnType<typeof attempt>>["call"];
+type Call = Awaited<ReturnType<typeof attempt>>["call"];
 const ended = new Error("attempt ended without a message");
 
 // Transient provider failures restart the request inside this call's timeout, at most twice and only while the
 // budget pays for it; aborts and other errors never retry. Every attempt reaches `record` before the next starts.
-export async function complete(request: Invocation, record?: (call: Call) => Promise<void>, budget?: RetryBudget) {
+async function complete(request: Invocation, record: (call: Call) => Promise<void>, budget?: RetryBudget) {
   const { pi, options, timeoutMs, abort } = request;
   const maxRetries = Math.min(2, budget?.available() ?? 0);
   const policy = { enabled: maxRetries > 0, maxRetries, baseDelayMs: 1000, maxAgentDelayMs: 15_000 };
@@ -100,7 +100,7 @@ export async function complete(request: Invocation, record?: (call: Call) => Pro
     await pi.ai.retryAssistantCall(async () => {
       const { call, message } = await attempt(request, ++attempts, timeoutMs / 1000);
       last = call;
-      await record?.(call);
+      await record(call);
       return message ?? Promise.reject(ended);
     }, policy, options.signal, { onRetryAttemptStart: () => budget?.consume() });
   } catch (error) {

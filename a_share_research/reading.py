@@ -284,7 +284,7 @@ def evidence_context(body: dict, coverage: str | None) -> dict:
 
 def latest_reports(conn, *, query: str = "", codes: list[str] | None = None,
                    passed: bool = False, since: str | None = None, code_prefix: str | None = None,
-                   limit: int = -1, offset: int = 0, include_checkpoint: bool = True) -> list:
+                   limit: int = -1, offset: int = 0) -> list:
     """Newest non-replay blind report per company among eligible reports, with bounded summaries.
 
     Search matches any historical name/code literally; source counts exclude replays.
@@ -316,7 +316,6 @@ def latest_reports(conn, *, query: str = "", codes: list[str] | None = None,
             return []
         where.append("p.company_key = ?")
         params.append(key)
-    checkpoint = "json_extract(r.body, '$.checkpoints[0].text')" if include_checkpoint else "NULL"
     return conn.execute(
         "WITH latest AS (SELECT p.code, MAX(p.id) AS id,"
         " SUM(u.batch_id IS NULL) AS own"
@@ -325,7 +324,6 @@ def latest_reports(conn, *, query: str = "", codes: list[str] | None = None,
         " OR instr(lower(p.code), lower(?)) > 0)),"
         " selected AS (SELECT * FROM latest ORDER BY id DESC LIMIT ? OFFSET ?)"
         " SELECT r.id, r.code, r.name, r.passed, r.verdict, r.created_at, s.own,"
-        f" {checkpoint} AS checkpoint,"
         " u.batch_id IS NOT NULL AS from_batch, r.coverage"
         " FROM selected s JOIN reports r ON r.id = s.id"
         " JOIN runs u ON u.id = r.run_id ORDER BY r.id DESC",
@@ -425,7 +423,7 @@ def search_scope(conn, query: str) -> tuple | None:
     named, rest = {}, []
     for term in terms:
         rows = [] if len(term) < 2 or (term.isdigit() and len(term) != 6) else latest_reports(
-            conn, query=term, include_checkpoint=False, limit=2)
+            conn, query=term, limit=2)
         if len(rows) == 1:
             named[stock_codes.normalize_key(rows[0]["code"])] = rows[0]
         else:
@@ -451,7 +449,7 @@ def library_results(conn, query: str, *, history: bool = False, whole_library: b
     if hits:
         codes = sorted({stock_codes.normalize_key(hit["code"]) for hit in hits})
         latest = {stock_codes.normalize_key(row["code"]): dict(row)
-                  for row in latest_reports(conn, codes=codes, include_checkpoint=False)}
+                  for row in latest_reports(conn, codes=codes)}
         results["hits"] = [hit | {"latest": latest.get(stock_codes.normalize_key(hit["code"])), "label": SEARCH_SECTIONS[hit["location"].split("[")[0]],
                                   "url": item_link(hit["report_id"], hit["location"])} for hit in hits]
     return results | {"more": more or hits_more}
@@ -504,15 +502,14 @@ def _card_bodies(conn, ids: list[int]) -> dict[int, dict]:
     return result
 
 
-def report_cards(conn, reports: list, passed_before: dict) -> list[dict]:
-    """Compact home-page cards; a failed report also links the company's last passed one."""
+def report_cards(conn, reports: list) -> list[dict]:
+    """Compact home-page cards."""
     if not reports:
         return []
     from a_share_research import scans
     bodies = _card_bodies(conn, [report['id'] for report in reports])
     checks = scans.ScanHistory(conn, fields=('check_failures', 'checks_succeeded')).checks
-    return [card(r, bodies[r['id']], None if r['passed'] else
-                 (passed_before.get(r['code']) or passed_before.get(stock_codes.normalize_key(r['code']))))
+    return [card(r, bodies[r['id']])
             | {'from_batch': r['from_batch'],
                'check_failure': checks.get((stock_codes.normalize_key(r['code']), r['id']))}
             for r in reports]
@@ -841,25 +838,23 @@ def followups(conn, code: str, report_id: int):
         (key, report_id, key, report_id, report_id)).fetchall()
 
 
-def api_run(conn, run_id: int, *, include_gaps: bool = False):
-    gaps = (", COALESCE(json_extract(r.body, '$.gaps'), json_extract(u.material, '$.data.extra.gaps')) AS gaps"
-            if include_gaps else "")
+def api_run(conn, run_id: int):
     return conn.execute("SELECT u.id, u.kind, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
-        f" r.id AS report_id{gaps} FROM runs u LEFT JOIN reports r ON r.run_id = u.id WHERE u.id = ?", (run_id,)).fetchone()
+        " r.id AS report_id,"
+        " COALESCE(json_extract(r.body, '$.gaps'), json_extract(u.material, '$.data.extra.gaps')) AS gaps"
+        " FROM runs u LEFT JOIN reports r ON r.run_id = u.id WHERE u.id = ?", (run_id,)).fetchone()
 
 
-def stock_reports(conn, code: str, *, summaries: bool = False):
+def stock_reports(conn, code: str):
     try:
         key = stock_codes.normalize_key(code)
     except ValueError:
         return []
     # History needs metadata and saved series, not every report's full evidence body.
-    columns = ("r.id,r.run_id,r.code,r.name,r.created_at,r.period,r.passed,r.verdict,r.coverage,"
-               "json_extract(r.body, '$.series') AS operating_series" if summaries else
-               "r.id,r.run_id,r.code,r.name,r.period,r.passed,r.verdict,r.created_at,"
-               "r.body_sha256,r.coverage,r.body")
     return conn.execute(
-        f"SELECT {columns}, u.replay_of AS replay_of, {db.INPUT_MODE} AS input_mode,"
+        "SELECT r.id,r.run_id,r.code,r.name,r.created_at,r.period,r.passed,r.verdict,r.coverage,"
+        "json_extract(r.body, '$.series') AS operating_series,"
+        f" u.replay_of AS replay_of, {db.INPUT_MODE} AS input_mode,"
         " COALESCE(NULLIF(json_extract(u.request, '$.question'), ''), json_extract(r.body, '$.question')) AS question,"
         " COALESCE(u.parent_report_id, json_extract(r.body, '$.parent_report_id')) AS parent_report_id,"
         " json_extract(u.request, '$.feedback.text') AS feedback_text,"

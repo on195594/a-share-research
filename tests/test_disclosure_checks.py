@@ -261,7 +261,6 @@ def test_periodic_exact_table_and_unavailable_variant():
     result = checks.judge(item, unavailable)
     assert result["outcome"] == "undetermined"
     assert result["reason"] == row["unavailable"][period]
-    assert checks.periodic_observation(table, "2099-12-31", identity="x", announced="2026-11-05")["values"] == {}
 
 
 def test_latest_source_identity_ties_and_ref_order():

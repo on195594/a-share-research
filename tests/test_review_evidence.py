@@ -13,7 +13,6 @@ from a_share_research.checking import check
 from a_share_research.drafts import _verified_facts
 from a_share_research.prompts import render_prompt
 from a_share_research.reviewing import ReviewLedger, ReviewFormatError, digest, legacy_issue_view
-from a_share_research.research_tools import record_stop
 from a_share_research import service, db, evidence
 from support.reports import MATERIAL, SALES, report
 from support.templates import ENV
@@ -60,8 +59,7 @@ def test_catalog_identity_never_grants_unread_quote_and_projection_does_not_muta
     material.extra = {"catalog": {"D1": BODY["sources"]["D1"]["document"]}}
     before = material.snapshot()
     registry = material.source_registry()
-    assert projection(registry, catalog=True)["D1"]["state"] == "listed"
-    assert "D1" not in projection(registry)
+    assert projection(registry)["D1"]["state"] == "listed"
     assert quote_match(SALES | {"source": "D1"}, registry) is None
     material.prompt_block()
     assert material.snapshot() == before
@@ -364,14 +362,6 @@ def test_unknown_reviewer_fields_never_enter_stored_or_public_audit():
     assert PROTOCOL not in json.dumps(public, ensure_ascii=False)
     assert legacy["prompt"] == PROTOCOL
     assert public["review_audit"]["issues"][0]["status"] == "dismissed"
-
-
-def test_stop_is_deduplicated_separate_from_review_failure():
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
-    record_stop(material, "fetch_limit")
-    record_stop(material, "fetch_limit")
-    assert len(material.extra["stop_reasons"]) == 1
-    assert "failure" not in material.extra
 
 
 def test_full_api_keeps_report_sources_when_old_material_has_no_supplements(tmp_path):

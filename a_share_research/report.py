@@ -167,8 +167,3 @@ def load(text: str) -> Report:
     body = json.loads(text)
     body.setdefault('schema_version', 1)
     return body
-
-
-def json_schema() -> dict:
-    """Schema of newly written reports, including fields retained for historical readers."""
-    return _CURRENT_ADAPTER.json_schema()

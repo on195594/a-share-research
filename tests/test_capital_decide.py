@@ -202,8 +202,6 @@ CARD_GAPS = ['缺三季末主要客户的合同到期日、逾期账龄及期后
 @pytest.mark.parametrize('code,question', [('600991', CARD_GAPS[0][:-1]), ('600991', CARD_GAPS[1].replace('缺', '缺少', 1)),
                                            ('600993', CARD_GAPS[1])])
 def test_research_question_copies_a_blind_card_gap(account, monkeypatch, code, question):
-    from pathlib import Path
-
     ctx, _ = account
     conn = ctx.connection
     real = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
@@ -953,7 +951,6 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
 
 
 def test_material_comparisons_caps_selected_targets_and_prioritizes_support_or_wait_price():
-    from a_share_research import capital_material
     from a_share_research.capital_recommendations import PricedHolding, Snapshot
 
     snapshot = Snapshot(
@@ -1150,7 +1147,9 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
 
         monkeypatch.setattr(capital_decide.runner_process, 'run_capital', lambda session: anyio.run(exercise, session))
         assert capital_decide.tick(conn)
-        rec = capital_recommendations.latest(conn, 'structural-scope')
+        rec_id = conn.execute('SELECT id FROM capital_recommendations WHERE account_scope=? ORDER BY id DESC LIMIT 1',
+                              ('structural-scope',)).fetchone()[0]
+        rec = capital_recommendations.get(conn, rec_id)
         assert rec['ruling']['legs'][0]['status'] == 'rejected'
 
         # Validation parity: validate_proposal and _evaluate_legs enforce identical code & framework rules.

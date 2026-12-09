@@ -146,10 +146,6 @@ def _stale_valuation(cites: list[dict], material: Material, value) -> list[str]:
     return sorted(stale)
 
 
-def quote_found(cite: dict, material: Material) -> bool:
-    return bool(evidence.quote_match(cite, material.source_registry()))
-
-
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 

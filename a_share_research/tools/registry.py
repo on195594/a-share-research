@@ -276,14 +276,14 @@ def _research_report(ctx: Context, args: Report) -> Payload:
 def _queue_research(ctx: Context, args: service.ResearchRequest | ReportFeedback) -> Payload:
     submit = service.request_feedback if isinstance(args, ReportFeedback) else service.request_research
     receipt = submit(ctx.connection, service.requester(ctx.connection, ctx.principal), **args.model_dump())
-    summary = service.run_summary(ctx.connection, receipt['run_id'], include_gaps=True)
+    summary = service.run_summary(ctx.connection, receipt['run_id'])
     return Payload(data=summary | receipt | {'request_id': args.request_id})
 
 
 def _request_price(ctx: Context, args: PriceRequest) -> Payload:
     receipt = service.request_price(ctx.connection, service.requester(ctx.connection, ctx.principal),
                                     args.request_id, args.code)
-    summary = service.run_summary(ctx.connection, receipt['run_id'], include_gaps=True)
+    summary = service.run_summary(ctx.connection, receipt['run_id'])
     return Payload(data=summary | receipt | {'request_id': args.request_id})
 
 
@@ -298,7 +298,7 @@ def _price(ctx: Context, args: Company) -> Payload:
 
 def _retry(ctx: Context, args: RunRetry) -> Payload:
     run_id = service.retry_run(ctx.connection, args.run_id)
-    return Payload(data=service.run_summary(ctx.connection, run_id, include_gaps=True) | service.run_link(run_id)
+    return Payload(data=service.run_summary(ctx.connection, run_id) | service.run_link(run_id)
                    | {'retry_of': args.run_id})
 
 
@@ -318,7 +318,7 @@ REPORTS_PAGE = 50
 
 def _company_reports(ctx: Context, args: CompanyReports) -> Payload:
     from a_share_research import reading
-    rows = [row for row in reading.stock_reports(ctx.connection, args.code, summaries=True)
+    rows = [row for row in reading.stock_reports(ctx.connection, args.code)
             if args.include_holdings or row['input_mode'] == 'blind']
     start = (args.page - 1) * REPORTS_PAGE
     reports = [{key: row[key] for key in row.keys() if key != 'operating_series'} | {'path': f"/reports/{row['id']}"}
@@ -500,7 +500,7 @@ def _research_methods(ctx: Context, args: MethodQuery) -> Payload:
     if not catalog:
         return Payload(data=dict(cards=[], catalog_sha256=None, gaps=gaps))
     return Payload(data=dict(cards=research_methods(ctx.connection, args.query, catalog=catalog),
-                             catalog_sha256=active_methods_digest(ctx.connection, catalog=catalog), gaps=[]))
+                             catalog_sha256=active_methods_digest(catalog), gaps=[]))
 
 
 def _research_method(ctx: Context, args: MethodCard) -> Payload:
@@ -583,7 +583,7 @@ _TOOLS = (
          lambda c,a: Payload(data=ledger.observe(c.connection,c.principal,a.account_id,a.observation,
                                                 _evidence_directory(c),a.evidence_hash)), access='write'),
     Tool('research_search', '按公司或内容检索已有报告，返回匹配段落摘要和链接', ResearchSearch, Payload,
-         lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump(), library=True))),
+         lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump()))),
     Tool('research_cards', '读取论点卡', Arguments, Payload,
          lambda c, a: Payload(data=service.company_cards(c.connection))),
     Tool('capital_decision_request', '为绑定资金范围的最近收盘日发起资金决定；重复发起返回同一任务和状态，快照后账本有新入账时追加按最新账本重算的新任务',
@@ -623,7 +623,7 @@ _TOOLS = (
     Tool('research_scan_read', '读取扫描状态、事件数和缺口，compact=false 展开事件及通知',
          ScanRead, Payload, lambda c, a: Payload(data=scans.view(c.connection, a.scan_id, compact=a.compact))),
     Tool('research_scan_weekly', '读取近七日扫描分布和覆盖缺口，compact=false 展开周报',
-         ScanView, Payload, lambda c, a: Payload(data=scans.weekly(c.connection, compact=a.compact, account_sources=True))),
+         ScanView, Payload, lambda c, a: Payload(data=scans.weekly(c.connection, compact=a.compact))),
     Tool('research_subscriptions', '读取显式订阅及最近收盘时点', Arguments, Payload,
          lambda c, a: Payload(data=scans.subscription_view(scans.subscriptions(c.connection)))),
     Tool('research_subscriptions_replace', '按公司代码完整替换外部订阅，提交空列表清空外部订阅',
@@ -651,12 +651,8 @@ for _name in TOOLS:
     assert re.fullmatch(r'[a-z][a-z0-9_]*', _name), f'Invalid tool name: {_name!r}'
 
 
-def visible_tools(principal: api_keys.Principal) -> list[Tool]:
+def visible_tools() -> list[Tool]:
     return list(TOOLS.values())
-
-
-def discover(principal: api_keys.Principal) -> list[dict]:
-    return [tool.describe() for tool in visible_tools(principal)]
 
 
 def authorize_tool(ctx: Context, tool: Tool | None) -> Tool:

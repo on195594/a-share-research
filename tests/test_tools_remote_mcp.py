@@ -19,7 +19,7 @@ from a_share_research.account import evidence, ledger
 from a_share_research.account.reconciliation import Opening
 from a_share_research.tools import registry, remote_mcp
 from a_share_research.tools.control import Gate
-from a_share_research.tools.registry import TOOLS, discover
+from a_share_research.tools.registry import TOOLS, visible_tools
 from support.continuation import load
 from support.mcp import MODERN, ORIGIN, RESOURCE, rpc
 from support.web import legacy_web_proxy
@@ -101,12 +101,10 @@ def test_public_auth_rechecks_each_credential_and_its_audience(remote, database)
         assert_unauthorized(rpc(client, 'next-access', 'tools/list'))
 
 
-def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(remote, database):
+def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(remote):
     client, tokens = remote
     token = tokens['assistant']
-    with closing(db.migrate_database(database[0])) as conn:
-        principal = api_keys.authenticate(conn, token)
-    registered = discover(principal)
+    registered = [tool.describe() for tool in visible_tools()]
     response = rpc(client, token, 'tools/list')
     assert response.status_code == 200
     catalog = {tool['name']: tool for tool in response.json()['result']['tools']}

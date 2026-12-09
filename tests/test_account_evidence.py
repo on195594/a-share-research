@@ -17,7 +17,7 @@ def test_atomic_deduplicated_private_storage(tmp_path):
     assert list(directory.iterdir()) == [directory / hashes[0]]
     assert directory.stat().st_mode & 0o777 == 0o700
     assert (directory / hashes[0]).stat().st_mode & 0o777 == 0o600
-    assert evidence.read(directory, hashes[0]) == content
+    assert (directory / hashes[0]).read_bytes() == content
     assert evidence.verify(directory, hashes[0]) is True
 
 
@@ -60,11 +60,11 @@ def test_tampering_and_existing_link_never_overwritten(tmp_path):
     content = b'original'
     sha = evidence.store(directory, content)
     target = directory / sha
-    assert evidence.read(directory, sha) == content
+    assert evidence.verify(directory, sha) is True and target.read_bytes() == content
     original = target.stat()
     target.write_bytes(b'tampered')
     os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
-    for operation in (lambda: evidence.read(directory, sha), lambda: evidence.store(directory, content)):
+    for operation in (lambda: evidence.verify(directory, sha), lambda: evidence.store(directory, content)):
         with pytest.raises(evidence.EvidenceError):
             operation()
     assert target.read_bytes() == b'tampered'
@@ -111,9 +111,9 @@ def test_precheck_all_hashes_once_and_defers_each_error(tmp_path, monkeypatch):
     calls = []
     hash_file = evidence._hash_file
 
-    def track_hash(fd, sha, content=None):
+    def track_hash(fd, sha):
         calls.append(sha)
-        return hash_file(fd, sha, content)
+        return hash_file(fd, sha)
 
     monkeypatch.setattr(evidence, '_hash_file', track_hash)
     checked = evidence.precheck_all(directory, iter([missing, corrupt, good, good, missing]))

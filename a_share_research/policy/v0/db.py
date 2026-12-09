@@ -9,8 +9,7 @@ from pathlib import Path
 
 
 @contextmanager
-def read_only_db_session(database: Path, *, account_id: str | None = None, analysis: bool = False,
-                         timeout: float = 30.0) -> Iterator[sqlite3.Connection]:
+def read_only_db_session(database: Path, *, account_id: str | None = None, analysis: bool = False) -> Iterator[sqlite3.Connection]:
     """Open an existing database read-only; projections live in this connection's TEMP schema only.
 
     With account_id the legacy-shaped holdings/events come from the account journal; with
@@ -18,8 +17,8 @@ def read_only_db_session(database: Path, *, account_id: str | None = None, analy
     so every query through the yielded connection sees the snapshot the projection was built from.
     """
     uri = database.resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as connection:
-        connection.execute(f"PRAGMA busy_timeout={max(1, round(timeout * 1000))}")
+    with closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as connection:
+        connection.execute("PRAGMA busy_timeout=30000")
         connection.execute("BEGIN DEFERRED")
         if account_id:
             from a_share_research.policy.v0.account_store import install

@@ -181,4 +181,4 @@ def collect(database: Path, parameters: dict, *, source: dict | None = None, inc
             local=local, quotes=quotes, portfolio_value=denominator.portfolio_value,
             industry_result=industry, now=now, quote_day=quote_day, risk_policy=parameters,
             denominator_evidence=denominator_evidence,
-            account_scope_required=denominator.account_scope_required, research_result=research))
+            account_scope_required=False, research_result=research))

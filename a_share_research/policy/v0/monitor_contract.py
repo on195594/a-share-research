@@ -297,7 +297,7 @@ def _research_card(raw: Any) -> dict:
 
 
 def validate_research_cards(payload: dict) -> None:
-    """Check the optional HTTP boundary before it can affect a monitor snapshot."""
+    """Validate an in-process research read payload before it can affect a monitor snapshot."""
     _reject_nonfinite(payload)
     _required(payload, {"cards", "missing"}, "research")
     codes = []

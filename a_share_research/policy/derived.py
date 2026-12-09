@@ -153,7 +153,7 @@ def run(conn, principal, database, request_id, expected_activation_id, monitor_e
         source = monitor._source(conn, database.resolve().parent)
         if source != parent['capture_context']['source']:
             raise registry.PolicyError('账户来源已不同于监控快照，请先重新监控')
-        if source['mode'] == 'ledger' and manifest['parameters'].get('account_scope') != source['watermark']['account_scope']:
+        if manifest['parameters'].get('account_scope') != source['watermark']['account_scope']:
             raise registry.PolicyError('生效政策的账户范围与账本绑定不一致')
         bundle = json.loads(gate.canonical(dict(risk_policy=manifest['parameters'], snapshot=parent['result'],
             monitor_evaluation=dict(id=parent['id'], input_hash=parent['input_hash'], result_hash=parent['result_hash']),

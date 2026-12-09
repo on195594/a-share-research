@@ -94,7 +94,6 @@ class TushareFinancialProvider(TushareProviderBase):
         code: str,
         start_date: str | None = None,
         end_date: str | None = None,
-        period: str | None = None,
     ) -> MarketDataResult[pd.DataFrame]:
         return self._fetch_history(
             "fina_indicator",
@@ -103,7 +102,6 @@ class TushareFinancialProvider(TushareProviderBase):
             code,
             start_date,
             end_date,
-            period,
         )
 
     def fetch_income_history(
@@ -111,10 +109,9 @@ class TushareFinancialProvider(TushareProviderBase):
         code: str,
         start_date: str | None = None,
         end_date: str | None = None,
-        period: str | None = None,
     ) -> MarketDataResult[pd.DataFrame]:
         return self._fetch_statement(
-            "income", INCOME_SOURCE, code, start_date, end_date, period
+            "income", INCOME_SOURCE, code, start_date, end_date
         )
 
     def fetch_balance_history(
@@ -122,10 +119,9 @@ class TushareFinancialProvider(TushareProviderBase):
         code: str,
         start_date: str | None = None,
         end_date: str | None = None,
-        period: str | None = None,
     ) -> MarketDataResult[pd.DataFrame]:
         return self._fetch_statement(
-            "balancesheet", BALANCE_SHEET_SOURCE, code, start_date, end_date, period
+            "balancesheet", BALANCE_SHEET_SOURCE, code, start_date, end_date
         )
 
     def fetch_cashflow_history(
@@ -133,10 +129,9 @@ class TushareFinancialProvider(TushareProviderBase):
         code: str,
         start_date: str | None = None,
         end_date: str | None = None,
-        period: str | None = None,
     ) -> MarketDataResult[pd.DataFrame]:
         return self._fetch_statement(
-            "cashflow", CASHFLOW_SOURCE, code, start_date, end_date, period
+            "cashflow", CASHFLOW_SOURCE, code, start_date, end_date
         )
 
     def _fetch_statement(
@@ -146,7 +141,6 @@ class TushareFinancialProvider(TushareProviderBase):
         code: str,
         start_date: str | None,
         end_date: str | None,
-        period: str | None,
     ) -> MarketDataResult[pd.DataFrame]:
         return self._fetch_history(
             endpoint,
@@ -155,7 +149,6 @@ class TushareFinancialProvider(TushareProviderBase):
             code,
             start_date,
             end_date,
-            period,
         )
 
     def _fetch_history(
@@ -166,10 +159,9 @@ class TushareFinancialProvider(TushareProviderBase):
         code: str,
         start_date: str | None,
         end_date: str | None,
-        period: str | None,
     ) -> MarketDataResult[pd.DataFrame]:
         try:
-            params = _history_params(code, start_date, end_date, period)
+            params = _history_params(code, start_date, end_date)
             if endpoint == "fina_indicator":
                 params["fields"] = FINA_INDICATOR_FIELDS
             elif endpoint == "income":
@@ -184,7 +176,7 @@ class TushareFinancialProvider(TushareProviderBase):
     def fetch_region_mix_history(self, code: str, start_date: str) -> MarketDataResult[pd.DataFrame]:
         """Main-business revenue and gross profit by region (fina_mainbz type D); no announcement dates."""
         try:
-            params = {**_history_params(code, start_date, None, None), "type": "D"}
+            params = {**_history_params(code, start_date, None), "type": "D"}
         except ValueError as exc:
             return invalid_argument_result(MAINBZ_SOURCE, exc)
         result = self._request_frame(MAINBZ_SOURCE, "fina_mainbz", params, MAINBZ_REQUIRED_COLUMNS, allow_empty=True)
@@ -222,7 +214,6 @@ def _history_params(
     code: str,
     start_date: str | None,
     end_date: str | None,
-    period: str | None,
 ) -> dict[str, str]:
     params = {"ts_code": to_tushare_stock_code(code)}
     if start_date:
@@ -231,8 +222,6 @@ def _history_params(
         params["end_date"] = compact_date(end_date)
     if params.get("start_date", "") > params.get("end_date", "99999999"):
         raise ValueError("start_date must not be after end_date")
-    if period:
-        params["period"] = compact_date(period)
     return params
 
 

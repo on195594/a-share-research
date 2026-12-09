@@ -671,14 +671,14 @@ def test_owner_and_assistant_weekly_read_holdings_and_blind_scope_excludes_them(
                                                                                 mcp_app):
     from support.mcp import tool_data
 
-    blind = scans.weekly(web.conn, account_sources=False)
+    blind = scans.scan_scope(web.conn, account_sources=False)
     with TestClient(web.app, base_url=web.settings.base_url) as client:
         assert client.post('/auth/dev', headers={'Origin': web.settings.base_url}, follow_redirects=False).status_code == 303
         owner = client.get('/scans/weekly').json()
     tools, token = _assistant_mcp(web.conn, tmp_path / 'app.db', mcp_app)
     with tools:
         assistant = tool_data(tools, token, 'research_scan_weekly', {'compact': False})['data']
-    assert all('holding' not in item['origins'] for item in blind['scan_scope'])
+    assert all('holding' not in item['origins'] for item in blind)
     for view in (owner, assistant):
         assert {item['code'] for item in view['scan_scope'] if 'holding' in item['origins']} == {'600001'}
 
@@ -1018,7 +1018,7 @@ def test_bound_holding_and_public_scan_sources_merge_without_changing_subscripti
     ctx = Context(conn, path, principal)
     code = '600001'  # The existing bound-ledger fixture.
     assert [(s['code'], s['origins']) for s in scans.scan_scope(conn)] == [(code, ['holding'])]
-    assert scans.weekly(conn, account_sources=False)['scan_scope'] == []
+    assert scans.scan_scope(conn, account_sources=False) == []
     conn.execute('INSERT INTO subscriptions(code,added_at) VALUES (?,?)', (code, AT))
     conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}',?,?)",
                  (AT, json.dumps({'codes': [code + '.SH']}), AT))
@@ -1041,7 +1041,7 @@ def test_unverifiable_holding_scope_keeps_scanning_public_subscriptions(bound_bo
     assert weekly['scan_scope'] == [{'code': '603606', 'origin': 'external', 'origins': ['external']}]
     assert [item['stage'] for item in weekly['failures']] == ['holding_scope']
     assert scans.weekly(conn, at=AT, compact=True)['failures'] == weekly['failures']
-    assert scans.weekly(conn, at=AT, account_sources=False)['failures'] == []
+    assert [item['code'] for item in scans.scan_scope(conn, account_sources=False)] == ['603606']
     assert service.company_cards(conn, holdings=True)['holdings_available'] is False
 
     result = run_scan(conn)

@@ -661,7 +661,6 @@ def build_monitor_snapshot(
     *,
     industry_result: MarketDataResult[dict[str, str]] | None = None,
     now: datetime | None = None,
-    stage_timings_ms: dict[str, int] | None = None,
     risk_policy: dict | None = None,
     denominator_evidence: dict | None = None,
     account_scope_required: bool = False,
@@ -776,8 +775,6 @@ def build_monitor_snapshot(
         else "priced_positions_lower_bound"
         if valued
         else "unavailable"
-        if active_count
-        else "exact"
     )
     quote_complete = priced == active_count
     denominator_source = _denominator_source(portfolio_value, denominator_evidence)
@@ -885,7 +882,7 @@ def build_monitor_snapshot(
                 "portfolio_risk": "calculate_position_risk",
             },
             "fallback_reason": None,
-            "stage_timings_ms": stage_timings_ms or {},
+            "stage_timings_ms": {},
             "research_subagents": 0,
             "writes": False,
             "stop_reason": stop_reason,
@@ -924,7 +921,6 @@ _BRIEF_ACTION_LABELS = {
     "quote_gap": "行情缺失或过期",
     "data_conflict": "数据冲突",
 }
-_BRIEF_L3_STATUS = {"pending": "待核实", "watch": "观察中", "triggered": "已触发"}
 _BRIEF_L3_ACTION = {"review": "复核", "reduce": "减仓", "exit": "清仓"}
 _BRIEF_ALERT_STATUS = {"active": "生效中", "pending": "待核实"}
 _BRIEF_P3_STATUS = {"untradeable": "P3 不可交易，暂缓"}
@@ -1048,8 +1044,8 @@ def _brief_signals(snapshot: dict, today: str) -> dict[str | None, dict[str, lis
                 key = ("action", label.get(status, "到期复核"))
             elif status == "watch":
                 key = ("watch", "观察中，冻结新增风险" + (f"，{due} 复核" if due else "，未设复核日"))
-            elif status in _BRIEF_L3_STATUS:
-                key = ("watch", _BRIEF_L3_STATUS[status] + (f"，{due} 复核" if due else "，未设复核日"))
+            elif status == "pending":
+                key = ("watch", "待核实" + (f"，{due} 复核" if due else "，未设复核日"))
             elif not due:
                 key = ("watch", "未触发，未设复核日")
             elif due <= horizon:

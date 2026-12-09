@@ -96,13 +96,8 @@ def override_path() -> Path:
     return db.DATA / "models.json"
 
 
-def load_profile(path: Path = PROFILE_PATH) -> tuple[ModelProfile, str]:
-    raw = path.read_bytes()
-    return ModelProfile.model_validate_json(raw), hashlib.sha256(raw).hexdigest()
-
-
-def load_active(path: Path = PROFILE_PATH, *, override: Path | None = None) -> ActiveProfile:
-    raw = path.read_bytes()
+def load_active(*, override: Path | None = None) -> ActiveProfile:
+    raw = PROFILE_PATH.read_bytes()
     base = ModelProfile.model_validate_json(raw)
     base_sha = hashlib.sha256(raw).hexdigest()
     target = override_path() if override is None else override
@@ -123,12 +118,9 @@ def load_active(path: Path = PROFILE_PATH, *, override: Path | None = None) -> A
     return ActiveProfile(merged, hashlib.sha256(canonical).hexdigest(), canonical, True)
 
 
-PROFILE, PROFILE_SHA256 = load_profile()
-
-
-def model_for(stage: Stage, profile: ModelProfile | None = None) -> Model:
-    active = load_active().profile if profile is None else profile
-    return active.roles[active.role_for[stage]]
+_RAW_PROFILE = PROFILE_PATH.read_bytes()
+PROFILE = ModelProfile.model_validate_json(_RAW_PROFILE)
+PROFILE_SHA256 = hashlib.sha256(_RAW_PROFILE).hexdigest()
 
 
 def judgment_identity(frozen: dict | None = None, *, profile: ModelProfile | None = None,
@@ -140,7 +132,8 @@ def judgment_identity(frozen: dict | None = None, *, profile: ModelProfile | Non
         active = load_active()
         profile, profile_sha256 = active.profile, active.sha256
     return {"contract": JUDGMENT_CONTRACT, "profile_sha256": profile_sha256,
-            "author": model_for("explore", profile).model_dump(), "reviewer": model_for("review", profile).model_dump()}
+            "author": profile.roles[profile.role_for["explore"]].model_dump(),
+            "reviewer": profile.roles[profile.role_for["review"]].model_dump()}
 
 
 @cache
@@ -156,16 +149,12 @@ def _application_sha256() -> str:
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
-def application_identity(*, profile: ModelProfile | None = None, profile_sha256: str | None = None) -> dict:
-    return {"application_sha256": _application_sha256(), "a_stock_lib_version": core.__version__,
-            "python_version": platform.python_version(), "code_commit": os.environ.get("GIT_COMMIT") or None,
-            **judgment_identity(profile=profile, profile_sha256=profile_sha256)}
-
-
 def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | None = None,
                  profile_sha256: str | None = None) -> dict:
-    return application_identity(profile=profile, profile_sha256=profile_sha256) | {
-        "effective_model_call_limit": effective_model_call_limit}
+    return {"application_sha256": _application_sha256(), "a_stock_lib_version": core.__version__,
+            "python_version": platform.python_version(), "code_commit": os.environ.get("GIT_COMMIT") or None,
+            **judgment_identity(profile=profile, profile_sha256=profile_sha256),
+            "effective_model_call_limit": effective_model_call_limit}
 
 
 def _write_private_temp(directory: Path, prefix: str, suffix: str, payload: bytes) -> Path:

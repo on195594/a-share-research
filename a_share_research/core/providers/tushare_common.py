@@ -7,7 +7,6 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from datetime import date, datetime
-from pathlib import Path
 from typing import Any, TypeVar, cast
 
 import pandas as pd
@@ -32,23 +31,8 @@ from a_share_research.core.market_data import (
 T = TypeVar("T")
 Clock = Callable[[], float]
 Sleeper = Callable[[float], None]
-ClientFactory = Callable[[str], Any]
 FrameResult = MarketDataResult[pd.DataFrame]
 FrameCache = Callable[[str, dict[str, Any], Callable[[], Any], Callable[[Any], FrameResult]], FrameResult]
-
-
-def read_tushare_token(env_path: Path) -> str | None:
-    """Read TUSHARE_TOKEN from an explicit dotenv-style file."""
-    if not env_path.is_file():
-        return None
-    for line in env_path.read_text(encoding="utf-8").splitlines():
-        stripped = line.split("#", 1)[0].strip()
-        if "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        if key.strip() == "TUSHARE_TOKEN":
-            return value.strip().strip('"').strip("'")
-    return None
 
 
 class TushareRateLimiter:
@@ -242,18 +226,13 @@ class TushareProviderBase:
         self,
         token: str | None = None,
         client: Any | None = None,
-        client_factory: ClientFactory | None = None,
-        env_path: Path | None = None,
         rate_limiter: TushareRateLimiter | None = None,
         query_cache: FrameCache | None = None,
     ) -> None:
-        self.token = token if token is not None else os.environ.get("TUSHARE_TOKEN") or (
-            read_tushare_token(env_path) if env_path is not None else None
-        )
+        self.token = token if token is not None else os.environ.get("TUSHARE_TOKEN")
         self._client = client
-        self._client_factory = client_factory
         self._query_cache = query_cache
-        self._uses_default_client = client is None and client_factory is None
+        self._uses_default_client = client is None
         self._rate_limiter = rate_limiter or (_GLOBAL_RATE_LIMITER if client is None else TushareRateLimiter(10**9))
         # Exception behind the latest failed request; MarketDataResult is a serialized contract and stays exception-free.
         self.last_error: Exception | None = None
@@ -320,8 +299,6 @@ class TushareProviderBase:
         return self._client
 
     def _build_client(self) -> Any:
-        if self._client_factory is not None:
-            return self._client_factory(cast(str, self.token))
         return checked_client(cast(str, self.token))
 
     @staticmethod

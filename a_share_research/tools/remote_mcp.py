@@ -95,7 +95,7 @@ class _BearerEndpoint:
             principal = api_keys.authenticate(conn, token)
             if principal is not None:
                 return principal if principal.role != 'owner' else None
-            grant_id = oauth_store.token_grant(conn, token, kind='access', resource=self.resource)
+            grant_id = oauth_store.token_grant(conn, token, resource=self.resource)
             if grant_id is not None:
                 # The v25 grant constraint fixes the OAuth role to assistant.
                 return api_keys.Principal(grant_id, 'assistant')
@@ -167,8 +167,8 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
         from a_share_research.tools.registry import ToolError, visible_tools
 
         try:
-            with context(request.state.mcp_principal) as ctx:
-                return types.ListToolsResult(tools=[_describe(tool) for tool in visible_tools(ctx.principal)])
+            with context(request.state.mcp_principal):
+                return types.ListToolsResult(tools=[_describe(tool) for tool in visible_tools()])
         except ToolError as exc:
             raise MCPError(types.INTERNAL_ERROR, str(exc)) from None
 

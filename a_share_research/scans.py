@@ -969,8 +969,7 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
                 summary['last_extreme_zones'][code] = old_zone
         trade_days = []
         # Emergency notices survive even a calendar failure later in this scan.
-        summary['notify'] = [item for item in candidates if item.get('bypass_cooldown')
-                             and allow_notification(item, notices, at, [])]
+        summary['notify'] = [item for item in candidates if item.get('bypass_cooldown')]
         cooling = {(c['code'], c['reason']) for c in candidates if not c.get('bypass_cooldown')}
         relevant = [n for n in notices if (n['code'], n['reason']) in cooling]
         if relevant:
@@ -1021,12 +1020,12 @@ def view(conn, scan_id: int, *, compact: bool = False) -> dict:
             'notify': summary.get('notify', [])}
 
 
-def weekly(conn, *, at: str | None = None, account_sources: bool = True, compact: bool = False) -> dict:
+def weekly(conn, *, at: str | None = None, compact: bool = False) -> dict:
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
-        return _weekly(conn, at or db.now(), account_sources, compact)
+        return _weekly(conn, at or db.now(), compact)
 
 
-def _weekly(conn, at, account_sources, compact):
+def _weekly(conn, at, compact):
     from a_share_research.policy.registry import PolicyError
 
     since = instant(at) - timedelta(days=7)
@@ -1063,7 +1062,7 @@ def _weekly(conn, at, account_sources, compact):
     failed_reviews = [e for e in all_events if e['run_status'] == 'failed'
                       and e['judgment_completed_at'] and instant(e['judgment_completed_at']) >= since]
     try:
-        holdings = _holding_codes(conn, account_sources)
+        holdings = _holding_codes(conn, True)
     except PolicyError as exc:
         log.warning('weekly scan report could not verify the holding scope: %s', exc)
         failures.append({'code': None, 'stage': 'holding_scope', 'reason': '本次周报未能核实账户持仓范围'})

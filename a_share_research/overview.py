@@ -657,21 +657,18 @@ def _overview(conn, code=None, *, history=None):
         saved = None
         if source:
             account = dict(mode=source['mode'], source_updated_at=source['updated_at'], path='/policy#policy-source')
-            if source['mode'] == 'ledger':
-                account_id = source['watermark']['account_id']
-                opening = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account_id,)).fetchone()
-                account.update(account_id=account_id, version=source['account_version'], opened_at=opening['opened_at'])
-                account.update(_receipt_refs(conn, account_id))
-                positions = _positions(conn, source, code)
-                try:
-                    saved = _saved_monitor(conn)
-                except policies.PolicyError as exc:
-                    account_gaps.append(str(exc))
-                else:
-                    if saved is None:
-                        account_gaps.append('暂无绑定账户的已保存监控评估')
+            account_id = source['watermark']['account_id']
+            opening = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account_id,)).fetchone()
+            account.update(account_id=account_id, version=source['account_version'], opened_at=opening['opened_at'])
+            account.update(_receipt_refs(conn, account_id))
+            positions = _positions(conn, source, code)
+            try:
+                saved = _saved_monitor(conn)
+            except policies.PolicyError as exc:
+                account_gaps.append(str(exc))
             else:
-                account_gaps.append('当前来源为已核实镜像，缺少绑定账本的持仓周期')
+                if saved is None:
+                    account_gaps.append('暂无绑定账户的已保存监控评估')
         if history is None and (code is not None or (current and current['codes'])):
             history = scans.ScanHistory(conn)
         if code is not None:
@@ -769,8 +766,6 @@ def holdings_snapshot(conn: sqlite3.Connection, code: str, *, frozen_at: str) ->
     except policies.PolicyError as exc:
         return snapshot | {'status': 'unverified', 'reason': str(exc)}
     source = current['source']
-    if source['mode'] != 'ledger':
-        return snapshot | {'status': 'unverified', 'reason': '当前来源为已核实镜像，缺少绑定账本的持仓周期'}
     account = {'account_id': source['watermark']['account_id'], 'version': source['account_version'],
                'source_updated_at': source['updated_at']}
     snapshot |= {'account': account, 'policy_gaps': current['policy_gaps']}

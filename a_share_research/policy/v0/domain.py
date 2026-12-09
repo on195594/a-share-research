@@ -94,20 +94,19 @@ def _legacy_style_status(
     current: float,
     stop_15: float,
     stop_20: float,
-    price_label: str,
 ) -> tuple[str, bool]:
     if current <= stop_20:
         return (
-            f"🔴 已跌破20%止损线（{stop_20:.3f}），{price_label}{current:.2f}，建议立即止损",
+            f"🔴 已跌破20%止损线（{stop_20:.3f}），收盘价{current:.2f}，建议立即止损",
             True,
         )
     if current <= stop_15:
         return (
-            f"⚠️ 已跌破15%止损线（{stop_15:.3f}），{price_label}{current:.2f}，需提高警惕",
+            f"⚠️ 已跌破15%止损线（{stop_15:.3f}），收盘价{current:.2f}，需提高警惕",
             True,
         )
     return (
-        f"✅ 正常，{price_label}{current:.2f}（止损15%:{stop_15:.3f} 20%:{stop_20:.3f}）",
+        f"✅ 正常，收盘价{current:.2f}（止损15%:{stop_15:.3f} 20%:{stop_20:.3f}）",
         False,
     )
 
@@ -152,7 +151,7 @@ def evaluate_holding_status(
     elif quote.quote_date == today and is_a_share_trading_hours(now):
         status, alert = _intraday_status(current, stop_15, stop_20)
     elif quote.quote_date == today:
-        status, alert = _legacy_style_status(current, stop_15, stop_20, "收盘价")
+        status, alert = _legacy_style_status(current, stop_15, stop_20)
     else:
         status, alert = "─ 行情时间戳不可验证，不触发止损预警", False
     return label, status, alert

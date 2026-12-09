@@ -213,9 +213,9 @@ def test_account_store_initialize_hashes_evidence_before_transaction_and_checks_
     hash_file = evidence._hash_file
     reads = []
 
-    def track_hash(fd, digest, content=None):
+    def track_hash(fd, digest):
         reads.append((digest, conn.in_transaction))
-        return hash_file(fd, digest, content)
+        return hash_file(fd, digest)
 
     monkeypatch.setattr(evidence, '_hash_file', track_hash)
     account_store.initialize(conn, principal, 'a', directory, [sha])

@@ -37,7 +37,8 @@ def test_backup_restore_preserve_every_row_sequences_and_private_permissions(bac
     assert backup.restore(bundle, restored)
     assert {str(p.relative_to(bundle)): p.read_bytes() for p in bundle.rglob('*') if p.is_file()} == original_bundle
     assert database_rows(restored / 'app.db') == before == database_rows(database)
-    assert evidence.read(restored / 'account-evidence', source[3]) == evidence.read(source[0] / 'account-evidence', source[3])
+    assert evidence.verify(restored / 'account-evidence', source[3]) is True
+    assert (restored / 'account-evidence' / source[3]).read_bytes() == (source[0] / 'account-evidence' / source[3]).read_bytes()
     for root in (bundle, restored):
         assert stat.S_IMODE(root.stat().st_mode) == 0o700
         for path in root.rglob('*'):
@@ -291,7 +292,8 @@ def test_backup_requires_uploaded_file_before_posting_and_restores_complete_lega
     (bundle / 'manifest.json').write_text(json.dumps(manifest))
     restored = tmp_path / 'restored'
     backup.restore(bundle, restored)
-    assert evidence.read(restored / 'account-evidence', sha) == PDF.read_bytes()
+    assert evidence.verify(restored / 'account-evidence', sha) is True
+    assert (restored / 'account-evidence' / sha).read_bytes() == PDF.read_bytes()
     del manifest['files']['account-evidence/' + sha]
     (bundle / 'account-evidence' / sha).unlink()
     (bundle / 'manifest.json').write_text(json.dumps(manifest))

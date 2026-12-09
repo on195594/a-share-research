@@ -15,9 +15,7 @@ from a_share_research.policy.v0 import monitor_contract, research_client
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
-def fetch_cards(database: Path, *, skip: bool = False, verify_evidence: bool = True) -> dict:
-    if skip:
-        return {"status": "skipped"}
+def fetch_cards(database: Path, *, verify_evidence: bool = True) -> dict:
     try:
         # Optional research must fail promptly so core risk checks can continue.
         payload = research_client.read_cards(database, verify_evidence=verify_evidence)

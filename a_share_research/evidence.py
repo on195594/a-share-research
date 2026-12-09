@@ -85,8 +85,6 @@ def source_registry(document=None, pages=None, raw_pages=None, sources=None, cat
         if not isinstance(key, str) or not re.fullmatch(r"D\d+", key):
             raise EvidenceError("来源 ID 格式无效")
         doc = value.get("document") or {}
-        if not isinstance(doc, dict):
-            raise EvidenceError(f"来源 {key} 的文档身份无效")
         doc = {k: doc.get(k, "") for k in IDENTITY}
         if any(not isinstance(v, str) for v in doc.values()):
             raise EvidenceError(f"来源 {key} 的文档身份字段必须为文字")
@@ -132,11 +130,11 @@ def report_sources(body, material=None):
     return registry
 
 
-def projection(registry, *, catalog=False, raw=False):
+def projection(registry, *, raw=False):
     return {key: {"document": source["document"], "pages": source["pages"],
                   "read_pages": source["read_pages"], "state": source["state"]}
                  | ({"raw_pages": source["raw_pages"]} if raw else {})
-            for key, source in registry.items() if catalog or source["state"] != "listed"}
+            for key, source in registry.items()}
 
 
 ELISION = re.compile(r"…+|\.{3,}")

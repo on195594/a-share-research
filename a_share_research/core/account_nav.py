@@ -79,8 +79,6 @@ def period(rows: list[dict], start: date, end: date) -> dict:
     if start > end:
         raise ValueError('起点须不晚于终点')
     first, last = close_on_or_before(start), close_on_or_before(end)
-    if first['date'] > last['date']:
-        raise ValueError('起点须不晚于终点')
     try:
         with _context():
             account = last['nav'] / first['nav'] - 1

@@ -92,18 +92,6 @@ def batch_context(account_id, batches, field):
     return context
 
 
-def entries_for(conn, account_id, rows):
-    return batch_context(account_id, active_batch_requests(conn, rows), 'position_entries')
-
-
-def dividends_for(conn, account_id, rows):
-    return batch_context(account_id, active_batch_requests(conn, rows), 'position_dividends')
-
-
-def distributions_for(conn, account_id, rows):
-    return batch_context(account_id, active_batch_requests(conn, rows), 'position_distributions')
-
-
 def inspect(conn):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='account_position_books'").fetchone():
         return []

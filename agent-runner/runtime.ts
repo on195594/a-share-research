@@ -34,7 +34,8 @@ async function piSymbol<T>(codingAgent: typeof CodingAgent, base: string, file: 
   return value as T;
 }
 
-export async function loadPi(agentDir = process.env.PI_AGENT_DIR || join(homedir(), ".pi/agent")) {
+export async function loadPi() {
+  const agentDir = process.env.PI_AGENT_DIR || join(homedir(), ".pi/agent");
   process.env.PI_OFFLINE = "1";
   let base = process.env.PI_RUNTIME;
   if (base) {

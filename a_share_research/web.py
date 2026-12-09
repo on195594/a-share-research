@@ -904,11 +904,10 @@ def home_page(request: Request, session: str, status: int = 200, **context) -> H
     with db.transaction(conn, immediate=False):
         capital = overview.capital_recommendation(conn, overview.bound_scope(conn))
         alerts = overview.portfolio_alerts(conn)
-    latest = reading.latest_reports(conn, include_checkpoint=False)
+    latest = reading.latest_reports(conn)
     companies = [r for r in latest if r["own"]]
     pending, pending_more = reading.pending_reviews(conn)
-    # Failed reviews never reach the home shortlist, so their last passed report is not looked up here.
-    cards = reading.report_cards(conn, companies, {})
+    cards = reading.report_cards(conn, companies)
     listed = {r['id'] for r in pending}
     due = company_data.due_report(datetime.now(db.SHANGHAI).date())
     return render(request, "home.html", session, status, companies=cards, **capital, alerts=alerts,
@@ -1059,7 +1058,7 @@ def report_page(request: Request, report_id: int):
     run = reading.report_run(conn, row["run_id"])
     if not service.ready(run["status"], row["passed"]):
         return message(request, session, "报告尚未就绪", "报告尚未就绪或状态不一致", 409)
-    latest = reading.latest_reports(conn, codes=[row['code']], include_checkpoint=False) if run['kind'] == 'research' else []
+    latest = reading.latest_reports(conn, codes=[row['code']]) if run['kind'] == 'research' else []
     newer_report = latest[0] if latest and latest[0]['id'] > report_id else None
     body = report_body.load(row["body"])
     feedback = (json.loads(run["request"] or "{}") or {}).get("feedback")
@@ -1138,7 +1137,7 @@ def stock_page(request: Request, code: str, report: int | None = None):
     from a_share_research import scans
     selected = None
     with db.transaction(conn, immediate=False):
-        reports = reading.stock_reports(conn, code, summaries=True)
+        reports = reading.stock_reports(conn, code)
         scan_history = scans.ScanHistory(conn)
         overview = _overview().company_overview(conn, code, history=scan_history)
         if reports:
@@ -1189,7 +1188,6 @@ def stock_page(request: Request, code: str, report: int | None = None):
                   due=company_data.due_report(datetime.now(db.SHANGHAI).date()),
                   vitals=latest[1], vitals_report=latest[0],
                   price=price, comparison=comp,
-                  selected=selected,
                   track=charts.verdict_track([r for r in reports if r["input_mode"] == "blind"]))
 
 

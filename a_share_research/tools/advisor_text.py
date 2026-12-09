@@ -163,7 +163,6 @@ def render_weekly(data: dict, opportunity_costs: list[dict] | None = None) -> st
              "估值分布：" + "、".join(f"{ZONES.get(k, k)} {v}家" for k, v in sorted(data["zone_distribution"].items()))]
     for item in data["subscriptions"]:
         lines.append(f"- {(item.get('card') or {}).get('name') or ''}({item['code']})：{card_line(item.get('card'))}")
-    # Older services have no scan_scope; the line is simply absent then.
     extra = {s["code"] for s in data.get("scan_scope", [])} - {i["code"] for i in data["subscriptions"]}
     if extra:
         lines.append(f"披露扫描另覆盖 {len(extra)} 家（周报未逐家列出）")

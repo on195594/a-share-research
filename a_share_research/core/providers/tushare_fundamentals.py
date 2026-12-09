@@ -16,7 +16,6 @@ from a_share_research.core.market_data import (
     now,
 )
 from a_share_research.core.providers.tushare_common import (
-    ClientFactory,
     TushareProviderBase,
     TushareRateLimiter,
     request_fingerprint,
@@ -40,27 +39,20 @@ class TushareFundamentalsProvider(TushareProviderBase):
         cache_path: Path = DEFAULT_CACHE_PATH,
         ttl_seconds: int = DEFAULT_TTL_SECONDS,
         client: Any | None = None,
-        env_path: Path | None = None,
-        client_factory: ClientFactory | None = None,
         rate_limiter: TushareRateLimiter | None = None,
     ) -> None:
         super().__init__(
             token=token,
             client=client,
-            client_factory=client_factory,
-            env_path=env_path,
             rate_limiter=rate_limiter,
         )
         self.cache_path = Path(cache_path)
         self.ttl_seconds = ttl_seconds
 
-    def fetch_industry_map(
-        self, force_refresh: bool = False
-    ) -> MarketDataResult[dict[str, str]]:
-        if not force_refresh:
-            cached = self._read_cache()
-            if cached is not None:
-                return cached
+    def fetch_industry_map(self) -> MarketDataResult[dict[str, str]]:
+        cached = self.read_cached_industry_map()
+        if cached.status == "ok":
+            return cached
         result = self._request_frame(
             TUSHARE_FUNDAMENTALS_SOURCE,
             "stock_basic",
@@ -100,10 +92,6 @@ class TushareFundamentalsProvider(TushareProviderBase):
             request_fingerprint=result.request_fingerprint,
             row_count=len(industry_map),
         )
-
-    def _read_cache(self) -> MarketDataResult[dict[str, str]] | None:
-        result = self.read_cached_industry_map()
-        return result if result.status == "ok" else None
 
     def read_cached_industry_map(self) -> MarketDataResult[dict[str, str]]:
         """Read and validate the configured cache without network access or writes."""

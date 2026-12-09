@@ -228,8 +228,7 @@ class ResearchSession:
 
     def __init__(self, conn: sqlite3.Connection, run_id: int, material: Material, ledger: ReviewLedger, *,
                  replay_sha256: str | None = None, effective_model_call_limit: int | None = None,
-                 deadline: float | None = None, profile_sha256: str | None = None,
-                 active_profile: ActiveProfile | None = None,
+                 deadline: float | None = None, active_profile: ActiveProfile | None = None,
                  standalone: bool = False):
         self.conn, self.run_id, self.material, self.ledger = conn, run_id, material, ledger
         self.replay_sha256 = replay_sha256
@@ -239,7 +238,7 @@ class ResearchSession:
         self.active_profile = load_active() if active_profile is None else active_profile
         self.effective_model_call_limit = effective_model_call_limit
         self.deadline = deadline
-        self.profile_sha256 = self.active_profile.sha256 if profile_sha256 is None else profile_sha256
+        self.profile_sha256 = self.active_profile.sha256
         self.evidence = None if self.replay_sha256 is not None else EvidenceSession(conn, run_id, material)
         self.stage = "compose" if self.evidence is None else "explore"
         self.draft: dict | None = None

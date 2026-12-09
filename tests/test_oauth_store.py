@@ -42,24 +42,23 @@ def test_credentials_expire_and_revocation_covers_existing_and_new_credentials(g
     conn, grant_id = grant
     expiry = time.time() + 300
     assert conn.execute("SELECT token_hash FROM api_keys WHERE id=?", (grant_id,)).fetchone()[0] is None
-    assert api_keys.is_active(conn, grant_id, "assistant")
+    assert api_keys.is_active(conn, grant_id)
     assert grant_id in {row["id"] for row in oauth_store.mcp_grants(conn)}
-    assert not api_keys.is_active(conn, grant_id, "owner")
     oauth_store.save_code(conn, "unused", grant_id=grant_id, expires_at=expiry, **BINDING)
     for kind in ("access", "refresh"):
         oauth_store.save_token(conn, kind, grant_id=grant_id, kind=kind, resource=RESOURCE, expires_at=expiry)
-        assert oauth_store.token_grant(conn, kind, kind=kind, resource=RESOURCE) == grant_id
         assert api_keys.authenticate(conn, kind) is None
+    assert oauth_store.token_grant(conn, "access", resource=RESOURCE) == grant_id
     assert set(row[0] for row in conn.execute("SELECT token_hash FROM oauth_tokens")) == {
         hashlib.sha256(value).hexdigest() for value in (b"access", b"refresh")}
-    assert oauth_store.token_grant(conn, "refresh", kind="access", resource=RESOURCE) is None
-    assert oauth_store.token_grant(conn, "access", kind="access", resource=RESOURCE + "/other") is None
+    assert oauth_store.token_grant(conn, "refresh", resource=RESOURCE) is None
+    assert oauth_store.token_grant(conn, "access", resource=RESOURCE + "/other") is None
     oauth_store.save_token(conn, "expired", grant_id=grant_id, kind="access", resource=RESOURCE, expires_at=0)
-    assert oauth_store.token_grant(conn, "expired", kind="access", resource=RESOURCE) is None
+    assert oauth_store.token_grant(conn, "expired", resource=RESOURCE) is None
     oauth_store.save_token(conn, "rotated", grant_id=grant_id, kind="refresh", resource=RESOURCE, expires_at=expiry)
     assert oauth_store.consume_refresh(conn, "rotated", client_id="browser", resource=RESOURCE) == grant_id
     assert oauth_store.consume_refresh(conn, "rotated", client_id="browser", resource=RESOURCE) is None
-    assert oauth_store.token_grant(conn, "rotated", kind="refresh", resource=RESOURCE) is None
+    assert oauth_store.token_grant(conn, "rotated", resource=RESOURCE) is None
     if revoke == "client":
         assert oauth_store.revoke_client(conn, "browser")
         assert oauth_store.get_client(conn, "browser") is None
@@ -67,8 +66,9 @@ def test_credentials_expire_and_revocation_covers_existing_and_new_credentials(g
             oauth_store.create_grant(conn, "browser")
     else:
         api_keys.revoke(conn, grant_id)
-    assert oauth_store.token_grant(conn, "refresh", kind="refresh", resource=RESOURCE) is None
-    assert not api_keys.is_active(conn, grant_id, "assistant")
+    assert oauth_store.token_grant(conn, "access", resource=RESOURCE) is None
+    assert oauth_store.consume_refresh(conn, "refresh", client_id="browser", resource=RESOURCE) is None
+    assert not api_keys.is_active(conn, grant_id)
     assert grant_id not in {row["id"] for row in oauth_store.mcp_grants(conn)}
     assert oauth_store.consume_code(conn, "unused", **BINDING) is None
     with pytest.raises(ValueError, match="授权无效"):

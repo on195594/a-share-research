@@ -24,7 +24,6 @@ from a_share_research.core.providers.tushare_common import (
     call_with_network_retry,
     classify_tushare_exception,
     compact_date,
-    read_tushare_token,
 )
 from a_share_research.core.providers import (
     TushareDividendProvider,
@@ -48,10 +47,6 @@ from a_share_research.core.providers import (
     ],
 )
 def test_provider_does_not_discover_another_projects_credentials(monkeypatch, provider_type):
-    monkeypatch.setattr(
-        "a_share_research.core.providers.tushare_common.read_tushare_token",
-        lambda path: pytest.fail("credential files require an explicit env_path"),
-    )
     assert provider_type().token is None
     monkeypatch.setenv("TUSHARE_TOKEN", "environment-token")
     assert provider_type().token == "environment-token"
@@ -70,14 +65,6 @@ class _FakeClock:
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.current += seconds
-
-
-def test_read_tushare_token_handles_spaces_comments_and_directories(tmp_path) -> None:
-    env_path = tmp_path / ".env"
-    env_path.write_text('TUSHARE_TOKEN = "file-token-789" # comment\n')
-
-    assert read_tushare_token(env_path) == "file-token-789"
-    assert read_tushare_token(tmp_path) is None
 
 
 def test_rate_limiter_spaces_calls_below_configured_ceiling() -> None:
@@ -200,8 +187,8 @@ def test_checked_client_pools_one_session_per_thread(monkeypatch):
     assert {kwargs["timeout"] for _, kwargs in calls} == {17}
 
 
-@pytest.mark.parametrize("injection", [None, "client", "client_factory"])
-def test_provider_cache_skips_limiter_and_respects_injected_clients(monkeypatch, injection):
+@pytest.mark.parametrize("inject_client", [False, True])
+def test_provider_cache_skips_limiter_and_respects_injected_clients(monkeypatch, inject_client):
     monkeypatch.setenv("TUSHARE_CACHE", "1")
     series = json.loads((Path(__file__).parents[1] / "data/account-nav-closes-202611.json").read_text())["index"]
     day = "2026-11-12"
@@ -214,11 +201,11 @@ def test_provider_cache_skips_limiter_and_respects_injected_clients(monkeypatch,
 
     client = SimpleNamespace(index_daily=index_daily)
     monkeypatch.setattr(TushareMarketDataProvider, "_build_client", lambda self: client)
-    kwargs = {injection: client if injection == "client" else lambda token: client} if injection else {}
+    kwargs = {"client": client} if inject_client else {}
     provider = TushareMarketDataProvider(token="captured-response-only", query_cache=market.cached_query,
                                          rate_limiter=SimpleNamespace(wait=lambda: waits.append(1)), **kwargs)
     for _ in range(2):
         result = provider.fetch_index_bars("H00906.CSI", day, day)
         assert result.status == "ok" and result.value["close"].tolist() == [series[day]]
-    assert len(remote_calls) == len(waits) == (2 if injection else 1)
-    assert (db.DATA / "tushare_cache.db").exists() is (injection is None)
+    assert len(remote_calls) == len(waits) == (2 if inject_client else 1)
+    assert (db.DATA / "tushare_cache.db").exists() is (not inject_client)

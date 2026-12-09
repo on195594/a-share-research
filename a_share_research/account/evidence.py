@@ -8,7 +8,6 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from io import BytesIO
 from pathlib import Path
 import re
 import secrets
@@ -91,7 +90,7 @@ def _open_file(fd: int, sha: str):
         yield stream, metadata
 
 
-def _hash_file(fd: int, sha: str, content: BytesIO | None = None) -> FileIdentity:
+def _hash_file(fd: int, sha: str) -> FileIdentity:
     with _open_file(fd, sha) as (stream, metadata):
         digest = hashlib.sha256()
         size = 0
@@ -100,17 +99,9 @@ def _hash_file(fd: int, sha: str, content: BytesIO | None = None) -> FileIdentit
             if size > MAX_BYTES:
                 raise EvidenceError('凭证内容与哈希不符')
             digest.update(chunk)
-            if content is not None:
-                content.write(chunk)
     if digest.hexdigest() != sha:
         raise EvidenceError('凭证内容与哈希不符')
     return FileIdentity.from_stat(metadata)
-
-
-def _read(fd: int, sha: str) -> bytes:
-    with BytesIO() as content:
-        _hash_file(fd, sha, content)
-        return content.getvalue()
 
 
 @contextmanager
@@ -125,15 +116,9 @@ def _read_directory(directory: Path) -> Iterator[int]:
         raise EvidenceError('凭证缺失或路径不可安全访问') from exc
 
 
-def read(directory: Path, sha: str) -> bytes:
-    """Read verified evidence; missing files and unsafe paths fail closed."""
-    sha = _name(sha)
-    with _read_directory(directory) as fd:
-        return _read(fd, sha)
-
-
 def verify(directory: Path, sha: str) -> bool:
-    read(directory, sha)
+    """Verify evidence exists safely and matches its digest; never reads contents into callers."""
+    precheck(directory, sha)
     return True
 
 

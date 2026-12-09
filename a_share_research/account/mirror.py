@@ -1,10 +1,10 @@
-"""Table/column manifest copied across the cutover and database directory lookup."""
+"""Table/column manifest for account/analysis projections and database directory lookup."""
 from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
 
-# Table -> copied columns. Source and target use the same names; company_key is derived in the target.
+# Table -> projected columns; company_key is derived from the account/analysis state.
 MANIFEST = {
     "holdings": ("id", "code", "name", "cost_price", "shares", "buy_date", "buy_score", "stop_loss_15",
                  "stop_loss_20", "notes", "updated_at", "exit_price", "exit_date", "framework", "initial_shares",
@@ -23,17 +23,6 @@ MANIFEST = {
     "holding_tier_state": ("holding_id", "tier1_status", "tier2_status", "tier3_status", "exit_path",
                            "exit_target_pct", "exemption_framework", "exemption_declared_at", "peg_method",
                            "updated_at"),
-    "retro_notes": ("id", "holding_id", "code", "name", "framework", "buy_date", "exit_date", "buy_score",
-                    "actual_return_pct", "holding_days", "error_tags", "thesis_notes", "retro_text",
-                    "framework_gap", "created_at"),
-    "analysis_results": ("code", "date", "result", "created_at", "name", "score", "flags", "score_breakdown",
-                         "return_pct", "holding_days", "framework", "quote_price", "quote_as_of", "quote_source",
-                         "scoring_status", "decision_json"),
-    "stock_fundamentals": ("code", "name", "industry", "data", "updated_at", "ttl_hours"),
-    "quote_snapshots": ("id", "code", "price", "quote_date", "quote_time", "fetched_at", "source",
-                        "verification_sources", "degraded", "valid"),
-    "qualitative_only_securities": ("code", "name", "industry", "updated_at"),
-    "market_indicator_snapshots": ("indicator_key", "value", "as_of", "fetched_at", "source", "status"),
 }
 
 

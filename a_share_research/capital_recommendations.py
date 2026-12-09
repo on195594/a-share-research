@@ -233,15 +233,9 @@ def get(conn: sqlite3.Connection, recommendation_id: int) -> dict | None:
     return _record(row) if row is not None else None
 
 
-def latest(conn: sqlite3.Connection, account_scope: str) -> dict | None:
-    row = conn.execute('SELECT * FROM capital_recommendations WHERE account_scope=? ORDER BY id DESC LIMIT 1',
-                       (account_scope,)).fetchone()
-    return _record(row) if row is not None else None
-
-
 def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
          snapshot: Snapshot, proposal: dict, ruling: dict, candidate_codes: Collection[str],
-         gaps: Mapping[str, Collection[str]] | None = None, parsed: Proposal | None = None) -> dict:
+         parsed: Proposal | None = None) -> dict:
     """Save a resolved proposal. If provided, parsed is its validation against the session's frozen material."""
     frozen = SNAPSHOT.dump_python(snapshot, mode='json')
     proposal_json = gate.canonical(proposal)
@@ -250,7 +244,7 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()
         if row is None:
             if parsed is None:
-                parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn), gaps=gaps)
+                parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn))
             elif parsed.research:
                 # A blind run can be queued after the session's material was frozen.
                 _check_research_queue(parsed.research, active_research(conn))

@@ -9,6 +9,7 @@ RULE = "valuation-v1"
 RULE_V2 = "valuation-v2"  # shadow rule: probability-weighted expected return, scored beside v1 by A3
 SCENARIOS = ("保守", "中性", "乐观")
 HURDLE_RATE = Decimal("0.10")  # expected annual return behind the v2 hurdle price
+STRETCHED_RATE = Decimal("0.03")
 MAX_EXIT_PE = 200
 
 
@@ -129,12 +130,11 @@ def _cell(table: list[dict], ref: str, period: str) -> Decimal:
     return value
 
 
-def compute(valuation, table, market_date, *, r=HURDLE_RATE, r_low=Decimal("0.03"),
-            pe_reference=None, consensus=None) -> dict:
+def compute(valuation, table, market_date, *, pe_reference=None, consensus=None) -> dict:
     """Frozen inputs; fractions are ratios, profit/cap 亿元, prices 元. JSON-ready output."""
     with localcontext() as context:
         context.prec = 40
-        return _json_numbers(_compute(valuation, table, market_date, r, r_low, pe_reference, consensus))
+        return _json_numbers(_compute(valuation, table, market_date, pe_reference, consensus))
 
 
 def price_zone(close, support, stretched):
@@ -220,7 +220,7 @@ def at(calc: dict, close, day: str) -> dict:
         return empty | {'reason': f'无法滚动测算：{exc}'}
 
 
-def _compute(value, table, market_date, r, r_low, pe_reference, consensus):
+def _compute(value, table, market_date, pe_reference, consensus):
     errors = problems(value, table)
     if errors:
         raise ValueError("；".join(errors))
@@ -231,9 +231,7 @@ def _compute(value, table, market_date, r, r_low, pe_reference, consensus):
     cap = _cell(table, "M.total_mv", market_date)
     if close <= 0 or cap <= 0:
         raise ValueError("M.close 与 M.total_mv 须为正数，无法计算当前价格下的回报")
-    r, r_low = finite_number(r), finite_number(r_low)
-    if r is None or r_low is None or min(r, r_low) <= -1:
-        raise ValueError("r 与 r_low 须为大于 -1 的有限回报率")
+    r, r_low = HURDLE_RATE, STRETCHED_RATE
     target_years = years(table)
     base_year = target_years[0] - 1
     base = _cell(table, f'T.{value["basis"]}', f"{base_year}-12-31")
@@ -266,7 +264,7 @@ def _compute(value, table, market_date, r, r_low, pe_reference, consensus):
     inverted = support >= stretched
     implied = (cap * (1 + r) ** horizon - dividends) / pe
     history = _annual(table, f'T.{value["basis"]}')
-    peak_year = max(history, key=history.get) if history else None
+    peak_year = max(history, key=history.get)
     # A negative required profit has no real CAGR against a positive base either.
     cagr = (implied / base) ** (Decimal(1) / (target_years[-1] - base_year)) - 1 if base > 0 and implied >= 0 else None
     factors = [Decimal(n) / 10 for n in (8, 9, 10, 11, 12)]
@@ -290,8 +288,8 @@ def _compute(value, table, market_date, r, r_low, pe_reference, consensus):
             "zones": {"support_below": support, "stretched_above": stretched, "inverted": inverted},
             "zone": price_zone(close, support, stretched), "v2": v2,
             "implied": {"profit": implied, "cagr": cagr, "year": target_years[-1],
-                        "history_peak": history[peak_year] if history else None, "history_peak_year": peak_year,
-                        "vs_peak": implied / history[peak_year] if peak_year and history[peak_year] > 0 else None},
+                        "history_peak": history[peak_year], "history_peak_year": peak_year,
+                        "vs_peak": implied / history[peak_year] if history[peak_year] > 0 else None},
             "sensitivity": {"profit_factors": factors, "exit_pe": multiples,
                             "returns": [[annual_return(p3 * factor * multiple + dividends, cap, horizon) for multiple in multiples] for factor in factors]},
             # Multiples of a non-positive base have no meaning; leave them empty as with cagr.

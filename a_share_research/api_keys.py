@@ -75,13 +75,13 @@ def migrate_grants(conn: sqlite3.Connection) -> None:
         raise ValueError('api_keys 旧列哈希不一致，迁移已停止')
 
 
-def is_active(conn: sqlite3.Connection, key_id: int, role: Role | None = None) -> bool:
+def is_active(conn: sqlite3.Connection, key_id: int) -> bool:
     """Recheck the grant against the caller's database snapshot, including during a write."""
     return conn.execute("""
-        SELECT 1 FROM api_keys k WHERE k.id=? AND (? IS NULL OR k.role=?) AND k.revoked_at IS NULL
+        SELECT 1 FROM api_keys k WHERE k.id=? AND k.revoked_at IS NULL
         AND (k.kind='pat' OR EXISTS (
             SELECT 1 FROM oauth_clients c WHERE c.client_id=k.client AND c.revoked_at IS NULL))
-        """, (key_id, role, role)).fetchone() is not None
+        """, (key_id,)).fetchone() is not None
 
 
 def assert_no_active_research_keys(conn: sqlite3.Connection) -> None:

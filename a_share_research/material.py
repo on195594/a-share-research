@@ -130,7 +130,7 @@ class Material:
             ownership=self.extra.get("ownership"),
             region_mix=self.extra.get("region_mix"),
             holdings_snapshot=holdings_projection(self.extra.get("holdings_snapshot")),
-            sources=json.dumps(evidence.projection(self.source_registry(), catalog=True), ensure_ascii=False),
+            sources=json.dumps(evidence.projection(self.source_registry()), ensure_ascii=False),
             pending=json.dumps(pending, ensure_ascii=False) if pending is not None else None,
             calculations=json.dumps([r for r in self.table if r["id"].startswith("C.")], ensure_ascii=False),
         )

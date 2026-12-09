@@ -126,15 +126,14 @@ def test_saved_report_and_run_views_are_read_only(conn):
 
 
 def test_company_history_summaries_preserve_metadata_and_saved_series(conn):
-    full = reading.stock_reports(conn, '603606.SH')
-    summaries = reading.stock_reports(conn, '603606.SH', summaries=True)
-    assert [r['id'] for r in summaries] == [r['id'] for r in full]
-    for original, summary in zip(full, summaries):
+    summaries = reading.stock_reports(conn, '603606.SH')
+    assert summaries
+    for summary in summaries:
+        original = reading.report(conn, summary['id'])
         assert 'body' not in summary.keys()
         assert json.loads(summary['operating_series'] or 'null') == json.loads(original['body']).get('series')
-        for key in summary.keys():
-            if key != 'operating_series':
-                assert summary[key] == original[key]
+        for key in ('id', 'run_id', 'code', 'name', 'created_at', 'period', 'passed', 'verdict', 'coverage'):
+            assert summary[key] == original[key]
 
 
 @pytest.mark.parametrize('status', ['failed', 'running'])

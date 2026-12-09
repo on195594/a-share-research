@@ -11,7 +11,7 @@ import re
 
 from a_share_research.core import boards, trading_costs
 from a_share_research.policy.v0 import (
-    commands_holdings, domain, lifecycle_projection, monitor_contract, risk_budget,
+    commands_holdings, domain, monitor_contract, risk_budget,
 )
 
 
@@ -59,7 +59,8 @@ def _reduction(code: str, holding: Holding, close: Decimal, risk_per_share: Deci
 
 def opening_risk(framework: str, close: Decimal, fill: Decimal, shares: int) -> tuple[Decimal, Decimal]:
     """Second stop from the assumed fill, and the loss to it marked from the close."""
-    stop = Decimal(str(lifecycle_projection.current_stops(domain.FRAMEWORK_ALIASES[framework], fill)["stop_loss_20"]))
+    second = domain.get_stop_loss_pct(domain.FRAMEWORK_ALIASES[framework])[1]
+    stop = Decimal(str(round(float(fill) * second, 3)))
     return stop, shares * commands_holdings.stop_risk_per_share(close, stop)
 
 

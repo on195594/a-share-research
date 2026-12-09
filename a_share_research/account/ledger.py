@@ -355,14 +355,15 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
         if cost_book is not None:
             if cost_book['version'] != book['version']:
                 return reject('conflict', [{'field':'cost_version','expected':book['version'],'actual':cost_book['version']}])
-            stored_distributions = position_store.distributions_for(conn, account_id, retained)
+            batches = list(position_store.active_batch_requests(conn, retained))
+            stored_distributions = position_store.batch_context(account_id, batches, 'position_distributions')
             retained_ids = {r['business_id'] for r in retained}
             for index, amount in batch.position_distributions.items():
                 key = identity(batch.events[int(index)], account_id)
                 if key in retained_ids and stored_distributions.get(key) != amount:
                     return reject('conflict', [{'field':'position_distributions','expected':'除权元数据不能覆盖，须作废更正'}])
-            entry_map = position_store.entries_for(conn, account_id, retained)
-            dividend_map = position_store.dividends_for(conn, account_id, retained)
+            entry_map = position_store.batch_context(account_id, batches, 'position_entries')
+            dividend_map = position_store.batch_context(account_id, batches, 'position_dividends')
             for index, cycle_id in batch.position_dividends.items():
                 key = identity(batch.events[int(index)], account_id)
                 if key in retained_ids and dividend_map.get(key) != cycle_id:

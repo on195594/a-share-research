@@ -76,7 +76,7 @@ def _gutter(ticks: list[float]) -> float:
 def columns(groups: list[dict], series: list[str]) -> dict | None:
     """Grouped columns: each group has a label and one point per series (value text or None).
 
-    A point is {"text": saved display string or None, "tip": readout text, "note": optional}.
+    Each group has a label, tip, optional outline, and points [{"text": display string or None}].
     Missing points draw nothing and say so in the readout. The last group is emphasised.
     """
     values = [number(p["text"]) for g in groups for p in g["points"]]
@@ -218,8 +218,6 @@ def paired_bars(rows: list[dict], labels: tuple[str, str], mode: str = "period",
 
 
 def _period_label(period: str, kind: str) -> str:
-    if kind == "annual":
-        return period[:4]
     if kind == "quarterly":
         return f"{period[2:4]}Q{QUARTER.get(period[5:], '?')}"
     return period[2:7].replace("-", ".")
@@ -736,7 +734,8 @@ def verdict_track(reports: list) -> dict | None:
         out.append({"id": r["id"], "x": round(30 + slot * (i + 0.5), 3), "y": 16 + 30 * (2 - VERDICTS.index(r["verdict"])),
                     "verdict": r["verdict"], "date": r["created_at"][5:10].replace("-", "/"),
                     "tip": f"{r['created_at'][:16].replace('T', ' ')} · {r['verdict']} · 资料至 {r['period']}"
-                           + (f" · 问题：{_brief(r['question'])}" if r["question"] else " · 未记录具体问题")})
+                           + (f" · 问题：{r['question'][:40] + ('…' if len(r['question']) > 40 else '')}"
+                              if r["question"] else " · 未记录具体问题")})
     segments = [{"x1": a["x"], "y1": a["y"], "x2": b["x"], "y2": b["y"]} for a, b in zip(out, out[1:])]
     stride = math.ceil(len(out) / 6)
     days = [p["date"] for p in out]
@@ -747,10 +746,6 @@ def verdict_track(reports: list) -> dict | None:
             p["date"] += " " + r["created_at"][11:16]
     return {"points": out, "segments": segments, "rows": [{"label": v, "y": 16 + 30 * (2 - n)} for n, v in enumerate(VERDICTS)],
             "height": 16 + 60 + 34}
-
-
-def _brief(text: str, limit: int = 40) -> str:
-    return text[:limit] + ("…" if len(text) > limit else "")
 
 
 def batch_returns(batch: dict, results: dict | None, names: dict) -> dict | None:

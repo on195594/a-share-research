@@ -8,7 +8,7 @@ from decimal import Decimal
 from pydantic import TypeAdapter
 
 from a_share_research.core import boards, trading_costs
-from a_share_research.policy.v0 import domain, lifecycle_projection
+from a_share_research.policy.v0 import domain
 from a_share_research.policy.v0.domain import BENCHMARK
 from a_share_research.screening_factors import _months_after
 
@@ -196,7 +196,8 @@ class _Session:
                 self.path.positions[code] = Position(0, Decimal(0), q.close, None, 'clear')
             p = self.path.positions[code]
             if code != BENCHMARK:
-                stop = lifecycle_projection.current_stops(domain.FRAMEWORK_ALIASES[framework], price)['stop_loss_20']
+                second = domain.get_stop_loss_pct(domain.FRAMEWORK_ALIASES[framework])[1]
+                stop = round(float(price) * second, 3)
                 combined = Decimal(str(stop)) * shares
                 if p.shares:
                     combined += p.stop * p.shares

@@ -1,4 +1,4 @@
-"""Append-only shadow analysis snapshots; legacy monitoring continues to read its own projection."""
+"""Append-only shadow analysis snapshots projected into TEMP tables for monitoring."""
 from __future__ import annotations
 
 import json
@@ -233,7 +233,7 @@ def capture(conn, holding_id):
     result = {}
     for table in TABLES:
         columns = MANIFEST[table]
-        rows = conn.execute(f"SELECT {','.join(columns)} FROM {table} WHERE holding_id=? ORDER BY 1", (holding_id,))
+        rows = conn.execute(f"SELECT {','.join(columns)} FROM main.{table} WHERE holding_id=? ORDER BY 1", (holding_id,))
         result[table] = [dict(zip(columns, row)) for row in rows]
     return result
 

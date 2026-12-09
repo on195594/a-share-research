@@ -267,8 +267,8 @@ def test_home_cards_only_the_shortlist_and_states_stale_coverage_once(tmp_path):
     conn = db.migrate_database(tmp_path / 'home.db')
     try:
         load(conn)
-        reports = reading.latest_reports(conn, include_checkpoint=False)
-        cards = reading.report_cards(conn, reports, {})
+        reports = reading.latest_reports(conn)
+        cards = reading.report_cards(conn, reports)
     finally:
         conn.close()
     assert len(cards) > 1

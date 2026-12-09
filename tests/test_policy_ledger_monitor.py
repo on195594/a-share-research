@@ -35,9 +35,9 @@ def test_hash_once_across_real_collector_then_detect_tamper_at_next_entry(tmp_pa
         hash_file = evidence._hash_file
         hashed = []
 
-        def count(fd, digest, content=None):
+        def count(fd, digest):
             hashed.append(digest)
-            return hash_file(fd, digest, content)
+            return hash_file(fd, digest)
 
         transport = monitor.bounded_capture
 

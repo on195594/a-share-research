@@ -9,8 +9,6 @@ import pandas as pd
 
 from a_share_research.core import boards
 from a_share_research.core.market_data import (
-    EMPTY_RESPONSE,
-    MISSING_COLUMNS,
     SCHEMA_CHANGED,
     SOURCE_STALE,
     MarketDataResult,
@@ -43,8 +41,8 @@ class TushareMarketDataProvider(TushareProviderBase):
         except (ValueError, OverflowError) as exc:
             return invalid_argument_result(DAILY_SOURCE, exc)
         result = self._fetch_daily(code, start, target, "close_price")
-        if result.value is None or result.value.empty:
-            return _scalar_failure(result, DAILY_SOURCE)
+        if result.value is None:
+            return replace(result, value=None, status="failed")
         return _scalar_price_result(result, target)
 
     def fetch_daily_bars(self, code: str, start_date: str, end_date: str) -> MarketDataResult[pd.DataFrame]:
@@ -171,36 +169,12 @@ def to_tushare_index_code(symbol: str) -> str:
     raise ValueError(f"unsupported index symbol: {symbol}")
 
 
-def _normalize_tushare_bars(df: Any, source: str, purpose: str) -> MarketDataResult[pd.DataFrame]:
+def _normalize_tushare_bars(df: pd.DataFrame, source: str, purpose: str) -> MarketDataResult[pd.DataFrame]:
     fetched_at = now()
-    if df is None:
-        return MarketDataResult(None, "failed", source, fetched_at, error_code=EMPTY_RESPONSE)
-    if not isinstance(df, pd.DataFrame):
-        return MarketDataResult(
-            None,
-            "failed",
-            source,
-            fetched_at,
-            error_code=SCHEMA_CHANGED,
-            error_message=f"expected pandas.DataFrame, got {type(df).__name__}",
-        )
-    if df.empty:
-        return MarketDataResult(None, "failed", source, fetched_at, error_code=EMPTY_RESPONSE)
     normalized = df.rename(columns={"trade_date": "date", "vol": "volume"}).copy()
     if purpose == "index_bars":
         # Discard non-requested fields rather than inventing tradable OHLC/volume.
         normalized = normalized[[col for col in ("date", "close") if col in normalized]]
-    required = {"date", "close"} if purpose == "index_bars" else {"date", "open", "high", "low", "close"}
-    missing = required - set(normalized.columns)
-    if missing:
-        return MarketDataResult(
-            None,
-            "failed",
-            source,
-            fetched_at,
-            error_code=MISSING_COLUMNS,
-            error_message=f"missing columns: {sorted(missing)}",
-        )
     keep = [col for col in ["date", "open", "high", "low", "close", "volume"] if col in normalized.columns]
     try:
         normalized["date"] = normalized["date"].map(_iso_date)
@@ -271,43 +245,12 @@ def _normalize_requested_bars(
 
 
 
-def _scalar_failure(result: MarketDataResult[pd.DataFrame], source: str) -> MarketDataResult[float]:
-    return MarketDataResult(
-        None,
-        "failed",
-        result.source or source,
-        result.fetched_at,
-        error_code=result.error_code,
-        error_message=result.error_message,
-        adjusted=result.adjusted,
-        volume_unit=result.volume_unit,
-        source_as_of=result.source_as_of,
-        request_fingerprint=result.request_fingerprint,
-        row_count=result.row_count,
-    )
-
-
-
 def _scalar_price_result(
     result: MarketDataResult[pd.DataFrame], requested_date: date
 ) -> MarketDataResult[float]:
     assert result.value is not None and not result.value.empty
     row = result.value.iloc[-1]
     freshness = (requested_date - parse_date(str(row["date"]))).days
-    if freshness < 0:
-        return MarketDataResult(
-            None,
-            "failed",
-            result.source,
-            result.fetched_at,
-            error_code=SOURCE_STALE,
-            error_message="source observation is after requested date",
-            adjusted=result.adjusted,
-            volume_unit=result.volume_unit,
-            source_as_of=result.source_as_of,
-            request_fingerprint=result.request_fingerprint,
-            row_count=result.row_count,
-        )
     return MarketDataResult(
         float(row["close"]),
         "ok" if freshness == 0 else "degraded",

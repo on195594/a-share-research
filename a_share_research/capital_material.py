@@ -45,7 +45,7 @@ def _max_buy_shares(code: str, close: Decimal, budget_cash: Decimal, slippage_bp
 
 
 def _evaluate_ruling(snapshot: Snapshot, parameters: dict, ruling: dict, cards: dict, *,
-                     horizon_override: Decimal | None = None, kind: str | None = None) -> dict:
+                     horizon_override: Decimal | None = None, kind: str) -> dict:
     closes = {code: holding.close for code, holding in snapshot.holdings.items()} | snapshot.candidate_closes
     slippage = Decimal(str(parameters['slippage_bps']))
     sold_mv: dict[str, Decimal] = {}
@@ -102,7 +102,7 @@ def _evaluate_ruling(snapshot: Snapshot, parameters: dict, ruling: dict, cards: 
             expected_net_annualized_yuan=0.0, conservative_net_diff_yuan=0.0,
             drift_3pp_yuan=0.0, unknowns=unknowns,
         )
-        return (dict(kind=kind) | out) if kind is not None else out
+        return dict(kind=kind) | out
 
     # The benchmark sleeve counts as cash: no card, no estimated return, never makes a plan incomparable.
     benchmark_mv = net_mv.pop(BENCHMARK, Decimal(0))
@@ -142,7 +142,7 @@ def _evaluate_ruling(snapshot: Snapshot, parameters: dict, ruling: dict, cards: 
             expected_net_annualized_yuan=None, conservative_net_diff_yuan=float(round(-known_cost, 2)),
             drift_3pp_yuan=0.0, unknowns=unknowns,
         )
-        return (dict(kind=kind) | out) if kind is not None else out
+        return dict(kind=kind) | out
     if missing_codes:
         out = base | dict(
             comparable=False, horizon_years=None,
@@ -151,7 +151,7 @@ def _evaluate_ruling(snapshot: Snapshot, parameters: dict, ruling: dict, cards: 
             expected_net_annualized_yuan=None, conservative_net_diff_yuan=None,
             drift_3pp_yuan=None, unknowns=unknowns,
         )
-        return (dict(kind=kind) | out) if kind is not None else out
+        return dict(kind=kind) | out
 
     horizon = horizon_override if horizon_override is not None else min(horizons.values())
     if len(horizons) > 1 and max(horizons.values()) - min(horizons.values()) > Decimal('0.05'):
@@ -210,8 +210,6 @@ def compare_plan(snapshot: Snapshot, parameters: dict, ruling: dict, cards: dict
         kind = 'sell_then_buy'
     elif executed_sells:
         kind = 'sell_to_cash'
-    elif executed_buys:
-        kind = 'cash_buy'
     else:
         kind = 'keep'
     proposed = _evaluate_ruling(snapshot, parameters, ruling, cards, kind=kind)

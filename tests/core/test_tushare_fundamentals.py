@@ -246,7 +246,7 @@ def test_read_cached_industry_map_rejects_invalid_mapping(tmp_path, industry_map
     assert result.error_code == "CACHE_MISSING"
 
 
-def test_fundamentals_provider_accepts_client_factory_and_rate_limiter(tmp_path):
+def test_fundamentals_provider_uses_injected_client_and_rate_limiter(tmp_path):
     from a_share_research.core.providers import TushareRateLimiter
 
     waits: list[str] = []
@@ -255,19 +255,12 @@ def test_fundamentals_provider_accepts_client_factory_and_rate_limiter(tmp_path)
         def wait(self) -> None:
             waits.append("wait")
 
-    tokens: list[str] = []
-
-    def factory(token: str):
-        tokens.append(token)
-        return _FakeProClient(_sample_df())
-
     provider = TushareFundamentalsProvider(
         token="fake-token",
         cache_path=tmp_path / "cache.json",
-        client_factory=factory,
+        client=_FakeProClient(_sample_df()),
         rate_limiter=_Limiter(),
     )
     result = provider.fetch_industry_map()
     assert result.status == "ok"
-    assert tokens == ["fake-token"]
     assert waits == ["wait"]

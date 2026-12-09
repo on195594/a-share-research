@@ -272,19 +272,17 @@ def request_research(conn, requester: str, request_id: str, code: str, *, questi
     return run_link(run_id)
 
 
-def request_feedback(conn, requester: str, report_id: int, request_id: str, location: str, text: str,
-                     *, code: str = "", holdings_snapshot: dict | None = None) -> dict:
+def request_feedback(conn, requester: str, report_id: int, request_id: str, location: str, text: str) -> dict:
     feedback = {"location": location, "text": text.strip()}
     previous = _previous_request(conn, requester, request_id)
     if previous:
         saved = _intent(previous["request"])
-        if (previous["kind"] != "research" or (code and previous["company_key"] != code)
+        if (previous["kind"] != "research"
                 or saved.get("parent_report_id") != report_id or saved.get("feedback") != feedback):
             raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
         run_id = previous["id"]
     else:
-        run_id = submit(conn, code, request_id, requester=requester, parent_report_id=report_id, feedback=feedback,
-                        holdings_snapshot=holdings_snapshot)
+        run_id = submit(conn, "", request_id, requester=requester, parent_report_id=report_id, feedback=feedback)
     return run_link(run_id)
 
 
@@ -483,7 +481,7 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
                 "market_date": body.get("market_date"), "material_sha256": body.get("material_sha256"),
                 "methods_used": extra.get("methods_used", [])}
     source_view = report_source_view(body, data)
-    evidence["sources"] = projection(source_view["sources"], catalog=True, raw=True)
+    evidence["sources"] = projection(source_view["sources"], raw=True)
     evidence["source_error"] = source_view["error"]
     result = {"version": VERSION, "id": row["id"], "run_id": row["run_id"], "code": row["code"],
             "name": row["name"], "created_at": row["created_at"], "status": row["status"],
@@ -666,24 +664,16 @@ def _company_cards(conn, holdings, *, verify_evidence: bool):
     return result | {'cards': cards, 'missing': missing}
 
 
-def run_budget(conn, run_id: int | None = None) -> dict:
+def run_budget(conn, run_id: int) -> dict:
     default_limit = model_profile.PROFILE.limits.model_calls
-    if run_id is not None:
-        limit, profile, count = conn.execute(
-            "SELECT json_extract(r.identity, '$.effective_model_call_limit'), "
-            "json_extract(r.identity, '$.profile_sha256'), count(c.id) "
-            "FROM runs r LEFT JOIN calls c ON c.run_id = r.id WHERE r.id = ?", (run_id,),
-        ).fetchone()
-    else:
-        limit, count = default_limit, None
-        try:
-            profile = model_profile.load_active().sha256
-        except (OSError, ValueError) as exc:
-            logging.getLogger(__name__).warning("读取生效模型配置失败，预算摘要标为配置无效：%s", exc)
-            profile = "配置无效"
+    limit, profile, count = conn.execute(
+        "SELECT json_extract(r.identity, '$.effective_model_call_limit'), "
+        "json_extract(r.identity, '$.profile_sha256'), count(c.id) "
+        "FROM runs r LEFT JOIN calls c ON c.run_id = r.id WHERE r.id = ?", (run_id,),
+    ).fetchone()
     return {"model_call_limit": limit if limit is not None else default_limit,
             "profile_sha256": profile or "未记录", "model_calls_recorded": count, "run_id": run_id,
-            "scope": "run" if run_id is not None else "configuration",
+            "scope": "run",
             "limit_kind": "loop_guard_not_money_cap", "cost": None, "cost_status": "unavailable",
             "automatic_paid_restart": False,
             "note": "调用上限不是金额预算；无法据调用次数推算账单。失败后不自动创建新任务。"}
@@ -746,13 +736,10 @@ def continuation(conn, row, body: dict, extra: dict) -> dict:
             "limits": "仅对比已存表格变化；观察条件须重新取证。"}
 
 
-def run_view(conn, *, run_id: int | None = None, request_id: str | None = None) -> dict:
-    if request_id is not None and not 1 <= len(request_id) <= 128:
-        raise RequestError("请求编号须为 1–128 字")
-    field, value = ("request_id", request_id) if request_id is not None else ("id", run_id)
+def run_view(conn, *, run_id: int) -> dict:
     row = conn.execute("SELECT u.id, u.kind, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
                        " u.material, u.identity, u.request, r.id AS report_id, r.body AS report_body FROM runs u LEFT JOIN reports r ON r.run_id = u.id"
-                       f" WHERE u.{field} = ? AND u.kind IN ('research', 'diagnostic')", (value,)).fetchone()
+                       " WHERE u.id = ? AND u.kind IN ('research', 'diagnostic')", (run_id,)).fetchone()
     if row is None:
         raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
     body = report_body.load(row["report_body"]) if row["report_body"] else {}
@@ -770,16 +757,15 @@ def run_view(conn, *, run_id: int | None = None, request_id: str | None = None) 
                                        report_available=row["report_id"] is not None)}
 
 
-def run_summary(conn, run_id: int, *, include_gaps: bool = False) -> dict:
+def run_summary(conn, run_id: int) -> dict:
     from a_share_research import reading
-    row = reading.api_run(conn, run_id, include_gaps=include_gaps)
+    row = reading.api_run(conn, run_id)
     if row is None:
         raise RequestError("任务不存在", 404)
     result = {"version": VERSION, **dict(row),
               **mode_view(conn.execute("SELECT request FROM runs WHERE id=?", (run_id,)).fetchone()[0])}
-    if include_gaps:
-        gaps = json.loads(result["gaps"] or "[]")
-        result["gaps"] = ([row["error"]] if row["error"] else []) + gaps
+    gaps = json.loads(result["gaps"] or "[]")
+    result["gaps"] = ([row["error"]] if row["error"] else []) + gaps
     return result
 
 
@@ -800,7 +786,7 @@ def research_status(conn, *, requester: str | None = None, request_id: str | Non
         if kind[0] != "price" and not compact:
             view = run_view(conn, run_id=run_id)
         else:
-            view = run_summary(conn, run_id, include_gaps=True)
+            view = run_summary(conn, run_id)
         if kind[0] == "price":
             row = conn.execute("SELECT body FROM prices WHERE run_id=?", (run_id,)).fetchone()
             view["price"] = json.loads(row["body"]) if row else None
@@ -832,15 +818,15 @@ def create_batch(conn, request_id: str, *, created_at: str | None = None,
 
 
 def research_search(conn, q: str, *, code: str | None = None, section: str | None = None,
-                    history: bool = False, page: int = 1, library: bool = False, whole_library: bool = False) -> dict:
-    """Search saved research. The library view also recognizes company names and codes."""
+                    history: bool = False, page: int = 1, whole_library: bool = False) -> dict:
+    """Search saved research and recognize company names and codes."""
     from urllib.parse import urlencode
     from a_share_research import reading
 
     if code is not None and not stock_codes.KEY_RE.fullmatch(code):
         raise RequestError("公司代码必须为六位数字")
     matched_companies = []
-    if library and code is None and section is None:
+    if code is None and section is None:
         found = reading.library_results(conn, q.strip(), history=history, whole_library=whole_library, page=page)
         if found["error"]:
             raise RequestError(found["error"])
@@ -851,8 +837,6 @@ def research_search(conn, q: str, *, code: str | None = None, section: str | Non
     else:
         items, more = reading.search_items(conn, q, code=code, section=section, history=history, page=page)
     result = {"version": VERSION, "page": page, "more": more}
-    if not library:
-        return result | {"items": items}
 
     hits = []
     for hit in items:

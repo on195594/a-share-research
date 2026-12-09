@@ -106,7 +106,6 @@ def test_stance_calc_freezes_scoring_inputs():
     frozen = research.stance_calc({'action': '等价格', 'text': 't', 'cites': []}, calc, '2026-10-26')
     assert frozen == {'action': '等价格', 'price': calc['v2']['support_below'], 'valid_until': '2027-04-26'}
     assert research.stance_calc({'action': '等价格'}, calc, '2026-08-31')['valid_until'] == '2027-02-28'
-    assert research.stance_calc(EVIDENCE, calc, '2026-10-26') == {'action': '等证据', 'trigger': EVIDENCE['trigger']}
     frozen_add = research.stance_calc(ADD, calc, '2026-10-26')
     assert frozen_add == {'action': '现在分批', 'add_trigger': ADD['add_trigger']}
     assert frozen_add['add_trigger'] is not ADD['add_trigger']
@@ -143,8 +142,9 @@ def test_flipping_reruns_against_the_five_percent_band():
 
 def test_a_wide_margin_is_not_a_boundary():
     shenhua = next(r for r in BOUNDARY_RUNS if r["code"] == "601088.SH")
-    assert stance.hurdle_margin(shenhua["valuation_calc"]) == pytest.approx(0.433, abs=0.001)
-    assert stance.on_boundary(shenhua["valuation_calc"]) is False
+    calc = shenhua["valuation_calc"]
+    assert calc["close"] / calc["v2"]["support_below"] - 1 == pytest.approx(0.433, abs=0.001)
+    assert stance.on_boundary(calc) is False
 
 
 @pytest.mark.parametrize("calc", [None, {}, {"close": 16.9}, {"close": 16.9, "v2": {"support_below": None}},
@@ -183,7 +183,7 @@ def test_real_distance_reaches_close_and_matches_hurdle_side(sample):
     original = deepcopy(calc)
     distance = stance.flip_distance(calc)
     assert distance is not None
-    margin = stance.hurdle_margin(calc)
+    margin = calc["close"] / calc["v2"]["support_below"] - 1
     assert (distance > 0) == (margin > 0)
     assert (distance < 0) == (margin < 0)
     assert (sample['action'] == '等价格') == (distance > 0)

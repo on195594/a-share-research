@@ -206,14 +206,17 @@ def score(database: str, pro, today: date, contract: int | None = None) -> dict:
         bench = dict(zip(frame['trade_date'].astype(str), frame['close'].astype(float)))
         if not bench:
             raise screening.ScreenError('H00906.CSI 无可用行情，不能确定到期日')
+        sample_codes = {s['code'] for s in samples if not sample_reason(s)}
         codes = {c for b in selected for group in batches.ranking_halves(b) for c in group
-                 if b['entry']['prices'].get(c, {}).get('filled')}
-        codes |= {s['code'] for s in samples if not sample_reason(s)}
+                 if b['entry']['prices'].get(c, {}).get('filled')} | sample_codes
+        bench_end = max(bench)
         for code in sorted(codes):
-            adjusted[code] = validation._adjusted_closes(pro, code, start, max(bench))
-        for code in sorted({s['code'] for s in samples if not sample_reason(s)}):
-            frame = market.retrying_query(pro, 'daily', ts_code=code, start_date=start, end_date=max(bench), fields='trade_date,close')
-            raw[code] = dict(zip(frame['trade_date'].astype(str), frame['close'].astype(float)))
+            adj_series, raw_series = {}, {}
+            for day, price, adj in validation._closing_prices(pro, code, start, bench_end):
+                raw_series[day], adj_series[day] = price, adj
+            adjusted[code] = adj_series
+            if code in sample_codes:
+                raw[code] = raw_series
     h1 = [score_batch(b, trade_days, bench, adjusted) for b in selected]
     h3 = [score_sample(s, trade_days, bench, raw.get(s['code'], {}), adjusted.get(s['code'], {})) for s in samples]
     return {'benchmark': validation.BENCHMARK, 'benchmark_last': max(bench, default=None), 'note': NOTE,
@@ -223,10 +226,6 @@ def score(database: str, pro, today: date, contract: int | None = None) -> dict:
             'rows': {'h1': h1, 'h3': h3}, 'summary': {'h1': summarize_h1(h1), 'h3': summarize_h3(h3),
             'h3_total': len(h3), 'h3_excluded': sum(bool(r.get('reason')) for r in h3),
             'h3_pending_direction': sum('direction' not in r and not r.get('reason') for r in h3)}}
-
-
-def _pct(value) -> str:
-    return validation._pct(value) if value is not None else '—'
 
 
 def run(database: str, output: str | None, contract: int | None = None) -> None:
@@ -244,20 +243,20 @@ def run(database: str, output: str | None, contract: int | None = None) -> None:
                 g = stats[group]
                 log.info('H1 #%s %s%s %s n=%s 均值 %s 中位 %s 左尾 %s', b['batch'], h,
                          '（中途参考）' if h == 'latest' else '', group, g['n'],
-                         _pct(g['mean']), _pct(g['median']), _pct(g['left_tail']))
-            log.info('H1 #%s %s BOTTOM−TOP %s%s', b['batch'], h, _pct(stats['difference']),
+                         validation._pct(g['mean']), validation._pct(g['median']), validation._pct(g['left_tail']))
+            log.info('H1 #%s %s BOTTOM−TOP %s%s', b['batch'], h, validation._pct(stats['difference']),
                      '' if stats['complete'] else '（行情缺失，排除批次比较）')
     for g in result['summary']['h1']:
         log.info('H1 汇总 %s%s 可比批次 %s 到期 %s 差均值 %s 差中位 %s BOTTOM<TOP %s 左尾差 %s',
                  g['horizon'], '（中途参考）' if g['horizon'] == 'latest' else '', g['batches'],
-                 g['matured_batches'], _pct(g['mean']), _pct(g['median']), g['bottom_below_top'],
-                 _pct(g['left_tail_difference']))
+                 g['matured_batches'], validation._pct(g['mean']), validation._pct(g['median']), g['bottom_below_top'],
+                 validation._pct(g['left_tail_difference']))
     for r in result['rows']['h3']:
         log.info('H3 #%s %s %s 延迟 %s 天%s %s', r['report'], r['code'], r.get('direction', '—'),
                  r['latency_days'], '（超时）' if r['late'] else '', r.get('reason') or r.get('pending') or r['result'] or '待到期')
     for g in result['summary']['h3']:
         log.info('H3 汇总 %s n=%s 到期 %s 有效 %s 一致率 %s 延迟中位 %s 天 待到期 %s 超时 %s',
-                 g['direction'], g['n'], g['matured'], g['eligible'], _pct(g['consistency']),
+                 g['direction'], g['n'], g['matured'], g['eligible'], validation._pct(g['consistency']),
                  g['median_latency'], g['pending'], g['late'])
     log.info('H3 样本 %s 排除 %s 待方向 %s', result['summary']['h3_total'], result['summary']['h3_excluded'],
              result['summary']['h3_pending_direction'])

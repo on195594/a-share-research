@@ -125,11 +125,11 @@ def save_token(conn: sqlite3.Connection, token: str, *, grant_id: int, kind: Tok
         raise ValueError("OAuth 授权无效")
 
 
-def token_grant(conn: sqlite3.Connection, token: str, *, kind: TokenKind, resource: str) -> int | None:
+def token_grant(conn: sqlite3.Connection, token: str, *, resource: str) -> int | None:
     row = conn.execute(f"""
         SELECT t.grant_id FROM oauth_tokens t JOIN ({_ACTIVE_GRANTS}) g ON g.id=t.grant_id
-        WHERE t.token_hash=? AND t.kind=? AND t.resource=? AND t.revoked_at IS NULL AND t.expires_at>?""",
-        (_digest(token), kind, resource, time.time())).fetchone()
+        WHERE t.token_hash=? AND t.kind='access' AND t.resource=? AND t.revoked_at IS NULL AND t.expires_at>?""",
+        (_digest(token), resource, time.time())).fetchone()
     return row[0] if row else None
 
 

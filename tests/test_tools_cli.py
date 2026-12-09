@@ -19,7 +19,7 @@ from mcp.types import CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY
 from a_share_research import api_keys, db, gate, scans
 from a_share_research.policy import registry
 from a_share_research.tools.control import Gate
-from a_share_research.tools.registry import discover
+from a_share_research.tools.registry import visible_tools
 from scripts import ashare as cli
 from support.continuation import load
 from support.mcp import MODERN, ORIGIN, RESOURCE
@@ -77,8 +77,7 @@ def test_modern_list_and_call_use_public_identity(asgi, tmp_path, connect, capsy
     assert command(config, 'tools') == 0
     catalog = json.loads(capsys.readouterr().out)
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
-        principal = api_keys.authenticate(conn, token)
-        assert catalog == {'tools': discover(principal)}
+        assert catalog == {'tools': [t.describe() for t in visible_tools()]}
         load(conn)
     assert command(config, 'call', 'research_report', '--json', '{"report_id":39}') == 0
     receipt = json.loads(capsys.readouterr().out)

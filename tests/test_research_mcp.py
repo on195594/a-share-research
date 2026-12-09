@@ -142,6 +142,7 @@ async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
     assert [t["error"] for t in saved.extra["tools"]] == [False, True, False, False]
     assert not saved.extra["gaps"]
     assert saved.extra["stop_reasons"] == [{"stage": "explore", "category": "acquisition_stop", "reason": "tool_limit"}]
+    assert "failure" not in saved.extra and run.failure is None
 
 
 @pytest.mark.parametrize("defect", ["draft_hash", "issue_location"])

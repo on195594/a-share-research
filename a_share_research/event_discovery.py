@@ -461,8 +461,6 @@ def evaluate_forecast_rows(
         if pmin is None or pmax is None or pmin > pmax or last_wan is None:
             continue
         ann_day = _compact_day(row.get("ann_date"))
-        if ann_day is None:
-            continue
         if cand := _eval_cumulative_inflection(
             code=code, u_row=pool[code], source="forecast", period=period, announced=disclosure_checks._day(ann_day),
             profit_yi=((pmin + pmax) / 2.0) / 1e4, last_yi=last_wan / 1e4, min_profit_yi=pmin / 1e4,
@@ -504,8 +502,6 @@ def evaluate_express_rows(
         if n_income is None or prior_income is None:
             continue
         ann_day = _compact_day(row.get("ann_date"))
-        if ann_day is None:
-            continue
         if cand := _eval_cumulative_inflection(
             code=code, u_row=pool[code], source="express", period=period, announced=disclosure_checks._day(ann_day),
             profit_yi=n_income / 1e8, last_yi=prior_income / 1e8,
@@ -800,11 +796,8 @@ def discover(
     *,
     lookback_days: list[str] | None = None,
     today_iso: str | None = None,
-    time_budget: float = TIME_BUDGET_SECONDS,
     now: datetime | None = None,
     pro=None,
-    cninfo_session=None,
-    rc_fetcher=None,
 ) -> tuple[list[dict], int]:
     """Run Signal A discovery across `lookback_days`; returns `(ranked_candidates, daily_used)`."""
     _, pool = load_eligible_pool(conn)
@@ -848,7 +841,7 @@ def discover(
     start_iso = disclosure_checks._day(days[0])
     end_iso = disclosure_checks._day(days[-1])
     try:
-        raw_periodic, truncated = fetch_cninfo_periodic(start_iso, end_iso=end_iso, session=cninfo_session)
+        raw_periodic, truncated = fetch_cninfo_periodic(start_iso, end_iso=end_iso)
         if truncated:
             log.warning("event_discovery cninfo window %s~%s partial results may miss late filings", start_iso, end_iso)
         matched = match_cninfo_periodic(
@@ -860,7 +853,7 @@ def discover(
         log.warning("event_discovery cninfo %s~%s failed: %s", start_iso, end_iso, market.redact_error(exc))
         matched = {}
 
-    deadline = time.monotonic() + time_budget
+    deadline = time.monotonic() + TIME_BUDGET_SECONDS
     since = f"{int(trade_day[:4]) - 3}0101"
     fetches = 0
     for code, info in sorted(matched.items()):
@@ -901,11 +894,7 @@ def discover(
     rc_counts: dict[str, int] = {}
     if len(strengths) != len(set(strengths)):
         try:
-            window = (
-                rc_fetcher(end_iso)
-                if rc_fetcher is not None
-                else sources.report_rc_window(end_iso, days=90, max_calls=0, include_rows=True)
-            )
+            window = sources.report_rc_window(end_iso, days=90, max_calls=0, include_rows=True)
             rc_counts = report_rc_counts(window.get("rows") or [])
         except Exception as exc:
             log.warning("event_discovery report_rc tie-breaker %s unavailable: %s", end_iso, market.redact_error(exc))
@@ -916,14 +905,14 @@ def discover(
     return ranked, daily_used
 
 
-def recent_trade_days(pro, at: datetime, count: int = LOOKBACK_TRADE_DAYS) -> list[str]:
+def recent_trade_days(pro, at: datetime) -> list[str]:
     today = at.date()
     days = market.trade_days(
         pro,
         (today - timedelta(days=20)).strftime("%Y%m%d"),
         today.strftime("%Y%m%d"),
     )
-    return days[-count:] if days else []
+    return days[-LOOKBACK_TRADE_DAYS:] if days else []
 
 
 def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:

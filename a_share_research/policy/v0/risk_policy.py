@@ -24,23 +24,19 @@ class RiskParameters:
     account_scope: str | None = None
     portfolio_value_as_of: str | None = None
     off_account_strategy_cash: float = 0.0
-    account_scope_required: bool = False
-    portfolio_value_source: str = "cli"
-    portfolio_value_recorded_at: str | None = None
 
     def denominator_evidence(self) -> dict[str, Any]:
         has_value = self.portfolio_value is not None
         scope_known = has_value and self.account_scope is not None
         as_of_known = has_value and self.portfolio_value_as_of is not None
-        evidence = {
+        return {
             "account_scope": self.account_scope,
             "portfolio_value_as_of": self.portfolio_value_as_of,
             "denominator_scope_status": "provided" if scope_known else "unknown",
             "denominator_freshness_status": "as_of_provided"
             if as_of_known
             else "unknown",
-            "denominator_requires_review": self.account_scope_required
-            or not (scope_known and as_of_known),
+            "denominator_requires_review": not (scope_known and as_of_known),
             "denominator_components": {
                 "account_value": self.portfolio_value - self.off_account_strategy_cash,
                 "off_account_strategy_cash": self.off_account_strategy_cash,
@@ -48,10 +44,6 @@ class RiskParameters:
             if has_value
             else None,
         }
-        if self.portfolio_value_source == "account_snapshot":
-            evidence["portfolio_value_source"] = self.portfolio_value_source
-            evidence["portfolio_value_recorded_at"] = self.portfolio_value_recorded_at
-        return evidence
 
 
 def _limit(value: object, field: str) -> float:

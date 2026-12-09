@@ -14,7 +14,6 @@ from jsonschema import Draft202012Validator
 
 from a_share_research import report as report_body
 from a_share_research import db, sources, evidence, market, stock_codes, valuation as valuations
-from a_share_research.checking import quote_found
 from a_share_research.material import financial_table
 from a_share_research.prompts import render_prompt
 from a_share_research.reviewing import digest
@@ -202,10 +201,8 @@ def run_method_catalog(conn, *, before, cards_dir=None) -> list[dict]:
     return catalog if not cards_dir else catalog + method_cards(cards_dir)
 
 
-def active_methods_digest(conn, *, catalog=None) -> str:
+def active_methods_digest(catalog: list[dict]) -> str:
     """Hash the exact frozen catalog, shared by exploration and method retrieval."""
-    if catalog is None:
-        catalog = method_catalog(conn)
     return hashlib.sha256(json.dumps(catalog, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
@@ -421,7 +418,7 @@ def _operand(side: dict, rows: dict, material) -> dict:
             result["assumptions"] = deepcopy(assumptions)
         return result
     if {"page", "quote", "value", "unit"} <= set(clean) and not clean.get("ref"):
-        if material is None or not quote_found(side, material):
+        if material is None or not evidence.quote_match(side, material.source_registry()):
             raise ValueError("计算输入的原文引文在已读取页面中找不到")
         raw = str(side["value"]).replace(",", "").replace("−", "-").strip()
         try:
@@ -803,13 +800,6 @@ TOOL_VALIDATORS = {tool["name"]: Draft202012Validator(tool["parameters"]) for to
 COMPUTE_TOOLS = {"calculate", "valuation"}  # program arithmetic on held evidence, not evidence fetches
 
 
-def record_stop(material, reason, stage="explore"):
-    stops = material.extra.setdefault("stop_reasons", [])
-    entry = {"stage": stage, "category": "acquisition_stop", "reason": reason}
-    if entry not in stops:
-        stops.append(entry)
-
-
 class EvidenceSession:
     """Execute research tools and persist their evidence and trace against a single run."""
 
@@ -848,7 +838,10 @@ class EvidenceSession:
             self._dirty = False
 
     def stop(self, reason, stage):
-        record_stop(self.material, reason, stage)
+        stops = self.material.extra.setdefault("stop_reasons", [])
+        entry = {"stage": stage, "category": "acquisition_stop", "reason": reason}
+        if entry not in stops:
+            stops.append(entry)
         self._dirty = True
         self.flush()
 

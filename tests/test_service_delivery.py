@@ -13,14 +13,14 @@ def test_read_only_request_recovery_does_not_duplicate_or_restart(tmp_path):
     conn = db.migrate_database(tmp_path / "app.db")
     run = service.submit(conn, "600519", "lost response", question="现金流")
     before = conn.total_changes
-    view = service.run_view(conn, request_id="lost response")
+    view = service.research_status(conn, request_id="lost response", compact=False)
     assert view["id"] == run and view["status"] == "queued"
     assert view["budget"]["model_calls_recorded"] == 0
     assert view["budget"]["cost"] is None
     assert view["budget"]["model_call_limit"] == PROFILE.limits.model_calls
     assert conn.total_changes == before
     with pytest.raises(service.RequestError) as exc:
-        service.run_view(conn, request_id="not submitted")
+        service.research_status(conn, request_id="not submitted", compact=False)
     assert exc.value.status == 404
     assert service.submit(conn, "600519", "lost response", question="现金流") == run
     with pytest.raises(service.RequestError) as exc:
@@ -59,7 +59,7 @@ def test_failed_result_exposes_problems_not_unreviewed_conclusions(tmp_path):
     assert view["diagnostics"]["problems"] == FAILURE["problems"]
     assert view["diagnostics"]["gaps"]
     assert service.run_view(conn, run_id=run)["diagnostics"] == view["diagnostics"]
-    assert service.run_view(conn, request_id="request-None-False")["status"] == "failed"
+    assert service.research_status(conn, request_id="request-None-False")["status"] == "failed"
     assert conn.total_changes == before
     conn.close()
 
@@ -227,13 +227,10 @@ def test_explicit_feedback_retry_and_read_only_recovery_coexist(records):
     assert records.total_changes == before
 
 
-def test_configuration_budget_does_not_claim_zero_observed_calls(records):
+def test_run_budget_records_observed_calls_without_claiming_cost(records):
     run = row(records, 39)["run_id"]
     db.log_call(records, run, "review", "local diagnostic fixture")
     before = records.total_changes
-    config = service.run_budget(records)
-    assert config["scope"] == "configuration" and config["run_id"] is None
-    assert config["model_calls_recorded"] is None and config["cost"] is None
     observed = service.run_budget(records, run)
     assert observed["scope"] == "run" and observed["run_id"] == run
     assert observed["model_calls_recorded"] == 1 and observed["cost"] is None
@@ -261,7 +258,6 @@ def test_frozen_budget_and_models_survive_a_failed_run(tmp_path, monkeypatch):
     judgment = judgment_identity(archived)
     assert judgment == {key: archived[key] for key in ("contract", "profile_sha256", "author", "reviewer")}
     assert service.run_view(conn, run_id=run)["budget"]["model_call_limit"] == 12
-    assert service.run_budget(conn)["model_call_limit"] == 30
     conn.close()
 
 
@@ -339,9 +335,9 @@ def test_retry_run_rejects_a_retry_key_owned_by_another_task(tmp_path, owner):
 
 def test_ordinary_submit_still_rejects_a_reused_request_id_with_different_content(tmp_path):
     conn = db.migrate_database(tmp_path / "submit-conflict.db")
-    service.submit(conn, "600519", "same-id", question="现金流")
+    service.submit(conn, "600519", "same-id")
     with pytest.raises(service.RequestError, match="请求编号已用于不同内容") as error:
-        service.submit(conn, "600519", "same-id", question="现金流", independent=True)
+        service.submit(conn, "600519", "same-id", independent=True)
     assert error.value.status == 409
     with pytest.raises(service.RequestError, match="请求编号已用于不同内容"):
         service.submit(conn, "600519", "same-id", question="分红")

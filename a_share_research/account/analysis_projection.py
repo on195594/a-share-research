@@ -10,18 +10,11 @@ import re
 import sqlite3
 
 from a_share_research import gate
-from a_share_research.account.analysis import TABLES
-from a_share_research.account.analysis import baseline
+from a_share_research.account.analysis import TABLES, baseline, capture
 from a_share_research.account.mirror import MANIFEST
 
 
-def _legacy(conn, holding_id):
-    return {table: [dict(zip(MANIFEST[table], row)) for row in conn.execute(
-                f"SELECT {','.join(MANIFEST[table])} FROM main.{table} WHERE holding_id=? ORDER BY 1",
-                (holding_id,))] for table in TABLES}
-
-
-def install(conn: sqlite3.Connection, *, seal: bool = True, account_id: str | None = None) -> None:
+def install(conn: sqlite3.Connection, *, account_id: str | None = None) -> None:
     """Validate and materialize one consistent shadow read, or raise without exposing partial state.
 
     The caller owns the connection and must close it on failure. This function keeps its read
@@ -75,7 +68,7 @@ def install(conn: sqlite3.Connection, *, seal: bool = True, account_id: str | No
             parsed = [json.loads(row[2]) for row in rows]
             if any(gate.digest(snapshot) != row[3] for snapshot, row in zip(parsed, rows)):
                 raise ValueError('快照哈希不一致')
-            if baseline(conn, holding_id) != _legacy(conn, holding_id):
+            if baseline(conn, holding_id) != capture(conn, holding_id):
                 raise ValueError('旧分析基线已变化')
             latest = parsed[-1]
             if not isinstance(latest, dict) or set(latest) != set(TABLES):
@@ -102,5 +95,4 @@ def install(conn: sqlite3.Connection, *, seal: bool = True, account_id: str | No
                                (table,)).fetchall()
         for (sql,) in indexes:
             conn.execute(re.sub(r'^(CREATE (?:UNIQUE )?INDEX )', r'\1temp.', sql, count=1, flags=re.IGNORECASE))
-    if seal:
-        conn.execute('PRAGMA query_only=ON')
+    conn.execute('PRAGMA query_only=ON')

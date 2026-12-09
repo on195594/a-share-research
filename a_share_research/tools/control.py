@@ -4,9 +4,9 @@ import threading
 
 
 class ControlError(RuntimeError):
-    def __init__(self, code, message=None, status=503):
-        super().__init__(message or code)
-        self.code, self.status = code, status
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code, self.status = code, 503
 
 
 class Gate:

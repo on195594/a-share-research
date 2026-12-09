@@ -302,9 +302,7 @@ def stance_calc(stance: dict, calc: dict | None, market_date: str) -> dict:
         day = date.fromisoformat(market_date)
         month = day.month - 1 + stances.WAIT_MONTHS
         out["valid_until"] = date(day.year + month // 12, month % 12 + 1, min(day.day, 28)).isoformat()
-    elif stance["action"] == "等证据":
-        out["trigger"] = deepcopy(stance["trigger"])
-    if stance["action"] == "现在分批" and "add_trigger" in stance:
+    elif stance["action"] == "现在分批" and "add_trigger" in stance:
         out["add_trigger"] = deepcopy(stance["add_trigger"])
     return out
 
@@ -381,7 +379,7 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
             material.extra["method_catalog"] = run_method_catalog(
                 conn, before=started_at,
                 cards_dir=os.environ.get("METHOD_CARDS_DIR"))
-        identity["methods_sha256"] = active_methods_digest(conn, catalog=material.extra.get("method_catalog", []))
+        identity["methods_sha256"] = active_methods_digest(material.extra.get("method_catalog", []))
         db.update_run(conn, run_id, identity=json.dumps(identity))
         db.update_run(conn, run_id, code=material.code, name=material.name)
         source_sha = None
@@ -394,7 +392,6 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
         session = ResearchSession(conn, run_id, material, ledger, deadline=deadline,
                                   replay_sha256=source_sha,
                                   effective_model_call_limit=max(0, limit - recorded),
-                                  profile_sha256=identity["profile_sha256"],
                                   active_profile=active)
         runner_process.run_research(session, replay_of=replay_of)
         state = session.result()
@@ -439,7 +436,6 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
             body["failure"] = {"stage": "review" if reviewed or any(p.get("type") == "review_format" for p in problems) else "check",
                                "category": "review_format" if any(p.get("type") == "review_format" for p in problems)
                                else "source_input" if any(p.get("type") == "source_input" for p in problems)
-                               else "generation_format" if any(p.get("type") == "generation_format" for p in problems)
                                else "substantive_review" if reviewed else "citation_calculation"}
             body |= {"facts": _verified_facts(report, problems, reviewed=reviewed),
                      "facts_reviewed": reviewed, "problems": problems}
@@ -468,7 +464,6 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
         category = (exc.category if isinstance(exc, runner_process.RunnerError)
                     else "out_of_scope" if isinstance(exc, ScopeError)
                     else "source_input" if isinstance(exc, evidence.EvidenceError | sources.SourceError) or stage == "gather"
-                    else "run_limit" if isinstance(exc, ResearchError)
                     else "pipeline_error")
         # Errors whose text this code writes itself are actionable and kept. SourceError can wrap provider
         # text, and model/transport exceptions can contain internal details; those get the generic notice.

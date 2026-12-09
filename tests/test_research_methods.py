@@ -14,7 +14,7 @@ from a_share_research.research import _research_context
 from a_share_research.research_tools import (
     ResearchTools, active_methods_digest, method_cards, method_catalog, research_methods, run_method_catalog,
 )
-from a_share_research.tools.registry import Context, discover, invoke
+from a_share_research.tools.registry import Context, invoke, visible_tools
 from support.reports import MATERIAL, report
 
 CARDS = Path(__file__).parent / "data/method-cards"  # real card copied from the shared wiki, 2026-11-14
@@ -31,7 +31,7 @@ def test_only_completed_revision_replaces_the_target_method(tmp_path):
                       json.dumps(row["body"]), row["created_at"]))
     original = conn.execute("SELECT body FROM reports WHERE id=11").fetchone()[0]
     frozen = method_catalog(conn, before=CAPTURED[0]["created_at"])
-    frozen_digest = active_methods_digest(conn, catalog=frozen)
+    frozen_digest = active_methods_digest(frozen)
     for status in ("running", "failed", "done"):
         db.update_run(conn, 18, status=status)
         found = research_methods(conn, "现金流 口径")
@@ -46,15 +46,14 @@ def test_only_completed_revision_replaces_the_target_method(tmp_path):
     assert _research_context(conn, "600519.SH", 12)[0]["claims_to_recheck"]["methods"] == CAPTURED[1]["body"]["methods"]
     assert research_methods(conn, "no matching research method") == []
     # A later method correction cannot change the catalog available to an already-started batch/run.
-    from copy import deepcopy
     material = deepcopy(MATERIAL)
     material.extra["method_catalog"] = frozen
     retrieved = ResearchTools(material, conn).research_methods("现金流 口径")
     assert (11, "methods[0]") in {(r["report_id"], r["location"]) for r in retrieved}
     assert all(r["report_id"] != 12 for r in retrieved)
     assert material.extra["methods_used"] == retrieved
-    assert active_methods_digest(conn, catalog=frozen) == frozen_digest
-    assert active_methods_digest(conn) != frozen_digest
+    assert active_methods_digest(frozen) == frozen_digest
+    assert active_methods_digest(method_catalog(conn)) != frozen_digest
     assert method_catalog(conn, before=CAPTURED[0]["created_at"]) == frozen
     feedback_id = service.submit(conn, "600519", "method-review", parent_report_id=12,
                                  feedback={"location": "methods[0]", "text": CAPTURED[1]["request"]["feedback"]["text"]})
@@ -96,7 +95,7 @@ def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_iden
     assert tools.research_methods("应收保理") == []
     assert material.extra["methods_used"] == cards
     assert '"card": "cyclical-earnings-normalization"' in material.prompt_block()
-    assert active_methods_digest(None, catalog=cards) != active_methods_digest(None, catalog=[])
+    assert active_methods_digest(cards) != active_methods_digest([])
 
     # Minimal labelled variants of the real card: drafts and pages without frontmatter are not loaded.
     (tmp_path / "draft.md").write_bytes(raw.replace(b"status: stable", b"status: draft"))
@@ -111,14 +110,14 @@ def test_registry_method_search_returns_the_catalog_or_directory_gap(tmp_path, m
         token = api_keys.create(conn, "method-reader")
         conn.execute("PRAGMA query_only=ON")
         ctx = Context(conn, path, api_keys.authenticate(conn, token))
-        assert next(tool for tool in discover(ctx.principal) if tool["name"] == "research_methods")["access"] == "read"
+        assert next(tool.describe() for tool in visible_tools() if tool.name == "research_methods")["access"] == "read"
 
         def search(query):
             return invoke(ctx, "research_methods", {"query": query})["data"]
 
         monkeypatch.setenv("METHOD_CARDS_DIR", str(CARDS))
         catalog = method_cards(CARDS)
-        version = active_methods_digest(conn, catalog=catalog)
+        version = active_methods_digest(catalog)
         found = search("低PE")
         assert found == {"cards": catalog, "catalog_sha256": version, "gaps": []}
         assert "不因行业标签就认定周期性" in found["cards"][0]["method"]["text"]
@@ -152,10 +151,10 @@ def test_overflow_priority_with_captured_card_without_wiki(term, prioritize):
     card = method_cards(CARDS)[0]
     catalog = historical + [card]
     frozen = deepcopy(catalog)
-    digest = active_methods_digest(None, catalog=catalog)
+    digest = active_methods_digest(catalog)
     found = research_methods(None, f"利润 {term}", catalog=catalog)
     assert found == ([card] + historical[:4] if prioritize else historical[:5])
-    assert catalog == frozen and active_methods_digest(None, catalog=catalog) == digest
+    assert catalog == frozen and active_methods_digest(catalog) == digest
 
 
 def test_retrieved_methods_page_label_is_not_adoption():

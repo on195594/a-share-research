@@ -257,7 +257,6 @@ def scan_event(conn):
     lambda conn, code: reading.latest_reports(conn, codes=[code]),
     lambda conn, code: reading.latest_reports(conn, code_prefix=code),
     lambda conn, code: reading.stock_reports(conn, code),
-    lambda conn, code: reading.stock_reports(conn, code, summaries=True),
     lambda conn, code: reading.followups(conn, code, 37),
 ])
 def test_read_queries_normalize_company_inputs(conn, query):

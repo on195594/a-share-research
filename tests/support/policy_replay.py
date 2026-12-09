@@ -132,7 +132,7 @@ def _run(database: Path, capsys, argv: list[str]) -> tuple[int, dict]:
     codes = list(dict.fromkeys(item["code"] for item in local["holdings"]))
     quotes, industry_result = commands_holdings.fetch_monitor_price_quotes(
         codes, paths.industry_cache_path(database.parent))
-    research_result = monitor_research.fetch_cards(database, skip=no_research)
+    research_result = {"status": "skipped"} if no_research else monitor_research.fetch_cards(database)
     payload = commands_monitor.build_monitor_snapshot(
         local,
         quotes,
@@ -140,7 +140,7 @@ def _run(database: Path, capsys, argv: list[str]) -> tuple[int, dict]:
         industry_result=industry_result,
         risk_policy=params.risk_policy,
         denominator_evidence=params.denominator_evidence(),
-        account_scope_required=params.account_scope_required,
+        account_scope_required=False,
         research_result=research_result,
         now=domain.cst_now(),
     )

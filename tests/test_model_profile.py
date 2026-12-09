@@ -164,11 +164,6 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     assert failure["category"] == "pipeline_error"
     assert "模型配置无效" in row["error"]
 
-    # Budget view stays resilient when models.json is broken.
-    budget = service.run_budget(conn)
-    assert budget["model_call_limit"] == PROFILE.limits.model_calls
-    assert budget["profile_sha256"] == "配置无效"
-
     # Resuming an interrupted run after model configuration changed must fail rather than mix models.
     override.unlink()
     resumed = db.create_run(conn, MATERIAL.code)

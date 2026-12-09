@@ -86,7 +86,13 @@ def test_frozen_record_idempotency_and_immutability(account):
                    SELECT request_id,created_at,created_by,content_hash,snapshot,proposal,'{}' FROM capital_recommendations"""):
         with pytest.raises(sqlite3.IntegrityError, match='append-only'):
             conn.execute(sql)
-    assert ledger.get(conn, first['id']) == ledger.latest(conn, snapshot.account_scope) == first
+    assert ledger.get(conn, first['id']) == first
+
+
+def _latest(conn, scope):
+    row = conn.execute('SELECT id FROM capital_recommendations WHERE account_scope=? ORDER BY id DESC LIMIT 1',
+                       (scope,)).fetchone()
+    return ledger.get(conn, row[0]) if row is not None else None
 
 
 def test_prevalidated_research_conflict_at_freeze(account):
@@ -102,12 +108,12 @@ def test_prevalidated_research_conflict_at_freeze(account):
         ledger.save(conn, request_id='queue-changed', created_by=creator, snapshot=snapshot,
                     proposal=proposal, parsed=parsed, ruling=ruling(snapshot, proposal),
                     candidate_codes=snapshot.candidate_closes)
-    assert ledger.latest(conn, snapshot.account_scope) is None
+    assert _latest(conn, snapshot.account_scope) is None
 
 
 def test_latest_keep_is_scoped_and_uses_append_order(account):
     conn, creator, snapshot = account
-    assert ledger.latest(conn, snapshot.account_scope) is None and ledger.get(conn, 1) is None
+    assert _latest(conn, snapshot.account_scope) is None and ledger.get(conn, 1) is None
     keep = dict(decision='keep', holdings={'600981': dict(action='keep', reason='缺下一期订单数据')},
                 changes=[], keep_reason='等待订单数据披露')
     for request_id, scope, proposal in [('first', 'fixture-pool', rotation()), ('second', 'fixture-pool', keep),
@@ -115,9 +121,9 @@ def test_latest_keep_is_scoped_and_uses_append_order(account):
         frozen = replace(snapshot, account_scope=scope)
         ledger.save(conn, request_id=request_id, created_by=creator, snapshot=frozen, proposal=proposal,
                     ruling=ruling(frozen, proposal), candidate_codes=frozen.candidate_closes)
-    latest = ledger.latest(conn, 'fixture-pool')
+    latest = _latest(conn, 'fixture-pool')
     assert latest['request_id'] == 'second' and latest['proposal'] == keep
-    assert ledger.latest(conn, 'other-pool')['request_id'] == 'third'
+    assert _latest(conn, 'other-pool')['request_id'] == 'third'
 
 
 def test_proposal_reports_field_paths_before_writing(account):
@@ -133,7 +139,7 @@ def test_proposal_reports_field_paths_before_writing(account):
                     candidate_codes=snapshot.candidate_closes)
     assert {e['loc'] for e in error.value.errors()} == {
         ('changes', 0, 'funding_source'), ('changes', 0, 'legs', 0, 'shares'), ('changes', 0, 'valid_until')}
-    assert ledger.latest(conn, snapshot.account_scope) is None
+    assert _latest(conn, snapshot.account_scope) is None
     proposal = rotation()
     del proposal['changes'][0]['legs'][1]['framework']
     with pytest.raises(ValueError, match=r'changes\[0\]\.legs\[1\]\.framework'):

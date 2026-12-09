@@ -89,9 +89,9 @@ def test_journal_and_cost_writes_hash_evidence_before_transaction(book, monkeypa
     hash_file = evidence._hash_file
     reads = []
 
-    def track_hash(fd, digest, content=None):
+    def track_hash(fd, digest):
         reads.append((digest, conn.in_transaction))
-        return hash_file(fd, digest, content)
+        return hash_file(fd, digest)
 
     monkeypatch.setattr(evidence, '_hash_file', track_hash)
     opened_at = datetime.fromisoformat('2026-10-01T00:00:00+08:00')

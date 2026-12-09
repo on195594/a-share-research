@@ -338,8 +338,6 @@ def valuation(code: str) -> dict:
     provider = TushareValuationProvider(query_cache=market.cached_query)
     frame = _frame(provider, provider.fetch_valuation_history,
                    code, start_date=(end - timedelta(days=14)).isoformat(), end_date=end.isoformat())
-    if frame.empty:
-        raise SourceError(f"no valuation rows for {code}")
     return frame.sort_values("trade_date").iloc[-1].to_dict()
 
 
@@ -394,15 +392,13 @@ def report_rc_window(as_of: str, *, days: int = 90, code: str | None = None,
         log.warning("report_rc window %s: %s", as_of, reason)
 
     try:
-        calendar_params = {"exchange": "SSE", "is_open": "1", "start_date": start.strftime("%Y%m%d"),
-                           "end_date": end.strftime("%Y%m%d")}
         pro = None
         if start > end:
             trading_days = []
         else:
             pro = market.client()
             trading_days = sorted(set(market.trade_days(
-                pro, calendar_params["start_date"], calendar_params["end_date"])), reverse=True)
+                pro, start.strftime("%Y%m%d"), end.strftime("%Y%m%d"))), reverse=True)
     except Exception as exc:
         failure(exc)
         return result

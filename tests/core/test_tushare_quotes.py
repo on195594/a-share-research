@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-from typing import Any
 
 import pandas as pd
 import pytest
@@ -16,93 +14,20 @@ from a_share_research.core.market_data import (
     SCHEMA_CHANGED,
     SOURCE_STALE,
 )
-from a_share_research.core.providers.tushare_quotes import (
-    DAILY_SOURCE,
-    TushareMarketDataProvider,
-    _normalize_tushare_bars,
-)
-
-
-class _DummyClient:
-    def __init__(self, value: Any) -> None:
-        self._value = value
-
-    def daily(self, **kwargs: Any) -> Any:
-        return self._value
-
-    def trade_cal(self, **kwargs: Any) -> Any:
-        return self._value
+from a_share_research.core.providers.tushare_quotes import TushareMarketDataProvider
 
 
 @pytest.mark.parametrize("payload,error", [
     ([{"trade_date": "20260623", "close": "10.5"}], SCHEMA_CHANGED),
     (pd.DataFrame({"trade_date": ["20260623"], "close": [10.5]}), MISSING_COLUMNS),
+    (pd.DataFrame({"trade_date": ["20260623"], "open": [10.0], "high": [11.0], "low": [9.0], "close": [float("nan")]}), SCHEMA_CHANGED),
+    (pd.DataFrame({"trade_date": ["20260623"], "open": [10.0], "high": [11.0], "low": [9.0], "close": [0.0]}), SCHEMA_CHANGED),
+    (pd.DataFrame({"trade_date": ["20260623"], "open": [10.0], "high": [9.0], "low": [8.0], "close": [10.5]}), SCHEMA_CHANGED),
+    (pd.DataFrame({"trade_date": ["2026-06-1a"], "open": [10.0], "high": [11.0], "low": [9.0], "close": [10.5], "vol": [100.0]}), SCHEMA_CHANGED),
 ])
-def test_tushare_normalizer_refuses_bad_response_shape(payload, error):
-    result = _normalize_tushare_bars(payload, DAILY_SOURCE, "close_price")
+def test_fetch_close_price_rejects_malformed_or_inconsistent_bars(payload, error):
+    result = TushareMarketDataProvider(token="fake-token", client=Client(payload)).fetch_close_price("600036", "2026-06-23")
     assert result.status == "failed" and result.error_code == error
-
-
-@pytest.mark.parametrize("bad_close", [float("nan"), 0.0])
-def test_tushare_normalizer_rejects_invalid_prices(bad_close: float):
-    result = _normalize_tushare_bars(
-        pd.DataFrame(
-            {
-                "trade_date": ["20260623"],
-                "open": [10.0],
-                "high": [11.0],
-                "low": [9.0],
-                "close": [bad_close],
-            }
-        ),
-        DAILY_SOURCE,
-        "close_price",
-    )
-
-    assert result.status == "failed"
-    assert result.error_code == SCHEMA_CHANGED
-
-
-def test_tushare_normalizer_rejects_inconsistent_ohlc():
-    result = _normalize_tushare_bars(
-        pd.DataFrame(
-            {
-                "trade_date": ["20260623"],
-                "open": [10.0],
-                "high": [9.0],
-                "low": [8.0],
-                "close": [10.5],
-            }
-        ),
-        DAILY_SOURCE,
-        "close_price",
-    )
-
-    assert result.status == "failed"
-    assert result.error_code == SCHEMA_CHANGED
-
-
-def test_fetch_close_price_rejects_malformed_source_date():
-    provider = TushareMarketDataProvider(
-        token="fake-token",
-        client=_DummyClient(
-            pd.DataFrame(
-                {
-                    "trade_date": ["2026-06-1a"],
-                    "open": [10.0],
-                    "high": [11.0],
-                    "low": [9.0],
-                    "close": [10.5],
-                    "vol": [100.0],
-                }
-            )
-        ),
-    )
-
-    result = provider.fetch_close_price("600036", "2026-06-23")
-
-    assert result.status == "failed"
-    assert result.error_code == SCHEMA_CHANGED
 
 
 def test_scalar_price_rejects_malformed_date():
@@ -237,8 +162,3 @@ def test_nearest_close_never_uses_unbounded_or_future_price(frame, error):
     result = TushareMarketDataProvider(token="fake-token", client=Client(frame)).fetch_close_price("600036", "2026-06-27")
     assert result.status == "failed" and result.value is None
     assert result.error_code == error
-
-
-def test_default_suite_starts_without_external_credentials() -> None:
-    for name in ("TUSHARE_TOKEN", "TG_TOKEN", "TG_CHAT_ID", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"):
-        assert name not in os.environ

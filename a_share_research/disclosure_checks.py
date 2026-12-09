@@ -246,12 +246,9 @@ def judge(item: dict, observation: dict) -> dict | None:
             "outcome": outcome, "direction": direction, "reason": reason}
 
 
-def periodic_observation(table: list[dict], period: str, *, identity: str, announced: str,
-                         acquired: bool = False) -> dict:
+def periodic_observation(table: list[dict], period: str, *, identity: str, announced: str) -> dict:
     """Adapt the V1 financial table, preserving exact values and unavailable reasons."""
     values: dict[str, _Interval] = {}
-    acquired = acquired or any(period in (row.get(key) or {}) for row in table
-                               for key in ("values", "exact_values", "unavailable"))
     for row in table:
         if not row["id"].startswith("T."):
             continue
@@ -259,11 +256,10 @@ def periodic_observation(table: list[dict], period: str, *, identity: str, annou
             values[row["id"]] = {"low": None, "high": None, "reason": reason}
         else:
             points = row.get("exact_values") or row.get("values") or {}
-            if period in points or acquired:
-                value = _number(points.get(period))
-                values[row["id"]] = {"low": value, "high": value}
-                if value is None:
-                    values[row["id"]]["reason"] = "已取得该期报表，但目标字段缺失"
+            value = _number(points.get(period))
+            values[row["id"]] = {"low": value, "high": value}
+            if value is None:
+                values[row["id"]]["reason"] = "已取得该期报表，但目标字段缺失"
     return {"source": "periodic", "period": period, "identity": identity, "announced": announced, "values": values}
 
 
@@ -308,5 +304,5 @@ def normalize_periodic(groups: list[dict], code: str) -> list[dict]:
         base = _base(row, code, 'periodic')
         announced = max(base['announced'], _day(row['f_ann_date']) if row.get('f_ann_date') else base['announced'])
         identity = f"{base['identity']}:{group['statement']}:{announced}:{row.get('update_flag') or ''}"
-        observations.append(periodic_observation(group['table'], base['period'], identity=identity, announced=announced, acquired=True))
+        observations.append(periodic_observation(group['table'], base['period'], identity=identity, announced=announced))
     return _unique(observations)
