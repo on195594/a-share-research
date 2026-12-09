@@ -12,14 +12,14 @@ from a_share_research import eval_report
 from a_share_research import report as report_body
 from a_share_research import db, disclosure_checks, evidence, market, model_profile, runner_process, sources, stance as stances, stock_codes, valuation
 from a_share_research.core.providers.tushare_common import TushareHTTPError
-from a_share_research.prompts import prompts_sha256, render_prompt
+from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import ResearchSession
 from a_share_research.reviewing import ReviewLedger, digest
 from a_share_research.material import (Material, ResearchError, ScopeError, estimate_rows, estimate_source, gather,
                                         replay_material)
 from a_share_research.drafts import _verified_facts, open_questions, published
 from a_share_research.checking import SECTIONS
-from a_share_research.research_tools import active_methods_digest, run_method_catalog
+from a_share_research.research_tools import run_method_catalog
 
 log = logging.getLogger(__name__)
 
@@ -333,7 +333,7 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
         deadline = time.monotonic() + active.profile.limits.run_seconds
         limit = active.profile.limits.model_calls
         identity = model_profile.run_identity(limit, profile=active.profile, profile_sha256=active.sha256) | {
-            "prompts_sha256": prompts_sha256(), "replay_of": replay_of, "material_sha256": None}
+            "replay_of": replay_of, "material_sha256": None}
         started_at = run["started_at"] or db.now()
         db.update_run(conn, run_id, status="running", step="gather", started_at=started_at,
                       identity=json.dumps(identity))
@@ -379,8 +379,6 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
             material.extra["method_catalog"] = run_method_catalog(
                 conn, before=started_at,
                 cards_dir=os.environ.get("METHOD_CARDS_DIR"))
-        identity["methods_sha256"] = active_methods_digest(material.extra.get("method_catalog", []))
-        db.update_run(conn, run_id, identity=json.dumps(identity))
         db.update_run(conn, run_id, code=material.code, name=material.name)
         source_sha = None
         if replay_of is not None:
