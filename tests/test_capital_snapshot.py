@@ -65,8 +65,8 @@ def account(tmp_path, bind_account, monkeypatch):
             db.save_report(conn, run, code, 'fixture', '2026Q3', passed, None, {})
 
         binding = dict(schema_version=1, account_scope='structural-scope', account_id='fixture', mirror_watermark={})
-        source = dict(mode='ledger', watermark=binding, source_sha256='a'*64, state_sha256='b'*64,
-                      account_version=1, updated_at=AS_OF.isoformat(), asset=None)
+        source = dict(mode='ledger', watermark=binding, account_version=1,
+                      last_observation_id=0, last_analysis_id=0, updated_at=AS_OF.isoformat(), asset=None)
         context = dict(schema_version=2, request=dict(action='policy.monitor', expected_activation_id=1), source=source)
         opportunity = dict(code='600995', close=7, close_date='2026-12-01', verdict='值得继续研究', card_status='有效',
                            stance_action='等价格', stance_price=7, stance_valid_until='2026-12-31')
@@ -78,10 +78,10 @@ def account(tmp_path, bind_account, monkeypatch):
                       review_prompts=[dict(code='600995', kind='research_opportunity', detail='long alert text')],
                       research=dict(candidates=[opportunity]))
         conn.execute("""INSERT INTO policy_evaluations
-            (identity,activation_id,created_at,created_by,request_id,input_hash,result_hash,input,result,
-             capture_context,capture_context_hash) VALUES (?,1,?,?,'monitor',?,?,'{}',?,?,?)""",
-            (manifest['identity'], AS_OF.isoformat(), owner.key_id, gate.digest({}), gate.digest(result),
-             gate.canonical(result), gate.canonical(context), gate.digest(context)))
+            (identity,activation_id,created_at,created_by,request_id,input,result,capture_context)
+            VALUES (?,1,?,?,'monitor','{}',?,?)""",
+            (manifest['identity'], AS_OF.isoformat(), owner.key_id,
+             gate.canonical(result), gate.canonical(context)))
 
         history = {'600991': ['10.02', '15', '14'], '600992': [None, '12', '11'], '600993': [None, None, '9']}
         monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
@@ -563,7 +563,7 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
                             lambda codes, industry_cache, quote_day=None: ({c: quotes[c] for c in codes}, industries_result))
 
         # 1. Real monitoring path (policy/capture.py + policy/evaluation.py).
-        row = conn.execute('SELECT mode,source_sha256,updated_at,watermark FROM account_source WHERE id=1').fetchone()
+        row = conn.execute('SELECT mode,updated_at,watermark FROM account_source WHERE id=1').fetchone()
         source = account_input.read(conn, tmp_path, row, verify_evidence=False)
         bundle = capture.collect(db_path, params, source=source, include_research=False)
         monitor = evaluation.evaluate(bundle, params)
