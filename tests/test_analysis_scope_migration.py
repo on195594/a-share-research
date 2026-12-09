@@ -151,13 +151,16 @@ def test_v17_database_upgrades_nonempty_history_without_changing_ids(tmp_path):
                 old.execute(f'PRAGMA user_version={version}')
         insert(old,10,1)
         insert(old,20,1,1,10)
-        before=rows(old)
+        kept=tuple(c for c in _COLUMNS if c!='snapshot_hash')
+        before=[tuple(row) for row in old.execute(f"SELECT {','.join(kept)} FROM account_analysis_history ORDER BY id")]
     finally:
         old.close()
     upgraded=db.migrate_database(path)
     try:
-        assert rows(upgraded)==before
+        after=[tuple(row) for row in upgraded.execute(f"SELECT {','.join(kept)} FROM account_analysis_history ORDER BY id")]
+        assert after==before
+        assert 'snapshot_hash' not in {r[1] for r in upgraded.execute('PRAGMA table_info(account_analysis_history)')}
         assert upgraded.execute('PRAGMA foreign_key_check').fetchall()==[]
-        assert upgraded.execute('PRAGMA user_version').fetchone()[0]>=18
+        assert upgraded.execute('PRAGMA user_version').fetchone()[0]==31
     finally:
         upgraded.close()
