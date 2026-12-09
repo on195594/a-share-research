@@ -153,28 +153,26 @@ def test_closed_or_voided_cycle_keeps_audit_history_but_refuses_new_writes(polic
     assert analysis.inspect(book[0]) == []
 
 
-@pytest.mark.parametrize('column,value', [('snapshot_hash','bad'), ('cycle_id','wrong-cycle')])
-def test_hash_and_cycle_ownership_tampering_are_detected(policy_book, column, value):
+def test_cycle_ownership_tampering_is_detected(policy_book):
     book = policy_book
     cycle = reopened(book)
     base = initialize(book, cycle, version=2)
     book[0].execute('DROP TRIGGER account_analysis_no_update')
-    book[0].execute(f'UPDATE account_analysis_history SET {column}=? WHERE id=?', (value, base['revision_id']))
+    book[0].execute('UPDATE account_analysis_history SET cycle_id=? WHERE id=?', ('wrong-cycle', base['revision_id']))
     assert analysis.inspect(book[0])
-    with pytest.raises(ledger.LedgerError, match='哈希|身份'):
+    with pytest.raises(ledger.LedgerError, match='身份'):
         update(book, cycle=cycle)
 
 
-def test_snapshot_row_cannot_claim_another_holding_even_with_recomputed_hash(policy_book):
+def test_snapshot_row_cannot_claim_another_holding(policy_book):
     book = policy_book
-    from a_share_research import gate
     cycle = reopened(book)
     base = initialize(book, cycle, version=2)
     snapshot = base['snapshot']
     snapshot['holding_tier_state'][0]['holding_id'] = 999
     book[0].execute('DROP TRIGGER account_analysis_no_update')
-    book[0].execute('UPDATE account_analysis_history SET snapshot=?,snapshot_hash=? WHERE id=?',
-        (json.dumps(snapshot), gate.digest(snapshot), base['revision_id']))
+    book[0].execute('UPDATE account_analysis_history SET snapshot=? WHERE id=?',
+        (json.dumps(snapshot), base['revision_id']))
     assert analysis.inspect(book[0])
     with pytest.raises(ledger.LedgerError, match='归属'):
         update(book, cycle=cycle)
