@@ -1,6 +1,5 @@
 """Research evidence tools, caches, traces and snapshots owned by the worker."""
 
-import hashlib
 import json
 import logging
 import os
@@ -190,7 +189,7 @@ def method_cards(root) -> list[dict]:
             continue
         cards.append({"card": path.stem, "title": meta["title"], "verified_at": meta.get("verified_at") or None,
                       "source_urls": re.findall(r"https?://[^\s,\]]+", meta.get("sources", "")),
-                      "sha256": hashlib.sha256(raw.encode()).hexdigest(), "method": {"text": page[2].strip()}})
+                      "method": {"text": page[2].strip()}})
     if not cards:
         log.warning("方法卡目录没有可用卡片：%s", root)
     return cards
@@ -199,11 +198,6 @@ def method_cards(root) -> list[dict]:
 def run_method_catalog(conn, *, before, cards_dir=None) -> list[dict]:
     catalog = method_catalog(conn, before=before)
     return catalog if not cards_dir else catalog + method_cards(cards_dir)
-
-
-def active_methods_digest(catalog: list[dict]) -> str:
-    """Hash the exact frozen catalog, shared by exploration and method retrieval."""
-    return hashlib.sha256(json.dumps(catalog, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def research_methods(conn, query: str, *, catalog=None) -> list[dict]:
