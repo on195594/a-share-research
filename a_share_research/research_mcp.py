@@ -462,16 +462,26 @@ class ResearchSession:
             self.flush()
 
 
+def _is_only_broken_pipe(exc: BaseException) -> bool:
+    if isinstance(exc, BrokenPipeError):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return all(_is_only_broken_pipe(item) for item in exc.exceptions)
+    return False
+
+
 async def serve_stdio(session: ResearchSession, child_stdout: BinaryIO, child_stdin: BinaryIO, *,
                       terminate: Callable[[], None]):
     """Serve a Popen child's binary pipes. EOF from the child ends the session."""
     failure = None
+    completed = False
     try:
         with (io.TextIOWrapper(child_stdout, encoding="utf-8") as rd,
               io.TextIOWrapper(child_stdin, encoding="utf-8", line_buffering=True) as wr):
             async with stdio_server(stdin=anyio.wrap_file(rd), stdout=anyio.wrap_file(wr)) as streams:
                 try:
                     await session.serve(*streams)
+                    completed = True
                 except anyio.get_cancelled_exc_class():
                     # A failed pipe task cancels the session; its group carries the actual error.
                     raise
@@ -479,6 +489,9 @@ async def serve_stdio(session: ResearchSession, child_stdout: BinaryIO, child_st
                     failure = exc
                     # Release the SDK's blocking pipe reader on failure or worker deadline.
                     terminate()
+    except (BrokenPipeError, ExceptionGroup) as exc:
+        if not (completed and failure is None and _is_only_broken_pipe(exc)):
+            raise
     finally:
         # Killing the peer can also break an SDK shutdown write. Preserve the run's actual cause.
         if failure is not None:

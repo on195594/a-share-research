@@ -52,7 +52,8 @@ function declaresEveryObject(schema: unknown): boolean {
 type Submission = Decision & { result?: AgentToolResult };
 type Receipt = JsonObject & { charged?: boolean; evidence_delta?: 0 | 1 };
 
-export async function runResearch(client: McpClient, pi: Pi, models: Models, profile: Profile, stream: StreamFn, runId: number) {
+export async function runResearch(client: McpClient, pi: Pi, models: Models, profile: Profile, stream: StreamFn,
+                                  runId: number, shutdownSignal?: AbortSignal) {
   const resource = await client.readResource("research://run/context");
   const contents = resource.contents[0];
   if (!contents || !("text" in contents)) throw new RunnerError(1, "Missing research context");
@@ -80,6 +81,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
   }
 
   async function ask(step: Stage, systemPrompt: string, prompt: string): Promise<Submission> {
+    if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
     const roleName = profile.role_for[step];
     const resolvedRole = models[roleName];
     if (!resolvedRole) throw new RunnerError(2, `Role ${roleName} was not resolved for stage ${step}`);
@@ -100,7 +102,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
     let fatal: RunnerError | undefined;
 
     function fail(error: unknown) {
-      if (!(error instanceof RunnerError)) console.error(error);
+      if (!(error instanceof RunnerError) && !shutdownSignal?.aborted) console.error(error);
       fatal = error instanceof RunnerError ? error : new RunnerError(1, "Research MCP or agent failed");
       sealed = true;
       agent.abort();
@@ -247,7 +249,15 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         }, async kind => { await client.request("research/model_error", { kind }); });
       },
     });
-    await agent.prompt(prompt);
+    if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
+    const onAbort = () => agent.abort();
+    shutdownSignal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await agent.prompt(prompt);
+    } finally {
+      shutdownSignal?.removeEventListener("abort", onAbort);
+    }
+    if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
     if (fatal) throw fatal;
     const last = agent.state.messages.findLast(m => m.role === "assistant");
     if (!last || last.stopReason === "error" || last.stopReason === "aborted") throw new RunnerError(3, "pi_runtime");

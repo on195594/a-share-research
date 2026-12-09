@@ -17,13 +17,41 @@ from a_share_research.model_profile import ActiveProfile, ModelProfile, PROFILE_
 from a_share_research.research_mcp import ResearchSession, serve_stdio
 
 MAIN = Path(__file__).resolve().parents[1] / "agent-runner" / "main.ts"
+SHUTDOWN_WAIT_SECONDS = 15
 log = logging.getLogger(__name__)
+
+_shutdown_requested = False
+_active_proc: subprocess.Popen | None = None
+
+
+class WorkerShutdown(BaseException):
+    """合作式 SIGTERM 停机排空完成信号。"""
 
 
 class RunnerError(RuntimeError):
     def __init__(self, category: str, message: str, *, kind: str | None = None):
         super().__init__(message)
         self.category, self.kind = category, kind
+
+
+def clear_shutdown() -> None:
+    global _shutdown_requested
+    _shutdown_requested = False
+
+
+def shutdown_requested() -> bool:
+    return _shutdown_requested
+
+
+def request_shutdown() -> None:
+    global _shutdown_requested
+    _shutdown_requested = True
+    proc = _active_proc
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
 
 
 def _command(*args: str, profile_path: Path = PROFILE_PATH) -> list[str]:
@@ -148,38 +176,77 @@ def _check_exit(code: int, model_error: str | None = None, stderr: str = ""):
 
 def _serve_process(args: list[str], session, deadline: float, *, profile: ModelProfile, profile_bytes: bytes) -> None:
     """Serve `session` over the runner's stdio MCP until it exits; the session's own failure outranks the exit code."""
+    global _active_proc
+    deadline_expired = False
     with _profile_file(profile_bytes) as profile_path, tempfile.TemporaryFile(mode="w+b") as stderr_file:
         with subprocess.Popen(_command(*args, profile_path=profile_path), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=stderr_file, env=_env(profile)) as proc:
+            _active_proc = proc
+            if _shutdown_requested and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+
+            def _kill_on_deadline() -> None:
+                nonlocal deadline_expired
+                deadline_expired = True
+                if proc.poll() is None:
+                    proc.kill()
+
+            def _terminate_child() -> None:
+                if proc.poll() is not None:
+                    return
+                if _shutdown_requested and not deadline_expired:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=SHUTDOWN_WAIT_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                else:
+                    proc.kill()
+
             async def serve():
-                await serve_stdio(session, proc.stdout, proc.stdin, terminate=proc.kill)
+                await serve_stdio(session, proc.stdout, proc.stdin, terminate=_terminate_child)
 
             def read_stderr() -> str:
                 stderr_file.seek(0)
                 return stderr_file.read().decode("utf-8", errors="replace")
 
             try:
-                with time_left(deadline, terminate=proc.kill):
+                with time_left(deadline, terminate=_kill_on_deadline):
                     try:
                         anyio.run(serve)
                     except Exception:
-                        if session.failure:
+                        if _shutdown_requested and not deadline_expired:
+                            _terminate_child()
+                        else:
+                            if session.failure:
+                                raise
+                            # The runner left first, e.g. broken pipe; let it flush stderr, then its exit code names the failure.
+                            try:
+                                proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                            _check_exit(proc.wait(), session.last_error_kind, read_stderr())
                             raise
-                        # The runner left first, e.g. broken pipe; let it flush stderr, then its exit code names the failure.
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
+                    if _shutdown_requested and not deadline_expired:
+                        _terminate_child()
+                    else:
                         _check_exit(proc.wait(), session.last_error_kind, read_stderr())
-                        raise
-                    _check_exit(proc.wait(), session.last_error_kind, read_stderr())
             finally:
+                _active_proc = None
                 # Popen.__exit__ closes both pipes and waits, including after protocol failure.
                 if proc.poll() is None:
-                    proc.kill()
+                    _terminate_child()
                 if stderr := read_stderr().strip():
                     code = proc.wait()
                     log.log(logging.INFO if code == 0 else logging.WARNING, "agent-runner stderr (exit %s): %s", code, stderr)
+    if _shutdown_requested and not deadline_expired:
+        raise WorkerShutdown("worker 收到 SIGTERM，子进程已排空退出")
 
 
 def run_research(session: ResearchSession, *, replay_of: int | None = None) -> None:

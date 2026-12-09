@@ -71,35 +71,43 @@ async function main() {
   const pi = await loadPi();
   const profile = await readProfile(values.profile, pi.schema);
   if (mode === "check") return check(pi, profile);
-  await withWorker(pi, process.stdin, process.stdout, async client => {
-    const runtime = await createRuntime(pi);
-    try {
-      const stages: Stage[] = mode === "capital"
-        ? ["capital_decide"]
-        : [values.replay !== undefined ? "compose" : "explore", "repair", "review"];
-      const roles = [...new Set(stages.map(stage => profile.role_for[stage]))];
-      const models = await resolveModels(pi, runtime, profile, { roles, checkAuth: true });
-      const stream = runtime.streamSimple.bind(runtime);
+  const shutdown = new AbortController();
+  const onSigterm = () => shutdown.abort();
+  process.once("SIGTERM", onSigterm);
+  try {
+    await withWorker(pi, process.stdin, process.stdout, async client => {
+      const runtime = await createRuntime(pi);
       try {
-        if (mode === "run") {
-          await runResearch(client, pi, models, profile, stream, Number(values["run-id"]));
-        } else {
-          await runCapital(client, pi, models, profile, stream, Number(values["task-id"]));
+        const stages: Stage[] = mode === "capital"
+          ? ["capital_decide"]
+          : [values.replay !== undefined ? "compose" : "explore", "repair", "review"];
+        const roles = [...new Set(stages.map(stage => profile.role_for[stage]))];
+        const models = await resolveModels(pi, runtime, profile, { roles, checkAuth: true });
+        const stream = runtime.streamSimple.bind(runtime);
+        try {
+          if (mode === "run") {
+            await runResearch(client, pi, models, profile, stream, Number(values["run-id"]), shutdown.signal);
+          } else {
+            await runCapital(client, pi, models, profile, stream, Number(values["task-id"]), shutdown.signal);
+          }
+        } catch (error) {
+          if (shutdown.signal.aborted) throw new RunnerError(143, "SIGTERM");
+          if (error instanceof RunnerError) throw error;
+          console.error(error);
+          throw new RunnerError(1, mode === "run" ? "Research MCP protocol failed" : "Capital MCP protocol failed");
         }
-      } catch (error) {
-        if (error instanceof RunnerError) throw error;
-        console.error(error);
-        throw new RunnerError(1, mode === "run" ? "Research MCP protocol failed" : "Capital MCP protocol failed");
-      }
-    } finally {
-      try {
-        await runtime.settleCredentialWrites();
       } finally {
-        // Pooled Codex WebSockets stay open for minutes after the last request and would keep the runner alive.
-        pi.ai.cleanupSessionResources();
+        try {
+          await runtime.settleCredentialWrites();
+        } finally {
+          // Pooled Codex WebSockets stay open for minutes after the last request and would keep the runner alive.
+          pi.ai.cleanupSessionResources();
+        }
       }
-    }
-  }, profile.limits.run_seconds * 1000);
+    }, profile.limits.run_seconds * 1000);
+  } finally {
+    process.off("SIGTERM", onSigterm);
+  }
 }
 
 if (import.meta.main) {
@@ -108,6 +116,6 @@ if (import.meta.main) {
   } catch (error) {
     const safe = error instanceof RunnerError ? error : new RunnerError(2, "Check runner arguments, pi installation and configuration files");
     process.exitCode = safe.code;
-    console.error(safe.message);
+    if (safe.code !== 143) console.error(safe.message);
   }
 }
