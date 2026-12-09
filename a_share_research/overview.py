@@ -467,8 +467,8 @@ def _positions(conn, source, code: str | None = None):
 
 def _saved_monitor(conn, evaluation_id=None):
     # A historical deep link keeps the same account and capture constraints as the latest summary.
-    columns = ('e.id, e.identity, e.activation_id, e.created_at, e.result, e.capture_context, e.capture_context_hash'
-               if evaluation_id is None else 'e.*')
+    columns = ('e.id, e.identity, e.activation_id, e.created_at, e.result, e.capture_context'
+               if evaluation_id is None else policies._evaluation_columns(conn, alias='e'))
     query = f"""
         SELECT {columns} FROM policy_evaluations e JOIN account_source s
           ON json_extract(e.capture_context, '$.source.watermark.account_id') = json_extract(s.watermark, '$.account_id')
@@ -481,7 +481,7 @@ def _saved_monitor(conn, evaluation_id=None):
         if row is None:
             return None
         # Monitor capture validation uses only its context and activation.
-        fields = policies._capture_fields(row['capture_context'], row['capture_context_hash'], row['activation_id'], None)
+        fields = policies._capture_fields(row['capture_context'], row['activation_id'], None)
         return {k: row[k] for k in ('id', 'identity', 'activation_id', 'created_at')} | fields | {
             'result': json.loads(row['result'])}
     row = conn.execute(query + ' AND e.id=?', (evaluation_id,)).fetchone()
