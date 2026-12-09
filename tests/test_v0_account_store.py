@@ -172,14 +172,17 @@ def test_revoked_key_cannot_initialize_or_read_policy_account(policy_book):
     assert caught.value.status == 403
 
 
-def test_source_hash_tampering_is_detected_by_read_and_inspection(policy_book):
+def test_opening_omits_source_hash_and_accepts_legacy_profile_with_code_sha256(policy_book):
+    from a_share_research import gate
     book = policy_book
-    initialize(book)
-    book[0].execute('DROP TRIGGER policy_v0_account_openings_no_update')
-    book[0].execute("UPDATE policy_v0_account_openings SET source_hash='tampered'")
-    with pytest.raises(ledger.LedgerError, match='哈希'):
-        read(book)
-    assert any('哈希' in item for item in account_store.inspect(book[0]))
+    opened = initialize(book)
+    assert 'source_hash' not in opened
+    legacy_params = dict(algorithm_version=1, main_entry_ratio='0.5',
+                         stops={'A': ['-15', '-20']}, code_sha256='f' * 64)
+    legacy_id = 'v0:' + gate.digest(legacy_params)
+    book[0].execute('INSERT INTO policy_v0_profiles VALUES (?,?,?)',
+                    (legacy_id, '2026-10-01T00:00:00+08:00', gate.canonical(legacy_params)))
+    assert account_store.inspect(book[0]) == []
 
 
 @pytest.mark.parametrize('combined', [False, True])

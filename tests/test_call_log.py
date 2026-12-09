@@ -1,7 +1,6 @@
 """Tool-loop rounds store only appended messages; captured production-shape prompts rebuild exactly."""
 
 import gzip
-import hashlib
 import json
 from pathlib import Path
 
@@ -12,9 +11,7 @@ CHAIN = json.loads(gzip.decompress((Path(__file__).parent / "data" / "explore-ca
 PROMPTS = [call["prompt"] for call in CHAIN["calls"]]
 
 
-def test_captured_rounds_compact_and_expand_to_the_hashed_prompt():
-    for call in CHAIN["calls"]:
-        assert hashlib.sha256(call["prompt"].encode()).hexdigest() == call["prompt_sha256"]
+def test_captured_rounds_compact_and_expand_exactly():
     for base, prompt in zip(PROMPTS, PROMPTS[1:]):
         delta = db.compact_prompt(base, prompt)
         assert delta is not None and len(delta) < len(prompt) / 2
@@ -36,8 +33,7 @@ def chained(path, *, base=True):
     run = db.create_run(conn, "600309.SH", status="running")
     previous = None
     for prompt in PROMPTS:
-        call = db.log_call(conn, run, "explore", prompt, base=previous if base else None,
-                           identity={"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()})
+        call = db.log_call(conn, run, "explore", prompt, base=previous if base else None)
         previous = (call, prompt)
     return conn
 
@@ -58,15 +54,12 @@ def test_integrity_reports_a_round_that_no_longer_rebuilds(tmp_path):
     problems, counts = integrity.check(path, tmp_path / "pdf")
     assert problems == [] and counts["calls"] == 3
     conn = db.migrate_database(path)
-    middle = conn.execute("SELECT id, prompt FROM calls ORDER BY id LIMIT 1 OFFSET 1").fetchone()
-    delta = json.loads(middle["prompt"])
-    delta["append"][-1]["content"][0]["text"] += " "
-    conn.execute("UPDATE calls SET prompt = ? WHERE id = ?", (json.dumps(delta, ensure_ascii=False), middle["id"]))
+    middle = conn.execute("SELECT id FROM calls ORDER BY id LIMIT 1 OFFSET 1").fetchone()
+    conn.execute("UPDATE calls SET prompt = '{' WHERE id = ?", (middle["id"],))
     conn.close()
     problems, _ = integrity.check(path, tmp_path / "pdf")
-    # The edited round and the one built on it no longer match what was sent.
-    assert problems == [f"模型调用 {middle['id']}：提示与调用时记录的哈希不符",
-                        f"模型调用 {middle['id'] + 1}：提示与调用时记录的哈希不符"]
+    assert problems == [f"模型调用 {middle['id']}：提示无法还原（前一轮或共享块缺失）",
+                        f"模型调用 {middle['id'] + 1}：提示无法还原（前一轮或共享块缺失）"]
 
 
 def test_integrity_reports_a_broken_chain(tmp_path):
@@ -107,11 +100,11 @@ def test_integrity_reports_calls_built_on_a_damaged_block(tmp_path):
     path = tmp_path / "app.db"
     conn = db.migrate_database(path)
     run = db.create_run(conn, "600309.SH", status="running")
-    sha = hashlib.sha256(COMPOSE.encode()).hexdigest()
-    first = db.log_call(conn, run, "compose", COMPOSE, block=BLOCK, identity={"prompt_sha256": sha})
-    db.log_call(conn, run, "compose", COMPOSE, block=BLOCK, identity={"prompt_sha256": sha})
-    conn.execute("UPDATE prompt_blocks SET text = text || ' '")
+    first = db.log_call(conn, run, "compose", COMPOSE, block=BLOCK)
+    db.log_call(conn, run, "compose", COMPOSE, block=BLOCK)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("DELETE FROM prompt_blocks")
     conn.close()
     problems, _ = integrity.check(path, tmp_path / "pdf")
-    assert problems == [f"模型调用 {first}：提示与调用时记录的哈希不符",
-                        f"模型调用 {first + 1}：提示与调用时记录的哈希不符"]
+    assert f"模型调用 {first}：提示无法还原（前一轮或共享块缺失）" in problems
+    assert f"模型调用 {first + 1}：提示无法还原（前一轮或共享块缺失）" in problems

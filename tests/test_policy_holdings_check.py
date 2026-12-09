@@ -46,7 +46,7 @@ def test_saved_receipt_hashes_replay_retry_and_no_account_write(configured):
     assert saved['mode'] == 'service_holdings_check_capture'
     assert saved['capture_context']['schema_version'] == 8
     assert saved['identity'] == manifest['identity'] and saved['activation_id'] == active['id']
-    assert saved['input_hash'] == gate.digest(saved['input']) and saved['result_hash'] == gate.digest(saved['result'])
+    assert 'input_hash' not in saved and 'result_hash' not in saved
     assert saved['result'] == holdings_check.evaluate(saved['input'], manifest['parameters'])
     assert saved['result']['status'] == 'no_holdings' and saved['result']['exit_code'] == 0
     assert saved['result']['stderr'] == '' and saved['result']['checks'] == []
@@ -74,8 +74,7 @@ def test_tampered_holdings_check_action_is_rejected(configured):
     conn.execute('DROP TRIGGER policy_evaluations_no_update')
     context = deepcopy(saved['capture_context'])
     context['request']['action'] = 'policy.monitor'
-    conn.execute('UPDATE policy_evaluations SET capture_context=?,capture_context_hash=?',
-                 (gate.canonical(context), gate.digest(context)))
+    conn.execute('UPDATE policy_evaluations SET capture_context=?', (gate.canonical(context),))
     with pytest.raises(registry.PolicyError, match='损坏'):
         registry.evaluation(conn, principals['assistant'], saved['id'])
     assert registry.inspect(conn)
