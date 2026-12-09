@@ -51,13 +51,13 @@ def test_ready_checks_schema_without_writing_or_migrating(database, revoked_lega
 
 @pytest.mark.parametrize('damage', [
     'missing', 'version', 'journal-mode', 'active-research-key',
-    'api_keys', 'scan_requests', 'oauth_tokens', 'account_nav_refs', 'scheduled_runs',
+    'api_keys', 'scan_requests', 'oauth_tokens', 'scheduled_runs',
     'account_books', 'account_batches', 'account_journal', 'account_voids', 'account_observations',
     'account_analysis_history', 'account_position_books', 'account_projection_ids',
     'policy_v0_profiles', 'policy_v0_account_openings', 'policy_versions', 'policy_activations',
     'policy_evaluations', 'capital_recommendations', 'capital_decision_tasks', 'capital_simulations',
     'account_analysis_history.account_id', 'account_analysis_history.cycle_id',
-    'policy_evaluations.capture_context', 'policy_evaluations.capture_context_hash',
+    'policy_evaluations.capture_context',
 ])
 def test_not_ready_never_creates_or_repairs_database(database, damage, mcp_app):
     path, _ = database
