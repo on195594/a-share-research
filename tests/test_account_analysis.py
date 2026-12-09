@@ -109,7 +109,7 @@ def test_evidence_failure_and_sql_failure_do_not_append_partial_revision(branch)
 
 @pytest.mark.parametrize('column,value,match', [
     ('parent_id', None, '前序关系'),
-    ('snapshot_hash', 'bad', '哈希'),
+    ('request_hash', 'bad', '哈希'),
     ('evidence_hashes', '[]', '证据'),
     ('source', 'unknown', '未知来源'),
 ])
@@ -211,7 +211,7 @@ def test_latest_shadow_visible_with_legacy_unchanged_and_all_connections_readonl
 
 
 @pytest.mark.parametrize('change,match', [
-    ('missing', '缺少'), ('drift', '基线已变化'), ('company', '公司身份'), ('hash', '哈希'),
+    ('missing', '缺少'), ('drift', '基线已变化'), ('company', '公司身份'), ('malformed', '不完整'),
 ])
 def test_invalid_shadow_refuses_to_return_connection(branch, tmp_path, change, match):
     conn, principal, *_ = branch
@@ -224,8 +224,9 @@ def test_invalid_shadow_refuses_to_return_connection(branch, tmp_path, change, m
         elif change == 'company':
             conn.execute("UPDATE holdings SET code='600003' WHERE id=1")
         else:
+            rev = historical_revision(branch, 1, request(branch))
             conn.execute('DROP TRIGGER account_analysis_no_update')
-            conn.execute("UPDATE account_analysis_history SET snapshot_hash='bad' WHERE holding_id=1")
+            conn.execute("UPDATE account_analysis_history SET snapshot='{}' WHERE id=?", (rev['revision_id'],))
     with pytest.raises(sqlite3.OperationalError, match=match):
         with _projected_session(tmp_path):
             pytest.fail('invalid projection must not yield a connection')
