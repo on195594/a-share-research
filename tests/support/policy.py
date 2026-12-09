@@ -17,13 +17,23 @@ def historical_replay(setup, request_id):
     """Seed a v19 receipt to exercise readers after the replay writer was retired."""
     _, conn, principals, manifest, activation, bundle, _ = setup
     result = evaluation.evaluate(bundle, manifest['parameters'])
-    row = conn.execute(
-        'INSERT INTO policy_evaluations '
-        '(identity,activation_id,created_at,created_by,request_id,input_hash,result_hash,input,result) '
-        'VALUES (?,?,?,?,?,?,?,?,?)',
-        (manifest['identity'], activation['id'], db.now(), principals['assistant'].key_id, request_id,
-         gate.digest(bundle), gate.digest(result), gate.canonical(bundle), gate.canonical(result)),
-    )
+    cols = {r[1] for r in conn.execute('PRAGMA table_info(policy_evaluations)')}
+    if 'input_hash' in cols:
+        row = conn.execute(
+            'INSERT INTO policy_evaluations '
+            '(identity,activation_id,created_at,created_by,request_id,input_hash,result_hash,input,result) '
+            'VALUES (?,?,?,?,?,?,?,?,?)',
+            (manifest['identity'], activation['id'], db.now(), principals['assistant'].key_id, request_id,
+             gate.digest(bundle), gate.digest(result), gate.canonical(bundle), gate.canonical(result)),
+        )
+    else:
+        row = conn.execute(
+            'INSERT INTO policy_evaluations '
+            '(identity,activation_id,created_at,created_by,request_id,input,result) '
+            'VALUES (?,?,?,?,?,?,?)',
+            (manifest['identity'], activation['id'], db.now(), principals['assistant'].key_id, request_id,
+             gate.canonical(bundle), gate.canonical(result)),
+        )
     return registry.evaluation(conn, principals['assistant'], row.lastrowid)
 
 
@@ -55,8 +65,8 @@ def bind_empty_ledger(conn, principal, directory: Path, *, account_id: str = 'a'
     position_store.initialize(conn, principal, account_id, [], ev_dir, [sha])
     account_store.initialize(conn, principal, account_id, ev_dir, [sha])
     binding = dict(schema_version=1, account_id=account_id, account_scope=account_scope, mirror_watermark={})
-    conn.execute('INSERT INTO account_source VALUES(1,?,?,?,?)',
-                 ('ledger', 'a' * 64, db.now(), gate.canonical(binding)))
+    conn.execute('INSERT INTO account_source (id,mode,updated_at,watermark) VALUES(1,?,?,?)',
+                 ('ledger', db.now(), gate.canonical(binding)))
     return binding
 
 
@@ -69,7 +79,7 @@ def policy_input_book(tmp_path):
         cycle_analysis.initialize(conn,principal,'a','legacy:1',cycle_analysis.Initialize(
             expected_account_version=0,evidence_hashes=[sha],legacy_revision_id=baseline['revision_id']),directory)
         binding=dict(schema_version=1,account_id='a',account_scope='structural-scope',mirror_watermark={})
-        conn.execute('INSERT INTO account_source VALUES(1,?,?,?,?)',('ledger','a'*64,db.now(),gate.canonical(binding)))
+        conn.execute('INSERT INTO account_source (id,mode,updated_at,watermark) VALUES(1,?,?,?)',('ledger',db.now(),gate.canonical(binding)))
         yield tmp_path/'app.db',conn,principal,directory,sha
 
 

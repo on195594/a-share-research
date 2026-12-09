@@ -1,6 +1,5 @@
 """Method retrieval and revision using two real, reviewed Moutai corrections."""
 
-import hashlib
 import json
 from contextlib import closing
 from copy import deepcopy
@@ -12,7 +11,7 @@ from a_share_research import api_keys, db, service
 from a_share_research.checking import check
 from a_share_research.research import _research_context
 from a_share_research.research_tools import (
-    ResearchTools, active_methods_digest, method_cards, method_catalog, research_methods, run_method_catalog,
+    ResearchTools, method_cards, method_catalog, research_methods, run_method_catalog,
 )
 from a_share_research.tools.registry import Context, invoke, visible_tools
 from support.reports import MATERIAL, report
@@ -31,7 +30,6 @@ def test_only_completed_revision_replaces_the_target_method(tmp_path):
                       json.dumps(row["body"]), row["created_at"]))
     original = conn.execute("SELECT body FROM reports WHERE id=11").fetchone()[0]
     frozen = method_catalog(conn, before=CAPTURED[0]["created_at"])
-    frozen_digest = active_methods_digest(frozen)
     for status in ("running", "failed", "done"):
         db.update_run(conn, 18, status=status)
         found = research_methods(conn, "现金流 口径")
@@ -52,8 +50,7 @@ def test_only_completed_revision_replaces_the_target_method(tmp_path):
     assert (11, "methods[0]") in {(r["report_id"], r["location"]) for r in retrieved}
     assert all(r["report_id"] != 12 for r in retrieved)
     assert material.extra["methods_used"] == retrieved
-    assert active_methods_digest(frozen) == frozen_digest
-    assert active_methods_digest(method_catalog(conn)) != frozen_digest
+    assert method_catalog(conn) != frozen
     assert method_catalog(conn, before=CAPTURED[0]["created_at"]) == frozen
     feedback_id = service.submit(conn, "600519", "method-review", parent_report_id=12,
                                  feedback={"location": "methods[0]", "text": CAPTURED[1]["request"]["feedback"]["text"]})
@@ -74,7 +71,7 @@ def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_iden
     cards = method_cards(CARDS)
     assert [card["card"] for card in cards] == ["cyclical-earnings-normalization"]
     card = cards[0]
-    assert card["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert "sha256" not in card
     assert card["source_urls"] == [
         "https://pages.stern.nyu.edu/~adamodar/New_Home_Page/littlebook/commodityvaluedrivers.htm"]
     assert card["title"] and card["verified_at"] == "2026-11-14"
@@ -95,7 +92,6 @@ def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_iden
     assert tools.research_methods("应收保理") == []
     assert material.extra["methods_used"] == cards
     assert '"card": "cyclical-earnings-normalization"' in material.prompt_block()
-    assert active_methods_digest(cards) != active_methods_digest([])
 
     # Minimal labelled variants of the real card: drafts and pages without frontmatter are not loaded.
     (tmp_path / "draft.md").write_bytes(raw.replace(b"status: stable", b"status: draft"))
@@ -117,18 +113,17 @@ def test_registry_method_search_returns_the_catalog_or_directory_gap(tmp_path, m
 
         monkeypatch.setenv("METHOD_CARDS_DIR", str(CARDS))
         catalog = method_cards(CARDS)
-        version = active_methods_digest(catalog)
         found = search("低PE")
-        assert found == {"cards": catalog, "catalog_sha256": version, "gaps": []}
+        assert found == {"cards": catalog, "gaps": []}
         assert "不因行业标签就认定周期性" in found["cards"][0]["method"]["text"]
-        assert search("应收保理") == {"cards": [], "catalog_sha256": version, "gaps": []}
+        assert search("应收保理") == {"cards": [], "gaps": []}
 
         empty = tmp_path / "method-cards"
         empty.mkdir()
         for root, reason in ((empty / "missing", "目录未挂载"), (empty, "没有可用卡片")):
             monkeypatch.setenv("METHOD_CARDS_DIR", str(root))
             result = search("低PE")
-            assert result["cards"] == [] and result["catalog_sha256"] is None
+            assert result["cards"] == [] and "catalog_sha256" not in result
             assert reason in result["gaps"][0]
 
 
@@ -151,10 +146,9 @@ def test_overflow_priority_with_captured_card_without_wiki(term, prioritize):
     card = method_cards(CARDS)[0]
     catalog = historical + [card]
     frozen = deepcopy(catalog)
-    digest = active_methods_digest(catalog)
     found = research_methods(None, f"利润 {term}", catalog=catalog)
     assert found == ([card] + historical[:4] if prioritize else historical[:5])
-    assert catalog == frozen and active_methods_digest(catalog) == digest
+    assert catalog == frozen
 
 
 def test_retrieved_methods_page_label_is_not_adoption():
