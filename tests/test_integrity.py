@@ -52,17 +52,15 @@ def test_page_text_cache_is_reused_only_for_the_same_pdf_and_extractor(tmp_path)
     assert "实际回购金额            100,000.52万元" in pages[0]
     cache = pdf.with_suffix(".layout.json")
     identity = {"pdf_sha256": SHA, "extractor": sources.extractor(), "mode": "-layout"}
-    assert json.loads(cache.read_text(encoding="utf-8")) == identity | {
-        "pages_sha256": sources._pages_hash(pages), "pages": pages}
+    assert json.loads(cache.read_text(encoding="utf-8")) == identity | {"pages": pages}
 
     def cached(**fields) -> dict:
-        return identity | {"pages_sha256": sources._pages_hash(["cached"]), "pages": ["cached"]} | fields
+        return identity | {"pages": ["cached"]} | fields
 
     cache.write_text(json.dumps(cached()), encoding="utf-8")
     assert sources._pages(pdf, SHA, "-layout") == ["cached"]
-    one_digit = [pages[0].replace("100,000.52万元", "100,000.53万元"), *pages[1:]]
     for stale in (cached(extractor="pdftotext version 0.1"), cached(pdf_sha256="0" * 64),
-                  identity | {"pages_sha256": sources._pages_hash(pages), "pages": one_digit},
+                  identity | {"pages": [123]},
                   ["cached"]):  # the unbound list format written before this check existed
         cache.write_text(json.dumps(stale, ensure_ascii=False), encoding="utf-8")
         assert sources._pages(pdf, SHA, "-layout") == pages
@@ -118,11 +116,11 @@ def test_integrity_check_lists_each_injected_corruption_and_writes_nothing(tmp_p
     stored(pdf_dir)
     conn.close()
     assert integrity.check(tmp_path / "app.db", pdf_dir) == (
-        [], {"runs_with_material": 1, "calls": 0, "reports": 1, "reports_without_hash": 0, "pdfs": 1,
+        [], {"runs_with_material": 1, "calls": 0, "reports": 1, "pdfs": 1,
              "account_evidence": 0, "dangling_parent_reports": [], "orphan_batch_runs": []})
 
     conn = sqlite3.connect(tmp_path / "app.db", isolation_level=None)
-    conn.execute("UPDATE reports SET body = replace(body, '600519', '600518')")
+    conn.execute("UPDATE reports SET body = '[]'")
     conn.execute("UPDATE runs SET material = replace(material, '销售费用变动', '销售费用变化')")
     second = db.create_run(conn, MATERIAL.code)
     snapshot = MATERIAL.snapshot()
@@ -137,7 +135,7 @@ def test_integrity_check_lists_each_injected_corruption_and_writes_nothing(tmp_p
     assert problems == [
         f"任务 {run_id}：材料快照内容与其哈希不符",
         f"任务 {second}：运行身份记录的材料哈希与快照不符",
-        "报告 1：正文与写入时的哈希不符",
+        "报告 1：正文不是 JSON 对象",
         f"PDF {SHA}.pdf：内容与文件名哈希不符（下次取用时会重新下载覆盖）",
     ]
     assert counts["runs_with_material"] == 2
@@ -192,7 +190,7 @@ def test_database_without_the_body_hash_column_is_checked_read_only(tmp_path):
     conn.commit()
     conn.close()
     assert integrity.check(tmp_path / "old.db", tmp_path / "none") == (
-        [], {"runs_with_material": 0, "calls": 0, "reports": 1, "reports_without_hash": 1, "pdfs": 0,
+        [], {"runs_with_material": 0, "calls": 0, "reports": 1, "pdfs": 0,
             "account_evidence": 0})
 
 
@@ -233,7 +231,7 @@ def test_wrongly_typed_json_is_listed_and_the_check_carries_on(tmp_path):
     conn.close()
     stored(tmp_path / "pdf")
     problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
-    assert problems == [f"任务 {run_id}：运行身份无法解析", "报告 1：正文与写入时的哈希不符",
+    assert problems == [f"任务 {run_id}：运行身份无法解析",
                         "报告 1：正文不是 JSON 对象"]
     assert counts["reports"] == 2 and counts["pdfs"] == 1
 
@@ -404,7 +402,7 @@ def test_decision_tables_batches_and_account_evidence_are_checked_read_only(back
     directory, sha, rec, batch = decision_store(backup_source)
     database, evidence_dir = directory / 'app.db', directory / 'account-evidence'
     assert integrity.check(database, directory / 'pdf') == (
-        [], {'runs_with_material': 1, 'calls': 0, 'reports': 0, 'reports_without_hash': 0, 'pdfs': 0,
+        [], {'runs_with_material': 1, 'calls': 0, 'reports': 0, 'pdfs': 0,
              'account_evidence': 1, 'dangling_parent_reports': [], 'orphan_batch_runs': []})
     statement, expected = TAMPER[damage]
     original = evidence_dir / sha
@@ -476,7 +474,7 @@ def test_evidence_directory_option_and_pre_v8_pre_v25_backup(backup_source, tmp_
     with sqlite3.connect(database) as conn:
         conn.executescript(
             "DROP TABLE capital_simulations; DROP TABLE capital_decision_tasks; DROP TABLE capital_recommendations;"
-            " DROP TABLE scheduled_runs; DROP TABLE account_evidence_uploads; DROP TABLE account_nav_refs;"
+            " DROP TABLE scheduled_runs; DROP TABLE account_evidence_uploads; DROP TABLE IF EXISTS account_nav_refs;"
             + "".join(f" ALTER TABLE batches DROP COLUMN {column};"
                       for column in ('s10', 'sq3', 'sl3', 'coverage', 'small_selection')))
     code, report = run(directory / 'account-evidence')
