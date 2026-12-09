@@ -5,7 +5,8 @@ import hashlib
 import json
 import os
 import platform
-import tempfile
+import secrets
+import sqlite3
 from contextlib import closing
 from functools import cache
 from pathlib import Path
@@ -21,6 +22,10 @@ Role = Literal["author", "reviewer"]
 Stage = Literal["explore", "compose", "repair", "review", "capital_decide"]
 Reasoning = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 Text = Annotated[str, Field(min_length=1)]
+
+
+class InFlightTaskError(ValueError):
+    """存在运行中或待恢复的研究/资金决定任务，拒绝热切换模型配置。"""
 
 
 class ProfileFields(BaseModel):
@@ -163,55 +168,94 @@ def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | Non
         "effective_model_call_limit": effective_model_call_limit}
 
 
+def _write_private_temp(directory: Path, prefix: str, suffix: str, payload: bytes) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    for _ in range(16):
+        path = directory / f"{prefix}{secrets.token_hex(6)}{suffix}"
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError(f"无法在 {directory} 创建唯一临时文件")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.geteuid() == 0 and path.stat().st_uid != 1000:
+            os.chown(path, 1000, 1000)
+        return path
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _fsync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish_override_locked(conn: sqlite3.Connection, raw_bytes: bytes | None, *,
+                            target: Path | None = None) -> ActiveProfile:
+    """Atomically publish or remove models.json under BEGIN IMMEDIATE with 0600 backup."""
+    destination = override_path() if target is None else target
+    staged: Path | None = None
+    try:
+        if raw_bytes is not None:
+            staged = _write_private_temp(destination.parent, ".models-", ".json", raw_bytes)
+            active = load_active(override=staged)
+            publish_bytes = raw_bytes if active.override_used else None
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            active = load_active(override=destination.parent / f".empty-{secrets.token_hex(6)}.json")
+            publish_bytes = None
+        # Serialize the final check and replace with workers claiming queued runs or capital decisions.
+        with db.transaction(conn):
+            if conn.execute(
+                "SELECT 1 FROM runs WHERE status='running' OR (status='queued' AND step='resumed') LIMIT 1"
+            ).fetchone():
+                raise InFlightTaskError("存在 running 或待恢复的研究任务；未替换配置")
+            if conn.execute("SELECT 1 FROM capital_decision_tasks WHERE status='running' LIMIT 1").fetchone():
+                raise InFlightTaskError("存在 running 资金决定任务；未替换配置")
+            existing = destination.read_bytes() if destination.exists() else None
+            if existing == publish_bytes:
+                return active
+            if existing is not None:
+                _write_private_temp(destination.parent, "models-backup-", ".json", existing)
+            if publish_bytes is not None and staged is not None:
+                os.replace(staged, destination)
+                staged = None
+            else:
+                destination.unlink(missing_ok=True)
+            _fsync_directory(destination.parent)
+        return active
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+
+
 def apply_override(candidate: Path) -> ActiveProfile:
     """Run in the worker environment; check and publish exactly the bytes that were staged."""
     from a_share_research.runner_process import check_profile
 
     target = override_path()
     raw = candidate.read_bytes()
-    staged: Path | None = None
+    staged = _write_private_temp(target.parent, ".models-", ".json", raw)
     try:
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".models-", delete=False) as tmp:
-            staged = Path(tmp.name)
-            tmp.write(raw)
-            tmp.flush()
-            os.fsync(tmp.fileno())
         active = load_active(override=staged)
         check = check_profile(active)
         if not check["ok"]:
             raise ValueError(f"模型预检失败：{check['error']}")
-        # Serialize the final check and replace with workers claiming queued runs or capital decisions.
-        with closing(db.open()) as conn, db.transaction(conn):
-            if conn.execute("SELECT 1 FROM runs WHERE status='running' LIMIT 1").fetchone():
-                raise ValueError("存在 running 研究任务；未替换配置")
-            if conn.execute("SELECT 1 FROM capital_decision_tasks WHERE status='running' LIMIT 1").fetchone():
-                raise ValueError("存在 running 资金决定任务；未替换配置")
-            if target.exists():
-                old = target.read_bytes()
-                backup_path: Path | None = None
-                try:
-                    with tempfile.NamedTemporaryFile(dir=target.parent, prefix="models-backup-", suffix=".json",
-                                                     delete=False) as backup:
-                        backup_path = Path(backup.name)
-                        backup.write(old)
-                        backup.flush()
-                        os.fsync(backup.fileno())
-                    if os.geteuid() == 0 and backup_path.stat().st_uid != 1000:
-                        os.chown(backup_path, 1000, 1000)
-                except BaseException:
-                    if backup_path is not None:
-                        backup_path.unlink(missing_ok=True)
-                    raise
-            if active.override_used:
-                if os.geteuid() == 0 and staged.stat().st_uid != 1000:
-                    os.chown(staged, 1000, 1000)
-                os.replace(staged, target)
-            else:
-                target.unlink(missing_ok=True)
-        return active
     finally:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
+        staged.unlink(missing_ok=True)
+    with closing(db.open()) as conn:
+        return publish_override_locked(conn, raw if active.override_used else None, target=target)
 
 
 def main(argv: list[str] | None = None) -> None:

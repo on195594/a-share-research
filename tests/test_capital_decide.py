@@ -346,6 +346,14 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, inva
     assert second['material_sha256'] != first['material_sha256']
     assert second['contract'] == 26
     run = second['run_id']
+    # Forward compatibility: contracts >= 26 remain confirmed, while boolean JSON true is rejected.
+    conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', 27) WHERE id=?", (run,))
+    upgraded, _ = check(True)
+    assert upgraded['contract'] == 27
+    conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', json('true')) WHERE id=?", (run,))
+    check(False)
+    conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', 26) WHERE id=?", (run,))
+    check(True)
     if invalid == 'ordinary':
         db.update_run(conn, run, request='{}')
     elif invalid in ('contract25', 'unknown_contract'):
@@ -364,6 +372,109 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, inva
     else:
         publish_sample(conn, SAMPLES[2])  # no cherry-picking the older, qualified second check
     check(False)
+
+
+def test_intervening_major_risk_or_forecast_invalidates_older_first_card_until_rechecked(ready_account, monkeypatch):
+    from a_share_research import companies
+
+    (ctx, _) = ready_account
+    conn = ctx.connection
+    code = '601899'
+    close = SAMPLES[0]['body']['valuation_calc']['close']
+    conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
+                 (code, db.now(), close, CLOSE.date().isoformat()))
+    monkeypatch.setattr(companies, 'stock_list', lambda: {code: {'code': code, 'zwjc': SAMPLES[0]['name']}})
+
+    def cite_event(report_id: int, key: str, url: str, title: str, announced: str) -> None:
+        body = json.loads(conn.execute('SELECT body FROM reports WHERE id=?', (report_id,)).fetchone()[0])
+        sources = dict(body.get('sources') or {})
+        sources[key] = {'document': {'code': f'{code}.SH', 'title': title, 'announced': announced, 'url': url}, 'pages': [1]}
+        risks = list(body.get('risks') or [])
+        risks.append({'text': f'已核查{title}披露影响。', 'cites': [{'source': key, 'page': 1, 'quote': title}]})
+        body['sources'] = sources
+        body['risks'] = risks
+        conn.execute('UPDATE reports SET body=? WHERE id=?', (json.dumps(body, ensure_ascii=False), report_id))
+
+    def check_state() -> tuple[str, bool, list[dict]]:
+        library = candidates.library(conn)
+        row, = (x for x in library['visible'] if x['code'] == code)
+        snapshot, _, material = capital_material.prepare(conn)
+        item, = (x for x in material['candidates'] if x['code'] == code)
+        assert row['confirmation'] == item['confirmation']
+        assert row['ready'] is item['ready'] is (code in snapshot.ready_codes)
+        return row['confirmation'], row['ready'], row['pair']
+
+    confirmation, ready, (second, first) = check_state()
+    assert (confirmation, ready) == ('已独立二检', True)
+
+    # Align timestamps so R1 finished on Saturday 11-07 (with Friday market_date 11-04) and R2 ran on 11-19.
+    db.update_run(conn, first['run_id'], created_at='2026-11-07T14:00:00+08:00', finished_at='2026-11-07T14:30:00+08:00')
+    db.update_run(conn, second['run_id'], created_at='2026-11-19T10:00:00+08:00', finished_at='2026-11-19T10:25:00+08:00')
+    conn.execute("UPDATE reports SET created_at='2026-11-07T14:30:00+08:00' WHERE id=?", (first['report_id'],))
+    conn.execute("UPDATE reports SET created_at='2026-11-19T10:25:00+08:00' WHERE id=?", (second['report_id'],))
+
+    scan_id = conn.execute(
+        "INSERT INTO scans(status, requested_at, started_at, finished_at) VALUES ('done', ?, ?, ?)",
+        (CLOSE.isoformat(), CLOSE.isoformat(), CLOSE.isoformat()),
+    ).lastrowid
+
+    # Regression 1: Weekend forecast (announced > Friday market_date) already cited in R1 and R2 is NOT invalidated.
+    weekend_url = 'https://static.cninfo.com.cn/finalpage/2026-11-07/weekend-forecast.PDF'
+    cite_event(first['report_id'], 'S1', weekend_url, '2026年全年业绩预告', '2026-11-07')
+    cite_event(second['report_id'], 'S1', weekend_url, '2026年全年业绩预告', '2026-11-07')
+    conn.execute(
+        "INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at, action) "
+        "VALUES (?, ?, 'doc-weekend', '2026年全年业绩预告', '2026-11-07', ?, 'forecast', 2, '2026-11-07T20:00:00+08:00', 'covered')",
+        (scan_id, f'{code}.SH', weekend_url),
+    )
+    assert check_state()[:2] == ('已独立二检', True)
+
+    # Regression 2: severity=1 or kind='periodic' events not cited in R1 do NOT invalidate older first card.
+    conn.execute(
+        "INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at, action) "
+        "VALUES (?, ?, 'doc-sev1', '股东减持计划提示', '2026-11-10', 'https://static.cninfo.com.cn/sev1.PDF', "
+        "'major_risk', 1, '2026-11-10T20:00:00+08:00', 'covered')",
+        (scan_id, f'{code}.SH'),
+    )
+    conn.execute(
+        "INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at, action) "
+        "VALUES (?, ?, 'doc-periodic', '2026年第三季度报告全文', '2026-10-25', 'https://static.cninfo.com.cn/q3.PDF', "
+        "'periodic', 2, '2026-10-25T20:00:00+08:00', 'skipped')",
+        (scan_id, f'{code}.SH'),
+    )
+    assert check_state()[:2] == ('已独立二检', True)
+
+    # Material mid-quarter event (severity=3 major_risk / severity=2 forecast) cited by R2 ('covered') but missed by R1 -> '缺独立二检'.
+    risk_url = 'https://static.cninfo.com.cn/finalpage/2026-11-18/major-risk-601899.PDF'
+    cite_event(second['report_id'], 'S2', risk_url, '关于收到监管问询函的公告', '2026-11-18')
+    conn.execute(
+        "INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at, action) "
+        "VALUES (?, ?, 'doc-risk-1118', '关于收到监管问询函的公告', '2026-11-18', ?, 'major_risk', 3, '2026-11-19T20:30:00+08:00', 'covered')",
+        (scan_id, f'{code}.SH', risk_url),
+    )
+    assert service.company_card(conn, code)['status'] == '有效'
+    assert check_state()[:2] == ('缺独立二检', False)
+
+    # Owner explicitly queues an independent blind recheck R3 (question="") via service.request_research(..., independent=True).
+    receipt = service.request_research(conn, 'owner-recheck', 'recheck-601899-r3', code, independent=True)
+    r3_run = receipt['run_id']
+    assert json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (r3_run,)).fetchone()[0]) == {
+        'question': '', 'parent_report_id': None, 'feedback': None, 'independent': True,
+    }
+    r3_data = dict(market_date='2026-11-20', capture='r3', extra={'context': []})
+    db.update_run(conn, r3_run, status='done', created_at='2026-11-20T11:00:00+08:00',
+                  finished_at='2026-11-20T11:25:00+08:00', identity='{"contract":27}')
+    r3_sha = db.save_material(conn, r3_run, dict(version=1, data=r3_data, sha256=material_hash(r3_data)))
+    db.save_report(conn, r3_run, code, SAMPLES[2]['name'], SAMPLES[2]['period'], True, SAMPLES[2]['verdict'],
+                   SAMPLES[2]['body'] | dict(material_sha256=r3_sha))
+    r3_report = conn.execute('SELECT id FROM reports WHERE run_id=?', (r3_run,)).fetchone()[0]
+    conn.execute("UPDATE reports SET created_at='2026-11-20T11:25:00+08:00' WHERE id=?", (r3_report,))
+    cite_event(r3_report, 'S1', weekend_url, '2026年全年业绩预告', '2026-11-07')
+    cite_event(r3_report, 'S2', risk_url, '关于收到监管问询函的公告', '2026-11-18')
+
+    final_confirmation, final_ready, pair = check_state()
+    assert (final_confirmation, final_ready) == ('已独立二检', True)
+    assert [card['report_id'] for card in pair] == [r3_report, second['report_id']]
 
 
 def test_frozen_wait_price_and_v2_hurdle_distance_boundaries():

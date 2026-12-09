@@ -34,6 +34,17 @@ class ResearchRequest(BaseModel):
                           description="公开研究问题，不写股数、成本等账户信息；需结合持仓时设 holdings_context=true，由服务冻结持仓快照")
     parent_report_id: int | None = Field(default=None, gt=0)
     holdings_context: bool = False
+    independent: bool = Field(
+        default=False,
+        description="仅在候选处于‘缺独立二检’需补做无议题开仓盲研二检时设为 true（须保持 question 为空，且不得与 parent_report_id 或 holdings_context 同时使用），常规研究勿传",
+    )
+
+
+def _validate_independent(independent: bool, *, question: str = "", parent_report_id: int | None = None,
+                          feedback: dict | None = None, holdings_context: bool | None = None) -> None:
+    if independent and (bool(question.strip()) or parent_report_id is not None
+                        or feedback is not None or holdings_context is True):
+        raise RequestError("独立盲研不能同时指定自定义问题、前序报告、反馈核查或知仓上下文", 400)
 
 
 class FeedbackRequest(BaseModel):
@@ -218,8 +229,10 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
 
 def request_research(conn, requester: str, request_id: str, code: str, *, question: str = "",
                      parent_report_id: int | None = None, holdings_context: bool = False,
-                     form: bool = False, again: bool = False) -> dict:
+                     independent: bool = False, form: bool = False, again: bool = False) -> dict:
     """Replay the accepted intent before consulting the directory, including browser name searches."""
+    _validate_independent(independent, question=question, parent_report_id=parent_report_id,
+                          holdings_context=holdings_context)
     query = _form_query(code) if form else code
     previous = _previous_request(conn, requester, request_id)
     if previous:
@@ -227,7 +240,8 @@ def request_research(conn, requester: str, request_id: str, code: str, *, questi
         queries = (previous["company_key"], saved.get("company_query", previous["name"]))
         if (previous["kind"] != "research" or query not in queries or saved.get("feedback") or saved.get("events")
                 or saved.get("question", "") != question.strip() or saved.get("parent_report_id") != parent_report_id
-                or db.input_mode(saved) != db.input_mode({"holdings_context": holdings_context})):
+                or db.input_mode(saved) != db.input_mode({"holdings_context": holdings_context})
+                or bool(saved.get("independent")) != independent):
             raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
         return run_link(previous["id"])
 
@@ -248,12 +262,12 @@ def request_research(conn, requester: str, request_id: str, code: str, *, questi
         if form:
             return {"q": code, "error": f"{name}属于银行、保险、券商等金融类公司，暂不支持研究。"}
         raise RequestError("金融类公司暂不支持研究")
-    if form and not again and not question.strip() and parent_report_id is None and not holdings_context:
+    if form and not again and not question.strip() and parent_report_id is None and not holdings_context and not independent:
         from a_share_research import reading
         if recent := reading.recent_report(conn, company["code"]):
             return {"q": company["code"], "recent": recent}
     run_id = submit(conn, company["code"], request_id, name=name, question=question, parent_report_id=parent_report_id,
-                    holdings_context=holdings_context, requester=requester,
+                    holdings_context=holdings_context, independent=independent, requester=requester,
                     company_query=query if query != company["code"] else None)
     return run_link(run_id)
 
@@ -287,8 +301,12 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
         raise RequestError("需要 6 位公司代码、1–128 字请求编号；问题不超过 4000 字")
     code = valid_code
     question = question.strip()
-    if independent and (parent_report_id is not None or feedback is not None or holdings_context is True):
-        raise RequestError("独立盲研不能同时指定前序报告、反馈核查或知仓上下文", 400)
+    scoped_id = _request_key(requester, request_id) if requester is not None else request_id
+    if independent and question:
+        if conn.execute("SELECT 1 FROM runs WHERE request_id=?", (scoped_id,)).fetchone() is not None:
+            raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
+    _validate_independent(independent, question=question, parent_report_id=parent_report_id,
+                          feedback=feedback, holdings_context=holdings_context)
     if parent_report_id is not None:
         parent = conn.execute(
             f"SELECT r.company_key, r.name, r.passed, r.body, u.status, u.kind, {db.INPUT_MODE} AS input_mode"

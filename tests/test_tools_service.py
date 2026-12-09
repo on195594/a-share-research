@@ -380,3 +380,69 @@ def test_admission_limit_and_exception_release():
     with gate.acquire(), gate.acquire():
         assert gate.status()['in_flight'] == 2
     assert gate.status()['in_flight'] == 0
+
+
+def test_research_request_independent_flag_idempotency_and_exclusivity(web, tmp_path, monkeypatch, mcp_app):
+    import json
+
+    company = {'code': '600519', 'zwjc': '贵州茅台'}
+    cninfo_calls = []
+
+    def fake_stock_list():
+        cninfo_calls.append(1)
+        return {'600519': company}
+
+    monkeypatch.setattr(companies, 'stock_list', fake_stock_list)
+    token = api_keys.create(web.conn, 'independent-caller')
+    before = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
+
+    with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
+        desc = next(t['description'] for t in list_tools(tools, token).values() if t['name'] == 'research_request')
+        assert 'independent=true' in desc
+
+        # Exclusivity checks run on line 1 before DB lookup or cninfo network calls.
+        for bad_extra in (
+            {'question': '现在能买吗'},
+            {'holdings_context': True},
+            {'parent_report_id': 39},
+        ):
+            err = tool_error(tools, token, 'research_request',
+                             {'code': '600519', 'request_id': 'bad-ind', 'independent': True} | bad_extra)
+            assert err['code'] == 'invalid_arguments'
+        assert cninfo_calls == []
+        assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before
+
+        # Valid independent blind recheck admission and idempotent replay.
+        accepted = tool_data(tools, token, 'research_request',
+                             {'code': '600519', 'request_id': 'ind-1', 'independent': True})['data']
+        run_id = accepted['run_id']
+        saved_req = json.loads(web.conn.execute('SELECT request FROM runs WHERE id=?', (run_id,)).fetchone()[0])
+        assert saved_req == {'question': '', 'parent_report_id': None, 'feedback': None, 'independent': True}
+        assert len(cninfo_calls) == 1
+
+        monkeypatch.setattr(companies, 'stock_list',
+                            lambda: (_ for _ in ()).throw(AssertionError('replay/validation must not hit cninfo')))
+        replay = tool_data(tools, token, 'research_request',
+                           {'code': '600519', 'request_id': 'ind-1', 'independent': True})['data']
+        assert replay['run_id'] == run_id
+
+        # Changing independent on the same request_id returns 409 conflict.
+        conflict = tool_error(tools, token, 'research_request',
+                              {'code': '600519', 'request_id': 'ind-1', 'independent': False})
+        assert conflict['code'] == 'conflict'
+
+        # Invalid combination with an already-used request_id still fails upfront with 400 invalid_arguments (not 409).
+        for bad_extra in ({'question': '现在能买吗'}, {'holdings_context': True}, {'parent_report_id': 39}):
+            err = tool_error(tools, token, 'research_request',
+                             {'code': '600519', 'request_id': 'ind-1', 'independent': True} | bad_extra)
+            assert err['code'] == 'invalid_arguments'
+
+    # Direct service-level status code verification (including feedback path in submit()).
+    with pytest.raises(service.RequestError) as exc_q:
+        service.request_research(web.conn, 'direct', 'ind-q', '600519', question='自定义问题', independent=True)
+    assert exc_q.value.status == 400
+    with pytest.raises(service.RequestError) as exc_fb:
+        service.submit(web.conn, '600519', 'ind-fb', parent_report_id=39,
+                       feedback={'location': 'summary', 'text': '核查'}, independent=True)
+    assert exc_fb.value.status == 400
+    assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before + 1

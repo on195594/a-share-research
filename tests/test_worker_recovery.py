@@ -306,3 +306,106 @@ def test_slow_lane_skips_event_discovery_in_scan_window_and_runs_when_idle(conn,
     # Exceptions in event_discovery never crash the worker loop.
     monkeypatch.setattr(event_discovery, "tick", lambda connection: (_ for _ in ()).throw(RuntimeError("network")))
     assert worker.run_once(conn, "slow") is False
+
+
+def test_cooperative_sigterm_drains_child_and_preserves_running_run_for_single_recover(conn, tmp_path, monkeypatch):
+    import signal
+    import subprocess
+    from a_share_research import runner_process
+
+    run_id = db.create_run(conn, MATERIAL.code, request_id="sigterm-run-1", status="queued")
+    extra_queued = db.create_run(conn, MATERIAL.code, request_id="sigterm-run-2", status="queued")
+    key_id = api_keys.authenticate(conn, api_keys.create(conn, "scoring-caller")).key_id
+    conn.execute(
+        "INSERT INTO scheduled_runs(principal_key_id, job, slot, status, created_at) "
+        "VALUES (?, 'judgment_scoring', '2026-W50', 'running', ?)",
+        (key_id, db.now()),
+    )
+    monkeypatch.setattr(research, "gather", lambda code: research.Material.from_snapshot(deepcopy(MATERIAL.snapshot())))
+
+    drained_marker = tmp_path / "child-drained.txt"
+    child_script = f"""
+import signal, sys, time
+from pathlib import Path
+
+def on_term(signum, frame):
+    Path({str(drained_marker)!r}).write_text("settled", encoding="utf-8")
+    sys.stdout.close()
+    sys.exit(143)
+
+signal.signal(signal.SIGTERM, on_term)
+sys.stdout.write("ready\\n")
+sys.stdout.flush()
+time.sleep(30)
+"""
+    monkeypatch.setattr(runner_process, "_command", lambda *args, profile_path: [sys.executable, "-u", "-c", child_script])
+
+    calls = {"terminate": 0, "kill": 0, "wait_timeouts": []}
+    real_popen = subprocess.Popen
+
+    class SpyPopen(real_popen):
+        def terminate(self):
+            calls["terminate"] += 1
+            return super().terminate()
+
+        def kill(self):
+            calls["kill"] += 1
+            return super().kill()
+
+        def wait(self, timeout=None):
+            if timeout is not None:
+                calls["wait_timeouts"].append(timeout)
+            return super().wait(timeout=timeout)
+
+    monkeypatch.setattr(runner_process.subprocess, "Popen", SpyPopen)
+
+    real_serve_stdio = runner_process.serve_stdio
+
+    async def trigger_sigterm_once_child_ready(session, child_stdout, child_stdin, *, terminate):
+        # Wait until the child has installed its SIGTERM handler and written 'ready', then fire worker SIGTERM.
+        line = await anyio_to_thread_readline(child_stdout)
+        assert line == b"ready\n"
+        worker._on_sigterm(signal.SIGTERM, None)
+        await real_serve_stdio(session, child_stdout, child_stdin, terminate=terminate)
+
+    async def anyio_to_thread_readline(stream):
+        import anyio
+        return await anyio.to_thread.run_sync(stream.readline)
+
+    monkeypatch.setattr(runner_process, "serve_stdio", trigger_sigterm_once_child_ready)
+
+    worker.stop_requested = False
+    runner_process.clear_shutdown()
+    try:
+        with pytest.raises(runner_process.WorkerShutdown):
+            worker.run_once(conn, "slow")
+
+        # 1. Child received cooperative terminate() + wait(timeout=15), never SIGKILL, and finished settling.
+        assert calls["terminate"] >= 1
+        assert calls["kill"] == 0
+        assert runner_process.SHUTDOWN_WAIT_SECONDS in calls["wait_timeouts"] or drained_marker.read_text(encoding="utf-8") == "settled"
+        assert drained_marker.read_text(encoding="utf-8") == "settled"
+
+        # 2. While stop_requested is active, worker refuses to dispatch remaining queued tasks.
+        assert worker.run_once(conn, "slow") is False
+        assert row(conn, extra_queued)["status"] == "queued"
+
+        # 3. Interrupted research run stayed status='running' in SQLite (not marked failed).
+        interrupted_row = row(conn, run_id)
+        assert interrupted_row["status"] == "running"
+    finally:
+        worker.stop_requested = False
+        runner_process.clear_shutdown()
+
+    # 4. On restart, recover('slow') requeues the interrupted run once (step='resumed') and cleans up judgment_scoring.
+    worker.recover(conn, "slow")
+    recovered_row = row(conn, run_id)
+    assert recovered_row["status"] == "queued"
+    assert recovered_row["step"] == "resumed"
+    assert recovered_row["error"] == worker.AUTO_RESUME_ERROR
+
+    scoring_row = conn.execute(
+        "SELECT status, error_code, error, finished_at FROM scheduled_runs WHERE job='judgment_scoring'"
+    ).fetchone()
+    assert (scoring_row["status"], scoring_row["error_code"]) == ("failed", "unavailable")
+    assert "判断记分中断" in scoring_row["error"] and scoring_row["finished_at"] is not None

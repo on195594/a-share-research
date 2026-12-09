@@ -6,7 +6,7 @@ import type { Profile } from "./profile.ts";
 import type { Models, Pi } from "./runtime.ts";
 
 export async function runCapital(client: McpClient, pi: Pi, models: Models, profile: Profile, stream: StreamFn,
-                                 taskId: number) {
+                                 taskId: number, shutdownSignal?: AbortSignal) {
   const limits = profile.limits;
   const resource = await client.readResource("capital://task/context");
   const contents = resource.contents[0];
@@ -38,7 +38,7 @@ export async function runCapital(client: McpClient, pi: Pi, models: Models, prof
   let fatal: RunnerError | undefined;
 
   function fail(error: unknown) {
-    if (!(error instanceof RunnerError)) console.error(error);
+    if (!(error instanceof RunnerError) && !shutdownSignal?.aborted) console.error(error);
     fatal = error instanceof RunnerError ? error : new RunnerError(1, "Capital MCP or agent failed");
     sealed = true;
     agent.abort();
@@ -109,7 +109,15 @@ export async function runCapital(client: McpClient, pi: Pi, models: Models, prof
       }, fail);
     },
   });
-  await agent.prompt(task.prompt);
+  if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
+  const onAbort = () => agent.abort();
+  shutdownSignal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    await agent.prompt(task.prompt);
+  } finally {
+    shutdownSignal?.removeEventListener("abort", onAbort);
+  }
+  if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
   if (fatal) throw fatal;
   const last = agent.state.messages.findLast(m => m.role === "assistant");
   if (!last || last.stopReason === "error" || last.stopReason === "aborted") throw new RunnerError(3, "pi_runtime");

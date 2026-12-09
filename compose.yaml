@@ -26,6 +26,7 @@ services:
     <<: *service
     container_name: a-share-research-worker
     command: ["python", "-m", "a_share_research.worker", "--lane", "slow"]
+    stop_grace_period: 30s
     cpus: 0.5
     volumes: &worker-volumes
       - ${DATA_DIR:-/home/lin/a-share-research-data}:/data
@@ -35,6 +36,7 @@ services:
     <<: *service
     container_name: a-share-research-worker-fast
     command: ["python", "-m", "a_share_research.worker", "--lane", "fast"]
+    stop_grace_period: 30s
     cpus: 0.3
     volumes: *worker-volumes
 
