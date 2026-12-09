@@ -20,10 +20,13 @@ def open_alert(reason_code='structural-new', **overrides):
 
 
 def insert(conn, identity, holding, version=0, parent=None, **scope):
+    existing = {row[1] for row in conn.execute('PRAGMA table_info(account_analysis_history)')}
     values=dict(id=identity,holding_id=holding,company_key='600001',version=version,parent_id=parent,
         request_hash=f'request-{identity}',source='structural',actor_key_id=None,
-        created_at='2026-11-11T10:00:00+08:00',snapshot_hash=f'snapshot-{identity}',
+        created_at='2026-11-11T10:00:00+08:00',
         evidence_hashes='["原始证据"]',request='{ "preserve whitespace": true }',snapshot='{"state": "原值"}')
+    if 'snapshot_hash' in existing:
+        values['snapshot_hash'] = f'snapshot-{identity}'
     values.update(scope)
     conn.execute(f"INSERT INTO account_analysis_history ({','.join(values)}) VALUES ({','.join('?' for _ in values)})",tuple(values.values()))
 

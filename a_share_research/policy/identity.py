@@ -1,4 +1,4 @@
-"""Content identity of the installed policy rules, guides and parameters."""
+"""Parameter identity of the active policy (v4) and verification of archived manifests."""
 from __future__ import annotations
 
 import hashlib
@@ -12,10 +12,11 @@ from a_share_research import gate
 
 ROOT = Path(__file__).absolute().parents[2]
 GUIDE = 'a_share_research/policy/v0/guide/'
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 RULES = 'a_share_research/policy/v0/RULES.md'
-FIELDS = {'schema_version', 'policy', 'parameters', 'rules_hash',
-          'guide_version', 'files', 'guides', 'identity'}
+FIELDS = {'schema_version', 'policy', 'parameters', 'identity'}
+V3_FIELDS = {'schema_version', 'policy', 'parameters', 'rules_hash',
+             'guide_version', 'files', 'guides', 'identity'}
 
 
 class IdentityError(ValueError):
@@ -54,72 +55,43 @@ def _path(value: object) -> str:
     return value
 
 
-def _read(relative: str) -> bytes:
-    path = ROOT / relative
-    for component in (path, *path.parents):
-        if component.is_symlink():
-            raise IdentityError('政策文件及其父目录不能是符号链接')
-        if component == ROOT:
-            break
-    return path.read_bytes()
-
-
 def _rules(rule_hash, guide_hashes):
     return {RULES: rule_hash, **{path: sha for path, sha in guide_hashes.items() if path.endswith('.json')}}
 
 
-def _snapshot() -> dict:
-    guides = {}
-    guide_hashes = {}
-
-    def unreadable(error):
-        raise error
-
-    try:
-        rule_hash = hashlib.sha256(_read(RULES)).hexdigest()
-        for directory, dirs, names in (ROOT / GUIDE).walk(on_error=unreadable):
-            if '__pycache__' in dirs:
-                dirs.remove('__pycache__')
-            for name in names:
-                path = directory / name
-                if path.suffix in ('.pyc', '.pyo'):
-                    continue
-                relative = path.relative_to(ROOT).as_posix()
-                data = _read(relative)
-                guides[relative[len(GUIDE):]] = data.decode('utf-8')
-                guide_hashes[relative] = hashlib.sha256(data).hexdigest()
-    except (OSError, UnicodeError) as exc:
-        raise IdentityError('无法读取政策规则或 UTF-8 指南') from exc
-    if not guides:
-        raise IdentityError('政策指南缺失')
-    return {'files': {'rules': _rules(rule_hash, guide_hashes), 'guides': guide_hashes}, 'guides': guides}
-
-
 def installed(manifest: dict) -> bool:
-    try:
-        return manifest['schema_version'] == SCHEMA_VERSION and manifest['files'] == _snapshot()['files']
-    except IdentityError:
-        return False
+    return (isinstance(manifest, dict)
+            and manifest.get('schema_version') in (3, SCHEMA_VERSION)
+            and manifest.get('policy') == 'v0')
 
 
 def build(parameters: dict) -> dict:
-    """Capture the rules and guides with explicit account policy parameters."""
+    """Capture explicit account policy parameters as an immutable v4 policy identity."""
     if type(parameters) is not dict or not parameters:
         raise IdentityError('政策参数须为非空 JSON 对象')
-    snapshot = _snapshot()
-    manifest = {'schema_version': SCHEMA_VERSION, 'policy': 'v0', 'parameters': _copy(parameters),
-                'rules_hash': gate.digest(snapshot['files']['rules']),
-                'guide_version': gate.digest(snapshot['files']['guides']), **snapshot}
+    manifest = {'schema_version': SCHEMA_VERSION, 'policy': 'v0', 'parameters': _copy(parameters)}
     manifest['identity'] = 'policy:' + gate.digest(manifest)
     verify(manifest)
     return manifest
 
 
 def verify(manifest: dict) -> None:
-    """Verify the archived contents independently of the installed policy files."""
+    """Verify v4 parameter manifests and archived v3 manifests independently of disk files."""
     value = _copy(manifest)
-    if (type(value) is not dict or set(value) != FIELDS or type(value['schema_version']) is not int
-            or value['schema_version'] != SCHEMA_VERSION or value['policy'] != 'v0'
+    if type(value) is not dict or type(value.get('schema_version')) is not int:
+        raise IdentityError('政策身份结构不支持')
+    version = value['schema_version']
+    if version == SCHEMA_VERSION:
+        if (set(value) != FIELDS or value['policy'] != 'v0'
+                or type(value['parameters']) is not dict or not value['parameters']):
+            raise IdentityError('政策身份结构不支持')
+        claimed = value.pop('identity')
+        if claimed != 'policy:' + gate.digest(value):
+            raise IdentityError('政策身份内容哈希不一致')
+        return
+    if version != 3:
+        raise IdentityError('政策身份结构不支持')
+    if (set(value) != V3_FIELDS or value['policy'] != 'v0'
             or type(value['parameters']) is not dict or not value['parameters']
             or type(value['files']) is not dict or set(value['files']) != {'rules', 'guides'}
             or type(value['guides']) is not dict or not value['guides']):
