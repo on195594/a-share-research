@@ -99,13 +99,29 @@ def _asset(value, scope):
     for sha in hashes: _sha(sha)
 
 
+SOURCE_FIELDS = ('mode', 'updated_at', 'watermark', 'account_version',
+                 'last_observation_id', 'last_analysis_id', 'asset')
+LEGACY_SOURCE_FIELDS = ('mode', 'source_sha256', 'updated_at', 'watermark',
+                        'state_sha256', 'account_version', 'asset')
+WATERMARK_FIELDS = ('mode', 'updated_at', 'watermark', 'account_version',
+                    'last_observation_id', 'last_analysis_id')
+
+
 def validate_source(source):
     """Validate a saved source without consulting mutable current database state."""
     try:
-        _object(source,('mode','source_sha256','updated_at','watermark','state_sha256','account_version','asset'))
+        if not isinstance(source, dict):
+            raise AccountInputError('账本采集来源结构无效')
+        if 'source_sha256' in source or 'state_sha256' in source:
+            _object(source, LEGACY_SOURCE_FIELDS)
+            _sha(source['source_sha256'])
+            _sha(source['state_sha256'])
+        else:
+            _object(source, SOURCE_FIELDS)
+            for key in ('last_observation_id', 'last_analysis_id'):
+                if type(source[key]) is not int or source[key] < 0:
+                    raise AccountInputError('账本水位编号无效')
         if source['mode']!='ledger': raise AccountInputError('不是账本采集来源')
-        _sha(source['source_sha256'])
-        _sha(source['state_sha256'])
         _timestamp(source['updated_at'])
         _binding(source['watermark'])
         if type(source['account_version']) is not int or source['account_version']<0:
@@ -115,6 +131,62 @@ def validate_source(source):
     except (ValueError, TypeError, KeyError, ArithmeticError, RecursionError) as exc:
         if isinstance(exc,AccountInputError): raise
         raise AccountInputError('账本采集来源结构无效') from None
+
+
+def source_watermarks(source: dict) -> dict:
+    asset = source.get('asset')
+    asset_record = (asset.get('source'), asset.get('record_id')) if isinstance(asset, dict) else None
+    return {k: source.get(k) for k in WATERMARK_FIELDS} | {'asset_record': asset_record}
+
+
+def watermarks(conn: sqlite3.Connection) -> dict | None:
+    """Read O(1) scalar concurrency watermarks of the bound ledger without replaying history."""
+    row = conn.execute('SELECT mode,updated_at,watermark FROM main.account_source WHERE id=1').fetchone()
+    if row is None or row[0] != 'ledger':
+        return None
+    try:
+        _timestamp(row[1])
+        binding = _json(row[2])
+        _binding(binding)
+    except (ValueError, TypeError, KeyError, AccountInputError):
+        return None
+    account = binding['account_id']
+    book = conn.execute('SELECT version FROM main.account_books WHERE account_id=?', (account,)).fetchone()
+    pos = conn.execute('SELECT version FROM main.account_position_books WHERE account_id=?', (account,)).fetchone()
+    opening = conn.execute('SELECT 1 FROM main.policy_v0_account_openings WHERE account_id=?', (account,)).fetchone()
+    if book is None or pos is None or opening is None or book[0] != pos[0]:
+        return None
+    last_obs = conn.execute('SELECT coalesce(MAX(id), 0) FROM main.account_observations WHERE account_id=?',
+                            (account,)).fetchone()[0]
+    last_analysis = conn.execute('SELECT coalesce(MAX(id), 0) FROM main.account_analysis_history WHERE account_id=?',
+                                 (account,)).fetchone()[0]
+    try:
+        latest = {}
+        obs_row = conn.execute(
+            "SELECT id, created_at FROM main.account_observations WHERE account_id=? "
+            "AND json_extract(observation, '$.total_assets') IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1",
+            (account,),
+        ).fetchone()
+        if obs_row is not None:
+            latest['account_observation'] = (_timestamp(obs_row[1]), obs_row[0])
+        batch_row = conn.execute(
+            "SELECT id, created_at FROM main.account_batches WHERE account_id=? AND status='posted' "
+            "AND json_extract(request, '$.snapshot.total_assets') IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1",
+            (account,),
+        ).fetchone()
+        if batch_row is not None:
+            latest['account_batch'] = (_timestamp(batch_row[1]), batch_row[0])
+        asset_record = None
+        if latest:
+            stamp = max(v[0] for v in latest.values())
+            tied = [k for k, v in latest.items() if v[0] == stamp]
+            chosen = 'account_batch' if 'account_batch' in tied else tied[0]
+            asset_record = (chosen, latest[chosen][1])
+    except (ValueError, TypeError, sqlite3.Error, AccountInputError):
+        return None
+    return dict(mode='ledger', updated_at=row[1], watermark=binding,
+                account_version=book[0], last_observation_id=last_obs,
+                last_analysis_id=last_analysis, asset_record=asset_record)
 
 
 def _rows(conn, sql, args=()):
@@ -129,34 +201,31 @@ def _read(conn, directory, row, *, verify_evidence, require_v0_projection, gap_c
     from a_share_research.policy.v0 import account_store
     from a_share_research.policy.v0.domain import BENCHMARK
 
-    if len(row)!=4 or row[0]!='ledger': raise AccountInputError('需要显式绑定的账本来源')
-    binding=_json(row[3])
+    if len(row)!=3 or row[0]!='ledger': raise AccountInputError('需要显式绑定的账本来源')
+    binding=_json(row[2])
     _binding(binding)
-    _sha(row[1])
-    _timestamp(row[2])
+    _timestamp(row[1])
     account=binding['account_id']
-    state={}
-    for table in ('account_books','account_position_books','policy_v0_account_openings','account_projection_ids',
-                  'account_analysis_history','account_observations','account_journal'):
-        # Every table has a stable primary key; JSON serialization sorts object keys.
-        rows=_rows(conn,f'SELECT * FROM main.{table} WHERE account_id=?',(account,))
-        state[table]=sorted(rows,key=gate.canonical)
-    for table in ('account_books','account_position_books','policy_v0_account_openings'):
-        if len(state[table])!=1: raise AccountInputError('账本、成本或政策期初尚未完整建立')
-    book=state['account_books'][0]
-    state['policy_v0_profiles']=_rows(conn,'SELECT * FROM main.policy_v0_profiles ORDER BY identity')
-    state['account_batches']=_rows(conn,"SELECT * FROM main.account_batches WHERE account_id=? AND status='posted' ORDER BY id",(account,))
-    state['account_voids']=_rows(conn,'SELECT v.* FROM main.account_voids v JOIN main.account_journal j ON j.id=v.event_id WHERE j.account_id=? ORDER BY v.event_id',(account,))
-    voids={r['event_id'] for r in state['account_voids']}
-    journals=state['account_journal']
-    batches={r['id']:r for r in state['account_batches']}
+    books=_rows(conn,'SELECT * FROM main.account_books WHERE account_id=?',(account,))
+    position_books=_rows(conn,'SELECT * FROM main.account_position_books WHERE account_id=?',(account,))
+    openings=_rows(conn,'SELECT * FROM main.policy_v0_account_openings WHERE account_id=?',(account,))
+    if len(books)!=1 or len(position_books)!=1 or len(openings)!=1:
+        raise AccountInputError('账本、成本或政策期初尚未完整建立')
+    book=books[0]
+    analysis_rows=_rows(conn,'SELECT * FROM main.account_analysis_history WHERE account_id=? ORDER BY id',(account,))
+    observations=_rows(conn,'SELECT * FROM main.account_observations WHERE account_id=? ORDER BY id',(account,))
+    journals=_rows(conn,'SELECT * FROM main.account_journal WHERE account_id=? ORDER BY id',(account,))
+    posted_batches=_rows(conn,"SELECT * FROM main.account_batches WHERE account_id=? AND status='posted' ORDER BY id",(account,))
+    void_rows=_rows(conn,'SELECT v.* FROM main.account_voids v JOIN main.account_journal j ON j.id=v.event_id WHERE j.account_id=? ORDER BY v.event_id',(account,))
+    voids={r['event_id'] for r in void_rows}
+    batches={r['id']:r for r in posted_batches}
     for item in journals:
         event=Event.model_validate(_json(item['event']))
         if (item['batch_id'] not in batches or item['business_id']!=identity(event,account)
                 or item['company_key']!=event.code or item['occurred_at']!=event.occurred_at.isoformat()
                 or event.occurred_at<_timestamp(book['opened_at'])):
             raise AccountInputError('账本事件归属或身份不一致')
-    for item in state['account_voids']:
+    for item in void_rows:
         original=next(r for r in journals if r['id']==item['event_id'])
         if item['batch_id'] not in batches or item['batch_id']<=original['batch_id']:
             raise AccountInputError('账本作废批次归属不一致')
@@ -165,17 +234,17 @@ def _read(conn, directory, row, *, verify_evidence, require_v0_projection, gap_c
     projection=project(Opening.model_validate(_json(book['opening'])),[Event.model_validate(_json(r['event'])) for r in active])
     if projection!=Opening.model_validate(_json(book['projection'])):
         raise AccountInputError('账本资金投影与事件重放不一致')
-    versions={r['batch_id'] for r in journals}|{r['batch_id'] for r in state['account_voids']}
+    versions={r['batch_id'] for r in journals}|{r['batch_id'] for r in void_rows}
     if book['version']!=len(versions): raise AccountInputError('账本版本与入账批次不一致')
     try:
-        state['v0_projection']=account_store.project(conn,account)
+        account_store.project(conn,account)
         gap=None
     except account_store.PolicyProjectionGap as exc:
         # The economic replay inside project() already matched both books before the gap.
-        state['v0_projection'],gap=None,exc
-    cost=_json(state['account_position_books'][0]['projection'])
+        gap=exc
+    cost=_json(position_books[0]['projection'])
     ids=projection_ids.lookup(conn,account,'cycle')
-    analysed={r['holding_id'] for r in state['account_analysis_history']}
+    analysed={r['holding_id'] for r in analysis_rows}
     unanalysed=[]
     for cycle in cost['cycles']:
         hid=ids[cycle['cycle_id']]
@@ -188,32 +257,22 @@ def _read(conn, directory, row, *, verify_evidence, require_v0_projection, gap_c
             continue
         cycle_analysis.projected_snapshot(conn,account,cycle['cycle_id'],hid,cycle['code'])
     hashes={book['opening_evidence']}
-    for table in ('account_position_books','policy_v0_account_openings'):
-        hashes.update(_json(state[table][0]['evidence_hashes']))
+    hashes.update(_json(position_books[0]['evidence_hashes']))
+    hashes.update(_json(openings[0]['evidence_hashes']))
     legacy_ids=set()
-    for history in state['account_analysis_history']:
+    for history in analysis_rows:
         request=_json(history['request'])
-        snapshot=_json(history['snapshot'])
-        if gate.digest(request)!=history['request_hash'] or gate.digest(snapshot)!=history['snapshot_hash']:
-            raise AccountInputError('账户分析历史哈希不一致')
+        _json(history['snapshot'])
         hashes.update(_json(history['evidence_hashes']))
         if history['source']=='journal_baseline':
             revision=request['initialize']['legacy_revision_id']
             if revision is not None: legacy_ids.add(revision)
-    state['legacy_analysis_sources']=[]
     for revision in sorted(legacy_ids):
-        original=_rows(conn,"SELECT * FROM main.account_analysis_history WHERE id=? AND account_id=''",(revision,))
+        original=_rows(conn,"SELECT request,snapshot,evidence_hashes FROM main.account_analysis_history WHERE id=? AND account_id=''",(revision,))
         if len(original)!=1: raise AccountInputError('账户分析的原始基线不存在')
-        original=original[0]
-        if gate.digest(_json(original['request']))!=original['request_hash'] or gate.digest(_json(original['snapshot']))!=original['snapshot_hash']:
-            raise AccountInputError('账户分析原始基线哈希不一致')
-        hashes.update(_json(original['evidence_hashes']))
-        state['legacy_analysis_sources'].append(original)
-    opening_holdings=_json(state['policy_v0_account_openings'][0]['snapshot'])['holdings']
-    codes=sorted({r['code'] for r in opening_holdings}|{c['code'] for c in cost['cycles']})
-    state['stock_fundamentals']=[]
-    for code in codes:
-        state['stock_fundamentals']+=_rows(conn,'SELECT * FROM main.stock_fundamentals WHERE code=? ORDER BY code',(code,))
+        _json(original[0]['request'])
+        _json(original[0]['snapshot'])
+        hashes.update(_json(original[0]['evidence_hashes']))
     candidates=[]
     def asset(kind,item,total,refs,as_of):
         if total is not None:
@@ -223,21 +282,19 @@ def _read(conn, directory, row, *, verify_evidence, require_v0_projection, gap_c
                 recorded_at=item['created_at'],portfolio_value_as_of=as_of.isoformat() if as_of is not None else None,
                 source=kind,record_id=item['id'],
                 evidence_hashes=sorted(set(refs))))
-    for item in state['account_observations']:
+    for item in observations:
         raw=_json(item['observation'])
         observation=ledger.Observation.model_validate(raw)
-        if gate.digest(dict(observation=raw,evidence_hash=item['evidence']))!=item['request_hash']:
-            raise AccountInputError('账户资产观察哈希不一致')
         hashes.add(item['evidence'])
         asset('account_observation',item,observation.total_assets,[item['evidence']],observation.portfolio_value_as_of)
-    for item in state['account_batches']:
+    for item in posted_batches:
         raw=_json(item['request'])
         batch=ledger.Batch.model_validate(raw)
         receipt=_json(item['receipt'])
         expected=dict(receipt_id=item['id'],account_id=account,request_hash=item['request_hash'],status='posted',mode='shadow',evidence_hashes=batch.evidence_hashes)
-        if (gate.digest(raw)!=item['request_hash'] or any(receipt.get(k)!=v for k,v in expected.items())
+        if (any(receipt.get(k)!=v for k,v in expected.items())
                 or receipt.get('added')!=sum(r['batch_id']==item['id'] for r in journals)
-                or receipt.get('voided')!=sum(r['batch_id']==item['id'] for r in state['account_voids'])
+                or receipt.get('voided')!=sum(r['batch_id']==item['id'] for r in void_rows)
                 or batch.snapshot is None or not batch.evidence_hashes):
             raise AccountInputError('账户已入账快照与回执不一致')
         if reconcile(Opening.model_validate(receipt['after']),batch.snapshot,Decimal(book['tolerance'])):
@@ -260,8 +317,10 @@ def _read(conn, directory, row, *, verify_evidence, require_v0_projection, gap_c
             raise AccountInputError('同一记录时点的资产观察与入账快照金额冲突，不能猜测先后')
         # Equal amounts at the same instant: prefer the reconciled batch; preserve its reference.
         selected=next((a for a in tied if a['source']=='account_batch'),tied[0])
-    result=dict(mode='ledger',source_sha256=row[1],updated_at=row[2],watermark=binding,
-                state_sha256=gate.digest(state),account_version=book['version'],asset=selected)
+    last_obs_id=max((item['id'] for item in observations),default=0)
+    last_analysis_id=max((item['id'] for item in analysis_rows),default=0)
+    result=dict(mode='ledger',updated_at=row[1],watermark=binding,account_version=book['version'],
+                last_observation_id=last_obs_id,last_analysis_id=last_analysis_id,asset=selected)
     validate_source(result)
     if require_v0_projection:
         if gap is not None:
