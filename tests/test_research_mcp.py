@@ -2,7 +2,6 @@
 
 import asyncio
 import gzip
-import hashlib
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -358,7 +357,7 @@ async def test_runner_audit_round_trip_including_failed_completion(scan_db):
         assert row["run_id"] == run.run_id and row["step"] == "explore" and row["seconds"] == 0.125
         assert json.loads(row["usage"]) == payload["usage"]
         audit = json.loads(row["identity"])
-        assert audit["actual"] == identity["actual"] and audit["prompt_sha256"] == hashlib.sha256(prompt.encode()).hexdigest()
+        assert audit["actual"] == identity["actual"] and "prompt_sha256" not in audit
         if call_id == first:
             assert row["response"] == "继续核对" and row["prompt_block"] and audit["stop_reason"] == "stop"
         else:
