@@ -353,10 +353,11 @@ def _profile_summary(records: list[dict]) -> tuple[dict, list[dict]]:
     configs = sorted({json.dumps(r['config'], ensure_ascii=False, sort_keys=True) for r in records})
     profiles = [json.loads(config) for config in configs]
     keys = ['author', 'reviewer', 'explore_model']
-    if profiles[0]['profile_sha256'] == '未记录':
-        keys.append('application_sha256')
     # Missing audit fields on a failed run do not establish a different configuration.
     mixed = any(len({json.dumps(p[key], sort_keys=True) for p in profiles if p[key] is not None}) > 1 for key in keys)
+    if profiles[0]['profile_sha256'] == '未记录':
+        versions = {v for p in profiles if (v := p.get('code_commit') or p.get('application_sha256')) is not None}
+        mixed = mixed or len(versions) > 1
     comparable = [g for g in groups if g['controlled'] and not mixed]
     ranges = [g['hurdle']['range_pct'] for g in comparable if g['hurdle'].get('n', 0) >= 2]
     agreements = [g['agreement'] for g in comparable if g['agreement'] is not None]

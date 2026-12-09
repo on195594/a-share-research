@@ -146,7 +146,7 @@ def test_cli_reads_large_monitor_receipt(asgi, policy_setup, tmp_path, capsys): 
     assert conn.execute('SELECT count(*) FROM policy_evaluations WHERE request_id=?', (args['request_id'],)).fetchone()[0] == 1
     assert code == 0
     receipt = json.loads(capsys.readouterr().out)['result']['data']
-    assert receipt['input_hash'] == gate.digest(receipt['input']) == gate.digest(bundle)
+    assert 'input_hash' not in receipt and receipt['input'] == bundle
 
 
 def test_cli_uploads_pdf_via_stdin(asgi, tmp_path, monkeypatch, capsys):
