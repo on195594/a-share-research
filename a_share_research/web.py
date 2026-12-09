@@ -585,6 +585,13 @@ async def oauth_token(request: Request):
         return JSONResponse({"error": exc.error, "error_description": str(exc)}, status_code=400)
 
 
+def _models_path(request: Request) -> Path:
+    from a_share_research import model_profile
+    instance = request.scope.get("app")
+    database = getattr(instance.state, "database", None) if instance is not None else None
+    return Path(database).parent / "models.json" if database is not None else model_profile.override_path()
+
+
 def connections_page(request: Request, session: str, status: int = 200, **fields):
     conn = _page_conn(request)
     settings = _page_settings(request)
@@ -593,17 +600,19 @@ def connections_page(request: Request, session: str, status: int = 200, **fields
     from a_share_research import model_profile
     defaults = model_profile.PROFILE.roles
     try:
-        active = model_profile.load_active()
+        active = model_profile.load_active(override=_models_path(request))
         roles, override = active.profile.roles, active.override_used
     except (OSError, ValueError) as exc:
         roles, override = defaults, True
         fields.setdefault("model_error", f"当前 models.json 无效，研究任务会失败：{exc}")
-    candidates = {role: sorted({defaults[role].model, roles[role].model, *(m.model for m in defaults.values())})
+    display_roles = fields.pop("model_roles", None) or roles
+    candidates = {role: sorted({defaults[role].model, display_roles[role].model, *(m.model for m in defaults.values())})
                   for role in defaults}
     return render(request, "connections.html", session, status, clients=oauth_store.clients(conn),
                   grants=oauth_store.mcp_grants(conn), resource=settings.base_url + "/mcp",
-                  device_until=device_until, roles=fields.pop("model_roles", None) or roles, defaults=defaults,
-                  override=override, candidates=candidates, providers=sorted({m.provider for m in (*defaults.values(), *roles.values())}),
+                  device_until=device_until, roles=display_roles, defaults=defaults,
+                  override=override, candidates=candidates,
+                  providers=sorted({m.provider for m in (*defaults.values(), *display_roles.values())}),
                   reasoning_levels=get_args(model_profile.Reasoning), **fields)
 
 
@@ -651,8 +660,12 @@ async def save_models(request: Request):
     session = current_session(request)
     if error := owner_form_error(request, session, str(form.get("csrf", ""))):
         return error
-    path = model_profile.override_path()
-    if form.get("action") != "reset":
+    conn = _page_conn(request)
+    path = _models_path(request)
+    if form.get("action") == "reset":
+        roles = None
+        raw_bytes = None
+    else:
         submitted = {role: {key: str(form.get(f"{role}_{key}", "")).strip() for key in ("provider", "model", "reasoning", "max_tokens")}
                      for role in ("author", "reviewer")}
         try:
@@ -660,14 +673,15 @@ async def save_models(request: Request):
                      for role, values in submitted.items()}
         except ValueError as exc:
             return connections_page(request, session, 400, model_error=f"模型配置无效：{exc}")
-        if roles != model_profile.PROFILE.roles:
-            # Workers read the file at each task start; replace atomically so none sees a partial write.
-            temporary = path.with_name(f".models.{secrets.token_hex(4)}.json")
-            temporary.write_text(json.dumps({role: model.model_dump() for role, model in roles.items()},
-                                            ensure_ascii=False, indent=2) + "\n")
-            os.replace(temporary, path)
-            return RedirectResponse("/connections#models-heading", status_code=303)
-    path.unlink(missing_ok=True)
+        if roles == model_profile.PROFILE.roles:
+            raw_bytes = None
+        else:
+            raw_bytes = (json.dumps({role: model.model_dump() for role, model in roles.items()},
+                                    ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    try:
+        model_profile.publish_override_locked(conn, raw_bytes, target=path)
+    except model_profile.InFlightTaskError as exc:
+        return connections_page(request, session, 409, model_error=f"暂不能切换模型：{exc}", model_roles=roles)
     return RedirectResponse("/connections#models-heading", status_code=303)
 
 
