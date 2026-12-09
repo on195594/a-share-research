@@ -36,10 +36,13 @@ def _version(conn, selected):
         raise PolicyError('政策身份未登记；不能将旧投影 profile 当作完整政策',404)
     try:
         manifest = json.loads(row[0])
+        if (not isinstance(manifest, dict) or type(manifest.get('schema_version')) is not int
+                or not isinstance(manifest.get('policy'), str)
+                or not isinstance(manifest.get('parameters'), dict) or not manifest['parameters']
+                or manifest.get('identity') != selected):
+            raise identity.IdentityError('policy manifest malformed or differs from key')
         if manifest['schema_version'] not in (1, 2):
             identity.verify(manifest)
-        if manifest['identity'] != selected:
-            raise identity.IdentityError('policy key differs from manifest')
     except (ValueError,KeyError,TypeError) as exc:
         raise PolicyError(f'政策身份记录损坏：{exc}') from None
     return manifest
@@ -219,18 +222,61 @@ def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:ow
         return _activate_in_tx(conn, target['identity'], expected_id=expected_id, request_id=request_id,
                                reason=reason, activated_by=activated_by, stamp=stamp), diff
 
+def load_guides(directory: Path | None = None) -> dict[str, str]:
+    """Load policy guides directly from disk while rejecting symlinks and path traversal."""
+    base = identity.ROOT / identity.GUIDE if directory is None else directory
+    if not base.exists() or base.is_symlink() or not base.is_dir():
+        raise PolicyError('无法读取政策指南目录', 503)
+    resolved_base = base.resolve()
+    guides: dict[str, str] = {}
+
+    def unreadable(error):
+        raise error
+
+    try:
+        for current_dir, dirs, names in base.walk(on_error=unreadable):
+            dirs[:] = [d for d in dirs if d != '__pycache__' and not d.startswith('.')]
+            for item in names:
+                if item.startswith('.') or item.endswith(('.pyc', '.pyo')):
+                    continue
+                path = current_dir / item
+                if path.suffix not in ('.md', '.json'):
+                    continue
+                for component in (path, *path.parents):
+                    if component.is_symlink():
+                        raise PolicyError('政策指南不能包含符号链接', 503)
+                    if component == base:
+                        break
+                if not path.resolve().is_relative_to(resolved_base):
+                    raise PolicyError('政策指南路径越界', 503)
+                relative = identity._path(path.relative_to(base).as_posix())
+                guides[relative] = path.read_text(encoding='utf-8')
+    except PolicyError:
+        raise
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise PolicyError('无法读取政策指南') from exc
+    if not guides:
+        raise PolicyError('政策指南缺失', 503)
+    return guides
+
+
 def guide(conn, principal, name):
-    """Load the exact saved guide of the active identity; never read a caller-supplied path."""
+    """Load policy guides from the container guide directory for the active policy."""
     state = _state(conn,principal)
     if state['manifest'] is None:
-        raise PolicyError('尚未启用政策；不能猜测指南版本',404)
+        raise PolicyError('尚未启用政策；不能读取政策指南',404)
     manifest = state['manifest']
-    guides = manifest['guides']
+    guides = load_guides()
+    commit = os.environ.get('GIT_COMMIT') or None
     if name is None:
-        return dict(identity=manifest['identity'],guide_version=manifest['guide_version'],paths=sorted(guides))
+        return dict(identity=manifest['identity'], code_commit=commit, paths=sorted(guides))
+    try:
+        identity._path(name)
+    except identity.IdentityError:
+        raise PolicyError('该政策没有此指南，请先发现可用路径',404) from None
     if name not in guides:
         raise PolicyError('该政策没有此指南，请先发现可用路径',404)
-    return dict(identity=manifest['identity'],guide_version=manifest['guide_version'],path=name,content=guides[name])
+    return dict(identity=manifest['identity'], code_commit=commit, path=name, content=guides[name])
 
 
 def _capture_mode(context, activation_id, bundle):
@@ -265,13 +311,15 @@ def _capture_mode(context, activation_id, bundle):
         ref = Reference.model_validate(bundle.get('monitor_evaluation'))
         request = dict(action=action, expected_activation_id=activation_id,
                        monitor_evaluation_id=ref.id, proposal=validate_proposal(bundle.get('proposal')))
-        if set(context) != {'schema_version', 'request', 'source', 'derived_at'}:
+        if set(context) - {'code_commit'} != {'schema_version', 'request', 'source', 'derived_at'}:
             raise PolicyError('派生评估来源字段不一致')
         stamp = datetime.fromisoformat(context['derived_at'])
         if stamp.tzinfo is None or stamp.utcoffset() is None:
             raise PolicyError('派生评估时间须带时区')
     elif version not in (1, 2):
         raise PolicyError('未知采集来源版本')
+    if 'code_commit' in context and context['code_commit'] is not None:
+        _text(context['code_commit'], 'code_commit')
     if context.get('request') != request:
         raise PolicyError('采集来源或生效指针不一致')
     source = context.get('source', {})
@@ -286,11 +334,17 @@ def _capture_mode(context, activation_id, bundle):
     return mode
 
 
-def _capture_fields(raw, expected_hash, activation_id, bundle):
-    context = json.loads(raw)
-    if gate.digest(context) != expected_hash:
-        raise PolicyError('政策采集来源哈希不一致')
+def _evaluation_columns(conn, alias: str = 'e') -> str:
+    cols = {r[1] for r in conn.execute('PRAGMA table_info(policy_evaluations)')}
+    prefix = f'{alias}.' if alias else ''
+    capture = f'{prefix}capture_context' if 'capture_context' in cols else 'NULL AS capture_context'
+    return (f'{prefix}id, {prefix}identity, {prefix}activation_id, {prefix}created_at, '
+            f'{prefix}created_by, {prefix}request_id, {prefix}input, {prefix}result, {capture}')
+
+
+def _capture_fields(raw, activation_id, bundle):
     try:
+        context = json.loads(raw)
         mode = _capture_mode(context, activation_id, bundle)
     except (ValueError, TypeError, KeyError, AttributeError):
         raise PolicyError('政策采集来源或请求记录损坏') from None
@@ -298,17 +352,27 @@ def _capture_fields(raw, expected_hash, activation_id, bundle):
 
 
 def _evaluation(row):
-    result = dict(id=row[0],identity=row[1],activation_id=row[2],created_at=row[3],created_by=row[4],
-                request_id=row[5],input_hash=row[6],result_hash=row[7],mode='supplied_input_replay',
-                input=json.loads(row[8]),result=json.loads(row[9]))
-    if len(row)>10 and row[10] is not None:
-        result.update(_capture_fields(row[10], row[11], row[2], result['input']))
+    if not isinstance(row, dict):
+        if hasattr(row, 'keys'):
+            row = {k: row[k] for k in row.keys()}
+        else:
+            id_, ident, act_id, created_at, created_by, req_id, inp, res, *rest = row
+            row = dict(id=id_, identity=ident, activation_id=act_id, created_at=created_at,
+                       created_by=created_by, request_id=req_id, input=inp, result=res,
+                       capture_context=rest[0] if rest else None)
+    result = dict(id=row['id'], identity=row['identity'], activation_id=row['activation_id'],
+                  created_at=row['created_at'], created_by=row['created_by'],
+                  request_id=row['request_id'], mode='supplied_input_replay',
+                  input=json.loads(row['input']), result=json.loads(row['result']))
+    if row.get('capture_context') is not None:
+        result.update(_capture_fields(row['capture_context'], row['activation_id'], result['input']))
     return result
 
 
 def evaluation(conn, principal, evaluation_id):
     _authorize(conn,principal)
-    row = conn.execute('SELECT * FROM policy_evaluations WHERE id=?',(evaluation_id,)).fetchone()
+    cols = _evaluation_columns(conn, alias='')
+    row = conn.execute(f'SELECT {cols} FROM policy_evaluations WHERE id=?',(evaluation_id,)).fetchone()
     if row is None:
         raise PolicyError('评估记录不存在',404)
     saved = _evaluation(row)
@@ -332,33 +396,35 @@ def inspect(conn):
     if activation and activation['request_id'] is not None:
         try:
             manifest = _version(conn, activation['identity'])
+            if manifest['schema_version'] not in (1, 2):
+                identity.verify(manifest)
             previous = conn.execute('SELECT MAX(id) FROM policy_activations WHERE id<?',
                                     (activation['id'],)).fetchone()[0] or 0
             if manifest['policy'] != activation['policy'] or previous != activation['expected_id']:
                 raise PolicyError('政策切换身份或前序不一致')
-        except PolicyError as exc:
+        except (PolicyError, ValueError) as exc:
             problems.append(f"政策切换 {activation['id']}：{exc}")
-    for *row, manifest_json in conn.execute('SELECT e.*, v.manifest FROM policy_evaluations e '
-                                             'LEFT JOIN policy_versions v ON v.identity=e.identity'):
+    eval_cols = _evaluation_columns(conn, alias='e')
+    for *row, manifest_json in conn.execute(f'SELECT {eval_cols}, v.manifest FROM policy_evaluations e '
+                                            'LEFT JOIN policy_versions v ON v.identity=e.identity'):
+        eval_id, eval_identity, act_id, _, _, _, input_raw, result_raw, capture_raw = row
         try:
-            if len(row)>10 and (row[10] is not None or row[11] is not None):
-                context=json.loads(row[10])
-                if gate.digest(context)!=row[11]:
-                    raise PolicyError('采集来源或生效指针不一致')
-                _capture_mode(context, row[2], json.loads(row[8]))
+            bundle = json.loads(input_raw)
+            json.loads(result_raw)
+            if capture_raw is not None:
+                context = json.loads(capture_raw)
+                _capture_mode(context, act_id, bundle)
                 if context.get('schema_version') in (6, 7):
                     from a_share_research.policy.derived import verify_parent
                     verify_parent(conn, _evaluation(row))
-            if gate.digest(json.loads(row[8])) != row[6] or gate.digest(json.loads(row[9])) != row[7]:
-                raise PolicyError('输入或结果哈希不一致')
-            if json.loads(row[8]).get('risk_policy') != json.loads(manifest_json)['parameters']:
+            if manifest_json is None or bundle.get('risk_policy') != json.loads(manifest_json)['parameters']:
                 raise PolicyError('评估参数与政策身份不同')
-            if row[2] is not None:
-                activation = conn.execute('SELECT identity FROM policy_activations WHERE id=?',(row[2],)).fetchone()
-                if not activation or activation[0] != row[1]:
+            if act_id is not None:
+                act_row = conn.execute('SELECT identity FROM policy_activations WHERE id=?',(act_id,)).fetchone()
+                if not act_row or act_row[0] != eval_identity:
                     raise PolicyError('评估关联的生效身份不同')
         except (ValueError,TypeError,KeyError) as exc:
-            problems.append(f'政策评估 {row[0]}：{exc}')
+            problems.append(f'政策评估 {eval_id}：{exc}')
     return problems
 
 
@@ -381,7 +447,7 @@ def main():
                 from a_share_research.policy.v0 import paths, risk_policy
                 parameters = risk_policy.loads_json(paths.read_private_config(args.parameters,label='policy parameters'))
                 manifest = register(conn, parameters)
-                result = {k:manifest[k] for k in ('identity', 'policy', 'rules_hash', 'guide_version')}
+                result = {k:manifest[k] for k in ('identity', 'policy')}
             elif args.action == 'activate':
                 result = activate(conn, args.identity, expected_id=args.expected_id, request_id=args.request_id, reason=args.reason)
             else:
