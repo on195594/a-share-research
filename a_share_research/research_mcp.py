@@ -1,6 +1,5 @@
 """Run-local MCP tools over the worker's evidence, draft and review ledger."""
 import argparse
-import hashlib
 import io
 import json
 import logging
@@ -312,8 +311,7 @@ class ResearchSession:
     def _record_call(self, args):
         step = args["step"]
         prompt = json.dumps({"messages": args["messages"], "tools": args["tools"]}, ensure_ascii=False)
-        identity = args["identity"] | {"stop_reason": args["stop_reason"],
-                                       "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
+        identity = args["identity"] | {"stop_reason": args["stop_reason"]}
         response, kind = args["response"], args["error_kind"]
         if kind:
             response = None
