@@ -7,7 +7,7 @@ import type * as Ai from "@earendil-works/pi-ai";
 import type * as Mcp from "@earendil-works/pi-mcp";
 import type * as CodingAgent from "@earendil-works/pi-coding-agent";
 import type * as Schema from "@earendil-works/pi-schema";
-import { RunnerError, sha256 } from "./profile.ts";
+import { RunnerError } from "./profile.ts";
 import type { ModelConfig, Profile, Role } from "./profile.ts";
 
 const load = (path: string) => import(pathToFileURL(path).href);
@@ -87,7 +87,7 @@ export interface ResolvedRole {
   config: ModelConfig;
   model: Ai.Model<Ai.Api>;
   model_source: "catalog" | "extension";
-  extension: { path: string; sha256: string } | null;
+  extension: { path: string } | null;
 }
 export type Models = Partial<Record<Role, ResolvedRole>>;
 
@@ -124,7 +124,7 @@ export async function resolveModels(
         if (entry.name !== provider) continue;
         runtime.registerProvider(provider, entry.config);
         const path = loaded.extensions[0].resolvedPath;
-        extensions.set(provider, { path, sha256: sha256(await readFile(path)) });
+        extensions.set(provider, { path });
       }
       await refresh();
       model = runtime.getModel(provider, config.model);

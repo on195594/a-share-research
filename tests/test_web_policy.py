@@ -7,7 +7,7 @@ from support.policy import scoped_parameters
 def activate(conn,**changes):
     manifest=registry.register(conn,scoped_parameters(**changes))
     registry.activate(conn,manifest['identity'],expected_id=0,request_id='web-policy',reason='page contract fixture')
-    conn.execute('INSERT INTO account_source VALUES(1,?,?,?,?)',('mirror','0'*64,db.now(),'{}'))
+    conn.execute('INSERT INTO account_source VALUES(1,?,?,?)',('mirror',db.now(),'{}'))
     return manifest
 
 
@@ -36,7 +36,7 @@ def test_owner_sees_registered_policy_and_reads_do_not_change_any_database_rows(
     assert '旧账户镜像' in page.text and '切换前' in page.text
     assert '<a href="/portfolio/overview" aria-current="page">我的组合</a>' in page.text
     assert page.text.count('aria-current="page"') == 1
-    assert manifest['identity'] in page.text and manifest['guide_version'] in page.text
+    assert manifest['identity'] in page.text and 'guide_version' not in page.text and 'rules_hash' not in page.text
     assert '<script>alert(1)</script>' not in page.text and '&lt;script&gt;' in page.text
     assert '<img src=x' not in page.text and '&lt;img' in page.text
     assert '"files"' not in page.text and '"guides"' not in page.text
