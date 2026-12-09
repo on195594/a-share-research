@@ -81,8 +81,6 @@ def initialize(conn, principal, account_id: str, cycle_id: str, request: Initial
             if source['company_key'] != subject['company_key'] or analysis.baseline(conn, legacy_id) != analysis.capture(conn, legacy_id):
                 raise ledger.LedgerError('旧分析身份或基线已变化，须先协调')
             snapshot = json.loads(source['snapshot'])
-            if gate.digest(snapshot) != source['snapshot_hash']:
-                raise ledger.LedgerError('旧分析快照哈希不一致')
         else:
             if request.legacy_revision_id is not None:
                 raise ledger.LedgerError('新周期不能借用其他周期分析')
@@ -165,8 +163,7 @@ def projected_snapshot(conn, account_id, cycle_id, hid, company_key):
         if row['cycle_id'] != cycle_id or row['company_key'] != company_key:
             raise ledger.LedgerError('账户周期分析身份不一致')
         snapshot = json.loads(row['snapshot'])
-        if gate.digest(snapshot) != row['snapshot_hash'] or gate.digest(json.loads(row['request'])) != row['request_hash']:
-            raise ledger.LedgerError('账户周期分析哈希不一致')
+        json.loads(row['request'])
         if set(snapshot) != set(analysis.TABLES) or any(
             not isinstance(snapshot[t],list) or any(set(r) != set(MANIFEST[t]) or r['holding_id'] != hid for r in snapshot[t])
             for t in analysis.TABLES):

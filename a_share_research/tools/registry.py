@@ -494,13 +494,12 @@ def _method_catalog() -> tuple[list[dict], list[str]]:
 
 
 def _research_methods(ctx: Context, args: MethodQuery) -> Payload:
-    from a_share_research.research_tools import active_methods_digest, research_methods
+    from a_share_research.research_tools import research_methods
 
     catalog, gaps = _method_catalog()
     if not catalog:
-        return Payload(data=dict(cards=[], catalog_sha256=None, gaps=gaps))
-    return Payload(data=dict(cards=research_methods(ctx.connection, args.query, catalog=catalog),
-                             catalog_sha256=active_methods_digest(catalog), gaps=[]))
+        return Payload(data=dict(cards=[], gaps=gaps))
+    return Payload(data=dict(cards=research_methods(ctx.connection, args.query, catalog=catalog), gaps=[]))
 
 
 def _research_method(ctx: Context, args: MethodCard) -> Payload:
@@ -602,7 +601,7 @@ _TOOLS = (
          ReportFeedback, Payload, _queue_research, access='write'),
     Tool('research_card', '读取指定公司论点卡', Company, Payload,
          lambda c, a: Payload(data=service.company_card(c.connection, a.code))),
-    Tool('research_methods', '按空格分隔的关键词检索最多五张已审核方法卡，返回标题、含适用条件的正文、来源链接与目录哈希',
+    Tool('research_methods', '按空格分隔的关键词检索最多五张已审核方法卡，返回标题、含适用条件的正文与来源链接',
          MethodQuery, Payload, _research_methods),
     Tool('research_report', '读取报告及证据', Report, Payload, _research_report),
     Tool('research_reports', '分页列出指定公司的研究报告编号、期间、复核结果与结论，新报告在前；默认只列盲研究',

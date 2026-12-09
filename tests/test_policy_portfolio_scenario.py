@@ -7,7 +7,7 @@ import sqlite3
 from fastapi.testclient import TestClient
 import pytest
 
-from a_share_research import api_keys, gate
+from a_share_research import api_keys
 from a_share_research.policy import derived, evaluation, monitor, registry
 from a_share_research.policy.v0.portfolio_scenario import compare
 from support.mcp import ORIGIN, tool_data, tool_error
@@ -45,11 +45,10 @@ def test_unavailable_reference_hashes_idempotence_no_capture_or_account_write(po
     saved = run(setup, parent)
     assert saved['mode'] == 'derived_portfolio_scenario'
     assert saved['capture_context']['schema_version'] == 7
-    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'], input_hash=parent['input_hash'], result_hash=parent['result_hash'])
+    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'])
     assert saved['input']['snapshot'] == parent['result']
     assert saved['input']['proposal'] == PROPOSAL | {'cash': None}
-    assert saved['input_hash'] == gate.digest(saved['input'])
-    assert saved['result_hash'] == gate.digest(saved['result'])
+    assert 'input_hash' not in saved and 'result_hash' not in saved
     assert saved['result']['status'] == 'unavailable' and saved['result']['exit_code'] == 1
     assert saved['result']['stderr'] and saved['result']['stdout'] == ''
     assert run(setup, parent) == saved

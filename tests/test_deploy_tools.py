@@ -310,21 +310,18 @@ def test_new_batch_in_shutdown_window_is_preserved(operations, monkeypatch, annu
         assert accepted == [service.request_batch(conn, 'web-owner', 'during-shutdown')]
 
 
-def test_plan_then_release_with_standing_authorization(operations):
+def test_release_verifies_active_policy_without_mutating_activations(operations):
     state = operations()
     local = state.policy
-    deploy.deploy('revision', state.evidence.parent / 'plan', plan_policy=True)
-    plan = json.loads((state.evidence.parent / 'plan' / 'policy-plan.json').read_text())
-    assert plan['policy']['target_identity'] == local.target['identity'] and local.count() == 1
-    assert ('backup',) not in state.events and UP not in state.events
     deploy.deploy('revision', state.evidence)
-    actual = json.loads((state.evidence / 'release-state.json').read_text())['actual_policy']
-    assert actual['activation']['activated_by'] == 'local:deploy' and actual['installed']
-    assert local.count() == 2
+    released = json.loads((state.evidence / 'release-state.json').read_text())
+    assert released['status'] == 'succeeded'
+    assert released['policy'] == released['actual_policy'] == local.summary
+    assert local.count() == 1
     state.events.clear()
     deploy.deploy('revision', state.evidence.parent / 'repeat')
     assert ('backup',) not in state.events and UP not in state.events
-    assert local.count() == 2
+    assert local.count() == 1
     assert state.expected_schemas == [len(db.MIGRATIONS)] * 4
 
 
@@ -344,8 +341,8 @@ def test_rollback_uses_restored_or_current_policy(operations, offline):
         deploy.deploy('previous', rollback)
     deploy.deploy('previous', rollback, rollback=True)
     assert all(state.running.values()) and set(state.containers.values()) == {'old-web'}
-    assert local.count() == (1 if offline else 3)
-    assert json.loads((rollback / 'policy-gate.json').read_text())['installed']
+    assert local.count() == 1
+    assert json.loads((rollback / 'release-state.json').read_text())['actual_policy'] == local.summary
 
 
 def test_offline_rollback_and_repeat_verify_previous_schema(operations):
@@ -368,14 +365,29 @@ def test_offline_rollback_and_repeat_verify_previous_schema(operations):
     assert UP not in state.events and ('backup',) not in state.events
 
 
-def test_post_switch_activation_failure_stops_new_containers(operations):
+def test_post_switch_policy_drift_stops_new_containers(operations, monkeypatch):
+    import sqlite3
+    from a_share_research.policy import registry
     state = operations()
     local = state.policy
-    local.failed_writes = True
-    with pytest.raises(RuntimeError, match='activation failure'):
+    original_ready = deploy.wait_ready
+    mutated = False
+
+    def drift_on_ready(port, expected_schema=None):
+        nonlocal mutated
+        res = original_ready(port, expected_schema=expected_schema)
+        if not mutated:
+            mutated = True
+            with closing(sqlite3.connect(local.database, isolation_level=None)) as conn:
+                registry.activate(conn, local.manifest['identity'], expected_id=local.activation['id'],
+                                  request_id='concurrent-drift', reason='concurrent switch during release')
+        return res
+
+    monkeypatch.setattr(deploy, 'wait_ready', drift_on_ready)
+    with pytest.raises(RuntimeError, match='发布期间生效政策发生改变'):
         deploy.deploy('revision', state.evidence)
-    assert local.count() == 1 and not any(state.running.values())
-    assert not (state.evidence / 'policy-gate.json').exists()
+    assert local.count() == 2 and not any(state.running.values())
+    assert json.loads((state.evidence / 'release-state.json').read_text())['status'] == 'failed_offline'
 
 
 def test_recover_offline_requires_config_and_rechecks_head(operations):

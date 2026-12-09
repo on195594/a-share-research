@@ -158,63 +158,6 @@ def prune_images(current: dict[str, str], keep: int = KEEP_ROLLBACK_IMAGES) -> d
     return {"web": {"removed": removed, "failed": failed}}
 
 
-# Injected, bounded stdin protocol uses only APIs already present in policy-capable
-# images. It cannot import a new release helper from the host into an old image.
-POLICY_PROBE = '''
-import json, sqlite3, sys
-from datetime import datetime
-from a_share_research import db
-p = json.load(sys.stdin)
-if p['action'] == 'candidate':
-    from a_share_research.policy import identity
-    print(json.dumps(identity.build(p['parameters'])))
-else:
-    database = db.DATA.absolute() / 'app.db'
-    conn = sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)
-    conn.row_factory = sqlite3.Row
-    conn.execute('BEGIN')
-    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    required = {'policy_activations', 'policy_versions'}
-    if not required & tables:
-        print(json.dumps(dict(applicable=False)))
-    else:
-        if not required <= tables: raise ValueError('incomplete policy schema')
-        from a_share_research.policy import registry
-        from a_share_research.policy.evaluation import validate_parameters
-        state = registry._read_state(conn)
-        manifest = state['manifest']
-        if manifest is None:
-            print(json.dumps(dict(applicable=False)))
-            sys.exit(0)
-        parameters = manifest['parameters']
-        validate_parameters(parameters)
-        now = datetime.fromisoformat(db.now())
-        valid = parameters.get('source') != 'not_applied_account_scope_required'
-        for key in ('effective_from', 'confirmed_at'):
-            if key in parameters and datetime.fromisoformat(parameters[key]) > now: valid = False
-        if parameters.get('effective_to') is not None and now > datetime.fromisoformat(parameters['effective_to']): valid = False
-        source = conn.execute('SELECT mode,watermark FROM account_source WHERE id=1').fetchone()
-        if source is None: valid = False
-        elif source[0] == 'ledger':
-            valid = valid and parameters.get('account_scope') == json.loads(source[1])['account_scope']
-        elif source[0] != 'mirror': valid = False
-        result = dict(applicable=True, activation=state['activation'], manifest=manifest,
-                      identity=manifest['identity'], installed=state['installed'], valid=bool(valid))
-        print(json.dumps(result))
-'''
-
-POLICY_ACTIVATE = '''
-import json, sys
-from a_share_research import db
-from a_share_research.policy import registry
-p = json.load(sys.stdin)
-conn = db.open()
-manifest = registry.register(conn, p.pop('parameters'))
-if manifest['identity'] != p.pop('identity'): raise ValueError('unapproved identity')
-print(json.dumps(registry.activate(conn, manifest['identity'], **p)))
-'''
-
-
 @contextmanager
 def release_lock():
     """Serialize releases on this host."""
@@ -224,43 +167,6 @@ def release_lock():
         except BlockingIOError:
             raise RuntimeError('已有发布正在运行') from None
         yield
-
-
-def policy_command(script, payload, *, image=None, data=None):
-    if image:
-        mount = ['-v', f'{data}:/data'] if data else []
-        args = ['docker', 'run', '--rm', '-i', '--network', 'none', *mount, '--entrypoint', 'python', image]
-    else:
-        args = ['docker', 'exec', '-i', 'a-share-research-worker', 'python']
-    try:
-        result = subprocess.run([*args, '-c', script], input=json.dumps(payload), text=True,
-                                capture_output=True, timeout=40, cwd=ROOT)
-        if result.returncode or len(result.stdout) > 2*1024*1024:
-            raise ValueError
-        value = json.loads(result.stdout)
-        if not isinstance(value, dict): raise ValueError
-        return value
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        # Child stderr can contain credentials or database details; never include it.
-        raise RuntimeError('镜像内政策操作失败、输出无效或超时；保持 fail-closed') from None
-
-
-def policy_probe(*, image=None, data=None):
-    value = policy_command(POLICY_PROBE, dict(action='probe'), image=image, data=data)
-    if not isinstance(value, dict):
-        raise RuntimeError('镜像内政策状态未知')
-    if value.get('applicable') is False and set(value) == {'applicable'}:
-        return value
-    try:
-        if (value['applicable'] is not True or type(value['installed']) is not bool
-                or type(value['valid']) is not bool or not isinstance(value['manifest'], dict)
-                or type(value['activation']['id']) is not int or value['activation']['id'] < 1
-                or value['activation']['identity'] != value['identity']
-                or value['manifest']['identity'] != value['identity']):
-            raise ValueError
-    except (KeyError, TypeError, ValueError):
-        raise RuntimeError('镜像内政策状态未知或不完整') from None
-    return value
 
 
 def save_evidence(directory, name, value):
@@ -275,82 +181,44 @@ def save_evidence(directory, name, value):
     recovery._sync_directory(directory)
 
 
-def policy_summary(state):
-    return {k: state.get(k) for k in ('applicable', 'activation', 'identity', 'installed', 'valid')}
-
-
-def identity_diff(old, new):
-    """Summarize changes using hashes, paths and parameter equality."""
-    def changed(a, b):
-        return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
-    return dict(identity=[old['identity'], new['identity']],
-                parameters_changed=old['parameters'] != new['parameters'],
-                rules=[old.get('rules_hash'), new.get('rules_hash')],
-                guides=changed(old['files']['guides'], new['files']['guides']))
-
-
-def freeze_policy(images, *, code, preview=False, offline_data=None):
-    """Bind the release to the observed activation and its unchanged parameters."""
-    current = policy_probe(image=images['web'], data=offline_data) if offline_data else policy_probe()
-    if not current['applicable']:
-        raise RuntimeError('缺少已激活的政策；不得发布')
-    if not current['valid']:
-        raise RuntimeError('原政策参数无效、过期或不适用账户')
-    old = current['manifest']
-    candidate = policy_command(POLICY_PROBE, dict(action='candidate', parameters=old['parameters']), image=images['web'])
-    from a_share_research.policy.identity import verify
-    verify(candidate)
-    if candidate['parameters'] != old['parameters']:
-        raise RuntimeError('候选政策更改了原参数')
-    intent = None
-    if candidate['identity'] != current['identity'] and not preview:
-        pred = current['activation']['id']
-        intent = dict(identity=candidate['identity'], expected_id=pred, request_id=f'release-{code}-after-{pred}',
-                      reason=f'所有者常设授权：发布 {code} 时激活新政策身份，原参数不变')
-    return dict(predecessor=current['activation'], parameters=old['parameters'],
-                target_identity=candidate['identity'], target_manifest=candidate,
-                intent=intent,
-                diff=identity_diff(old, candidate))
-
-
-def policy_gate(frozen, *, save=lambda *_: None):
-    """Verify the latest active policy even after a successful idempotent replay."""
-    current = policy_probe()
-    save('policy-observed.json', policy_summary(current) | dict(at=db.now()))
-    if not current.get('applicable') or not current['valid'] or current['manifest']['parameters'] != frozen['parameters']:
-        raise RuntimeError('政策门禁：状态未知、参数无效或账户不适用')
-    predecessor = frozen['predecessor']
-    intent = frozen['intent']
-    expected = predecessor
-    if intent is not None:
-        if _our_activation(current['activation'], intent):
-            expected = current['activation']
-        else:
-            if current['activation']['id'] != intent['expected_id']:
-                raise RuntimeError('政策门禁 CAS 冲突；不改 expected_id')
-            payload = intent | dict(parameters=frozen['parameters'])
-            # A lost reply can follow a committed write. Retry the identical CAS.
-            for attempt in range(2):
-                try:
-                    expected = policy_command(POLICY_ACTIVATE, payload)
-                    break
-                except RuntimeError:
-                    if attempt:
-                        raise
-        if not isinstance(expected, dict) or not _our_activation(expected, intent):
-            raise RuntimeError('激活回执与本次冻结的激活意图不符')
-        # Also reread if an earlier process committed and lost its reply.
-        current = policy_probe()
-    if (not current.get('applicable') or current['identity'] != frozen['target_identity'] or current['installed'] is not True or current['valid'] is not True
-            or current['manifest']['parameters'] != frozen['parameters'] or current['activation'] != expected):
-        raise RuntimeError('政策门禁未通过：latest activation/identity/installed 不匹配')
-    save('policy-gate.json', policy_summary(current) | dict(at=db.now()))
-    return current
-
-
-def _our_activation(activation, intent):
-    return (all(activation.get(k) == intent[k] for k in ('identity', 'expected_id', 'request_id', 'reason'))
-            and activation.get('activated_by') == 'local:deploy')
+def verify_active_policy(database: Path, *, now: datetime | None = None) -> dict | None:
+    """Verify the active policy and bound account scope directly from a read-only SQLite handle."""
+    if not database.is_file():
+        raise RuntimeError(f'数据库不存在：{database}')
+    with closing(sqlite3.connect(f'{database.resolve().as_uri()}?mode=ro', uri=True, timeout=30)) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        required = {'policy_activations', 'policy_versions'}
+        if not required & tables:
+            return None
+        if not required <= tables:
+            raise RuntimeError('数据库政策表结构不完整')
+        from a_share_research.policy import identity, presentation
+        from a_share_research.policy.evaluation import validate_parameters
+        view = presentation.owner_view(conn, now=now)
+        if view['status'] != 'active' or view['manifest'] is None or view['activation'] is None:
+            raise RuntimeError(f"生效政策状态不可发布：{view['status']}（{view['title']}）")
+        row = conn.execute('SELECT manifest FROM policy_versions WHERE identity=?',
+                           (view['manifest']['identity'],)).fetchone()
+        raw_manifest = json.loads(row[0])
+        if raw_manifest.get('schema_version') not in (1, 2):
+            try:
+                identity.verify(raw_manifest)
+            except ValueError as exc:
+                raise RuntimeError(f'生效政策身份校验失败：{exc}') from None
+        try:
+            validate_parameters(view['manifest']['parameters'])
+        except ValueError as exc:
+            raise RuntimeError(f'生效政策参数无效：{exc}') from None
+        source = view['source']
+        if source['mode'] not in ('ledger', 'mirror') or source['status'] in ('missing', 'invalid', 'scope_mismatch'):
+            raise RuntimeError(f"账户来源与生效政策不匹配：{source['status']}（{source['title']}）")
+        return dict(
+            activation_id=view['activation']['id'],
+            identity=view['manifest']['identity'],
+            schema_version=view['manifest']['schema_version'],
+            policy=view['manifest']['policy'],
+        )
 
 
 # Runs in the target image. pi takes file locks beside auth.json and the catalog cache, so the runner reads private
@@ -474,7 +342,7 @@ def compose(*args):
 
 
 def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_entry: bool = False,
-           plan_policy: bool = False, rollback: bool = False, recover_offline: bool = False) -> None:
+           rollback: bool = False, recover_offline: bool = False) -> None:
     with release_lock():
         revision = run('git', 'rev-parse', f'{code}^{{commit}}')
         head = run('git', 'rev-parse', 'HEAD')
@@ -492,11 +360,11 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
         images = release_images(code)
         before = {s: describe(s) for s in existing_services}
         offline = not any(info['running'] for info in before.values())
-        if recover_offline and not (offline and allow_config and not rollback and not plan_policy):
+        if recover_offline and not (offline and allow_config and not rollback):
             raise RuntimeError('--recover-offline 仅限全停服时用 --allow-config 恢复 HEAD 配置')
         if recover_offline and any(info['commit'] != revision for info in before.values()):
             raise RuntimeError('--recover-offline 不得跨提交恢复配置')
-        if not all(info['running'] for info in before.values()) and not (offline and (rollback or recover_offline) and not plan_policy):
+        if not all(info['running'] for info in before.values()) and not (offline and (rollback or recover_offline)):
             raise RuntimeError('现有服务未同时运行；全停服时须显式回退或恢复配置')
         config_changed = existing_services != COMPOSE_SERVICES or any(
             compose('config', '--hash', s).split() != [s, before[s]['config_hash']] for s in existing_services)
@@ -508,24 +376,23 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
         database = data / 'app.db'
         hold_frozen = (not allow_frozen_entry) and (config_changed or entry_code_changed(before['web'].get('commit'), revision))
         idle(database, hold_frozen)
-        frozen = freeze_policy(images, code=code, preview=plan_policy, offline_data=data if offline else None)
+        active_policy = verify_active_policy(database)
         evidence.mkdir(mode=0o700, parents=True, exist_ok=False)
 
         def save(name, value):
             save_evidence(evidence, name, value)
 
-        state = dict(code=revision, before=before, images=images, policy=frozen, at=db.now(),
+        state = dict(code=revision, before=before, images=images, policy=active_policy, at=db.now(),
                      frozen_batches_held=hold_frozen, allow_frozen_entry=allow_frozen_entry)
-        if plan_policy:
-            save('policy-plan.json', state | dict(status='planned'))
-            return
 
         def verify_release(expected_schema: int | None = None):
             check_ready(images, save, expected_schema=expected_schema)
-            current = policy_gate(frozen, save=save)
-            save('release-state.json', state | dict(status='succeeded', actual_policy=policy_summary(current)))
+            current = verify_active_policy(database)
+            if current != active_policy:
+                raise RuntimeError('发布期间生效政策发生改变；请核对政策指针')
+            save('release-state.json', state | dict(status='succeeded', actual_policy=current))
 
-        if (not offline and not config_changed and not frozen.get('intent')
+        if (not offline and not config_changed
                 and all(before[s]['image'] == images[s] for s in COMPOSE_SERVICES)):
             verify_release(expected_schema=len(db.MIGRATIONS) if revision == head else image_schema_version(images['web']))
             return
@@ -599,7 +466,6 @@ def main() -> None:
     parser.add_argument('evidence', type=Path, help='new private directory for release evidence')
     parser.add_argument('--rollback', action='store_true', help='release an earlier commit instead of HEAD')
     parser.add_argument('--recover-offline', action='store_true', help='recover HEAD configuration while fully stopped')
-    parser.add_argument('--plan-policy', action='store_true', help='read-only exact candidate and diff; no pause/switch/activation')
     parser.add_argument("--allow-config", action="store_true",
                         help="allow authorized Compose or environment configuration changes")
     parser.add_argument("--allow-frozen-entry", action="store_true",
@@ -612,7 +478,7 @@ def main() -> None:
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     deploy(args.code, args.evidence, allow_config=args.allow_config, allow_frozen_entry=args.allow_frozen_entry,
-           plan_policy=args.plan_policy, rollback=args.rollback, recover_offline=args.recover_offline)
+           rollback=args.rollback, recover_offline=args.recover_offline)
 
 
 if __name__ == "__main__":

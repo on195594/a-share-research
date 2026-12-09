@@ -533,7 +533,7 @@ def compare_with_parent(conn, report, body: dict, run) -> dict:
         return {'parent_report_id': None, 'baseline_status': 'not_linked',
                 'reason': '未记录明确关联的原报告，不能按研究时间自动配对。'}
     old = conn.execute('SELECT r.id, r.run_id, r.code, r.name, r.period, r.passed, r.verdict, r.created_at,'
-                       ' r.body_sha256, r.coverage, r.body, u.request, u.status'
+                       ' r.coverage, r.body, u.request, u.status'
                        ' FROM reports r JOIN runs u ON u.id = r.run_id'
                        ' WHERE r.id = ?', (parent,)).fetchone()
     if old is None or old['code'] != report['code']:
@@ -814,7 +814,7 @@ def queue_blockers(conn, kind: str) -> dict[str, int]:
 
 def report(conn, report_id: int):
     return conn.execute("SELECT id, run_id, code, name, period, passed, verdict, created_at,"
-                        " body_sha256, coverage, body FROM reports WHERE id = ?", (report_id,)).fetchone()
+                        " coverage, body FROM reports WHERE id = ?", (report_id,)).fetchone()
 
 
 def report_run(conn, run_id: int):

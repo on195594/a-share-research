@@ -8,7 +8,6 @@ import platform
 import secrets
 import sqlite3
 from contextlib import closing
-from functools import cache
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, get_args
 
@@ -136,22 +135,9 @@ def judgment_identity(frozen: dict | None = None, *, profile: ModelProfile | Non
             "reviewer": profile.roles[profile.role_for["review"]].model_dump()}
 
 
-@cache
-def _application_sha256() -> str:
-    package = PROFILE_PATH.parent
-    runner = package.parent / "agent-runner"
-    files = {PROFILE_PATH.name: PROFILE_SHA256}
-    for directory, extensions in ((package, {".py", ".mjs", ".html", ".css", ".j2"}),
-                                  (runner, {".ts", ".js", ".mjs", ".json"})):
-        for path in directory.rglob("*"):
-            if path.suffix in extensions and path.is_file():
-                files[str(path.relative_to(package.parent))] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
-
-
 def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | None = None,
                  profile_sha256: str | None = None) -> dict:
-    return {"application_sha256": _application_sha256(), "a_stock_lib_version": core.__version__,
+    return {"a_stock_lib_version": core.__version__,
             "python_version": platform.python_version(), "code_commit": os.environ.get("GIT_COMMIT") or None,
             **judgment_identity(profile=profile, profile_sha256=profile_sha256),
             "effective_model_call_limit": effective_model_call_limit}

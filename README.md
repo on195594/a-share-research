@@ -149,9 +149,9 @@ docker exec a-share-research-worker python -m a_share_research.consensus_backfil
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --database /path/to/app.db
 ```
 
-## 部署、政策激活与回退
+## 部署、政策校验与回退
 
-生产三容器（`web` 映射 `127.0.0.1:8620/8621:8620`，两槽 worker 挂载 `/home/lin/.pi`）共用镜像 `a-share-research-web:<commit>`、`.env` 与 `/home/lin/a-share-research-data`，Nginx 转发 `https://stock.keyi.win`（`/mcp` 与 `/account/evidence` 请求体上限 `28m`）。从干净的生产运维 shell（不继承开发用 `DATA_DIR` 等 Compose 覆盖变量）在与 `origin/main` 同步的 `HEAD` 上执行固定发布入口；发布前 `deploy.py` 会校验构建与应用路径（`a_share_research`、`agent-runner`、`Dockerfile`、`compose.yaml`、`method-cards`、`pyproject.toml`、`uv.lock`、`skill`、`README.md`、`.dockerignore`）无未提交改动。意外命中配置门禁先核对三服务配置哈希，不要盲加开关（改配置加 `--allow-config`；仅预览政策差异加 `--plan-policy`）：
+生产三容器（`web` 映射 `127.0.0.1:8620/8621:8620`，两槽 worker 挂载 `/home/lin/.pi`）共用镜像 `a-share-research-web:<commit>`、`.env` 与 `/home/lin/a-share-research-data`，Nginx 转发 `https://stock.keyi.win`（`/mcp` 与 `/account/evidence` 请求体上限 `28m`）。从干净的生产运维 shell（不继承开发用 `DATA_DIR` 等 Compose 覆盖变量）在与 `origin/main` 同步的 `HEAD` 上执行固定发布入口；发布前 `deploy.py` 会校验构建与应用路径（`a_share_research`、`agent-runner`、`Dockerfile`、`compose.yaml`、`method-cards`、`pyproject.toml`、`uv.lock`、`skill`、`README.md`、`.dockerignore`）无未提交改动，并以只读连接核验生效政策参数与绑定账本作用域。意外命中配置门禁先核对三服务配置哈希，不要盲加开关（改配置加 `--allow-config`）：
 
 ```bash
 set -e -o pipefail
@@ -166,9 +166,9 @@ uv run python -m a_share_research.deploy "$release_code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$release_code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-发布工具先检查空闲状态。配置或影响冻结批次入场计价的 `ENTRY_PATHS`（含 `screening*.py`、`batches.py`、`market.py`、`db.py` 和 `core/`）变化时，待入场冻结批次会拦截发布。若三容器在线、各自镜像已是目标镜像、配置未变且无需激活新政策，直接验收。需要切换或恢复时先校验 Web 配置；目标为 `HEAD` 时执行 `agent-runner check`（含配置变化或离线恢复），历史镜像回退跳过模型预检。
+发布工具先检查空闲状态。配置或影响冻结批次入场计价的 `ENTRY_PATHS`（含 `screening*.py`、`batches.py`、`market.py`、`db.py` 和 `core/`）变化时，待入场冻结批次会拦截发布。若三容器在线、各自镜像已是目标镜像且配置未变，直接验收。需要切换或恢复时先校验 Web 配置；目标为 `HEAD` 时执行 `agent-runner check`（含配置变化或离线恢复），历史镜像回退跳过模型预检。
 
-切换时先排空停服并复查，备份 SQLite 与原件至生产 `DATA_DIR/backup-pre-<code>-<timestamp>.db` 与 `.bundle`；镜像变化时给旧镜像打 `rollback-<code>` 标签。用目标镜像执行 `db migrate`、启动三容器，验收 8620/8621 的 `/ready`、双槽与政策状态。政策身份变化时以 `local:deploy` 沿用原参数激活。轮替保留最近 3 份备份与两级回退镜像。若构建期间主线前进，重新核对区间并构建，不得用回退开关绕过预检。
+切换时先排空停服并复查，备份 SQLite 与原件至生产 `DATA_DIR/backup-pre-<code>-<timestamp>.db` 与 `.bundle`；镜像变化时给旧镜像打 `rollback-<code>` 标签。用目标镜像执行 `db migrate`、启动三容器，验收 8620/8621 的 `/ready`、双槽与生效政策状态（发版不改写 `policy_activations`，风险参数变更经 `/policy` 或 `policy.registry` 显式激活）。轮替保留最近 3 份备份与两级回退镜像。若构建期间主线前进，重新核对区间并构建，不得用回退开关绕过预检。
 
 ### 故障恢复与跨版本回退
 
@@ -180,7 +180,7 @@ uv run python -m a_share_research.deploy "$release_code" \
 | 已跟踪 Compose 配置错误 | 仍在线 · Schema 未递增 | 推送 `git revert` 恢复配置，按固定入口加 `--allow-config` 构建发布新 `HEAD` | `HEAD == origin/main` |
 | 已跟踪 Compose 配置错误导致停服 | `failed_offline` 全停服 · Schema 未递增 | 先推送 `git revert`，再用 `--rollback --allow-config` 重发上一已验证生产提交恢复在线，最后按固定入口发布新 `HEAD` | 全停服禁止直接推进新 `HEAD`；`--recover-offline` 不得跨提交 |
 | 同提交 `.env` 配置错误导致停服 | `failed_offline` 全停服且三容器均属 `HEAD` | 恢复事前 `0600` `.env` 私有备份，执行 `deploy <head_short> <evidence_dir> --recover-offline --allow-config` | 仍执行目标镜像 `agent-runner` 模型预检 |
-| 跨 Schema 版本回退（如 `v30 → v29`） | 已完成新版迁移 · Schema 已递增 | 获所有者当次授权确认回退窗口后，按下方 4 步恢复兼容备份并重发旧镜像 | 严禁对恢复副本执行新版 `HEAD` 的 `db migrate` |
+| 跨 Schema 版本回退（如 `v31 → v30`） | 已完成新版迁移 · Schema 已递增 | 获所有者当次授权确认回退窗口后，按下方 4 步恢复兼容备份并重发旧镜像 | 严禁对恢复副本执行新版 `HEAD` 的 `db migrate` |
 
 **跨数据库版本回退步骤**
 

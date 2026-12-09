@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from a_share_research import db, reading, research, service, validation, worker, zones
-from a_share_research.research_tools import active_methods_digest, method_catalog, research_methods
+from a_share_research.research_tools import method_catalog, research_methods
 
 CAPTURED = json.loads((Path(__file__).parent / "data/research-methods.json").read_text())["reports"]
 CODE = CAPTURED[0]["code"]
@@ -40,7 +40,7 @@ def consumers(conn, path):
         "prior": (lambda r: r and r["report_id"])(research._prior_report(conn, CODE, 10_000)),
         "context": [c["report_id"] for c in research._research_context(conn, CODE, None)],
         "methods": [m["report_id"] for m in research_methods(conn, "现金流 口径")],
-        "methods_digest": active_methods_digest(method_catalog(conn)),
+        "method_catalog": method_catalog(conn),
     }
 
 
@@ -62,7 +62,7 @@ def test_same_report_as_formal_research_is_visible(stored):
     conn.commit()
     after = consumers(conn, path)
     assert 500 in after["stock_reports"] and after["methods"] != before["methods"]
-    assert after["methods_digest"] != before["methods_digest"]
+    assert after["method_catalog"] != before["method_catalog"]
 
 
 def test_diagnostic_is_not_a_base_for_formal_followups_and_stays_readable_by_id(stored):

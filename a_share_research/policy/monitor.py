@@ -1,5 +1,6 @@
 """Acquire and retain a v0 evaluation from an explicitly bound ledger."""
 import logging
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -23,7 +24,7 @@ def _validation_detail(exc: ValueError) -> str:
 def _source(conn: sqlite3.Connection, directory: Path, *, verify_evidence: bool = True,
             require_v0_projection: bool = True, gap_code: str | None = None):
     """Return the verified ledger source; with require_v0_projection=False return (source, policy_gaps)."""
-    row=conn.execute('SELECT mode,source_sha256,updated_at,watermark FROM account_source WHERE id=1').fetchone()
+    row=conn.execute('SELECT mode,updated_at,watermark FROM account_source WHERE id=1').fetchone()
     if row is None or row[0] != 'ledger':
         raise registry.PolicyError('此采集入口需要已核对的绑定账户账本；不能读取未登记来源或切换前镜像', 409)
     from a_share_research.policy import account_input
@@ -44,7 +45,8 @@ def _request(expected_activation_id):
 
 
 def _existing(conn, principal, request_id, request):
-    row = conn.execute('SELECT * FROM policy_evaluations WHERE created_by=? AND request_id=?',
+    cols = registry._evaluation_columns(conn, alias='')
+    row = conn.execute(f'SELECT {cols} FROM policy_evaluations WHERE created_by=? AND request_id=?',
                        (principal.key_id,request_id)).fetchone()
     if row is None:
         return None
@@ -136,13 +138,15 @@ def _run(conn, principal, database, request_id, request, collect, evaluate, *, c
     except ValueError as exc:
         raise registry.PolicyError(f'采集后的政策输入校验失败：{_validation_detail(exc)}',422) from None
     finished=db.now()
+    from a_share_research.policy import account_input
     context=dict(schema_version=context_version or 2,request=request,source=source,
-                 capture_started_at=started,capture_finished_at=finished)
+                 capture_started_at=started,capture_finished_at=finished,
+                 code_commit=os.environ.get('GIT_COMMIT') or None)
     with db.transaction(conn):
         registry._authorize(conn,principal)
         saved=_existing(conn,principal,request_id,request)
         if saved is not None: return saved
-        if _source(conn,database.resolve().parent,verify_evidence=False)!=source:
+        if account_input.watermarks(conn) != account_input.source_watermarks(source):
             raise registry.PolicyError('采集期间账户来源改变，未保存评估，请重新采集')
         latest, latest_manifest = registry._active_policy(conn)
         if latest != activation:
@@ -151,8 +155,9 @@ def _run(conn, principal, database, request_id, request, collect, evaluate, *, c
             raise registry.PolicyError('采集期间生效政策改变，未保存评估，请重新发现当前指针',
                                        code='policy_activation_changed')
         cursor=conn.execute('INSERT INTO policy_evaluations '
-            '(identity,activation_id,created_at,created_by,request_id,input_hash,result_hash,input,result,capture_context,capture_context_hash) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-            (manifest['identity'],activation['id'],finished,principal.key_id,request_id,gate.digest(bundle),gate.digest(result),
-             gate.canonical(bundle),gate.canonical(result),gate.canonical(context),gate.digest(context)))
-        return registry._evaluation(conn.execute('SELECT * FROM policy_evaluations WHERE id=?',(cursor.lastrowid,)).fetchone())
+            '(identity,activation_id,created_at,created_by,request_id,input,result,capture_context) '
+            'VALUES (?,?,?,?,?,?,?,?)',
+            (manifest['identity'],activation['id'],finished,principal.key_id,request_id,
+             gate.canonical(bundle),gate.canonical(result),gate.canonical(context)))
+        cols = registry._evaluation_columns(conn, alias='')
+        return registry._evaluation(conn.execute(f'SELECT {cols} FROM policy_evaluations WHERE id=?',(cursor.lastrowid,)).fetchone())

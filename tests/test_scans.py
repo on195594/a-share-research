@@ -160,11 +160,13 @@ def test_v7_empty_and_v6_migration_preserves_all_old_records(tmp_path):
     old.close()
     upgraded = db.migrate_database(path)
     assert upgraded.execute('PRAGMA user_version').fetchone()[0] == len(db.MIGRATIONS)
+    assert 'body_sha256' not in {row[1] for row in upgraded.execute('PRAGMA table_info(reports)')}
     for table in tables:
         names, stored = before[table]
-        kept = [names.index(name) for name in names]
+        kept_names = [name for name in names if name != 'body_sha256']
+        kept = [names.index(name) for name in kept_names]
         assert [tuple(row[i] for i in kept) for row in stored] == [
-            tuple(row) for row in upgraded.execute(f"SELECT {', '.join(names)} FROM {table} ORDER BY 1")]
+            tuple(row) for row in upgraded.execute(f"SELECT {', '.join(kept_names)} FROM {table} ORDER BY 1")]
     dump = list(upgraded.iterdump())
     upgraded.close()
     for database in (path, tmp_path / 'empty.db'):

@@ -3,7 +3,7 @@
 import json
 from copy import deepcopy
 
-from a_share_research import drafts, model_profile, research, research_mcp, valuation
+from a_share_research import drafts, research, research_mcp, valuation
 from a_share_research.prompts import output_schema
 from a_share_research.research_tools import method_cards
 from a_share_research.reviewing import ReviewLedger
@@ -189,54 +189,3 @@ def test_program_valuation_and_event_question():
     assert "hurdle_price" in text and "C.n" in text
     assert "events" in research.EVENT_QUESTION and "影响" in research.EVENT_QUESTION
 
-
-def test_application_sha256_includes_template_content(tmp_path, monkeypatch):
-    package = tmp_path / "a_share_research"
-    templates = package / "prompts"
-    templates.mkdir(parents=True)
-    monkeypatch.setattr(model_profile, "PROFILE_PATH", package / "model_profile.json")
-    template = templates / "event_question.j2"
-    template.write_text(research.EVENT_QUESTION, encoding="utf-8")
-    # Each uncached calculation represents a fresh worker process.
-    calculate = model_profile._application_sha256.__wrapped__
-    original = calculate()
-    template.write_text(research.EVENT_QUESTION + "\n", encoding="utf-8")
-    assert calculate() != original
-
-
-def test_prompts_sha256_ignores_jinja_comments(tmp_path, monkeypatch):
-    import hashlib
-    from a_share_research import prompts
-
-    # Every real template is hashed by sorted relative path; comment stripping is pinned by the cases below.
-    expected_real = hashlib.sha256()
-    for path in sorted(prompts._PROMPTS.rglob("*")):
-        if path.is_file():
-            relative = path.relative_to(prompts._PROMPTS).as_posix()
-            text = path.read_text(encoding="utf-8")
-            expected_real.update(relative.encode() + b"\0")
-            expected_real.update(prompts._strip_jinja_comments(text, relative).encode() + b"\0")
-    assert prompts.prompts_sha256() == expected_real.hexdigest()
-
-    template = tmp_path / "rule.j2"
-    monkeypatch.setattr(prompts, "_PROMPTS", tmp_path)
-
-    template.write_text("A  B\n", encoding="utf-8")
-    plain_space = prompts.prompts_sha256()
-    template.write_text("A {# c #} B\n", encoding="utf-8")
-    assert prompts.prompts_sha256() == plain_space
-    assert prompts._ENV.from_string("A {# c #} B\n").render() == "A  B\n"
-
-    template.write_text("AB\n", encoding="utf-8")
-    trimmed = prompts.prompts_sha256()
-    template.write_text("A {#- c -#} B\n", encoding="utf-8")
-    assert prompts.prompts_sha256() == trimmed
-    assert prompts.prompts_sha256() != plain_space
-    assert prompts._ENV.from_string("A {#- c -#} B\n").render() == "AB\n"
-
-    template.write_text("{% raw %}{# lit #}{% endraw %}{{ '{# lit #}' }}\n", encoding="utf-8")
-    raw_before = prompts.prompts_sha256()
-    template.write_text("{% raw %}{# changed #}{% endraw %}{{ '{# lit #}' }}\n", encoding="utf-8")
-    assert prompts.prompts_sha256() != raw_before
-    template.write_text("{% raw %}{# lit #}{% endraw %}{{ '{# changed #}' }}\n", encoding="utf-8")
-    assert prompts.prompts_sha256() != raw_before

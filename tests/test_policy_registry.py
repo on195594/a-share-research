@@ -1,4 +1,5 @@
 """Policy persistence/authorization contracts; empty account inputs are structural fixtures."""
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -58,28 +59,44 @@ def test_local_activation_compare_swap_and_historical_retry(setup):
     assert 'guides' not in registry.current(conn,principals['assistant'])['manifest']
 
 
-def test_guide_comes_from_active_snapshot_and_never_opens_arbitrary_path(setup):
+def test_guide_reads_from_disk_with_code_commit_and_blocks_traversal_and_symlinks(setup, tmp_path, monkeypatch):
     _,conn,_,principals,manifest = setup
     with pytest.raises(registry.PolicyError,match='尚未启用'):
         registry.guide(conn,principals['assistant'],None)
     activate(setup)
+    monkeypatch.setenv('GIT_COMMIT', 'abc1234')
     result = registry.guide(conn,principals['assistant'],None)
+    assert result['identity'] == manifest['identity'] and result['code_commit'] == 'abc1234'
     name = result['paths'][0]
-    assert registry.guide(conn,principals['assistant'],name)['content'] == manifest['guides'][name]
+    doc = registry.guide(conn,principals['assistant'],name)
+    assert doc['code_commit'] == 'abc1234'
+    assert doc['content'] == (identity.ROOT / identity.GUIDE / name).read_text(encoding='utf-8')
     with pytest.raises(registry.PolicyError):
         registry.guide(conn,principals['assistant'],'../../../../.env')
 
+    shutil.copytree(identity.ROOT / identity.GUIDE, tmp_path / identity.GUIDE)
+    outside = tmp_path / 'outside.md'
+    outside.write_text('secret')
+    (tmp_path / identity.GUIDE / 'symlink.md').symlink_to(outside)
+    monkeypatch.setattr(identity, 'ROOT', tmp_path)
+    with pytest.raises(registry.PolicyError, match='符号链接') as exc:
+        registry.guide(conn, principals['assistant'], None)
+    assert exc.value.status == 503
 
-def test_rule_change_blocks_new_activation_but_keeps_saved_guide(setup, tmp_path, monkeypatch):
+
+def test_rule_or_guide_edit_does_not_invalidate_installed_v4_policy(setup, tmp_path, monkeypatch):
     _,conn,_,principals,manifest = setup
-    activate(setup)
+    first = activate(setup)
     shutil.copytree(identity.ROOT / identity.GUIDE, tmp_path / identity.GUIDE)
     (tmp_path / identity.RULES).write_bytes((identity.ROOT / identity.RULES).read_bytes() + b'\n')
+    guide_file = tmp_path / identity.GUIDE / 'a-stock-monitor/SKILL.md'
+    guide_file.write_text(guide_file.read_text(encoding='utf-8') + '\nUpdated live guide.\n', encoding='utf-8')
     monkeypatch.setattr(identity, 'ROOT', tmp_path)
-    assert registry.current(conn,principals['assistant'])['installed'] is False
+    assert registry.current(conn,principals['assistant'])['installed'] is True
     assert registry.guide(conn,principals['assistant'],None)['identity'] == manifest['identity']
-    with pytest.raises(registry.PolicyError,match='不一致'):
-        activate(setup,expected_id=1,request_id='drift')
+    assert registry.guide(conn,principals['assistant'],'a-stock-monitor/SKILL.md')['content'].endswith('Updated live guide.\n')
+    second = activate(setup,expected_id=first['id'],request_id='reconfirm')
+    assert second['id'] == first['id'] + 1
     assert registry.inspect(conn)==[]
 
 
@@ -109,15 +126,15 @@ def test_local_cli_registers_activates_and_reads_current_without_credentials(tmp
         return json.loads(capsys.readouterr().out)
 
     assert command('current') == dict(activation=None, manifest=None, installed=False)
+    manifest = identity.build(parameters)
     registered = command('register', '--parameters', str(file))
+    assert registered == dict(identity=manifest['identity'], policy='v0')
     receipt = command('activate', registered['identity'], '--expected-id', '0', '--request-id', 'local-first',
                       '--reason', 'CLI regression')
     assert receipt['activated_by'] == 'local:deploy'
     assert conn.execute('SELECT created_by FROM policy_versions').fetchone()[0] == 0
     assert conn.execute('SELECT count(*) FROM api_keys').fetchone()[0] == 0
-    manifest = identity.build(parameters)
-    assert command('current') == dict(activation=receipt, installed=True,
-                                      manifest={k:v for k,v in manifest.items() if k not in ('files','guides')})
+    assert command('current') == dict(activation=receipt, installed=True, manifest=manifest)
     conn.close()
 
 
@@ -162,6 +179,68 @@ def test_inspection_detects_corrupt_active_manifest(setup):
     manifest['parameters']['max_position_risk_pct']=99
     conn.execute('UPDATE policy_versions SET manifest=?',(gate.canonical(manifest),))
     assert registry.inspect(conn)
+
+
+def test_inspect_and_evaluation_support_v30_12col_and_v31_9col_tables(tmp_path):
+    path = tmp_path / 'v30_compat.db'
+    conn = db.migrate_database(path)
+    try:
+        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'compat', role='assistant'))
+        parameters = risk_budget.policy()
+        guides = {'a-stock-monitor/SKILL.md': '# Guide\n'}
+        gh = {identity.GUIDE + k: hashlib.sha256(v.encode('utf-8')).hexdigest() for k, v in guides.items()}
+        rules = identity._rules(hashlib.sha256(b'# Rules\n').hexdigest(), gh)
+        v3 = {
+            'schema_version': 3, 'policy': 'v0', 'parameters': parameters,
+            'rules_hash': gate.digest(rules), 'guide_version': gate.digest(gh),
+            'files': {'rules': rules, 'guides': gh}, 'guides': guides,
+        }
+        v3['identity'] = 'policy:' + gate.digest(v3)
+        conn.execute('INSERT INTO policy_versions VALUES (?,?,?,?,?)',
+                     (v3['identity'], 'v0', db.now(), 0, gate.canonical(v3)))
+        act = registry.activate(conn, v3['identity'], expected_id=0, request_id='v3-act', reason='archived v3')
+
+        # Reconstruct v30 12-column policy_evaluations table with legacy 7-key source
+        conn.execute('DROP TABLE policy_evaluations')
+        conn.execute('''CREATE TABLE policy_evaluations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            identity TEXT NOT NULL REFERENCES policy_versions(identity),
+            activation_id INTEGER REFERENCES policy_activations(id),
+            created_at TEXT NOT NULL,
+            created_by INTEGER NOT NULL REFERENCES api_keys(id),
+            request_id TEXT NOT NULL,
+            input_hash TEXT NOT NULL,
+            result_hash TEXT NOT NULL,
+            input TEXT NOT NULL,
+            result TEXT NOT NULL,
+            capture_context TEXT,
+            capture_context_hash TEXT,
+            UNIQUE(created_by, request_id)
+        )''')
+        legacy_source = {
+            'mode': 'ledger', 'source_sha256': 'a' * 64, 'updated_at': '2026-11-11T10:00:00+08:00',
+            'watermark': {'schema_version': 1, 'account_id': 'a', 'account_scope': 's', 'mirror_watermark': {}},
+            'state_sha256': 'b' * 64, 'account_version': 0, 'asset': None,
+        }
+        ctx = {'schema_version': 2, 'request': {'action': 'policy.monitor', 'expected_activation_id': act['id']},
+               'source': legacy_source}
+        inp = {'risk_policy': parameters}
+        res = {'ok': True}
+        conn.execute('INSERT INTO policy_evaluations VALUES (1,?,?,?,?,?,?,?,?,?,?,?)',
+                     (v3['identity'], act['id'], db.now(), assistant.key_id, 'v30-eval',
+                      gate.digest(inp), gate.digest(res), gate.canonical(inp), gate.canonical(res),
+                      gate.canonical(ctx), gate.digest(ctx)))
+        assert registry.inspect(conn) == []
+        loaded_v30 = registry.evaluation(conn, assistant, 1)
+        assert loaded_v30['mode'] == 'service_monitor_capture' and 'input_hash' not in loaded_v30
+
+        db._migrate_v31(conn)
+        cols = [r[1] for r in conn.execute('PRAGMA table_info(policy_evaluations)')]
+        assert len(cols) == 9
+        assert registry.inspect(conn) == []
+        assert registry.evaluation(conn, assistant, 1) == loaded_v30
+    finally:
+        conn.close()
 
 
 def test_unapplied_parameters_can_be_archived_but_not_activated(setup):

@@ -21,8 +21,8 @@ def test_capture_receipt_binds_identity_source_inputs_and_is_idempotent(policy_s
     result=run(setup)
     assert result['mode']=='service_monitor_capture'
     assert result['identity']==manifest['identity'] and result['activation_id']==activation['id']
-    assert result['input']==bundle and result['input_hash']==gate.digest(bundle)
-    assert result['result_hash']==gate.digest(result['result'])
+    assert result['input']==bundle
+    assert 'input_hash' not in result and 'result_hash' not in result
     context=result['capture_context']
     assert context['source']['mode']=='ledger'
     assert context['source']['watermark']['account_id']=='a'
@@ -53,14 +53,13 @@ def test_request_id_cannot_cross_replay_and_service_capture(policy_setup):
     assert len(captured)==1
 
 
-@pytest.mark.parametrize('case',['missing','mirror','bad-binding','hash','wrong-pointer','unauthorized'])
+@pytest.mark.parametrize('case',['missing','mirror','bad-binding','wrong-pointer','unauthorized'])
 def test_invalid_source_or_access_fails_before_collection(policy_setup,case):
     setup = policy_setup
     path,conn,principals,_,_,_,captured=setup
     if case=='missing': conn.execute('DELETE FROM account_source')
     if case=='mirror': conn.execute("UPDATE account_source SET mode='mirror'")
     if case=='bad-binding': conn.execute("UPDATE account_source SET watermark='{}'")
-    if case=='hash': conn.execute("UPDATE account_source SET source_sha256='tampered'")
     if case=='unauthorized': assert api_keys.revoke(conn, principals['assistant'].key_id)
     with pytest.raises(registry.PolicyError) as error:
         run(setup,expected=999 if case=='wrong-pointer' else None)
@@ -160,7 +159,7 @@ def test_context_tamper_is_found_in_read_and_inspection(policy_setup):
     result=run(setup)
     conn.execute('DROP TRIGGER policy_evaluations_no_update')
     conn.execute("UPDATE policy_evaluations SET capture_context='{}'")
-    with pytest.raises(registry.PolicyError,match='哈希'):
+    with pytest.raises(registry.PolicyError,match='损坏'):
         registry.evaluation(conn,principals['assistant'],result['id'])
     assert registry.inspect(conn)
 
@@ -187,18 +186,41 @@ def test_concurrent_same_request_returns_one_committed_receipt(policy_setup,monk
     assert registry.inspect(conn)==[]
 
 
-def test_v20_additive_columns_preserve_prior_replay_and_rerun(policy_setup):
+def test_v20_and_v31_migrations_preserve_prior_replay_and_rerun(policy_setup):
     setup = policy_setup
-    _,conn,principals,*_=setup
-    historical_replay(setup, 'before-capture-columns')
-    conn.execute('ALTER TABLE policy_evaluations DROP COLUMN capture_context_hash')
-    conn.execute('ALTER TABLE policy_evaluations DROP COLUMN capture_context')
+    _,conn,principals,manifest,activation,bundle,_=setup
+    conn.execute('DROP TABLE policy_evaluations')
+    conn.execute('''CREATE TABLE policy_evaluations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        identity TEXT NOT NULL REFERENCES policy_versions(identity),
+        activation_id INTEGER REFERENCES policy_activations(id),
+        created_at TEXT NOT NULL,
+        created_by INTEGER NOT NULL REFERENCES api_keys(id),
+        request_id TEXT NOT NULL,
+        input_hash TEXT NOT NULL,
+        result_hash TEXT NOT NULL,
+        input TEXT NOT NULL,
+        result TEXT NOT NULL,
+        UNIQUE(created_by, request_id)
+    )''')
+    res = {'replayed': True}
+    conn.execute(
+        'INSERT INTO policy_evaluations '
+        '(identity,activation_id,created_at,created_by,request_id,input_hash,result_hash,input,result) '
+        'VALUES (?,?,?,?,?,?,?,?,?)',
+        (manifest['identity'], activation['id'], db.now(), principals['assistant'].key_id,
+         'before-capture-columns', gate.digest(bundle), gate.digest(res),
+         gate.canonical(bundle), gate.canonical(res)),
+    )
     before=tuple(conn.execute('SELECT * FROM policy_evaluations').fetchone())
     assert len(before)==10
     db._migrate_v20(conn)
     assert tuple(conn.execute('SELECT * FROM policy_evaluations').fetchone())==before+(None,None)
     db._migrate_v20(conn)
     assert tuple(conn.execute('SELECT * FROM policy_evaluations').fetchone())==before+(None,None)
+    assert registry.evaluation(conn,principals['assistant'],before[0])['mode']=='supplied_input_replay'
+    db._migrate_v31(conn)
+    assert len(conn.execute('PRAGMA table_info(policy_evaluations)').fetchall()) == 9
     assert registry.evaluation(conn,principals['assistant'],before[0])['mode']=='supplied_input_replay'
 
 

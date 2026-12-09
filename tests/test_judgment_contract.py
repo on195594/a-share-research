@@ -115,3 +115,31 @@ def test_independent_second_check_admits_only_verified_contracts():
     assert contract.supports_independent_second_check(26)
     for version in (None, True, 25, '26', 26.0, contract.JUDGMENT_CONTRACT + 1):
         assert not contract.supports_independent_second_check(version)
+
+
+def test_isolated_blind_material_sql_accepts_event_question_and_rejects_contamination(tmp_path):
+    from a_share_research import db, research
+
+    conn = db.migrate_database(tmp_path / 'isolation.db')
+    try:
+        cases = [
+            ('clean_empty', {'context': [], 'prior': None}, True),
+            ('event_question', {'context': [], 'prior': None, 'question': research.EVENT_QUESTION,
+                                'events': [{'title': '重大事项公告'}]}, True),
+            ('with_prior', {'context': [], 'prior': {'report_id': 1}}, False),
+            ('with_context', {'context': [{'report_id': 1}], 'prior': None}, False),
+            ('holdings_flag', {'context': [], 'prior': None, 'holdings_context': True}, False),
+            ('holdings_snap', {'context': [], 'prior': None, 'holdings_snapshot': {'status': 'unheld'}}, False),
+            ('non_array_ctx', {'context': {}, 'prior': None}, False),
+        ]
+        for label, extra, expected in cases:
+            run_id = db.create_run(conn, '600519', request_id=label, status='done')
+            material = json.dumps({'version': 2, 'sha256': 'a' * 64, 'data': {'extra': extra}})
+            conn.execute('UPDATE runs SET material=? WHERE id=?', (material, run_id))
+            matched = bool(conn.execute(
+                f'SELECT 1 FROM runs u WHERE u.id=? AND {db.isolated_blind_material_sql("u.material")}',
+                (run_id,),
+            ).fetchone())
+            assert matched is expected, label
+    finally:
+        conn.close()

@@ -297,7 +297,7 @@ def test_new_cycle_without_analysis_names_the_initialization_tool(ledger_monitor
     assert company['account_gaps'].count(gap) == 1 and gap not in company['gaps']
     with pytest.raises(account_input.AnalysisBaselineGap):
         account_input.read(conn, path.parent, conn.execute(
-            'SELECT mode,source_sha256,updated_at,watermark FROM account_source').fetchone())
+            'SELECT mode,updated_at,watermark FROM account_source').fetchone())
     with pytest.raises(policies.PolicyError) as refused:
         save_monitor(ledger_monitor)
     assert refused.value.status == 409 and str(refused.value) == gap and calls == []
@@ -340,7 +340,10 @@ def test_corrupt_monitor_is_a_gap_in_overviews_and_a_conflict_on_its_deep_link(l
     (_, conn, _, _, _), _, _, _ = configured
     receipt = save_monitor(configured)
     conn.execute('DROP TRIGGER policy_evaluations_no_update')
-    conn.execute("UPDATE policy_evaluations SET capture_context_hash=? WHERE id=?", ('0' * 64, receipt['id']))
+    tampered_ctx = json.loads(json.dumps(receipt['capture_context']))
+    tampered_ctx['request']['expected_activation_id'] = 999999
+    conn.execute("UPDATE policy_evaluations SET capture_context=? WHERE id=?",
+                 (json.dumps(tampered_ctx), receipt['id']))
 
     portfolio = overview.portfolio_overview(conn)
     holding, = portfolio['holdings']
@@ -348,13 +351,13 @@ def test_corrupt_monitor_is_a_gap_in_overviews_and_a_conflict_on_its_deep_link(l
     assert company['held'] and company['position'] == holding['position']
     assert portfolio['policy'] is None and company['policy'] is None
     assert company['account_gaps'] == portfolio['gaps']
-    assert '政策采集来源哈希不一致' in company['account_gaps']
-    assert '政策采集来源哈希不一致' not in company['gaps']
+    assert '政策采集来源或请求记录损坏' in company['account_gaps']
+    assert '政策采集来源或请求记录损坏' not in company['gaps']
 
     path = f"/policy/evaluations/{receipt['id']}"
-    assert '政策采集来源哈希不一致' in html(web.monitor_detail(owner_request(path), receipt['id']), 409)
+    assert '政策采集来源或请求记录损坏' in html(web.monitor_detail(owner_request(path), receipt['id']), 409)
     response = web.monitor_detail(owner_request(path, accept='application/json'), receipt['id'])
-    assert response.status_code == 409 and json.loads(response.body)['detail'] == '政策采集来源哈希不一致'
+    assert response.status_code == 409 and json.loads(response.body)['detail'] == '政策采集来源或请求记录损坏'
 
 
 def test_public_research_and_open_disclosures_survive_an_unavailable_account(web, owner_request):

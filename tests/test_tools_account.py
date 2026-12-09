@@ -109,7 +109,7 @@ def test_account_state_requires_a_unique_binding_even_with_explicit_id(tmp_path,
         assert tool_data(client, token, 'account_state') == tool_data(client, token, 'account_state', {'account_id': 'test'})
         # Explicit corruption of the v24 singleton constraint exercises ambiguous bindings.
         conn.execute('PRAGMA ignore_check_constraints=ON')
-        conn.execute('INSERT INTO account_source SELECT 2,mode,source_sha256,updated_at,watermark FROM account_source')
+        conn.execute('INSERT INTO account_source SELECT 2,mode,updated_at,watermark FROM account_source')
         ambiguous = tool_error(client, token, 'account_state')
         assert ambiguous['code'] == 'conflict' and '唯一' in ambiguous['message']
     conn.close()

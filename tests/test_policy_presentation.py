@@ -56,7 +56,7 @@ def test_no_activation_or_source_is_explicit_and_read_only(book):
 def test_active_policy_reuses_registry_state_and_filters_manifest_payload(book):
     manifest=install(book)
     conn,owner=book[1:]
-    conn.execute('INSERT INTO account_source VALUES(1,?,?,?,?)',('mirror','a'*64,db.now(),'{"private_path":"DO_NOT_EXPOSE"}'))
+    conn.execute('INSERT INTO account_source VALUES(1,?,?,?)',('mirror',db.now(),'{"private_path":"DO_NOT_EXPOSE"}'))
     writes=conn.total_changes
     result=view(book)
     common=registry.current(conn,owner)
@@ -96,12 +96,21 @@ def test_pointer_metadata_must_match_the_verified_policy(book,field,value):
     assert result['status']=='invalid' and result['manifest'] is None
 
 
-def test_missing_rules_keep_saved_parameters_visible_but_not_active(book, tmp_path, monkeypatch):
-    manifest=install(book)
-    monkeypatch.setattr(identity, 'ROOT', tmp_path)
+def test_uninstalled_schema_keeps_saved_parameters_visible_but_not_active(book):
+    _,conn,principal=book
+    parameters=dict(policy_id='structural-v2',source='policy_file',account_scope='structural-account',
+        currency='CNY',effective_from='2026-01-01T00:00:00+08:00',effective_to=None,
+        confirmed_at='2026-01-01T00:00:00+08:00',confirmation_ref='structural-test',
+        max_position_risk_pct=2.,max_portfolio_risk_pct=8.,
+        field_sources=dict(max_position_risk_pct='policy_file',max_portfolio_risk_pct='policy_file'))
+    legacy_manifest=dict(schema_version=2,policy='v0',parameters=parameters,identity='policy:legacy-v2')
+    conn.execute('INSERT INTO policy_versions VALUES (?,?,?,?,?)',
+        (legacy_manifest['identity'],'v0',db.now(),principal.key_id,gate.canonical(legacy_manifest)))
+    conn.execute('INSERT INTO policy_activations(policy,activated_at,activated_by,identity,request_id,expected_id,reason) '
+        'VALUES(?,?,?,?,?,?,?)',('v0',db.now(),'key:'+str(principal.key_id),legacy_manifest['identity'],'fixture',0,'legacy v2'))
     result=view(book)
     assert result['status']=='implementation_changed' and result['installed'] is False
-    assert result['manifest']['parameters']==manifest['parameters']
+    assert result['manifest']['parameters']==parameters
 
 
 @pytest.mark.parametrize('changes,status',[
@@ -125,7 +134,7 @@ def test_ledger_binding_is_explicit_without_reading_holdings(book,case):
     if case=='bad-binding':binding['unknown']='do not silently ignore'
     if case!='missing-book':
         conn.execute('INSERT INTO account_books VALUES(?,?,?,?,?,?,?,?)',('structural',0,db.now(),db.now(),'evidence','0','{}','{}'))
-    conn.execute('INSERT INTO account_source VALUES(1,?,?,?,?)',('ledger','a'*64,db.now(),gate.canonical(binding)))
+    conn.execute('INSERT INTO account_source VALUES(1,?,?,?)',('ledger',db.now(),gate.canonical(binding)))
     queries=[]
     conn.set_trace_callback(queries.append)
     result=view(book)['source']

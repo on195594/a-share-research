@@ -315,3 +315,18 @@ def test_stability_tracks_verdicts_without_conflating_with_stance(tmp_path):
     assert (cable['code'], catl['code']) == ('603606', '300750')
     assert (catl['verdicts'], catl['verdict_flips']) == ({'需要谨慎': 2}, 0)
     assert (cable['verdicts'], cable['verdict_flips']) == ({'值得继续研究': 1, '需要谨慎': 1}, 1)
+
+
+def test_code_commit_replaces_application_sha256_in_unprofiled_mixed_check(tmp_path):
+    stability = _load()
+    database = tmp_path / 'commits.db'
+    conn = db.migrate_database(database)
+    _trial(conn, 301, SAMPLES[116], app=None)
+    _trial(conn, 302, SAMPLES[125], app=None)
+    conn.execute("UPDATE runs SET identity=json_set(identity, '$.code_commit', 'commit-a') WHERE id=301")
+    conn.execute("UPDATE runs SET identity=json_set(identity, '$.code_commit', 'commit-b') WHERE id=302")
+    conn.commit()
+    conn.close()
+    exp = stability.experiment([(database, 301), (database, 302)])
+    assert exp['summary']['mixed_config'] is True
+    assert exp['profiles'][0]['mixed_config'] is True

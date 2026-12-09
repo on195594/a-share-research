@@ -9,7 +9,6 @@ import json
 import re
 import sqlite3
 
-from a_share_research import gate
 from a_share_research.account.analysis import TABLES, baseline, capture
 from a_share_research.account.mirror import MANIFEST
 
@@ -56,7 +55,7 @@ def install(conn: sqlite3.Connection, *, account_id: str | None = None) -> None:
             original = conn.execute('SELECT exit_date FROM main.holdings WHERE id=?',(holding_id,)).fetchone()
             if original is None or original[0] is not None:
                 continue
-        rows = conn.execute('''SELECT version,company_key,snapshot,snapshot_hash FROM main.account_analysis_history
+        rows = conn.execute('''SELECT version,company_key,snapshot FROM main.account_analysis_history
             WHERE holding_id=? AND account_id='' AND (version=0 OR version=(
                 SELECT max(version) FROM main.account_analysis_history WHERE holding_id=? AND account_id='')) ORDER BY version''',
             (holding_id, holding_id)).fetchall()
@@ -66,8 +65,6 @@ def install(conn: sqlite3.Connection, *, account_id: str | None = None) -> None:
             raise sqlite3.OperationalError(f'影子分析持仓周期 {holding_id} 公司身份变化')
         try:
             parsed = [json.loads(row[2]) for row in rows]
-            if any(gate.digest(snapshot) != row[3] for snapshot, row in zip(parsed, rows)):
-                raise ValueError('快照哈希不一致')
             if baseline(conn, holding_id) != capture(conn, holding_id):
                 raise ValueError('旧分析基线已变化')
             latest = parsed[-1]

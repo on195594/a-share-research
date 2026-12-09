@@ -56,10 +56,10 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 
 ## 状态与定时运行边界
 
-- **证据、提示还原与巡检**：证据保留未舍入 `exact_values`，PDF 按哈希存储并绑定提取器版本缓存页文，调用记录经共享块与增量可精确还原 `prompt_sha256`；`integrity.py` 在线只读核查全库 JSON、哈希、外键、提示链与 `pdf/`、`account-evidence/` 原件。
+- **证据、提示还原与巡检**：证据保留未舍入 `exact_values`，PDF 按哈希存储并绑定提取器版本缓存页文，静态构建产物（代码、提示词模板、方法卡与政策指南）统一按镜像 `GIT_COMMIT`（`code_commit`）溯源，调用记录经 `prompt_blocks` 共享块与增量链精确还原全文；`integrity.py` 在线只读核查全库 JSON、写幂等请求哈希、外键、提示还原链与 `pdf/`、`account-evidence/` 原件。
 - **定时服务端账本（`scheduled_runs`）**：按 `(principal_key_id, job, slot)` 唯一记录评估结果、正文与 `acked` 确认状态，止损档位、建仓机会与年度初筛异常按已确认记录去重，宿主脚本保持无状态薄封装。
 
 ## 数据层与迁移治理
 
-- **标识、布局与选样常量**：带股票代码的表以六位数字 `company_key` 关联公司（含 `code` 表按需设生成列，`account_journal` 与 `account_analysis_history` 等为普通 `TEXT` 列；查询前调 [`stock_codes.normalize_key`](a_share_research/stock_codes.py)）；重构核心表（`runs`、`reports`、`calls`）将大字段（`request`/`identity`/`material`/`body`/`response`/`prompt`）置表尾以避免元数据扫描读取溢出页（`prices` 与 `account_analysis_history` 除外）；核心活跃表 `runs`、`reports`、`api_keys`、`policy_activations`、`policy_evaluations`、`capital_recommendations`（及 `ACCOUNT_TABLES` 中部分历史账户表）主键使用 `AUTOINCREMENT`。通用查询复用 `db.RESEARCH_ORIGINAL`（排除反馈与 `replay_of` 重放）与 `db.FORMAL_REPORT` / `db.BLIND_FORMAL_REPORT`，冻结判断的选样与记分判据见[判断验证规范](docs/judgment-validation.md#判断记分与稳定性)，选样实现见 [`validation.py`](a_share_research/validation.py)。
+- **标识、布局与选样常量**：带股票代码的表以六位数字 `company_key` 关联公司（含 `code` 表按需设生成列，`account_journal` 与 `account_analysis_history` 等为普通 `TEXT` 列；查询前调 [`stock_codes.normalize_key`](a_share_research/stock_codes.py)）；重构核心表（`runs`、`reports`、`calls`）将大字段（`request`/`identity`/`material`/`body`/`response`/`prompt`）置表尾以避免元数据扫描读取溢出页（`prices` 与 `account_analysis_history` 除外）；核心活跃表 `runs`、`reports`、`api_keys`、`policy_activations`、`policy_evaluations`、`capital_recommendations`（及 `ACCOUNT_TABLES` 中部分历史账户表）主键使用 `AUTOINCREMENT`。通用查询复用 `db.RESEARCH_ORIGINAL`（排除反馈与 `replay_of` 重放）、`db.FORMAL_REPORT` / `db.BLIND_FORMAL_REPORT` 与独立盲研材料隔离谓词 `db.isolated_blind_material_sql()`，冻结判断的选样与记分判据见[判断验证规范](docs/judgment-validation.md#判断记分与稳定性)，选样实现见 [`validation.py`](a_share_research/validation.py)。
 - **可重入迁移与恢复校准**：`db.migrate()` 只升不降，在事务内逐版升级并更新 `user_version`；schema 递增后旧镜像不能直接打开新库，跨版本回退须使用兼容备份在目标旧镜像内执行 `migrate` 切回 WAL，按现库 `sqlite_sequence` 抬齐全部活跃自增表高水位并核实账本报告引用后切换 `DATA_DIR`（完整操作规程单源见 [README 故障恢复与跨版本回退](README.md#故障恢复与跨版本回退)）。全库 `PRAGMA integrity_check`、外键及原件巡检由 [`integrity.py`](a_share_research/integrity.py) 承担，回退镜像兼容在发版前用生产副本预演验证。

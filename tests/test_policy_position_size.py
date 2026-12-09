@@ -27,7 +27,7 @@ def run(setup, parent, request='derived', **kwargs):
                                kwargs.pop('proposal', PROPOSAL))
 
 
-def test_saved_reference_hashes_no_network_and_idempotence(policy_setup, parent, monkeypatch):
+def test_saved_reference_no_network_and_idempotence(policy_setup, parent, monkeypatch):
     setup = policy_setup
     monkeypatch.setattr(monitor, 'bounded_capture', lambda *a, **k: pytest.fail('sizing cannot acquire inputs'))
     monkeypatch.setattr(monitor, 'capture', lambda *a, **k: pytest.fail('sizing cannot acquire inputs'))
@@ -35,11 +35,10 @@ def test_saved_reference_hashes_no_network_and_idempotence(policy_setup, parent,
     saved = run(setup, parent)
     assert saved['mode'] == 'derived_position_size'
     assert saved['capture_context']['schema_version'] == 6
-    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'], input_hash=parent['input_hash'], result_hash=parent['result_hash'])
+    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'])
     assert saved['input']['snapshot'] == parent['result']
     assert saved['input']['proposal'] == PROPOSAL | {'cash': None}
-    assert saved['input_hash'] == gate.digest(saved['input'])
-    assert saved['result_hash'] == gate.digest(saved['result'])
+    assert 'input_hash' not in saved and 'result_hash' not in saved
     assert saved['result'] == derived.evaluate_position(saved['input'], manifest['parameters'])
     assert saved['result']['status'] == 'unavailable'
     assert run(setup, parent) == saved
@@ -65,13 +64,13 @@ def test_ready_using_captured_snapshot_transport_injection(policy_setup, monkeyp
     assert registry.inspect(conn) == []
 
 
-@pytest.mark.parametrize('field', ['input_hash', 'result_hash'])
-def test_corrupt_parent_hash_prevents_derive_and_breaks_existing_reference(policy_setup, parent, field):
+@pytest.mark.parametrize('field', ['input', 'result'])
+def test_corrupt_parent_payload_prevents_derive_and_breaks_existing_reference(policy_setup, parent, field):
     setup = policy_setup
     _, conn, principals, _, _, _, _ = setup
     saved = run(setup, parent)
     conn.execute('DROP TRIGGER policy_evaluations_no_update')
-    conn.execute(f'UPDATE policy_evaluations SET {field}=? WHERE id=?', ('b'*64, parent['id']))
+    conn.execute(f'UPDATE policy_evaluations SET {field}=? WHERE id=?', ('{"tampered":true}', parent['id']))
     with pytest.raises(registry.PolicyError):
         run(setup, parent, 'corrupt-parent')
     with pytest.raises(registry.PolicyError):
@@ -113,8 +112,8 @@ def test_missing_derived_snapshot_is_a_readable_integrity_failure(policy_setup, 
     broken = deepcopy(saved['input'])
     del broken['snapshot']
     conn.execute('DROP TRIGGER policy_evaluations_no_update')
-    conn.execute('UPDATE policy_evaluations SET input=?,input_hash=? WHERE id=?',
-                 (gate.canonical(broken), gate.digest(broken), saved['id']))
+    conn.execute('UPDATE policy_evaluations SET input=? WHERE id=?',
+                 (gate.canonical(broken), saved['id']))
     with pytest.raises(registry.PolicyError, match='关联记录损坏'):
         registry.evaluation(conn, principals['assistant'], saved['id'])
     assert registry.inspect(conn)

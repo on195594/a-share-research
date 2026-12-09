@@ -1365,7 +1365,7 @@ def create_app(database: Path | None = None, *, gate: Gate | None = None,
                         or probe.execute("PRAGMA journal_mode").fetchone()[0] != "wal"):
                     return JSONResponse(result, status_code=503)
                 probe.execute("SELECT account_id,cycle_id FROM account_analysis_history LIMIT 0")
-                probe.execute("SELECT capture_context,capture_context_hash FROM policy_evaluations LIMIT 0")
+                probe.execute("SELECT capture_context FROM policy_evaluations LIMIT 0")
                 probe.execute("SELECT role,kind,client,revoked_at,token_hash FROM api_keys LIMIT 0")
                 api_keys.assert_no_active_research_keys(probe)
         except (sqlite3.Error, RuntimeError):

@@ -228,7 +228,7 @@ def _pages(pdf: Path, sha: str, mode: str) -> list[str]:
             capture_output=True, text=True, check=True, timeout=120,
         ).stdout
         pages = text.split("\f")[:-1] if text.endswith("\f") else text.split("\f")
-        saved = identity | {"pages_sha256": _pages_hash(pages), "pages": pages}
+        saved = identity | {"pages": pages}
         _write_atomic(cache, json.dumps(saved, ensure_ascii=False).encode())
         return pages
 
@@ -239,14 +239,10 @@ def _read_cached_pages(cache: Path, identity: dict) -> list[str] | None:
     except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if (isinstance(saved, dict) and isinstance(saved.get("pages"), list)
-            and all(saved.get(key) == value for key, value in identity.items())
-            and saved.get("pages_sha256") == _pages_hash(saved["pages"])):
+            and all(isinstance(page, str) for page in saved["pages"])
+            and all(saved.get(key) == value for key, value in identity.items())):
         return saved["pages"]
     return None
-
-
-def _pages_hash(pages: list) -> str:
-    return hashlib.sha256(json.dumps(pages, ensure_ascii=False).encode()).hexdigest()
 
 
 def _write_atomic(path: Path, payload: bytes) -> None:

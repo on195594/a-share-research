@@ -109,14 +109,12 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
                      and newest['requested_at'] > row['finished_at'])
         if confirmed:
             # Each report binds to its own frozen input, not to the other run's material or market day.
-            bound = conn.execute("""
+            bound = conn.execute(f"""
                 SELECT count(*) FROM reports r JOIN runs u ON u.id=r.run_id
                 WHERE r.id IN (?, ?) AND length(json_extract(r.body,'$.material_sha256'))=64
                   AND json_extract(r.body,'$.material_sha256')=json_extract(u.identity,'$.material_sha256')
                   AND json_extract(r.body,'$.material_sha256')=json_extract(u.material,'$.sha256')
-                  AND (r.id != ? OR (json_type(u.material,'$.data.extra.context')='array'
-                       AND json_array_length(u.material,'$.data.extra.context')=0
-                       AND json_extract(u.material,'$.data.extra.prior') IS NULL))
+                  AND (r.id != ? OR {db.isolated_blind_material_sql('u.material')})
                 """, (newest['id'], row['id'], newest['id'])).fetchone()[0]
             confirmed = bound == 2
         if not confirmed:

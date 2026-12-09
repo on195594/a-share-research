@@ -30,6 +30,17 @@ RESEARCH_BLIND = f"{RESEARCH_ORIGINAL} AND NOT ({HOLDINGS_AWARE})"
 BLIND_FORMAL_REPORT = f"{RESEARCH_BLIND} AND r.passed = 1 AND u.status = 'done'"
 
 
+def isolated_blind_material_sql(column: str = "u.material") -> str:
+    """SQLite JSON predicate proving a blind run's material carries no prior report, context or holdings."""
+    return (
+        f"(json_type({column},'$.data.extra.context')='array'"
+        f" AND json_array_length({column},'$.data.extra.context')=0"
+        f" AND json_extract({column},'$.data.extra.prior') IS NULL"
+        f" AND NOT COALESCE(json_extract({column},'$.data.extra.holdings_context'),0)"
+        f" AND json_extract({column},'$.data.extra.holdings_snapshot') IS NULL)"
+    )
+
+
 def input_mode(request: dict | None) -> str:
     """Scoring and display label of a saved request; the key is omitted (blind) unless set."""
     return "holdings_context" if (request or {}).get("holdings_context") is True else "blind"
@@ -609,7 +620,7 @@ def _migrate_v24(conn: sqlite3.Connection) -> None:
                      " ON disclosure_checks BEGIN SELECT RAISE(ABORT, 'disclosure_checks is append-only'); END")
 
 
-V25_TABLES = ('oauth_clients', 'oauth_codes', 'oauth_tokens', 'account_nav_refs', 'account_evidence_uploads')
+V25_TABLES = ('oauth_clients', 'oauth_codes', 'oauth_tokens', 'account_evidence_uploads')
 
 
 def _migrate_v25(conn: sqlite3.Connection) -> None:
@@ -699,8 +710,29 @@ def _migrate_v30(conn: sqlite3.Connection) -> None:
         raise RuntimeError(f"v30 迁移外键校验失败：{violations[:5]}")
 
 
+def _migrate_v31(conn: sqlite3.Connection) -> None:
+    for table in ("external_reviews", "external_submissions", "external_materials",
+                  "external_operations", "external_research", "account_nav_refs"):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    dropped = (
+        ("reports", ("body_sha256",)),
+        ("policy_evaluations", ("input_hash", "result_hash", "capture_context_hash")),
+        ("account_analysis_history", ("snapshot_hash",)),
+        ("policy_v0_account_openings", ("source_hash",)),
+        ("account_source", ("source_sha256",)),
+    )
+    for table, columns in dropped:
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for column in columns:
+            if column in existing:
+                conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if violations:
+        raise RuntimeError(f"v31 迁移外键校验失败：{violations[:5]}")
+
+
 MIGRATIONS = (_migrate_v1, _migrate_v2, _migrate_v3, _migrate_v4, _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8,
-              _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14, _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20, _migrate_v21, _migrate_v22, _migrate_v23, _migrate_v24, _migrate_v25, _migrate_v26, _migrate_v27, _migrate_v28, _migrate_v29, _migrate_v30)
+              _migrate_v9, _migrate_v10, _migrate_v11, _migrate_v12, _migrate_v13, _migrate_v14, _migrate_v15, _migrate_v16, _migrate_v17, _migrate_v18, _migrate_v19, _migrate_v20, _migrate_v21, _migrate_v22, _migrate_v23, _migrate_v24, _migrate_v25, _migrate_v26, _migrate_v27, _migrate_v28, _migrate_v29, _migrate_v30, _migrate_v31)
 
 
 def now() -> str:
@@ -927,9 +959,9 @@ def save_report(conn, run_id: int, code: str, name: str, period: str, passed: bo
                 verdict: str | None, body: dict) -> None:
     text = json.dumps(body, ensure_ascii=False)
     conn.execute(
-        "INSERT INTO reports (run_id, code, name, period, passed, verdict, body, created_at, body_sha256)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (run_id, code, name, period, int(passed), verdict, text, now(), hashlib.sha256(text.encode()).hexdigest()),
+        "INSERT INTO reports (run_id, code, name, period, passed, verdict, body, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (run_id, code, name, period, int(passed), verdict, text, now()),
     )
 
 

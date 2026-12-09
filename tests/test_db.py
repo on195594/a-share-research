@@ -164,8 +164,8 @@ def test_migrations_preserve_old_values_and_reconnect_is_idempotent(tmp_path, co
     for table, rows in before.items():
         for row in rows:
             actual = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (row["id"],)).fetchone()
-            assert {key: actual[key] for key in row if key not in {"replay_of", "coverage"}} == {
-                key: value for key, value in row.items() if key not in {"replay_of", "coverage"}
+            assert {key: actual[key] for key in row if key not in {"replay_of", "coverage", "body_sha256"}} == {
+                key: value for key, value in row.items() if key not in {"replay_of", "coverage", "body_sha256"}
             }
     assert conn.execute("SELECT coverage FROM reports WHERE id = 5").fetchone()[0] == "2026-06-30"
     for index, expected in (("reports_by_code_coverage", ["code", "coverage"]), ("runs_by_replay_of", ["replay_of"])):
@@ -639,35 +639,51 @@ def v29(tmp_path, monkeypatch):
     return path
 
 
-def test_fresh_database_migrates_to_v30_in_wal_without_progress_tables(tmp_path):
+def test_fresh_database_migrates_to_v31_in_wal_without_retired_tables_or_hash_columns(tmp_path):
     with closing(db.migrate_database(tmp_path / "app.db")) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 30
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 31
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'"
-                            " AND name IN ('progress_calls', 'research_progress')").fetchall() == []
+        retired = ('progress_calls', 'research_progress', 'external_reviews', 'external_submissions',
+                   'external_materials', 'external_operations', 'external_research', 'account_nav_refs')
+        assert conn.execute(f"SELECT name FROM sqlite_master WHERE type='table'"
+                            f" AND name IN ({','.join('?' for _ in retired)})", retired).fetchall() == []
+        for table, cols in (
+            ("reports", {"body_sha256"}),
+            ("policy_evaluations", {"input_hash", "result_hash", "capture_context_hash"}),
+            ("account_analysis_history", {"snapshot_hash"}),
+            ("policy_v0_account_openings", {"source_hash"}),
+            ("account_source", {"source_sha256"}),
+        ):
+            present = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            assert not (present & cols)
 
 
 def test_open_v29_requires_explicit_migration(v29):
     with pytest.raises(RuntimeError) as error:
         db.open(v29)
-    assert str(error.value) == "数据库 schema 版本为 29，需要 30；请先执行显式迁移 python -m a_share_research.db migrate"
+    assert str(error.value) == "数据库 schema 版本为 29，需要 31；请先执行显式迁移 python -m a_share_research.db migrate"
 
 
-def test_v30_drops_only_progress_tables_and_is_idempotent(v29):
+def test_v30_and_v31_migrations_preserve_rows_and_are_idempotent(v29, monkeypatch):
     expected = database_rows(v29)
     assert expected["__user_version__"] == 29
     assert expected.pop("progress_calls")
     assert expected.pop("research_progress")
-    expected["__user_version__"] = 30
+    with monkeypatch.context() as v30_only:
+        v30_only.setattr(db, "MIGRATIONS", db.MIGRATIONS[:30])
+        expected_v30 = dict(expected, __user_version__=30)
+        with closing(db.migrate_database(v29)) as conn:
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert database_rows(v29) == expected_v30
     with closing(db.migrate_database(v29)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 31
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert database_rows(v29) == expected
-    with closing(db.migrate_database(v29)) as conn:
+        before_rerun = database_rows(v29)
         with db.transaction(conn):
-            db._migrate_v30(conn)
+            db._migrate_v31(conn)
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert conn.total_changes == 0
-    assert database_rows(v29) == expected
+    assert database_rows(v29) == before_rerun
 
 
 def test_v30_foreign_key_violation_rolls_back_table_drops_and_version(v29):

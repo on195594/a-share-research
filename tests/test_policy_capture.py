@@ -12,11 +12,11 @@ from support.policy import NOW, scoped_parameters
 DATABASE = Path('unused-structural.db')
 SOURCE = {
     'mode': 'ledger',
-    'source_sha256': 'a' * 64,
     'updated_at': NOW.isoformat(),
     'watermark': {'schema_version': 1, 'account_id': 'a', 'account_scope': 'structural-scope', 'mirror_watermark': {}},
-    'state_sha256': 'b' * 64,
     'account_version': 1,
+    'last_observation_id': 0,
+    'last_analysis_id': 0,
     'asset': None,
 }
 

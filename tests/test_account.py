@@ -19,7 +19,7 @@ from policy_v0.helpers import seed_position
 def test_mirror_helper_reports_target_directory_and_rejects_mirror_source(scan_db, tmp_path):
     assert mirror.target_directory(scan_db) == tmp_path
     assert "holdings" in mirror.MANIFEST
-    scan_db.execute("INSERT INTO account_source VALUES (1, 'mirror', ?, ?, '{}')", ("0" * 64, db.now()))
+    scan_db.execute("INSERT INTO account_source (id, mode, updated_at, watermark) VALUES (1, 'mirror', ?, '{}')", (db.now(),))
     principal = api_keys.authenticate(scan_db, api_keys.create(scan_db, "mirror-rejected"))
     with pytest.raises(registry.PolicyError, match="已核对") as monitor_err:
         monitor._source(scan_db, tmp_path)
@@ -62,8 +62,8 @@ def test_policy_activations_only_append(scan_db):
 def test_research_coverage_uses_only_effective_bound_trades_at_their_execution_time(book, monkeypatch):  # noqa: F811
     conn, principal, directory, sha = book
     binding = dict(schema_version=1, account_id='a', account_scope='structural-scope', mirror_watermark={})
-    conn.execute('INSERT INTO account_source VALUES (1,?,?,?,?)',
-                 ('ledger', 'a' * 64, db.now(), gate.canonical(binding)))
+    conn.execute('INSERT INTO account_source (id,mode,updated_at,watermark) VALUES (1,?,?,?)',
+                 ('ledger', db.now(), gate.canonical(binding)))
     ctx = Context(conn, directory.parent / 'app.db', principal)
     assert invoke(ctx, 'account_research_coverage', {})['rows'] == []
     with monkeypatch.context() as published:
@@ -105,7 +105,7 @@ def test_research_coverage_uses_only_effective_bound_trades_at_their_execution_t
 ])
 def test_research_coverage_refuses_an_unbound_source(book, mode, watermark):  # noqa: F811
     conn = book[0]
-    conn.execute('INSERT INTO account_source VALUES (1,?,?,?,?)', (mode, 'a' * 64, db.now(), watermark))
+    conn.execute('INSERT INTO account_source (id,mode,updated_at,watermark) VALUES (1,?,?,?)', (mode, db.now(), watermark))
     ctx = Context(conn, book[2].parent / 'app.db', book[1])
     with pytest.raises(ToolError, match='绑定') as error:
         invoke(ctx, 'account_research_coverage', {})

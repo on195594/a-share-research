@@ -5,23 +5,19 @@
     "reports": [
       {
         "report_id": 1,
-        "code": "600519.SH",
-        "body_sha256": "83b92dc01abdeff8f3d2ea7542048eabe73070fa6756357e9199600bb5fd5dd2"
+        "code": "600519.SH"
       },
       {
         "report_id": 2,
-        "code": "000858.SZ",
-        "body_sha256": "1b1343b3d8d72b20626ed10493558536bfed1aa22b5e2b9de7bf6aeea900ba7a"
+        "code": "000858.SZ"
       },
       {
         "report_id": 3,
-        "code": "600900.SH",
-        "body_sha256": "b27e0a49c3fc28fabc794accf343dfdfc0ae1d808c86b5330cca4703100861f5"
+        "code": "600900.SH"
       },
       {
         "report_id": 10,
-        "code": "600309.SH",
-        "body_sha256": "3818a5be3627c8f23bafcee371bca64790812e1d58913174b045c990194c6b93"
+        "code": "600309.SH"
       }
     ],
     "projection": "Offline card-shaped projection, not a captured production API response. Numeric valuation/current fields are copied from real stored valuation_calc at its original close/as_of; no formulas are recomputed. Summary follows company_card projection (consensus omitted). status=有效, pending_events=[], origin and missing=[] are test scope assignments, not claims about the live scan. Boundary, event and missing-card variants are explicitly synthetic in tests."

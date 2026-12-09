@@ -20,13 +20,13 @@ def snapshot():
 
 def _position_bundle(snapshot, **proposal):
     return dict(risk_policy=deepcopy(snapshot['account']['risk_policy']), snapshot=deepcopy(snapshot),
-                monitor_evaluation=dict(id=1, input_hash='a' * 64, result_hash=gate.digest(snapshot)),
+                monitor_evaluation=dict(id=1),
                 proposal=dict(code='600900', price=29.5, framework='A', cash=None) | proposal)
 
 
 def _scenario_bundle(snapshot, **proposal):
     return dict(risk_policy=deepcopy(snapshot['account']['risk_policy']), snapshot=deepcopy(snapshot),
-                monitor_evaluation=dict(id=1, input_hash='a' * 64, result_hash=gate.digest(snapshot)),
+                monitor_evaluation=dict(id=1),
                 proposal=dict(sales={'600000': 100}, fees=5., cash=None) | proposal)
 
 
@@ -244,8 +244,9 @@ def test_scenario_prior_close_snapshot_is_compared_but_cannot_keep_the_clean_gat
     lambda b: b['monitor_evaluation'].update(id=True),
     lambda b: b['monitor_evaluation'].update(input_hash='A' * 64),
     lambda b: b['monitor_evaluation'].update(result_hash='b' * 64),
-    lambda b: b['snapshot'].update(version='wrong'),
-    lambda b: b['snapshot']['account'].update(portfolio_value=123456.),
+    lambda b: b['snapshot'].update(schema_version='wrong'),
+    lambda b: (b['monitor_evaluation'].update(result_hash=gate.digest(b['snapshot'])),
+               b['snapshot']['account'].update(portfolio_value=123456.)),
     lambda b: b['snapshot']['account']['risk_policy'].update(policy_id='different'),
     lambda b: b['risk_policy'].update(policy_id='different'),
 ])
@@ -265,3 +266,9 @@ def test_registered_parameters_must_match(snapshot, builder, evaluator):
     parameters = deepcopy(value['risk_policy']) | {'policy_id': 'other'}
     with pytest.raises(ValueError, match='registered parameters'):
         evaluator(value, parameters)
+
+
+def test_optional_legacy_reference_hashes_accepted_when_matching(snapshot):
+    value = _position_bundle(snapshot)
+    value['monitor_evaluation'] = dict(id=1, input_hash='a' * 64, result_hash=gate.digest(snapshot))
+    assert _eval_position(value)['status'] == 'ready'

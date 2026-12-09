@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime
 import json
+import os
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -32,8 +33,8 @@ class ScenarioProposal(BaseModel):
 class Reference(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid', allow_inf_nan=False)
     id: int = Field(gt=0)
-    input_hash: str = Field(pattern=r'^[0-9a-f]{64}$')
-    result_hash: str = Field(pattern=r'^[0-9a-f]{64}$')
+    input_hash: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+    result_hash: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
 
 
 class PositionBundle(BaseModel):
@@ -70,7 +71,8 @@ def _validate_derived_bundle(bundle: dict, parameters: dict, model: type[BaseMod
     monitor_contract.validate_monitor_snapshot(snapshot)
     if gate.canonical(snapshot['account']['risk_policy']) != gate.canonical(parameters):
         raise evaluation.EvaluationError('snapshot risk policy does not match registered parameters')
-    if gate.digest(snapshot) != parsed.monitor_evaluation.result_hash:
+    if (parsed.monitor_evaluation.result_hash is not None
+            and gate.digest(snapshot) != parsed.monitor_evaluation.result_hash):
         raise evaluation.EvaluationError('snapshot does not match saved monitor result hash')
     return parsed, snapshot
 
@@ -99,26 +101,20 @@ def evaluate_scenario(bundle: dict, parameters: dict) -> dict:
     return dict(status='ready', exit_code=0, stdout=stdout, stderr='', scenario=scenario)
 
 
-def _hashes(receipt):
-    if (gate.digest(receipt['input']) != receipt['input_hash']
-            or gate.digest(receipt['result']) != receipt['result_hash']):
-        raise registry.PolicyError('评估输入或结果哈希不一致')
-
-
 def verify_parent(conn, receipt):
     """Check the stored derivation against its immutable parent, without consulting current state."""
-    _hashes(receipt)
     ref = Reference.model_validate(receipt['input']['monitor_evaluation'])
-    row = conn.execute('SELECT * FROM policy_evaluations WHERE id=?', (ref.id,)).fetchone()
+    cols = registry._evaluation_columns(conn, alias='')
+    row = conn.execute(f'SELECT {cols} FROM policy_evaluations WHERE id=?', (ref.id,)).fetchone()
     if row is None:
         raise registry.PolicyError('派生评估关联的监控评估不存在')
     parent = registry._evaluation(row)
-    _hashes(parent)
     if (parent['mode'] != 'service_monitor_capture' or parent['id'] >= receipt['id']
             or parent['identity'] != receipt['identity'] or parent['activation_id'] != receipt['activation_id']
-            or ref.input_hash != parent['input_hash'] or ref.result_hash != parent['result_hash']
+            or (ref.input_hash is not None and ref.input_hash != gate.digest(parent['input']))
+            or (ref.result_hash is not None and ref.result_hash != gate.digest(parent['result']))
             or receipt['input']['snapshot'] != parent['result']
-            or receipt['input']['risk_policy'] != parent['input']['risk_policy']
+            or not isinstance(parent['input'], dict) or receipt['input'].get('risk_policy') != parent['input'].get('risk_policy')
             or receipt['capture_context']['source'] != parent['capture_context']['source']):
         raise registry.PolicyError('派生评估输入与关联监控评估不一致')
 
@@ -146,32 +142,34 @@ def run(conn, principal, database, request_id, expected_activation_id, monitor_e
         except ValueError:
             raise registry.PolicyError('当前参数与生效政策不一致，须先核对政策') from None
         parent = registry.evaluation(conn, principal, monitor_evaluation_id)
-        _hashes(parent)
         if (parent['mode'] != 'service_monitor_capture' or parent['activation_id'] != activation['id']
-                or parent['identity'] != manifest['identity'] or parent['input']['risk_policy'] != manifest['parameters']):
+                or parent['identity'] != manifest['identity'] or not isinstance(parent['input'], dict) or parent['input'].get('risk_policy') != manifest['parameters']):
             raise registry.PolicyError('须引用当前生效政策的服务端监控回执；请先重新监控')
-        source = monitor._source(conn, database.resolve().parent)
-        if source != parent['capture_context']['source']:
+        from a_share_research.policy import account_input
+        parent_source = parent['capture_context']['source']
+        expected_wm = account_input.source_watermarks(parent_source)
+        if 'source_sha256' in parent_source or account_input.watermarks(conn) != expected_wm:
             raise registry.PolicyError('账户来源已不同于监控快照，请先重新监控')
-        if manifest['parameters'].get('account_scope') != source['watermark']['account_scope']:
+        if manifest['parameters'].get('account_scope') != parent_source['watermark']['account_scope']:
             raise registry.PolicyError('生效政策的账户范围与账本绑定不一致')
         bundle = json.loads(gate.canonical(dict(risk_policy=manifest['parameters'], snapshot=parent['result'],
-            monitor_evaluation=dict(id=parent['id'], input_hash=parent['input_hash'], result_hash=parent['result_hash']),
+            monitor_evaluation=dict(id=parent['id']),
             proposal=proposal)))
         try:
             result = evaluate(bundle, manifest['parameters'])
             capture._current_policy(manifest['parameters'], datetime.fromisoformat(db.now()))
         except ValueError as exc:
             raise registry.PolicyError(f'派生评估输入或政策校验失败：{monitor._validation_detail(exc)}', 422) from None
-        if monitor._source(conn, database.resolve().parent) != source:
-            raise registry.PolicyError('计算期间账户来源改变，未保存派生评估')
+        if account_input.watermarks(conn) != expected_wm:
+            raise registry.PolicyError('计算期间账户来源改变，未保存派生结果')
         stamp = db.now()
-        context = dict(schema_version=context_version, request=request, source=source, derived_at=stamp)
+        context = dict(schema_version=context_version, request=request, source=parent_source, derived_at=stamp,
+                       code_commit=os.environ.get('GIT_COMMIT') or None)
         cursor = conn.execute('INSERT INTO policy_evaluations '
-            '(identity,activation_id,created_at,created_by,request_id,input_hash,result_hash,input,result,capture_context,capture_context_hash) '
-            'VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-            (manifest['identity'], activation['id'], stamp, principal.key_id, request_id, gate.digest(bundle), gate.digest(result),
-             gate.canonical(bundle), gate.canonical(result), gate.canonical(context), gate.digest(context)))
+            '(identity,activation_id,created_at,created_by,request_id,input,result,capture_context) '
+            'VALUES (?,?,?,?,?,?,?,?)',
+            (manifest['identity'], activation['id'], stamp, principal.key_id, request_id,
+             gate.canonical(bundle), gate.canonical(result), gate.canonical(context)))
         return registry.evaluation(conn, principal, cursor.lastrowid)
 
 

@@ -135,18 +135,25 @@ def test_projection_verifies_evidence_once_and_rechecks_binding_on_exit(ledger_m
     (path, conn, *_), *_ = ledger_monitor
     source = monitor._source(conn, path.parent)
     reads = []
+    wm_checks = []
     read = account_input.read
+    watermarks = account_input.watermarks
 
     def traced(*args, verify_evidence=True):
         reads.append(verify_evidence)
         return read(*args, verify_evidence=verify_evidence)
 
+    def traced_wm(c):
+        wm_checks.append(True)
+        return watermarks(c)
+
     monkeypatch.setattr(account_input, 'read', traced)
+    monkeypatch.setattr(account_input, 'watermarks', traced_wm)
     with pytest.raises(capture.CaptureError, match='source changed'):
         with capture.ledger_session(path, scoped_parameters(), source, lambda _: None):
-            assert reads == [True]
-            conn.execute('UPDATE account_source SET source_sha256=? WHERE id=1', ('b' * 64,))
-    assert reads == [True, False]
+            assert reads == [True] and wm_checks == []
+            conn.execute("UPDATE account_source SET updated_at='2026-11-11T12:00:00+08:00' WHERE id=1")
+    assert reads == [True] and wm_checks == [True]
 
 
 def _temp_tables(conn):
