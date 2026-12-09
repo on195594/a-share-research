@@ -155,8 +155,13 @@ def test_migration_keeps_rows_triggers_and_sequence_and_reruns_as_a_noop(tmp_pat
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     assert all("company_key" in {row["name"] for row in conn.execute(f"PRAGMA table_xinfo({table})")}
                for table in tables if table != "calls")
+    assert "body_sha256" not in {row[1] for row in conn.execute("PRAGMA table_info(reports)")}
     for table, (names, rows) in before.items():
-        assert [tuple(row) for row in conn.execute(f"SELECT {', '.join(names)} FROM {table} ORDER BY id")] == rows
+        kept_names = [name for name in names if name != "body_sha256"]
+        kept = [names.index(name) for name in kept_names]
+        assert [tuple(row) for row in conn.execute(f"SELECT {', '.join(kept_names)} FROM {table} ORDER BY id")] == [
+            tuple(row[i] for i in kept) for row in rows
+        ]
     # Later migrations add their own guard triggers; every trigger the old database had must survive.
     assert triggers <= {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
     sequence = dict(tuple(row) for row in conn.execute("SELECT name, seq FROM sqlite_sequence"))

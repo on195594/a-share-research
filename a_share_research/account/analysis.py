@@ -118,7 +118,7 @@ class Update(Value):
 class Choice(Value):
     holding_id: PositiveId
     expected_version: Annotated[StrictInt, Field(ge=0)]
-    legacy_hash: str = Field(pattern=r'^[0-9a-f]{64}$')
+    legacy_hash: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     select: Literal['legacy', 'shadow']
 
 
@@ -137,20 +137,20 @@ class Rebase(Value):
 
 def baseline(conn, holding_id):
     """Read the most recently acknowledged mirror, preserving the original baseline forever."""
-    row = conn.execute("SELECT source,request,snapshot,request_hash,snapshot_hash FROM main.account_analysis_history WHERE holding_id=? AND account_id=''"
+    row = conn.execute("SELECT source,request,snapshot FROM main.account_analysis_history WHERE holding_id=? AND account_id=''"
                        " AND source IN ('legacy_baseline','legacy_rebase') ORDER BY version DESC LIMIT 1",
                        (holding_id,)).fetchone()
     if row is None:
         raise ledger.LedgerError('尚未建立分析基线', 404)
     try:
         request, snapshot = json.loads(row[1]), json.loads(row[2])
-        if gate.digest(request) != row[3] or gate.digest(snapshot) != row[4]:
-            raise ValueError
         if row[0] == 'legacy_baseline':
             return snapshot
         parsed = Rebase.model_validate(request['rebase'])
         choice = next(c for c in parsed.choices if c.holding_id == holding_id)
-        if choice.legacy_hash != gate.digest(request['legacy_snapshot']):
+        if not isinstance(request['legacy_snapshot'], dict):
+            raise ValueError
+        if choice.legacy_hash is not None and choice.legacy_hash != gate.digest(request['legacy_snapshot']):
             raise ValueError
         return request['legacy_snapshot']
     except (ValueError, TypeError, KeyError, StopIteration):
@@ -174,6 +174,7 @@ def migrate(conn):
 _LEGACY_COLUMNS = ('id','holding_id','company_key','version','parent_id','request_hash','source','actor_key_id',
                    'created_at','snapshot_hash','evidence_hashes','request','snapshot')
 _SCOPED_COLUMNS = (*_LEGACY_COLUMNS,'account_id','cycle_id')
+_V31_SCOPED_COLUMNS = tuple(c for c in _SCOPED_COLUMNS if c != 'snapshot_hash')
 _TEMP = 'account_analysis_history_scope_migration'
 
 
@@ -187,7 +188,7 @@ def migrate_scope(conn: sqlite3.Connection) -> None:
     if not conn.in_transaction:
         raise ValueError('分析账户作用域迁移须在事务内执行')
     columns = tuple(row[1] for row in conn.execute('PRAGMA table_info(account_analysis_history)'))
-    if columns == _SCOPED_COLUMNS:
+    if columns in (_SCOPED_COLUMNS, _V31_SCOPED_COLUMNS):
         return
     if columns != _LEGACY_COLUMNS:
         raise ValueError('分析历史结构不符合迁移输入，不能丢弃或猜测额外列')
@@ -240,10 +241,10 @@ def capture(conn, holding_id):
 
 def insert_revision(conn, holding, version, parent, source, principal, request, hashes, snapshot, *, account_id, cycle_id):
     cursor = conn.execute('''INSERT INTO account_analysis_history
-        (holding_id,company_key,version,parent_id,request_hash,source,actor_key_id,created_at,snapshot_hash,evidence_hashes,request,snapshot,account_id,cycle_id)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+        (holding_id,company_key,version,parent_id,request_hash,source,actor_key_id,created_at,evidence_hashes,request,snapshot,account_id,cycle_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
         (holding['id'], holding['company_key'], version, parent, gate.digest(request), source, principal.key_id,
-         db.now(), gate.digest(snapshot), gate.canonical(hashes), gate.canonical(request), gate.canonical(snapshot), account_id, cycle_id))
+         db.now(), gate.canonical(hashes), gate.canonical(request), gate.canonical(snapshot), account_id, cycle_id))
     return revision_result(conn.execute('SELECT * FROM account_analysis_history WHERE id=?', (cursor.lastrowid,)).fetchone())
 
 
@@ -385,7 +386,7 @@ def inspect(conn) -> list[str]:
         try:
             request, snapshot = json.loads(row['request']), json.loads(row['snapshot'])
             hashes = json.loads(row['evidence_hashes'])
-            if gate.digest(request) != row['request_hash'] or gate.digest(snapshot) != row['snapshot_hash']:
+            if gate.digest(request) != row['request_hash'] or ('snapshot_hash' in row and row['snapshot_hash'] is not None and gate.digest(snapshot) != row['snapshot_hash']):
                 problems.append(label + '：请求或快照哈希不一致')
             if not isinstance(snapshot, dict) or set(snapshot) != set(TABLES):
                 raise ValueError
@@ -410,8 +411,8 @@ def inspect(conn) -> list[str]:
                 group[1].add(row['holding_id'])
                 expected_snapshot = request['legacy_snapshot'] if choice and choice.select == 'legacy' else json.loads(parent['snapshot']) if parent else None
                 if (row['account_id'] or not choice or not parent or choice.expected_version != row['version']-1
-                        or choice.legacy_hash != gate.digest(request['legacy_snapshot'])
-                        or request['rebase_hash'] != gate.digest(request['rebase'])
+                        or (choice.legacy_hash is not None and choice.legacy_hash != gate.digest(request['legacy_snapshot']))
+                        or ('rebase_hash' in request and request['rebase_hash'] != gate.digest(request['rebase']))
                         or hashes != parsed.evidence_hashes or snapshot != expected_snapshot):
                     problems.append(label + '：基线协调内容或版本不一致')
             else:

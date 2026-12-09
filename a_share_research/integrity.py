@@ -81,36 +81,24 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
             problems.append(f"任务 {run['id']}：运行身份无法解析")
         elif identity.get("material_sha256") not in (None, sha):
             problems.append(f"任务 {run['id']}：运行身份记录的材料哈希与快照不符")
-    # Calls may store only appended rounds and cut out shared blocks; the rebuilt prompt must hash as when sent.
+    # Calls may store only appended rounds and cut out shared blocks; every call prompt must rebuild cleanly.
     calls = 0
-    for call in conn.execute("SELECT id, identity FROM calls ORDER BY id"):
+    for call in conn.execute("SELECT id FROM calls ORDER BY id"):
         calls += 1
-        identity = _object(call["identity"])
-        sha = identity.get("prompt_sha256") if identity else None
         try:
-            prompt = db.call_prompt(conn, call["id"])
+            db.call_prompt(conn, call["id"])
         except (ValueError, KeyError, TypeError):
             problems.append(f"模型调用 {call['id']}：提示无法还原（前一轮或共享块缺失）")
-            continue
-        if sha is not None and hashlib.sha256(prompt.encode()).hexdigest() != sha:
-            problems.append(f"模型调用 {call['id']}：提示与调用时记录的哈希不符")
     if any(row["name"] == "replay_of" for row in conn.execute("PRAGMA table_info(runs)")):
         for run in conn.execute(
             "SELECT id FROM runs WHERE CASE WHEN identity IS NULL OR json_valid(identity)"
             " THEN replay_of IS NOT json_extract(identity, '$.replay_of') END ORDER BY id"
         ):
             problems.append(f"任务 {run['id']}：replay_of 与运行身份 JSON 不一致")
-    # A database not yet opened by this version lacks the column; its reports are all unhashed.
-    hashed = any(row["name"] == "body_sha256" for row in conn.execute("PRAGMA table_info(reports)"))
     covered = any(row["name"] == "coverage" for row in conn.execute("PRAGMA table_info(reports)"))
-    reports = unhashed = 0
-    for report in conn.execute(f"SELECT id, run_id, body, {'body_sha256' if hashed else 'NULL'} AS body_sha256"
-                               " FROM reports ORDER BY id"):
+    reports = 0
+    for report in conn.execute("SELECT id, run_id, body FROM reports ORDER BY id"):
         reports += 1
-        if report["body_sha256"] is None:
-            unhashed += 1
-        elif hashlib.sha256(report["body"].encode()).hexdigest() != report["body_sha256"]:
-            problems.append(f"报告 {report['id']}：正文与写入时的哈希不符")
         body = _object(report["body"])
         if body is None:
             problems.append(f"报告 {report['id']}：正文不是 JSON 对象")
@@ -146,7 +134,7 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
     from a_share_research.account.analysis import inspect as inspect_analysis
     problems.extend(inspect_analysis(conn))
     return problems, {"runs_with_material": len(materials), "calls": calls, "reports": reports,
-                      "reports_without_hash": unhashed, **_check_relations(conn, problems)}
+                      **_check_relations(conn, problems)}
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:

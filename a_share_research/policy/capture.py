@@ -105,8 +105,11 @@ def _ledger_denominator(parameters: dict, current: datetime, source: dict, cash:
 
 def _verify_ledger(conn: sqlite3.Connection, database: Path, source: dict, *, verify_evidence: bool) -> float:
     """Check the source inside the connection's open read transaction and return the ledger cash."""
-    row = conn.execute('SELECT mode,source_sha256,updated_at,watermark FROM main.account_source WHERE id=1').fetchone()
-    if row is None or account_input.read(conn, database.parent, row, verify_evidence=verify_evidence) != source:
+    if verify_evidence:
+        row = conn.execute('SELECT mode,updated_at,watermark FROM main.account_source WHERE id=1').fetchone()
+        if row is None or account_input.read(conn, database.parent, row, verify_evidence=True) != source:
+            raise CaptureError('ledger source changed during collection')
+    elif account_input.watermarks(conn) != account_input.source_watermarks(source):
         raise CaptureError('ledger source changed during collection')
     cash, = conn.execute("SELECT json_extract(projection,'$.cash') FROM main.account_books WHERE account_id=?",
                          (source['watermark']['account_id'],)).fetchone()
