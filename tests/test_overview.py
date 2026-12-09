@@ -563,7 +563,6 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     # Shape of evaluations 1054 and 1433: a stop line hit, holding-level reviews and an L3 condition only under watch.
     # The portfolio page, the home page and MCP read one grouping, so the watch item must not count as to-do.
     from support.templates import ENV as TEMPLATE_ENV, render as render_template
-    from a_share_research import overview
     result = {'action_status': 'review_candidate', 'review_status': 'review_required', 'data_status': 'partial',
               'holdings': [{'code': '601899', 'name': '紫金矿业'}, {'code': '000963', 'name': '华东医药'},
                            {'code': '603606', 'name': '东方电缆'}],
@@ -635,7 +634,6 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
     from a_share_research.account.reconciliation import Opening, Snapshot, project
     from a_share_research.policy import registry
     from a_share_research.policy.v0.risk_budget import policy as risk_policy
-    from support.positions import event
 
     database, conn, principal, directory, sha = bound_book
     params = risk_policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
@@ -790,7 +788,6 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
     from a_share_research.account.reconciliation import Opening, Snapshot, project
     from a_share_research.policy import registry
     from a_share_research.policy.v0.risk_budget import policy as risk_policy
-    from support.positions import event
 
     _, conn, principal, directory, sha = bound_book
     params = risk_policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
@@ -926,7 +923,6 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
 
 def test_monitor_attention_and_detail_surface_concentration_and_prior_close():
     from support.templates import render as render_template
-    from a_share_research import overview, template_filters
 
     conc = {'kind': 'industry', 'industry': '电气设备', 'codes': ['002050', '603606'],
             'stock_value_pct': 46.2, 'stop_risk_pct': 9.4, 'stop_risk_limit_pct': 9.0}

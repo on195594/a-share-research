@@ -430,7 +430,6 @@ def test_blind_and_holdings_first_samples_do_not_displace_each_other(tmp_path, m
     assert {r['id'] for r in agenda.sample(validation.load_agenda(path, 12))['picked']} == {700, 701}
     assert {validation.row_mode(r) for r in zones.load_reports(path, 12)} == {'blind', 'holdings_context'}
     assert zones.load_reports(path, 11) == []
-    import sys
     output = tmp_path / 'scores.json'
 
     def cli(main, *args):

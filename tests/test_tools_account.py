@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from a_share_research import api_keys, db
 from a_share_research.account import evidence, ledger
 from a_share_research.account.reconciliation import Opening
-from support.mcp import ORIGIN, rpc, tool_data, tool_error
+from support.mcp import ORIGIN, tool_data, tool_error
 
 
 @pytest.fixture

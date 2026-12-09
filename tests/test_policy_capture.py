@@ -67,35 +67,20 @@ def test_collection_retains_ledger_denominator(collector):
     evaluation.Bundle.model_validate(bundle)
 
 
-def test_collection_requires_ledger_source(collector):
-    with pytest.raises(capture.CaptureError):
-        capture.collect(DATABASE, scoped_parameters())
-    assert collector == []
-
-
-def test_scope_mismatch_rejected_before_market_call(collector):
-    with pytest.raises(capture.CaptureError):
-        capture.collect(DATABASE, scoped_parameters(account_scope='another-scope'), source=SOURCE)
-    assert collector == []
-
-
-@pytest.mark.parametrize('changes', [
-    {'effective_from': '2027-01-01T00:00:00+08:00'},
-    {'confirmed_at': '2027-01-01T00:00:00+08:00'},
-    {'effective_to': '2026-02-01T00:00:00+08:00'},
+@pytest.mark.parametrize('parameters,source', [
+    (scoped_parameters(), None),
+    (scoped_parameters(account_scope='another-scope'), SOURCE),
+    (scoped_parameters(effective_from='2027-01-01T00:00:00+08:00'), SOURCE),
+    (scoped_parameters(confirmed_at='2027-01-01T00:00:00+08:00'), SOURCE),
+    (scoped_parameters(effective_to='2026-02-01T00:00:00+08:00'), SOURCE),
+    (dict(policy_id='structural', source='not_applied_account_scope_required',
+          status='not_applied_account_scope_required', max_position_risk_pct=None, max_portfolio_risk_pct=None,
+          field_sources=dict(max_position_risk_pct='not_applied_account_scope_required',
+                             max_portfolio_risk_pct='not_applied_account_scope_required')), SOURCE),
 ])
-def test_invalid_policy_window_rejected_before_market_call(collector, changes):
+def test_unapplied_or_out_of_window_policy_rejected_before_market_call(collector, parameters, source):
     with pytest.raises(capture.CaptureError):
-        capture.collect(DATABASE, scoped_parameters(**changes), source=SOURCE)
-    assert collector == []
-
-
-def test_unconfirmed_scope_cannot_collect_live_inputs(collector):
-    marker = 'not_applied_account_scope_required'
-    parameters = dict(policy_id='structural', source=marker, status=marker, max_position_risk_pct=None,
-                      max_portfolio_risk_pct=None, field_sources=dict(max_position_risk_pct=marker, max_portfolio_risk_pct=marker))
-    with pytest.raises(capture.CaptureError):
-        capture.collect(DATABASE, parameters, source=SOURCE)
+        capture.collect(DATABASE, parameters, source=source)
     assert collector == []
 
 

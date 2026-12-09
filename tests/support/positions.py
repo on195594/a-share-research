@@ -7,7 +7,7 @@ from a_share_research import api_keys, db
 from a_share_research.account import evidence, ledger, position_store, positions
 from a_share_research.account.mirror import MANIFEST
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
-from support.accounts import submit
+from support.accounts import submit as submit
 
 
 def insert(conn, table, row):

@@ -8,16 +8,11 @@ import pytest
 from a_share_research import db as app_db
 
 
-@pytest.fixture(autouse=True)
-def isolated_policy_paths(tmp_path):
-    """The policy database path that tests pass explicitly to read-only sessions."""
-    return tmp_path / "cache.db"
-
-
 @pytest.fixture
-def isolated_cache_database(isolated_policy_paths):
-    app_db.migrate_database(isolated_policy_paths).close()
-    return isolated_policy_paths
+def isolated_cache_database(tmp_path):
+    path = tmp_path / "cache.db"
+    app_db.migrate_database(path).close()
+    return path
 
 
 @pytest.fixture

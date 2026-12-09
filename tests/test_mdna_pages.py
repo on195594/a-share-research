@@ -56,14 +56,13 @@ def test_cnooc_report_with_dash_wrapped_page_numbers():
     assert "管理层讨论与分析" in pages[85]
 
 
-@pytest.mark.parametrize("footer", ["-85-", "- 85 -"])
-def test_dash_wrapped_page_number_whitespace(footer):
-    assert DASHED_PAGE_NUMBER.fullmatch(footer)[1] == "85"
-
-
-@pytest.mark.parametrize("footer", ["-85", "85-", "-- 85 --", "- 85 - trailing", "prefix - 85 -"])
-def test_malformed_variants_of_cnooc_footer_are_not_page_numbers(footer):
-    assert DASHED_PAGE_NUMBER.fullmatch(footer) is None
+@pytest.mark.parametrize("footer,expected", [
+    ("-85-", "85"), ("- 85 -", "85"),
+    ("-85", None), ("85-", None), ("-- 85 --", None), ("- 85 - trailing", None), ("prefix - 85 -", None),
+])
+def test_dashed_page_number_regex(footer, expected):
+    match = DASHED_PAGE_NUMBER.fullmatch(footer)
+    assert (match[1] if match else None) == expected
 
 
 def test_unlocatable_section_preloads_nothing_instead_of_failing():

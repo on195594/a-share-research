@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from a_share_research import db, reading
+from a_share_research import reading
 from support.continuation import BODY, RECORDS
 from support.templates import render
 

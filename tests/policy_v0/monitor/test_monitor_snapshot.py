@@ -517,11 +517,7 @@ def test_missing_stop_loss_makes_account_risk_budget_unknown(
 @pytest.mark.parametrize(
     "case",
     [
-        "absent",
-        "stale",
-        "malformed",
-        "invalid_member",
-        "nan_epoch",
+        "failed_cache",
         "cap",
         "holdings_cap",
         "missing_close",
@@ -532,7 +528,7 @@ def test_missing_stop_loss_makes_account_risk_budget_unknown(
 def test_monitor_industry_unavailable_stays_within_bounded_requests(
     case, monkeypatch
 ) -> None:
-    failed_cache = case in {"absent", "stale", "malformed", "invalid_member", "nan_epoch"}
+    failed_cache = case == "failed_cache"
 
     class FakeProvider:
         def __init__(self, cache_path):

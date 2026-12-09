@@ -155,8 +155,6 @@ def test_window_closes_during_calendar_collection(tmp_path, annual_clock, monkey
 
 
 def test_interrupted_screening_reopens_after_failure(tmp_path, annual_clock):
-    from a_share_research import screening
-
     conn = db.migrate_database(tmp_path / 'annual.db')
     year = '2026'
     ident = service.annual_batch(conn, year, submit=True)['batch']['id']
@@ -173,8 +171,6 @@ def test_interrupted_screening_reopens_after_failure(tmp_path, annual_clock):
 
 
 def test_queued_annual_batch_cannot_start_in_a_later_year(tmp_path):
-    from a_share_research import screening
-
     conn = db.migrate_database(tmp_path / 'late.db')
     ident = service.create_batch(conn, 'annual:2020')
     assert screening.tick(conn)
