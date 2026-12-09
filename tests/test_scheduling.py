@@ -391,8 +391,7 @@ def test_empty_account_real_capture_and_immutable_receipt(
     assert saved['mode'] == f'service_{job}_capture'
     assert saved['capture_context']['schema_version'] == version
     assert saved['capture_context']['source']['mode'] == 'ledger'
-    assert saved['input_hash'] == gate.digest(saved['input'])
-    assert saved['result_hash'] == gate.digest(saved['result'])
+    assert 'input_hash' not in saved and 'result_hash' not in saved
     evaluator = {'daily_brief': daily_brief, 'stop_alert': stop_alert, 'benchmark': benchmark}[job]
     assert saved['result'] == evaluator.evaluate(saved['input'], manifest['parameters'])
     assert saved['result']['status'] in result_status and saved['result']['stdout'] == ''
@@ -406,8 +405,8 @@ def test_empty_account_real_capture_and_immutable_receipt(
     ctx.connection.execute('DROP TRIGGER policy_evaluations_no_update')
     evidence = saved['capture_context']
     evidence['request'].update(tamper)
-    ctx.connection.execute('UPDATE policy_evaluations SET capture_context=?,capture_context_hash=? WHERE id=?',
-                           (gate.canonical(evidence), gate.digest(evidence), saved['id']))
+    ctx.connection.execute('UPDATE policy_evaluations SET capture_context=? WHERE id=?',
+                           (gate.canonical(evidence), saved['id']))
     with pytest.raises(registry.PolicyError, match='损坏'):
         receipt(ctx, row)
     assert registry.inspect(ctx.connection)
