@@ -177,6 +177,25 @@ def test_incomplete_multi_holding_receipt_is_detected(branch):
     assert any('缺少持仓周期回执' in item for item in analysis.inspect(conn))
 
 
+def test_legacy_rebase_without_optional_hashes_passes_baseline_and_inspect(branch):
+    conn, principal, _, sha = branch
+    base = seed_legacy_baseline(conn, principal, 1)
+    rebase = dict(choices=[dict(holding_id=1, expected_version=0, select='legacy')],
+                  evidence_hashes=[sha], reason='Reconcile without optional hashes')
+    envelope = dict(rebase=rebase, legacy_snapshot=base['snapshot'])
+    holding = legacy_holding(conn, 1)
+    rev = analysis.insert_revision(conn, holding, 1, base['revision_id'], 'legacy_rebase',
+                                   principal, envelope, [sha], base['snapshot'], account_id='', cycle_id='')
+    assert analysis.baseline(conn, 1) == base['snapshot']
+    assert analysis.inspect(conn) == []
+
+    bad_envelope = envelope | {'rebase_hash': '0' * 64}
+    conn.execute('DROP TRIGGER account_analysis_no_update')
+    conn.execute('UPDATE account_analysis_history SET request=?,request_hash=? WHERE id=?',
+                 (gate.canonical(bad_envelope), gate.digest(bad_envelope), rev['revision_id']))
+    assert any('基线协调' in item for item in analysis.inspect(conn))
+
+
 def test_baseline_projection_preserves_columns_rows_indexes_and_monitor_input(branch, tmp_path):
     conn, *_ = branch
     _seed_all_legacy(branch)

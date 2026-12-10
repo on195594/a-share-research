@@ -31,7 +31,7 @@
 - 按[凭据与验收规程](README.md#凭据签发与发布后只读验收)签发 ≤15 分钟只读 `login_token`；私有临时状态仅用于只读页，跳过规程所列的 403 路径，用毕或异常须吊销并清理。
 - 管理 PAT 与 `web-owner-proxy`：按[凭据命令](README.md#服务端点凭据与客户端包)签发 `assistant` 角色 PAT 至 `0600` 私有文件，轮换/撤销在用 Hermes PAT 或停用代理前须核对定时去重及网页代理影响。
 - 可启停或重启生产容器：先确认发布锁空闲，核查最新发布状态与容器实况，排除进行中的发布，重启 worker 前核查队列与后台任务。异常部分存活仅可先收敛至全停服再按[恢复规程](README.md#故障恢复与跨版本回退)处置；常规维护限 `docker compose stop/start/restart`，严禁在 `deploy.py` 外执行 `docker compose up -d`。
-- 在主工作区经[固定入口](README.md#部署政策激活与回退)例行发布与迁移（含表列重构、数据迁移、非需批项 Compose/`.env` 经 `--allow-config` 发布、`local:deploy` 沿用所有者风险参数自动激活）；遵守下列 Git 与 A–G 门禁。
+- 在主工作区经[固定入口](README.md#部署政策校验与回退)例行发布与迁移（含表列重构、数据迁移、非需批项 Compose/`.env` 经 `--allow-config` 发布）；遵守下列 Git 与 A–G 门禁。
 
 **需当次明确授权（获批后可由 Agent 执行）**：
 - 切换公网域名或 Nginx 拓扑、新增生产常驻服务、操作已归档 `a-stock-tracker`（早期独立持仓跟踪旧仓）资产；

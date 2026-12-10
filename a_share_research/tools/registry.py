@@ -544,7 +544,7 @@ _TOOLS = (
     Tool('policy_current', '读取生效政策身份、参数与实装状态',
          Arguments, Payload,
          lambda c,a: Payload(data=policies.current(c.connection,c.principal))),
-    Tool('policy_guide', '列出或读取当前生效政策绑定的指南文档',
+    Tool('policy_guide', '列出或读取当前运行镜像内的政策指南文档',
          PolicyGuide, Payload,
          lambda c,a: Payload(data=policies.guide(c.connection,c.principal,a.path))),
     Tool('policy_evaluation', '读取已保存的政策重放输入、结果与身份',

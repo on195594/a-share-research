@@ -407,7 +407,8 @@ def inspect(conn) -> list[str]:
             elif row['source'] == 'legacy_rebase':
                 parsed = Rebase.model_validate(request['rebase'])
                 choice = next((c for c in parsed.choices if c.holding_id == row['holding_id']), None)
-                group = rebases.setdefault(request['rebase_hash'], ({c.holding_id for c in parsed.choices}, set()))
+                group_key = request['rebase_hash'] if 'rebase_hash' in request else gate.digest(request['rebase'])
+                group = rebases.setdefault(group_key, ({c.holding_id for c in parsed.choices}, set()))
                 group[1].add(row['holding_id'])
                 expected_snapshot = request['legacy_snapshot'] if choice and choice.select == 'legacy' else json.loads(parent['snapshot']) if parent else None
                 if (row['account_id'] or not choice or not parent or choice.expected_version != row['version']-1

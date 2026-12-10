@@ -140,7 +140,7 @@ def source_watermarks(source: dict) -> dict:
 
 
 def watermarks(conn: sqlite3.Connection) -> dict | None:
-    """Read O(1) scalar concurrency watermarks of the bound ledger without replaying history."""
+    """Read lightweight scalar concurrency watermarks of the bound ledger without replaying history."""
     row = conn.execute('SELECT mode,updated_at,watermark FROM main.account_source WHERE id=1').fetchone()
     if row is None or row[0] != 'ledger':
         return None
@@ -162,20 +162,20 @@ def watermarks(conn: sqlite3.Connection) -> dict | None:
                                  (account,)).fetchone()[0]
     try:
         latest = {}
-        obs_row = conn.execute(
+        obs_rows = conn.execute(
             "SELECT id, created_at FROM main.account_observations WHERE account_id=? "
-            "AND json_extract(observation, '$.total_assets') IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1",
+            "AND json_extract(observation, '$.total_assets') IS NOT NULL",
             (account,),
-        ).fetchone()
-        if obs_row is not None:
-            latest['account_observation'] = (_timestamp(obs_row[1]), obs_row[0])
-        batch_row = conn.execute(
+        ).fetchall()
+        if obs_rows:
+            latest['account_observation'] = max((_timestamp(r[1]), r[0]) for r in obs_rows)
+        batch_rows = conn.execute(
             "SELECT id, created_at FROM main.account_batches WHERE account_id=? AND status='posted' "
-            "AND json_extract(request, '$.snapshot.total_assets') IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1",
+            "AND json_extract(request, '$.snapshot.total_assets') IS NOT NULL",
             (account,),
-        ).fetchone()
-        if batch_row is not None:
-            latest['account_batch'] = (_timestamp(batch_row[1]), batch_row[0])
+        ).fetchall()
+        if batch_rows:
+            latest['account_batch'] = max((_timestamp(r[1]), r[0]) for r in batch_rows)
         asset_record = None
         if latest:
             stamp = max(v[0] for v in latest.values())

@@ -272,3 +272,15 @@ def test_asset_cannot_claim_valuation_after_recording(bound_book):
     saved=source(bound_book)
     saved['asset']['portfolio_value_as_of']='2099-01-01T15:00:00+08:00'
     with pytest.raises(account_input.AccountInputError,match='晚于记录'):account_input.validate_source(saved)
+
+
+def test_watermarks_match_read_across_mixed_timezone_offsets(bound_book, monkeypatch):
+    conn = bound_book[1]
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-01T10:00:00+00:00')
+    later = observe(bound_book, '11200')
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-01T12:00:00+08:00')
+    observe(bound_book, '12300')
+    saved = source(bound_book)
+    assert saved['asset']['record_id'] == later['observation_id']
+    assert saved['asset']['portfolio_value'] == '11200'
+    assert account_input.watermarks(conn) == account_input.source_watermarks(saved)

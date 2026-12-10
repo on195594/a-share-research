@@ -1,6 +1,6 @@
 # 实施计划
 
-本文件跟踪后续验证工作包、已交付里程碑与当前代码基线；产品目标见 [DESIGN.md](../DESIGN.md#产品目标与成功标准)，记分判据见 [判断验证](judgment-validation.md)，发布与回退操作见 [README 部署与回退手册](../README.md#部署政策激活与回退)。
+本文件跟踪后续验证工作包、已交付里程碑与当前代码基线；产品目标见 [DESIGN.md](../DESIGN.md#产品目标与成功标准)，记分判据见 [判断验证](judgment-validation.md)，发布与回退操作见 [README 部署与回退手册](../README.md#部署政策校验与回退)。
 
 ## 工作包与状态
 

@@ -694,3 +694,100 @@ def test_v30_foreign_key_violation_rolls_back_table_drops_and_version(v29):
     with pytest.raises(RuntimeError, match="v30 迁移外键校验失败"):
         db.migrate_database(v29)
     assert database_rows(v29) == before
+
+
+def test_v31_drops_populated_retired_tables_and_preserves_surviving_rows(tmp_path, monkeypatch):
+    from a_share_research import gate
+    from a_share_research.policy import identity
+    from a_share_research.policy.v0 import risk_budget
+
+    path = tmp_path / "populated_v30.db"
+    with monkeypatch.context() as v30_only:
+        v30_only.setattr(db, "MIGRATIONS", db.MIGRATIONS[:30])
+        with closing(db.migrate_database(path)) as conn:
+            key = api_keys.authenticate(conn, api_keys.create(conn, "v30-key", role="assistant"))
+            run_id = db.create_run(conn, "600519", status="done")
+            db.save_report(conn, run_id, "600519", "贵州茅台", "2026Q3", True, "值得继续研究", {"code": "600519"})
+            report_id = conn.execute("SELECT id FROM reports WHERE run_id=?", (run_id,)).fetchone()[0]
+            conn.execute(
+                "INSERT INTO external_research (id,owner_key_id,request_id,company_key,source_run_id,"
+                "account_aware,status,version,created_at,material_revision,material_sha256,material)"
+                " VALUES (1,?,'ext-1','600519',?,0,'submitted',1,'2026-11-01T10:00:00+08:00',1,'a','{}')",
+                (key.key_id, run_id),
+            )
+            conn.execute(
+                "INSERT INTO external_operations (id,owner_key_id,request_id,company_key,account_aware,"
+                "action,external_id,base_revision,status,created_at,parameters_sha256,parameters)"
+                " VALUES (1,?,'op-1','600519',0,'acquire',1,0,'done','2026-11-01T10:00:00+08:00','b','{}')",
+                (key.key_id,),
+            )
+            conn.execute(
+                "INSERT INTO external_materials (external_id,revision,parent_revision,operation_id,"
+                "created_at,material_sha256,material) VALUES"
+                " (1,0,NULL,NULL,'2026-11-01T10:00:00+08:00','a','{}'),"
+                " (1,1,0,1,'2026-11-01T10:01:00+08:00','c','{}')"
+            )
+            conn.execute(
+                "INSERT INTO external_submissions (id,external_id,version,created_at,accepted,"
+                "material_revision,draft_sha256,material_sha256,draft,problems)"
+                " VALUES (1,1,1,'2026-11-01T10:02:00+08:00',1,1,'d','c','{}','[]')"
+            )
+            conn.execute(
+                "INSERT INTO external_reviews (submission_id,run_id,status,attempt,created_at,updated_at,report_id)"
+                " VALUES (1,?,'done',1,'2026-11-01T10:03:00+08:00','2026-11-01T10:03:00+08:00',?)",
+                (run_id, report_id),
+            )
+            conn.execute(
+                "INSERT INTO account_books VALUES ('a',0,'2026-11-01T09:00:00+08:00',"
+                "'2026-11-01T09:00:00+08:00','e','0','{}','{}')"
+            )
+            conn.execute(
+                "INSERT INTO account_nav_refs VALUES ('f','a','2026-10-01','2026-11-01','H00300.CSI',"
+                "'2026-11-01T10:00:00+08:00',?,'[]')",
+                (key.key_id,),
+            )
+            conn.execute("INSERT INTO account_source VALUES (1,'mirror','0','2026-11-01T10:00:00+08:00','{}')")
+            manifest = identity.build(risk_budget.policy())
+            conn.execute("INSERT INTO policy_versions VALUES (?,?,?,?,?)",
+                         (manifest["identity"], "v0", db.now(), 0, gate.canonical(manifest)))
+            conn.execute(
+                "INSERT INTO policy_evaluations (id,identity,activation_id,created_at,created_by,"
+                "request_id,input_hash,result_hash,input,result,capture_context,capture_context_hash)"
+                " VALUES (1,?,NULL,?,?,'req-v30','h1','h2','{}','{}',NULL,NULL)",
+                (manifest["identity"], db.now(), key.key_id),
+            )
+
+    dropped_tables = ("external_reviews", "external_submissions", "external_materials",
+                      "external_operations", "external_research", "account_nav_refs")
+    dropped_cols = {
+        "reports": {"body_sha256"},
+        "policy_evaluations": {"input_hash", "result_hash", "capture_context_hash"},
+        "account_analysis_history": {"snapshot_hash"},
+        "policy_v0_account_openings": {"source_hash"},
+        "account_source": {"source_sha256"},
+    }
+    expected_rows = {}
+    with sqlite3.connect(path) as probe:
+        tables = [r[0] for r in probe.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+        for table in tables:
+            if table in dropped_tables:
+                continue
+            cols = [r[1] for r in probe.execute(f"PRAGMA table_xinfo({table})")]
+            kept = [c for c in cols if c not in dropped_cols.get(table, set())]
+            expected_rows[table] = sorted(
+                probe.execute(f'SELECT {", ".join(kept)} FROM "{table}"').fetchall(), key=repr
+            )
+    expected_rows["__user_version__"] = 31
+
+    with closing(db.migrate_database(path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 31
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute(
+            f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({','.join('?' for _ in dropped_tables)})",
+            dropped_tables,
+        ).fetchall() == []
+        with db.transaction(conn):
+            db._migrate_v31(conn)
+        assert conn.total_changes == 0
+    assert database_rows(path) == expected_rows

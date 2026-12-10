@@ -83,6 +83,21 @@ def test_guide_reads_from_disk_with_code_commit_and_blocks_traversal_and_symlink
         registry.guide(conn, principals['assistant'], None)
     assert exc.value.status == 503
 
+    (tmp_path / identity.GUIDE / 'symlink.md').unlink()
+    outside_dir = tmp_path / 'outside_dir'
+    outside_dir.mkdir()
+    (outside_dir / 'secret.md').write_text('secret')
+    (tmp_path / identity.GUIDE / 'sublink').symlink_to(outside_dir)
+    with pytest.raises(registry.PolicyError, match='符号链接') as exc:
+        registry.guide(conn, principals['assistant'], None)
+    assert exc.value.status == 503
+
+    (tmp_path / identity.GUIDE / 'sublink').unlink()
+    (tmp_path / identity.GUIDE / 'bad-utf8.md').write_bytes(b'\xff\xfe')
+    with pytest.raises(registry.PolicyError, match='无法读取政策指南') as exc:
+        registry.guide(conn, principals['assistant'], None)
+    assert exc.value.status == 503
+
 
 def test_rule_or_guide_edit_does_not_invalidate_installed_v4_policy(setup, tmp_path, monkeypatch):
     _,conn,_,principals,manifest = setup

@@ -85,7 +85,7 @@ def _active_policy(conn):
     if state['activation'] is None:
         raise PolicyError('生效政策尚未启用，请先读取当前指针')
     if not state['installed']:
-        raise PolicyError('当前规则、指南或身份版本与生效政策不一致，须重新登记并启用')
+        raise PolicyError('当前生效政策的身份版本与运行版本不一致，须重新登记并启用')
     return state['activation'], state['manifest']
 
 
@@ -115,7 +115,7 @@ def _saved_activation(conn, activated_by: str, request_id: str):
 def _activate_in_tx(conn, selected, *, expected_id, request_id, reason, activated_by, stamp=None):
     manifest = _version(conn, selected)
     if not identity.installed(manifest):
-        raise PolicyError('当前安装与政策身份不一致，须先登记当前规则和指南')
+        raise PolicyError('政策身份版本与当前运行版本不一致，须先登记当前版本的政策身份')
     from a_share_research.policy.evaluation import validate_parameters
     parameters = manifest['parameters']
     validate_parameters(parameters)
@@ -236,10 +236,15 @@ def load_guides(directory: Path | None = None) -> dict[str, str]:
     try:
         for current_dir, dirs, names in base.walk(on_error=unreadable):
             dirs[:] = [d for d in dirs if d != '__pycache__' and not d.startswith('.')]
+            for d in dirs:
+                if (current_dir / d).is_symlink():
+                    raise PolicyError('政策指南不能包含符号链接', 503)
             for item in names:
                 if item.startswith('.') or item.endswith(('.pyc', '.pyo')):
                     continue
                 path = current_dir / item
+                if path.is_symlink():
+                    raise PolicyError('政策指南不能包含符号链接', 503)
                 if path.suffix not in ('.md', '.json'):
                     continue
                 for component in (path, *path.parents):
@@ -254,7 +259,7 @@ def load_guides(directory: Path | None = None) -> dict[str, str]:
     except PolicyError:
         raise
     except (OSError, UnicodeError, ValueError) as exc:
-        raise PolicyError('无法读取政策指南') from exc
+        raise PolicyError('无法读取政策指南', 503) from exc
     if not guides:
         raise PolicyError('政策指南缺失', 503)
     return guides

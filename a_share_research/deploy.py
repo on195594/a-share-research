@@ -193,19 +193,11 @@ def verify_active_policy(database: Path, *, now: datetime | None = None) -> dict
             return None
         if not required <= tables:
             raise RuntimeError('数据库政策表结构不完整')
-        from a_share_research.policy import identity, presentation
+        from a_share_research.policy import presentation
         from a_share_research.policy.evaluation import validate_parameters
         view = presentation.owner_view(conn, now=now)
         if view['status'] != 'active' or view['manifest'] is None or view['activation'] is None:
             raise RuntimeError(f"生效政策状态不可发布：{view['status']}（{view['title']}）")
-        row = conn.execute('SELECT manifest FROM policy_versions WHERE identity=?',
-                           (view['manifest']['identity'],)).fetchone()
-        raw_manifest = json.loads(row[0])
-        if raw_manifest.get('schema_version') not in (1, 2):
-            try:
-                identity.verify(raw_manifest)
-            except ValueError as exc:
-                raise RuntimeError(f'生效政策身份校验失败：{exc}') from None
         try:
             validate_parameters(view['manifest']['parameters'])
         except ValueError as exc:
