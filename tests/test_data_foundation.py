@@ -1,4 +1,4 @@
-"""Invariants of the v9 data foundation: rebuilt tables, generated identity columns and their checks."""
+"""Invariants of the v32 data foundation: canonical tables, generated identity columns and their checks."""
 
 import json
 import sqlite3
@@ -10,36 +10,13 @@ from pydantic import ValidationError
 
 from a_share_research import companies, db, integrity, reading, research, research_tools, scans, service
 from a_share_research.core import stock_codes
-from support.continuation import BODY, load
+from support.backup import research_db
+from support.continuation import BODY
+from support.reports import MATERIAL
 from support.valuation import BODY as VALUATION_BODY, RECORD
 
 
-def v8_database(path, *, rows=True):
-    """A database as production's v8 is: WAL, holding the real captured records."""
-    old = sqlite3.connect(path, isolation_level=None)
-    old.row_factory = sqlite3.Row
-    old.execute("PRAGMA journal_mode=WAL")
-    old.executescript(db.SCHEMA)
-    for migration in db.MIGRATIONS[:8]:
-        migration(old)
-    old.execute("PRAGMA user_version = 8")
-    if rows:
-        load(old)
-    old.close()
-    return path
-
-
-def schema(conn):
-    return [tuple(row) for row in conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")]
-
-
-def stored(conn, table):
-    names = sorted(row[1] for row in conn.execute(f"PRAGMA table_info({table})"))
-    return names, [tuple(row) for row in conn.execute(f"SELECT {', '.join(names)} FROM {table} ORDER BY id")]
-
-
 COMPANY_TABLES = ("runs", "reports", "prices", "scan_events", "subscriptions", "disclosure_checks")
-
 
 
 def test_rebuilt_tables_keep_payload_last_and_ids_are_never_reused(conn):
@@ -64,7 +41,7 @@ def test_rebuilt_tables_keep_payload_last_and_ids_are_never_reused(conn):
 def insert_company(conn, table, code):
     """Only code/identity varies; payloads come from captured company evidence."""
     if table == 'runs':
-        conn.execute('INSERT INTO runs(code,created_at) VALUES (?,?)', (code, RECORD['created_at']))
+        db.create_run(conn, code)
     elif table == 'subscriptions':
         conn.execute('INSERT INTO subscriptions(code,added_at) VALUES (?,?)', (code, RECORD['created_at']))
     elif table == 'disclosure_checks':
@@ -142,69 +119,15 @@ def test_batch_id_only_accepts_the_exact_request_shape(tmp_path, request_id, cod
     assert conn.execute("SELECT batch_id FROM runs WHERE id = ?", (run,)).fetchone()[0] == expected
 
 
-def test_migration_keeps_rows_triggers_and_sequence_and_reruns_as_a_noop(tmp_path):
-    path = v8_database(tmp_path / "v8.db")
-    old = sqlite3.connect(path)
-    tables = ("runs", "reports", "calls", "prices", "scan_events", "subscriptions")
-    before = {table: stored(old, table) for table in ("runs", "reports", "calls", "prices")}
-    triggers = {row[0] for row in old.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
-    old.close()
-
-    conn = db.migrate_database(path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
-    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert all("company_key" in {row["name"] for row in conn.execute(f"PRAGMA table_xinfo({table})")}
-               for table in tables if table != "calls")
-    assert "body_sha256" not in {row[1] for row in conn.execute("PRAGMA table_info(reports)")}
-    for table, (names, rows) in before.items():
-        kept_names = [name for name in names if name != "body_sha256"]
-        kept = [names.index(name) for name in kept_names]
-        assert [tuple(row) for row in conn.execute(f"SELECT {', '.join(kept_names)} FROM {table} ORDER BY id")] == [
-            tuple(row[i] for i in kept) for row in rows
-        ]
-    # Later migrations add their own guard triggers; every trigger the old database had must survive.
-    assert triggers <= {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
-    sequence = dict(tuple(row) for row in conn.execute("SELECT name, seq FROM sqlite_sequence"))
-    assert sequence["runs"] == before["runs"][1][-1][before["runs"][0].index("id")]
-    assert sequence["reports"] == before["reports"][1][-1][before["reports"][0].index("id")]
-
-    final = schema(conn)
-    conn.execute("PRAGMA user_version = 8")
-    conn.close()
-    again = db.migrate_database(path)
-    assert schema(again) == final and again.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
-
-
-def test_failure_after_a_table_is_dropped_rolls_back_everything(tmp_path, monkeypatch):
-    path = v8_database(tmp_path / "v8.db")
-    old = sqlite3.connect(path)
-    before, rows = schema(old), stored(old, "runs")
-    old.close()
-
-    def fail_at_rename(conn):
-        # The rename runs right after DROP TABLE, the worst moment for the migration to stop.
-        conn.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_ALTER_TABLE
-                            else sqlite3.SQLITE_OK)
-        db._migrate_v9(conn)
-
-    monkeypatch.setattr(db, "MIGRATIONS", (*db.MIGRATIONS[:8], fail_at_rename))
-    with pytest.raises(sqlite3.DatabaseError):
-        db.migrate_database(path)
-    check = sqlite3.connect(path)
-    assert check.execute("PRAGMA user_version").fetchone()[0] == 8
-    assert schema(check) == before and stored(check, "runs") == rows
-
-
 def test_two_starts_at_once_migrate_once_and_both_open(tmp_path):
-    path = v8_database(tmp_path / "v8.db")
+    path = tmp_path / "new.db"
     errors, gate = [], threading.Barrier(2)
 
     def start():
         try:
             gate.wait()
             conn = db.migrate_database(path)
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS)
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
             conn.close()
         except BaseException as exc:  # surfaced by the assertion below
             errors.append(exc)
@@ -217,10 +140,10 @@ def test_two_starts_at_once_migrate_once_and_both_open(tmp_path):
     assert errors == []
 
 
-def test_integrity_reports_relations_and_skips_them_on_a_v8_backup(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    parent_run = db.create_run(conn, "603606.SH")
-    db.save_report(conn, parent_run, "603606.SH", "东方电缆", "2026", True, None, {"table": []})
+def test_integrity_reports_dangling_and_cross_company_relations(tmp_path):
+    conn, parent_run = research_db(tmp_path)
+    db.save_report(conn, parent_run, MATERIAL.code, MATERIAL.name, MATERIAL.doc.period, True, None,
+                   {"table": MATERIAL.table, "material_sha256": MATERIAL.snapshot()["sha256"]})
     parent = conn.execute("SELECT id FROM reports").fetchone()[0]
     other = db.create_run(conn, "000333.SZ")
     conn.execute("UPDATE runs SET request = ? WHERE id = ?", (json.dumps({"parent_report_id": 999}), other))
@@ -233,8 +156,6 @@ def test_integrity_reports_relations_and_skips_them_on_a_v8_backup(tmp_path):
     conn.execute("UPDATE runs SET request = ? WHERE id = ?", (json.dumps({"parent_report_id": parent}), other))
     problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
     assert problems == [f"任务 {other}：公司与父报告 {parent} 不一致"] and counts["dangling_parent_reports"] == []
-
-    assert "dangling_parent_reports" not in integrity.check(v8_database(tmp_path / "v8.db"), tmp_path / "pdf")[1]
 
 
 def test_scan_api_rows_keep_their_published_fields(tmp_path):
@@ -299,8 +220,8 @@ def test_subscriptions_and_closing_prices_normalize_suffixed_code(conn):
     day, close = next(iter(next(row for row in VALUATION_BODY['table'] if row['id'] == 'M.close')['values'].items()))
     conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
                  (RECORD['code'], RECORD['created_at'], close, day))
-    conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}',?,?)",
-                 (RECORD['created_at'], json.dumps({'codes': [RECORD['code']]}), RECORD['created_at']))
+    conn.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES ('frozen',?,'{}',?,?)",
+                 (RECORD['created_at'], json.dumps({'L5': {'codes': [RECORD['code']], 'seats': 5}}), RECORD['created_at']))
     assert scans._closing_prices(conn, codes=['603606']) == {'603606': {'last_close': float(close), 'last_close_date': day}}
     expected = [{'code': '603606', 'origin': 'external', 'added_at': RECORD['created_at'],
                  'last_close': float(close), 'last_close_date': day, 'origins': ['external']}]

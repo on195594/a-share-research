@@ -9,8 +9,8 @@ from pydantic import TypeAdapter
 
 from a_share_research.core import boards, trading_costs
 from a_share_research.core.market_data import months_after
-from a_share_research.policy.v0 import domain
-from a_share_research.policy.v0.domain import BENCHMARK
+from a_share_research.policy import domain
+from a_share_research.policy.domain import BENCHMARK
 
 CENT = Decimal('0.01')
 
@@ -197,8 +197,8 @@ class _Session:
             p = self.path.positions[code]
             if code != BENCHMARK:
                 second = domain.get_stop_loss_pct(domain.FRAMEWORK_ALIASES[framework])[1]
-                stop = round(float(price) * second, 3)
-                combined = Decimal(str(stop)) * shares
+                stop = domain.stop_price(price, second)
+                combined = stop * shares
                 if p.shares:
                     combined += p.stop * p.shares
                 p.stop = combined / (shares + p.shares)

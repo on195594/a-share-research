@@ -20,8 +20,6 @@ def test_posted_retries_and_cross_batch_duplicates_are_not_new_events(book):
     repeated=submit(book,batch(book,version=1))
     assert repeated['duplicates']==1 and repeated['added']==0 and repeated['version']==1
     assert book[0].execute('SELECT count(*) FROM account_journal').fetchone()[0]==1
-    assert book[0].execute('SELECT count(*) FROM holdings').fetchone()[0]==0
-    assert book[0].execute('SELECT count(*) FROM holding_events').fetchone()[0]==0
 
 
 def test_same_broker_change_needs_void_and_preserves_original(book):

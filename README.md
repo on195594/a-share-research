@@ -105,7 +105,7 @@ ashare call research_card --json '{"code":"600519"}'
 
 账户工具默认绑定唯一有效账本（Web 对应 `/portfolio/overview`、`/account/evidence`、`/account/ledger/new`、`/account/nav`，MCP 总览与持仓投影含 `account_portfolio_overview`、`account_positions`、`account_current`、`account_events`）：
 1. **存证与对账入账**：先经 `account_evidence` 上传原件（≤20 MiB，按 SHA-256 去重，`account_evidence_recent` 查最近哈希），再读 `account_state` 核对版本、股数与现金。具备完整凭证时用 `account_submit` 提交预期版本、流水事件（含现金收益 `cash_income`、新开仓 `position_entries`、分红绑定 `position_dividends`、每股除权 `position_distributions`，更正通过 `void_event_ids` 作废原事件并重提）与期末快照，核查 `posted` 回执（结果未明时用 `account_receipt` 查回）；仅资产截图用 `account_observe` 记录观察。
-2. **周期分析与单位净值**：用 `account_cycle_analysis_initialize` / `current` / `history` / `update` 管理持仓周期的论点、`L3`（论点失效条件）、预警与 `Tier`（盈利分批减仓阶梯，规则见 [`policy/v0/RULES.md`](a_share_research/policy/v0/RULES.md)）；`account_nav` 按交易时段修正 Dietz 即时计算相对 `H00906.CSI` 全收益的区间与逐日净值；`account_research_coverage` 对照成交指定报告与当时可查报告。
+2. **周期分析与单位净值**：用 `account_cycle_analysis_initialize` / `current` / `history` / `update` 管理持仓周期的论点、`L3`（论点失效条件）、预警与 `Tier`（盈利分批减仓阶梯，规则见 [`a_share_research/policy/RULES.md`](a_share_research/policy/RULES.md)）；`account_nav` 按交易时段修正 Dietz 即时计算相对 `H00906.CSI` 全收益的区间与逐日净值；`account_research_coverage` 对照成交指定报告与当时可查报告。
 
 ### 政策登记、监控与测算
 
@@ -226,7 +226,7 @@ uv run python -m a_share_research.deploy "$release_code" \
 
 ## Hermes 定时任务与同步
 
-服务端发版并核对 CLI/PAT 后，同步安装 `ops/hermes/` 定时脚本（执行 `--apply` 前须确保 `ops/hermes/` 已全部提交、无被忽略的 `.py`/`.sh` 文件且全部 9 项定时任务锁空闲；新增采集任务避开 09–15 点 5 分钟整点以留足 25 秒采集余量）：
+服务端发版并核对 CLI/PAT 后，同步安装 `ops/hermes/` 定时脚本（执行 `--apply` 前须确保 `ops/hermes/` 已全部提交、无被忽略的 `.py`/`.sh` 文件且全部 8 项定时任务锁空闲；新增采集任务避开 09–15 点 5 分钟整点以留足 25 秒采集余量）：
 
 ```bash
 python3 ops/hermes/install.py --apply
@@ -239,7 +239,6 @@ python3 ops/hermes/install.py --check
 |---|---|---|---|
 | `stop_alert` | `ca568f56d9ef` · `a-stock-stop-alert.sh` | 工作日 09–15 点每 5 分钟 · `YYYY-MM-DDTHH:MM` | 同日按标的继承已确认最高止损档；超 15 分钟静默过期 |
 | `daily_brief` | `7ab0ded3121c` · `a-stock-daily-brief.sh` | 工作日 15:37 · `YYYY-MM-DD` | 输出持仓与分红核查；跨日未就绪返回 `expired` |
-| `benchmark` | `93c4f5a4d0fc` · `a-stock-benchmark-monthly.sh` | 每月 1 日 09:02 · `YYYY-MM` | 截至首次受理日与请求月末较早者，对比沪深 300 全收益（`H00300.CSI`）与中证红利全收益（`H00922.CSI`） |
 | `advisor_scan` | `fbb0cbf6ee60` · `a-share-advisor.sh` | 工作日 20:37 · `YYYY-MM-DD` | 跨日先补待送披露，再评当日公告扫描与建仓机会 |
 | `capital_decide` | `a4330a913b63` · `a-share-capital-decide.sh` | 工作日 21:07 · `YYYY-MM-DD` | 记录快槽 `task_id` 并静默确认（新入账支持重算） |
 | `advisor_weekly` | `7845e96f4184` · `a-share-advisor-weekly.sh` | 周日 18:07 · `GGGG-Www` | 汇总研究状态、披露缺口与换仓复核，按本任务已确认记录对换仓复核去重 |

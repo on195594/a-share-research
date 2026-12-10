@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from support.templates import ENV
+from support.batches import groups as tracked_groups
 from support.financials import CAPTURES, build, frames
 
 from a_share_research import charts, reading, screening
@@ -288,7 +289,7 @@ def test_member_returns_reuse_group_return_and_portfolio_matches():
     codes = list(prices["entry"]["prices"])
     batch = {"entry": prices["entry"], "marks": {"latest": prices["mark"]},
              "rule": {"version": "screen-v1.1", "cost": 0.002, "picks": 5, "benchmarks": {"H00906.CSI": "中证800全收益"}},
-             "l5": {"codes": codes}, "q5": codes, "q20": [{"code": c, "name": c} for c in codes]}
+             "groups": tracked_groups([{"code": c,"name":c} for c in codes], l5=codes, q5=codes)}
     results = screening.returns(batch)
     performance = charts.batch_returns(batch, results, {})
     members = performance["members"]["rows"]
@@ -306,15 +307,17 @@ def test_batch_return_summary_keeps_each_selected_group_with_its_benchmarks():
     benchmarks = {"H00906.CSI": "中证800全收益", "H00300.CSI": "沪深300全收益"}
     batch = {"id": 2, "status": "tracking", "created_at": "2026-11-01", "entry": prices["entry"],
              "marks": {"latest": prices["mark"]}, "rule": {"version": "screen-v1.1", "cost": 0.002, "picks": 5, "benchmarks": benchmarks},
-             "l5": {"codes": codes}, "q5": codes, "q20": [{"code": c, "name": c} for c in codes]}
+             "groups": tracked_groups([{"code": c,"name":c} for c in codes], l5=codes, q5=codes)}
     results = screening.returns(batch)
     performance = charts.batch_returns(batch, results, {})
     # The selected group stays beside its control and its size benchmark, so it can't read better than it is.
-    assert [r["label"] for r in performance["summary"]] == ["选定组合", "机械前五", "中证800全收益"]
+    assert [r["label"] for r in performance["summary"]] == ["大市值选定 L5", "大市值机械 Q5", "中证800全收益"]
     assert performance["summary"][0]["text"] == performance["groups"]["rows"][0]["text"]
 
     dual = batch | {"rule": batch["rule"] | {"version": "screen-v1.3",
                                              "benchmarks": benchmarks | {"H00852.CSI": "中证1000全收益"}}}
+    dual['groups'] = batch['groups'] | tracked_groups(None, sq3=codes[:2], sl3=codes[:2])
+    results = screening.returns(dual)
     assert [r["label"] for r in charts.batch_returns(dual, results, {})["summary"]] == [
         "大市值选定 L5", "大市值机械 Q5", "小市值选定 SL3", "小市值机械 SQ3", "中证800全收益", "中证1000全收益"]
 
@@ -410,7 +413,7 @@ def test_vitals_falls_back_to_financial_table_and_stock_template_labels_source()
 def test_batch_overview_sparks_and_market_strip_on_captured_data():
     matrix = json.loads((ROOT / "tests/data/batch-candidate-matrix.json").read_text())
     labels = json.loads((ROOT / "tests/data/batch-factor-labels.json").read_text())
-    batch = {"q20": matrix["rows"], "l5": {"codes": matrix["l5"]},
+    batch = {"groups": tracked_groups(matrix["rows"], l5=matrix["l5"]),
              "universe": {"markets": matrix["markets"]}}
     overview = charts.batch_overview(batch)
     assert overview and len(overview["momentum"]["rows"]) == len(matrix["rows"])

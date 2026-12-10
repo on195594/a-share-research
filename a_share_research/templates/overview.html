@@ -59,9 +59,9 @@
 {# Level 4: where the account figures come from. #}
 <div class="overview-account">
 {% if account %}
-<p>账户来源 <a href="{{ account.path }}">{{ '绑定账本' if account.mode == 'ledger' else '已核实镜像' }}</a> · 登记于 {{ account.source_updated_at|shanghai_minute }}</p>
+<p>账户来源 <a href="{{ account.path }}">绑定账本</a> · 最近账本记录 {{ account.source_updated_at|shanghai_minute }}</p>
 {% if account.last_receipt %}<p>最近入账 <a href="{{ account.last_receipt.path }}">回执 #{{ account.last_receipt.id }}</a> · {{ account.last_receipt.created_at|shanghai_minute }}</p>
-{% elif account.mode == 'ledger' %}<p>暂无入账回执</p>{% endif %}
+{% else %}<p>暂无入账回执</p>{% endif %}
 {% else %}<p><a href="/policy#policy-source">核对账户来源</a></p>
 {% endif %}
 </div>

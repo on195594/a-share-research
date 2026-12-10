@@ -9,6 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from a_share_research import batches, market, report as report_body, research_queries, validation, valuation
+from a_share_research.core import stock_codes
 from a_share_research.core.market_data import compact_date, months_after, positive_finite
 from a_share_research.db import SHANGHAI
 
@@ -60,7 +61,7 @@ def group_stats(values: list[float]) -> dict:
 def score_batch(batch: dict, trade_days: list[str], bench: dict, stocks: dict) -> dict:
     entry = batch['entry']
     groups = dict(zip(('TOP', 'BOTTOM'), batches.ranking_halves(batch)))
-    identity = validation.scoring_identity((batch.get('selection') or {}).get('ranking') or {})
+    identity = validation.scoring_identity(batch.get('h1_meta') or {})
     out = {'batch': batch['id'], **identity, 'entry': entry['date'], 'rows': [], 'horizons': {},
            'configured_horizons': [f'{m}m' for m in batch['rule']['horizons_months']],
            'unfilled': {g: sum(not entry['prices'].get(c, {}).get('filled') for c in codes)
@@ -190,10 +191,10 @@ def summarize_h3(rows: list[dict]) -> list[dict]:
 def score(database: str, pro, today: date, contract: int | None = None) -> dict:
     with closing(sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        selected = [b for r in conn.execute("SELECT id,rule,entry,selection FROM batches "
-                                            "WHERE status IN (?, ?) AND selection IS NOT NULL", batches.ENTERED)
+        selected = [b for r in conn.execute("SELECT id,rule,entry,groups,h1_meta FROM batches "
+                                            "WHERE status IN (?, ?) AND entry IS NOT NULL", batches.ENTERED)
                     if (b := batches.load(r)).get('entry') and batches.ranking_halves(b)]
-        selected = [b | validation.scoring_identity((b.get('selection') or {}).get('ranking') or {})
+        selected = [b | validation.scoring_identity(b.get('h1_meta') or {})
                     for b in selected]
         selected = validation.filter_contract(selected, contract)
         samples = validation.filter_contract(load_samples(conn), contract)
@@ -213,7 +214,7 @@ def score(database: str, pro, today: date, contract: int | None = None) -> dict:
         bench_end = max(bench)
         for code in sorted(codes):
             adj_series, raw_series = {}, {}
-            for day, price, adj in validation._closing_prices(pro, code, start, bench_end):
+            for day, price, adj in validation._closing_prices(pro, stock_codes.infer_ts_code(code), start, bench_end):
                 raw_series[day], adj_series[day] = price, adj
             adjusted[code] = adj_series
             if code in sample_codes:

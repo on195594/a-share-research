@@ -25,7 +25,6 @@ def client(monkeypatch, tmp_path, ashare_cli):
 SCRIPTS = {
     'stop_alert': ['a-stock-stop-alert.sh'],
     'daily_brief': ['a-stock-daily-brief.sh'],
-    'benchmark': ['a-stock-benchmark-monthly.sh'],
     'advisor_scan': ['a-share-advisor.sh'],
     'advisor_weekly': ['a-share-advisor-weekly.sh'],
     'capital_decide': ['a-share-capital-decide.sh'],
@@ -47,8 +46,7 @@ def reply(client, job, status, *, text='', result=None, **fields):
 @pytest.mark.parametrize('ack_fails', [False, True])
 def test_entry_points_preserve_body_after_failed_ack(client, tmp_path, job, ack_fails):
     expected = '时段正文\n'
-    data = {'stderr': '价格参考\n'} if job == 'benchmark' else {}
-    reply(client, job, 'ready', text=expected, result=data)
+    reply(client, job, 'ready', text=expected, result={})
     client.reply('schedule_ack', {'run_id': '$run_id', 'status': 'acked'}, code=1 if ack_fails else 0,
                  stderr='private diagnostic')
     run = invoke(job)
@@ -59,7 +57,6 @@ def test_entry_points_preserve_body_after_failed_ack(client, tmp_path, job, ack_
     else:
         assert run.stdout == expected
     assert 'private' not in run.stdout + run.stderr
-    assert ('价格参考' in run.stderr) == (job == 'benchmark')
     (tool, args), ack = client.calls
     assert tool == 'schedule_run' and args['job'] == job and set(args) == {'job', 'slot'}
     assert ack == ('schedule_ack', {'run_id': 41})
@@ -68,7 +65,7 @@ def test_entry_points_preserve_body_after_failed_ack(client, tmp_path, job, ack_
 
 @pytest.mark.parametrize('job,slot', [
     ('stop_alert', '2027-01-01T00:00'), ('daily_brief', '2027-01-01'), ('advisor_scan', '2027-01-01'),
-    ('advisor_weekly', '2026-W53'), ('judgment_scoring', '2026-W53'), ('benchmark', '2027-01'),
+    ('advisor_weekly', '2026-W53'), ('judgment_scoring', '2026-W53'),
 ])
 def test_slot_uses_shanghai_and_iso_week(monkeypatch, job, slot):
     class Clock(datetime):
@@ -90,11 +87,11 @@ def test_finished_receipts_only_ready_can_ack(client, status, output, code):
 
 def test_reject_wrong_slot_and_wrong_ack(client):
     client.reply('schedule_run', dict(status='ready', job='stop_alert', slot='2026-01', text='wrong', run_id=41))
-    run = invoke('benchmark')
+    run = invoke('daily_brief')
     assert run.returncode == 1 and not run.stdout and '时段不符' in run.stderr and len(client.calls) == 1
-    reply(client, 'benchmark', 'ready', text='正确正文')
+    reply(client, 'daily_brief', 'ready', text='正确正文')
     client.reply('schedule_ack', dict(run_id=42, status='acked'))
-    run = invoke('benchmark')
+    run = invoke('daily_brief')
     assert run.returncode == 0 and run.stdout.splitlines()[0] == '正确正文' and '确认失败' in run.stdout.splitlines()[1]
 
 

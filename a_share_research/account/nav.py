@@ -41,7 +41,7 @@ def ledger_market_errors() -> Iterator[None]:
 def _book(conn, account_id):
     book = conn.execute('SELECT opened_at, opening FROM account_books WHERE account_id=?', (account_id,)).fetchone()
     if book is None:
-        raise ledger.LedgerError('尚未建立影子账本期初', 404)
+        raise ledger.LedgerError('尚未建立账本期初', 404)
     rows = conn.execute('SELECT j.event FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id '
                         'WHERE j.account_id=? AND v.event_id IS NULL ORDER BY j.id', (account_id,))
     events = sorted((Event.model_validate_json(row['event']) for row in rows), key=lambda e: e.occurred_at)

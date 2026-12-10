@@ -34,7 +34,7 @@
 {% endif %}
 <form id="ledger-form" class="account-form search narrow" method="post" action="/account/ledger/new" data-fresh="{{ 'yes' if fresh else 'no' }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  {% for name in ('request_id','account_id','expected_version','opening_cash','cost_basis') %}<input type="hidden" name="{{ name }}" value="{{ fields.get(name, '') }}">{% endfor %}
+  {% for name in ('request_id','account_id','expected_version','opening_cash') %}<input type="hidden" name="{{ name }}" value="{{ fields.get(name, '') }}">{% endfor %}
   <fieldset{% if not enabled or retry_only %} disabled{% endif %}>
     <legend><span class="step-num">1</span> 成交明细</legend>
     <label for="trade-kind">买卖方向</label>
@@ -49,34 +49,6 @@
     </div>
     {{ input('fees','费用合计（含税，元）','number','min="0" step="any" inputmode="decimal" required') }}
   </fieldset>
-  {% if fields.cost_basis == '1' %}
-  <details id="ledger-entry" class="block" {% if fields.policy_identity %}open{% endif %}>
-    <summary>新开仓的政策归属</summary>
-    <p class="hint">首次买入或清仓后重新买入时，填写该笔成交依据的政策来源。</p>
-    <fieldset{% if not enabled or retry_only %} disabled{% endif %}>
-      {% if profiles %}
-      <label for="entry-profile">开仓采用的政策参数</label>
-      <select id="entry-profile" name="policy_identity">
-        <option value="">请选择已核对的参数版本</option>
-        {% for profile in profiles %}<option value="{{ profile.identity }}"{% if fields.policy_identity == profile.identity %} selected{% endif %}>
-          登记于 {{ profile.created_at|shanghai_minute }} · {{ profile.identity[:15] }}
-        </option>{% endfor %}
-      </select>
-      <label for="entry-framework">持仓框架</label>
-      <select id="entry-framework" name="framework"{% if fields.policy_identity %} required{% endif %}>
-        <option value="">请选择所选参数版本的框架</option>
-        {% for profile in profiles %}
-        <optgroup label="{{ profile.identity[:15] }}" data-profile="{{ profile.identity }}">
-          {% for framework in profile.frameworks %}
-          <option value="{{ framework }}"{% if fields.policy_identity == profile.identity and fields.framework == framework %} selected{% endif %}>{{ framework }}</option>
-          {% endfor %}
-        </optgroup>
-        {% endfor %}
-      </select>
-      {% else %}{{ input('policy_identity','政策身份引用') }}{% endif %}
-    </fieldset>
-  </details>
-  {% endif %}
   <fieldset{% if not enabled or retry_only %} disabled{% endif %}>
     <legend><span class="step-num">2</span> 券商期末快照</legend>
     <p class="hint">请用同一张券商快照核对预填股数，并填写各证券市值。已清仓的证券填 0。</p>

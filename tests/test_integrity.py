@@ -5,6 +5,7 @@ Inputs are a real cninfo PDF (工业富联 2026-045 buyback announcement) and th
 """
 
 from copy import deepcopy
+from contextlib import closing
 import hashlib
 import json
 import sqlite3
@@ -12,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import db, integrity, price, sources
+from a_share_research import api_keys, db, integrity, price, sources
+from a_share_research.account import cycle_store
 from a_share_research.evidence import material_hash
 from a_share_research.material import Material
 from a_share_research.model_profile import judgment_identity
@@ -20,6 +22,7 @@ from a_share_research.research import publish
 from support.backup import PDF, SHA, research_db
 from support.continuation import BODY, RECORDS
 from support.market_replay import PRICE_DATA as PRICES
+from support.policy import bind_empty_ledger
 from support.reports import MATERIAL
 
 
@@ -117,7 +120,7 @@ def test_integrity_check_lists_each_injected_corruption_and_writes_nothing(tmp_p
     conn.close()
     assert integrity.check(tmp_path / "app.db", pdf_dir) == (
         [], {"runs_with_material": 1, "calls": 0, "reports": 1, "pdfs": 1,
-             "account_evidence": 0, "dangling_parent_reports": [], "orphan_batch_runs": []})
+             "account_evidence": 1, "dangling_parent_reports": [], "orphan_batch_runs": []})
 
     conn = sqlite3.connect(tmp_path / "app.db", isolation_level=None)
     conn.execute("UPDATE reports SET body = '[]'")
@@ -136,7 +139,8 @@ def test_integrity_check_lists_each_injected_corruption_and_writes_nothing(tmp_p
         f"任务 {run_id}：材料快照内容与其哈希不符",
         f"任务 {second}：运行身份记录的材料哈希与快照不符",
         "报告 1：正文不是 JSON 对象",
-        f"PDF {SHA}.pdf：内容与文件名哈希不符（下次取用时会重新下载覆盖）",
+        "PDF 原件引用无法解析：reports.body: expected JSON object",
+        f"PDF {SHA}.pdf：内容与文件名哈希不符",
     ]
     assert counts["runs_with_material"] == 2
     assert (tmp_path / "app.db").read_bytes() == before
@@ -180,18 +184,64 @@ def test_report_pointing_at_another_material_snapshot_is_listed(tmp_path):
     assert problems == [f"报告 1：引用的材料快照与任务 {run_id} 记录不符"]
 
 
-def test_database_without_the_body_hash_column_is_checked_read_only(tmp_path):
-    conn = sqlite3.connect(tmp_path / "old.db")
-    conn.executescript(db.SCHEMA.replace(
-        ",\n    body_sha256 TEXT  -- sha256 of body as written; NULL for reports saved before it was recorded", ""))
-    conn.execute("INSERT INTO runs (id, code, created_at) VALUES (1, '600519.SH', 'now')")
-    conn.execute("INSERT INTO reports (run_id, code, period, passed, body, created_at)"
-                 " VALUES (1, '600519.SH', '2025-12-31', 1, '{}', 'now')")
-    conn.commit()
-    conn.close()
-    assert integrity.check(tmp_path / "old.db", tmp_path / "none") == (
-        [], {"runs_with_material": 0, "calls": 0, "reports": 1, "pdfs": 0,
-            "account_evidence": 0})
+def test_pre_cutover_database_is_rejected_read_only(tmp_path):
+    path = tmp_path / 'old.db'
+    with sqlite3.connect(path) as conn:
+        conn.execute('PRAGMA user_version = 31')
+    before = path.read_bytes()
+    problems, counts = integrity.check(path, tmp_path / 'pdf')
+    assert len(problems) == 1 and 'cutover_v32' in problems[0] and counts == {}
+    assert path.read_bytes() == before
+
+
+def test_account_binding_allows_empty_database_and_requires_one_bound_book(tmp_path):
+    path = tmp_path / 'app.db'
+    pdf_dir = tmp_path / 'pdf'
+    error = ['账户账本须且仅须绑定一个账户']
+    with closing(db.migrate_database(path)) as conn:
+        assert integrity.check(path, pdf_dir)[0] == []
+        owner = api_keys.authenticate(conn, api_keys.create(conn, 'binding-test'))
+        for account_id in ('a', 'b'):
+            bind_empty_ledger(conn, owner, tmp_path, account_id=account_id)
+        assert integrity.check(path, pdf_dir)[0] == []
+        conn.execute('UPDATE account_books SET is_bound=0')
+        assert integrity.check(path, pdf_dir)[0] == error
+        # A damaged database without its unique index can contain two bound books.
+        conn.execute('DROP INDEX account_books_single_bound')
+        conn.execute('UPDATE account_books SET is_bound=1')
+        assert integrity.check(path, pdf_dir)[0] == error
+
+
+@pytest.mark.parametrize(('field', 'value', 'problem'), [
+    ('policy_baseline', None, '已冻结的周期政策基线被清空'),
+    ('policy_identity', 'changed', '冻结字段被修改'),
+    ('framework', 'A通用', '冻结字段被修改'),
+    ('framework_confident', False, '冻结字段被修改'),
+    ('stop_loss_pct', ['0.85', '0.80'], '冻结字段被修改'),
+    ('main_entry_ratio', '0.35', '冻结字段被修改'),
+    ('seed_reference_cost', '11', '冻结字段被修改'),
+    ('seed_stop_loss', ['9', '8'], '冻结字段被修改'),
+    ('seed_initial_shares', 200, '冻结字段被修改'),
+    ('seed_main_entry_basis', '2000', '冻结字段被修改'),
+    ('seed_additions_since_main', '75', '冻结字段被修改'),
+    ('dividend_checked_through', None, '分红核对水位回退'),
+    ('dividend_checked_through', '2026-11-09', '分红核对水位回退'),
+])
+def test_integrity_rejects_tampered_cycle_history(bound_book, field, value, problem):
+    path, conn, _, _, _ = bound_book
+    cycle_store.advance_dividend_watermark(conn, 'a', 'legacy:1', '2026-11-10')
+    latest = cycle_store.advance_dividend_watermark(conn, 'a', 'legacy:1', '2026-11-11')
+    assert integrity.check(path, path.parent / 'pdf')[0] == []
+    snapshot = latest['snapshot']
+    if field == 'policy_baseline':
+        snapshot[field] = value
+    else:
+        snapshot['policy_baseline'][field] = value
+    conn.execute('DROP TRIGGER account_analysis_no_update')
+    conn.execute("UPDATE account_analysis_history SET snapshot=? WHERE account_id='a' AND cycle_id='legacy:1'"
+                 " AND version=?", (json.dumps(snapshot), latest['version']))
+    issue, = integrity.check(path, path.parent / 'pdf')[0]
+    assert issue.startswith(f"账户 a 周期 legacy:1 v{latest['version']}：") and problem in issue
 
 
 def test_price_reference_and_run_status_commit_together(tmp_path):
@@ -221,10 +271,14 @@ def test_exploration_progress_keeps_the_identity_hash_in_step(tmp_path):
 
 def test_wrongly_typed_json_is_listed_and_the_check_carries_on(tmp_path):
     conn, run_id = research_db(tmp_path)
-    publish(conn, run_id, MATERIAL, "2025-12-31", True, "值得继续研究", {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period},
+    snapshot = MATERIAL.snapshot()
+    body = {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period,
+            "material_sha256": snapshot["sha256"]}
+    publish(conn, run_id, MATERIAL, MATERIAL.doc.period, True, "值得继续研究", body,
             judgment=judgment_identity())
     second = db.create_run(conn, MATERIAL.code, status="running")
-    publish(conn, second, MATERIAL, "2025-12-31", True, "值得继续研究", {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period},
+    db.save_material(conn, second, snapshot)
+    publish(conn, second, MATERIAL, MATERIAL.doc.period, True, "值得继续研究", body,
             judgment=judgment_identity())
     conn.execute("UPDATE reports SET body = 'null' WHERE id = 1")
     conn.execute("UPDATE runs SET identity = '[]' WHERE id = ?", (run_id,))
@@ -232,7 +286,8 @@ def test_wrongly_typed_json_is_listed_and_the_check_carries_on(tmp_path):
     stored(tmp_path / "pdf")
     problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
     assert problems == [f"任务 {run_id}：运行身份无法解析",
-                        "报告 1：正文不是 JSON 对象"]
+                        "报告 1：正文不是 JSON 对象",
+                        "PDF 原件引用无法解析：reports.body: expected JSON object"]
     assert counts["reports"] == 2 and counts["pdfs"] == 1
 
 
@@ -265,13 +320,14 @@ def test_material_save_deduplicates_full_snapshot_but_repairs_identity_and_keeps
 
 @pytest.mark.parametrize("column", ["replay_of", "coverage"])
 def test_derived_column_mismatch_is_reported_read_only(tmp_path, column):
-    conn = db.migrate_database(tmp_path / "app.db")
+    conn, run = research_db(tmp_path)
     record = next(record for record in RECORDS if record["report"]["id"] == 143)
     report = record["report"]
-    run = db.create_run(conn, report["code"])
-    db.update_run(conn, run, identity=json.dumps(record["run"]["identity"]))
+    assert report["code"] == MATERIAL.code
+    digest = MATERIAL.snapshot()["sha256"]
+    db.update_run(conn, run, identity=json.dumps(record["run"]["identity"] | {"material_sha256": digest}))
     db.save_report(conn, run, report["code"], report["name"], report["period"], report["passed"],
-                   report["verdict"], report["body"])
+                   report["verdict"], report["body"] | {"material_sha256": digest})
     assert integrity.check(tmp_path / "app.db", tmp_path / "pdf")[0] == []
     if column == "replay_of":
         conn.execute("UPDATE runs SET replay_of = NULL WHERE id = ?", (run,))
@@ -350,12 +406,12 @@ def decision_store(backup_source):
     from datetime import datetime
     from decimal import Decimal
 
-    from a_share_research import batches, capital_recommendations as cap_rec, gate, service
+    from a_share_research import capital_recommendations as cap_rec, gate, service
     from a_share_research.policy import registry
-    from a_share_research.policy.v0.risk_budget import policy as risk_policy
+    from support.policy import scoped_parameters as risk_policy
 
     directory, conn, principal, sha, _ = backup_source
-    manifest = registry.register(conn, risk_policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10))
+    manifest = registry.register(conn, risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10))
     active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='integrity-policy',
                                reason='integrity test')
     snapshot = cap_rec.Snapshot(
@@ -377,7 +433,7 @@ def decision_store(backup_source):
     conn.execute("INSERT INTO scheduled_runs(principal_key_id,job,slot,status,created_at,state,result)"
                  " VALUES(?,'monitor','2026-11-12','ready',?,'{}','{\"text\":\"ok\"}')", (principal.key_id, db.now()))
     batch = service.create_batch(conn, 'integrity-batch', created_at='2026-11-02T09:00:00+08:00')
-    db.update_batch(conn, batch, s10=json.dumps(batches.NEW_RULE), coverage='{}')
+    db.update_batch(conn, batch, groups=json.dumps({'S10': {'codes': [], 'seats': 10}}), coverage='{}')
     conn.close()
     return directory, sha, saved['id'], batch
 
@@ -387,7 +443,7 @@ TAMPER = {
     'ruling': ("DROP TRIGGER capital_recommendations_no_update;"
                "UPDATE capital_recommendations SET ruling = replace(ruling, '10000.0', '10001.0')",
                '资金建议 {rec}：内容与写入时的哈希不符'),
-    'batch_s10': ("UPDATE batches SET s10 = substr(s10, 2)", '批次 {batch}：s10 不是合法 JSON'),
+    'batch_groups': ("UPDATE batches SET groups = substr(groups, 2)", '批次 {batch}：快照 JSON 或跟踪组无效'),
     # SQLite evaluates the generated columns on write, so SQL can only store state of the wrong JSON shape.
     'simulation_state': ("UPDATE capital_simulations SET state = '[' || state || ']'",
                          '资金建议 {rec} 的模拟：state 不是 JSON 对象'),
@@ -451,7 +507,7 @@ def test_decision_links_and_task_calls_are_listed(backup_source):
         '定时任务 1：result 不是 JSON 对象']
 
 
-def test_evidence_directory_option_and_pre_v8_pre_v25_backup(backup_source, tmp_path, monkeypatch, capsys):
+def test_evidence_directory_and_incomplete_backup_fail_closed(backup_source, tmp_path, monkeypatch, capsys):
     # Unreferenced evidence with no directory is fine: see test_database_without_the_body_hash_column_is_checked_read_only.
     directory, _, _, _ = decision_store(backup_source)
     database = directory / 'app.db'
@@ -470,15 +526,10 @@ def test_evidence_directory_option_and_pre_v8_pre_v25_backup(backup_source, tmp_
     code, report = run(missing)
     assert code == 1 and len(report['problems']) == 1
     assert report['problems'][0].startswith(f'账户凭证目录 {missing}：')
-    # Older backups lack the v8 annual-pool columns and every v25–v29 table, but still reference account evidence.
     with sqlite3.connect(database) as conn:
-        conn.executescript(
-            "DROP TABLE capital_simulations; DROP TABLE capital_decision_tasks; DROP TABLE capital_recommendations;"
-            " DROP TABLE scheduled_runs; DROP TABLE account_evidence_uploads; DROP TABLE IF EXISTS account_nav_refs;"
-            + "".join(f" ALTER TABLE batches DROP COLUMN {column};"
-                      for column in ('s10', 'sq3', 'sl3', 'coverage', 'small_selection')))
+        conn.execute("DROP TABLE scheduled_runs")
     code, report = run(directory / 'account-evidence')
-    assert (code, report['problems'], report['counts']['account_evidence']) == (0, [], 1)
+    assert code == 1 and 'scheduled_runs' in report['problems'][0]
 
 
 @pytest.mark.parametrize('change', ['page', 'raw_page', 'table_value', 'table_order',

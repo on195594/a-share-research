@@ -26,7 +26,7 @@ def book(tmp_path):
 
 def install(book,**changes):
     _,conn,principal=book
-    parameters=dict(policy_id='structural-policy',source='policy_file',account_scope='structural-account',
+    parameters=dict(policy_id='structural-policy',source='policy_file',account_scope='real',
         currency='CNY',effective_from='2026-01-01T00:00:00+08:00',effective_to=None,
         confirmed_at='2026-01-01T00:00:00+08:00',confirmation_ref='structural-test',
         max_position_risk_pct=2.,max_portfolio_risk_pct=8.,
@@ -56,7 +56,6 @@ def test_no_activation_or_source_is_explicit_and_read_only(book):
 def test_active_policy_reuses_registry_state_and_filters_manifest_payload(book):
     manifest=install(book)
     conn,owner=book[1:]
-    conn.execute('INSERT INTO account_source VALUES(1,?,?,?)',('mirror',db.now(),'{"private_path":"DO_NOT_EXPOSE"}'))
     writes=conn.total_changes
     result=view(book)
     common=registry.current(conn,owner)
@@ -64,7 +63,7 @@ def test_active_policy_reuses_registry_state_and_filters_manifest_payload(book):
     assert result['manifest']==common['manifest'] and result['activation']==common['activation']
     assert result['manifest']['identity']==manifest['identity']
     assert not {'files','guides'}&result['manifest'].keys()
-    assert result['source']['status']=='mirror' and 'DO_NOT_EXPOSE' not in json.dumps(result)
+    assert result['source']['status']=='missing'
     assert conn.total_changes==writes
 
 
@@ -98,7 +97,7 @@ def test_pointer_metadata_must_match_the_verified_policy(book,field,value):
 
 def test_uninstalled_schema_keeps_saved_parameters_visible_but_not_active(book):
     _,conn,principal=book
-    parameters=dict(policy_id='structural-v2',source='policy_file',account_scope='structural-account',
+    parameters=dict(policy_id='structural-v2',source='policy_file',account_scope='real',
         currency='CNY',effective_from='2026-01-01T00:00:00+08:00',effective_to=None,
         confirmed_at='2026-01-01T00:00:00+08:00',confirmation_ref='structural-test',
         max_position_risk_pct=2.,max_portfolio_risk_pct=8.,
@@ -125,24 +124,21 @@ def test_current_period_is_distinct_from_historical_activation(book,changes,stat
     assert view(book)['status']==status
 
 
-@pytest.mark.parametrize('case',['bound','different-scope','missing-book','bad-binding'])
-def test_ledger_binding_is_explicit_without_reading_holdings(book,case):
+@pytest.mark.parametrize('scope,status', [('real','ledger'),('paper','scope_mismatch'),(None,'missing')])
+def test_ledger_binding_is_explicit_without_reading_holdings(book,scope,status):
+    from support.policy import bind_empty_ledger
     install(book)
-    conn=book[1]
-    binding=dict(schema_version=1,account_id='structural',account_scope='structural-account',mirror_watermark={})
-    if case=='different-scope':binding['account_scope']='other'
-    if case=='bad-binding':binding['unknown']='do not silently ignore'
-    if case!='missing-book':
-        conn.execute('INSERT INTO account_books VALUES(?,?,?,?,?,?,?,?)',('structural',0,db.now(),db.now(),'evidence','0','{}','{}'))
-    conn.execute('INSERT INTO account_source VALUES(1,?,?,?)',('ledger',db.now(),gate.canonical(binding)))
+    path,conn,principal = book
+    if scope:
+        bind_empty_ledger(conn, principal, path.parent, account_scope=scope)
     queries=[]
     conn.set_trace_callback(queries.append)
     result=view(book)['source']
     conn.set_trace_callback(None)
-    expected={'bound':'ledger','different-scope':'scope_mismatch','missing-book':'invalid','bad-binding':'invalid'}
-    assert result['status']==expected[case]
-    assert not any('FROM holdings' in sql or 'account_journal' in sql or 'account_observations' in sql for sql in queries)
-    if case=='bound':assert result['account_id']=='structural' and result['scope_matches'] is True
+    assert result['status']==status
+    assert not any('account_journal' in sql or 'account_observations' in sql for sql in queries)
+    if scope:
+        assert result['account_id']=='a' and result['scope_matches'] is (scope == 'real')
 
 
 def test_presentation_and_active_owner_read_do_not_import_runtime_or_market(book):
@@ -152,7 +148,7 @@ def test_presentation_and_active_owner_read_do_not_import_runtime_or_market(book
 from a_share_research.policy.presentation import owner_view
 conn=sqlite3.connect(sys.argv[1],isolation_level=None)
 owner_view(conn)
-for name in ('pandas','numpy','tushare','akshare','a_share_research.policy.v0','a_share_research.policy.evaluation','a_share_research.core.providers'):
+for name in ('pandas','numpy','tushare','akshare','a_share_research.policy.monitor_engine','a_share_research.policy.service','a_share_research.core.providers'):
     assert name not in sys.modules,name
 conn.close()
 '''

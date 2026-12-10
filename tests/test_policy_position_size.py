@@ -1,13 +1,12 @@
 """Derived-receipt transport tests; account fixtures do not constitute financial evidence."""
 from copy import deepcopy
-import json
-from pathlib import Path
 
 from fastapi.testclient import TestClient
 import pytest
 
 from a_share_research import api_keys, gate
-from a_share_research.policy import derived, evaluation, monitor, registry
+from a_share_research.policy import registry, service
+from policy.helpers import snapshot, stock
 from support.mcp import ORIGIN, tool_data, tool_error
 
 PROPOSAL = dict(code='600900', price=29.5, framework='A')
@@ -17,30 +16,30 @@ PROPOSAL = dict(code='600900', price=29.5, framework='A')
 def parent(policy_setup):
     setup = policy_setup
     path, conn, principals, _, active, _, _ = setup
-    return monitor.run(conn, principals['assistant'], path, 'parent-monitor', active['id'])
+    return service.evaluate_monitor(conn, principals['assistant'], path, 'parent-monitor', active['id'])
 
 
 def run(setup, parent, request='derived', **kwargs):
     path, conn, principals, _, active, _, _ = setup
-    return derived.run_position_size(conn, principals[kwargs.pop('role', 'assistant')], path, request,
+    return service.position_size(conn, principals[kwargs.pop('role', 'assistant')], path, request,
                                kwargs.pop('expected', active['id']), kwargs.pop('reference', parent['id']),
                                kwargs.pop('proposal', PROPOSAL))
 
 
 def test_saved_reference_no_network_and_idempotence(policy_setup, parent, monkeypatch):
     setup = policy_setup
-    monkeypatch.setattr(monitor, 'bounded_capture', lambda *a, **k: pytest.fail('sizing cannot acquire inputs'))
-    monkeypatch.setattr(monitor, 'capture', lambda *a, **k: pytest.fail('sizing cannot acquire inputs'))
+    monkeypatch.setattr(service, '_bounded_collect', lambda *a, **k: pytest.fail('sizing cannot acquire inputs'))
+    monkeypatch.setattr(service, '_collect', lambda *a, **k: pytest.fail('sizing cannot acquire inputs'))
     path, conn, principals, manifest, active, _, _ = setup
     saved = run(setup, parent)
     assert saved['mode'] == 'derived_position_size'
-    assert saved['capture_context']['schema_version'] == 6
-    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'])
-    assert saved['input']['snapshot'] == parent['result']
-    assert saved['input']['proposal'] == PROPOSAL | {'cash': None}
+    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'], input_hash=gate.digest(parent['input']),
+                                                       result_hash=gate.digest(parent['result']))
+    assert 'snapshot' not in saved['input']
+    assert saved['input']['proposal'] == service.PositionProposal.model_validate(PROPOSAL).model_dump(mode='json')
     assert 'input_hash' not in saved and 'result_hash' not in saved
-    assert saved['result'] == derived.evaluate_position(saved['input'], manifest['parameters'])
-    assert saved['result']['status'] == 'unavailable'
+    assert saved['result']['status'] == 'ready'
+    assert saved['result']['sizing']['max_shares'] == 0
     assert run(setup, parent) == saved
     assert registry.evaluation(conn, principals['assistant'], saved['id']) == saved
     assert registry.inspect(conn) == []
@@ -51,14 +50,11 @@ def test_saved_reference_no_network_and_idempotence(policy_setup, parent, monkey
 
 
 def test_ready_using_captured_snapshot_transport_injection(policy_setup, monkeypatch):
-    # Only service transport is injected; sizing uses the existing captured no_action evidence unchanged.
-    setup = policy_setup
-    snapshot = json.loads((Path(__file__).parent / 'policy_v0/fixtures/monitor/agent-behavior-snapshots.json').read_text())['no_action']
-    snapshot['account']['risk_policy'] = deepcopy(setup[3]['parameters'])
-    monkeypatch.setattr(evaluation, 'evaluate', lambda *a: deepcopy(snapshot))
-    path, conn, principals, _, active, _, _ = setup
-    parent = monitor.run(conn, principals['assistant'], path, 'captured-transport', active['id'])
-    saved = run(setup, parent)
+    path, conn, principals, manifest, active, _, _ = policy_setup
+    view = snapshot([stock('600000', shares=100, price=10)], policy=manifest['parameters'], ledger_cash=99000)
+    monkeypatch.setattr(service, '_calculate', lambda *args: view)
+    parent = service.evaluate_monitor(conn, principals['assistant'], path, 'captured-transport', active['id'])
+    saved = run(policy_setup, parent)
     assert saved['result']['status'] == 'ready'
     assert saved['result']['sizing']['max_shares'] == 300
     assert registry.inspect(conn) == []
@@ -89,31 +85,32 @@ def test_mcp_validates_position_size_arguments(policy_setup, parent, mcp_app):
         tool_data(client, token, name, args)
 
 
-def test_source_mutation_during_calculation_rolls_back(policy_setup, parent, monkeypatch):
-    setup = policy_setup
-    conn = setup[1]
-    before = conn.execute('SELECT updated_at FROM account_source').fetchone()[0]
-    original = derived.evaluate_position
-    def changed(*args):
-        result = original(*args)
-        conn.execute("UPDATE account_source SET updated_at='2026-11-11T12:00:00+08:00'")
-        return result
-    monkeypatch.setattr(derived, 'evaluate_position', changed)
-    with pytest.raises(registry.PolicyError, match='计算期间账户来源改变'):
-        run(setup, parent)
-    assert conn.execute('SELECT updated_at FROM account_source').fetchone()[0] == before
-    assert conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()[0] == 1
+def test_concurrent_writer_cannot_change_source_during_sizing(policy_setup, parent, monkeypatch):
+    import sqlite3
+    path, conn, *_ = policy_setup
+    original = service.size
+    def calculate(*args, **kwargs):
+        second = sqlite3.connect(path, timeout=0, isolation_level=None)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match='locked'):
+                second.execute('UPDATE account_books SET is_bound=0')
+        finally:
+            second.close()
+        return original(*args, **kwargs)
+    monkeypatch.setattr(service, 'size', calculate)
+    assert run(policy_setup, parent)['result']['status'] == 'ready'
+    assert conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()[0] == 2
 
 
-def test_missing_derived_snapshot_is_a_readable_integrity_failure(policy_setup, parent):
+def test_missing_derived_parent_hash_is_a_readable_integrity_failure(policy_setup, parent):
     setup = policy_setup
     _, conn, principals, _, _, _, _ = setup
     saved = run(setup, parent)
     broken = deepcopy(saved['input'])
-    del broken['snapshot']
+    del broken['monitor_evaluation']['result_hash']
     conn.execute('DROP TRIGGER policy_evaluations_no_update')
     conn.execute('UPDATE policy_evaluations SET input=? WHERE id=?',
                  (gate.canonical(broken), saved['id']))
-    with pytest.raises(registry.PolicyError, match='关联记录损坏'):
+    with pytest.raises(registry.PolicyError, match='派生评估'):
         registry.evaluation(conn, principals['assistant'], saved['id'])
     assert registry.inspect(conn)

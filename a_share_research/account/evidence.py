@@ -15,6 +15,10 @@ import sqlite3
 import stat
 import unicodedata
 
+from a_share_research import api_keys, gate
+from a_share_research.account import LedgerError
+
+
 MAX_BYTES = 20 * 1024 * 1024
 _SHA = re.compile(r'[0-9a-f]{64}')
 
@@ -183,19 +187,42 @@ def verify_checked(directory: Path, sha256: str,
     return verify(directory, sha)
 
 
-def create_upload_table(conn) -> None:
-    """Which grant uploaded which immutable object under what name."""
-    conn.execute('''CREATE TABLE IF NOT EXISTS account_evidence_uploads (
-        id INTEGER PRIMARY KEY,
-        sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
-        uploaded_at TEXT NOT NULL, key_id INTEGER NOT NULL REFERENCES api_keys(id),
-        filename TEXT CHECK(filename IS NULL OR length(filename) BETWEEN 1 AND 200),
-        label TEXT CHECK(label IS NULL OR length(label) BETWEEN 1 AND 80))''')
-    conn.execute('CREATE INDEX IF NOT EXISTS account_evidence_uploads_by_key ON account_evidence_uploads(key_id, id)')
-    for operation in ('UPDATE', 'DELETE'):
-        conn.execute(f'''CREATE TRIGGER IF NOT EXISTS account_evidence_uploads_no_{operation.lower()}
-            BEFORE {operation} ON account_evidence_uploads
-            BEGIN SELECT RAISE(ABORT,'evidence uploads are append-only'); END''')
+def authorize(conn: sqlite3.Connection, principal: api_keys.Principal) -> None:
+    if not api_keys.is_active(conn, principal.key_id):
+        raise LedgerError('研究凭据无效或已撤销', 403)
+
+
+def directory_for(conn: sqlite3.Connection) -> Path:
+    path, = conn.execute("SELECT file FROM pragma_database_list WHERE name='main'").fetchone()
+    if not path:
+        raise EvidenceError('内存账本没有关联凭证目录')
+    return Path(path).parent / 'account-evidence'
+
+
+def referenced_hashes(conn: sqlite3.Connection) -> list[str]:
+    """Every committed original, including upload-only files and frozen batch requests."""
+    hashes = set()
+    for table, column in (('account_evidence_uploads', 'sha256'), ('account_books', 'opening_evidence'),
+                          ('account_observations', 'evidence')):
+        for (value,) in conn.execute(f'SELECT {column} FROM {table}'):
+            try:
+                hashes.add(_name(value))
+            except EvidenceError as exc:
+                raise EvidenceError(f'{table}.{column}: {exc}') from exc
+    for table, column in (('account_position_books', 'evidence_hashes'),
+                          ('account_analysis_history', 'evidence_hashes'), ('account_batches', 'request')):
+        where = " WHERE status='posted'" if table == 'account_batches' else ''
+        for (value,) in conn.execute(f'SELECT {column} FROM {table}{where}'):
+            try:
+                items = gate.loads_strict(value)
+                if table == 'account_batches':
+                    items = items['evidence_hashes']
+                if not isinstance(items, list):
+                    raise ValueError
+                hashes.update(_name(sha) for sha in items)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise EvidenceError(f'{table}.{column}: 无效的凭证哈希列表') from exc
+    return sorted(hashes)
 
 
 def record_upload(conn: sqlite3.Connection, sha: str, key_id: int,

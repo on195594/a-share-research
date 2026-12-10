@@ -84,7 +84,7 @@ def operations(tmp_path, monkeypatch, local_policy):
             if args[:4] == ('docker', 'run', '--rm', '--network'):
                 if args[5] == 'old-web':
                     assert args[4:] == ('none', 'old-web', 'python', '-c',
-                                        'from a_share_research import db; print(len(db.MIGRATIONS))')
+                                        "from a_share_research import db; print(getattr(db, 'SCHEMA_VERSION', None) or len(db.MIGRATIONS))")
                     return str(previous_schema)
                 if failure == 'env':
                     raise subprocess.CalledProcessError(1, args)
@@ -121,7 +121,7 @@ def operations(tmp_path, monkeypatch, local_policy):
         def ready(port, expected_schema=None):
             state.events.append(('ready', port))
             state.expected_schemas.append(expected_schema)
-            schema = previous_schema if containers['web'] == 'old-web' and previous_schema is not None else len(db.MIGRATIONS)
+            schema = previous_schema if containers['web'] == 'old-web' and previous_schema is not None else db.SCHEMA_VERSION
             return dict(status='ready', schema_version=schema, database_ready=True)
 
         def preflight(args, env):
@@ -143,7 +143,7 @@ def release(state, **kwargs):
     deploy.deploy('revision', state.evidence, **kwargs)
 
 
-@pytest.mark.parametrize('reported_schema', [29, 30])
+@pytest.mark.parametrize('reported_schema', [db.SCHEMA_VERSION, db.SCHEMA_VERSION - 1])
 def test_wait_ready_requires_target_schema(monkeypatch, tmp_path, reported_schema):
     ready = dict(status='ready', database_ready=True, schema_version=reported_schema)
     (tmp_path / 'ready').write_text(json.dumps(ready))
@@ -153,11 +153,11 @@ def test_wait_ready_requires_target_schema(monkeypatch, tmp_path, reported_schem
     with HTTPServer(('127.0.0.1', 0), handler) as server, ThreadPoolExecutor(1) as pool:
         server.timeout = 2
         request = pool.submit(server.handle_request)
-        if reported_schema == 29:
-            assert deploy.wait_ready(server.server_port, expected_schema=29) == ready
+        if reported_schema == db.SCHEMA_VERSION:
+            assert deploy.wait_ready(server.server_port, expected_schema=db.SCHEMA_VERSION) == ready
         else:
             with pytest.raises(RuntimeError, match='schema 版本未就绪'):
-                deploy.wait_ready(server.server_port, expected_schema=29)
+                deploy.wait_ready(server.server_port, expected_schema=db.SCHEMA_VERSION)
         request.result()
 
 
@@ -322,7 +322,7 @@ def test_release_verifies_active_policy_without_mutating_activations(operations)
     deploy.deploy('revision', state.evidence.parent / 'repeat')
     assert ('backup',) not in state.events and UP not in state.events
     assert local.count() == 1
-    assert state.expected_schemas == [len(db.MIGRATIONS)] * 4
+    assert state.expected_schemas == [db.SCHEMA_VERSION] * 4
 
 
 @pytest.mark.parametrize('offline', [True, False])
@@ -345,13 +345,14 @@ def test_rollback_uses_restored_or_current_policy(operations, offline):
     assert json.loads((rollback / 'release-state.json').read_text())['actual_policy'] == local.summary
 
 
-def test_offline_rollback_and_repeat_verify_previous_schema(operations):
-    state = operations(previous_schema=29)
+def test_offline_rollback_and_repeat_verify_previous_image_schema(operations):
+    # Both images use the v32 baseline. Crossing the cutover requires the original v31 data and release.
+    state = operations(previous_schema=32)
     state.containers.update(dict.fromkeys(deploy.COMPOSE_SERVICES, 'new-web'))
     state.running = dict.fromkeys(deploy.COMPOSE_SERVICES, False)
     rollback = state.evidence.parent / 'rollback'
     deploy.deploy('previous', rollback, rollback=True)
-    assert state.expected_schemas == [29, 29]
+    assert state.expected_schemas == [32, 32]
     assert all(state.running.values()) and set(state.containers.values()) == {'old-web'}
     # The previous image may predate the runner's check mode; it already ran on this host.
     assert not any(e[0] == 'preflight' for e in state.events)
@@ -361,7 +362,7 @@ def test_offline_rollback_and_repeat_verify_previous_schema(operations):
     state.events.clear()
     state.expected_schemas.clear()
     deploy.deploy('previous', state.evidence.parent / 'repeat-rollback', rollback=True)
-    assert state.expected_schemas == [29, 29]
+    assert state.expected_schemas == [32, 32]
     assert UP not in state.events and ('backup',) not in state.events
 
 

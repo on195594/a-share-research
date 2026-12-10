@@ -58,5 +58,6 @@ def test_duplicate_active_business_id(posted):
 
 def test_legacy_database():
     conn = sqlite3.connect(':memory:')
-    assert audit.inspect(conn) == []
+    with pytest.raises(sqlite3.OperationalError, match='account_books'):
+        audit.inspect(conn)
     conn.close()

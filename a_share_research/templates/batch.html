@@ -34,14 +34,14 @@
   {% endif %}
 </section>
 
-{% if results or batch.l5 or batch.selection or batch.q20 or batch.universe %}
+{% if results or batch.groups or batch.h1_meta or batch.universe %}
 <nav id="batch-sections" aria-label="批次章节" tabindex="-1">
   <ul class="toc">
     {% if results %}<li><a href="#returns">模拟收益</a></li>{% endif %}
     {% if "small" in (batch.get("rule") or {}) %}<li><a href="#pool">大市值组</a></li><li><a href="#small-pool">小市值组</a></li>{% endif %}
-    {% if batch.l5 %}<li><a href="#selected">选定公司</a></li>{% endif %}
-    {% if batch.selection %}<li><a href="#comparison">跨公司比较</a></li>{% endif %}
-    {% if batch.q20 %}<li><a href="#candidates">候选名单</a></li>{% endif %}
+    {% if batch.groups.L5 %}<li><a href="#selected">选定公司</a></li>{% endif %}
+    {% if batch.h1_meta and batch.h1_meta.order %}<li><a href="#comparison">强制排序</a></li>{% endif %}
+    {% if batch.groups.Q20 and batch.groups.Q20.candidates %}<li><a href="#candidates">候选名单</a></li>{% endif %}
     {% if batch.universe %}<li><a href="#screening">初筛过程</a></li>{% endif %}
   </ul>
 </nav>
@@ -77,9 +77,9 @@
     <thead><tr><th scope="col">组合</th><th scope="col" class="num">累计</th>
       {% for key in (batch.marks.horizons or {}) %}<th scope="col" class="num">{{ key[:-1] }} 个月</th>{% endfor %}</tr></thead>
     <tbody>
-    {% set ranked = [("TOP", "排序前一半"), ("BOTTOM", "排序后一半")] if "TOP" in results["values"] else [] %}
-    {% set groups = [("Q5", "大市值机械 Q5"), ("Q20", "大市值候选 Q20"), ("SQ3", "小市值机械 SQ3"), ("S10", "小市值候选 S10")] if mechanical else [("L5", "选定组合"), ("Q5", "机械前五"), ("Q20", "全部候选")] + ([("SL3", "小市值选定 SL3"), ("SQ3", "小市值机械 SQ3")] if dual else []) %}
-    {% for key, label in groups + ranked + batch.rule.benchmarks.items() | list if key in results["values"] or key in batch.rule.benchmarks %}
+    {% set labels = {"Q5": "大市值机械 Q5", "Q20": "大市值候选 Q20", "SQ3": "小市值机械 SQ3", "S10": "小市值候选 S10", "L5": "选定组合", "SL3": "小市值选定 SL3", "TOP": "排序前一半", "BOTTOM": "排序后一半"} %}
+    {% for key in results["values"] %}
+      {% set label = labels.get(key, batch.rule.benchmarks.get(key, key)) %}
       <tr><th scope="row">{{ label }}</th><td class="num">{{ b.pct(results["values"].get(key)) }}</td>
         {% for h in (batch.marks.horizons or {}).values() %}<td class="num">{{ b.pct(h["values"].get(key)) }}</td>{% endfor %}</tr>
     {% endfor %}
@@ -94,15 +94,15 @@
 {% endif %}
 
 {% for pool in pools %}
-  {% with batch=pool.batch, draft=pool.draft, q5=pool.batch.q5 or [], l5=(pool.batch.l5 or {}).get("codes", []), prefix=pool.prefix, overview=pool.overview, sparks=pool.sparks, market_strip=pool.market_strip, mechanical_label=pool.mechanical_label, mechanical_short=pool.mechanical_short %}
+  {% with rows=pool.candidates, selected=pool.selected, mechanical_codes=pool.mechanical_codes, ranking=pool.ranking, universe=pool.universe, prefix=pool.prefix, overview=pool.overview, sparks=pool.sparks, market_strip=pool.market_strip, mechanical_label=pool.mechanical_label, mechanical_short=pool.mechanical_short %}
     {% if dual %}
     <section>
       <h2 id="{{ prefix }}pool" tabindex="-1">{{ pool.label }}</h2><p class="muted small">{{ pool.description }}</p>
-      {% if batch.status in ("frozen", "tracking", "closed") and cyclical_industries is defined %}{{ b.cycle_seats(batch.q20 or [], cyclical_industries, 10 if prefix else 20) }}{% endif %}
+      {% if batch.status in ("frozen", "tracking", "closed") and cyclical_industries is defined %}{{ b.cycle_seats(rows, cyclical_industries, 10 if prefix else 20) }}{% endif %}
     </section>
     {% endif %}
     {% include "_batch_pool.html" %}
   {% endwith %}
 {% endfor %}
-<p>{% if results or batch.l5 or batch.selection or batch.q20 or batch.universe %}<a href="#batch-sections">返回批次章节</a> · {% endif %}<a href="/batches">全部批次</a></p>
+<p>{% if results or batch.groups or batch.h1_meta or batch.universe %}<a href="#batch-sections">返回批次章节</a> · {% endif %}<a href="/batches">全部批次</a></p>
 {% endblock %}

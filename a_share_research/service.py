@@ -16,10 +16,10 @@ from a_share_research.core.market_data import MarketDataError, ProviderTransport
 from a_share_research.evidence import report_source_view, projection
 from a_share_research.research_queries import (
     LATEST_FORMAL_REPORT_ID as LATEST_FORMAL_REPORT_ID, VERSION, RequestError,
-    aware_shanghai, capital_request_id, enqueue_blind_run as enqueue_blind_run, latest_capital_task,
+    aware_shanghai, capital_request_id, card_checks as card_checks, company_card as company_card,
+    enqueue_blind_run as enqueue_blind_run, latest_capital_task,
     parse_capital_request_id as parse_capital_request_id, ready, request_key,
 )
-from a_share_research.scans import card_checks as card_checks, company_card as company_card
 from a_share_research.reviewing import legacy_issue_view, audit_view, issue_view, binding_view
 
 class ResearchRequest(BaseModel):
@@ -107,17 +107,16 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
     """Queue the bound pool once per exchange close, or append a rerun after newer ledger postings."""
     from a_share_research import capital_snapshot, market
     from a_share_research.policy import account_view, registry
-    from a_share_research.policy.v0 import domain
 
     registry._authorize(conn, principal)
     account = account_view.bound_account_id(conn)
     opened, = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account,)).fetchone()
-    close_day = max(capital_snapshot.trading_days(opened, domain.cst_now(), market.CloseHistory())).isoformat()
+    close_day = max(capital_snapshot.trading_days(opened, datetime.fromisoformat(db.now()), market.CloseHistory())).isoformat()
     with db.transaction(conn):
         registry._authorize(conn, principal)
         if account_view.bound_account_id(conn) != account:
             raise RequestError('取得交易日历期间账户绑定已变化，请重新发起', 409)
-        scope, = conn.execute("SELECT watermark ->> '$.account_scope' FROM account_source WHERE id=1").fetchone()
+        scope, = conn.execute("SELECT account_scope FROM account_books WHERE is_bound=1").fetchone()
         book_version, = conn.execute('SELECT version FROM account_books WHERE account_id=?', (account,)).fetchone()
         latest, _ = latest_capital_task(conn, scope, close_day)
         if latest is None:
@@ -430,15 +429,12 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
 
 def verified_research_account(conn: sqlite3.Connection, *, verify_evidence: bool = True) -> str:
     """Resolve the account in the caller's snapshot with the source checks used for research."""
-    from a_share_research.account.mirror import target_directory
-    from a_share_research.policy import monitor, registry
+    from a_share_research.account import ledger
 
     try:
-        source, _ = monitor._source(conn, target_directory(conn), require_v0_projection=False,
-                                    verify_evidence=verify_evidence)
-    except registry.PolicyError as exc:
+        return ledger.verified_bound_account(conn, verify_evidence=verify_evidence)
+    except ledger.LedgerError as exc:
         raise RequestError(str(exc), exc.status) from exc
-    return source['watermark']['account_id']
 
 
 def company_cards(conn: sqlite3.Connection, *, holdings: bool = False, verify_evidence: bool = True) -> dict:
@@ -454,7 +450,7 @@ def _company_cards(conn, holdings, *, verify_evidence: bool):
     result = {'version': VERSION}
     if holdings:
         from a_share_research.policy import account_view, registry
-        from a_share_research.policy.v0.domain import BENCHMARK
+        from a_share_research.policy.domain import BENCHMARK
 
         try:
             holding_codes = account_view.current_holding_codes(conn, verify_evidence=verify_evidence)
@@ -698,7 +694,7 @@ def annual_batch(conn, year: str, *, submit: bool = False, principal: api_keys.P
     """Return annual status, optionally admitting a batch if the year has no live one."""
     if not re.fullmatch(r"[0-9]{4}", year):
         raise RequestError("年份须为 YYYY", 422)
-    query = """SELECT id, status, error, created_at, frozen_at, as_of, q20, s10,
+    query = """SELECT id, status, error, created_at, frozen_at, as_of, groups, h1_meta,
                       json_extract(universe, '$.research_gaps') AS research_gaps FROM batches
                WHERE strftime('%Y', created_at, '+8 hours') = ?"""
     query += " ORDER BY status = 'failed', id DESC LIMIT 1" if submit else " ORDER BY id DESC LIMIT 1"
@@ -721,9 +717,7 @@ def annual_batch(conn, year: str, *, submit: bool = False, principal: api_keys.P
     summary = dict(row) if row else None
     if summary is not None:
         summary["research_gaps"] = json.loads(row["research_gaps"] or "[]")
-        for key in ("q20", "s10"):
-            if row[key] is not None:
-                summary[key] = [member["code"] for member in json.loads(row[key])]
+        summary.update(batches.load({"groups": row["groups"], "h1_meta": row["h1_meta"]}))
     return {"version": VERSION, "year": year, "created": created, "batch": summary}
 
 

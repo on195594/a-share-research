@@ -86,7 +86,7 @@ def test_active_signal_and_gap_vocabulary_and_tier_deduplication():
 
 
 def _captured_card():
-    # 艾力斯 2026-11-04 真实报告的摘要所需字段，摘自 policy_v0/fixtures/monitor/research-card-stance.json。
+    # 艾力斯 2026-11-04 真实报告的摘要所需字段，摘自 policy/fixtures/monitor/research-card-stance.json。
     return dict(code=CODE, name='艾力斯', status='有效', verdict='值得继续研究', report_id=1,
                 completed_at='2026-11-04T12:17:05+08:00', stance_calc={'action': '现在分批'},
                 current=dict(last_close=83.08, last_close_date='2026-11-03', current_zone='中性区',

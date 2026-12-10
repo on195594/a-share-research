@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -130,14 +132,29 @@ def test_entry_code_change_is_read_from_git_and_fails_closed():
     assert deploy.entry_code_changed('0' * 40, 'c066aae') is True
 
 
+@pytest.mark.parametrize(('module', 'expected'), [('MIGRATIONS = range(31)', 31), ('SCHEMA_VERSION = 32', 32)])
+def test_image_schema_version_runs_probe_against_target_db(tmp_path, monkeypatch, module, expected):
+    package = tmp_path / 'a_share_research'
+    package.mkdir()
+    (package / '__init__.py').touch()
+    (package / 'db.py').write_text(module)
+
+    def run(*args):
+        assert args[:-1] == ('docker', 'run', '--rm', '--network', 'none', 'target-image', 'python', '-c')
+        return subprocess.check_output([sys.executable, '-c', args[-1]], cwd=tmp_path, text=True)
+
+    monkeypatch.setattr(deploy, 'run', run)
+    assert deploy.image_schema_version('target-image') == expected
+
+
 @pytest.mark.parametrize('port', [8620, 8621])
 def test_ready_retries_until_the_endpoint_confirms_its_current_schema(monkeypatch, port):
     import io
     from urllib.error import HTTPError
 
-    ready = dict(status='ready', schema_version=len(db.MIGRATIONS), database_ready=True)
+    ready = dict(status='ready', schema_version=db.SCHEMA_VERSION, database_ready=True)
     replies = iter([HTTPError('', 503, 'starting', {}, None), ready | {'status': 'not-ready'},
-                    ready | {'schema_version': len(db.MIGRATIONS) - 1}, ready | {'database_ready': False}, ready])
+                    ready | {'schema_version': db.SCHEMA_VERSION - 1}, ready | {'database_ready': False}, ready])
 
     class Opener:
         def open(self, url, timeout):

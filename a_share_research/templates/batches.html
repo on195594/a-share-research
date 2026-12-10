@@ -15,7 +15,7 @@
     <li>
       <a class="company" href="/batches/{{ batch.id }}"><strong>{{ b.batch_title(batch) }}</strong></a>
       <p>{% if batch.status == "failed" %}<span class="flag">{{ b.batch_status.failed }}</span>{% else %}{{ b.batch_status[batch.status] }}{% endif %}
-        <span class="muted">{% if batch.as_of %}· <span class="date">基准日 {{ b.day(batch.as_of) }}</span>{% endif %}{% if batch.l5 %} · {{ "大市值选定" if batch.get("sl3") else "选定" }} {{ batch.l5.codes | length }} 家{% if batch.get("sl3") %} · 小市值选定 {{ batch.sl3.codes | length }} 家{% endif %}{% endif %}</span></p>
+        <span class="muted">{% if batch.as_of %}· <span class="date">基准日 {{ b.day(batch.as_of) }}</span>{% endif %}{% if batch.groups.L5 %} · {{ "大市值选定" if batch.groups.SL3 else "选定" }} {{ batch.groups.L5.codes | length }} 家{% if batch.groups.SL3 %} · 小市值选定 {{ batch.groups.SL3.codes | length }} 家{% endif %}{% endif %}</span></p>
     </li>
   {% endfor %}
   </ul>

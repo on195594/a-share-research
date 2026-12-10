@@ -59,15 +59,11 @@ def test_key_cli_lists_only_metadata_and_revokes_by_stable_id(tmp_path, monkeypa
     conn.close()
 
 
-def test_roles_migrate_existing_keys_and_cannot_be_changed(tmp_path, monkeypatch):
+def test_existing_research_role_remains_explicit_and_roles_are_immutable(tmp_path):
     path = tmp_path / "app.db"
-    with monkeypatch.context() as old:
-        old.setattr(db, 'MIGRATIONS', db.MIGRATIONS[:10])
-        conn = db.migrate_database(path)
-        conn.execute("INSERT INTO api_keys VALUES (7, 'legacy', ?, '2026-11-11')",
-                     (hashlib.sha256(b'legacy-token').hexdigest(),))
-        conn.close()
     conn = db.migrate_database(path)
+    conn.execute("INSERT INTO api_keys(id,name,token_hash,created_at) VALUES (7, 'legacy', ?, '2026-11-11')",
+                 (hashlib.sha256(b'legacy-token').hexdigest(),))
     assert api_keys.authenticate(conn, 'legacy-token') == api_keys.Principal(7, 'research')
     assert api_keys.authenticate(conn, 'unknown') is None
     for role, token in [

@@ -1,22 +1,17 @@
-"""Parameter identity of the active policy (v4) and verification of archived manifests."""
+"""Pure parameter identity of an installable v4 policy."""
 from __future__ import annotations
 
-import hashlib
 import json
 import math
-from pathlib import Path, PurePosixPath
-import re
+from pathlib import PurePosixPath
 
 from a_share_research import gate
 
 
-ROOT = Path(__file__).absolute().parents[2]
-GUIDE = 'a_share_research/policy/v0/guide/'
+GUIDE = 'a_share_research/policy/guide/'
 SCHEMA_VERSION = 4
-RULES = 'a_share_research/policy/v0/RULES.md'
+RULES = 'a_share_research/policy/RULES.md'
 FIELDS = {'schema_version', 'policy', 'parameters', 'identity'}
-V3_FIELDS = {'schema_version', 'policy', 'parameters', 'rules_hash',
-             'guide_version', 'files', 'guides', 'identity'}
 
 
 class IdentityError(ValueError):
@@ -55,13 +50,9 @@ def _path(value: object) -> str:
     return value
 
 
-def _rules(rule_hash, guide_hashes):
-    return {RULES: rule_hash, **{path: sha for path, sha in guide_hashes.items() if path.endswith('.json')}}
-
-
 def installed(manifest: dict) -> bool:
     return (isinstance(manifest, dict)
-            and manifest.get('schema_version') in (3, SCHEMA_VERSION)
+            and type(manifest.get('schema_version')) is int and manifest['schema_version'] == SCHEMA_VERSION
             and manifest.get('policy') == 'v0')
 
 
@@ -76,43 +67,13 @@ def build(parameters: dict) -> dict:
 
 
 def verify(manifest: dict) -> None:
-    """Verify v4 parameter manifests and archived v3 manifests independently of disk files."""
+    """Verify a v4 manifest against its canonical parameter identity."""
     value = _copy(manifest)
     if type(value) is not dict or type(value.get('schema_version')) is not int:
         raise IdentityError('政策身份结构不支持')
-    version = value['schema_version']
-    if version == SCHEMA_VERSION:
-        if (set(value) != FIELDS or value['policy'] != 'v0'
-                or type(value['parameters']) is not dict or not value['parameters']):
-            raise IdentityError('政策身份结构不支持')
-        claimed = value.pop('identity')
-        if claimed != 'policy:' + gate.digest(value):
-            raise IdentityError('政策身份内容哈希不一致')
-        return
-    if version != 3:
+    if (not installed(value) or set(value) != FIELDS
+            or type(value['parameters']) is not dict or not value['parameters']):
         raise IdentityError('政策身份结构不支持')
-    if (set(value) != V3_FIELDS or value['policy'] != 'v0'
-            or type(value['parameters']) is not dict or not value['parameters']
-            or type(value['files']) is not dict or set(value['files']) != {'rules', 'guides'}
-            or type(value['guides']) is not dict or not value['guides']):
-        raise IdentityError('政策身份结构不支持')
-    files = value['files']
-    guide_hashes = {}
-    for relative, content in value['guides'].items():
-        _path(relative)
-        if type(content) is not str:
-            raise IdentityError('指南须为 UTF-8 文本')
-        guide_hashes[GUIDE + relative] = hashlib.sha256(content.encode('utf-8')).hexdigest()
-    if files['guides'] != guide_hashes:
-        raise IdentityError('指南正文哈希不一致')
-    rules = files['rules']
-    rule_hash = rules.get(RULES) if isinstance(rules, dict) else None
-    if not isinstance(rule_hash, str) or not re.fullmatch(r'[0-9a-f]{64}', rule_hash):
-        raise IdentityError('规则索引哈希无效')
-    if rules != _rules(rule_hash, guide_hashes):
-        raise IdentityError('规则清单与指南规则不一致')
-    if value['rules_hash'] != gate.digest(rules) or value['guide_version'] != gate.digest(guide_hashes):
-        raise IdentityError('政策身份的分类哈希不一致')
     claimed = value.pop('identity')
     if claimed != 'policy:' + gate.digest(value):
         raise IdentityError('政策身份内容哈希不一致')

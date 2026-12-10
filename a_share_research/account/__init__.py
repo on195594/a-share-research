@@ -1,5 +1,13 @@
-"""Account state: holdings, trades and the analysis state attached to them.
+"""Economic account identities and errors shared by journal and cost-basis operations."""
 
-Since the account cutover (2026-11-12) the ledger is the only source of real account state;
-``mirror`` keeps the column manifest of the retired one-way import from the old account database.
-"""
+
+class LedgerError(ValueError):
+    def __init__(self, message: str, status: int = 409):
+        super().__init__(message)
+        self.status = status
+
+
+def account_key(account_id: str) -> str:
+    if not isinstance(account_id, str) or not 1 <= len(account_id.strip()) <= 80:
+        raise LedgerError('账户标识须为1–80字符', 422)
+    return account_id.strip()

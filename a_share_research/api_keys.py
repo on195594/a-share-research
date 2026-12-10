@@ -24,57 +24,6 @@ class Principal:
     role: Role
 
 
-def migrate_roles(conn: sqlite3.Connection) -> None:
-    """Add roles without changing existing tokens or their research privileges."""
-    if "role" not in {row[1] for row in conn.execute("PRAGMA table_info(api_keys)")}:
-        conn.execute("ALTER TABLE api_keys ADD COLUMN role TEXT NOT NULL DEFAULT 'research' "
-                     "CHECK (role IN ('research', 'assistant', 'owner'))")
-    # Roles cannot be escalated in place: rotate the key so old sessions cannot
-    # regain a blind identity after observing account information.
-    conn.execute("CREATE TRIGGER IF NOT EXISTS api_keys_role_immutable BEFORE UPDATE OF role ON api_keys "
-                 "WHEN NEW.role != OLD.role BEGIN SELECT RAISE(ABORT, 'rotate key to change role'); END")
-
-
-_LEGACY_COLUMNS = ('id', 'name', 'token_hash', 'created_at', 'role')
-
-
-def _column_hashes(conn: sqlite3.Connection) -> dict[str, str]:
-    hashes = {name: hashlib.sha256() for name in _LEGACY_COLUMNS}
-    for row in conn.execute(f"SELECT {','.join(_LEGACY_COLUMNS)} FROM api_keys ORDER BY id"):
-        for name, value in zip(_LEGACY_COLUMNS, row, strict=True):
-            hashes[name].update(json.dumps(value, ensure_ascii=False).encode() + b'\n')
-    return {name: digest.hexdigest() for name, digest in hashes.items()}
-
-
-def migrate_grants(conn: sqlite3.Connection) -> None:
-    """Rebuild v24 keys inside the migration transaction, retaining IDs and audit references."""
-    columns = tuple(row[1] for row in conn.execute('PRAGMA table_xinfo(api_keys)'))
-    if columns == (*_LEGACY_COLUMNS, 'kind', 'client', 'revoked_at'):
-        return
-    if columns != _LEGACY_COLUMNS:
-        raise ValueError('api_keys 结构与 v24 不符，无法核对全部旧列')
-    before = _column_hashes(conn)
-    attached = [row[0] for row in conn.execute(
-        "SELECT sql FROM sqlite_schema WHERE tbl_name='api_keys' AND type IN ('index','trigger') AND sql IS NOT NULL")]
-    conn.execute("""CREATE TABLE api_keys_v25 (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, token_hash TEXT UNIQUE, created_at TEXT NOT NULL,
-        role TEXT NOT NULL DEFAULT 'research' CHECK(role IN ('research','assistant','owner')),
-        kind TEXT NOT NULL DEFAULT 'pat' CHECK(kind IN ('pat','oauth')),
-        client TEXT REFERENCES oauth_clients(client_id), revoked_at TEXT,
-        CHECK(kind='pat' AND client IS NULL OR kind='oauth' AND role='assistant' AND token_hash IS NULL AND client IS NOT NULL))""")
-    names = ','.join(_LEGACY_COLUMNS)
-    conn.execute(f'INSERT INTO api_keys_v25 ({names}) SELECT {names} FROM api_keys')
-    # A deleted key may have a higher ID than any surviving row. Preserve even an absent sequence.
-    conn.execute("DELETE FROM sqlite_sequence WHERE name='api_keys_v25'")
-    conn.execute("INSERT INTO sqlite_sequence(name,seq) SELECT 'api_keys_v25',seq FROM sqlite_sequence WHERE name='api_keys'")
-    conn.execute('DROP TABLE api_keys')
-    conn.execute('ALTER TABLE api_keys_v25 RENAME TO api_keys')
-    for statement in attached:
-        conn.execute(statement)
-    if _column_hashes(conn) != before:
-        raise ValueError('api_keys 旧列哈希不一致，迁移已停止')
-
-
 def is_active(conn: sqlite3.Connection, key_id: int) -> bool:
     """Recheck the grant against the caller's database snapshot, including during a write."""
     return conn.execute("""

@@ -66,7 +66,7 @@ def test_web_does_not_load_market_dependencies(tmp_path):
 import sys
 import a_share_research.web
 for name in ("pandas", "tushare", "akshare", "numpy", "a_share_research.core.providers",
-             "a_share_research.policy", "a_share_research.tools.registry"):
+             "a_share_research.policy.monitor_engine", "a_share_research.tools.registry"):
     assert name not in sys.modules, f"web loaded {name}"
 """],
         cwd=PACKAGE.parent,
@@ -86,11 +86,9 @@ def test_policy_page_read_loads_metadata_without_policy_runtime_or_market(tmp_pa
     result=subprocess.run([sys.executable,'-c','''
 import sys
 import a_share_research.web as web
-from a_share_research.policy.presentation import owner_view, registered_profiles
+from a_share_research.policy.presentation import owner_view
 assert owner_view(web.conn)['status']=='inactive'
-assert registered_profiles(web.conn)==[]
-for name in ('pandas','numpy','tushare','akshare','a_share_research.policy.v0',
-             'a_share_research.policy.evaluation','a_share_research.policy.capture',
+for name in ('pandas','numpy','tushare','akshare','a_share_research.policy.monitor_engine','a_share_research.policy.service',
              'a_share_research.core.providers'):
     assert name not in sys.modules, f'policy page loaded {name}'
 '''],cwd=PACKAGE.parent,env={'DATA_DIR':str(tmp_path),'PUBLIC_BASE_URL':'http://127.0.0.1',
@@ -147,11 +145,11 @@ def test_package_uses_absolute_imports():
 
 
 # The policy capture only checks that the market credential is configured before refreshing its cache.
-TOKEN_READERS = {"market.py", "policy/capture.py"}
+TOKEN_READERS = {"market.py"}
 # Transitional direct provider users outside market.py; shrink this list, never grow it.
 PROVIDER_IMPORTERS = {
     "market.py", "sources.py", "companies.py", "event_discovery.py", "research.py",
-    "policy/capture.py", "policy/daily_brief.py", "policy/v0/commands_holdings.py", "policy/v0/market_quotes.py",
+    "policy/service.py",
 }
 
 
@@ -213,6 +211,6 @@ def _check_dependency(name: str, target: str) -> None:
         return
     dependency = target.split(".")[1]
     if name == "market.py":
-        assert dependency in {"db", "companies", "core"}, target  # core is the merged provider library
+        assert dependency in {"db", "companies", "core", "industry"}, target  # core is the merged provider library
     if name == "sources.py":
         assert dependency != "screening", target

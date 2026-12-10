@@ -1,13 +1,16 @@
 """Authenticated read-only policy page, using isolated HTTP and captured research fixtures."""
 from a_share_research import api_keys,db
 from a_share_research.policy import registry
-from support.policy import scoped_parameters
+from support.policy import bind_empty_ledger, scoped_parameters
 
 
 def activate(conn,**changes):
     manifest=registry.register(conn,scoped_parameters(**changes))
     registry.activate(conn,manifest['identity'],expected_id=0,request_id='web-policy',reason='page contract fixture')
-    conn.execute('INSERT INTO account_source VALUES(1,?,?,?)',('mirror',db.now(),'{}'))
+    principal = api_keys.authenticate(conn, api_keys.create(conn, 'policy-page'))
+    from pathlib import Path
+    path = Path(conn.execute('PRAGMA database_list').fetchone()[2])
+    bind_empty_ledger(conn, principal, path.parent)
     return manifest
 
 
@@ -33,7 +36,7 @@ def test_owner_sees_registered_policy_and_reads_do_not_change_any_database_rows(
     page=client.get(url+'/policy')
     assert page.status_code==200 and '政策已启用' in page.text
     assert '单一持仓参考风险预算' in page.text and '2.0%' in page.text
-    assert '旧账户镜像' in page.text and '切换前' in page.text
+    assert '账户账本' in page.text and '旧账户镜像' not in page.text
     assert '<a href="/portfolio/overview" aria-current="page">我的组合</a>' in page.text
     assert page.text.count('aria-current="page"') == 1
     assert manifest['identity'] in page.text and 'guide_version' not in page.text and 'rules_hash' not in page.text
@@ -59,7 +62,7 @@ def test_unregistered_or_invalid_policy_never_shows_unverified_parameters(server
 def test_policy_storage_failure_has_owner_read_error_without_record_details(server):
     conn,client,url,*_=server
     client.post(url+'/auth/dev',headers={'Origin':url})
-    conn.execute('ALTER TABLE account_source RENAME TO temporarily_missing_source')
+    conn.execute('ALTER TABLE account_books RENAME TO temporarily_missing_source')
     page=client.get(url+'/policy')
     assert page.status_code==503 and '暂时无法读取政策' in page.text
     assert 'temporarily_missing_source' not in page.text

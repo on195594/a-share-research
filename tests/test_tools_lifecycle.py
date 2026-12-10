@@ -43,9 +43,9 @@ def test_ready_checks_schema_without_writing_or_migrating(database, revoked_lega
     with TestClient(mcp_app(path), base_url='http://127.0.0.1:8620') as client:
         response = client.get('/ready')
         assert response.status_code == 200
-        assert response.json() == dict(status='ready', mode='account-shadow',
-            schema_version=len(db.MIGRATIONS), in_flight=0, database_ready=True)
-        assert client.get('/health').json() == {'status': 'ok', 'mode': 'account-shadow'}
+        assert response.json() == dict(status='ready',
+            schema_version=db.SCHEMA_VERSION, in_flight=0, database_ready=True)
+        assert client.get('/health').json() == {'status': 'ok'}
     assert path.read_bytes() == before
 
 
@@ -53,8 +53,8 @@ def test_ready_checks_schema_without_writing_or_migrating(database, revoked_lega
     'missing', 'version', 'journal-mode', 'active-research-key',
     'api_keys', 'scan_requests', 'oauth_tokens', 'scheduled_runs',
     'account_books', 'account_batches', 'account_journal', 'account_voids', 'account_observations',
-    'account_analysis_history', 'account_position_books', 'account_projection_ids',
-    'policy_v0_profiles', 'policy_v0_account_openings', 'policy_versions', 'policy_activations',
+    'account_analysis_history', 'account_position_books', 'batches.groups', 'batches.h1_meta',
+    'runs.intent', 'account_books.account_scope', 'policy_versions', 'policy_activations',
     'policy_evaluations', 'capital_recommendations', 'capital_decision_tasks', 'capital_simulations',
     'account_analysis_history.account_id', 'account_analysis_history.cycle_id',
     'policy_evaluations.capture_context',
@@ -68,7 +68,7 @@ def test_not_ready_never_creates_or_repairs_database(database, damage, mcp_app):
     else:
         with closing(sqlite3.connect(path)) as conn:
             if damage == 'version':
-                conn.execute(f'PRAGMA user_version={len(db.MIGRATIONS)-1}')
+                conn.execute(f'PRAGMA user_version={db.SCHEMA_VERSION-1}')
             elif damage == 'journal-mode':
                 assert conn.execute('PRAGMA journal_mode=DELETE').fetchone() == ('delete',)
             elif '.' in damage:
@@ -82,7 +82,7 @@ def test_not_ready_never_creates_or_repairs_database(database, damage, mcp_app):
         assert response.status_code == 503
         assert response.json()['status'] == 'not-ready'
         assert response.json()['database_ready'] is False
-        assert client.get('/health').json() == {'status': 'ok', 'mode': 'account-shadow'}
+        assert client.get('/health').json() == {'status': 'ok'}
     assert (path.read_bytes() if path.exists() else None) == before
 
 

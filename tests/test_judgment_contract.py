@@ -56,7 +56,10 @@ def test_batch_contract_is_taken_from_scored_ranking():
 
     capture = json.loads(Path(__file__).with_name('data').joinpath('hypotheses_v3.json').read_text())
     batch = deepcopy(capture['batch'])
-    batch['selection']['ranking']['judgment'] = model_profile.judgment_identity() | {'contract': 1}
+    batch['groups'] = {}
+    batch['h1_meta'] = batch.pop('selection')['ranking'] | {
+        'judgment': model_profile.judgment_identity() | {'contract': 1},
+    }
     result = hypotheses.score_batch(batch, [], {}, {})
     assert result['contract'] == 1 and result['profile_sha256'] == model_profile.PROFILE_SHA256
     assert validation.contract_counts([result]) == [{'contract': 1, 'label': '1', 'count': 1}]
@@ -79,8 +82,8 @@ def test_contract_filter_runs_before_first_report_dedup(tmp_path):
     # Marked variant: report 701 is a later same-month rerun of 700 that carries contract 1.
     later = row['created_at'][:11] + '23:59:00+08:00'  # same day, so same month and same agenda period
     for report_id, created, judgment in ((700, row['created_at'], None), (701, later, {'contract': 1})):
-        conn.execute('INSERT INTO runs(id,kind,code,status,created_at,request) VALUES (?,?,?,?,?,?)',
-                     (report_id, 'research', row['code'], 'done', created, request))
+        conn.execute('INSERT INTO runs(id,kind,code,status,created_at,intent,request) VALUES (?,?,?,?,?,?,?)',
+                     (report_id, 'research', row['code'], 'done', created, 'user_question', request))
         conn.execute('INSERT INTO reports(id,run_id,code,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?)',
                      (report_id, report_id, row['code'], row['period'], 1,
                       json.dumps(body | ({'judgment': judgment} if judgment else {})), created))

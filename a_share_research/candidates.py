@@ -1,18 +1,14 @@
 """Read the owner candidate library from the same blind cards used after close."""
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 import sqlite3
 
-from a_share_research import db, event_discovery, overview, ready_set, research_queries, scans, service, stance
+from a_share_research import db, overview, ready_set, research_queries, scans, stance
 from a_share_research.account import ledger
 from a_share_research.core import boards
 
 
 def _sources(conn) -> dict[str, str]:
-    batches = [row[0] for row in conn.execute('SELECT id FROM batches')]
-    capital = {research_queries.request_key('capital-decision', f'{ident}:{code}') for ident, code in conn.execute(
-        "SELECT r.id, ask.value ->> '$.code' FROM capital_recommendations r, json_each(r.proposal, '$.research') ask")}
-
     # The first published blind card establishes provenance; later scans and confirmations retain it.
     rows = conn.execute(f"""
         WITH first AS (
@@ -20,9 +16,7 @@ def _sources(conn) -> dict[str, str]:
                 PARTITION BY r.company_key ORDER BY r.created_at, r.id) AS seq
             FROM reports r JOIN runs u ON u.id=r.run_id WHERE {research_queries.BLIND_FORMAL_REPORT}
         )
-        SELECT f.company_key, coalesce(original.request_id, u.request_id) AS key,
-               coalesce(original.created_at, u.created_at) AS created_at,
-               coalesce(original.batch_id, u.batch_id) AS batch_id
+        SELECT f.company_key, coalesce(original.intent, u.intent) AS intent
         FROM first f JOIN runs u ON u.id=f.id
         LEFT JOIN runs original ON u.request_id GLOB 'web-retry:*'
             AND original.id=CAST(substr(u.request_id,11) AS INTEGER)
@@ -30,20 +24,9 @@ def _sources(conn) -> dict[str, str]:
     """)
     sources = {}
     for row in rows:
-        code, key = row['company_key'], row['key']
-        if row['batch_id'] is not None or any(
-            key == research_queries.request_key('screening-batch', f'batch{ident}:{code}') for ident in batches
-        ):
-            source = '年度池'
-        elif key in capital:
-            source = '资金补证'
-        else:
-            # Discovery keys contain the disclosure date, which can precede the enqueue date.
-            submitted = date.fromisoformat(row['created_at'][:10])
-            dates = (submitted - timedelta(days=i) for i in range(event_discovery.MAX_CALENDAR_LOOKBACK_DAYS))
-            event = any(key == research_queries.request_key(event_discovery.REQUESTER, f'{day:%Y%m%d}:{code}') for day in dates)
-            source = '事件发现' if event else '所有者'
-        sources[code] = source
+        sources[row['company_key']] = {
+            'batch_screen': '年度池', 'capital_followup': '资金补证', 'discovery_screen': '事件发现',
+        }.get(row['intent'], '所有者')
     return sources
 
 
@@ -51,7 +34,7 @@ def library(conn: sqlite3.Connection) -> dict:
     visible, rest, gaps = [], [], []
     with db.transaction(conn, immediate=False):
         try:
-            account = service.verified_research_account(conn, verify_evidence=False)
+            account = ledger.verified_bound_account(conn, verify_evidence=False)
             held = set(ledger.holding_codes(conn, account))
         except (research_queries.RequestError, ledger.LedgerError) as exc:
             gaps.append(f'持仓范围未核实：{exc}')

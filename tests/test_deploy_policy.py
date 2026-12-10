@@ -1,49 +1,28 @@
 """Host read-only verification of active policy and bound account scope during releases."""
 from contextlib import closing
 from datetime import datetime, timedelta
-import hashlib
 import sqlite3
 
 import pytest
 
-from a_share_research import db, deploy, gate
-from a_share_research.policy import identity, registry
-from a_share_research.policy.v0 import risk_budget
+from a_share_research import api_keys, db, deploy, gate
+from a_share_research.account import ledger
+from support.policy import bind_empty_ledger, scoped_parameters
 
 
-def test_verify_active_policy_accepts_v4_archived_v3_and_pre_v19_databases(local_policy, tmp_path):
+def test_verify_active_policy_requires_a_ready_baseline_and_v4_identity(local_policy, tmp_path):
     local = local_policy()
     verified = deploy.verify_active_policy(local.database)
     assert verified == local.summary
     assert verified['schema_version'] == 4 and local.count() == 1
 
-    # Archived v3 manifest on an upgraded or pre-migration database remains publishable.
-    params = risk_budget.policy()
-    guides = {'a-stock-monitor/SKILL.md': '# Guide\n'}
-    gh = {identity.GUIDE + k: hashlib.sha256(v.encode('utf-8')).hexdigest() for k, v in guides.items()}
-    rules = identity._rules(hashlib.sha256(b'# Rules\n').hexdigest(), gh)
-    v3 = {
-        'schema_version': 3, 'policy': 'v0', 'parameters': params,
-        'rules_hash': gate.digest(rules), 'guide_version': gate.digest(gh),
-        'files': {'rules': rules, 'guides': gh}, 'guides': guides,
-    }
-    v3['identity'] = 'policy:' + gate.digest(v3)
-    with closing(sqlite3.connect(local.database, isolation_level=None)) as conn:
-        conn.execute('INSERT INTO policy_versions VALUES (?,?,?,?,?)',
-                     (v3['identity'], 'v0', db.now(), 0, gate.canonical(v3)))
-        act = registry.activate(conn, v3['identity'], expected_id=local.activation['id'],
-                                request_id='archived-v3', reason='v3 compatibility check')
-        conn.commit()
-    assert deploy.verify_active_policy(local.database) == dict(
-        activation_id=act['id'], identity=v3['identity'], schema_version=3, policy='v0',
-    )
-
-    # Pre-v19 database without policy tables returns None cleanly.
-    pre_v19 = tmp_path / 'pre_v19.db'
-    with closing(sqlite3.connect(pre_v19)) as conn:
-        conn.execute('CREATE TABLE runs (id INTEGER PRIMARY KEY)')
-        conn.commit()
-    assert deploy.verify_active_policy(pre_v19) is None
+    old_db = tmp_path / 'pre_cutover.db'
+    with closing(sqlite3.connect(old_db)) as conn:
+        conn.execute('PRAGMA user_version=31')
+    before = old_db.read_bytes()
+    with pytest.raises(RuntimeError, match='cutover_v32'):
+        deploy.verify_active_policy(old_db)
+    assert old_db.read_bytes() == before
 
     # Partial table structure or missing database file fails closed.
     with pytest.raises(RuntimeError, match='数据库不存在'):
@@ -52,7 +31,7 @@ def test_verify_active_policy_accepts_v4_archived_v3_and_pre_v19_databases(local
     with closing(sqlite3.connect(partial_db)) as conn:
         conn.execute('CREATE TABLE policy_versions (identity TEXT PRIMARY KEY)')
         conn.commit()
-    with pytest.raises(RuntimeError, match='政策表结构不完整'):
+    with pytest.raises(RuntimeError, match='schema'):
         deploy.verify_active_policy(partial_db)
 
 
@@ -103,8 +82,8 @@ def test_verify_active_policy_rejects_inactive_uninstalled_or_corrupt_records(lo
 
 def test_real_expiry_and_account_scope_reject_without_altering_parameters(local_policy):
     now = datetime.now(db.SHANGHAI)
-    params = risk_budget.policy() | dict(
-        source='policy_file', account_scope='isolated-account', currency='CNY',
+    params = scoped_parameters(
+        source='policy_file', account_scope='real', currency='CNY',
         effective_from=(now - timedelta(days=1)).isoformat(),
         effective_to=(now + timedelta(hours=1)).isoformat(),
         confirmed_at=(now - timedelta(hours=2)).isoformat(),
@@ -118,21 +97,13 @@ def test_real_expiry_and_account_scope_reject_without_altering_parameters(local_
     with pytest.raises(RuntimeError, match='not_effective'):
         deploy.verify_active_policy(local.database, now=now - timedelta(days=2))
 
-    # Bound ledger with mismatched account_scope or missing book fails closed.
-    with closing(sqlite3.connect(local.database)) as conn:
-        conn.execute('INSERT INTO account_books VALUES (?,?,?,?,?,?,?,?)',
-                     ('acc', 0, db.now(), db.now(), 'ev', '0', '{}', '{}'))
-        binding = dict(schema_version=1, account_id='acc', account_scope='other-account', mirror_watermark={})
-        conn.execute("UPDATE account_source SET mode='ledger', watermark=?", (gate.canonical(binding),))
-        conn.commit()
-    with pytest.raises(RuntimeError, match='scope_mismatch'):
+    with closing(db.open(local.database)) as conn:
+        principal = api_keys.authenticate(conn, api_keys.create(conn, 'test-ledger-scope'))
+        bind_empty_ledger(conn, principal, local.database.parent, account_id='paper-book', account_scope='paper')
+    with pytest.raises(RuntimeError, match='作用域'):
         deploy.verify_active_policy(local.database, now=now)
-
-    # Matching scope passes without mutating activations.
-    with closing(sqlite3.connect(local.database)) as conn:
-        binding['account_scope'] = 'isolated-account'
-        conn.execute("UPDATE account_source SET watermark=?", (gate.canonical(binding),))
-        conn.commit()
+    with closing(db.open(local.database)) as conn:
+        ledger.bind_account(conn, 'a', 'real')
     assert deploy.verify_active_policy(local.database, now=now) == local.summary
     assert local.count() == 1
 

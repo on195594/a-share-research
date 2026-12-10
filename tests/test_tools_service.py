@@ -8,6 +8,7 @@ from a_share_research import api_keys, companies, db, service
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.tools.control import ControlError, Gate
 from a_share_research.tools.registry import Arguments, Context, Payload, TOOLS, ToolError, invoke
+from support.batches import groups
 from support.mcp import ORIGIN, list_tools, protocol_error, rpc, tool_data, tool_error
 
 
@@ -290,19 +291,19 @@ def test_queue_retry_reports_batches_and_method_card_tools(web, tmp_path, mcp_ap
         captured = json.loads((Path(__file__).parent / 'data/batch-candidate-matrix.json').read_text())
         row = {k: v for k, v in captured['rows'][0].items() if k not in ('report_id', 'verdict', 'research_status')}
         prices = json.loads((Path(__file__).parent / 'data/screen-prices.json').read_text())
-        web.conn.execute("UPDATE batches SET status='tracking',q20=?,s10='[]',entry=?,marks=?,"
+        web.conn.execute("UPDATE batches SET status='tracking',groups=?,entry=?,marks=?,"
                          "frozen_at=created_at WHERE id=?",
-                         (json.dumps([row]), json.dumps(prices['entry']),
+                         (json.dumps(groups([row], small=[])), json.dumps(prices['entry']),
                           json.dumps({'latest': prices['mark']}), batch))
         listed = tool_data(tools, token, 'research_batch_list', {})['data']['batches']
         summary = next(item for item in listed if item['batch_id'] == batch)
-        assert (summary['q20'], summary['s10']) == ([row['code']], [])
+        assert (summary['groups']['Q20']['codes'], summary['groups']['S10']['codes']) == ([row['code']], [])
         detail = tool_data(tools, token, 'research_batch', {'batch_id': batch})['data']
-        assert detail['q20'] == [row['code']] and set(detail['returns']['values']) >= {'Q20', 'S10'}
+        assert detail['groups']['Q20']['codes'] == [row['code']] and set(detail['returns']['values']) >= {'Q20', 'S10'}
         assert {'Q5', 'SQ3'}.isdisjoint(detail['returns']['values'])
         assert 'batch' not in detail
         full = tool_data(tools, token, 'research_batch', {'batch_id': batch, 'compact': False})['data']['batch']
-        assert full['q20'][0]['code'] == row['code'] and 'request_id' not in full
+        assert full['groups']['Q20']['candidates'][0]['code'] == row['code'] and 'request_id' not in full
 
         monkeypatch.setenv('METHOD_CARDS_DIR', str(tmp_path / 'unmounted'))
         assert tool_data(tools, token, 'research_method', {'card': 'cyclical-earnings-normalization'})['data']['gaps']

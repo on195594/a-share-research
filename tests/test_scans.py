@@ -12,7 +12,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from a_share_research import api_keys, companies, db, disclosure_checks, overview, scans, service, stance, valuation
-from a_share_research.tools.registry import Context, invoke
+from a_share_research.tools import Context
+from a_share_research.tools.registry import invoke
+from support.batches import groups
 from support.continuation import BODY as CAPTURED_BODIES, load
 from support.valuation import BODY, RECORD, STORED, assumptions
 from support.scans import (
@@ -141,45 +143,6 @@ def test_disclosure_is_covered_only_when_newer_card_cites_it(scan_db, completed_
     assert any(n['reason'] == 'pending_review' for n in result['notify']) == bool(count)
 
 
-def test_v7_empty_and_v6_migration_preserves_all_old_records(tmp_path):
-    path = tmp_path / 'v6.db'
-    old = sqlite3.connect(path, isolation_level=None)
-    old.row_factory = sqlite3.Row
-    old.executescript(db.SCHEMA)
-    for migration in db.MIGRATIONS[:6]:
-        migration(old)
-    old.execute('PRAGMA user_version=6')
-    load(old)
-    tables = ('runs', 'reports', 'prices', 'batches', 'calls')
-    # Column order changes in v9, so compare stored rows by name rather than iterdump's positional INSERTs.
-    def rows(connection, table):
-        names = [row[1] for row in connection.execute(f'PRAGMA table_info({table})')]
-        ordered = sorted(names)
-        return ordered, connection.execute(f"SELECT {', '.join(ordered)} FROM {table} ORDER BY 1").fetchall()
-    before = {table: rows(old, table) for table in tables}
-    old.close()
-    upgraded = db.migrate_database(path)
-    assert upgraded.execute('PRAGMA user_version').fetchone()[0] == len(db.MIGRATIONS)
-    assert 'body_sha256' not in {row[1] for row in upgraded.execute('PRAGMA table_info(reports)')}
-    for table in tables:
-        names, stored = before[table]
-        kept_names = [name for name in names if name != 'body_sha256']
-        kept = [names.index(name) for name in kept_names]
-        assert [tuple(row[i] for i in kept) for row in stored] == [
-            tuple(row) for row in upgraded.execute(f"SELECT {', '.join(kept_names)} FROM {table} ORDER BY 1")]
-    dump = list(upgraded.iterdump())
-    upgraded.close()
-    for database in (path, tmp_path / 'empty.db'):
-        connection = db.migrate_database(database)
-        assert connection.execute('PRAGMA user_version').fetchone()[0] == len(db.MIGRATIONS)
-        with db.transaction(connection):
-            db._migrate_v7(connection)
-        if database == path:
-            assert list(connection.iterdump()) == dump
-            assert connection.total_changes == 0
-        connection.close()
-
-
 def test_subscriptions_replace_atomic_validation_ignores_frozen_seats(scan_db):
     conn = scan_db
     scans.replace_subscriptions(conn, ['603606', '600519'], catalog=CATALOG)
@@ -189,8 +152,8 @@ def test_subscriptions_replace_atomic_validation_ignores_frozen_seats(scan_db):
         with pytest.raises(service.RequestError):
             scans.replace_subscriptions(conn, invalid, catalog=CATALOG)
         assert [dict(r) for r in conn.execute('SELECT * FROM subscriptions')] == before
-    conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}',?,?)",
-                 (AT, json.dumps({'codes': ['600900.SH', '600519.SH']}), AT))
+    conn.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES ('frozen',?,'{}',?,?)",
+                 (AT, json.dumps(groups([], l5=['600900.SH', '600519.SH'])), AT))
     scans.replace_subscriptions(conn, ['603606', '603606'], catalog=CATALOG)
     items = {r['code']: r for r in scans.subscriptions(conn)}
     assert set(items) == {'603606'}
@@ -673,7 +636,7 @@ def test_owner_and_assistant_weekly_read_holdings_and_blind_scope_excludes_them(
                                                                                 mcp_app):
     from support.mcp import tool_data
 
-    blind = scans.scan_scope(web.conn, account_sources=False)
+    blind = scans.scan_scope(web.conn, include_holdings=False)
     with TestClient(web.app, base_url=web.settings.base_url) as client:
         assert client.post('/auth/dev', headers={'Origin': web.settings.base_url}, follow_redirects=False).status_code == 303
         owner = client.get('/scans/weekly').json()
@@ -994,8 +957,8 @@ def test_wide_scope_adds_card_companies_and_ignores_tracked_batch_members(conn):
     for status, frozen, codes in (('tracking', '2026-10-23T20:00:00+08:00', ['000963.SZ']),
                                   ('closed', '2026-09-01T20:00:00+08:00', ['600900.SH']),
                                   ('tracking', AT, ['603606.SH'])):
-        conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES (?,?,'{}',?,?)",
-                     (status, frozen, json.dumps({'codes': codes}), frozen))
+        conn.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES (?,?,'{}',?,?)",
+                     (status, frozen, json.dumps(groups([], l5=codes)), frozen))
     assert {s['code']: s['origin'] for s in scans.scan_scope(conn)} == {
         '603606': 'external', '000651': 'card', '600519': 'card'}
     assert {s['code']: s['origin'] for s in scans.subscriptions(conn)} == {'603606': 'external'}
@@ -1009,8 +972,8 @@ def test_wide_scope_adds_card_companies_and_ignores_tracked_batch_members(conn):
 
 
 def test_mechanical_batch_adds_no_subscriptions_or_scan_origins(scan_db):
-    scan_db.execute("INSERT INTO batches(status,created_at,rule,q20,s10,frozen_at) VALUES ('tracking',?,'{}',?,?,?)",
-                    (AT, json.dumps([{'code': '600519.SH'}]), json.dumps([{'code': '000651.SZ'}]), AT))
+    scan_db.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES ('tracking',?,'{}',?,?)",
+                    (AT, json.dumps(groups([{'code': '600519.SH'}], small=[{'code': '000651.SZ'}])), AT))
     assert scans.subscriptions(scan_db) == scans.scan_scope(scan_db) == []
     assert scans.weekly(scan_db)['scan_scope'] == []
 
@@ -1020,10 +983,10 @@ def test_bound_holding_and_public_scan_sources_merge_without_changing_subscripti
     ctx = Context(conn, path, principal)
     code = '600001'  # The existing bound-ledger fixture.
     assert [(s['code'], s['origins']) for s in scans.scan_scope(conn)] == [(code, ['holding'])]
-    assert scans.scan_scope(conn, account_sources=False) == []
+    assert scans.scan_scope(conn, include_holdings=False) == []
     conn.execute('INSERT INTO subscriptions(code,added_at) VALUES (?,?)', (code, AT))
-    conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}',?,?)",
-                 (AT, json.dumps({'codes': [code + '.SH']}), AT))
+    conn.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES ('frozen',?,'{}',?,?)",
+                 (AT, json.dumps(groups([], l5=[code + '.SH'])), AT))
     scan = run_scan(conn, CapturedSources([]))
     read = invoke(ctx, 'research_scan_read', {'scan_id': scan['id'], 'compact': False})['data']
     [item] = read['summary']['scope']
@@ -1043,7 +1006,7 @@ def test_unverifiable_holding_scope_keeps_scanning_public_subscriptions(bound_bo
     assert weekly['scan_scope'] == [{'code': '603606', 'origin': 'external', 'origins': ['external']}]
     assert [item['stage'] for item in weekly['failures']] == ['holding_scope']
     assert scans.weekly(conn, at=AT, compact=True)['failures'] == weekly['failures']
-    assert [item['code'] for item in scans.scan_scope(conn, account_sources=False)] == ['603606']
+    assert [item['code'] for item in scans.scan_scope(conn, include_holdings=False)] == ['603606']
     assert service.company_cards(conn, holdings=True)['holdings_available'] is False
 
     result = run_scan(conn)

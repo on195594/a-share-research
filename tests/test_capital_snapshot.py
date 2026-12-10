@@ -9,16 +9,16 @@ from pathlib import Path
 import pytest
 
 from a_share_research import api_keys, capital_material, capital_snapshot, db, gate, market
-from a_share_research.account import cycle_analysis, evidence, ledger, position_store
+from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
 from a_share_research.core.market_data import MarketDataError, MarketDataResult
 from a_share_research.core.providers.tushare_fundamentals import TushareFundamentalsProvider
-from a_share_research.policy import capture, registry
-from a_share_research.policy.v0 import account_store, commands_holdings, paths
-from a_share_research.policy.v0 import db as policy_db
-from a_share_research.policy.v0.market_quotes import PriceQuote
-from a_share_research.policy.v0.portfolio_scenario import Leg, adjudicate
-from support.policy import scoped_parameters
+from a_share_research.policy import registry, service as policy_service
+from a_share_research.industry import industry_cache_path
+from support.batches import groups as tracked_groups
+from a_share_research.core.providers.sina_quotes import PriceQuote
+from a_share_research.policy.portfolio_scenario import Leg, adjudicate
+from support.policy import initialize_open_baselines, scoped_parameters
 
 
 AS_OF = datetime.fromisoformat('2026-12-01T17:00:00+08:00')
@@ -28,15 +28,15 @@ PARAMETERS = scoped_parameters(drawdown_halt_amount=15000, slippage_bps=10)
 
 @pytest.fixture
 def account(tmp_path, bind_account, monkeypatch):
+    monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         owner = api_keys.authenticate(conn, api_keys.create(conn, 'fixture', role='owner'))
         assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fixture ledger'))
-        directory = tmp_path / 'evidence'
+        directory = tmp_path / 'account-evidence'
         sha = evidence.store(directory, b'fictional cash opening and trades')
         ledger.initialize(conn, assistant, 'fixture', Opening(positions={}, cash=20000),
                           datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
         position_store.initialize(conn, assistant, 'fixture', [], directory, [sha])
-        profile = account_store.initialize(conn, assistant, 'fixture', directory, [sha])['profile_identity']
         bind_account(conn, 'fixture')
         manifest = registry.register(conn, PARAMETERS)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
@@ -56,7 +56,7 @@ def account(tmp_path, bind_account, monkeypatch):
         close = Snapshot(positions=positions, market_values={'600991': 3000, '600992': 1100, '600993': 850,
                                                             '600994': 600}, cash=16375, total_assets=21925)
         batch = ledger.Batch(expected_version=0, events=events, evidence_hashes=[sha], snapshot=close,
-                             position_entries={str(i): dict(framework='A通用', policy_identity=profile) for i in (0, 1, 2, 5)})
+                             position_entries={str(i): dict() for i in (0, 1, 2, 5)})
         assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
 
         for code, passed in [('600991', True), ('600991', True), ('600991', False), ('600993', True)]:
@@ -64,10 +64,9 @@ def account(tmp_path, bind_account, monkeypatch):
             db.update_run(conn, run, status='done')
             db.save_report(conn, run, code, 'fixture', '2026Q3', passed, None, {})
 
-        binding = dict(schema_version=1, account_scope='structural-scope', account_id='fixture', mirror_watermark={})
-        source = dict(mode='ledger', watermark=binding, account_version=1,
-                      last_observation_id=0, last_analysis_id=0, updated_at=AS_OF.isoformat(), asset=None)
-        context = dict(schema_version=2, request=dict(action='policy.monitor', expected_activation_id=1), source=source)
+        initialize_open_baselines(conn, assistant, 'fixture', sha)
+        context = dict(mode='service_monitor_capture', request=dict(action='policy.monitor', expected_activation_id=1),
+                       source=policy_service.watermarks(conn))
         opportunity = dict(code='600995', close=7, close_date='2026-12-01', verdict='值得继续研究', card_status='有效',
                            stance_action='等价格', stance_price=7, stance_valid_until='2026-12-31')
         result = dict(as_of=AS_OF.isoformat(), account=dict(total_stop_risk_pct=5, risk_policy=PARAMETERS),
@@ -91,27 +90,27 @@ def account(tmp_path, bind_account, monkeypatch):
                   for code, price in [('600991', 10), ('600993', 8.5), ('600994', 6), ('600995', 7),
                                       ('600996', 12), ('600997', 10), ('600998', 10)]}
         quotes['600992'] = None
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, None))
-        monkeypatch.setattr(capture, 'last_close', lambda code, current, quote_day=None: PriceQuote(
+        monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
+                            lambda codes, industry_cache, quote_day=None, **options: ({code: quotes[code] for code in codes}, None))
+        monkeypatch.setattr(market, 'last_close', lambda code, current, quote_day=None, **options: PriceQuote(
             11, '2026-11-30', '15:00:00', 'daily', suspended=True))
-        monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
+        monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
         yield conn, owner
 
 
 def industries(monkeypatch, mapping):
     # The Tushare stock_basic map read with the quotes; labels below are real ones from the production cache.
-    fetch = commands_holdings.fetch_monitor_price_quotes
+    fetch = market.fetch_monitor_price_quotes
     result = MarketDataResult(mapping, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
-    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None: (fetch(codes, industry_cache)[0], result))
+    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None, **options: (fetch(codes, industry_cache)[0], result))
 
 
 def test_quotes_read_the_industry_cache_beside_the_database(tmp_path, monkeypatch):
     # The container HOME ('/') is not writable, so a HOME-relative cache was never found in production.
     TushareFundamentalsProvider(cache_path=tmp_path / '.cache/a_stock_lib/tushare_industry_map.json')._write_cache(
         {'600991': '铜'})
-    monkeypatch.setattr(commands_holdings.market_quotes, 'fetch_sina_batch_quotes', lambda codes: {})
-    _, industry = commands_holdings.fetch_monitor_price_quotes(['600991'], paths.industry_cache_path(tmp_path))
+    monkeypatch.setattr(market, 'fetch_sina_batch_quotes', lambda codes: {})
+    _, industry = market.fetch_monitor_price_quotes(['600991'], industry_cache_path(tmp_path))
     assert (industry.status, industry.value) == ('ok', {'600991': '铜'})
 
 
@@ -119,7 +118,7 @@ def test_frozen_capital_and_ruling_inputs(account):
     conn, _ = account
     frozen = capital_snapshot.freeze(conn, candidate_codes=('600995',))
     assert (frozen.as_of, frozen.account_scope, frozen.cash, frozen.total_assets) == (
-        AS_OF, 'structural-scope', 16375, 21925)
+        AS_OF, 'real', 16375, 21925)
     assert {c: (h.shares, h.sellable_shares, h.close) for c, h in frozen.holdings.items()} == {
         '600991': (300, 300, 10), '600992': (100, 0, 11), '600993': (100, 100, Decimal('8.5')),
         '600994': (100, 100, 6)}
@@ -147,8 +146,14 @@ def test_frozen_capital_and_ruling_inputs(account):
         capital_snapshot.decision_parameters(conn, capital_snapshot.freeze(conn))
 
 
+def test_capital_material_retains_an_archived_monitor_reference(account):
+    conn, _ = account
+    assert capital_material._monitor(conn, [1316]) == {'id': 1316, 'archived': True}
+    assert capital_material._monitor(conn, []) is None
+
+
 def test_missing_suspended_close_prevents_freeze(account, monkeypatch):
-    monkeypatch.setattr(capture, 'last_close', lambda code, current, quote_day=None: None)
+    monkeypatch.setattr(market, 'last_close', lambda code, current, quote_day=None, **options: None)
     with pytest.raises(ValueError, match='600992.*收盘价'):
         capital_snapshot.freeze(account[0])
 
@@ -171,16 +176,16 @@ def test_market_reads_outside_transactions(account, monkeypatch):
     def check(target, name):
         original = getattr(target, name)
 
-        def checked(*args):
+        def checked(*args, **kwargs):
             assert not conn.in_transaction
             called.add(name)
-            return original(*args)
+            return original(*args, **kwargs)
 
         monkeypatch.setattr(target, name, checked)
 
     check(market.CloseHistory, 'trading_days')
-    check(commands_holdings, 'fetch_monitor_price_quotes')
-    check(capture, 'last_close')
+    check(market, 'fetch_monitor_price_quotes')
+    check(market, 'last_close')
     check(market.CloseHistory, 'closes')
     capital_snapshot.freeze(conn)
     assert called == {'trading_days', 'fetch_monitor_price_quotes', 'last_close', 'closes'}
@@ -188,17 +193,16 @@ def test_market_reads_outside_transactions(account, monkeypatch):
 
 def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatch):
     conn, _ = account
-    fetch = commands_holdings.fetch_monitor_price_quotes
+    fetch = market.fetch_monitor_price_quotes
     batches = []
     with closing(db.migrate_database(tmp_path / 'app.db')) as writer:
         assistant = api_keys.authenticate(writer, api_keys.create(writer, 'concurrent ledger'))
-        profile, = writer.execute('SELECT profile_identity FROM policy_v0_account_openings').fetchone()
-        directory = tmp_path / 'evidence'
+        directory = tmp_path / 'account-evidence'
         sha = evidence.store(directory, b'fictional purchase and closing balance')
         batch = ledger.Batch(expected_version=1, evidence_hashes=[sha],
             events=[Event(kind='buy', code='600995', shares=100, price=7, fees=2,
                           occurred_at='2026-12-01T14:00:00+08:00')],
-            position_entries={'0': dict(framework='A通用', policy_identity=profile)},
+            position_entries={'0': dict()},
             snapshot=Snapshot(positions={'600991': 300, '600992': 100, '600993': 100, '600994': 100, '600995': 100},
                               market_values={'600991': 3000, '600992': 1100, '600993': 850, '600994': 600, '600995': 700},
                               cash=15673, total_assets=21923))
@@ -208,9 +212,10 @@ def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatc
             if len(batches) == 1:
                 receipt = ledger.submit(writer, assistant, 'fixture', batch, directory)
                 assert (receipt['status'], receipt['version']) == ('posted', 2)
+                initialize_open_baselines(writer, assistant, 'fixture', sha)
             return fetch(codes, industry_cache)
 
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', fetch_and_buy)
+        monkeypatch.setattr(market, 'fetch_monitor_price_quotes', fetch_and_buy)
         frozen = capital_snapshot.freeze(conn)
 
     before = ['600991', '600992', '600993', '600994']
@@ -222,7 +227,7 @@ def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatc
 def test_policy_switch_during_quotes(account, tmp_path, monkeypatch, switches):
     conn, _ = account
     parameters = PARAMETERS | dict(slippage_bps=20)
-    original_fetch = commands_holdings.fetch_monitor_price_quotes
+    original_fetch = market.fetch_monitor_price_quotes
     calls = 0
     with closing(db.migrate_database(tmp_path / 'app.db')) as writer:
         new_policy = registry.register(writer, parameters)
@@ -237,7 +242,7 @@ def test_policy_switch_during_quotes(account, tmp_path, monkeypatch, switches):
                                   request_id=f'switch-{calls}', reason='fixture')
             return original_fetch(codes, industry_cache)
 
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', fetch_and_switch)
+        monkeypatch.setattr(market, 'fetch_monitor_price_quotes', fetch_and_switch)
         if switches == 1:
             frozen = capital_snapshot.freeze(conn)
             assert (frozen.activation_id, frozen.identity) == (2, new_policy['identity'])
@@ -271,8 +276,6 @@ def test_prepare_uses_report_published_after_freeze(account, tmp_path, monkeypat
 def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields(account, monkeypatch):
     conn, _ = account
     # Freeze on a non-session day to distinguish the last close from the preparation date.
-    monkeypatch.setattr(capital_snapshot.domain, 'cst_now',
-                        lambda: datetime.fromisoformat('2026-12-02T08:00:00+08:00'))
     body = dict(verdict='值得继续研究', summary='检验回款', stance_calc=dict(action='等价格', price=7, valid_until='2026-12-31'),
                 risks=[dict(text='应收款逾期'), dict(text='second risk')], business=[dict(text='long report body')],
                 gaps=['缺客户回款排期'])
@@ -281,9 +284,8 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         db.save_report(conn, run, code, '候选' + code, '2026Q3', True, body['verdict'], body)
     run = db.create_run(conn, '600991', status='done', request=dict(holdings_context=True))
     db.save_report(conn, run, '600991', '敏感报告', '2026Q3', True, body['verdict'], body | dict(summary='other account', gaps=['账户持仓 100 股的回款排期']))
-    conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3)
-        VALUES ('researching',?,'20261201','{}',?,'["600991.SH"]',?,'["600996.SH"]')""",
-        (AS_OF.isoformat(), '[{"code":"600991.SH","name":"持仓"}]', '[{"code":"600996.SH","name":"机械前列","industry":"有色金属"}]'))
+    conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES (? ,?,'20261201','{}',?)",
+                 ('researching', AS_OF.isoformat(), json.dumps(tracked_groups([{'code': '600991.SH', 'name': '持仓'}], small=[{'code': '600996.SH', 'name': '机械前列', 'industry': '有色金属'}]))))
     # 600998 has no cached industry: it stays a candidate but has no framework to open with.
     industries(monkeypatch, {'600995': '电气设备', '600996': '铜'})
 
@@ -292,6 +294,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     fresh = body | dict(stance_calc=dict(action='现在分批'))
     db.save_report(conn, run, '600998', '分批候选', '2026Q3', True, fresh['verdict'], fresh)
 
+    monkeypatch.setattr(db, 'now', lambda: '2026-12-02T08:00:00+08:00')
     snapshot, _, material = capital_material.prepare(conn)
     assert material['close_day'] == '2026-12-01' and material['snapshot']['as_of'].startswith('2026-12-02')
     assert set(material['snapshot']) == {
@@ -367,9 +370,8 @@ def test_pool_and_researched_candidates_read_one_industry_map(account, monkeypat
 
     outside = opening()
     # The pool's SW level-1 label would route every case to C资源; it no longer decides the framework.
-    conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3)
-        VALUES ('frozen',?,'20261201','{}','[]','[]',?,'[]')""",
-        (AS_OF.isoformat(), '[{"code":"600998.SH","name":"候选","industry":"有色金属"}]'))
+    conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES (? ,?,'20261201','{}',?)",
+                 ('frozen', AS_OF.isoformat(), json.dumps(tracked_groups([], small=[{'code': '600998.SH', 'name': '候选', 'industry': '有色金属'}]))))
     inside = opening()
     assert (outside[0], inside[0]) == (False, False)
     assert outside[1] == inside[1] and inside[1]['framework'] == framework
@@ -415,9 +417,9 @@ def test_returns_roll_to_frozen_closes_and_stay_empty_without_one_or_under_revie
                  ('600999', AS_OF.isoformat(), 29.25, '2026-11-04'))
     conn.execute("INSERT INTO scans (status, requested_at, finished_at, summary) VALUES ('done', ?, ?, ?)",
                  (AS_OF.isoformat(), AS_OF.isoformat(), json.dumps(dict(failures=[dict(stage='announcements', code='600993')]))))
-    conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,q5,s10,sq3) VALUES ('frozen',?,'20261201','{}',?,'[]','[]','[]')""",
-                 (AS_OF.isoformat(), '[{"code":"600996.SH","name":"有价"},{"code":"600999.SH","name":"缺价"}]'))
-    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None: (
+    conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES (? ,?,'20261201','{}',?)",
+                 ('frozen', AS_OF.isoformat(), json.dumps(tracked_groups([{'code': '600996.SH', 'name': '有价'}, {'code': '600999.SH', 'name': '缺价'}]))))
+    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None, **options: (
         {code: PriceQuote(price, '2026-12-01', '15:00:00', 'fixture') if price else None
          for code, price in (dict.fromkeys(codes) | {'600991': 10, '600993': 8.5, '600994': 6, '600996': 31.5}).items()}, None))
 
@@ -523,7 +525,6 @@ def test_horizon_mismatch_aligns_to_common_shorter_horizon_and_flags_unknown():
 def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decision(tmp_path, bind_account, monkeypatch):
     # Reviewer example: 100k in account (4000 * 20 = 80k stock with 8k stop risk + 20k cash),
     # 100k off-account strategy cash -> 4.0% on both monitoring and capital decision, buyable cash stays the 20k in account (adjudication is covered in test_feasibility).
-    from a_share_research.policy import account_input, evaluation
     params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
                                drawdown_halt_amount=15000, slippage_bps=10,
                                off_account_strategy_cash=100000)
@@ -537,7 +538,6 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
         ledger.initialize(conn, assistant, 'fixture', Opening(positions={}, cash=100000),
                           datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
         position_store.initialize(conn, assistant, 'fixture', [], directory, [sha])
-        profile = account_store.initialize(conn, assistant, 'fixture', directory, [sha])['profile_identity']
         bind_account(conn, 'fixture')
         manifest = registry.register(conn, params)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='off-account', reason='fixture')
@@ -550,38 +550,29 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
                     Event(kind='buy', code='600991', shares=4000, price=Decimal('22.5'), fees=0,
                           occurred_at='2026-11-26T10:00:00+08:00')],
             snapshot=Snapshot(positions={'600991': 4000}, market_values={'600991': 80000}, cash=20000, total_assets=100000),
-            position_entries={'1': dict(framework='A通用', policy_identity=profile, name='持仓样本')},
+            position_entries={'1': dict(name='持仓样本')},
         )
         assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
-        cycle_id = position_store.state(conn, assistant, 'fixture')['projection']['cycles'][0]['cycle_id']
-        cycle_analysis.initialize(
-            conn, assistant, 'fixture', cycle_id,
-            cycle_analysis.Initialize(expected_account_version=1, evidence_hashes=[sha]),
-            directory,
-        )
+        initialize_open_baselines(conn, assistant, 'fixture', sha)
         run = db.create_run(conn, '600995', status='done')
         db.save_report(conn, run, '600995', '候选', '2026Q3', True, '值得继续研究', dict(summary='核对回款'))
 
         monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
-        monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
-        monkeypatch.setattr(capture.domain, 'cst_now', lambda: AS_OF)
+        monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
         quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture'),
                   '600995': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
         industries_result = MarketDataResult({'600995': '电气设备'}, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache, quote_day=None: ({c: quotes[c] for c in codes}, industries_result))
+        monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
+                            lambda codes, industry_cache, quote_day=None, **options: ({c: quotes[c] for c in codes}, industries_result))
 
-        # 1. Real monitoring path (policy/capture.py + policy/evaluation.py).
-        row = conn.execute('SELECT mode,updated_at,watermark FROM account_source WHERE id=1').fetchone()
-        source = account_input.read(conn, tmp_path, row, verify_evidence=False)
-        bundle = capture.collect(db_path, params, source=source, include_research=False)
-        monitor = evaluation.evaluate(bundle, params)
-        assert monitor['account']['portfolio_value'] == 200000.0
-        assert monitor['holdings'][0]['stop_risk'] == pytest.approx(8000.0)
-        assert monitor['holdings'][0]['stop_risk_pct'] == pytest.approx(4.0)
-        assert monitor['account']['total_stop_risk_pct'] == pytest.approx(4.0)
+        monkeypatch.setattr(market, 'quote_session', lambda now: AS_OF.date().isoformat())
+        monitor = policy_service.evaluate_monitor(conn, assistant, db_path, 'off-account', 1)['result']
+        assert float(monitor['account']['portfolio_value']) == 200000.0
+        assert float(monitor['holdings'][0]['stop_risk']) == pytest.approx(8000.0)
+        assert float(monitor['holdings'][0]['stop_risk_pct']) == pytest.approx(4.0)
+        assert float(monitor['account']['total_stop_risk_pct']) == pytest.approx(4.0)
         assert not any(e['reason_code'] == 'risk_budget_exceeded' for e in monitor['escalations'])
 
         # 2. Real capital decision path (capital_material.prepare + opening + rule/adjudicate).
@@ -598,7 +589,6 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
 
 
 def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind_account, monkeypatch):
-    from a_share_research.policy import monitor as policy_monitor
 
     params_x = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
                                  drawdown_halt_amount=15000, slippage_bps=10,
@@ -613,7 +603,6 @@ def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind
         ledger.initialize(conn, assistant, 'fixture', Opening(positions={}, cash=100000),
                           datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
         position_store.initialize(conn, assistant, 'fixture', [], directory, [sha])
-        profile = account_store.initialize(conn, assistant, 'fixture', directory, [sha])['profile_identity']
         bind_account(conn, 'fixture')
         manifest_x = registry.register(conn, params_x)
         act_x = registry.activate(conn, manifest_x['identity'], expected_id=0, request_id='policy-x', reason='fixture')
@@ -624,30 +613,23 @@ def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind
                     Event(kind='buy', code='600991', shares=4000, price=Decimal('22.5'), fees=0,
                           occurred_at='2026-11-26T10:00:00+08:00')],
             snapshot=Snapshot(positions={'600991': 4000}, market_values={'600991': 80000}, cash=20000, total_assets=100000),
-            position_entries={'1': dict(framework='A通用', policy_identity=profile, name='持仓样本')},
+            position_entries={'1': dict(name='持仓样本')},
         )
         assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
-        cycle_id = position_store.state(conn, assistant, 'fixture')['projection']['cycles'][0]['cycle_id']
-        cycle_analysis.initialize(
-            conn, assistant, 'fixture', cycle_id,
-            cycle_analysis.Initialize(expected_account_version=1, evidence_hashes=[sha]),
-            directory,
-        )
+        initialize_open_baselines(conn, assistant, 'fixture', sha)
 
         monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
-        monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
-        monkeypatch.setattr(capture.domain, 'cst_now', lambda: AS_OF)
+        monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
         monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
         quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache, quote_day=None: ({c: quotes[c] for c in codes}, None))
-        monkeypatch.setattr(policy_monitor, 'capture',
-                            lambda database, parameters, **kwargs: capture.collect(database, parameters, include_research=False, **kwargs))
+        monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
+                            lambda codes, industry_cache, quote_day=None, **options: ({c: quotes[c] for c in codes}, None))
+        monkeypatch.setattr(market, 'quote_session', lambda now: AS_OF.date().isoformat())
 
         # 1. Save a real monitoring receipt under policy X (off_account=0 -> 8% > 6% over_budget).
-        receipt_x = policy_monitor.run(conn, assistant, db_path, 'monitor-x', act_x['id'])
+        receipt_x = policy_service.evaluate_monitor(conn, assistant, db_path, 'monitor-x', act_x['id'])
         assert receipt_x['result']['account']['risk_budget_status'] == 'over_budget'
         assert any(e['reason_code'] == 'risk_budget_exceeded' for e in receipt_x['result']['escalations'])
 
@@ -662,7 +644,7 @@ def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind
         assert material['position_references']['reference_reductions'] == {}
 
         # 3. Once a monitoring receipt is saved under policy Y, material includes it with no over_budget alert.
-        receipt_y = policy_monitor.run(conn, assistant, db_path, 'monitor-y', act_y['id'])
+        receipt_y = policy_service.evaluate_monitor(conn, assistant, db_path, 'monitor-y', act_y['id'])
         assert receipt_y['result']['account']['risk_budget_status'] == 'within_budget'
         snapshot_y, _, material_y = capital_material.prepare(conn)
         assert snapshot_y.evidence_refs['monitor_evaluation_ids'] == [receipt_y['id']]
@@ -672,7 +654,7 @@ def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind
 def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
     conn, _ = account
     assistant = api_keys.authenticate(conn, api_keys.create(conn, 'sleeve ledger'))
-    directory = tmp_path / 'evidence'
+    directory = tmp_path / 'account-evidence'
     sha = evidence.store(directory, b'fictional benchmark sleeve purchase')
     # No position entry: the sleeve opens without a framework or policy profile.
     batch = ledger.Batch(expected_version=1, evidence_hashes=[sha],
@@ -682,9 +664,9 @@ def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
                           market_values={'600991': 3000, '600992': 1100, '600993': 850, '600994': 600, '515800': 11060},
                           cash=5310, total_assets=21920))
     assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
-    fetch, closes = commands_holdings.fetch_monitor_price_quotes, market.CloseHistory.closes
+    fetch, closes = market.fetch_monitor_price_quotes, market.CloseHistory.closes
     sleeve_quote = PriceQuote(1.106, '2026-12-01', '15:00:00', 'fixture')
-    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None: (
+    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None, **options: (
         fetch([c for c in codes if c != '515800'], industry_cache)[0] | {'515800': sleeve_quote}, None))
     monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: (
         {DAYS[-1]: Decimal('1.106')} if code == '515800' else closes(self, code, start, end)))
@@ -704,9 +686,10 @@ def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
     assert '600991' in ruling['legs'][1]['detail'] and '515800' not in ruling['reductions']
 
     # Policy reads (monitor, holdings check, daily brief) see stocks only; ledger performance keeps the sleeve's events.
-    with policy_db.read_only_db_session(tmp_path / 'app.db', account_id='fixture') as ro:
-        held = {code for (code,) in ro.execute('SELECT code FROM holdings WHERE exit_date IS NULL')}
-        traded = {code for (code,) in ro.execute('SELECT code FROM holding_events')}
+    facts = policy_service.cycle_facts(conn, 'fixture')
+    held = {row['code'] for row in policy_service.engine.evaluate_holdings_check(
+        facts, {}, now=AS_OF, market_snapshot=None).checks}
+    traded = {f.cycle.code for f in facts if f.events}
     assert '515800' not in held and held and '515800' in traded
 
 

@@ -3,6 +3,7 @@ from collections import Counter
 from collections.abc import Iterable
 from datetime import date as CalendarDate, datetime
 from decimal import Decimal
+import json
 from typing import Annotated, Literal
 
 from pydantic import Field, StrictBool, StrictInt, field_validator, model_validator
@@ -306,6 +307,16 @@ class MonitorQuote(Value):
     relative_change_pct: Money | None = None
 
 
+    @model_validator(mode='after')
+    def quote_timestamp(self):
+        stamp = f'{self.quote_date}T{self.quote_time}' if self.quote_date and self.quote_time else None
+        if self.as_of != stamp:
+            raise ValueError('行情时点与日期、时间不符')
+        if stamp:
+            datetime.fromisoformat(stamp)
+        return self
+
+
 class MonitorHoldingRow(Value):
     cycle_id: str
     code: Code
@@ -510,8 +521,12 @@ class MonitorSnapshot(Value):
                 raw, [h.code for h in self.holdings], day, self.account.risk_policy.get('untradable_boards'))
         except (AttributeError, IndexError, KeyError, TypeError):
             raise ValueError('研究提示缺少可核实的研究卡证据') from None
-        if (any(self.research.get(k) != computed[k] for k in ('holdings', 'candidates', 'opportunity_costs'))
-                or self.review_prompts != prompts or {e.code: e for e in thesis} != {
+        # JSON distinguishes booleans from numeric evidence (Python's True == 1).
+        keys = ('holdings', 'candidates', 'opportunity_costs')
+        actual = ([self.research.get(k) for k in keys], self.review_prompts)
+        expected = ([computed[k] for k in keys], prompts)
+        if (json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True)
+                or {e.code: e for e in thesis} != {
                     x['code']: ThesisReviewEscalation.model_validate(x) for x in signals
                 } or len(thesis) != len(signals)):
             raise ValueError('研究提示、动作条件与来源卡不一致')
@@ -619,8 +634,8 @@ def _monitor_names(policy: MonitorSnapshot) -> dict[str, str]:
     return names
 
 
-def _group_lines(items: Iterable[Escalation | DataGap], names: dict[str, str],
-                 own_code: str | None = None) -> list[tuple[str, str]]:
+def group_monitor_lines(items: Iterable[Escalation | DataGap], names: dict[str, str],
+                       own_code: str | None = None) -> list[tuple[str, str]]:
     seen = set()
     groups: dict[str, list[str]] = {}
     for item in items:
@@ -636,7 +651,7 @@ def _group_lines(items: Iterable[Escalation | DataGap], names: dict[str, str],
 
 
 def monitor_lines(policy: MonitorSnapshot, own_code: str | None = None) -> list[tuple[str, str]]:
-    return _group_lines([*policy.escalations, *policy.data_gaps], _monitor_names(policy), own_code)
+    return group_monitor_lines([*policy.escalations, *policy.data_gaps], _monitor_names(policy), own_code)
 
 
 def monitor_attention(policy: MonitorSnapshot) -> dict:
@@ -653,8 +668,8 @@ def monitor_attention(policy: MonitorSnapshot) -> dict:
             parts.append(f'止损风险 {item.stop_risk_pct:.1f}% / 提示线 {_significant(item.stop_risk_limit_pct)}%')
         label = f'行业集中 {item.industry}'
         watch.append(('、'.join(names.get(c, c) for c in item.codes), f"{label}：{'，'.join(parts)}" if parts else label))
-    watch.extend(_group_lines((e for e in policy.escalations if e.reason_code == 'l3_watch'), names))
+    watch.extend(group_monitor_lines((e for e in policy.escalations if e.reason_code == 'l3_watch'), names))
     unverified = [] if policy.data_gaps else list(dict.fromkeys(
         names.get(e.code, e.code) for e in policy.escalations if e.reason_code == 'l3_candidate'))
-    return dict(urgent=_group_lines(urgent, names), review=_group_lines([*review, *policy.data_gaps], names),
+    return dict(urgent=group_monitor_lines(urgent, names), review=group_monitor_lines([*review, *policy.data_gaps], names),
                 watch=watch, unverified=unverified)

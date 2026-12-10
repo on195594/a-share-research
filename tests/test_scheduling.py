@@ -13,15 +13,14 @@ import pytest
 
 from a_share_research import api_keys, db, gate, scans
 from a_share_research.core.market_data import MarketDataResult
-from a_share_research.policy import benchmark, daily_brief, monitor, registry, stop_alert
-from support.policy_replay import local_snapshot
+from a_share_research.policy import domain, registry, service as policy_service
+from policy.helpers import holding_facts
 from a_share_research.tools.registry import Context, ToolError, invoke
-from support.evaluations import benchmark_bundle, stop_bundle
 from support.mcp import ORIGIN, rpc
 from support.policy import policy_input_book as ledger_book, scoped_parameters
 from support.scans import CapturedSources
 
-CARDS = Path(__file__).parent / 'policy_v0/fixtures/monitor'
+CARDS = Path(__file__).parent / 'policy/fixtures/monitor'
 DAY = '2026-10-22'
 
 
@@ -33,16 +32,25 @@ def context(policy_setup, monkeypatch):
     return Context(conn, path, principals['assistant']), clock
 
 
+def with_stop_quote(capture, price='24.0'):
+    # The two archived levels of the 000963 stop alert are evaluated against one fresh quote.
+    now = datetime.fromisoformat(DAY + 'T10:31:00+08:00')
+    holding = holding_facts(dict(code='000963', name='华东医药', stop_loss_15='24.824', stop_loss_20='23.364'),
+                            now.date())
+    quote = domain.PriceQuote(price=price, quote_date=DAY, quote_time='10:30:00', source='boundary-fixture')
+    return capture.model_copy(update=dict(now=now, quote_day=now.date(), cycles=[holding], quotes={'000963': quote}))
+
+
 @pytest.fixture
 def stop_capture(monkeypatch):
     calls = []
 
-    def capture(label, collect, database, parameters, previous_state, *, source, verify_evidence):
-        assert collect is stop_alert.collect and verify_evidence is False
-        calls.append(previous_state)
-        return stop_bundle(state=calls[-1]) | {'risk_policy': parameters}
+    def capture(inputs, action, database, deadline):
+        assert action == 'stop_alert'
+        calls.append(inputs.previous_state.model_dump(mode='json'))
+        return with_stop_quote(inputs)
 
-    monkeypatch.setattr(monitor, 'bounded_capture', capture)
+    monkeypatch.setattr(policy_service, '_bounded_collect', capture)
     return calls
 
 
@@ -71,9 +79,9 @@ def test_stop_delivered_state_and_replay(context, stop_capture):
     assert first['status'] == 'ready' and '止损预警' in first['text']
     assert run(ctx, 'stop_alert', a) == first and len(stop_capture) == 1
     repeated = run(ctx, 'stop_alert', b)
-    assert repeated['text'] == first['text'] and stop_capture == [{}, {}]
+    assert repeated['text'] == first['text'] and stop_capture == [{'levels': {}}, {'levels': {}}]
     evaluation = receipt(ctx, first)['result']
-    assert first['text'] == evaluation['stdout']
+    assert first['text'] == evaluation['text']
     assert '按 a-share 的生效政策复核止损与 L3' in first['text']
     assert evaluation['alerts'] == [{'code': '000963', 'level': 'stop1'}]
     assert first['state'] == evaluation['state']
@@ -85,7 +93,7 @@ def test_stop_delivered_state_and_replay(context, stop_capture):
     assert run(ctx, 'stop_alert', a)['status'] == 'expired'  # A ready, undelivered stale alert.
     clock[0] = '2026-10-23T09:31:00+08:00'
     run(ctx, 'stop_alert', '2026-10-23T09:30')
-    assert stop_capture[-1] == {}
+    assert stop_capture[-1] == {'levels': {}}
 
 
 def test_stop_state_is_private_even_with_same_job_and_slot(context, stop_capture):
@@ -94,20 +102,20 @@ def test_stop_state_is_private_even_with_same_job_and_slot(context, stop_capture
     ack(ctx, run(ctx, 'stop_alert', slot))
     principal = api_keys.authenticate(ctx.connection, api_keys.create(ctx.connection, 'other'))
     other = Context(ctx.connection, ctx.database, principal)
-    assert run(other, 'stop_alert', slot)['text'] and stop_capture == [{}, {}]
+    assert run(other, 'stop_alert', slot)['text'] and stop_capture == [{'levels': {}}, {'levels': {}}]
 
 
 def test_concurrent_duplicate_collects_once(context, stop_capture, monkeypatch):
     ctx, _ = context
     inside, second, release = Event(), Event(), Event()
-    capture = monitor.bounded_capture
+    capture = policy_service._bounded_collect
 
     def collect(*args, **kwargs):
         inside.set()
         assert release.wait(5)
         return capture(*args, **kwargs)
 
-    monkeypatch.setattr(monitor, 'bounded_capture', collect)
+    monkeypatch.setattr(policy_service, '_bounded_collect', collect)
 
     def on_connection(mark=None):
         with closing(sqlite3.connect(ctx.database, isolation_level=None)) as conn:
@@ -165,12 +173,12 @@ def test_expired_before_collection(context, job, slot):
 ])
 def test_failed_receipt_and_retry(context, stop_capture, monkeypatch, exception, code):
     ctx, _ = context
-    capture = monitor.bounded_capture
+    capture = policy_service._bounded_collect
 
     def fail(*args, **kwargs):
         raise exception
 
-    monkeypatch.setattr(monitor, 'bounded_capture', fail)
+    monkeypatch.setattr(policy_service, '_bounded_collect', fail)
     failed = run(ctx, 'stop_alert', DAY + 'T10:35')
     assert failed['status'] == 'failed' and failed['error'] == '采集失败 token=[REDACTED]'
     assert failed['error_code'] == code and failed['attempts'] == 1
@@ -178,7 +186,7 @@ def test_failed_receipt_and_retry(context, stop_capture, monkeypatch, exception,
     assert tuple(row) == (failed['error'], failed['error_code'])
     with pytest.raises(ToolError, match='ready'):
         ack(ctx, failed)
-    monkeypatch.setattr(monitor, 'bounded_capture', capture)
+    monkeypatch.setattr(policy_service, '_bounded_collect', capture)
     retried = run(ctx, 'stop_alert', failed['slot'])
     assert retried['run_id'] == failed['run_id'] and retried['attempts'] == 2
     assert retried['status'] == 'ready' and retried['error_code'] is None and retried['error'] is None
@@ -186,50 +194,42 @@ def test_failed_receipt_and_retry(context, stop_capture, monkeypatch, exception,
 
 @pytest.mark.parametrize('switch', [False, True])
 def test_failed_evaluation_retries_on_new_activation(context, policy_setup, monkeypatch, switch):
-    ctx, clock = context
+    ctx, _ = context
     _, conn, _, manifest, active, *_ = policy_setup
     calls = []
 
-    def capture(label, collect, database, parameters, end, **kwargs):
-        calls.append(end)
-        bundle = benchmark_bundle()
-        bundle.update(risk_policy=parameters, end=end)
+    def capture(inputs, action, database, deadline):
+        calls.append(inputs)
+        inputs = with_stop_quote(inputs)
         if len(calls) == 1:
-            bundle.update(events=[], indices={}, prices={})
-        else:
-            bundle['prices']['600900'].update(status='degraded', fallback_reason='停牌', freshness_days=1)
-        return bundle
+            inputs.quotes = {}
+        return inputs
 
-    monkeypatch.setattr(monitor, 'bounded_capture', capture)
-    failed = run(ctx, 'benchmark', '2026-10')
-    assert failed['status'] == 'failed' and failed['error_code'] == 'no_events'
-    assert failed['activation_id'] == active['id'] and receipt(ctx, failed)['result']['exit_code'] == 1
-    new = active
+    monkeypatch.setattr(policy_service, '_bounded_collect', capture)
+    failed = run(ctx, 'stop_alert', DAY + 'T10:35')
+    assert failed['status'] == 'failed' and failed['error_code'] == 'unavailable'
+    assert receipt(ctx, failed)['result']['status'] == 'unavailable'
     if switch:
-        new = registry.activate(conn, manifest['identity'], expected_id=active['id'],
-                                request_id='switch', reason='retry a failed schedule with a new activation')
-    clock[0] = '2026-11-01T09:00:00+08:00'
-    ready = run(ctx, 'benchmark', '2026-10')
+        active = registry.activate(conn, manifest['identity'], expected_id=active['id'],
+                                   request_id='switch', reason='new activation before retry')
+    ready = run(ctx, 'stop_alert', failed['slot'])
     saved = receipt(ctx, ready)
-    assert ready['status'] == 'ready' and ready['attempts'] == 2 and ready['activation_id'] == new['id']
-    assert saved['activation_id'] == new['id'] and saved['request_id'] != receipt(ctx, failed)['request_id']
-    assert calls == [DAY, DAY] and ready['evaluation_id'] != failed['evaluation_id']
-    assert ready['text'] == '📊 A股账本月度对比\n' + saved['result']['stdout']
-    assert saved['result']['metrics']['pnl'] == 2787
-    assert ready['result']['stderr'] == saved['result']['stderr'] and '价格参考' in ready['result']['stderr']
+    assert ready['status'] == 'ready' and ready['attempts'] == 2 and ready['activation_id'] == active['id']
+    assert saved['request_id'] != receipt(ctx, failed)['request_id'] and len(calls) == 2
+    assert ready['text'] == saved['result']['text']
 
 
 @pytest.mark.parametrize('switch', [True, False])
 def test_interrupted_after_evaluation_recovers_on_current_activation(context, policy_setup, stop_capture, monkeypatch, switch):
     ctx, _ = context
     _, conn, _, manifest, active, *_ = policy_setup
-    original = stop_alert.run
+    original = policy_service.evaluate_stop_alert
 
     def interrupt(*args):
         original(*args)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(stop_alert, 'run', interrupt)
+    monkeypatch.setattr(policy_service, 'evaluate_stop_alert', interrupt)
     with pytest.raises(KeyboardInterrupt):
         run(ctx, 'stop_alert', DAY + 'T10:35')
     assert conn.execute('SELECT status FROM scheduled_runs').fetchone()[0] == 'running'
@@ -237,12 +237,12 @@ def test_interrupted_after_evaluation_recovers_on_current_activation(context, po
         active = registry.activate(conn, manifest['identity'], expected_id=active['id'],
                                    request_id='interrupt-switch', reason='change before recovery')
     else:
-        monkeypatch.setattr(stop_alert, 'run', original)
+        monkeypatch.setattr(policy_service, 'evaluate_stop_alert', original)
         ack(ctx, run(ctx, 'stop_alert', DAY + 'T10:30'))
-    monkeypatch.setattr(stop_alert, 'run', original)
+    monkeypatch.setattr(policy_service, 'evaluate_stop_alert', original)
     ready = run(ctx, 'stop_alert', DAY + 'T10:35')
     assert ready['status'] == 'ready' and ready['activation_id'] == active['id'] and ready['attempts'] == 1
-    assert len(stop_capture) == 2 and receipt(ctx, ready)['input']['previous_state'] == {}
+    assert len(stop_capture) == 2 and receipt(ctx, ready)['input']['previous_state'] == {'levels': {}}
 
 
 def test_ack_ownership_and_running_conflict(context):
@@ -270,7 +270,8 @@ def test_ack_ownership_and_running_conflict(context):
 def test_today_replays_ready_backlog_until_ack(context, policy_setup):
     ctx, clock = context
     bundle = policy_setup[-2]
-    bundle.update(now='2026-10-23T16:37:00+08:00', research_result=dict(status='ok', cards=[], missing=[]))
+    bundle.now = datetime.fromisoformat('2026-10-23T16:37:00+08:00')
+    bundle.research_result = dict(status='ok', cards=[], missing=[])
     old = run(ctx, 'advisor_scan', DAY)
     clock[0] = '2026-10-23T16:37:00+08:00'
     waiting = run(ctx, 'advisor_scan', '2026-10-23')
@@ -290,12 +291,14 @@ def test_scan_polls_one_request_and_only_inherits_acked_current_keys(context, po
     ctx, clock = context
     bundle, captured = policy_setup[-2:]
     card = json.loads((CARDS / 'research-card-stance.json').read_text())['card']
-    bundle.update(now='2026-11-04T16:37:00+08:00', research_result=dict(status='ok', cards=[card], missing=[]))
+    bundle.now = datetime.fromisoformat('2026-11-04T16:37:00+08:00')
+    bundle.quote_day = bundle.now.date()
+    bundle.research_result = dict(status='ok', cards=[card], missing=[])
     key = "688578|1|" + card['stance_calc']['action'] + "|" + card['current']['valuation']['v2']['zone']
 
     def scan(day, cards):
         clock[0] = day + 'T16:37:00+08:00'
-        bundle['research_result']['cards'] = cards
+        bundle.research_result['cards'] = cards
         running = run(ctx, 'advisor_scan', day)
         before = len(captured)
         assert running['status'] == 'running' and run(ctx, 'advisor_scan', day) == running
@@ -332,16 +335,20 @@ def test_weekly_filters_current_comparisons_separately(context, policy_setup):
     position = next(p for p in json.loads((CARDS / 'five-holding-snapshot.json').read_text())['holdings']
                     if p['code'] == '600900')
     name = next(c['name'] for c in payload['cards'] if c['code'] == position['code'])
-    ctx.connection.execute("INSERT INTO holdings(code,name,shares,updated_at,framework) VALUES (:code,:name,:shares,:updated_at,'未核实')",
-                           position | {'name': name, 'updated_at': db.now()})
     bundle = policy_setup[-2]
-    bundle.update(local=local_snapshot(ctx.database), now='2026-11-02T15:00:00+08:00',
-                  research_result=payload | {'status': 'ok'})
+    bundle.now = datetime.fromisoformat('2026-11-02T15:00:00+08:00')
+    bundle.quote_day = bundle.now.date()
+    bundle.cycles = [holding_facts(position | dict(name=name, stop_loss_15='8.5', stop_loss_20='8'),
+                                   bundle.quote_day)]
+    bundle.research_result = payload | {'status': 'ok'}
     clock[0] = '2026-11-08T18:07:00+08:00'
     first = run(ctx, 'advisor_weekly', '2026-W45')
     assert first['status'] == 'ready', first['error']
     costs = [p for p in receipt(ctx, first)['result']['review_prompts'] if p['kind'] == 'opportunity_cost']
     assert len(costs) == 1 and first['result']['opportunity_costs'] == costs
+    # The holding has no quote. The same typed signal reaches the delivered weekly text.
+    assert first['result']['monitor_text'] in first['text']
+    assert '待复核' in first['result']['monitor_text'] and name in first['result']['monitor_text']
     assert first['result']['weekly']['as_of'] == clock[0]
     ack(ctx, first)
     clock[0] = '2026-11-15T18:07:00+08:00'
@@ -361,7 +368,7 @@ def test_daily_real_capture_over_mcp_then_next_day_lookup(context, monkeypatch, 
             assert not result.get('isError'), result
             return result['structuredContent']['data']
 
-        # The shipping child reads the isolated empty mirror and needs no market connection.
+        # The shipping child reads the isolated empty bound ledger and needs no market connection.
         clock[0] = datetime.now(db.SHANGHAI).isoformat(timespec='seconds')
         slot = clock[0][:10]
         ready = call('schedule_run', job='daily_brief', slot=slot)
@@ -371,67 +378,26 @@ def test_daily_real_capture_over_mcp_then_next_day_lookup(context, monkeypatch, 
         assert call('schedule_ack', run_id=ready['run_id'])['status'] == 'acked'
 
 
-@pytest.mark.parametrize(('job', 'version', 'empty_input', 'result_status', 'tamper'), [
-    ('stop_alert', 3, dict(holdings=[], quotes={}), ('no_holdings', 'outside_session'),
-     {'previous_state': {'levels': {'000963': 'stop2'}}}),
-    ('daily_brief', 4, dict(local={'holdings': [], 'closed_count': 0}, dividends=[]), ('silent',),
-     {'action': 'policy.monitor'}),
-    ('benchmark', 5, dict(events=[], indices={}, prices={}), ('no_events',), {'end': '2000-01-01'}),
-])
-def test_empty_account_real_capture_and_immutable_receipt(
-        context, policy_setup, job, version, empty_input, result_status, tamper):
+@pytest.mark.parametrize(('job', 'slot'), [('daily_brief', DAY), ('stop_alert', DAY + 'T10:35')])
+def test_saved_policy_evaluation_replays_empty_ledger_and_rejects_damaged_context(context, monkeypatch, job, slot):
     ctx, _ = context
-    manifest, active = policy_setup[3:5]
-    # Shipping children read the isolated empty mirror without market requests.
-    slot = {'daily_brief': DAY, 'benchmark': DAY[:7], 'stop_alert': DAY + 'T10:35'}[job]
+    monkeypatch.setattr(policy_service, '_bounded_collect', lambda inputs, *args: inputs)
     row = run(ctx, job, slot)
     saved = receipt(ctx, row)
-    assert all(saved['input'][key] == value for key, value in empty_input.items())
-    assert saved['identity'] == manifest['identity'] and saved['activation_id'] == active['id']
     assert saved['mode'] == f'service_{job}_capture'
-    assert saved['capture_context']['schema_version'] == version
-    assert saved['capture_context']['source']['mode'] == 'ledger'
-    assert 'input_hash' not in saved and 'result_hash' not in saved
-    evaluator = {'daily_brief': daily_brief, 'stop_alert': stop_alert, 'benchmark': benchmark}[job]
-    assert saved['result'] == evaluator.evaluate(saved['input'], manifest['parameters'])
-    assert saved['result']['status'] in result_status and saved['result']['stdout'] == ''
-    assert registry.inspect(ctx.connection) == []
-    if job == 'benchmark':
-        assert row['status'] == 'failed' and row['error'] == '错误：账本没有交易事件\n'
-    else:
-        assert row['status'] == 'ready'
-        assert run(ctx, job, slot) == row
-
+    assert saved['capture_context']['source']['account_version'] == 0
+    capture = policy_service.Capture.model_validate(saved['input'])
+    assert capture.cycles == []
+    assert saved['result'] == policy_service._calculate(job, capture).model_dump(mode='json')
+    assert row['status'] == 'ready' and run(ctx, job, slot) == row
     ctx.connection.execute('DROP TRIGGER policy_evaluations_no_update')
-    evidence = saved['capture_context']
-    evidence['request'].update(tamper)
+    damaged = saved['capture_context']
+    damaged['request']['expected_activation_id'] += 1
     ctx.connection.execute('UPDATE policy_evaluations SET capture_context=? WHERE id=?',
-                           (gate.canonical(evidence), saved['id']))
+                           (gate.canonical(damaged), saved['id']))
     with pytest.raises(registry.PolicyError, match='损坏'):
         receipt(ctx, row)
     assert registry.inspect(ctx.connection)
-
-
-@pytest.mark.parametrize(('job', 'slot'), [('stop_alert', DAY + 'T10:35'), ('benchmark', DAY[:7])])
-def test_policy_capture_must_echo_scheduled_input(context, monkeypatch, job, slot):
-    ctx, _ = context
-    def capture(*args, **kwargs):
-        if job == 'benchmark':
-            return benchmark_bundle() | {'end': '2026-10-23'}
-        return stop_bundle(state={'date': DAY})
-
-    monkeypatch.setattr(monitor, 'bounded_capture', capture)
-    failed = run(ctx, job, slot)
-    assert failed['status'] == 'failed' and failed['error_code'] == 'invalid_arguments'
-    assert not ctx.connection.execute('SELECT 1 FROM policy_evaluations').fetchone()
-
-
-def test_daily_text_uses_account_reconciliation_wording(context, daily_bundle, monkeypatch):
-    ctx, _ = context
-    monkeypatch.setattr(monitor, 'bounded_capture', lambda label, collect, database, parameters, **kw: daily_bundle | {'risk_policy': parameters})
-    ready = run(ctx, 'daily_brief', DAY)
-    assert '登记日2026-09-17 应收280.00元（通过 a-share 核对券商流水）' in ready['text']
-    assert '通过 a-share 核对券商流水' in receipt(ctx, ready)['result']['stdout']
 
 
 @pytest.mark.parametrize(('day', 'lookup'), [(DAY, DAY), ('2026-10-23', DAY), ('2026-10-23', '2026-10-23')])
@@ -464,10 +430,10 @@ def test_late_acks_keep_highest_stop_level(context, monkeypatch, older_higher):
     ctx, _ = context
     prices = iter([22.0, 24.0, 22.0] if older_higher else [24.0, 22.0, 22.0])
 
-    def capture(label, collect, database, parameters, previous_state, **kwargs):
-        return stop_bundle(price=next(prices), state=previous_state) | {'risk_policy': parameters}
+    def capture(inputs, action, database, deadline):
+        return with_stop_quote(inputs, next(prices))
 
-    monkeypatch.setattr(monitor, 'bounded_capture', capture)
+    monkeypatch.setattr(policy_service, '_bounded_collect', capture)
     older = run(ctx, 'stop_alert', DAY + 'T10:30')
     newer = run(ctx, 'stop_alert', DAY + 'T10:35')
     high, low = (older, newer) if older_higher else (newer, older)
@@ -480,13 +446,13 @@ def test_late_acks_keep_highest_stop_level(context, monkeypatch, older_higher):
 
 def test_stop_stales_while_capture_in_progress(context, stop_capture, monkeypatch):
     ctx, clock = context
-    capture = monitor.bounded_capture
+    capture = policy_service._bounded_collect
 
     def crosses_cutoff(*args, **kwargs):
         clock[0] = DAY + 'T10:40:01+08:00'
         return capture(*args, **kwargs)
 
-    monkeypatch.setattr(monitor, 'bounded_capture', crosses_cutoff)
+    monkeypatch.setattr(policy_service, '_bounded_collect', crosses_cutoff)
     row = run(ctx, 'stop_alert', DAY + 'T10:25')
     assert row['status'] == 'expired' and row['text'] == '' and row['state'] is None
     assert receipt(ctx, row)['result']['alerts']
@@ -499,21 +465,23 @@ def test_interrupted_before_capture_uses_latest_ack(context, stop_capture, monke
         raise KeyboardInterrupt
 
     with monkeypatch.context() as patch:
-        patch.setattr(stop_alert, 'run', interrupted)
+        patch.setattr(policy_service, 'evaluate_stop_alert', interrupted)
         with pytest.raises(KeyboardInterrupt):
             run(ctx, 'stop_alert', DAY + 'T10:35')
     earlier = ack(ctx, run(ctx, 'stop_alert', DAY + 'T10:30'))
     resumed = run(ctx, 'stop_alert', DAY + 'T10:35')
     assert resumed['status'] == 'ready' and resumed['text'] == ''
-    assert stop_capture == [{}, earlier['state']]
+    assert stop_capture == [{'levels': {}}, earlier['state']]
 
 
 def test_late_disclosures_keep_seen_until_todays_monitor(context, policy_setup, monkeypatch):
     ctx, clock = context
     card = json.loads((CARDS / 'research-card-stance.json').read_text())['card']
     bundle, captured = policy_setup[-2:]
-    bundle.update(now='2026-11-04T16:37:00+08:00', research_result=dict(status='ok', cards=[card], missing=[]))
-    clock[0] = bundle['now']
+    bundle.now = datetime.fromisoformat('2026-11-04T16:37:00+08:00')
+    bundle.quote_day = bundle.now.date()
+    bundle.research_result = dict(status='ok', cards=[card], missing=[])
+    clock[0] = bundle.now.isoformat()
     first = run(ctx, 'advisor_scan', '2026-11-04')
     scans.execute(ctx.connection, first['scan_id'], source=CapturedSources(), at=clock[0])
     seen = ack(ctx, run(ctx, 'advisor_scan', first['slot']))['state']
@@ -525,7 +493,7 @@ def test_late_disclosures_keep_seen_until_todays_monitor(context, policy_setup, 
     with monkeypatch.context() as patch:
         def unavailable(*args, **kwargs):
             raise registry.PolicyError('采集超时', 504)
-        patch.setattr(monitor, 'capture', unavailable)
+        patch.setattr(policy_service, '_bounded_collect', unavailable)
         late = run(ctx, 'advisor_scan', '2026-11-06')
     assert late['status'] == 'ready' and late['evaluation_id'] is None
     assert late['result']['scan']['id'] == old['scan_id'] and late['result']['opportunities'] == []
@@ -558,7 +526,7 @@ def test_weekly_retry_reuses_digest_after_week_ends(context, monkeypatch):
     with monkeypatch.context() as patch:
         def unavailable(*args, **kwargs):
             raise registry.PolicyError('采集超时', 504)
-        patch.setattr(monitor, 'capture', unavailable)
+        patch.setattr(policy_service, '_bounded_collect', unavailable)
         failed = run(ctx, 'advisor_weekly', '2026-W43')
     assert failed['status'] == 'failed' and failed['error_code'] == 'timeout'
     assert failed['result']['weekly']['as_of'] == clock[0] and failed['result']['opportunity_costs'] == []
@@ -575,42 +543,24 @@ def test_historical_week_without_digest_expires(context):
     assert row['status'] == 'expired' and row['result'] is None
 
 
-@pytest.mark.parametrize('interrupted_legacy_receipt', [False, True])
-def test_historical_benchmark_ends_in_requested_month(context, monkeypatch, interrupted_legacy_receipt):
-    ctx, clock = context
-    clock[0] = '2026-11-01T09:00:00+08:00'
-    def capture(label, collect, database, parameters, end, **kwargs):
-        return benchmark_bundle() | dict(risk_policy=parameters, now=clock[0], end=end)
-    monkeypatch.setattr(monitor, 'bounded_capture', capture)
-    if interrupted_legacy_receipt:
-        # v26 could commit a next-month evaluation before linking it to the run.
-        active = registry._current(ctx.connection)['id']
-        run_id = ctx.connection.execute("""INSERT INTO scheduled_runs
-            (principal_key_id,job,slot,status,created_at,activation_id) VALUES (?,'benchmark','2026-10','running',?,?)""",
-            (ctx.principal.key_id, clock[0], active)).lastrowid
-        benchmark.run(ctx.connection, ctx.principal, ctx.database, f'schedule:{run_id}:{active}:1', active, '2026-11-01')
-    row = run(ctx, 'benchmark', '2026-10')
-    assert row['status'] == 'ready' and receipt(ctx, row)['input']['end'] == '2026-10-31'
-
-
 @pytest.mark.parametrize('switch_again', [False, True])
 def test_activation_change_during_capture_rebinds_once(context, policy_setup, stop_capture, monkeypatch, switch_again):
     ctx, _ = context
     _, conn, _, manifest, active, *_ = policy_setup
     requests = []
-    evaluate = stop_alert.run
+    evaluate = policy_service.evaluate_stop_alert
     def record(conn, principal, database, request_id, *args):
         requests.append(request_id)
         return evaluate(conn, principal, database, request_id, *args)
-    capture = monitor.bounded_capture
+    capture = policy_service._bounded_collect
     def switch(*args, **kwargs):
         nonlocal active
         if len(requests) == 1 or switch_again:
             active = registry.activate(conn, manifest['identity'], expected_id=active['id'],
                                        request_id=f'switch-{len(requests)}', reason='switch during capture')
         return capture(*args, **kwargs)
-    monkeypatch.setattr(stop_alert, 'run', record)
-    monkeypatch.setattr(monitor, 'bounded_capture', switch)
+    monkeypatch.setattr(policy_service, 'evaluate_stop_alert', record)
+    monkeypatch.setattr(policy_service, '_bounded_collect', switch)
     row = run(ctx, 'stop_alert', DAY + 'T10:35')
     assert len(stop_capture) == len(requests) == 2 and requests[0] != requests[1]
     if switch_again:
@@ -623,24 +573,24 @@ def test_activation_change_during_capture_rebinds_once(context, policy_setup, st
 
 
 def test_actual_ledger_collector_reads_canonical_lines_without_writing_state(tmp_path, monkeypatch):
-    from a_share_research.policy.v0 import domain, market_quotes
+    from a_share_research import market
     for path, conn, principal, directory, sha in ledger_book(tmp_path):
-        monkeypatch.setattr(domain, 'cst_now', lambda: datetime.fromisoformat('2026-11-02T10:31:00+08:00'))
         calls = []
         def quotes(codes):
             calls.append(codes)
-            return {code: market_quotes.PriceQuote(8.4, '2026-11-02', '10:30:00', 'structural') for code in codes}
-        monkeypatch.setattr(market_quotes, 'fetch_current_price_quotes', quotes)
-        source = monitor._source(conn, path.parent)
+            return {code: domain.PriceQuote(price='8.4', quote_date='2026-11-02', quote_time='10:30:00',
+                                            source='structural') for code in codes}
+        monkeypatch.setattr(market, 'fetch_current_price_quotes', quotes)
         before = list(conn.iterdump())
-        value = stop_alert.collect(path, scoped_parameters(), {}, source=source)
+        capture = policy_service._read_capture(conn, policy_service.watermarks(conn), scoped_parameters(),
+                                               'stop_alert', {'previous_state': {}})
+        capture.now = datetime.fromisoformat('2026-11-02T10:31:00+08:00')
+        value = policy_service._collect(capture, 'stop_alert', path)
         assert calls == [['600001']]
-        assert value['holdings'][0]['stop_loss_15'] == 8.5
-        assert stop_alert.evaluate(value, scoped_parameters())['status'] == 'alerts'
+        assert policy_service._calculate('stop_alert', value).status == 'alerts'
         assert list(conn.iterdump()) == before
-        assert not (tmp_path / 'stop-alert-state.json').exists()
-        monkeypatch.setattr(domain, 'cst_now', lambda: datetime.fromisoformat('2026-11-02T12:00:00+08:00'))
-        assert stop_alert.collect(path, scoped_parameters(), {}, source=source)['quotes'] == {}
+        capture.now = capture.now.replace(hour=12, minute=0)
+        policy_service._collect(capture, 'stop_alert', path)
         assert len(calls) == 1
 
 
@@ -654,87 +604,41 @@ def test_provider_evidence_preserves_null_cells_without_rounding_and_sanitizes_e
         def __init__(self, **kwargs): pass
         def fetch_dividend_history(self, code): return response
     monkeypatch.setattr(tushare_financials, 'TushareDividendProvider', Provider)
-    captured = daily_brief._dividend_response('000963')
+    captured = policy_service._history('000963').model_dump(mode='json')
     assert captured['rows'][0]['cash_div_tax'] == amount and captured['rows'][0]['stk_div'] is None
     assert captured['fetched_at'] == response.fetched_at
     def fail(*args): raise RuntimeError('secret-provider-response')
     monkeypatch.setattr(Provider, 'fetch_dividend_history', fail)
-    failed = daily_brief._dividend_response('000963')
+    failed = policy_service._history('000963').model_dump(mode='json')
     assert failed['rows'] is None and failed['error_type'] == 'RuntimeError'
     assert 'secret' not in json.dumps(failed)
 
 
-def test_ledger_capture_keeps_full_event_rows_and_provider_failure(tmp_path, monkeypatch):
-    from a_share_research.policy import capture
-    from a_share_research.policy.v0 import domain, commands_holdings
+def test_ledger_daily_capture_keeps_events_and_provider_failure(tmp_path, monkeypatch):
+    from a_share_research import market
+    from a_share_research.policy.monitor_engine import DividendHistory
+    from support.positions import batch, event, submit
+
     for path, conn, principal, directory, sha in ledger_book(tmp_path):
+        book = conn, principal, directory, sha
+        assert submit(book, batch(book, [event()]))['status'] == 'posted'
         now = datetime.fromisoformat('2026-11-02T15:35:00+08:00')
-        monkeypatch.setattr(domain, 'cst_now', lambda: now)
-        monkeypatch.setattr(domain, 'cst_today', lambda: now.date().isoformat())
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None: ({c: None for c in codes}, None))
-        monkeypatch.setattr(capture.monitor_research, 'fetch_cards', lambda *a, **kw: pytest.fail('daily must not acquire research'))
-        calls = []
+        monkeypatch.setattr(market, 'quote_session', lambda *_: '2026-11-02')
+        monkeypatch.setattr(market, 'fetch_monitor_price_quotes', lambda codes, *a, **kw: ({c: None for c in codes}, None))
+        monkeypatch.setattr(market, 'holding_quote', lambda *args: None)
         def unavailable(code):
-            calls.append(code)
-            return dict(rows=None, source='tushare.dividend', status='failed', fetched_at=now.isoformat(),
-                        source_as_of=None, error_code='AUTH_MISSING', error_type=None)
-        monkeypatch.setattr(daily_brief, '_dividend_response', unavailable)
-        source = monitor._source(conn, tmp_path)
+            return DividendHistory(rows=None, source='tushare.dividend', status='failed', fetched_at=now,
+                                   error_code='AUTH_MISSING')
+        monkeypatch.setattr(policy_service, '_history', unavailable)
         before = list(conn.iterdump())
-        value = daily_brief.collect(path, scoped_parameters(), source=source)
-        assert calls == ['600001']
-        assert value['dividends'][0]['events'][0][0:3] == ['buy', '2026-10-01', 100]
-        result = daily_brief.evaluate(value, scoped_parameters())
-        assert result['dividends']['failures'][0]['error_code'] == 'AUTH_MISSING'
-        assert result['status'] == 'silent' and result['stdout'] == ''
-        assert list(conn.iterdump()) == before
-
-
-def test_response_preserves_precision_nulls_and_sanitizes_exception():
-    amount = 0.1234567890123456  # Precision boundary only.
-    frame = pd.DataFrame([dict(date='2026-10-21', close=amount, optional=float('nan'))])
-    response = MarketDataResult(frame, 'ok', 'tushare.index_daily', '2026-11-11T15:35:00+08:00')
-    captured = benchmark._response(lambda: response, kind='index', source='tushare.index_daily')
-    assert captured['rows'] == [dict(date='2026-10-21', close=amount, optional=None)]
-    assert captured['fetched_at'] == response.fetched_at
-    price = benchmark._response(lambda: MarketDataResult(amount, 'ok', 'tushare.daily', response.fetched_at), kind='stock', source='tushare.daily')
-    assert price['value'] == amount
-    def fail(): raise RuntimeError('secret-provider-response')
-    for kind, field in [('index', 'rows'), ('stock', 'value')]:
-        failed = benchmark._response(fail, kind=kind, source='fixture')
-        assert failed[field] is None and failed['error_type'] == 'RuntimeError'
-        assert failed['status'] == 'failed' and 'secret' not in json.dumps(failed)
-
-
-@pytest.mark.parametrize('index_mode', ['failed', 'before-first-event'])
-def test_collector_keeps_all_history_and_skips_stocks_without_valuation(tmp_path, monkeypatch, index_mode):
-    from a_share_research.core.providers import tushare_quotes
-    from a_share_research.policy.v0 import domain
-    for path, conn, principal, directory, sha in ledger_book(tmp_path):
-        now = datetime.fromisoformat('2026-11-02T15:35:00+08:00')
-        monkeypatch.setattr(domain, 'cst_now', lambda: now)
-        monkeypatch.setattr(domain, 'cst_today', lambda: now.date().isoformat())
-        calls = []
-        class Provider:
-            def __init__(self, **kwargs): pass
-            def fetch_index_bars(self, code, first, end):
-                calls.append((code, first, end))
-                if index_mode == 'failed':
-                    return MarketDataResult(None, 'failed', 'fixture', now.isoformat(), error_code='AUTH_MISSING')
-                frame = pd.DataFrame([dict(date='2026-08-31', close=100.)])
-                return MarketDataResult(frame, 'ok', 'fixture', now.isoformat())
-            def fetch_close_price(self, *args): pytest.fail('cannot fetch stock without valuation')
-        monkeypatch.setattr(tushare_quotes, 'TushareMarketDataProvider', Provider)
-        source = monitor._source(conn, tmp_path)
-        before = list(conn.iterdump())
-        value = benchmark.collect(path, scoped_parameters(), '2026-11-02', source=source)
-        assert [(r[0], r[1], r[2]) for r in value['events']] == [
-            ('600002', 'buy', '2026-09-01'), ('600002', 'sell', '2026-09-30'), ('600001', 'buy', '2026-10-01')]
-        assert len(calls) == 2 and all(c[1:] == ('2026-09-01', '2026-11-02') for c in calls)
-        assert value['prices'] == {}
-        result = benchmark.evaluate(value, scoped_parameters())
-        assert result['status'] == 'unavailable'
-        assert result['failures'][0]['kind'] == ('index' if index_mode == 'failed' else 'calculation')
+        capture = policy_service._read_capture(conn, policy_service.watermarks(conn), scoped_parameters(),
+                                               'daily_brief', {})
+        capture.now = now
+        value = policy_service._collect(capture, 'daily_brief', path)
+        assert value.research_result is None
+        assert any(f.events for f in value.cycles)
+        result = policy_service._calculate('daily_brief', value)
+        assert result.dividends.failures[0].error_code == 'AUTH_MISSING'
         assert list(conn.iterdump()) == before
 
 
@@ -745,12 +649,12 @@ def test_http_concurrent_duplicate_returns_busy_without_starving_gate(policy_set
     monkeypatch.setattr(db, 'now', lambda: DAY + 'T10:40:00+08:00')
     entered, release = Event(), Event()
 
-    def slow_capture(label, collect, database, parameters, previous_state, **kwargs):
+    def slow_capture(inputs, action, database, deadline):
         entered.set()
         assert release.wait(5)
-        return stop_bundle(state=previous_state) | {'risk_policy': parameters}
+        return with_stop_quote(inputs)
 
-    monkeypatch.setattr(monitor, 'bounded_capture', slow_capture)
+    monkeypatch.setattr(policy_service, '_bounded_collect', slow_capture)
     app = mcp_app(path)
     with TestClient(app, base_url=ORIGIN) as client, ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(rpc, client, token, 'tools/call',

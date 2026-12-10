@@ -23,6 +23,7 @@ from urllib.parse import urlencode, urlsplit
 import requests
 from fastapi import APIRouter, FastAPI, Form, Request, Query
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, JSONResponse
+from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
@@ -35,6 +36,7 @@ from a_share_research import api_keys, oauth, oauth_store, skill_bundle, templat
 from a_share_research.core import stock_codes
 from a_share_research import web_account
 from a_share_research.login_token import READONLY_PREFIX
+from a_share_research.tools import Context, ToolError
 from a_share_research.tools.control import Gate
 from a_share_research.tools.remote_mcp import mcp_router
 from a_share_research.evidence import report_source_view, citation_link
@@ -735,7 +737,7 @@ def _owner_read(request, template, read, *args, extra=None):
         response = (JSONResponse({"detail": str(exc)}, status_code=exc.status) if as_json else
                     message(request, session, "无法读取记录", str(exc), exc.status))
     else:
-        response = JSONResponse(view) if as_json else render(request, template, session, view=view,
+        response = JSONResponse(jsonable_encoder(view, custom_encoder={Decimal: str})) if as_json else render(request, template, session, view=view,
                                                              **(extra(conn, view) if extra else {}))
     if template is not None:
         response.headers["Vary"] = "Accept"
@@ -815,8 +817,6 @@ async def account_nav(request: Request, start: str = "", end: str = ""):
     if not enabled:
         context["error"] = "Web 账户读取未启用"
     elif context["error"] is None:
-        from a_share_research.tools.registry import ToolError
-
         try:
             context["view"] = await web_account.invoke(request, "account_nav", arguments)
         except ToolError as exc:
@@ -927,7 +927,6 @@ def home(request: Request):
 
 @pages.post("/capital/decision")
 async def request_capital_decision(request: Request):
-    from a_share_research.tools.registry import ToolError
 
     form = await request.form()
     session = current_session(request)
@@ -1270,33 +1269,32 @@ def batch_page(request: Request, batch_id: int):
     batch = batches.load(row)
     annual = batch["rule"]["version"] == batches.ANNUAL_VERSION
     dual = "small" in batch["rule"]
-    # Frozen rows keep the ids of failed runs that were later deleted; show their error without a dead link.
-    linked = [r for r in (batch["q20"] or []) + (batch.get("s10") or []) if r.get("run_id")]
-    existing = reading.existing_run_ids(conn, [r["run_id"] for r in linked])
-    for r in linked:
-        if r["run_id"] not in existing:
-            r["run_id"] = None
-    results = batches.returns(batch)
-    names = {r["code"]: r["name"] for r in (batch["q20"] or []) + (batch.get("s10") or [])}
-    pool_batches = [(batch, "", "大市值组 · Q20" if annual else "大市值组 · Q20 / Q5", "总市值 ≥100 亿元，近 20 日日均成交额 ≥1 亿元。", "机械前五", "前五")]
+    groups = batch["groups"]
+    definitions = [("Q20", "Q5", "L5", "", "大市值组 · Q20" if annual else "大市值组 · Q20 / Q5",
+                    "总市值 ≥100 亿元，近 20 日日均成交额 ≥1 亿元。", "前五")]
     if dual:
-        small = dict(batch, q20=batch.get("s10") or [], q5=batch.get("sq3") or [],
-                     l5=batch.get("sl3"), selection=batch.get("small_selection"),
-                     universe=(batch.get("universe") or {}).get("small"),
-                     rule=dict(batch["rule"], **batch["rule"]["small"]))
-        pool_batches.append((small, "small-", "小市值组 · S10" if annual else "小市值组 · S10 / SQ3",
-                             "30 亿元 ≤ 总市值 <100 亿元，近 20 日日均成交额 ≥3000 万元。", "机械前三", "前三"))
+        definitions.append(("S10", "SQ3", "SL3", "small-", "小市值组 · S10" if annual else "小市值组 · S10 / SQ3",
+                            "30 亿元 ≤ 总市值 <100 亿元，近 20 日日均成交额 ≥3000 万元。", "前三"))
+    candidates = [row for key, *_ in definitions for row in groups.get(key, {}).get("candidates", [])]
+    linked = [row for row in candidates if row.get("run_id")]
+    existing = reading.existing_run_ids(conn, [row["run_id"] for row in linked])
+    for row in linked:
+        if row["run_id"] not in existing:
+            row["run_id"] = None
+    names = {row["code"]: row["name"] for row in candidates}
     pools = []
-    for item, prefix, label, description, mechanical_label, mechanical_short in pool_batches:
-        pool_draft = ((item.get("selection") or {}).get("draft") or {})
-        pools.append({"batch": item, "prefix": prefix,
-                      "label": label, "description": description,
-                      "mechanical_label": mechanical_label, "mechanical_short": mechanical_short,
-                      "draft": pool_draft,
-                      "overview": charts.batch_overview(item), "sparks": charts.candidate_sparks(item.get("q20") or []),
-                      "market_strip": charts.market_strip(item)})
+    for key, mechanical_key, selected_key, prefix, label, description, short in definitions:
+        rows = groups.get(key, {}).get("candidates", [])
+        universe = batch["universe"] if not prefix else (batch["universe"] or {}).get("small")
+        pools.append(dict(candidates=rows, selected=groups.get(selected_key), mechanical_codes=groups.get(mechanical_key, {}).get("codes", []),
+                          ranking=batch["h1_meta"] if not prefix else None, universe=universe, prefix=prefix,
+                          label=label, description=description, mechanical_label="机械" + short, mechanical_short=short,
+                          overview=charts.batch_overview(batch, key, selected_key), sparks=charts.candidate_sparks(rows),
+                          market_strip=charts.market_strip({"universe": universe})))
+    results = batches.returns(batch)
     return render(request, "batch.html", session, batch=batch, pools=pools, annual=annual,
-                  mechanical=batch["rule"]["version"] in batches.MECHANICAL_VERSIONS, results=results, names=names, performance=charts.batch_returns(batch, results, names),
+                  mechanical=not (batch["h1_meta"] or "L5" in groups or "SL3" in groups),
+                  results=results, names=names, performance=charts.batch_returns(batch, results, names),
                   frozen_by=batches.FROZEN_BY,
                   cyclical_industries=batch["rule"].get("cyclical_industries", batches.NEW_RULE["cyclical_industries"]))
 
@@ -1325,7 +1323,7 @@ def create_app(database: Path | None = None, *, gate: Gate | None = None,
 
     @contextmanager
     def context(principal: api_keys.Principal, name=None):
-        from a_share_research.tools.registry import Context, TOOLS, ToolError, authorize_tool
+        from a_share_research.tools.registry import TOOLS, authorize_tool
 
         tool = TOOLS.get(name)
         try:
@@ -1345,29 +1343,18 @@ def create_app(database: Path | None = None, *, gate: Gate | None = None,
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "mode": "account-shadow"}
+        return {"status": "ok"}
 
     @app.get("/ready")
     def ready():
-        result = dict(status="not-ready", mode="account-shadow", schema_version=None,
+        result = dict(status="not-ready", schema_version=None,
                       database_ready=False, **gate.status())
-        expected = {"api_keys", "runs", "reports", "prices", "batches", "scan_requests", "scheduled_runs",
-                    *db.ACCOUNT_TABLES, *db.V25_TABLES, "account_books", "account_batches", "account_journal",
-                    "account_voids", "account_observations", "account_analysis_history", "account_position_books",
-                    "account_projection_ids", "policy_v0_profiles", "policy_v0_account_openings", "policy_versions",
-                    "policy_activations", "policy_evaluations", "capital_recommendations", "capital_decision_tasks",
-                    "capital_simulations"}
         try:
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as probe:
                 probe.execute("BEGIN")
-                result["schema_version"] = probe.execute("PRAGMA user_version").fetchone()[0]
-                tables = {r[0] for r in probe.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-                if (result["schema_version"] != len(db.MIGRATIONS) or not expected <= tables
-                        or probe.execute("PRAGMA journal_mode").fetchone()[0] != "wal"):
+                result["schema_version"] = db.check_ready(probe)
+                if probe.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                     return JSONResponse(result, status_code=503)
-                probe.execute("SELECT account_id,cycle_id FROM account_analysis_history LIMIT 0")
-                probe.execute("SELECT capture_context FROM policy_evaluations LIMIT 0")
-                probe.execute("SELECT role,kind,client,revoked_at,token_hash FROM api_keys LIMIT 0")
                 api_keys.assert_no_active_research_keys(probe)
         except (sqlite3.Error, RuntimeError):
             return JSONResponse(result, status_code=503)

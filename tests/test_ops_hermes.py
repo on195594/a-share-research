@@ -16,7 +16,7 @@ def test_existing_scripts_import(monkeypatch):
 @pytest.fixture
 def installer_repo(tmp_path, monkeypatch):
     monkeypatch.setenv("A_SHARE_ADVISOR_STATE", str(tmp_path / "advisor"))
-    for job in ("stop-alert", "daily-brief", "benchmark", "annual-submit", "annual-status", "capital-decide",
+    for job in ("stop-alert", "daily-brief", "annual-submit", "annual-status", "capital-decide",
                 "judgment-scoring"):
         monkeypatch.setenv("ASHARE_" + job.upper().replace("-", "_") + "_STATE", str(tmp_path / job / "state.json"))
     repo = tmp_path / "repo"

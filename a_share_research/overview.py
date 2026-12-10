@@ -8,27 +8,22 @@ import sqlite3
 
 from a_share_research import capital_recommendations, db, reading, research_queries, scans
 from a_share_research.core import stock_codes
-from a_share_research.account import analysis, mirror, projection_ids
+from a_share_research.account import cycle_store
 from a_share_research.evidence import safe_url
-from a_share_research.policy import account_view, registry as policies
+from a_share_research.policy import account_view, models, registry as policies
 
 
 def bound_scope(conn: sqlite3.Connection) -> str | None:
-    row = conn.execute("SELECT watermark ->> '$.account_scope' FROM account_source WHERE id=1 AND mode='ledger'").fetchone()
+    row = conn.execute("SELECT account_scope FROM account_books WHERE is_bound=1").fetchone()
     return row[0] if row else None
 
 
 def holding_names(conn: sqlite3.Connection, account_id: str) -> dict:
-    # Seeded positions and later openings keep their names in different ledger records.
     return dict(conn.execute("""
-        SELECT h.value ->> '$.code', h.value ->> '$.name'
-        FROM policy_v0_account_openings o, json_each(o.snapshot, '$.holdings') h
-        WHERE o.account_id=? AND h.value ->> '$.name' != ''
-        UNION ALL
         SELECT c.value ->> '$.code', c.value ->> '$.name'
         FROM account_position_books p, json_each(p.projection, '$.cycles') c
         WHERE p.account_id=? AND c.value ->> '$.name' != ''
-    """, (account_id, account_id)))
+    """, (account_id,)))
 
 
 def _capital_names(conn, account_id, refs):
@@ -37,7 +32,7 @@ def _capital_names(conn, account_id, refs):
     candidates = conn.execute("""
         SELECT c.value ->> '$.code', c.value ->> '$.name'
         FROM json_each(?, '$.screening_batch_ids') ref JOIN batches b ON b.id=ref.value,
-             json_each(json_array(b.q20,b.s10)) pool, json_each(pool.value) c
+             json_each(b.groups) pool, json_each(pool.value, '$.candidates') c
     """, (refs_json,))
     names.update((stock_codes.normalize_key(code), name) for code, name in candidates)
     names.update(conn.execute("""
@@ -69,8 +64,8 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     row = conn.execute("""
         SELECT r.id, r.request_id, substr(r.request_id,-10) AS close_day, r.created_at, r.snapshot, r.proposal, r.ruling,
                s.result AS simulation, s.error AS simulation_error,
-               (SELECT watermark ->> '$.account_id' FROM account_source
-                WHERE id=1 AND mode='ledger' AND watermark ->> '$.account_scope'=r.account_scope) AS account_id
+               (SELECT account_id FROM account_books
+                WHERE is_bound=1 AND account_scope=r.account_scope) AS account_id
         FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
         WHERE r.account_scope=? AND (? IS NULL OR r.id=?)
         ORDER BY r.id DESC LIMIT 1
@@ -211,8 +206,8 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
     if not records or account_scope is None:
         return empty
     account_row = conn.execute(
-        "SELECT watermark ->> '$.account_id' FROM account_source "
-        "WHERE id=1 AND mode='ledger' AND watermark ->> '$.account_scope'=?",
+        "SELECT account_id FROM account_books "
+        "WHERE is_bound=1 AND account_scope=?",
         (account_scope,),
     ).fetchone()
     if account_row is None or account_row[0] is None:
@@ -444,22 +439,19 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
 
 
 def _positions(conn, source, code: str | None = None):
-    account_id = source['watermark']['account_id']
+    account_id = source['account_id']
     row = conn.execute('SELECT projection FROM account_position_books WHERE account_id=?', (account_id,)).fetchone()
-    ids = projection_ids.lookup(conn, account_id, 'cycle')
+    revisions = cycle_store.current_all(conn, account_id)
     positions = {}
     for cycle in json.loads(row['projection'])['cycles']:
         if cycle['exit_date'] is not None or (code is not None and cycle['code'] != code):
             continue
-        hid = ids[cycle['cycle_id']]
-        # verified_current already checked this exact account/cycle revision in this transaction;
-        # only a new cycle may still lack its analysis branch.
-        revision = analysis.latest_revision(conn, hid, account_id=account_id)
-        theses = json.loads(revision['snapshot'])['holding_thesis_versions'] if revision else []
+        revision = revisions.get(cycle['cycle_id'])
+        theses = revision['snapshot']['theses'] if revision else []
         positions[cycle['code']] = {
             **{k: cycle[k] for k in ('cycle_id', 'name', 'shares', 'cost_price', 'buy_date')},
-            'holding_id': hid, 'revision_id': revision['id'] if revision else None,
-            'revision_at': revision['created_at'] if revision else None,
+            'revision_version': revision['version'] if revision else None,
+            'revision_at': revision['recorded_at'] if revision else None,
             'theses': [{k: item[k] for k in ('version', 'l1', 'l2', 'created_at')}
                        for item in theses if item['status'] == 'active'],
         }
@@ -468,24 +460,16 @@ def _positions(conn, source, code: str | None = None):
 
 def _saved_monitor(conn, evaluation_id=None):
     # A historical deep link keeps the same account and capture constraints as the latest summary.
-    columns = ('e.id, e.identity, e.activation_id, e.created_at, e.result, e.capture_context'
-               if evaluation_id is None else policies._evaluation_columns(conn, alias='e'))
-    query = f"""
-        SELECT {columns} FROM policy_evaluations e JOIN account_source s
-          ON json_extract(e.capture_context, '$.source.watermark.account_id') = json_extract(s.watermark, '$.account_id')
-         AND json_extract(e.capture_context, '$.source.watermark.account_scope') = json_extract(s.watermark, '$.account_scope')
-        WHERE s.id=1 AND s.mode='ledger' AND json_extract(e.capture_context, '$.source.mode')='ledger'
-          AND json_extract(e.capture_context, '$.request.action')='policy.monitor'
+    query = """
+        SELECT e.* FROM policy_evaluations e JOIN account_books b
+          ON e.capture_context ->> '$.source.account_id' = b.account_id
+         AND e.capture_context ->> '$.source.account_scope' = b.account_scope
+        WHERE b.is_bound=1 AND e.capture_context ->> '$.request.action'='policy.monitor'
     """
     if evaluation_id is None:
         row = conn.execute(query + ' ORDER BY e.created_at DESC, e.id DESC LIMIT 1').fetchone()
-        if row is None:
-            return None
-        # Monitor capture validation uses only its context and activation.
-        fields = policies._capture_fields(row['capture_context'], row['activation_id'], None)
-        return {k: row[k] for k in ('id', 'identity', 'activation_id', 'created_at')} | fields | {
-            'result': json.loads(row['result'])}
-    row = conn.execute(query + ' AND e.id=?', (evaluation_id,)).fetchone()
+    else:
+        row = conn.execute(query + ' AND e.id=?', (evaluation_id,)).fetchone()
     return policies._evaluation(row) if row else None
 
 
@@ -495,15 +479,16 @@ def monitor_detail(conn, evaluation_id):
     except policies.PolicyError as exc:
         raise research_queries.RequestError(str(exc), 409) from exc
     if saved is None:
-        raise research_queries.RequestError('绑定账户没有这份监控评估', 404)
+        if conn.execute('SELECT 1 FROM policy_evaluations WHERE id=?', (evaluation_id,)).fetchone():
+            raise research_queries.RequestError('绑定账户没有这份监控评估', 404)
+        return {'id': evaluation_id, 'archived': True}
     return saved
 
 
 def receipt_detail(conn, receipt_id):
     row = conn.execute("""
-        SELECT b.receipt FROM account_batches b JOIN account_source s
-          ON b.account_id=json_extract(s.watermark, '$.account_id')
-        WHERE s.id=1 AND s.mode='ledger' AND b.id=?
+        SELECT b.receipt FROM account_batches b JOIN account_books s USING(account_id)
+        WHERE s.is_bound=1 AND b.id=?
     """, (receipt_id,)).fetchone()
     if row is None:
         raise research_queries.RequestError('绑定账户没有这份对账回执', 404)
@@ -527,10 +512,9 @@ def _receipt_refs(conn, account_id):
     posted = latest
     if latest and latest['status'] != 'posted':
         posted = conn.execute(query + " AND status='posted'" + order, (account_id,)).fetchone()
-    from a_share_research.template_filters import receipt_status
     return {
         'latest_receipt': dict(latest, path=f"/account/receipts/{latest['id']}",
-                               status_text=receipt_status(latest['status'])) if latest else None,
+                               status_text=models.receipt_status(latest['status'])) if latest else None,
         'last_receipt': {'id': posted['id'], 'created_at': posted['created_at'],
                          'path': f"/account/receipts/{posted['id']}"} if posted else None,
     }
@@ -544,19 +528,18 @@ def _policy(saved, holding=None):
     reference.update(as_of=result['as_of'], account_version=saved['capture_context']['source']['account_version'],
                      path=f"/policy/evaluations/{saved['id']}", policy_path='/policy')
     if holding is None:
-        from a_share_research.template_filters import monitor_status
         return reference | {k: result[k] for k in ('action_status', 'review_status', 'data_status')} | {
-            'status_text': monitor_status(result),
+            'status_text': models.monitor_status(models.MonitorSnapshot.model_validate(result)),
             'escalations': [e for e in result['escalations'] if e['code'] is None],
             'data_gaps': [g for g in result['data_gaps'] if g['code'] is None],
             'figures': account_figures(result['account'])}
-    captured = next((h for h in result['holdings'] if h['id'] == holding['holding_id']), None)
+    captured = next((h for h in result['holdings'] if h['cycle_id'] == holding['cycle_id']), None)
     if captured is None:
         return None
     value, shares, cost = captured['market_value'], captured['shares'], captured['cost_price']
     return reference | {'stop_risk_pct': captured['stop_risk_pct'],
                         'weight_pct': captured['portfolio_weight_pct'],
-                        'gain_pct': _pct(value, shares * cost) - 100 if None not in (value, shares, cost) and cost else None,
+                        'gain_pct': _pct(value, shares * Decimal(str(cost))) - 100 if None not in (value, shares, cost) and cost else None,
                         'escalations': [e for e in result['escalations'] if e['code'] == captured['code']],
                         'data_gaps': [g for g in result['data_gaps'] if g['code'] == captured['code']]}
 
@@ -570,7 +553,7 @@ def account_figures(account):
     # Evaluations saved before the ledger valued cash carry neither ledger_cash nor always a risk policy.
     total, cash = account['portfolio_value'], account.get('ledger_cash')
     return {'total_assets': total, 'cash': cash,
-            'cash_pct': _pct(cash, total) if None not in (total, cash) and total > 0 else None,
+            'cash_pct': _pct(cash, total) if None not in (total, cash) and Decimal(str(total)) > 0 else None,
             'stop_risk_pct': account['total_stop_risk_pct'],
             'stop_risk_limit_pct': (account.get('risk_policy') or {}).get('max_portfolio_risk_pct'),
             'priced_at': account['portfolio_value_as_of']}
@@ -597,7 +580,7 @@ def _announcements(events, reviews, path):
 
 
 def _company(conn, code, held, position, saved, history):
-    from a_share_research.policy.v0.domain import BENCHMARK
+    from a_share_research.policy.domain import BENCHMARK
     benchmark = code == BENCHMARK  # quasi-cash fund: no research report or position thesis to expect
     events = scans.events(conn, code=code)
     reviews = scans.event_reviews(conn, code, company_events=events, include_no_card=True)
@@ -644,7 +627,7 @@ def _overview(conn, code=None, *, history=None):
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
         # An unverified account is unknown, including when public company research exists.
         try:
-            current = account_view.verified_current(conn, mirror.target_directory(conn), verify_evidence=False)
+            current = account_view.verified_current(conn, verify_evidence=False)
         except policies.PolicyError as exc:
             if exc.status != 409:
                 raise
@@ -657,10 +640,11 @@ def _overview(conn, code=None, *, history=None):
         positions = {}
         saved = None
         if source:
-            account = dict(mode=source['mode'], source_updated_at=source['updated_at'], path='/policy#policy-source')
-            account_id = source['watermark']['account_id']
+            account = dict(path='/policy#policy-source')
+            account_id = source['account_id']
             opening = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account_id,)).fetchone()
-            account.update(account_id=account_id, version=source['account_version'], opened_at=opening['opened_at'])
+            account.update(account_id=account_id, version=source['account_version'], opened_at=opening['opened_at'],
+                           source_updated_at=_account_stamp(conn, account_id))
             account.update(_receipt_refs(conn, account_id))
             positions = _positions(conn, source, code)
             try:
@@ -680,7 +664,8 @@ def _overview(conn, code=None, *, history=None):
                     for key in current['codes']] if current else None
         if holdings:
             # Largest position first; holdings the evaluation could not weigh go last, by code.
-            holdings.sort(key=lambda c: -((c['policy'] or {}).get('weight_pct') or -1))
+            holdings.sort(key=lambda c: (
+                -Decimal(str(weight)) if (weight := (c['policy'] or {}).get('weight_pct')) is not None else 1, c['code']))
         return dict(account=account, policy=_policy(saved), attention=current_attention(conn, saved), gaps=account_gaps,
                     holdings=holdings)
 
@@ -702,9 +687,7 @@ def current_attention(conn, saved):
     if saved is None:
         return None
     source = saved['capture_context']['source']
-    book = conn.execute('SELECT version FROM account_books WHERE account_id=?',
-                        (source['watermark']['account_id'],)).fetchone()
-    if book is None or book[0] != source['account_version']:
+    if account_view.account_watermarks(conn) != source:
         return None
     return attention(saved)
 
@@ -713,8 +696,7 @@ def attention(saved):
     """The saved evaluation's alerts grouped by urgency, worded as the evaluation page words them."""
     if saved is None:
         return None
-    from a_share_research.template_filters import monitor_attention
-    groups = monitor_attention(saved['result'])
+    groups = models.monitor_attention(models.MonitorSnapshot.model_validate(saved['result']))
     return {k: [{'who': who, 'text': text} for who, text in groups[k]] for k in ('urgent', 'review', 'watch')}
 
 
@@ -728,6 +710,40 @@ def company_overview(conn: sqlite3.Connection, code: str, *, history=None) -> di
 
 def portfolio_overview(conn: sqlite3.Connection) -> dict:
     return _overview(conn)
+
+
+def _account_stamp(conn, account_id):
+    return conn.execute("""
+        SELECT max(stamp) FROM (
+            SELECT created_at AS stamp FROM account_books WHERE account_id=?1
+            UNION ALL SELECT created_at FROM account_batches WHERE account_id=?1 AND status='posted'
+            UNION ALL SELECT created_at FROM account_observations WHERE account_id=?1)
+    """, (account_id,)).fetchone()[0]
+
+
+def _latest_asset(conn, account_id):
+    rows = conn.execute("""
+        SELECT 'account_batch' AS source,id AS record_id,created_at AS recorded_at,
+               request ->> '$.snapshot.total_assets' AS portfolio_value,
+               request ->> '$.snapshot.portfolio_value_as_of' AS portfolio_value_as_of
+        FROM account_batches WHERE account_id=?1 AND status='posted'
+        UNION ALL
+        SELECT 'account_observation',id,created_at,observation ->> '$.total_assets',
+               observation ->> '$.portfolio_value_as_of' FROM account_observations WHERE account_id=?1
+    """, (account_id,))
+    latest = {}
+    for row in rows:
+        if row['portfolio_value'] is not None:
+            key = datetime.fromisoformat(row['recorded_at']), row['record_id']
+            if row['source'] not in latest or key > latest[row['source']][0]:
+                latest[row['source']] = (key, row)
+    if latest:
+        stamp = max(key[0] for key, _ in latest.values())
+        tied = [row for key, row in latest.values() if key[0] == stamp]
+        if len({Decimal(str(r['portfolio_value'])) for r in tied}) > 1:
+            raise policies.PolicyError('同一记录时点的资产观察与入账快照金额冲突')
+        return min(tied, key=lambda r: r['source'])
+    return None
 
 
 def _weight(position, close, asset) -> dict:
@@ -762,13 +778,13 @@ def holdings_snapshot(conn: sqlite3.Connection, code: str, *, frozen_at: str) ->
     code = stock_codes.normalize_key(code)
     snapshot = {'code': code, 'frozen_at': frozen_at}
     try:
-        current = account_view.verified_current(conn, mirror.target_directory(conn), verify_evidence=False,
+        current = account_view.verified_current(conn, verify_evidence=False,
                                                 gap_code=code)
     except policies.PolicyError as exc:
         return snapshot | {'status': 'unverified', 'reason': str(exc)}
     source = current['source']
-    account = {'account_id': source['watermark']['account_id'], 'version': source['account_version'],
-               'source_updated_at': source['updated_at']}
+    account = {'account_id': source['account_id'], 'version': source['account_version'],
+               'source_updated_at': _account_stamp(conn, source['account_id'])}
     snapshot |= {'account': account, 'policy_gaps': current['policy_gaps']}
     if code not in current['codes']:
         return snapshot | {'status': 'unheld'}
@@ -787,13 +803,17 @@ def holdings_snapshot(conn: sqlite3.Connection, code: str, *, frozen_at: str) ->
     if monitor is None:
         gaps.append('本次持仓周期暂无可引用的监控评估')
     close = scans._closing_prices(conn, codes=[code]).get(code) or {'last_close': None, 'last_close_date': None}
-    weight = _weight(position, close, source.get('asset'))
+    try:
+        asset = _latest_asset(conn, account['account_id'])
+    except policies.PolicyError as exc:
+        return snapshot | {'status': 'unverified', 'reason': str(exc)}
+    weight = _weight(position, close, asset)
     if weight['weight_pct'] is None:
         gaps.append(f"仓位权重缺失：{weight['reason']}")
     return snapshot | {
         'status': 'held',
         'position': {k: position[k] for k in ('cycle_id', 'name', 'shares', 'cost_price', 'buy_date')}
-                    | {'holding_days': held_days, 'revision_id': position['revision_id'], 'theses': position['theses']},
+                    | {'holding_days': held_days, 'revision_version': position['revision_version'], 'theses': position['theses']},
         'monitor': {'evaluation_id': monitor['id'], 'as_of': monitor['as_of'],
                     'stop_risk_pct': monitor['stop_risk_pct']} if monitor else None,
         'weight': weight, 'gaps': gaps}

@@ -5,13 +5,9 @@ import pytest
 
 @pytest.fixture
 def bind_account():
-    from a_share_research import db, gate
+    from a_share_research.account import ledger
 
-    def bind(conn, account_id):
-        binding = dict(schema_version=1, account_id=account_id, account_scope='structural-scope', mirror_watermark={})
-        conn.execute('INSERT INTO account_source (id,mode,updated_at,watermark) VALUES(1,?,?,?)',
-                     ('ledger', db.now(), gate.canonical(binding)))
-    return bind
+    return ledger.bind_account
 
 
 @pytest.fixture(autouse=True)
@@ -259,10 +255,10 @@ def position_book(tmp_path):
 
 @pytest.fixture
 def policy_setup(tmp_path, monkeypatch):
-    from copy import deepcopy
+    from datetime import datetime
 
     from a_share_research import api_keys, db
-    from a_share_research.policy import monitor, registry
+    from a_share_research.policy import registry, service
     from support.policy import bind_empty_ledger, scoped_parameters
 
     path=tmp_path/'app.db'
@@ -274,15 +270,17 @@ def policy_setup(tmp_path, monkeypatch):
     activation=registry.activate(conn,manifest['identity'],expected_id=0,
                                  request_id='structural-activation',reason='empty-account transport fixture')
     bind_empty_ledger(conn, principals['owner'], tmp_path)
-    bundle=dict(local=dict(holdings=[],closed_count=0),quotes={},portfolio_value=None,industry_result=None,
-                now=db.now(),risk_policy=parameters,denominator_evidence={},account_scope_required=False,
-                research_result={'status':'not_configured','cards':[]})
-    captured=[]
-    def capture(database, actual_parameters, *, source=None, verify_evidence=True):
-        captured.append((database,actual_parameters))
-        assert not conn.in_transaction  # Network collection must not retain the caller's database lock.
-        return deepcopy(bundle)
-    monkeypatch.setattr(monitor,'capture',capture)
+    now = datetime.fromisoformat(db.now())
+    bundle = service.Capture(cycles=[], quotes={}, now=now, quote_day=now.date(), ledger_cash=10000,
+                             risk_policy=parameters, account_scope='real', research_result={'status': 'ok', 'cards': []})
+    captured = []
+
+    def capture(inputs, action, database):
+        assert not conn.in_transaction
+        captured.append((database, inputs.risk_policy))
+        return bundle.model_copy(deep=True, update={'previous_state': inputs.previous_state})
+
+    monkeypatch.setattr(service, '_collect', capture)
     yield path,conn,principals,manifest,activation,bundle,captured
     conn.close()
 
@@ -290,24 +288,24 @@ def policy_setup(tmp_path, monkeypatch):
 @pytest.fixture
 def ledger_monitor(bound_book, monkeypatch):
     from a_share_research import api_keys
-    from a_share_research.policy import capture, monitor, registry
+    from a_share_research.policy import registry, service
     from support.policy import NOW, scoped_parameters
 
-    path,conn,principal,directory,sha=bound_book
-    owner=api_keys.authenticate(conn,api_keys.create(conn,'ledger-monitor-owner',role='owner'))
-    manifest=registry.register(conn,scoped_parameters())
-    active=registry.activate(conn,manifest['identity'],expected_id=0,
-        request_id='ledger-monitor-activate',reason='structural ledger collector')
-    monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
-    monkeypatch.setattr(capture.domain,'cst_now',lambda:NOW)
-    monkeypatch.setattr(capture.monitor_research,'fetch_cards',lambda database,*,verify_evidence:{'status':'not_configured','cards':[]})
-    monkeypatch.setattr(capture.commands_holdings,'fetch_monitor_price_quotes',lambda codes,industry_cache,quote_day=None:({code:None for code in codes},None))
-    calls=[]
-    def collect(database,parameters,*,source,verify_evidence=True):
+    path, conn, principal, directory, sha = bound_book
+    owner = api_keys.authenticate(conn, api_keys.create(conn, 'ledger-monitor-owner', role='owner'))
+    manifest = registry.register(conn, scoped_parameters())
+    active = registry.activate(conn, manifest['identity'], expected_id=0,
+                               request_id='ledger-monitor-activate', reason='structural ledger collector')
+    calls = []
+
+    def collect(capture, action, database):
         assert not conn.in_transaction
-        calls.append(source)
-        return capture.collect(database,parameters,source=source,verify_evidence=verify_evidence)
-    monkeypatch.setattr(monitor,'capture',collect)
+        calls.append(capture)
+        capture.now = NOW
+        capture.quote_day = NOW.date()
+        return capture
+
+    monkeypatch.setattr(service, '_collect', collect)
     return bound_book,owner,active,calls
 
 
@@ -334,16 +332,18 @@ def local_policy(tmp_path, monkeypatch):
 
     from a_share_research import db, deploy
     from a_share_research.policy import registry
-    from a_share_research.policy.v0 import risk_budget
+    from support.policy import bind_empty_ledger, scoped_parameters
 
     def setup(state=None, *, parameters=None):
         data = state.data if state else tmp_path / 'data'
         data.mkdir(exist_ok=True)
         database = data / 'app.db'
-        params = parameters or risk_budget.policy()
+        params = parameters or scoped_parameters()
         with closing(db.migrate_database(database)) as conn:
-            conn.execute('INSERT INTO account_source VALUES (1,?,?,?)',
-                         ('mirror', db.now(), '{}'))
+            from a_share_research import api_keys
+
+            principal = api_keys.authenticate(conn, api_keys.create(conn, 'local-policy'))
+            bind_empty_ledger(conn, principal, data)
             manifest = registry.register(conn, params)
             activation = registry.activate(
                 conn, manifest['identity'], expected_id=0,
@@ -372,35 +372,6 @@ def local_policy(tmp_path, monkeypatch):
             monkeypatch.setattr(deploy, 'describe', lambda service: dict(image=local.current, running=True))
         return local
     return setup
-
-@pytest.fixture
-def daily_bundle(tmp_path, monkeypatch):
-    from dataclasses import asdict
-    from datetime import datetime
-
-    from a_share_research.policy.v0 import domain, market_quotes, risk_budget
-    from support.evaluations import DAILY_NOW as NOW
-    from support.evaluations import provider
-    from support.policy_replay import HUADONG_DIVIDENDS, HUADONG_EVENTS, _seed_holding, local_snapshot
-
-    path = tmp_path / 'app.db'
-    monkeypatch.setattr(domain, 'cst_now', lambda: datetime.fromisoformat(NOW))
-    monkeypatch.setattr(domain, 'cst_today', lambda: '2026-10-22')
-    monkeypatch.setattr(domain, 'utc_now', lambda: datetime.fromisoformat('2026-10-22T07:30:05+00:00'))
-    _seed_holding(path, '000963', shares=800)
-    local = local_snapshot(path)
-    row = local['holdings'][0]
-    normalized = [dict(div_proc='实施', record_date=d['record_date'], ex_date=d['ex_date'],
-                       pay_date=d['pay_date'], cash_div_tax=d['cash_div'], stk_div=d['split_ratio'])
-                  for d in HUADONG_DIVIDENDS]
-    return dict(local=local, quotes={'000963': asdict(market_quotes.PriceQuote(
-                    26.21, '2026-10-22', '15:00:00', 'historical-boundary-fixture', previous_close=26.59))},
-                portfolio_value=None, industry_result=None, now=NOW, risk_policy=risk_budget.policy(),
-                denominator_evidence={}, account_scope_required=False, research_result={'status': 'not_configured'},
-                dividend_today='2026-10-22', brief_today='2026-10-22', dividends=[
-                    dict(holding_id=row['id'], code=row['code'], name=row['name'], current_shares=row['shares'],
-                         events=[list(event) for event in HUADONG_EVENTS], provider=provider(normalized))])
-
 
 @pytest.fixture
 def reading_server(tmp_path, monkeypatch):
@@ -436,17 +407,19 @@ def backup_source(tmp_path):
     from decimal import Decimal
 
     from a_share_research import api_keys, db
-    from a_share_research.account import evidence, ledger
+    from a_share_research.account import evidence, ledger, position_store
     from support.backup import research_db
 
     directory = tmp_path / 'source'
     directory.mkdir(mode=0o700)
-    conn, run = research_db(directory)
+    conn, run = research_db(directory, bind=False)
     token = api_keys.create(conn, 'invented-backup-account')
     principal = api_keys.authenticate(conn, token)
     sha = evidence.store(directory / 'account-evidence', b'INVENTED ACCOUNT OPENING; NOT BROKER OR INVESTMENT EVIDENCE')
     ledger.initialize(conn, principal, 'structural', dict(positions={}, cash='10000'),
         datetime.fromisoformat('2026-11-01T00:00:00+08:00'), directory / 'account-evidence', sha, tolerance=Decimal(0))
+    position_store.initialize(conn, principal, 'structural', [], directory / 'account-evidence', [sha])
+    ledger.bind_account(conn, 'structural')
     # Allocate and delete a run so preserving sqlite_sequence is observably different from MAX(id).
     removed = db.create_run(conn, '600001', status='queued')
     conn.execute('DELETE FROM runs WHERE id=?', (removed,))
@@ -479,27 +452,14 @@ def branch(tmp_path):
     from decimal import Decimal
 
     from a_share_research import api_keys, db
-    from a_share_research.account import analysis, evidence, ledger, position_store
+    from a_share_research.account import evidence, ledger, position_store
     from support.positions import seed
 
     conn = db.migrate_database(tmp_path / 'app.db')
-    analysis.migrate(conn)
     principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural'))
-    directory = tmp_path / 'evidence'
-    sha = evidence.store(directory, b'Structural analysis evidence; no broker or investment assertion')
-    conn.execute("INSERT INTO holdings(id,code,name) VALUES (1,'600001','Structural fixture')")
-    conn.execute("INSERT INTO holdings(id,code,name) VALUES (2,'600002','Other structural fixture')")
-    conn.execute("INSERT INTO holding_thesis_versions(id,holding_id,version,l1,l2,rewrite_reason,status,created_at)"
-                 " VALUES (1,1,1,'Structural L1','Structural L2','fixture','active','2026-11-01')")
-    for identity, holding, active in ((1,1,1),(2,1,0),(3,2,1)):
-        conn.execute("INSERT INTO holding_l3_conditions(id,holding_id,condition_text,created_at,updated_at,is_active)"
-                     " VALUES (?,?, 'Structural condition','2026-11-01','2026-11-01',?)", (identity,holding,active))
-    for identity, status in ((1,'active'),(2,'pending'),(3,'resolved')):
-        conn.execute("INSERT INTO holding_alerts(id,holding_id,code,level,category,reason_code,reason,status,opened_at,updated_at)"
-                     " VALUES (?,1,'600001','yellow','unverified',?,'Structural alert',?,'2026-11-01','2026-11-01')",
-                     (identity,f'structural-{identity}',status))
-    conn.execute("INSERT INTO holding_tier_state(holding_id,updated_at) VALUES (1,'2026-11-01')")
-    seeds = [seed(), seed(code='600002', cycle_id='legacy:2', legacy_holding_id=2)]
+    directory = tmp_path / 'account-evidence'
+    sha = evidence.store(directory, b'Structural analysis evidence')
+    seeds = [seed(), seed(code='600002', cycle_id='legacy:2')]
     ledger.initialize(conn, principal, 'a', dict(positions={s.code: s.shares for s in seeds}, cash='10000'),
                       datetime.fromisoformat('2026-11-01T00:00:00+08:00'), directory, sha, tolerance=Decimal(0))
     position_store.initialize(conn, principal, 'a', seeds, directory, [sha])

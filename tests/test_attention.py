@@ -35,10 +35,10 @@ def test_saved_feedback_without_a_result_remains_explicit(conn, status):
 
 def test_identical_requests_deduplicate_before_limit_and_completion(conn):
     # A repeated delivery of the actual captured request, not an invented report.
-    conn.execute("INSERT INTO runs(id,kind,code,status,created_at,request)"
-                 " SELECT 1000,kind,code,'queued',created_at,request FROM runs WHERE id=18")
-    conn.execute("INSERT INTO runs(id,kind,code,status,created_at,request)"
-                 " SELECT 1001,kind,code,'queued',created_at,request FROM runs WHERE id=18")
+    conn.execute("INSERT INTO runs(id,kind,code,status,created_at,intent,request)"
+                 " SELECT 1000,kind,code,'queued',created_at,intent,request FROM runs WHERE id=18")
+    conn.execute("INSERT INTO runs(id,kind,code,status,created_at,intent,request)"
+                 " SELECT 1001,kind,code,'queued',created_at,intent,request FROM runs WHERE id=18")
     rows, more = reading.pending_reviews(conn, limit=1)
     assert [r['id'] for r in rows] == [1001] and not more
     # Request replay must not supersede the live item.

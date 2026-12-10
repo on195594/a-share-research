@@ -100,16 +100,16 @@ def problems(value, table: list[dict]) -> list[str]:
     return out
 
 
-def _json_numbers(value):
+def json_numbers(value):
     if isinstance(value, Decimal):
         result = float(value)
         if not (-float('inf') < result < float('inf')):
             raise ValueError("情景测算数值超出 JSON 可表示范围，请核对假设")
         return result
     if isinstance(value, dict):
-        return {key: _json_numbers(item) for key, item in value.items()}
+        return {key: json_numbers(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_json_numbers(item) for item in value]
+        return [json_numbers(item) for item in value]
     return value
 
 
@@ -134,7 +134,7 @@ def compute(valuation, table, market_date, *, pe_reference=None, consensus=None)
     """Frozen inputs; fractions are ratios, profit/cap 亿元, prices 元. JSON-ready output."""
     with localcontext() as context:
         context.prec = 40
-        return _json_numbers(_compute(valuation, table, market_date, pe_reference, consensus))
+        return json_numbers(_compute(valuation, table, market_date, pe_reference, consensus))
 
 
 def price_zone(close, support, stretched):
@@ -172,7 +172,7 @@ def at(calc: dict, close, day: str) -> dict:
 
     try:
         p = number(close, '收盘价')
-        empty['close'] = _json_numbers(p)
+        empty['close'] = json_numbers(p)
         if not isinstance(calc, dict):
             raise ValueError('缺少估值测算，无法滚动测算')
         if calc.get('not_priced'):
@@ -205,7 +205,7 @@ def at(calc: dict, close, day: str) -> dict:
                 probabilities = {name: number(calc['v2']['probabilities'][name], f'v2.{name}') for name in SCENARIOS}
                 v2 = expected(totals, probabilities, close=p, cap=current_cap, base_close=base_close, base_cap=cap,
                               horizon=horizon, r=r, r_low=r_low)
-            return _json_numbers({
+            return json_numbers({
                 'annual_returns': {name: (total / current_cap) ** (1 / horizon) - 1 for name, total in totals.items()},
                 # Sensitivity endpoint within the frozen nonnegative dividend assumption, not a realized-return bound.
                 'neutral_return_without_dividends': ((neutral_exit / current_cap) ** (1 / horizon) - 1
@@ -333,7 +333,7 @@ def consensus(rows: list[dict], years: list[int], as_of: str, *, coverage=None) 
             status = "unavailable"
         elif coverage["covered_days"] < coverage["trading_days"] or coverage["truncated_days"]:
             status = "partial"
-    return _json_numbers({"status": status, "years": result, "coverage":
+    return json_numbers({"status": status, "years": result, "coverage":
                           {key: coverage[key] for key in ("trading_days", "covered_days", "truncated_days")}
                           if coverage is not None else None})
 

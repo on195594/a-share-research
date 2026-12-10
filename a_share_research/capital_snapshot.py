@@ -2,14 +2,15 @@
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
+from pathlib import Path
 import sqlite3
 
 from a_share_research import db, market, overview, research_queries
-from a_share_research.account import nav
+from a_share_research.account import ledger, nav
 from a_share_research.account.reconciliation import Projection
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
-from a_share_research.policy import account_view, capture, identity, registry
-from a_share_research.policy.v0 import account_store, commands_holdings, domain, paths, risk_policy
+from a_share_research.policy import domain, identity, monitor_engine, registry, risk, service
+from a_share_research.industry import industry_cache_path
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -32,91 +33,74 @@ def decision_parameters(conn: sqlite3.Connection, snapshot: Snapshot) -> dict:
     """Resolve adjudication limits from the frozen identity, including after a policy switch."""
     manifest = registry._version(conn, snapshot.identity)
     parameters = manifest['parameters']
-    if missing := risk_policy.DECISION_FIELDS - parameters.keys():
+    if missing := risk.DECISION_FIELDS - parameters.keys():
         raise registry.PolicyError(f'冻结政策缺少资金裁决参数：{", ".join(sorted(missing))}')
     if not identity.installed(manifest):
         raise registry.PolicyError('冻结政策的规则或指南与宿主版本不一致')
     return parameters
 
 
-def _account_scope(conn):
-    scope, = conn.execute("SELECT json_extract(watermark,'$.account_scope') FROM account_source WHERE id=1").fetchone()
-    return scope
-
-
-def _still_current(conn, account_id, scope, activation_id, version, held_codes):
-    try:
-        bound_id = account_view.bound_account_id(conn)
-    except registry.PolicyError:
-        return False
-    if bound_id != account_id or _account_scope(conn) != scope:
-        return False
-    current = registry._current(conn)
-    if current is None or current['id'] != activation_id:
-        return False
-    current_version, projection = conn.execute('SELECT version,projection FROM account_books WHERE account_id=?',
-                                               (account_id,)).fetchone()
-    return current_version == version and Projection.model_validate_json(projection).positions.keys() == held_codes
-
-
 def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -> FrozenSnapshot:
     """Price a ledger revision outside the read transactions, then verify it before returning."""
     for attempt in range(2):
         with db.transaction(conn, immediate=False):
-            account_id = account_view.bound_account_id(conn)
-            now = domain.cst_now()
-            scope = _account_scope(conn)
-            activation = registry._current(conn)
-            if activation is None:
-                raise registry.PolicyError('资金快照需要当前生效政策')
-            parameters = registry._version(conn, activation['identity'])['parameters']
-            capture._current_policy(parameters, now)
+            account_id = ledger.verified_bound_account(conn)
+            now = datetime.fromisoformat(db.now())
+            watermarks = service.watermarks(conn)
+            scope = watermarks['account_scope']
+            activation, manifest = service._active(conn)
+            parameters = manifest['parameters']
             if parameters.get('account_scope') != scope:
                 raise registry.PolicyError('生效政策与绑定账本的资金范围不一致')
 
-            opened, version, projection = conn.execute('SELECT opened_at,version,projection FROM account_books '
+            opened, projection = conn.execute('SELECT opened_at,projection FROM account_books '
                                                        'WHERE account_id=?', (account_id,)).fetchone()
             book = Projection.model_validate_json(projection)
-            policy_book = account_store.project(conn, account_id)
+            cycles = service.cycle_facts(conn, account_id)
             book_snapshot = nav._book(conn, account_id)
-            held_codes = set(book.positions)
-            codes = sorted(held_codes | set(candidate_codes))
+            codes = sorted(book.positions.keys() | set(candidate_codes))
+            database, = conn.execute("SELECT file FROM pragma_database_list WHERE name='main'").fetchone()
 
         history = market.CloseHistory()
         days = trading_days(opened, now, history)
         close_day = max(days)
         close_time = now if close_day == now.date() else datetime.combine(close_day, time.max, db.SHANGHAI)
-        quotes, industry = commands_holdings.fetch_monitor_price_quotes(codes, paths.industry_cache_path(db.DATA))
+        quotes, industry = market.fetch_monitor_price_quotes(codes, industry_cache_path(Path(database).parent),
+                                                              quote_day=close_day.isoformat())
         industries = industry.value if industry is not None and industry.status == 'ok' and industry.value else {}
         holdings = {}
         holding_names = {}
-        for row in policy_book['holdings']:
-            if row['exit_date'] is not None:
+        for facts in cycles:
+            cycle = facts.cycle
+            if cycle.exit_date is not None:
                 continue
-            code = row['code']
-            holding_names[code] = row['name']
-            quote = capture.holding_quote(code, quotes[code], close_time)
+            code = cycle.code
+            holding_names[code] = cycle.name
+            quote = market.holding_quote(code, quotes[code], close_time)
             if quote is None:
                 raise ValueError(f'{code} 缺少有效收盘价，无法冻结资金快照')
             shares = book.positions[code]
             benchmark = code == domain.BENCHMARK  # quasi-cash sleeve: no framework or stop line
-            if not benchmark and (row['framework'] is None or row['stop_loss_20'] is None):
+            baseline = facts.analysis.policy_baseline
+            stop = monitor_engine.cycle_risk_basis(facts).stop_loss_20
+            if not benchmark and (baseline is None or stop is None):
                 raise ValueError(f'{code} 的持仓投影缺少框架或第二档参考止损线')
             holdings[code] = PricedHolding(shares=shares, sellable_shares=0 if quote.suspended else shares,
                                            suspended=bool(quote.suspended), close=Decimal(str(quote.price)),
-                                           framework=None if benchmark else row['framework'],
-                                           stop_loss_20=None if benchmark else Decimal(str(row['stop_loss_20'])))
+                                           framework=None if benchmark else baseline.framework,
+                                           stop_loss_20=None if benchmark else stop)
         candidates = {}
         for code in sorted(set(candidate_codes) - holdings.keys()):
             quote = quotes[code]
-            if quote is not None and not quote.suspended and capture.holding_quote(code, quote, close_time):
+            if quote is not None and not quote.suspended and market.holding_quote(code, quote, close_time):
                 candidates[code] = Decimal(str(quote.price))
         candidate_industries = {code: industries[code] for code in candidates if code in industries}
         assets = book.cash + sum(h.shares * h.close for h in holdings.values())
         high = nav.pool_high_water(*book_snapshot, trading_days=days, total_assets=assets, history=history)
 
         with db.transaction(conn, immediate=False):
-            if not _still_current(conn, account_id, scope, activation['id'], version, held_codes):
+            current = registry._current(conn)
+            if current is None or current['id'] != activation['id'] or service.watermarks(conn) != watermarks:
                 if attempt == 0:
                     continue
                 raise ValueError('冻结资金快照期间账户账本、持仓或生效政策发生变化，已中止')

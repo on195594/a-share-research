@@ -11,7 +11,7 @@ import requests
 
 from a_share_research.core.providers import sina_quotes
 
-CAPTURES = Path(__file__).parents[1] / "policy_v0" / "fixtures" / "sina"
+CAPTURES = Path(__file__).parents[1] / "policy" / "fixtures" / "sina"
 PREOPEN = (CAPTURES / "20261119-0904-preopen.txt").read_text(encoding="utf-8")
 INTRADAY = (CAPTURES / "20261119-0931-intraday.txt").read_text(encoding="utf-8")
 CODES = ["600036", "000001", "920189", "600900"]

@@ -13,32 +13,27 @@ from support.positions import batch, event, submit
 def test_bound_account_reads_only_selected_ledger_and_is_read_only(bound_book):
     path, conn, principal, _, _ = bound_book
     before = list(conn.iterdump())
-    result = account_view.current(conn, principal, path)
+    result = account_view.current(conn, principal)
     assert result['codes'] == ['600001']
-    assert result['source']['mode'] == 'ledger'
-    assert result['source']['watermark']['account_id'] == 'a'
+    assert result['source']['account_id'] == 'a'
     assert list(conn.iterdump()) == before
 
 
-def test_missing_mirror_or_corrupt_projection_are_rejected(bound_book):
+def test_unbound_account_and_corrupt_projection_are_rejected(bound_book):
     path, conn, principal, _, _ = bound_book
     conn.execute("UPDATE account_books SET projection=?", (json.dumps({'positions': {}, 'cash': '10000'}),))
     with pytest.raises(registry.PolicyError, match='无法核对'):
-        account_view.current(conn, principal, path)
-    conn.execute("UPDATE account_source SET mode='mirror', watermark='{}' WHERE id=1")
+        account_view.current(conn, principal)
+    conn.execute("UPDATE account_books SET is_bound=0")
     with pytest.raises(registry.PolicyError, match='已核对'):
-        account_view.current(conn, principal, path)
-    conn.execute('DELETE FROM account_source')
-    with pytest.raises(registry.PolicyError, match='已核对'):
-        account_view.current(conn, principal, path)
+        account_view.current(conn, principal)
 
 
 def test_closed_ledger_does_not_resurrect_active_legacy_row(bound_book):
     path, conn, principal, directory, sha = bound_book
     book = (conn, principal, directory, sha)
     assert submit(book, batch(book, [event('sell')], shares=0, cash='11200'))['status'] == 'posted'
-    assert conn.execute('SELECT count(*) FROM holdings WHERE exit_date IS NULL').fetchone()[0] == 1
-    assert account_view.current(conn, principal, path)['codes'] == []
+    assert account_view.current(conn, principal)['codes'] == []
 
 
 def test_unconvertible_ledger_code_is_explicit_failure(tmp_path, monkeypatch):
@@ -51,10 +46,8 @@ def test_unconvertible_ledger_code_is_explicit_failure(tmp_path, monkeypatch):
             "UPDATE account_books SET projection=? WHERE account_id='a'",
             (json.dumps({'positions': {'not-an-a-share': 100}, 'cash': '10000'}),),
         )
-        monkeypatch.setattr(account_view.monitor, '_source',
-                            lambda *a, **k: ({'mode': 'ledger', 'watermark': {'account_id': 'a'}}, []))
-        with pytest.raises(registry.PolicyError, match='不能转换为研究公司代码'):
-            account_view.current(conn, principal, path)
+        with pytest.raises(registry.PolicyError, match='无法核对'):
+            account_view.current(conn, principal)
 
 
 def test_current_account_rejects_revoked_key(bound_book):
@@ -73,7 +66,7 @@ def test_verified_empty_ledger_is_distinct_from_missing_source(tmp_path):
     with db.migrate_database(path) as conn:
         principal = api_keys.authenticate(conn, api_keys.create(conn, 'empty'))
         bind_empty_ledger(conn, principal, tmp_path)
-        assert account_view.current(conn, principal, path)['codes'] == []
-        conn.execute('DELETE FROM account_source')
+        assert account_view.current(conn, principal)['codes'] == []
+        conn.execute('UPDATE account_books SET is_bound=0')
         with pytest.raises(registry.PolicyError, match='已核对'):
-            account_view.current(conn, principal, path)
+            account_view.current(conn, principal)

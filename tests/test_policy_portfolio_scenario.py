@@ -1,17 +1,16 @@
 """Derived scenario transport contracts; fixture scenarios are NOT financial evidence."""
 from copy import deepcopy
-import json
-from pathlib import Path
 import sqlite3
 
 from fastapi.testclient import TestClient
 import pytest
 
 from a_share_research import api_keys
-from a_share_research.policy import derived, evaluation, monitor, registry
-from a_share_research.policy.v0.portfolio_scenario import compare
+from a_share_research.policy import registry, service
+from a_share_research.policy.portfolio_scenario import compare
+from policy.helpers import snapshot, stock
 from support.mcp import ORIGIN, tool_data, tool_error
-from support.policy import historical_replay
+from a_share_research import gate
 
 PROPOSAL = dict(sales={'600000': 100}, fees=5.0)
 
@@ -20,12 +19,12 @@ PROPOSAL = dict(sales={'600000': 100}, fees=5.0)
 def parent(policy_setup):
     setup = policy_setup
     path, conn, principals, _, active, _, _ = setup
-    return monitor.run(conn, principals['assistant'], path, 'scenario-parent', active['id'])
+    return service.evaluate_monitor(conn, principals['assistant'], path, 'scenario-parent', active['id'])
 
 
 def run(setup, parent, request='scenario', **kwargs):
     path, conn, principals, _, active, _, _ = setup
-    return derived.run_portfolio_scenario(conn, principals['assistant'], path, request,
+    return service.portfolio_scenario(conn, principals['assistant'], path, request,
                                   kwargs.pop('expected', active['id']), kwargs.pop('reference', parent['id']),
                                   kwargs.pop('proposal', PROPOSAL))
 
@@ -37,20 +36,20 @@ def account_rows(conn):
 
 def test_unavailable_reference_hashes_idempotence_no_capture_or_account_write(policy_setup, parent, monkeypatch):
     setup = policy_setup
-    monkeypatch.setattr(monitor, 'bounded_capture', lambda *a, **k: pytest.fail('scenario cannot capture inputs'))
-    monkeypatch.setattr(monitor, 'capture', lambda *a, **k: pytest.fail('scenario cannot capture inputs'))
+    monkeypatch.setattr(service, '_bounded_collect', lambda *a, **k: pytest.fail('scenario cannot capture inputs'))
+    monkeypatch.setattr(service, '_collect', lambda *a, **k: pytest.fail('scenario cannot capture inputs'))
     _, conn, principals, _, active, _, _ = setup
     before = account_rows(conn)
     original = deepcopy(parent)
     saved = run(setup, parent)
     assert saved['mode'] == 'derived_portfolio_scenario'
-    assert saved['capture_context']['schema_version'] == 7
-    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'])
-    assert saved['input']['snapshot'] == parent['result']
-    assert saved['input']['proposal'] == PROPOSAL | {'cash': None}
+    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'], input_hash=gate.digest(parent['input']),
+                                                       result_hash=gate.digest(parent['result']))
+    assert 'snapshot' not in saved['input']
+    assert saved['input']['proposal'] == service.ScenarioProposal.model_validate(PROPOSAL).model_dump(mode='json')
     assert 'input_hash' not in saved and 'result_hash' not in saved
-    assert saved['result']['status'] == 'unavailable' and saved['result']['exit_code'] == 1
-    assert saved['result']['stderr'] and saved['result']['stdout'] == ''
+    assert saved['result']['status'] == 'unavailable'
+    assert saved['result']['error'] and saved['result']['scenario'] is None
     assert run(setup, parent) == saved
     assert registry.evaluation(conn, principals['assistant'], saved['id']) == saved
     assert registry.inspect(conn) == []
@@ -62,37 +61,30 @@ def test_unavailable_reference_hashes_idempotence_no_capture_or_account_write(po
 
 
 def test_ready_captured_snapshot_transport_matches_pure_comparison(policy_setup, monkeypatch):
-    # Transport injection only: saved no_action fixture remains unchanged; no live account claim.
-    setup = policy_setup
-    snapshot = json.loads((Path(__file__).parent / 'policy_v0/fixtures/monitor/agent-behavior-snapshots.json').read_text())['no_action']
-    snapshot['account']['risk_policy'] = deepcopy(setup[3]['parameters'])
-    original = deepcopy(snapshot)
-    monkeypatch.setattr(evaluation, 'evaluate', lambda *a: deepcopy(snapshot))
-    path, conn, principals, _, active, _, _ = setup
+    path, conn, principals, manifest, active, _, _ = policy_setup
+    view = snapshot([stock('600000', shares=100, price=10)], policy=manifest['parameters'], ledger_cash=99000)
+    monkeypatch.setattr(service, '_calculate', lambda *args: view)
     before = account_rows(conn)
-    parent = monitor.run(conn, principals['assistant'], path, 'captured-scenario', active['id'])
-    saved = run(setup, parent)
-    assert saved['result']['status'] == 'ready' and saved['result']['exit_code'] == 0
-    assert json.loads(saved['result']['stdout']) == compare(snapshot, PROPOSAL['sales'], fees=PROPOSAL['fees'])
-    assert saved['input']['snapshot'] == original and snapshot == original
+    parent = service.evaluate_monitor(conn, principals['assistant'], path, 'captured-scenario', active['id'])
+    saved = run(policy_setup, parent)
+    assert saved['result']['status'] == 'ready'
+    expected = service.ScenarioResult(status='ready', scenario=compare(view, PROPOSAL['sales'], fees=PROPOSAL['fees']))
+    assert saved['result'] == expected.model_dump(mode='json')
     assert account_rows(conn) == before and registry.inspect(conn) == []
 
 
 def test_cross_operation_request_conflict_and_invalid_parent_kinds(policy_setup, parent):
     setup = policy_setup
     path, conn, principals, _, active, _, _ = setup
-    sizing = derived.run_position_size(conn, principals['assistant'], path, 'sizing-request', active['id'], parent['id'],
+    sizing = service.position_size(conn, principals['assistant'], path, 'sizing-request', active['id'], parent['id'],
                                        dict(code='600900', price=29.5, framework='A'))
     with pytest.raises(registry.PolicyError, match='不同'):
         run(setup, parent, 'sizing-request')
-    with pytest.raises(registry.PolicyError, match='服务端监控'):
+    with pytest.raises(registry.PolicyError, match='当前账本'):
         run(setup, sizing, 'derived-parent')
-    replay = historical_replay(setup, 'scenario-replay')
-    with pytest.raises(registry.PolicyError, match='服务端监控'):
-        run(setup, replay, 'replay-parent')
     saved = run(setup, parent)
     with pytest.raises(registry.PolicyError, match='不同'):
-        derived.run_position_size(conn, principals['assistant'], path, saved['request_id'], active['id'], parent['id'],
+        service.position_size(conn, principals['assistant'], path, saved['request_id'], active['id'], parent['id'],
                                   dict(code='600900', price=29.5, framework='A'))
 
 
@@ -100,8 +92,8 @@ def test_source_and_policy_drift_preserve_saved_retry(policy_setup, parent):
     setup = policy_setup
     _, conn, principals, manifest, active, _, _ = setup
     saved = run(setup, parent)
-    conn.execute("UPDATE account_source SET updated_at='scenario-drift'")
-    with pytest.raises(registry.PolicyError, match='来源'):
+    conn.execute('UPDATE account_books SET is_bound=0')
+    with pytest.raises(registry.PolicyError, match='当前账本'):
         run(setup, parent, 'new-source')
     new = registry.activate(conn, manifest['identity'], expected_id=active['id'],
                             request_id='scenario-reactivate', reason='transport fixture')
@@ -109,7 +101,7 @@ def test_source_and_policy_drift_preserve_saved_retry(policy_setup, parent):
     assert registry.evaluation(conn, principals['assistant'], saved['id']) == saved
     with pytest.raises(registry.PolicyError, match='生效政策'):
         run(setup, parent, 'old-activation')
-    with pytest.raises(registry.PolicyError, match='服务端监控'):
+    with pytest.raises(registry.PolicyError, match='当前账本'):
         run(setup, parent, 'new-activation', expected=new['id'])
     assert registry.inspect(conn) == []
 

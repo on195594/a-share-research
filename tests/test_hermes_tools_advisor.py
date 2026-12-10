@@ -1,11 +1,11 @@
 """Service-rendered advisor notifications from captured disclosures, cards and evaluations."""
 from copy import deepcopy
-from datetime import date
+from datetime import date, datetime
 import json
 
 import pytest
 
-from a_share_research.policy.v0 import monitor_research
+from a_share_research.policy import research_cards
 from a_share_research import disclosure_checks
 from a_share_research.tools import advisor_text
 from support.hermes import ROOT
@@ -13,8 +13,8 @@ from support.hermes import ROOT
 
 @pytest.fixture
 def prompts():
-    card = json.loads((ROOT / 'tests/policy_v0/fixtures/monitor/research-card-stance.json').read_text())['card']
-    _, prompts, _ = monitor_research.summarize({'status': 'ok', 'cards': [card], 'missing': []}, [], date(2026, 11, 4))
+    card = json.loads((ROOT / 'tests/policy/fixtures/monitor/research-card-stance.json').read_text())['card']
+    _, prompts, _ = research_cards.summarize({'status': 'ok', 'cards': [card], 'missing': []}, [], date(2026, 11, 4))
     return [p for p in prompts if p['kind'] == 'research_opportunity']
 
 
@@ -92,11 +92,11 @@ def test_weekly_includes_opportunity_cost(conn):  # noqa: F811
 
     from a_share_research import scans
 
-    cards_payload = json.loads((ROOT / 'tests/policy_v0/fixtures/monitor/research-cards.json').read_text())['response']
+    cards_payload = json.loads((ROOT / 'tests/policy/fixtures/monitor/research-cards.json').read_text())['response']
     for item in cards_payload['cards']:
         if value := item['current']['valuation']:
             value['neutral_return_without_dividends'] = value['annual_returns']['中性']
-    _, prompts, _ = monitor_research.summarize(
+    _, prompts, _ = research_cards.summarize(
         {'status': 'ok', 'cards': cards_payload['cards'], 'missing': []}, ['600900'], date(2026, 11, 2))
     opportunity_prompts = [p for p in prompts if p['kind'] == 'opportunity_cost']
     assert len(opportunity_prompts) == 1
@@ -130,8 +130,10 @@ def test_schedule_text_matches_captured_hermes_output(policy_setup, monkeypatch,
     monkeypatch.setenv('PUBLIC_BASE_URL', 'https://stock.test')
     _, _, source = replay_disclosure(conn)
     ctx = Context(conn, database, principals['assistant'])
-    card = json.loads((ROOT / 'tests/policy_v0/fixtures/monitor/research-card-stance.json').read_text())['card']
-    bundle.update(now=stamp, research_result={'cards': [card], 'status': 'ok', 'missing': []})
+    card = json.loads((ROOT / 'tests/policy/fixtures/monitor/research-card-stance.json').read_text())['card']
+    bundle.now = datetime.fromisoformat(stamp)
+    bundle.quote_day = bundle.now.date()
+    bundle.research_result = {'cards': [card], 'status': 'ok', 'missing': []}
 
     def lookup(slot):
         return invoke(ctx, 'schedule_run', {'job': job, 'slot': slot})['data']

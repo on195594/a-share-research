@@ -5,6 +5,7 @@ Reports are the captured continuation records; a holdings-aware report is a mark
 """
 from contextlib import closing
 import json
+import sqlite3
 from pathlib import Path
 import sys
 
@@ -12,8 +13,10 @@ import pytest
 
 from a_share_research import (agenda, api_keys, db, material as materials, overview, reading, research,
                               service, validation, zones)
+from a_share_research.account import ledger
 from a_share_research.research_tools import research_methods
-from a_share_research.tools.registry import Context, invoke
+from a_share_research.tools import Context
+from a_share_research.tools.registry import invoke
 
 DATA = Path(__file__).with_name('data')
 SNAPSHOT = {'code': '603606', 'frozen_at': '2026-11-26T10:00:00+08:00', 'status': 'unheld',
@@ -102,9 +105,9 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
     for task in (run, feedback):
         db.update_run(web.conn, task, status='failed')
     proxy_id = api_keys.enable_web_proxy(conn)
-    conn.execute("UPDATE account_source SET mode='mirror' WHERE id=1")
+    conn.execute("UPDATE account_books SET is_bound=0 WHERE is_bound=1")
     assert not web._holdings_actions()  # Proxy configured without a bound ledger.
-    conn.execute("UPDATE account_source SET mode='ledger' WHERE id=1")
+    ledger.bind_account(conn, 'a')
     assert api_keys.revoke(conn, proxy_id)
     initial = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
     for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, csrf),
@@ -205,7 +208,7 @@ def test_held_unheld_and_unverified_come_from_stored_ledger_records(bound_book):
     # No stored close or verified total-asset record: the weight is a recorded gap, not an estimate.
     assert held['weight']['weight_pct'] is None and held['weight']['reason']
     assert any(gap.startswith('仓位权重缺失') for gap in held['gaps'])
-    conn.execute("UPDATE account_source SET mode='mirror' WHERE id=1")
+    conn.execute("UPDATE account_books SET is_bound=0 WHERE is_bound=1")
     assert overview.holdings_snapshot(conn, '600001', frozen_at=frozen_at)['status'] == 'unverified'
 
 
@@ -233,7 +236,7 @@ def test_snapshot_renders_for_research_without_account_identity_and_survives_rep
     held = {'code': '603606', 'frozen_at': '2026-11-26T10:00:00+08:00', 'status': 'held',
             'account': {'account_id': 'secret-account', 'version': 9, 'source_updated_at': 'x'},
             'position': {'cycle_id': 'c1', 'name': '东方电缆', 'shares': 300, 'cost_price': '38.5',
-                         'buy_date': '2026-06-02', 'holding_days': 177, 'revision_id': 4,
+                         'buy_date': '2026-06-02', 'holding_days': 177, 'revision_version': 4,
                          'theses': [{'version': 2, 'l1': '海缆订单', 'l2': '毛利率', 'created_at': '2026-06-02'}]},
             'monitor': None, 'weight': {'weight_pct': None, 'reason': '没有已核实的账户总资产记录',
                                         'total_assets': None, 'close': 41.0, 'close_date': '2026-11-25'},
@@ -244,7 +247,7 @@ def test_snapshot_renders_for_research_without_account_identity_and_survives_rep
     assert '知仓研究' not in blind.prompt_block() and '知仓研究' in block
     assert '海缆订单' in block and '受理时在仓' in block and '不能推定企业价值' in block
     assert 'frozen_at' not in block
-    assert 'secret-account' not in block and 'revision_id' not in block
+    assert 'secret-account' not in block and 'revision_version' not in block
     assert aware.snapshot()['sha256'] != blind.snapshot()['sha256']
 
     run_id = db.create_run(conn, aware.code, status='failed')
@@ -286,11 +289,11 @@ def test_replay_cli_refuses_missing_or_old_database(tmp_path, monkeypatch, has_o
     monkeypatch.setattr(db, "DATA", data)
     monkeypatch.setattr(sys, "argv", ["research", "--replay", "1"])
     if has_old_database:
-        with monkeypatch.context() as old:
-            old.setattr(db, "MIGRATIONS", db.MIGRATIONS[:-1])
-            db.migrate_database().close()
+        data.mkdir()
+        with closing(sqlite3.connect(path)) as old:
+            old.execute("PRAGMA user_version=31")
         before = path.read_bytes()
-    with pytest.raises(RuntimeError, match="请先执行显式迁移"):
+    with pytest.raises(RuntimeError, match="cutover_v32" if has_old_database else "请先执行显式迁移"):
         research.main()
     if has_old_database:
         assert path.read_bytes() == before
@@ -383,7 +386,7 @@ def test_holdings_corrections_neither_join_nor_retire_blind_methods(tmp_path):
     captured = json.loads((DATA / 'research-methods.json').read_text())['reports']
     conn = db.migrate_database(tmp_path / 'app.db')
     for row in captured:
-        conn.execute('INSERT INTO runs(id,code,status,created_at,request) VALUES (?,?,?,?,?)',
+        conn.execute("INSERT INTO runs(id,code,status,created_at,intent,request) VALUES (?,?,?,?,'feedback',?)",
                      (row['run_id'], row['code'], 'done', row['created_at'], json.dumps(row['request'])))
         conn.execute('INSERT INTO reports(id,run_id,code,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?)',
                      (row['id'], row['run_id'], row['code'], row['period'], row['passed'],
@@ -413,7 +416,7 @@ def test_blind_and_holdings_first_samples_do_not_displace_each_other(tmp_path, m
     later = row['created_at'][:11] + '23:59:00+08:00'
     for report_id, created, request in ((700, row['created_at'], blind | {'holdings_context': True}),
                                         (701, later, blind)):
-        conn.execute('INSERT INTO runs(id,kind,code,status,created_at,request) VALUES (?,?,?,?,?,?)',
+        conn.execute("INSERT INTO runs(id,kind,code,status,created_at,intent,request) VALUES (?,?,?,?,?,'user_question',?)",
                      (report_id, 'research', row['code'], 'done', created, json.dumps(request)))
         conn.execute('INSERT INTO reports(id,run_id,code,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?)',
                      (report_id, report_id, row['code'], row['period'], 1, json.dumps(body), created))

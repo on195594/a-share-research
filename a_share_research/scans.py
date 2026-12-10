@@ -8,7 +8,6 @@ import json
 import logging
 import math
 import re
-import sqlite3
 
 from a_share_research import report as report_body
 from a_share_research import companies, db, disclosure_checks, research_queries, stance, valuation
@@ -16,7 +15,9 @@ from a_share_research.core import stock_codes
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.report import RESOLVED, event_context, event_evidence as event_evidence, period_of as period_of
 from a_share_research.research_queries import (
-    RequestError, VERSION, aware_shanghai as instant, event_reviews, events, open_events as open_events,
+    RequestError, VERSION, ScanHistory, aware_shanghai as instant, blind_card_codes, card_checks as card_checks,
+    card_or_none, closing_prices as _closing_prices, company_card as company_card, event_reviews, events,
+    open_events as open_events, stored_checks, subscription_scope,
 )
 
 log = logging.getLogger(__name__)
@@ -49,6 +50,8 @@ SIGNALS = ((GOVERNANCE, GOVERNANCE_ROUTINE, 3), (DISTRESS, DISTRESS_ROUTINE, 3),
 FORECAST = re.compile('业绩预告|业绩快报|业绩修正|业绩预亏|业绩预减|业绩预盈|业绩预增')
 PERIODIC = re.compile('年度报告|季度报告|年报|半年报|季报')
 EXTREMES = {'测算支持区', '测算透支区'}
+
+
 def classify(title: str) -> tuple[str, int] | None:
     if RISK.search(title):
         return 'major_risk', 2 if any(word in title for word in ('问询函', '关注函')) and '回复' in title else 3
@@ -154,50 +157,18 @@ def _add_origin(items, code, origin):
         item['origins'].append(origin)
 
 
-def subscription_scope(conn):
-    items = {}
-    for row in conn.execute(
-        'SELECT company_key, origin, added_at, last_close, last_close_date '
-        'FROM subscriptions ORDER BY company_key, rowid'
-    ):
-        code = row['company_key']
-        item = items.get(code)
-        if item is None:
-            items[code] = {
-                'code': code, 'origin': row['origin'], 'added_at': row['added_at'],
-                'last_close': row['last_close'], 'last_close_date': row['last_close_date'],
-                'origins': [row['origin']],
-            }
-            continue
-        if row['origin'] not in item['origins']:
-            item['origins'].append(row['origin'])
-        if row['added_at'] < item['added_at']:
-            item['added_at'] = row['added_at']
-        if row['last_close'] is not None and (
-            item['last_close'] is None or (row['last_close_date'] or '') >= (item['last_close_date'] or '')
-        ):
-            item['last_close'], item['last_close_date'] = row['last_close'], row['last_close_date']
-    return items
-
-
 def subscriptions(conn) -> list[dict]:
     return list(subscription_scope(conn).values())
 
 
-def _holding_codes(conn, account_sources):
-    if not account_sources:
+def _holding_codes(conn, include_holdings):
+    if not include_holdings:
         return ()
     from a_share_research.policy import account_view
-    from a_share_research.policy.v0.domain import BENCHMARK
+    from a_share_research.policy.domain import BENCHMARK
 
     # The benchmark sleeve is a fund: no company announcements or stock valuation to scan.
     return [code for code in account_view.current_holding_codes(conn, allow_unconfigured=True) if code != BENCHMARK]
-
-
-def blind_card_codes(conn):
-    return [row[0] for row in conn.execute(
-        f"SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id = r.run_id "
-        f"WHERE {research_queries.BLIND_FORMAL_REPORT} ORDER BY r.company_key")]
 
 
 def _scan_companies(conn, items, holdings):
@@ -208,10 +179,10 @@ def _scan_companies(conn, items, holdings):
     return list(items.values())
 
 
-def scan_scope(conn, *, account_sources: bool = True) -> list[dict]:
+def scan_scope(conn, *, include_holdings: bool = True) -> list[dict]:
     """Keep every source for a code, while preserving the primary origin for older clients."""
     with db.transaction(conn, immediate=False):
-        items = _scan_companies(conn, subscription_scope(conn), _holding_codes(conn, account_sources))
+        items = _scan_companies(conn, subscription_scope(conn), _holding_codes(conn, include_holdings))
         missing = [item for item in items if 'last_close' not in item]
         if missing:
             closes = _closing_prices(conn, codes=[item['code'] for item in missing])
@@ -297,162 +268,6 @@ def latency(event: dict, at: str) -> dict:
             'detection_to_judgment_seconds': (instant(finished) - detected).total_seconds() if finished else None,
             'backlog_days': max(0, (instant(at).date() - detected.date()).days) if event['action'] == 'deferred' else 0,
             'announcement_precision': 'date'}
-
-
-def card_checks(conn: sqlite3.Connection, report_id: int) -> list[dict]:
-    """Public effective disclosure checks; storage identities stay internal."""
-    fields = ('ref', 'kind', 'metric', 'period', 'source', 'announced',
-              'observed', 'outcome', 'direction', 'reason')
-    return [{key: check[key] for key in fields}
-            for check in disclosure_checks.latest(stored_checks(conn, report_id))]
-
-
-def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = None, history=None, reviews=None) -> dict:
-    """A2 read-only projection of the latest reviewed, non-feedback blind company research."""
-    if not stock_codes.KEY_RE.fullmatch(code):
-        raise RequestError("公司代码必须为六位数字")
-    keys = ",".join(f"'{key}'" for key in report_body.CARD_FIELDS)
-    row = conn.execute(
-        "SELECT r.id, r.name, r.created_at, COALESCE(u.finished_at,r.created_at) AS completed_at, r.period, "
-        f"(SELECT json_group_object(key, r.body -> fullkey) FROM json_each(r.body) WHERE key IN ({keys})) AS body "
-        "FROM reports r JOIN runs u ON u.id = r.run_id "
-        f"WHERE r.id=({research_queries.LATEST_FORMAL_REPORT_ID})", (code,),
-    ).fetchone()
-    if row is None:
-        raise RequestError("暂无通过复核的非纠错研究报告", 404)
-    body = json.loads(row["body"])
-    calc = body.get("valuation_calc")
-    summary = None
-    if isinstance(calc, dict):
-        summary = {k: calc[k] for k in ("rule", "zone", "zones", "implied", "consensus", "as_of", "close", "not_priced", "error")
-                   if k in calc}
-        if "scenarios" in calc:
-            summary["scenarios"] = {name: {"annual_return": scenario["annual_return"]}
-                                    for name, scenario in calc["scenarios"].items()}
-        if isinstance(calc.get("v2"), dict):
-            summary["v2"] = {k: calc["v2"][k] for k in ("rule", "probabilities", "annual_return", "zone", "support_below")}
-        summary["boundary"] = stance.on_boundary(calc)
-        summary["flip_distance"] = stance.flip_distance(calc)
-    history = history or ScanHistory(conn, scan_id)
-    if reviews is None:
-        reviews = event_reviews(conn, code)
-    pending = [e for e in reviews if e['review']['state'] not in RESOLVED]
-    failure = history.announcements.get(code)
-    if failure:
-        pending.append(failure)
-    current = history.close(code)
-    current['valuation'] = (valuation.at(calc, current['last_close'], current['last_close_date'])
-                            if current['last_close'] is not None else None)
-    if current['valuation'] is not None:
-        current['valuation']['boundary'] = stance.on_boundary(current['valuation'])
-        rolled = current['valuation']
-        # at() omits frozen inputs; restore them using its unchanged-share-count price basis.
-        rolled['flip_distance'] = stance.flip_distance({
-            **calc, **rolled, 'market_cap': calc['market_cap'] * rolled['close'] / calc['close'],
-        }) if rolled.get('v2') is not None else None
-    current['current_zone'] = current['valuation']['zone'] if current['valuation'] is not None else None
-    if pending:
-        current['note'] = '公告扫描未完成，区间暂停解读' if failure else '待复核，区间暂停解读'
-    return {"version": VERSION, "code": code, "name": row['name'], "report_id": row["id"], "period": row["period"],
-            "created_at": row['created_at'], "completed_at": row['completed_at'], "pending_events": pending, "current": current,
-            "status": "待复核" if pending else "有效",
-            "checks": card_checks(conn, row["id"]),
-            "check_failure": history.checks.get((code, row["id"])),
-            **{key: body.get(key) for key in report_body.CARD_FIELDS},
-            # Four card fields are reshaped rather than copied from the stored body.
-            "risks": [item["text"] for item in body.get("risks", [])[:3]],
-            "checkpoints": [{k: item[k] for k in ("text", "forecast") if k in item}
-                            for item in body.get("checkpoints", [])],
-            "valuation_calc": summary,
-            "open_questions": body.get("open_questions", [])}
-
-
-def card_or_none(conn, code: str, *, scan_id: int | None = None, history=None, reviews=None) -> dict | None:
-    try:
-        return company_card(conn, code, scan_id=scan_id, history=history, reviews=reviews)
-    except RequestError as exc:
-        if exc.status != 404:
-            raise
-        return None
-
-
-def _closing_prices(conn, closes=None, *, codes=None):
-    """Scan closes (supplied by ScanHistory, or looked up for codes), replaced by a subscription close
-    of the same or a later date."""
-    if closes is None:
-        closes = {}
-        # Only the newest scan recording each code, instead of decoding every scan.
-        for code in codes:
-            path = f'$.closes.{code}'
-            row = conn.execute('SELECT summary -> ? FROM scans WHERE summary -> ? IS NOT NULL'
-                               ' ORDER BY id DESC LIMIT 1', (path, path)).fetchone()
-            if row:
-                closes[code] = json.loads(row[0])
-    query = 'SELECT company_key, last_close, last_close_date FROM subscriptions WHERE last_close IS NOT NULL'
-    params = ()
-    if codes is not None:
-        query += ' AND company_key IN (SELECT value FROM json_each(?))'
-        params = (json.dumps(codes),)
-    for row in conn.execute(query + ' ORDER BY rowid', params):
-        previous = closes.get(row['company_key'])
-        if not previous or row['last_close_date'] >= previous['last_close_date']:
-            closes[row['company_key']] = {k: row[k] for k in ('last_close', 'last_close_date')}
-    return closes
-
-
-class ScanHistory:
-    """Current observations indexed from one snapshot, including legacy report-bound check failures."""
-
-    def __init__(self, conn, scan_id=None, *, fields=('closes', 'failures', 'check_failures', 'coverage_gaps',
-                                                      'scope', 'announcements_succeeded', 'checks_succeeded',
-                                                      'price_deferred')):
-        self.rows = []
-        self.announcements = {}
-        self.checks = {}
-        closes = {}
-        paths = ','.join(f"'$.{key}'" for key in fields)
-        legacy_sql = (
-            "CASE WHEN json_array_length(summary, '$.check_failures') > 0 THEN "
-            "(SELECT json_group_object(f.value ->> '$.code', coalesce("
-            "json_extract(summary, '$.before.' || (f.value ->> '$.code') || '.report_id'), "
-            "json_extract(summary, '$.cards.' || (f.value ->> '$.code') || '.report_id'))) "
-            "FROM json_each(summary,'$.check_failures') f WHERE (f.value ->> '$.report_id') IS NULL) "
-            "ELSE '{}' END"
-            if 'check_failures' in fields else "'{}'"
-        )
-        # Only old check failures need the report identity in the before/cards snapshots.
-        for row in conn.execute(f"""
-            SELECT id,status,requested_at,started_at,finished_at,error,json_extract(summary,{paths}) AS observations,
-                   {legacy_sql} AS legacy_ids
-            FROM scans ORDER BY id
-        """):
-            values = json.loads(row['observations']) if row['observations'] else []
-            summary = {k: v for k, v in zip(fields, values) if v is not None}
-            self.rows.append({k: row[k] for k in ('id', 'status', 'requested_at', 'started_at', 'finished_at', 'error')}
-                             | {'summary': summary})
-            closes.update(summary.get('closes', {}))
-            if row['status'] not in ('done', 'failed') and row['id'] != scan_id:
-                continue
-            for code in summary.get('announcements_succeeded', []):
-                self.announcements.pop(code, None)
-            if row['status'] == 'done':
-                for item in summary.get('scope', []):
-                    self.announcements.pop(item['code'], None)
-            for failure in reversed(summary.get('failures', [])):
-                if failure['stage'] == 'announcements':
-                    self.announcements[failure['code']] = {'kind': 'scan_failure', 'scan_id': row['id'], **failure}
-            for item in summary.get('checks_succeeded', []):
-                self.checks.pop((item['code'], item['report_id']), None)
-            if check_failures := summary.get('check_failures'):
-                legacy_ids = json.loads(row['legacy_ids'])
-                for failure in reversed(check_failures):
-                    code = failure['code']
-                    report = failure.get('report_id') or legacy_ids.get(code)
-                    self.checks[code, report] = {'kind': 'check_failure', **failure, 'report_id': report, 'scan_id': row['id']}
-        self.closes = _closing_prices(conn, closes) if 'closes' in fields else {}
-
-    def close(self, code):
-        return dict(self.closes.get(code, {'last_close': None, 'last_close_date': None}))
 
 
 def last_extreme_zones(history: list[dict]) -> dict[str, str]:
@@ -592,14 +407,6 @@ def completed_reviews(conn, since: str | None, at: str) -> list[dict]:
                 item['changed'] = item['change']['before'] != item['change']['after']
         result.append(item)
     return result
-
-
-def stored_checks(conn, report_id: int) -> list[dict]:
-    """Read append-only evidence in the pure judge's field vocabulary."""
-    rows = conn.execute('SELECT * FROM disclosure_checks WHERE report_id=? ORDER BY id', (report_id,))
-    return [dict(r) | {'ref': r['item_ref'], 'identity': r['source_identity'],
-                      'observed': json.loads(r['observed']),
-                      'evidence': json.loads(r['evidence']) if r['evidence'] else None} for r in rows]
 
 
 def check_detail(check: dict, item: dict, body: dict) -> str:
@@ -766,7 +573,7 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
             log.warning('scan %s could not verify the holding scope: %s', scan_id, exc)
             summary['failures'].append({'code': None, 'stage': 'holding_scope',
                                         'reason': '本次扫描未能核实账户持仓范围'})
-            scope = scan_scope(conn, account_sources=False)
+            scope = scan_scope(conn, include_holdings=False)
         history = _done_scans(conn, scan_id)
         # A code joining an existing scan history looks back 30 days on its first pass; those
         # old filings are recorded and reviewed, but do not each push a pending-review notice.

@@ -755,18 +755,16 @@ def batch_returns(batch: dict, results: dict | None, names: dict) -> dict | None
     entry and latest mark as a one-seat group, so it carries the same cost as the portfolios."""
     if not results:
         return None
-    labels = [("L5", "选定组合"), ("Q5", "机械前五"), ("Q20", "全部候选")]
-    if batch["rule"].get("version") in {"screen-v1.2", "screen-v1.3"}:
-        labels = [("L5", "大市值选定 L5"), ("Q5", "大市值机械 Q5"), ("Q20", "大市值候选 Q20"),
-                  ("SL3", "小市值选定 SL3"), ("SQ3", "小市值机械 SQ3")]
-    elif "S10" in results["values"]:
-        labels = [("Q5", "大市值机械 Q5"), ("Q20", "大市值候选 Q20"),
-                  ("SQ3", "小市值机械 SQ3"), ("S10", "小市值候选 S10")]
-        labels = [(key, label) for key, label in labels if key in results["values"]]
-    # The home summary keeps each selected group beside its mechanical control and its own size benchmark.
-    summary_keys = {"L5", "Q5", "SL3", "SQ3", "H00906.CSI", "H00852.CSI"}
-    if batch["rule"].get("version") == batches.ANNUAL_VERSION:
-        summary_keys = {"Q20", "H00906.CSI"}
+    group_labels = {"L5": "大市值选定 L5", "Q5": "大市值机械 Q5", "Q20": "大市值候选 Q20",
+                    "SL3": "小市值选定 SL3", "SQ3": "小市值机械 SQ3", "S10": "小市值候选 S10",
+                    "TOP": "强制排序前半组", "BOTTOM": "强制排序后半组"}
+    groups = batch["groups"]
+    labels = [(key, label) for key, label in group_labels.items() if key in results["values"]]
+    labels.extend((name, name) for name in groups if name not in group_labels)
+    summary_keys = {"Q5", "SQ3", "H00906.CSI", "H00852.CSI"}
+    summary_keys.update(key for key in ("L5", "SL3") if groups.get(key, {}).get("codes"))
+    if "Q5" not in groups:
+        summary_keys.add("Q20")
     labels += list(batch["rule"]["benchmarks"].items())
     rows, summary = [], []
     for key, label in labels:
@@ -778,7 +776,7 @@ def batch_returns(batch: dict, results: dict | None, names: dict) -> dict | None
             summary.append(rows[-1])
     mark = batch["marks"]["latest"]
     members = []
-    selected = (batch.get("l5") or {}).get("codes", []) + (batch.get("sl3") or {}).get("codes", [])
+    selected = [code for key in ("L5", "SL3") for code in groups.get(key, {}).get("codes", [])]
     for code in selected:
         value = batches.group_return(batch["entry"], mark, [code], 1, batch["rule"]["cost"])
         filled = batch["entry"]["prices"].get(code, {}).get("filled")
@@ -796,18 +794,18 @@ def funnel(batch: dict, labels: list[tuple[str, str]]) -> dict | None:
     return bars(rows, start=40.0, end=86.0)
 
 
-def batch_overview(batch: dict) -> dict | None:
-    """Industry distribution and 60-day pre-batches returns across the 20 batch candidates."""
-    q20 = batch.get("q20") or []
-    if not q20:
+def batch_overview(batch: dict, pool: str = "Q20", selected: str = "L5") -> dict | None:
+    """Industry mix and pre-screen momentum for one candidate pool."""
+    candidates = batch["groups"].get(pool, {}).get("candidates") or []
+    if not candidates:
         return None
-    l5 = set((batch.get("l5") or {}).get("codes") or [])
+    picked = set(batch["groups"].get(selected, {}).get("codes", []))
     counts: dict[str, int] = {}
     picked_industries: dict[str, int] = {}
-    for r in q20:
+    for r in candidates:
         ind = r.get("industry") or "未分类"
         counts[ind] = counts.get(ind, 0) + 1
-        if r.get("code") in l5:
+        if r.get("code") in picked:
             picked_industries[ind] = picked_industries.get(ind, 0) + 1
     ind_rows = []
     for ind, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
@@ -816,14 +814,14 @@ def batch_overview(batch: dict) -> dict | None:
                          "text": f"{n} 家" + (f"（选 {p}）" if p else ""),
                          "tip": f"{ind}：候选 {n} 家" + (f"，其中选定 {p} 家" if p else "")})
     mom_rows = []
-    for r in q20:
+    for r in candidates:
         ret = r.get("return_60d")
         val = float(ret) * 100 if isinstance(ret, (int, float)) else None
         name = r.get("name") or r.get("code", "")
-        mom_rows.append({"label": name, "value": val, "emphasis": r.get("code") in l5,
+        mom_rows.append({"label": name, "value": val, "emphasis": r.get("code") in picked,
                          "text": f"{val:+.1f}%" if val is not None else "—",
                          "tip": f"{name}：初筛前近 60 个交易日 {f'{val:+.2f}%' if val is not None else '未记录'}"
-                                + ("（选定）" if r.get("code") in l5 else "")})
+                                + ("（选定）" if r.get("code") in picked else "")})
     return {"industries": bars(ind_rows, start=30.0, end=78.0),
             "momentum": bars(mom_rows, start=28.0, end=82.0)}
 

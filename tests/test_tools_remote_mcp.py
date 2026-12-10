@@ -336,7 +336,7 @@ def test_preauthenticated_mcp_read_tool_uses_physical_read_only_connection(remot
     tool = TOOLS['research_cards']
 
     def attempt_write(ctx, args):
-        ctx.connection.execute("INSERT INTO runs(code, created_at) VALUES ('600519', '2026-11-24T00:00:00+08:00')")
+        db.create_run(ctx.connection, '600519')
         return {'data': {}}
 
     monkeypatch.setitem(TOOLS, tool.name, replace(tool, handler=attempt_write))

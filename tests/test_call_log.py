@@ -4,8 +4,9 @@ import gzip
 import json
 from pathlib import Path
 
-from a_share_research import db, integrity
+from a_share_research import api_keys, db, integrity
 from a_share_research.prompts import render_prompt
+from support.policy import bind_empty_ledger
 
 CHAIN = json.loads(gzip.decompress((Path(__file__).parent / "data" / "explore-call-chain.json.gz").read_bytes()))
 PROMPTS = [call["prompt"] for call in CHAIN["calls"]]
@@ -30,6 +31,8 @@ def test_changed_history_or_plain_prompt_is_stored_in_full():
 
 def chained(path, *, base=True):
     conn = db.migrate_database(path)
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "integrity"))
+    bind_empty_ledger(conn, principal, path.parent)
     run = db.create_run(conn, "600309.SH", status="running")
     previous = None
     for prompt in PROMPTS:
@@ -99,6 +102,8 @@ def test_material_block_is_cut_once_from_plain_and_tool_loop_prompts(tmp_path):
 def test_integrity_reports_calls_built_on_a_damaged_block(tmp_path):
     path = tmp_path / "app.db"
     conn = db.migrate_database(path)
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "integrity"))
+    bind_empty_ledger(conn, principal, path.parent)
     run = db.create_run(conn, "600309.SH", status="running")
     first = db.log_call(conn, run, "compose", COMPOSE, block=BLOCK)
     db.log_call(conn, run, "compose", COMPOSE, block=BLOCK)

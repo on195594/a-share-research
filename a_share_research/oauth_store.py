@@ -19,25 +19,6 @@ _ACTIVE_GRANTS = """
 """
 
 
-def create_tables(conn: sqlite3.Connection) -> None:
-    conn.execute("""CREATE TABLE IF NOT EXISTS oauth_clients (
-        client_id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL,
-        created_at TEXT NOT NULL, revoked_at TEXT, redirect_uris TEXT NOT NULL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS oauth_codes (
-        code_hash TEXT NOT NULL PRIMARY KEY CHECK (
-            length(code_hash)=64 AND code_hash NOT GLOB '*[^0-9a-f]*'),
-        grant_id INTEGER NOT NULL REFERENCES api_keys(id),
-        client_id TEXT NOT NULL REFERENCES oauth_clients(client_id),
-        expires_at REAL NOT NULL, used_at REAL, code_challenge TEXT NOT NULL,
-        resource TEXT NOT NULL, redirect_uri TEXT NOT NULL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS oauth_tokens (
-        token_hash TEXT NOT NULL PRIMARY KEY CHECK (
-            length(token_hash)=64 AND token_hash NOT GLOB '*[^0-9a-f]*'),
-        grant_id INTEGER NOT NULL REFERENCES api_keys(id),
-        kind TEXT NOT NULL CHECK(kind IN ('access','refresh')),
-        expires_at REAL NOT NULL, revoked_at TEXT, resource TEXT NOT NULL)""")
-
-
 def register_client(conn: sqlite3.Connection, client_id: str, name: str, redirect_uris: list[str]) -> None:
     conn.execute("INSERT INTO oauth_clients(client_id,name,created_at,redirect_uris) VALUES(?,?,?,?)",
                  (client_id, name, db.now(), json.dumps(redirect_uris)))

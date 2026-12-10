@@ -866,7 +866,7 @@ def stock_reports(conn, code: str):
 
 
 def batch_list(conn):
-    return conn.execute("SELECT id, status, error, created_at, as_of, rule, q20, s10, q5, sq3, l5, sl3, frozen_at FROM batches ORDER BY id DESC").fetchall()
+    return conn.execute("SELECT id, status, error, created_at, as_of, rule, groups, h1_meta, frozen_at FROM batches ORDER BY id DESC").fetchall()
 
 
 def batch(conn, batch_id: int):

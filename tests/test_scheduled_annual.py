@@ -7,6 +7,8 @@ import pytest
 
 from a_share_research import api_keys, db, screening, service
 from a_share_research.tools.registry import Context, ToolError, invoke
+from support.batches import groups
+
 
 @pytest.fixture
 def annual(tmp_path, annual_clock):
@@ -77,7 +79,7 @@ def test_hourly_status_repeats_until_ack_and_delivers_new_events(annual):
     batch_id = service.create_batch(conn, 'manual')
     sample = json.loads((Path(__file__).parent / 'data/batch-candidate-matrix.json').read_text())
     screening._save(conn, batch_id, status='frozen', step='research', as_of='20261030', frozen_at=clock[0],
-                    universe={'rows': sample['rows']}, q20=sample['rows'], s10=[])
+                    universe={'rows': sample['rows']}, groups=groups(sample['rows'], small=[]))
     assert hourly('2026-11-01T11')['text'] == ''
     assert screening.tick(conn)
     assert conn.execute('SELECT count(*) FROM runs').fetchone()[0] == 0

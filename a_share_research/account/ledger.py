@@ -1,22 +1,21 @@
-"""Account journal: immutable events, void corrections and atomic reconciliation receipts.
-
-Does not update legacy holdings or switch account_source.
-"""
+"""Economic account journal, void corrections and atomic reconciliation receipts."""
 from __future__ import annotations
 
 import json
 import logging
 import sqlite3
+from contextlib import nullcontext
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, StrictInt, model_serializer, model_validator
 
 from a_share_research import api_keys, db, gate, research_queries
 from a_share_research.core import stock_codes
-from a_share_research.account import evidence, positions
+from a_share_research.account import LedgerError, account_key, audit, evidence, positions, position_store
+from a_share_research.account.evidence import authorize
 from a_share_research.account.reconciliation import Event, Money, Opening, Snapshot, Value, ValuationTime, identity, money, project, reconcile
 
 
@@ -78,39 +77,54 @@ class Observation(Value):
         return self
 
 
-class LedgerError(ValueError):
-    def __init__(self, message, status=409):
-        super().__init__(message)
-        self.status = status
-
-
-def validate_binding(binding: dict) -> None:
-    if not isinstance(binding, dict) or set(binding) != {'schema_version', 'account_id', 'account_scope', 'mirror_watermark'}:
-        raise LedgerError('账本采集来源字段不完整或包含未知字段')
-    if type(binding['schema_version']) is not int or binding['schema_version'] != 1:
-        raise LedgerError('未知账本来源绑定版本')
-    for field in ('account_id', 'account_scope'):
-        value = binding[field]
-        if not isinstance(value, str) or not value or value != value.strip() or field == 'account_id' and len(value) > 80:
-            raise LedgerError('账本采集来源文本无效')
-    if not isinstance(binding['mirror_watermark'], dict):
-        raise LedgerError('旧镜像水位须为对象')
-    gate.canonical(binding)
-
-
 def bound_account(conn: sqlite3.Connection) -> dict:
-    """Read the explicit account ID and scope, including the archived mirror watermark."""
-    rows = conn.execute('SELECT mode,watermark FROM account_source LIMIT 2').fetchall()
-    if len(rows) != 1 or rows[0][0] != 'ledger':
-        raise LedgerError('需要唯一绑定的账本，请所有者核对账户来源并绑定一个账户')
-    try:
-        binding = gate.loads_strict(rows[0][1])
-        validate_binding(binding)
-    except (ValueError, TypeError, RecursionError) as exc:
-        raise LedgerError('账本绑定格式无效，请所有者核对账户来源') from exc
-    if not conn.execute('SELECT 1 FROM account_books WHERE account_id=?', (binding['account_id'],)).fetchone():
-        raise LedgerError('绑定账户的账本期初不存在，请所有者核对账户来源与期初')
-    return binding
+    row = conn.execute('SELECT account_id,account_scope FROM account_books WHERE is_bound=1').fetchone()
+    if row is None:
+        raise LedgerError('需要已核对的绑定账户账本')
+    return {'account_id': row[0], 'account_scope': row[1]}
+
+
+def bind_account(conn: sqlite3.Connection, account_id: str, account_scope: str | None = None) -> dict:
+    """Select one existing book atomically, preserving its immutable opening scope."""
+    account_id = account_key(account_id)
+    with nullcontext() if conn.in_transaction else db.transaction(conn):
+        row = conn.execute('SELECT account_scope FROM account_books WHERE account_id=?', (account_id,)).fetchone()
+        if row is None:
+            raise LedgerError('绑定账户的账本期初不存在', 404)
+        if account_scope is not None and row[0] != account_scope:
+            raise LedgerError('绑定范围与账本期初不符')
+        conn.execute('UPDATE account_books SET is_bound=0 WHERE is_bound=1 AND account_id<>?', (account_id,))
+        conn.execute('UPDATE account_books SET is_bound=1 WHERE account_id=?', (account_id,))
+        return bound_account(conn)
+
+
+def verified_bound_account(conn: sqlite3.Connection, *, verify_evidence: bool = True) -> str:
+    """Replay both economic projections and check the bound book's committed evidence."""
+    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
+        account = bound_account(conn)['account_id']
+        cost = conn.execute('SELECT evidence_hashes FROM account_position_books WHERE account_id=?', (account,)).fetchone()
+        if cost is None:
+            raise LedgerError('绑定账户尚未建立成本期初')
+        problems = audit.inspect(conn, account_id=account) + position_store.inspect(conn, account_id=account)
+        if problems:
+            raise LedgerError('无法核对账本：' + problems[0])
+        try:
+            (opening,) = conn.execute('SELECT opening_evidence FROM account_books WHERE account_id=?', (account,)).fetchone()
+            hashes = {opening, *json.loads(cost[0])}
+            for row in conn.execute('SELECT evidence,observation FROM account_observations WHERE account_id=?', (account,)):
+                Observation.model_validate_json(row[1])
+                hashes.add(row[0])
+            for (refs,) in conn.execute(
+                """SELECT json_extract(request,'$.evidence_hashes') FROM account_batches
+                   WHERE account_id=? AND status='posted'
+                   UNION ALL SELECT evidence_hashes FROM account_analysis_history WHERE account_id=?""",
+                (account, account),
+            ):
+                hashes.update(json.loads(refs))
+            evidence.check_projection_files(evidence.directory_for(conn), hashes, verify_evidence=verify_evidence)
+        except (ValueError, TypeError, OSError) as exc:
+            raise LedgerError('无法核对账本凭证或资产观察') from exc
+        return account
 
 
 def holding_codes(conn: sqlite3.Connection, account_id: str) -> list[str]:
@@ -125,53 +139,13 @@ def holding_codes(conn: sqlite3.Connection, account_id: str) -> list[str]:
         raise LedgerError('在仓代码不能转换为研究公司代码；未返回空账户，请核对来源') from None
 
 
-def migrate(conn):
-    conn.execute("""CREATE TABLE IF NOT EXISTS account_books (
-        account_id TEXT PRIMARY KEY, version INTEGER NOT NULL DEFAULT 0,
-        opened_at TEXT NOT NULL, created_at TEXT NOT NULL, opening_evidence TEXT NOT NULL,
-        tolerance TEXT NOT NULL, opening TEXT NOT NULL, projection TEXT NOT NULL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS account_batches (
-        id INTEGER PRIMARY KEY, account_id TEXT NOT NULL REFERENCES account_books(account_id),
-        request_hash TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL,
-        receipt TEXT NOT NULL, request TEXT NOT NULL)""")
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS account_posted_request ON account_batches(account_id,request_hash) WHERE status='posted'")
-    conn.execute("""CREATE TABLE IF NOT EXISTS account_journal (
-        id INTEGER PRIMARY KEY, account_id TEXT NOT NULL REFERENCES account_books(account_id),
-        batch_id INTEGER NOT NULL REFERENCES account_batches(id), business_id TEXT NOT NULL,
-        company_key TEXT, occurred_at TEXT NOT NULL, event TEXT NOT NULL)""")
-    conn.execute('CREATE INDEX IF NOT EXISTS account_journal_business ON account_journal(account_id,business_id)')
-    conn.execute('CREATE INDEX IF NOT EXISTS account_journal_company ON account_journal(company_key,occurred_at)')
-    conn.execute("""CREATE TABLE IF NOT EXISTS account_voids (
-        event_id INTEGER PRIMARY KEY REFERENCES account_journal(id),
-        batch_id INTEGER NOT NULL REFERENCES account_batches(id), created_at TEXT NOT NULL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS account_observations (
-        id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, request_hash TEXT NOT NULL,
-        created_at TEXT NOT NULL, evidence TEXT NOT NULL, observation TEXT NOT NULL,
-        UNIQUE(account_id,request_hash))""")
-    for table in ('account_batches', 'account_journal', 'account_voids', 'account_observations'):
-        for operation in ('UPDATE', 'DELETE'):
-            conn.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{operation.lower()} BEFORE {operation}"
-                         f" ON {table} BEGIN SELECT RAISE(ABORT,'account journal is append-only'); END")
-    conn.execute("""CREATE TRIGGER IF NOT EXISTS account_opening_immutable
-        BEFORE UPDATE OF account_id,opened_at,opening_evidence,tolerance,opening ON account_books
-        BEGIN SELECT RAISE(ABORT,'account opening is immutable'); END""")
-
-
-def authorize(conn, principal):
-    if not api_keys.is_active(conn, principal.key_id):
-        raise LedgerError('研究凭据无效或已撤销', 403)
-
-
-def _account(account_id):
-    if not isinstance(account_id, str) or not 1 <= len(account_id.strip()) <= 80:
-        raise LedgerError('账户标识须为1–80字符', 422)
-    return account_id.strip()
-
-
 def initialize(conn: sqlite3.Connection, principal: api_keys.Principal, account_id: str, opening: Opening,
-               opened_at: datetime, evidence_directory: Path, evidence_hash: str, *, tolerance: Decimal) -> dict:
-    """Create a shadow book once; explicit opening and tolerance are never guessed from incomplete screenshots."""
-    account_id = _account(account_id)
+               opened_at: datetime, evidence_directory: Path, evidence_hash: str, *, tolerance: Decimal,
+               account_scope: Literal['real', 'paper'] = 'real') -> dict:
+    """Create the immutable opening for an economic account."""
+    if account_scope not in ('real', 'paper'):
+        raise LedgerError('账户范围须为 real 或 paper', 422)
+    account_id = account_key(account_id)
     opening = Opening.model_validate(opening)
     tolerance = money(tolerance)
     if tolerance < 0:
@@ -187,20 +161,21 @@ def initialize(conn: sqlite3.Connection, principal: api_keys.Principal, account_
         row = conn.execute('SELECT * FROM account_books WHERE account_id=?', (account_id,)).fetchone()
         if row:
             if (Opening.model_validate_json(row['opening']) != opening or row['opened_at'] != stamp
-                    or row['opening_evidence'] != evidence_hash or Decimal(row['tolerance']) != tolerance):
+                    or row['opening_evidence'] != evidence_hash or Decimal(row['tolerance']) != tolerance
+                    or row['account_scope'] != account_scope):
                 raise LedgerError('账户期初已存在且不同，不能覆盖')
         else:
-            conn.execute('INSERT INTO account_books(account_id,opened_at,created_at,opening_evidence,tolerance,opening,projection)'
-                         ' VALUES (?,?,?,?,?,?,?)', (account_id, stamp, db.now(), evidence_hash, str(tolerance), text, text))
+            conn.execute('INSERT INTO account_books(account_id,opened_at,created_at,opening_evidence,tolerance,opening,projection,account_scope)'
+                         ' VALUES (?,?,?,?,?,?,?,?)', (account_id, stamp, db.now(), evidence_hash, str(tolerance), text, text, account_scope))
     return state(conn, principal, account_id)
 
 
 def state(conn, principal, account_id: str) -> dict:
     authorize(conn, principal)
-    row = conn.execute('SELECT * FROM account_books WHERE account_id=?', (_account(account_id),)).fetchone()
+    row = conn.execute('SELECT * FROM account_books WHERE account_id=?', (account_key(account_id),)).fetchone()
     if row is None:
-        raise LedgerError('尚未建立影子账本期初', 404)
-    return dict(account_id=row['account_id'], version=row['version'], mode='shadow',
+        raise LedgerError('尚未建立账本期初', 404)
+    return dict(account_id=row['account_id'], version=row['version'], account_scope=row['account_scope'], is_bound=bool(row['is_bound']),
                 projection=json.loads(row['projection']), tolerance=row['tolerance'],
                 cost_basis_configured=bool(conn.execute('SELECT 1 FROM account_position_books WHERE account_id=?', (row['account_id'],)).fetchone()))
 
@@ -208,7 +183,7 @@ def state(conn, principal, account_id: str) -> dict:
 def _save_receipt(conn, account_id, key_id, request_hash, result, request):
     # Allocate IDs explicitly within BEGIN IMMEDIATE so the immutable receipt is written only once.
     batch_id = conn.execute('SELECT coalesce(max(id),0)+1 FROM account_batches').fetchone()[0]
-    result = result | {'receipt_id': batch_id, 'request_hash': request_hash, 'mode': 'shadow',
+    result = result | {'receipt_id': batch_id, 'request_hash': request_hash,
                        'account_id': account_id, 'key_id': key_id, 'evidence_hashes': request['evidence_hashes']}
     # Preserve sub-second causality for explicit valuation timestamps; old requests keep their format.
     stamp=(datetime.now(db.SHANGHAI).isoformat() if (request.get('snapshot') or {}).get('portfolio_value_as_of') else db.now())
@@ -220,7 +195,7 @@ def _save_receipt(conn, account_id, key_id, request_hash, result, request):
 def receipt(conn, principal, account_id, receipt_id):
     authorize(conn, principal)
     row = conn.execute('SELECT receipt FROM account_batches WHERE account_id=? AND id=?',
-                       (_account(account_id), receipt_id)).fetchone()
+                       (account_key(account_id), receipt_id)).fetchone()
     if row is None:
         raise LedgerError('回执不存在', 404)
     return json.loads(row[0])
@@ -234,7 +209,7 @@ def events(conn, principal, account_id: str, *, after_id: int = 0, limit: int = 
     rows = conn.execute('SELECT j.id,j.batch_id,j.business_id,j.event,v.event_id AS voided'
                         ' FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id'
                         ' WHERE j.account_id=? AND j.id>? ORDER BY j.id LIMIT ?',
-                        (_account(account_id), after_id, limit)).fetchall()
+                        (account_key(account_id), after_id, limit)).fetchall()
     return {'events': [dict(id=r['id'], batch_id=r['batch_id'],business_id=r['business_id'],
                            active=r['voided'] is None, event=json.loads(r['event'])) for r in rows],
             'next_after_id': rows[-1]['id'] if rows else after_id}
@@ -246,7 +221,7 @@ def _basis_problems(conn, event):
     report = conn.execute("SELECT r.company_key,r.created_at,r.passed,u.status,u.kind FROM reports r"
                           " JOIN runs u ON u.id=r.run_id WHERE r.id=?", (event.report_id,)).fetchone()
     if (report is None or report['company_key'] != event.code or not report['passed']
-            or report['status'] != 'done' or report['kind'] not in ('research', 'external')
+            or report['status'] != 'done' or report['kind'] != 'research'
             or report['created_at'][:10] > event.occurred_at.date().isoformat()):
         return [{'field': 'report_id', 'actual': event.report_id, 'expected': '同公司、通过复核且不晚于成交日的报告'}]
     return []
@@ -254,7 +229,7 @@ def _basis_problems(conn, event):
 
 def submit(conn: sqlite3.Connection, principal, account_id: str, batch: Batch, evidence_directory: Path) -> dict:
     """Return a durable failure receipt when storage can recover after rolling back the batch."""
-    account_id = _account(account_id)
+    account_id = account_key(account_id)
     batch = Batch.model_validate(batch)
     try:
         return _submit_atomic(conn, principal, account_id, batch, evidence_directory)
@@ -284,7 +259,7 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
         authorize(conn, principal)
         book = conn.execute('SELECT * FROM account_books WHERE account_id=?', (account_id,)).fetchone()
         if book is None:
-            raise LedgerError('尚未建立影子账本期初', 404)
+            raise LedgerError('尚未建立账本期初', 404)
         previous = conn.execute("SELECT receipt FROM account_batches WHERE account_id=? AND request_hash=? AND status='posted'",
                                 (account_id, request_hash)).fetchone()
         if previous:
@@ -348,7 +323,6 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
         problems = reconcile(projected, batch.snapshot, Decimal(book['tolerance']))
         if problems:
             return reject('conflict', problems)
-        from a_share_research.account import position_store
         cost_book = conn.execute('SELECT * FROM account_position_books WHERE account_id=?',(account_id,)).fetchone()
         cost_projection = None
         if (batch.position_entries or batch.position_dividends or batch.position_distributions) and cost_book is None:
@@ -403,15 +377,13 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
         if cost_projection is not None:
             conn.execute('UPDATE account_position_books SET version=?,projection=? WHERE account_id=?',
                          (version,gate.canonical(cost_projection),account_id))
-            from a_share_research.account.projection_ids import sync
-            sync(conn, account_id, cost_projection)
         return result
 
 
 def observe(conn, principal, account_id: str, observation: Observation, evidence_directory: Path,
             evidence_hash: str) -> dict:
     """An incomplete screenshot can record assets without claiming any missing trades occurred."""
-    account_id = _account(account_id)
+    account_id = account_key(account_id)
     observation = Observation.model_validate(observation)
     if observation.total_assets is None and observation.cash is None and not observation.market_values:
         raise LedgerError('资产观察至少提供一项金额', 422)

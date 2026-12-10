@@ -1,67 +1,54 @@
-"""Explicit cost openings and atomic journal-driven shadow projections."""
+"""Explicit cost openings and atomic journal-driven economic projections."""
 import json
 from datetime import date
 from pathlib import Path
 
 from a_share_research import db, gate
-from a_share_research.account import evidence, ledger, positions
+from a_share_research.account import LedgerError, account_key, evidence, positions
 from a_share_research.account.reconciliation import Event, Opening, identity, money
-
-
-def migrate(conn):
-    conn.execute('''CREATE TABLE IF NOT EXISTS account_position_books (
-        account_id TEXT PRIMARY KEY REFERENCES account_books(account_id), version INTEGER NOT NULL,
-        created_at TEXT NOT NULL, evidence_hashes TEXT NOT NULL, basis TEXT NOT NULL, projection TEXT NOT NULL)''')
-    conn.execute('''CREATE TRIGGER IF NOT EXISTS account_position_opening_immutable
-        BEFORE UPDATE OF account_id,created_at,evidence_hashes,basis ON account_position_books
-        BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END''')
-    conn.execute('''CREATE TRIGGER IF NOT EXISTS account_position_no_delete BEFORE DELETE ON account_position_books
-        BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END''')
 
 
 def initialize(conn, principal, account_id: str, seeds: list[positions.PositionSeed],
                evidence_directory: Path, evidence_hashes: list[str]) -> dict:
     """Attach an evidenced cost basis at the account opening, before any financial events."""
-    account_id = ledger._account(account_id)
+    account_id = account_key(account_id)
     seeds = [positions.PositionSeed.model_validate(s) for s in seeds]
     if not evidence_hashes:
-        raise ledger.LedgerError('成本期初须有明确证据', 422)
+        raise LedgerError('成本期初须有明确证据', 422)
     basis = [s.model_dump(mode='json') for s in seeds]
     checked = evidence.precheck_all(evidence_directory, evidence_hashes)
     with db.transaction(conn):
-        ledger.authorize(conn, principal)
+        evidence.authorize(conn, principal)
         for sha in evidence_hashes:
             evidence.verify_checked(evidence_directory, sha, checked)
         old = conn.execute('SELECT * FROM account_position_books WHERE account_id=?',(account_id,)).fetchone()
         if old:
             if json.loads(old['basis']) != basis or json.loads(old['evidence_hashes']) != evidence_hashes:
-                raise ledger.LedgerError('成本期初已存在且不同，不能覆盖')
+                raise LedgerError('成本期初已存在且不同，不能覆盖')
         else:
             book = conn.execute('SELECT * FROM account_books WHERE account_id=?',(account_id,)).fetchone()
             if book is None:
-                raise ledger.LedgerError('须先建立账户股数现金期初', 404)
+                raise LedgerError('须先建立账户股数现金期初', 404)
             if book['version'] or conn.execute('SELECT 1 FROM account_journal WHERE account_id=?',(account_id,)).fetchone():
-                raise ledger.LedgerError('须在首笔入账前建立成本期初')
+                raise LedgerError('须在首笔入账前建立成本期初')
             opening = Opening.model_validate_json(book['opening'])
             projection = positions.replay(seeds, [], {})
             if projection['positions'] != {k:v for k,v in opening.positions.items() if v}:
-                raise ledger.LedgerError('成本期初股数与账户期初不一致')
+                raise LedgerError('成本期初股数与账户期初不一致')
             if any(s.buy_date > date.fromisoformat(book['opened_at'][:10]) for s in seeds):
-                raise ledger.LedgerError('持仓建仓日期晚于账户期初')
+                raise LedgerError('持仓建仓日期晚于账户期初')
             conn.execute('INSERT INTO account_position_books VALUES (?,?,?,?,?,?)',
                          (account_id,0,db.now(),gate.canonical(evidence_hashes),gate.canonical(basis),gate.canonical(projection)))
-            from a_share_research.account.projection_ids import sync
-            sync(conn, account_id, projection)
     return state(conn, principal, account_id)
 
 
 def state(conn, principal, account_id: str) -> dict:
-    ledger.authorize(conn, principal)
-    row = conn.execute('SELECT * FROM account_position_books WHERE account_id=?',(ledger._account(account_id),)).fetchone()
+    evidence.authorize(conn, principal)
+    row = conn.execute('SELECT * FROM account_position_books WHERE account_id=?',(account_key(account_id),)).fetchone()
     if row is None:
-        raise ledger.LedgerError('尚未提供明确成本期初，不能由股数和现金推导', 404)
-    return dict(account_id=row['account_id'],version=row['version'],mode='shadow',
-                cash_flow_scope='since_opening',policy_evaluation='pending',projection=json.loads(row['projection']))
+        raise LedgerError('尚未提供明确成本期初，不能由股数和现金推导', 404)
+    return dict(account_id=row['account_id'],version=row['version'],
+                cash_flow_scope='since_opening',projection=json.loads(row['projection']))
 
 
 def active_batch_requests(conn, rows):
@@ -75,7 +62,8 @@ def active_batch_requests(conn, rows):
 
 
 _CONTEXT_PARSERS = {
-    'position_entries': positions.PositionEntry.model_validate,
+    # Frozen requests retain their original bytes; only the economic name enters replay.
+    'position_entries': lambda v: positions.PositionEntry(name=v.get("name")),
     'position_dividends': str,
     'position_distributions': money,
 }
@@ -92,11 +80,11 @@ def batch_context(account_id, batches, field):
     return context
 
 
-def inspect(conn):
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='account_position_books'").fetchone():
-        return []
+def inspect(conn, *, account_id: str | None = None):
+    query = 'SELECT * FROM account_position_books'
+    costs = conn.execute(query) if account_id is None else conn.execute(query + ' WHERE account_id=?', (account_id,))
     problems = []
-    for cost in conn.execute('SELECT * FROM account_position_books'):
+    for cost in costs:
         account = cost['account_id']
         try:
             book = conn.execute('SELECT * FROM account_books WHERE account_id=?',(account,)).fetchone()

@@ -11,16 +11,17 @@ import pytest
 from bs4 import BeautifulSoup
 from pydantic import ValidationError
 
-from a_share_research import api_keys, capital_recommendations as ledger, db, gate, overview, service
+from a_share_research import api_keys, capital_material, capital_recommendations as ledger, db, gate, overview, service
 from a_share_research.account import evidence, ledger as account_ledger
 from a_share_research.policy import registry
-from a_share_research.policy.v0.portfolio_scenario import Leg, adjudicate
-from a_share_research.policy.v0.risk_budget import policy
+from a_share_research.policy.portfolio_scenario import Leg
+from support.policy import scoped_parameters as policy
+from support.batches import groups
 from support.mcp import tool_data
 from support.web import page_request
 
 
-PARAMETERS = policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+PARAMETERS = policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
 
 
 @pytest.fixture
@@ -52,10 +53,8 @@ def rotation():
 
 
 def ruling(snapshot, proposal):
-    closes = {code: holding.close for code, holding in snapshot.holdings.items()} | snapshot.candidate_closes
     legs = [Leg(**leg) for change in proposal['changes'] for leg in change['legs']]
-    return adjudicate(snapshot.holdings, closes, legs, cash=snapshot.cash, total_assets=snapshot.total_assets,
-                      risk_policy=PARAMETERS, pool_drawdown=snapshot.pool_drawdown)
+    return capital_material.rule(snapshot, PARAMETERS, legs)
 
 
 def test_frozen_record_idempotency_and_immutability(account):
@@ -213,11 +212,11 @@ def bound_snapshot(account, bind_account, monkeypatch, tmp_path):
     account_ledger.initialize(conn, assistant, 'book', dict(positions={'600981': 400, '000980': 100}, cash=5000),
                               snapshot.as_of.replace(hour=9), tmp_path, sha, tolerance=Decimal(0))
     bind_account(conn, 'book')
-    batch, = conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q20,s10)
-        VALUES ('researching',?,'20261127','{}',?,?) RETURNING id""",
-        (db.now(), gate.canonical([dict(code='600981.SH', name='甲公司'), dict(code='000980.SZ', name='乙公司')]),
-         gate.canonical([dict(code='000982.SZ', name='丙公司')]))).fetchone()
-    frozen = replace(snapshot, account_scope='structural-scope', total_assets=Decimal('14000'),
+    batch, = conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,groups)
+        VALUES ('researching',?,'20261127','{}',?) RETURNING id""",
+        (db.now(), gate.canonical(groups([dict(code='600981.SH', name='甲公司'), dict(code='000980.SZ', name='乙公司')],
+                                         small=[dict(code='000982.SZ', name='丙公司')])))).fetchone()
+    frozen = replace(snapshot, account_scope='real', total_assets=Decimal('14000'),
                      holdings=snapshot.holdings | {'000980': ledger.PricedHolding(100, 100, Decimal('10'), 'A', Decimal('10'))},
                      evidence_refs={'screening_batch_ids': [batch], 'report_ids': [], 'candidate_report_ids': []})
     return conn, creator, frozen, token, sha

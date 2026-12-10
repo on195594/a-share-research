@@ -15,7 +15,8 @@ import pandas as pd
 import pytest
 
 from a_share_research import batches, db, screening, service
-from a_share_research.batches import NEW_RULE, RULE, small_rule
+from a_share_research.batches import NEW_RULE, small_rule
+from support.batches import LARGE_RULE as RULE, groups as tracked_groups
 from a_share_research.screening_factors import (
     cycle_peak, liquidity_mask, market_cap_mask, market_filters, pick, rank_candidates,
 )
@@ -81,9 +82,9 @@ def test_group_return_uses_adjusted_prices_and_cash_seats():
 
 
 def test_returns_compare_groups_with_benchmarks():
-    batch = {"entry": PRICES["entry"], "marks": {"latest": PRICES["mark"]}, "rule": screening.RULE,
-             "l5": {"codes": list(PRICES["entry"]["prices"])}, "q5": list(PRICES["entry"]["prices"]),
-             "q20": [{"code": c} for c in PRICES["entry"]["prices"]]}
+    batch = {"entry": PRICES["entry"], "marks": {"latest": PRICES["mark"]}, "rule": RULE,
+             "groups": tracked_groups([{"code": c} for c in PRICES["entry"]["prices"]],
+                                      l5=list(PRICES["entry"]["prices"]), q5=list(PRICES["entry"]["prices"]))}
     out = screening.returns(batch)
     assert out["date"] == "20261023"
     assert out["values"]["L5"] == out["values"]["Q5"] == out["values"]["Q20"]
@@ -121,15 +122,15 @@ def test_windfall_flag_needs_both_a_profit_jump_and_a_low_multiple():
 
 def test_returns_add_ranking_halves_and_skip_the_middle_of_an_odd_count():
     codes = list(PRICES["entry"]["prices"])
-    batch = {"entry": PRICES["entry"], "marks": {"latest": PRICES["mark"]}, "rule": screening.RULE,
-             "l5": {"codes": codes}, "q5": codes, "q20": [{"code": c} for c in codes],
-             "selection": {"ranking": {"order": codes}}}
+    batch = {"entry": PRICES["entry"], "marks": {"latest": PRICES["mark"]}, "rule": RULE,
+             "groups": tracked_groups([{"code":c} for c in codes], l5=codes, q5=codes),
+             "h1_meta": {"order": codes}}
     half = len(codes) // 2
     assert batches.ranking_halves(batch) == (codes[:half], codes[-half:])
     out = screening.returns(batch)["values"]
     assert out["TOP"] == pytest.approx(screening.group_return(PRICES["entry"], PRICES["mark"], codes[:half], half, 0.002))
     assert out["BOTTOM"] == pytest.approx(screening.group_return(PRICES["entry"], PRICES["mark"], codes[-half:], half, 0.002))
-    unranked = screening.returns(batch | {"selection": {"ranking": {"order": None, "error": "x"}}})["values"]
+    unranked = screening.returns(batch | {"h1_meta": {"order": None, "error": "x"}})["values"]
     assert "TOP" not in unranked and "BOTTOM" not in unranked
 
 
@@ -226,7 +227,7 @@ def test_small_cap_trap_participates_in_percentiles_but_takes_no_seat():
 
 def test_historical_small_pool_score_keeps_industry_percentiles():
     rows = copy.deepcopy(CAPTURED_SMALL["small_companies"])
-    ranked = screening.score(rows, RULE)
+    ranked = screening.score(rows, RULE | {"min_group": 1})
     assert [{"code": r["code"], "score": r["score"]} for r in ranked] == CAPTURED_SMALL["frozen_small_ranked"]
 
 
@@ -236,7 +237,7 @@ def test_two_member_industry_uses_all_rankable_rows_in_its_pool():
                       roe=4 + i, cash=0.2 + i, growth=-0.486 + i * 0.01, pe=27 - i,
                       status="ok") for i in range(12)]
     companies.append(dict(code="999999", industry="煤炭", status="gap"))
-    legacy = SMALL_RULE_OBJ | {"version": "screen-v1.4"}
+    legacy = SMALL_RULE_OBJ | {"min_group": 1}
     old = screening.score([dict(r) for r in companies if r["status"] == "ok"], legacy)
     assert next(r for r in old if r["code"] == "000001")["score"] == 1.0
     ranked, s10 = rank_candidates(companies, SMALL_RULE_OBJ)
@@ -276,12 +277,12 @@ def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
     monkeypatch.setitem(NEW_RULE, 'momentum_days', 2)
     service.create_batch(worker, 'frozen-rule-replay')
     saved = json.loads(worker.execute('SELECT rule FROM batches').fetchone()[0])
-    monkeypatch.setitem(screening.RULE, 'min_total_mv_yi', 200)
-    monkeypatch.setitem(screening.RULE, 'q20_per_industry', 1)
-    monkeypatch.setitem(screening.RULE, 'picks', 1)
-    monkeypatch.setitem(screening.RULE, 'weights', {'roe': 0.0, 'cash': 0.0, 'growth': 0.0, 'pe': 1.0})
-    monkeypatch.setitem(screening.RULE, 'windfall_flag', {'min_growth': .9, 'max_pe': 10})
-    monkeypatch.setitem(screening.RULE, 'momentum_days', 100)
+    monkeypatch.setitem(NEW_RULE, 'min_total_mv_yi', 200)
+    monkeypatch.setitem(NEW_RULE, 'q20_per_industry', 1)
+    monkeypatch.setitem(NEW_RULE, 'picks', 1)
+    monkeypatch.setitem(NEW_RULE, 'weights', {'roe': 0.0, 'cash': 0.0, 'growth': 0.0, 'pe': 1.0})
+    monkeypatch.setitem(NEW_RULE, 'windfall_flag', {'min_growth': .9, 'max_pe': 10})
+    monkeypatch.setitem(NEW_RULE, 'momentum_days', 100)
 
     class Replay:
         def query(self, api, **params):
@@ -316,24 +317,24 @@ def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
     seen = []
 
     def momentum(pro, as_of, selected, rule=None):
-        seen.append(copy.deepcopy(rule if rule is not None else screening.RULE))
+        seen.append(copy.deepcopy(rule if rule is not None else RULE))
         return {c: {'return_60d': 0.0, 'drawdown': False} for c in selected}
 
     monkeypatch.setattr(screening, 'momentum', momentum)
     assert screening.tick(worker)
     batch = screening.load(worker.execute('SELECT * FROM batches').fetchone())
     assert batch['status'] == 'frozen' and batch['rule'] == saved == seen[0]
-    assert batch['marks'] is None and batch['selection'] is None and batch['l5'] is None
-    assert batch['small_selection'] is None and batch['sl3'] is None
-    assert [r['code'] for r in batch['s10']] == codes[-1:]
+    assert batch['marks'] is None and batch['h1_meta'] is None and batch['groups']['L5']['codes'] == []
+    assert batch['groups']['SL3']['codes'] == []
+    assert [r['code'] for r in batch['groups']['S10']['candidates']] == codes[-1:]
     assert batch['universe']['small']['rows'][0]['code'] == codes[-1]
     assert worker.execute('SELECT count(*) FROM runs').fetchone()[0] == 0
     assert '生效政策尚未启用' in batch['universe']['research_gaps'][0]
-    assert [r['code'] for r in batch['q20']] == [codes[2], codes[0]]
-    assert batch['q5'] is batch['sq3'] is None
+    assert [r['code'] for r in batch['groups']['Q20']['candidates']] == [codes[2], codes[0]]
+    assert batch['groups']['Q5']['codes'] == [codes[2], codes[0]] and batch['groups']['SQ3']['codes'] == codes[-1:]
     assert [r['code'] for r in batch['universe']['rows'] if r['windfall'] == saved['windfall_flag']] == [codes[1]]
-    assert {r['code'] for r in batch['q20'] if r['cycle_peak']} == {codes[0]}
-    assert batch['s10'][0]['cycle_peak'] is False
+    assert {r['code'] for r in batch['groups']['Q20']['candidates'] if r['cycle_peak']} == {codes[0]}
+    assert batch['groups']['S10']['candidates'][0]['cycle_peak'] is False
 
     worker.close()
 
@@ -361,12 +362,5 @@ def test_legacy_rule_without_warning_and_momentum_settings(monkeypatch):
     for key in ('windfall_flag', 'momentum_days', 'drawdown_flag'):
         legacy.pop(key)
     assert screening.windfall({'growth': .5, 'pe': 9}, legacy) is None
-    dates = [f'{i:08d}' for i in range(61)]
-    monkeypatch.setattr(screening.market, 'trade_days', lambda *args: dates)
-
-    class Replay:
-        def query(self, api, **params):
-            return pd.DataFrame([{'ts_code': '000001.SZ', 'close': 10., 'adj_factor': 1.}])
-
-    result = screening.momentum(Replay(), '20261103', ['000001.SZ'], legacy)
-    assert result['000001.SZ']['return_60d'] == 0 and result['000001.SZ']['drawdown'] is False
+    with pytest.raises(screening.ScreenError):
+        screening.screen(legacy)

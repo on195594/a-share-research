@@ -9,8 +9,8 @@ import sqlite3
 from a_share_research import capital_recommendations, capital_snapshot, db, ready_set, scans, stance, valuation
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards, trading_costs
-from a_share_research.policy.v0 import domain, monitor_research, portfolio_scenario
-from a_share_research.policy.v0.domain import BENCHMARK
+from a_share_research.policy import domain, research_cards, portfolio_scenario
+from a_share_research.policy.domain import BENCHMARK
 
 DRIFT_PP = Decimal('0.03')
 COMPARISON_ASSUMPTIONS = [
@@ -248,14 +248,16 @@ def rule(snapshot: Snapshot, parameters: dict, legs: list[portfolio_scenario.Leg
         risk_policy=parameters, pool_drawdown=snapshot.pool_drawdown)
     if cards is not None and legs:
         result['comparison'] = compare_plan(snapshot, parameters, result, cards)
-    return result
+    return valuation.json_numbers(result)
 
 
 def _monitor(conn, ids):
-    row = conn.execute('SELECT result FROM policy_evaluations WHERE id IN (SELECT value FROM json_each(?))',
-                       (json.dumps(ids),)).fetchone()
-    if row is None:
+    if not ids:
         return None
+    evaluation_id, = ids  # One monitor is frozen with each capital snapshot.
+    row = conn.execute('SELECT result FROM policy_evaluations WHERE id=?', (evaluation_id,)).fetchone()
+    if row is None:
+        return {'id': evaluation_id, 'archived': True}
     result = json.loads(row['result'])
     day = date.fromisoformat(result['as_of'][:10])
     prompts = {p['code'] for p in result['review_prompts'] if p['kind'] == 'research_opportunity'}
@@ -270,7 +272,7 @@ def _monitor(conn, ids):
     return dict(as_of=result['as_of'], over_budget=over_budget,
         at_wait_price=[{k: c[k] for k in ('code', 'close_date', 'close', 'stance_price', 'stance_valid_until')}
                        for c in result['research']['candidates'] if c['code'] in prompts
-                       and monitor_research.at_wait_price(c, day)],
+                       and research_cards.at_wait_price(c, day)],
         alerts=[dict(code=h['code'], **{k: a[k] for k in ('level', 'category', 'reason_code', 'status', 'review_due')})
                 for h in result['holdings'] for a in h['alerts']])
 
@@ -294,7 +296,7 @@ def _summary(conn, card):
     if card is None:
         return None
     gaps, = conn.execute("SELECT body -> '$.gaps' FROM reports WHERE id=?", (card['report_id'],)).fetchone()
-    row = monitor_research._row(card['code'], card)
+    row = research_cards._row(card['code'], card)
     # Holding and buying share one yardstick: returns rolled to the frozen close, not the cost basis.
     # A card under review suspends its range reading, so it carries the reason instead of returns.
     paused = row['card_status'] != '有效'
@@ -532,7 +534,7 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
                 candidate.update(confirmation=evidence.status, period_cards=evidence.cards)
             if close is not None:
                 candidate['opening'] = _opening(code, close, snapshot.candidate_industries.get(code), snapshot.total_assets, parameters)
-                if reason := monitor_research._opportunity(monitor_research._row(code, card), snapshot.as_of.date()):
+                if reason := research_cards._opportunity(research_cards._row(code, card), snapshot.as_of.date()):
                     candidate['reason'] = reason
             candidates.append(candidate)
             report_ids.extend([c['report_id'] for c in evidence.cards] or [card['report_id']])

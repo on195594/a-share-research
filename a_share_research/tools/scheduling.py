@@ -1,19 +1,18 @@
 """Principal-scoped scheduled captures and delivery acknowledgements."""
-from calendar import monthrange
 from datetime import date, datetime, timedelta
 import fcntl
 import json
 import logging
 import os
+from typing import get_args
 from urllib.parse import urlsplit
 
 from a_share_research import batches, db, gate, judgment_scoring, scans, service
 from a_share_research.account.ledger import LedgerError
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.market import redact_error
-from a_share_research.policy import account_view, benchmark, monitor, registry, stop_alert
-from a_share_research.tools import advisor_text
-from a_share_research.tools.registry import Context, ToolError, domain_error
+from a_share_research.policy import account_view, models, registry, service as policy_service
+from a_share_research.tools import Context, ToolError, advisor_text, domain_error
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +65,7 @@ def _annual_status(conn, slot, previous):
 
 _SLOT_FORMAT = {
     'stop_alert': 'YYYY-MM-DDTHH:MM（5 分钟整点）', 'daily_brief': 'YYYY-MM-DD',
-    'advisor_scan': 'YYYY-MM-DD', 'capital_decide': 'YYYY-MM-DD', 'benchmark': 'YYYY-MM', 'advisor_weekly': 'GGGG-Www',
+    'advisor_scan': 'YYYY-MM-DD', 'capital_decide': 'YYYY-MM-DD', 'advisor_weekly': 'GGGG-Www',
     'judgment_scoring': 'GGGG-Www',
     'annual_submit': 'YYYY-MM-DD', 'annual_status': 'YYYY-MM-DDTHH',
 }
@@ -83,14 +82,13 @@ def _slot_start(job, slot, now):
             if start.tzinfo is not None or start.minute % 5:
                 raise ValueError
         else:
-            monthly = job == 'benchmark'
-            day = date.fromisoformat(slot + '-01' if monthly else slot)
+            day = date.fromisoformat(slot)
             start = datetime.combine(day, datetime.min.time())
             if job in WEEKLY:
                 year, week, _ = day.isocalendar()
                 canonical = f'{year:04d}-W{week:02d}'
             else:
-                canonical = day.isoformat()[:7] if monthly else day.isoformat()
+                canonical = day.isoformat()
         if canonical != slot:
             raise ValueError
     except ValueError:
@@ -171,15 +169,17 @@ def _previous(conn, row):
                              (*args, row['slot'][:4] + '-*')).fetchone()
         return json.loads(found[0]) if found else {}
     if row['job'] == 'stop_alert':
-        from a_share_research.policy.v0.commands_holdings import new_stop_alerts
+        levels = get_args(models.StopLevel)
         day = row['slot'][:10]
         query += ' AND slot BETWEEN ? AND ?'
         delivered = {}
         for (raw,) in conn.execute(query, (*args, day + 'T00:00', day + 'T23:55')):
-            state = json.loads(raw)
-            if state.get('date') == day:
-                _, delivered = new_stop_alerts(state['levels'], delivered, day)
-        return delivered
+            state = models.StopState.model_validate_json(raw)
+            if state.date and state.date.isoformat() == day:
+                for code, level in state.levels.items():
+                    if code not in delivered or levels.index(level) > levels.index(delivered[code]):
+                        delivered[code] = level
+        return {'date': day, 'levels': delivered} if delivered else {}
     found = conn.execute(query + ' ORDER BY slot DESC LIMIT 1', args).fetchone()
     return json.loads(found[0]) if found else {}
 
@@ -212,21 +212,12 @@ def _evaluate_current(ctx, row):
             previous = json.loads(row['state']) if saved else _previous(conn, row)
         conn.execute('UPDATE scheduled_runs SET activation_id=?,state=? WHERE id=?',
                      (activation_id, gate.canonical(previous), row['id']))
-    if job == 'benchmark':
-        end = row['created_at'][:10]
-        if end[:7] > row['slot']:
-            year, month = map(int, row['slot'].split('-'))
-            end = f"{row['slot']}-{monthrange(year, month)[1]}"
-            # A pre-fix receipt under the original ID can have a different cutoff.
-            request += f':{end}'
-        return benchmark.run(conn, ctx.principal, ctx.database, request, activation_id, end)
     args = (conn, ctx.principal, ctx.database, request, activation_id)
     if job == 'stop_alert':
-        return stop_alert.run(*args, previous)
+        return policy_service.evaluate_stop_alert(*args, previous)
     if job == 'daily_brief':
-        from a_share_research.policy import daily_brief
-        return daily_brief.run(*args)
-    return monitor.run(*args)
+        return policy_service.evaluate_daily_brief(*args)
+    return policy_service.evaluate_monitor(*args)
 
 
 def _opportunity_key(prompt):
@@ -269,7 +260,7 @@ def _advisor_inputs(ctx, row, result):
     result.update(scan=scan, held_codes=None, holding_note='', opportunities=[])
     if scan['notify']:
         try:
-            result['held_codes'] = account_view.current(conn, ctx.principal, ctx.database)['codes']
+            result['held_codes'] = account_view.current(conn, ctx.principal)['codes']
         except registry.PolicyError as exc:
             result['holding_note'] = redact_error(exc)
             raise
@@ -282,6 +273,8 @@ def _advisor_opportunities(ctx, row, result):
         return None, _previous(ctx.connection, row)
     receipt = _evaluate(ctx, row)
     previous = _previous(ctx.connection, row)
+    if not scan:
+        result['monitor_text'] = advisor_text.weekly_monitor_text(receipt['result'])
     if scan and row['slot'] < db.now()[:10]:
         # Collection itself can cross midnight.
         return receipt['id'], previous
@@ -299,6 +292,8 @@ def _advisor_body(job, result):
         body = advisor_text.scan_text(result, origin, date.fromisoformat(db.now()[:10]))
     else:
         body = advisor_text.render_weekly(result['weekly'], result['opportunity_costs'])
+        if monitor := result.get('monitor_text'):
+            body += '\n' + monitor
     return body + '\n' if body else ''
 
 
@@ -329,16 +324,12 @@ def _complete(ctx, row, start):
             receipt = _evaluate(ctx, row)
             evaluation_id = receipt['id']
             evaluated = receipt['result']
-            if evaluated['exit_code']:
-                error_code, error = evaluated['status'], evaluated['stderr']
+            if job == 'stop_alert' and evaluated['status'] == 'unavailable':
+                error_code, error = 'unavailable', evaluated['text'].strip()
             else:
-                text = evaluated['stdout']
+                text = evaluated['text']
                 if job == 'stop_alert':
                     state = evaluated['state']
-                elif job == 'benchmark':
-                    text = '📊 A股账本月度对比\n' + text
-                if evaluated['stderr']:
-                    result['stderr'] = evaluated['stderr']
     except Exception as exc:
         error_code, error = _failure(exc)
         log.error('Scheduled run %s (%s) failed: %s (%s)', row['id'], job, error_code, type(exc).__name__)

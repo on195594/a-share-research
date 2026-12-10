@@ -42,8 +42,8 @@ def _seed_batch(conn, rows, *, small_rows=None, as_of="20261130", rule=None):
     if small_rows is not None:
         universe["small"] = {"rows": small_rows}
     conn.execute(
-        "INSERT INTO batches(status, created_at, frozen_at, as_of, rule, universe, q20, q5, s10, sq3) "
-        "VALUES ('frozen', ?, ?, ?, ?, ?, '[]', '[]', '[]', '[]')",
+        "INSERT INTO batches(status, created_at, frozen_at, as_of, rule, universe, groups) "
+        "VALUES ('frozen', ?, ?, ?, ?, ?, json_object('Q20',json_object('codes',json('[]'),'seats',20)))",
         (db.now(), db.now(), as_of, json.dumps(rule or {}), json.dumps(universe, ensure_ascii=False)),
     )
 
@@ -89,7 +89,7 @@ def test_eligible_pool_rejects_board_permissions_from_a_tampered_manifest(conn):
 
 
 def test_historical_nonseat_trap_is_read_from_frozen_factors(conn):
-    from a_share_research.batches import RULE
+    from support.batches import LARGE_RULE as RULE
 
     # Batch 3 U recorded these factors for 株冶集团. Nonseat rows lacked a persisted windfall field.
     row = {"code": "600961.SH", "status": "ok", "growth": 1.5721894490314785, "pe": 6.5594}
@@ -392,7 +392,7 @@ def test_ready_rerun_skips_holdings_and_already_researched_periods(conn, tmp_pat
 
 
 def test_ready_rerun_checks_board_permissions_and_account_evidence(conn, tmp_path):
-    fixture = DATA.parent / "policy_v0/fixtures/monitor/research-card-stance.json"
+    fixture = DATA.parent / "policy/fixtures/monitor/research-card-stance.json"
     card = json.loads(fixture.read_text())["card"]
     code = card["code"]
     assert code == "688578"
@@ -412,14 +412,14 @@ def test_ready_rerun_checks_board_permissions_and_account_evidence(conn, tmp_pat
 
     assert not event_discovery._queue_ready(conn, [code], day, Replay())
     assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
-    activation, _ = registry._active_policy(conn)
+    activation, _ = registry.active_policy(conn)
     registry.adjust(conn, {"untradable_boards": ["BSE"]}, expected_id=activation["id"], request_id="star-permitted")
     sha, = conn.execute("SELECT opening_evidence FROM account_books").fetchone()
     evidence = tmp_path / "account-evidence" / sha
     original = evidence.read_bytes()
     # Same-size tampering distinguishes a full standalone read from the candidate page's metadata check.
     evidence.write_bytes(bytes([original[0] ^ 1]) + original[1:])
-    with pytest.raises(service.RequestError, match="证据无法核对"):
+    with pytest.raises(service.RequestError, match="无法核对账本凭证"):
         event_discovery._queue_ready(conn, [code], day, Replay())
     assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
     evidence.write_bytes(original)
@@ -526,12 +526,12 @@ def test_fetch_cninfo_periodic_reports_truncation():
 
 
 def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path, monkeypatch):
-    fixture = DATA.parent / "policy_v0/fixtures/monitor/research-card-stance.json"
+    fixture = DATA.parent / "policy/fixtures/monitor/research-card-stance.json"
     card = json.loads(fixture.read_text())["card"]
     code = card["code"]
     principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-immediate-tx"))
     bind_empty_ledger(conn, principal, tmp_path)
-    activation, _ = registry._active_policy(conn)
+    activation, _ = registry.active_policy(conn)
     registry.adjust(conn, {"untradable_boards": ["BSE"]}, expected_id=activation["id"], request_id="star-ok")
     current = card["current"]
     body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
@@ -572,12 +572,12 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path, m
 def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_path, monkeypatch, change):
     from a_share_research import stance
 
-    fixture = DATA.parent / "policy_v0/fixtures/monitor/research-card-stance.json"
+    fixture = DATA.parent / "policy/fixtures/monitor/research-card-stance.json"
     card = json.loads(fixture.read_text())["card"]
     code = card["code"]
     principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-recheck"))
     bind_empty_ledger(conn, principal, tmp_path)
-    activation, _ = registry._active_policy(conn)
+    activation, _ = registry.active_policy(conn)
     registry.adjust(conn, {"untradable_boards": ["BSE"]}, expected_id=activation["id"], request_id="star-ok")
     current = card["current"]
     body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
@@ -596,7 +596,7 @@ def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_pat
     def concurrent_commit(*args):
         # Another writer commits while _queue_ready still reads its earlier snapshot.
         if not committed:
-            with closing(db.migrate_database(tmp_path / "app.db")) as other:
+            with closing(db.open(tmp_path / "app.db")) as other:
                 if change == "held":
                     sha = other.execute("SELECT opening_evidence FROM account_books").fetchone()[0]
                     book = other, principal, tmp_path / "account-evidence", sha
@@ -607,7 +607,7 @@ def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_pat
                     second = db.create_run(other, code, status="done")
                     db.save_report(other, second, code, card["name"], card["period"], True, card["verdict"], body)
                 else:
-                    latest, _ = registry._active_policy(other)
+                    latest, _ = registry.active_policy(other)
                     registry.adjust(other, {"untradable_boards": ["STAR"]}, expected_id=latest["id"],
                                     request_id="star-blocked")
             committed.append(change)

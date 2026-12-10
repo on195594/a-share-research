@@ -139,7 +139,7 @@ def _compact_day(value: object) -> str | None:
 def load_eligible_pool(conn) -> tuple[str | None, dict[str, dict]]:
     """Load `U`: status == 'ok' rows from latest frozen batch, filtered by active policy `untradable_boards`."""
     row = conn.execute(
-        "SELECT id, as_of, rule, universe FROM batches WHERE q20 IS NOT NULL ORDER BY as_of DESC, id DESC LIMIT 1"
+        "SELECT id, as_of, rule, universe FROM batches WHERE json_type(groups, '$.Q20') IS NOT NULL ORDER BY as_of DESC, id DESC LIMIT 1"
     ).fetchone()
     if row is None or not row["universe"]:
         return None, {}

@@ -6,10 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import batches, db, hypotheses, valuation
+from a_share_research import batches, hypotheses, valuation
 
 DATA = Path(__file__).with_name('data')
 CAPTURE = json.loads((DATA / 'hypotheses_v3.json').read_text())
+CAPTURE['batch']['groups'] = {}
+CAPTURE['batch']['h1_meta'] = CAPTURE['batch'].pop('selection')['ranking']
 V0 = json.loads((DATA / 'validation_v0.json').read_text())
 OLD = json.loads((DATA / 'valuation-stored-20261101.json').read_text())['records'][2]['valuation_calc']
 NEW = json.loads(next(r['body'] for r in CAPTURE['reports'] if r['id'] == 70))['valuation_calc']
@@ -22,7 +24,7 @@ def conn():
     for table in ('runs', 'reports', 'scan_events'):
         rows = CAPTURE[table]
         columns = list(rows[0])
-        generated = db.COMPANY_KEY
+        generated = "company_key TEXT GENERATED ALWAYS AS (substr(code,1,6)) VIRTUAL"
         if table == 'runs':
             generated += ", is_feedback INTEGER GENERATED ALWAYS AS (json_extract(request, '$.feedback') IS NOT NULL) VIRTUAL"
         database.execute(f"CREATE TABLE {table} ({','.join(columns)},{generated})")
@@ -240,8 +242,8 @@ def test_closed_batch_stays_in_h1_sample(conn, tmp_path):
     with sqlite3.connect(database) as saved:
         saved.execute("UPDATE batches SET status='closed'")
         # A tracked mechanical batch contributes no forced ranking.
-        saved.execute("INSERT INTO batches (id,status,rule,entry) VALUES (?,?,?,?)",
-                      (3, "tracking", json.dumps(batches.NEW_RULE), json.dumps(batch["entry"])))
+        saved.execute("INSERT INTO batches (id,status,rule,entry,groups) VALUES (?,?,?,?,?)",
+                      (3, "tracking", json.dumps(batches.NEW_RULE), json.dumps(batch["entry"]), "{}"))
     closed = hypotheses.score(str(database), Replay(), date(2026, 11, 2))
     assert len(closed['rows']['h1']) == 1
     assert closed == original

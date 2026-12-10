@@ -1,6 +1,7 @@
 """Structural analysis requests, history and cycle transitions."""
 
-from a_share_research.account import analysis, cycle_analysis
+from a_share_research.account import cycle_store
+from a_share_research.account.cycle_models import CycleAnalysisState, CycleAnalysisUpdateRequest
 
 
 def condition(**overrides):
@@ -19,58 +20,30 @@ def open_alert(reason_code='structural-new', **overrides):
                 reason='Structural alert reason', evidence='Structural alert evidence', review_due='2026-11-12') | overrides
 
 
-def insert(conn, identity, holding, version=0, parent=None, **scope):
-    existing = {row[1] for row in conn.execute('PRAGMA table_info(account_analysis_history)')}
-    values=dict(id=identity,holding_id=holding,company_key='600001',version=version,parent_id=parent,
-        request_hash=f'request-{identity}',source='structural',actor_key_id=None,
-        created_at='2026-11-11T10:00:00+08:00',
-        evidence_hashes='["原始证据"]',request='{ "preserve whitespace": true }',snapshot='{"state": "原值"}')
-    if 'snapshot_hash' in existing:
-        values['snapshot_hash'] = f'snapshot-{identity}'
-    values.update(scope)
-    conn.execute(f"INSERT INTO account_analysis_history ({','.join(values)}) VALUES ({','.join('?' for _ in values)})",tuple(values.values()))
-
-
-def legacy_holding(conn, holding_id):
-    return conn.execute('SELECT * FROM holdings WHERE id=?', (holding_id,)).fetchone()
-
-
-def seed_legacy_baseline(conn, principal, holding_id):
-    """Seed a frozen pre-cutover revision for journal imports and historical readers."""
-    snapshot = analysis.capture(conn, holding_id)
-    request = dict(source='legacy_baseline', holding_id=holding_id, snapshot=snapshot)
-    return analysis.insert_revision(conn, legacy_holding(conn, holding_id), 0, None, 'legacy_baseline',
-                                    principal, request, [], snapshot, account_id='', cycle_id='')
-
-
-def legacy_rows(conn):
-    return {t: [tuple(r) for r in conn.execute(f'SELECT * FROM {t} ORDER BY 1')]
-            for t in (*analysis.TABLES,'holdings','holding_events')}
-
-
 def request(branch, changes=None, version=0, **extra):
-    return analysis.Update.model_validate(dict(expected_version=version, evidence_hashes=[branch[3]],
+    return CycleAnalysisUpdateRequest.model_validate(dict(expected_version=version, evidence_hashes=[branch[3]],
         reason='Structural transition', changes=changes or [dict(kind='l3',id=1,status='watch',
             as_of='2026-11-11',evidence='Structural evidence')]) | extra)
 
 
-def start_cycle(branch, holding_id=1):
-    conn, principal, directory, sha = branch
-    legacy = seed_legacy_baseline(conn, principal, holding_id)
-    return cycle_analysis.initialize(conn, principal, 'a', f'legacy:{holding_id}', dict(
-        expected_account_version=0, evidence_hashes=[sha], legacy_revision_id=legacy['revision_id']), directory)
+def start_cycle(branch, holding_id=1, *, tier=None, alerts=None):
+    """A v32 opening revision with a migrated thesis, pending alerts and one retired condition."""
+    conn, principal, _, sha = branch
+    stamp = '2026-11-01T00:00:00'
+    code = f'60000{holding_id}'
+    thesis = dict(id=holding_id, version=1, l1='Structural L1', l2='Structural L2', rewrite_reason='opening',
+                  status='active', created_at=stamp)
+    conditions = [dict(id=i, condition_text='Structural condition', is_active=active, created_at=stamp,
+                       updated_at=stamp) for i, active in ([(1, True),(2, False)] if holding_id == 1 else [(3, True)])]
+    if alerts is None:
+        alerts = [dict(id=i, code=code, level='yellow', category='unverified', reason_code=f'structural-{i}',
+                       reason='Structural alert', status=status, opened_at=stamp, updated_at=stamp)
+                  for i, status in enumerate(('active','pending','resolved'), 1)] if holding_id == 1 else []
+    state = CycleAnalysisState(theses=[thesis], active_thesis_version=1, l3_conditions=conditions,
+                               alerts=alerts, tier=tier or {})
+    return cycle_store._append(conn, 'a', f'legacy:{holding_id}', code, 0, 'cycle_open', principal.key_id,
+                               {'source':'cycle_open'}, [sha], state)
 
 
 def append(branch, value, holding_id=1):
-    return cycle_analysis.update(branch[0], branch[1], 'a', f'legacy:{holding_id}', value, branch[2])
-
-
-def historical_revision(branch, holding_id, value):
-    """Seed a pre-cutover revision alongside a journal branch for historical reader tests."""
-    conn, principal, *_ = branch
-    holding = legacy_holding(conn, holding_id)
-    latest = analysis.current(conn, principal, holding_id, account_id='')
-    snapshot = latest['snapshot']
-    analysis.apply_changes(conn, holding, snapshot, value.changes)
-    return analysis.insert_revision(conn, holding, latest['version'] + 1, latest['revision_id'],
-        'assistant', principal, value.model_dump(mode='json'), value.evidence_hashes, snapshot, account_id='', cycle_id='')
+    return cycle_store.update(branch[0], 'a', f'legacy:{holding_id}', value, actor_key_id=branch[1].key_id)

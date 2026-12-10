@@ -1,7 +1,7 @@
 {% from "_card.html" import badge %}
 
 {% macro stock_overview_link(company) %}
-{% set policy_current = company.policy and not (company.account and company.account.mode == 'ledger' and company.account.version != company.policy.account_version) %}
+{% set policy_current = company.policy and not (company.account and company.account.version != company.policy.account_version) %}
 {% set needs_review = company.gaps or company.announcements|selectattr('unresolved')|first
     or (policy_current and (company.policy.data_gaps or company.policy.escalations)) %}
 {% if company.held or needs_review %}
@@ -32,14 +32,14 @@
 
 {# Version and policy identity live on the evaluation page; here only a stale evaluation is worth a line. #}
 {% macro policy_link(policy, account=none) %}
-<p><a href="{{ policy.path }}">监控评估</a> · 评估于 {{ policy.as_of|shanghai_minute }}{% if account and account.mode == 'ledger' and account.version != policy.account_version %} · <strong class="flag">评估基于账户版本 {{ policy.account_version }}，账本已更新到版本 {{ account.version }}</strong>{% endif %}</p>
+<p><a href="{{ policy.path }}">监控评估</a> · 评估于 {{ policy.as_of|shanghai_minute }}{% if account and account.version != policy.account_version %} · <strong class="flag">评估基于账户版本 {{ policy.account_version }}，账本已更新到版本 {{ account.version }}</strong>{% endif %}</p>
 {% endmacro %}
 
 {# One labelled row per source: research, stance, valuation, monitor, account. #}
 {% macro company_body(company) %}
 {% set r = company.research %}
 {% set account = company.account %}
-{% set policy_current = company.policy and not (account and account.mode == 'ledger' and account.version != company.policy.account_version) %}
+{% set policy_current = company.policy and not (account and account.version != company.policy.account_version) %}
 {% if r %}
 <p class="overview-summary">{% if r.verdict %}{{ badge(r.verdict) }}{% endif %} {{ (r.summary or '') | without_verdict(r.verdict) }}</p>
 {% elif not company.held %}
@@ -61,10 +61,10 @@
     {%- if policy_current and company.policy.stop_risk_pct is not none %} · 止损风险占组合 <span class="num">{{ company.policy.stop_risk_pct|decimal_format('.2f') }}%</span>{% endif %}
     {% if not policy_current %}<strong class="flag block">评估基于账户版本 {{ company.policy.account_version }}，账本已更新到版本 {{ account.version }}</strong>{% endif %}</dd></div>
   {% endif %}
-  <div><dt>账户来源</dt><dd>{% if account %}<a href="{{ account.path }}">{{ '绑定账本' if account.mode == 'ledger' else '已核实镜像' }}</a> · 登记于 {{ account.source_updated_at|shanghai_minute }}
+  <div><dt>账户来源</dt><dd>{% if account %}<a href="{{ account.path }}">绑定账本</a> · 最近账本记录 {{ account.source_updated_at|shanghai_minute }}
     {% if account.latest_receipt %}<span class="block">最近对账 <a href="{{ account.latest_receipt.path }}">回执 #{{ account.latest_receipt.id }}</a> · {{ account.latest_receipt.status|receipt_status }} · {{ account.latest_receipt.created_at|shanghai_minute }}
       {%- if account.last_receipt and account.last_receipt.id != account.latest_receipt.id %} · <a href="{{ account.last_receipt.path }}">上次已入账 #{{ account.last_receipt.id }}</a>{% endif %}</span>
-    {% elif account.mode == 'ledger' %}<span class="block muted">暂无对账回执</span>{% endif %}
+    {% else %}<span class="block muted">暂无对账回执</span>{% endif %}
     {% else %}<a href="/policy#policy-source">核对账户来源</a>{% endif %}</dd></div>
 </dl>
 {% if company.account_gaps %}
@@ -105,9 +105,9 @@
   <p class="holding-facts">
     {%- set p = none if stale else company.policy %}
     {%- if company.position %}<span>{{ company.position.shares }} 股</span>{% endif %}
-    {%- if p and p.weight_pct is number %}<span>占 <span class="num">{{ p.weight_pct|decimal_format('.1f') }}%</span></span>{% endif %}
-    {%- if p and p.gain_pct is number %}<span>较成本 <span class="num">{{ p.gain_pct|decimal_format('+.1f') }}%</span></span>{% endif %}
-    {%- if p and p.stop_risk_pct is number %}<span>止损风险 <span class="num">{{ p.stop_risk_pct|decimal_format('.2f') }}%</span></span>{% endif %}
+    {%- if p and p.weight_pct is defined and p.weight_pct is not none %}<span>占 <span class="num">{{ p.weight_pct|decimal_format('.1f') }}%</span></span>{% endif %}
+    {%- if p and p.gain_pct is defined and p.gain_pct is not none %}<span>较成本 <span class="num">{{ p.gain_pct|decimal_format('+.1f') }}%</span></span>{% endif %}
+    {%- if p and p.stop_risk_pct is defined and p.stop_risk_pct is not none %}<span>止损风险 <span class="num">{{ p.stop_risk_pct|decimal_format('.2f') }}%</span></span>{% endif %}
   </p>
   {% if r %}
   <p class="holding-stance">{% if r.stance %}<strong>{{ r.stance.action }}</strong>{% else %}立场未记录{% endif %}

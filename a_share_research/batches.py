@@ -1,6 +1,33 @@
 """Saved candidate batch values shared by the worker and web."""
 
 import json
+from typing import Annotated, Any
+
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, model_validator
+
+from a_share_research.core import stock_codes
+
+Code = Annotated[str, Field(pattern=stock_codes.CODE_RE.pattern)]
+PositiveId = Annotated[StrictInt, Field(gt=0)]
+
+
+class Value(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class TrackedGroup(Value):
+    codes: list[Code]
+    seats: PositiveId
+    candidates: list[dict[str, Any]] | None = None
+
+    @model_validator(mode="after")
+    def seat_allocation(self):
+        if len(self.codes) > self.seats or len({stock_codes.normalize_key(code) for code in self.codes}) != len(self.codes):
+            raise ValueError("批次组的代码须唯一，且公司数不能超过席位数")
+        return self
+
+
+_GROUPS = TypeAdapter(dict[str, TrackedGroup])
 
 
 ENTERED = ("tracking", "closed")
@@ -8,10 +35,7 @@ ENTERED = ("tracking", "closed")
 STATUS_LABELS = {"queued": "排队中", "screening": "全市场初筛中", "frozen": "已冻结，等待入场",
                  "tracking": "模拟跟踪中", "closed": "模拟结束", "failed": "失败"}
 ANNUAL_VERSION = "screen-v1.6"
-MECHANICAL_VERSIONS = {"screen-v1.4", "screen-v1.5", ANNUAL_VERSION}
-# Worker projection: retain raw JSON for CAS, omit detail-only universe and coverage.
-POLL_COLUMNS = ("id", "request_id", "status", "step", "rule", "q20", "q5", "selection", "l5",
-                "entry", "marks", "s10", "sq3", "sl3", "frozen_at")
+POLL_COLUMNS = ("id", "request_id", "status", "step", "rule", "groups", "h1_meta", "entry", "marks", "frozen_at")
 
 
 def horizons_complete(rule: dict, marks: dict) -> bool:
@@ -20,9 +44,11 @@ def horizons_complete(rule: dict, marks: dict) -> bool:
 
 def load(row) -> dict:
     batch = dict(row)
-    for key in ("rule", "universe", "q20", "q5", "selection", "l5", "entry", "marks",
-                "s10", "sq3", "sl3", "coverage", "small_selection"):
-        batch[key] = json.loads(batch[key]) if batch.get(key) else None
+    for key in ("rule", "universe", "entry", "marks", "coverage", "h1_meta"):
+        if key in batch:
+            batch[key] = json.loads(batch[key]) if batch[key] is not None else None
+    groups = _GROUPS.validate_json(batch["groups"])
+    batch["groups"] = {name: group.model_dump(mode="json", exclude_none=True) for name, group in groups.items()}
     return batch
 
 
@@ -41,36 +67,30 @@ def group_return(entry: dict, mark: dict, codes: list[str], seats: int, cost: fl
     return (total / seats) * (1 - cost) - 1
 
 
-def ranking_halves(batch: dict) -> tuple[list[str], list[str]] | None:
-    """Top and bottom half of the forced ranking; the middle code of an odd count belongs to neither."""
-    order = (((batch.get("selection") or {}).get("ranking") or {}).get("order")) or []
-    if len(order) < 2:
-        return None
+def _ordered_halves(batch: dict) -> tuple[list[str], list[str]]:
+    order = (batch.get("h1_meta") or {}).get("order") or []
     half = len(order) // 2
-    return order[:half], order[-half:]
+    return order[:half], order[len(order) - half:]
+
+
+def ranking_halves(batch: dict) -> tuple[list[str], list[str]] | None:
+    """Use frozen halves when present and otherwise split the forced order, omitting its odd middle."""
+    top, bottom = _ordered_halves(batch)
+    groups = batch["groups"]
+    top = groups.get("TOP", {}).get("codes", top)
+    bottom = groups.get("BOTTOM", {}).get("codes", bottom)
+    return (top, bottom) if top and bottom else None
 
 
 def returns(batch: dict) -> dict | None:
     entry, mark, rule = batch.get("entry"), (batch.get("marks") or {}).get("latest"), batch["rule"]
     if not entry or not mark:
         return None
-    q20 = [r["code"] for r in batch["q20"]]
-    groups = {"Q20": (q20, len(q20))}
-    if rule["version"] != ANNUAL_VERSION:
-        groups = {"Q5": (batch["q5"], rule["picks"])} | groups
-    if rule["version"] in MECHANICAL_VERSIONS:
-        s10 = [r["code"] for r in batch["s10"]]
-        if rule["version"] != ANNUAL_VERSION:
-            groups["SQ3"] = (batch["sq3"], rule["small"]["picks"])
-        groups["S10"] = (s10, len(s10))
-    else:
-        groups = {"L5": (batch["l5"]["codes"], rule["picks"])} | groups
-        if halves := ranking_halves(batch):
-            groups |= {"TOP": (halves[0], len(halves[0])), "BOTTOM": (halves[1], len(halves[1]))}
-        if rule["version"] in {"screen-v1.2", "screen-v1.3"}:
-            seats = rule["small"]["picks"]
-            groups.update(SQ3=(batch["sq3"], seats), SL3=(batch["sl3"]["codes"], seats))
-    out = {name: group_return(entry, mark, codes, seats, rule["cost"]) for name, (codes, seats) in groups.items()}
+    out = {name: group_return(entry, mark, group["codes"], group["seats"], rule["cost"])
+           for name, group in batch["groups"].items()}
+    for name, codes in zip(("TOP", "BOTTOM"), _ordered_halves(batch), strict=True):
+        if codes and name not in out:
+            out[name] = group_return(entry, mark, codes, len(codes), rule["cost"])
     for code, b in mark["benchmarks"].items():
         out[code] = b["value"] / entry["benchmarks"][code]["value"] - 1
     return {"date": mark["date"], "values": out}
@@ -80,8 +100,8 @@ FROZEN_BY = {"owner": "所有者确认", "auto": "草案生成后按模型草案
              "delegate": "所有者授权 Claude 代为冻结"}
 
 
-RULE = {
-    "version": "screen-v1.1",  # v1.1 adds the windfall flag; scoring and picks unchanged
+NEW_RULE = {
+    "version": ANNUAL_VERSION,
     "min_list_years": 3,
     "min_total_mv_yi": 100,
     "min_avg_amount_yi": 1,
@@ -93,20 +113,19 @@ RULE = {
     "industry": "SW2021 L1",
     "min_group": 10,
     "q20": 20, "q20_per_industry": 3,
-    "picks": 5, "picks_per_industry": 2,
-    "cost": 0.002,  # flat round-trip cost on unit NAV
-    "benchmarks": {"H00906.CSI": "中证800全收益", "H00300.CSI": "沪深300全收益"},
+    "cost": 0.002,
+    "benchmarks": {"H00906.CSI": "中证800全收益", "H00300.CSI": "沪深300全收益", "H00852.CSI": "中证1000全收益"},
     "horizons_months": [3, 6, 12],
-}
-
-# RULE contains the original large-cap parameters; NEW_RULE is the rule frozen for new batches.
-NEW_RULE = {k: v for k, v in RULE.items() if k not in ("picks", "picks_per_industry")} | {
-    "version": ANNUAL_VERSION,
     "cyclical_industries": ["有色金属", "基础化工", "煤炭", "钢铁", "石油石化", "建筑材料"],
     "small": {"min_total_mv_yi": 30, "max_total_mv_yi": 100, "min_avg_amount_yi": 0.3,
               "q20": 10, "q20_per_industry": 2},
-    "benchmarks": RULE["benchmarks"] | {"H00852.CSI": "中证1000全收益"},
 }
+
+
+def entry_codes(batch: dict) -> list[str]:
+    codes = [code for group in batch["groups"].values() for code in group["codes"]]
+    codes.extend((batch.get("h1_meta") or {}).get("order") or [])
+    return list(dict.fromkeys(codes))
 
 
 def small_rule(rule: dict) -> dict:

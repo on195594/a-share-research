@@ -4,6 +4,7 @@ import hashlib
 import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
 from statistics import median
 
 import pandas as pd
@@ -19,6 +20,11 @@ BASIS = ("当前申万成分回看，存在幸存者偏差，不是历史申万�
          "分位=历史中位数不高于当前值的样本数/有效历史样本数；当前成分随历史上市情况变化，非当时可投资组合。")
 FIELDS = {"daily": "ts_code,trade_date,close", "adj_factor": "ts_code,trade_date,adj_factor",
           "daily_basic": "ts_code,trade_date,pe_ttm,circ_mv"}
+
+
+def industry_cache_path(data_dir: Path) -> Path:
+    """The Tushare industry map stays beside the database; the container HOME is not writable."""
+    return data_dir / ".cache" / "a_stock_lib" / "tushare_industry_map.json"
 
 
 def number(value):

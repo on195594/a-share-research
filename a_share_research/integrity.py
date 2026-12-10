@@ -9,15 +9,15 @@ import argparse
 import hashlib
 import json
 import sqlite3
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 
-from a_share_research import db, gate, research_queries
-from a_share_research.account import evidence
+from a_share_research import batches, db, gate, research_queries
+from a_share_research.account import audit, evidence, position_store
+from a_share_research.account.cycle_models import CycleAnalysisState
+from a_share_research.policy import registry
 from a_share_research.evidence import material_hash
-
-# v1 batch snapshots, then the v8 annual-pool columns; older backups lack the latter.
-BATCH_JSON = ("rule", "universe", "q20", "q5", "selection", "l5", "entry", "marks",
-              "s10", "sq3", "sl3", "coverage", "small_selection")
 
 
 def check(database: Path, pdf_dir: Path, evidence_dir: Path | None = None) -> tuple[list[str], dict]:
@@ -32,9 +32,17 @@ def check(database: Path, pdf_dir: Path, evidence_dir: Path | None = None) -> tu
     try:
         # One read transaction: a report published mid-check must not be compared with an older run row.
         conn.execute("BEGIN")
+        db.check_ready(conn)
         problems, counts = _check_rows(conn)
         hashes = _evidence_hashes(conn, problems)
+        try:
+            required_pdfs = research_queries.referenced_pdfs(conn)
+        except (TypeError, ValueError) as exc:
+            problems.append(f"PDF 原件引用无法解析：{exc}")
+            required_pdfs = []
         conn.execute("COMMIT")
+    except (RuntimeError, sqlite3.DatabaseError) as exc:
+        return [f"数据库完整性检查失败：{exc}"], {}
     finally:
         conn.close()
     if hashes:
@@ -42,9 +50,15 @@ def check(database: Path, pdf_dir: Path, evidence_dir: Path | None = None) -> tu
                                                hashes))
     counts["account_evidence"] = len(hashes)
     pdfs = sorted(pdf_dir.glob("*.pdf")) if pdf_dir.is_dir() else []
+    for sha in sorted(set(required_pdfs) - {path.stem for path in pdfs}):
+        problems.append(f"PDF {sha}.pdf：缺少已引用的原件")
     for pdf in pdfs:
-        if hashlib.sha256(pdf.read_bytes()).hexdigest() != pdf.stem:
-            problems.append(f"PDF {pdf.name}：内容与文件名哈希不符（下次取用时会重新下载覆盖）")
+        try:
+            with pdf.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != pdf.stem:
+                    problems.append(f"PDF {pdf.name}：内容与文件名哈希不符")
+        except OSError as exc:
+            problems.append(f"PDF {pdf.name}：无法读取原件（{exc.strerror}）")
     counts["pdfs"] = len(pdfs)
     return problems, counts
 
@@ -81,6 +95,11 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
             problems.append(f"任务 {run['id']}：运行身份无法解析")
         elif identity.get("material_sha256") not in (None, sha):
             problems.append(f"任务 {run['id']}：运行身份记录的材料哈希与快照不符")
+    for block in conn.execute("SELECT sha256, text FROM prompt_blocks"):
+        if hashlib.sha256(block["text"].encode()).hexdigest() != block["sha256"]:
+            problems.append(f"共享提示块 {block['sha256']}：内容与哈希不符")
+    for call in conn.execute("SELECT c.id FROM calls c JOIN calls p ON p.id=c.prompt_base WHERE c.run_id!=p.run_id"):
+        problems.append(f"模型调用 {call['id']}：提示链引用了其他任务")
     # Calls may store only appended rounds and cut out shared blocks; every call prompt must rebuild cleanly.
     calls = 0
     for call in conn.execute("SELECT id FROM calls ORDER BY id"):
@@ -89,117 +108,132 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
             db.call_prompt(conn, call["id"])
         except (ValueError, KeyError, TypeError):
             problems.append(f"模型调用 {call['id']}：提示无法还原（前一轮或共享块缺失）")
-    if any(row["name"] == "replay_of" for row in conn.execute("PRAGMA table_info(runs)")):
-        for run in conn.execute(
-            "SELECT id FROM runs WHERE CASE WHEN identity IS NULL OR json_valid(identity)"
-            " THEN replay_of IS NOT json_extract(identity, '$.replay_of') END ORDER BY id"
-        ):
-            problems.append(f"任务 {run['id']}：replay_of 与运行身份 JSON 不一致")
-    covered = any(row["name"] == "coverage" for row in conn.execute("PRAGMA table_info(reports)"))
+    for run in conn.execute(
+        "SELECT id FROM runs WHERE CASE WHEN identity IS NULL OR json_valid(identity)"
+        " THEN replay_of IS NOT json_extract(identity, '$.replay_of') ELSE 1 END ORDER BY id"
+    ):
+        problems.append(f"任务 {run['id']}：replay_of 与运行身份 JSON 不一致")
     reports = 0
     for report in conn.execute("SELECT id, run_id, body FROM reports ORDER BY id"):
         reports += 1
         body = _object(report["body"])
         if body is None:
             problems.append(f"报告 {report['id']}：正文不是 JSON 对象")
-        elif body.get("material_sha256") is not None and materials.get(report["run_id"]) != body["material_sha256"]:
+        elif not isinstance(body.get("material_sha256"), str) or materials.get(report["run_id"]) != body["material_sha256"]:
             problems.append(f"报告 {report['id']}：引用的材料快照与任务 {report['run_id']} 记录不符")
-    if covered:
-        for report in conn.execute(f"SELECT id FROM reports r WHERE coverage IS NOT {research_queries.COVERAGE} ORDER BY id"):
-            problems.append(f"报告 {report['id']}：coverage 与正文重算不一致")
+    for report in conn.execute(f"SELECT id FROM reports r WHERE CASE WHEN json_valid(body)"
+                               f" THEN coverage IS NOT {research_queries.COVERAGE} END ORDER BY id"):
+        problems.append(f"报告 {report['id']}：coverage 与正文重算不一致")
     for price in conn.execute("SELECT id, body FROM prices ORDER BY id"):
         if _object(price["body"]) is None:
             problems.append(f"价格参考 {price['id']}：正文不是 JSON 对象")
-    # A database not yet opened by this version has no batches table.
-    columns = [column for column in BATCH_JSON if column in _columns(conn, "batches")]
-    if columns:
-        for batch in conn.execute(f"SELECT id, {', '.join(columns)} FROM batches ORDER BY id"):
-            for column in columns:
-                try:
-                    if batch[column] is not None:
-                        json.loads(batch[column])
-                except ValueError:
-                    problems.append(f"批次 {batch['id']}：{column} 不是合法 JSON")
+    for batch in conn.execute("SELECT * FROM batches ORDER BY id"):
+        try:
+            batches.load(batch)
+        except (ValueError, TypeError, AttributeError):
+            problems.append(f"批次 {batch['id']}：快照 JSON 或跟踪组无效")
     _check_capital(conn, problems)
-    from a_share_research.account.audit import inspect as inspect_account
-    problems.extend(inspect_account(conn))
-    from a_share_research.account.position_store import inspect as inspect_positions
-    problems.extend(inspect_positions(conn))
-    from a_share_research.account.projection_ids import inspect as inspect_projection_ids
-    problems.extend(inspect_projection_ids(conn))
-    from a_share_research.policy.v0.account_store import inspect as inspect_account_policy
-    problems.extend(inspect_account_policy(conn))
-    from a_share_research.policy.registry import inspect as inspect_policy
-    problems.extend(inspect_policy(conn))
-    from a_share_research.account.analysis import inspect as inspect_analysis
-    problems.extend(inspect_analysis(conn))
+    total, bound = conn.execute("SELECT count(*), count(*) FILTER (WHERE is_bound=1) FROM account_books").fetchone()
+    if total and bound != 1:
+        problems.append("账户账本须且仅须绑定一个账户")
+    problems.extend(audit.inspect(conn))
+    problems.extend(position_store.inspect(conn))
+    problems.extend(registry.inspect(conn))
+    _check_cycle_history(conn, problems)
     return problems, {"runs_with_material": len(materials), "calls": calls, "reports": reports,
                       **_check_relations(conn, problems)}
 
 
-def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    """Stored columns only; an absent table (older backup) has none."""
-    return {row["name"] for row in conn.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+def _check_cycle_history(conn: sqlite3.Connection, problems: list[str]) -> None:
+    rows = conn.execute("SELECT account_id,cycle_id,company_key,version,request,request_hash,snapshot"
+                        " FROM account_analysis_history ORDER BY account_id,cycle_id,version")
+    for (account, cycle), revisions in groupby(rows, itemgetter('account_id', 'cycle_id')):
+        previous_version = -1
+        company = frozen = checked_through = None
+        for row in revisions:
+            label = f"账户 {account} 周期 {cycle} v{row['version']}"
+            if previous_version == -1:
+                company = row['company_key']
+            if row['version'] != previous_version + 1 or row['company_key'] != company:
+                problems.append(label + "：持仓周期版本或公司身份不一致")
+            previous_version = row['version']
+            try:
+                if gate.digest(gate.loads_strict(row['request'])) != row['request_hash']:
+                    problems.append(label + "：请求哈希不一致")
+            except (TypeError, ValueError):
+                problems.append(label + "：无效的周期分析请求")
+            try:
+                baseline = CycleAnalysisState.model_validate_json(row['snapshot']).policy_baseline
+            except ValueError:
+                problems.append(label + "：无效的周期分析快照")
+                continue
+            if baseline is None:
+                if frozen is not None:
+                    problems.append(label + "：已冻结的周期政策基线被清空")
+                continue
+            fields = baseline.model_dump(exclude={'dividend_checked_through'})
+            if frozen is None:
+                frozen = fields
+            elif fields != frozen:
+                problems.append(label + "：周期政策基线的冻结字段被修改")
+            day = baseline.dividend_checked_through
+            if checked_through is not None and (day is None or day < checked_through):
+                problems.append(label + "：分红核对水位回退")
+            else:
+                checked_through = day
 
 
 def _check_capital(conn: sqlite3.Connection, problems: list[str]) -> None:
     """v26–v29 decision tables. Generated columns are never read: they raise on malformed JSON."""
-    if _columns(conn, "capital_recommendations"):
-        identities = {row[0] for row in conn.execute("SELECT identity FROM policy_versions")}
-        activations = {row[0] for row in conn.execute("SELECT id FROM policy_activations")}
-        for row in conn.execute("SELECT id, content_hash, snapshot, proposal, ruling"
-                                " FROM capital_recommendations ORDER BY id"):
-            content = {field: _object(row[field]) for field in ("snapshot", "proposal", "ruling")}
-            broken = [field for field, value in content.items() if value is None]
-            if broken:
-                problems.append(f"资金建议 {row['id']}：{'、'.join(broken)} 不是 JSON 对象")
-                continue
-            try:
-                matches = gate.digest(content) == row["content_hash"]
-            except ValueError:  # NaN/Infinity were never written by the canonical encoder
-                matches = False
-            if not matches:
-                problems.append(f"资金建议 {row['id']}：内容与写入时的哈希不符")
-            identity, activation = content["snapshot"].get("identity"), content["snapshot"].get("activation_id")
-            if not isinstance(identity, str) or identity not in identities:
-                problems.append(f"资金建议 {row['id']}：引用的政策身份不存在")
-            if type(activation) is not int or activation not in activations:
-                problems.append(f"资金建议 {row['id']}：引用的政策激活不存在")
-    if _columns(conn, "capital_decision_tasks"):
-        for row in conn.execute("SELECT id, status, recommendation_id, calls FROM capital_decision_tasks ORDER BY id"):
-            try:
-                calls = json.loads(row["calls"])
-            except (ValueError, TypeError):
-                calls = None
-            if not isinstance(calls, list):
-                problems.append(f"资金决定任务 {row['id']}：calls 不是 JSON 数组")
-            if row["recommendation_id"] is None and row["status"] == "done":
-                problems.append(f"资金决定任务 {row['id']}：已完成但未关联资金建议")
-    if _columns(conn, "capital_simulations"):
-        for row in conn.execute("SELECT recommendation_id, state FROM capital_simulations ORDER BY recommendation_id"):
-            if _object(row["state"]) is None:
-                problems.append(f"资金建议 {row['recommendation_id']} 的模拟：state 不是 JSON 对象")
-    if _columns(conn, "scheduled_runs"):
-        for row in conn.execute("SELECT id, state, result FROM scheduled_runs ORDER BY id"):
-            for field in ("state", "result"):
-                if _object(row[field]) is None:
-                    problems.append(f"定时任务 {row['id']}：{field} 不是 JSON 对象")
+    identities = {row[0] for row in conn.execute("SELECT identity FROM policy_versions")}
+    activations = {row[0] for row in conn.execute("SELECT id FROM policy_activations")}
+    for row in conn.execute("SELECT id, content_hash, snapshot, proposal, ruling"
+                            " FROM capital_recommendations ORDER BY id"):
+        content = {field: _object(row[field]) for field in ("snapshot", "proposal", "ruling")}
+        broken = [field for field, value in content.items() if value is None]
+        if broken:
+            problems.append(f"资金建议 {row['id']}：{'、'.join(broken)} 不是 JSON 对象")
+            continue
+        try:
+            matches = gate.digest(content) == row["content_hash"]
+        except ValueError:  # NaN/Infinity were never written by the canonical encoder
+            matches = False
+        if not matches:
+            problems.append(f"资金建议 {row['id']}：内容与写入时的哈希不符")
+        identity, activation = content["snapshot"].get("identity"), content["snapshot"].get("activation_id")
+        if not isinstance(identity, str) or identity not in identities:
+            problems.append(f"资金建议 {row['id']}：引用的政策身份不存在")
+        if type(activation) is not int or activation not in activations:
+            problems.append(f"资金建议 {row['id']}：引用的政策激活不存在")
+    for row in conn.execute("SELECT id, status, recommendation_id, calls FROM capital_decision_tasks ORDER BY id"):
+        try:
+            calls = json.loads(row["calls"])
+        except (ValueError, TypeError):
+            calls = None
+        if not isinstance(calls, list):
+            problems.append(f"资金决定任务 {row['id']}：calls 不是 JSON 数组")
+        if row["recommendation_id"] is None and row["status"] == "done":
+            problems.append(f"资金决定任务 {row['id']}：已完成但未关联资金建议")
+    for row in conn.execute("SELECT recommendation_id, state FROM capital_simulations ORDER BY recommendation_id"):
+        if _object(row["state"]) is None:
+            problems.append(f"资金建议 {row['recommendation_id']} 的模拟：state 不是 JSON 对象")
+    for row in conn.execute("SELECT id, state, result FROM scheduled_runs ORDER BY id"):
+        for field in ("state", "result"):
+            if _object(row[field]) is None:
+                problems.append(f"定时任务 {row['id']}：{field} 不是 JSON 对象")
 
 
 def _evidence_hashes(conn: sqlite3.Connection, problems: list[str]) -> list[str]:
     """Every account evidence hash the database commits to, as a backup must carry them."""
-    from a_share_research import backup  # backup imports this module
     try:
-        return backup.account_evidence(conn)
+        return evidence.referenced_hashes(conn)
     except ValueError as exc:  # messages name the table and column, never the referenced content
         problems.append(f"账户凭证引用无法解析：{exc}")
         return []
 
 
 def _check_relations(conn: sqlite3.Connection, problems: list[str]) -> dict:
-    """Links no foreign key can enforce. Release backups taken before v9 have none of these columns."""
-    if "company_key" not in {row["name"] for row in conn.execute("PRAGMA table_xinfo(reports)")}:
-        return {}
+    """Check relationships that span JSON-derived identifiers."""
     for row in conn.execute("SELECT r.id, r.run_id FROM reports r JOIN runs u ON u.id = r.run_id"
                             " WHERE r.company_key != u.company_key ORDER BY r.id"):
         problems.append(f"报告 {row['id']}：公司与任务 {row['run_id']} 不一致")

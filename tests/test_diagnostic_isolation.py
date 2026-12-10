@@ -13,8 +13,10 @@ CODE = CAPTURED[0]["code"]
 
 
 def insert(conn, row, *, run_id, report_id, kind="research", request=None):
-    conn.execute("INSERT INTO runs(id,kind,code,status,created_at,request) VALUES (?,?,?,?,?,?)",
-                 (run_id, kind, row["code"], "done", row["created_at"], json.dumps(request or row["request"])))
+    payload = row["request"] if request is None else request
+    conn.execute("INSERT INTO runs(id,kind,code,status,created_at,intent,request) VALUES (?,?,?,?,?,?,?)",
+                 (run_id, kind, row["code"], "done", row["created_at"], db.derive_run_intent(kind, None, payload),
+                  json.dumps(payload)))
     conn.execute("INSERT INTO reports(id,run_id,code,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?)",
                  (report_id, run_id, row["code"], row["period"], row["passed"], json.dumps(row["body"]), row["created_at"]))
 
@@ -78,17 +80,14 @@ def test_diagnostic_is_not_a_base_for_formal_followups_and_stays_readable_by_id(
 def test_formal_submission_cannot_reuse_a_diagnostic_request(stored):
     conn, _ = stored
     payload = {'question': '核查缺口', 'parent_report_id': None, 'feedback': None}
-    conn.execute("INSERT INTO runs(request_id,kind,code,status,created_at,request)"
-                 " VALUES ('diag-1','diagnostic',?,'done',?,?)",
-                 (CODE[:6], db.now(), json.dumps(payload, ensure_ascii=False, sort_keys=True)))
+    db.create_run(conn, CODE[:6], "diag-1", kind="diagnostic", status="done", request=payload)
     with pytest.raises(service.RequestError):
         service.submit(conn, CODE[:6], 'diag-1', question='核查缺口')
 
 
 def test_worker_never_selects_legacy_diagnostics(stored):
     conn, _ = stored
-    conn.execute("INSERT INTO runs(request_id,kind,code,status,created_at) VALUES ('legacy','diagnostic',?,'queued',?)",
-                 (CODE, db.now()))
+    db.create_run(conn, CODE, "legacy", kind="diagnostic")
     assert worker.claim_run(conn, "diagnostic") is None
     assert worker.claim_run(conn, "research") is None
     formal = service.submit(conn, CODE[:6], "formal-1", question="现金流")
@@ -98,12 +97,10 @@ def test_worker_never_selects_legacy_diagnostics(stored):
 def test_diagnostic_is_hidden_from_home_and_formal_followups(stored):
     conn, _ = stored
     parent = CAPTURED[0]["id"]
-    diagnostic = conn.execute("INSERT INTO runs(kind,code,status,created_at,request)"
-                              " VALUES ('diagnostic',?,'queued',?,?) RETURNING id",
-                              (CODE, db.now(), json.dumps({"parent_report_id": parent}))).fetchone()[0]
+    diagnostic = db.create_run(conn, CODE, kind="diagnostic", request={"parent_report_id": parent})
     assert reading.active_runs(conn) == []
     assert reading.followups(conn, CODE, parent) == []
-    conn.execute("UPDATE runs SET kind='research' WHERE id=?", (diagnostic,))
+    db.update_run(conn, diagnostic, kind="research", intent="user_question")
     assert [r["id"] for r in reading.active_runs(conn)] == [diagnostic]
     assert [r["id"] for r in reading.followups(conn, CODE, parent)] == [diagnostic]
 
@@ -111,8 +108,7 @@ def test_diagnostic_is_hidden_from_home_and_formal_followups(stored):
 def test_queue_count_excludes_queued_diagnostics_and_counts_running_work(stored):
     conn, _ = stored
     db.create_run(conn, CODE, "price-running", kind="price", status="running")
-    diagnostic = conn.execute("INSERT INTO runs(request_id,kind,code,status,created_at)"
-                              " VALUES ('diag-queue','diagnostic',?,'queued',?) RETURNING id", (CODE, db.now())).fetchone()[0]
+    diagnostic = db.create_run(conn, CODE, "diag-queue", kind="diagnostic")
     formal = service.submit(conn, CODE[:6], "owner-queue", question="现金流")
     assert reading.queue_ahead(conn, formal)[0] == 0
     assert reading.queue_ahead(conn, diagnostic)[0] == 1

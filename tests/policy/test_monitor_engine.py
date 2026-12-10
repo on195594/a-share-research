@@ -101,7 +101,7 @@ def test_benchmark_reference_uses_opening_price_or_verified_seed_and_tracks_dist
         return Event(kind=kind, code=BENCHMARK, occurred_at=NOW, **fields)
 
     seeds = [PositionSeed(cycle_id='etf', code=BENCHMARK, shares=10000, cost_price='1.1065',
-                          buy_date=NOW.date(), policy_identity='frozen')] if seeded_opening else []
+                          buy_date=NOW.date())] if seeded_opening else []
     trades = [] if seeds else [('open', event('buy', shares=10000, price='1.106', fees=5))]
 
     def project(distributions=None):
@@ -162,7 +162,7 @@ def test_incomplete_carried_baseline_leaves_other_holdings_monitored(policy):
 
 
 def test_unrounded_reference_preserves_v0_risk_attribution():
-    # tests/policy_v0/test_risk_policy.py 的拆分样本，提前舍入成本会把浮盈多计 0.32 元。
+    # tests/policy/test_risk_policy.py 的拆分样本，提前舍入成本会把浮盈多计 0.32 元。
     stock = facts(800, policy=seeded(seed_reference_cost='25.2014', seed_stop_loss=('21.421', '20.665')))
     snapshot = monitor([stock], {CODE: quote('29.41')})
     row, = snapshot.holdings

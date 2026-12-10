@@ -20,8 +20,9 @@ from a_share_research.account.reconciliation import Opening
 from a_share_research.evidence import material_hash
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import registry
-from a_share_research.policy.v0 import account_store, commands_holdings, domain
-from a_share_research.policy.v0.market_quotes import PriceQuote
+from support.batches import groups
+from support.policy import initialize_open_baselines
+from a_share_research.core.providers.sina_quotes import PriceQuote
 from a_share_research.tools.registry import Context, ToolError, invoke
 from support.policy import scoped_parameters
 
@@ -67,23 +68,22 @@ def account(tmp_path, bind_account, monkeypatch):
         ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=15000),
                           CLOSE.replace(hour=9), directory, sha, tolerance=Decimal(0))
         position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
-        account_store.initialize(conn, assistant, 'fictional-asset-book', directory, [sha])
         bind_account(conn, 'fictional-asset-book')
         params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
                                    drawdown_halt_amount=15000, slippage_bps=10)
         manifest = registry.register(conn, params)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
+        initialize_open_baselines(conn, assistant, 'fictional-asset-book', sha)
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         for code in ('600991', '600993'):
             run = db.create_run(conn, code, status='done')
             db.save_report(conn, run, code, '候选', '2026Q3', True, '值得继续研究', dict(summary='核对回款'))
-        monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date()})
         quote = PriceQuote(10, '2026-11-27', '15:00:00', 'fixture')
         # Real Tushare stock_basic label of 300750, a confirmed (F科技) industry.
         industries = MarketDataResult({code: '电气设备' for code in ('600991', '600993', '000994')}, 'ok',
                                       'tushare.stock_basic', CLOSE.isoformat())
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
+        monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
                             lambda codes, industry_cache, quote_day=None: ({code: quote for code in codes}, industries))
         yield Context(conn, tmp_path / 'app.db', assistant), owner
 
@@ -92,7 +92,7 @@ def account(tmp_path, bind_account, monkeypatch):
 def ready_account(account, monkeypatch):
     ctx, _ = account
     publish_confirmed_zijin(ctx.connection)
-    fetch = commands_holdings.fetch_monitor_price_quotes
+    fetch = market.fetch_monitor_price_quotes
 
     def prices(codes, industry_cache, quote_day=None):
         quotes, industries = fetch(codes, industry_cache)
@@ -101,7 +101,7 @@ def ready_account(account, monkeypatch):
                                                     '15:00:00', 'captured report close')
         return quotes, replace(industries, value=industries.value | {'601899': '铜', '002946': '食品'})
 
-    monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', prices)
+    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', prices)
     return account
 
 
@@ -166,13 +166,13 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
     assert scheduled['status'] == 'ready' and scheduled['text'] == '' and scheduled['result'] == first
     replies = scripted(monkeypatch, [proposal])
     assert capital_decide.tick(ctx.connection) and not replies[0].is_error
-    monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE + timedelta(days=1))
+    monkeypatch.setattr(db, 'now', lambda: (CLOSE + timedelta(days=1)).isoformat())
     replay = invoke(replace(ctx, principal=owner), 'capital_decision_request', {})['data']
     assert replay == first | dict(status='done', recommendation_id=1)
     assert_idle_fast_path(ctx.connection, monkeypatch)
     record = capital_recommendations.get(ctx.connection, replay['recommendation_id'])
     assert record['proposal'] == proposal and record['ruling']['legs'] == []
-    assert record['request_id'] == 'capital:structural-scope:2026-11-27'
+    assert record['request_id'] == 'capital:real:2026-11-27'
     assert ctx.connection.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 1
     run, = conn.execute("SELECT * FROM runs WHERE status='queued'")
     assert (run['kind'], run['code'], run['name']) == ('research', '600991', '候选')
@@ -553,11 +553,10 @@ def test_failed_decision_requeues_only_on_request_and_keeps_calls(account, monke
     assert row['status'] == 'done' and len(calls) == 2 and calls[0] == {'step': 'capital_decide'}
 
 
-def test_pending_capital_task_blocks_release_after_migration(account, monkeypatch):
+def test_pending_capital_task_blocks_release_on_v32(account, monkeypatch):
     ctx, _ = account
     ctx.connection.execute("UPDATE batches SET status='failed'")
-    with db.transaction(ctx.connection):
-        db._migrate_v28(ctx.connection)
+    db.check_ready(ctx.connection)
     invoke(ctx, 'capital_decision_request', {})
     with pytest.raises(RuntimeError, match='资金决定'):
         deploy.idle(ctx.database)
@@ -568,7 +567,7 @@ def test_pending_capital_task_blocks_release_after_migration(account, monkeypatc
 
 def test_request_before_close_reports_conflict_without_queuing(account, monkeypatch):
     ctx, _ = account
-    monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE.replace(hour=14))
+    monkeypatch.setattr(db, 'now', lambda: CLOSE.replace(hour=14).isoformat())
     with pytest.raises(ToolError, match='收盘行情') as exc:
         invoke(ctx, 'capital_decision_request', {})
     assert exc.value.code == 'conflict'
@@ -602,8 +601,8 @@ def pending_change(ready_account, monkeypatch):
             return pd.DataFrame(frames[api])
 
     quotes = Quotes()
+    monkeypatch.setattr(db, 'now', lambda: MONDAY.isoformat())
     monkeypatch.setattr(market, 'client', lambda: quotes)
-    monkeypatch.setattr(domain, 'cst_now', lambda: MONDAY)
     monkeypatch.setattr(market.CloseHistory, 'trading_days',
                         lambda self, start, end: {d.date() for d in (CLOSE, MONDAY) if start <= d.date() <= end})
     return ctx, quotes
@@ -727,7 +726,7 @@ def test_idle_scoring_cutoff_uses_yesterday_then_today(pending_change, monkeypat
     ctx, quotes = pending_change
     conn = ctx.connection
     now = (CLOSE + timedelta(days=days_after_friday)).replace(hour=15, minute=30)
-    monkeypatch.setattr(domain, 'cst_now', lambda: now)
+    monkeypatch.setattr(db, 'now', lambda: now.isoformat())
     ends = []
 
     def trading_days(self, start, end):
@@ -805,39 +804,37 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
         assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
-        directory = tmp_path / 'evidence'
+        directory = tmp_path / 'account-evidence'
         sha = evidence.store(directory, b'fictional opening')
         ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=120000),
                           datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
         position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
-        profile = account_store.initialize(conn, assistant, 'fictional-asset-book', directory, [sha])['profile_identity']
         bind_account(conn, 'fictional-asset-book')
         batch = ledger.Batch(
             expected_version=0,
             events=[Event(kind='buy', code='600990', shares=4500, price=26, fees=30, occurred_at='2026-11-26T10:00:00+08:00')],
             evidence_hashes=[sha],
             snapshot=BookSnapshot(positions={'600990': 4500}, market_values={'600990': 117000}, cash=2970, total_assets=119970),
-            position_entries={'0': dict(framework='A通用', policy_identity=profile)},
         )
         assert ledger.submit(conn, assistant, 'fictional-asset-book', batch, directory)['status'] == 'posted'
         params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
                                    drawdown_halt_amount=15000, slippage_bps=10)
         manifest = registry.register(conn, params)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
+        initialize_open_baselines(conn, assistant, 'fictional-asset-book', sha)
         run = db.create_run(conn, '600990', status='done')
         db.save_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
         publish_confirmed_zijin(conn)
-        conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
-            VALUES ('frozen',?,'20261127','{}','["601899.SH"]',
-                    '[{"code":"601899.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
-        monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
+        pool = groups([dict(code='601899.SH', name='候选')], q5=['601899.SH'], small=[], sq3=[])
+        conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
+                     (CLOSE.isoformat(), json.dumps(pool)))
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
         quotes = {'600990': PriceQuote(22.6, '2026-11-27', '15:00:00', 'fixture'),
                   '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture')}
         industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
+        monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
                             lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
 
         ctx = Context(conn, tmp_path / 'app.db', assistant)
@@ -888,39 +885,37 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
         assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
-        directory = tmp_path / 'evidence'
+        directory = tmp_path / 'account-evidence'
         sha = evidence.store(directory, b'fictional opening')
         ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=120000),
                           datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
         position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
-        profile = account_store.initialize(conn, assistant, 'fictional-asset-book', directory, [sha])['profile_identity']
         bind_account(conn, 'fictional-asset-book')
         batch = ledger.Batch(
             expected_version=0,
             events=[Event(kind='buy', code='600990', shares=500, price=26, fees=5, occurred_at='2026-11-26T10:00:00+08:00')],
             evidence_hashes=[sha],
             snapshot=BookSnapshot(positions={'600990': 500}, market_values={'600990': 15000}, cash=106995, total_assets=121995),
-            position_entries={'0': dict(framework='A通用', policy_identity=profile)},
         )
         assert ledger.submit(conn, assistant, 'fictional-asset-book', batch, directory)['status'] == 'posted'
         params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
                                    drawdown_halt_amount=15000, slippage_bps=10)
         manifest = registry.register(conn, params)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
+        initialize_open_baselines(conn, assistant, 'fictional-asset-book', sha)
         run = db.create_run(conn, '600990', status='done')
         db.save_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
         publish_confirmed_zijin(conn)
-        conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
-            VALUES ('frozen',?,'20261127','{}','["601899.SH"]',
-                    '[{"code":"601899.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
-        monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
+        pool = groups([dict(code='601899.SH', name='候选')], q5=['601899.SH'], small=[], sq3=[])
+        conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
+                     (CLOSE.isoformat(), json.dumps(pool)))
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
         quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture'),
                   '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture')}
         industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
+        monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
                             lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
 
         ctx = Context(conn, tmp_path / 'app.db', assistant)
@@ -1039,34 +1034,32 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
         assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
-        directory = tmp_path / 'evidence'
+        directory = tmp_path / 'account-evidence'
         sha = evidence.store(directory, b'fictional opening')
         ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=120000),
                           datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
         position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
-        profile = account_store.initialize(conn, assistant, 'fictional-asset-book', directory, [sha])['profile_identity']
         bind_account(conn, 'fictional-asset-book')
         batch = ledger.Batch(
             expected_version=0,
             events=[Event(kind='buy', code='600990', shares=500, price=26, fees=5, occurred_at='2026-11-26T10:00:00+08:00')],
             evidence_hashes=[sha],
             snapshot=BookSnapshot(positions={'600990': 500}, market_values={'600990': 15000}, cash=106995, total_assets=121995),
-            position_entries={'0': dict(framework='A通用', policy_identity=profile)},
         )
         assert ledger.submit(conn, assistant, 'fictional-asset-book', batch, directory)['status'] == 'posted'
         params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
                                    drawdown_halt_amount=15000, slippage_bps=10)
         manifest = registry.register(conn, params)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
+        initialize_open_baselines(conn, assistant, 'fictional-asset-book', sha)
         for code in ('600990', '600992'):
             run = db.create_run(conn, code, status='done')
             db.save_report(conn, run, code, '样本' + code, real_report['period'], True, real_report['verdict'], real_report['body'])
         publish_confirmed_zijin(conn)
         publish_sample(conn, SAMPLES[1])
-        conn.execute("""INSERT INTO batches(status,created_at,as_of,rule,q5,q20,sq3,s10)
-            VALUES ('frozen',?,'20261127','{}','["601899.SH"]',
-                    '[{"code":"601899.SH","name":"候选"},{"code":"600992.SH","name":"无行业"}]','[]','[]')""", (CLOSE.isoformat(),))
-        monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
+        pool = groups([dict(code='601899.SH', name='候选'), dict(code='600992.SH', name='无行业')], q5=['601899.SH'], small=[], sq3=[])
+        conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
+                     (CLOSE.isoformat(), json.dumps(pool)))
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
@@ -1075,7 +1068,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                   '600992': PriceQuote(12, '2026-11-27', '15:00:00', 'fixture')}
         quotes['002946'] = PriceQuote(SAMPLES[1]['body']['valuation_calc']['close'], CLOSE.date().isoformat(), '15:00:00', 'captured report close')
         industries = MarketDataResult({'601899': '铜', '002946': '食品'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
-        monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
+        monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
                             lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
 
         ctx = Context(conn, tmp_path / 'app.db', assistant)
@@ -1157,7 +1150,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
         monkeypatch.setattr(capital_decide.runner_process, 'run_capital', lambda session: anyio.run(exercise, session))
         assert capital_decide.tick(conn)
         rec_id = conn.execute('SELECT id FROM capital_recommendations WHERE account_scope=? ORDER BY id DESC LIMIT 1',
-                              ('structural-scope',)).fetchone()[0]
+                              ('real',)).fetchone()[0]
         rec = capital_recommendations.get(conn, rec_id)
         assert rec['ruling']['legs'][0]['status'] == 'rejected'
 
@@ -1199,9 +1192,7 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
 
     # Post a trade on the same close day after recommendation #1 was frozen.
     sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
-    profile_id, = conn.execute("SELECT profile_identity FROM policy_v0_account_openings WHERE account_id='fictional-asset-book'").fetchone()
     monkeypatch.setattr(db, 'now', lambda: (CLOSE + timedelta(minutes=20)).isoformat())
-    monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE + timedelta(minutes=20))
     posted = ledger.submit(
         conn, ctx.principal, 'fictional-asset-book',
         dict(
@@ -1211,20 +1202,20 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
                           occurred_at=CLOSE.replace(hour=14).isoformat())],
             snapshot=BookSnapshot(positions={'600991': 100}, market_values={'600991': Decimal('1000')},
                                   cash=Decimal('13995'), total_assets=Decimal('14995')),
-            position_entries={'0': dict(framework='A通用', policy_identity=profile_id)},
         ),
         ctx.database.parent / 'account-evidence',
     )
     assert posted['status'] == 'posted'
-    view_before = overview.capital_recommendation(conn, 'structural-scope')
+    initialize_open_baselines(conn, ctx.principal, 'fictional-asset-book', sha)
+    view_before = overview.capital_recommendation(conn, 'real')
     assert view_before['recommendation']['trade_notice'] == '快照后已入账 1 笔成交，本建议未计入，可按最新账本重算'
 
     rerun = invoke(ctx, 'capital_decision_request', {})['data']
     assert rerun['task_id'] > first['task_id'] and rerun['status'] == 'queued'
     assert invoke(ctx, 'capital_decision_request', {})['data'] == rerun
     task_row = conn.execute('SELECT request_id FROM capital_decision_tasks WHERE id=?', (rerun['task_id'],)).fetchone()
-    assert task_row['request_id'] == service.capital_request_id('structural-scope', '2026-11-27', version=1)
-    assert overview.capital_recommendation(conn, 'structural-scope')['task'] == dict(
+    assert task_row['request_id'] == service.capital_request_id('real', '2026-11-27', version=1)
+    assert overview.capital_recommendation(conn, 'real')['task'] == dict(
         close_day='2026-11-27', status='queued', error=None)
 
     # Failure preserves calls and retries in-place, then appends recommendation #2 keeping #1 intact.
@@ -1246,16 +1237,16 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     calls = json.loads(conn.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (rerun['task_id'],)).fetchone()[0])
     assert len(calls) == 2 and calls[0] == {'step': 'capital_decide'}
 
-    view_after = overview.capital_recommendation(conn, 'structural-scope')
+    view_after = overview.capital_recommendation(conn, 'real')
     assert view_after['task'] is None
     assert view_after['recommendation']['id'] == 2
     assert view_after['recommendation']['trade_notice'] is None
     # Superseded recommendation #1 is excluded from further scoring advancement and capital_scores.
-    assert overview.capital_scores(conn, 'structural-scope')['rows'] == []
+    assert overview.capital_scores(conn, 'real')['rows'] == []
     assert [tuple(r) for r in conn.execute("SELECT recommendation_id, last_date FROM capital_simulations")] == [(1, '2026-11-27')]
     capital_scoring.tick(conn, close_day='2026-11-30', force=True)
     assert [tuple(r) for r in conn.execute("SELECT recommendation_id, last_date FROM capital_simulations")] == [(1, '2026-11-27')]
-    assert overview.capital_scores(conn, 'structural-scope')['rows'] == []
+    assert overview.capital_scores(conn, 'real')['rows'] == []
 
 
 def test_web_capital_decision_rerun_route_csrf_and_before_close(ready_account, web_module, monkeypatch):
@@ -1279,6 +1270,6 @@ def test_web_capital_decision_rerun_route_csrf_and_before_close(ready_account, w
         assert ctx.connection.execute("SELECT status FROM capital_decision_tasks").fetchone()[0] == 'queued'
 
         # Before 15:00 on a trading day without a prior completed day triggers 409 error page.
-        monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE.replace(hour=14))
+        monkeypatch.setattr(db, 'now', lambda: CLOSE.replace(hour=14).isoformat())
         early = client.post('/capital/decision', headers=origin, data={'csrf': csrf}, follow_redirects=False)
         assert early.status_code == 409 and '无法重新生成资金决定' in early.text

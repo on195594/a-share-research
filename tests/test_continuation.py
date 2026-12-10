@@ -267,7 +267,7 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(t
             "D2": {"document": {"url": "https://example.com/a.pdf"}, "pages": [2]},
         },
     }
-    conn.execute("INSERT INTO runs(id, kind, code, status, created_at, request) VALUES (?,?,?,?,?,?)",
+    conn.execute("INSERT INTO runs(id, kind, code, status, created_at, intent, request) VALUES (?,?,?,?,?,'user_question',?)",
                  (900, "research", "603606.SH", "done", "2026-12-01 10:00:00+08:00", "{}"))
     conn.execute("INSERT INTO reports(id, run_id, code, name, period, passed, body, created_at)"
                  " VALUES (?,?,?,?,?,?,?,?)",
@@ -277,7 +277,7 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(t
     holdings_body = deepcopy(priced_body) | {
         "valuation_calc": deepcopy(calc) | {"v2": deepcopy(calc["v2"]) | {"support_below": 99.99}},
     }
-    conn.execute("INSERT INTO runs(id, kind, code, status, created_at, request) VALUES (?,?,?,?,?,?)",
+    conn.execute("INSERT INTO runs(id, kind, code, status, created_at, intent, request) VALUES (?,?,?,?,?,'user_question',?)",
                  (901, "research", "603606.SH", "done", "2026-12-02 10:00:00+08:00",
                   json.dumps({"holdings_context": True})))
     conn.execute("INSERT INTO reports(id, run_id, code, name, period, passed, body, created_at)"

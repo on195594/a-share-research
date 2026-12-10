@@ -13,11 +13,10 @@ from typing import Annotated, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from a_share_research import api_keys, db, research_queries, scans, service
-from a_share_research.account import ledger, evidence, analysis, position_store, cycle_analysis
-from a_share_research.account import nav
+from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store
+from a_share_research.account.positions import Text
 from a_share_research.core.market_data import ProviderTransportError
-from a_share_research.policy import account_view, registry as policies
-from a_share_research.policy.derived import PositionProposal as Proposal, ScenarioProposal
+from a_share_research.policy import account_view, registry as policies, service as policy_service
 from a_share_research.tools import Context, ToolError, domain_error, validation_message
 
 
@@ -120,7 +119,7 @@ class SubscriptionCodes(Arguments):
 
 
 class ScheduleRun(Arguments):
-    job: Literal['stop_alert', 'daily_brief', 'benchmark', 'advisor_scan', 'advisor_weekly', 'capital_decide',
+    job: Literal['stop_alert', 'daily_brief', 'advisor_scan', 'advisor_weekly', 'capital_decide',
                  'annual_submit', 'annual_status', 'judgment_scoring']
     slot: str = Field(min_length=1, max_length=16)
 
@@ -144,12 +143,12 @@ class PolicyMonitor(Arguments):
 
 class PolicyPositionSize(PolicyMonitor):
     monitor_evaluation_id: int = Field(gt=0)
-    proposal: Proposal
+    proposal: policy_service.PositionProposal
 
 
 class PolicyPortfolioScenario(PolicyMonitor):
     monitor_evaluation_id: int = Field(gt=0)
-    proposal: ScenarioProposal
+    proposal: policy_service.ScenarioProposal
 
 
 class Account(Arguments):
@@ -180,19 +179,19 @@ class AccountNav(Account):
 
 
 class CycleAnalysis(Account):
-    cycle_id: analysis.Text
+    cycle_id: Text
 
 
 class CycleAnalysisInitialize(CycleAnalysis):
-    initialize: cycle_analysis.Initialize
+    initialize: cycle_models.CycleBaselineInitRequest
 
 
 class CycleAnalysisUpdate(CycleAnalysis):
-    update: analysis.Update
+    update: cycle_models.CycleAnalysisUpdateRequest
 
 
 class CycleAnalysisHistory(CycleAnalysis):
-    after_id: int = Field(default=0, ge=0)
+    after_version: int = Field(default=-1, ge=-1)
     limit: int = Field(default=100, ge=1, le=1000)
 
 
@@ -325,11 +324,9 @@ def _batch_summary(batch: dict) -> dict:
                    error=(batch['error'] or '')[:240] or None,
                    created_at=batch['created_at'], as_of=batch['as_of'], frozen_at=batch['frozen_at'],
                    path=f"/batches/{batch['id']}")
-    if batch['rule'].get('version') == batches.ANNUAL_VERSION:
-        return summary | dict(year=created.strftime('%Y')) | {
-            key: [r['code'] for r in batch[key]] if batch[key] is not None else None for key in ('q20', 's10')}
-    return summary | dict(month=created.strftime('%Y-%m'), q5=batch['q5'], sq3=batch['sq3'],
-                          l5=(batch['l5'] or {}).get('codes'), sl3=(batch['sl3'] or {}).get('codes'))
+    period = {'year': created.strftime('%Y')} if batch['rule']['version'] == batches.ANNUAL_VERSION else {'month': created.strftime('%Y-%m')}
+    groups = {name: {'codes': group['codes'], 'seats': group['seats']} for name, group in batch['groups'].items()}
+    return summary | period | dict(groups=groups, h1_meta=batch['h1_meta'])
 
 
 def _batch(ctx: Context, args: BatchRead) -> Payload:
@@ -397,29 +394,43 @@ def _schedule_ack(ctx: Context, args: ScheduleAck) -> Payload:
 
 
 def _monitor(ctx: Context, args: PolicyMonitor) -> Payload:
-    from a_share_research.policy.monitor import run
-    return Payload(data=run(ctx.connection,ctx.principal,ctx.database,args.request_id,args.expected_activation_id))
+    return Payload(data=policy_service.evaluate_monitor(ctx.connection, ctx.principal, ctx.database,
+                                                        args.request_id, args.expected_activation_id))
 
 
 def _current_account(ctx: Context, args: Arguments) -> Payload:
-    return Payload(data=account_view.current(ctx.connection, ctx.principal, ctx.database))
+    return Payload(data=account_view.current(ctx.connection, ctx.principal))
 
 
 def _holdings_check(ctx: Context, args: PolicyMonitor) -> Payload:
-    from a_share_research.policy.holdings_check import run
-    return Payload(data=run(ctx.connection, ctx.principal, ctx.database, args.request_id, args.expected_activation_id))
+    return Payload(data=policy_service.evaluate_holdings_check(ctx.connection, ctx.principal, ctx.database,
+                                                               args.request_id, args.expected_activation_id))
 
 
 def _position_size(ctx: Context, args: PolicyPositionSize) -> Payload:
-    from a_share_research.policy.derived import run_position_size
-    return Payload(data=run_position_size(ctx.connection, ctx.principal, ctx.database, args.request_id, args.expected_activation_id,
-                                          args.monitor_evaluation_id, args.proposal.model_dump(mode='json')))
+    return Payload(data=policy_service.position_size(ctx.connection, ctx.principal, ctx.database, args.request_id,
+                                                     args.expected_activation_id, args.monitor_evaluation_id, args.proposal))
 
 
 def _portfolio_scenario(ctx: Context, args: PolicyPortfolioScenario) -> Payload:
-    from a_share_research.policy.derived import run_portfolio_scenario
-    return Payload(data=run_portfolio_scenario(ctx.connection, ctx.principal, ctx.database, args.request_id, args.expected_activation_id,
-                                               args.monitor_evaluation_id, args.proposal.model_dump(mode='json')))
+    return Payload(data=policy_service.portfolio_scenario(ctx.connection, ctx.principal, ctx.database, args.request_id,
+                                                          args.expected_activation_id, args.monitor_evaluation_id, args.proposal))
+
+
+def _cycle_current(ctx: Context, args: CycleAnalysis) -> Payload:
+    record = cycle_store.current(ctx.connection, args.account_id, args.cycle_id)
+    if record is None:
+        raise ToolError('not_found', '尚无此持仓周期的分析记录', 404)
+    return Payload(data=record)
+
+
+def _cycle_update(ctx: Context, args: CycleAnalysisUpdate) -> Payload:
+    with db.transaction(ctx.connection):
+        ledger.authorize(ctx.connection, ctx.principal)
+        if account_view.bound_account_id(ctx.connection) != args.account_id:
+            raise ToolError('conflict', '账户绑定已变化', 409)
+        return Payload(data=cycle_store.update(ctx.connection, args.account_id, args.cycle_id, args.update,
+                                               actor_key_id=ctx.principal.key_id))
 
 
 def _evidence_directory(ctx: Context) -> Path:
@@ -526,7 +537,7 @@ _TOOLS = (
          PolicyPortfolioScenario, Payload, _portfolio_scenario, access='write'),
     Tool('policy_position_size', '基于已保存监控评估，按拟买入条件试算并保存风险预算定仓',
          PolicyPositionSize, Payload, _position_size, access='write'),
-    Tool('policy_monitor', '从已核对的账户镜像或绑定账本采集行情，按生效政策保存评估与原始输入；来源与时点随回执返回',
+    Tool('policy_monitor', '从已核对的绑定账本采集行情，按生效政策保存评估与原始输入；来源与时点随回执返回',
          PolicyMonitor, Payload, _monitor, access='write', collects=True),
     Tool('policy_current', '读取生效政策身份、参数与实装状态',
          Arguments, Payload,
@@ -537,19 +548,19 @@ _TOOLS = (
     Tool('policy_evaluation', '读取已保存的政策重放输入、结果与身份',
          PolicyEvaluation, Payload,
          lambda c,a: Payload(data=policies.evaluation(c.connection,c.principal,a.evaluation_id))),
-    Tool('account_cycle_analysis_initialize', '以证据建立账户周期分析分支；旧周期须明确来源版本', CycleAnalysisInitialize, Payload,
-         lambda c,a: Payload(data=cycle_analysis.initialize(c.connection,c.principal,a.account_id,a.cycle_id,a.initialize,_evidence_directory(c))),
+    Tool('account_cycle_analysis_initialize', '以证据和生效政策初始化在仓周期的政策基线', CycleAnalysisInitialize, Payload,
+         lambda c,a: Payload(data=policy_service.initialize_cycle_baseline(c.connection,c.principal,a.account_id,a.cycle_id,a.initialize)),
          access='write'),
     Tool('account_cycle_analysis_current', '读取指定账户与周期的最新分析状态', CycleAnalysis, Payload,
-         lambda c,a: Payload(data=cycle_analysis.current(c.connection,c.principal,a.account_id,a.cycle_id))),
+         _cycle_current),
     Tool('account_cycle_analysis_history', '读取指定账户周期的不可变分析历史，保留已作废周期', CycleAnalysisHistory, Payload,
-         lambda c,a: Payload(data=cycle_analysis.history(c.connection,c.principal,a.account_id,a.cycle_id,after_id=a.after_id,limit=a.limit))),
+         lambda c,a: Payload(data=cycle_store.history(c.connection,a.account_id,a.cycle_id,after_version=a.after_version,limit=a.limit))),
     Tool('account_cycle_analysis_update', '追加指定账户周期的论点、L3、预警与Tier状态', CycleAnalysisUpdate, Payload,
-         lambda c,a: Payload(data=cycle_analysis.update(c.connection,c.principal,a.account_id,a.cycle_id,a.update,_evidence_directory(c))),
+         _cycle_update,
          access='write'),
     Tool('account_positions', '读取新账本成本和周期投影；现金流仅自期初累计', Account, Payload,
          lambda c, a: Payload(data=position_store.state(c.connection, c.principal, a.account_id))),
-    Tool('account_current', '读取已核对镜像或绑定账本的在仓公司代码与来源',
+    Tool('account_current', '读取绑定账本的在仓公司代码与来源',
          Arguments, Payload, _current_account),
     Tool('account_evidence', '上传截图或交割单，可带文件名和标签；每次记录上传并返回内容 SHA-256',
          EvidenceUpload, Payload, _store_evidence, access='write', idempotent=False),

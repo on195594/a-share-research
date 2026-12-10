@@ -37,7 +37,7 @@ def test_display_groups_holdings_by_rendered_line_and_suppresses_only_the_single
 @pytest.mark.parametrize(('zone', 'expected'), [('测算支持区', True), ('中性区', False)])
 def test_missing_stance_uses_the_research_support_zone(zone, expected):
     # 真实艾力斯研究卡；移除冻结立场，并用中性区构造对照。
-    fixture = Path(__file__).parents[1] / 'policy_v0/fixtures/monitor/research-card-stance.json'
+    fixture = Path(__file__).parents[1] / 'policy/fixtures/monitor/research-card-stance.json'
     card = json.loads(fixture.read_text())['card']
     del card['stance_calc']
     card['current']['valuation']['v2']['zone'] = zone

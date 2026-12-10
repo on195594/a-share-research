@@ -8,7 +8,7 @@
   {% if policy.status != 'active' %}<p{% if policy.status != 'inactive' %} class="notice caution"{% endif %}>{{ policy.message }}</p>{% endif %}
   {% if policy.manifest %}<p class="small muted">{% if parameters.get('account_scope') %}账户 {{ parameters.account_scope }} · {% endif %}有效期 {{ (parameters.get('effective_from') or '起点未记录')[:10] }} 至 {{ (parameters.get('effective_to') or '未设截止')[:10] }}</p>{% endif %}
   <p class="small" id="policy-source" tabindex="-1">账户数据：<strong>{{ src.title }}</strong>{% if src.account_id %} · {{ '主账户（primary）' if src.account_id == 'primary' else src.account_id }}{% endif %}{% if src.updated_at %} <span class="muted">· 登记于 {{ src.updated_at[:16]|replace('T', ' ') }}</span>{% endif %}</p>
-  {% if src.status != 'ledger' %}<p{% if src.status in ['invalid', 'scope_mismatch'] %} class="notice caution"{% else %} class="small muted"{% endif %}>{{ src.message }}{% if src.status == 'scope_mismatch' %}（账本 {{ src.account_scope }}，政策 {{ parameters.get('account_scope') or '未记录' }}）{% endif %}</p>{% endif %}
+  {% if src.status != 'ledger' %}<p{% if src.status == 'scope_mismatch' %} class="notice caution"{% else %} class="small muted"{% endif %}>{{ src.message }}{% if src.status == 'scope_mismatch' %}（账本 {{ src.account_scope }}，政策 {{ parameters.get('account_scope') or '未记录' }}）{% endif %}</p>{% endif %}
 </section>
 
 {% if policy.manifest %}

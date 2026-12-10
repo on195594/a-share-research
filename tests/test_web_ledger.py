@@ -108,32 +108,8 @@ def test_trade_field_error_and_disabled_form(web, account, show):
     assert 'Web 账户写入未启用' in disabled.text and '<fieldset disabled>' in disabled.text
 
 
-def test_reopened_position_uses_selected_registered_profile(bound_book, show):
-    _, conn, principal, directory, sha = bound_book
-    closing_trade = position_batch((conn, principal, directory, sha), [position_event('sell')], shares=0, cash='11200')
-    assert ledger.submit(conn, principal, 'a', closing_trade, directory)['status'] == 'posted'
-    page = show()
-    profile = conn.execute('SELECT profile_identity FROM policy_v0_account_openings').fetchone()[0]
-    assert f'<option value="{profile}"' in page.text
-    assert f'data-profile="{profile}"' in page.text
-    assert '<option value="A通用"' in page.text
-    event = position_event(price='10', occurred_at='2026-11-03T10:00:00+08:00')
-    fields = dict(page.context['fields']) | {
-        'kind': event.kind, 'code': event.code, 'occurred_at': event.occurred_at.isoformat(),
-        'price': str(event.price), 'shares': str(event.shares), 'trade_ending': '100', 'trade_value': '1000',
-        'cash': '10200', 'total_assets': '11200', 'evidence_hashes': sha,
-        'policy_identity': profile, 'framework': 'A通用',
-    }
-    restored = show(fields | {'intent': 'restore'}).text
-    assert 'name="framework" required' in restored and '<option value="A通用" selected>' in restored
-    assert show(fields).status_code == 303
-    stored = conn.execute('SELECT request FROM account_batches ORDER BY id DESC LIMIT 1').fetchone()[0]
-    entry = json.loads(stored)['position_entries']['0']
-    assert (entry['policy_identity'], entry['framework']) == (profile, 'A通用')
-
-
 @pytest.mark.parametrize('framework', ['', 'A通用'])
-def test_new_position_posts_only_supplied_policy_context(bound_book, show, framework):
+def test_new_position_posts_only_economic_fields(bound_book, show, framework):
     _, conn, principal, directory, sha = bound_book
     closing_trade = position_batch((conn, principal, directory, sha), [position_event('sell')], shares=0, cash='11200')
     assert ledger.submit(conn, principal, 'a', closing_trade, directory)['status'] == 'posted'
@@ -147,8 +123,5 @@ def test_new_position_posts_only_supplied_policy_context(bound_book, show, frame
     assert show(fields).status_code == 303
     assert ledger.state(conn, principal, 'a')['version'] == 2
     stored = json.loads(conn.execute('SELECT request FROM account_batches ORDER BY id DESC LIMIT 1').fetchone()[0])
-    if framework:
-        entry = stored['position_entries']['0']
-        assert entry['framework'] == framework and 'policy_identity' not in entry
-    else:
-        assert 'position_entries' not in stored
+    assert not stored.get('position_entries')
+    assert 'name="policy_identity"' not in page.text and 'name="framework"' not in page.text

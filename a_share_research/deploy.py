@@ -52,18 +52,13 @@ def idle(database: Path, hold_frozen: bool = True) -> None:
     (step 'entry') and every other batch step still block."""
     waiting = "" if hold_frozen else " AND NOT (status = 'frozen' AND step IS NULL)"
     with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
+        db.check_ready(conn)
         active = conn.execute("SELECT id FROM runs WHERE status IN ('queued','running')").fetchall()
         busy = conn.execute("SELECT id FROM batches WHERE status NOT IN ('failed','done','closed')"
                             " AND (status != 'tracking' OR step IS NOT NULL)" + waiting).fetchall()
         scans = conn.execute("SELECT id FROM scans WHERE status IN ('queued','running')").fetchall()
-        # The initial release checks the predecessor database before migration.
-        capital = []
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        scoring = []
-        if version >= 26:
-            scoring = conn.execute("SELECT id FROM scheduled_runs WHERE job='judgment_scoring' AND status='running'").fetchall()
-        if version >= 28:
-            capital = conn.execute("SELECT id FROM capital_decision_tasks WHERE status IN ('queued','running')").fetchall()
+        scoring = conn.execute("SELECT id FROM scheduled_runs WHERE job='judgment_scoring' AND status='running'").fetchall()
+        capital = conn.execute("SELECT id FROM capital_decision_tasks WHERE status IN ('queued','running')").fetchall()
     if active or busy or scans or capital or scoring:
         raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans}、资金决定 {capital} 或判断记分 {scoring} 尚未空闲")
 
@@ -187,14 +182,10 @@ def verify_active_policy(database: Path, *, now: datetime | None = None) -> dict
         raise RuntimeError(f'数据库不存在：{database}')
     with closing(sqlite3.connect(f'{database.resolve().as_uri()}?mode=ro', uri=True, timeout=30)) as conn:
         conn.row_factory = sqlite3.Row
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        required = {'policy_activations', 'policy_versions'}
-        if not required & tables:
-            return None
-        if not required <= tables:
-            raise RuntimeError('数据库政策表结构不完整')
-        from a_share_research.policy import presentation
-        from a_share_research.policy.evaluation import validate_parameters
+        db.check_ready(conn)
+        from a_share_research.policy import presentation, registry
+        from a_share_research.policy.identity import SCHEMA_VERSION as POLICY_VERSION
+        from a_share_research.policy.risk import validate_parameters
         view = presentation.owner_view(conn, now=now)
         if view['status'] != 'active' or view['manifest'] is None or view['activation'] is None:
             raise RuntimeError(f"生效政策状态不可发布：{view['status']}（{view['title']}）")
@@ -202,9 +193,14 @@ def verify_active_policy(database: Path, *, now: datetime | None = None) -> dict
             validate_parameters(view['manifest']['parameters'])
         except ValueError as exc:
             raise RuntimeError(f'生效政策参数无效：{exc}') from None
-        source = view['source']
-        if source['mode'] not in ('ledger', 'mirror') or source['status'] in ('missing', 'invalid', 'scope_mismatch'):
-            raise RuntimeError(f"账户来源与生效政策不匹配：{source['status']}（{source['title']}）")
+        if view['manifest']['schema_version'] != POLICY_VERSION:
+            raise RuntimeError('生效政策须为 v4')
+        if view['source']['scope_matches'] is not True:
+            raise RuntimeError('绑定账本作用域与生效政策不匹配')
+        try:
+            registry.installed_document_hashes()
+        except registry.PolicyError as exc:
+            raise RuntimeError(f'生效政策文档校验失败：{exc}') from exc
         return dict(
             activation_id=view['activation']['id'],
             identity=view['manifest']['identity'],
@@ -296,11 +292,11 @@ def release_images(code: str) -> dict:
 
 def image_schema_version(image: str) -> int:
     return int(run('docker', 'run', '--rm', '--network', 'none', image, 'python', '-c',
-                   'from a_share_research import db; print(len(db.MIGRATIONS))'))
+                   "from a_share_research import db; print(getattr(db, 'SCHEMA_VERSION', None) or len(db.MIGRATIONS))"))
 
 
 def wait_ready(port: int, expected_schema: int | None = None) -> dict:
-    expected = len(db.MIGRATIONS) if expected_schema is None else expected_schema
+    expected = db.SCHEMA_VERSION if expected_schema is None else expected_schema
     deadline = time.monotonic() + 30
     opener = build_opener(ProxyHandler({}))
     while True:
@@ -386,7 +382,7 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
 
         if (not offline and not config_changed
                 and all(before[s]['image'] == images[s] for s in COMPOSE_SERVICES)):
-            verify_release(expected_schema=len(db.MIGRATIONS) if revision == head else image_schema_version(images['web']))
+            verify_release(expected_schema=db.SCHEMA_VERSION if revision == head else image_schema_version(images['web']))
             return
 
         run('docker', 'run', '--rm', '--network', 'none', '--env-file', '.env', images['web'],

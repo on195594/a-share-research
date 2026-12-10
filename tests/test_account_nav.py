@@ -387,12 +387,12 @@ def test_nav_page_renders_weighted_mean_and_owner_activity(web, book, bind_accou
     from bs4 import BeautifulSoup
     from a_share_research import capital_recommendations as cap_rec, gate, service
     from a_share_research.policy import registry
-    from a_share_research.policy.v0.risk_budget import policy as risk_policy
+    from support.policy import scoped_parameters as risk_policy
 
     conn, principal = book['conn'], book['principal']
     bind_account(conn, 'a')
     api_keys.enable_web_proxy(conn)
-    params = risk_policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+    params = risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
     manifest = registry.register(conn, params)
     active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='nav-policy', reason='nav test')
 
@@ -401,7 +401,7 @@ def test_nav_page_renders_weighted_mean_and_owner_activity(web, book, bind_accou
 
     snap = cap_rec.Snapshot(
         as_of=datetime.fromisoformat('2026-11-12T15:00:00+08:00'),
-        account_scope='structural-scope',
+        account_scope='real',
         cash=Decimal('10000'),
         total_assets=Decimal('10000') + 1000 * CLOSES['601600'][date(2026, 11, 12)],
         holdings={'601600': cap_rec.PricedHolding(1000, 1000, Decimal('6'), 'A', CLOSES['601600'][date(2026, 11, 12)])},
@@ -422,7 +422,7 @@ def test_nav_page_renders_weighted_mean_and_owner_activity(web, book, bind_accou
     ruling = dict(legs=[dict(index=0, side='buy', code='601899', requested_shares=200,
                              executed_shares=200, status='executable')],
                   reductions={}, cash_after=5000.0, total_stop_risk_pct=5.0)
-    saved = cap_rec.save(conn, request_id=service.capital_request_id('structural-scope', '2026-11-12'),
+    saved = cap_rec.save(conn, request_id=service.capital_request_id('real', '2026-11-12'),
                          created_by=principal.key_id, snapshot=snap, proposal=proposal, ruling=ruling,
                          candidate_codes=snap.candidate_closes)
     sim_state = dict(result=dict(
@@ -458,18 +458,18 @@ def test_nav_page_renders_execution_basis_gap_when_followed(web, book, bind_acco
     from bs4 import BeautifulSoup
     from a_share_research import capital_recommendations as cap_rec, gate, service
     from a_share_research.policy import registry
-    from a_share_research.policy.v0.risk_budget import policy as risk_policy
+    from support.policy import scoped_parameters as risk_policy
 
     conn, principal = book['conn'], book['principal']
     bind_account(conn, 'a')
     api_keys.enable_web_proxy(conn)
-    params = risk_policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+    params = risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
     manifest = registry.register(conn, params)
     active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='nav-policy-follow', reason='nav test')
 
     snap = cap_rec.Snapshot(
         as_of=datetime.fromisoformat('2026-11-12T15:00:00+08:00'),
-        account_scope='structural-scope',
+        account_scope='real',
         cash=Decimal('10000'),
         total_assets=Decimal('10000') + 1000 * CLOSES['601600'][date(2026, 11, 12)],
         holdings={'601600': cap_rec.PricedHolding(1000, 1000, Decimal('6'), 'A', CLOSES['601600'][date(2026, 11, 12)])},
@@ -490,7 +490,7 @@ def test_nav_page_renders_execution_basis_gap_when_followed(web, book, bind_acco
     ruling = dict(legs=[dict(index=0, side='buy', code='601899', requested_shares=200,
                              executed_shares=200, status='executable')],
                   reductions={}, cash_after=5000.0, total_stop_risk_pct=5.0)
-    saved = cap_rec.save(conn, request_id=service.capital_request_id('structural-scope', '2026-11-12'),
+    saved = cap_rec.save(conn, request_id=service.capital_request_id('real', '2026-11-12'),
                          created_by=principal.key_id, snapshot=snap, proposal=proposal, ruling=ruling,
                          candidate_codes=snap.candidate_closes)
     sim_state = dict(result=dict(

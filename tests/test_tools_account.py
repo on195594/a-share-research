@@ -1,5 +1,6 @@
 """Transport/authorization tests use explicitly structural account inputs, not broker evidence."""
 import base64
+import sqlite3
 from contextlib import closing
 from datetime import datetime
 from decimal import Decimal
@@ -107,11 +108,11 @@ def test_account_state_requires_a_unique_binding_even_with_explicit_id(tmp_path,
         assert unbound['code'] == 'conflict' and '绑定' in unbound['message']
         bind_account(conn, 'test')
         assert tool_data(client, token, 'account_state') == tool_data(client, token, 'account_state', {'account_id': 'test'})
-        # Explicit corruption of the v24 singleton constraint exercises ambiguous bindings.
-        conn.execute('PRAGMA ignore_check_constraints=ON')
-        conn.execute('INSERT INTO account_source SELECT 2,mode,updated_at,watermark FROM account_source')
-        ambiguous = tool_error(client, token, 'account_state')
-        assert ambiguous['code'] == 'conflict' and '唯一' in ambiguous['message']
+        # Only one account may be bound, including when a second valid account exists.
+        ledger.initialize(conn, principal, 'other', Opening(positions={}, cash='0'), datetime(2026, 11, 1),
+                          directory, sha, tolerance=Decimal(0))
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE account_books SET is_bound=1 WHERE account_id='other'")
     conn.close()
 
 

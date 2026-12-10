@@ -10,11 +10,11 @@ from a_share_research.account.reconciliation import Event
 
 def seed(**overrides):
     return PositionSeed.model_validate(dict(cycle_id='legacy:7',code='600001',shares=100,cost_price='10',
-        buy_date='2026-01-01',legacy_holding_id=7,policy_identity='structural:policy') | overrides)
+        buy_date='2026-01-01') | overrides)
 
 
 def entry():
-    return PositionEntry(policy_identity='structural:new-policy',name='Structural fixture')
+    return PositionEntry(name='Structural fixture')
 
 
 def event(kind, day='2026-11-11', **overrides):
@@ -28,8 +28,7 @@ def test_seed_keeps_explicit_cost_and_does_not_invent_historical_cashflows():
     result = replay([seed()],[],{})
     cycle = result['cycles'][0]
     assert result['positions'] == {'600001':100}
-    assert cycle['cost_price'] == '10' and cycle['legacy_holding_id'] == 7
-    assert cycle['policy_identity'] == 'structural:policy'
+    assert cycle['cost_price'] == '10' and cycle['cycle_id'] == 'legacy:7'
     assert all(Decimal(cycle[field]) == 0 for field in ('invested_since_opening','sale_cash_since_opening',
         'dividends_since_opening','realized_pnl_since_opening'))
     assert result['cash_flow_scope'] == 'since_opening'
@@ -55,8 +54,8 @@ def test_close_and_reopen_has_stable_new_identity_and_explicit_policy():
                              ('reopen',event('buy','2026-11-12',shares=50,price='9',fees='5'))],{'reopen':entry()})
     old,new = result['cycles']
     assert old['shares'] == 0 and old['exit_date'] == '2026-11-11' and old['exit_price'] == '12'
-    assert new['cycle_id'] == 'event:reopen' and new['legacy_holding_id'] is None
-    assert new['policy_identity'] == 'structural:new-policy' and new['cost_price'] == '9.1'
+    assert new['cycle_id'] == 'event:reopen'
+    assert new['name'] == 'Structural fixture' and new['cost_price'] == '9.1'
     assert result['positions'] == {'600001':50}
 
 
@@ -64,12 +63,13 @@ def test_new_opening_without_metadata_opens_an_economic_cycle():
     result = replay([],[('buy',event('buy',shares=100,price='10'))],{})
     cycle, = result['cycles']
     assert cycle['cycle_id'] == 'event:buy' and cycle['shares'] == 100 and cycle['cost_price'] == '10'
-    assert cycle['policy_identity'] is None and cycle['name'] is None
+    assert cycle['name'] is None
 
 
-def test_entry_serialization_keeps_hashes_of_requests_that_named_a_policy():
-    assert PositionEntry(policy_identity='p',name='n').model_dump(mode='json') == {'policy_identity':'p','name':'n'}
-    assert PositionEntry(framework='A通用').model_dump(mode='json') == {'name':None,'framework':'A通用','framework_confident':False}
+@pytest.mark.parametrize('field', ['policy_identity','framework','framework_confident'])
+def test_policy_fields_are_rejected_on_economic_entry(field):
+    with pytest.raises(ValidationError):
+        PositionEntry.model_validate({'name': 'structural', field: 'retired'})
 
 
 @pytest.mark.parametrize('records,entries',[
@@ -113,8 +113,7 @@ def test_same_time_input_order_and_chronological_sort_are_preserved():
 
 
 def test_duplicate_seed_ids_codes_and_business_ids_are_rejected():
-    for second in (seed(cycle_id='different',legacy_holding_id=8),seed(code='600002',legacy_holding_id=8),
-                   seed(code='600002',cycle_id='different')):
+    for second in (seed(cycle_id='different'),seed(code='600002')):
         with pytest.raises(ValueError,match='重复'):
             replay([seed(),second],[],{})
     with pytest.raises(ValueError,match='业务身份重复'):
@@ -190,7 +189,7 @@ def test_dividend_binding_must_name_existing_dividend_and_cycle(bindings):
 
 
 def test_dividend_binding_rejects_wrong_company_and_pre_buy_date():
-    extra=seed(code='600002',cycle_id='legacy:8',legacy_holding_id=8)
+    extra=seed(code='600002',cycle_id='legacy:8')
     with pytest.raises(ValueError,match='公司不匹配'):
         replay([seed(),extra],reopened_records(),{'reopen':entry()},dividend_cycles={'dividend':'legacy:8'})
     with pytest.raises(ValueError,match='早于'):

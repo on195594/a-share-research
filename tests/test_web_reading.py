@@ -8,6 +8,7 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 
 import pytest
+from support.batches import LARGE_RULE, groups
 from support.delivery import FAILURE
 from support.templates import ENV, TEMPLATES
 from support.web import page_request
@@ -182,13 +183,13 @@ def test_financial_table_keeps_comparable_periods_after_preceding_periods_expand
 
 def navigation(**present):
     template = (TEMPLATES / 'batch.html').read_text()
-    start = template.index('{% if results or batch.l5')
+    start = template.index('{% if results or batch.groups')
     end = template.index('\n{% if results %}\n<section>', start)
     return ENV.from_string(template[start:end]).render(results=present.pop('results', None), batch=present)
 
 
 def test_batch_navigation_only_links_to_present_focusable_sections():
-    html = navigation(l5=True)
+    html = navigation(groups={"L5": {"seats": 5, "codes": []}})
     assert 'href="#selected"' in html
     assert 'href="#returns"' not in html
 
@@ -255,7 +256,8 @@ def test_candidate_matrix_links_flags_to_details():
     end = template.index('{% if not mechanical %}<p class="legend-row', start)
     matrix = ENV.from_string('{% import "_batch.html" as b %}{% from "_charts.html" import verdict_pips %}'
                              + template[start:end])
-    html = matrix.render(batch={'q20': captured['rows'], 'rule': {'version': 'screen-v1.1'}}, l5=captured['l5'], q5=captured['q5'])
+    html = matrix.render(batch={'rule': {'version': 'screen-v1.1'}}, rows=captured['rows'],
+                         selected_codes=captured['l5'], mechanical_codes=captured['q5'])
     flagged = next(r for r in captured['rows'] if r.get('drawdown'))
     assert f'href="#cand-{flagged["code"]}"' in html and '60日跌超30%' in html
 
@@ -398,14 +400,17 @@ def test_frozen_batch_links_reports_by_name_but_not_deleted_runs(reading_server)
     unreviewed['verdict'] = None
     failed.update(run_id=999999, report_id=None, verdict=None, research_status='failed', research_error='模型超时')
     rule = {'version': 'screen-v1.1', 'picks': 5, 'picks_per_industry': 2, 'cost': 0.002, 'benchmarks': {}}
+    historical = json.loads((ROOT / 'tests/data/hypotheses_v3.json').read_text())['batch']['selection']['ranking']
     cursor = conn.execute(
-        "INSERT INTO batches (status, as_of, rule, q20, q5, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ('frozen', '20261101', json.dumps(rule), json.dumps([passed, unreviewed, failed]), json.dumps([]),
-         '2026-11-01T10:00:00+08:00', '2026-11-01T10:00:00+08:00'),
+        "INSERT INTO batches (status, as_of, rule, groups, h1_meta, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ('frozen', '20261101', json.dumps(rule), json.dumps(groups([passed, unreviewed, failed], l5=[])),
+         json.dumps(historical), '2026-11-01T10:00:00+08:00', '2026-11-01T10:00:00+08:00'),
     )
     response = client.get(f'/batches/{cursor.lastrowid}')
     assert response.status_code == 200
     page = BeautifulSoup(response.text, 'html.parser')
+    assert page.select_one('a[href="#comparison"]')
+    assert [code.get_text() for code in page.select('#comparison ~ ol .code')] == historical['order']
     for row, label in ((passed, passed['verdict']), (unreviewed, '复核未通过')):
         assert page.find('a', href=f"/reports/{row['report_id']}", string=f"{row['name']}：{label}")
     assert '模型超时' in page.get_text() and not page.find('a', href='/runs/999999')
@@ -422,8 +427,8 @@ def test_mechanical_batch_page_shows_candidates_without_research_failures(web, m
         del row[field]
     prices = json.loads((ROOT / 'tests/data/screen-prices.json').read_text())
     web.conn.execute(
-        "UPDATE batches SET status='tracking',q20=?,s10='[]',entry=?,marks=? WHERE id=?",
-        (json.dumps([row]), json.dumps(prices['entry']),
+        "UPDATE batches SET status='tracking',groups=?,entry=?,marks=? WHERE id=?",
+        (json.dumps(groups([row], small=[])), json.dumps(prices['entry']),
          json.dumps({'latest': prices['mark']}), ident))
     html = web.batch_page(page_request(f'/batches/{ident}'), ident).body.decode()
     for label in (batches.NEW_RULE['version'], row['name'], '大市值候选 Q20', '小市值候选 S10', '年度基线净值', '中证800全收益'):
@@ -447,8 +452,8 @@ def test_batch_hints_link_to_methods_and_count_cyclical_seats(reading_server):
                return_60d=-0.33, drawdown=True)
     second = row | dict(code='600002.SH', name='乙公司', industry='钢铁', cash_pct=0.34, cycle_peak=False)
     universe = dict(funnel={}, rows=[], research_gaps=['600002.SH：提交失败'])
-    conn.execute("UPDATE batches SET status='frozen',q20=?,s10=?,sq3='[]',q5='[]',universe=? WHERE id=?",
-                 (json.dumps([row]), json.dumps([second]), json.dumps(universe), batch_id))
+    conn.execute("UPDATE batches SET status='frozen',groups=?,universe=? WHERE id=?",
+                 (json.dumps(groups([row], small=[second])), json.dumps(universe), batch_id))
     html = client.get(f'/batches/{batch_id}').text
     assert '候选盲研究提交缺口' in html and '600002.SH：提交失败' in html
     assert '周期行业 1/20 席' in html and '周期行业 1/10 席' in html
@@ -459,14 +464,14 @@ def test_batch_hints_link_to_methods_and_count_cyclical_seats(reading_server):
     # A frozen v1.4 row has no peak flag and used its original industry percentiles.
     historic_rule = {k: v for k, v in batches.NEW_RULE.items() if k != 'cyclical_industries'}
     historic_row = {k: v for k, v in row.items() if k != 'cycle_peak'}
-    conn.execute("UPDATE batches SET rule=?,q20=?,s10='[]',universe=NULL WHERE id=?",
-                 (json.dumps(historic_rule | {'version': 'screen-v1.4'}), json.dumps([historic_row]), batch_id))
+    conn.execute("UPDATE batches SET rule=?,groups=?,universe=NULL WHERE id=?",
+                 (json.dumps(historic_rule | {'version': 'screen-v1.4'}), json.dumps(groups([historic_row], small=[])), batch_id))
     html = client.get(f'/batches/{batch_id}').text
     assert '周期行业 1/20 席' in html and '周期行业 0/10 席' in html
     assert '行业样本少（2 家）' in html and '按全池分位' not in html and '周期高位' not in html
     # Single-pool batches (e.g. screen-v1.1) show 20-seat cyclical count and omit missing frozen coverage.
-    conn.execute("UPDATE batches SET rule=?,q20=?,s10='[]',coverage=NULL,frozen_at='2026-10-01T10:00:00+08:00' WHERE id=?",
-                 (json.dumps(batches.RULE), json.dumps([row]), batch_id))
+    conn.execute("UPDATE batches SET rule=?,groups=?,coverage=NULL,frozen_at='2026-10-01T10:00:00+08:00' WHERE id=?",
+                 (json.dumps(LARGE_RULE), json.dumps(groups([row], l5=[])), batch_id))
     html = client.get(f'/batches/{batch_id}').text
     assert '周期行业 1/20 席' in html and '周期行业 0/10 席' not in html and '小市值组' not in html
     assert '近 90 日卖方覆盖' not in html

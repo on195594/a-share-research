@@ -23,7 +23,8 @@ def _insert(conn, run_id: int, code: str, *, passed: int = 1, created_at: str = 
             action: str = '等价格', hurdle: float | None = 7.4, replay_of: int | None = None,
             model: str = 'gpt-6.2-sol') -> None:
     conn.execute(
-        "INSERT INTO runs (id, code, name, kind, status, request, created_at) VALUES (?, ?, '中国铝业', 'research', ?, '{}', ?)",
+        "INSERT INTO runs (id, code, name, kind, status, intent, request, created_at)"
+        " VALUES (?, ?, '中国铝业', 'research', ?, 'user_question', '{}', ?)",
         (run_id, code, 'done' if passed else 'failed', created_at),
     )
     conn.execute(
@@ -114,8 +115,8 @@ def _material(sample: dict, *, prior: int | None = 37, market_date: str | None =
 
 def _trial(conn, run_id: int, sample: dict, *, status='done', passed=1, verdict=None, body=None, app='a' * 64, **material) -> None:
     identity = {'application_sha256': app} | ({'failure': {'category': 'model_error'}} if status == 'failed' else {})
-    conn.execute('INSERT INTO runs (id, code, kind, status, request, created_at, identity, material) '
-                 "VALUES (?, ?, 'research', ?, ?, '2026-11-05T16:00:00+08:00', ?, ?)",
+    conn.execute('INSERT INTO runs (id, code, kind, status, intent, request, created_at, identity, material) '
+                 "VALUES (?, ?, 'research', ?, 'user_question', ?, '2026-11-05T16:00:00+08:00', ?, ?)",
                  (run_id, sample['code'], status, json.dumps(REQUEST), json.dumps(identity),
                   json.dumps(_material(sample, **material), ensure_ascii=False)))
     if status != 'done':

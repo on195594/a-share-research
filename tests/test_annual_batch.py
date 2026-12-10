@@ -8,13 +8,14 @@ import pytest
 
 from a_share_research import batches, charts, db, research_queries, screening, service
 from a_share_research.policy import registry
+from support.batches import LARGE_RULE, groups as tracked_groups
 from support.policy import scoped_parameters
 from support.templates import ENV
 
 DATA = Path(__file__).parent / "data"
 PRICES = json.loads((DATA / 'screen-prices.json').read_text())
 MARKET = json.loads((DATA / 'screen-entry-market.json').read_text())
-HISTORICAL_RULE = batches.RULE | batches.NEW_RULE | {
+HISTORICAL_RULE = LARGE_RULE | batches.NEW_RULE | {
     'small': batches.NEW_RULE['small'] | {'picks': 3, 'picks_per_industry': 1, 'mechanical_per_industry': 1},
 }
 V13_RULE = HISTORICAL_RULE | {'version': 'screen-v1.3'}
@@ -188,7 +189,7 @@ def test_freeze_queues_blind_research_for_eligible_candidates_once(tmp_path, mon
     batch_id = service.create_batch(conn, 'candidate-test')
     codes = ['601001', '601002', '688001', '601003', '601004']
     rows = [dict(code=f'{code}.SH', name=f'虚构公司{i}') for i, code in enumerate(codes)]
-    result = dict(as_of='20261130', universe={}, q20=rows[:3], s10=rows[3:])
+    result = dict(as_of='20261130', universe={}, groups=tracked_groups(rows[:3], small=rows[3:]))
     monkeypatch.setattr(screening, 'screen', lambda rule: result)
 
     # A blind report is usable. The same formal report in holdings mode cannot supply a blind card.
@@ -202,7 +203,7 @@ def test_freeze_queues_blind_research_for_eligible_candidates_once(tmp_path, mon
 
     assert screening.tick(conn)
     batch = batches.load(conn.execute('SELECT * FROM batches').fetchone())
-    assert (batch['status'], batch['step'], batch['q20'], batch['s10']) == ('frozen', None, rows[:3], rows[3:])
+    assert (batch['status'], batch['step'], batch['groups']['Q20']['candidates'], batch['groups']['S10']['candidates']) == ('frozen', None, rows[:3], rows[3:])
     assert batch['universe']['research_gaps'] == ['601003.SH：请求编号已用于不同内容，请换一个编号']
     assert 'cannot submit research for 601003.SH' in caplog.text
     queued = conn.execute("SELECT * FROM runs WHERE status='queued' ORDER BY id").fetchall()
@@ -222,7 +223,7 @@ def test_interrupted_candidate_submission_resumes_the_committed_freeze(tmp_path,
     service.create_batch(conn, 'interrupted')
     rows = [{'code': '601001.SH', 'name': '虚构公司'}]
     monkeypatch.setattr(screening, 'screen', lambda rule: dict(as_of='20261130', universe={},
-                        q20=[], s10=rows))
+                        groups=tracked_groups([], small=rows)))
     submit = research_queries.enqueue_blind_run
 
     def interrupt(*args, **kwargs):
@@ -248,15 +249,15 @@ def test_interrupted_candidate_submission_resumes_the_committed_freeze(tmp_path,
 def test_small_simulation_shares_entry_prices_fees_and_cash_accounting(rule):
     codes = list(PRICES['entry']['prices'])
     batch = {'rule': rule, 'entry': PRICES['entry'], 'marks': {'latest': PRICES['mark']},
-             'q20': [{'code': c} for c in codes[:2]], 'q5': codes[:2], 'l5': {'codes': codes[:2]},
-             'sq3': codes[2:3], 'sl3': {'codes': codes[2:3]}}
+             'groups': tracked_groups([{'code': c} for c in codes[:2]], q5=codes[:2], l5=codes[:2],
+                                      sq3=codes[2:3], sl3=codes[2:3])}
     assert screening.entry_codes(batch) == codes[:3]
     result = batches.returns(batch)['values']
-    expected = batches.group_return(PRICES['entry'], PRICES['mark'], codes[2:3], 3, batches.RULE['cost'])
+    expected = batches.group_return(PRICES['entry'], PRICES['mark'], codes[2:3], 3, LARGE_RULE['cost'])
     assert result['SQ3'] == result['SL3'] == expected
-    empty = batches.returns(batch | {'sq3': [], 'sl3': {'codes': []}})['values']
-    assert empty['SQ3'] == empty['SL3'] == pytest.approx(-batches.RULE['cost'])
-    legacy = batches.returns(batch | {'rule': batches.RULE})['values']
+    empty = batches.returns(batch | {'groups': batch['groups'] | tracked_groups(None, sq3=[], sl3=[])})['values']
+    assert empty['SQ3'] == empty['SL3'] == pytest.approx(-LARGE_RULE['cost'])
+    legacy = batches.returns(batch | {'rule': LARGE_RULE, 'groups': {k:v for k,v in batch['groups'].items() if k in ('Q20','Q5','L5')}})['values']
     assert 'SQ3' not in legacy and 'SL3' not in legacy
     assert all(result[g] == legacy[g] for g in ('Q20', 'Q5', 'L5'))
 
@@ -267,7 +268,7 @@ def test_all_s10_members_enter_and_score_even_outside_sq3(version):
     codes = list(PRICES['entry']['prices'])
     rows = [{'code': code} for code in codes]
     batch = {'rule': HISTORICAL_RULE | {'version': version}, 'entry': PRICES['entry'], 'marks': {'latest': PRICES['mark']},
-             'q20': rows[:1], 'q5': codes[:1], 's10': rows[1:], 'sq3': codes[1:2]}
+             'groups': tracked_groups(rows[:1], q5=codes[:1], small=rows[1:], sq3=codes[1:2])}
     assert screening.entry_codes(batch) == codes
     values = batches.returns(batch)['values']
     assert values['S10'] == batches.group_return(PRICES['entry'], PRICES['mark'], codes[1:], len(codes) - 1, 0.002)
@@ -276,25 +277,24 @@ def test_all_s10_members_enter_and_score_even_outside_sq3(version):
 
 @pytest.mark.parametrize('seats', [3, 5])
 def test_empty_group_with_seats_is_cash(seats):
-    assert batches.group_return(PRICES['entry'], PRICES['mark'], [], seats, batches.RULE['cost']) == pytest.approx(-0.002)
+    assert batches.group_return(PRICES['entry'], PRICES['mark'], [], seats, LARGE_RULE['cost']) == pytest.approx(-0.002)
     assert batches.group_return(PRICES['entry'], PRICES['mark'], [], seats, 0) == 0
-    assert batches.group_return(PRICES['entry'], PRICES['mark'], [], 0, batches.RULE['cost']) is None
+    assert batches.group_return(PRICES['entry'], PRICES['mark'], [], 0, LARGE_RULE['cost']) is None
 
 
-@pytest.mark.parametrize('rule', [batches.RULE, V12_RULE, V13_RULE], ids=['v11', 'v12', 'v13'])
+@pytest.mark.parametrize('rule', [LARGE_RULE, V12_RULE, V13_RULE], ids=['v11', 'v12', 'v13'])
 @pytest.mark.parametrize('status', batches.ENTERED)
 def test_cash_returns_render_while_missing_marks_and_zero_seats_stay_uncomputed(rule, status):
     batch = {'id': 1, 'status': status, 'created_at': '2026-09-18', 'rule': rule,
              'entry': PRICES['entry'], 'marks': {'latest': PRICES['mark']},
-             'q20': [], 'q5': [], 'l5': {'codes': []}, 'sq3': [], 'sl3': {'codes': []}}
+             'groups': tracked_groups([], q5=[], l5=[], sq3=[], sl3=[]), 'h1_meta':None}
     results = batches.returns(batch)
     groups = ['L5', 'Q5'] + (['SQ3', 'SL3'] if 'small' in rule else [])
     assert all(results['values'][g] == pytest.approx(-rule['cost']) for g in groups)
-    assert results['values']['Q20'] is None
+    assert results['values']['Q20'] == pytest.approx(-rule['cost'])
     performance = charts.batch_returns(batch, results, {})
     assert performance['groups']['rows'][0]['text'] == '-0.20%'
-    assert performance['groups']['rows'][2]['text'] == '—'
-    assert '未计算' in performance['groups']['rows'][2]['tip']
+    assert performance['groups']['rows'][2]['text'] == '-0.20%'
     # Both legacy and dual-pool pages consume the same saved horizon result and pct macro.
     batch['marks']['horizons'] = {'6m': results}
     html = ENV.get_template('batch.html').render(batch=batch, results=results, performance=performance,
@@ -303,7 +303,6 @@ def test_cash_returns_render_while_missing_marks_and_zero_seats_stay_uncomputed(
         assert '模拟结束：全部期限收益已记录。' in html
         assert '约 30 分钟后自动重试' not in html
     assert '<td class="num">-0.20%</td>' in html
-    assert '<td class="num">—</td>' in html
     for missing in ({'entry': None}, {'marks': {}}, {'marks': {'latest': None}}):
         assert batches.returns(batch | missing) is None
         assert charts.batch_returns(batch | missing, None, {}) is None
@@ -312,10 +311,10 @@ def test_cash_returns_render_while_missing_marks_and_zero_seats_stay_uncomputed(
 def test_csi1000_mapping_and_shared_total_return_entry_derivation():
     assert screening.PRICE_INDEX['H00852.CSI'] == '000852.SH'
     assert 'H00852.CSI' in batches.NEW_RULE['benchmarks']
-    assert 'H00852.CSI' not in batches.RULE['benchmarks']
+    assert 'H00852.CSI' not in LARGE_RULE['benchmarks']
     # The same entry arithmetic is validated on captured CSI800/300 rows. No CSI1000
     # response is available offline; do not relabel another index's prices as CSI1000.
-    for code in batches.RULE['benchmarks']:
+    for code in LARGE_RULE['benchmarks']:
         total = MARKET['index_daily'][code][0]
         price = MARKET['index_daily'][screening.PRICE_INDEX[code]][0]
         assert screening.benchmark_entry_point(total['pre_close'], price['open'], price['pre_close']) == (
@@ -327,17 +326,16 @@ def _render_two_pools(small_rows):
     batch = {'id': 1, 'status': 'tracking', 'entry': PRICES['entry'], 'created_at': '2026-12-01', 'as_of': '20261023',
              'rule': {'version': 'screen-v1.2', 'picks': 5, 'picks_per_industry': 2,
                       'small': {'picks': 3, 'picks_per_industry': 1}},
-             'q20': captured['rows'], 'q5': captured['q5'], 'l5': None, 'universe': None,
-             'selection': {'draft': {'picks': []}}, 's10': small_rows, 'coverage': {}}
-    small = dict(batch, q20=small_rows, q5=[], selection={'draft': {'picks': []}},
-                 rule=dict(batch['rule'], picks=3, picks_per_industry=1))
+             'groups': tracked_groups(captured['rows'], q5=captured['q5'], small=small_rows),
+             'universe': None, 'h1_meta':None, 'coverage': {}}
     pools = []
-    for item, prefix, label in [(batch, '', '大市值组'), (small, 'small-', '小市值组')]:
-        pools.append({'batch': item, 'prefix': prefix, 'label': label,
-                      'description': '', 'mechanical_label': '机械前三' if prefix else '机械前五',
-                      'mechanical_short': '前三' if prefix else '前五',
-                      'draft': {}, 'overview': charts.batch_overview(item),
-                      'sparks': {}, 'market_strip': None})
+    for key,prefix,label in [('Q20','','大市值组'),('S10','small-','小市值组')]:
+        pools.append(dict(candidates=batch['groups'][key]['candidates'], prefix=prefix, label=label,
+                          selected=None, ranking=None, universe=None,
+                          mechanical_codes=captured['q5'] if not prefix else [], description='',
+                          mechanical_label='机械前三' if prefix else '机械前五',
+                          mechanical_short='前三' if prefix else '前五',
+                          overview=charts.batch_overview(batch,key), sparks={}, market_strip=None))
     return ENV.get_template('batch.html').render(
         batch=batch, pools=pools, names={r['code']: r['name'] for r in captured['rows']},
         results=None, performance=None, csrf='', frozen_by={})

@@ -135,18 +135,18 @@ def test_only_verified_stale_activation_receives_exit_20(asgi, policy_setup, tmp
 def test_cli_reads_large_monitor_receipt(asgi, policy_setup, tmp_path, capsys):  # noqa: F811
     token, _, _ = asgi
     _, conn, _, _, activation, bundle, _ = policy_setup
-    sample = Path(__file__).parent / 'policy_v0/fixtures/monitor/research-card-stance.json'
+    sample = Path(__file__).parent / 'policy/fixtures/monitor/research-card-stance.json'
     card = json.loads(sample.read_text())['card']
     # Repeat a captured card only to exercise the transport near the collector's 8 MiB limit.
     count = 7 * 1024**2 // len(gate.canonical(card).encode())
-    bundle['research_result'] = {'status': 'ok', 'cards': [card] * count}
-    assert 6 * 1024**2 < len(gate.canonical(bundle).encode()) < 8 * 1024**2
+    bundle.research_result = {'status': 'ok', 'cards': [card] * count}
+    assert 6 * 1024**2 < len(gate.canonical(bundle.model_dump(mode='json')).encode()) < 8 * 1024**2
     args = {'request_id': 'large-cli-receipt', 'expected_activation_id': activation['id']}
     code = command(private_config(tmp_path, token=token), 'call', 'policy_monitor', '--json', json.dumps(args))
     assert conn.execute('SELECT count(*) FROM policy_evaluations WHERE request_id=?', (args['request_id'],)).fetchone()[0] == 1
     assert code == 0
     receipt = json.loads(capsys.readouterr().out)['result']['data']
-    assert 'input_hash' not in receipt and receipt['input'] == bundle
+    assert 'input_hash' not in receipt and receipt['input']['research_result'] == bundle.research_result
 
 
 def test_cli_uploads_pdf_via_stdin(asgi, tmp_path, monkeypatch, capsys):

@@ -9,6 +9,8 @@ import pytest
 
 from a_share_research import db, screening as s
 
+from support.batches import LARGE_RULE, groups as tracked_groups
+
 CAPTURE = json.loads((Path(__file__).parent / "data/screen-entry-market.json").read_text())
 DAY, CODE = CAPTURE["trade_date"], CAPTURE["stock"]
 
@@ -40,7 +42,7 @@ def test_saved_mechanical_rule_controls_research_and_enters_independently(versio
             return cls.value.astimezone(tz)
 
     # The replay contains published CSI800 and CSI300 rows only.
-    monkeypatch.setitem(batches.NEW_RULE, "benchmarks", batches.RULE["benchmarks"])
+    monkeypatch.setitem(batches.NEW_RULE, "benchmarks", LARGE_RULE["benchmarks"])
     # Add an immediately due checkpoint to verify its stored groups using the same real session.
     monkeypatch.setitem(batches.NEW_RULE, "horizons_months", [0, 3, 6, 12])
     monkeypatch.setattr(db, "now", lambda: Clock.value.isoformat())
@@ -48,7 +50,7 @@ def test_saved_mechanical_rule_controls_research_and_enters_independently(versio
     monkeypatch.setattr(s.market, "client", lambda: market)
     stock = {"code": CODE}
     pools = {"as_of": "20261022", "universe": {"rows": [stock], "small": {"rows": []}},
-             "q20": [stock], "s10": []}
+             "groups": tracked_groups([stock], small=[])}
     monkeypatch.setattr(s, "screen", lambda rule: pools)
     conn = db.migrate_database(tmp_path / "baseline.db")
     manifest = registry.register(conn, scoped_parameters())
@@ -60,7 +62,7 @@ def test_saved_mechanical_rule_controls_research_and_enters_independently(versio
     else:
         # Existing monthly cohorts start here with their original freeze and completed research step.
         rule = batches.NEW_RULE | {"version": version, "picks": 5, "small": batches.NEW_RULE["small"] | {"picks": 3}}
-        pools.update(q5=[CODE], sq3=[])
+        pools['groups'].update(tracked_groups(None, q5=[CODE], sq3=[]))
         s._save(conn, ident, rule=rule, **pools, status="frozen", frozen_at=db.now())
         expected_runs = []
     row = s.load(conn.execute("SELECT * FROM batches WHERE id=?", (ident,)).fetchone())
@@ -74,17 +76,17 @@ def test_saved_mechanical_rule_controls_research_and_enters_independently(versio
     assert entered["entry"]["prices"] == {CODE: {"filled": True, "open": 24.42, "adj": 13.2697}}
     assert entered["marks"]["horizons"] == {"0m": s.returns(entered)}
     groups = {"Q20", "S10"} if version == batches.ANNUAL_VERSION else {"Q5", "Q20", "SQ3", "S10"}
-    assert set(s.returns(entered)["values"]) == groups | set(batches.RULE["benchmarks"])
-    assert all(entered[key] is None for key in ("selection", "l5", "small_selection", "sl3"))
+    assert set(s.returns(entered)["values"]) == groups | set(LARGE_RULE["benchmarks"])
+    assert entered['h1_meta'] is None and 'L5' not in entered['groups']
     assert conn.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
     conn.close()
 
 
 def test_published_entry_and_benchmarks_keep_original_formula(market):
     assert s.entry_prices(market, DAY, [CODE])[CODE] == {"filled": True, "open": 24.42, "adj": 13.2697}
-    entry = s.benchmark_prices(market, DAY, DAY, "open", s.RULE["benchmarks"])
-    mark = s.benchmark_prices(market, DAY, DAY, "close", s.RULE["benchmarks"])
-    for code in s.RULE["benchmarks"]:
+    entry = s.benchmark_prices(market, DAY, DAY, "open", LARGE_RULE["benchmarks"])
+    mark = s.benchmark_prices(market, DAY, DAY, "close", LARGE_RULE["benchmarks"])
+    for code in LARGE_RULE["benchmarks"]:
         price_code = s.PRICE_INDEX[code]
         total, price = CAPTURE["index_daily"][code][0], CAPTURE["index_daily"][price_code][0]
         assert entry[code] == {"date": DAY, "value": total["pre_close"] * price["open"] / price["pre_close"]}
@@ -97,7 +99,7 @@ def test_published_entry_and_benchmarks_keep_original_formula(market):
 def test_bad_benchmark_numbers_are_retryable(market, code, field, value):
     market.data["index_daily"][code][0][field] = value
     with pytest.raises(s.ScreenError):
-        s.benchmark_prices(market, DAY, DAY, "open", s.RULE["benchmarks"])
+        s.benchmark_prices(market, DAY, DAY, "open", LARGE_RULE["benchmarks"])
 
 
 @pytest.mark.parametrize("code", ["H00906.CSI", "000906.SH"])
@@ -105,7 +107,7 @@ def test_bad_benchmark_numbers_are_retryable(market, code, field, value):
 def test_benchmark_identity_must_match(market, code, field, value):
     market.data["index_daily"][code][0][field] = value
     with pytest.raises(s.ScreenError):
-        s.benchmark_prices(market, DAY, DAY, "open", s.RULE["benchmarks"])
+        s.benchmark_prices(market, DAY, DAY, "open", LARGE_RULE["benchmarks"])
 
 
 @pytest.mark.parametrize("pre_close,open_price", [(1e308, 1e308), (1e-300, 1e-300)])
@@ -113,7 +115,7 @@ def test_derived_benchmark_must_be_finite_positive(market, pre_close, open_price
     market.data["index_daily"]["H00906.CSI"][0]["pre_close"] = pre_close
     market.data["index_daily"]["000906.SH"][0]["open"] = open_price
     with pytest.raises(s.ScreenError):
-        s.benchmark_prices(market, DAY, DAY, "open", s.RULE["benchmarks"])
+        s.benchmark_prices(market, DAY, DAY, "open", LARGE_RULE["benchmarks"])
 
 
 @pytest.mark.parametrize("timing,filled", [(None, False), ("", False), ("09:30-10:00", False),
@@ -143,17 +145,16 @@ def test_invalid_benchmark_keeps_frozen_then_retries_with_frozen_rules(market, t
     monkeypatch.setattr(s.market, "client", lambda: market)
     conn = db.migrate_database(tmp_path / "synthetic-batch.db")
     try:
-        rule = json.dumps(s.RULE)
-        conn.execute("INSERT INTO batches (status,created_at,rule,q20,q5,l5,frozen_at) VALUES (?,?,?,?,?,?,?)",
-                     ("frozen", db.now(), rule, json.dumps([{"code": CODE}]), json.dumps([CODE]),
-                      json.dumps({"codes": [CODE]}), "2026-10-22T18:00:00+08:00"))
+        rule = json.dumps(LARGE_RULE)
+        conn.execute("INSERT INTO batches (status,created_at,rule,groups,frozen_at) VALUES (?,?,?,?,?)",
+                     ("frozen", db.now(), rule, json.dumps(tracked_groups([{'code':CODE}], q5=[CODE], l5=[CODE])), "2026-10-22T18:00:00+08:00"))
         market.data["index_daily"]["H00906.CSI"][0]["close"] = 0
         assert s.tick(conn) is True
         failed = s.load(conn.execute("SELECT * FROM batches").fetchone())
         assert failed["status"] == "frozen" and failed["entry"] is None and failed["error"]
         assert conn.execute("SELECT step FROM batches").fetchone()[0] is None
         market.data = copy.deepcopy(CAPTURE)
-        monkeypatch.setitem(s.RULE, "benchmarks", {"H00300.CSI": "changed default"})
+        monkeypatch.setitem(LARGE_RULE, "benchmarks", {"H00300.CSI": "changed default"})
         assert s.tick(conn) is False
         Clock.value = datetime.fromisoformat("2026-10-23T17:30:00+08:00")
         assert s.tick(conn) is True
@@ -184,9 +185,8 @@ def test_release_check_sees_entry_in_progress_and_restart_releases_it(market, tm
     database = tmp_path / "entry-claim.db"
     conn = db.migrate_database(database)
     try:
-        conn.execute("INSERT INTO batches (status,created_at,rule,q20,q5,l5,frozen_at) VALUES (?,?,?,?,?,?,?)",
-                     ("frozen", db.now(), json.dumps(s.RULE), json.dumps([{"code": CODE}]), json.dumps([CODE]),
-                      json.dumps({"codes": [CODE]}), "2026-10-22T18:00:00+08:00"))
+        conn.execute("INSERT INTO batches (status,created_at,rule,groups,frozen_at) VALUES (?,?,?,?,?)",
+                     ("frozen", db.now(), json.dumps(LARGE_RULE), json.dumps(tracked_groups([{'code':CODE}], q5=[CODE], l5=[CODE])), "2026-10-22T18:00:00+08:00"))
         deploy.idle(database, hold_frozen=False)  # merely awaiting entry
         priced = s.entry_prices
 
@@ -238,17 +238,17 @@ class LaggedReplay:
 
 def test_entry_open_uses_previous_close_while_total_return_lags():
     day = LAGGED["trade_date"]
-    entry = s.benchmark_prices(LaggedReplay(), day, day, "open", s.RULE["benchmarks"])
-    for code in s.RULE["benchmarks"]:
+    entry = s.benchmark_prices(LaggedReplay(), day, day, "open", LARGE_RULE["benchmarks"])
+    for code in LARGE_RULE["benchmarks"]:
         price_code = s.PRICE_INDEX[code]
         prev_close = next(r["close"] for r in LAGGED["index_daily"][code] if r["trade_date"] == "20261023")
         price = next(r for r in LAGGED["index_daily"][price_code] if r["trade_date"] == day)
         assert entry[code] == {"date": day, "value": prev_close * price["open"] / price["pre_close"]}
     # Closes still need the day itself.
     with pytest.raises(s.ScreenError, match="未发布"):
-        s.benchmark_prices(LaggedReplay(), day, day, "close", s.RULE["benchmarks"])
-    assert s.benchmark_day(LaggedReplay(), day, day, s.RULE["benchmarks"]) is None
-    assert s.benchmark_day(LaggedReplay(), "20261022", day, s.RULE["benchmarks"]) == "20261023"
+        s.benchmark_prices(LaggedReplay(), day, day, "close", LARGE_RULE["benchmarks"])
+    assert s.benchmark_day(LaggedReplay(), day, day, LARGE_RULE["benchmarks"]) is None
+    assert s.benchmark_day(LaggedReplay(), "20261022", day, LARGE_RULE["benchmarks"]) == "20261023"
 
 
 def test_lagging_benchmarks_enter_then_mark_once_both_are_published(tmp_path, monkeypatch):
@@ -274,9 +274,8 @@ def test_lagging_benchmarks_enter_then_mark_once_both_are_published(tmp_path, mo
         return s.load(conn.execute("SELECT * FROM batches").fetchone())
 
     try:
-        conn.execute("INSERT INTO batches (status,created_at,rule,q20,q5,l5,frozen_at) VALUES (?,?,?,?,?,?,?)",
-                     ("frozen", db.now(), json.dumps(s.RULE), json.dumps([{"code": code}]), json.dumps([code]),
-                      json.dumps({"codes": [code]}), "2026-10-25T00:19:04+08:00"))
+        conn.execute("INSERT INTO batches (status,created_at,rule,groups,frozen_at) VALUES (?,?,?,?,?)",
+                     ("frozen", db.now(), json.dumps(LARGE_RULE), json.dumps(tracked_groups([{'code':code}], q5=[code], l5=[code])), "2026-10-25T00:19:04+08:00"))
         # 17:41: stocks and price indexes are out, total-return indexes are not. Enter, but no mark yet.
         assert s.tick(conn) is True
         b = batch()
@@ -302,7 +301,7 @@ def test_lagging_benchmarks_enter_then_mark_once_both_are_published(tmp_path, mo
         assert b["marks"]["checked"] == day and b["marks"]["attempted"] is None
         result = s.returns(b)
         assert result["date"] == day
-        for bench in s.RULE["benchmarks"]:
+        for bench in LARGE_RULE["benchmarks"]:
             assert result["values"][bench] == later[bench][0]["close"] / entry["benchmarks"][bench]["value"] - 1
         assert s.tick(conn) is False  # done for today
 
@@ -333,14 +332,13 @@ def test_horizon_write_closes_only_when_all_are_saved(market, tmp_path, monkeypa
     try:
         # Zero-month horizon is a test-only clock parameter, not a new investment rule.
         # All entry/mark prices and benchmark inputs are the unmodified captured session.
-        rule = s.RULE | {'horizons_months': horizons}
+        rule = LARGE_RULE | {'horizons_months': horizons}
         entry = {'date': DAY, 'prices': s.entry_prices(market, DAY, [CODE]),
                  'benchmarks': s.benchmark_prices(market, DAY, DAY, 'open', rule['benchmarks'])}
         universe = json.loads((Path(__file__).parent / 'data/screen-rows.json').read_text())
-        conn.execute('INSERT INTO batches(status,created_at,rule,q20,q5,l5,entry,universe) '
-                     'VALUES (?,?,?,?,?,?,?,?)',
-                     ('tracking', db.now(), json.dumps(rule), json.dumps([{'code': CODE}]), json.dumps([CODE]),
-                      json.dumps({'codes': [CODE]}), json.dumps(entry), json.dumps(universe)))
+        conn.execute('INSERT INTO batches(status,created_at,rule,groups,entry,universe) '
+                     'VALUES (?,?,?,?,?,?)',
+                     ('tracking', db.now(), json.dumps(rule), json.dumps(tracked_groups([{'code':CODE}], q5=[CODE], l5=[CODE])), json.dumps(entry), json.dumps(universe)))
         assert batches.load(reading.batch(conn, 1))['universe'] == universe
         before = dict(reading.batch(conn, 1))
         writes = []

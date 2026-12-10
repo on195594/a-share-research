@@ -324,7 +324,12 @@ def _denominator(cycles, quotes, cash, now, session, parameters, account_scope):
         if cycle.exit_date is not None:
             continue
         intraday = session == now.date().isoformat() and now.hour < 15
-        if not risk.valid_quote(quote, session) or not intraday and quote.quote_time < '15:00:00':
+        previous_suspended_close = (quote is not None and quote.suspended is True and quote.quote_date
+                                    and quote.quote_date < session and quote.quote_time == '15:00:00'
+                                    and risk.valid_quote(quote, quote.quote_date))
+        if not previous_suspended_close and (
+            not risk.valid_quote(quote, session) or not intraday and quote.quote_time < '15:00:00'
+        ):
             value = None
             break
         if value is not None:
@@ -369,6 +374,7 @@ def evaluate_monitor(
     cycles: Sequence[CycleFacts], quotes: Mapping[str, PriceQuote | None], *, ledger_cash: Money | None,
     risk_policy: dict, account_scope: str | None, now: datetime, quote_day: date | None = None,
     industry_result: MarketDataResult[dict[str, str]] | None = None, research_result: dict | None = None,
+    valuation_quotes: Mapping[str, PriceQuote | None] | None = None,
 ) -> models.MonitorSnapshot:
     """Value every open cycle for the denominator. Only single stocks enter the review and risk budget."""
     now = _shanghai(now)
@@ -383,7 +389,8 @@ def evaluate_monitor(
     if account_scope and risk_policy['source'] == 'not_applied_account_scope_required':
         raise ValueError('未应用的风险政策要求账户范围待确认')
     scope_missing = not account_scope
-    params = _denominator(cycles, quotes, ledger_cash, now, session.isoformat(), risk_policy, account_scope)
+    params = _denominator(cycles, quotes if valuation_quotes is None else valuation_quotes, ledger_cash, now,
+                          session.isoformat(), risk_policy, account_scope)
     total = params.portfolio_value
     denominator = None if scope_missing else total
     denominator_source = 'ledger_cash_and_quotes' + ('+policy_file' if params.off_account_strategy_cash else '')

@@ -1,8 +1,10 @@
 """Render scheduled advisor receipts for delivery by Hermes."""
 from collections import Counter
 from datetime import datetime
+from decimal import Decimal
 
 from a_share_research.db import SHANGHAI
+from a_share_research.policy import models
 
 
 REASONS = {"major_risk": "发现风险公告", "pending_review": "有新信息待核实", "review_failed": "自动复核未完成",
@@ -26,7 +28,7 @@ def card_line(card: dict | None, *, summary: bool = True) -> str:
         parts.append("有新信息待核实，旧估值区间暂停使用" if pending else
                      f"研究结论：{card.get('verdict') or '未提供'}")
     if current.get("last_close") is not None:
-        parts.append(f"{current.get('last_close_date')}收盘{current['last_close']:.2f}元")
+        parts.append(f"{current.get('last_close_date')}收盘{Decimal(str(current['last_close'])):.2f}元")
     if not pending:
         if summary:
             parts.append(ZONES.get(current.get("current_zone") or "", "暂不能判断当前估值位置"))
@@ -35,7 +37,7 @@ def card_line(card: dict | None, *, summary: bool = True) -> str:
         calc = card.get("valuation_calc") or {}
         z = rolling if rolling.get("support_below") is not None else calc.get("zones") or {}
         if z.get("support_below") is not None and z.get("stretched_above") is not None:
-            parts.append(f"估值参考：较有吸引力≤{z['support_below']:.2f}元，偏贵≥{z['stretched_above']:.2f}元")
+            parts.append(f"估值参考：较有吸引力≤{Decimal(str(z['support_below'])):.2f}元，偏贵≥{Decimal(str(z['stretched_above'])):.2f}元")
     if summary and current.get("note"):
         parts.append(current["note"])
     failure = card.get("check_failure")
@@ -154,6 +156,18 @@ def render_opportunities(prompts: list[dict], public_base: str = "") -> str:
             line += f"\n查看研究：{public_base.rstrip('/')}/stock/{prompt['code']}"
         lines.append(line)
     return "\n\n".join([*lines, OPPORTUNITY_NOTE])
+
+
+def weekly_monitor_text(result: dict) -> str:
+    snapshot = models.MonitorSnapshot.model_validate(result)
+    if not snapshot.holdings:
+        return ''
+    attention = models.monitor_attention(snapshot)
+    lines = []
+    for group, label in [('urgent', '优先核对'), ('review', '待复核'), ('watch', '观察')]:
+        for who, signal in attention[group]:
+            lines.append(f"{label} · {who or '账户'}：{signal}")
+    return '\n'.join(lines)
 
 
 def render_weekly(data: dict, opportunity_costs: list[dict] | None = None) -> str:

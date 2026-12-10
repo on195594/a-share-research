@@ -13,7 +13,7 @@ from starlette.responses import RedirectResponse
 
 from a_share_research import api_keys, db
 from a_share_research.account import evidence
-from a_share_research.tools import validation_message
+from a_share_research.tools import Context, ToolError, validation_message
 from a_share_research.tools.control import ControlError
 
 logger = logging.getLogger(__name__)
@@ -33,8 +33,6 @@ def principal(conn) -> api_keys.Principal | None:
 
 
 def _require_principal(conn) -> api_keys.Principal:
-    from a_share_research.tools.registry import ToolError
-
     actor = principal(conn)
     if actor is None:
         raise ToolError('forbidden', 'Web 账户未启用，请核对网页授权与账本绑定。', 403)
@@ -43,7 +41,7 @@ def _require_principal(conn) -> api_keys.Principal:
 
 @contextmanager
 def _connection(request, name, *, request_id=None):
-    from a_share_research.tools.registry import TOOLS, ToolError
+    from a_share_research.tools.registry import TOOLS
 
     state = request.app.state
     tool = TOOLS[name]
@@ -67,7 +65,7 @@ def _invoke(request, name, arguments, request_id):
     from a_share_research.tools import registry
 
     with _connection(request, name, request_id=request_id) as conn:
-        ctx = registry.Context(conn, request.app.state.database, _require_principal(conn))
+        ctx = Context(conn, request.app.state.database, _require_principal(conn))
         return registry.invoke(ctx, name, arguments)['data']
 
 
@@ -76,7 +74,7 @@ async def invoke(request, name, arguments, *, request_id=None):
 
 
 def _upload(request, file: UploadFile, label: str) -> dict:
-    from a_share_research.tools.registry import EvidenceMetadata, ToolError
+    from a_share_research.tools.registry import EvidenceMetadata
 
     row = {"filename": file.filename, "status": "上传失败"}
     too_large = "文件超过单份大小上限，请缩小后重新选择。"
@@ -117,8 +115,6 @@ def _upload(request, file: UploadFile, label: str) -> dict:
 
 
 async def evidence_page(request, session, enabled: bool, render, form=None):
-    from a_share_research.tools.registry import ToolError
-
     rows, items = [], []
     error = recent_error = label = ""
     if enabled and form is not None:
@@ -162,17 +158,12 @@ def _arguments(form):
         snapshot['portfolio_value_as_of'] = stamp + '+08:00'
     batch = dict(expected_version=_integer(form.get('expected_version')), events=[event], snapshot=snapshot,
                  evidence_hashes=sorted(form.getlist('evidence_hashes')))
-    if form.get('kind') == 'buy' and 'opening.' + code not in form:
-        # A new cycle may open without v0 context; never submit an empty entry.
-        entry = {key: form[key] for key in ('policy_identity', 'framework') if form.get(key)}
-        if entry:
-            batch['position_entries'] = {'0': entry}
     return {'account_id': form.get('account_id', ''), 'batch': batch}
 
 
 def _initial(state):
     fields = {'account_id': state['account_id'], 'expected_version': str(state['version']),
-              'opening_cash': state['projection']['cash'], 'cost_basis': str(int(state['cost_basis_configured'])),
+              'opening_cash': state['projection']['cash'],
               'request_id': uuid.uuid4().hex, 'kind': 'buy', 'fees': '0'}
     for code, shares in state['projection']['positions'].items():
         fields['opening.' + code] = fields['ending.' + code] = str(shares)
@@ -180,8 +171,6 @@ def _initial(state):
 
 
 async def ledger_page(request, session, enabled: bool, render, form=None, *, connection):
-    from a_share_research.tools.registry import ToolError
-
     fields = form if form is not None else FormData()
     restored = fields.get('intent') == 'restore'
     errors, recent = [], []
@@ -238,12 +227,7 @@ async def ledger_page(request, session, enabled: bool, render, form=None, *, con
     from a_share_research import overview
 
     names = overview.code_names(connection, fields.get('account_id', ''), holdings) if holdings else {}
-    profiles = []
-    if enabled and fields.get('cost_basis') == '1':
-        from a_share_research.policy import presentation
-
-        profiles = presentation.registered_profiles(connection)
-    return render(request, 'ledger_new.html', session, profiles=profiles, enabled=enabled, configured=configured,
+    return render(request, 'ledger_new.html', session, enabled=enabled, configured=configured,
                   fields=fields, holdings=holdings, names=names, selected=selected, recent=recent, errors=errors,
                   receipt=receipt, fresh_version=fresh_version, restored=restored, fresh=form is None,
                   retry_only=retry_only)

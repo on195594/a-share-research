@@ -4,10 +4,9 @@ The route must authenticate its session first. This module neither accepts API
 credentials nor executes policy/account calculations or loads market providers.
 """
 from datetime import datetime
-import json
 
 from a_share_research import db
-from a_share_research.policy import account_input, registry
+from a_share_research.policy import registry, risk
 
 
 STATES = {
@@ -21,42 +20,17 @@ STATES = {
 }
 
 
-def registered_profiles(conn):
-    rows = conn.execute('SELECT identity,created_at,parameters FROM policy_v0_profiles ORDER BY created_at DESC')
-    return [{'identity': identity, 'created_at': stamp, 'frameworks': list(json.loads(parameters)['stops'])}
-            for identity, stamp, parameters in rows]
-
-
-def _period(parameters, now):
-    if parameters.get('source') == 'not_applied_account_scope_required':
-        return 'not_effective'
-    return account_input.policy_window_status(parameters, now)
-
-
 def _source(conn, parameters):
-    result=dict(mode=None,status='missing',title='账户来源尚未登记',
-                message='尚无账户来源记录。',updated_at=None,account_id=None,account_scope=None,scope_matches=None)
-    row=conn.execute('SELECT mode,updated_at,watermark FROM account_source WHERE id=1').fetchone()
-    if row is None:return result
-    try:
-        account_input._timestamp(row[1])
-        watermark=account_input._json(row[2])
-        if row[0]=='mirror':
-            if not isinstance(watermark,dict):raise ValueError('invalid mirror watermark')
-            return result|dict(mode='mirror',status='mirror',title='旧账户镜像',
-                message='账户数据来自切换前的旧账户镜像。',updated_at=row[1])
-        if row[0]!='ledger':raise ValueError('unknown source')
-        account_input._binding(watermark)
-        if not conn.execute('SELECT 1 FROM account_books WHERE account_id=?',(watermark['account_id'],)).fetchone():
-            raise ValueError('missing bound ledger')
-        matches=parameters.get('account_scope')==watermark['account_scope'] if parameters is not None else None
-        return result|dict(mode='ledger',status='scope_mismatch' if matches is False else 'ledger',
-            title='账户范围不一致' if matches is False else '新账户账本',
-            message='账本绑定的账户范围与政策不同，请核对后再采集。' if matches is False else '账户数据按已登记账本读取。',
-            updated_at=row[1],account_id=watermark['account_id'],account_scope=watermark['account_scope'],scope_matches=matches)
-    except (ValueError,TypeError,KeyError,RecursionError):
-        return result|dict(status='invalid',title='账户来源需要核对',
-                           message='账户来源或账本绑定不完整，暂不能确认读取范围。')
+    row = conn.execute('SELECT account_id,account_scope,opened_at FROM account_books WHERE is_bound=1').fetchone()
+    if row is None:
+        return dict(status='missing', title='账户来源尚未登记', message='尚无绑定的账户账本。',
+                    updated_at=None, account_id=None, account_scope=None, scope_matches=None)
+    account, scope, opened = row
+    matches = parameters.get('account_scope') == scope if parameters is not None else None
+    return dict(status='scope_mismatch' if matches is False else 'ledger',
+                title='账户范围不一致' if matches is False else '账户账本',
+                message='账本绑定的账户范围与政策不同，请核对后再采集。' if matches is False else '账户数据按已登记账本读取。',
+                updated_at=opened, account_id=account, account_scope=scope, scope_matches=matches)
 
 
 def owner_view(conn, *, now=None):
@@ -71,8 +45,12 @@ def owner_view(conn, *, now=None):
                 result['manifest']={k:v for k,v in state['manifest'].items() if k not in ('files','guides')}
                 if state['activation']['policy']!=result['manifest']['policy']:
                     raise ValueError('activation policy differs from manifest')
-                account_input._timestamp(state['activation']['activated_at'])
-                period=_period(result['manifest']['parameters'],now)
+                activated = datetime.fromisoformat(state['activation']['activated_at'])
+                if activated.utcoffset() is None:
+                    raise ValueError('激活时刻须含时区')
+                params = result['manifest']['parameters']
+                period = ('not_effective' if params.get('source') == 'not_applied_account_scope_required'
+                          else risk.policy_window_status(params, now)) if state['installed'] else None
                 result['status']=period or ('active' if state['installed'] else 'implementation_changed')
         except registry.PolicyError as exc:
             result.update(status='unregistered' if exc.status==404 else 'invalid',activation=None,manifest=None,installed=False)

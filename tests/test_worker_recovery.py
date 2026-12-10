@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from a_share_research import api_keys, capital_scoring, consensus_backfill, db, event_discovery, model_profile, price, research, scans, screening, service, worker
+from support.batches import groups
 from support.continuation import RECORDS
 from support.market_replay import DATA, PRICE_DATA
 from support.reports import MATERIAL
@@ -274,7 +275,7 @@ def test_slow_lane_processes_scan_then_batch(conn, monkeypatch):
     batch = service.create_batch(conn, "scan-then-batch")
     monkeypatch.setattr(scans, "MarketSources", CapturedSources)
     capture = json.loads((DATA / "batch-candidate-matrix.json").read_text())
-    monkeypatch.setattr(screening, "screen", lambda *, rule: {"q20": capture["rows"], "s10": []})
+    monkeypatch.setattr(screening, "screen", lambda *, rule: {"groups": groups(capture["rows"], small=[])})
 
     assert worker.run_once(conn, "slow")
     assert conn.execute("SELECT status FROM scans WHERE id=?", (scan,)).fetchone()[0] == "done"

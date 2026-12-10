@@ -126,7 +126,8 @@ def policy_window_status(parameters: dict, now: datetime) -> str | None:
 
 
 _LIMIT_FIELDS = {"max_position_risk_pct", "max_portfolio_risk_pct"}
-_NUMERIC_FIELDS = _LIMIT_FIELDS | DECISION_FIELDS | {"drawdown_observation_target_pct", "off_account_strategy_cash"}
+_NUMERIC_FIELDS = _LIMIT_FIELDS | DECISION_FIELDS | {"drawdown_observation_target_pct", "off_account_strategy_cash",
+                                                     "main_entry_ratio"}
 _META_FIELDS = {"status", "account_scope", "currency", "effective_from", "effective_to", "confirmed_at", "confirmation_ref"}
 _UNAPPLIED = "not_applied_account_scope_required"
 
@@ -163,6 +164,8 @@ def validate_parameters(parameters: dict) -> None:
     if any(by_field[key] != source for key in _LIMIT_FIELDS):
         raise RiskPolicyError("risk limit provenance conflicts with application status")
     validate_decision_parameters(parameters)
+    if "main_entry_ratio" in parameters and not positive_number(parameters["main_entry_ratio"]):
+        raise RiskPolicyError("main_entry_ratio must be a finite positive number")
     if "drawdown_observation_target_pct" in parameters:
         _limit(parameters["drawdown_observation_target_pct"], "drawdown_observation_target_pct")
     if "off_account_strategy_cash" in parameters:

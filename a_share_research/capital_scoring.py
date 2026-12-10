@@ -11,18 +11,17 @@ from a_share_research import capital_quotes, capital_recommendations, capital_si
 from a_share_research.account import nav
 from a_share_research.account.reconciliation import Event
 from a_share_research.policy import registry
-from a_share_research.policy.v0 import domain
 
 log = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 900
 _PENDING = f"""FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
-    LEFT JOIN account_source a ON a.id=1 AND a.mode='ledger' AND a.watermark ->> '$.account_scope'=r.account_scope
+    LEFT JOIN account_books a ON a.is_bound=1 AND a.account_scope=r.account_scope
     WHERE r.proposal ->> '$.decision'='change' AND s.finished IS NOT 1
       AND substr(r.request_id,-10)<=?
       AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
       AND EXISTS (SELECT 1 FROM json_each(r.ruling,'$.legs') WHERE value ->> '$.executed_shares'>0)"""
-_ACCOUNT_ID = "coalesce(s.account_id, a.watermark ->> '$.account_id')"
+_ACCOUNT_ID = "coalesce(s.account_id, a.account_id)"
 
 
 class _Cooldown(NamedTuple):
@@ -39,7 +38,7 @@ def reset_cooldown() -> None:
 
 
 def _default_close_day() -> str:
-    now = domain.cst_now()
+    now = datetime.fromisoformat(db.now())
     day = now.date()
     if now.time() < time(16, 35):
         day -= timedelta(days=1)

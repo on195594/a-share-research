@@ -12,9 +12,10 @@ from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
 from a_share_research import db, gate, model_profile, research_queries
 from a_share_research.core.trading_costs import Side
-from a_share_research.policy.derived import Code, Quantity
-from a_share_research.policy.v0 import domain
-from a_share_research.policy.v0.portfolio_scenario import Holding
+from a_share_research.account.reconciliation import Code
+from a_share_research.account.positions import PositiveId as Quantity
+from a_share_research.policy import domain
+from a_share_research.policy.portfolio_scenario import Holding
 
 
 @dataclass(frozen=True)

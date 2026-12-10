@@ -2,7 +2,7 @@
 
 本索引关联 `a-stock-agent-skills` 固定提交 `1f7c5203aad956fe0c83f0e19e272ea39a4ec2c8` 的投资规格与当前合仓实现；开发规则见 [AGENTS.md](../../AGENTS.md)，模块边界见 [ARCHITECTURE.md](../../ARCHITECTURE.md)。
 
-[监控指南](guide/a-stock-monitor/SKILL.md) 说明日常核查与操作。经济事件、持仓数量与成本由账本重放。除准现金仓 `515800` 外，股票周期经 `account_cycle_analysis_initialize` 建立 [CyclePolicyBaseline](../account/cycle_models.py)，固定政策身份、框架、止损系数与主仓加仓比例。缺少基线时监控列出框架缺口，已入账的交割事实保持有效。后续分析修订继承基线，分红核对按周期记录水位。
+[监控指南](guide/a-stock-monitor/SKILL.md) 说明日常核查与操作。经济事件、持仓数量与成本由账本重放。除准现金仓 `515800` 外，股票周期经 `account_cycle_analysis_initialize` 建立 [CyclePolicyBaseline](../account/cycle_models.py)，固定政策身份、框架、止损系数与主仓加仓比例。主仓加仓比例取自生效参数 `main_entry_ratio`，省略时为 0.5。缺少基线时监控列出框架缺口，已入账的交割事实保持有效。后续分析修订继承基线，分红核对按周期记录水位。
 
 ## 规则、规格与实现映射
 

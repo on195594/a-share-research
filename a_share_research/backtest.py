@@ -21,12 +21,14 @@ from pathlib import Path
 import pandas as pd
 
 from a_share_research import market, screening
-from a_share_research.screening import RULE, ScreenError
+from a_share_research.batches import NEW_RULE
+from a_share_research.market import ScreenError
 
 log = logging.getLogger(__name__)
 
 # The historical monthly experiment measures Q5 against Q20 under its published rules.
-BACKTEST_RULE = RULE | {"version": "screen-v1.5"}
+BACKTEST_RULE = NEW_RULE | {"version": "screen-v1.5", "picks": 5, "picks_per_industry": 2,
+                           "benchmarks": {"H00906.CSI": "中证800全收益", "H00300.CSI": "沪深300全收益"}}
 CACHE: Path = Path(".")
 FIN_SINCE = "20110101"  # fina_indicator filters on end_date, the statements on ann_date
 PAGE = 100
@@ -155,7 +157,7 @@ def universe(m: Market, as_of: str) -> tuple[pd.DataFrame, dict, list[str], list
     basic["name"] = basic["ts_code"].map(names)
     sw = _on(m.members, as_of, "in_date", "out_date")["l1_name"]
     valuation = cached(m.pro, "daily_basic", trade_date=as_of, fields="ts_code,close,pe_ttm,total_mv")
-    days = [d for d in m.days if d <= as_of][-RULE["amount_days"]:]
+    days = [d for d in m.days if d <= as_of][-BACKTEST_RULE["amount_days"]:]
     amount = pd.concat([m.daily(d)["amount"] for d in days])
     avg_amount = amount.groupby(level=0).sum() / len(days)
     frame = basic.merge(valuation, on="ts_code", how="left")
@@ -245,22 +247,22 @@ def batch(m: Market, as_of: str, workers: int) -> dict:
     with ThreadPoolExecutor(workers) as pool:
         companies = list(pool.map(lambda r: company(m, r, as_of), frame.itertuples(index=False)))
     ranked = screening.score([c for c in companies if c["status"] == "ok"], BACKTEST_RULE)
-    q20 = screening.pick(ranked, RULE["q20"], RULE["q20_per_industry"])
-    q5 = screening.pick(q20, RULE["picks"], RULE["picks_per_industry"])
+    q20 = screening.pick(ranked, BACKTEST_RULE["q20"], BACKTEST_RULE["q20_per_industry"])
+    q5 = screening.pick(q20, BACKTEST_RULE["picks"], BACKTEST_RULE["picks_per_industry"])
     counts = {s: sum(c["status"] == s for c in companies) for s in ("ok", "excluded", "gap")}
     failed = [c["code"] for c in companies if str(c.get("reason", "")).startswith("取数失败")]
     if failed:  # a provider error must not pass for a data gap; the batch is not saved, so a rerun fetches again
         raise ScreenError(f"{len(failed)} 家公司取数失败：{failed[:10]}")
-    groups = {"Q20": ([r["code"] for r in q20], RULE["q20"]), "Q5": ([r["code"] for r in q5], RULE["picks"]),
+    groups = {"Q20": ([r["code"] for r in q20], BACKTEST_RULE["q20"]), "Q5": ([r["code"] for r in q5], BACKTEST_RULE["picks"]),
               "U": ([r["code"] for r in ranked], len(ranked))}
     prices = entry(m, day, groups["U"][0])
-    bench_entry = screening.benchmark_prices(m.pro, day, day, "open", RULE["benchmarks"])
+    bench_entry = screening.benchmark_prices(m.pro, day, day, "open", BACKTEST_RULE["benchmarks"])
     horizons = {}
     for horizon, hday in m.horizon_dates(day).items():
         marks = mark(m, day, hday, [c for c, p in prices.items() if p["filled"]])
-        values = {name: screening.group_return({"prices": prices}, {"prices": marks}, codes, seats, RULE["cost"])
+        values = {name: screening.group_return({"prices": prices}, {"prices": marks}, codes, seats, BACKTEST_RULE["cost"])
                   for name, (codes, seats) in groups.items()}
-        bench = screening.benchmark_prices(m.pro, day, hday, "close", RULE["benchmarks"])
+        bench = screening.benchmark_prices(m.pro, day, hday, "close", BACKTEST_RULE["benchmarks"])
         values |= {code: bench[code]["value"] / bench_entry[code]["value"] - 1 for code in bench}
         horizons[horizon] = {"date": hday, "values": values,
                              "stale": sorted(c for c, p in marks.items() if p.get("stale"))}

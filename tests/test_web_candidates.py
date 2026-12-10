@@ -4,7 +4,7 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
-from a_share_research import api_keys, db, service
+from a_share_research import api_keys, db, research_queries, service
 from a_share_research.policy import registry
 from support import accounts
 from support.policy import bind_empty_ledger, scoped_parameters
@@ -14,7 +14,7 @@ DATA = Path(__file__).parent / 'data'
 
 def publish(conn, sample, request_id, *, requester=None):
     code = sample['code'][:6]
-    run = service.submit(conn, code, request_id, requester=requester)
+    run = research_queries.enqueue_blind_run(conn, request_id, code=code, requester=requester)
     db.save_report(conn, run, code, sample['name'], sample['period'], True, sample['verdict'], sample['body'])
     db.update_run(conn, run, status='done', finished_at=db.now())
     return conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
@@ -45,8 +45,8 @@ def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(
     publish(conn, legacy, '20261103:002946', requester='event-discovery')
 
     # Use the saved capital request shape with the STAR capture, which has no scan close in this ledger.
-    star = json.loads((DATA.parent / 'policy_v0/fixtures/monitor/research-card-stance.json').read_text())['card']
-    snap = dict(identity=policy['identity'], activation_id=activation['id'], account_scope='structural-scope')
+    star = json.loads((DATA.parent / 'policy/fixtures/monitor/research-card-stance.json').read_text())['card']
+    snap = dict(identity=policy['identity'], activation_id=activation['id'], account_scope='real')
     rec = conn.execute("""INSERT INTO capital_recommendations
         (request_id,created_at,created_by,content_hash,snapshot,proposal,ruling) VALUES (?,?,?,?,?,?,'{}')""",
         ('request', db.now(), owner.key_id, 'fixture', json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
@@ -134,8 +134,8 @@ def test_candidate_library_collapses_price_deferred_untradable_and_pre_stance_ne
     )
 
     # (b) Non-held untradable-board (688578) within 10% of threshold stays collapsed in 其余候选.
-    star = json.loads((DATA.parent / 'policy_v0/fixtures/monitor/research-card-stance.json').read_text())['card']
-    snap = dict(identity=policy['identity'], activation_id=activation['id'], account_scope='structural-scope')
+    star = json.loads((DATA.parent / 'policy/fixtures/monitor/research-card-stance.json').read_text())['card']
+    snap = dict(identity=policy['identity'], activation_id=activation['id'], account_scope='real')
     rec = conn.execute("""INSERT INTO capital_recommendations
         (request_id,created_at,created_by,content_hash,snapshot,proposal,ruling) VALUES (?,?,?,?,?,?,'{}')""",
         ('request-star', db.now(), owner.key_id, 'fixture', json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid

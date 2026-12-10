@@ -5,9 +5,9 @@ from html import unescape
 
 import pytest
 
-from a_share_research import db, integrity, overview, reading, scans, service, template_filters
-from a_share_research.account import cycle_analysis
-from a_share_research.policy import account_input, registry as policies
+from a_share_research import overview, reading, scans, service, template_filters
+from a_share_research.account import cycle_store
+from a_share_research.policy import models
 from a_share_research.tools.registry import Context, invoke
 from support.account_analysis import request, rewrite
 from support.policy import run_monitor as save_monitor
@@ -41,140 +41,48 @@ def test_overview_display_formats():
     assert template_filters.shanghai_minute('2026-11-01') == '2026-11-01'
     assert template_filters.decimal_format(1.266986874755609, '.2f') == '1.27'
     assert template_filters.decimal_format(0, '.2f') == '0.00'
-    gap = {'field': 'industry_change_pct', 'minimum_action': 'supply a same-day industry comparison'}
-    assert template_filters.monitor_gap(gap) == '行业涨跌幅 · 补充同一交易日的行业涨跌幅'
-    assert template_filters.monitor_gap(dict(field='new_field', minimum_action='new hint')) == 'new_field · new hint'
 
 
-def test_monitor_page_orders_alerts_names_partial_cause_and_sorts_stop_distance():
-    # Shapes as saved by production monitor evaluation 1316 (2026-12-03), trimmed to the fields the page reads.
-    comparison = lambda holding, ret, gap: {
-        'candidate': {'code': '002468', 'report_id': 215}, 'candidate_neutral_return': 0.11705,
-        'holding': {'code': holding}, 'holding_neutral_return': ret, 'net_advantage': gap}
-    policy = {
-        'account': {'portfolio_value': 98424.53, 'ledger_cash': 12665.53, 'total_stop_risk_pct': 14.09,
-                    'risk_policy': {'max_portfolio_risk_pct': 18}, 'portfolio_value_as_of': '2026-12-03T15:36:00+08:00'},
-        'holdings': [
-            {'code': '601899', 'name': '紫金矿业', 'quote': {'price': 24.7}, 'stop_loss_15': 18.95, 'stop_loss_20': 17.332,
-             'stop_risk_pct': 6.74, 'portfolio_weight_pct': 22.6},
-            {'code': '000963', 'name': '华东医药', 'quote': {'price': 24.02}, 'stop_loss_15': 24.824, 'stop_loss_20': 23.364,
-             'stop_risk_pct': 0.53, 'portfolio_weight_pct': 19.5},
-            {'code': '603606', 'name': '东方电缆', 'quote': None, 'stop_loss_15': 32.125, 'stop_loss_20': 30.235,
-             'stop_risk_pct': None, 'portfolio_weight_pct': None},
-        ],
-        'research': {'candidates': [{'code': '002468', 'card': {'name': '申通快递'}}], 'holdings': []},
-        'escalations': [
-            {'code': '601899', 'reason_code': 'l3_candidate', 'detail': 'L3 state requires verification (versioned)'},
-            {'code': '603606', 'reason_code': 'l3_watch', 'detail':
-             'L3 condition 35 is watch (as_of 2026-10-30, next_review 2027-04-30); no new risk'},
-            {'code': '601899', 'reason_code': 'risk_budget_exceeded', 'detail':
-             'scope=position; amount=6631.2 CNY; principal=5200.2 CNY; unrealized_gain=1431 CNY; ratio=6.73734%; limit=6%'},
-            {'code': '000963', 'reason_code': 'price_stop_1', 'detail': 'current price reached the stored first stop line'},
-        ],
-        'data_gaps': [],
-        'review_prompts': [
-            {'code': '002468', 'kind': 'opportunity_cost', 'detail': '申通快递 002468 中性年化 11.71%……',
-             'evidence': {'comparisons': [comparison('601600', 0.077, 0.032), comparison('603606', 0.059, 0.0498)]}},
-            {'code': '002468', 'kind': 'research_opportunity', 'detail': '002468：进入买入区间', 'evidence': {}},
-        ],
-    }
-    page = template_filters.monitor_page(policy)
-    assert page['figures']['cash'] == 12665.53 and page['figures']['stop_risk_limit_pct'] == 18
-    # Stop line before risk budget, both ahead of reviews; the watch row is set apart.
-    assert page['urgent'] == [('华东医药', '现价已触及第一档止损参考价'),
-                              ('紫金矿业', '单只止损参考风险 6631.2 元，占 6.74%，超过上限 6%（其中本金风险 5200.2 元、浮盈风险 1431 元）')]
-    assert page['review'] == [('紫金矿业', 'L3 持仓论点待核实：有条件尚待核实')]
-    assert [who for who, _ in page['watch']] == ['东方电缆']
-    assert page['unverified'] == ['紫金矿业']
-    switch, = page['switches']
-    assert (switch['name'], switch['report_id']) == ('申通快递', 215)
-    assert [name for name, _, _ in switch['rows']] == ['东方电缆', '601600']
-    assert page['prompts'] == [('申通快递', '进入买入区间')]
-    # Broken first stop leads, unpriced rows last.
+def test_monitor_page_orders_stops_and_renders_decimal_prices_from_a_saved_snapshot():
+    from datetime import date
+    from decimal import Decimal
+    from policy.helpers import snapshot, stock
+    from a_share_research.policy.domain import PriceQuote
+
+    # 2026-12-03 评估 1316 的止损线、收盘价与资金余额；第三家公司构造缺报价变体。
+    positions = [stock('601899', name='紫金矿业', price='20', stop_loss_15='18.95', stop_loss_20='17.332'),
+                 stock('000963', name='华东医药', price='30', stop_loss_15='24.824', stop_loss_20='23.364'),
+                 stock('603606', name='东方电缆', price='34', stop_loss_15='32.125', stop_loss_20='30.235')]
+    day = date(2026, 12, 3)
+    def quote(price):
+        return PriceQuote(price=price, quote_date=day.isoformat(), quote_time='15:00:00', source='fixture')
+    saved = snapshot(positions, day=day, ledger_cash=Decimal('12665.53'),
+                     quotes={'601899': quote('24.7'), '000963': quote('24.02'), '603606': None}).model_dump(mode='json')
+    page = template_filters.monitor_page(saved)
+    assert page['figures']['cash'] == Decimal('12665.53')
+    assert page['urgent'][0] == ('华东医药', '现价已触及第一档止损参考价')
     assert [h['name'] for h in page['holdings']] == ['华东医药', '紫金矿业', '东方电缆']
-    assert round(page['holdings'][0]['distance_pct'], 1) == -3.2
-    # A recorded gap explains partial data itself, so the L3 fallback stays silent.
-    gapped = policy | {'data_gaps': [{'code': '601899', 'field': 'l3', 'minimum_action': 'active thesis version missing'}]}
-    assert template_filters.monitor_page(gapped)['unverified'] == []
-    # Evaluations saved before the ledger valued cash still render.
-    old = policy | {'account': {k: v for k, v in policy['account'].items() if k not in ('ledger_cash', 'risk_policy')}}
-    assert template_filters.monitor_page(old)['figures'] | {} == {
-        'total_assets': 98424.53, 'cash': None, 'cash_pct': None, 'stop_risk_pct': 14.09,
-        'stop_risk_limit_pct': None, 'priced_at': '2026-12-03T15:36:00+08:00'}
+    assert round(page['holdings'][0]['distance_pct'], 1) == Decimal('-3.2')
+    assert page['holdings'][-1]['distance_pct'] is None and page['review']
 
 
-def test_monitor_lines_render_saved_english_details_and_collapse_repeated_gaps():
-    # Escalation details and gaps as saved by production monitor evaluation 519 (2026-11-20).
-    gap = {'field': 'industry_change_pct', 'minimum_action': 'supply a same-day industry comparison'}
-    policy = {
-        'holdings': [{'code': '002050', 'name': '三花智控'}, {'code': '601899', 'name': '紫金矿业'},
-                     {'code': '603606', 'name': '东方电缆'}],
-        'escalations': [
-            {'code': '002050', 'reason_code': 'daily_drop', 'detail': 'daily change -3.50% is at or below -3%'},
-            {'code': '601899', 'reason_code': 'l3_candidate', 'detail': 'L3 state requires verification (versioned)'},
-            {'code': '603606', 'reason_code': 'l3_watch', 'detail':
-             'L3 condition 35 is watch (as_of 2026-10-30, next_review 2027-04-30); no new risk'},
-            {'code': None, 'reason_code': 'risk_budget_exceeded', 'detail':
-             'scope=portfolio; amount=81234.5 CNY; principal=unknown; unrealized_gain=unknown; ratio=8.41234%; '
-             'limit=8%; denominator=967078 CNY; denominator_source=explicit; account_scope=all'},
-            {'code': '601899', 'reason_code': 'new_reason', 'detail': 'unmapped detail'},
-        ],
-        'data_gaps': [dict(gap, code=code) for code in ('002050', '601899', '603606')],
-    }
-    assert template_filters.monitor_lines(policy) == [
-        ('三花智控', '当日涨跌 -3.50%，已到 -3% 提醒线'),
-        ('紫金矿业', 'L3 持仓论点待核实：有条件尚待核实'),
-        ('东方电缆', 'L3 条件 #35 观察中（资料截至 2026-10-30，下次复核 2027-04-30），无新增风险'),
-        ('', '组合止损参考风险 81234.5 元，占 8.41%，超过上限 8%'),
-        ('紫金矿业', 'unmapped detail'),
-        ('三花智控、紫金矿业、东方电缆', '行业涨跌幅 · 补充同一交易日的行业涨跌幅'),
-    ]
-    # Overview read models carry no holdings list; lines fall back to codes, and own_code drops self-prefix.
-    assert template_filters.monitor_lines({'escalations': [], 'data_gaps': [dict(gap, code='002050')]}) == [
-        ('002050', '行业涨跌幅 · 补充同一交易日的行业涨跌幅')]
-    assert template_filters.monitor_lines({'escalations': [], 'data_gaps': [dict(gap, code='002050')]}, '002050') == [
-        ('', '行业涨跌幅 · 补充同一交易日的行业涨跌幅')]
-
-    # Tier gaps recorded as both escalation and data_gap collapse; P3, cache, alert and attribution render in Chinese.
-    rich = {
-        'holdings': [{'code': '002050', 'name': '三花智控'}],
-        'escalations': [
-            {'code': '002050', 'reason_code': 'tier_review_due',
-             'detail': 'verify quarterly/interim L3 evidence and three-star timing for path A'},
-            {'code': '002050', 'reason_code': 'alert_review_due', 'detail': 'alert price_stop2_liquidity_defer is due'},
-            {'code': '002050', 'reason_code': 'risk_budget_exceeded',
-             'detail': 'scope=position; amount=12000 CNY; principal=8000 CNY; unrealized_gain=4000 CNY; '
-                       'ratio=2.4%; limit=2%; denominator=500000 CNY'},
-        ],
-        'data_gaps': [
-            {'code': '002050', 'field': 'tier',
-             'minimum_action': 'verify quarterly/interim L3 evidence and three-star timing for path A'},
-            {'code': '002050', 'field': 'p3_liquidity_gate', 'minimum_action': 'complete P3 review: quote_untradeable'},
-            {'code': None, 'field': 'industry_context', 'minimum_action': 'restore same-industry context (CACHE_STALE)'},
-        ],
-        'review_prompts': [
-            {'code': '002050', 'detail': '002050 收盘价 25.00 处于测算透支区'},
-            {'code': None, 'detail': '论点卡状态未知'},
-        ],
-    }
-    assert template_filters.monitor_lines(rich) == [
-        ('三花智控', '分档退出条件 · 核对路径 A 的季报或中报 L3 证据及三星时点'),
-        ('三花智控', '预警「第二档止损流动性延迟复核」已到复核日'),
-        ('三花智控', '单只止损参考风险 12000 元，占 2.4%，超过上限 2%（其中本金风险 8000 元、浮盈风险 4000 元）'),
-        ('三花智控', 'P3 流动性复核 · 完成 P3 流动性复核（个股当前不可交易）'),
-        ('', '行业对照资料 · 补充同行业对照资料（缓存已过期）'),
-    ]
-    assert template_filters.monitor_prompts(rich) == [
-        ('三花智控', '收盘价 25.00 处于测算透支区'),
-        ('', '论点卡状态未知'),
-    ]
+def test_monitor_lines_use_typed_gaps_and_signals_and_collapse_repeated_lines():
+    # 2026-11-20 评估 519 的行业缺口与单股跌幅，用显式字段构造网页投影。
+    gap = dict(code='002050', field='industry_change_pct', action_code='supply_industry_comparison')
+    text = '行业涨跌幅 · 补充同一交易日的行业涨跌幅'
+    drop = dict(code='002050', reason_code='daily_drop', change_pct='-3.50')
+    projection = dict(escalations=[drop], data_gaps=[gap, gap])
+    assert template_filters.monitor_lines(projection, own_code='002050') == [
+        ('', '当日涨跌 -3.50%，已到 -3% 提醒线'), ('', text)]
+    with pytest.raises(ValueError):
+        template_filters.monitor_lines(dict(escalations=[], data_gaps=[gap | {'field': 'unknown'}]))
 
 
 def test_reopening_detaches_thesis_and_monitor_from_the_closed_cycle(ledger_monitor, web, owner_request):
     configured = ledger_monitor
     (path, conn, principal, directory, sha), _, active, _ = configured
     book = (conn, principal, directory, sha)
-    cycle_analysis.update(conn, principal, 'a', 'legacy:1', request(book, [rewrite(retire_l3_ids=[])]), directory)
+    cycle_store.update(conn, 'a', 'legacy:1', request(book, [rewrite(retire_l3_ids=[])]), actor_key_id=principal.key_id)
     receipt = save_monitor(configured)
     ctx = Context(conn, path, principal)
     old = invoke(ctx, 'account_portfolio_overview', {})['data']['holdings'][0]
@@ -194,15 +102,14 @@ def test_reopening_detaches_thesis_and_monitor_from_the_closed_cycle(ledger_moni
     assert account['portfolio_value'] is None and figures['cash_pct'] is None
 
     assert submit(book, batch(book, [event('sell')], shares=0, cash='11200'))['status'] == 'posted'
-    profile = conn.execute("SELECT profile_identity FROM policy_v0_account_openings WHERE account_id='a'").fetchone()[0]
     buy = event(price='10', broker_id='structural-reopen', occurred_at='2026-11-03T10:00:00+08:00')
     reopened = batch(book, [buy], version=1, shares=100, cash='10200',
-                     entries={'0': dict(policy_identity=profile, framework='A通用', name='Structural reopened')})
+                     entries={'0': dict(name='Structural reopened')})
     posted = submit(book, reopened)
     assert posted['status'] == 'posted'
     cycle_id = state(book)['projection']['cycles'][-1]['cycle_id']
-    cycle_analysis.initialize(conn, principal, 'a', cycle_id, cycle_analysis.Initialize(
-        expected_account_version=2, evidence_hashes=[sha]), directory)
+    invoke(ctx, 'account_cycle_analysis_initialize', dict(cycle_id=cycle_id, initialize=dict(
+        expected_account_version=2, framework='A', framework_confident=True, evidence_hashes=[sha])))
 
     conn.execute('PRAGMA query_only=ON')
     portfolio = overview.portfolio_overview(conn)
@@ -219,120 +126,50 @@ def test_reopening_detaches_thesis_and_monitor_from_the_closed_cycle(ledger_moni
     assert overview.monitor_detail(conn, receipt['id']) == receipt
     assert overview.receipt_detail(conn, portfolio['account']['last_receipt']['id']) == posted
     conn.execute('PRAGMA query_only=OFF')
-    conn.execute('DELETE FROM account_source')
+    conn.execute('UPDATE account_books SET is_bound=0')
     for read, record_id in ((overview.monitor_detail, receipt['id']), (overview.receipt_detail, posted['receipt_id'])):
         with pytest.raises(service.RequestError, match='绑定账户'):
             read(conn, record_id)
 
 
-def test_reopening_without_v0_framework_keeps_positions_readable_until_void_and_repost(ledger_monitor, tmp_path):
-    configured = ledger_monitor
-    (path, conn, principal, directory, sha), _, _, _ = configured
-    book = (conn, principal, directory, sha)
+@pytest.mark.parametrize('count', [1, 2])
+def test_initialize_reopened_cycle_without_reposting_economic_events(ledger_monitor, count):
+    (path, conn, principal, directory, sha), _, _, _ = ledger_monitor
     ctx = Context(conn, path, principal)
+    book = conn, principal, directory, sha
     assert submit(book, batch(book, [event('sell')], shares=0, cash='11200'))['status'] == 'posted'
-    buy = event(price='10', broker_id='structural-reopen', occurred_at='2026-11-03T10:00:00+08:00')
-    bare = batch(book, [buy], version=1, shares=100, cash='10200')
-    posted = invoke(ctx, 'account_submit', {'batch': bare.model_dump(mode='json')})['data']
-    assert posted['status'] == 'posted' and posted['version'] == 2
+    buys = [event(price='10', broker_id=f'reopen-{i}', occurred_at='2026-11-03T10:00:00+08:00') for i in range(count)]
+    purchase = batch(book, buys, version=1, shares=count*100, cash=str(11200-count*1000))
+    assert invoke(ctx, 'account_submit', {'batch': purchase.model_dump(mode='json')})['data']['status'] == 'posted'
     cycle = state(book)['projection']['cycles'][-1]
-    assert cycle['policy_identity'] is None and cycle['shares'] == 100
-
-    assert integrity.check(path, tmp_path / 'pdf')[0] == []
-    current = invoke(ctx, 'account_current', {})['data']
-    assert current['codes'] == ['600001']
-    gap, = current['policy_gaps']
-    assert 'v0 政策框架待补' in gap and '600001' in gap and cycle['cycle_id'] in gap
-    assert overview.holdings_snapshot(conn, '600001', frozen_at=db.now())['policy_gaps'] == [gap]
-    assert overview.holdings_snapshot(conn, '603606', frozen_at=db.now())['policy_gaps'] == []
-    portfolio = overview.portfolio_overview(conn)
-    holding, = portfolio['holdings']
-    assert holding['position']['cycle_id'] == cycle['cycle_id'] and holding['position']['shares'] == 100
-    assert holding['position']['cost_price'] == '10' and holding['position']['buy_date'] == '2026-11-03'
-    assert holding['position']['revision_id'] is None and holding['position']['theses'] == []
-    assert gap in portfolio['gaps']
-    company = invoke(ctx, 'research_company_overview', {'code': '600001'})['data']
-    assert company['held'] and company['position'] == holding['position'] and gap in company['account_gaps']
-    with pytest.raises(policies.PolicyError, match='v0 政策框架待补') as refused:
-        save_monitor(configured)
-    assert refused.value.status == 409 and cycle['cycle_id'] in str(refused.value)
-
-    profile = conn.execute("SELECT profile_identity FROM policy_v0_account_openings WHERE account_id='a'").fetchone()[0]
-    complete = {'0': dict(policy_identity=profile, framework='A通用', name='Structural reopened')}
-    backfill = invoke(ctx, 'account_submit', {'batch': batch(book, [buy], version=2, shares=100, cash='10200',
-                                                              entries=complete).model_dump(mode='json')})['data']
-    assert backfill['status'] == 'conflict' and state(book)['version'] == 2
-    buy_id, = conn.execute('SELECT max(id) FROM account_journal').fetchone()
-    corrected = batch(book, [buy], version=2, shares=100, cash='10200', entries=complete, voids=[buy_id])
-    assert invoke(ctx, 'account_submit', {'batch': corrected.model_dump(mode='json')})['data']['status'] == 'posted'
-    cycle_id = state(book)['projection']['cycles'][-1]['cycle_id']
-    cycle_analysis.initialize(conn, principal, 'a', cycle_id, cycle_analysis.Initialize(
-        expected_account_version=3, evidence_hashes=[sha]), directory)
-    assert invoke(ctx, 'account_current', {})['data']['policy_gaps'] == []
-    receipt = save_monitor(configured)
-    assert receipt['capture_context']['source']['account_version'] == 3
-    assert integrity.check(path, tmp_path / 'pdf')[0] == []
-
-
-def test_new_cycle_without_analysis_names_the_initialization_tool(ledger_monitor):
-    (path, conn, principal, directory, sha), _, _, calls = ledger_monitor
-    book = (conn, principal, directory, sha)
-    ctx = Context(conn, path, principal)
-    assert submit(book, batch(book, [event('sell')], shares=0, cash='11200'))['status'] == 'posted'
-    profile = conn.execute("SELECT profile_identity FROM policy_v0_account_openings WHERE account_id='a'").fetchone()[0]
-    buy = event(price='10', broker_id='structural-reopen', occurred_at='2026-11-03T10:00:00+08:00')
-    complete = {'0': dict(policy_identity=profile, framework='A通用', name='Structural reopened')}
-    assert submit(book, batch(book, [buy], version=1, shares=100, cash='10200', entries=complete))['status'] == 'posted'
-    cycle_id = state(book)['projection']['cycles'][-1]['cycle_id']
-
+    cycle_id = cycle['cycle_id']
     gap, = invoke(ctx, 'account_current', {})['data']['policy_gaps']
-    for expected in ('新周期尚未建立账户周期分析', '600001', cycle_id,
-                     'account_cycle_analysis_initialize', '无需作废成交'):
-        assert expected in gap
-    portfolio = overview.portfolio_overview(conn)
-    assert portfolio['gaps'].count(gap) == 1
-    holding, = portfolio['holdings']
-    assert holding['position']['revision_id'] is None and gap not in holding['gaps']
+    assert cycle_id in gap and '600001' in gap
     company = overview.company_overview(conn, '600001')
-    assert company['account_gaps'].count(gap) == 1 and gap not in company['gaps']
-    with pytest.raises(account_input.AnalysisBaselineGap):
-        account_input.read(conn, path.parent, conn.execute(
-            'SELECT mode,updated_at,watermark FROM account_source').fetchone())
-    with pytest.raises(policies.PolicyError) as refused:
-        save_monitor(ledger_monitor)
-    assert refused.value.status == 409 and str(refused.value) == gap and calls == []
+    portfolio = overview.portfolio_overview(conn)
+    assert gap in company['account_gaps'] and gap in portfolio['gaps']
+    assert company['position']['cycle_id'] == cycle_id and company['position']['revision_version'] is None
+    monitor = save_monitor(ledger_monitor)
+    assert any(g['field'] == 'framework' and g['code'] == '600001' for g in monitor['result']['data_gaps'])
+    initialize = dict(cycle_id=cycle_id, initialize=dict(expected_account_version=2, framework='A',
+                                                         framework_confident=True, evidence_hashes=[sha]))
+    revision = invoke(ctx, 'account_cycle_analysis_initialize', initialize)['data']
+    assert revision['version'] == 0 and revision['snapshot']['policy_baseline']['framework'] == 'A通用'
+    assert invoke(ctx, 'account_cycle_analysis_current', dict(cycle_id=cycle_id))['data'] == revision
+    history = invoke(ctx, 'account_cycle_analysis_history', dict(cycle_id=cycle_id))['data']
+    assert history['revisions'] == [revision] and history['next_after_version'] == 0
+    assert not invoke(ctx, 'account_current', {})['data']['policy_gaps']
+    assert not conn.execute('SELECT 1 FROM account_voids').fetchone()
+    fresh = save_monitor(ledger_monitor, request_id='initialized')
+    assert fresh['capture_context']['source']['account_version'] == 2
+    assert not any(g['field'] == 'framework' for g in fresh['result']['data_gaps'])
+    assert fresh['result']['holdings'][0]['shares'] == count*100
 
-    cycle_analysis.initialize(conn, principal, 'a', cycle_id, cycle_analysis.Initialize(
-        expected_account_version=2, evidence_hashes=[sha]), directory)
-    assert invoke(ctx, 'account_current', {})['data']['policy_gaps'] == []
-    assert save_monitor(ledger_monitor)['capture_context']['source']['account_version'] == 2
 
-
-def test_same_instant_open_and_add_recover_only_when_voided_and_reposted_together(ledger_monitor):
-    (_, conn, principal, directory, sha), _, _, _ = ledger_monitor
-    book = (conn, principal, directory, sha)
-    assert submit(book, batch(book, [event('sell')], shares=0, cash='11200'))['status'] == 'posted'
-    buys = [event(price='10', broker_id=f'structural-{name}', occurred_at='2026-11-03T10:00:00+08:00')
-            for name in ('same-instant-open', 'same-instant-add')]
-    assert submit(book, batch(book, buys, version=1, cash='9200'))['status'] == 'posted'
-    with pytest.raises(policies.PolicyError, match='若同成交时刻已有后续加仓流水.*一并作废重提'):
-        save_monitor(ledger_monitor)
-
-    profile = conn.execute("SELECT profile_identity FROM policy_v0_account_openings WHERE account_id='a'").fetchone()[0]
-    complete = {'0': dict(policy_identity=profile, framework='A通用', name='Structural reopened')}
-    opening_id, addition_id = [row[0] for row in conn.execute('SELECT id FROM account_journal ORDER BY id')][-2:]
-    alone = batch(book, buys[:1], version=2, cash='9200', entries=complete, voids=[opening_id])
-    assert submit(book, alone)['status'] == 'conflict' and state(book)['version'] == 2
-    together = batch(book, buys, version=2, cash='9200', entries=complete, voids=[opening_id, addition_id])
-    assert submit(book, together)['status'] == 'posted'
-    cycle = state(book)['projection']['cycles'][-1]
-    assert cycle['shares'] == 200 and cycle['cycle_id'] == 'event:' + conn.execute(
-        'SELECT business_id FROM account_journal WHERE id=?', (opening_id,)).fetchone()[0]
-    cycle_analysis.initialize(conn, principal, 'a', cycle['cycle_id'], cycle_analysis.Initialize(
-        expected_account_version=3, evidence_hashes=[sha]), directory)
-    receipt = save_monitor(ledger_monitor)
-    assert receipt['capture_context']['source']['account_version'] == 3
-    assert [h['shares'] for h in receipt['input']['local']['holdings']] == [200]
+def test_archived_monitor_detail_keeps_a_readable_permalink(ledger_monitor, web, owner_request):
+    (path, conn, _, _, _), *_ = ledger_monitor
+    assert overview.monitor_detail(conn, 1316) == {'id': 1316, 'archived': True}
+    assert '已归档' in html(web.monitor_detail(owner_request('/policy/evaluations/1316'), 1316))
 
 
 def test_corrupt_monitor_is_a_gap_in_overviews_and_a_conflict_on_its_deep_link(ledger_monitor, web, owner_request):
@@ -351,13 +188,13 @@ def test_corrupt_monitor_is_a_gap_in_overviews_and_a_conflict_on_its_deep_link(l
     assert company['held'] and company['position'] == holding['position']
     assert portfolio['policy'] is None and company['policy'] is None
     assert company['account_gaps'] == portfolio['gaps']
-    assert '政策采集来源或请求记录损坏' in company['account_gaps']
-    assert '政策采集来源或请求记录损坏' not in company['gaps']
+    assert '评估记录或采集来源损坏' in company['account_gaps']
+    assert '评估记录或采集来源损坏' not in company['gaps']
 
     path = f"/policy/evaluations/{receipt['id']}"
-    assert '政策采集来源或请求记录损坏' in html(web.monitor_detail(owner_request(path), receipt['id']), 409)
+    assert '评估记录或采集来源损坏' in html(web.monitor_detail(owner_request(path), receipt['id']), 409)
     response = web.monitor_detail(owner_request(path, accept='application/json'), receipt['id'])
-    assert response.status_code == 409 and json.loads(response.body)['detail'] == '政策采集来源或请求记录损坏'
+    assert response.status_code == 409 and json.loads(response.body)['detail'] == '评估记录或采集来源损坏'
 
 
 def test_public_research_and_open_disclosures_survive_an_unavailable_account(web, owner_request):
@@ -438,7 +275,7 @@ def test_held_company_without_research_links_to_saved_records_and_evidence(ledge
     assert latest['id'] == rejected['receipt_id'] and latest['id'] != posted['receipt_id']
     # MCP readers get the same wording the pages show, not just the raw codes.
     assert latest['status_text'] == '对账冲突' and view['attention'].keys() == {'urgent', 'review', 'watch'}
-    assert view['policy']['status_text'] == template_filters.monitor_status(evaluation['result'])
+    assert view['policy']['status_text'] == models.monitor_status(models.MonitorSnapshot.model_validate(evaluation['result']))
     # The home page shows the same alerts while the evaluation matches the ledger.
     assert overview.portfolio_alerts(conn)['path'] == evaluation_path
 
@@ -538,7 +375,7 @@ def test_benchmark_holding_is_exempt_from_missing_evaluation_gap_and_missing_car
 
 def test_overview_uses_ledger_projection_while_policy_capture_verifies_evidence(ledger_monitor):
     configured = ledger_monitor
-    from a_share_research.policy.registry import PolicyError
+    from a_share_research.account import LedgerError
 
     (_, conn, _, directory, sha), _, _, _ = configured
     portfolio = overview.portfolio_overview(conn)
@@ -550,7 +387,7 @@ def test_overview_uses_ledger_projection_while_policy_capture_verifies_evidence(
 
     assert overview.portfolio_overview(conn) == portfolio
     assert overview.company_overview(conn, holding['code']) == company
-    with pytest.raises(PolicyError, match='证据无法核对'):
+    with pytest.raises(LedgerError, match='无法核对账本凭证'):
         save_monitor(configured)
 
     moved = evidence.rename(directory / 'missing-fixture')
@@ -566,17 +403,11 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     # Shape of evaluations 1054 and 1433: a stop line hit, holding-level reviews and an L3 condition only under watch.
     # The portfolio page, the home page and MCP read one grouping, so the watch item must not count as to-do.
     from support.templates import ENV as TEMPLATE_ENV, render as render_template
-    result = {'action_status': 'review_candidate', 'review_status': 'review_required', 'data_status': 'partial',
-              'holdings': [{'code': '601899', 'name': '紫金矿业'}, {'code': '000963', 'name': '华东医药'},
-                           {'code': '603606', 'name': '东方电缆'}],
-              'data_gaps': [], 'escalations': [
-                  {'candidate': 'review', 'code': '601899', 'reason_code': 'l3_candidate',
-                   'detail': 'L3 state requires verification (versioned)'},
-                  {'candidate': 'action', 'code': '000963', 'reason_code': 'price_stop_1', 'detail': 'price at stop 1'},
-                  {'candidate': 'review', 'code': '603606', 'reason_code': 'l3_watch', 'detail': 'watch'}]}
-    alerts = overview.attention({'result': result})
-    assert [a['who'] for a in alerts['urgent']] == ['华东医药'] and [a['who'] for a in alerts['review']] == ['紫金矿业']
-    assert [a['who'] for a in alerts['watch']] == ['东方电缆']
+    # Alert grouping is tested against persisted snapshots above. Here the same rendered lines feed all three pages.
+    stop_signal = dict(reason_code='price_stop_1', code='000963', price='24.02', stop_price='24.824')
+    alerts = {'urgent': [dict(who='华东医药', text='现价已触及第一档止损参考价')],
+              'review': [dict(who='紫金矿业', text='L3 持仓论点待核实')],
+              'watch': [dict(who='东方电缆', text='观察中')]}
     policy = {'path': '/policy/evaluations/1433', 'as_of': '2026-12-07T10:29:12+08:00', 'account_version': 5,
               'escalations': [], 'data_gaps': []}
     held = {'policy': None, 'research': None, 'held': True, 'position': None, 'gaps': [], 'announcements': [],
@@ -590,29 +421,29 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     assert page.index('记一笔成交') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < page.index('持仓 2 家')
     assert re.search(r'待处理 <span[^>]*>2 项', page) and page.index('观察中：东方电缆') > page.index('紫金矿业 · ')
     # A ledger newer than the evaluation: current holdings no longer match it, so its alerts and stale metrics are hidden.
-    ledger = {'mode': 'ledger', 'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
+    ledger = {'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
               'latest_receipt': None, 'last_receipt': None}
     stale_company = held | {
         'code': '000963', 'name': '华东医药', 'position': {'shares': 500, 'buy_date': '2026-10-15'},
-        'policy': policy | {'weight_pct': 25.0, 'gain_pct': 12.3, 'stop_risk_pct': 4.56, 'escalations': [result['escalations'][1]]},
+        'policy': policy | {'weight_pct': 25.0, 'gain_pct': 12.3, 'stop_risk_pct': 4.56, 'escalations': [stop_signal]},
     }
     stale_view = view | {'account': ledger, 'attention': None, 'holdings': [view['holdings'][0], stale_company]}
     newer = render_template('overview.html', view=stale_view, session=None)
     assert '500 股' in newer and '账本已更新到版本 6' in newer
-    for leak in ('华东医药 · ', 'price at stop 1', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%'):
+    for leak in ('华东医药 · ', '现价已触及第一档止损参考价', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%'):
         assert leak not in newer
     stale_detail = render_template('overview.html', view=stale_company | {'account': ledger, 'account_gaps': []}, session=None)
     assert '账本已更新到版本 6' in stale_detail and '暂无待补证据与公告记录' in stale_detail
-    for leak in ('price at stop 1', '4.56%', '<h3>待补证据与公告</h3>'):
+    for leak in ('现价已触及第一档止损参考价', '4.56%', '<h3>待补证据与公告</h3>'):
         assert leak not in stale_detail
     current_detail = render_template(
         'overview.html', view=stale_company | {'account': ledger | {'version': 5}, 'account_gaps': []}, session=None,
     )
-    assert '4.56%' in current_detail and '<h3>待补证据与公告</h3>' in current_detail and 'price at stop 1' in current_detail
+    assert '4.56%' in current_detail and '<h3>待补证据与公告</h3>' in current_detail and '现价已触及第一档止损参考价' in current_detail
     stale_link = TEMPLATE_ENV.from_string(
         "{% from '_overview.html' import stock_overview_link %}{{ stock_overview_link(company) }}"
     ).render(company=held | {'code': '000963', 'account': ledger,
-                             'policy': policy | {'escalations': [result['escalations'][1]]}})
+                             'policy': policy | {'escalations': [stop_signal]}})
     assert '总览有待核对项' not in stale_link
     # A trade the ledger refused is the owner's to fix, so it leads the list rather than sitting in the footer.
     refused = {'id': 9, 'status': 'missing_material', 'created_at': '2026-12-03T14:27:32+08:00', 'path': '/account/receipts/9'}
@@ -636,10 +467,10 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
     from a_share_research.account import ledger as acct_ledger
     from a_share_research.account.reconciliation import Opening, Snapshot, project
     from a_share_research.policy import registry
-    from a_share_research.policy.v0.risk_budget import policy as risk_policy
+    from support.policy import scoped_parameters as risk_policy
 
     database, conn, principal, directory, sha = bound_book
-    params = risk_policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+    params = risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
     manifest = registry.register(conn, params)
     active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='scores-policy', reason='test')
 
@@ -647,7 +478,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
                     valid_until: str = '2026-11-25', sim_result: dict | None = None):
         snap = cap_rec.Snapshot(
             as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'),
-            account_scope='structural-scope',
+            account_scope='real',
             cash=Decimal('10000'),
             total_assets=Decimal(total_assets),
             holdings={'600001': cap_rec.PricedHolding(100, 100, Decimal('8'), 'A', Decimal('10'))},
@@ -672,7 +503,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
         reductions = {'600001': {'required_shares': legs[0]['shares']}} if origin_host else {}
         saved = cap_rec.save(
             conn,
-            request_id=service.capital_request_id('structural-scope', close_day),
+            request_id=service.capital_request_id('real', close_day),
             created_by=principal.key_id,
             snapshot=snap,
             proposal=proposal,
@@ -763,7 +594,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
         dict(date='2026-11-17', total_assets='30000.00'),
         dict(date='2026-11-20', total_assets='30850.00'),
     ])
-    scores = overview.capital_scores(conn, 'structural-scope', nav_view=nav_view)
+    scores = overview.capital_scores(conn, 'real', nav_view=nav_view)
     assert scores['weighted_mean_pct']['host']['latest'] == Decimal('1')
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('1.5')
     assert scores['weighted_mean_pct']['ai']['3m'] == Decimal('0.5')
@@ -780,7 +611,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
     # Strict attribution: #4 buy leg was unexecuted and extra_buy occurred inside window -> execution_basis_gap is suppressed.
     assert activity['execution_basis_gap'] is None
     assert activity['execution_basis_gap_reason'] == '最新模拟建议存在未全额成交腿，且窗口内存在未匹配建议成交，暂不归因为结构性口径差'
-    assert overview.capital_scores(conn, 'structural-scope')['owner_activity']['execution_basis_gap'] is None
+    assert overview.capital_scores(conn, 'real')['owner_activity']['execution_basis_gap'] is None
 
 
 def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
@@ -790,10 +621,10 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
     from a_share_research.account import ledger as acct_ledger
     from a_share_research.account.reconciliation import Opening, Snapshot, project
     from a_share_research.policy import registry
-    from a_share_research.policy.v0.risk_budget import policy as risk_policy
+    from support.policy import scoped_parameters as risk_policy
 
     _, conn, principal, directory, sha = bound_book
-    params = risk_policy(6, 18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+    params = risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
     manifest = registry.register(conn, params)
     active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='split-policy', reason='test')
 
@@ -801,7 +632,7 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
                     valid_until: str, sim_result: dict | None = None):
         snap = cap_rec.Snapshot(
             as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'),
-            account_scope='structural-scope',
+            account_scope='real',
             cash=Decimal('10000'),
             total_assets=Decimal(total_assets),
             holdings={'600001': cap_rec.PricedHolding(holding_shares, holding_shares, Decimal('8'), 'A', Decimal('10'))},
@@ -825,7 +656,7 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
         ]
         saved = cap_rec.save(
             conn,
-            request_id=service.capital_request_id('structural-scope', close_day),
+            request_id=service.capital_request_id('real', close_day),
             created_by=principal.key_id,
             snapshot=snap,
             proposal=proposal,
@@ -893,7 +724,7 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
         dict(date='2026-11-17', total_assets='20000.00'),
         dict(date='2026-11-20', total_assets='20550.00'),
     ])
-    scores = overview.capital_scores(conn, 'structural-scope', nav_view=nav_view)
+    scores = overview.capital_scores(conn, 'real', nav_view=nav_view)
     # Totals include zero-base (+500 + +400 = +900), while weighted_mean_pct uses only base_assets > 0 (400 / 20000 = 2%).
     assert scores['totals']['ai']['latest'] == Decimal('900.00')
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('2')
@@ -925,43 +756,28 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
 
 
 def test_monitor_attention_and_detail_surface_concentration_and_prior_close():
+    from datetime import date, datetime
+    from types import SimpleNamespace
+    from policy.helpers import snapshot, stock
     from support.templates import render as render_template
 
-    conc = {'kind': 'industry', 'industry': '电气设备', 'codes': ['002050', '603606'],
-            'stock_value_pct': 46.2, 'stop_risk_pct': 9.4, 'stop_risk_limit_pct': 9.0}
-    result = {
-        'as_of': '2026-12-06T22:03:48+08:00',
-        'action_status': 'review_candidate', 'data_status': 'partial', 'review_status': 'review_required',
-        'account': {'portfolio_value': 100000.0, 'ledger_cash': 10000.0, 'total_stop_risk_pct': 12.0,
-                    'risk_policy': {'max_portfolio_risk_pct': 18}, 'portfolio_value_as_of': '2026-12-04T15:35:00+08:00',
-                    'concentration': [conc]},
-        'holdings': [
-            {'code': '002050', 'name': '三花智控', 'quote': {'price': 32.0, 'status': 'prior_close'},
-             'stop_loss_15': 28.0, 'stop_loss_20': 26.0, 'stop_risk_pct': 5.0, 'portfolio_weight_pct': 25.0},
-            {'code': '603606', 'name': '东方电缆', 'quote': {'price': 34.0, 'status': 'prior_close'},
-             'stop_loss_15': 30.0, 'stop_loss_20': 28.0, 'stop_risk_pct': 4.4, 'portfolio_weight_pct': 21.2},
-        ],
-        'data_gaps': [],
-        'escalations': [{'code': '603606', 'reason_code': 'l3_watch',
-                         'detail': 'L3 condition 35 is watch (as_of 2026-10-30, next_review 2027-04-30); no new risk'}],
-        'review_prompts': [],
-    }
-    page = template_filters.monitor_page(result)
-    assert page['prior_close'] is True
-    assert page['watch'][0] == ('三花智控、东方电缆', '行业集中 电气设备：占股票市值 46%，止损风险 9.4% / 提示线 9%')
-    assert page['watch'][1][0] == '东方电缆'
-    alerts = overview.attention({'result': result})
-    assert alerts['watch'][0] == {'who': '三花智控、东方电缆', 'text': '行业集中 电气设备：占股票市值 46%，止损风险 9.4% / 提示线 9%'}
-
-    view = {'id': 1410, 'identity': 'policy:test', 'activation_id': 51, 'request_id': 'req-1410',
-            'created_at': '2026-12-06T22:03:48+08:00', 'capture_context': {'source': {'account_version': 5}},
-            'result': result}
-    detail_html = render_template('monitor_detail.html', view=view, session=None)
-    assert '休市或开盘前按最近已完成交易日收盘价计价，须待开市取得当日行情后再复核' in detail_html
-    assert '三花智控、东方电缆 · 行业集中 电气设备' in detail_html
-
-    fresh_result = result | {'holdings': [h | {'quote': {'price': 32.0, 'status': 'fresh'}} for h in result['holdings']]}
-    assert template_filters.monitor_page(fresh_result)['prior_close'] is False
-    fresh_html = render_template('monitor_detail.html', view=view | {'result': fresh_result}, session=None)
-    assert '休市或开盘前按最近已完成交易日收盘价计价' not in fresh_html
-
+    # 周日读取上周五的两个报价；两家公司属于同一个行业，触发组合集中度提醒。
+    day = date(2026, 12, 4)
+    holdings = [stock('002050', name='三花智控', price=32), stock('603606', name='东方电缆', price=34)]
+    industry = SimpleNamespace(status='ok', value={h.cycle.code: '电气设备' for h in holdings}, error_code=None,
+                               freshness_days=0, source='fixture', fetched_at='2026-12-04T15:35:00+08:00')
+    options = dict(day=day, quote_day=day, industry_result=industry)
+    weekend = snapshot(holdings, **options, now=datetime.fromisoformat('2026-12-06T22:03:48+08:00'))
+    fresh = snapshot(holdings, **options)
+    for snap, prior_close in ((weekend, True), (fresh, False)):
+        result = snap.model_dump(mode='json')
+        page = template_filters.monitor_page(result)
+        assert page['prior_close'] is prior_close
+        assert '行业集中 电气设备' in page['watch'][0][1]
+        alerts = overview.attention({'result': result})
+        assert alerts['watch'][0] == dict(zip(('who', 'text'), page['watch'][0]))
+        view = dict(id=1410, identity='policy:test', activation_id=51, request_id='req-1410',
+                    created_at=snap.as_of, capture_context={'source': {'account_version': 5}}, result=result)
+        detail = render_template('monitor_detail.html', view=view, session=None)
+        assert ('休市或开盘前按最近已完成交易日收盘价计价' in detail) is prior_close
+        assert '行业集中 电气设备' in detail

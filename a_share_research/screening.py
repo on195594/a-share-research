@@ -14,10 +14,10 @@ from a_share_research.db import SHANGHAI
 from a_share_research.market import ScreenError
 from a_share_research.core import boards, stock_codes
 from a_share_research.core.market_data import compact_date, months_after as _months_after, positive_finite as _positive
-from a_share_research.batches import ANNUAL_VERSION, MECHANICAL_VERSIONS, NEW_RULE, POLL_COLUMNS, horizons_complete, load, group_return, returns, small_rule
+from a_share_research.batches import ANNUAL_VERSION, NEW_RULE, POLL_COLUMNS, TrackedGroup, entry_codes, horizons_complete, load, group_return, returns, small_rule
 # Keep the existing import surface for callers and frozen backtest experiments.
 from a_share_research.screening_factors import (
-    RULE, announced_by, annual_rows,
+    announced_by, annual_rows,
     indicator_check, factors, market_filters, windfall, cycle_peak, percentiles, score, pick, rank_candidates,
 )
 
@@ -78,9 +78,9 @@ def evaluate(base: dict, ind: pd.DataFrame, inc: pd.DataFrame, cf: pd.DataFrame,
     return result
 
 
-def momentum(pro, as_of: str, codes: list[str], rule: dict = RULE) -> dict:
+def momentum(pro, as_of: str, codes: list[str], rule: dict = NEW_RULE) -> dict:
     """Adjusted return over the last `momentum_days` sessions; None when either end has no bar."""
-    days = rule.get("momentum_days", 60)  # screen-v1 batches predate the recorded momentum hint
+    days = rule["momentum_days"]
     start = compact_date(datetime.strptime(as_of, "%Y%m%d").date() - timedelta(days=days * 3))
     first = market.trade_days(pro, start, as_of)[-(days + 1)]
     ends = {}
@@ -92,7 +92,7 @@ def momentum(pro, as_of: str, codes: list[str], rule: dict = RULE) -> dict:
     out = {}
     for code in codes:
         value = ends[as_of][code] / ends[first][code] - 1 if code in ends[first] and code in ends[as_of] else None
-        out[code] = {"return_60d": value, "drawdown": value is not None and value < rule.get("drawdown_flag", -0.3),
+        out[code] = {"return_60d": value, "drawdown": value is not None and value < rule["drawdown_flag"],
                      "momentum_from": first}
     return out
 
@@ -162,12 +162,12 @@ def screen(rule: dict = NEW_RULE) -> dict:
                          "no_industry": no_industry, "benchmark_days": days,
                          "markets": pool_frame["market"].value_counts().to_dict(),
                          "rows": universe_rows + [c for c in members if c["status"] != "ok"]},
-            "q20": candidates,
+            "candidates": candidates,
         })
         log.info("screen %s %s–%s亿: %s companies in %.0fs, %s", as_of,
                  pool_rule["min_total_mv_yi"], pool_rule.get("max_total_mv_yi", "∞"),
                  len(members), time.monotonic() - started, counts)
-    candidates = [r for result in results for r in result["q20"]]
+    candidates = [r for result in results for r in result["candidates"]]
     try:
         moves = momentum(pro, as_of, [r["code"] for r in candidates], rule)
     except ScreenError:  # a missing hint must not fail the screen
@@ -178,19 +178,21 @@ def screen(rule: dict = NEW_RULE) -> dict:
         row["cycle_peak"] = cycle_peak(row, rule)
     large, small = results
     large["universe"]["small"] = small["universe"]
-    return {"as_of": as_of, **large, "s10": small["q20"]}
+    groups = {}
+    for pool, pool_name, pool_size, mechanical, selected, picks in (
+        (large, "Q20", rule["q20"], "Q5", "L5", 5),
+        (small, "S10", rule["small"]["q20"], "SQ3", "SL3", 3),
+    ):
+        rows = pool["candidates"]
+        codes = [row["code"] for row in rows]
+        groups[pool_name] = TrackedGroup(codes=codes, seats=len(codes) or pool_size, candidates=rows)
+        groups[mechanical] = TrackedGroup(codes=codes[:picks], seats=picks)
+        groups[selected] = TrackedGroup(codes=[], seats=picks)
+    return {"as_of": as_of, "universe": large["universe"], "h1_meta": None,
+            "groups": {name: group.model_dump(mode="json", exclude_none=True) for name, group in groups.items()}}
 
 
 # ---------- simulation ----------
-
-def entry_codes(batch: dict) -> list[str]:
-    if batch["rule"]["version"] in MECHANICAL_VERSIONS:
-        return [r["code"] for r in batch["q20"] + batch["s10"]]
-    codes = [r["code"] for r in batch["q20"]] + batch["l5"]["codes"]
-    if batch["rule"]["version"] in {"screen-v1.2", "screen-v1.3"}:
-        codes += (batch.get("sq3") or []) + (batch.get("sl3") or {}).get("codes", [])
-    return list(dict.fromkeys(codes))
-
 
 def opening_halts(suspensions, codes, day: str) -> tuple[set[str], set[str]]:
     """Separate an untradeable open from a full-day halt with no closing bar."""
@@ -223,20 +225,21 @@ def entry_prices(pro, day: str, codes: list[str]) -> dict:
     factor = market.retrying_query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
     limit = market.retrying_query(pro, "stk_limit", trade_date=day).set_index("ts_code")["up_limit"]
     suspensions = market.retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S")
-    suspended, _ = opening_halts(suspensions, codes, day)
+    tickers = {code: stock_codes.infer_ts_code(code) for code in codes}
+    suspended, _ = opening_halts(suspensions, tickers.values(), day)
     prices = {}
-    for code in codes:
-        if code in suspended:
+    for code, ticker in tickers.items():
+        if ticker in suspended:
             prices[code] = {"filled": False, "reason": "入场日停牌"}
             continue
-        if code not in daily.index or not _positive(daily.at[code, "open"]):
+        if ticker not in daily.index or not _positive(daily.at[ticker, "open"]):
             raise ScreenError(f"{day} {code} 开盘价未发布")
-        if code not in limit.index or not _positive(limit[code]) or code not in factor.index or not _positive(factor[code]):
+        if ticker not in limit.index or not _positive(limit[ticker]) or ticker not in factor.index or not _positive(factor[ticker]):
             raise ScreenError(f"{day} {code} 涨停价或复权因子未发布")
-        if daily.at[code, "open"] >= limit[code]:
+        if daily.at[ticker, "open"] >= limit[ticker]:
             prices[code] = {"filled": False, "reason": "入场日开盘涨停，买不进"}
         else:
-            prices[code] = {"filled": True, "open": float(daily.at[code, "open"]), "adj": float(factor[code])}
+            prices[code] = {"filled": True, "open": float(daily.at[ticker, "open"]), "adj": float(factor[ticker])}
     return prices
 
 
@@ -296,26 +299,27 @@ def mark_on(pro, batch: dict, day: str, previous: dict | None = None) -> dict:
     factor = market.retrying_query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
     if daily.empty or factor.empty:
         raise ScreenError(f"{day} 日线或复权因子尚未发布")
-    missing = [c for c in codes if c not in daily.index]
+    tickers = {code: stock_codes.infer_ts_code(code) for code in codes}
+    missing = [ticker for ticker in tickers.values() if ticker not in daily.index]
     suspended = set(market.retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S")["ts_code"]) if missing else set()
     if unconfirmed := [c for c in missing if c not in suspended]:
         raise ScreenError(f"{day} {'、'.join(unconfirmed)} 行情未发布且无停牌记录")
     prices = {}
-    for code in codes:
-        if code in daily.index:
-            if code not in factor.index or not _positive(daily[code]) or not _positive(factor[code]):
+    for code, ticker in tickers.items():
+        if ticker in daily.index:
+            if ticker not in factor.index or not _positive(daily[ticker]) or not _positive(factor[ticker]):
                 raise ScreenError(f"{day} {code} 收盘价或复权因子无效")
-            prices[code] = {"close": float(daily[code]), "adj": float(factor[code]), "date": day}
+            prices[code] = {"close": float(daily[ticker]), "adj": float(factor[ticker]), "date": day}
         elif previous and code in previous["prices"]:
             prices[code] = previous["prices"][code]
         else:  # suspended on `day`: last valid close since entry
-            bars = market.retrying_query(pro, "daily", ts_code=code, start_date=batch["entry"]["date"], end_date=day,
+            bars = market.retrying_query(pro, "daily", ts_code=ticker, start_date=batch["entry"]["date"], end_date=day,
                           fields="ts_code,trade_date,close").sort_values("trade_date")
             bars = bars[bars["close"].map(_positive)]
             if bars.empty:
                 raise ScreenError(f"{code} 入场后没有有效收盘价")
             last = bars.iloc[-1]
-            adj = market.retrying_query(pro, "adj_factor", ts_code=code, trade_date=last["trade_date"])["adj_factor"]
+            adj = market.retrying_query(pro, "adj_factor", ts_code=ticker, trade_date=last["trade_date"])["adj_factor"]
             if adj.empty or not _positive(adj.iloc[0]):
                 raise ScreenError(f"{code} {last['trade_date']} 复权因子缺失")
             prices[code] = {"close": float(last["close"]), "adj": float(adj.iloc[0]), "date": str(last["trade_date"])}
@@ -387,7 +391,8 @@ def _submit_candidate_research(conn, batch: dict) -> list[str]:
         return [str(exc) or type(exc).__name__]
 
     gaps = []
-    for row in batch["q20"] + batch["s10"]:
+    candidates = [row for key in ("Q20", "S10") for row in batch["groups"].get(key, {}).get("candidates", [])]
+    for row in candidates:
         try:
             code = stock_codes.normalize_key(row["code"])
             if not boards.advisable(code, blocked):
@@ -480,9 +485,10 @@ def main() -> None:
     """Command-line screen without saving a batch: prints the funnel and Q20."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     result = screen()
+    groups = result["groups"]
     print(json.dumps({"as_of": result["as_of"], "funnel": result["universe"]["funnel"],
                       "q20": [{k: r.get(k) for k in ("code", "name", "industry", "score", "roe", "cash", "growth", "pe")}
-                              for r in result["q20"]], "s10": [r["code"] for r in result["s10"]]}, ensure_ascii=False, indent=1,
+                              for r in groups["Q20"]["candidates"]], "s10": groups["S10"]["codes"]}, ensure_ascii=False, indent=1,
                      default=lambda v: None if isinstance(v, float) and math.isnan(v) else v))
 
 

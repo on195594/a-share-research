@@ -15,7 +15,7 @@ from a_share_research import (
     research_queries, runner_process,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
-from a_share_research.policy.v0.portfolio_scenario import Leg
+from a_share_research.policy.portfolio_scenario import Leg
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import _receipt, record_call_tool
 

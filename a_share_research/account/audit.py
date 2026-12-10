@@ -1,30 +1,32 @@
 """Read-only logical account-journal checks; evidence files are checked separately."""
-import json
 from datetime import datetime
+from decimal import Decimal
 
 from a_share_research import gate
-from a_share_research.account.reconciliation import Event, Opening, identity, project
+from a_share_research.account.reconciliation import Event, Opening, Snapshot, identity, project, reconcile
 
 
-def _rows(conn, table):
-    cursor = conn.execute(f'SELECT * FROM {table}')
+def _rows(conn, table, account_id):
+    query = f'SELECT * FROM {table}'
+    if account_id is None:
+        cursor = conn.execute(query)
+    elif table == 'account_voids':
+        cursor = conn.execute(query + ' WHERE event_id IN (SELECT id FROM account_journal WHERE account_id=?)'
+                              ' OR batch_id IN (SELECT id FROM account_batches WHERE account_id=?)',
+                              (account_id, account_id))
+    else:
+        cursor = conn.execute(query + ' WHERE account_id=?', (account_id,))
     names = [column[0] for column in cursor.description]
     return [dict(zip(names, row)) for row in cursor]
 
 
-def inspect(conn) -> list[str]:
+def inspect(conn, *, account_id: str | None = None) -> list[str]:
     """Detect inconsistent ownership, receipts and projections without repairing anything."""
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    required = {'account_books', 'account_batches', 'account_journal', 'account_voids'}
-    if not required & tables:
-        return []
-    if required - tables:
-        return ['账户账本缺表：' + ', '.join(sorted(required - tables))]
     problems = []
-    books = {r['account_id']: r for r in _rows(conn, 'account_books')}
-    batches = {r['id']: r for r in _rows(conn, 'account_batches')}
-    journal = {r['id']: r for r in _rows(conn, 'account_journal')}
-    voids = _rows(conn, 'account_voids')
+    books = {r['account_id']: r for r in _rows(conn, 'account_books', account_id)}
+    batches = {r['id']: r for r in _rows(conn, 'account_batches', account_id)}
+    journal = {r['id']: r for r in _rows(conn, 'account_journal', account_id)}
+    voids = _rows(conn, 'account_voids', account_id)
     void_ids = {r['event_id'] for r in voids}
     parsed = {}
     for row in journal.values():
@@ -54,22 +56,29 @@ def inspect(conn) -> list[str]:
         if row['account_id'] not in books:
             problems.append(label + '：账户不存在')
         try:
-            request, receipt = json.loads(row['request']), json.loads(row['receipt'])
+            request, receipt = gate.loads_strict(row['request']), gate.loads_strict(row['receipt'])
             if not isinstance(request, dict) or not isinstance(receipt, dict):
                 raise ValueError
             if gate.digest(request) != row['request_hash']:
                 problems.append(label + '：请求哈希不一致')
             expected = {'receipt_id': row['id'], 'account_id': row['account_id'],
-                        'request_hash': row['request_hash'], 'status': row['status'], 'mode': 'shadow'}
+                        'request_hash': row['request_hash'], 'status': row['status']}
             if any(receipt.get(k) != v for k, v in expected.items()):
                 problems.append(label + '：回执身份/状态不一致')
+            if row['status'] == 'posted':
+                if not request.get('evidence_hashes') or receipt.get('evidence_hashes') != request['evidence_hashes']:
+                    problems.append(label + '：入账凭证与回执不一致')
+                after = Opening.model_validate(receipt['after'])
+                snapshot = Snapshot.model_validate(request['snapshot'])
+                if reconcile(after, snapshot, Decimal(books[row['account_id']]['tolerance'])):
+                    problems.append(label + '：入账快照与回执不一致')
             added = sum(e['batch_id'] == row['id'] for e in journal.values())
             voided = sum(v['batch_id'] == row['id'] for v in voids)
             if receipt.get('added') != added or receipt.get('voided') != voided:
                 problems.append(label + '：回执事件计数不一致')
             if row['status'] != 'posted' and (added or voided or receipt.get('before') != receipt.get('after')):
                 problems.append(label + '：未入账回执改变账户')
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, ArithmeticError, KeyError):
             problems.append(label + '：请求或回执非法')
     for account, book in books.items():
         label = f'账户 {account}'

@@ -1,9 +1,12 @@
 """Real localhost HTTP, isolated database and disposable web process; no worker or provider calls."""
+import json
+
 import httpx
 import pytest
 import requests
 
 from a_share_research import service
+from support.batches import groups
 from support.mcp import rpc, tool_data, tool_error
 
 
@@ -47,24 +50,24 @@ def test_annual_admission_and_polling_are_authenticated_and_idempotent(reading_s
     assert not replay['created'] and replay['batch_id'] == result['batch_id']
     assert tool_error(client, token, 'research_batch_annual_request', {'year': '2020'})['code'] == 'conflict'
     # Inline frozen lists verify that expanded status exposes only mechanical members.
-    conn.execute("UPDATE batches SET status='frozen',as_of='20261127',frozen_at=?,q20=?,s10='[]' WHERE id=?",
-                 (result['created_at'], '[{"code":"600519.SH"}]', result['batch_id']))
+    frozen_groups = groups([{'code': '600519.SH'}], small=[])
+    conn.execute("UPDATE batches SET status='frozen',as_of='20261127',frozen_at=?,groups=? WHERE id=?",
+                 (result['created_at'], json.dumps(frozen_groups), result['batch_id']))
     status = tool_data(client, token, 'research_batch_annual_status', {'year': year, 'compact': False})['data']
     assert status['batch'] == {
         'id': result['batch_id'], 'status': 'frozen', 'created_at': result['created_at'],
         'error': None, 'frozen_at': result['created_at'], 'as_of': '20261127',
-        'q20': ['600519.SH'], 's10': [], 'research_gaps': [],
+        'groups': frozen_groups, 'h1_meta': None, 'research_gaps': [],
     }
     assert conn.execute('SELECT COUNT(*) FROM batches').fetchone()[0] == 1
 
 
 def test_historical_diagnostics_remain_read_only_and_labeled(server):
-    import json
     from pathlib import Path
     conn, _, url, run, report, *_ = server
     # Captured diagnostic row; controller metadata is an explicit compatibility variant.
     captured = json.loads((Path(__file__).parent / 'data/evolution-note-plan-20261106.json').read_text())
-    original = captured['diagnostic_runs'][0]
+    original = captured['diagnostic_runs'][0] | {'intent': 'diagnostic'}
     keys = tuple(original)
     conn.execute(f"INSERT INTO runs({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})", tuple(original.values()))
     root = original['id']
@@ -72,7 +75,7 @@ def test_historical_diagnostics_remain_read_only_and_labeled(server):
                  (json.dumps({'source': {'event': 'evolution'}}),
                   json.dumps({'evolution': {'phase': 'rejected'}}), root))
     # The captured successful report exercises the historical diagnostic case reading path.
-    conn.execute("UPDATE runs SET kind='diagnostic',request=? WHERE id=?",
+    conn.execute("UPDATE runs SET kind='diagnostic',intent='diagnostic',request=? WHERE id=?",
                  (json.dumps({'source': {'event': 'evolution_case', 'evolution_id': root}}), run))
     browser = requests.Session()
     browser.trust_env = False

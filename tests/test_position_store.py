@@ -14,9 +14,9 @@ def test_explicit_seed_is_idempotent_immutable_and_not_lifetime_cashflow(positio
     book = position_book
     first = initialize(book)
     assert initialize(book) == first
-    assert first['cash_flow_scope'] == 'since_opening' and first['policy_evaluation'] == 'pending'
+    assert first['cash_flow_scope'] == 'since_opening'
     cycle = first['projection']['cycles'][0]
-    assert cycle['legacy_holding_id'] == 1 and cycle['policy_identity'] == 'structural-policy-v0'
+    assert cycle['cycle_id'] == 'legacy:1' and cycle['name']=='Structural'
     assert cycle['cost_price'] == '10' and cycle['invested_since_opening'] == '0'
     assert cycle['realized_pnl_since_opening'] == cycle['dividends_since_opening'] == '0'
     with pytest.raises(ledger.LedgerError,match='不能覆盖'):
@@ -64,10 +64,10 @@ def test_buy_partial_and_full_sell_then_reopen_without_context_cannot_be_backfil
     assert opened['status']=='posted' and submit(book,bare)==opened and state(book)['version']==4
     cycles=state(book)['projection']['cycles']
     assert len(cycles)==2 and cycles[0]['shares']==0 and cycles[1]['shares']==100
-    assert cycles[1]['policy_identity'] is None and cycles[1]['cycle_id'].startswith('event:')
+    assert cycles[1]['name'] is None and cycles[1]['cycle_id'].startswith('event:')
     assert position_store.inspect(book[0])==[]
     projection=state(book)['projection']
-    backfill=batch(book,[reopen],version=4,shares=100,cash='10400',entries={'0':{'policy_identity':'new-structural-policy','name':'Structural'}})
+    backfill=batch(book,[reopen],version=4,shares=100,cash='10400',entries={'0':{'name':'Structural'}})
     rejected=submit(book,backfill)
     assert rejected['status']=='conflict' and rejected['problems'][0]['field']=='position_entries'
     assert state(book)['version']==4 and state(book)['projection']==projection
@@ -76,9 +76,9 @@ def test_buy_partial_and_full_sell_then_reopen_without_context_cannot_be_backfil
     result=submit(book,ready)
     assert result['status']=='posted' and submit(book,ready)==result and state(book)['version']==5
     cycles=state(book)['projection']['cycles']
-    assert len(cycles)==2 and cycles[1]['policy_identity']=='new-structural-policy'
+    assert len(cycles)==2 and cycles[1]['name']=='Structural'
     assert position_store.inspect(book[0])==[]
-    changed=ready.model_copy(update={'expected_version':5,'void_event_ids':[],'position_entries':{'0':positions.PositionEntry(policy_identity='different-policy')}})
+    changed=ready.model_copy(update={'expected_version':5,'void_event_ids':[],'position_entries':{'0':positions.PositionEntry(name='different-name')}})
     assert submit(book,changed)['status']=='conflict'
     assert state(book)['version']==5
 
@@ -151,7 +151,7 @@ def test_paid_dividend_can_bind_closed_cycle_after_reopening(position_book):
     closed=submit(book,batch(book,[event('sell',broker_id='close')],shares=0,cash='11200'))
     assert closed['status']=='posted'
     reopened=submit(book,batch(book,[event(broker_id='reopen',occurred_at='2026-11-03T10:00:00')],
-        version=1,shares=100,cash='10000',entries={'0':{'policy_identity':'structural-new-cycle'}}))
+        version=1,shares=100,cash='10000',entries={'0':{'name':'structural-new-cycle'}}))
     assert reopened['status']=='posted'
     payment=event('dividend',shares=0,price=0,cash='20',broker_id='payment',occurred_at='2026-11-04T10:00:00')
     value=batch(book,[payment],version=2,shares=100,cash='10020')
@@ -174,12 +174,12 @@ def test_cost_version_drift_is_not_silently_repaired(position_book):
     assert book[0].execute('SELECT count(*) FROM account_journal').fetchone()[0]==0
 
 
-def test_v16_entry_payload_keeps_its_original_hash(position_book):
+def test_named_entry_payload_keeps_its_original_hash(position_book):
     book = position_book
-    value=batch(book,[event()],entries={'0':{'policy_identity':'v16-profile','name':'Structural'}})
+    value=batch(book,[event()],entries={'0':{'name':'Structural'}})
     old=dict(expected_version=0,events=[event().model_dump(mode='json')],void_event_ids=[],
              evidence_hashes=[book[3]],snapshot=value.snapshot.model_dump(mode='json'),
-             position_entries={'0':{'policy_identity':'v16-profile','name':'Structural'}})
+             position_entries={'0':{'name':'Structural'}})
     assert gate.digest(value.model_dump(mode='json'))==gate.digest(old)
 
 

@@ -23,8 +23,9 @@ CAPTURED = json.loads((Path(__file__).parent / "data/research-methods.json").rea
 def test_only_completed_revision_replaces_the_target_method(tmp_path):
     conn = db.migrate_database(tmp_path / "app.db")
     for row in CAPTURED:
-        conn.execute("INSERT INTO runs(id,code,status,created_at,request) VALUES (?,?,?,?,?)",
-                     (row["run_id"], row["code"], "done", row["created_at"], json.dumps(row["request"])))
+        conn.execute("INSERT INTO runs(id,code,status,created_at,intent,request) VALUES (?,?,?,?,?,?)",
+                     (row["run_id"], row["code"], "done", row["created_at"],
+                      db.derive_run_intent("research", None, row["request"]), json.dumps(row["request"])))
         conn.execute("INSERT INTO reports(id,run_id,code,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?)",
                      (row["id"], row["run_id"], row["code"], row["period"], row["passed"],
                       json.dumps(row["body"]), row["created_at"]))

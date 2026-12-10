@@ -6,7 +6,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta
 
-from a_share_research import db
+from a_share_research import db, gate
 from a_share_research.core import stock_codes
 from a_share_research.report import CITED_SECTIONS, RESOLVED, REVIEW_LABELS, event_evidence
 
@@ -58,6 +58,41 @@ def input_mode(request: dict | None) -> str:
 # annual report while the table already held the half year). Expects the reports table aliased r.
 COVERAGE = ("MAX(r.period, COALESCE((SELECT MAX(v.key) FROM json_each(r.body, '$.table') t,"
             " json_each(t.value, '$.values') v WHERE json_extract(t.value, '$.id') LIKE 'T.%'), ''))")
+
+
+def referenced_pdfs(conn: sqlite3.Connection) -> list[str]:
+    """Original document hashes in frozen report bodies and run material, including extra sources."""
+    hashes = set()
+
+    def obj(value, column):
+        if not isinstance(value, dict):
+            raise ValueError(f'{column}: expected JSON object')
+        return value
+
+    def documents(document, sources, column):
+        sources = {} if sources is None else obj(sources, column)
+        for doc in [document, *(obj(source, column).get('document') for source in sources.values())]:
+            if doc is None:
+                continue  # An explicitly unrecorded document identity.
+            sha = obj(doc, column).get('sha256', '')
+            if sha == '':
+                continue
+            if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha):
+                raise ValueError(f'{column}: invalid SHA256 reference')
+            hashes.add(sha)
+
+    for (raw,) in conn.execute('SELECT material FROM runs WHERE material IS NOT NULL'):
+        column = 'runs.material'
+        snapshot = obj(gate.loads_strict(raw), column)
+        data = obj(snapshot.get('data'), column)
+        if 'doc' not in data:
+            raise ValueError(f'{column}: material missing document')
+        documents(data['doc'], obj(data.get('extra', {}), column).get('sources'), column)
+    for (raw,) in conn.execute('SELECT body FROM reports'):
+        column = 'reports.body'
+        body = obj(gate.loads_strict(raw), column)
+        documents(body.get('document'), body.get('sources'), column)
+    return sorted(hashes)
 
 
 # Resolve the winning row before projecting JSON, even when several reports match.
@@ -140,8 +175,12 @@ def read_policy_version(conn: sqlite3.Connection, selected: str, *, error_cls=Re
                 or not isinstance(manifest.get('parameters'), dict) or not manifest['parameters']
                 or manifest.get('identity') != selected):
             raise identity.IdentityError('policy manifest malformed or differs from key')
-        if manifest['schema_version'] not in (1, 2):
+        if manifest['schema_version'] == identity.SCHEMA_VERSION:
             identity.verify(manifest)
+        elif manifest['schema_version'] in (1, 2, 3):
+            manifest = {key: manifest[key] for key in ('schema_version', 'policy', 'parameters', 'identity')}
+        else:
+            raise identity.IdentityError('未知政策身份版本')
     except (ValueError, KeyError, TypeError) as exc:
         raise error_cls(f'政策身份记录损坏：{exc}', 409) from None
     return manifest
@@ -292,12 +331,16 @@ def prepare_run_request(code: str, request_id: str, question: str, *, parent_rep
     return code, request
 
 
-def insert_research_run(conn, code: str, request_id: str, name: str | None, created_at: str, payload: dict) -> int:
+def insert_research_run(conn, code: str, request_id: str, name: str | None, created_at: str, payload: dict,
+                        *, intent: str | None = None) -> int:
     """Insert a run or return its receipt when the same request was already accepted."""
+    if intent is None:
+        intent = db.derive_run_intent("research", request_id, payload)
     row = conn.execute(
-        "INSERT INTO runs (request_id, kind, code, name, status, created_at, request)"
-        " VALUES (?, 'research', ?, ?, 'queued', ?, ?) ON CONFLICT(request_id) DO NOTHING RETURNING id",
-        (request_id, code, name, created_at, json.dumps(payload, ensure_ascii=False, sort_keys=True)),
+        "INSERT INTO runs (request_id, kind, code, name, status, created_at, intent, request)"
+        " VALUES (?, 'research', ?, ?, 'queued', ?, ?, ?) ON CONFLICT(request_id) DO NOTHING RETURNING id",
+        (request_id, code, name, created_at, intent,
+         json.dumps(payload, ensure_ascii=False, sort_keys=True)),
     ).fetchone()
     if row:
         return row["id"]
@@ -314,4 +357,210 @@ def enqueue_blind_run(conn, request_id: str, *, code: str, name: str | None = No
     """Queue public research once, without account access or inheritance from a prior report."""
     code, request = prepare_run_request(code, request_id, question, events=events, independent=independent)
     key = request_key(requester, request_id) if requester is not None else request_id
-    return insert_research_run(conn, code, key, name, db.now(), request)
+    intent = db.derive_run_intent("research", f"{requester}:{request_id}" if requester else request_id, request)
+    return insert_research_run(conn, code, key, name, db.now(), request, intent=intent)
+
+
+def subscription_scope(conn):
+    items = {}
+    for row in conn.execute(
+        'SELECT company_key, origin, added_at, last_close, last_close_date '
+        'FROM subscriptions ORDER BY company_key, rowid'
+    ):
+        code = row['company_key']
+        item = items.get(code)
+        if item is None:
+            items[code] = {
+                'code': code, 'origin': row['origin'], 'added_at': row['added_at'],
+                'last_close': row['last_close'], 'last_close_date': row['last_close_date'],
+                'origins': [row['origin']],
+            }
+            continue
+        if row['origin'] not in item['origins']:
+            item['origins'].append(row['origin'])
+        if row['added_at'] < item['added_at']:
+            item['added_at'] = row['added_at']
+        if row['last_close'] is not None and (
+            item['last_close'] is None or (row['last_close_date'] or '') >= (item['last_close_date'] or '')
+        ):
+            item['last_close'], item['last_close_date'] = row['last_close'], row['last_close_date']
+    return items
+
+
+def blind_card_codes(conn):
+    return [row[0] for row in conn.execute(
+        f"SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id = r.run_id "
+        f"WHERE {BLIND_FORMAL_REPORT} ORDER BY r.company_key")]
+
+
+def stored_checks(conn, report_id: int) -> list[dict]:
+    """Read append-only evidence in the pure judge's field vocabulary."""
+    rows = conn.execute('SELECT * FROM disclosure_checks WHERE report_id=? ORDER BY id', (report_id,))
+    return [dict(r) | {'ref': r['item_ref'], 'identity': r['source_identity'],
+                      'observed': json.loads(r['observed']),
+                      'evidence': json.loads(r['evidence']) if r['evidence'] else None} for r in rows]
+
+
+def card_checks(conn: sqlite3.Connection, report_id: int) -> list[dict]:
+    """Public effective disclosure checks; storage identities stay internal."""
+    from a_share_research import disclosure_checks
+
+    fields = ('ref', 'kind', 'metric', 'period', 'source', 'announced',
+              'observed', 'outcome', 'direction', 'reason')
+    return [{key: check[key] for key in fields}
+            for check in disclosure_checks.latest(stored_checks(conn, report_id))]
+
+
+def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = None, history=None, reviews=None) -> dict:
+    """A2 read-only projection of the latest reviewed, non-feedback blind company research."""
+    from a_share_research import report as report_body, stance, valuation
+
+    if not stock_codes.KEY_RE.fullmatch(code):
+        raise RequestError("公司代码必须为六位数字")
+    keys = ",".join(f"'{key}'" for key in report_body.CARD_FIELDS)
+    row = conn.execute(
+        "SELECT r.id, r.name, r.created_at, COALESCE(u.finished_at,r.created_at) AS completed_at, r.period, "
+        f"(SELECT json_group_object(key, r.body -> fullkey) FROM json_each(r.body) WHERE key IN ({keys})) AS body "
+        "FROM reports r JOIN runs u ON u.id = r.run_id "
+        f"WHERE r.id=({LATEST_FORMAL_REPORT_ID})", (code,),
+    ).fetchone()
+    if row is None:
+        raise RequestError("暂无通过复核的非纠错研究报告", 404)
+    body = json.loads(row["body"])
+    calc = body.get("valuation_calc")
+    summary = None
+    if isinstance(calc, dict):
+        summary = {k: calc[k] for k in ("rule", "zone", "zones", "implied", "consensus", "as_of", "close", "not_priced", "error")
+                   if k in calc}
+        if "scenarios" in calc:
+            summary["scenarios"] = {name: {"annual_return": scenario["annual_return"]}
+                                    for name, scenario in calc["scenarios"].items()}
+        if isinstance(calc.get("v2"), dict):
+            summary["v2"] = {k: calc["v2"][k] for k in ("rule", "probabilities", "annual_return", "zone", "support_below")}
+        summary["boundary"] = stance.on_boundary(calc)
+        summary["flip_distance"] = stance.flip_distance(calc)
+    history = history or ScanHistory(conn, scan_id)
+    if reviews is None:
+        reviews = event_reviews(conn, code)
+    pending = [e for e in reviews if e['review']['state'] not in RESOLVED]
+    failure = history.announcements.get(code)
+    if failure:
+        pending.append(failure)
+    current = history.close(code)
+    current['valuation'] = (valuation.at(calc, current['last_close'], current['last_close_date'])
+                            if current['last_close'] is not None else None)
+    if current['valuation'] is not None:
+        current['valuation']['boundary'] = stance.on_boundary(current['valuation'])
+        rolled = current['valuation']
+        # at() omits frozen inputs; restore them using its unchanged-share-count price basis.
+        rolled['flip_distance'] = stance.flip_distance({
+            **calc, **rolled, 'market_cap': calc['market_cap'] * rolled['close'] / calc['close'],
+        }) if rolled.get('v2') is not None else None
+    current['current_zone'] = current['valuation']['zone'] if current['valuation'] is not None else None
+    if pending:
+        current['note'] = '公告扫描未完成，区间暂停解读' if failure else '待复核，区间暂停解读'
+    return {"version": VERSION, "code": code, "name": row['name'], "report_id": row["id"], "period": row["period"],
+            "created_at": row['created_at'], "completed_at": row['completed_at'], "pending_events": pending, "current": current,
+            "status": "待复核" if pending else "有效",
+            "checks": card_checks(conn, row["id"]),
+            "check_failure": history.checks.get((code, row["id"])),
+            **{key: body.get(key) for key in report_body.CARD_FIELDS},
+            # Four card fields are reshaped rather than copied from the stored body.
+            "risks": [item["text"] for item in body.get("risks", [])[:3]],
+            "checkpoints": [{k: item[k] for k in ("text", "forecast") if k in item}
+                            for item in body.get("checkpoints", [])],
+            "valuation_calc": summary,
+            "open_questions": body.get("open_questions", [])}
+
+
+def card_or_none(conn, code: str, *, scan_id: int | None = None, history=None, reviews=None) -> dict | None:
+    try:
+        return company_card(conn, code, scan_id=scan_id, history=history, reviews=reviews)
+    except RequestError as exc:
+        if exc.status != 404:
+            raise
+        return None
+
+
+def closing_prices(conn, closes=None, *, codes=None):
+    """Scan closes (supplied by ScanHistory, or looked up for codes), replaced by a subscription close
+    of the same or a later date."""
+    if closes is None:
+        closes = {}
+        # Only the newest scan recording each code, instead of decoding every scan.
+        for code in codes:
+            path = f'$.closes.{code}'
+            row = conn.execute('SELECT summary -> ? FROM scans WHERE summary -> ? IS NOT NULL'
+                               ' ORDER BY id DESC LIMIT 1', (path, path)).fetchone()
+            if row:
+                closes[code] = json.loads(row[0])
+    query = 'SELECT company_key, last_close, last_close_date FROM subscriptions WHERE last_close IS NOT NULL'
+    params = ()
+    if codes is not None:
+        query += ' AND company_key IN (SELECT value FROM json_each(?))'
+        params = (json.dumps(codes),)
+    for row in conn.execute(query + ' ORDER BY rowid', params):
+        previous = closes.get(row['company_key'])
+        if not previous or row['last_close_date'] >= previous['last_close_date']:
+            closes[row['company_key']] = {k: row[k] for k in ('last_close', 'last_close_date')}
+    return closes
+
+
+class ScanHistory:
+    """Current observations and report-bound check failures from one snapshot."""
+
+    def __init__(self, conn, scan_id=None, *, fields=('closes', 'failures', 'check_failures', 'coverage_gaps',
+                                                      'scope', 'announcements_succeeded', 'checks_succeeded',
+                                                      'price_deferred')):
+        self.rows = []
+        self.announcements = {}
+        self.checks = {}
+        closes = {}
+        paths = ','.join(f"'$.{key}'" for key in fields)
+        for row in conn.execute(f"""
+            SELECT id,status,requested_at,started_at,finished_at,error,json_extract(summary,{paths}) AS observations
+            FROM scans ORDER BY id
+        """):
+            values = json.loads(row['observations']) if row['observations'] else []
+            summary = {k: v for k, v in zip(fields, values) if v is not None}
+            self.rows.append({k: row[k] for k in ('id', 'status', 'requested_at', 'started_at', 'finished_at', 'error')}
+                             | {'summary': summary})
+            closes.update(summary.get('closes', {}))
+            if row['status'] not in ('done', 'failed') and row['id'] != scan_id:
+                continue
+            for code in summary.get('announcements_succeeded', []):
+                self.announcements.pop(code, None)
+            if row['status'] == 'done':
+                for item in summary.get('scope', []):
+                    self.announcements.pop(item['code'], None)
+            for failure in reversed(summary.get('failures', [])):
+                if failure['stage'] == 'announcements':
+                    self.announcements[failure['code']] = {'kind': 'scan_failure', 'scan_id': row['id'], **failure}
+            for item in summary.get('checks_succeeded', []):
+                self.checks.pop((item['code'], item['report_id']), None)
+            if check_failures := summary.get('check_failures'):
+                for failure in reversed(check_failures):
+                    code = failure['code']
+                    report = failure['report_id']
+                    self.checks[code, report] = {'kind': 'check_failure', **failure, 'report_id': report, 'scan_id': row['id']}
+        self.closes = closing_prices(conn, closes) if 'closes' in fields else {}
+
+    def close(self, code):
+        return dict(self.closes.get(code, {'last_close': None, 'last_close_date': None}))
+
+
+def monitor_cards(conn, holding_codes) -> dict:
+    scope = {item['code']: item['origin'] for item in subscription_scope(conn).values()}
+    for code in holding_codes:
+        scope.setdefault(code, 'external')
+    for code in blind_card_codes(conn):
+        scope.setdefault(code, 'card')
+    history = ScanHistory(conn) if scope else None
+    cards, missing = [], []
+    for code, origin in scope.items():
+        card = card_or_none(conn, code, history=history)
+        if card is None:
+            missing.append(dict(code=code, origin=origin))
+        else:
+            cards.append(card | dict(origin=origin))
+    return dict(status='ok', cards=cards, missing=missing)

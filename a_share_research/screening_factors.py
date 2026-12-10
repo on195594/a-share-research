@@ -2,7 +2,7 @@
 
 import pandas as pd
 
-from a_share_research.batches import ANNUAL_VERSION, NEW_RULE, RULE
+from a_share_research.batches import NEW_RULE
 from a_share_research.core.market_data import months_after
 
 
@@ -80,7 +80,7 @@ def factors(indicator: pd.DataFrame, income: pd.DataFrame, cashflow: pd.DataFram
     return out
 
 
-def market_filters(frame: pd.DataFrame, suspended: set[str], as_of: str, rule: dict = RULE) -> tuple[pd.DataFrame, dict, list[str]]:
+def market_filters(frame: pd.DataFrame, suspended: set[str], as_of: str, rule: dict = NEW_RULE) -> tuple[pd.DataFrame, dict, list[str]]:
     """Coarse screen on one session's cross-section; returns survivors, the funnel and codes lacking an industry.
 
     `frame` needs ts_code, name, industry, industry_sw, list_date, total_mv (万元) and avg_amount (千元).
@@ -104,7 +104,7 @@ def market_filters(frame: pd.DataFrame, suspended: set[str], as_of: str, rule: d
     return frame, funnel, no_industry
 
 
-def market_cap_mask(total_mv: pd.Series, rule: dict = RULE) -> pd.Series:
+def market_cap_mask(total_mv: pd.Series, rule: dict = NEW_RULE) -> pd.Series:
     """TuShare market cap is 万元; the optional upper bound is exclusive."""
     keep = total_mv.fillna(0) >= rule["min_total_mv_yi"] * 1e4
     if "max_total_mv_yi" in rule:
@@ -112,12 +112,12 @@ def market_cap_mask(total_mv: pd.Series, rule: dict = RULE) -> pd.Series:
     return keep
 
 
-def liquidity_mask(avg_amount: pd.Series, rule: dict = RULE) -> pd.Series:
+def liquidity_mask(avg_amount: pd.Series, rule: dict = NEW_RULE) -> pd.Series:
     """TuShare daily amount is 千元; the threshold is inclusive."""
     return avg_amount >= rule["min_avg_amount_yi"] * 1e5
 
 
-def windfall(row: dict, rule: dict = RULE) -> dict | None:
+def windfall(row: dict, rule: dict = NEW_RULE) -> dict | None:
     """Profit jump at a low multiple (three-year 扣非 CAGR ≥ min_growth, PE TTM < max_pe): the thresholds, else None."""
     flag = rule.get("windfall_flag")
     return dict(flag) if flag and row["growth"] >= flag["min_growth"] and row["pe"] < flag["max_pe"] else None
@@ -153,16 +153,15 @@ def _assign_percentiles(members: list[dict]) -> None:
 
 
 def score(rows: list[dict], rule: dict = NEW_RULE) -> list[dict]:
-    """Rank eligible rows in one cap pool, with pool percentiles for undersized industries from v1.5 onward."""
+    """Rank eligible rows in one cap pool, with pool percentiles for undersized industries."""
     by_industry: dict[str, list[dict]] = {}
     for row in rows:
         by_industry.setdefault(row["industry"], []).append(row)
-    pool_fallback = rule["version"] in {"screen-v1.5", ANNUAL_VERSION}
-    if pool_fallback and any(len(members) < rule["min_group"] for members in by_industry.values()):
+    if any(len(members) < rule["min_group"] for members in by_industry.values()):
         _assign_percentiles(rows)
     for members in by_industry.values():
         small = len(members) < rule["min_group"]
-        if not (small and pool_fallback):
+        if not small:
             _assign_percentiles(members)
         for row in members:
             row["group_size"] = len(members)

@@ -127,22 +127,6 @@
       named.hidden = !old;
       named.textContent = old ? `${old.dataset.name || code} · 成交前持仓 ${field("opening." + code).value} 股` : "";
     }
-    const context = document.getElementById("ledger-entry");
-    if (context) {
-      context.hidden = Boolean(old) || sign < 0;
-      context.querySelector("fieldset").disabled = context.hidden;
-      if (!context.hidden && code.length === 6 && changed === "code") context.open = true;
-    }
-    const profile = field("policy_identity");
-    const framework = field("framework");
-    if (framework && (!changed || changed === "policy_identity")) {
-      for (const group of framework.querySelectorAll("optgroup")) {
-        group.hidden = group.disabled = group.dataset.profile !== profile.value;
-      }
-      if (framework.selectedOptions[0]?.parentElement.disabled) framework.value = "";
-      framework.required = Boolean(profile.value);
-      framework.disabled = !profile.value;
-    }
     if (["code", "shares", "kind"].includes(changed)) {
       const ending = (old ? number("opening." + code) : 0) + sign * shares;
       field("trade_ending").value = Number.isInteger(ending) && ending >= 0 ? ending : "";

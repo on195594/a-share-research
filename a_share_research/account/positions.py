@@ -1,13 +1,12 @@
 """Pure economic positions from explicit opening costs and already reconciled journal events.
 
-Seeded cycles expose cash flows only since the account opening. Policy identity is
-preserved as provenance; reference costs, stop lines and policy actions are not inferred.
+Seeded cycles expose cash flows only since the account opening.
 """
 from datetime import date
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from typing import Annotated
 
-from pydantic import Field, StrictInt, StrictBool, StringConstraints, model_serializer
+from pydantic import Field, StrictInt, StringConstraints
 
 from a_share_research.account.reconciliation import Code, Event, Money, Value
 
@@ -18,28 +17,14 @@ PositiveId = Annotated[StrictInt, Field(gt=0)]
 class PositionSeed(Value):
     cycle_id: Text
     code: Code
+    name: str | None = None
     shares: PositiveId
     cost_price: Annotated[Money, Field(gt=0)]
     buy_date: date
-    legacy_holding_id: PositiveId | None = None
-    policy_identity: Text
 
 
 class PositionEntry(Value):
-    policy_identity: Text | None = None
     name: str | None = None
-    framework: Text | None = None
-    framework_confident: StrictBool = False
-
-    @model_serializer(mode='wrap')
-    def serialize(self, handler):
-        data = handler(self)
-        if self.policy_identity is None:
-            data.pop('policy_identity', None)  # Preserve hashes of requests that named a policy.
-        if self.framework is None:
-            data.pop('framework', None)
-            data.pop('framework_confident', None)
-        return data
 
 
 class MissingBasis(ValueError):
@@ -54,8 +39,6 @@ class Cycle(Value):
     buy_date: date
     exit_date: date | None = None
     exit_price: Money | None = None
-    legacy_holding_id: PositiveId | None = None
-    policy_identity: Text | None = None
     name: str | None = None
     realized_pnl_since_opening: Money = Decimal(0)
     invested_since_opening: Money = Decimal(0)
@@ -68,7 +51,7 @@ def replay(seeds: list[PositionSeed], records: list[tuple[str, Event]],
     """Rebuild cycles deterministically, retaining input order for equal execution timestamps.
 
     Corrections are handled by the caller supplying only active journal records. A new
-    opening without an entry still opens its economic cycle with no policy identity.
+    opening buy can start a new cycle without an explicit position name.
     Duplicate identities, oversells and ambiguous dividends fail the whole replay.
     Explicit dividend bindings may target a closed cycle; multiple cycles for a company
     require a binding rather than assuming its currently active position earned the cash.
@@ -92,9 +75,6 @@ def replay(seeds: list[PositionSeed], records: list[tuple[str, Event]],
         raise ValueError('分红归属周期须为非空字符串')
     if len({seed.code for seed in seeds}) != len(seeds) or len({seed.cycle_id for seed in seeds}) != len(seeds):
         raise ValueError('期初代码或生命周期身份重复')
-    legacy_ids = [seed.legacy_holding_id for seed in seeds if seed.legacy_holding_id is not None]
-    if len(legacy_ids) != len(set(legacy_ids)):
-        raise ValueError('期初旧持仓周期编号重复')
     cycles = [Cycle(**seed.model_dump()) for seed in seeds]
     active = {cycle.code:cycle for cycle in cycles}
     cycle_ids = {cycle.cycle_id for cycle in cycles}
@@ -116,7 +96,7 @@ def replay(seeds: list[PositionSeed], records: list[tuple[str, Event]],
                     raise ValueError('新开仓生命周期身份与已有周期冲突')
                 entry = entries.get(key, PositionEntry())
                 cycle = Cycle(cycle_id=cycle_id,code=event.code,shares=0,cost_price=event.price,
-                              buy_date=event.occurred_at.date(),policy_identity=entry.policy_identity,name=entry.name)
+                              buy_date=event.occurred_at.date(),name=entry.name)
                 cycles.append(cycle)
                 cycle_ids.add(cycle_id)
                 cycle_by_id[cycle_id] = cycle

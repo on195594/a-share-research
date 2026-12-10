@@ -118,8 +118,8 @@ def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
     conn.execute('UPDATE subscriptions SET last_close=?,last_close_date=? WHERE code=?',
                  (calc['close'], '2027-10-30', '600900'))
     # Frozen seats do not extend the subscription set.
-    conn.execute("INSERT INTO batches(status,created_at,rule,l5,frozen_at) VALUES ('frozen',?,'{}',?,?)",
-                 (AT, json.dumps({'codes': ['600900.SH', '600519.SH']}), AT))
+    conn.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES ('frozen',?,'{}',?,?)",
+                 (AT, json.dumps({'L5': {'codes': ['600900.SH', '600519.SH'], 'seats': 5}}), AT))
     conn.execute('PRAGMA query_only=ON')
     total = conn.total_changes
     result = service.company_cards(conn)
