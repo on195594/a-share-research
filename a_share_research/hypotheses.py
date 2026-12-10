@@ -8,7 +8,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from a_share_research import market, batches, db, report as report_body, screening, validation, valuation
+from a_share_research import batches, market, report as report_body, research_queries, validation, valuation
+from a_share_research.core.market_data import compact_date, months_after, positive_finite
 from a_share_research.db import SHANGHAI
 
 log = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ def h1_dates(entry: str, months: list[int], trade_days: list[str], last: str) ->
     entry = entry.replace('-', '')
     out = {}
     for m in months:
-        target = screening._months_after(entry, m)
+        target = months_after(entry, m)
         day = next((d for d in trade_days if d >= target), None)
         if day and day <= last:
             out[f'{m}m'] = day
@@ -65,7 +66,7 @@ def score_batch(batch: dict, trade_days: list[str], bench: dict, stocks: dict) -
            'unfilled': {g: sum(not entry['prices'].get(c, {}).get('filled') for c in codes)
                         for g, codes in groups.items()}}
     baseline = entry.get('benchmarks', {}).get(validation.BENCHMARK, {}).get('value')
-    if not screening._positive(baseline):
+    if not positive_finite(baseline):
         return out | {'reason': f'入场缺少有效 {validation.BENCHMARK}，批次不能记分'}
     dates = h1_dates(entry['date'], batch['rule']['horizons_months'], trade_days, max(bench)) if bench else {}
     for group, codes in groups.items():
@@ -117,7 +118,7 @@ def load_samples(conn) -> list[dict]:
         "COALESCE(u.finished_at,r.created_at) AS completed,r.body,e.announced,e.doc_key "
         "FROM scan_events e JOIN runs u ON u.id=e.run_id JOIN reports r ON r.run_id=u.id "
         "WHERE e.action='queued_review' AND r.passed=1 AND e.company_key=r.company_key "
-        f"AND NOT ({db.HOLDINGS_AWARE}) "
+        f"AND NOT ({research_queries.HOLDINGS_AWARE}) "
         "ORDER BY r.id,e.announced,e.id").fetchall()
     grouped = {}
     for r in rows:
@@ -125,7 +126,7 @@ def load_samples(conn) -> list[dict]:
             prior = conn.execute(
                 "SELECT r.id,r.body FROM reports r JOIN runs u ON u.id=r.run_id "
                 # Follow-up and prior share the blind input mode, as on the live card.
-                f"WHERE r.company_key=? AND {db.BLIND_FORMAL_REPORT} "
+                f"WHERE r.company_key=? AND {research_queries.BLIND_FORMAL_REPORT} "
                 "AND julianday(COALESCE(u.finished_at,r.created_at)) < julianday(?) "
                 "ORDER BY r.created_at DESC,r.id DESC LIMIT 1", (r['company_key'], r['created'])).fetchone()
             grouped[r['report']] = {k: r[k] for k in ('report', 'run_id', 'code', 'created', 'completed', 'announced')}
@@ -197,7 +198,7 @@ def score(database: str, pro, today: date, contract: int | None = None) -> dict:
         selected = validation.filter_contract(selected, contract)
         samples = validation.filter_contract(load_samples(conn), contract)
     starts = [b['entry']['date'] for b in selected] + [s['completed'][:10].replace('-', '') for s in samples]
-    end = screening._compact(today)
+    end = compact_date(today)
     trade_days, bench, adjusted, raw = [], {}, {}, {}
     if starts:
         start = min(starts)
@@ -205,7 +206,7 @@ def score(database: str, pro, today: date, contract: int | None = None) -> dict:
         frame = market.retrying_query(pro, 'index_daily', ts_code=validation.BENCHMARK, start_date=start, end_date=end)
         bench = dict(zip(frame['trade_date'].astype(str), frame['close'].astype(float)))
         if not bench:
-            raise screening.ScreenError('H00906.CSI 无可用行情，不能确定到期日')
+            raise market.ScreenError('H00906.CSI 无可用行情，不能确定到期日')
         sample_codes = {s['code'] for s in samples if not sample_reason(s)}
         codes = {c for b in selected for group in batches.ranking_halves(b) for c in group
                  if b['entry']['prices'].get(c, {}).get('filled')} | sample_codes

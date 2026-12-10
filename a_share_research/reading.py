@@ -5,8 +5,9 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, DecimalException, ROUND_HALF_UP
 
 from a_share_research import report as report_body
-from a_share_research import charts, db, service, stance as stances
-from a_share_research import disclosure_checks, stock_codes
+from a_share_research import charts, db, research_queries, stance as stances
+from a_share_research import disclosure_checks
+from a_share_research.core import stock_codes
 
 PAGE_SIZE = 20
 RECENT_FAILURE_DAYS = 30
@@ -290,7 +291,7 @@ def latest_reports(conn, *, query: str = "", codes: list[str] | None = None,
     Search matches any historical name/code literally; source counts exclude replays.
     Filters apply before selecting the newest report, including passed/date constraints.
     """
-    where, params = [db.RESEARCH_BLIND], []
+    where, params = [research_queries.RESEARCH_BLIND], []
     if codes is not None:
         if not codes:
             return []
@@ -354,14 +355,14 @@ def search_items(conn, query: str, *, code: str | None = None, section: str | No
     query = query.strip()
     terms = [term.casefold() for term in query.split()]
     if not terms or len(query) > SEARCH_MAX_LENGTH or len(terms) > SEARCH_MAX_TERMS:
-        raise service.RequestError(f"查询须为 1–{SEARCH_MAX_LENGTH} 字、最多 {SEARCH_MAX_TERMS} 个词")
+        raise research_queries.RequestError(f"查询须为 1–{SEARCH_MAX_LENGTH} 字、最多 {SEARCH_MAX_TERMS} 个词")
     if code is not None:
         try:
             code = stock_codes.normalize_key(code)
         except ValueError as exc:
-            raise service.RequestError("公司代码必须为六位数字") from exc
+            raise research_queries.RequestError("公司代码必须为六位数字") from exc
     if section is not None and section not in SEARCH_SECTIONS:
-        raise service.RequestError("章节仅限：" + "、".join(SEARCH_SECTIONS))
+        raise research_queries.RequestError("章节仅限：" + "、".join(SEARCH_SECTIONS))
     # Select lightweight metadata first: extracting JSON before sorting/fetchall would parse every
     # candidate even when the first few reports already fill the requested page.
     paths = ", ".join("'$.stance.text'" if name == "stance" else f"'$.{name}'" for name in SEARCH_SECTIONS)
@@ -370,7 +371,7 @@ def search_items(conn, query: str, *, code: str | None = None, section: str | No
         " SELECT r.id, r.code, r.name, r.created_at, r.coverage, ROW_NUMBER() OVER ("
         "  PARTITION BY r.company_key ORDER BY r.created_at DESC, r.id DESC) AS position"
         " FROM reports r JOIN runs u ON u.id = r.run_id"
-        f" WHERE {db.BLIND_FORMAL_REPORT}"
+        f" WHERE {research_queries.BLIND_FORMAL_REPORT}"
         " AND (? IS NULL OR r.company_key = ?)) c"
         " WHERE (? OR c.position = 1) ORDER BY c.created_at DESC, c.id DESC",
         (code, code, int(history)),
@@ -444,7 +445,7 @@ def library_results(conn, query: str, *, history: bool = False, whole_library: b
     try:
         hits, hits_more = search_items(conn, " ".join(scope[1]) if scope else query,
                                        code=stock_codes.normalize_key(scope[0]["code"]) if scope else None, history=history, page=page)
-    except service.RequestError as exc:
+    except research_queries.RequestError as exc:
         return results | {"error": str(exc)}
     if hits:
         codes = sorted({stock_codes.normalize_key(hit["code"]) for hit in hits})
@@ -548,8 +549,8 @@ def compare_with_parent(conn, report, body: dict, run) -> dict:
               'old_question': previous_request.get('question') or before.get('question'),
               'new_question': request.get('question') or body.get('question'),
               'old_document': before.get('document'), 'new_document': body.get('document'),
-              'old_ready': service.ready(old['status'], old['passed']),
-              'new_ready': bool(run and service.ready(run['status'], report['passed']))}
+              'old_ready': research_queries.ready(old['status'], old['passed']),
+              'new_ready': bool(run and research_queries.ready(run['status'], report['passed']))}
     old_rows, new_rows = before.get('table'), body.get('table')
     if not result['new_ready'] or not result['old_ready']:
         result['reason'] = '至少一份报告尚未就绪，暂不能对照。'
@@ -854,7 +855,7 @@ def stock_reports(conn, code: str):
     return conn.execute(
         "SELECT r.id,r.run_id,r.code,r.name,r.created_at,r.period,r.passed,r.verdict,r.coverage,"
         "json_extract(r.body, '$.series') AS operating_series,"
-        f" u.replay_of AS replay_of, {db.INPUT_MODE} AS input_mode,"
+        f" u.replay_of AS replay_of, {research_queries.INPUT_MODE} AS input_mode,"
         " COALESCE(NULLIF(json_extract(u.request, '$.question'), ''), json_extract(r.body, '$.question')) AS question,"
         " COALESCE(u.parent_report_id, json_extract(r.body, '$.parent_report_id')) AS parent_report_id,"
         " json_extract(u.request, '$.feedback.text') AS feedback_text,"

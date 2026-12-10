@@ -10,11 +10,14 @@ from mcp.server import Server
 from mcp.shared.exceptions import MCPError
 from pydantic import Field, ValidationError
 
-from a_share_research import capital_material, capital_recommendations, capital_scoring, db, gate, market, model_profile, runner_process, service
+from a_share_research import (
+    capital_material, capital_recommendations, capital_scoring, db, gate, market, model_profile,
+    research_queries, runner_process,
+)
+from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.policy.v0.portfolio_scenario import Leg
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import _receipt, record_call_tool
-from a_share_research.tools import validation_message
 
 log = logging.getLogger(__name__)
 STAGE = 'capital_decide'
@@ -28,24 +31,7 @@ class EvaluateLegsInput(capital_recommendations.Fields):
     legs: list[capital_recommendations.ProposedLeg] = Field(min_length=1)
 
 
-def _inline_json_schema_defs(schema: dict) -> dict:
-    """Inline the local Pydantic definitions that pi's strict tool schemas cannot reference."""
-    definitions = schema.get('$defs', {})
-
-    def expand(node):
-        if isinstance(node, list):
-            return [expand(item) for item in node]
-        if isinstance(node, dict):
-            if '$ref' in node and node['$ref'].startswith('#/$defs/'):
-                target = definitions[node['$ref'].removeprefix('#/$defs/')]
-                return expand(target) | {key: expand(value) for key, value in node.items() if key != '$ref'}
-            return {key: expand(value) for key, value in node.items()}
-        return node
-
-    return expand({key: value for key, value in schema.items() if key != '$defs'})
-
-
-EVALUATE_LEGS_SCHEMA = _inline_json_schema_defs(EvaluateLegsInput.model_json_schema())
+EVALUATE_LEGS_SCHEMA = strict_tool_schema(EvaluateLegsInput)
 EVALUATE_LEGS = types.Tool(
     name='evaluate_legs',
     description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较；不冻结建议，但每次模型往返计入总调用轮数。',
@@ -61,17 +47,7 @@ def proposal_schema(held: Iterable[str]) -> dict:
     Optional fields are declared without their null branch: strict decoding fills every optional field, and pi
     drops a null only where the schema does not allow it, so frozen proposals keep omitting unused fields.
     """
-    def omit_null(node):
-        if isinstance(node, list):
-            return [omit_null(item) for item in node]
-        if not isinstance(node, dict):
-            return node
-        if node.get('default', ...) is None and {'type': 'null'} in node.get('anyOf', ()):
-            value, = (branch for branch in node['anyOf'] if branch != {'type': 'null'})
-            node = value | {k: v for k, v in node.items() if k not in ('anyOf', 'default')}
-        return {key: omit_null(value) for key, value in node.items()}
-
-    schema = omit_null(_inline_json_schema_defs(capital_recommendations.Proposal.model_json_schema()))
+    schema = strict_tool_schema(capital_recommendations.Proposal, omit_optional_nulls=True)
     holdings = schema['properties']['holdings']
     decision, = holdings.pop('patternProperties').values()
     codes = sorted(held)
@@ -173,8 +149,10 @@ class CapitalSession:
                                                   candidate_codes=self.candidate_names, parsed=parsed)
             names = self.material['holding_names'] | self.candidate_names
             for ask in parsed.research:
-                service.submit(self.conn, ask.code, f"{record['id']}:{ask.code}", requester='capital-decision',
-                               name=names[ask.code], question=ask.question)
+                research_queries.enqueue_blind_run(
+                    self.conn, code=ask.code, request_id=f"{record['id']}:{ask.code}",
+                    requester='capital-decision', name=names[ask.code], question=ask.question,
+                )
             self.conn.execute("UPDATE capital_decision_tasks SET status='done',recommendation_id=? WHERE id=?",
                               (record['id'], self.task_id))
         self.finished = True
@@ -237,7 +215,7 @@ def tick(conn) -> bool:
             raise ValueError(f'模型配置无效：{exc}') from exc
         snapshot, parameters, material = capital_material.prepare(conn)
         resolved_close_day = material['close_day']
-        parsed = service.parse_capital_request_id(task['request_id'])
+        parsed = research_queries.parse_capital_request_id(task['request_id'])
         if parsed is None or (snapshot.account_scope, resolved_close_day) != parsed[:2]:
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
         session = CapitalSession(conn, task, snapshot, parameters, material, active_profile=active_profile)

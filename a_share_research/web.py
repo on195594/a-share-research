@@ -31,7 +31,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from a_share_research import report as report_body
 from a_share_research import charts, db, batches, companies as company_data, service, reading
-from a_share_research import stock_codes, api_keys, oauth, oauth_store, skill_bundle, template_filters
+from a_share_research import api_keys, oauth, oauth_store, skill_bundle, template_filters
+from a_share_research.core import stock_codes
 from a_share_research import web_account
 from a_share_research.login_token import READONLY_PREFIX
 from a_share_research.tools.control import Gate

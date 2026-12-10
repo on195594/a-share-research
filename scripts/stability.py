@@ -49,8 +49,9 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from a_share_research import report as report_body  # noqa: E402
+from a_share_research import research_queries  # noqa: E402
 from a_share_research.material import holdings_projection  # noqa: E402
-from a_share_research import stock_codes  # noqa: E402
+from a_share_research.core import stock_codes  # noqa: E402
 
 DATABASE = Path('/home/lin/a-share-research-data/app.db')
 NATURAL_SINCE = '2026-11-01'
@@ -105,7 +106,7 @@ def observed(conn, since: str, code: str | None) -> dict:
         "SELECT r.id, r.code, r.verdict, r.created_at, r.body, c.identity, json_extract(u.identity, '$.profile_sha256') AS profile, "
         "json_extract(u.identity, '$.code_commit') AS code_commit, "
         "json_extract(u.identity, '$.contract') AS contract, "
-        "COALESCE(json_extract(u.request, '$.holdings_context'), 0) = 1 AS holdings "
+        f"{research_queries.INPUT_MODE} AS input_mode "
         "FROM reports r JOIN runs u ON u.id = r.run_id "
         "LEFT JOIN calls c ON c.id = (SELECT max(id) FROM calls WHERE run_id = r.run_id AND step = 'explore') "
         "WHERE r.passed = 1 AND u.replay_of IS NULL AND r.created_at >= ? AND (? IS NULL OR r.code LIKE ? || '%') "
@@ -116,7 +117,7 @@ def observed(conn, since: str, code: str | None) -> dict:
         if not body.get('stance') or body.get('replay_of') is not None:
             continue
         # 600900 and 600900.SH are one company; grouping on the raw code would split it.
-        mode = 'holdings_context' if row['holdings'] else 'blind'
+        mode = row['input_mode']
         contract = (body.get('judgment') or {}).get('contract', row['contract'])
         groups.setdefault((company_key(row['code']) or row['code'], body.get('period'), row['profile'] or '未记录',
                            contract, mode), []).append(dict(

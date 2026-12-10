@@ -4,7 +4,6 @@ from __future__ import annotations
 import base64
 import binascii
 import re
-import sqlite3
 from contextlib import nullcontext
 from datetime import date, datetime
 from dataclasses import dataclass, replace
@@ -14,18 +13,12 @@ from typing import Annotated, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from requests import RequestException
 
-from a_share_research import api_keys, db, scans, service
+from a_share_research import api_keys, db, research_queries, scans, service
 from a_share_research.account import ledger, evidence, analysis, position_store, cycle_analysis
 from a_share_research.account import nav
 from a_share_research.policy import account_view, registry as policies
 from a_share_research.policy.derived import PositionProposal as Proposal, ScenarioProposal
-from a_share_research.tools import validation_message
-
-
-class ToolError(Exception):
-    def __init__(self, code: str, message: str, status: int = 400):
-        super().__init__(message)
-        self.code, self.status = code, status
+from a_share_research.tools import Context, ToolError, domain_error, validation_message
 
 
 class UnknownTool(ToolError):
@@ -222,14 +215,6 @@ class Payload(BaseModel):
 
 class TradeRows(BaseModel):
     rows: list[dict]
-
-
-@dataclass(frozen=True)
-class Context:
-    connection: sqlite3.Connection
-    database: Path
-    principal: api_keys.Principal
-    nonblocking_schedule_lock: bool = False
 
 
 @dataclass(frozen=True)
@@ -663,14 +648,6 @@ def authorize_tool(ctx: Context, tool: Tool | None) -> Tool:
     return tool
 
 
-def domain_error(exc: service.RequestError | ledger.LedgerError | policies.PolicyError) -> ToolError:
-    code = {400: 'invalid_arguments', 403: 'forbidden', 404: 'not_found', 409: 'conflict',
-            422: 'invalid_arguments', 503: 'unavailable', 504: 'timeout'}.get(exc.status, 'service_failure')
-    if isinstance(exc, policies.PolicyError) and exc.status == 409 and exc.code == 'policy_activation_changed':
-        code = exc.code
-    return ToolError(code, str(exc), exc.status)
-
-
 def invoke(ctx: Context, name: str, arguments: dict) -> dict:
     """Reject scope/shape errors before invoking a handler; never upgrades caller privileges."""
     tool = authorize_tool(ctx, TOOLS.get(name))
@@ -686,7 +663,7 @@ def invoke(ctx: Context, name: str, arguments: dict) -> dict:
                 raise ToolError('conflict', 'account_id 与当前绑定账户不一致，请核对账户或省略此字段', 409)
             parsed.account_id = account_id
         return tool.result.model_validate(tool.handler(ctx, parsed)).model_dump(mode='json')
-    except (service.RequestError, ledger.LedgerError, policies.PolicyError) as exc:
+    except (research_queries.RequestError, ledger.LedgerError, policies.PolicyError) as exc:
         raise domain_error(exc) from None
     except evidence.EvidenceError as exc:
         raise ToolError('invalid_arguments', str(exc), 422) from None

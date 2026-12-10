@@ -4,9 +4,12 @@ Legacy snapshots and captured excerpts may omit identity fields. Version 2 write
 require their identity and judgment binding; loading never validates or rewrites them.
 """
 import json
+import re
 from typing import Literal, NotRequired, Required, TypedDict
 
 from pydantic import ConfigDict, TypeAdapter
+
+from a_share_research.core import stock_codes
 
 SCHEMA_VERSION = 2
 VERDICTS = ("值得继续研究", "需要谨慎", "暂不值得")  # best first; a report takes exactly one
@@ -167,3 +170,89 @@ def load(text: str) -> Report:
     body = json.loads(text)
     body.setdefault('schema_version', 1)
     return body
+
+
+PERIOD = re.compile(r'(\d{4})\s*年?\s*(前三季度|第?三季度?|半年度|上半年|第?一季度?|年度|全年)')
+# Sections whose cited sources show a disclosure actually entered the reasoning.
+CITED_SECTIONS = ('answer', 'risks', 'business', 'financial', 'checkpoints', 'prior_status')
+RESOLVED = ('included', 'superseded')
+REVIEW_LABELS = {
+    'included': '已纳入研究（不等于风险排除）',
+    'superseded': '已由其后同期定期报告核对（不等于风险排除）',
+    'open': '研究引用了该公告，但复核留有待核问题',
+    'unable': '研究读取后写明无法判断',
+    'read_uncited': '研究读取了该公告但未引用',
+    'not_read': '研究未读取该公告',
+    'awaiting_research': '等待研究（每日最多 5 家）',
+    'researching': '研究进行中',
+    'research_failed': '研究失败，可重试',
+}
+
+
+def period_of(title: str) -> str | None:
+    """Financial period a periodic report or forecast title names; None when the title gives none."""
+    match = PERIOD.search(title or '')
+    if match is None:
+        return None
+    word = match[2]
+    end = '09-30' if '三季' in word else '06-30' if '半' in word else '03-31' if '一季' in word else '12-31'
+    return f'{match[1]}-{end}'
+
+
+def event_context(event: dict) -> dict:
+    """Public identity frozen into a research request; no scan verdicts or account data."""
+    return {key: event[key] for key in ('id', 'code', 'title', 'announced', 'url', 'kind')}
+
+
+def _citing(body: dict, keys: set[str]) -> list[tuple[str, dict]]:
+    """Locate report items whose quote citations reference the selected documents."""
+    return [(f'{section}[{index}]', item) for section in CITED_SECTIONS
+            for index, item in enumerate(body.get(section) or [])
+            # Table cites carry `ref`; only quote cites point at a document (default D0).
+            if isinstance(item, dict) and any(isinstance(cite, dict) and 'ref' not in cite and cite.get('source', 'D0') in keys
+                                              for cite in item.get('cites') or [])]
+
+
+def _settled(body: dict, refs: list[tuple[str, dict]]) -> str:
+    """Classify cited items using their review questions and uncertainty statements."""
+    # Review questions point at an item (`risks[2]`) or a whole section (`risks`).
+    open_where = {q.get('where') for q in body.get('open_questions') or [] if isinstance(q, dict)}
+    unsettled = {ref for ref, _ in refs if ref in open_where or ref.split('[')[0] in open_where}
+    if any(ref not in unsettled and item.get('status') != '无法判断' and '无法判断' not in str(item.get('text', ''))
+           for ref, item in refs):
+        return 'included'
+    return 'open' if unsettled else 'unable'
+
+
+def _issuer(code) -> str | None:
+    """Six-digit company key of a stored code, or None when it is missing or malformed."""
+    try:
+        return stock_codes.normalize_key(code)
+    except ValueError:
+        return None
+
+
+def event_evidence(body: dict, event: dict) -> dict:
+    """How one published report used an announcement, judged only from its read sources and citations.
+
+    A newer report or a passed review alone proves nothing: the announcement must have been read
+    and cited by a settled item. A forecast also counts once a later periodic report covering its
+    period was read and cited, since the official statements replace the estimate; that report must
+    name the forecast's issuer, so a peer's statements read for comparison never replace it.
+    """
+    documents = {'D0': body.get('document') or {}} | {
+        key: (source or {}).get('document') or {} for key, source in (body.get('sources') or {}).items()}
+    keys = {key for key, doc in documents.items() if doc.get('url') == event['url']}
+    refs = _citing(body, keys)
+    state = _settled(body, refs) if refs else 'read_uncited' if keys else 'not_read'
+    issuer = _issuer(event.get('code'))
+    if (state not in RESOLVED and event['kind'] == 'forecast' and issuer is not None
+            and (period := period_of(event['title']))):
+        # A missing or unparsable issuer code proves nothing about whose statements these are.
+        later = {key for key, doc in documents.items() if key not in keys and doc.get('period')
+                 and _issuer(doc.get('code')) == issuer
+                 and doc['period'] >= period and (doc.get('announced') or '') >= event['announced']}
+        covered = _citing(body, later)
+        if covered and _settled(body, covered) == 'included':
+            keys, refs, state = later, covered, 'superseded'
+    return {'state': state, 'label': REVIEW_LABELS[state], 'sources': sorted(keys), 'items': [ref for ref, _ in refs]}

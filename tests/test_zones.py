@@ -64,7 +64,7 @@ def test_load_market_shares_daily_bars_and_requires_matching_factors(monkeypatch
     assert by_code[code]["close"] == RAW and by_code[code]["adjusted"] == ADJUSTED
 
     frames["adj_factor"] = frames["adj_factor"].iloc[1:]  # Drop the captured 20261030 factor.
-    with pytest.raises(zones.screening.ScreenError, match=rf"{code} 20261030 收盘价或复权因子无效"):
+    with pytest.raises(zones.market_gateway.ScreenError, match=rf"{code} 20261030 收盘价或复权因子无效"):
         zones.load_market(None, [report()], date(2026, 10, 30))
 
 

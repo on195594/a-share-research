@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from calendar import monthrange
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from math import isfinite
+from numbers import Integral, Real
 from typing import Generic, Literal, TypeVar
 
 __all__ = [
@@ -19,10 +23,15 @@ __all__ = [
     "SOURCE_STALE",
     "TIMEOUT",
     "UNKNOWN_ERROR",
+    "MarketDataError",
     "MarketDataErrorCode",
     "MarketDataResult",
     "MarketDataStatus",
+    "ProviderTransportError",
+    "compact_date",
+    "months_after",
     "now",
+    "positive_finite",
 ]
 
 T = TypeVar("T")
@@ -61,6 +70,40 @@ MarketDataErrorCode = Literal[
     "CACHE_MISSING",
     "CACHE_STALE",
 ]
+
+
+class ProviderTransportError(RuntimeError):
+    """An external data provider failed to complete a request."""
+
+
+class MarketDataError(ProviderTransportError):
+    """A market data request could not supply the required observation."""
+
+
+def compact_date(day: date) -> str:
+    """Format a market date as YYYYMMDD."""
+    return day.strftime("%Y%m%d")
+
+
+def months_after(day: str | date, months: int) -> str:
+    """Shift a market date by calendar months, clamping to the last day of the month."""
+    if isinstance(day, str):
+        day = datetime.strptime(day, "%Y%m%d").date()
+    years, month_index = divmod(day.month - 1 + months, 12)
+    year, month = day.year + years, month_index + 1
+    return compact_date(date(year, month, min(day.day, monthrange(year, month)[1])))
+
+
+def positive_finite(value: object) -> bool:
+    """Whether a numeric market observation is finite and strictly positive.
+
+    Reject booleans and non-numeric inputs before calling math.isfinite.
+    """
+    if isinstance(value, Decimal):
+        return value.is_finite() and value > 0
+    if isinstance(value, Integral):
+        return not isinstance(value, bool) and bool(value > 0)
+    return isinstance(value, Real) and isfinite(value) and bool(value > 0)
 
 
 @dataclass(frozen=True)

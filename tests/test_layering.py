@@ -13,7 +13,7 @@ from a_share_research import db
 PACKAGE = Path(__file__).resolve().parents[1] / "a_share_research"
 PURE_MODULES = (
     "valuation", "stance", "forecasts", "agenda", "screening_factors",
-    "batches", "stock_codes",
+    "batches", "core/stock_codes", "core/json_schema", "core/market_data",
 ) + tuple(name for name in ("report", "contract") if (PACKAGE / f"{name}.py").exists())
 FORBIDDEN = {"db", "sources", "market", "runner_process", "service", "research", "screening", "web", "worker"}
 LAYER_FORBIDDEN = {
@@ -200,6 +200,6 @@ def _check_dependency(name: str, target: str) -> None:
         return
     dependency = target.split(".")[1]
     if name == "market.py":
-        assert dependency in {"db", "companies", "core", "stock_codes"}, target  # core is the merged provider library
+        assert dependency in {"db", "companies", "core"}, target  # core is the merged provider library
     if name == "sources.py":
         assert dependency != "screening", target

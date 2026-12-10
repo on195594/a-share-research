@@ -2,7 +2,9 @@
 from decimal import Decimal
 from functools import cached_property
 
-from a_share_research import capital_simulation, market, screening, stock_codes
+from a_share_research import capital_simulation, market, screening
+from a_share_research.core import stock_codes
+from a_share_research.core.market_data import positive_finite
 
 
 def _symbol(code):
@@ -10,7 +12,7 @@ def _symbol(code):
 
 
 def _number(frame, symbol, field, day):
-    if symbol not in frame.index or not screening._positive(value := frame.at[symbol, field]):
+    if symbol not in frame.index or not positive_finite(value := frame.at[symbol, field]):
         raise market.ScreenError(f'{day} {symbol} {field} 未发布或无效')
     return Decimal(str(value))
 

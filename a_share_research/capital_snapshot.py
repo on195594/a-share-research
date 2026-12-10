@@ -4,7 +4,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 import sqlite3
 
-from a_share_research import db, overview, service
+from a_share_research import db, overview, research_queries
 from a_share_research.account import nav
 from a_share_research.account.reconciliation import Projection
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
@@ -120,7 +120,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
                     continue
                 raise ValueError('冻结资金快照期间账户账本、持仓或生效政策发生变化，已中止')
             reports = [row[0] for code in sorted(holdings)
-                       for row in conn.execute(service.LATEST_FORMAL_REPORT_ID, (code,))]
+                       for row in conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,))]
             monitor = overview._saved_monitor(conn)
             if monitor is not None and (monitor['identity'], monitor['activation_id']) != (
                     activation['identity'], activation['id']):

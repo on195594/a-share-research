@@ -8,7 +8,8 @@ from statistics import median
 
 import pandas as pd
 
-from a_share_research import conditions, db, sources, stock_codes
+from a_share_research import conditions, db, sources
+from a_share_research.core import stock_codes
 
 BASIS = ("当前申万成分回看，存在幸存者偏差，不是历史申万指数；收益用收盘价×复权因子，"
          "只纳入两端均有有效价格和因子的股票，停牌/未上市缺失不填零；等权口径为个股收益中位数，"

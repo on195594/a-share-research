@@ -5,19 +5,19 @@ import logging
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 
 import pandas as pd
 
-from a_share_research import db, market, scans, service, stock_codes
+from a_share_research import db, market, research_queries, scans
 from a_share_research.db import SHANGHAI
 from a_share_research.market import ScreenError
-from a_share_research.policy import registry
-from a_share_research.core import boards
+from a_share_research.core import boards, stock_codes
+from a_share_research.core.market_data import compact_date, months_after as _months_after, positive_finite as _positive
 from a_share_research.batches import ANNUAL_VERSION, MECHANICAL_VERSIONS, NEW_RULE, POLL_COLUMNS, horizons_complete, load, group_return, returns, small_rule
 # Keep the existing import surface for callers and frozen backtest experiments.
 from a_share_research.screening_factors import (
-    RULE, _months_after, announced_by, annual_rows,
+    RULE, announced_by, annual_rows,
     indicator_check, factors, market_filters, windfall, cycle_peak, percentiles, score, pick, rank_candidates,
 )
 
@@ -46,14 +46,10 @@ def _save(conn, batch_id: int, **fields) -> None:
 
 # ---------- data ----------
 
-def _compact(d: date) -> str:
-    return d.strftime("%Y%m%d")
-
-
 def latest_session(pro) -> str:
     """Latest trading day whose daily_basic cross-section is already published."""
     today = datetime.now(SHANGHAI).date()
-    for day in reversed(market.trade_days(pro, _compact(today - timedelta(days=20)), _compact(today))):
+    for day in reversed(market.trade_days(pro, compact_date(today - timedelta(days=20)), compact_date(today))):
         if not market.retrying_query(pro, "daily_basic", trade_date=day, fields="ts_code").empty:
             return day
     raise ScreenError("近 20 天没有可用的每日指标")
@@ -85,7 +81,7 @@ def evaluate(base: dict, ind: pd.DataFrame, inc: pd.DataFrame, cf: pd.DataFrame,
 def momentum(pro, as_of: str, codes: list[str], rule: dict = RULE) -> dict:
     """Adjusted return over the last `momentum_days` sessions; None when either end has no bar."""
     days = rule.get("momentum_days", 60)  # screen-v1 batches predate the recorded momentum hint
-    start = _compact(datetime.strptime(as_of, "%Y%m%d").date() - timedelta(days=days * 3))
+    start = compact_date(datetime.strptime(as_of, "%Y%m%d").date() - timedelta(days=days * 3))
     first = market.trade_days(pro, start, as_of)[-(days + 1)]
     ends = {}
     for day in (first, as_of):
@@ -111,7 +107,7 @@ def screen(rule: dict = NEW_RULE) -> dict:
         raise ScreenError("缺少小市值组规则或周期行业列表")
     pro = market.client()
     as_of = latest_session(pro)
-    start = _compact(datetime.strptime(as_of, "%Y%m%d").date() - timedelta(days=60))
+    start = compact_date(datetime.strptime(as_of, "%Y%m%d").date() - timedelta(days=60))
     days = [d for d in market.trade_days(pro, start, as_of)][-rule["amount_days"]:]
     basic = market.retrying_query(pro, "stock_basic", list_status="L", fields="ts_code,name,industry,market,list_date")
     valuation = market.retrying_query(pro, "daily_basic", trade_date=as_of, fields="ts_code,close,pe_ttm,total_mv")
@@ -186,10 +182,6 @@ def screen(rule: dict = NEW_RULE) -> dict:
 
 
 # ---------- simulation ----------
-
-def _positive(value) -> bool:
-    return value is not None and pd.notna(value) and math.isfinite(float(value)) and float(value) > 0
-
 
 def entry_codes(batch: dict) -> list[str]:
     if batch["rule"]["version"] in MECHANICAL_VERSIONS:
@@ -273,7 +265,7 @@ def benchmark_prices(pro, start: str, end: str, field: str, benchmarks: dict) ->
         if field == "open" and (frame.empty or str(frame["trade_date"].iloc[-1]) != end):
             # Total-return rows publish after the price index; the entry-day pre_close equals the
             # previous session's close (no exception in either benchmark since 2015), so use that.
-            prev = [d for d in market.trade_days(pro, _compact(datetime.strptime(end, "%Y%m%d") - timedelta(days=20)), end)
+            prev = [d for d in market.trade_days(pro, compact_date(datetime.strptime(end, "%Y%m%d") - timedelta(days=20)), end)
                     if d < end][-1:]
             frame = market.retrying_query(pro, "index_daily", ts_code=code, start_date=prev[0], end_date=prev[0]) if prev else frame.iloc[0:0]
             if frame.empty or str(frame["trade_date"].iloc[-1]) != prev[0]:
@@ -388,8 +380,7 @@ def _marks_through(pro, batch: dict, day: str, stamp: str) -> dict:
 
 def _submit_candidate_research(conn, batch: dict) -> list[str]:
     try:
-        _, manifest = registry._active_policy(conn)
-        blocked = manifest["parameters"].get("untradable_boards")
+        blocked = research_queries.active_untradable_boards(conn)
         history = scans.ScanHistory(conn)
     except Exception as exc:
         log.exception("batch %s: cannot prepare candidate research", batch["id"])
@@ -403,8 +394,8 @@ def _submit_candidate_research(conn, batch: dict) -> list[str]:
                 continue
             card = scans.card_or_none(conn, code, history=history)
             if card is None or card["status"] != "有效":
-                service.submit(conn, code, f"batch{batch['id']}:{code}", name=row.get("name"),
-                               requester="screening-batch")
+                research_queries.enqueue_blind_run(conn, code=code, request_id=f"batch{batch['id']}:{code}",
+                                                   name=row.get("name"), requester="screening-batch")
         except Exception as exc:
             log.exception("batch %s: cannot submit research for %s", batch["id"], row["code"])
             gaps.append(f"{row['code']}：{str(exc) or type(exc).__name__}")

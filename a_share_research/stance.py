@@ -18,6 +18,8 @@ WAIT_MONTHS = 6
 # 15.89–17.74 around a 16.90 close flipped 现在分批/等价格). Within this band the side of the hurdle is not
 # treated as a stable judgment. Owner-approved 5%; it narrows the noise, it does not remove it.
 BOUNDARY = Decimal("0.05")
+# Refresh disclosures in a wider band so research can finish before the price reaches the buy range.
+REFRESH_DISTANCE = Decimal('0.25')
 
 
 def stance_add_trigger(frozen: dict) -> dict | None:
@@ -44,6 +46,30 @@ def active_wait_price(row: dict, snapshot_date: date) -> float | None:
             and snapshot_date.isoformat() <= row["stance_valid_until"]):
         return row["stance_price"]
     return None
+
+
+def hurdle_price(card: dict) -> float | None:
+    """Read the frozen valuation's support price."""
+    return ((card.get('valuation_calc') or {}).get('v2') or {}).get('support_below')
+
+
+def buy_threshold(row: dict, hurdle, day: date) -> float | None:
+    """Use the active wait price through expiry, then the valuation hurdle."""
+    wait = active_wait_price(row, day)
+    value = valuation.finite_number(hurdle if wait is None else wait)
+    return float(value) if value is not None and value > 0 else None
+
+
+def card_threshold(card: dict, day: date) -> float | None:
+    """Read the buy threshold in effect on the given day from a frozen card."""
+    return buy_threshold(stance_summary(card, {}), hurdle_price(card), day)
+
+
+def within_distance(close, threshold, distance: Decimal) -> bool:
+    """Whether the close is at or below the threshold plus the allowed distance."""
+    price = valuation.finite_number(close)
+    limit = valuation.finite_number(threshold)
+    return price is not None and price > 0 and limit is not None and limit > 0 and price <= limit * (1 + distance)
 
 
 def on_boundary(valuation_calc) -> bool | None:

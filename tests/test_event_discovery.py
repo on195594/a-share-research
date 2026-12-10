@@ -11,7 +11,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from a_share_research import api_keys, consensus_backfill, db, event_discovery, market, service, sources, worker
+from a_share_research import api_keys, consensus_backfill, db, event_discovery, market, research_queries, service, sources, worker
 from a_share_research.policy import registry
 from support import accounts
 from support.policy import bind_empty_ledger, scoped_parameters
@@ -76,6 +76,16 @@ def test_load_eligible_pool_reads_latest_batch_and_policy_boards(conn):
     as_of, pool = event_discovery.load_eligible_pool(conn)
     assert as_of == "20261130"
     assert set(pool) == {"600519", "002648", "920001"}
+
+
+def test_eligible_pool_rejects_board_permissions_from_a_tampered_manifest(conn):
+    _seed_batch(conn, [{"code": "688256.SH", "status": "ok"}])
+    # Corruption variant of the installed test policy: change its boards while retaining the signed-off identity.
+    conn.execute("DROP TRIGGER policy_versions_no_update")
+    conn.execute("UPDATE policy_versions SET manifest=json_set(manifest, '$.parameters.untradable_boards', json('[]'))")
+    with pytest.raises(service.RequestError, match="政策身份内容哈希不一致") as error:
+        event_discovery.load_eligible_pool(conn)
+    assert error.value.status == 409
 
 
 def test_historical_nonseat_trap_is_read_from_frozen_factors(conn):
@@ -251,7 +261,7 @@ def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, mo
     assert event_discovery.tick(conn, now=now, pro=pro) is True
     runs = conn.execute("SELECT id, code, request_id, status, request FROM runs ORDER BY id").fetchall()
     assert len(runs) == 1
-    assert runs[0]["request_id"] == service._request_key("event-discovery", "20261202:000004")
+    assert runs[0]["request_id"] == research_queries.request_key("event-discovery", "20261202:000004")
     req_payload = json.loads(runs[0]["request"])
     assert "事件驱动初筛触发" in req_payload["question"]
     assert "2026-12-02" in req_payload["question"]
@@ -490,7 +500,7 @@ def test_lookback_dedup_eval_cache_and_conditional_report_rc(conn, monkeypatch):
     # Queue via tick: uses announcement day request_id (20260815:002648), so next day lookback won't resubmit.
     assert event_discovery.tick(conn, now=now_mon, pro=LookbackPro()) is True
     submitted_row = conn.execute("SELECT request_id FROM runs WHERE code='002648'").fetchone()
-    assert submitted_row["request_id"] == service._request_key("event-discovery", "20260815:002648")
+    assert submitted_row["request_id"] == research_queries.request_key("event-discovery", "20260815:002648")
     event_discovery.reset_cooldown()
     ranked_tue, _ = event_discovery.discover(
         conn, "20260817", lookback_days=["20260815", "20260816", "20260817"],
@@ -560,7 +570,7 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path, m
 
 @pytest.mark.parametrize("change", ["held", "board", "second_card"])
 def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_path, monkeypatch, change):
-    from a_share_research import ready_set
+    from a_share_research import stance
 
     fixture = DATA.parent / "policy_v0/fixtures/monitor/research-card-stance.json"
     card = json.loads(fixture.read_text())["card"]
@@ -580,7 +590,7 @@ def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_pat
         def query(self, api, **params):
             return pd.DataFrame([dict(ts_code=f"{code}.SH", trade_date=params["trade_date"], close=price)])
 
-    within = ready_set.within_distance
+    within = stance.within_distance
     committed = []
 
     def concurrent_commit(*args):
@@ -603,7 +613,7 @@ def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_pat
             committed.append(change)
         return within(*args)
 
-    monkeypatch.setattr(ready_set, "within_distance", concurrent_commit)
+    monkeypatch.setattr(stance, "within_distance", concurrent_commit)
     assert event_discovery._queue_ready(conn, [code], day, Replay()) is False
     assert committed == [change]
     assert conn.execute("SELECT count(*) FROM runs WHERE request_id GLOB 'ready:*'").fetchone()[0] == 0
@@ -732,7 +742,8 @@ def test_forecast_handles_null_trailing_profit_dedt_without_crashing():
 
 
 def test_tick_freezes_trigger_event_for_first_discovery_forecast_and_express(conn, monkeypatch):
-    from a_share_research import material as mat_mod, research, stock_codes
+    from a_share_research import material as mat_mod, research
+    from a_share_research.core import stock_codes
     from a_share_research.sources import Document
 
     captures = json.loads((DATA / "disclosure-checks.json").read_text())["tushare"]

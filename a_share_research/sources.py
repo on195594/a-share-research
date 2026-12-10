@@ -17,7 +17,8 @@ from a_share_research.core.providers.tushare_financials import TushareDividendPr
 from a_share_research.core.providers.tushare_valuation import TushareValuationProvider
 
 from a_share_research.db import DATA, SHANGHAI
-from a_share_research import db, market, stock_codes
+from a_share_research import db, market
+from a_share_research.core import stock_codes
 from a_share_research.companies import CNINFO, SESSION, SourceError, company
 
 log = logging.getLogger(__name__)

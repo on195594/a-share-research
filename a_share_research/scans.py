@@ -2,17 +2,23 @@
 
 from collections import Counter, defaultdict
 from contextlib import nullcontext
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 import json
 import logging
 import math
 import re
+import sqlite3
 
 from requests import RequestException
 
 from a_share_research import report as report_body
-from a_share_research import companies, db, disclosure_checks, service, stock_codes, valuation
+from a_share_research import companies, db, disclosure_checks, research_queries, stance, valuation
+from a_share_research.core import stock_codes
+from a_share_research.report import RESOLVED, event_context, event_evidence as event_evidence, period_of as period_of
+from a_share_research.research_queries import (
+    RequestError, VERSION, aware_shanghai as instant, event_reviews, events, open_events as open_events,
+)
 
 log = logging.getLogger(__name__)
 # Generic 风险提示 titles (trading-volatility or redemption notices) are routine and stay out of scope.
@@ -43,24 +49,7 @@ SIGNALS = ((GOVERNANCE, GOVERNANCE_ROUTINE, 3), (DISTRESS, DISTRESS_ROUTINE, 3),
            (IMPAIRMENT, IMPAIRMENT_ROUTINE, 2), (EXTERNAL, EXTERNAL_ROUTINE, 2))
 FORECAST = re.compile('业绩预告|业绩快报|业绩修正|业绩预亏|业绩预减|业绩预盈|业绩预增')
 PERIODIC = re.compile('年度报告|季度报告|年报|半年报|季报')
-PERIOD = re.compile(r'(\d{4})\s*年?\s*(前三季度|第?三季度?|半年度|上半年|第?一季度?|年度|全年)')
 EXTREMES = {'测算支持区', '测算透支区'}
-# Sections whose cited sources show a disclosure actually entered the reasoning.
-CITED_SECTIONS = ('answer', 'risks', 'business', 'financial', 'checkpoints', 'prior_status')
-RESOLVED = ('included', 'superseded')
-REVIEW_LABELS = {
-    'included': '已纳入研究（不等于风险排除）',
-    'superseded': '已由其后同期定期报告核对（不等于风险排除）',
-    'open': '研究引用了该公告，但复核留有待核问题',
-    'unable': '研究读取后写明无法判断',
-    'read_uncited': '研究读取了该公告但未引用',
-    'not_read': '研究未读取该公告',
-    'awaiting_research': '等待研究（每日最多 5 家）',
-    'researching': '研究进行中',
-    'research_failed': '研究失败，可重试',
-}
-
-
 def classify(title: str) -> tuple[str, int] | None:
     if RISK.search(title):
         return 'major_risk', 2 if any(word in title for word in ('问询函', '关注函')) and '回复' in title else 3
@@ -78,138 +67,9 @@ def classify(title: str) -> tuple[str, int] | None:
     return ('major_risk', severity) if severity else None
 
 
-def period_of(title: str) -> str | None:
-    """Financial period a periodic report or forecast title names; None when the title gives none."""
-    match = PERIOD.search(title or '')
-    if match is None:
-        return None
-    word = match[2]
-    end = '09-30' if '三季' in word else '06-30' if '半' in word else '03-31' if '一季' in word else '12-31'
-    return f'{match[1]}-{end}'
-
-
-def instant(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value)
-    return parsed.replace(tzinfo=db.SHANGHAI) if parsed.tzinfo is None else parsed.astimezone(db.SHANGHAI)
-
-
 def after_card(event: dict, completed_at: str) -> bool:
     """Announcements carry only a date: one disclosed before the card's completion day was available to it."""
     return instant(event['announced']).date() >= instant(completed_at).date()
-
-
-def event_context(event: dict) -> dict:
-    """Public identity frozen into a research request; no scan verdicts or account data."""
-    return {key: event[key] for key in ('id', 'code', 'title', 'announced', 'url', 'kind')}
-
-
-def _citing(body: dict, keys: set[str]) -> list[tuple[str, dict]]:
-    return [(f'{section}[{index}]', item) for section in CITED_SECTIONS
-            for index, item in enumerate(body.get(section) or [])
-            # Table cites carry `ref`; only quote cites point at a document (default D0).
-            if isinstance(item, dict) and any(isinstance(cite, dict) and 'ref' not in cite and cite.get('source', 'D0') in keys
-                                              for cite in item.get('cites') or [])]
-
-
-def _settled(body: dict, refs: list[tuple[str, dict]]) -> str:
-    # Review questions point at an item (`risks[2]`) or a whole section (`risks`).
-    open_where = {q.get('where') for q in body.get('open_questions') or [] if isinstance(q, dict)}
-    unsettled = {ref for ref, _ in refs if ref in open_where or ref.split('[')[0] in open_where}
-    if any(ref not in unsettled and item.get('status') != '无法判断' and '无法判断' not in str(item.get('text', ''))
-           for ref, item in refs):
-        return 'included'
-    return 'open' if unsettled else 'unable'
-
-
-def _issuer(code) -> str | None:
-    """Six-digit company key of a stored code, or None when it is missing or malformed."""
-    try:
-        return stock_codes.normalize_key(code)
-    except ValueError:
-        return None
-
-
-def event_evidence(body: dict, event: dict) -> dict:
-    """How one published report used an announcement, judged only from its read sources and citations.
-
-    A newer report or a passed review alone proves nothing: the announcement must have been read
-    and cited by a settled item. A forecast also counts once a later periodic report covering its
-    period was read and cited, since the official statements replace the estimate; that report must
-    name the forecast's issuer, so a peer's statements read for comparison never replace it.
-    """
-    documents = {'D0': body.get('document') or {}} | {
-        key: (source or {}).get('document') or {} for key, source in (body.get('sources') or {}).items()}
-    keys = {key for key, doc in documents.items() if doc.get('url') == event['url']}
-    refs = _citing(body, keys)
-    state = _settled(body, refs) if refs else 'read_uncited' if keys else 'not_read'
-    issuer = _issuer(event.get('code'))
-    if (state not in RESOLVED and event['kind'] == 'forecast' and issuer is not None
-            and (period := period_of(event['title']))):
-        # A missing or unparsable issuer code proves nothing about whose statements these are.
-        later = {key for key, doc in documents.items() if key not in keys and doc.get('period')
-                 and _issuer(doc.get('code')) == issuer
-                 and doc['period'] >= period and (doc.get('announced') or '') >= event['announced']}
-        covered = _citing(body, later)
-        if covered and _settled(body, covered) == 'included':
-            keys, refs, state = later, covered, 'superseded'
-    return {'state': state, 'label': REVIEW_LABELS[state], 'sources': sorted(keys), 'items': [ref for ref, _ in refs]}
-
-
-def event_reviews(conn, code: str, *, company_events=None, include_no_card=False) -> list[dict]:
-    """Every dispatchable event of a company with its handling state; read-only."""
-    code = stock_codes.normalize_key(code)
-    if company_events is None:
-        company_events = events(conn, code=code)
-    actions = {'deferred', 'queued_review', 'covered'}
-    if include_no_card:
-        actions.add('no_card')
-    items = [e for e in company_events if e['severity'] >= 2 and e['action'] in actions]
-    if not items:
-        return []
-    first = min(instant(e['announced']).date() for e in items)
-    fields = ('document', 'sources', 'open_questions', *CITED_SECTIONS)
-    paths = ','.join(f"'$.{field}'" for field in fields)
-    # The coarse SQL date bound includes offset timestamps; compare Shanghai dates below.
-    reports = [dict(r) for r in conn.execute(
-        'SELECT r.id, r.run_id, COALESCE(u.finished_at, r.created_at) AS completed_at, '
-        f'json_extract(r.body,{paths}) AS sections FROM reports r '
-        f'JOIN runs u ON u.id=r.run_id WHERE r.company_key=? AND {db.BLIND_FORMAL_REPORT} '
-        'AND completed_at >= ? ORDER BY r.id DESC', (code, (first - timedelta(days=2)).isoformat()))]
-
-    def evidence(report, event):
-        if 'body' not in report:
-            report['body'] = dict(zip(fields, json.loads(report.pop('sections'))))
-        return event_evidence(report['body'], event)
-
-    result = []
-    for event in items:
-        candidates = [r for r in reports if instant(r['completed_at']).date() >= instant(event['announced']).date()]
-        found = next(((r, ev) for r in candidates if (ev := evidence(r, event))['state'] in RESOLVED), None)
-        own = next((r for r in candidates if r['run_id'] == event['run_id']), None)
-        if found:
-            report, review = found
-        elif event['action'] == 'no_card':
-            # Preserve the discovery-time record until a formal report actually settles it.
-            continue
-        elif event['action'] == 'deferred':
-            report, review = None, {'state': 'awaiting_research'}
-        elif event['run_status'] in ('queued', 'running'):
-            report, review = None, {'state': 'researching'}
-        elif event['run_status'] == 'failed':
-            report, review = None, {'state': 'research_failed'}
-        elif report := own or (candidates[0] if candidates else None):
-            review = evidence(report, event)
-        else:
-            review = {'state': 'not_read'}
-        review = {'sources': [], 'items': []} | review | {
-            'label': REVIEW_LABELS[review['state']], 'report_id': report['id'] if report else None}
-        result.append(event | {'review': review})
-    return result
-
-
-def open_events(conn, code: str) -> list[dict]:
-    """Events not yet shown to be read and cited by a published report: they stay visible until then."""
-    return [e for e in event_reviews(conn, code) if e['review']['state'] not in RESOLVED]
 
 
 def review_order(events: list[dict], scan_id: int, priority: set[str] | None = None) -> list[str]:
@@ -338,7 +198,7 @@ def _holding_codes(conn, account_sources):
 def blind_card_codes(conn):
     return [row[0] for row in conn.execute(
         f"SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id = r.run_id "
-        f"WHERE {db.BLIND_FORMAL_REPORT} ORDER BY r.company_key")]
+        f"WHERE {research_queries.BLIND_FORMAL_REPORT} ORDER BY r.company_key")]
 
 
 def _scan_companies(conn, items, holdings):
@@ -363,15 +223,15 @@ def scan_scope(conn, *, account_sources: bool = True) -> list[dict]:
 
 def replace_subscriptions(conn, codes: list[str], *, catalog: dict | None = None, authorize=None) -> list[dict]:
     if not isinstance(codes, list) or any(not isinstance(c, str) or not stock_codes.KEY_RE.fullmatch(c) for c in codes):
-        raise service.RequestError('订阅代码必须为六位 A 股代码')
+        raise RequestError('订阅代码必须为六位 A 股代码')
     if catalog is None:
         try:
             catalog = companies.stock_list() if codes else {}
         except RequestException as exc:
-            raise service.RequestError('暂时无法连接巨潮公司目录', 503) from exc
+            raise RequestError('暂时无法连接巨潮公司目录', 503) from exc
     unknown = sorted(set(codes) - catalog.keys())
     if unknown:
-        raise service.RequestError('未知 A 股代码：' + '、'.join(unknown))
+        raise RequestError('未知 A 股代码：' + '、'.join(unknown))
     wanted = set(codes)
     with db.transaction(conn):
         if authorize is not None:
@@ -386,7 +246,7 @@ def replace_subscriptions(conn, codes: list[str], *, catalog: dict | None = None
 
 
 def subscription_view(items: list[dict]) -> dict:
-    return {'version': service.VERSION, 'subscriptions': items, 'status': 'ready', 'as_of': db.now(),
+    return {'version': VERSION, 'subscriptions': items, 'status': 'ready', 'as_of': db.now(),
             'path': '/subscriptions', 'gaps': [{'code': s['code'], 'reason': '尚无收盘价记录'}
                                               for s in items if s['last_close'] is None]}
 
@@ -411,7 +271,7 @@ def submit_request(conn, requester: str, request_id: str) -> int:
     """
     if (not isinstance(requester, str) or re.fullmatch(r'(?:key|agent):[0-9a-f]{64}|grant:[1-9][0-9]*', requester) is None
             or not isinstance(request_id, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', request_id) is None):
-        raise service.RequestError('扫描请求身份或编号格式无效', 400)
+        raise RequestError('扫描请求身份或编号格式无效', 400)
     with db.transaction(conn):
         row = conn.execute('SELECT scan_id FROM scan_requests WHERE requester=? AND request_id=?',
                            (requester, request_id)).fetchone()
@@ -429,22 +289,6 @@ def recover(conn) -> None:
                  "WHERE status='running'", (db.now(),))
 
 
-def events(conn, *, scan_id: int | None = None, code: str | None = None) -> list[dict]:
-    if code is not None:
-        code = stock_codes.normalize_key(code)
-    where, params = [], []
-    for column, value in (('e.scan_id', scan_id), ('e.company_key', code)):
-        if value is not None:
-            where.append(column + '=?')
-            params.append(value)
-    rows = conn.execute(
-        'SELECT e.id,e.scan_id,e.code,e.doc_key,e.title,e.announced,e.url,e.kind,e.severity,e.detected_at,e.action,e.run_id,'
-        'u.status AS run_status,u.finished_at AS judgment_completed_at,r.passed '
-        'FROM scan_events e LEFT JOIN runs u ON u.id=e.run_id LEFT JOIN reports r ON r.run_id=u.id '
-        + ('WHERE ' + ' AND '.join(where) if where else '') + ' ORDER BY e.id', params)
-    return [dict(r) for r in rows]
-
-
 def latency(event: dict, at: str) -> dict:
     announced, detected = instant(event['announced']), instant(event['detected_at'])
     finished = event.get('judgment_completed_at')
@@ -456,10 +300,78 @@ def latency(event: dict, at: str) -> dict:
             'announcement_precision': 'date'}
 
 
+def card_checks(conn: sqlite3.Connection, report_id: int) -> list[dict]:
+    """Public effective disclosure checks; storage identities stay internal."""
+    fields = ('ref', 'kind', 'metric', 'period', 'source', 'announced',
+              'observed', 'outcome', 'direction', 'reason')
+    return [{key: check[key] for key in fields}
+            for check in disclosure_checks.latest(stored_checks(conn, report_id))]
+
+
+def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = None, history=None, reviews=None) -> dict:
+    """A2 read-only projection of the latest reviewed, non-feedback blind company research."""
+    if not stock_codes.KEY_RE.fullmatch(code):
+        raise RequestError("公司代码必须为六位数字")
+    keys = ",".join(f"'{key}'" for key in report_body.CARD_FIELDS)
+    row = conn.execute(
+        "SELECT r.id, r.name, r.created_at, COALESCE(u.finished_at,r.created_at) AS completed_at, r.period, "
+        f"(SELECT json_group_object(key, r.body -> fullkey) FROM json_each(r.body) WHERE key IN ({keys})) AS body "
+        "FROM reports r JOIN runs u ON u.id = r.run_id "
+        f"WHERE r.id=({research_queries.LATEST_FORMAL_REPORT_ID})", (code,),
+    ).fetchone()
+    if row is None:
+        raise RequestError("暂无通过复核的非纠错研究报告", 404)
+    body = json.loads(row["body"])
+    calc = body.get("valuation_calc")
+    summary = None
+    if isinstance(calc, dict):
+        summary = {k: calc[k] for k in ("rule", "zone", "zones", "implied", "consensus", "as_of", "close", "not_priced", "error")
+                   if k in calc}
+        if "scenarios" in calc:
+            summary["scenarios"] = {name: {"annual_return": scenario["annual_return"]}
+                                    for name, scenario in calc["scenarios"].items()}
+        if isinstance(calc.get("v2"), dict):
+            summary["v2"] = {k: calc["v2"][k] for k in ("rule", "probabilities", "annual_return", "zone", "support_below")}
+        summary["boundary"] = stance.on_boundary(calc)
+        summary["flip_distance"] = stance.flip_distance(calc)
+    history = history or ScanHistory(conn, scan_id)
+    if reviews is None:
+        reviews = event_reviews(conn, code)
+    pending = [e for e in reviews if e['review']['state'] not in RESOLVED]
+    failure = history.announcements.get(code)
+    if failure:
+        pending.append(failure)
+    current = history.close(code)
+    current['valuation'] = (valuation.at(calc, current['last_close'], current['last_close_date'])
+                            if current['last_close'] is not None else None)
+    if current['valuation'] is not None:
+        current['valuation']['boundary'] = stance.on_boundary(current['valuation'])
+        rolled = current['valuation']
+        # at() omits frozen inputs; restore them using its unchanged-share-count price basis.
+        rolled['flip_distance'] = stance.flip_distance({
+            **calc, **rolled, 'market_cap': calc['market_cap'] * rolled['close'] / calc['close'],
+        }) if rolled.get('v2') is not None else None
+    current['current_zone'] = current['valuation']['zone'] if current['valuation'] is not None else None
+    if pending:
+        current['note'] = '公告扫描未完成，区间暂停解读' if failure else '待复核，区间暂停解读'
+    return {"version": VERSION, "code": code, "name": row['name'], "report_id": row["id"], "period": row["period"],
+            "created_at": row['created_at'], "completed_at": row['completed_at'], "pending_events": pending, "current": current,
+            "status": "待复核" if pending else "有效",
+            "checks": card_checks(conn, row["id"]),
+            "check_failure": history.checks.get((code, row["id"])),
+            **{key: body.get(key) for key in report_body.CARD_FIELDS},
+            # Four card fields are reshaped rather than copied from the stored body.
+            "risks": [item["text"] for item in body.get("risks", [])[:3]],
+            "checkpoints": [{k: item[k] for k in ("text", "forecast") if k in item}
+                            for item in body.get("checkpoints", [])],
+            "valuation_calc": summary,
+            "open_questions": body.get("open_questions", [])}
+
+
 def card_or_none(conn, code: str, *, scan_id: int | None = None, history=None, reviews=None) -> dict | None:
     try:
-        return service.company_card(conn, code, scan_id=scan_id, history=history, reviews=reviews)
-    except service.RequestError as exc:
+        return company_card(conn, code, scan_id=scan_id, history=history, reviews=reviews)
+    except RequestError as exc:
         if exc.status != 404:
             raise
         return None
@@ -671,7 +583,7 @@ def completed_reviews(conn, since: str | None, at: str) -> list[dict]:
                 continue
             previous = conn.execute(
                 "SELECT r.body FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.company_key=? "
-                f"AND r.id<? AND {db.BLIND_FORMAL_REPORT} ORDER BY r.id DESC LIMIT 1",
+                f"AND r.id<? AND {research_queries.BLIND_FORMAL_REPORT} ORDER BY r.id DESC LIMIT 1",
                 (stock_codes.normalize_key(row['code']), current['id'])).fetchone()
             if previous:
                 def judgment(body):
@@ -772,7 +684,7 @@ def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, price_deferred=fr
         eligible = []
         priority = set()
         for code, items in pending.items():
-            report = conn.execute(service.LATEST_FORMAL_REPORT_ID, (code,)).fetchone()
+            report = conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,)).fetchone()
             if report is None:
                 conn.executemany("UPDATE scan_events SET action='no_card' WHERE id=?", [(e['id'],) for e in items])
                 continue
@@ -785,7 +697,7 @@ def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, price_deferred=fr
             if not unresolved or code in price_deferred or conn.execute(
                 # A holdings-aware run cannot cover public events for the blind card, so it does not defer them.
                 "SELECT 1 FROM runs WHERE company_key=? AND kind='research' AND batch_id IS NULL "
-                f"AND status IN ('queued','running') AND NOT ({db.holdings_aware('runs')})", (code,)
+                f"AND status IN ('queued','running') AND NOT ({research_queries.holdings_aware('runs')})", (code,)
             ).fetchone():
                 continue
             eligible.extend(unresolved)
@@ -814,7 +726,7 @@ def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, price_deferred=fr
         queued = []
         for code in selected:
             frozen = [event_context(e) for e in eligible if e['code'] == code]
-            run_id = service.submit(conn, code, f'scan-{scan_id}-{code}', events=frozen)
+            run_id = research_queries.enqueue_blind_run(conn, f'scan-{scan_id}-{code}', code=code, events=frozen)
             # Explicit at makes offline replay and midnight boundary behavior deterministic.
             conn.execute('UPDATE runs SET created_at=? WHERE id=?', (at, run_id))
             conn.executemany("UPDATE scan_events SET action='queued_review',run_id=? WHERE id=? AND action='deferred'",
@@ -824,7 +736,6 @@ def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, price_deferred=fr
 
 
 def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
-    from a_share_research import ready_set
     from a_share_research.policy.registry import PolicyError
 
     fixed_at = at
@@ -922,8 +833,8 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
                                                 'stage': 'disclosure_checks', 'reason': str(exc)})
             if subscription['origins'] == ['card']:
                 close = summary['closes'].get(code, {}).get('last_close')
-                threshold = ready_set.card_threshold(check_card, scan_day) if check_card else None
-                if not ready_set.within_distance(close, threshold, ready_set.REFRESH_DISTANCE):
+                threshold = stance.card_threshold(check_card, scan_day) if check_card else None
+                if not stance.within_distance(close, threshold, stance.REFRESH_DISTANCE):
                     price_deferred.add(code)
         summary['price_deferred'] = sorted(price_deferred)
         conn.execute('UPDATE scans SET summary=? WHERE id=?', (json.dumps(summary, ensure_ascii=False), scan_id))
@@ -1001,21 +912,21 @@ def view(conn, scan_id: int, *, compact: bool = False) -> dict:
     """
     row = conn.execute(f'SELECT {columns} FROM scans WHERE id=?', (scan_id,)).fetchone()
     if row is None:
-        raise service.RequestError('扫描不存在', 404)
+        raise RequestError('扫描不存在', 404)
     if compact:
         data = dict(row)
         gaps = [gap for key in ('failures', 'check_failures', 'coverage_gaps')
                 for gap in json.loads(data.pop(key) or '[]')]
         if row['error']:
             gaps.append({'reason': row['error']})
-        return {'version': service.VERSION, **data, 'gaps': gaps, 'path': f'/scans/{scan_id}'}
+        return {'version': VERSION, **data, 'gaps': gaps, 'path': f'/scans/{scan_id}'}
     summary = json.loads(row['summary'] or '{}')
     if isinstance(summary.get('notify'), list):
         summary['notify'] = [
             {k: v for k, v in item.items() if k != 'card_path'} if isinstance(item, dict) else item
             for item in summary['notify']
         ]
-    return {'version': service.VERSION, **dict(row), 'summary': summary,
+    return {'version': VERSION, **dict(row), 'summary': summary,
             'events': [dict(e, **latency(e, db.now())) for e in events(conn, scan_id=scan_id)],
             'notify': summary.get('notify', [])}
 
@@ -1067,7 +978,7 @@ def _weekly(conn, at, compact):
         log.warning('weekly scan report could not verify the holding scope: %s', exc)
         failures.append({'code': None, 'stage': 'holding_scope', 'reason': '本次周报未能核实账户持仓范围'})
         holdings = []
-    result = {'version': service.VERSION, 'since': since.isoformat(), 'as_of': at,
+    result = {'version': VERSION, 'since': since.isoformat(), 'as_of': at,
             'status_distribution': dict(Counter((s['card'] or {}).get('status', '无论点卡') for s in items)),
             'zone_distribution': dict(Counter(((s['card'] or {}).get('current') or {}).get('current_zone') or '未测算' for s in items)),
             'checkpoint_count': len(checkpoints),

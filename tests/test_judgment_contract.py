@@ -118,7 +118,7 @@ def test_independent_second_check_admits_only_verified_contracts():
 
 
 def test_isolated_blind_material_sql_accepts_event_question_and_rejects_contamination(tmp_path):
-    from a_share_research import db, research
+    from a_share_research import db, research, research_queries
 
     conn = db.migrate_database(tmp_path / 'isolation.db')
     try:
@@ -137,7 +137,7 @@ def test_isolated_blind_material_sql_accepts_event_question_and_rejects_contamin
             material = json.dumps({'version': 2, 'sha256': 'a' * 64, 'data': {'extra': extra}})
             conn.execute('UPDATE runs SET material=? WHERE id=?', (material, run_id))
             matched = bool(conn.execute(
-                f'SELECT 1 FROM runs u WHERE u.id=? AND {db.isolated_blind_material_sql("u.material")}',
+                f'SELECT 1 FROM runs u WHERE u.id=? AND {research_queries.isolated_blind_material_sql("u.material")}',
                 (run_id,),
             ).fetchone())
             assert matched is expected, label

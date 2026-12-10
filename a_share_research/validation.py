@@ -16,8 +16,10 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 
-from a_share_research import market, agenda, forecasts, report as report_body, screening, stance as stances
-from a_share_research.db import RESEARCH_ORIGINAL, SHANGHAI, input_mode
+from a_share_research import agenda, forecasts, market, report as report_body, stance as stances
+from a_share_research.core.market_data import compact_date, positive_finite
+from a_share_research.db import SHANGHAI
+from a_share_research.research_queries import RESEARCH_ORIGINAL, input_mode
 
 log = logging.getLogger(__name__)
 
@@ -582,8 +584,8 @@ def _closing_prices(pro, code: str, start: str, end: str) -> Iterator[tuple[str,
     factors = market.retrying_query(pro, "adj_factor", ts_code=code, start_date=start, end_date=end)
     factor = dict(zip(factors["trade_date"].astype(str), factors["adj_factor"]))
     for day, close in zip(bars["trade_date"].astype(str), bars["close"]):
-        if not screening._positive(close) or not screening._positive(factor.get(day)):
-            raise screening.ScreenError(f"{code} {day} 收盘价或复权因子无效")
+        if not positive_finite(close) or not positive_finite(factor.get(day)):
+            raise market.ScreenError(f"{code} {day} 收盘价或复权因子无效")
         raw = float(close)
         yield day, raw, raw * float(factor[day])
 
@@ -593,9 +595,9 @@ def _adjusted_closes(pro, code: str, start: str, end: str) -> dict[str, float]:
 
 
 def score(pro, reports: list[dict], today: date) -> list[dict]:
-    end = screening._compact(today)
+    end = compact_date(today)
     start = min(r["completed"] for r in reports).date() if reports else today
-    trade_days = market.trade_days(pro, screening._compact(start), end)
+    trade_days = market.trade_days(pro, compact_date(start), end)
     bench = {}
     if trade_days:
         frame = market.retrying_query(pro, "index_daily", ts_code=BENCHMARK, start_date=trade_days[0], end_date=end)

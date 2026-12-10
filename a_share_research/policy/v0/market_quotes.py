@@ -11,7 +11,7 @@ from datetime import datetime, time, timedelta, timezone
 
 import requests
 
-from a_share_research.stock_codes import to_tushare_stock_code
+from a_share_research.core.stock_codes import to_tushare_stock_code
 
 logger = logging.getLogger(__name__)
 _CST = timezone(timedelta(hours=8))

@@ -10,7 +10,11 @@ from datetime import date
 
 from a_share_research import eval_report
 from a_share_research import report as report_body
-from a_share_research import db, disclosure_checks, evidence, market, model_profile, runner_process, sources, stance as stances, stock_codes, valuation
+from a_share_research import (
+    db, disclosure_checks, evidence, market, model_profile, research_queries, runner_process,
+    sources, stance as stances, valuation,
+)
+from a_share_research.core import stock_codes
 from a_share_research.core.providers.tushare_common import TushareHTTPError
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import ResearchSession
@@ -28,7 +32,7 @@ EVAL_SET = ["600519", "000858", "600900", "601088", "000333", "002236", "603606"
 
 def _mode(holdings: bool) -> str:
     """Automatic inputs (prior, feedback context) come from the run's own input mode."""
-    return db.HOLDINGS_AWARE if holdings else f"NOT ({db.HOLDINGS_AWARE})"
+    return research_queries.HOLDINGS_AWARE if holdings else f"NOT ({research_queries.HOLDINGS_AWARE})"
 
 
 def _research_context(conn, code: str, parent_id: int | None, *, holdings: bool = False) -> list[dict]:
@@ -142,7 +146,7 @@ def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False) -> di
     code = stock_codes.normalize_key(code)
     row = conn.execute(
         "SELECT r.id, r.body, r.created_at, r.coverage, r.company_key FROM reports r JOIN runs u ON u.id = r.run_id"
-        f" WHERE r.company_key = ? AND r.run_id < ? AND {db.FORMAL_REPORT}"
+        f" WHERE r.company_key = ? AND r.run_id < ? AND {research_queries.FORMAL_REPORT}"
         f" AND {_mode(holdings)} ORDER BY r.id DESC LIMIT 1", (code, run_id),
     ).fetchone()
     return _agenda(row) if row else None
@@ -205,10 +209,9 @@ def scan_events(conn, material: Material, frozen: list[dict]) -> list[dict]:
 
     Only public announcement identities and disclosed figures travel: no scan judgment, holdings or account data.
     """
-    from a_share_research import scans
     merged = {e["id"]: e for e in frozen}
-    for event in scans.open_events(conn, material.code):
-        ctx = scans.event_context(event)
+    for event in research_queries.open_events(conn, material.code):
+        ctx = report_body.event_context(event)
         if ctx.get("url"):
             merged = {k: v for k, v in merged.items() if not (k == 0 and v.get("url") == ctx["url"])}
         merged.setdefault(ctx["id"], ctx)
@@ -225,7 +228,7 @@ def scan_events(conn, material: Material, frozen: list[dict]) -> list[dict]:
                 code=material.code, name=material.name, title=event["title"], period=sources.title_period(event["title"]),
                 announced=event["announced"], url=event["url"]).info()
         item = dict(event, source=key)
-        period = scans.period_of(event["title"]) if event["kind"] in ("periodic", "forecast") else None
+        period = report_body.period_of(event["title"]) if event["kind"] in ("periodic", "forecast") else None
         if period:
             item["financial_checks"] = financial_checks(material.table, period)
         if event["kind"] == "forecast":
@@ -341,7 +344,7 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
             loaded = replay_material(conn, replay_of) if replay_of is not None else gather(code)
         if replay_of is not None:
             # Checked before the run keeps the material: a blind run must never hold a position snapshot.
-            source_mode, run_mode = db.input_mode(loaded.extra), db.input_mode(request)
+            source_mode, run_mode = research_queries.input_mode(loaded.extra), research_queries.input_mode(request)
             if source_mode != run_mode:
                 raise ResearchError(f"重放任务的输入模式（{run_mode}）与来源任务 {replay_of} 的材料快照"
                                     f"（{source_mode}）不一致；请按来源模式创建任务")
@@ -443,9 +446,8 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                 body["methods"] = report["methods"]
             body["answer"] = report.get("answer", [])
             if events:
-                from a_share_research import scans
                 # The per-event outcome and the sources actually read, judged from the final body.
-                body["events"] = [e | {"evidence": scans.event_evidence(body, e)} for e in events]
+                body["events"] = [e | {"evidence": report_body.event_evidence(body, e)} for e in events]
             if "valuation" in report:
                 with runner_process.time_left(deadline):
                     body["valuation_calc"] = calculate_valuation(report["valuation"], material, replay=replay_of is not None)

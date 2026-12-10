@@ -1,6 +1,5 @@
 """Shared research submission and public evidence views; no model or account actions."""
 
-import hashlib
 import json
 import logging
 import re
@@ -12,19 +11,16 @@ from pydantic import BaseModel, ConfigDict, Field
 from requests import RequestException
 
 from a_share_research import report as report_body
-from a_share_research import api_keys, batches, companies, db, stance as stances
-from a_share_research import model_profile, stock_codes
+from a_share_research import api_keys, batches, companies, db, model_profile, research_queries
+from a_share_research.core import stock_codes
 from a_share_research.evidence import report_source_view, projection
+from a_share_research.research_queries import (
+    LATEST_FORMAL_REPORT_ID as LATEST_FORMAL_REPORT_ID, VERSION, RequestError,
+    aware_shanghai, capital_request_id, enqueue_blind_run as enqueue_blind_run, latest_capital_task,
+    parse_capital_request_id as parse_capital_request_id, ready, request_key,
+)
+from a_share_research.scans import card_checks as card_checks, company_card as company_card
 from a_share_research.reviewing import legacy_issue_view, audit_view, issue_view, binding_view
-
-VERSION = "research-v1"
-
-
-class RequestError(ValueError):
-    def __init__(self, message: str, status: int = 422):
-        super().__init__(message)
-        self.status = status
-
 
 class ResearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -38,13 +34,6 @@ class ResearchRequest(BaseModel):
         default=False,
         description="仅在候选处于‘缺独立二检’或‘首卡未覆盖重大披露’需补做无议题开仓盲研二检时设为 true（须保持 question 为空，且不得与 parent_report_id 或 holdings_context 同时使用），常规研究勿传",
     )
-
-
-def _validate_independent(independent: bool, *, question: str = "", parent_report_id: int | None = None,
-                          feedback: dict | None = None, holdings_context: bool | None = None) -> None:
-    if independent and (bool(question.strip()) or parent_report_id is not None
-                        or feedback is not None or holdings_context is True):
-        raise RequestError("独立盲研不能同时指定自定义问题、前序报告、反馈核查或知仓上下文", 400)
 
 
 class FeedbackRequest(BaseModel):
@@ -63,16 +52,8 @@ def requester(conn: sqlite3.Connection, principal: api_keys.Principal) -> str:
     return "key:" + token_hash if token_hash else f"grant:{principal.key_id}"
 
 
-def _request_key(requester: str, request_id: str) -> str:
-    if not 1 <= len(request_id) <= 128:
-        raise RequestError("请求编号须为 1–128 字")
-    # Longer than any client ID, so a legacy lookup can never match a scoped key.
-    digest = hashlib.sha512(f"{requester}\0{request_id}".encode()).hexdigest()
-    return f"research:{digest}"
-
-
 def _previous_request(conn, requester: str, request_id: str, *, status_only: bool = False):
-    key = _request_key(requester, request_id)
+    key = request_key(requester, request_id)
     fields = "id" if status_only else "id, kind, company_key, name, request"
     # Legacy web research and feedback shared bare IDs with system-generated tasks.
     return conn.execute(
@@ -83,20 +64,13 @@ def _previous_request(conn, requester: str, request_id: str, *, status_only: boo
     ).fetchone()
 
 
-def _intent(request: str | None) -> dict:
-    """What a request asked for; the server's holdings snapshot is not part of it."""
-    saved = json.loads(request or "null") or {}
-    saved.pop("holdings_snapshot", None)
-    return saved
-
-
 def run_input_mode(conn, run_id: int) -> str | None:
-    row = conn.execute(f"SELECT {db.INPUT_MODE} FROM runs u WHERE u.id=?", (run_id,)).fetchone()
+    row = conn.execute(f"SELECT {research_queries.INPUT_MODE} FROM runs u WHERE u.id=?", (run_id,)).fetchone()
     return row[0] if row else None
 
 
 def report_input_mode(conn, report_id: int) -> str | None:
-    row = conn.execute(f"SELECT {db.INPUT_MODE} FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.id=?",
+    row = conn.execute(f"SELECT {research_queries.INPUT_MODE} FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.id=?",
                        (report_id,)).fetchone()
     return row[0] if row else None
 
@@ -116,7 +90,7 @@ def snapshot_summary(snapshot: dict | None) -> dict | None:
 
 def mode_view(request: str | None) -> dict:
     saved = json.loads(request or "null") or {}
-    mode = db.input_mode(saved)
+    mode = research_queries.input_mode(saved)
     return {"input_mode": mode,
             "holdings_snapshot": snapshot_summary(saved.get("holdings_snapshot")) if mode != "blind" else None}
 
@@ -127,46 +101,6 @@ def _form_query(query: str) -> str:
 
 def run_link(run_id: int) -> dict:
     return {"run_id": run_id, "path": f"/runs/{run_id}"}
-
-
-_CAPITAL_REQUEST_RE = re.compile(r'^capital:(.+?)(?:#v([1-9][0-9]*))?:([0-9]{4}-[0-9]{2}-[0-9]{2})$')
-
-
-def capital_request_id(scope: str, close_day: str, *, version: int | None = None) -> str:
-    suffix = f'#v{version}' if version is not None else ''
-    return f'capital:{scope}{suffix}:{close_day}'
-
-
-def parse_capital_request_id(request_id: str) -> tuple[str, str, int | None] | None:
-    match = _CAPITAL_REQUEST_RE.fullmatch(request_id)
-    if match is None:
-        return None
-    scope, raw_version, close_day = match.groups()
-    return scope, close_day, int(raw_version) if raw_version is not None else None
-
-
-def latest_capital_task(conn: sqlite3.Connection, scope: str | None,
-                        close_day: str | None = None) -> tuple[sqlite3.Row | None, str | None]:
-    if scope is None:
-        return None, None
-    for row in conn.execute("""
-        SELECT id, request_id, status, recommendation_id, error
-        FROM capital_decision_tasks
-        WHERE substr(request_id, 1, 8) = 'capital:'
-        ORDER BY id DESC
-    """):
-        parsed = parse_capital_request_id(row['request_id'])
-        if parsed is None:
-            continue
-        row_scope, row_day, _ = parsed
-        if row_scope == scope and (close_day is None or row_day == close_day):
-            return row, row_day
-    return None, None
-
-
-def _aware_shanghai(stamp: str) -> datetime:
-    parsed = datetime.fromisoformat(stamp)
-    return parsed.replace(tzinfo=db.SHANGHAI) if parsed.tzinfo is None else parsed.astimezone(db.SHANGHAI)
 
 
 def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Principal) -> dict:
@@ -212,7 +146,7 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
                 (account,),
             ).fetchone()
             if (snapshot_as_of is not None and latest_batch is not None
-                    and _aware_shanghai(latest_batch['created_at']) > _aware_shanghai(snapshot_as_of)
+                    and aware_shanghai(latest_batch['created_at']) > aware_shanghai(snapshot_as_of)
                     and book_version > 0):
                 candidate_key = capital_request_id(scope, close_day, version=book_version)
                 exists = conn.execute(
@@ -231,16 +165,16 @@ def request_research(conn, requester: str, request_id: str, code: str, *, questi
                      parent_report_id: int | None = None, holdings_context: bool = False,
                      independent: bool = False, form: bool = False, again: bool = False) -> dict:
     """Replay the accepted intent before consulting the directory, including browser name searches."""
-    _validate_independent(independent, question=question, parent_report_id=parent_report_id,
-                          holdings_context=holdings_context)
+    research_queries.validate_independent(independent, question=question, parent_report_id=parent_report_id,
+                                          holdings_context=holdings_context)
     query = _form_query(code) if form else code
     previous = _previous_request(conn, requester, request_id)
     if previous:
-        saved = _intent(previous["request"])
+        saved = research_queries.request_intent(previous["request"])
         queries = (previous["company_key"], saved.get("company_query", previous["name"]))
         if (previous["kind"] != "research" or query not in queries or saved.get("feedback") or saved.get("events")
                 or saved.get("question", "") != question.strip() or saved.get("parent_report_id") != parent_report_id
-                or db.input_mode(saved) != db.input_mode({"holdings_context": holdings_context})
+                or research_queries.input_mode(saved) != research_queries.input_mode({"holdings_context": holdings_context})
                 or bool(saved.get("independent")) != independent):
             raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
         return run_link(previous["id"])
@@ -276,7 +210,7 @@ def request_feedback(conn, requester: str, report_id: int, request_id: str, loca
     feedback = {"location": location, "text": text.strip()}
     previous = _previous_request(conn, requester, request_id)
     if previous:
-        saved = _intent(previous["request"])
+        saved = research_queries.request_intent(previous["request"])
         if (previous["kind"] != "research"
                 or saved.get("parent_report_id") != report_id or saved.get("feedback") != feedback):
             raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
@@ -294,16 +228,13 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
     """Queue one research run. holdings_context=None follows the parent for feedback and is blind otherwise;
     a holdings-aware run freezes the target's position in the same write transaction unless a retry passes
     the original snapshot."""
-    valid_code = stock_codes.normalize_key(code) if stock_codes.CODE_RE.fullmatch(code) else ""
-    if (not valid_code and (code or parent_report_id is None)) or not 1 <= len(request_id) <= 128 or len(question) > 4000:
-        raise RequestError("需要 6 位公司代码、1–128 字请求编号；问题不超过 4000 字")
-    code = valid_code
-    question = question.strip()
-    _validate_independent(independent, question=question, parent_report_id=parent_report_id,
-                          feedback=feedback, holdings_context=holdings_context)
+    code, request = research_queries.prepare_run_request(
+        code, request_id, question, parent_report_id=parent_report_id, feedback=feedback, events=events,
+        company_query=company_query, independent=independent, holdings_context=holdings_context,
+    )
     if parent_report_id is not None:
         parent = conn.execute(
-            f"SELECT r.company_key, r.name, r.passed, r.body, u.status, u.kind, {db.INPUT_MODE} AS input_mode"
+            f"SELECT r.company_key, r.name, r.passed, r.body, u.status, u.kind, {research_queries.INPUT_MODE} AS input_mode"
             " FROM reports r JOIN runs u ON u.id = r.run_id WHERE r.id = ?", (parent_report_id,),
         ).fetchone()
         if parent is None:
@@ -333,25 +264,17 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
                 valid = int(match[2]) < len(content.get(match[1], []))
             if not valid or not 1 <= len(text) <= 4000:
                 raise RequestError("请指定报告中的有效段落位置，并提供 1–4000 字纠错说明")
-            feedback = {"location": location, "text": text}
-            question = f"核查原报告 {location}：{text}。判断反馈是否成立，说明证据、根因与最小改进建议。"
+            request["feedback"] = {"location": location, "text": text}
+            request["question"] = f"核查原报告 {location}：{text}。判断反馈是否成立，说明证据、根因与最小改进建议。"
     elif feedback is not None:
         raise RequestError("纠错必须关联原报告")
-    request = {"question": question, "parent_report_id": parent_report_id, "feedback": feedback}
     if requester is not None:
-        request_id = _request_key(requester, request_id)
-    if company_query is not None:
-        request["company_query"] = company_query
-    if events:
-        # Frozen public announcement identities from the scanner; older requests keep their exact payload.
-        request["events"] = events
+        request_id = request_key(requester, request_id)
     if holdings_context:
         # Blind requests omit the key, so their payloads stay byte-identical to earlier ones.
         request["holdings_context"] = True
     elif holdings_snapshot is not None:
         raise RequestError("盲研究不能携带持仓快照")
-    if independent:
-        request["independent"] = True
     # Only a freshly captured snapshot needs a write transaction around the account read.
     capture = holdings_context and holdings_snapshot is None
     with db.transaction(conn) if capture and not conn.in_transaction else nullcontext():
@@ -364,23 +287,7 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
                 snapshot = (overview.holdings_snapshot(conn, code, frozen_at=created_at)
                             if capture else holdings_snapshot)
                 payload = request | {"holdings_snapshot": snapshot}
-        row = conn.execute(
-            "INSERT INTO runs (request_id, kind, code, name, status, created_at, request)"
-            " VALUES (?, 'research', ?, ?, 'queued', ?, ?) ON CONFLICT(request_id) DO NOTHING RETURNING id",
-            (request_id, code, name, created_at, json.dumps(payload, ensure_ascii=False, sort_keys=True)),
-        ).fetchone()
-        if row:
-            return row["id"]
-        previous = conn.execute("SELECT id, kind, company_key, request FROM runs WHERE request_id=?",
-                                (request_id,)).fetchone()
-        if previous["kind"] != "research" or previous["company_key"] != code or _intent(previous["request"]) != request:
-            raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
-        return previous["id"]
-
-
-def ready(status: str, passed: int) -> bool:
-    """A report is final only when its run agrees: reviewed and done, or failed."""
-    return (status, passed) in (("done", 1), ("failed", 0))
+        return research_queries.insert_research_run(conn, code, request_id, name, created_at, payload)
 
 
 def feedback_retry_payload(run) -> dict | None:
@@ -522,85 +429,6 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
     return result
 
 
-def card_checks(conn: sqlite3.Connection, report_id: int) -> list[dict]:
-    """Public effective disclosure checks; storage identities stay internal."""
-    from a_share_research import disclosure_checks, scans
-
-    fields = ('ref', 'kind', 'metric', 'period', 'source', 'announced',
-              'observed', 'outcome', 'direction', 'reason')
-    return [{key: check[key] for key in fields}
-            for check in disclosure_checks.latest(scans.stored_checks(conn, report_id))]
-
-
-# Resolve the winning row before projecting JSON, even when several reports match.
-# Cards, scan reviews and entry decisions read blind research only; holdings-aware reports sit beside them.
-LATEST_FORMAL_REPORT_ID = (
-    "SELECT r.id FROM reports r JOIN runs u ON u.id=r.run_id "
-    f"WHERE r.company_key=? AND {db.BLIND_FORMAL_REPORT} ORDER BY r.created_at DESC,r.id DESC LIMIT 1"
-)
-
-
-def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = None, history=None, reviews=None) -> dict:
-    """A2 read-only projection of the latest reviewed, non-feedback blind company research."""
-    if not stock_codes.KEY_RE.fullmatch(code):
-        raise RequestError("公司代码必须为六位数字")
-    keys = ",".join(f"'{key}'" for key in report_body.CARD_FIELDS)
-    row = conn.execute(
-        "SELECT r.id, r.name, r.created_at, COALESCE(u.finished_at,r.created_at) AS completed_at, r.period, "
-        f"(SELECT json_group_object(key, r.body -> fullkey) FROM json_each(r.body) WHERE key IN ({keys})) AS body "
-        "FROM reports r JOIN runs u ON u.id = r.run_id "
-        f"WHERE r.id=({LATEST_FORMAL_REPORT_ID})", (code,),
-    ).fetchone()
-    if row is None:
-        raise RequestError("暂无通过复核的非纠错研究报告", 404)
-    body = json.loads(row["body"])
-    calc = body.get("valuation_calc")
-    summary = None
-    if isinstance(calc, dict):
-        summary = {k: calc[k] for k in ("rule", "zone", "zones", "implied", "consensus", "as_of", "close", "not_priced", "error")
-                   if k in calc}
-        if "scenarios" in calc:
-            summary["scenarios"] = {name: {"annual_return": scenario["annual_return"]}
-                                    for name, scenario in calc["scenarios"].items()}
-        if isinstance(calc.get("v2"), dict):
-            summary["v2"] = {k: calc["v2"][k] for k in ("rule", "probabilities", "annual_return", "zone", "support_below")}
-        summary["boundary"] = stances.on_boundary(calc)
-        summary["flip_distance"] = stances.flip_distance(calc)
-    from a_share_research import scans, valuation
-    history = history or scans.ScanHistory(conn, scan_id)
-    if reviews is None:
-        reviews = scans.event_reviews(conn, code)
-    pending = [e for e in reviews if e['review']['state'] not in scans.RESOLVED]
-    failure = history.announcements.get(code)
-    if failure:
-        pending.append(failure)
-    current = history.close(code)
-    current['valuation'] = (valuation.at(calc, current['last_close'], current['last_close_date'])
-                            if current['last_close'] is not None else None)
-    if current['valuation'] is not None:
-        current['valuation']['boundary'] = stances.on_boundary(current['valuation'])
-        rolled = current['valuation']
-        # at() omits frozen inputs; restore them using its unchanged-share-count price basis.
-        rolled['flip_distance'] = stances.flip_distance({
-            **calc, **rolled, 'market_cap': calc['market_cap'] * rolled['close'] / calc['close'],
-        }) if rolled.get('v2') is not None else None
-    current['current_zone'] = current['valuation']['zone'] if current['valuation'] is not None else None
-    if pending:
-        current['note'] = '公告扫描未完成，区间暂停解读' if failure else '待复核，区间暂停解读'
-    return {"version": VERSION, "code": code, "name": row['name'], "report_id": row["id"], "period": row["period"],
-            "created_at": row['created_at'], "completed_at": row['completed_at'], "pending_events": pending, "current": current,
-            "status": "待复核" if pending else "有效",
-            "checks": card_checks(conn, row["id"]),
-            "check_failure": history.checks.get((code, row["id"])),
-            **{key: body.get(key) for key in report_body.CARD_FIELDS},
-            # Four card fields are reshaped rather than copied from the stored body.
-            "risks": [item["text"] for item in body.get("risks", [])[:3]],
-            "checkpoints": [{k: item[k] for k in ("text", "forecast") if k in item}
-                            for item in body.get("checkpoints", [])],
-            "valuation_calc": summary,
-            "open_questions": body.get("open_questions", [])}
-
-
 def verified_research_account(conn: sqlite3.Connection, *, verify_evidence: bool = True) -> str:
     """Resolve the account in the caller's snapshot with the source checks used for research."""
     from a_share_research.account.mirror import target_directory
@@ -612,17 +440,6 @@ def verified_research_account(conn: sqlite3.Connection, *, verify_evidence: bool
     except registry.PolicyError as exc:
         raise RequestError(str(exc), exc.status) from exc
     return source['watermark']['account_id']
-
-
-def research_untradable_boards(conn: sqlite3.Connection) -> list[str]:
-    """Research uses the permissions from the verified, installed policy."""
-    from a_share_research.policy import registry
-
-    try:
-        _, manifest = registry._active_policy(conn)
-    except registry.PolicyError as exc:
-        raise RequestError(str(exc), exc.status) from exc
-    return manifest['parameters'].get('untradable_boards', [])
 
 
 def company_cards(conn: sqlite3.Connection, *, holdings: bool = False, verify_evidence: bool = True) -> dict:
@@ -943,14 +760,14 @@ def request_price(conn, requester: str, request_id: str, code: str) -> dict:
             if previous["kind"] != "price" or previous["company_key"] != key:
                 raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
             return run_link(previous["id"])
-        return run_link(submit_price(conn, code, _request_key(requester, request_id)))
+        return run_link(submit_price(conn, code, request_key(requester, request_id)))
 
 
 def request_batch(conn, requester: str, request_id: str, *, principal: api_keys.Principal | None = None) -> int:
     """Owner admission of this year's batch, allowed again after a failed one; replays by caller-scoped ID."""
     if not request_id.strip():
         raise RequestError("初筛请求编号不能为空", 400)
-    key = _request_key(requester, request_id)
+    key = request_key(requester, request_id)
     day = datetime.fromisoformat(db.now()).astimezone(db.SHANGHAI).date()
     previous = conn.execute(
         "SELECT id, request_id FROM batches WHERE request_id=? OR "

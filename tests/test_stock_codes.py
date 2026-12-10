@@ -3,7 +3,7 @@
 import pytest
 
 from a_share_research.core import boards
-from a_share_research.stock_codes import (
+from a_share_research.core.stock_codes import (
     infer_ts_code, normalize_key, parse_code, to_tushare_security_code, to_tushare_stock_code,
 )
 

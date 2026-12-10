@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from a_share_research import companies, db, integrity, reading, research, research_tools, scans, service, stock_codes
+from a_share_research import companies, db, integrity, reading, research, research_tools, scans, service
+from a_share_research.core import stock_codes
 from support.continuation import BODY, load
 from support.valuation import BODY as VALUATION_BODY, RECORD
 

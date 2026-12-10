@@ -21,7 +21,7 @@ from a_share_research.core.providers.tushare_common import (
     parse_date,
     schema_failure_result,
 )
-from a_share_research.stock_codes import to_tushare_security_code
+from a_share_research.core.stock_codes import to_tushare_security_code
 
 DAILY_SOURCE = "tushare.daily"
 INDEX_DAILY_SOURCE = "tushare.index_daily"

@@ -8,9 +8,9 @@ from decimal import Decimal
 from pydantic import TypeAdapter
 
 from a_share_research.core import boards, trading_costs
+from a_share_research.core.market_data import months_after
 from a_share_research.policy.v0 import domain
 from a_share_research.policy.v0.domain import BENCHMARK
-from a_share_research.screening_factors import _months_after
 
 CENT = Decimal('0.01')
 
@@ -129,7 +129,7 @@ def _selection(leg: dict, day: str, quotes: dict[str, Quote]) -> None:
                              excess=str(stock - pool))
     for months in (3, 6, 12):
         key = f'{months}m'
-        if key not in selection['checkpoints'] and day.replace('-', '') >= _months_after(
+        if key not in selection['checkpoints'] and day.replace('-', '') >= months_after(
                 selection['date'].replace('-', ''), months):
             selection['checkpoints'][key] = selection['mark']
 
@@ -320,7 +320,7 @@ def advance(state: dict, day: str, quotes: dict[str, Quote], flow_at_open: Decim
         first = result['first_fill'].replace('-', '')
         for months in (3, 6, 12):
             key = f'{months}m'
-            if key not in result['checkpoints'] and day.replace('-', '') >= _months_after(first, months):
+            if key not in result['checkpoints'] and day.replace('-', '') >= months_after(first, months):
                 result['checkpoints'][key] = mark
         result['finished'] = '12m' in result['checkpoints']
     return state | dict(paths={name: _PATH.dump_python(path, mode='json') for name, path in paths.items()}, result=result)

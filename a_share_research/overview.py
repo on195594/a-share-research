@@ -6,7 +6,8 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import sqlite3
 
-from a_share_research import capital_recommendations, db, reading, scans, service, stock_codes
+from a_share_research import capital_recommendations, db, reading, research_queries, scans
+from a_share_research.core import stock_codes
 from a_share_research.account import analysis, mirror, projection_ids
 from a_share_research.evidence import safe_url
 from a_share_research.policy import account_view, registry as policies
@@ -75,7 +76,7 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         ORDER BY r.id DESC LIMIT 1
     """, (account_scope, recommendation_id, recommendation_id)).fetchone()
     # The request key ends in the exchange close day, which can precede the snapshot date.
-    latest_task, task_day = service.latest_capital_task(conn, account_scope)
+    latest_task, task_day = research_queries.latest_capital_task(conn, account_scope)
     task = None
     if latest_task is not None and latest_task['status'] != 'done':
         if row is None or task_day > row['close_day'] or (
@@ -124,7 +125,7 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     ).fetchone()
     ledger_updated = (
         latest_batch is not None
-        and service._aware_shanghai(latest_batch['created_at']) > as_of_dt
+        and research_queries.aware_shanghai(latest_batch['created_at']) > as_of_dt
     )
     if count:
         trade_notice = f'快照后已入账 {count} 笔成交，本建议未计入，可按最新账本重算'
@@ -492,9 +493,9 @@ def monitor_detail(conn, evaluation_id):
     try:
         saved = _saved_monitor(conn, evaluation_id)
     except policies.PolicyError as exc:
-        raise service.RequestError(str(exc), 409) from exc
+        raise research_queries.RequestError(str(exc), 409) from exc
     if saved is None:
-        raise service.RequestError('绑定账户没有这份监控评估', 404)
+        raise research_queries.RequestError('绑定账户没有这份监控评估', 404)
     return saved
 
 
@@ -505,7 +506,7 @@ def receipt_detail(conn, receipt_id):
         WHERE s.id=1 AND s.mode='ledger' AND b.id=?
     """, (receipt_id,)).fetchone()
     if row is None:
-        raise service.RequestError('绑定账户没有这份对账回执', 404)
+        raise research_queries.RequestError('绑定账户没有这份对账回执', 404)
     return json.loads(row[0])
 
 
@@ -620,7 +621,7 @@ def _company(conn, code, held, position, saved, history):
         " json_extract(u.request, '$.holdings_snapshot.status') AS snapshot_status,"
         " json_extract(u.request, '$.holdings_snapshot.frozen_at') AS frozen_at"
         " FROM reports r JOIN runs u ON u.id = r.run_id WHERE r.company_key = ?"
-        f" AND {db.RESEARCH_ORIGINAL} AND {db.HOLDINGS_AWARE} AND r.passed = 1 AND u.status = 'done'"
+        f" AND {research_queries.RESEARCH_ORIGINAL} AND {research_queries.HOLDINGS_AWARE} AND r.passed = 1 AND u.status = 'done'"
         " ORDER BY r.created_at DESC, r.id DESC LIMIT 1", (code,)).fetchone()
     holdings_research = (dict(aware) | {'path': f"/reports/{aware['id']}"}) if aware else None
     if failure := history.announcements.get(code):
@@ -721,7 +722,7 @@ def company_overview(conn: sqlite3.Connection, code: str, *, history=None) -> di
     try:
         code = stock_codes.normalize_key(code)
     except ValueError as exc:
-        raise service.RequestError(str(exc)) from exc
+        raise research_queries.RequestError(str(exc)) from exc
     return _overview(conn, code, history=history)
 
 

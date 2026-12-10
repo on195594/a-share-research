@@ -14,37 +14,6 @@ from zoneinfo import ZoneInfo
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-RESEARCH_ORIGINAL = "u.kind = 'research' AND u.replay_of IS NULL AND NOT u.is_feedback"
-FORMAL_REPORT = f"{RESEARCH_ORIGINAL} AND r.passed = 1 AND u.status = 'done'"
-
-
-def holdings_aware(alias: str = "u") -> str:
-    """A run accepted with holdings_context; older requests omit the key and are blind."""
-    return f"COALESCE(json_extract({alias}.request, '$.holdings_context'), 0) = 1"
-
-
-HOLDINGS_AWARE = holdings_aware()
-INPUT_MODE = f"CASE WHEN {HOLDINGS_AWARE} THEN 'holdings_context' ELSE 'blind' END"
-# Blind research never reads a holdings-aware run's report, feedback or methods.
-RESEARCH_BLIND = f"{RESEARCH_ORIGINAL} AND NOT ({HOLDINGS_AWARE})"
-BLIND_FORMAL_REPORT = f"{RESEARCH_BLIND} AND r.passed = 1 AND u.status = 'done'"
-
-
-def isolated_blind_material_sql(column: str = "u.material") -> str:
-    """SQLite JSON predicate proving a blind run's material carries no prior report, context or holdings."""
-    return (
-        f"(json_type({column},'$.data.extra.context')='array'"
-        f" AND json_array_length({column},'$.data.extra.context')=0"
-        f" AND json_extract({column},'$.data.extra.prior') IS NULL"
-        f" AND NOT COALESCE(json_extract({column},'$.data.extra.holdings_context'),0)"
-        f" AND json_extract({column},'$.data.extra.holdings_snapshot') IS NULL)"
-    )
-
-
-def input_mode(request: dict | None) -> str:
-    """Scoring and display label of a saved request; the key is omitted (blind) unless set."""
-    return "holdings_context" if (request or {}).get("holdings_context") is True else "blind"
-
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY,
@@ -148,11 +117,9 @@ CREATE TABLE IF NOT EXISTS prompt_blocks (
 """
 
 
-# A report's financial coverage: the later of its period and its newest T.* table period. Reports
-# saved before period tracked the table recorded only the base document's period (e.g. a prior
-# annual report while the table already held the half year). Expects the reports table aliased r.
-COVERAGE = ("MAX(r.period, COALESCE((SELECT MAX(v.key) FROM json_each(r.body, '$.table') t,"
-            " json_each(t.value, '$.values') v WHERE json_extract(t.value, '$.id') LIKE 'T.%'), ''))")
+# Freeze the expression installed by the v2/v3 coverage migrations.
+_V2_COVERAGE = ("MAX(r.period, COALESCE((SELECT MAX(v.key) FROM json_each(r.body, '$.table') t,"
+                " json_each(t.value, '$.values') v WHERE json_extract(t.value, '$.id') LIKE 'T.%'), ''))")
 
 
 def _migrate_v1(conn: sqlite3.Connection) -> None:
@@ -168,7 +135,7 @@ def _migrate_v2(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE runs ADD COLUMN replay_of INTEGER")
     conn.execute("ALTER TABLE reports ADD COLUMN coverage TEXT")
     conn.execute("UPDATE runs SET replay_of = json_extract(identity, '$.replay_of')")
-    conn.execute(f"UPDATE reports AS r SET coverage = {COVERAGE}")
+    conn.execute(f"UPDATE reports AS r SET coverage = {_V2_COVERAGE}")
     conn.execute("CREATE INDEX reports_by_code_coverage ON reports(code, coverage)")
     conn.execute("CREATE INDEX runs_by_replay_of ON runs(replay_of)")
 
@@ -181,10 +148,10 @@ def _migrate_v3(conn: sqlite3.Connection) -> None:
                      " WHERE id = NEW.id; END")
     for event, suffix in (("INSERT", "ai"), ("UPDATE OF body, period", "au")):
         conn.execute(f"CREATE TRIGGER reports_coverage_{suffix} AFTER {event} ON reports BEGIN"
-                     f" UPDATE reports SET coverage = (SELECT {COVERAGE} FROM reports r WHERE r.id = NEW.id)"
+                     f" UPDATE reports SET coverage = (SELECT {_V2_COVERAGE} FROM reports r WHERE r.id = NEW.id)"
                      " WHERE id = NEW.id; END")
     conn.execute("UPDATE runs SET replay_of = json_extract(identity, '$.replay_of')")
-    conn.execute(f"UPDATE reports AS r SET coverage = {COVERAGE}")
+    conn.execute(f"UPDATE reports AS r SET coverage = {_V2_COVERAGE}")
 
 
 def _migrate_v4(conn: sqlite3.Connection) -> None:

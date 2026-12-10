@@ -12,7 +12,7 @@ from a_share_research.core.providers.tushare_common import (
     replace_frame_result,
     schema_failure_result,
 )
-from a_share_research.stock_codes import to_tushare_stock_code
+from a_share_research.core.stock_codes import to_tushare_stock_code
 
 FINA_INDICATOR_SOURCE = "tushare.fina_indicator"
 INCOME_SOURCE = "tushare.income"

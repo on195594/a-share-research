@@ -4,7 +4,8 @@ import re
 from datetime import date
 from decimal import Decimal
 
-from a_share_research import agenda, evidence, forecasts, stance as stances, stock_codes, valuation
+from a_share_research import agenda, evidence, forecasts, stance as stances, valuation
+from a_share_research.core import stock_codes
 from a_share_research.evidence import numbers as _numbers, supported as _supported
 from a_share_research.material import Material
 from a_share_research.report import VERDICTS

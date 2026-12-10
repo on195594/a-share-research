@@ -8,7 +8,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
-from a_share_research import stock_codes
+from a_share_research.core import stock_codes
 
 CNINFO = "https://www.cninfo.com.cn/new"
 SESSION = requests.Session()

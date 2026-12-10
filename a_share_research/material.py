@@ -8,7 +8,8 @@ from typing import Self
 
 import pandas as pd
 
-from a_share_research import db, sources, evidence, stock_codes
+from a_share_research import db, sources, evidence
+from a_share_research.core import stock_codes
 from a_share_research.disclosure_checks import IDENTITY_CONFLICT_REASON
 from a_share_research.prompts import render_prompt
 from a_share_research.sources import Document

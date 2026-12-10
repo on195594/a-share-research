@@ -6,7 +6,7 @@ from threading import Barrier
 
 import pytest
 
-from a_share_research import batches, charts, db, screening, service
+from a_share_research import batches, charts, db, research_queries, screening, service
 from a_share_research.policy import registry
 from support.policy import scoped_parameters
 from support.templates import ENV
@@ -210,7 +210,7 @@ def test_freeze_queues_blind_research_for_eligible_candidates_once(tmp_path, mon
     assert queued[0]['id'] == replay_id
     for row in (queued[0], queued[-1]):
         request = json.loads(row['request'])
-        assert row['kind'] == 'research' and request['question'] == '' and db.input_mode(request) == 'blind'
+        assert row['kind'] == 'research' and request['question'] == '' and research_queries.input_mode(request) == 'blind'
     conn.close()
 
 
@@ -223,7 +223,7 @@ def test_interrupted_candidate_submission_resumes_the_committed_freeze(tmp_path,
     rows = [{'code': '601001.SH', 'name': '虚构公司'}]
     monkeypatch.setattr(screening, 'screen', lambda rule: dict(as_of='20261130', universe={},
                         q20=[], s10=rows))
-    submit = service.submit
+    submit = research_queries.enqueue_blind_run
 
     def interrupt(*args, **kwargs):
         reader = db.open(path, read_only=True)
@@ -233,10 +233,10 @@ def test_interrupted_candidate_submission_resumes_the_committed_freeze(tmp_path,
             reader.close()
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(service, 'submit', interrupt)
+    monkeypatch.setattr(research_queries, 'enqueue_blind_run', interrupt)
     with pytest.raises(KeyboardInterrupt):
         screening.tick(conn)
-    monkeypatch.setattr(service, 'submit', submit)
+    monkeypatch.setattr(research_queries, 'enqueue_blind_run', submit)
     screening.recover(conn)
     assert screening.tick(conn)
     assert conn.execute('SELECT status,step FROM batches').fetchone()[:] == ('frozen', None)

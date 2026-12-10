@@ -15,7 +15,7 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 from a_share_research.core.market_data import UNKNOWN_ERROR, MarketDataResult
 from a_share_research.core.providers.tushare_common import checked_client, classify_tushare_exception
-from a_share_research.stock_codes import to_tushare_stock_code
+from a_share_research.core.stock_codes import to_tushare_stock_code
 
 from a_share_research import db
 from a_share_research.db import SHANGHAI

@@ -12,7 +12,7 @@ from threading import Barrier
 
 import pytest
 
-from a_share_research import api_keys, db, scans
+from a_share_research import api_keys, db, research_queries, scans
 from support.continuation import RECORDS, load
 from support.reports import MATERIAL
 from support.account_analysis import insert as insert_analysis
@@ -56,7 +56,7 @@ def assert_derived(conn):
         assert [row["name"] for row in conn.execute(f"PRAGMA index_info({index})")] == [column]
     assert {"prompt_base", "prompt_block"} <= {row[1] for row in conn.execute("PRAGMA table_info(calls)")}
     assert conn.execute("SELECT count(*) FROM runs WHERE replay_of IS NOT json_extract(identity, '$.replay_of')").fetchone()[0] == 0
-    assert conn.execute(f"SELECT count(*) FROM reports r WHERE coverage IS NOT {db.COVERAGE}").fetchone()[0] == 0
+    assert conn.execute(f"SELECT count(*) FROM reports r WHERE coverage IS NOT {research_queries.COVERAGE}").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("read_only", [False, True])

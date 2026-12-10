@@ -11,7 +11,10 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
-from a_share_research import api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract, db, deploy, market, overview, ready_set, service
+from a_share_research import (
+    api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
+    db, deploy, market, overview, ready_set, research_queries, service, stance,
+)
 from a_share_research.account import evidence, ledger, nav, position_store
 from a_share_research.account.reconciliation import Opening
 from a_share_research.evidence import material_hash
@@ -144,6 +147,12 @@ def test_evaluate_legs_schema_inlines_the_leg_without_changing_its_constraints()
     leg = expected.pop('$defs')['ProposedLeg']
     expected['properties']['legs']['items'] = leg
     assert capital_decide.EVALUATE_LEGS_SCHEMA == expected
+
+
+def test_proposal_schema_uses_omission_for_optional_leg_framework():
+    leg = capital_decide.proposal_schema([])['properties']['changes']['items']['properties']['legs']['items']
+    assert 'framework' not in leg['required']
+    assert leg['properties']['framework'] == {'type': 'string', 'pattern': r'\S', 'title': 'Framework'}
 
 
 def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeypatch):
@@ -298,7 +307,7 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
     record = capital_recommendations.get(conn, replies[-1].structured_content['recommendation_id'])
     refs = record['snapshot']['evidence_refs']['candidate_report_ids']
     blind_ids = [row[0] for row in conn.execute(
-        f"SELECT r.id FROM reports r JOIN runs u ON u.id=r.run_id WHERE {db.BLIND_FORMAL_REPORT}")]
+        f"SELECT r.id FROM reports r JOIN runs u ON u.id=r.run_id WHERE {research_queries.BLIND_FORMAL_REPORT}")]
     assert sorted(refs) == sorted(blind_ids)
 
     # Minimal variants of the same captured report isolate the veto and a new reporting period.
@@ -519,14 +528,14 @@ def test_frozen_wait_price_and_v2_hurdle_distance_boundaries():
     # Use the other actual run's hurdle to distinguish the two price sources across expiry.
     variant = card | {'valuation_calc': SAMPLES[1]['body']['valuation_calc']}
     expiry = date.fromisoformat(card['stance_calc']['valid_until'])
-    assert ready_set.card_threshold(variant, expiry) == wait
-    assert ready_set.card_threshold(variant, expiry + timedelta(days=1)) == ready_set.hurdle_price(variant)
-    assert ready_set.card_threshold(variant | {'valuation_calc': None}, expiry + timedelta(days=1)) is None
-    for band in (Decimal(0), ready_set.RERUN_DISTANCE, ready_set.REFRESH_DISTANCE):
+    assert stance.card_threshold(variant, expiry) == wait
+    assert stance.card_threshold(variant, expiry + timedelta(days=1)) == stance.hurdle_price(variant)
+    assert stance.card_threshold(variant | {'valuation_calc': None}, expiry + timedelta(days=1)) is None
+    for band in (Decimal(0), ready_set.RERUN_DISTANCE, stance.REFRESH_DISTANCE):
         edge = Decimal(str(wait)) * (1 + band)
-        assert ready_set.within_distance(edge, wait, band)
-        assert not ready_set.within_distance(edge + Decimal('0.01'), wait, band)
-        assert not ready_set.within_distance(None, wait, band)
+        assert stance.within_distance(edge, wait, band)
+        assert not stance.within_distance(edge + Decimal('0.01'), wait, band)
+        assert not stance.within_distance(None, wait, band)
 
 
 def test_failed_decision_requeues_only_on_request_and_keeps_calls(account, monkeypatch):

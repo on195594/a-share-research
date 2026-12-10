@@ -1,11 +1,9 @@
 """Pure point-in-time eligibility, factors and ranking; no batch storage or model runtime."""
 
-from datetime import date, datetime, timedelta
-
 import pandas as pd
 
-
 from a_share_research.batches import ANNUAL_VERSION, NEW_RULE, RULE
+from a_share_research.core.market_data import months_after
 
 
 FINANCIAL_INDUSTRIES = {"银行", "保险", "证券", "多元金融", "非银金融"}
@@ -87,7 +85,7 @@ def market_filters(frame: pd.DataFrame, suspended: set[str], as_of: str, rule: d
 
     `frame` needs ts_code, name, industry, industry_sw, list_date, total_mv (万元) and avg_amount (千元).
     """
-    listed_before = _months_after(as_of, -12 * rule["min_list_years"])
+    listed_before = months_after(as_of, -12 * rule["min_list_years"])
     funnel = {"listed": len(frame)}
     steps = [
         ("financial", lambda f: ~(f["industry"].isin(FINANCIAL_INDUSTRIES) | f["industry_sw"].isin(FINANCIAL_INDUSTRIES))),
@@ -200,11 +198,3 @@ def rank_candidates(companies: list[dict], rule: dict = NEW_RULE) -> tuple[list[
     ranked = score(rankable, rule)
     candidates = pick([row for row in ranked if not row["windfall"]], rule["q20"], rule["q20_per_industry"])
     return ranked + unranked, candidates
-
-
-def _months_after(day: str, months: int) -> str:
-    d = datetime.strptime(day, "%Y%m%d").date()
-    year, month = divmod(d.month - 1 + months, 12)
-    target = date(d.year + year, month + 1, 1)
-    last = (date(target.year + (target.month == 12), target.month % 12 + 1, 1) - timedelta(days=1)).day
-    return target.replace(day=min(d.day, last)).strftime("%Y%m%d")

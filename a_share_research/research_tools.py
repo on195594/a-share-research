@@ -12,7 +12,8 @@ from decimal import Decimal, ROUND_HALF_UP, localcontext
 from jsonschema import Draft202012Validator
 
 from a_share_research import report as report_body
-from a_share_research import db, sources, evidence, market, stock_codes, valuation as valuations
+from a_share_research import db, evidence, market, research_queries, sources, valuation as valuations
+from a_share_research.core import stock_codes
 from a_share_research.material import financial_table
 from a_share_research.prompts import render_prompt
 from a_share_research.reviewing import digest
@@ -119,10 +120,10 @@ ACTIVE_METHODS = (
     " AND json_type(u.request, '$.feedback') = 'object'"
     " AND json_type(r.body, '$.methods') = 'array'"
     # Methods learned with holdings in view neither join the shared library nor retire a blind method.
-    f" AND NOT ({db.holdings_aware('u')})"
+    f" AND NOT ({research_queries.holdings_aware('u')})"
     " AND NOT EXISTS (SELECT 1 FROM reports newer JOIN runs n ON n.id = newer.run_id"
     " WHERE newer.passed = 1 AND n.status = 'done' AND n.kind = 'research'"
-    f" AND NOT ({db.holdings_aware('n')})"
+    f" AND NOT ({research_queries.holdings_aware('n')})"
     " AND json_type(newer.body, '$.methods') = 'array'"
     " AND n.parent_report_id = r.id"
     " AND json_extract(n.request, '$.feedback.location') = 'methods[' || m.key || ']')"

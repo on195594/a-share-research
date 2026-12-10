@@ -6,7 +6,7 @@ from decimal import Decimal, localcontext
 import json
 import sqlite3
 
-from a_share_research import capital_recommendations, capital_snapshot, db, ready_set, scans, valuation
+from a_share_research import capital_recommendations, capital_snapshot, db, ready_set, scans, stance, valuation
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards, trading_costs
 from a_share_research.policy.v0 import domain, monitor_research, portfolio_scenario
@@ -306,7 +306,7 @@ def _summary(conn, card):
         'summary': card['summary'], 'risks': list(card['risks']),
         # The blind researcher's own open evidence, offered as public follow-up questions.
         'gaps': json.loads(gaps) if gaps is not None else [],
-        'hurdle_price': ready_set.hurdle_price(card)}
+        'hurdle_price': stance.hurdle_price(card)}
 
 
 def _benchmark_sale_terms(snapshot: Snapshot, slippage: Decimal) -> tuple[int, Decimal]:

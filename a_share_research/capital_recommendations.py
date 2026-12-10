@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
-from a_share_research import db, gate, model_profile
+from a_share_research import db, gate, model_profile, research_queries
 from a_share_research.core.trading_costs import Side
 from a_share_research.policy.derived import Code, Quantity
 from a_share_research.policy.v0 import domain
@@ -113,7 +113,7 @@ class Proposal(Fields):
 def active_research(conn: sqlite3.Connection) -> list[str]:
     return [row[0] for row in conn.execute(
         "SELECT DISTINCT company_key FROM runs u WHERE kind='research' AND status IN ('queued','running') "
-        f"AND NOT ({db.HOLDINGS_AWARE}) ORDER BY company_key")]
+        f"AND NOT ({research_queries.HOLDINGS_AWARE}) ORDER BY company_key")]
 
 
 class ProposalError(ValueError):

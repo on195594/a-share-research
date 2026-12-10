@@ -6,32 +6,11 @@ import json
 import sqlite3
 from typing import Literal
 
-from a_share_research import contract, db, scans, stance, stock_codes, valuation
+from a_share_research import contract, report, research_queries, stance
+from a_share_research.core import stock_codes
 
 # Reserve the second run for a candidate approaching its buy price.
 RERUN_DISTANCE = Decimal('0.10')
-# Refresh disclosures in a wider band so research can finish before the price reaches the buy range.
-REFRESH_DISTANCE = Decimal('0.25')
-
-
-def hurdle_price(card: dict) -> float | None:
-    return ((card.get('valuation_calc') or {}).get('v2') or {}).get('support_below')
-
-
-def card_threshold(card: dict, day: date) -> float | None:
-    return _threshold(stance.stance_summary(card, {}), hurdle_price(card), day)
-
-
-def _threshold(row: dict, hurdle, day: date) -> float | None:
-    wait = stance.active_wait_price(row, day)
-    value = valuation.finite_number(hurdle if wait is None else wait)
-    return float(value) if value is not None and value > 0 else None
-
-
-def within_distance(close, threshold, distance: Decimal) -> bool:
-    price = valuation.finite_number(close)
-    limit = valuation.finite_number(threshold)
-    return price is not None and price > 0 and limit is not None and limit > 0 and price <= limit * (1 + distance)
 
 
 def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_report_id: int, older_period: str) -> bool:
@@ -39,7 +18,7 @@ def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_repo
     # older judgment itself to have read it, so a card made before a material disclosure cannot vote.
     company_key = stock_codes.normalize_key(code)
     items = [
-        e for e in scans.events(conn, code=company_key)
+        e for e in research_queries.events(conn, code=company_key)
         if e['severity'] >= 2
         and e['kind'] in ('major_risk', 'forecast')
         and e['action'] in ('deferred', 'queued_review', 'covered')
@@ -49,7 +28,7 @@ def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_repo
         return False
     row = conn.execute("SELECT body FROM reports WHERE id = ?", (older_report_id,)).fetchone()
     older_body = json.loads(row['body']) if row and row['body'] else {}
-    return any(scans.event_evidence(older_body, e)['state'] not in scans.RESOLVED for e in items)
+    return any(report.event_evidence(older_body, e)['state'] not in report.RESOLVED for e in items)
 
 
 @dataclass
@@ -59,13 +38,13 @@ class PeriodEvidence:
 
     def is_ready(self, close) -> bool:
         return self.status == '已独立二检' and all(
-            c['stance_action'] in ('等价格', '现在分批') and within_distance(close, c['threshold'], Decimal(0))
+            c['stance_action'] in ('等价格', '现在分批') and stance.within_distance(close, c['threshold'], Decimal(0))
             for c in self.cards)
 
     def auto_check_due(self, close) -> bool:
         # A missing confirmation on an existing pair is not permission to buy another study.
         return (self.status == '单卡待二检' and self.cards[0]['stance_action'] in ('等价格', '现在分批')
-                and within_distance(close, self.cards[0]['threshold'], RERUN_DISTANCE))
+                and stance.within_distance(close, self.cards[0]['threshold'], RERUN_DISTANCE))
 
 
 def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> PeriodEvidence:
@@ -76,7 +55,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
         WITH formal AS (
             SELECT r.id, r.created_at, coalesce(r.coverage,r.period) AS period
             FROM reports r JOIN runs u ON u.id=r.run_id
-            WHERE r.company_key=? AND {db.BLIND_FORMAL_REPORT}
+            WHERE r.company_key=? AND {research_queries.BLIND_FORMAL_REPORT}
         )
         SELECT f.id, f.period, u.id AS run_id, u.created_at AS requested_at, u.finished_at,
                json_type(u.request, '$.independent') AS independent, json_extract(u.identity, '$.contract') AS contract,
@@ -98,7 +77,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
         fields = stance.stance_summary({'stance_calc': frozen}, {})
         result.append(dict(report_id=row['id'], run_id=row['run_id'], contract=row['contract'], period=row['period'],
                            market_date=market_date, material_sha256=material_sha256,
-                           stance_action=fields['stance_action'], threshold=_threshold(fields, hurdle, day)))
+                           stance_action=fields['stance_action'], threshold=stance.buy_threshold(fields, hurdle, day)))
         if len(result) == 1:
             continue
         newest = rows[0]
@@ -114,7 +93,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
                 WHERE r.id IN (?, ?) AND length(json_extract(r.body,'$.material_sha256'))=64
                   AND json_extract(r.body,'$.material_sha256')=json_extract(u.identity,'$.material_sha256')
                   AND json_extract(r.body,'$.material_sha256')=json_extract(u.material,'$.sha256')
-                  AND (r.id != ? OR {db.isolated_blind_material_sql('u.material')})
+                  AND (r.id != ? OR {research_queries.isolated_blind_material_sql('u.material')})
                 """, (newest['id'], row['id'], newest['id'])).fetchone()[0]
             confirmed = bound == 2
         if not confirmed:

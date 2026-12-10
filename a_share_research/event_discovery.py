@@ -12,7 +12,10 @@ import time
 
 import pandas as pd
 
-from a_share_research import companies, db, disclosure_checks, market, material, ready_set, scans, service, sources, stock_codes
+from a_share_research import (
+    companies, db, disclosure_checks, market, material, ready_set, research_queries, scans, service, sources,
+)
+from a_share_research.core import stock_codes
 from a_share_research.account import ledger
 from a_share_research.core import boards
 from a_share_research.prompts import render_prompt
@@ -139,7 +142,7 @@ def load_eligible_pool(conn) -> tuple[str | None, dict[str, dict]]:
     ).fetchone()
     if row is None or not row["universe"]:
         return None, {}
-    untradable = service.research_untradable_boards(conn)
+    untradable = research_queries.active_untradable_boards(conn)
     rule = json.loads(row["rule"])
     universe = json.loads(row["universe"])
     raw_rows = list(universe.get("rows") or [])
@@ -170,7 +173,7 @@ def excluded_companies(conn) -> tuple[dict[str, str], set[str]]:
         row["company_key"]: row["max_coverage"]
         for row in conn.execute(
             "SELECT r.company_key, MAX(COALESCE(r.coverage, r.period)) AS max_coverage "
-            f"FROM reports r JOIN runs u ON u.id = r.run_id WHERE {db.BLIND_FORMAL_REPORT} "
+            f"FROM reports r JOIN runs u ON u.id = r.run_id WHERE {research_queries.BLIND_FORMAL_REPORT} "
             "GROUP BY r.company_key"
         )
         if row["max_coverage"]
@@ -188,7 +191,7 @@ def recent_blind_run_days(conn) -> dict[str, str]:
         row["company_key"]: row["latest_day"]
         for row in conn.execute(
             f"SELECT u.company_key, MAX(substr(u.created_at, 1, 10)) AS latest_day "
-            f"FROM runs u WHERE {db.RESEARCH_BLIND} GROUP BY u.company_key"
+            f"FROM runs u WHERE {research_queries.RESEARCH_BLIND} GROUP BY u.company_key"
         )
         if row["latest_day"]
     }
@@ -197,7 +200,7 @@ def recent_blind_run_days(conn) -> dict[str, str]:
 def submitted_state(conn, lookback_days: list[str], codes, *, today_iso: str) -> tuple[set[tuple[str, str]], int]:
     """Return `(submitted_events, daily_used)` for `event-discovery` across `lookback_days`."""
     key_to_event = {
-        service._request_key(REQUESTER, f"{day}:{code}"): (day, code)
+        research_queries.request_key(REQUESTER, f"{day}:{code}"): (day, code)
         for day in lookback_days
         for code in codes
     }
@@ -923,7 +926,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
         return False
     candidate = None
     with db.transaction(conn, immediate=False):
-        untradable = service.research_untradable_boards(conn)
+        untradable = research_queries.active_untradable_boards(conn)
         account = service.verified_research_account(conn)
         held = set(ledger.holding_codes(conn, account))
         _, active = excluded_companies(conn)
@@ -949,7 +952,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
     with db.transaction(conn):
         # Holdings, board permissions and exclusions may change while the scan ran outside the write lock.
         # The evidence files were verified above; this recheck only reads the locked snapshot.
-        untradable = service.research_untradable_boards(conn)
+        untradable = research_queries.active_untradable_boards(conn)
         account = service.verified_research_account(conn, verify_evidence=False)
         held = set(ledger.holding_codes(conn, account))
         _, active = excluded_companies(conn)
@@ -960,7 +963,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
         latest = scans.card_or_none(conn, code)
         if latest is None or latest['report_id'] != first_report or latest['status'] != '有效':
             return False
-        run_id = service.submit(conn, code, request_id, name=name, independent=True)
+        run_id = research_queries.enqueue_blind_run(conn, request_id, code=code, name=name, independent=True)
         log.info("event_discovery queued blind rerun %s for %s on %s", run_id, request_id, day)
         return True
 
@@ -1033,11 +1036,10 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
         "discovery_question.j2", event=best, trap=best["windfall"], one_off=best.get("one_off", False),
     ).strip()
     frozen_events = _trigger_events(best, as_of=at.date())
-    run_id = service.submit(
+    run_id = research_queries.enqueue_blind_run(
         conn,
-        best["code"],
         f"{ann_compact}:{best['code']}",
-        name=best["name"],
+        code=best["code"], name=best["name"],
         question=question,
         requester=REQUESTER,
         events=frozen_events or None,

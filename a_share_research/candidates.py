@@ -3,14 +3,14 @@ from datetime import date, timedelta
 from decimal import Decimal
 import sqlite3
 
-from a_share_research import db, event_discovery, overview, ready_set, scans, service
+from a_share_research import db, event_discovery, overview, ready_set, research_queries, scans, service, stance
 from a_share_research.account import ledger
 from a_share_research.core import boards
 
 
 def _sources(conn) -> dict[str, str]:
     batches = [row[0] for row in conn.execute('SELECT id FROM batches')]
-    capital = {service._request_key('capital-decision', f'{ident}:{code}') for ident, code in conn.execute(
+    capital = {research_queries.request_key('capital-decision', f'{ident}:{code}') for ident, code in conn.execute(
         "SELECT r.id, ask.value ->> '$.code' FROM capital_recommendations r, json_each(r.proposal, '$.research') ask")}
 
     # The first published blind card establishes provenance; later scans and confirmations retain it.
@@ -18,7 +18,7 @@ def _sources(conn) -> dict[str, str]:
         WITH first AS (
             SELECT u.id, u.company_key, row_number() OVER (
                 PARTITION BY r.company_key ORDER BY r.created_at, r.id) AS seq
-            FROM reports r JOIN runs u ON u.id=r.run_id WHERE {db.BLIND_FORMAL_REPORT}
+            FROM reports r JOIN runs u ON u.id=r.run_id WHERE {research_queries.BLIND_FORMAL_REPORT}
         )
         SELECT f.company_key, coalesce(original.request_id, u.request_id) AS key,
                coalesce(original.created_at, u.created_at) AS created_at,
@@ -32,7 +32,7 @@ def _sources(conn) -> dict[str, str]:
     for row in rows:
         code, key = row['company_key'], row['key']
         if row['batch_id'] is not None or any(
-            key == service._request_key('screening-batch', f'batch{ident}:{code}') for ident in batches
+            key == research_queries.request_key('screening-batch', f'batch{ident}:{code}') for ident in batches
         ):
             source = '年度池'
         elif key in capital:
@@ -41,7 +41,7 @@ def _sources(conn) -> dict[str, str]:
             # Discovery keys contain the disclosure date, which can precede the enqueue date.
             submitted = date.fromisoformat(row['created_at'][:10])
             dates = (submitted - timedelta(days=i) for i in range(event_discovery.MAX_CALENDAR_LOOKBACK_DAYS))
-            event = any(key == service._request_key(event_discovery.REQUESTER, f'{day:%Y%m%d}:{code}') for day in dates)
+            event = any(key == research_queries.request_key(event_discovery.REQUESTER, f'{day:%Y%m%d}:{code}') for day in dates)
             source = '事件发现' if event else '所有者'
         sources[code] = source
     return sources
@@ -53,14 +53,14 @@ def library(conn: sqlite3.Connection) -> dict:
         try:
             account = service.verified_research_account(conn, verify_evidence=False)
             held = set(ledger.holding_codes(conn, account))
-        except (service.RequestError, ledger.LedgerError) as exc:
+        except (research_queries.RequestError, ledger.LedgerError) as exc:
             gaps.append(f'持仓范围未核实：{exc}')
             held, names = set(), {}
         else:
             names = overview.holding_names(conn, account)
         try:
-            blocked = service.research_untradable_boards(conn)
-        except service.RequestError as exc:
+            blocked = research_queries.active_untradable_boards(conn)
+        except research_queries.RequestError as exc:
             gaps.append(f'板块权限未核实：{exc}')
             blocked = None
 
@@ -76,7 +76,7 @@ def library(conn: sqlite3.Connection) -> dict:
             close = quote['last_close']
             evidence = ready_set.period_evidence(conn, card, day)
             thresholds = [c['threshold'] for c in evidence.cards]
-            if not evidence.cards and card and (single := ready_set.card_threshold(card, day)) is not None:
+            if not evidence.cards and card and (single := stance.card_threshold(card, day)) is not None:
                 # A pre-stance card can still have a frozen hurdle, but cannot confirm a new position.
                 thresholds = [single]
             limit = min(thresholds) if thresholds and None not in thresholds else None
@@ -88,6 +88,6 @@ def library(conn: sqlite3.Connection) -> dict:
                        confirmation=evidence.status, pair=evidence.cards,
                        blocked_board=boards.LABELS[boards.board(code)] if untradable else None,
                        ready=None if gaps or code in held else valid and not untradable and evidence.is_ready(close))
-            near = valid and not untradable and ready_set.within_distance(close, limit, ready_set.RERUN_DISTANCE)
+            near = valid and not untradable and stance.within_distance(close, limit, ready_set.RERUN_DISTANCE)
             (visible if code in held or near else rest).append(row)
     return dict(visible=visible, rest=rest, gaps=gaps, near_pct=int(100 * ready_set.RERUN_DISTANCE))

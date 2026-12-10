@@ -8,7 +8,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from a_share_research import api_keys, db, gate
+from a_share_research import api_keys, db, gate, research_queries
 from a_share_research.policy import account_input, identity
 
 
@@ -31,21 +31,7 @@ def _text(value, name, limit=128):
 
 
 def _version(conn, selected):
-    row = conn.execute('SELECT manifest FROM policy_versions WHERE identity=?',(selected,)).fetchone()
-    if row is None:
-        raise PolicyError('政策身份未登记；不能将旧投影 profile 当作完整政策',404)
-    try:
-        manifest = json.loads(row[0])
-        if (not isinstance(manifest, dict) or type(manifest.get('schema_version')) is not int
-                or not isinstance(manifest.get('policy'), str)
-                or not isinstance(manifest.get('parameters'), dict) or not manifest['parameters']
-                or manifest.get('identity') != selected):
-            raise identity.IdentityError('policy manifest malformed or differs from key')
-        if manifest['schema_version'] not in (1, 2):
-            identity.verify(manifest)
-    except (ValueError,KeyError,TypeError) as exc:
-        raise PolicyError(f'政策身份记录损坏：{exc}') from None
-    return manifest
+    return research_queries.read_policy_version(conn, selected, error_cls=PolicyError)
 
 
 def _register_in_tx(conn, parameters: dict):
@@ -66,27 +52,16 @@ def register(conn, parameters: dict):
 
 
 def _current(conn):
-    cursor = conn.execute('SELECT * FROM policy_activations ORDER BY id DESC LIMIT 1')
-    row = cursor.fetchone()
-    return dict(zip([c[0] for c in cursor.description],row)) if row else None
+    return research_queries.read_policy_activation(conn)
 
 
 def _read_state(conn):
     """Read in an already authorized caller's transaction; never infer a legacy fallback."""
-    activation = _current(conn)
-    if activation is None:
-        return dict(activation=None,manifest=None,installed=False)
-    manifest = _version(conn,activation['identity'])
-    return dict(activation=activation,manifest=manifest,installed=identity.installed(manifest))
+    return research_queries.read_policy_state(conn, error_cls=PolicyError)
 
 
 def _active_policy(conn):
-    state = _read_state(conn)
-    if state['activation'] is None:
-        raise PolicyError('生效政策尚未启用，请先读取当前指针')
-    if not state['installed']:
-        raise PolicyError('当前生效政策的身份版本与运行版本不一致，须重新登记并启用')
-    return state['activation'], state['manifest']
+    return research_queries.read_active_policy(conn, error_cls=PolicyError)
 
 
 def _state(conn, principal):
@@ -401,8 +376,6 @@ def inspect(conn):
     if activation and activation['request_id'] is not None:
         try:
             manifest = _version(conn, activation['identity'])
-            if manifest['schema_version'] not in (1, 2):
-                identity.verify(manifest)
             previous = conn.execute('SELECT MAX(id) FROM policy_activations WHERE id<?',
                                     (activation['id'],)).fetchone()[0] or 0
             if manifest['policy'] != activation['policy'] or previous != activation['expected_id']:

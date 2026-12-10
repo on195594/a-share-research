@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 import a_share_research
-from a_share_research import db, price, reading, service
+from a_share_research import db, price, reading, research_queries, service
 from a_share_research.companies import due_report
 from support.continuation import load
 
@@ -171,7 +171,7 @@ def _coverage(report: dict) -> str:
     connection = sqlite3.connect(":memory:")
     connection.execute("CREATE TABLE reports (period TEXT, body TEXT)")
     connection.execute("INSERT INTO reports VALUES (?, ?)", (report["period"], json.dumps({"table": report["table"]})))
-    return connection.execute(f"SELECT {db.COVERAGE} FROM reports r").fetchone()[0]
+    return connection.execute(f"SELECT {research_queries.COVERAGE} FROM reports r").fetchone()[0]
 
 
 def test_early_reports_cover_their_newer_financial_table():

@@ -15,7 +15,8 @@ from datetime import date, datetime, timedelta
 from heapq import heappop, heappush
 from pathlib import Path
 
-from a_share_research import market as market_gateway, report as report_body, screening, validation, valuation
+from a_share_research import market as market_gateway, report as report_body, validation, valuation
+from a_share_research.core.market_data import compact_date, positive_finite
 from a_share_research.db import SHANGHAI
 
 log = logging.getLogger(__name__)
@@ -245,9 +246,9 @@ def load_market(pro, reports: list[dict], today: date) -> tuple[list[str], dict,
     if not reports:
         return [], {}, {}
     start = min(r["completed"] for r in reports).date()
-    end = screening._compact(today)
+    end = compact_date(today)
     # Six calendar years comfortably cover the requested 1250 prior SSE sessions.
-    calendar = market_gateway.trade_days(pro, screening._compact(start - timedelta(days=6 * 366)), end)
+    calendar = market_gateway.trade_days(pro, compact_date(start - timedelta(days=6 * 366)), end)
 
     def series(api, code, since, field):
         out = {}
@@ -256,18 +257,18 @@ def load_market(pro, reports: list[dict], today: date) -> tuple[list[str], dict,
             frame = market_gateway.retrying_query(pro, api, ts_code=code, start_date=lo, end_date=hi,
                                      fields=f"trade_date,{field}")
             for day, value in zip(frame["trade_date"].astype(str), frame[field]):
-                if not screening._positive(value):
+                if not positive_finite(value):
                     if field == "pe_ttm":
                         out[day] = None
                         continue
-                    raise screening.ScreenError(f"{api} {code} {day} {field} 无效")
+                    raise market_gateway.ScreenError(f"{api} {code} {day} {field} 无效")
                 out[day] = float(value)
         return out
 
-    benchmark = series("index_daily", validation.BENCHMARK, screening._compact(start), "close")
+    benchmark = series("index_daily", validation.BENCHMARK, compact_date(start), "close")
     market = {}
     for code in sorted({r["code"] for r in reports}):
-        since = screening._compact(min(r["completed"] for r in reports if r["code"] == code).date())
+        since = compact_date(min(r["completed"] for r in reports if r["code"] == code).date())
         prior = [d for d in calendar if d < since]
         pe_start = prior[-PE_WINDOW] if len(prior) >= PE_WINDOW else calendar[0] if calendar else since
         closes, adjusted = {}, {}

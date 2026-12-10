@@ -14,7 +14,8 @@ from typing import Annotated
 
 from pydantic import Field, StrictInt, model_serializer, model_validator
 
-from a_share_research import api_keys, db, gate, stock_codes
+from a_share_research import api_keys, db, gate, research_queries
+from a_share_research.core import stock_codes
 from a_share_research.account import evidence, positions
 from a_share_research.account.reconciliation import Event, Money, Opening, Snapshot, Value, ValuationTime, identity, money, project, reconcile
 
@@ -448,7 +449,7 @@ def research_available_at_trade(conn: sqlite3.Connection, account_id: str) -> li
                substr(available.created_at, 1, 10) = substr(t.occurred_at, 1, 10) AS same_day
           FROM trades t LEFT JOIN reports available ON available.id = (
                SELECT r.id FROM reports r JOIN runs u ON u.id = r.run_id
-                WHERE r.company_key = t.company_key AND {db.BLIND_FORMAL_REPORT}
+                WHERE r.company_key = t.company_key AND {research_queries.BLIND_FORMAL_REPORT}
                   AND r.created_at <= t.occurred_at AND (u.finished_at IS NULL OR u.finished_at <= t.occurred_at)
                 ORDER BY r.created_at DESC, r.id DESC LIMIT 1
           )
