@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
 from pydantic import Field, StrictInt, model_serializer, model_validator
 
@@ -84,9 +84,16 @@ def bound_account(conn: sqlite3.Connection) -> dict:
     return {'account_id': row[0], 'account_scope': row[1]}
 
 
+def _validate_account_scope(account_scope: str) -> None:
+    if not isinstance(account_scope, str) or not account_scope or account_scope != account_scope.strip():
+        raise LedgerError('账户范围须为非空字符串且首尾无空白', 422)
+
+
 def bind_account(conn: sqlite3.Connection, account_id: str, account_scope: str | None = None) -> dict:
     """Select one existing book atomically, preserving its immutable opening scope."""
     account_id = account_key(account_id)
+    if account_scope is not None:
+        _validate_account_scope(account_scope)
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         row = conn.execute('SELECT account_scope FROM account_books WHERE account_id=?', (account_id,)).fetchone()
         if row is None:
@@ -141,10 +148,9 @@ def holding_codes(conn: sqlite3.Connection, account_id: str) -> list[str]:
 
 def initialize(conn: sqlite3.Connection, principal: api_keys.Principal, account_id: str, opening: Opening,
                opened_at: datetime, evidence_directory: Path, evidence_hash: str, *, tolerance: Decimal,
-               account_scope: Literal['real', 'paper'] = 'real') -> dict:
+               account_scope: str = 'real') -> dict:
     """Create the immutable opening for an economic account."""
-    if account_scope not in ('real', 'paper'):
-        raise LedgerError('账户范围须为 real 或 paper', 422)
+    _validate_account_scope(account_scope)
     account_id = account_key(account_id)
     opening = Opening.model_validate(opening)
     tolerance = money(tolerance)

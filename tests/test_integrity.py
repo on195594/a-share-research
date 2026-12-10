@@ -184,6 +184,21 @@ def test_report_pointing_at_another_material_snapshot_is_listed(tmp_path):
     assert problems == [f"报告 1：引用的材料快照与任务 {run_id} 记录不符"]
 
 
+def test_legacy_report_without_material_sha256_passes_while_non_str_fails(tmp_path):
+    conn, run_id = research_db(tmp_path)
+    publish(conn, run_id, MATERIAL, "2025-12-31", False, None,
+            {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period},
+            judgment=judgment_identity())
+    conn.close()
+    problems, _ = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
+    assert problems == []
+
+    with sqlite3.connect(tmp_path / "app.db", isolation_level=None) as conn:
+        conn.execute("UPDATE reports SET body = json_set(body, '$.material_sha256', 123) WHERE id = 1")
+    problems, _ = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
+    assert problems == [f"报告 1：引用的材料快照与任务 {run_id} 记录不符"]
+
+
 def test_pre_cutover_database_is_rejected_read_only(tmp_path):
     path = tmp_path / 'old.db'
     with sqlite3.connect(path) as conn:

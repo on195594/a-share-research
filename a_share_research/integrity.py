@@ -119,7 +119,10 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
         body = _object(report["body"])
         if body is None:
             problems.append(f"报告 {report['id']}：正文不是 JSON 对象")
-        elif not isinstance(body.get("material_sha256"), str) or materials.get(report["run_id"]) != body["material_sha256"]:
+        elif body.get("material_sha256") is not None and (
+            not isinstance(body.get("material_sha256"), str)
+            or materials.get(report["run_id"]) != body["material_sha256"]
+        ):
             problems.append(f"报告 {report['id']}：引用的材料快照与任务 {report['run_id']} 记录不符")
     for report in conn.execute(f"SELECT id FROM reports r WHERE CASE WHEN json_valid(body)"
                                f" THEN coverage IS NOT {research_queries.COVERAGE} END ORDER BY id"):

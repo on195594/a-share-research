@@ -11,6 +11,31 @@ from a_share_research.account.reconciliation import Event, Opening
 from support.accounts import batch, buy, submit
 
 
+def test_masked_broker_scope_round_trips_through_opening_and_binding(book):
+    conn, principal, directory, sha = book
+    scope = '78***123'
+    state = ledger.initialize(conn, principal, 'broker', Opening(positions={}, cash='0'),
+                              datetime.fromisoformat('2026-10-01T00:00:00+08:00'), directory, sha,
+                              tolerance=Decimal(0), account_scope=scope)
+    assert state['account_scope'] == scope
+    assert ledger.bind_account(conn, 'broker', scope) == {'account_id': 'broker', 'account_scope': scope}
+    assert ledger.bound_account(conn)['account_scope'] == scope
+
+
+@pytest.mark.parametrize('scope', ['', ' real ', '\t31***349', 123])
+def test_invalid_scope_rejected_at_opening_and_binding(book, scope):
+    conn, principal, directory, sha = book
+    with pytest.raises(ledger.LedgerError) as opening:
+        ledger.initialize(conn, principal, 'broker', Opening(positions={}, cash='0'),
+                          datetime.fromisoformat('2026-10-01T00:00:00+08:00'), directory, sha,
+                          tolerance=Decimal(0), account_scope=scope)
+    assert opening.value.status == 422
+    with pytest.raises(ledger.LedgerError) as binding:
+        ledger.bind_account(conn, 'a', scope)
+    assert binding.value.status == 422
+    assert not conn.execute("SELECT 1 FROM account_books WHERE account_id='broker' OR is_bound=1").fetchone()
+
+
 def test_posted_retries_and_cross_batch_duplicates_are_not_new_events(book):
     value=batch(book)
     result=submit(book,value)

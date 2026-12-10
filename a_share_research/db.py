@@ -321,7 +321,7 @@ CREATE TABLE oauth_tokens (
 CREATE TABLE account_books (
     account_id TEXT PRIMARY KEY,
     version INTEGER NOT NULL DEFAULT 0,
-    account_scope TEXT NOT NULL DEFAULT 'real' CHECK (account_scope IN ('real', 'paper')),
+    account_scope TEXT NOT NULL DEFAULT 'real' CHECK (length(account_scope) > 0 AND account_scope = trim(account_scope)),
     is_bound INTEGER NOT NULL DEFAULT 0 CHECK (is_bound IN (0, 1)),
     opened_at TEXT NOT NULL,
     created_at TEXT NOT NULL,

@@ -116,6 +116,18 @@ def test_baseline_inventory_and_idempotence(tmp_path):
             db.check_ready(conn)
 
 
+def test_account_books_scope_accepts_masked_broker_id_and_rejects_malformed_variants(book):
+    conn = book[0]
+    insert = """INSERT INTO account_books(account_id,account_scope,opened_at,created_at,opening_evidence,tolerance,opening,projection)
+                SELECT 'broker',?,opened_at,created_at,opening_evidence,tolerance,opening,projection
+                FROM account_books WHERE account_id='a'"""
+    for invalid in ('', ' real '):
+        with pytest.raises(sqlite3.IntegrityError, match='CHECK constraint failed'):
+            conn.execute(insert, (invalid,))
+    conn.execute(insert, ('31***349',))
+    assert conn.execute("SELECT account_scope FROM account_books WHERE account_id='broker'").fetchone()[0] == '31***349'
+
+
 def test_concurrent_connections_migrate_once(tmp_path):
     path = tmp_path / "app.db"
 
