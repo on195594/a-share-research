@@ -27,6 +27,7 @@ from a_share_research.core.market_data import (
     MarketDataResult,
     now,
 )
+from a_share_research.core.providers.http_common import redact_credentials
 
 T = TypeVar("T")
 Clock = Callable[[], float]
@@ -147,9 +148,7 @@ def classify_tushare_exception(
     exc: Exception,
     token: str | None = None,
 ) -> tuple[MarketDataErrorCode, str]:
-    message = str(exc)
-    if token:
-        message = message.replace(token, "[REDACTED]")
+    message = redact_credentials(str(exc), token)
     lowered = message.lower()
     if is_transient_network_error(exc):
         code = TIMEOUT if "timeout" in " ".join(_exception_class_names(exc)).lower() else REMOTE_DISCONNECTED

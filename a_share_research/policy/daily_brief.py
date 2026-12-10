@@ -158,7 +158,7 @@ def evaluate(bundle: dict, parameters: dict) -> dict:
 
 def _dividend_response(code: str) -> dict:
     """Keep provider-normalized rows and safe provenance, including failed acquisition."""
-    from a_share_research.core.providers import TushareDividendProvider
+    from a_share_research.core.providers.tushare_financials import TushareDividendProvider
     failed = dict(rows=None, source='tushare.dividend', status='failed', fetched_at=domain.cst_now().isoformat(),
                   source_as_of=None, error_code='UNKNOWN_ERROR', error_type=None)
     try:

@@ -12,9 +12,9 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from requests import ConnectionError
 
 from a_share_research import api_keys, db, oauth_store, service
+from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.account import evidence, ledger
 from a_share_research.account.reconciliation import Opening
 from a_share_research.tools import registry, remote_mcp
@@ -231,7 +231,7 @@ def test_tool_errors_keep_field_paths_and_hide_upstream_exceptions(remote, monke
     assert absent['isError'] and '报告' in absent['content'][0]['text']
 
     def upstream_unavailable(conn):
-        raise ConnectionError('private upstream URL')
+        raise ProviderTransportError('private upstream URL')
 
     monkeypatch.setattr(service, 'company_cards', upstream_unavailable)
     failure = call(client, token, 'research_cards')

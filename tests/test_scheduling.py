@@ -645,7 +645,7 @@ def test_actual_ledger_collector_reads_canonical_lines_without_writing_state(tmp
 
 
 def test_provider_evidence_preserves_null_cells_without_rounding_and_sanitizes_errors(monkeypatch):
-    from a_share_research.core import providers
+    from a_share_research.core.providers import tushare_financials
     amount = 0.1234567890123456  # Explicit precision boundary variant, not a financial assertion.
     frame = pd.DataFrame([dict(div_proc='实施', record_date='2026-09-17', ex_date=None,
                               pay_date=None, cash_div_tax=amount, stk_div=float('nan'))])
@@ -653,7 +653,7 @@ def test_provider_evidence_preserves_null_cells_without_rounding_and_sanitizes_e
     class Provider:
         def __init__(self, **kwargs): pass
         def fetch_dividend_history(self, code): return response
-    monkeypatch.setattr(providers, 'TushareDividendProvider', Provider)
+    monkeypatch.setattr(tushare_financials, 'TushareDividendProvider', Provider)
     captured = daily_brief._dividend_response('000963')
     assert captured['rows'][0]['cash_div_tax'] == amount and captured['rows'][0]['stk_div'] is None
     assert captured['fetched_at'] == response.fetched_at
@@ -708,7 +708,7 @@ def test_response_preserves_precision_nulls_and_sanitizes_exception():
 
 @pytest.mark.parametrize('index_mode', ['failed', 'before-first-event'])
 def test_collector_keeps_all_history_and_skips_stocks_without_valuation(tmp_path, monkeypatch, index_mode):
-    from a_share_research.core import providers
+    from a_share_research.core.providers import tushare_quotes
     from a_share_research.policy.v0 import domain
     for path, conn, principal, directory, sha in ledger_book(tmp_path):
         now = datetime.fromisoformat('2026-11-02T15:35:00+08:00')
@@ -724,7 +724,7 @@ def test_collector_keeps_all_history_and_skips_stocks_without_valuation(tmp_path
                 frame = pd.DataFrame([dict(date='2026-08-31', close=100.)])
                 return MarketDataResult(frame, 'ok', 'fixture', now.isoformat())
             def fetch_close_price(self, *args): pytest.fail('cannot fetch stock without valuation')
-        monkeypatch.setattr(providers, 'TushareMarketDataProvider', Provider)
+        monkeypatch.setattr(tushare_quotes, 'TushareMarketDataProvider', Provider)
         source = monitor._source(conn, tmp_path)
         before = list(conn.iterdump())
         value = benchmark.collect(path, scoped_parameters(), '2026-11-02', source=source)

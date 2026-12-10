@@ -18,6 +18,7 @@ from a_share_research import (
 from a_share_research.core import stock_codes
 from a_share_research.account import ledger
 from a_share_research.core import boards
+from a_share_research.core.providers import cninfo_disclosures
 from a_share_research.prompts import render_prompt
 from a_share_research.screening_factors import windfall
 
@@ -713,40 +714,16 @@ def fetch_cninfo_periodic(
     day_iso: str, *, end_iso: str | None = None, session=None, max_pages: int = CNINFO_MAX_PAGES
 ) -> tuple[list[dict], bool]:
     """Query cninfo whole-market periodic announcements for a calendar window."""
-    http = session or companies.SESSION
-    rows: list[dict] = []
-    truncated = False
     window_end = end_iso or day_iso
-    for page in range(1, max_pages + 1):
-        response = http.post(
-            f"{companies.CNINFO}/hisAnnouncement/query",
-            timeout=30,
-            data={
-                "stock": "",
-                "tabName": "fulltext",
-                "pageSize": str(sources.ANNOUNCEMENT_PAGE_SIZE),
-                "pageNum": str(page),
-                "column": "",
-                "plate": "",
-                "searchkey": "",
-                "secid": "",
-                "category": CNINFO_PERIODIC_CATEGORY,
-                "seDate": f"{day_iso}~{window_end}",
-                "sortName": "",
-                "sortType": "",
-                "isHLtitle": "false",
-            },
+    try:
+        rows, truncated = cninfo_disclosures.query_announcements(
+            since=day_iso, until=window_end, stock="", query="", category=CNINFO_PERIODIC_CATEGORY,
+            page_size=sources.ANNOUNCEMENT_PAGE_SIZE, max_pages=max_pages, session=session,
         )
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict) or "announcements" not in data:
-            raise companies.SourceError("巨潮公告目录返回格式异常")
-        rows.extend(data.get("announcements") or [])
-        if not data.get("hasMore"):
-            break
-        if page == max_pages:
-            truncated = True
-            log.warning("event_discovery cninfo periodic %s~%s truncated at max_pages=%s", day_iso, window_end, max_pages)
+    except ValueError as exc:
+        raise companies.SourceError(str(exc)) from exc
+    if truncated:
+        log.warning("event_discovery cninfo periodic %s~%s truncated at max_pages=%s", day_iso, window_end, max_pages)
     return rows, truncated
 
 

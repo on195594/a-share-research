@@ -5,145 +5,24 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 
-import requests
-
+from a_share_research.core.providers.sina_quotes import (
+    SINA_BATCH_SIZE as SINA_BATCH_SIZE,
+    PriceQuote,
+    fetch_current_price_quotes as fetch_current_price_quotes,
+    fetch_sina_batch_quotes as fetch_sina_batch_quotes,
+    fetch_sina_lines,
+    parse_sina_quote_line as parse_sina_quote_line,
+    positive_field,
+    requests as requests,  # Phase 0 compatibility for callers patching market_quotes.requests.get.
+    sina_fields,
+    sina_query_prefix as sina_query_prefix,
+)
 from a_share_research.core.stock_codes import to_tushare_stock_code
 
 logger = logging.getLogger(__name__)
 _CST = timezone(timedelta(hours=8))
-
-
-@dataclass(frozen=True)
-class PriceQuote:
-    """一条实时行情及交易所返回的日期、时间。"""
-
-    price: float
-    quote_date: str | None
-    quote_time: str | None
-    source: str | None = None
-    suspended: bool | None = None
-    limit_down_locked: bool | None = None
-    trading_status: str | None = None
-    previous_close: float | None = None
-    industry_change_pct: float | None = None
-    industry_source: str | None = None
-    industry_as_of: str | None = None
-    conflicted: bool = False
-
-    @property
-    def quote_as_of(self) -> str | None:
-        if not self.quote_date or not self.quote_time:
-            return None
-        return f"{self.quote_date}T{self.quote_time}"
-
-
-def sina_query_prefix(code: str) -> str:
-    return (
-        "sh"
-        if code.startswith(("5", "6"))  # Shanghai stocks and funds
-        else ("bj" if code.startswith(("4", "8", "920")) else "sz")
-    )
-
-
-def _sina_fields(line: str, codes: set[str]) -> tuple[str, list[str]] | None:
-    line = line.strip()
-    idx = line.find("hq_str_")
-    eq_idx = line.find("=")
-    if idx == -1 or eq_idx == -1:
-        return None
-    code = line[idx + 7 : eq_idx][-6:]
-    start = line.find('"') + 1
-    end = line.rfind('"')
-    if code not in codes or start <= 0 or end <= start:
-        return None
-    return code, line[start:end].split(",")
-
-
-def _positive(fields: list[str], index: int) -> float | None:
-    try:
-        value = float(fields[index])
-    except (IndexError, ValueError):
-        return None
-    return value if math.isfinite(value) and value > 0 else None
-
-
-def parse_sina_quote_line(
-    line: str,
-    codes: set[str],
-) -> tuple[str, float, str | None, str | None, float | None] | None:
-    """Parse one Sina quote line into code, price and quote timestamp."""
-    parsed = _sina_fields(line, codes)
-    if parsed is None:
-        return None
-    code, fields = parsed
-    if len(fields) < 4:
-        return None
-    try:
-        price = float(fields[3])
-    except ValueError:
-        return None
-    # Sina reports 0.000 before the first trade of the day (and for halted symbols); that is no quote.
-    if not (math.isfinite(price) and price > 0):
-        return None
-    try:
-        previous_close = float(fields[2]) if fields[2] else None
-    except ValueError:
-        previous_close = None
-    if len(fields) >= 32:
-        quote_date = fields[30] or None
-        quote_time = fields[31] or None
-    else:
-        quote_date = quote_time = None
-    return code, price, quote_date, quote_time, previous_close
-
-
-SINA_BATCH_SIZE = 800  # symbols per hq.sinajs.cn request
-
-
-def _fetch_sina_lines(codes: list[str], workers: int = 1) -> dict[str, str]:
-    """Raw quote lines by code; a failed request leaves its symbols out."""
-    def fetch(batch: list[str]) -> dict[str, str]:
-        try:
-            response = requests.get(
-                f"https://hq.sinajs.cn/list={','.join(sina_query_prefix(code) + code for code in batch)}",
-                headers={"Referer": "https://finance.sina.com.cn"},
-                timeout=10,
-            )
-            response.encoding = "gbk"
-        except requests.RequestException:
-            logger.exception("Batch fetch current prices failed for %d symbols", len(batch))
-            return {}
-        wanted = set(batch)
-        return {
-            parsed[0]: line
-            for line in response.text.split("\n")
-            if (parsed := _sina_fields(line, wanted)) is not None
-        }
-
-    batches = [codes[start : start + SINA_BATCH_SIZE] for start in range(0, len(codes), SINA_BATCH_SIZE)]
-    lines: dict[str, str] = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for found in pool.map(fetch, batches):
-            lines.update(found)
-    return lines
-
-
-def fetch_sina_batch_quotes(
-    codes: list[str],
-) -> dict[str, tuple[float, str | None, str | None, float | None] | None]:
-    """Fetch quotes in requests of at most ``SINA_BATCH_SIZE`` symbols; failed symbols map to ``None``."""
-    result: dict[str, tuple[float, str | None, str | None, float | None] | None] = {
-        code: None for code in codes
-    }
-    for code, line in _fetch_sina_lines(codes).items():
-        parsed = parse_sina_quote_line(line, {code})
-        if parsed is not None:
-            result[code] = parsed[1:]
-    return result
 
 
 # Sina field 32 trading state, verified against suspend_d on 2026-12-04: 00 trading, 03
@@ -198,7 +77,7 @@ def live_prices(lines: Mapping[str, str], as_of: datetime) -> tuple[dict[str, fl
     """Trading prices stamped within 120 seconds of ``as_of``, and halted codes."""
     prices, halted = {}, set()
     for code, line in lines.items():
-        parsed = _sina_fields(line, {code})
+        parsed = sina_fields(line, {code})
         fields = parsed[1] if parsed else []
         status = fields[32] if len(fields) > 32 else None
         stamped = _sina_time(fields)
@@ -206,7 +85,7 @@ def live_prices(lines: Mapping[str, str], as_of: datetime) -> tuple[dict[str, fl
             halted.add(code)
         elif (
             status == _SINA_TRADING
-            and (price := _positive(fields, 3)) is not None
+            and (price := positive_field(fields, 3)) is not None
             and stamped is not None
             and abs((as_of - stamped).total_seconds()) <= 120
         ):
@@ -218,14 +97,14 @@ def review_quote(
     code: str, line: str | None, floor: float | None, halted_today: bool, today: str
 ) -> PriceQuote | None:
     """A same-day quote with its tradability, or None when the line cannot establish it."""
-    parsed = _sina_fields(line, {code}) if line else None
+    parsed = sina_fields(line, {code}) if line else None
     if parsed is None:
         return None
     fields = parsed[1]
     status = fields[32] if len(fields) > 32 else None
     if len(fields) < 32 or fields[30] != today or status not in {_SINA_TRADING, _SINA_HALTED}:
         return None
-    price, previous_close = _positive(fields, 3), _positive(fields, 2)
+    price, previous_close = positive_field(fields, 3), positive_field(fields, 2)
     base = dict(quote_date=fields[30], quote_time=fields[31] or None, source="sina", previous_close=previous_close)
     if halted_today or status == _SINA_HALTED:
         reference = price or previous_close
@@ -296,10 +175,10 @@ def fetch_stop_review(
             snapshot = limit_down_snapshot(
                 floors, prices, halted, as_of=datetime.combine(now.date(), time(15), _CST), final=True
             )
-            lines = _fetch_sina_lines(codes)
+            lines = fetch_sina_lines(codes)
         else:
             as_of = datetime.now(_CST)
-            lines = _fetch_sina_lines(sorted(floors), workers=_MARKET_WORKERS)
+            lines = fetch_sina_lines(sorted(floors), workers=_MARKET_WORKERS)
             prices, live_halted = live_prices(lines, as_of)
             snapshot = limit_down_snapshot(floors, prices, halted | live_halted, as_of=as_of, final=False)
     except Exception:  # provider failures leave P3 incomplete; the check still reports
@@ -311,21 +190,3 @@ def fetch_stop_review(
         if quote is not None:
             reviewed[code] = quote
     return reviewed, snapshot
-
-
-def fetch_current_price_quotes(codes: list[str]) -> dict[str, PriceQuote | None]:
-    """Fetch a batch of quotes with source timestamps and previous closes."""
-    return {
-        code: (
-            PriceQuote(
-                price=raw[0],
-                quote_date=raw[1],
-                quote_time=raw[2],
-                source="sina",
-                previous_close=raw[3],
-            )
-            if raw is not None
-            else None
-        )
-        for code, raw in fetch_sina_batch_quotes(codes).items()
-    }

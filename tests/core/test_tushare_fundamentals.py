@@ -247,7 +247,7 @@ def test_read_cached_industry_map_rejects_invalid_mapping(tmp_path, industry_map
 
 
 def test_fundamentals_provider_uses_injected_client_and_rate_limiter(tmp_path):
-    from a_share_research.core.providers import TushareRateLimiter
+    from a_share_research.core.providers.tushare_common import TushareRateLimiter
 
     waits: list[str] = []
 

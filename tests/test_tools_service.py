@@ -3,9 +3,9 @@ from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
-from requests import ConnectionError as UpstreamConnectionError
 
 from a_share_research import api_keys, companies, db, service
+from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.tools.control import ControlError, Gate
 from a_share_research.tools.registry import Arguments, Context, Payload, TOOLS, ToolError, invoke
 from support.mcp import ORIGIN, list_tools, protocol_error, rpc, tool_data, tool_error
@@ -43,7 +43,7 @@ def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tm
         assert tool_data(tools, second, 'research_status', by_key)['data']['id'] == other['run_id']
 
         def unavailable():
-            raise UpstreamConnectionError('offline directory')
+            raise ProviderTransportError('offline directory')
 
         monkeypatch.setattr(companies, 'stock_list', unavailable)
         assert tool_data(tools, first, 'research_request', legacy)['data']['run_id'] == old_run
@@ -87,7 +87,7 @@ def test_owner_form_replays_the_accepted_short_name_during_directory_outage(web,
         assert accepted.status_code == 303
 
         def unavailable():
-            raise UpstreamConnectionError('offline directory')
+            raise ProviderTransportError('offline directory')
 
         monkeypatch.setattr(companies, 'stock_list', unavailable)
         replay = browser.post('/research', headers=origin, data=args)
@@ -146,7 +146,7 @@ def test_service_connection_enforces_declared_access(setup, monkeypatch):
 
 
 @pytest.mark.parametrize('error', [service.RequestError('暂时无法连接巨潮资讯，请稍后重试', 503),
-                                   UpstreamConnectionError('connection unavailable')])
+                                   ProviderTransportError('connection unavailable')])
 def test_upstream_failure_is_retryable(setup, monkeypatch, error):
     _, tokens, client = setup
 
@@ -358,7 +358,7 @@ def test_capital_scores_and_company_lookup_tools(web, tmp_path, mcp_app, monkeyp
         assert tool_data(tools, token, 'research_company_lookup', {'q': '不存在'})['data']['gaps']
 
         def offline():
-            raise UpstreamConnectionError('offline')
+            raise ProviderTransportError('offline')
         monkeypatch.setattr(companies, 'stock_list', offline)
         assert tool_error(tools, token, 'research_company_lookup', {'q': '茅台'})['code'] == 'unavailable'
 

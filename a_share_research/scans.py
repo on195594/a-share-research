@@ -10,11 +10,10 @@ import math
 import re
 import sqlite3
 
-from requests import RequestException
-
 from a_share_research import report as report_body
 from a_share_research import companies, db, disclosure_checks, research_queries, stance, valuation
 from a_share_research.core import stock_codes
+from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.report import RESOLVED, event_context, event_evidence as event_evidence, period_of as period_of
 from a_share_research.research_queries import (
     RequestError, VERSION, aware_shanghai as instant, event_reviews, events, open_events as open_events,
@@ -227,7 +226,7 @@ def replace_subscriptions(conn, codes: list[str], *, catalog: dict | None = None
     if catalog is None:
         try:
             catalog = companies.stock_list() if codes else {}
-        except RequestException as exc:
+        except ProviderTransportError as exc:
             raise RequestError('暂时无法连接巨潮公司目录', 503) from exc
     unknown = sorted(set(codes) - catalog.keys())
     if unknown:

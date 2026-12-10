@@ -13,13 +13,14 @@ from functools import cache
 from pathlib import Path
 
 import pandas as pd
+from a_share_research.core.providers import cninfo_disclosures
 from a_share_research.core.providers.tushare_financials import TushareDividendProvider, TushareFinancialProvider
 from a_share_research.core.providers.tushare_valuation import TushareValuationProvider
 
 from a_share_research.db import DATA, SHANGHAI
 from a_share_research import db, market
 from a_share_research.core import stock_codes
-from a_share_research.companies import CNINFO, SESSION, SourceError, company
+from a_share_research.companies import SourceError, company
 
 log = logging.getLogger(__name__)
 KINDS = {"年度报告": "12-31", "半年度报告": "06-30", "一季度报告": "03-31", "三季度报告": "09-30"}
@@ -101,24 +102,15 @@ def industry_peers(code: str, level: str = "l3") -> dict:
 def _query_announcements(code: str, days: int, query: str, category: str, max_pages: int) -> tuple[list[dict], dict]:
     org = company(code)
     end = datetime.now(SHANGHAI).date()
-    rows = []
-    for page in range(1, max_pages + 1):
-        response = SESSION.post(f"{CNINFO}/hisAnnouncement/query", timeout=30, data={
-            "stock": f"{stock_codes.normalize_key(code)},{org['orgId']}", "tabName": "fulltext", "pageSize": str(ANNOUNCEMENT_PAGE_SIZE),
-            "pageNum": str(page), "column": "", "plate": "", "searchkey": query, "secid": "",
-            "category": category,
-            "seDate": f"{end - timedelta(days=days)}~{end}", "sortName": "", "sortType": "",
-            "isHLtitle": "false",
-        })
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict) or "announcements" not in data:
-            raise SourceError("巨潮公告目录返回格式异常")
-        rows += data.get("announcements") or []
-        if not data.get("hasMore"):
-            break
-    return rows, {"since": str(end - timedelta(days=days)), "until": str(end), "query": query,
-                  "truncated": bool(data.get("hasMore")), "scanned": len(rows)}
+    since, until = str(end - timedelta(days=days)), str(end)
+    try:
+        rows, truncated = cninfo_disclosures.query_announcements(
+            since=since, until=until, stock=f"{stock_codes.normalize_key(code)},{org['orgId']}",
+            query=query, category=category, page_size=ANNOUNCEMENT_PAGE_SIZE, max_pages=max_pages,
+        )
+    except ValueError as exc:
+        raise SourceError(str(exc)) from exc
+    return rows, {"since": since, "until": until, "query": query, "truncated": truncated, "scanned": len(rows)}
 
 
 def reports(code: str, days: int = 550) -> list[Document]:
@@ -153,7 +145,7 @@ def announcement_document(raw: dict, code: str) -> Document | None:
         code=stock_codes.to_tushare_stock_code(code), name=raw.get("secName", ""), title=title,
         period=title_period(title),
         announced=datetime.fromtimestamp(raw["announcementTime"] / 1000, SHANGHAI).date().isoformat(),
-        url="https://static.cninfo.com.cn/" + raw["adjunctUrl"],
+        url=cninfo_disclosures.PDF_BASE + raw["adjunctUrl"],
     )
 
 
@@ -168,11 +160,10 @@ def announcements(code: str, query: str = "", days: int = 180) -> tuple[list[Doc
 
 def fetch(doc: Document) -> Document:
     """Download the PDF (stored by content hash) and extract per-page text."""
-    response = SESSION.get(doc.url, timeout=(10, 120))
-    response.raise_for_status()
-    payload = response.content
-    if not payload.startswith(b"%PDF"):
-        raise SourceError(f"{doc.url} is not a PDF")
+    try:
+        payload = cninfo_disclosures.download_pdf(doc.url)
+    except ValueError as exc:
+        raise SourceError(str(exc)) from exc
     doc.sha256 = hashlib.sha256(payload).hexdigest()
     doc.retrieved_at = datetime.now(SHANGHAI).isoformat(timespec="seconds")
     pdf = store_pdf(DATA / "pdf", payload, doc.sha256)

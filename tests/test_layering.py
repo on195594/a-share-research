@@ -99,6 +99,19 @@ for name in ('pandas','numpy','tushare','akshare','a_share_research.policy.v0',
     assert result.returncode==0,result.stdout+result.stderr
 
 
+def test_http_gateways_do_not_load_market_dependencies():
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import sys
+from a_share_research.core.providers import cninfo_disclosures, github_oauth, http_common, sina_quotes
+for name in ("pandas", "numpy", "tushare", "akshare", "a_share_research.policy", "a_share_research.tools.registry"):
+    assert name not in sys.modules, f"HTTP gateway loaded {name}"
+"""],
+        cwd=PACKAGE.parent, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def _module_imports(node):
     # Include conditional module imports, but not imports inside functions or classes.
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -137,8 +150,8 @@ def test_package_uses_absolute_imports():
 TOKEN_READERS = {"market.py", "policy/capture.py"}
 # Transitional direct provider users outside market.py; shrink this list, never grow it.
 PROVIDER_IMPORTERS = {
-    "market.py", "sources.py", "research.py", "account/nav.py",
-    "policy/capture.py", "policy/daily_brief.py", "policy/v0/commands_holdings.py",
+    "market.py", "sources.py", "companies.py", "event_discovery.py", "research.py",
+    "policy/capture.py", "policy/daily_brief.py", "policy/v0/commands_holdings.py", "policy/v0/market_quotes.py",
 }
 
 

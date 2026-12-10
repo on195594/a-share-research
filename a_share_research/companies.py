@@ -4,19 +4,7 @@ import re
 from datetime import date
 from functools import cache
 
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util import Retry
-
 from a_share_research.core import stock_codes
-
-CNINFO = "https://www.cninfo.com.cn/new"
-SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "https://www.cninfo.com.cn/"})
-# cninfo occasionally drops connections; retry reads (GET and the idempotent announcement query).
-SESSION.mount("https://", HTTPAdapter(max_retries=Retry(
-    total=3, backoff_factor=1, status_forcelist=(500, 502, 503, 504), allowed_methods=("GET", "POST"),
-)))
 
 
 class SourceError(Exception):
@@ -25,10 +13,9 @@ class SourceError(Exception):
 
 @cache
 def stock_list() -> dict[str, dict]:
-    response = SESSION.get(f"{CNINFO}/data/szse_stock.json", timeout=30)
-    response.raise_for_status()
-    rows = response.json()["stockList"]
-    return {r["code"]: r for r in rows if r.get("category") == "A股"}
+    from a_share_research.core.providers import cninfo_disclosures
+
+    return cninfo_disclosures.fetch_stock_list()
 
 
 def company(code: str) -> dict:

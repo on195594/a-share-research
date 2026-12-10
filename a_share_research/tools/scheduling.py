@@ -5,13 +5,11 @@ import fcntl
 import json
 import logging
 import os
-import re
 from urllib.parse import urlsplit
-
-from requests import RequestException
 
 from a_share_research import batches, db, gate, judgment_scoring, scans, service
 from a_share_research.account.ledger import LedgerError
+from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.market import redact_error
 from a_share_research.policy import account_view, benchmark, monitor, registry, stop_alert
 from a_share_research.tools import advisor_text
@@ -241,24 +239,15 @@ def _opportunity_key(prompt):
     return gate.canonical([prompt['code'], pairs])
 
 
-def _safe_message(exc):
-    message = redact_error(exc)
-    message = re.sub(r'\basr_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])', '[REDACTED]', message)
-    message = re.sub(r'(https?://)[^/@\s]+@', r'\1[REDACTED]@', message)
-    message = re.sub(r'(?i)(Bearer\s+)\S+', r'\1[REDACTED]', message)
-    return re.sub(r"""(?ix)(\b(?:access_token|refresh_token|token|api[_-]?key|password)\b["']?\s*[:=]\s*)
-                       (?:"[^"]*"|'[^']*'|[^&\s,;]+)""", r'\1[REDACTED]', message)
-
-
 def _failure(exc):
     if isinstance(exc, registry.PolicyError) and exc.code:
-        return exc.code, _safe_message(exc)
+        return exc.code, redact_error(exc)
     if isinstance(exc, (registry.PolicyError, service.RequestError, LedgerError)):
         exc = domain_error(exc)
     if isinstance(exc, ToolError):
-        return exc.code, _safe_message(exc)
-    code = 'unavailable' if isinstance(exc, RequestException) else 'service_failure'
-    return code, _safe_message(exc) or type(exc).__name__
+        return exc.code, redact_error(exc)
+    code = 'unavailable' if isinstance(exc, ProviderTransportError) else 'service_failure'
+    return code, redact_error(exc) or type(exc).__name__
 
 
 def _advisor_inputs(ctx, row, result):
@@ -282,7 +271,7 @@ def _advisor_inputs(ctx, row, result):
         try:
             result['held_codes'] = account_view.current(conn, ctx.principal, ctx.database)['codes']
         except registry.PolicyError as exc:
-            result['holding_note'] = _safe_message(exc)
+            result['holding_note'] = redact_error(exc)
             raise
     return True
 

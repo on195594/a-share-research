@@ -13,12 +13,12 @@ import httpx
 import pandas as pd
 import pytest
 
-from a_share_research import api_keys, db
+from a_share_research import api_keys, db, market
 from a_share_research.account import evidence, ledger, nav
 from a_share_research.account.reconciliation import Event, Opening, Snapshot, identity, project
 from a_share_research.core import account_nav
-from a_share_research.core.market_data import MarketDataResult
-from a_share_research.core.providers import TushareMarketDataProvider
+from a_share_research.core.market_data import MarketDataError, MarketDataResult
+from a_share_research.core.providers.tushare_quotes import TushareMarketDataProvider
 from a_share_research.tools.registry import Context, ToolError, invoke
 
 CAPTURE = json.loads((Path(__file__).parent / 'data/account-nav-closes-202611.json').read_text())
@@ -339,9 +339,11 @@ def test_tool_reports_missing_benchmark_or_a_calendar_failure(tool, nav_market, 
 
     monkeypatch.setenv('TUSHARE_CACHE', '1')
     nav_market['missing_calendar_day'] = last_day
+    with pytest.raises(MarketDataError, match='交易日历暂不可用'):
+        market.CloseHistory().trading_days(min(INDEX), last_day)
     with pytest.raises(ToolError, match='交易日历暂不可用') as exc:
         tool({})
-    assert exc.value.code == 'unavailable'
+    assert (exc.value.status, exc.value.code) == (503, 'unavailable')
     nav_market['missing_calendar_day'] = None
     assert tool({}) == result  # The incomplete calendar did not poison the same historical key.
 

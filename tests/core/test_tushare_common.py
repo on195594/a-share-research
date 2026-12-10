@@ -20,19 +20,16 @@ from a_share_research.core.market_data import (
     TIMEOUT,
 )
 from a_share_research.core.providers.tushare_common import (
+    TushareProviderBase,
     TushareRateLimiter,
     call_with_network_retry,
     classify_tushare_exception,
     compact_date,
 )
-from a_share_research.core.providers import (
-    TushareDividendProvider,
-    TushareFinancialProvider,
-    TushareFundamentalsProvider,
-    TushareMarketDataProvider,
-    TushareProviderBase,
-    TushareValuationProvider,
-)
+from a_share_research.core.providers.tushare_financials import TushareDividendProvider, TushareFinancialProvider
+from a_share_research.core.providers.tushare_fundamentals import TushareFundamentalsProvider
+from a_share_research.core.providers.tushare_quotes import TushareMarketDataProvider
+from a_share_research.core.providers.tushare_valuation import TushareValuationProvider
 
 
 @pytest.mark.parametrize(

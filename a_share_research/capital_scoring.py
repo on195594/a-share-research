@@ -181,7 +181,7 @@ def advance_all(conn, close_day: str) -> None:
 
     @cache
     def trading_days(start, end):
-        return sorted(nav.CloseHistory().trading_days(start, end))
+        return sorted(market.CloseHistory().trading_days(start, end))
 
     for row in rows:
         try:

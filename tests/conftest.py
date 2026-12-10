@@ -28,7 +28,7 @@ def annual_clock(monkeypatch):
     from datetime import date
     from pathlib import Path
     from a_share_research import db
-    from a_share_research.account.nav import CloseHistory
+    from a_share_research.market import CloseHistory
 
     captured = json.loads((Path(__file__).parent / "data/backtest-dates.json").read_text())
     days = {date.fromisoformat(day) for day in captured["days"]}

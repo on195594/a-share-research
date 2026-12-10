@@ -8,11 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import api_keys, capital_material, capital_snapshot, db, gate
-from a_share_research.account import cycle_analysis, evidence, ledger, nav, position_store
+from a_share_research import api_keys, capital_material, capital_snapshot, db, gate, market
+from a_share_research.account import cycle_analysis, evidence, ledger, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
-from a_share_research.core.market_data import MarketDataResult
-from a_share_research.core.providers import TushareFundamentalsProvider
+from a_share_research.core.market_data import MarketDataError, MarketDataResult
+from a_share_research.core.providers.tushare_fundamentals import TushareFundamentalsProvider
 from a_share_research.policy import capture, registry
 from a_share_research.policy.v0 import account_store, commands_holdings, paths
 from a_share_research.policy.v0 import db as policy_db
@@ -84,8 +84,8 @@ def account(tmp_path, bind_account, monkeypatch):
              gate.canonical(result), gate.canonical(context)))
 
         history = {'600991': ['10.02', '15', '14'], '600992': [None, '12', '11'], '600993': [None, None, '9']}
-        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
-        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {
+        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
+        monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {
             day: Decimal(price) for day, price in zip(DAYS, history[code]) if price is not None})
         quotes = {code: PriceQuote(price, '2026-12-01', '15:00:00', 'fixture')
                   for code, price in [('600991', 10), ('600993', 8.5), ('600994', 6), ('600995', 7),
@@ -153,6 +153,17 @@ def test_missing_suspended_close_prevents_freeze(account, monkeypatch):
         capital_snapshot.freeze(account[0])
 
 
+@pytest.mark.parametrize('fetch', ['trading_days', 'closes'])
+def test_unavailable_history_preserves_retryable_snapshot_error(account, monkeypatch, fetch):
+    def unavailable(*args):
+        raise MarketDataError('行情暂不可用')
+
+    monkeypatch.setattr(market.CloseHistory, fetch, unavailable)
+    with pytest.raises(ledger.LedgerError, match='行情暂不可用') as exc:
+        capital_snapshot.freeze(account[0])
+    assert exc.value.status == 503
+
+
 def test_market_reads_outside_transactions(account, monkeypatch):
     conn, _ = account
     called = set()
@@ -167,10 +178,10 @@ def test_market_reads_outside_transactions(account, monkeypatch):
 
         monkeypatch.setattr(target, name, checked)
 
-    check(nav.CloseHistory, 'trading_days')
+    check(market.CloseHistory, 'trading_days')
     check(commands_holdings, 'fetch_monitor_price_quotes')
     check(capture, 'last_close')
-    check(nav.CloseHistory, 'closes')
+    check(market.CloseHistory, 'closes')
     capital_snapshot.freeze(conn)
     assert called == {'trading_days', 'fetch_monitor_price_quotes', 'last_close', 'closes'}
 
@@ -554,8 +565,8 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
         monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
         monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
         monkeypatch.setattr(capture.domain, 'cst_now', lambda: AS_OF)
-        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
-        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
+        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
+        monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
         quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture'),
                   '600995': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
         industries_result = MarketDataResult({'600995': '电气设备'}, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
@@ -627,8 +638,8 @@ def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind
         monkeypatch.setattr(capital_snapshot.domain, 'cst_now', lambda: AS_OF)
         monkeypatch.setattr(capture.domain, 'cst_now', lambda: AS_OF)
         monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
-        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
-        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
+        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
+        monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
         quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
         monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes',
                             lambda codes, industry_cache, quote_day=None: ({c: quotes[c] for c in codes}, None))
@@ -671,11 +682,11 @@ def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
                           market_values={'600991': 3000, '600992': 1100, '600993': 850, '600994': 600, '515800': 11060},
                           cash=5310, total_assets=21920))
     assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
-    fetch, closes = commands_holdings.fetch_monitor_price_quotes, nav.CloseHistory.closes
+    fetch, closes = commands_holdings.fetch_monitor_price_quotes, market.CloseHistory.closes
     sleeve_quote = PriceQuote(1.106, '2026-12-01', '15:00:00', 'fixture')
     monkeypatch.setattr(commands_holdings, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None: (
         fetch([c for c in codes if c != '515800'], industry_cache)[0] | {'515800': sleeve_quote}, None))
-    monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: (
+    monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: (
         {DAYS[-1]: Decimal('1.106')} if code == '515800' else closes(self, code, start, end)))
 
     frozen = capital_snapshot.freeze(conn, candidate_codes=('600995',))

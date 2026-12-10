@@ -169,7 +169,7 @@ def collect(database: Path, parameters: dict, *, source: dict | None = None, inc
         # The service owns its persistent market cache; an expired/missing cache
         # can be refreshed using only its market credential, never host config.
         if codes and os.environ.get('TUSHARE_TOKEN'):
-            from a_share_research.core.providers import TushareFundamentalsProvider
+            from a_share_research.core.providers.tushare_fundamentals import TushareFundamentalsProvider
             TushareFundamentalsProvider(cache_path=industry_cache).fetch_industry_map()
         valued = [*local['holdings'], dict(code=domain.BENCHMARK, shares=sleeve)] if sleeve else local['holdings']
         quote_day = _quote_day(now) if codes or sleeve else now.date().isoformat()

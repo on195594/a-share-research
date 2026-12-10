@@ -11,9 +11,11 @@ import threading
 from collections.abc import Callable
 from typing import Any
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 import pandas as pd
-from a_share_research.core.market_data import UNKNOWN_ERROR, MarketDataResult
+from a_share_research.core.market_data import EMPTY_RESPONSE, UNKNOWN_ERROR, MarketDataError, MarketDataResult
+from a_share_research.core.providers.http_common import redact_credentials
 from a_share_research.core.providers.tushare_common import checked_client, classify_tushare_exception
 from a_share_research.core.stock_codes import to_tushare_stock_code
 
@@ -30,7 +32,7 @@ def client():
 
 def redact_error(exc: Exception) -> str:
     """Preserve the upstream message while removing the configured credential."""
-    return str(exc).replace(os.environ.get("TUSHARE_TOKEN") or "\x00", "[REDACTED]")
+    return redact_credentials(str(exc), os.environ.get("TUSHARE_TOKEN"))
 
 
 FINANCIAL_APIS = {"fina_indicator", "income", "cashflow", "fina_audit", "balancesheet"}
@@ -206,8 +208,47 @@ def cached_query(api: str, params: dict[str, Any], fetcher: Callable[[], Any],
 
 def market_data_provider():
     """TuShare quotes, calendars and index bars through the shared raw-response cache."""
-    from a_share_research.core.providers import TushareMarketDataProvider
+    from a_share_research.core.providers.tushare_quotes import TushareMarketDataProvider
     return TushareMarketDataProvider(query_cache=cached_query)
+
+
+CSI_800_TOTAL_RETURN = 'H00906.CSI'
+Closes = dict[date, Decimal]
+
+
+class CloseHistory:
+    """Unadjusted TuShare closes, trading sessions and full-day suspensions."""
+
+    def __init__(self):
+        self.provider = market_data_provider()
+
+    @staticmethod
+    def _closes(result: MarketDataResult[pd.DataFrame], label: str) -> Closes:
+        if result.status == 'failed' and result.error_code == EMPTY_RESPONSE:
+            return {}
+        if result.status != 'ok' or result.value is None:
+            raise MarketDataError(f'{label} 行情暂不可用（{result.error_code or result.status}），稍后重试')
+        return {date.fromisoformat(str(row['date'])[:10]): Decimal(str(row['close']))
+                for row in result.value.to_dict('records')}
+
+    def index(self, start: date, end: date) -> Closes:
+        result = self.provider.fetch_index_bars(CSI_800_TOTAL_RETURN, start.isoformat(), end.isoformat())
+        return self._closes(result, CSI_800_TOTAL_RETURN)
+
+    def closes(self, code: str, start: date, end: date) -> Closes:
+        return self._closes(self.provider.fetch_daily_bars(code, start.isoformat(), end.isoformat()), code)
+
+    def trading_days(self, start: date, end: date) -> set[date]:
+        result = self.provider.fetch_trading_calendar(start.isoformat(), end.isoformat())
+        if result.status != 'ok' or result.value is None:
+            raise MarketDataError(f'交易日历暂不可用（{result.error_code or result.status}），稍后重试')
+        return set(result.value.loc[result.value['is_open'].eq('1'), 'cal_date'])
+
+    def suspended(self, code: str, start: date, end: date) -> set[date]:
+        result = self.provider.fetch_suspended_days(code, start.isoformat(), end.isoformat())
+        if result.status != 'ok' or result.value is None:
+            raise MarketDataError(f'{code} 停牌记录暂不可用（{result.error_code or result.status}），稍后重试')
+        return {date.fromisoformat(str(day)) for day in result.value['trade_date']}
 
 
 def query(pro, api: str, *, normalize: Callable[[Any], MarketDataResult[pd.DataFrame]] | None = None,

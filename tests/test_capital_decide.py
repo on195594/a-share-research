@@ -15,7 +15,7 @@ from a_share_research import (
     api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
     db, deploy, market, overview, ready_set, research_queries, service, stance,
 )
-from a_share_research.account import evidence, ledger, nav, position_store
+from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Opening
 from a_share_research.evidence import material_hash
 from a_share_research.core.market_data import MarketDataResult
@@ -78,7 +78,7 @@ def account(tmp_path, bind_account, monkeypatch):
             run = db.create_run(conn, code, status='done')
             db.save_report(conn, run, code, '候选', '2026Q3', True, '值得继续研究', dict(summary='核对回款'))
         monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
-        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date()})
+        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date()})
         quote = PriceQuote(10, '2026-11-27', '15:00:00', 'fixture')
         # Real Tushare stock_basic label of 300750, a confirmed (F科技) industry.
         industries = MarketDataResult({code: '电气设备' for code in ('600991', '600993', '000994')}, 'ok',
@@ -604,7 +604,7 @@ def pending_change(ready_account, monkeypatch):
     quotes = Quotes()
     monkeypatch.setattr(market, 'client', lambda: quotes)
     monkeypatch.setattr(domain, 'cst_now', lambda: MONDAY)
-    monkeypatch.setattr(nav.CloseHistory, 'trading_days',
+    monkeypatch.setattr(market.CloseHistory, 'trading_days',
                         lambda self, start, end: {d.date() for d in (CLOSE, MONDAY) if start <= d.date() <= end})
     return ctx, quotes
 
@@ -660,7 +660,7 @@ def assert_idle_fast_path(conn, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(market, 'client', unexpected)
-        patch.setattr(nav.CloseHistory, 'trading_days', unexpected)
+        patch.setattr(market.CloseHistory, 'trading_days', unexpected)
         patch.setattr(capital_scoring, 'advance_all', unexpected)
         for _ in range(3):
             assert capital_decide.tick(conn) is False
@@ -734,7 +734,7 @@ def test_idle_scoring_cutoff_uses_yesterday_then_today(pending_change, monkeypat
         ends.append(end)
         return {MONDAY.date()} if start <= MONDAY.date() <= end else set()
 
-    monkeypatch.setattr(nav.CloseHistory, 'trading_days', trading_days)
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', trading_days)
     quotes.close = None
     assert capital_decide.tick(conn) is False
     yesterday = now.date() - timedelta(days=1)
@@ -832,8 +832,8 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
                     '[{"code":"601899.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
         monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
-        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
-        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
+        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
+        monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
         quotes = {'600990': PriceQuote(22.6, '2026-11-27', '15:00:00', 'fixture'),
                   '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture')}
         industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
@@ -915,8 +915,8 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
                     '[{"code":"601899.SH","name":"候选"}]','[]','[]')""", (CLOSE.isoformat(),))
         monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
-        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
-        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
+        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
+        monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
         quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture'),
                   '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture')}
         industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
@@ -1068,8 +1068,8 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                     '[{"code":"601899.SH","name":"候选"},{"code":"600992.SH","name":"无行业"}]','[]','[]')""", (CLOSE.isoformat(),))
         monkeypatch.setattr(domain, 'cst_now', lambda: CLOSE)
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
-        monkeypatch.setattr(nav.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
-        monkeypatch.setattr(nav.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
+        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
+        monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
         quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture'),
                   '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture'),
                   '600992': PriceQuote(12, '2026-11-27', '15:00:00', 'fixture')}

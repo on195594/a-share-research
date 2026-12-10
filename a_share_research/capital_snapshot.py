@@ -4,7 +4,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 import sqlite3
 
-from a_share_research import db, overview, research_queries
+from a_share_research import db, market, overview, research_queries
 from a_share_research.account import nav
 from a_share_research.account.reconciliation import Projection
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
@@ -20,7 +20,8 @@ class FrozenSnapshot(Snapshot):
     candidate_industries: dict[str, str]
 
 
-def trading_days(opened: str, now: datetime, history: nav.CloseHistory) -> set[date]:
+@nav.ledger_market_errors()
+def trading_days(opened: str, now: datetime, history: market.CloseHistory) -> set[date]:
     days = history.trading_days(date.fromisoformat(opened[:10]), now.date())
     if not days or (now.date() in days and now.time() < time(15)):
         raise registry.PolicyError('资金快照需要开户后的交易日收盘行情')
@@ -81,7 +82,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             held_codes = set(book.positions)
             codes = sorted(held_codes | set(candidate_codes))
 
-        history = nav.CloseHistory()
+        history = market.CloseHistory()
         days = trading_days(opened, now, history)
         close_day = max(days)
         close_time = now if close_day == now.date() else datetime.combine(close_day, time.max, db.SHANGHAI)

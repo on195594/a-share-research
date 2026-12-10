@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Annotated, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
-from requests import RequestException
 
 from a_share_research import api_keys, db, research_queries, scans, service
 from a_share_research.account import ledger, evidence, analysis, position_store, cycle_analysis
 from a_share_research.account import nav
+from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.policy import account_view, registry as policies
 from a_share_research.policy.derived import PositionProposal as Proposal, ScenarioProposal
 from a_share_research.tools import Context, ToolError, domain_error, validation_message
@@ -361,7 +361,7 @@ def _company_lookup(ctx: Context, args: CompanyLookup) -> Payload:
     from a_share_research import companies
     try:
         company, choices = companies.resolve(args.q)
-    except RequestException:
+    except ProviderTransportError:
         raise ToolError('unavailable', '暂时无法连接巨潮资讯，请稍后重试', 503) from None
     identity = lambda row: {'code': row['code'], 'name': row['zwjc'].replace(' ', '')}
     return Payload(data=dict(company=identity(company) if company else None, choices=[identity(c) for c in choices],
@@ -427,7 +427,9 @@ def _evidence_directory(ctx: Context) -> Path:
 
 
 def _account_nav(ctx: Context, args: AccountNav) -> Payload:
-    history = nav.CloseHistory()
+    from a_share_research.market import CloseHistory
+
+    history = CloseHistory()
     return Payload(data=nav.daily(
         ctx.connection, ctx.principal, args.account_id, today=nav.latest_close_day(datetime.now(db.SHANGHAI)),
         start=args.start, end=args.end, fetch_trading_days=history.trading_days, fetch_index=history.index,
@@ -667,5 +669,5 @@ def invoke(ctx: Context, name: str, arguments: dict) -> dict:
         raise domain_error(exc) from None
     except evidence.EvidenceError as exc:
         raise ToolError('invalid_arguments', str(exc), 422) from None
-    except RequestException:
+    except ProviderTransportError:
         raise ToolError('unavailable', '上游服务暂不可用，请稍后用原请求重试', 503) from None

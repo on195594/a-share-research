@@ -111,7 +111,7 @@ def test_annual_tool_replays_existing_batch_and_preserves_conflict(tmp_path, ann
 def test_revocation_during_calendar_collection_blocks_batch_write(tmp_path, annual_clock, monkeypatch, tool, args):
     from contextlib import closing
     from a_share_research import api_keys
-    from a_share_research.account.nav import CloseHistory
+    from a_share_research.market import CloseHistory
     from a_share_research.tools.registry import Context, ToolError, invoke
 
     path = tmp_path / 'annual.db'
@@ -135,7 +135,7 @@ def test_revocation_during_calendar_collection_blocks_batch_write(tmp_path, annu
 @pytest.mark.parametrize('manual', [False, True])
 def test_window_closes_during_calendar_collection(tmp_path, annual_clock, monkeypatch, manual):
     from contextlib import closing
-    from a_share_research.account.nav import CloseHistory
+    from a_share_research.market import CloseHistory
 
     annual_clock[0] = '2026-11-30T23:59:59+08:00'
     trading_days = CloseHistory.trading_days

@@ -43,13 +43,13 @@ def test_daily_ticks_wait_for_third_sse_session_then_admit_once(annual):
 
 
 def test_calendar_outage_retries_the_same_slot(annual, monkeypatch):
-    from a_share_research.account.ledger import LedgerError
-    from a_share_research.account.nav import CloseHistory
+    from a_share_research.core.market_data import MarketDataError
+    from a_share_research.market import CloseHistory
 
     ctx, _ = annual
     with monkeypatch.context() as patch:
         def unavailable(*args):
-            raise LedgerError('交易日历暂不可用', 503)
+            raise MarketDataError('交易日历暂不可用')
         patch.setattr(CloseHistory, 'trading_days', unavailable)
         row = run(ctx, 'annual_submit', '2026-05-08')
         assert row['status'] == 'failed' and row['error_code'] == 'unavailable'

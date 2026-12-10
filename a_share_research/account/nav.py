@@ -5,17 +5,22 @@ already reconciles positions and cash against broker snapshots when a batch is p
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from itertools import pairwise
+from typing import TYPE_CHECKING
 
 from a_share_research import db
 from a_share_research.account import ledger
 from a_share_research.account.reconciliation import Event, Opening, project
 from a_share_research.core import account_nav
+from a_share_research.core.market_data import MarketDataError
 
-BENCHMARK = 'H00906.CSI'
+if TYPE_CHECKING:
+    from a_share_research.market import CloseHistory, Closes
+
 METHOD = 'daily_modified_dietz_v1'
 BASIS = ('账本持仓×不复权收盘价+账本现金；分红与送转按账本记账日，不推算应收，晚于除权入账可能放大期间回撤；'
          '首个正资产收盘为净值 1，基期前费用已反映在资产中，不计入后续收益；'
@@ -23,46 +28,14 @@ BASIS = ('账本持仓×不复权收盘价+账本现金；分红与送转按账�
 # Look back far enough that a stock suspended on the opening day still has a prior close.
 PRICE_LOOKBACK = timedelta(days=30)
 
-Closes = dict[date, Decimal]
 
-
-class CloseHistory:
-    """TuShare inputs shared by daily NAV and the capital snapshot."""
-
-    def __init__(self):
-        from a_share_research import market
-        from a_share_research.core.providers import TushareMarketDataProvider
-
-        self.provider = TushareMarketDataProvider(query_cache=market.cached_query)
-
-    @staticmethod
-    def _closes(result, label) -> Closes:
-        from a_share_research.core.market_data import EMPTY_RESPONSE
-
-        if result.status == 'failed' and result.error_code == EMPTY_RESPONSE:
-            return {}
-        if result.status != 'ok' or result.value is None:
-            raise ledger.LedgerError(f'{label} 行情暂不可用（{result.error_code or result.status}），稍后重试', 503)
-        return {date.fromisoformat(str(row['date'])[:10]): Decimal(str(row['close']))
-                for row in result.value.to_dict('records')}
-
-    def index(self, start: date, end: date) -> Closes:
-        return self._closes(self.provider.fetch_index_bars(BENCHMARK, start.isoformat(), end.isoformat()), BENCHMARK)
-
-    def closes(self, code: str, start: date, end: date) -> Closes:
-        return self._closes(self.provider.fetch_daily_bars(code, start.isoformat(), end.isoformat()), code)
-
-    def trading_days(self, start: date, end: date) -> set[date]:
-        result = self.provider.fetch_trading_calendar(start.isoformat(), end.isoformat())
-        if result.status != 'ok' or result.value is None:
-            raise ledger.LedgerError(f'交易日历暂不可用（{result.error_code or result.status}），稍后重试', 503)
-        return set(result.value.loc[result.value['is_open'].eq('1'), 'cal_date'])
-
-    def suspended(self, code: str, start: date, end: date) -> set[date]:
-        result = self.provider.fetch_suspended_days(code, start.isoformat(), end.isoformat())
-        if result.status != 'ok' or result.value is None:
-            raise ledger.LedgerError(f'{code} 停牌记录暂不可用（{result.error_code or result.status}），稍后重试', 503)
-        return {date.fromisoformat(str(day)) for day in result.value['trade_date']}
+@contextmanager
+def ledger_market_errors() -> Iterator[None]:
+    """Present missing market inputs as a retryable account error."""
+    try:
+        yield
+    except MarketDataError as exc:
+        raise ledger.LedgerError(str(exc), 503) from exc
 
 
 def _book(conn, account_id):
@@ -190,6 +163,7 @@ def _first_funded(days):
     return first_funded
 
 
+@ledger_market_errors()
 def pool_high_water(opened_at: datetime, opening: Opening, events: list[Event], *,
                     trading_days: set[date], total_assets: Decimal, history: CloseHistory) -> Decimal:
     """Measure the peak on today's funding basis using daily Modified Dietz gains in yuan."""
@@ -212,12 +186,15 @@ def pool_high_water(opened_at: datetime, opening: Opening, events: list[Event], 
     return total_assets + drawdown.quantize(Decimal('0.01'))
 
 
+@ledger_market_errors()
 def daily(conn, principal, account_id: str, *, today: date,
           fetch_index: Callable[[date, date], Closes], fetch_closes: Callable[[str, date, date], Closes],
           fetch_trading_days: Callable[[date, date], set[date]],
           fetch_suspended: Callable[[str, date, date], set[date]],
           start: date | None = None, end: date | None = None) -> dict:
     """Return the NAV series from the opening close and the standard comparison periods."""
+    from a_share_research.market import CSI_800_TOTAL_RETURN
+
     with db.transaction(conn, immediate=False):
         ledger.authorize(conn, principal)
         opened_at, opening, events = _book(conn, account_id)
@@ -228,7 +205,7 @@ def daily(conn, principal, account_id: str, *, today: date,
     gaps = []
     missing_index = next((day for day, _ in stamps if day not in index), None)
     if missing_index is not None:
-        message = f'{BENCHMARK} 的 {missing_index} 收盘值缺失'
+        message = f'{CSI_800_TOTAL_RETURN} 的 {missing_index} 收盘值缺失'
         stamps = [(day, stamp) for day, stamp in stamps if day < missing_index]
         if not stamps:
             raise ledger.LedgerError(f'{message}，尚无法计算净值', 422)
@@ -265,7 +242,7 @@ def daily(conn, principal, account_id: str, *, today: date,
             periods.append(_period(rows, '指定区间', start or rows[0]['date'], end or as_of))
         except ValueError as exc:
             raise ledger.LedgerError(f'{exc}；可查区间为 {rows[0]["date"]} 至 {as_of}', 422) from None
-    return dict(account_id=account_id, method=METHOD, benchmark=BENCHMARK, basis=BASIS,
+    return dict(account_id=account_id, method=METHOD, benchmark=CSI_800_TOTAL_RETURN, basis=BASIS,
                 opened_at=opened_at.isoformat(), as_of=as_of.isoformat(), periods=periods, gaps=gaps,
                 days=[dict(date=row['date'].isoformat(), total_assets=_text(row['total_assets'], '0.01'),
                            flow=_text(row['flow'], '0.01'), nav=_text(row['nav'], '1e-6'),

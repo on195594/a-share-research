@@ -8,11 +8,11 @@ from contextlib import nullcontext
 from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, Field
-from requests import RequestException
 
 from a_share_research import report as report_body
 from a_share_research import api_keys, batches, companies, db, model_profile, research_queries
 from a_share_research.core import stock_codes
+from a_share_research.core.market_data import MarketDataError, ProviderTransportError
 from a_share_research.evidence import report_source_view, projection
 from a_share_research.research_queries import (
     LATEST_FORMAL_REPORT_ID as LATEST_FORMAL_REPORT_ID, VERSION, RequestError,
@@ -105,15 +105,14 @@ def run_link(run_id: int) -> dict:
 
 def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Principal) -> dict:
     """Queue the bound pool once per exchange close, or append a rerun after newer ledger postings."""
-    from a_share_research import capital_snapshot
-    from a_share_research.account import nav
+    from a_share_research import capital_snapshot, market
     from a_share_research.policy import account_view, registry
     from a_share_research.policy.v0 import domain
 
     registry._authorize(conn, principal)
     account = account_view.bound_account_id(conn)
     opened, = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account,)).fetchone()
-    close_day = max(capital_snapshot.trading_days(opened, domain.cst_now(), nav.CloseHistory())).isoformat()
+    close_day = max(capital_snapshot.trading_days(opened, domain.cst_now(), market.CloseHistory())).isoformat()
     with db.transaction(conn):
         registry._authorize(conn, principal)
         if account_view.bound_account_id(conn) != account:
@@ -189,7 +188,7 @@ def request_research(conn, requester: str, request_id: str, code: str, *, questi
             company = companies.company(code)
     except companies.SourceError as exc:
         raise RequestError(str(exc)) from exc
-    except RequestException as exc:
+    except ProviderTransportError as exc:
         raise RequestError("暂时无法连接巨潮资讯，请稍后重试", 503) from exc
     name = company["zwjc"].replace(" ", "")
     if companies.FINANCIAL_NAME.search(company["zwjc"]):
@@ -684,13 +683,12 @@ def _annual_admission_day(year: str, stamp: str) -> date:
 
 
 def _annual_window(year: int) -> tuple[date, date]:
-    from a_share_research.account.ledger import LedgerError
-    from a_share_research.account.nav import CloseHistory
+    from a_share_research.market import CloseHistory
 
     try:
         sessions = sorted(CloseHistory().trading_days(date(year, 5, 1), date(year, 5, 31)))
-    except LedgerError as exc:
-        raise RequestError(str(exc), exc.status) from exc
+    except MarketDataError as exc:
+        raise RequestError(str(exc), 503) from exc
     if len(sessions) < 3:
         raise RequestError(f"交易日历缺少 {year} 年 5 月的第三个交易日，请稍后重试", 503)
     return sessions[2], date(year, 11, 30)
