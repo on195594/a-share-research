@@ -1,7 +1,6 @@
 """Issue or revoke a short-lived, read-only browser session in private Playwright state."""
 
 import argparse
-import hashlib
 import json
 import logging
 import os
@@ -10,9 +9,10 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from a_share_research import db
+from a_share_research import db, oauth_store
 
 
+SESSION_COOKIE = "session"
 READONLY_PREFIX = "readonly."  # Part of the hashed bearer, not an editable cookie attribute.
 
 
@@ -20,8 +20,7 @@ def mint(conn, minutes: int) -> str:
     if not 1 <= minutes <= 15:
         raise ValueError("会话有效期须在 1–15 分钟之间")
     token = READONLY_PREFIX + secrets.token_urlsafe(32)
-    conn.execute("INSERT INTO sessions VALUES (?, ?)",
-                 (hashlib.sha256(token.encode()).hexdigest(), time.time() + minutes * 60))
+    oauth_store.save_session(conn, oauth_store.token_hash(token), time.time() + minutes * 60)
     return token
 
 
@@ -39,17 +38,17 @@ def main() -> None:
     try:
         if args.action == "revoke":
             cookies = json.loads(args.storage_state.read_bytes())["cookies"]
-            tokens = [c["value"] for c in cookies if c["name"] == "session"]
+            tokens = [c["value"] for c in cookies if c["name"] == SESSION_COOKIE]
             if len(tokens) != 1 or not tokens[0].startswith(READONLY_PREFIX):
                 parser.error("文件不含唯一的只读验收会话")
-            conn.execute("DELETE FROM sessions WHERE token_hash=?", (hashlib.sha256(tokens[0].encode()).hexdigest(),))
+            oauth_store.delete_session(conn, oauth_store.token_hash(tokens[0]))
         else:
             # Exclusive creation keeps an existing credential file intact.
             descriptor = os.open(args.storage_state, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 with os.fdopen(descriptor, "w") as file, db.transaction(conn):
                     token = mint(conn, args.minutes)
-                    cookie = {"name": "session", "value": token, "domain": origin.hostname, "path": "/",
+                    cookie = {"name": SESSION_COOKIE, "value": token, "domain": origin.hostname, "path": "/",
                               "httpOnly": True, "secure": origin.scheme == "https", "sameSite": "Lax",
                               "expires": time.time() + args.minutes * 60}
                     json.dump({"cookies": [cookie], "origins": []}, file)

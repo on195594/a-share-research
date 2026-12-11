@@ -15,8 +15,8 @@ def test_anonymous_login_skips_write_transaction(web, monkeypatch):
     statements = []
     open_database = db.open
 
-    def traced(path):
-        conn = open_database(path)
+    def traced(path, **options):
+        conn = open_database(path, **options)
         conn.set_trace_callback(statements.append)
         return conn
 

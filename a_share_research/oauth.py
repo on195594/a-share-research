@@ -26,6 +26,15 @@ class OAuthError(ValueError):
         self.error = error
 
 
+def github_user_id(*, client_id: str, client_secret: str, code: str, redirect_uri: str) -> str:
+    """Exchange the single-use GitHub code and resolve its authenticated account."""
+    from a_share_research.core.providers import github_oauth
+
+    token = github_oauth.exchange_code(client_id=client_id, client_secret=client_secret, code=code,
+                                       redirect_uri=redirect_uri)
+    return str(github_oauth.fetch_user(token)["id"])
+
+
 def redirect_origin(uri: str) -> str:
     """Return a literal CSP origin for an exact registered web callback."""
     error = ValueError("回调须为完整 HTTPS 地址，不含用户信息、通配域名或片段。本机回调可使用 HTTP。")

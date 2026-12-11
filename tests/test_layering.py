@@ -187,7 +187,10 @@ def test_market_gateway_boundary():
                     imports[alias.asname or alias.name] = target
                     _check_dependency(name, target)
                     if target.startswith("a_share_research.core.providers") and not name.startswith("core/"):
-                        importers.add(name)
+                        if name == "oauth.py":
+                            assert target == "a_share_research.core.providers.github_oauth"
+                        else:
+                            importers.add(name)
                     if name != "screening.py":
                         assert target not in forbidden, (name, target)
 

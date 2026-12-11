@@ -140,6 +140,40 @@ def test_login_resumes_consent_and_keeps_states_and_callback_csp_separate(web, b
     assert web.conn.execute("SELECT 1 FROM oauth_codes").fetchone() is None
 
 
+@pytest.mark.parametrize("outcome,expected", [("owner", 303), ("other", 403), ("transport", 502)])
+def test_github_callback_exchanges_bound_code_and_only_signs_in_owner(web, monkeypatch, outcome, expected):
+    from dataclasses import replace
+    from a_share_research.core.market_data import ProviderTransportError
+    from a_share_research.core.providers import github_oauth
+
+    settings = replace(web.settings, github_user_id="101", github_client_id="test-client",
+                       github_client_secret="test-secret", dev_login=False)
+
+    def exchange(**grant):
+        assert grant == dict(client_id=settings.github_client_id, client_secret=settings.github_client_secret,
+                             code="test-code", redirect_uri=settings.base_url + "/oauth_callback")
+        return "test-access-token"
+
+    def user(token):
+        assert token == "test-access-token"
+        if outcome == "transport":
+            raise ProviderTransportError("GitHub unavailable")
+        return {"id": 101 if outcome == "owner" else 102}
+
+    monkeypatch.setattr(github_oauth, "exchange_code", exchange)
+    monkeypatch.setattr(github_oauth, "fetch_user", user)
+    with TestClient(web.create_app(settings_override=settings), base_url=settings.base_url,
+                    follow_redirects=False) as client:
+        start = client.get("/auth/github")
+        state, = parse_qs(urlsplit(start.headers["location"]).query)["state"]
+        response = client.get("/oauth_callback", params={"state": state, "code": "test-code"})
+        assert response.status_code == expected
+        assert ("session" in client.cookies) == (outcome == "owner")
+        if outcome == "owner":
+            assert response.headers["location"] == "/"
+            assert web.STATE_COOKIE not in client.cookies
+
+
 def test_home_login_ignores_abandoned_consent(web, browser, params):
     first = browser.get(AUTHORIZE, params=params)
     abandoned = hidden(browser.get(first.headers["location"]), "resume")

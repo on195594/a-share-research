@@ -1,15 +1,12 @@
 """Owner web pages, OAuth authorization and the public MCP endpoint."""
 
 import hashlib
-import hmac
 import json
 import logging
 import os
 import re
-import secrets
 import sqlite3
 import threading
-import time
 import uuid
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -20,45 +17,27 @@ from pathlib import Path
 from typing import Self, get_args
 from urllib.parse import urlencode, urlsplit
 
-import requests
 from fastapi import APIRouter, FastAPI, Form, Request, Query
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, JSONResponse
 from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import QueryParams
-from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from a_share_research import report as report_body
 from a_share_research import charts, db, batches, companies as company_data, service, reading
-from a_share_research import api_keys, oauth, oauth_store, skill_bundle, template_filters
+from a_share_research import api_keys, oauth_store, skill_bundle, template_filters
 from a_share_research.core import stock_codes
-from a_share_research import web_account
-from a_share_research.login_token import READONLY_PREFIX
+from a_share_research import web_account, web_auth
+from a_share_research.web_auth import LEDGER_RETURN_COOKIE, login_required
+from a_share_research.web_auth import PENDING_COOKIE as PENDING_COOKIE, STATE_COOKIE as STATE_COOKIE
 from a_share_research.tools import Context, ToolError
 from a_share_research.tools.control import Gate
 from a_share_research.tools.remote_mcp import mcp_router
 from a_share_research.evidence import report_source_view, citation_link
 
 HERE = Path(__file__).parent
-SESSION_COOKIE = "session"
-STATE_COOKIE = "oauth_state"
-PENDING_COOKIE = "mcp_authorization"
-LEDGER_RETURN_COOKIE = "resume_ledger"
-SESSION_SECONDS = 8 * 3600
-DEVICE_COOKIE = "remember_device"
-DEVICE_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
-DEVICE_SECONDS = 30 * 24 * 3600
 STEPS = {"gather": "取资料", "explore": "补读披露与计算", "compose": "撰写报告", "review": "独立复核", "repair": "按复核意见修改",
          "price": "计算价格参考"}
-SECURITY_HEADERS = {
-    "x-content-type-options": "nosniff",
-    "referrer-policy": "same-origin",
-    "x-frame-options": "DENY",
-}
-
-
 @dataclass(frozen=True)
 class Settings:
     base_url: str
@@ -104,8 +83,8 @@ class Settings:
         return urlsplit(self.base_url).scheme == "https"
 
 
-def _open_web_database(path: Path, *, read_only=False) -> sqlite3.Connection:
-    connection = db.open(path, read_only=read_only)
+def _open_web_database(path: Path, *, read_only=False, timeout=30) -> sqlite3.Connection:
+    connection = db.open(path, read_only=read_only, timeout=timeout)
     try:
         api_keys.assert_no_active_research_keys(connection)
     except (sqlite3.Error, RuntimeError):
@@ -156,436 +135,13 @@ def _page_settings(request: Request | None):
     return settings
 
 
-# ---------- security ----------
-
-def _csp(form_action_extra: str | None = None) -> str:
-    form_action = "form-action 'self' https://github.com"
-    if form_action_extra:
-        form_action += " " + form_action_extra
-    return (f"default-src 'self'; {form_action}; base-uri 'none'; frame-ancestors 'none'; "
-            "object-src 'none'; img-src 'self'")
-
-
-async def guard(request: Request, call_next):
-    settings = _page_settings(request)
-    path = request.scope["path"]
-    host = request.headers.get("host", "").lower()
-    probe = path in ("/health", "/ready")
-    local_probe = probe and re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", host)
-    if path != "/mcp" and not local_probe and host != urlsplit(settings.base_url).netloc.lower():
-        return Response("Invalid Host header", status_code=403, media_type="text/plain")
-    machine = path.startswith("/.well-known/") or path in ("/oauth/token", "/mcp")
-    if request.method not in ("GET", "HEAD") and not machine and not same_origin(request):
-        return Response("Cross-origin request refused", status_code=403, media_type="text/plain")
-    readonly = request.cookies.get(SESSION_COOKIE, "").startswith(READONLY_PREFIX)
-    if readonly and (request.method not in ("GET", "HEAD") or path.startswith(("/auth/", "/oauth/"))
-                     or path in ("/oauth_callback", "/mcp", "/account/evidence", "/account/ledger/new")):
-        return Response("Read-only browser session", status_code=403, media_type="text/plain")
-    # Restore only safe page reads, never use a device cookie as API/write authorization.
-    restored = None
-    if (not readonly and not machine and not probe and request.method in ("GET", "HEAD") and not path.startswith(("/static/", "/auth/"))
-            and path != "/oauth_callback"
-            and DEVICE_TOKEN.fullmatch(request.cookies.get(DEVICE_COOKIE, ""))):
-        restored = await run_in_threadpool(restore_device, request)
-    response = await call_next(request)
-    if restored:
-        token, age = restored
-        set_cookie(response, SESSION_COOKIE, token, age, request)
-    response.headers.update(SECURITY_HEADERS)
-    response.headers["content-security-policy"] = _csp(form_action_extra=getattr(request.state, "consent_origin", None))
-    if path == "/oauth/token":
-        response.headers["cache-control"] = "no-store"
-        response.headers["pragma"] = "no-cache"
-    elif not path.startswith("/static/"):
-        response.headers["cache-control"] = "no-store, no-transform"
-    elif request.query_params.get("v") == ASSET_VERSION:
-        response.headers["cache-control"] = "public, max-age=31536000, immutable"
-    return response
-
-
-def same_origin(request: Request) -> bool:
-    settings = _page_settings(request)
-    site = request.headers.get("sec-fetch-site")
-    if site:
-        return site == "same-origin"
-    origin = request.headers.get("origin") or ""
-    return origin == settings.base_url
-
-
-def _hash(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-def current_session(request: Request) -> str | None:
-    conn = _page_conn(request)
-    settings = _page_settings(request)
-    token = getattr(request.state, "session_token", None) or request.cookies.get(SESSION_COOKIE)
-    if not token:
-        return None
-    row = conn.execute(
-        "SELECT s.token_hash, CASE WHEN ds.session_hash IS NULL THEN s.expires_at"
-        " ELSE min(s.expires_at, d.expires_at) END AS expires_at FROM sessions s"
-        " LEFT JOIN device_sessions ds ON ds.session_hash = s.token_hash"
-        " LEFT JOIN remembered_devices d ON d.token_hash = ds.device_hash"
-        " WHERE s.token_hash = ? AND (ds.session_hash IS NULL OR d.owner_id = ?)",
-        (_hash(token), settings.github_user_id),
-    ).fetchone()
-    if row is None or row["expires_at"] <= time.time():
-        return None
-    return row["token_hash"]
-
-
-def active_device(request: Request):
-    conn = _page_conn(request)
-    settings = _page_settings(request)
-    token = request.cookies.get(DEVICE_COOKIE, "")
-    if not DEVICE_TOKEN.fullmatch(token):
-        return None
-    return conn.execute("SELECT token_hash, expires_at FROM remembered_devices "
-                        "WHERE token_hash=? AND owner_id=? AND expires_at>?",
-                        (_hash(token), settings.github_user_id, time.time())).fetchone()
-
-
-def restore_device(request: Request):
-    conn = _page_conn(request)
-    if current_session(request):
-        return None
-    with db.transaction(conn):
-        device = active_device(request)
-        if not device:
-            return None
-        token = secrets.token_urlsafe(32)
-        expires = min(time.time() + SESSION_SECONDS, device["expires_at"])
-        conn.execute("DELETE FROM device_sessions WHERE session_hash IN "
-                     "(SELECT token_hash FROM sessions WHERE expires_at<=?)", (time.time(),))
-        conn.execute("DELETE FROM sessions WHERE expires_at<=?", (time.time(),))
-        conn.execute("INSERT INTO sessions VALUES (?, ?)", (_hash(token), expires))
-        conn.execute("INSERT INTO device_sessions VALUES (?, ?)", (_hash(token), device["token_hash"]))
-    request.state.session_token = token
-    return token, max(1, int(expires - time.time()))
-
-
-def revoke_device(device_hash: str, request: Request | None = None):
-    conn = _page_conn(request)
-    conn.execute("DELETE FROM sessions WHERE token_hash IN "
-                 "(SELECT session_hash FROM device_sessions WHERE device_hash=?)", (device_hash,))
-    conn.execute("DELETE FROM device_sessions WHERE device_hash=?", (device_hash,))
-    conn.execute("DELETE FROM remembered_devices WHERE token_hash=?", (device_hash,))
-
-
-def csrf_token(session: str, request: Request | None = None) -> str:
-    settings = _page_settings(request)
-    return hmac.new(settings.session_secret.encode(), b"csrf:" + session.encode(), hashlib.sha256).hexdigest()
-
-
-def csrf_ok(session: str, supplied: str, request: Request | None = None) -> bool:
-    return bool(re.fullmatch(r"[a-f0-9]{64}", supplied)) and hmac.compare_digest(supplied, csrf_token(session, request))
-
-
-def set_cookie(response: Response, name: str, value: str, age: int, request: Request | None = None) -> None:
-    settings = _page_settings(request)
-    response.set_cookie(name, value, max_age=age, path="/", httponly=True, samesite="lax", secure=settings.secure)
-
-
-def pending_query(request: Request, state: str) -> str | None:
-    settings = _page_settings(request)
-    ticket = request.cookies.get(PENDING_COOKIE)
-    if state and ticket:
-        return oauth.read_consent(ticket, "login:" + state, settings.session_secret)
-    return None
-
-
-def after_login(request: Request | None, state: str) -> RedirectResponse:
-    target = "/account/ledger/new" if request and request.cookies.get(LEDGER_RETURN_COOKIE) == "1" else "/"
-    if request and (query := pending_query(request, state)):
-        try:
-            auth = registered_authorization(query, request)
-        except oauth.OAuthError as exc:
-            logging.getLogger(__name__).info("Discarding pending authorization: %s", exc)
-        else:
-            target = "/oauth/authorize?" + auth.query()
-    response = RedirectResponse(target, status_code=303)
-    if request and LEDGER_RETURN_COOKIE in request.cookies:
-        response.delete_cookie(LEDGER_RETURN_COOKIE, path="/")
-    if request and PENDING_COOKIE in request.cookies:
-        response.delete_cookie(PENDING_COOKIE, path="/")
-    return response
-
-
-def start_session(request: Request | None = None, state: str = "") -> RedirectResponse:
-    conn = _page_conn(request)
-    token = secrets.token_urlsafe(32)
-    conn.execute("DELETE FROM sessions WHERE expires_at < ?", (time.time(),))
-    conn.execute("INSERT INTO sessions VALUES (?, ?)", (_hash(token), time.time() + SESSION_SECONDS))
-    response = after_login(request, state)
-    set_cookie(response, SESSION_COOKIE, token, SESSION_SECONDS, request)
-    if request is not None:
-        request.state.session_token = token
-    return response
-
-
 def render(request: Request, name: str, session: str | None, status: int = 200, **context) -> HTMLResponse:
     context |= {"csrf": csrf_token(session, request) if session else "", "steps": STEPS}
     return templates.TemplateResponse(request, name, context, status_code=status)
 
 
-def message(request: Request, session: str | None, title: str, text: str, status: int) -> HTMLResponse:
-    return render(request, "message.html", session, status, title=title, text=text)
-
-
 def not_found(request: Request, session: str | None, text: str = "这个页面不存在，可能链接有误。") -> HTMLResponse:
     return message(request, session, "没有找到", text, 404)
-
-
-def login_required() -> RedirectResponse:
-    return RedirectResponse("/login", status_code=303)
-
-
-# ---------- login ----------
-
-@pages.get("/login")
-def login(request: Request, resume: str = ""):
-    settings = _page_settings(request)
-    if current_session(request):
-        return after_login(request, resume)
-    return render(request, "login.html", None, dev_login=settings.dev_login, resume=resume)
-
-
-def _sign(message: str, request: Request | None = None) -> str:
-    settings = _page_settings(request)
-    return hmac.new(settings.session_secret.encode(), b"oauth:" + message.encode(), hashlib.sha256).hexdigest()
-
-
-def new_state(request: Request | None = None) -> str:
-    # Self-verifying (nonce.expiry.mac): no server-side table an anonymous client could fill.
-    message = f"{secrets.token_urlsafe(16)}.{int(time.time()) + 600}"
-    return f"{message}.{_sign(message, request)}"
-
-
-def state_ok(state: str, bound: str, request: Request | None = None) -> bool:
-    message, _, mac = state.rpartition(".")
-    expiry = message.rpartition(".")[2]
-    return (bool(bound) and hmac.compare_digest(state, bound) and hmac.compare_digest(mac, _sign(message, request))
-            and expiry.isdigit() and int(expiry) > time.time())
-
-
-@pages.get("/auth/github")
-def github_start(request: Request, resume: str = ""):
-    settings = _page_settings(request)
-    state = resume if pending_query(request, resume) else new_state(request)
-    response = RedirectResponse("https://github.com/login/oauth/authorize?" + urlencode({
-        "client_id": settings.github_client_id, "redirect_uri": settings.base_url + "/oauth_callback",
-        "state": state, "allow_signup": "false",
-    }), status_code=303)
-    set_cookie(response, STATE_COOKIE, state, 600, request)  # binds the state to this browser
-    return response
-
-
-@pages.get("/oauth_callback")
-def github_callback(request: Request, code: str = "", state: str = ""):
-    settings = _page_settings(request)
-    if not (code and state_ok(state, request.cookies.get(STATE_COOKIE, ""), request)):
-        return message(request, None, "登录已过期", "请回到首页重新登录。", 400)
-    try:
-        token = requests.post("https://github.com/login/oauth/access_token", timeout=10, headers={
-            "Accept": "application/json"}, data={
-            "client_id": settings.github_client_id, "client_secret": settings.github_client_secret,
-            "code": code, "redirect_uri": settings.base_url + "/oauth_callback",
-        }).json()["access_token"]
-        user = requests.get("https://api.github.com/user", timeout=10, headers={
-            "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}).json()
-    except (requests.RequestException, KeyError, ValueError):
-        return message(request, None, "GitHub 登录失败", "暂时无法连接 GitHub，请稍后回到首页重试。", 502)
-    if str(user.get("id")) != settings.github_user_id:
-        return message(request, None, "该账号无权访问", "这是个人使用的站点，只允许所有者的 GitHub 账号登录。", 403)
-    response = start_session(request, state)
-    response.delete_cookie(STATE_COOKIE, path="/")
-    return response
-
-
-@pages.post("/auth/dev")
-def dev_login(request: Request, resume: str = Form("")):
-    settings = _page_settings(request)
-    if not settings.dev_login:
-        return Response("Not Found", status_code=404, media_type="text/plain")
-    return start_session(request, resume)
-
-
-@pages.post("/auth/remember-device")
-def remember_device(request: Request, csrf: str = Form(""), return_path: str = Form("/")):
-    conn = _page_conn(request)
-    settings = _page_settings(request)
-    session = current_session(request)
-    if not session:
-        return login_required()
-    if not csrf_ok(session, csrf, request):
-        return message(request, session, "页面已过期", "请刷新页面后重试。", 403)
-    # Only a local ASCII path, never a URL, query or backslash-based network path.
-    destination = return_path if re.fullmatch(r"/[A-Za-z0-9/_.*-]*", return_path) and not return_path.startswith("//") else "/"
-    # Production persistent credentials require HTTPS; local development remains testable.
-    if not settings.secure and not settings.dev_login:
-        return message(request, session, "需要安全连接", "请通过 HTTPS 登记此设备。", 403)
-    with db.transaction(conn):
-        # A concurrent logout may have revoked the session before this write acquired its lock.
-        if not current_session(request):
-            return login_required()
-        if active_device(request):
-            return RedirectResponse(destination, status_code=303)
-        # A retried registration without its response cookie replaces, rather than orphans,
-        # the previous credential belonging to this session.
-        linked = conn.execute("SELECT device_hash FROM device_sessions WHERE session_hash=?", (session,)).fetchone()
-        if linked:
-            expiry = conn.execute("SELECT expires_at FROM sessions WHERE token_hash=?", (session,)).fetchone()[0]
-            revoke_device(linked["device_hash"], request)
-            conn.execute("INSERT INTO sessions VALUES (?, ?)", (session, expiry))
-        token = secrets.token_urlsafe(32)
-        conn.execute("INSERT INTO remembered_devices VALUES (?, ?, ?)",
-                     (_hash(token), settings.github_user_id, time.time() + DEVICE_SECONDS))
-        conn.execute("INSERT OR REPLACE INTO device_sessions VALUES (?, ?)", (session, _hash(token)))
-    response = RedirectResponse(destination, status_code=303)
-    set_cookie(response, DEVICE_COOKIE, token, DEVICE_SECONDS, request)
-    return response
-
-
-@pages.post("/logout")
-def logout(request: Request, csrf: str = Form("")):
-    conn = _page_conn(request)
-    session = current_session(request)
-    if not session or not csrf_ok(session, csrf, request):
-        return message(request, session, "页面已过期", "请刷新页面后再退出。", 403)
-    with db.transaction(conn):
-        linked = conn.execute("SELECT device_hash FROM device_sessions WHERE session_hash=?", (session,)).fetchone()
-        if linked:
-            revoke_device(linked["device_hash"], request)
-        device = active_device(request)
-        if device:
-            revoke_device(device["token_hash"], request)
-        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (session,))
-    response = RedirectResponse("/login", status_code=303)
-    response.delete_cookie(SESSION_COOKIE, path="/")
-    response.delete_cookie(DEVICE_COOKIE, path="/")
-    response.delete_cookie(LEDGER_RETURN_COOKIE, path="/")
-    response.delete_cookie(PENDING_COOKIE, path="/")
-    response.delete_cookie(STATE_COOKIE, path="/")
-    return response
-
-
-# ---------- MCP OAuth ----------
-
-@pages.get("/.well-known/oauth-protected-resource/mcp")
-def protected_resource(request: Request):
-    settings = _page_settings(request)
-    return {"resource": settings.base_url + "/mcp", "authorization_servers": [settings.base_url]}
-
-
-@pages.get("/.well-known/oauth-authorization-server")
-def authorization_server(request: Request):
-    settings = _page_settings(request)
-    return {"issuer": settings.base_url, "authorization_endpoint": settings.base_url + "/oauth/authorize",
-            "token_endpoint": settings.base_url + "/oauth/token", "grant_types_supported": ["authorization_code", "refresh_token"],
-            "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"],
-            "token_endpoint_auth_methods_supported": ["none"]}
-
-
-def owner_form_error(request: Request, session: str | None, csrf: str):
-    if not session:
-        return login_required()
-    if not csrf_ok(session, csrf, request):
-        return message(request, session, "页面已过期", "请刷新页面后重试。", 403)
-    return None
-
-
-@pages.get("/oauth/authorize")
-def authorize(request: Request):
-    conn = _page_conn(request)
-    settings = _page_settings(request)
-    session = current_session(request)
-    params = request.query_params
-    client = oauth_store.get_client(conn, params.get("client_id", ""))
-    uri = params.get("redirect_uri", "")
-    if (len(params.getlist("client_id")) != 1 or len(params.getlist("redirect_uri")) != 1
-            or not client or uri not in client["redirect_uris"]):
-        return message(request, session, "无法授权", "客户端或回调地址未登记，或客户端已撤销。", 400)
-    try:
-        origin = oauth.redirect_origin(uri)
-    except ValueError as exc:
-        return message(request, session, "无法授权", str(exc), 400)
-    try:
-        if len(params) != len(params.multi_items()):
-            raise oauth.OAuthError("invalid_request", "授权参数重复。")
-        auth = oauth.Authorization.parse(params, settings.base_url + "/mcp")
-    except oauth.OAuthError as exc:
-        state = params.get("state") if len(params.getlist("state")) == 1 else None
-        return RedirectResponse(oauth.callback(uri, state, error=exc.error), status_code=302)
-
-    if not session:
-        state = new_state(request)
-        ticket = oauth.consent_form(auth, "login:" + state, settings.session_secret)
-        if len(ticket) > 3800:  # Leave room for cookie attributes in the browser's 4 KiB limit.
-            return message(request, None, "无法保存待授权请求", "请先登录，再从客户端重新连接。", 400)
-        response = RedirectResponse("/login?" + urlencode({"resume": state}), status_code=303)
-        set_cookie(response, PENDING_COOKIE, ticket, oauth.CONSENT_SECONDS, request)
-        return response
-    request.state.consent_origin = origin
-    return render(request, "oauth_consent.html", session, client=client, redirect_uri=uri,
-                  consent_id=oauth.consent_form(auth, session, settings.session_secret))
-
-
-def registered_authorization(query: str, request: Request | None = None) -> oauth.Authorization:
-    conn = _page_conn(request)
-    settings = _page_settings(request)
-    auth = oauth.Authorization.parse(QueryParams(query), settings.base_url + "/mcp")
-    client = oauth_store.get_client(conn, auth.client_id)
-    if not client or auth.redirect_uri not in client["redirect_uris"]:
-        raise oauth.OAuthError("invalid_request", "客户端或回调地址已失效，请从客户端重新连接。")
-    return auth
-
-
-@pages.post("/oauth/authorize")
-def consent(request: Request, csrf: str = Form(""), consent_id: str = Form(""), decision: str = Form("")):
-    conn = _page_conn(request)
-    settings = _page_settings(request)
-    session = current_session(request)
-    if error := owner_form_error(request, session, csrf):
-        return error
-    query = oauth.read_consent(consent_id, session, settings.session_secret)
-    if not query or decision not in ("approve", "deny"):
-        return message(request, session, "无法授权", "同意页已失效，请从客户端重新连接。", 400)
-    try:
-        auth = registered_authorization(query, request)
-    except oauth.OAuthError as exc:
-        return message(request, session, "无法授权", str(exc), 400)
-    if decision == "deny":
-        target = oauth.callback(auth.redirect_uri, auth.state, error="access_denied")
-    else:
-        try:
-            code = oauth.approve(conn, auth, consent_id, settings.session_secret)
-        except oauth.OAuthError as exc:
-            return message(request, session, "无法授权", str(exc), 400)
-        target = oauth.callback(auth.redirect_uri, auth.state, code=code)
-    return RedirectResponse(target, status_code=302)
-
-
-@pages.post("/oauth/token")
-async def oauth_token(request: Request):
-    conn = _page_conn(request)
-    settings = _page_settings(request)
-    try:
-        if "authorization" in request.headers:
-            raise oauth.OAuthError("invalid_client", "public clients use token_endpoint_auth_method none")
-        if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/x-www-form-urlencoded":
-            raise oauth.OAuthError("invalid_request", "use application/x-www-form-urlencoded")
-        try:
-            form = await request.form()
-        except StarletteHTTPException as exc:
-            raise oauth.OAuthError("invalid_request", "invalid form body") from exc
-        if len(form) != len(form.multi_items()):
-            raise oauth.OAuthError("invalid_request", "duplicate token request parameter")
-        if form.get("client_secret") or form.get("client_assertion"):
-            raise oauth.OAuthError("invalid_client", "public clients use token_endpoint_auth_method none")
-        return await run_in_threadpool(oauth.exchange, conn, form, settings.base_url + "/mcp")
-    except oauth.OAuthError as exc:
-        return JSONResponse({"error": exc.error, "error_description": str(exc)}, status_code=400)
 
 
 def _models_path(request: Request) -> Path:
@@ -598,7 +154,7 @@ def _models_path(request: Request) -> Path:
 def connections_page(request: Request, session: str, status: int = 200, **fields):
     conn = _page_conn(request)
     settings = _page_settings(request)
-    device = active_device(request)
+    device = auth.active_device(request)
     device_until = datetime.fromtimestamp(device["expires_at"], db.SHANGHAI).strftime("%Y-%m-%d %H:%M") if device else ""
     from a_share_research import model_profile
     defaults = model_profile.PROFILE.roles
@@ -633,29 +189,6 @@ def download_skill(request: Request):
         "Content-Disposition": f'attachment; filename="a-share-{skill_bundle.version()}.zip"'})
 
 
-@pages.post("/connections/clients")
-def register_client(request: Request, csrf: str = Form(""), name: str = Form(""), redirect_uris: str = Form("")):
-    conn = _page_conn(request)
-    session = current_session(request)
-    if error := owner_form_error(request, session, csrf):
-        return error
-    name = name.strip()
-    uris = list(dict.fromkeys(line.strip() for line in redirect_uris.splitlines() if line.strip()))
-    try:
-        if not 1 <= len(name) <= 80 or not name.isprintable():
-            raise ValueError("客户端名称须为 1–80 个可打印字符。")
-        if not uris:
-            raise ValueError("请填写至少一个回调地址。")
-        for uri in uris:
-            oauth.redirect_origin(uri)
-    except ValueError as exc:
-        return connections_page(request, session, 400, error=str(exc), client_name=name, redirect_uris=redirect_uris)
-    with db.transaction(conn):
-        if not any(client["name"] == name and set(client["redirect_uris"]) == set(uris) for client in oauth_store.clients(conn)):
-            oauth_store.register_client(conn, secrets.token_urlsafe(18), name, uris)
-    return RedirectResponse("/connections", status_code=303)
-
-
 @pages.post("/connections/models")
 async def save_models(request: Request):
     from a_share_research import model_profile
@@ -688,24 +221,17 @@ async def save_models(request: Request):
     return RedirectResponse("/connections#models-heading", status_code=303)
 
 
-@pages.post("/connections/clients/revoke")
-def disconnect_client(request: Request, client_id: str = Form(...), csrf: str = Form("")):
-    conn = _page_conn(request)
-    if error := owner_form_error(request, current_session(request), csrf):
-        return error
-    oauth_store.revoke_client(conn, client_id)
-    return RedirectResponse("/connections", status_code=303)
-
-
-@pages.post("/connections/grants/{grant_id}/revoke")
-def disconnect_grant(request: Request, grant_id: int, csrf: str = Form("")):
-    conn = _page_conn(request)
-    if error := owner_form_error(request, current_session(request), csrf):
-        return error
-    with db.transaction(conn):
-        if any(row["id"] == grant_id for row in oauth_store.mcp_grants(conn)):
-            api_keys.revoke(conn, grant_id)
-    return RedirectResponse("/connections", status_code=303)
+_hash = oauth_store.token_hash
+auth = web_auth.AuthRouter(_page_conn, _page_settings, render, connections_page, asset_version=ASSET_VERSION)
+message = auth.message
+current_session = auth.current_session
+csrf_token = auth.csrf_token
+csrf_ok = auth.csrf_ok
+owner_form_error = auth.owner_form_error
+set_cookie = auth.set_cookie
+start_session = auth.start_session
+remember_device = auth.remember_device
+logout = auth.logout
 
 
 # ---------- pages ----------
@@ -1315,11 +841,10 @@ def create_app(database: Path | None = None, *, gate: Gate | None = None,
     @contextmanager
     def connection(mode):
         try:
-            opened = _open_web_database(database, read_only=(mode == "ro"))
+            opened = _open_web_database(database, read_only=(mode == "ro"), timeout=15)
         except RuntimeError as exc:
             raise sqlite3.OperationalError(str(exc)) from exc
         with closing(opened):
-            opened.execute("PRAGMA busy_timeout=15000")
             yield opened
 
     app.state.connection = connection
@@ -1353,18 +878,18 @@ def create_app(database: Path | None = None, *, gate: Gate | None = None,
         result = dict(status="not-ready", schema_version=None,
                       database_ready=False, **gate.status())
         try:
-            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as probe:
-                probe.execute("BEGIN")
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as probe, db.transaction(probe, immediate=False):
                 result["schema_version"] = db.check_ready(probe)
-                if probe.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                if db.journal_mode(probe) != "wal":
                     return JSONResponse(result, status_code=503)
                 api_keys.assert_no_active_research_keys(probe)
         except (sqlite3.Error, RuntimeError):
             return JSONResponse(result, status_code=503)
         return result | {"status": "ready", "database_ready": True}
 
-    app.middleware("http")(guard)
+    app.middleware("http")(auth.guard)
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+    app.include_router(auth)
     app.include_router(pages)
     resource = (settings_override or settings).base_url + "/mcp"
     app.include_router(mcp_router(resource, connection, context, gate))

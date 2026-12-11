@@ -4,14 +4,13 @@ import fcntl
 import json
 import logging
 import os
-from typing import get_args
 from urllib.parse import urlsplit
 
 from a_share_research import batches, db, gate, judgment_scoring, scans, service
 from a_share_research.account.ledger import LedgerError
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.market import redact_error
-from a_share_research.policy import account_view, models, registry, service as policy_service
+from a_share_research.policy import account_view, registry, service as policy_service
 from a_share_research.tools import Context, ToolError, advisor_text, domain_error
 
 log = logging.getLogger(__name__)
@@ -112,16 +111,6 @@ def _expired(row, start, now):
     return job in ('daily_brief', 'advisor_scan', 'capital_decide', 'annual_submit') and start.date() != now.date()
 
 
-def _expire(conn, row):
-    text = '' if row['job'] in ('stop_alert', 'annual_submit') else f"{row['slot']} 的定时任务已跨日过期，本次未推送原时段正文。\n"
-    conn.execute("""UPDATE scheduled_runs SET status='expired',finished_at=?,text=?,result=NULL,state=NULL,
-                    error=NULL,error_code=NULL WHERE id=?""", (db.now(), text, row['id']))
-
-
-def _row(conn, run_id):
-    return conn.execute('SELECT * FROM scheduled_runs WHERE id=?', (run_id,)).fetchone()
-
-
 def _view(row):
     data = dict(row)
     data['run_id'] = data.pop('id')
@@ -136,52 +125,16 @@ def _accept(ctx, job, slot, now):
     conn = ctx.connection
     with db.transaction(conn):
         registry._authorize(conn, ctx.principal)
-        slot = _backlog(ctx, job, slot)
+        if job == 'advisor_scan':
+            slot = service.advisor_scan_slot(conn, ctx.principal, slot)
         start = _slot_start(job, slot, now)
-        key = (ctx.principal.key_id, job, slot)
-        row = conn.execute('SELECT * FROM scheduled_runs WHERE principal_key_id=? AND job=? AND slot=?', key).fetchone()
-        if row is None:
-            cur = conn.execute("""INSERT INTO scheduled_runs (principal_key_id,job,slot,status,created_at)
-                                  VALUES (?,?,?,'running',?)""", (*key, now.isoformat()))
-            row = _row(conn, cur.lastrowid)
-        if row['status'] in ('acked', 'expired'):
-            return row, start
-        if _expired(row, start, now):
-            _expire(conn, row)
-        elif row['job'] == judgment_scoring.JOB and row['status'] == 'failed' and not row['result']:
-            # The worker's failure reaches the caller once; asking again reruns the week.
-            conn.execute("UPDATE scheduled_runs SET result=? WHERE id=?", (gate.canonical({'reported': True}), row['id']))
-        elif row['status'] == 'failed':
-            conn.execute("""UPDATE scheduled_runs SET status='running',attempts=attempts+1,
-                            activation_id=NULL,evaluation_id=NULL,finished_at=NULL,error_code=NULL,error=NULL,
-                            state=NULL,result=CASE WHEN job='advisor_weekly' THEN result END,text=NULL
-                            WHERE id=?""", (row['id'],))
-        return _row(conn, row['id']), start
-
-
-def _previous(conn, row):
-    query = "SELECT state FROM scheduled_runs WHERE principal_key_id=? AND job=? AND status='acked'"
-    args = [row['principal_key_id'], row['job']]
-    if row['job'] == 'annual_status':
-        # Acks share second-resolution timestamps. The merged set orders ties.
-        found = conn.execute(query + """ AND slot GLOB ? ORDER BY acked_at DESC,
-                             json_array_length(state,'$.seen') DESC LIMIT 1""",
-                             (*args, row['slot'][:4] + '-*')).fetchone()
-        return json.loads(found[0]) if found else {}
-    if row['job'] == 'stop_alert':
-        levels = get_args(models.StopLevel)
-        day = row['slot'][:10]
-        query += ' AND slot BETWEEN ? AND ?'
-        delivered = {}
-        for (raw,) in conn.execute(query, (*args, day + 'T00:00', day + 'T23:55')):
-            state = models.StopState.model_validate_json(raw)
-            if state.date and state.date.isoformat() == day:
-                for code, level in state.levels.items():
-                    if code not in delivered or levels.index(level) > levels.index(delivered[code]):
-                        delivered[code] = level
-        return {'date': day, 'levels': delivered} if delivered else {}
-    found = conn.execute(query + ' ORDER BY slot DESC LIMIT 1', args).fetchone()
-    return json.loads(found[0]) if found else {}
+        row = service.open_scheduled_run(conn, ctx.principal, job, slot, now)
+        if row['status'] not in ('acked', 'expired'):
+            if _expired(row, start, now):
+                row = service.expire_scheduled_run(conn, row)
+            elif row['status'] == 'failed':
+                row = service.retry_failed_schedule(conn, row)
+        return row, start
 
 
 def _evaluate(ctx, row):
@@ -197,21 +150,7 @@ def _evaluate(ctx, row):
 def _evaluate_current(ctx, row):
     conn = ctx.connection
     job = row['job']
-    with db.transaction(conn):
-        activation = registry._current(conn)
-        if activation is None:
-            raise registry.PolicyError('生效政策尚未启用，请先读取当前指针')
-        activation_id = activation['id']
-        request = f"schedule:{row['id']}:{activation_id}:{row['attempts']}"
-        previous = {}
-        if job == 'stop_alert':
-            # Only a committed evaluation freezes the prior input across an interruption.
-            saved = row['activation_id'] == activation_id and conn.execute(
-                'SELECT 1 FROM policy_evaluations WHERE created_by=? AND request_id=?',
-                (ctx.principal.key_id, request)).fetchone()
-            previous = json.loads(row['state']) if saved else _previous(conn, row)
-        conn.execute('UPDATE scheduled_runs SET activation_id=?,state=? WHERE id=?',
-                     (activation_id, gate.canonical(previous), row['id']))
+    request, activation_id, previous = service.prepare_scheduled_evaluation(conn, ctx.principal, row)
     args = (conn, ctx.principal, ctx.database, request, activation_id)
     if job == 'stop_alert':
         return policy_service.evaluate_stop_alert(*args, previous)
@@ -247,16 +186,11 @@ def _advisor_inputs(ctx, row, result):
         result.update(json.loads(row['result'] or '{}'))
         if 'weekly' not in result:
             result.update(weekly=scans.weekly(conn), opportunity_costs=[])
-            conn.execute('UPDATE scheduled_runs SET result=? WHERE id=?', (gate.canonical(result), row['id']))
+            service.save_schedule_result(conn, row['id'], result)
         return True
-    scan_id = row['scan_id']
-    if scan_id is None:
-        scan_id = scans.submit_request(conn, service.requester(conn, ctx.principal), f"schedule:advisor_scan:{row['slot']}")
-        conn.execute('UPDATE scheduled_runs SET scan_id=? WHERE id=?', (scan_id, row['id']))
-    status, = conn.execute('SELECT status FROM scans WHERE id=?', (scan_id,)).fetchone()
-    if status in ('queued', 'running'):
+    scan = service.scheduled_scan(conn, ctx.principal, row)
+    if scan is None:
         return False
-    scan = scans.view(conn, scan_id)
     result.update(scan=scan, held_codes=None, holding_note='', opportunities=[])
     if scan['notify']:
         try:
@@ -270,9 +204,9 @@ def _advisor_inputs(ctx, row, result):
 def _advisor_opportunities(ctx, row, result):
     scan = row['job'] == 'advisor_scan'
     if scan and row['slot'] < db.now()[:10]:
-        return None, _previous(ctx.connection, row)
+        return None, service.previous_schedule_state(ctx.connection, row)
     receipt = _evaluate(ctx, row)
-    previous = _previous(ctx.connection, row)
+    previous = service.previous_schedule_state(ctx.connection, row)
     if not scan:
         result['monitor_text'] = advisor_text.weekly_monitor_text(receipt['result'])
     if scan and row['slot'] < db.now()[:10]:
@@ -317,7 +251,7 @@ def _complete(ctx, row, start):
         elif job == 'annual_submit':
             result = service.annual_batch(conn, row['slot'][:4], submit=True, principal=ctx.principal)
         elif job == 'annual_status':
-            text, state = _annual_status(conn, row['slot'], _previous(conn, row))
+            text, state = _annual_status(conn, row['slot'], service.previous_schedule_state(conn, row))
         elif job == 'capital_decide':
             result = service.request_capital_decision(conn, ctx.principal)
         else:
@@ -342,29 +276,10 @@ def _complete(ctx, row, start):
             if result:
                 result['has_body'] = bool(text)
             text += _scan_failure_text(row['slot'], error_code, error)
-        conn.execute("""UPDATE scheduled_runs SET status=?,evaluation_id=?,finished_at=?,error_code=?,error=?,
-                        state=?,result=?,text=? WHERE id=?""",
-                     (status, evaluation_id, finished, error_code, error,
-                      gate.canonical(state), gate.canonical(result), text, row['id']))
+        service.finish_scheduled_run(conn, row['id'], status=status, evaluation_id=evaluation_id, finished_at=finished,
+                                     error_code=error_code, error=error, state=state, result=result, text=text)
         if not error_code and job in ('daily_brief', 'stop_alert') and _expired(row, start, datetime.fromisoformat(finished)):
-            _expire(conn, row)
-
-
-def _backlog(ctx, job, slot):
-    """Recover interrupted links before selecting the oldest undelivered scan."""
-    if job != 'advisor_scan':
-        return slot
-    conn = ctx.connection
-    scope = (ctx.principal.key_id, job, slot)
-    conn.execute("""UPDATE scheduled_runs AS r SET scan_id=q.scan_id FROM scan_requests AS q
-                    WHERE r.principal_key_id=? AND r.job=? AND r.slot<=? AND r.scan_id IS NULL
-                    AND r.status NOT IN ('acked','expired') AND q.requester=?
-                    AND q.request_id='schedule:advisor_scan:' || r.slot""",
-                 (*scope, service.requester(conn, ctx.principal)))
-    found = conn.execute(
-        """SELECT slot FROM scheduled_runs WHERE principal_key_id=? AND job=? AND slot<?
-           AND status NOT IN ('acked','expired') AND scan_id IS NOT NULL ORDER BY slot LIMIT 1""", scope).fetchone()
-    return found[0] if found else slot
+            service.expire_scheduled_run(conn, row)
 
 
 def _replay(conn, row):
@@ -382,8 +297,7 @@ def _replay(conn, row):
     else:
         return data
     if text != data['text'] or data['status'] == 'expired':
-        conn.execute('UPDATE scheduled_runs SET text=?,result=? WHERE id=?',
-                     (text, gate.canonical(result), data['run_id']))
+        service.save_schedule_result(conn, data['run_id'], result, text=text)
         data['text'] = text
     return data
 
@@ -412,7 +326,7 @@ def run(ctx: Context, job: str, slot: str) -> dict:
         conn = ctx.connection
         with db.transaction(conn):
             registry._authorize(conn, ctx.principal)
-            row = _row(conn, row['id'])
+            row = service.scheduled_run(conn, ctx.principal, row['id'])
             return _replay(conn, row) if replay else _view(row)
 
 
@@ -420,18 +334,8 @@ def ack(ctx: Context, run_id: int) -> dict:
     conn = ctx.connection
     with db.transaction(conn):
         registry._authorize(conn, ctx.principal)
-        row = conn.execute('SELECT * FROM scheduled_runs WHERE id=? AND principal_key_id=?',
-                           (run_id, ctx.principal.key_id)).fetchone()
-        if row is None:
-            raise ToolError('not_found', '此凭据没有对应的定时运行', 404)
-        if row['status'] == 'acked':
-            return _view(row)
-        if row['status'] != 'ready':
-            raise ToolError('conflict', '仅可确认 ready 状态的定时运行', 409)
-        state = row['state']
-        if row['job'] == 'annual_status':
-            # Two different events can be ready before either delivery is acknowledged.
-            seen = set(_previous(conn, row).get('seen', [])) | set(json.loads(state).get('seen', []))
-            state = gate.canonical({'seen': sorted(seen)})
-        conn.execute("UPDATE scheduled_runs SET status='acked',acked_at=?,state=? WHERE id=?", (db.now(), state, run_id))
-        return _view(_row(conn, run_id))
+        try:
+            row = service.ack_scheduled_run(conn, ctx.principal, run_id)
+        except service.RequestError as exc:
+            raise domain_error(exc) from None
+        return _view(row)

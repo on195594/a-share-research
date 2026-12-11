@@ -202,6 +202,11 @@ class CapitalSession:
             raise self.failure
 
 
+def recover(conn) -> None:
+    conn.execute("UPDATE capital_decision_tasks SET status='failed',error='服务重启，资金决定中断' "
+                 "WHERE status='running'")
+
+
 def tick(conn) -> bool:
     task = conn.execute("""UPDATE capital_decision_tasks SET status='running' WHERE id=(
         SELECT id FROM capital_decision_tasks WHERE status='queued' ORDER BY id LIMIT 1)

@@ -259,6 +259,14 @@ def recover(conn) -> None:
                  "WHERE status='running'", (db.now(),))
 
 
+def tick(conn) -> bool:
+    row = conn.execute("SELECT id FROM scans WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
+    if row is None:
+        return False
+    execute(conn, row["id"])
+    return True
+
+
 def latency(event: dict, at: str) -> dict:
     announced, detected = instant(event['announced']), instant(event['detected_at'])
     finished = event.get('judgment_completed_at')
@@ -706,6 +714,12 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
         log.exception('scan %s failed', scan_id)
         conn.execute("UPDATE scans SET status='failed',finished_at=?,error=?,summary=? WHERE id=?",
                      (db.now(), str(exc), json.dumps(summary, ensure_ascii=False), scan_id))
+
+
+def completed_view(conn, scan_id: int) -> dict | None:
+    """Return a terminal scan for delivery once the worker has finished."""
+    status, = conn.execute('SELECT status FROM scans WHERE id=?', (scan_id,)).fetchone()
+    return None if status in ('queued', 'running') else view(conn, scan_id)
 
 
 def view(conn, scan_id: int, *, compact: bool = False) -> dict:

@@ -40,13 +40,15 @@ def test_current_session_follows_login_and_logout_within_a_request(web):
 def test_session_expires_with_its_device(web, monkeypatch):
     from types import SimpleNamespace
 
+    from a_share_research import web_auth
+
     # Move the clock over the device deadline within this same request.
     request = page_request('/')
     web.start_session(request)
     session = web.current_session(request)
-    monkeypatch.setattr(web, 'DEVICE_SECONDS', 1)
-    now = web.time.time()
-    monkeypatch.setattr(web, 'time', SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(web_auth, 'DEVICE_SECONDS', 1)
+    now = web_auth.time.time()
+    monkeypatch.setattr(web_auth, 'time', SimpleNamespace(time=lambda: now))
     response = web.remember_device(request, csrf=web.csrf_token(session), return_path='/')
     assert response.status_code == 303 and web.current_session(request) == session
     now += 1

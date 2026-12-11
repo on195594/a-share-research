@@ -151,14 +151,6 @@ def activate(conn, selected, *, expected_id, request_id, reason, activated_by='l
                        reason=reason, activated_by=activated_by)
 
 
-def register_and_activate(conn, parameters, *, expected_id, request_id, reason, activated_by='local:deploy'):
-    """Register owner-confirmed parameters and switch the pointer in one transaction."""
-    with db.transaction(conn):
-        manifest = _register_in_tx(conn, parameters)
-        return _switch(conn, manifest['identity'], expected_id=expected_id, request_id=request_id,
-                       reason=reason, activated_by=activated_by)
-
-
 ADJUSTABLE = {
     'max_position_risk_pct': '单一持仓参考风险预算（%）', 'max_portfolio_risk_pct': '组合参考风险预算（%）',
     'drawdown_halt_amount': '高点回落停止新增风险（元）', 'slippage_bps': '滑点（bp/边）',

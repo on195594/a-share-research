@@ -90,6 +90,12 @@ def _database(conn) -> str:
 Digest = Callable[[dict, dict | None, str], tuple[dict, str]]
 
 
+def recover(conn) -> None:
+    conn.execute("UPDATE scheduled_runs SET status='failed', error_code='unavailable', "
+                 "error='服务重启，判断记分中断', finished_at=? WHERE job=? AND status='running'",
+                 (db.now(), JOB))
+
+
 def tick(conn, render_digest: Digest) -> bool:
     row = conn.execute("SELECT * FROM scheduled_runs WHERE job=? AND status='running' ORDER BY id LIMIT 1",
                        (JOB,)).fetchone()

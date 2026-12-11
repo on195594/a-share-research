@@ -7,15 +7,17 @@ import logging
 import signal
 import time
 
-from a_share_research import (api_keys, capital_decide, consensus_backfill, db, event_discovery, judgment_scoring, price,
-                              research, runner_process, screening, scans)
+from a_share_research import (api_keys, capital_decide, consensus_backfill, db, event_discovery, judgment_scoring,
+                              runner_process, screening, scans)
+from a_share_research.db import AUTO_RESUME_ERROR as AUTO_RESUME_ERROR, claim_run
+from a_share_research.price import execute as execute_price
+from a_share_research.research import execute as execute_research
 from a_share_research.tools.advisor_text import render_judgment_digest
 
 log = logging.getLogger(__name__)
 
 LANES = ("fast", "slow")
 LANE_KINDS = {"fast": "price", "slow": "research"}
-AUTO_RESUME_ERROR = "服务重启后自动恢复"
 stop_requested = False
 
 
@@ -35,46 +37,20 @@ def recover(conn, lane: str = "slow") -> None:
         raise ValueError(f"未知 worker 槽位 {lane}")
     with db.transaction(conn):
         if lane == "fast":
-            conn.execute("UPDATE capital_decision_tasks SET status='failed',error='服务重启，资金决定中断' "
-                         "WHERE status='running'")
+            capital_decide.recover(conn)
         else:
             screening.recover(conn)
             scans.recover(conn)
-            conn.execute(
-                "UPDATE scheduled_runs SET status='failed', error_code='unavailable', "
-                "error='服务重启，判断记分中断', finished_at=? WHERE job='judgment_scoring' AND status='running'",
-                (db.now(),),
-            )
-        rows = conn.execute("SELECT id, error FROM runs WHERE status='running' "
-                            "AND request_id IS NOT NULL AND kind=?", (LANE_KINDS[lane],)).fetchall()
-        for row in rows:
-            if row["error"] == AUTO_RESUME_ERROR:
-                db.update_run(conn, row["id"], status="failed", step=None, finished_at=db.now(),
-                              error="研究中断（已自动恢复仍未完成，请重新开始）")
-            else:
-                db.update_run(conn, row["id"], status="queued", step="resumed", finished_at=None,
-                              error=AUTO_RESUME_ERROR)
-
-
-def claim_run(conn, kind: str):
-    if kind not in LANE_KINDS.values():
-        return None
-    return conn.execute("""
-        UPDATE runs SET status='running', started_at=COALESCE(started_at, ?)
-        WHERE id = (
-            SELECT id FROM runs WHERE status='queued' AND request_id IS NOT NULL AND kind=?
-            ORDER BY id LIMIT 1
-        ) AND status='queued'
-        RETURNING id, kind
-    """, (db.now(), kind)).fetchone()
+            judgment_scoring.recover(conn)
+        db.recover_runs(conn, LANE_KINDS[lane])
 
 
 def execute_run(conn, row):
     log.info("run %s started", row["id"])
     if row["kind"] == "research":
-        research.execute(conn, row["id"])
+        execute_research(conn, row["id"])
     else:
-        price.execute(conn, row["id"])
+        execute_price(conn, row["id"])
     log.info("run %s finished", row["id"])
 
 
@@ -99,9 +75,7 @@ def run_once(conn, lane: str) -> bool:
         return True
     if _stopping():
         return False
-    scan = conn.execute("SELECT id FROM scans WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
-    if scan is not None:
-        scans.execute(conn, scan["id"])
+    if scans.tick(conn):
         return True
     if _stopping():
         return False

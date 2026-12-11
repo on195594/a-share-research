@@ -523,24 +523,27 @@ def _enable_wal(conn: sqlite3.Connection, timeout: float) -> None:
             sleep(0.05)
 
 
-def open(path: Path | None = None, *, read_only: bool = False) -> sqlite3.Connection:
+def journal_mode(conn: sqlite3.Connection) -> str:
+    return conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+
+
+def open(path: Path | None = None, *, read_only: bool = False, timeout: float = 30) -> sqlite3.Connection:
     """Open an existing database at the schema version used by this code."""
     path = (path or DATA / "app.db").resolve()
     if not path.is_file():
         raise RuntimeError(f"数据库不存在：{path}；请先执行显式迁移 python -m a_share_research.db migrate")
     mode = "ro" if read_only else "rw"
-    conn = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=30, isolation_level=None,
+    conn = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=timeout, isolation_level=None,
                            check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA temp_store=MEMORY")
         version = _schema_version(conn)
         if version != SCHEMA_VERSION:
             raise RuntimeError(f"数据库 schema 版本为 {version}，需要 {SCHEMA_VERSION}；请先执行显式迁移 python -m a_share_research.db migrate")
-        journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-        if journal_mode.lower() != "wal":
-            raise RuntimeError(f"数据库日志模式为 {journal_mode}，需要 wal；请先执行显式迁移 python -m a_share_research.db migrate")
+        journal = journal_mode(conn)
+        if journal != "wal":
+            raise RuntimeError(f"数据库日志模式为 {journal}，需要 wal；请先执行显式迁移 python -m a_share_research.db migrate")
         conn.execute("PRAGMA foreign_keys=ON")
     except BaseException:
         conn.close()
@@ -666,6 +669,34 @@ def create_run(conn: sqlite3.Connection, code: str, request_id: str | None = Non
 def update_run(conn: sqlite3.Connection, run_id: int, **fields) -> None:
     sets = ", ".join(f"{k} = ?" for k in fields)
     conn.execute(f"UPDATE runs SET {sets} WHERE id = ?", (*fields.values(), run_id))
+
+
+AUTO_RESUME_ERROR = "服务重启后自动恢复"
+
+
+def recover_runs(conn: sqlite3.Connection, kind: str) -> None:
+    """Requeue an interrupted request once, within the lane's recovery transaction."""
+    rows = conn.execute("SELECT id, error FROM runs WHERE status='running' "
+                        "AND request_id IS NOT NULL AND kind=?", (kind,)).fetchall()
+    for run_id, error in rows:
+        if error == AUTO_RESUME_ERROR:
+            update_run(conn, run_id, status="failed", step=None, finished_at=now(),
+                       error="研究中断（已自动恢复仍未完成，请重新开始）")
+        else:
+            update_run(conn, run_id, status="queued", step="resumed", finished_at=None, error=AUTO_RESUME_ERROR)
+
+
+def claim_run(conn: sqlite3.Connection, kind: str) -> sqlite3.Row | None:
+    if kind not in ("price", "research"):
+        return None
+    return conn.execute("""
+        UPDATE runs SET status='running', started_at=COALESCE(started_at, ?)
+        WHERE id = (
+            SELECT id FROM runs WHERE status='queued' AND request_id IS NOT NULL AND kind=?
+            ORDER BY id LIMIT 1
+        ) AND status='queued'
+        RETURNING id, kind
+    """, (now(), kind)).fetchone()
 
 
 def log_call(conn, run_id: int, step: str, prompt: str, *, response=None, usage=None,

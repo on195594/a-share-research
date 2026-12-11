@@ -1,4 +1,4 @@
-"""SQLite storage for preregistered clients and opaque OAuth credentials."""
+"""SQLite storage for browser sessions, remembered devices and MCP OAuth credentials."""
 
 import hashlib
 import json
@@ -17,6 +17,70 @@ _ACTIVE_GRANTS = """
     JOIN oauth_clients c ON c.client_id=g.client
     WHERE g.kind='oauth' AND g.revoked_at IS NULL AND c.revoked_at IS NULL
 """
+
+
+def token_hash(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def save_session(conn: sqlite3.Connection, session_hash: str, expires_at: float) -> None:
+    conn.execute("INSERT INTO sessions VALUES (?, ?)", (session_hash, expires_at))
+
+
+def delete_session(conn: sqlite3.Connection, session_hash: str) -> None:
+    conn.execute("DELETE FROM sessions WHERE token_hash=?", (session_hash,))
+
+
+def purge_expired_sessions(conn: sqlite3.Connection, now: float) -> None:
+    conn.execute("DELETE FROM device_sessions WHERE session_hash IN "
+                 "(SELECT token_hash FROM sessions WHERE expires_at<=?)", (now,))
+    conn.execute("DELETE FROM sessions WHERE expires_at<=?", (now,))
+
+
+def active_session(conn: sqlite3.Connection, token: str, owner_id: str, now: float) -> str | None:
+    row = conn.execute(
+        "SELECT s.token_hash FROM sessions s"
+        " LEFT JOIN device_sessions ds ON ds.session_hash = s.token_hash"
+        " LEFT JOIN remembered_devices d ON d.token_hash = ds.device_hash"
+        " WHERE s.token_hash = ? AND s.expires_at > ?"
+        " AND (ds.session_hash IS NULL OR (d.owner_id = ? AND d.expires_at > ?))",
+        (token_hash(token), now, owner_id, now),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def active_device(conn: sqlite3.Connection, token: str, owner_id: str, now: float) -> sqlite3.Row | None:
+    return conn.execute("SELECT token_hash, expires_at FROM remembered_devices "
+                        "WHERE token_hash=? AND owner_id=? AND expires_at>?",
+                        (token_hash(token), owner_id, now)).fetchone()
+
+
+def link_device_session(conn: sqlite3.Connection, session_hash: str, device_hash: str) -> None:
+    conn.execute("INSERT INTO device_sessions VALUES (?, ?)", (session_hash, device_hash))
+
+
+def revoke_device(conn: sqlite3.Connection, device_hash: str) -> None:
+    conn.execute("DELETE FROM sessions WHERE token_hash IN "
+                 "(SELECT session_hash FROM device_sessions WHERE device_hash=?)", (device_hash,))
+    conn.execute("DELETE FROM device_sessions WHERE device_hash=?", (device_hash,))
+    conn.execute("DELETE FROM remembered_devices WHERE token_hash=?", (device_hash,))
+
+
+def linked_device(conn: sqlite3.Connection, session_hash: str) -> str | None:
+    row = conn.execute("SELECT device_hash FROM device_sessions WHERE session_hash=?", (session_hash,)).fetchone()
+    return row[0] if row else None
+
+
+def remember_device(conn: sqlite3.Connection, session_hash: str, device_hash: str, owner_id: str,
+                    expires_at: float) -> None:
+    # A registration retry can arrive without the first response cookie. Retire that
+    # credential and its other sessions while preserving this authenticated session.
+    if previous := linked_device(conn, session_hash):
+        expiry = conn.execute("SELECT expires_at FROM sessions WHERE token_hash=?", (session_hash,)).fetchone()[0]
+        revoke_device(conn, previous)
+        save_session(conn, session_hash, expiry)
+    conn.execute("INSERT INTO remembered_devices VALUES (?, ?, ?)", (device_hash, owner_id, expires_at))
+    link_device_session(conn, session_hash, device_hash)
 
 
 def register_client(conn: sqlite3.Connection, client_id: str, name: str, redirect_uris: list[str]) -> None:
@@ -64,12 +128,8 @@ def revoke_client(conn: sqlite3.Connection, client_id: str) -> bool:
                              (db.now(), client_id)).rowcount)
 
 
-def _digest(secret: str) -> str:
-    return hashlib.sha256(secret.encode()).hexdigest()
-
-
 def code_exists(conn: sqlite3.Connection, code: str) -> bool:
-    return conn.execute("SELECT 1 FROM oauth_codes WHERE code_hash=?", (_digest(code),)).fetchone() is not None
+    return conn.execute("SELECT 1 FROM oauth_codes WHERE code_hash=?", (token_hash(code),)).fetchone() is not None
 
 
 def save_code(conn: sqlite3.Connection, code: str, *, grant_id: int, client_id: str, redirect_uri: str,
@@ -78,7 +138,7 @@ def save_code(conn: sqlite3.Connection, code: str, *, grant_id: int, client_id: 
         INSERT INTO oauth_codes(code_hash,grant_id,client_id,redirect_uri,resource,code_challenge,expires_at)
         SELECT ?,id,client_id,?,?,?,? FROM ({_ACTIVE_GRANTS})
         WHERE id=? AND client_id=? AND ? IN (SELECT value FROM json_each(redirect_uris))""",
-        (_digest(code), redirect_uri, resource, code_challenge, expires_at, grant_id, client_id, redirect_uri))
+        (token_hash(code), redirect_uri, resource, code_challenge, expires_at, grant_id, client_id, redirect_uri))
     if not result.rowcount:
         raise ValueError("OAuth 授权无效或回调地址未登记")
 
@@ -92,7 +152,7 @@ def consume_code(conn: sqlite3.Connection, code: str, *, client_id: str, redirec
         AND client_id=? AND redirect_uri=? AND resource=? AND code_challenge=?
         AND grant_id IN (SELECT id FROM ({_ACTIVE_GRANTS}) WHERE client_id=?)
         RETURNING grant_id""",
-        (now, _digest(code), now, client_id, redirect_uri, resource, code_challenge, client_id)).fetchone()
+        (now, token_hash(code), now, client_id, redirect_uri, resource, code_challenge, client_id)).fetchone()
     return row[0] if row else None
 
 
@@ -101,7 +161,7 @@ def save_token(conn: sqlite3.Connection, token: str, *, grant_id: int, kind: Tok
     result = conn.execute(f"""
         INSERT INTO oauth_tokens(token_hash,grant_id,kind,resource,expires_at)
         SELECT ?,id,?,?,? FROM ({_ACTIVE_GRANTS}) WHERE id=?""",
-        (_digest(token), kind, resource, expires_at, grant_id))
+        (token_hash(token), kind, resource, expires_at, grant_id))
     if not result.rowcount:
         raise ValueError("OAuth 授权无效")
 
@@ -110,7 +170,7 @@ def token_grant(conn: sqlite3.Connection, token: str, *, resource: str) -> int |
     row = conn.execute(f"""
         SELECT t.grant_id FROM oauth_tokens t JOIN ({_ACTIVE_GRANTS}) g ON g.id=t.grant_id
         WHERE t.token_hash=? AND t.kind='access' AND t.resource=? AND t.revoked_at IS NULL AND t.expires_at>?""",
-        (_digest(token), resource, time.time())).fetchone()
+        (token_hash(token), resource, time.time())).fetchone()
     return row[0] if row else None
 
 
@@ -118,5 +178,5 @@ def consume_refresh(conn: sqlite3.Connection, token: str, *, client_id: str, res
     row = conn.execute(f"""
         UPDATE oauth_tokens SET revoked_at=? WHERE token_hash=? AND kind='refresh' AND resource=?
         AND revoked_at IS NULL AND expires_at>? AND grant_id IN (SELECT id FROM ({_ACTIVE_GRANTS}) WHERE client_id=?)
-        RETURNING grant_id""", (db.now(), _digest(token), resource, time.time(), client_id)).fetchone()
+        RETURNING grant_id""", (db.now(), token_hash(token), resource, time.time(), client_id)).fetchone()
     return row[0] if row else None
