@@ -12,7 +12,7 @@
 |---|---|
 | `a_share_research/` | Web/OAuth/MCP 入口、资金决定、研究复核、初筛记分与运维主代码，含 `core/`、`account/`、`policy/`、`tools/` 子包（见[能力归属](ARCHITECTURE.md#能力与状态归属)）。 |
 | `agent-runner/` | Node 24 TypeScript 子进程，加载本机 `pi` 模型运行时执行研究、复核、修补与资金决定。 |
-| `method-cards/`、`skill/`、`scripts/` | 运行方法卡、可分发 `a-share` Skill、标准库 MCP 客户端 `ashare.py`、稳定性测量 `stability.py` 与 v31 离线切库脚本 `cutover_v32.py`。 |
+| `method-cards/`、`skill/`、`scripts/` | 运行方法卡、可分发 `a-share` Skill、标准库 MCP 客户端 `ashare.py`、稳定性测量 `stability.py` 与发布后只读 Web 验收脚本 `readonly_web_check.py`。 |
 | `compose.yaml`、`ops/`、`docs/`、`tests/` | 单镜像三进程编排、宿主客户端打包与 Hermes 定时脚本、专题规范与实施计划、回归测试套件。 |
 
 准备 Python ≥3.13、`uv`、Node.js 24、本机 `pi`（模型运行时与凭据目录默认 `~/.pi/agent`）、`pdftotext` 与 `poppler-data`，执行 `uv sync`；部署连接与凭据示例（`PUBLIC_BASE_URL`、`SESSION_SECRET`、GitHub OAuth、`TUSHARE_TOKEN`、`PI_*`）见 [`.env.example`](.env.example)。非生产进程一律显式使用独立 `DATA_DIR`；开发 Web **禁止加载生产 `--env-file .env`**。在独立 shell 启动回环实例（另开进程时沿用同一组开发环境变量；行情令牌 `TUSHARE_TOKEN` 按需单独注入）：
@@ -49,7 +49,7 @@ uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
   ```
 - **在线模型验证**：OAuth（如 `openai-codex`）必须直接使用宿主 `PI_AGENT_DIR`（由 `pi` 运行时自动持文件锁），**禁止克隆 `auth.json` 至丢弃式目录**（单次有效的 refresh token 在临时目录刷新并被清理后会令宿主原凭据失效）；使用独立静态 `*_API_KEY` 时可用空 `0700` 临时目录，仅软链宿主 `install`。不混用两种配方，验证后仅清理本次副本。
 - **模型热覆写**：运维先将候选 JSON 私下放到 worker 可读位置（非生效路径），执行 `docker compose exec -T worker python -m a_share_research.runner_process --apply /data/candidate.json`（同构隔离环境用同一模块入口；仅预览时用 `python -m a_share_research.model_profile --file /data/candidate.json`）。程序合并[默认档](a_share_research/model_profile.json)、执行离线 `pi` 预检、在数据库写锁内拒绝在途研究与资金决定任务，以 `0600` 备份原文件至同目录 `models-backup-*.json`，再原子替换 `models.json`（若候选与默认档一致则移除覆写文件恢复默认），下次任务生效；回切旧配置用备份走同一入口。所有者亦可在 Web `/connections`（导航“设置”）修改角色，Web 与 CLI 共用同一在途任务写锁、`0600` 备份与原子替换，但 Web 容器未挂载宿主 `pi`，不做离线凭据预检。
-- **靶向回归**：在独立数据目录以 `nice -n 15 uv run pytest -x -q <测试路径>` 运行对应 `tests/test_<模块>*.py`、`tests/core/`、`tests/policy/`、`tests/test_cutover_v32.py` 或 `tests/test_layering.py`。跨模块跑 `nice -n 15 uv run --no-sync --offline pytest -x -q tests/`；涉及 runner 或协议跑 `nice -n 15 node --test 'agent-runner/tests/*.test.ts'`。
+- **靶向回归**：在独立数据目录以 `nice -n 15 uv run pytest -x -q <测试路径>` 运行对应 `tests/test_<模块>*.py`、`tests/core/`、`tests/policy/` 或 `tests/test_layering.py`。跨模块跑 `nice -n 15 uv run --no-sync --offline pytest -x -q tests/`；涉及 runner 或协议跑 `nice -n 15 node --test 'agent-runner/tests/*.test.ts'`。
 
 ## Web、MCP 接入与宿主客户端
 
@@ -173,18 +173,9 @@ uv run python -m a_share_research.deploy "$release_code" \
 
 ### v31 至 v32 离线切库
 
-常规发布的 `db migrate` 只为新库安装 `BASELINE_SCHEMA_V32`（33 张业务表），并执行 `POST_BASELINE_MIGRATIONS` 中后续版本的增量。v31 升 v32 须在停机维护窗口使用一致的私有冷备副本，先在隔离环境完整预演；切库前须确认现库已激活 `schema_version = 4` 政策且无未撤销 `'research'` 角色密钥（冷备仍停在旧身份版本时，先在副本上用 v31 代码以相同参数登记并激活 v4 政策再导出对照）。将同一份 [cutover_v32.py](scripts/cutover_v32.py) 挂载到两个版本的镜像，分别以对应版本代码执行。以下路径指向冷备库、配套行情缓存及原件目录和独立输出目录。
+常规发布的 `db migrate` 只为新库安装 `BASELINE_SCHEMA_V32`（33 张业务表），并执行 `POST_BASELINE_MIGRATIONS` 中后续版本的增量。生产库已于 2026-12-11 完成从 v31 到 v32 的离线切库，一次性切库工具已从主工作树归档卸载（若需追溯或复查，可通过 `git show ab4e4e8:scripts/cutover_v32.py` 检出）。
 
-```bash
-# v31 镜像，从冻结副本导出旧代码计算的对照值
-python scripts/cutover_v32.py --source /cold/app.db --data-dir /cold --export-baseline /out/baseline_v31.json
-# v32 镜像，对同一副本转换并核验，新目标路径应尚不存在
-python scripts/cutover_v32.py --source /cold/app.db --data-dir /cold --target /out/app_v32.db --verify-baseline /out/baseline_v31.json
-```
-
-核实结果为 `schema_version=32`、`parity=passed`，核对公告审计清单。脚本在生成目标文件前检查账本、净值、止损、冻结判断与记分、外键及原件完整性。旧版政策评估回执留在冷备，目标库继承自增高水位。保留升级前完整备份与旧镜像。详见[离线切换设计](docs/designs/v32-architecture-governance.md)。
-
-首次生产切换还需衔接固定发布入口。离线切库替换 `app.db` 且旧版 schema 容器处于全停服状态时，通过固定发布入口追加 `--after-cutover`（`uv run python -m a_share_research.deploy "$release_code" <evidence_dir> --after-cutover`）完成首次 v32 发布；此外当前发布器在停服前调用 `db.check_ready()`，[backup.py](a_share_research/backup.py) 的 `verify`/`restore` 经 `_metadata()` 也会走到同一检查，因此 v32 代码会同时拒绝 v31 库和 v31 备份包。恢复 v31 冷备时，`.bundle` 核验与恢复须在 v31 镜像或 v31 代码环境下执行，且 v32 发布器的 `--rollback` 预检在恢复 v31 库前也会遇到同一版本检查。全停服时，`--recover-offline` 只允许恢复相同提交，`--rollback` 只接受历史提交，`--after-cutover` 仅限旧版 schema 容器全停服后向前发布 `HEAD`。生产窗口前须在隔离环境验证从 v31 切换至新镜像及回退的完整路径。切换生产 `DATA_DIR` 仍须所有者当次授权。[发布器](a_share_research/deploy.py)
+离线切库替换 `app.db` 且旧版 schema 容器处于全停服状态时，通过固定发布入口追加 `--after-cutover`（`uv run python -m a_share_research.deploy "$release_code" <evidence_dir> --after-cutover`）完成首次 v32 发布；此外当前发布器在停服前调用 `db.check_ready()`，[backup.py](a_share_research/backup.py) 的 `verify`/`restore` 经 `_metadata()` 也会走到同一检查，因此 v32 代码会同时拒绝 v31 库和 v31 备份包。恢复 v31 冷备时，`.bundle` 核验与恢复须在 v31 镜像或 v31 代码环境下执行，且 v32 发布器的 `--rollback` 预检在恢复 v31 库前也会遇到同一版本检查。全停服时，`--recover-offline` 只允许恢复相同提交，`--rollback` 只接受历史提交，`--after-cutover` 仅限旧版 schema 容器全停服后向前发布 `HEAD`。切换生产 `DATA_DIR` 仍须所有者当次授权。[发布器](a_share_research/deploy.py)
 
 ### 故障恢复与跨版本回退
 
@@ -226,7 +217,13 @@ python scripts/cutover_v32.py --source /cold/app.db --data-dir /cold --target /o
 
 ### 凭据签发与发布后只读验收
 
-在主机生产运维 shell 指定正确的生产 `DATA_DIR` 与 `PUBLIC_BASE_URL`（非开发登录），在独立子 shell 签发 ≤15 分钟只读浏览器会话做桌面与手机只读页验收。服务端对只读验收会话拦截一切非 `GET`/`HEAD` 请求，并对 `GET /account/evidence`、`/account/ledger/new`、`/auth/*`、`/oauth/*`、`/oauth_callback` 与 `/mcp` 直接返回 `403 Read-only browser session`（巡检时跳过上述写表单入口）；用毕或异常时用 CLI 吊销只读会话并清理临时文件。旧版签发的普通验收会话须登出或等其过期。
+在主机生产运维 shell 指定正确的生产 `DATA_DIR` 与 `PUBLIC_BASE_URL`（须与站点外网域名一致，如 `https://stock.keyi.win`，直接访问 `127.0.0.1` 会触发 Host 403 拦截；不可用开发登录），可直接使用复用脚本在隔离会话完成桌面与手机只读页验收，并自动吊销及清理会话文件：
+
+```bash
+uv run python scripts/readonly_web_check.py
+```
+
+服务端对只读验收会话拦截一切非 `GET`/`HEAD` 请求，并对 `GET /account/evidence`、`/account/ledger/new`、`/auth/*`、`/oauth/*`、`/oauth_callback` 与 `/mcp` 直接返回 `403 Read-only browser session`（巡检时跳过上述写表单入口）；旧版签发的普通验收会话须登出或等其过期。手工扩展验收时按以下子 shell 模板签发并在退出时吊销清理：
 
 ```bash
 (

@@ -17,12 +17,11 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 
 ## 能力与状态归属
 
-全包 113 个 Python 模块组成九层有向无环图。下表按从底层到入口的顺序列出模块数。同层导入也须无环，2A 与 2B 相互隔离，2C-1 只依赖本层、2A、1 和 0。每个模块的精确路径与上下层依赖由[分层测试](tests/test_layering.py)核对，包含函数体内的延迟导入。
+全包按四层目录约定组成有向无环图（0-SCC），层间单向依赖且同层不可成环；并强制 `account/` 与 `policy/` 隔离、`RESEARCH_CORE`/研究模型与 `account/`/`policy/` 隔离、以及 `policy/` 有状态服务与 `screening*`/`scans`/`capital_*` 隔离。模块归属、延迟导入、纯模块闭合与无环边界由[分层测试](tests/test_layering.py)静态校验。
 
-| Tier | 0 | 1 | 2A | 2B | 2C-1 | 2C-2 | 2C-3 | 2D | 3 |
-|---|---|---|---|---|---|---|---|---|---|
-| 职责 | 纯模型与计算 | 存储与网关 | 经济账本 | 盲研内核 | 有状态政策 | 扫描与记分 | 视图与资金 | 应用门面 | 入口与运维 |
-| 模块数 | 33 | 27 | 6 | 11 | 4 | 10 | 8 | 1 | 13 |
+| 层级 | `pure` | `infra` | `domain` | `entry` |
+|---|---|---|---|---|
+| 职责 | 纯 Pydantic 模型与无副作用计算（`core/`、`policy/` 无状态规则、`report`/`stance`/`account/cycle_models` 等） | 数据库基线与只读查询、外部 HTTP 网关、行情/公告采集、凭据与 OAuth 存储 | 经济账本（`account/`）、有状态政策服务、盲研核心、初筛/扫描/前瞻记分、资金决定与 `service` 门面 | Web/OAuth 路由、worker 调度、统一工具注册与暴露、备份、完整性巡检与发布运维 |
 
 | 模块 | 职责与状态归属 |
 |---|---|
@@ -68,4 +67,4 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 ## 数据层与迁移治理
 
 - **标识、布局与选样常量**：带股票代码的表以六位数字 `company_key` 关联公司（含 `code` 表按需设生成列，`account_journal` 与 `account_analysis_history` 等为普通 `TEXT` 列；查询前调 [`stock_codes.normalize_key`](a_share_research/core/stock_codes.py)）；重构核心表（`runs`、`reports`、`calls`）将大字段（`request`/`identity`/`material`/`body`/`response`/`prompt`）置表尾以避免元数据扫描读取溢出页（`prices` 与 `account_analysis_history` 除外）；核心活跃表 `runs`、`reports`、`api_keys`、`policy_activations`、`policy_evaluations`、`capital_recommendations` 的主键使用 `AUTOINCREMENT`。通用查询复用 `research_queries.RESEARCH_ORIGINAL`（排除反馈与 `replay_of` 重放）、`research_queries.FORMAL_REPORT` / `BLIND_FORMAL_REPORT` 与独立盲研材料隔离谓词 `research_queries.isolated_blind_material_sql()`，冻结判断的选样与记分判据见[判断验证规范](docs/judgment-validation.md#判断记分与稳定性)，选样实现见 [`validation.py`](a_share_research/validation.py)。
-- **声明式基线与恢复校准**。`db.SCHEMA_VERSION = 32`。空库在同一写事务内执行冻结的 `BASELINE_SCHEMA_V32` 建立 33 张业务表，再按序执行 `POST_BASELINE_MIGRATIONS`（从 v33 起）。v31 库须用 `scripts/cutover_v32.py` 在旧镜像导出基准、新镜像离线转换和核验。跨版本回退须使用兼容备份在目标旧镜像内执行 `migrate` 切回 WAL，按现库 `sqlite_sequence` 抬齐全部活跃自增表高水位并核实账本报告引用后切换 `DATA_DIR`（完整操作规程单源见 [README 故障恢复与跨版本回退](README.md#故障恢复与跨版本回退)）。全库 `PRAGMA integrity_check`、外键及原件巡检由 [`integrity.py`](a_share_research/integrity.py) 承担，回退镜像兼容在发版前用生产副本预演验证。
+- **声明式基线与恢复校准**。`db.SCHEMA_VERSION = 32`。空库在同一写事务内执行冻结的 `BASELINE_SCHEMA_V32` 建立 33 张业务表，再按序执行 `POST_BASELINE_MIGRATIONS`（从 v33 起）。现网已由 v31 完成离线切库（历史一次性脚本归档于提交 `ab4e4e8:scripts/cutover_v32.py`）。跨版本回退须使用兼容备份在目标旧镜像内执行 `migrate` 切回 WAL，按现库 `sqlite_sequence` 抬齐全部活跃自增表高水位并核实账本报告引用后切换 `DATA_DIR`（完整操作规程单源见 [README 故障恢复与跨版本回退](README.md#故障恢复与跨版本回退)）。全库 `PRAGMA integrity_check`、外键及原件巡检由 [`integrity.py`](a_share_research/integrity.py) 承担，回退镜像兼容在发版前用生产副本预演验证。
