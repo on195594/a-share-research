@@ -77,7 +77,6 @@ def replay(seeds: list[PositionSeed], records: list[tuple[str, Event]],
         raise ValueError('期初代码或生命周期身份重复')
     cycles = [Cycle(**seed.model_dump()) for seed in seeds]
     active = {cycle.code:cycle for cycle in cycles}
-    cycle_ids = {cycle.cycle_id for cycle in cycles}
     cycle_by_id = {cycle.cycle_id:cycle for cycle in cycles}
     projected_events = []
     with localcontext() as context:
@@ -92,13 +91,12 @@ def replay(seeds: list[PositionSeed], records: list[tuple[str, Event]],
                 continue
             if opening:
                 cycle_id = 'event:' + key
-                if cycle_id in cycle_ids:
+                if cycle_id in cycle_by_id:
                     raise ValueError('新开仓生命周期身份与已有周期冲突')
                 entry = entries.get(key, PositionEntry())
                 cycle = Cycle(cycle_id=cycle_id,code=event.code,shares=0,cost_price=event.price,
                               buy_date=event.occurred_at.date(),name=entry.name)
                 cycles.append(cycle)
-                cycle_ids.add(cycle_id)
                 cycle_by_id[cycle_id] = cycle
                 active[event.code] = cycle
             if event.kind == 'dividend':

@@ -108,10 +108,6 @@ class CyclePolicyBaseline(Value):
         first, second = self.stop_loss_pct
         if not 0 < second <= first <= 1 or self.main_entry_ratio <= 0:
             raise ValueError('止损系数须满足 0 < 第二档 <= 第一档 <= 1，主仓加仓比例须为正')
-        return self
-
-    @model_validator(mode='after')
-    def consistent_seed(self):
         if self.seed_stop_loss is not None:
             first, second = self.seed_stop_loss
             if self.seed_reference_cost is None or not 0 < second <= first:
@@ -217,7 +213,7 @@ class CycleAnalysisUpdateRequest(Value):
         targets = [(c.kind, c.tier if isinstance(c, TierUpdate) else
                     c.reason_code if isinstance(c, AlertOpen) else
                     0 if isinstance(c, ThesisRewrite) else c.id) for c in self.changes]
-        if any(isinstance(c, ThesisRewrite) for c in self.changes) and any(isinstance(c, L3Update) for c in self.changes):
+        if {'thesis', 'l3'} <= {kind for kind, _ in targets}:
             raise ValueError('论点重写与 L3 状态更新须分批提交')
         if len(targets) != len(set(targets)):
             raise ValueError('同一批次不能重复更新同一状态')

@@ -180,10 +180,9 @@ class AuthRouter(APIRouter):
             else:
                 target = "/oauth/authorize?" + auth.query()
         response = RedirectResponse(target, status_code=303)
-        if request and LEDGER_RETURN_COOKIE in request.cookies:
-            response.delete_cookie(LEDGER_RETURN_COOKIE, path="/")
-        if request and PENDING_COOKIE in request.cookies:
-            response.delete_cookie(PENDING_COOKIE, path="/")
+        for cookie in (LEDGER_RETURN_COOKIE, PENDING_COOKIE):
+            if request and cookie in request.cookies:
+                response.delete_cookie(cookie, path="/")
         return response
 
     def start_session(self, request: Request | None = None, state: str = "") -> RedirectResponse:
@@ -246,8 +245,7 @@ class AuthRouter(APIRouter):
         return response
 
     def dev_login(self, request: Request, resume: str = Form("")):
-        settings = self.page_settings(request)
-        if not settings.dev_login:
+        if not self.page_settings(request).dev_login:
             return Response("Not Found", status_code=404, media_type="text/plain")
         return self.start_session(request, resume)
 
@@ -255,10 +253,8 @@ class AuthRouter(APIRouter):
         conn = self.page_conn(request)
         settings = self.page_settings(request)
         session = self.current_session(request)
-        if not session:
-            return login_required()
-        if not self.csrf_ok(session, csrf, request):
-            return self.message(request, session, "页面已过期", "请刷新页面后重试。", 403)
+        if error := self.owner_form_error(request, session, csrf):
+            return error
         # Only a local ASCII path, never a URL, query or backslash-based network path.
         destination = return_path if re.fullmatch(r"/[A-Za-z0-9/_.*-]*", return_path) and not return_path.startswith("//") else "/"
         # Production persistent credentials require HTTPS; local development remains testable.
@@ -289,11 +285,8 @@ class AuthRouter(APIRouter):
                 oauth_store.revoke_device(conn, device["token_hash"])
             oauth_store.delete_session(conn, session)
         response = RedirectResponse("/login", status_code=303)
-        response.delete_cookie(SESSION_COOKIE, path="/")
-        response.delete_cookie(DEVICE_COOKIE, path="/")
-        response.delete_cookie(LEDGER_RETURN_COOKIE, path="/")
-        response.delete_cookie(PENDING_COOKIE, path="/")
-        response.delete_cookie(STATE_COOKIE, path="/")
+        for cookie in (SESSION_COOKIE, DEVICE_COOKIE, LEDGER_RETURN_COOKIE, PENDING_COOKIE, STATE_COOKIE):
+            response.delete_cookie(cookie, path="/")
         return response
 
     def protected_resource(self, request: Request):
@@ -307,11 +300,11 @@ class AuthRouter(APIRouter):
                 "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["none"]}
 
-    def owner_form_error(self, request: Request, session: str | None, csrf: str):
+    def owner_form_error(self, request: Request, session: str | None, csrf: str, expired: str = "请刷新页面后重试。"):
         if not session:
             return login_required()
         if not self.csrf_ok(session, csrf, request):
-            return self.message(request, session, "页面已过期", "请刷新页面后重试。", 403)
+            return self.message(request, session, "页面已过期", expired, 403)
         return None
 
     def authorize(self, request: Request):
@@ -368,16 +361,13 @@ class AuthRouter(APIRouter):
             return self.message(request, session, "无法授权", "同意页已失效，请从客户端重新连接。", 400)
         try:
             auth = self.registered_authorization(query, request)
+            if decision == "deny":
+                target = oauth.callback(auth.redirect_uri, auth.state, error="access_denied")
+            else:
+                code = oauth.approve(conn, auth, consent_id, settings.session_secret)
+                target = oauth.callback(auth.redirect_uri, auth.state, code=code)
         except oauth.OAuthError as exc:
             return self.message(request, session, "无法授权", str(exc), 400)
-        if decision == "deny":
-            target = oauth.callback(auth.redirect_uri, auth.state, error="access_denied")
-        else:
-            try:
-                code = oauth.approve(conn, auth, consent_id, settings.session_secret)
-            except oauth.OAuthError as exc:
-                return self.message(request, session, "无法授权", str(exc), 400)
-            target = oauth.callback(auth.redirect_uri, auth.state, code=code)
         return RedirectResponse(target, status_code=302)
 
     async def oauth_token(self, request: Request):

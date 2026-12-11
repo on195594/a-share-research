@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import sqlite3
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -104,6 +105,20 @@ def revoke(conn: sqlite3.Connection, key_id: int) -> bool:
                         (db.now(), key_id)).rowcount == 1
 
 
+@contextmanager
+def credential_file(conn: sqlite3.Connection, path: Path):
+    """Commit the new credential only after its exclusive private file is durable."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as file, db.transaction(conn):
+            yield file
+            file.flush()
+            os.fsync(file.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -116,22 +131,14 @@ def main() -> None:
     actions.add_parser("web-proxy", help="管理网页账户审计主体").add_argument(
         "operation", choices=("strip-token", "enable", "disable"))
     args = parser.parse_args()
-    conn = db.open()
-    try:
+    with closing(db.open()) as conn:
         if args.action == "create":
             try:
                 _validate_create(args.name, args.role)
             except ValueError as exc:
                 parser.error(str(exc))
-            fd = os.open(args.output_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                with os.fdopen(fd, "w") as file, db.transaction(conn):
-                    file.write(create(conn, args.name, role=args.role) + "\n")
-                    file.flush()
-                    os.fsync(file.fileno())
-            except BaseException:
-                args.output_file.unlink(missing_ok=True)
-                raise
+            with credential_file(conn, args.output_file) as file:
+                file.write(create(conn, args.name, role=args.role) + "\n")
         elif args.action == "list":
             rows = conn.execute("SELECT id, name, created_at, role FROM api_keys WHERE kind='pat' "
                                 "AND revoked_at IS NULL ORDER BY id").fetchall()
@@ -147,8 +154,6 @@ def main() -> None:
                 operation, field = (strip_token, "stripped") if args.operation == "strip-token" else (revoke, "revoked")
                 changed_ids = [key_id for key_id in _web_proxy_ids(conn) if operation(conn, key_id)]
             print(json.dumps({field: changed_ids}))
-    finally:
-        conn.close()
 
 
 if __name__ == "__main__":

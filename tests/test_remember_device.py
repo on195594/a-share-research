@@ -156,11 +156,12 @@ def test_https_cookie_attributes(tmp_path):
     result = subprocess.run([sys.executable, '-c', '''
 import secrets, time
 from starlette.requests import Request
+from a_share_research.oauth_store import token_hash
 from a_share_research import web
 token = secrets.token_urlsafe(32)
-web.conn.execute("INSERT INTO sessions VALUES (?, ?)", (web._hash(token), time.time()+600))
+web.conn.execute("INSERT INTO sessions VALUES (?, ?)", (token_hash(token), time.time()+600))
 request = Request({"type":"http", "method":"POST", "scheme":"https", "path":"/auth/remember-device", "headers":[(b"cookie", ("session="+token).encode())]})
-r = web.remember_device(request, csrf=web.csrf_token(web._hash(token)), return_path="/")
+r = web.auth.remember_device(request, csrf=web.csrf_token(token_hash(token)), return_path="/")
 assert r.status_code == 303
 cookie = r.headers["set-cookie"]
 assert all(item in cookie for item in ("Secure", "HttpOnly", "SameSite=lax", "Max-Age=2592000", "Path=/"))

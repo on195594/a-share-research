@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import date, datetime
 from typing import Any, TypeVar, cast
 
@@ -13,19 +14,8 @@ import pandas as pd
 import requests
 
 from a_share_research.core.market_data import (
-    AUTH_MISSING,
-    EMPTY_RESPONSE,
-    INVALID_ARGUMENT,
-    MISSING_COLUMNS,
-    PERMISSION_DENIED,
-    RATE_LIMITED,
-    REMOTE_DISCONNECTED,
-    SCHEMA_CHANGED,
-    TIMEOUT,
-    UNKNOWN_ERROR,
-    MarketDataErrorCode,
-    MarketDataResult,
-    now,
+    AUTH_MISSING, EMPTY_RESPONSE, INVALID_ARGUMENT, MISSING_COLUMNS, PERMISSION_DENIED, RATE_LIMITED,
+    REMOTE_DISCONNECTED, SCHEMA_CHANGED, TIMEOUT, UNKNOWN_ERROR, MarketDataErrorCode, MarketDataResult, now,
 )
 from a_share_research.core.providers.http_common import redact_credentials
 
@@ -39,12 +29,7 @@ FrameCache = Callable[[str, dict[str, Any], Callable[[], Any], Callable[[Any], F
 class TushareRateLimiter:
     """Serialized minimum-interval limiter for TuShare API calls."""
 
-    def __init__(
-        self,
-        calls_per_minute: int = 180,
-        clock: Clock = time.monotonic,
-        sleep: Sleeper = time.sleep,
-    ) -> None:
+    def __init__(self, calls_per_minute: int = 180, clock: Clock = time.monotonic, sleep: Sleeper = time.sleep) -> None:
         if calls_per_minute <= 0:
             raise ValueError("calls_per_minute must be positive")
         self._minimum_interval = 60.0 / calls_per_minute
@@ -65,7 +50,6 @@ class TushareRateLimiter:
 
 
 _GLOBAL_RATE_LIMITER = TushareRateLimiter()
-
 
 
 class TushareHTTPError(ConnectionError):
@@ -113,41 +97,24 @@ def _exception_class_names(exc: Exception) -> set[str]:
 
 
 def is_transient_network_error(exc: Exception) -> bool:
-    names = _exception_class_names(exc)
-    return bool(
-        names
-        & {
-            "TimeoutError",
-            "Timeout",
-            "ConnectTimeout",
-            "ReadTimeout",
-            "ConnectionError",
-        }
-    )
+    return not _exception_class_names(exc).isdisjoint({
+        "TimeoutError", "Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError"
+    })
 
 
-def call_with_network_retry(
-    func: Callable[..., T],
-    *args: Any,
-    limiter: TushareRateLimiter,
-    **kwargs: Any,
-) -> T:
+def call_with_network_retry(func: Callable[..., T], *args: Any, limiter: TushareRateLimiter, **kwargs: Any) -> T:
     """Retry exactly once, and only for typed transient network failures."""
-    for attempt in range(2):
-        limiter.wait()
-        try:
-            return func(*args, **kwargs)
-        except Exception as exc:
-            if attempt == 0 and is_transient_network_error(exc):
-                continue
+    limiter.wait()
+    try:
+        return func(*args, **kwargs)
+    except Exception as exc:
+        if not is_transient_network_error(exc):
             raise
-    raise RuntimeError("unreachable retry state")
+    limiter.wait()
+    return func(*args, **kwargs)
 
 
-def classify_tushare_exception(
-    exc: Exception,
-    token: str | None = None,
-) -> tuple[MarketDataErrorCode, str]:
+def classify_tushare_exception(exc: Exception, token: str | None = None) -> tuple[MarketDataErrorCode, str]:
     message = redact_credentials(str(exc), token)
     lowered = message.lower()
     if is_transient_network_error(exc):
@@ -168,12 +135,8 @@ def classify_tushare_exception(
 
 
 def request_fingerprint(endpoint: str, params: Mapping[str, Any]) -> str:
-    payload = json.dumps(
-        {"endpoint": endpoint, "params": dict(sorted(params.items()))},
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
+    payload = json.dumps({"endpoint": endpoint, "params": dict(params)}, ensure_ascii=False,
+                         separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -189,6 +152,13 @@ def parse_date(value: str | date) -> date:
     return datetime.strptime(raw[:8], "%Y%m%d").date()
 
 
+def date_range(start_date: str, end_date: str) -> tuple[date, date]:
+    start, end = parse_date(start_date), parse_date(end_date)
+    if start > end:
+        raise ValueError("start_date must not be after end_date")
+    return start, end
+
+
 def compact_date(value: str | date) -> str:
     return parse_date(value).strftime("%Y%m%d")
 
@@ -202,18 +172,13 @@ def normalize_date_value(value: Any) -> Any:
     return parse_date(raw).isoformat()
 
 
-def normalize_date_columns(frame: pd.DataFrame, columns: tuple[str, ...]) -> pd.DataFrame:
+def normalize_columns(frame: pd.DataFrame, dates: tuple[str, ...], numbers: tuple[str, ...] = ()) -> pd.DataFrame:
     normalized = frame.copy()
-    for column in columns:
-        if column in normalized.columns:
+    for column in dates:
+        if column in normalized:
             normalized[column] = normalized[column].map(normalize_date_value)
-    return normalized
-
-
-def normalize_numeric_columns(frame: pd.DataFrame, columns: tuple[str, ...]) -> pd.DataFrame:
-    normalized = frame.copy()
-    for column in columns:
-        if column in normalized.columns:
+    for column in numbers:
+        if column in normalized:
             normalized[column] = pd.to_numeric(normalized[column], errors="raise")
     return normalized
 
@@ -221,13 +186,8 @@ def normalize_numeric_columns(frame: pd.DataFrame, columns: tuple[str, ...]) -> 
 class TushareProviderBase:
     """Shared token, client, throttling, retry, and raw-frame validation."""
 
-    def __init__(
-        self,
-        token: str | None = None,
-        client: Any | None = None,
-        rate_limiter: TushareRateLimiter | None = None,
-        query_cache: FrameCache | None = None,
-    ) -> None:
+    def __init__(self, token: str | None = None, client: Any | None = None,
+                 rate_limiter: TushareRateLimiter | None = None, query_cache: FrameCache | None = None) -> None:
         self.token = token if token is not None else os.environ.get("TUSHARE_TOKEN")
         self._client = client
         self._query_cache = query_cache
@@ -237,22 +197,17 @@ class TushareProviderBase:
         self.last_error: Exception | None = None
 
     def _request_frame(
-        self,
-        source: str,
-        endpoint: str,
-        params: Mapping[str, Any],
-        required_columns: set[str],
-        allow_empty: bool = False,
+        self, source: str, endpoint: str, params: Mapping[str, Any],
+        required_columns: set[str], allow_empty: bool = False,
         *, normalize: Callable[[FrameResult], FrameResult] | None = None,
     ) -> FrameResult:
         self.last_error = None
         fingerprint = request_fingerprint(endpoint, params)
-        client_result = self._client_or_failure(source, fingerprint)
-        if isinstance(client_result, MarketDataResult):
-            return client_result
+        if not self.token:
+            return _failure(source, fingerprint, AUTH_MISSING, "TUSHARE_TOKEN is not configured")
 
         def fetcher():
-            method = getattr(client_result, endpoint)
+            method = getattr(self._client, endpoint)
             return call_with_network_retry(method, limiter=self._rate_limiter, **dict(params))
 
         def decode(value: Any) -> FrameResult:
@@ -263,6 +218,8 @@ class TushareProviderBase:
             return normalize(raw) if normalize is not None else raw
 
         try:
+            if self._client is None:
+                self._client = self._build_client()
             # A caller that still has endpoint checks to run must not publish the raw frame.
             if self._query_cache is not None and self._uses_default_client and normalize is not None:
                 return self._query_cache(endpoint, dict(params), fetcher, decode)
@@ -270,123 +227,48 @@ class TushareProviderBase:
         except Exception as exc:
             self.last_error = exc
             code, message = classify_tushare_exception(exc, self.token)
-            return MarketDataResult(None, "failed", source, now(), error_code=code, error_message=message, request_fingerprint=fingerprint)
+            return _failure(source, fingerprint, code, message)
         return decode(value)
-
-    def _client_or_failure(
-        self,
-        source: str,
-        fingerprint: str,
-    ) -> Any | MarketDataResult[pd.DataFrame]:
-        if not self.token:
-            return MarketDataResult(
-                None,
-                "failed",
-                source,
-                now(),
-                error_code=AUTH_MISSING,
-                error_message="TUSHARE_TOKEN is not configured",
-                request_fingerprint=fingerprint,
-            )
-        if self._client is None:
-            try:
-                self._client = self._build_client()
-            except Exception as exc:
-                self.last_error = exc
-                code, message = classify_tushare_exception(exc, self.token)
-                return MarketDataResult(None, "failed", source, now(), error_code=code, error_message=message, request_fingerprint=fingerprint)
-        return self._client
 
     def _build_client(self) -> Any:
         return checked_client(cast(str, self.token))
 
     @staticmethod
-    def _frame_error(
-        value: Any,
-        source: str,
-        fingerprint: str,
-        required_columns: set[str],
-        allow_empty: bool,
-    ) -> MarketDataResult[pd.DataFrame] | None:
+    def _frame_error(value: Any, source: str, fingerprint: str,
+                     required_columns: set[str], allow_empty: bool) -> FrameResult | None:
         if value is None:
-            return MarketDataResult(None, "failed", source, now(), error_code=EMPTY_RESPONSE, request_fingerprint=fingerprint)
+            return _failure(source, fingerprint, EMPTY_RESPONSE)
         if not isinstance(value, pd.DataFrame):
-            return MarketDataResult(
-                None,
-                "failed",
-                source,
-                now(),
-                error_code=SCHEMA_CHANGED,
-                error_message=f"expected pandas.DataFrame, got {type(value).__name__}",
-                request_fingerprint=fingerprint,
-            )
+            return _failure(source, fingerprint, SCHEMA_CHANGED, f"expected pandas.DataFrame, got {type(value).__name__}")
         missing = required_columns - set(value.columns)
         if missing:
-            return MarketDataResult(
-                None,
-                "failed",
-                source,
-                now(),
-                error_code=MISSING_COLUMNS,
-                error_message=f"missing columns: {sorted(missing)}",
-                request_fingerprint=fingerprint,
-            )
+            return _failure(source, fingerprint, MISSING_COLUMNS, f"missing columns: {sorted(missing)}")
         if value.empty and not allow_empty:
-            return MarketDataResult(None, "failed", source, now(), error_code=EMPTY_RESPONSE, request_fingerprint=fingerprint)
+            return _failure(source, fingerprint, EMPTY_RESPONSE)
         return None
+
+
+def _failure(source: str, fingerprint: str | None, code: MarketDataErrorCode, message: str | None = None) -> FrameResult:
+    return MarketDataResult(None, "failed", source, now(), error_code=code, error_message=message,
+                            request_fingerprint=fingerprint)
 
 
 def invalid_argument_result(source: str, exc: Exception) -> MarketDataResult[Any]:
     """Structured failure for caller input rejected before any remote request."""
-    return MarketDataResult(
-        None,
-        "failed",
-        source,
-        now(),
-        error_code=INVALID_ARGUMENT,
-        error_message=str(exc),
-    )
+    return _failure(source, None, INVALID_ARGUMENT, str(exc))
 
 
 def schema_failure_result(result: MarketDataResult[Any], exc: Exception) -> MarketDataResult[Any]:
     """Structured failure for a fetched payload that could not be normalized."""
-    return MarketDataResult(
-        None,
-        "failed",
-        result.source,
-        result.fetched_at,
-        error_code=SCHEMA_CHANGED,
-        error_message=str(exc),
-        request_fingerprint=result.request_fingerprint,
-        row_count=result.row_count,
-    )
+    return MarketDataResult(None, "failed", result.source, result.fetched_at, error_code=SCHEMA_CHANGED,
+                            error_message=str(exc), request_fingerprint=result.request_fingerprint, row_count=result.row_count)
 
 
-def replace_frame_result(
-    result: MarketDataResult[pd.DataFrame],
-    frame: pd.DataFrame,
-    source_as_of: str | None,
-) -> MarketDataResult[pd.DataFrame]:
-    return MarketDataResult(
-        frame,
-        result.status,
-        result.source,
-        result.fetched_at,
-        fallback_source=result.fallback_source,
-        fallback_reason=result.fallback_reason,
-        error_code=result.error_code,
-        error_message=result.error_message,
-        freshness_days=(
-            result.freshness_days
-            if result.freshness_days is not None
-            else _freshness_days(result.fetched_at, source_as_of)
-        ),
-        adjusted=result.adjusted,
-        volume_unit=result.volume_unit,
-        source_as_of=source_as_of,
-        request_fingerprint=result.request_fingerprint,
-        row_count=len(frame),
-    )
+def replace_frame_result(result: FrameResult, frame: pd.DataFrame, source_as_of: str | None) -> FrameResult:
+    freshness = result.freshness_days
+    if freshness is None:
+        freshness = _freshness_days(result.fetched_at, source_as_of)
+    return replace(result, value=frame, source_as_of=source_as_of, freshness_days=freshness, row_count=len(frame))
 
 
 def _freshness_days(fetched_at: str, source_as_of: str | None) -> int | None:

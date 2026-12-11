@@ -259,6 +259,9 @@ def test_small_simulation_shares_entry_prices_fees_and_cash_accounting(rule):
     assert result['SQ3'] == result['SL3'] == expected
     empty = batches.returns(batch | {'groups': batch['groups'] | tracked_groups(None, sq3=[], sl3=[])})['values']
     assert empty['SQ3'] == empty['SL3'] == pytest.approx(-LARGE_RULE['cost'])
+    empty_sq3 = {'codes': [], 'seats': 3, 'candidates': []}
+    values = batches.returns(batch | {'groups': batch['groups'] | {'SQ3': empty_sq3}})['values']
+    assert values['SQ3'] == pytest.approx(-rule['cost'])
     legacy = batches.returns(batch | {'rule': LARGE_RULE, 'groups': {k:v for k,v in batch['groups'].items() if k in ('Q20','Q5','L5')}})['values']
     assert 'SQ3' not in legacy and 'SL3' not in legacy
     assert all(result[g] == legacy[g] for g in ('Q20', 'Q5', 'L5'))

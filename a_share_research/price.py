@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 
 from a_share_research import market, db
 from a_share_research.db import SHANGHAI
+from a_share_research.core.market_data import compact_date
 
 log = logging.getLogger(__name__)
 
@@ -23,10 +24,6 @@ LIMITS = "未覆盖公告、财报与资金变化；A 股 T+1、跳空、停牌�
 
 class PriceError(Exception):
     pass
-
-
-def _compact(d) -> str:
-    return d.strftime("%Y%m%d")
 
 
 def _iso(s: str) -> str:
@@ -57,13 +54,9 @@ def reference(code: str, name: str) -> dict:
         raise PriceError("ST 或退市风险股票不提供价格参考")
     pro = market.client()
     today = datetime.now(SHANGHAI).date()
-    start, end = _compact(today - timedelta(days=150)), _compact(today + timedelta(days=30))
-    calendar = sorted(market.query(
-        pro, "trade_cal", exchange="SSE", is_open="1", start_date=start, end_date=end,
-    )["cal_date"])
-    daily = market.query(
-        pro, "daily", ts_code=code, start_date=start, end_date=_compact(today),
-    ).sort_values("trade_date")
+    start, end = compact_date(today - timedelta(days=150)), compact_date(today + timedelta(days=30))
+    calendar = sorted(market.query(pro, "trade_cal", exchange="SSE", is_open="1", start_date=start, end_date=end)["cal_date"])
+    daily = market.query(pro, "daily", ts_code=code, start_date=start, end_date=compact_date(today)).sort_values("trade_date")
     if daily.empty:
         raise PriceError("没有取到日线")
     as_of = daily["trade_date"].iloc[-1]
@@ -71,12 +64,9 @@ def reference(code: str, name: str) -> dict:
     daily = daily[daily["trade_date"] >= sessions[0]]
     if list(daily["trade_date"]) != sessions:
         raise PriceError("近 61 个交易日有停牌或缺失日线，不提供价格参考")
-    factors = market.query(
-        pro, "adj_factor", ts_code=code, start_date=sessions[0], end_date=as_of,
-    ).set_index("trade_date")["adj_factor"]
-    index = market.query(
-        pro, "index_daily", ts_code="000300.SH", start_date=sessions[0], end_date=as_of,
-    ).sort_values("trade_date")
+    period = dict(start_date=sessions[0], end_date=as_of)
+    factors = market.query(pro, "adj_factor", ts_code=code, **period).set_index("trade_date")["adj_factor"]
+    index = market.query(pro, "index_daily", ts_code="000300.SH", **period).sort_values("trade_date")
     if list(index["trade_date"]) != sessions or set(factors.index) != set(sessions):
         raise PriceError("沪深 300 或复权因子与交易日不一致")
     latest = factors[as_of]
@@ -84,9 +74,7 @@ def reference(code: str, name: str) -> dict:
         {k: row[k] * factors[row["trade_date"]] / latest for k in ("open", "high", "low", "close")}
         for _, row in daily.iterrows()
     ]
-    adjustments = [
-        _iso(d) for prev, d in zip(sessions, sessions[1:]) if factors[d] != factors[prev]
-    ]
+    adjustments = [_iso(day) for prev, day in zip(sessions, sessions[1:]) if factors[day] != factors[prev]]
     future = [d for d in calendar if d > as_of][:VALID_SESSIONS]
     if len(future) < VALID_SESSIONS:
         raise PriceError("交易日历不足，无法确定有效期")

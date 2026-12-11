@@ -92,22 +92,18 @@ def _valuation_anchor(body: dict, researched: str) -> dict | None:
             or not isinstance(support_below, (int, float)) or isinstance(support_below, bool) or support_below <= 0):
         return None
     scenarios = value.get("scenarios")
-    if not isinstance(scenarios, dict) or any(k not in value for k in ("basis", "years", "payout_pct")):
+    inputs = ("basis", "years", "payout_pct")
+    fields = ("profit", "exit_pe", "probability")
+    if not isinstance(scenarios, dict) or any(k not in value for k in inputs):
         return None
     anchored = {}
     for name in valuation.SCENARIOS:
         scenario = scenarios.get(name)
-        if not isinstance(scenario, dict) or any(k not in scenario for k in ("profit", "exit_pe", "probability")):
+        if not isinstance(scenario, dict) or any(k not in scenario for k in fields):
             return None
-        anchored[name] = {k: scenario[k] for k in ("profit", "exit_pe", "probability")}
-    return {
-        "basis": value["basis"],
-        "years": value["years"],
-        "payout_pct": value["payout_pct"],
-        "scenarios": anchored,
-        "hurdle_price": round(float(support_below), 4),
-        "researched": researched,
-    }
+        anchored[name] = {k: scenario[k] for k in fields}
+    return {**{k: value[k] for k in inputs}, "scenarios": anchored,
+            "hurdle_price": round(float(support_below), 4), "researched": researched}
 
 
 def _agenda(row) -> dict:
@@ -139,11 +135,7 @@ def _prior_source_urls(conn, report_id: int) -> list[str]:
 
 
 def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False, parent_id: int | None = None) -> dict | None:
-    """The company's latest reviewed, non-replay, non-feedback report of the same input mode before this run,
-    as an agenda to recheck.
-
-    Carry its risks, checkpoints and coverage so the new judgment starts from evidence.
-    """
+    """Same-mode prior agenda, from the explicit parent or the latest formal report before this run."""
     code = stock_codes.normalize_key(code)
     selection = (research_queries.FORMAL_REPORT if parent_id is None
                  else "r.id = ? AND r.passed = 1 AND u.status = 'done' AND u.kind = 'research'")
@@ -208,10 +200,7 @@ def _disclosure_facts(material: Material, period: str, announced: str, title: st
 
 
 def scan_events(conn, material: Material, frozen: list[dict]) -> list[dict]:
-    """Request-frozen events plus the company's still-open ones, listed in the evidence catalog.
-
-    Only public announcement identities and disclosed figures travel: no scan judgment, holdings or account data.
-    """
+    """Catalog frozen and still-open events using only public announcement identities and disclosed figures."""
     merged = {e["id"]: e for e in frozen}
     for event in research_queries.open_events(conn, material.code):
         ctx = report_body.event_context(event)
@@ -264,11 +253,8 @@ def publish(conn, run_id: int, material: Material, period: str, passed: bool,
     report_body.validate(body)
     with db.transaction(conn):
         db.save_report(conn, run_id, material.code, material.name, period, passed, verdict, body)
-        if passed:
-            db.update_run(conn, run_id, status="done", step=None, error=None, finished_at=db.now())
-        else:
-            db.update_run(conn, run_id, status="failed", step=None, finished_at=db.now(),
-                          error="研究核查未通过，不展示结论")
+        db.update_run(conn, run_id, status="done" if passed else "failed", step=None, finished_at=db.now(),
+                      error=None if passed else "研究核查未通过，不展示结论")
 
 
 def calculate_valuation(value: dict, material: Material, *, replay: bool = False) -> dict:
@@ -308,6 +294,11 @@ def stance_calc(stance: dict, calc: dict | None, market_date: str) -> dict:
     elif stance["action"] == "现在分批" and "add_trigger" in stance:
         out["add_trigger"] = deepcopy(stance["add_trigger"])
     return out
+
+
+def _coverage_period(material: Material) -> str:
+    periods = (p for row in material.table if row["id"].startswith("T.") for p in row["values"])
+    return max(material.doc.period, max(periods, default=material.doc.period))
 
 
 def _causes(exc: BaseException | None):
@@ -380,12 +371,8 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                     if not material.extra["question"]:
                         material.extra["question"] = EVENT_QUESTION
                 if (prior := material.extra.get("prior")) and (anchor := prior.get("valuation_anchor")):
-                    current_period = max([material.doc.period]
-                                         + [p for r in material.table if r["id"].startswith("T.") for p in r["values"]])
-                    anchor["same_period_no_events"] = current_period == prior["period"] and not events
-            material.extra["method_catalog"] = run_method_catalog(
-                conn, before=started_at,
-                cards_dir=os.environ.get("METHOD_CARDS_DIR"))
+                    anchor["same_period_no_events"] = _coverage_period(material) == prior["period"] and not events
+            material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=os.environ.get("METHOD_CARDS_DIR"))
         db.update_run(conn, run_id, code=material.code, name=material.name)
         source_sha = None
         if replay_of is not None:
@@ -394,15 +381,13 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
         db.save_material(conn, run_id, material.snapshot())
         ledger = ReviewLedger()
         recorded = conn.execute("SELECT count(*) FROM calls WHERE run_id=?", (run_id,)).fetchone()[0]
-        session = ResearchSession(conn, run_id, material, ledger, deadline=deadline,
-                                  replay_sha256=source_sha,
-                                  effective_model_call_limit=max(0, limit - recorded),
-                                  active_profile=active)
+        session = ResearchSession(conn, run_id, material, ledger, deadline=deadline, replay_sha256=source_sha,
+                                  effective_model_call_limit=max(0, limit - recorded), active_profile=active)
         runner_process.run_research(session, replay_of=replay_of)
         state = session.result()
         report, problems, reviewed = state["draft"], state["problems"], state["reviewed"]
         material_sha256 = db.save_material(conn, run_id, material.snapshot())
-        period = max([material.doc.period] + [p for r in material.table if r["id"].startswith("T.") for p in r["values"]])
+        period = _coverage_period(material)
         body = {
             "code": material.code, "name": material.name, "period": period,
             "document": material.doc.info(),

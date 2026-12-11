@@ -9,7 +9,7 @@ import time
 
 from a_share_research import (api_keys, capital_decide, consensus_backfill, db, event_discovery, judgment_scoring,
                               runner_process, screening, scans)
-from a_share_research.db import AUTO_RESUME_ERROR as AUTO_RESUME_ERROR, claim_run
+from a_share_research.db import claim_run
 from a_share_research.price import execute as execute_price
 from a_share_research.research import execute as execute_research
 from a_share_research.tools.advisor_text import render_judgment_digest
@@ -64,27 +64,19 @@ def run_once(conn, lane: str) -> bool:
             return True
         if _stopping():
             return False
-        row = claim_run(conn, "price")
-        if row is None:
-            return False
-        execute_run(conn, row)
-        return True
-    row = claim_run(conn, "research")
+    row = claim_run(conn, LANE_KINDS[lane])
     if row is not None:
         execute_run(conn, row)
         return True
-    if _stopping():
+    if lane == "fast":
         return False
-    if scans.tick(conn):
-        return True
-    if _stopping():
-        return False
-    if judgment_scoring.tick(conn, render_judgment_digest):
-        return True
-    if _stopping():
-        return False
-    if screening.tick(conn):
-        return True
+    background = ((scans.tick, (conn,)), (judgment_scoring.tick, (conn, render_judgment_digest)),
+                  (screening.tick, (conn,)))
+    for tick, args in background:
+        if _stopping():
+            return False
+        if tick(*args):
+            return True
     if _stopping():
         return False
     try:

@@ -123,7 +123,7 @@ def test_expired_ledger_session_returns_to_the_draft_after_login(web):
     request = page_request("/account/ledger/new")
     response = asyncio.run(web.ledger_new(request))
     cookie = response.headers["set-cookie"].split(";", 1)[0]
-    resumed = web.start_session(page_request("/auth/dev", cookie=cookie))
+    resumed = web.auth.start_session(page_request("/auth/dev", cookie=cookie))
     assert resumed.headers["location"] == "/account/ledger/new"
 
 

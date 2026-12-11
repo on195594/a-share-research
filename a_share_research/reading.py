@@ -14,26 +14,15 @@ RECENT_FAILURE_DAYS = 30
 
 
 def stance_decision(stance: dict | None, stance_calc: dict | None, valuation_calc: dict | None) -> dict | None:
-    """Derive safe, deterministic display view for the stance and price barrier.
-
-    Pure function: never throws, guarantees valid numeric operations, returns clean dict.
-    """
+    """Display the saved stance, its valid price barrier and the valuation boundary."""
     if not isinstance(stance, dict) or not stance.get("action"):
         return None
     action = stance["action"]
-    out = {
-        "action": action,
-        "text": stance.get("text", ""),
-        "cites": stance.get("cites") if isinstance(stance.get("cites"), list) else [],
-        "has_prices": False,
-        "close": None,
-        "hurdle": None,
-        "valid_until": None,
-        "annual_return": None,
-        "zone": None,
-        "add_trigger": stance.get("add_trigger") if action == "现在分批" and isinstance(stance.get("add_trigger"), dict) else None,
-        "trigger": stance.get("trigger") if action == "等证据" and isinstance(stance.get("trigger"), dict) else None,
-    }
+    out = dict(action=action, text=stance.get("text", ""),
+               cites=stance["cites"] if isinstance(stance.get("cites"), list) else [], has_prices=False,
+               close=None, hurdle=None, valid_until=None, annual_return=None)
+    for key, applicable in (("add_trigger", "现在分批"), ("trigger", "等证据")):
+        out[key] = stance[key] if action == applicable and isinstance(stance.get(key), dict) else None
 
     sc = stance_calc if isinstance(stance_calc, dict) else {}
     vc = valuation_calc if isinstance(valuation_calc, dict) else {}
@@ -45,9 +34,7 @@ def stance_decision(stance: dict | None, stance_calc: dict | None, valuation_cal
         hurdle = v2.get("support_below")
 
     if isinstance(close, (int, float)) and close > 0 and isinstance(hurdle, (int, float)) and hurdle > 0:
-        out["has_prices"] = True
-        out["close"] = round(float(close), 2)
-        out["hurdle"] = round(float(hurdle), 2)
+        out.update(has_prices=True, close=round(float(close), 2), hurdle=round(float(hurdle), 2))
 
     if action == "等价格":
         out["valid_until"] = sc.get("valid_until")
@@ -61,13 +48,8 @@ def stance_decision(stance: dict | None, stance_calc: dict | None, valuation_cal
     return out
 
 
-
 def peer_snapshots(body: dict) -> list[dict]:
-    """Read saved cumulative snapshots only; never infer peers or produce values.
-
-    The two known T.* definitions are deliberately narrower than financial_table.
-    A C.* ratio must map to those exact saved operands, not a model-written label.
-    """
+    """Project saved cumulative peer data. Only the two known T.* definitions and C.* ratios on those exact operands qualify."""
     metrics = (('net_profit', '归母净利润'), ('op_cash', '经营活动现金流净额'))
     table = [r for r in (body.get('table') or []) if isinstance(r, dict)]
     indexed = {}
@@ -230,33 +212,21 @@ def peer_snapshots(body: dict) -> list[dict]:
 
 
 def pending_reviews(conn, limit: int = PAGE_SIZE) -> tuple[list, bool]:
-    """Saved feedback requests only; no inferred events, due dates or read status.
-
-    The latest identical request supersedes retries. A passed result closes only
-    that exact parent/location/text, never every question about the same report.
-    SQL returns bounded summaries rather than report bodies.
-    """
-    rows = conn.execute(
-        "WITH requests AS (SELECT u.id, u.status, p.id AS parent_id, p.code, p.name,"
-        " json_extract(u.request, '$.feedback.text') AS question,"
-        " json_extract(u.request, '$.feedback.location') AS location,"
-        " f.id AS result_id, f.passed,"
-        " ROW_NUMBER() OVER (PARTITION BY p.id, json_extract(u.request, '$.feedback.location'),"
-        " json_extract(u.request, '$.feedback.text') ORDER BY u.id DESC) AS attempt"
-        " FROM runs u JOIN reports p ON p.id = u.parent_report_id"
-        " JOIN runs original ON original.id = p.run_id"
-        " LEFT JOIN reports f ON f.run_id = u.id AND f.company_key = p.company_key"
-        " WHERE u.kind = 'research' AND u.company_key = p.company_key"
-        " AND u.replay_of IS NULL"
-        " AND json_type(u.request, '$.feedback') = 'object'"
-        " AND length(trim(json_extract(u.request, '$.feedback.text'))) > 0"
-        " AND length(trim(json_extract(u.request, '$.feedback.location'))) > 0"
-        " AND ((original.status = 'done' AND p.passed = 1)"
-        " OR (original.status = 'failed' AND p.passed = 0)))"
-        " SELECT * FROM requests WHERE attempt = 1"
-        " AND NOT (status = 'done' AND COALESCE(passed, 0) = 1)"
-        " ORDER BY id DESC LIMIT ?", (limit + 1,),
-    ).fetchall()
+    """The latest retry supersedes earlier requests for exactly the same parent, location and question."""
+    rows = conn.execute("""
+        WITH requests AS (
+            SELECT u.id, u.status, p.id AS parent_id, p.code, p.name, json_extract(u.request, '$.feedback.text') AS question,
+                   json_extract(u.request, '$.feedback.location') AS location, f.id AS result_id, f.passed,
+                   ROW_NUMBER() OVER (PARTITION BY p.id, json_extract(u.request, '$.feedback.location'),
+                                      json_extract(u.request, '$.feedback.text') ORDER BY u.id DESC) AS attempt
+            FROM runs u JOIN reports p ON p.id = u.parent_report_id JOIN runs original ON original.id = p.run_id
+            LEFT JOIN reports f ON f.run_id = u.id AND f.company_key = p.company_key
+            WHERE u.kind = 'research' AND u.company_key = p.company_key AND u.replay_of IS NULL
+              AND json_type(u.request, '$.feedback') = 'object' AND length(trim(question)) > 0 AND length(trim(location)) > 0
+              AND ((original.status = 'done' AND p.passed = 1) OR (original.status = 'failed' AND p.passed = 0)))
+        SELECT * FROM requests WHERE attempt = 1 AND NOT (status = 'done' AND COALESCE(passed, 0) = 1)
+        ORDER BY id DESC LIMIT ?
+    """, (limit + 1,)).fetchall()
     labels = {'queued': '核查排队中', 'running': '核查进行中', 'failed': '核查未完成'}
     anchors = {'risks': '#risks', 'answer': '#answer', 'business': '#business',
                'financial': '#financial', 'checkpoints': '#checkpoints', 'prior_status': '#prior-status'}
@@ -285,24 +255,21 @@ def evidence_context(body: dict, coverage: str | None) -> dict:
             'gaps': list(dict.fromkeys(body.get('gaps') or []))}
 
 
+def _company_key(code):
+    try:
+        return stock_codes.normalize_key(code)
+    except ValueError:
+        return None
+
+
 def latest_reports(conn, *, query: str = "", codes: list[str] | None = None,
                    passed: bool = False, since: str | None = None, code_prefix: str | None = None,
                    limit: int = -1, offset: int = 0) -> list:
-    """Newest non-replay blind report per company among eligible reports, with bounded summaries.
-
-    Search matches any historical name/code literally; source counts exclude replays.
-    Filters apply before selecting the newest report, including passed/date constraints.
-    """
+    """Select the latest eligible non-replay blind report per company after date/pass filters.
+    Match historical names and codes literally and count only eligible source reports."""
     where, params = [research_queries.RESEARCH_BLIND], []
     if codes is not None:
-        if not codes:
-            return []
-        keys = []
-        for code in codes:
-            try:
-                keys.append(stock_codes.normalize_key(code))
-            except ValueError:
-                continue
+        keys = [key for code in codes if (key := _company_key(code)) is not None]
         if not keys:
             return []
         where.append(f"p.company_key IN ({','.join('?' for _ in keys)})")
@@ -313,25 +280,20 @@ def latest_reports(conn, *, query: str = "", codes: list[str] | None = None,
         where.append("p.created_at >= ?")
         params.append(since)
     if code_prefix is not None:
-        try:
-            key = stock_codes.normalize_key(code_prefix)
-        except ValueError:
+        key = _company_key(code_prefix)
+        if key is None:
             return []
         where.append("p.company_key = ?")
         params.append(key)
-    return conn.execute(
-        "WITH latest AS (SELECT p.code, MAX(p.id) AS id,"
-        " SUM(u.batch_id IS NULL) AS own"
-        " FROM reports p JOIN runs u ON u.id = p.run_id WHERE " + " AND ".join(where) +
-        " GROUP BY p.company_key HAVING MAX(instr(lower(COALESCE(p.name, '')), lower(?)) > 0"
-        " OR instr(lower(p.code), lower(?)) > 0)),"
-        " selected AS (SELECT * FROM latest ORDER BY id DESC LIMIT ? OFFSET ?)"
-        " SELECT r.id, r.code, r.name, r.passed, r.verdict, r.created_at, s.own,"
-        " u.batch_id IS NOT NULL AS from_batch, r.coverage"
-        " FROM selected s JOIN reports r ON r.id = s.id"
-        " JOIN runs u ON u.id = r.run_id ORDER BY r.id DESC",
-        (*params, query, query, limit, offset),
-    ).fetchall()
+    return conn.execute(f"""
+        WITH latest AS (
+            SELECT p.code, MAX(p.id) AS id, SUM(u.batch_id IS NULL) AS own
+            FROM reports p JOIN runs u ON u.id = p.run_id WHERE {" AND ".join(where)}
+            GROUP BY p.company_key HAVING MAX(instr(lower(COALESCE(p.name, '')), lower(?)) > 0 OR instr(lower(p.code), lower(?)) > 0)
+        ), selected AS (SELECT * FROM latest ORDER BY id DESC LIMIT ? OFFSET ?)
+        SELECT r.id, r.code, r.name, r.passed, r.verdict, r.created_at, s.own, u.batch_id IS NOT NULL AS from_batch, r.coverage
+        FROM selected s JOIN reports r ON r.id = s.id JOIN runs u ON u.id = r.run_id ORDER BY r.id DESC
+    """, (*params, query, query, limit, offset)).fetchall()
 
 
 def search_reports(conn, query: str, page: int = 1, *, page_size: int = PAGE_SIZE) -> tuple[list, bool]:
@@ -348,12 +310,8 @@ SEARCH_REPORT_BATCH_SIZE = 8
 
 def search_items(conn, query: str, *, code: str | None = None, section: str | None = None, history: bool = False,
                  page: int = 1, page_size: int = PAGE_SIZE) -> tuple[list[dict], bool]:
-    """Literal AND search across report items, newest report first, scanning stored JSON.
-
-    Each company's report is chosen first, by the company card's rule, and only then matched: a term found
-    only in an older report does not surface unless `history` asks for every report.
-    shortcut: no index; revisit if the measured production P95 exceeds one second.
-    """
+    """Literal AND search of saved items, newest first. Unless history is requested, select each company's
+    current card before matching. Revisit indexing if measured production P95 exceeds one second."""
     query = query.strip()
     terms = [term.casefold() for term in query.split()]
     if not terms or len(query) > SEARCH_MAX_LENGTH or len(terms) > SEARCH_MAX_TERMS:
@@ -367,29 +325,22 @@ def search_items(conn, query: str, *, code: str | None = None, section: str | No
         raise research_queries.RequestError("章节仅限：" + "、".join(SEARCH_SECTIONS))
     # Select lightweight metadata first: extracting JSON before sorting/fetchall would parse every
     # candidate even when the first few reports already fill the requested page.
-    paths = ", ".join("'$.stance.text'" if name == "stance" else f"'$.{name}'" for name in SEARCH_SECTIONS)
-    rows = conn.execute(
-        "SELECT c.id, c.code, c.name, c.created_at, c.coverage FROM ("
-        " SELECT r.id, r.code, r.name, r.created_at, r.coverage, ROW_NUMBER() OVER ("
-        "  PARTITION BY r.company_key ORDER BY r.created_at DESC, r.id DESC) AS position"
-        " FROM reports r JOIN runs u ON u.id = r.run_id"
-        f" WHERE {research_queries.BLIND_FORMAL_REPORT}"
-        " AND (? IS NULL OR r.company_key = ?)) c"
-        " WHERE (? OR c.position = 1) ORDER BY c.created_at DESC, c.id DESC",
-        (code, code, int(history)),
-    ).fetchall()
-    wanted, matched = (page - 1) * page_size + page_size + 1, []
+    fields = {name: 'stance.text' if name == 'stance' else name for name in SEARCH_SECTIONS}
+    rows = conn.execute(f"""
+        SELECT id, code, name, created_at, coverage FROM (
+            SELECT r.id, r.code, r.name, r.created_at, r.coverage,
+                   ROW_NUMBER() OVER (PARTITION BY r.company_key ORDER BY r.created_at DESC, r.id DESC) AS position
+            FROM reports r JOIN runs u ON u.id = r.run_id WHERE {research_queries.BLIND_FORMAL_REPORT}
+              AND (? IS NULL OR r.company_key = ?))
+        WHERE (? OR position = 1) ORDER BY created_at DESC, id DESC
+    """, (code, code, int(history))).fetchall()
+    start, matched = (page - 1) * page_size, []
     for offset in range(0, len(rows), SEARCH_REPORT_BATCH_SIZE):
         batch = rows[offset:offset + SEARCH_REPORT_BATCH_SIZE]
-        bodies = {row['id']: row['found'] for row in conn.execute(
-            "SELECT id, json_extract(body, " + paths + ") AS found FROM reports WHERE id IN ("
-            + ",".join("?" for _ in batch) + ")", [row['id'] for row in batch])}
-        # IN does not guarantee order; retain the metadata query's stable report order.
+        bodies = _report_fields(conn, [row['id'] for row in batch], fields)
+        # Keep metadata order and tolerate maintenance deletions between reads.
         for row in batch:
-            found = bodies.get(row['id'])
-            if found is None:  # A maintenance deletion may occur between autocommit reads.
-                continue
-            for name, value in zip(SEARCH_SECTIONS, json.loads(found)):
+            for name, value in bodies.get(row['id'], {}).items():
                 if not value or section not in (None, name):
                     continue
                 entries = [(name, value)] if name == 'stance' else [(f"{name}[{i}]", item['text']) for i, item in enumerate(value)]
@@ -398,12 +349,9 @@ def search_items(conn, query: str, *, code: str | None = None, section: str | No
                         matched.append({'report_id': row['id'], 'code': row['code'], 'name': row['name'],
                                         'created_at': row['created_at'], 'period': row['coverage'],
                                         'location': location, 'text': text})
-            if len(matched) >= wanted:
-                break
-        if len(matched) >= wanted:
-            break
-    start = (page - 1) * page_size
-    return matched[start:start + page_size], len(matched) > start + page_size
+            if len(matched) > start + page_size:
+                return matched[start:start + page_size], True
+    return matched[start:], False
 
 
 def item_link(report_id: int, location: str) -> str:
@@ -415,11 +363,7 @@ def item_link(report_id: int, location: str) -> str:
 
 
 def search_scope(conn, query: str) -> tuple | None:
-    """The one company a multi-word query names, with the words left to look for inside its reports.
-
-    Single characters and partial numbers never name a company: "铜 现金流" and "2025 下降" are content
-    queries even when some company's name or code happens to contain them.
-    """
+    """Resolve one named company and the remaining search terms. Single characters and partial codes stay content terms."""
     terms = query.split()
     if len(query) > SEARCH_MAX_LENGTH or not 2 <= len(terms) <= SEARCH_MAX_TERMS:
         return None
@@ -488,21 +432,14 @@ CARD_BODY_FIELDS = (
     'summary', 'risks', 'checkpoints', 'table', 'market_date', 'valuation_calc',
     'open_questions', 'stance', 'stance_calc', 'prior', 'prior_status',
 )
-_CARD_BODY_PATHS = ', '.join(f"'$.{field}'" for field in CARD_BODY_FIELDS)
 
 
-def _card_bodies(conn, ids: list[int]) -> dict[int, dict]:
-    if not ids:
-        return {}
+def _report_fields(conn, ids, fields):
+    """Project only named paths from a batch of report bodies, keeping their schema order."""
+    paths = ', '.join(f"'$.{path}'" for path in fields.values())
     marks = ','.join('?' for _ in ids)
-    result = {}
-    for row in conn.execute(
-        f"SELECT id, json_extract(body, {_CARD_BODY_PATHS}) AS fields FROM reports WHERE id IN ({marks})",
-        ids,
-    ):
-        values = json.loads(row['fields']) if row['fields'] is not None else []
-        result[row['id']] = {k: v for k, v in zip(CARD_BODY_FIELDS, values) if v is not None}
-    return result
+    rows = conn.execute(f"SELECT id, json_extract(body, {paths}) AS fields FROM reports WHERE id IN ({marks})", ids)
+    return {r['id']: {k: v for k, v in zip(fields, json.loads(r['fields'] or '[]')) if v is not None} for r in rows}
 
 
 def report_cards(conn, reports: list) -> list[dict]:
@@ -510,7 +447,7 @@ def report_cards(conn, reports: list) -> list[dict]:
     if not reports:
         return []
     from a_share_research import scans
-    bodies = _card_bodies(conn, [report['id'] for report in reports])
+    bodies = _report_fields(conn, [report['id'] for report in reports], {k: k for k in CARD_BODY_FIELDS})
     checks = scans.ScanHistory(conn, fields=('check_failures', 'checks_succeeded')).checks
     return [card(r, bodies[r['id']])
             | {'from_batch': r['from_batch'],
@@ -564,14 +501,8 @@ def compare_with_parent(conn, report, body: dict, run) -> dict:
 
 
 def table_comparison(old_rows: list, new_rows: list) -> dict:
-    """Deterministic diff of two saved financial tables, plus what could not be compared.
-
-    Only rows that since_prior() compares count: T.* statement rows and valuation snapshots.
-    C.* calculations are numbered per report and peer rows belong to other companies, so they
-    are neither "missing" nor "excluded"; a malformed row of unknown identity is still reported
-    as excluded. A T.* period the new table no longer keeps is listed
-    as a period rather than as every indicator that shares it.
-    """
+    """Compare same-definition statement and valuation rows, collecting dropped periods and excluded metrics.
+    Peer rows and per-report C.* ids are outside this comparison. Unknown identities are reported as exclusions."""
     def compared(row):
         if not (isinstance(row, dict) and isinstance(row.get('id'), str)):
             return True  # unknown identity: surfaced as excluded, never silently dropped
@@ -627,11 +558,7 @@ def without_verdict(summary: str, verdict: str | None) -> str:
 
 
 def card(report, body: dict, last_passed=None, *, checks: list[dict] | None = None) -> dict:
-    """One company's investment card from saved data; no market fetch or valuation recomputation.
-
-    A report that failed review shows no verdict, summary, risks, checkpoints or figures. The last
-    passed report, when the caller supplies one, is named with its own date rather than standing in.
-    """
+    """Project the saved investment card. A failed review hides conclusions and figures and dates any prior pass separately."""
     report = dict(report)  # sqlite3.Row has no .get
     passed = bool(report['passed'])
     verdict = report['verdict'] if passed and report['verdict'] in report_body.VERDICTS else None
@@ -702,11 +629,7 @@ VALUATION = ("M.pe_ttm", "M.pb", "M.dv_ttm")
 
 
 def since_prior(old: list[dict], new: list[dict]) -> dict:
-    """What changed in the program tables between two reports; shown to people, never cited by the model.
-
-    Values are compared only within the same row and period: cumulative figures of different periods are
-    not subtracted, and a row the old report never collected is listed rather than treated as zero.
-    """
+    """Reader-only diff of saved rows at matching periods. Report previously uncollected observations separately."""
     before = {r["id"]: r["values"] for r in old}
     rows = [r for r in new if r["id"].startswith("T.")]
     seen = {p for r in old if r["id"].startswith("T.") for p in r["values"]}
@@ -736,27 +659,22 @@ def existing_run_ids(conn, run_ids: list[int]) -> set[int]:
 def active_runs(conn) -> list:
     """Queued and running tasks, plus recent failures nobody has retried or asked again."""
     since = (datetime.now(db.SHANGHAI) - timedelta(days=RECENT_FAILURE_DAYS)).isoformat(timespec="seconds")
-    return conn.execute(
-        "SELECT id, code, name, status, step FROM runs u WHERE kind IN ('research', 'price')"
-        " AND (status IN ('queued', 'running') OR (status = 'failed' AND replay_of IS NULL AND created_at >= ?"
-        " AND batch_id IS NULL"
-        " AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.run_id=u.id)"
-        " AND NOT EXISTS (SELECT 1 FROM runs newer WHERE newer.request_id='web-retry:' || u.id"
-        " OR (newer.id > u.id AND newer.kind = u.kind AND newer.company_key = u.company_key"
-        " AND json_remove(newer.request,'$.company_query') IS json_remove(u.request,'$.company_query')))))"
-        " ORDER BY CASE WHEN status='failed' THEN 1 ELSE 0 END, id DESC LIMIT 30", (since,)
-    ).fetchall()
+    return conn.execute("""
+        SELECT id, code, name, status, step FROM runs u WHERE kind IN ('research', 'price') AND
+          (status IN ('queued', 'running') OR (status = 'failed' AND replay_of IS NULL AND created_at >= ? AND batch_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.run_id = u.id)
+           AND NOT EXISTS (SELECT 1 FROM runs newer WHERE newer.request_id = 'web-retry:' || u.id
+               OR (newer.id > u.id AND newer.kind = u.kind AND newer.company_key = u.company_key
+                   AND json_remove(newer.request,'$.company_query') IS json_remove(u.request,'$.company_query')))))
+        ORDER BY status = 'failed', id DESC LIMIT 30
+    """, (since,)).fetchall()
 
 
 def latest_price(conn, code: str) -> dict | None:
-    try:
-        key = stock_codes.normalize_key(code)
-    except ValueError:
+    key = _company_key(code)
+    if key is None:
         return None
-    row = conn.execute(
-        "SELECT body FROM prices WHERE company_key = ? ORDER BY id DESC LIMIT 1",
-        (key,),
-    ).fetchone()
+    row = conn.execute("SELECT body FROM prices WHERE company_key = ? ORDER BY id DESC LIMIT 1", (key,)).fetchone()
     if row is None:
         return None
     body = json.loads(row["body"])  # a price reference from `prices`, not a research report body
@@ -767,10 +685,8 @@ def latest_price(conn, code: str) -> dict | None:
 
 
 def run(conn, run_id: int):
-    return conn.execute(
-        "SELECT id, kind, code, name, status, step, error, started_at, finished_at, request, request_id, replay_of, batch_id FROM runs WHERE id = ?",
-        (run_id,),
-    ).fetchone()
+    return conn.execute("SELECT id, kind, code, name, status, step, error, started_at, finished_at, request, "
+                        "request_id, replay_of, batch_id FROM runs WHERE id = ?", (run_id,)).fetchone()
 
 
 def report_for_run(conn, run_id: int):
@@ -792,27 +708,21 @@ def queue_ahead(conn, run_id: int):
 
 def queue_blockers(conn, kind: str) -> dict[str, int]:
     if kind == "price":
-        row = conn.execute("""
+        return dict(conn.execute("""
             SELECT COUNT(*) FILTER (WHERE status = 'running') AS running,
                    COUNT(*) FILTER (WHERE status = 'queued') AS queued
             FROM capital_decision_tasks WHERE status IN ('queued', 'running')
-        """).fetchone()
-        return dict(row)
-    if kind == "research":
-        row = conn.execute("""
-            SELECT (SELECT COUNT(*) FROM scans WHERE status = 'running') AS scan,
-                   (SELECT COUNT(*) FROM batches WHERE status = 'screening') AS batch
-        """).fetchone()
-        return dict(row)
-    if kind == "diagnostic":
-        row = conn.execute("""
-            SELECT (SELECT COUNT(*) FROM scans WHERE status IN ('queued', 'running')) AS scan,
-                   (SELECT COUNT(*) FROM batches WHERE status IN ('queued', 'screening')) AS batch,
-                   (SELECT COUNT(*) FROM runs WHERE kind = 'research' AND request_id IS NOT NULL
-                    AND status IN ('queued', 'running')) AS research
-        """).fetchone()
-        return dict(row)
-    return {}
+        """).fetchone())
+    if kind not in ("research", "diagnostic"):
+        return {}
+    diagnostic = kind == "diagnostic"
+    queue = "'queued'" if diagnostic else "NULL"
+    research = """, (SELECT COUNT(*) FROM runs WHERE kind='research' AND request_id IS NOT NULL
+                     AND status IN ('queued','running')) AS research""" if diagnostic else ""
+    return dict(conn.execute(f"""
+        SELECT (SELECT COUNT(*) FROM scans WHERE status IN ('running', {queue})) AS scan,
+               (SELECT COUNT(*) FROM batches WHERE status IN ('screening', {queue})) AS batch {research}
+    """).fetchone())
 
 
 def report(conn, report_id: int):
@@ -825,21 +735,21 @@ def report_run(conn, run_id: int):
                         "FROM runs WHERE id = ?", (run_id,)).fetchone()
 
 
+_QUESTION = "COALESCE(NULLIF(json_extract(u.request, '$.question'), ''), json_extract(r.body, '$.question'))"
+_FEEDBACK = "json_extract(u.request, '$.feedback.text') AS feedback_text, json_extract(r.body, '$.prior.report_id') AS prior_report_id"
+
+
 def followups(conn, code: str, report_id: int):
-    try:
-        key = stock_codes.normalize_key(code)
-    except ValueError:
+    key = _company_key(code)
+    if key is None:
         return []
-    return conn.execute(
-        "SELECT u.id, u.status, u.intent, COALESCE(NULLIF(json_extract(u.request, '$.question'), ''),"
-        " json_extract(f.body, '$.question')) AS question,"
-        " json_extract(u.request, '$.feedback.text') AS feedback_text,"
-        " json_extract(f.body, '$.prior.report_id') AS prior_report_id"
-        " FROM runs u LEFT JOIN reports f ON f.run_id = u.id"
-        " WHERE u.kind = 'research' AND u.company_key = ? AND (u.parent_report_id = ? OR"
-        " (f.company_key = ? AND (json_extract(f.body, '$.parent_report_id') = ? OR"
-        " json_extract(f.body, '$.prior.report_id') = ?))) ORDER BY u.id DESC",
-        (key, report_id, key, report_id, report_id)).fetchall()
+    return conn.execute(f"""
+        SELECT u.id, u.status, u.intent, {_QUESTION} AS question, {_FEEDBACK}
+        FROM runs u LEFT JOIN reports r ON r.run_id = u.id
+        WHERE u.kind = 'research' AND u.company_key = ?1 AND (u.parent_report_id = ?2 OR
+              (r.company_key = ?1 AND (json_extract(r.body, '$.parent_report_id') = ?2 OR json_extract(r.body, '$.prior.report_id') = ?2)))
+        ORDER BY u.id DESC
+    """, (key, report_id)).fetchall()
 
 
 def api_run(conn, run_id: int):
@@ -850,22 +760,17 @@ def api_run(conn, run_id: int):
 
 
 def stock_reports(conn, code: str):
-    try:
-        key = stock_codes.normalize_key(code)
-    except ValueError:
+    key = _company_key(code)
+    if key is None:
         return []
     # History needs metadata and saved series, not every report's full evidence body.
-    return conn.execute(
-        "SELECT r.id,r.run_id,r.code,r.name,r.created_at,r.period,r.passed,r.verdict,r.coverage,"
-        "json_extract(r.body, '$.series') AS operating_series,"
-        f" u.replay_of AS replay_of, {research_queries.INPUT_MODE} AS input_mode,"
-        " COALESCE(NULLIF(json_extract(u.request, '$.question'), ''), json_extract(r.body, '$.question')) AS question,"
-        " COALESCE(u.parent_report_id, json_extract(r.body, '$.parent_report_id')) AS parent_report_id,"
-        " json_extract(u.request, '$.feedback.text') AS feedback_text,"
-        " json_extract(r.body, '$.prior.report_id') AS prior_report_id FROM reports r"
-        " JOIN runs u ON u.id = r.run_id WHERE r.company_key = ?"
-        " AND u.kind = 'research' ORDER BY r.id DESC", (key,),
-    ).fetchall()
+    return conn.execute(f"""
+        SELECT r.id,r.run_id,r.code,r.name,r.created_at,r.period,r.passed,r.verdict,r.coverage,
+               json_extract(r.body, '$.series') AS operating_series, u.replay_of, {research_queries.INPUT_MODE} AS input_mode,
+               {_QUESTION} AS question, COALESCE(u.parent_report_id, json_extract(r.body, '$.parent_report_id')) AS parent_report_id,
+               {_FEEDBACK} FROM reports r JOIN runs u ON u.id = r.run_id
+        WHERE r.company_key = ? AND u.kind = 'research' ORDER BY r.id DESC
+    """, (key,)).fetchall()
 
 
 def batch_list(conn):

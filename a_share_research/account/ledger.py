@@ -19,15 +19,18 @@ from a_share_research.account.evidence import authorize
 from a_share_research.account.reconciliation import Event, Money, Opening, Snapshot, Value, ValuationTime, identity, money, project, reconcile
 
 
+_EventIndex = Annotated[str, Field(pattern=r'^(0|[1-9][0-9]*)$')]
+
+
 class Batch(Value):
     expected_version: Annotated[StrictInt, Field(ge=0)]
     events: list[Event] = Field(default_factory=list)
     void_event_ids: list[Annotated[StrictInt, Field(gt=0)]] = Field(default_factory=list)
     evidence_hashes: list[str] = Field(default_factory=list)
     snapshot: Snapshot | None = None
-    position_entries: dict[Annotated[str, Field(pattern=r'^(0|[1-9][0-9]*)$')], positions.PositionEntry] = Field(default_factory=dict)
-    position_dividends: dict[Annotated[str, Field(pattern=r'^(0|[1-9][0-9]*)$')], positions.Text] = Field(default_factory=dict)
-    position_distributions: dict[Annotated[str, Field(pattern=r'^(0|[1-9][0-9]*)$')], Annotated[Money, Field(ge=0)]] = Field(default_factory=dict)
+    position_entries: dict[_EventIndex, positions.PositionEntry] = Field(default_factory=dict)
+    position_dividends: dict[_EventIndex, positions.Text] = Field(default_factory=dict)
+    position_distributions: dict[_EventIndex, Annotated[Money, Field(ge=0)]] = Field(default_factory=dict)
 
     @model_validator(mode='after')
     def entry_indices(self):
@@ -49,12 +52,10 @@ class Batch(Value):
     @model_serializer(mode='wrap')
     def serialize(self, handler):
         data = handler(self)
-        if not self.position_entries:
-            data.pop('position_entries', None)  # Preserve hashes for all pre-cost-basis requests.
-        if not self.position_dividends:
-            data.pop('position_dividends', None)
-        if not self.position_distributions:
-            data.pop('position_distributions', None)
+        # Older request hashes exclude optional cost-basis metadata when empty.
+        for field in ('position_entries', 'position_dividends', 'position_distributions'):
+            if not getattr(self, field):
+                data.pop(field, None)
         return data
 
 
@@ -259,7 +260,8 @@ def submit(conn: sqlite3.Connection, principal, account_id: str, batch: Batch, e
 def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: Batch,
                    evidence_directory: Path) -> dict:
     """Persist all journal changes only after quantity, cash and total-assets reconciliation succeeds."""
-    request_hash = gate.digest(batch.model_dump(mode='json'))
+    request = batch.model_dump(mode='json')
+    request_hash = gate.digest(request)
     checked = evidence.precheck_all(evidence_directory, batch.evidence_hashes)
     with db.transaction(conn):
         authorize(conn, principal)
@@ -274,7 +276,7 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
         result = dict(status='conflict', version=book['version'], before=before, after=before,
                       added=0, duplicates=0, voided=0, problems=[])
         def reject(status, problems):
-            return _save_receipt(conn, account_id, principal.key_id, request_hash, result | {'status': status, 'problems': problems}, batch.model_dump(mode='json'))
+            return _save_receipt(conn, account_id, principal.key_id, request_hash, result | {'status': status, 'problems': problems}, request)
         missing = []
         if batch.snapshot is None:
             missing.append({'field': 'snapshot', 'expected': '完整期末持仓、现金、市值与总资产'})
@@ -289,8 +291,7 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
             return reject('missing_material', missing)
         if batch.expected_version != book['version']:
             return reject('conflict', [{'field': 'version', 'expected': book['version'], 'actual': batch.expected_version}])
-        rows = conn.execute('SELECT j.* FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id'
-                            ' WHERE j.account_id=? AND v.event_id IS NULL ORDER BY j.id', (account_id,)).fetchall()
+        rows = position_store.active_journal(conn, account_id)
         active = {r['id']: r for r in rows}
         voids = set(batch.void_event_ids)
         if len(voids) != len(batch.void_event_ids) or not voids <= active.keys():
@@ -337,29 +338,23 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
             if cost_book['version'] != book['version']:
                 return reject('conflict', [{'field':'cost_version','expected':book['version'],'actual':cost_book['version']}])
             batches = list(position_store.active_batch_requests(conn, retained))
-            stored_distributions = position_store.batch_context(account_id, batches, 'position_distributions')
             retained_ids = {r['business_id'] for r in retained}
-            for index, amount in batch.position_distributions.items():
-                key = identity(batch.events[int(index)], account_id)
-                if key in retained_ids and stored_distributions.get(key) != amount:
-                    return reject('conflict', [{'field':'position_distributions','expected':'除权元数据不能覆盖，须作废更正'}])
-            entry_map = position_store.batch_context(account_id, batches, 'position_entries')
-            dividend_map = position_store.batch_context(account_id, batches, 'position_dividends')
-            for index, cycle_id in batch.position_dividends.items():
-                key = identity(batch.events[int(index)], account_id)
-                if key in retained_ids and dividend_map.get(key) != cycle_id:
-                    return reject('conflict', [{'field':'position_dividends','expected':'原分红周期不能覆盖，须作废更正'}])
-                dividend_map[key] = cycle_id
-            for index, entry in batch.position_entries.items():
-                key = identity(batch.events[int(index)], account_id)
-                # A posted buy without context cannot gain one by resubmission; void and repost it.
-                if key in retained_ids and entry_map.get(key) != entry:
-                    return reject('conflict', [{'field':'position_entries','expected':'原周期上下文不能覆盖，须作废更正'}])
-                entry_map[key] = entry
+            contexts = {}
+            for field, message in (('position_distributions', '除权元数据不能覆盖，须作废更正'),
+                                   ('position_dividends', '原分红周期不能覆盖，须作废更正'),
+                                   ('position_entries', '原周期上下文不能覆盖，须作废更正')):
+                context = position_store.batch_context(account_id, batches, field)
+                for index, value in getattr(batch, field).items():
+                    key = identity(batch.events[int(index)], account_id)
+                    if key in retained_ids and context.get(key) != value:
+                        return reject('conflict', [{'field': field, 'expected': message}])
+                    context[key] = value
+                contexts[field] = context
             try:
                 seeds = [positions.PositionSeed.model_validate(s) for s in json.loads(cost_book['basis'])]
-                records = [(r['business_id'],Event.model_validate_json(r['event'])) for r in retained] + new
-                cost_projection = positions.replay(seeds, records, entry_map, dividend_cycles=dividend_map)
+                records = [(r['business_id'], Event.model_validate_json(r['event'])) for r in retained] + new
+                cost_projection = positions.replay(seeds, records, contexts['position_entries'],
+                                                   dividend_cycles=contexts['position_dividends'])
                 if cost_projection['positions'] != projected.positions:
                     raise ValueError('成本与资金投影股数不一致')
             except positions.MissingBasis as exc:
@@ -370,7 +365,7 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
         version = book['version'] + int(bool(new or voids))
         result = _save_receipt(conn, account_id, principal.key_id, request_hash, result | dict(status='posted', version=version,
                               added=len(new), duplicates=duplicates, voided=len(voids),
-                              after=projected.model_dump(mode='json')), batch.model_dump(mode='json'))
+                              after=projected.model_dump(mode='json')), request)
         for event_id in voids:
             conn.execute('INSERT INTO account_voids(event_id,batch_id,created_at) VALUES (?,?,?)',
                          (event_id, result['receipt_id'], db.now()))

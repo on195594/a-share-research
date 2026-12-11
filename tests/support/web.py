@@ -4,6 +4,7 @@ import hashlib
 
 from starlette.requests import Request
 
+from a_share_research.oauth_store import token_hash
 from a_share_research import api_keys, db
 
 
@@ -22,7 +23,7 @@ def page_request(path, *, cookie="", accept="text/html", query=""):
 
 def browser_request(web):
     session = page_request("/")
-    web.start_session(session)
+    web.auth.start_session(session)
     token = session.state.session_token
     return Request({'type': 'http', 'method': 'POST', 'scheme': 'http', 'path': '/', 'query_string': b'',
-                    'headers': [(b'cookie', f'session={token}'.encode())], 'server': ('127.0.0.1', 8627)}), web.csrf_token(web._hash(token))
+                    'headers': [(b'cookie', f'session={token}'.encode())], 'server': ('127.0.0.1', 8627)}), web.csrf_token(token_hash(token))

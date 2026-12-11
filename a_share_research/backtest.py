@@ -172,18 +172,10 @@ def company(m: Market, row, as_of: str) -> dict:
     base = {"code": code, "name": row.name, "industry": row.industry_sw,
             "pe": float(row.pe_ttm) if pd.notna(row.pe_ttm) else None,
             "total_mv_yi": round(float(row.total_mv) / 1e4, 2)}
-    try:
-        ind = history(m.pro, "fina_indicator", code, m.data_end, screening.INDICATOR_FIELDS)
-        if ind.empty:
-            return base | {"status": "gap", "reason": "没有财务指标"}
-        pre = screening.indicator_check(ind, as_of)
-        if pre["status"] != "ok":
-            return base | pre
-        inc = history(m.pro, "income", code, m.data_end, screening.INCOME_FIELDS)
-        cf = history(m.pro, "cashflow", code, m.data_end, screening.CASHFLOW_FIELDS)
-        return screening.evaluate(base, ind, inc, cf, lambda: history(m.pro, "fina_audit", code, m.data_end), as_of)
-    except ScreenError as exc:
-        return base | {"status": "gap", "reason": f"取数失败：{exc}"}
+    def fetch(api, fields=None):
+        return history(m.pro, api, code, m.data_end, fields)
+
+    return screening.evaluate_company(base, as_of, fetch)
 
 
 def entry(m: Market, day: str, codes: list[str]) -> dict:

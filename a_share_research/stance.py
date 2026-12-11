@@ -6,7 +6,7 @@ New reports choose 现在分批, 等价格 or 回避. A next-disclosure add_trig
 Position sizing stays with the policy layer; real orders stay solely with the account owner. See docs/judgment-validation.md.
 """
 from datetime import date
-from decimal import Decimal, DecimalException, InvalidOperation, localcontext
+from decimal import Decimal, DecimalException, localcontext
 from math import isfinite
 
 from a_share_research import forecasts, valuation
@@ -128,13 +128,7 @@ def flip_distance(valuation_calc) -> float | None:
 
 
 def _number(value) -> Decimal | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    try:
-        number = Decimal(str(value))
-    except InvalidOperation:
-        return None
-    return number if number.is_finite() else None
+    return valuation.finite_number(value, accepted=(int, float))
 
 
 def trigger_problems(trigger, table: list[dict]) -> list[str]:

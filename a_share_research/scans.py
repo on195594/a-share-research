@@ -114,12 +114,10 @@ def notification_reasons(before: dict | None, after: dict | None, events: list[d
         elif completion['changed']:
             reasons.append({'kind': 'review', 'reason': 'judgment_changed', 'run_id': completion['id'],
                             'detail': '接续研究的参考区间或结论变化', 'change': completion['change']})
-    old = ((before or {}).get('current') or {}).get('current_zone')
-    new = ((after or {}).get('current') or {}).get('current_zone')
-    # Same report: require the price move to cross the already-known boundary too.
-    # Reuse the previous scan's valuation date, never a future date or a new report.
-    previous_value = ((before or {}).get('current') or {}).get('valuation') or {}
-    current_value = ((after or {}).get('current') or {}).get('valuation') or {}
+    previous, current = (before or {}).get('current') or {}, (after or {}).get('current') or {}
+    old, new = previous.get('current_zone'), current.get('current_zone')
+    # On the same report, price must also cross the previous scan's already known boundary.
+    previous_value, current_value = previous.get('valuation') or {}, current.get('valuation') or {}
     if (before and after and before.get('report_id') is not None
             and before['report_id'] == after.get('report_id')
             and previous_value.get('as_of') and current_value.get('as_of')
@@ -234,11 +232,7 @@ def submit(conn) -> int:
 
 
 def submit_request(conn, requester: str, request_id: str) -> int:
-    """Recover a scan by authenticated caller and durable key, including terminal scans.
-
-    Identity comes from the API authenticator, never a client body. Invalid keys
-    fail before writing; scan creation and the mapping commit together.
-    """
+    """Recover any scan by authenticated caller and durable key. Validate before atomically creating the scan and mapping."""
     if (not isinstance(requester, str) or re.fullmatch(r'agent:[0-9a-f]{64}|(?:key|grant):[1-9][0-9]*', requester) is None
             or not isinstance(request_id, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', request_id) is None):
         raise RequestError('扫描请求身份或编号格式无效', 400)
@@ -345,8 +339,7 @@ class MarketSources:
         fin = sources.financials(code)
         table = material.financial_table(fin, {})
         result['periodic'] = []
-        for statement, frame in fin.items():
-            rows = material._latest_rows(frame, consolidated=statement in ('income', 'cashflow', 'balance'))
+        for statement, rows in material.latest_statements(fin).items():
             metric_ids = {f'T.{m[0]}' for m in material.METRICS if m[3] == statement}
             for period, row in rows.iterrows():
                 if period in periods:
@@ -667,8 +660,9 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
             card = card_or_none(conn, code, scan_id=scan_id, history=observations)
             summary['cards'][code] = card
             before = (previous['summary'].get('cards', {}).get(code) if previous else None) or summary['before'].get(code)
-            if before and summary['before'].get(code) and before['report_id'] != summary['before'][code]['report_id']:
-                before = before | {'status': summary['before'][code]['status']}
+            initial = summary['before'].get(code)
+            if before and initial and before['report_id'] != initial['report_id']:
+                before = before | {'status': initial['status']}
             if before and previous is None:
                 before = before | {'status': '有效'}
             related = [e for e in events(conn, code=code)
@@ -775,7 +769,10 @@ def _weekly(conn, at, compact):
         if not compact:
             pending.extend(e for e in reviews if e['review']['state'] not in RESOLVED)
         items.append(item | {'card': card_or_none(conn, code, history=history, reviews=reviews)})
-    recent = [dict(e, **latency(e, at)) for e in all_events if instant(e['detected_at']) >= since]
+    def with_latency(events):
+        return [dict(e, **latency(e, at)) for e in events]
+
+    recent = with_latency(e for e in all_events if instant(e['detected_at']) >= since)
     failures, gaps = [], []
     rows = history.rows
     for row in rows:
@@ -809,16 +806,13 @@ def _weekly(conn, at, compact):
             'coverage_gaps': list({(g['code'], g['uncovered_from']): g for g in
                                    gaps + [c | c['gap'] for c in current if c['gap']]}.values())}
     deferred_by_price = set(done[-1]['summary'].get('price_deferred', [])) if done else set()
+    backlog = [e for e in all_events if e['action'] == 'deferred' and e['code'] not in deferred_by_price]
     if compact:
         latest = rows[-1] if rows else None
         return result | {'scan_id': latest['id'] if latest else None, 'status': latest['status'] if latest else 'no_scans',
-                         'event_count': len(recent),
-                         'backlog_count': sum(e['action'] == 'deferred' and e['code'] not in deferred_by_price for e in all_events),
+                         'event_count': len(recent), 'backlog_count': len(backlog),
                          'review_failure_count': len(failed_reviews), 'path': '/scans/weekly'}
     origins = {s['code']: dict(code=s['code'], origin=s['origin'], origins=s['origins'].copy()) for s in items}
     return result | {'subscriptions': items, 'scan_scope': _scan_companies(conn, origins, holdings),
             'coverage': current, 'events': recent, 'checkpoints': checkpoints,
-            'backlog': [dict(e, **latency(e, at)) for e in all_events
-                        if e['action'] == 'deferred' and e['code'] not in deferred_by_price],
-            'open_events': [dict(e, **latency(e, at)) for e in pending],
-            'review_failures': [dict(e, **latency(e, at)) for e in failed_reviews]}
+            'backlog': with_latency(backlog), 'open_events': with_latency(pending), 'review_failures': with_latency(failed_reviews)}

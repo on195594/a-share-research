@@ -8,6 +8,7 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 
 import pytest
+from a_share_research.oauth_store import token_hash
 from a_share_research.report import DiagnosticRun
 from support.batches import LARGE_RULE, groups
 from support.delivery import FAILURE
@@ -24,15 +25,15 @@ def test_current_session_follows_login_and_logout_within_a_request(web):
     request = page_request('/', cookie='session=unknown')
     assert web.current_session(request) is None
 
-    logged_in = web.start_session(request)
+    logged_in = web.auth.start_session(request)
     token = SimpleCookie(logged_in.headers['set-cookie'])['session'].value
     session = web.current_session(request)
-    assert session == web._hash(token)
+    assert session == token_hash(token)
     assert web.current_session(page_request('/', cookie='session=unknown')) is None
 
     next_request = page_request('/', cookie=f'session={token}')
     assert web.current_session(next_request) == session
-    assert web.logout(next_request, csrf=web.csrf_token(session)).status_code == 303
+    assert web.auth.logout(next_request, csrf=web.csrf_token(session)).status_code == 303
     assert web.current_session(next_request) is None
     assert web.current_session(page_request('/', cookie=f'session={token}')) is None
 
@@ -44,12 +45,12 @@ def test_session_expires_with_its_device(web, monkeypatch):
 
     # Move the clock over the device deadline within this same request.
     request = page_request('/')
-    web.start_session(request)
+    web.auth.start_session(request)
     session = web.current_session(request)
     monkeypatch.setattr(web_auth, 'DEVICE_SECONDS', 1)
     now = web_auth.time.time()
     monkeypatch.setattr(web_auth, 'time', SimpleNamespace(time=lambda: now))
-    response = web.remember_device(request, csrf=web.csrf_token(session), return_path='/')
+    response = web.auth.remember_device(request, csrf=web.csrf_token(session), return_path='/')
     assert response.status_code == 303 and web.current_session(request) == session
     now += 1
     assert web.current_session(request) is None
@@ -57,7 +58,7 @@ def test_session_expires_with_its_device(web, monkeypatch):
 
 def run_progress(web, run_id):
     request = page_request(f'/runs/{run_id}')
-    web.start_session(request)
+    web.auth.start_session(request)
     response = web.run_page(request, run_id)
     assert response.status_code == 200
     html = response.body.decode()
@@ -324,7 +325,7 @@ def test_report_page_exposes_prior_status(web):
     prior = reading.prior_agenda(web.conn, body)
     expected = reading.comparison(web.conn, reading.report(web.conn, 39))
     request = page_request('/reports/39')
-    web.start_session(request)
+    web.auth.start_session(request)
     response = web.report_page(request, 39)
     assert response.status_code == 200
     assert response.context['comparison'] == expected and response.context['prior_agenda'] == prior
@@ -338,7 +339,7 @@ def test_report_page_titles_question_by_run_intent(web, intent, title):
     # An intent-only variant retains the full captured prior, including its old question_added marker.
     web.conn.execute("UPDATE runs SET intent=? WHERE id=(SELECT run_id FROM reports WHERE id=39)", (intent,))
     request = page_request('/reports/39')
-    web.start_session(request)
+    web.auth.start_session(request)
     response = web.report_page(request, 39)
     assert response.status_code == 200 and f'<h2>{title}</h2>' in response.body.decode()
 

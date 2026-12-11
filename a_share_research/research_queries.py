@@ -352,18 +352,13 @@ def subscription_scope(conn):
         'FROM subscriptions ORDER BY company_key, rowid'
     ):
         code = row['company_key']
-        item = items.get(code)
-        if item is None:
-            items[code] = {
-                'code': code, 'origin': row['origin'], 'added_at': row['added_at'],
-                'last_close': row['last_close'], 'last_close_date': row['last_close_date'],
-                'origins': [row['origin']],
-            }
-            continue
+        if code not in items:
+            items[code] = dict(code=code, origin=row['origin'], added_at=row['added_at'],
+                               last_close=row['last_close'], last_close_date=row['last_close_date'], origins=[])
+        item = items[code]
         if row['origin'] not in item['origins']:
             item['origins'].append(row['origin'])
-        if row['added_at'] < item['added_at']:
-            item['added_at'] = row['added_at']
+        item['added_at'] = min(item['added_at'], row['added_at'])
         if row['last_close'] is not None and (
             item['last_close'] is None or (row['last_close_date'] or '') >= (item['last_close_date'] or '')
         ):
@@ -522,11 +517,8 @@ class ScanHistory:
                     self.announcements[failure['code']] = {'kind': 'scan_failure', 'scan_id': row['id'], **failure}
             for item in summary.get('checks_succeeded', []):
                 self.checks.pop((item['code'], item['report_id']), None)
-            if check_failures := summary.get('check_failures'):
-                for failure in reversed(check_failures):
-                    code = failure['code']
-                    report = failure['report_id']
-                    self.checks[code, report] = {'kind': 'check_failure', **failure, 'report_id': report, 'scan_id': row['id']}
+            for failure in reversed(summary.get('check_failures') or []):
+                self.checks[failure['code'], failure['report_id']] = {'kind': 'check_failure', **failure, 'scan_id': row['id']}
         self.closes = closing_prices(conn, closes) if 'closes' in fields else {}
 
     def close(self, code):

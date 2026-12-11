@@ -127,11 +127,14 @@ def _selection(leg: dict, day: str, quotes: dict[str, Quote]) -> None:
     stock, pool = mean([leg['code']]), mean(peers['pool'])
     selection['mark'] = dict(date=day, stock=str(stock), pool=str(pool), top=str(mean(peers['top'])),
                              excess=str(stock - pool))
+    _checkpoint(selection, day, selection['date'])
+
+
+def _checkpoint(result, day, origin):
     for months in (3, 6, 12):
         key = f'{months}m'
-        if key not in selection['checkpoints'] and day.replace('-', '') >= months_after(
-                selection['date'].replace('-', ''), months):
-            selection['checkpoints'][key] = selection['mark']
+        if key not in result['checkpoints'] and day.replace('-', '') >= months_after(origin.replace('-', ''), months):
+            result['checkpoints'][key] = result['mark']
 
 
 def _signal(p: Position, q: Quote, limit_down_count: int | None):
@@ -317,10 +320,6 @@ def advance(state: dict, day: str, quotes: dict[str, Quote], flow_at_open: Decim
     if result['first_fill'] is None:
         result['finished'] = all(leg['status'] == 'unfilled' for leg in result['legs'])
     else:
-        first = result['first_fill'].replace('-', '')
-        for months in (3, 6, 12):
-            key = f'{months}m'
-            if key not in result['checkpoints'] and day.replace('-', '') >= months_after(first, months):
-                result['checkpoints'][key] = mark
+        _checkpoint(result, day, result['first_fill'])
         result['finished'] = '12m' in result['checkpoints']
     return state | dict(paths={name: _PATH.dump_python(path, mode='json') for name, path in paths.items()}, result=result)

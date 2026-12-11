@@ -23,13 +23,7 @@ from a_share_research.screening_factors import (
 )
 
 __all__ = [
-    "announced_by",
-    "annual_rows",
-    "group_return",
-    "percentiles",
-    "pick",
-    "score",
-    "windfall",
+    "announced_by", "annual_rows", "group_return", "percentiles", "pick", "score", "windfall",
 ]
 
 log = logging.getLogger(__name__)
@@ -38,14 +32,10 @@ STANDARD_AUDIT = "标准无保留意见"
 MARK_HOUR = 17  # daily bars are complete well before this (Shanghai time)
 
 
-# ---------- storage ----------
-
 def _save(conn, batch_id: int, **fields) -> None:
     fields = {k: json.dumps(v, ensure_ascii=False) if isinstance(v, dict | list) else v for k, v in fields.items()}
     db.update_batch(conn, batch_id, updated_at=db.now(), **fields)
 
-
-# ---------- data ----------
 
 def latest_session(pro) -> str:
     """Latest trading day whose daily_basic cross-section is already published."""
@@ -79,6 +69,21 @@ def evaluate(base: dict, ind: pd.DataFrame, inc: pd.DataFrame, cf: pd.DataFrame,
     return result
 
 
+def evaluate_company(base, as_of, fetch):
+    """Live and historical screens apply the same financial and audit checks at their frozen cutoffs."""
+    try:
+        indicator = fetch("fina_indicator", INDICATOR_FIELDS)
+        if indicator.empty:
+            return base | {"status": "gap", "reason": "没有财务指标"}
+        pre = indicator_check(indicator, as_of)
+        if pre["status"] != "ok":
+            return base | pre
+        income, cashflow = fetch("income", INCOME_FIELDS), fetch("cashflow", CASHFLOW_FIELDS)
+        return evaluate(base, indicator, income, cashflow, lambda: fetch("fina_audit"), as_of)
+    except ScreenError as exc:
+        return base | {"status": "gap", "reason": f"取数失败：{exc}"}
+
+
 def momentum(pro, as_of: str, codes: list[str], rule: dict = NEW_RULE) -> dict:
     """Adjusted return over the last `momentum_days` sessions; None when either end has no bar."""
     days = rule["momentum_days"]
@@ -109,7 +114,7 @@ def screen(rule: dict = NEW_RULE) -> dict:
     pro = market.client()
     as_of = latest_session(pro)
     start = compact_date(datetime.strptime(as_of, "%Y%m%d").date() - timedelta(days=60))
-    days = [d for d in market.trade_days(pro, start, as_of)][-rule["amount_days"]:]
+    days = market.trade_days(pro, start, as_of)[-rule["amount_days"]:]
     basic = market.retrying_query(pro, "stock_basic", list_status="L", fields="ts_code,name,industry,market,list_date")
     valuation = market.retrying_query(pro, "daily_basic", trade_date=as_of, fields="ts_code,close,pe_ttm,total_mv")
     suspended = set(market.retrying_query(pro, "suspend_d", trade_date=as_of, suspend_type="S")["ts_code"])
@@ -122,9 +127,7 @@ def screen(rule: dict = NEW_RULE) -> dict:
     frame["industry_sw"] = frame["ts_code"].map(sw)
     frame["avg_amount"] = frame["ts_code"].map(avg_amount).fillna(0)
     # Both pools use the same market snapshot but have independent eligibility and ranks.
-    pools = [(rule, *market_filters(frame, suspended, as_of, rule))]
-    small = small_rule(rule)
-    pools.append((small, *market_filters(frame, suspended, as_of, small)))
+    pools = [(spec, *market_filters(frame, suspended, as_of, spec)) for spec in (rule, small_rule(rule))]
     eligible = pd.concat([pool[1] for pool in pools]).drop_duplicates("ts_code")
     since = f"{int(as_of[:4]) - 5}0101"
 
@@ -133,19 +136,10 @@ def screen(rule: dict = NEW_RULE) -> dict:
         base = {"code": code, "name": row.name, "industry": row.industry_sw,
                 "pe": float(row.pe_ttm) if pd.notna(row.pe_ttm) else None,
                 "total_mv_yi": round(float(row.total_mv) / 1e4, 2), "avg_amount_yi": round(float(row.avg_amount) / 1e5, 2)}
-        try:
-            ind = market.retrying_query(pro, "fina_indicator", ts_code=code, start_date=since, end_date=as_of, fields=INDICATOR_FIELDS)
-            if ind.empty:
-                return base | {"status": "gap", "reason": "没有财务指标"}
-            pre = indicator_check(ind, as_of)
-            if pre["status"] != "ok":  # skip the other calls for ineligible companies
-                return base | pre
-            inc = market.retrying_query(pro, "income", ts_code=code, start_date=since, end_date=as_of, fields=INCOME_FIELDS)
-            cf = market.retrying_query(pro, "cashflow", ts_code=code, start_date=since, end_date=as_of, fields=CASHFLOW_FIELDS)
-            return evaluate(base, ind, inc, cf, lambda: market.retrying_query(pro, "fina_audit", ts_code=code,
-                                                               start_date=since, end_date=as_of), as_of)
-        except ScreenError as exc:
-            return base | {"status": "gap", "reason": f"取数失败：{exc}"}
+        def fetch(api, fields=None):
+            params = {"fields": fields} if fields is not None else {}
+            return market.retrying_query(pro, api, ts_code=code, start_date=since, end_date=as_of, **params)
+        return evaluate_company(base, as_of, fetch)
 
     started = time.monotonic()
     with ThreadPoolExecutor(4) as pool:
@@ -188,8 +182,6 @@ def screen(rule: dict = NEW_RULE) -> dict:
     return {"as_of": as_of, "universe": large["universe"], "h1_meta": None, "groups": groups}
 
 
-# ---------- simulation ----------
-
 def opening_halts(suspensions, codes, day: str) -> tuple[set[str], set[str]]:
     """Separate an untradeable open from a full-day halt with no closing bar."""
     suspended = set()
@@ -213,10 +205,7 @@ def opening_halts(suspensions, codes, day: str) -> tuple[set[str], set[str]]:
 
 
 def entry_prices(pro, day: str, codes: list[str]) -> dict:
-    """Entry-day opens and adjustment factors; a seat stays cash when suspended or limit-up at the open.
-
-    Missing data that is not a confirmed suspension means the day is not fully published: raise.
-    """
+    """Return opens and factors. Suspended and limit-up seats stay cash. Other missing publications raise."""
     daily = market.retrying_query(pro, "daily", trade_date=day, fields="ts_code,open,close").set_index("ts_code")
     factor = market.retrying_query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
     limit = market.retrying_query(pro, "stk_limit", trade_date=day).set_index("ts_code")["up_limit"]
@@ -253,11 +242,8 @@ def benchmark_entry_point(previous_close: float, price_open: float, price_previo
 
 
 def benchmark_prices(pro, start: str, end: str, field: str, benchmarks: dict) -> dict:
-    """Total-return index level: latest close in [start, end], or the entry-day open.
-
-    Total-return indexes publish no open; the open is the previous close scaled by the price
-    index's open / previous close on that day (dividends do not move the index intraday).
-    """
+    """Latest total-return close in [start, end] or entry-day open. Indexes publish no open, so scale their
+    previous close by the price index opening ratio (dividends do not change the index intraday)."""
     out = {}
     for code in benchmarks:
         frame = market.retrying_query(pro, "index_daily", ts_code=code, start_date=start, end_date=end).sort_values("trade_date")
@@ -348,8 +334,6 @@ def update_marks(pro, batch: dict, day: str) -> dict:
     return marks
 
 
-# ---------- worker ----------
-
 RETRY_MINUTES = 30
 
 
@@ -437,6 +421,7 @@ def tick(conn) -> bool:
             if now.hour < MARK_HOUR or (batch.get("marks") or {}).get("checked") == stamp or _waiting(batch, now):
                 continue
             pro = market.client()
+            fields = {}
             if batch["status"] == "frozen":
                 frozen = datetime.fromisoformat(batch["frozen_at"]).strftime("%Y%m%d")
                 days = [d for d in market.trade_days(pro, frozen, stamp) if d > frozen]
@@ -451,14 +436,13 @@ def tick(conn) -> bool:
                 entry = {"date": days[0], "prices": entry_prices(pro, days[0], codes),
                          "benchmarks": benchmark_prices(pro, days[0], days[0], "open", batch["rule"]["benchmarks"])}
                 batch = batch | {"entry": entry}
-                marks = _marks_through(pro, batch, days[-1], stamp)
-                _save(conn, batch["id"], status="closed" if horizons_complete(batch["rule"], marks) else "tracking",
-                      step=None, entry=entry, error=None, marks=marks)
-                return True
-            day = market.trade_days(pro, batch["entry"]["date"], stamp)[-1]
+                fields = dict(step=None, entry=entry)
+                day = days[-1]
+            else:
+                day = market.trade_days(pro, batch["entry"]["date"], stamp)[-1]
             marks = _marks_through(pro, batch, day, stamp)
             _save(conn, batch["id"], status="closed" if horizons_complete(batch["rule"], marks) else "tracking",
-                  error=None, marks=marks)
+                  error=None, marks=marks, **fields)
             return True
         except Exception as exc:
             if not isinstance(exc, ScreenError):

@@ -31,9 +31,6 @@ SESSION_OPEN = time(9, 30)
 HAS_QUESTION = "coalesce(json_extract(u.request, '$.question'), '') != ''"
 
 
-# ---------- pure functions ----------
-
-
 def scoring_identity(body: dict) -> dict:
     judgment = body.get("judgment") or {}
     return {"contract": judgment.get("contract"), "profile_sha256": judgment.get("profile_sha256") or "未记录"}
@@ -114,13 +111,10 @@ def entry_day(completed: datetime, trade_days: list[str]) -> str | None:
 
 def first_per_month(reports: list[dict]) -> list[dict]:
     """Keep each (source, code, natural month)'s earliest report so repeated research is not counted twice."""
-    seen, kept = set(), []
+    first = {}
     for report in sorted(reports, key=lambda r: r["completed"]):
-        key = (report["source"], report["code"], report["completed"].strftime("%Y-%m"))
-        if key not in seen:
-            seen.add(key)
-            kept.append(report)
-    return kept
+        first.setdefault((report["source"], report["code"], report["completed"].strftime("%Y-%m")), report)
+    return list(first.values())
 
 
 def value_on(series: dict[str, float], day: str) -> float | None:
@@ -149,27 +143,26 @@ def horizon_dates(trade_days: list[str], entry: str, last: str) -> dict[str, str
     return out
 
 
+def excess_stats(values: list[float]) -> dict:
+    """Statistics for an excess-return sample; an empty sample has no measurable return."""
+    n = len(values)
+    return {"n": n, "mean": statistics.fmean(values) if n else None, "median": statistics.median(values) if n else None,
+            "beat": sum(v > 0 for v in values) / n if n else None,
+            "left_tail": sum(v <= LEFT_TAIL for v in values) / n if n else None}
+
+
 def summarize(rows: list[dict], key: str) -> list[dict]:
-    """Per (input mode, source, `key` group, horizon), pooled across contracts and profiles (those are too
-    granular to reach a readable sample): count, mean/median excess, share beating the index, left-tail share."""
+    """Pool contracts and profiles within the same input mode, source, group and horizon."""
     groups: dict[tuple, list[float]] = {}
     for row in rows:
         for horizon, result in row["returns"].items():
             groups.setdefault((row_mode(row), row["source"], row[key], horizon), []).append(result["excess"])
-    out = []
-    for (mode, src, group, horizon), values in sorted(groups.items(), key=lambda kv: str(kv[0])):
-        out.append({**_mode_key(mode), "source": src, key: group, "horizon": horizon, "n": len(values),
-                    "mean": statistics.fmean(values), "median": statistics.median(values),
-                    "beat": sum(v > 0 for v in values) / len(values),
-                    "left_tail": sum(v <= LEFT_TAIL for v in values) / len(values)})
-    return out
+    return [{**_mode_key(mode), "source": src, key: group, "horizon": horizon, **excess_stats(values)}
+            for (mode, src, group, horizon), values in sorted(groups.items(), key=lambda kv: str(kv[0]))]
 
 
 def summarize_forecasts(scored: list[dict]) -> dict:
-    """Calibration and naive-baseline share over first forecasts only; updates are counted, not scored twice.
-
-    Record counts are not independent judgments: companies, target periods and updates are reported alongside.
-    """
+    """Score first forecasts only. Report updates, companies and target periods separately from calibration."""
     first = [s for s in scored if s["first"]]
     done = [s for s in first if s["result"]["status"] == "scored"]
     by_confidence = {}
@@ -278,18 +271,15 @@ def forecast_review(scored: list[dict]) -> dict:
             strata.setdefault(key, []).append(item)
         width_groups = []
         for (confidence, metric, unit), rows in sorted(strata.items(), key=lambda pair: str(pair[0])):
-            widths = [i["diagnostics"]["width_to_baseline"] for i in rows
-                      if i["diagnostics"]["width_to_baseline"] is not None]
-            clean_widths = [i["diagnostics"]["width_to_baseline"] for i in rows
-                            if i["diagnostics"]["width_to_baseline"] is not None
-                            and i["diagnostics"]["baseline_note"] is None]
-            distorted = sum(1 for i in rows if i["diagnostics"]["baseline_note"] is not None)
-            width_groups.append({"confidence": confidence, "metric": metric, "unit": unit,
-                                 **summarize_forecasts(rows), "width_compared": len(widths),
-                                 "median_width_to_baseline": statistics.median(widths) if widths else None,
-                                 "distorted_baselines": distorted,
-                                 "clean_width_compared": len(clean_widths),
-                                 "clean_median_width_to_baseline": statistics.median(clean_widths) if clean_widths else None})
+            diagnostics = [i["diagnostics"] for i in rows]
+            clean = [d for d in diagnostics if d["baseline_note"] is None]
+            width_group = {"confidence": confidence, "metric": metric, "unit": unit,
+                           **summarize_forecasts(rows), "distorted_baselines": len(rows) - len(clean)}
+            for prefix, sample in (("", diagnostics), ("clean_", clean)):
+                widths = [d["width_to_baseline"] for d in sample if d["width_to_baseline"] is not None]
+                width_group[prefix + "width_compared"] = len(widths)
+                width_group[prefix + "median_width_to_baseline"] = statistics.median(widths) if widths else None
+            width_groups.append(width_group)
         summary = summarize_forecasts(group)
         cohorts.append({"contract": contract, "profile_sha256": profile, **_mode_key(mode), **_role_labels(group),
                         "reports": len({i["report"] for i in group}), **summary,
@@ -309,18 +299,15 @@ def forecast_review(scored: list[dict]) -> dict:
         indep_summary = summarize_forecasts(mark_first([dict(i) for i in rows]))
         if indep_summary["total"] > sum(i["first"] for i in rows):
             contract_independent_first.append({"contract": c} | _mode_key(mode) | indep_summary)
+    def coverage_summary(group):
+        return {"summary": summarize_forecasts(group), "confidence_coverage": confidence_coverage(group)}
+
     partitions = scoring_cohorts(items)
-    contract_summaries = [
-        {"contract": contract, **_mode_key(mode), "summary": summarize_forecasts(group),
-         "confidence_coverage": confidence_coverage(group)}
-        for (contract, mode), group in partitions.items()
-    ] if len({c for c, _ in partitions}) > 1 else []
+    contract_summaries = [{"contract": c, **_mode_key(mode), **coverage_summary(group)}
+                          for (c, mode), group in partitions.items()] if len({c for c, _ in partitions}) > 1 else []
     blind, aware = split_modes(items)
-    holdings = {"holdings_context": {"summary": summarize_forecasts(aware),
-                                     "confidence_coverage": confidence_coverage(aware)}} if aware else {}
-    return {"items": items, "summary": summarize_forecasts(blind), "model_groups": cohorts,
-            "shadowed_model_groups": shadowed_cohorts, "contract_independent_first": contract_independent_first,
-            "confidence_coverage": confidence_coverage(blind), **holdings,
+    return {"items": items, **coverage_summary(blind), "model_groups": cohorts, "shadowed_model_groups": shadowed_cohorts,
+            "contract_independent_first": contract_independent_first, **({"holdings_context": coverage_summary(aware)} if aware else {}),
             **({"contract_summaries": contract_summaries} if contract_summaries else {}),
             "generated_at": datetime.now(SHANGHAI).isoformat(),
             "scope": "研究预测；非模拟组合收益，非真实账户表现。模型分组仅描述冻结配置，不排名、不作因果归因。"}
@@ -361,11 +348,8 @@ def mark_first(items: list[dict]) -> list[dict]:
 
 
 def price_wait(lows: dict[str, float], price: float, entry: str, until: str, last: str) -> dict:
-    """等价格 outcome: first session from entry through `until` whose unadjusted low touched the price.
-
-    The price is in the report-day unadjusted basis; an ex-dividend inside the window lowers later lows by
-    the dividend, slightly favouring a hit. 'pending' while the window has not closed in the data.
-    """
+    """First unadjusted low touching the report-day price by expiry, pending until the window closes.
+    An ex-dividend inside the window lowers subsequent lows and slightly favours a hit."""
     end = min(until.replace("-", ""), last)
     hit = next((d for d in sorted(lows) if entry <= d <= end and lows[d] <= price), None)
     if hit:
@@ -415,18 +399,22 @@ def size_bucket(mv: float | None, cuts: tuple[float, float]) -> str:
     return "小" if mv <= cuts[0] else "中" if mv <= cuts[1] else "大"
 
 
-# ---------- data ----------
+def original_report_rows(database, fields, where=""):
+    """Read only the columns a scoring pass needs from the common original-report population."""
+    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        yield from conn.execute(f"""
+            SELECT r.id, r.code, r.name, r.created_at, u.intent, {HOLDINGS_AWARE}, {HAS_QUESTION}, {fields}
+            FROM reports r JOIN runs u ON u.id = r.run_id
+            WHERE r.passed = 1 AND u.kind = 'research' AND u.replay_of IS NULL {where}
+        """)
+
 
 def load_forecasts(database: str, contract: int | None = None) -> list[dict]:
     """Passed original research only, before any forecast can claim a first slot."""
-    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
-        rows = conn.execute(
-            f"SELECT r.id, r.code, r.name, r.created_at, r.body, u.intent, {HOLDINGS_AWARE}, {HAS_QUESTION} "
-            "FROM reports r JOIN runs u ON u.id = r.run_id "
-            "WHERE r.passed = 1 AND u.kind = 'research' AND u.replay_of IS NULL "
-            "AND r.body LIKE '%\"forecast\"%'").fetchall()
+    rows = list(original_report_rows(database, "r.body", """AND r.body LIKE '%"forecast"%'"""))
     out = []
-    for report_id, code, name, created, body, intent, aware, has_question in rows:
+    for report_id, code, name, created, intent, aware, has_question, body in rows:
         if source(intent, bool(aware), batch_question=bool(has_question)) is None:
             continue
         mode = "holdings_context" if aware else "blind"
@@ -447,17 +435,21 @@ def period_ended(period: str, today: date) -> bool:
     return date.fromisoformat(period) < today
 
 
-def score_forecasts(items: list[dict], today: date | None = None) -> list[dict]:
+def _financial_table(tables, code):
     from a_share_research import material, sources  # provider imports only when scoring
+    if code not in tables:
+        tables[code] = {r["id"]: r for r in material.financial_table(sources.financials(code), {})}
+    return tables[code]
+
+
+def score_forecasts(items: list[dict], today: date | None = None) -> list[dict]:
     today = today or datetime.now(SHANGHAI).date()
     tables = {}
     for item in items:
         if not period_ended(item["forecast"]["period"], today):
             item["result"] = {"status": "pending"}
             continue
-        if item["code"] not in tables:
-            tables[item["code"]] = {r["id"]: r for r in material.financial_table(sources.financials(item["code"]), {})}
-        row = tables[item["code"]].get(item["forecast"]["metric"], {})
+        row = _financial_table(tables, item["code"]).get(item["forecast"]["metric"], {})
         item["result"] = forecasts.score(item["forecast"], item["base"], row, item["written"])
     return items
 
@@ -465,24 +457,19 @@ def score_forecasts(items: list[dict], today: date | None = None) -> list[dict]:
 def _load_eligible_reports(database: str, contract: int | None = None) -> list[dict]:
     """Passed, non-replay, non-feedback research reports from a read-only connection, before monthly dedup."""
     reports = []
-    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
-        rows = conn.execute(
-            f"SELECT r.id, r.code, r.name, r.verdict, r.created_at, u.intent, {HOLDINGS_AWARE}, {HAS_QUESTION}, "
-            "json_extract(r.body, '$.judgment', '$.stance_calc', '$.stance.trigger', '$.valuation_calc') "
-            "FROM reports r "
-            "JOIN runs u ON u.id = r.run_id WHERE r.passed = 1 AND u.kind = 'research' AND u.replay_of IS NULL"
-        )
-        for report_id, code, name, verdict, created, intent, aware, has_question, fields in rows:
-            src = source(intent, bool(aware), batch_question=bool(has_question))
-            if src is None:
-                continue
-            judgment, calc, trigger, valuation_calc = json.loads(fields)
-            reports.append({"id": report_id, "code": code, "name": name, "verdict": verdict, "source": src,
-                            "completed": datetime.fromisoformat(created), **scoring_identity({"judgment": judgment}),
-                            "stance": calc["action"] if calc else "未记录", "stance_calc": calc,
-                            "trigger": calc.get("trigger", trigger) if calc else None,
-                            "add_trigger": calc.get("add_trigger") if calc else None,
-                            "boundary": stances.on_boundary(valuation_calc)})
+    rows = original_report_rows(database, "r.verdict, json_extract(r.body, '$.judgment', '$.stance_calc',"
+                        " '$.stance.trigger', '$.valuation_calc')")
+    for report_id, code, name, created, intent, aware, has_question, verdict, fields in rows:
+        src = source(intent, bool(aware), batch_question=bool(has_question))
+        if src is None:
+            continue
+        judgment, calc, trigger, valuation_calc = json.loads(fields)
+        reports.append({"id": report_id, "code": code, "name": name, "verdict": verdict, "source": src,
+                        "completed": datetime.fromisoformat(created), **scoring_identity({"judgment": judgment}),
+                        "stance": calc["action"] if calc else "未记录", "stance_calc": calc,
+                        "trigger": calc.get("trigger", trigger) if calc else None,
+                        "add_trigger": calc.get("add_trigger") if calc else None,
+                        "boundary": stances.on_boundary(valuation_calc)})
     return filter_contract(reports, contract)
 
 
@@ -497,15 +484,9 @@ def _first_stance_per_month(reports: list[dict]) -> list[dict]:
 
 def load_agenda(database: str, contract: int | None = None) -> list[dict]:
     """Passed, non-replay, non-feedback continuations with their prior period and status, if recorded."""
-    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
-        rows = conn.execute(
-            f"SELECT r.id, r.code, r.name, r.created_at, r.coverage, u.intent, {HOLDINGS_AWARE}, {HAS_QUESTION}, "
-            "r.body FROM reports r "
-            "JOIN runs u ON u.id = r.run_id WHERE r.passed = 1 AND u.kind = 'research' AND u.replay_of IS NULL "
-            "AND json_type(r.body, '$.prior') = 'object'"
-        ).fetchall()
+    rows = list(original_report_rows(database, "r.coverage, r.body", "AND json_type(r.body, '$.prior') = 'object'"))
     reports = []
-    for report_id, code, name, created, coverage, intent, aware, has_question, body in rows:
+    for report_id, code, name, created, intent, aware, has_question, coverage, body in rows:
         body = report_body.load(body)
         if src := source(intent, bool(aware), batch_question=bool(has_question)):
             reports.append({"id": report_id, "code": code, "name": name, "source": src, "period": coverage,
@@ -577,10 +558,6 @@ def _closing_prices(pro, code: str, start: str, end: str) -> Iterator[tuple[str,
         yield day, raw, raw * float(factor[day])
 
 
-def _adjusted_closes(pro, code: str, start: str, end: str) -> dict[str, float]:
-    return {day: adjusted for day, _, adjusted in _closing_prices(pro, code, start, end)}
-
-
 def score(pro, reports: list[dict], today: date) -> list[dict]:
     end = compact_date(today)
     start = min(r["completed"] for r in reports).date() if reports else today
@@ -595,7 +572,7 @@ def score(pro, reports: list[dict], today: date) -> list[dict]:
         entry = entry_day(report["completed"], trade_days)
         row = report | {"entry": entry, "returns": {}, "mv": None}
         if entry and last and entry <= last:
-            stock = _adjusted_closes(pro, report["code"], entry, last)
+            stock = {day: adjusted for day, _, adjusted in _closing_prices(pro, report["code"], entry, last)}
             basic = market.retrying_query(pro, "daily_basic", ts_code=report["code"], trade_date=entry, fields="total_mv")
             row["mv"] = float(basic["total_mv"].iloc[0]) / 1e4 if not basic.empty else None  # 亿元
             for horizon, day in horizon_dates(trade_days, entry, last).items():
@@ -617,7 +594,6 @@ def assign_size_buckets(rows: list[dict]) -> None:
 
 def score_stances(pro, rows: list[dict], today: date) -> list[dict]:
     """Attach V4 wait outcomes to V0-scored rows; prices from TuShare daily lows, evidence from financials."""
-    from a_share_research import material, sources  # provider imports only when scoring
     tables = {}
     for cohort in scoring_cohorts(rows).values():
         last = max((result["date"] for r in cohort for result in r["returns"].values()), default=None)
@@ -636,9 +612,7 @@ def score_stances(pro, rows: list[dict], today: date) -> list[dict]:
                 if not period_ended(trigger["period"], today):
                     row["stance_outcome"] = checkpoint_outcome(row, {}, today)
                     continue
-                if row["code"] not in tables:
-                    tables[row["code"]] = {r["id"]: r for r in material.financial_table(sources.financials(row["code"]), {})}
-                row["stance_outcome"] = checkpoint_outcome(row, tables[row["code"]], today)
+                row["stance_outcome"] = checkpoint_outcome(row, _financial_table(tables, row["code"]), today)
     return rows
 
 
@@ -649,8 +623,9 @@ def excess_returns(pro, database: str, today: date, contract: int | None = None)
     rows = score(pro, first_per_month(eligible), today)
     by_id = {row["id"]: row for row in rows}
     extra = [r for r in stance_reports if r["id"] not in by_id]
-    scored_extra = {row["id"]: row for row in score(pro, extra, today)} if extra else {}
-    stance_rows = [by_id[r["id"]] if r["id"] in by_id else scored_extra[r["id"]] for r in stance_reports]
+    if extra:
+        by_id.update((row["id"], row) for row in score(pro, extra, today))
+    stance_rows = [by_id[r["id"]] for r in stance_reports]
     summary = {"verdict": summarize(rows, "verdict"), "size": summarize(rows, "size"), "stance": summarize(stance_rows, "stance")}
     return {"rows": rows, "summary": summary, "contracts": contract_counts(rows),
             "stance_rows": stance_rows, "stance_contracts": contract_counts(stance_rows)}
@@ -682,12 +657,16 @@ def scoring_args(parser):
     return args
 
 
+def _write_scores(path, result):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(result, fh, ensure_ascii=False, indent=1, default=str)
+
+
 def run(args) -> None:
     if args.forecasts:
         items = load_forecasts(args.database, args.contract)
         scored = frozen_forecasts(items) if args.frozen else score_forecasts(items)
         review = forecast_review(scored)
-        summary = review["summary"]
         blocks = review.get("contract_summaries") or [review]
         if "contract_summaries" not in review and "holdings_context" in review:
             blocks = [review, {"input_mode": "holdings_context", **review["holdings_context"]}]
@@ -757,21 +736,17 @@ def run(args) -> None:
         if args.html:
             write_forecast_html(review, args.html)
         if args.json:
-            with open(args.json, "w", encoding="utf-8") as fh:
-                json.dump({"forecasts": review["items"], "summary": summary, "model_groups": review["model_groups"],
-                           "shadowed_model_groups": review["shadowed_model_groups"],
-                           "contract_independent_first": review["contract_independent_first"],
-                           "confidence_coverage": review["confidence_coverage"],
-                           **{k: review[k] for k in ("holdings_context", "contract_summaries") if k in review},
-                           "generated_at": review["generated_at"], "scope": review["scope"],
-                           "contracts": contract_counts([s for s in scored if s["first"]])}, fh, ensure_ascii=False, indent=1, default=str)
+            fields = ("summary", "model_groups", "shadowed_model_groups", "contract_independent_first",
+                      "confidence_coverage", "generated_at", "scope")
+            result = {"forecasts": review["items"], **{key: review[key] for key in fields},
+                      **{key: review[key] for key in ("holdings_context", "contract_summaries") if key in review}}
+            _write_scores(args.json, result | {"contracts": contract_counts([s for s in scored if s["first"]])})
         return
     if args.agenda:
         result = score_agenda(load_agenda(args.database, args.contract))
         log.info("\n%s", "\n".join(agenda_lines(result)))
         if args.json:
-            with open(args.json, "w", encoding="utf-8") as fh:
-                json.dump(result, fh, ensure_ascii=False, indent=1, default=str)
+            _write_scores(args.json, result)
         return
     pro, today = market.client(), datetime.now(SHANGHAI).date()
     if args.stances:
@@ -803,9 +778,8 @@ def run(args) -> None:
                              f"{_pct(g['mean_excess'])}")
         log.info("\n%s", "\n".join(lines))
         if args.json:
-            with open(args.json, "w", encoding="utf-8") as fh:
-                json.dump({"rows": rows, "summary": summary, **holdings, "profile_groups": profiles,
-                           "contracts": contract_counts(rows)}, fh, ensure_ascii=False, indent=1, default=str)
+            _write_scores(args.json, {"rows": rows, "summary": summary, **holdings,
+                                      "profile_groups": profiles, "contracts": contract_counts(rows)})
         return
     result = excess_returns(pro, args.database, today, args.contract)
     rows, stance_rows, summary = result["rows"], result["stance_rows"], result["summary"]
@@ -825,8 +799,7 @@ def run(args) -> None:
                          f"跑赢 {g['beat']:.0%} 左尾≤{LEFT_TAIL:.0%} {g['left_tail']:.0%}")
     log.info("\n%s", "\n".join(lines))
     if args.json:
-        with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump(result, fh, ensure_ascii=False, indent=1, default=str)
+        _write_scores(args.json, result)
 
 
 def main() -> None:

@@ -45,6 +45,10 @@ def _default_close_day() -> str:
     return day.isoformat()
 
 
+_ACTIVE_TRANSFERS = """FROM account_journal j WHERE j.event ->> '$.kind' IN ('deposit','withdrawal')
+                       AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id=j.id)"""
+
+
 def _saved_transfers_match(rows, transfers):
     # On a cold start compare the same interval that _advance has already valued.
     for row in rows:
@@ -66,10 +70,8 @@ def tick(conn, *, close_day: str | None = None, force: bool = False) -> None:
         return
 
     accounts = sorted({row['account_id'] for row in rows if row['account_id'] is not None})
-    transfers = conn.execute("""SELECT j.account_id,j.id,j.occurred_at FROM account_journal j
-        LEFT JOIN account_voids v ON v.event_id=j.id
-        WHERE v.event_id IS NULL AND j.event ->> '$.kind' IN ('deposit','withdrawal')
-          AND j.account_id IN (SELECT value FROM json_each(?))
+    transfers = conn.execute(f"""SELECT j.account_id,j.id,j.occurred_at {_ACTIVE_TRANSFERS}
+        AND j.account_id IN (SELECT value FROM json_each(?))
         ORDER BY j.account_id,j.id""", (json.dumps(accounts),)).fetchall()
     transfer_ids = tuple((t['account_id'], t['id']) for t in transfers)
     fingerprint = (target_day, tuple(r['id'] for r in rows), transfer_ids)
@@ -91,10 +93,7 @@ def tick(conn, *, close_day: str | None = None, force: bool = False) -> None:
 
 
 def _transfers(conn, account_id, frozen_at):
-    rows = conn.execute("""SELECT j.id,j.event FROM account_journal j
-        WHERE j.account_id=? AND j.event ->> '$.kind' IN ('deposit','withdrawal')
-          AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id=j.id)
-        ORDER BY j.id""", (account_id,))
+    rows = conn.execute(f'SELECT j.id,j.event {_ACTIVE_TRANSFERS} AND j.account_id=? ORDER BY j.id', (account_id,))
     events = [(row['id'], Event.model_validate_json(row['event'])) for row in rows]
     return [(i, e.occurred_at, nav._flow(e)) for i, e in events if e.occurred_at > frozen_at]
 

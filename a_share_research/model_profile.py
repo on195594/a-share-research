@@ -7,6 +7,7 @@ import os
 import platform
 import secrets
 import sqlite3
+import tempfile
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
@@ -146,15 +147,8 @@ def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | Non
 
 def _write_private_temp(directory: Path, prefix: str, suffix: str, payload: bytes) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    for _ in range(16):
-        path = directory / f"{prefix}{secrets.token_hex(6)}{suffix}"
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            continue
-        break
-    else:
-        raise FileExistsError(f"无法在 {directory} 创建唯一临时文件")
+    fd, name = tempfile.mkstemp(dir=directory, prefix=prefix, suffix=suffix)
+    path = Path(name)
     try:
         with os.fdopen(fd, "wb") as handle:
             os.fchmod(handle.fileno(), 0o600)

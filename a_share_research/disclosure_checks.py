@@ -41,7 +41,7 @@ def _express_tolerance(value: object) -> Decimal:
     return Decimal(unit) / 2 / 100000000 if unit > 1 else Decimal(0)
 
 
-def _number(value: object) -> Decimal | None:
+def _number(value: object, divisor: int | None = None) -> Decimal | None:
     if value is None:
         return None
     try:
@@ -52,7 +52,7 @@ def _number(value: object) -> Decimal | None:
         return None
     if not number.is_finite():
         raise companies.SourceError(f"披露数值非有限：{value!r}")
-    return number
+    return number if divisor is None else number / divisor
 
 
 def _day(value: object) -> str:
@@ -67,11 +67,6 @@ def _base(row: dict, code: str, source: str) -> dict:
         raise companies.SourceError("披露数据返回其他公司")
     return {"source": source, "period": _day(row["end_date"]), "announced": _day(row["ann_date"]),
             "identity": f"{source}:{row['ts_code']}:{row['end_date']}:{row['ann_date']}"}
-
-
-def _scaled(value: object, divisor: int) -> Decimal | None:
-    number = _number(value)
-    return number / divisor if number is not None else None
 
 
 def _unique(observations: list[dict]) -> list[dict]:
@@ -106,8 +101,8 @@ def normalize_forecast(rows: list[dict], code: str) -> list[dict]:
     for row in rows:
         observation = _base(row, code, "forecast")
         observation.update(values={"T.net_profit": {
-            "low": _scaled(row.get("net_profit_min"), 10000),
-            "high": _scaled(row.get("net_profit_max"), 10000),
+            "low": _number(row.get("net_profit_min"), 10000),
+            "high": _number(row.get("net_profit_max"), 10000),
             "tolerance": _FORECAST_TOLERANCE}},
             type=row.get("type"), first_announced=_day(row["first_ann_date"]) if row.get("first_ann_date") else None)
         observations.append(observation)
@@ -121,7 +116,7 @@ def normalize_express(rows: list[dict], code: str, *, revenue_basis_matches: boo
         observation = _base(row, code, "express")
         values: dict[str, _Interval] = {}
         for metric, column in (("T.net_profit", "n_income"), ("T.revenue", "revenue")):
-            value = _scaled(row.get(column), 100000000)
+            value = _number(row.get(column), 100000000)
             values[metric] = {"low": value, "high": value, "tolerance": _express_tolerance(row.get(column))}
         if revenue_basis_matches is not True:
             values["T.revenue"]["reason"] = _BASIS_REASON
@@ -302,7 +297,9 @@ def normalize_periodic(groups: list[dict], code: str) -> list[dict]:
     for group in groups:
         row = group['row']
         base = _base(row, code, 'periodic')
-        announced = max(base['announced'], _day(row['f_ann_date']) if row.get('f_ann_date') else base['announced'])
+        announced = base['announced']
+        if row.get('f_ann_date'):
+            announced = max(announced, _day(row['f_ann_date']))
         identity = f"{base['identity']}:{group['statement']}:{announced}:{row.get('update_flag') or ''}"
         observations.append(periodic_observation(group['table'], base['period'], identity=identity, announced=announced))
     return _unique(observations)

@@ -175,11 +175,7 @@ def method_cards_dir() -> Path:
 
 
 def method_cards(root) -> list[dict]:
-    """Load reviewed wiki method cards as catalog entries: analysis guidance, never company evidence.
-
-    Cards share the `method.text` shape of correction methods so retrieval, freezing and
-    prompt projection stay unchanged; they carry no report or evidence identity.
-    """
+    """Reviewed guidance shares method.text with correction methods but carries no report or evidence identity."""
     cards = []
     for path in sorted(Path(root).glob("*.md")):
         raw = path.read_text(encoding="utf-8")
@@ -221,12 +217,8 @@ def research_methods(conn, query: str, *, catalog=None) -> list[dict]:
 
 
 def _table_headings(text: str) -> list[int]:
-    """Offsets of the lines that open a new table or section.
-
-    A numbered line with amounts among the next few lines (row labels wrap) is a row group of the table above.
-    A column header opens a table only after other rows on this page, so a repeated header atop a
-    continuation page keeps the unit it continues.
-    """
+    """Locate table starts, keeping numbered row groups with wrapped amounts in the preceding table.
+    A repeated column header atop a continuation page inherits its table and unit."""
     def titled(line: str, compact: str) -> bool:
         return (len(compact) <= 30 and bool(TABLE_HEADING.search(compact))
                 and not ROW_LABEL.search(line) and not AMOUNT_CELL.search(line))
@@ -250,12 +242,8 @@ def _table_headings(text: str) -> list[int]:
 
 
 def unit_scope(pages: dict[int, str], page: int, end: int) -> dict:
-    """The unit declaration in force at character `end` of `page`.
-
-    Walks upwards through consecutive read pages and stops at the nearest declaration, a new table
-    title, an unread page or the lookback limit. `units` is empty unless a declaration was reached;
-    `page` is where the walk ended and `region` the text it passed.
-    """
+    """Walk consecutive read pages back from page/end to the nearest unit, heading, missing page or limit.
+    Return the traversed region, stopping page and declaration (empty units when none was reached)."""
     region, first = [], max(page - UNIT_LOOKBACK_PAGES, 1)
     for number in range(page, first - 1, -1):
         if number != page and number not in pages:
@@ -413,7 +401,8 @@ def _operand(side: dict, rows: dict, material) -> dict:
             result["assumptions"] = deepcopy(assumptions)
         return result
     if {"page", "quote", "value", "unit"} <= set(clean) and not clean.get("ref"):
-        if material is None or not evidence.quote_match(side, material.source_registry()):
+        registry = material.source_registry() if material is not None else None
+        if registry is None or not evidence.quote_match(side, registry):
             raise ValueError("计算输入的原文引文在已读取页面中找不到")
         raw = str(side["value"]).replace(",", "").replace("−", "-").strip()
         try:
@@ -421,7 +410,7 @@ def _operand(side: dict, rows: dict, material) -> dict:
         except ArithmeticError as exc:
             raise ValueError("计算输入必须是有限数字") from exc
         tokens = (evidence.signed_numbers(str(side["quote"]))
-                  + evidence.rejoined_numbers(side, material.source_registry()))
+                  + evidence.rejoined_numbers(side, registry))
         if not num.is_finite() or not any(num == t and num.as_tuple().exponent == t.as_tuple().exponent for t in tokens):
             raise ValueError("计算输入的数值（含正负号与小数位）须与所引原文中的原数完全一致")
         source = str(side.get("source") or "D0")
@@ -430,7 +419,7 @@ def _operand(side: dict, rows: dict, material) -> dict:
         if not unit:
             raise ValueError("计算输入须注明单位")
         unit = "亿元" if unit == "亿" else unit.replace("％", "%")
-        _check_unit(unit, side, material.source_registry(), num)
+        _check_unit(unit, side, registry, num)
         loc = f"{source}第{page}页"
         return {"source": source, "page": page, "quote": side["quote"],
                 "period": str(side.get("period") or loc), "label": str(side.get("label") or loc),
@@ -597,11 +586,9 @@ class ResearchTools:
                 raise ValueError(f"未知工具 {name}")
             if problem := next(TOOL_VALIDATORS[name].iter_errors(args), None):
                 raise ValueError(f"{problem.json_path}: {problem.message}")
-        if key in self.cache:
-            return self.cache[key]
-        result = getattr(self, name)(**args)
-        self.cache[key] = result
-        return result
+        if key not in self.cache:
+            self.cache[key] = getattr(self, name)(**args)
+        return self.cache[key]
 
     @staticmethod
     def code(value):
@@ -640,10 +627,8 @@ class ResearchTools:
                 if a is None or b is None:  # An industry with no other weighted member has no peer row.
                     continue
                 period = next(iter(a['values']))
-                calc = calculate(self.material.table, f'{window}交易日{label}', 'difference',
-                                 {'ref': a['id'], 'period': period}, {'ref': b['id'], 'period': period})
-                self.material.table.append(calc)
-                changes.append(calc)
+                changes.append(self.calculate(label=f'{window}交易日{label}', operation='difference',
+                                              left={'ref': a['id'], 'period': period}, right={'ref': b['id'], 'period': period}))
         # The full replay inputs stay in material; keep the model-facing response concise.
         result['rows'] = [{**r, 'source': {k: v for k, v in r['source'].items()
                                           if k not in ('dataset', 'eligible', 'sessions', 'members')}} for r in rows]
@@ -717,13 +702,11 @@ class ResearchTools:
         hits = [i + 1 for i, text in enumerate(doc.pages)
                 if terms and (squashed := re.sub(r"\s+", "", text)) and all(t in squashed for t in terms)]
         selected = [p for p in hits if p >= page][:count] if terms else list(range(page, min(page + count, len(doc.pages) + 1)))
-        pages = {n: doc.pages[n - 1] for n in selected}
-        raw_pages = {n: doc.raw_pages[n - 1] for n in selected}
-        # Store the page with the document-wide unit default so a later calculation can rely on it;
-        # only its declaration line is returned.
-        defaults = {g for n in selected if (g := default_unit_page(doc.pages, n))} - set(pages) - set(existing.get("pages", {}))
-        pages |= {g: doc.pages[g - 1] for g in defaults}
-        raw_pages |= {g: doc.raw_pages[g - 1] for g in defaults}
+        # Persist default-unit pages as evidence but return only their declaration lines.
+        defaults = {g for n in selected if (g := default_unit_page(doc.pages, n))} - set(selected) - set(existing.get("pages", {}))
+        held = [*selected, *defaults]
+        pages = {n: doc.pages[n - 1] for n in held}
+        raw_pages = {n: doc.raw_pages[n - 1] for n in held}
         for mode, addition in (("pages", pages), ("raw_pages", raw_pages)):
             old = existing.get(mode, {})
             if any(n in old and evidence.normalize_page(old[n]) != evidence.normalize_page(text)

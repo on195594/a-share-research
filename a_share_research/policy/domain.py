@@ -54,62 +54,22 @@ def is_a_share_trading_hours(moment: datetime) -> bool:
     if moment.weekday() >= 5:
         return False
     current = moment.time()
-    return dtime(9, 30) <= current <= dtime(11, 30) or dtime(13, 0) <= current <= dtime(
-        15, 0
-    )
+    return dtime(9, 30) <= current <= dtime(11, 30) or dtime(13) <= current <= dtime(15)
 
 
-def _closing_status(
-    current: Decimal,
-    stop_15: Decimal,
-    stop_20: Decimal,
-) -> tuple[str, bool]:
-    if current <= stop_20:
-        return (
-            f"🔴 已跌破20%止损线（{stop_20:.3f}），收盘价{current:.2f}，建议立即止损",
-            True,
-        )
-    if current <= stop_15:
-        return (
-            f"⚠️ 已跌破15%止损线（{stop_15:.3f}），收盘价{current:.2f}，需提高警惕",
-            True,
-        )
-    return (
-        f"✅ 正常，收盘价{current:.2f}（止损15%:{stop_15:.3f} 20%:{stop_20:.3f}）",
-        False,
-    )
+def _stop_status(current: Decimal, first: Decimal, second: Decimal, intraday: bool) -> tuple[str, bool]:
+    price = f"{'现价' if intraday else '收盘价'}{current:.2f}"
+    if current <= second:
+        label = "🚨 盘中" if intraday else "🔴 "
+        return f"{label}已跌破20%止损线（{second:.3f}），{price}，建议立即止损", True
+    if current <= first:
+        label = "🚨 盘中" if intraday else "⚠️ "
+        return f"{label}已跌破15%止损线（{first:.3f}），{price}，需提高警惕", True
+    return f"✅ 正常，{price}（止损15%:{first:.3f} 20%:{second:.3f}）", False
 
 
-def _intraday_status(
-    current: Decimal,
-    stop_15: Decimal,
-    stop_20: Decimal,
-) -> tuple[str, bool]:
-    if current <= stop_20:
-        return (
-            f"🚨 盘中已跌破20%止损线（{stop_20:.3f}），现价{current:.2f}，建议立即止损",
-            True,
-        )
-    if current <= stop_15:
-        return (
-            f"🚨 盘中已跌破15%止损线（{stop_15:.3f}），现价{current:.2f}，需提高警惕",
-            True,
-        )
-    return (
-        f"✅ 正常，现价{current:.2f}（止损15%:{stop_15:.3f} 20%:{stop_20:.3f}）",
-        False,
-    )
-
-
-def evaluate_holding_status(
-    code: str,
-    name: str | None,
-    stop_15: Decimal,
-    stop_20: Decimal,
-    quote: PriceQuote | None,
-    today: str,
-    now: datetime,
-) -> tuple[str, str, bool]:
+def evaluate_holding_status(code: str, name: str | None, stop_15: Decimal, stop_20: Decimal,
+                            quote: PriceQuote | None, today: str, now: datetime) -> tuple[str, str, bool]:
     label = f"{name}({code})" if name else code
     current = quote.price if quote else None
     if current is None:
@@ -117,10 +77,8 @@ def evaluate_holding_status(
     elif quote.quote_date is not None and quote.quote_date != today:
         status = f"📋 上一交易日收盘价观察提醒（{quote.quote_date}收盘{current:.2f}，非当前价，请开盘后复核）"
         alert = False
-    elif quote.quote_date == today and is_a_share_trading_hours(now):
-        status, alert = _intraday_status(current, stop_15, stop_20)
     elif quote.quote_date == today:
-        status, alert = _closing_status(current, stop_15, stop_20)
+        status, alert = _stop_status(current, stop_15, stop_20, is_a_share_trading_hours(now))
     else:
         status, alert = "─ 行情时间戳不可验证，不触发止损预警", False
     return label, status, alert

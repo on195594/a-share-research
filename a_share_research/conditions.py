@@ -38,6 +38,18 @@ def query(api, **params):
         raise sources.SourceError(f"TuShare {api} 未取得数据：{message}；请检查品种/交易所参数；权限或频次问题请记录缺口并使用其他已取得证据") from None
 
 
+def source_number(value, *, invalid: str, nonfinite: str) -> Decimal | None:
+    if value is None or pd.isna(value):
+        return None
+    try:
+        result = Decimal(str(value))
+    except InvalidOperation:
+        raise sources.SourceError(invalid) from None
+    if isinstance(value, bool) or not result.is_finite():
+        raise sources.SourceError(nonfinite)
+    return result
+
+
 def series_rows(frame, *, api, params, key, fields, prefix, retrieved_at):
     """Reject ambiguous keys and malformed values at the data boundary; missing is never zero."""
     if not isinstance(frame, pd.DataFrame) or not {key, *fields} <= set(frame.columns):
@@ -60,15 +72,10 @@ def series_rows(frame, *, api, params, key, fields, prefix, retrieved_at):
         if (lower and compact < lower.replace("-", "")) or (upper and compact > upper.replace("-", "")):
             raise sources.SourceError(f"{api} 返回范围外期间；请记录数据缺口")
         for field in fields:
-            raw = record[field]
-            if pd.isna(raw):
+            number = source_number(record[field], invalid=f"{api}.{field} 非数值；请记录数据缺口",
+                                   nonfinite=f"{api}.{field} 非有限数值；请记录数据缺口")
+            if number is None:
                 continue
-            try:
-                number = Decimal(str(raw))
-            except InvalidOperation:
-                raise sources.SourceError(f"{api}.{field} 非数值；请记录数据缺口") from None
-            if isinstance(raw, bool) or not number.is_finite():
-                raise sources.SourceError(f"{api}.{field} 非有限数值；请记录数据缺口")
             if period in values[field]:
                 raise sources.SourceError(f"{api}.{field} 期间重复，不能确定版本；请记录数据缺口")
             values[field][period] = str(number)
@@ -100,11 +107,11 @@ def macro(series, count=12):
     rows = series_rows(frame, api=api, params=params, key=key, fields=fields,
                        prefix=f"X.{api}", retrieved_at=db.now())
     for row in rows:
-        for field in ("values", "exact_values"):
-            items = list(row[field].items())
-            if series in MONTH_END:
-                items = list({period[:7]: (period, value) for period, value in items}.values())
-            row[field] = dict(items[-count:])
+        items = list(row["values"].items())
+        if series in MONTH_END:
+            items = list({period[:7]: (period, value) for period, value in items}.values())
+        row["values"] = dict(items[-count:])
+        row["exact_values"] = row["values"].copy()
         if series in MONTH_END:
             row["label"] += "（每月最后一个观测日）"
             row["source"]["sampling"] = "month_end"

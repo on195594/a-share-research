@@ -28,6 +28,10 @@ def current(conn: sqlite3.Connection, account_id: str, cycle_id: str) -> dict | 
     return _revision(row) if row is not None else None
 
 
+def _snapshot(revision):
+    return CycleAnalysisState.model_validate(revision['snapshot'] if revision else {})
+
+
 def current_all(conn: sqlite3.Connection, account_id: str) -> dict[str, dict]:
     rows = conn.execute('''SELECT h.* FROM account_analysis_history h
         JOIN (SELECT account_id,cycle_id,max(version) AS version FROM account_analysis_history
@@ -103,7 +107,7 @@ def initialize_baseline(conn: sqlite3.Connection, account_id: str, cycle_id: str
         if type(expected_account_version) is not int or expected_account_version != account_version:
             raise LedgerError(f'账户版本冲突，当前版本 {account_version}')
         latest = current(conn, account_id, cycle_id)
-        state = CycleAnalysisState.model_validate(latest['snapshot']) if latest else CycleAnalysisState()
+        state = _snapshot(latest)
         if state.policy_baseline is not None:
             raise LedgerError('周期开仓基线已存在，不能覆盖')
         previous = latest['version'] if latest else None
@@ -167,9 +171,8 @@ def _open_alert(conn, state, code, change, stamp):
             alert.review_due = change.review_due
     else:
         next_id = max(_next_id(conn, 'alerts'), max((a.id for a in state.alerts), default=0) + 1)
-        state.alerts.append(CycleAlert(id=next_id, code=code, level=change.level, category=change.category,
-            reason_code=change.reason_code, reason=change.reason, evidence=change.evidence, opened_at=stamp,
-            review_due=change.review_due, updated_at=stamp))
+        state.alerts.append(CycleAlert(id=next_id, code=code, opened_at=stamp, updated_at=stamp,
+                                      **change.model_dump(exclude={'kind'})))
 
 
 def _apply(conn, state, code, changes):
@@ -211,8 +214,7 @@ def update(conn: sqlite3.Connection, account_id: str, cycle_id: str, request: Cy
     data = request.model_dump(mode='json')
     directory, checked = _checked_files(conn, request.evidence_hashes)
     with nullcontext() if conn.in_transaction else db.transaction(conn):
-        saved = _saved(conn, account_id, cycle_id, data)
-        if saved is not None:
+        if (saved := _saved(conn, account_id, cycle_id, data)) is not None:
             return saved
         code, _ = _open_cycle(conn, account_id, cycle_id)
         latest = current(conn, account_id, cycle_id)
@@ -220,7 +222,7 @@ def update(conn: sqlite3.Connection, account_id: str, cycle_id: str, request: Cy
         _check_version(request.expected_version, previous)
         for sha in request.evidence_hashes:
             evidence.verify_checked(directory, sha, checked)
-        state = CycleAnalysisState.model_validate(latest['snapshot']) if latest else CycleAnalysisState()
+        state = _snapshot(latest)
         _apply(conn, state, code, request.changes)
         if latest is None:
             # Establish the starting revision atomically so two first updates cannot consume version zero.
@@ -240,9 +242,7 @@ def advance_dividend_watermark(conn: sqlite3.Connection, account_id: str, cycle_
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         code, _ = _open_cycle(conn, account_id, cycle_id)
         latest = current(conn, account_id, cycle_id)
-        if latest is None:
-            raise LedgerError('尚未建立周期开仓基线')
-        state = CycleAnalysisState.model_validate(latest['snapshot'])
+        state = _snapshot(latest)
         baseline = state.policy_baseline
         if baseline is None:
             raise LedgerError('尚未建立周期开仓基线')

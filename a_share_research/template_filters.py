@@ -36,10 +36,8 @@ def decimal_format(value: str | float, spec: str) -> str:
 
 
 def _names(policy: dict) -> dict[str, str]:
-    research = policy.get('research') or {}
-    names = {c['code']: c['card'].get('name') or c['code']
-             for c in (research.get('candidates') or []) + (research.get('holdings') or []) if c.get('card')}
-    return names | {h['code']: h.get('name') or h['code'] for h in policy.get('holdings') or []}
+    holdings = ((h['code'], h.get('name')) for h in policy.get('holdings') or [])
+    return models.monitor_names(policy.get('research') or {}, holdings)
 
 
 def monitor_lines(policy: dict, own_code: str | None = None) -> list[tuple[str, str]]:
@@ -49,20 +47,13 @@ def monitor_lines(policy: dict, own_code: str | None = None) -> list[tuple[str, 
     return models.group_monitor_lines([*items, *gaps], _names(policy), own_code)
 
 
-def monitor_prompts(policy: dict) -> list[tuple[str, str]]:
-    """Render research review prompts with Chinese holding names and without repeating a leading code."""
-    names = _names(policy)
-    out = []
-    for prompt in policy.get('review_prompts') or []:
-        code = prompt.get('code')
-        detail = prompt['detail']
-        who = names.get(code, code) if code else ''
-        if code and detail.startswith(code):
-            rest = detail[len(code):]
-            if not rest or rest[0] in (' ', '：', ':', '·'):
-                detail = rest.lstrip(' ：:·')
-        out.append((who, detail))
-    return out
+def _prompt_line(prompt, names):
+    code, detail = prompt.get('code'), prompt['detail']
+    if code and detail.startswith(code):
+        rest = detail[len(code):]
+        if not rest or rest[0] in (' ', '：', ':', '·'):
+            detail = rest.lstrip(' ：:·')
+    return (names.get(code, code) if code else ''), detail
 
 
 def monitor_page(policy: dict) -> dict:
@@ -73,10 +64,11 @@ def monitor_page(policy: dict) -> dict:
     attention = models.monitor_attention(snapshot)
     policy = snapshot.model_dump()
     names = _names(policy)
-    switches = []
-    for prompt in policy.get('review_prompts') or []:
+    switches, prompts = [], []
+    for prompt in policy['review_prompts']:
         comparisons = prompt['evidence'].get('comparisons') if prompt['kind'] == 'opportunity_cost' else None
         if not comparisons:
+            prompts.append(_prompt_line(prompt, names))
             continue
         first = comparisons[0]
         switches.append({
@@ -85,8 +77,6 @@ def monitor_page(policy: dict) -> dict:
             'rows': [(names.get(c['holding']['code'], c['holding']['code']), c['holding_neutral_return'] * 100,
                       c['net_advantage'] * 100) for c in sorted(comparisons, key=lambda c: -c['net_advantage'])],
             'detail': prompt['detail']})
-    prompts = [line for line, prompt in zip(monitor_prompts(policy), policy.get('review_prompts') or [])
-               if not (prompt['kind'] == 'opportunity_cost' and prompt['evidence'].get('comparisons'))]
     holdings = []
     for h in policy.get('holdings') or []:
         price, stop = (h.get('quote') or {}).get('price'), h.get('stop_loss_15')

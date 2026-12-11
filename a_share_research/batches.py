@@ -76,7 +76,7 @@ def returns(batch: dict) -> dict | None:
         return None
     out = {}
     for name, group in batch["groups"].items():
-        if group.get("candidates") is not None and not group["codes"]:
+        if name in ("Q20", "S10") and not group["codes"]:
             out[name] = None
         else:
             out[name] = group_return(entry, mark, group["codes"], group["seats"], rule["cost"])

@@ -86,18 +86,13 @@ def _upload(request, file: UploadFile, label: str) -> dict:
         return row | {"message": validation_message(exc.errors(include_input=False))}
     try:
         with _connection(request, 'account_evidence') as conn:
-            digest = hashlib.sha256()
-            buf = bytearray()
-            while chunk := file.file.read(64 * 1024):
-                if len(buf) + len(chunk) > evidence.MAX_BYTES:
-                    return row | {"message": too_large}
-                buf.extend(chunk)
-                digest.update(chunk)
-            if not buf:
+            # The multipart parser has already spooled the file. Cap the read even without a size hint.
+            data = file.file.read(evidence.MAX_BYTES + 1)
+            if len(data) > evidence.MAX_BYTES:
+                return row | {"message": too_large}
+            if not data:
                 return row | {"message": "文件为空，请重新选择。"}
-            data = bytes(buf)
-            del buf
-            row["sha256"] = digest.hexdigest()
+            row["sha256"] = hashlib.sha256(data).hexdigest()
             with db.transaction(conn):
                 actor = _require_principal(conn)
                 try:

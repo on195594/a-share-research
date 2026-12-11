@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from a_share_research import api_keys, db, login_token
+from a_share_research.oauth_store import token_hash
 from a_share_research.login_token import mint
 
 
@@ -45,12 +46,12 @@ def test_minted_session_is_accepted_until_it_expires(tmp_path, monkeypatch, caps
 
     try:
         cookie = lambda value: Request({"type": "http", "headers": [(b"cookie", f"session={value}".encode())]})
-        assert web.current_session(cookie(token)) == web._hash(token)
+        assert web.current_session(cookie(token)) == token_hash(token)
         assert web.conn.execute("SELECT token_hash FROM sessions").fetchone()[0] == hashlib.sha256(token.encode()).hexdigest()
         minted = mint(web.conn, 1)
-        assert web.current_session(cookie(minted)) == web._hash(minted)
+        assert web.current_session(cookie(minted)) == token_hash(minted)
         web.conn.execute("INSERT INTO sessions VALUES (?, ?)",
-                         ("agent:" + web._hash("legacy-agent"), time.time() + 60))
+                         ("agent:" + token_hash("legacy-agent"), time.time() + 60))
         assert web.current_session(cookie("legacy-agent")) is None
 
         web.conn.execute("UPDATE sessions SET expires_at = ?", (time.time() - 1,))
@@ -62,7 +63,7 @@ def test_minted_session_is_accepted_until_it_expires(tmp_path, monkeypatch, caps
         for value in (persistent, replacement):
             assert web.current_session(cookie(value)) is None
         # Browser login clears expired sessions but must not clear persistent credentials.
-        web.start_session()
+        web.auth.start_session()
         web.conn.close()
         web.conn = db.migrate_database()
         assert web.conn.execute("SELECT COUNT(*) FROM sessions WHERE expires_at < ?", (time.time(),)).fetchone()[0] == 0
@@ -140,7 +141,7 @@ def test_readonly_cookie_cannot_write_or_upgrade_and_revoke_invalidates_copy(web
         client.cookies.set("session", token)
         assert client.get("/connections").status_code == 200
         headers = {"origin": web.settings.base_url}
-        csrf = web.csrf_token(web._hash(token))
+        csrf = web.csrf_token(token_hash(token))
         for path in ("/connections/models", "/auth/remember-device", "/auth/dev", "/oauth/authorize"):
             assert client.post(path, headers=headers, data={"csrf": csrf}).status_code == 403
         for path in ("/auth/github", "/oauth/authorize", "/oauth_callback", "/account/evidence", "/account/ledger/new"):

@@ -3,23 +3,13 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 from datetime import date, timedelta
-from typing import Any
 
 import pandas as pd
 
 from a_share_research.core import boards
-from a_share_research.core.market_data import (
-    SCHEMA_CHANGED,
-    SOURCE_STALE,
-    MarketDataResult,
-    now,
-)
+from a_share_research.core.market_data import SOURCE_STALE, MarketDataResult
 from a_share_research.core.providers.tushare_common import (
-    TushareProviderBase,
-    compact_date,
-    invalid_argument_result,
-    parse_date,
-    schema_failure_result,
+    FrameResult, TushareProviderBase, compact_date, date_range, invalid_argument_result, parse_date, schema_failure_result,
 )
 from a_share_research.core.stock_codes import to_tushare_security_code
 
@@ -43,42 +33,40 @@ class TushareMarketDataProvider(TushareProviderBase):
         result = self._fetch_daily(code, start, target, "close_price")
         if result.value is None:
             return replace(result, value=None, status="failed")
-        return _scalar_price_result(result, target)
+        assert not result.value.empty
+        row = result.value.iloc[-1]
+        freshness = (target - parse_date(str(row["date"]))).days
+        return replace(result, value=float(row["close"]), status="ok" if freshness == 0 else "degraded",
+                       fallback_source=None, error_code=None, error_message=None, freshness_days=freshness,
+                       fallback_reason=None if freshness == 0 else "NEAREST_AVAILABLE_PRICE")
 
-    def fetch_daily_bars(self, code: str, start_date: str, end_date: str) -> MarketDataResult[pd.DataFrame]:
+    def fetch_daily_bars(self, code: str, start_date: str, end_date: str) -> FrameResult:
         """Unadjusted daily bars; suspended days have no row."""
         try:
-            start, end = parse_date(start_date), parse_date(end_date)
-            if start > end:
-                raise ValueError("start_date must not be after end_date")
+            start, end = date_range(start_date, end_date)
         except (ValueError, OverflowError) as exc:
             return invalid_argument_result(DAILY_SOURCE, exc)
         return self._fetch_daily(code, start, end, "daily_bars")
 
-    def fetch_suspended_days(self, code: str, start_date: str, end_date: str) -> MarketDataResult[pd.DataFrame]:
+    def fetch_suspended_days(self, code: str, start_date: str, end_date: str) -> FrameResult:
         """Whole-day suspensions as `trade_date` rows (YYYYMMDD); an empty frame means none."""
         try:
             ts_code = to_tushare_security_code(code)
-            start, end = parse_date(start_date), parse_date(end_date)
-            if start > end:
-                raise ValueError("start_date must not be after end_date")
+            start, end = date_range(start_date, end_date)
         except (ValueError, OverflowError) as exc:
             return invalid_argument_result(SUSPEND_SOURCE, exc)
         return self._request_frame(
-            SUSPEND_SOURCE,
-            "suspend_d",
+            SUSPEND_SOURCE, "suspend_d",
             {"ts_code": ts_code, "start_date": compact_date(start), "end_date": compact_date(end),
              "suspend_type": "S", "fields": "trade_date,suspend_type,suspend_timing"},
             {"trade_date", "suspend_type", "suspend_timing"},
             allow_empty=True, normalize=_whole_day_suspensions,
         )
 
-    def fetch_trading_calendar(self, start_date: str, end_date: str) -> MarketDataResult[pd.DataFrame]:
+    def fetch_trading_calendar(self, start_date: str, end_date: str) -> FrameResult:
         """Shanghai Stock Exchange calendar, including closed days for coverage validation."""
         try:
-            start, end = parse_date(start_date), parse_date(end_date)
-            if start > end:
-                raise ValueError("start_date must not be after end_date")
+            start, end = date_range(start_date, end_date)
         except (ValueError, OverflowError) as exc:
             return invalid_argument_result(TRADE_CAL_SOURCE, exc)
         return self._request_frame(
@@ -88,25 +76,21 @@ class TushareMarketDataProvider(TushareProviderBase):
             {"cal_date", "is_open"}, normalize=lambda raw: _trading_calendar(raw, start, end),
         )
 
-    def fetch_index_bars(self, symbol: str, start_date: str, end_date: str) -> MarketDataResult[pd.DataFrame]:
+    def fetch_index_bars(self, symbol: str, start_date: str, end_date: str) -> FrameResult:
         """Index closing points only; total-return indices need not have OHLC/volume."""
         try:
             ts_code = to_tushare_index_code(symbol)
-            start = parse_date(start_date)
-            end = parse_date(end_date)
-            if start > end:
-                raise ValueError("start_date must not be after end_date")
+            start, end = date_range(start_date, end_date)
         except ValueError as exc:
             return invalid_argument_result(INDEX_DAILY_SOURCE, exc)
         return self._request_frame(
-            INDEX_DAILY_SOURCE,
-            "index_daily",
+            INDEX_DAILY_SOURCE, "index_daily",
             {"ts_code": ts_code, "start_date": compact_date(start), "end_date": compact_date(end),
              "fields": "trade_date,close"},
             {"trade_date", "close"}, normalize=lambda raw: _normalize_requested_bars(raw, "index_bars", start, end),
         )
 
-    def _fetch_daily(self, code: str, start: date, end: date, purpose: str) -> MarketDataResult[pd.DataFrame]:
+    def _fetch_daily(self, code: str, start: date, end: date, purpose: str) -> FrameResult:
         try:
             ts_code = to_tushare_security_code(code)
         except ValueError as exc:
@@ -114,18 +98,14 @@ class TushareMarketDataProvider(TushareProviderBase):
         return self._request_frame(
             DAILY_SOURCE,
             "fund_daily" if boards.exchange_fund(code) else "daily",
-            {
-                "ts_code": ts_code,
-                "start_date": compact_date(start),
-                "end_date": compact_date(end),
-                "fields": "ts_code,trade_date,open,high,low,close,vol,amount",
-            },
+            {"ts_code": ts_code, "start_date": compact_date(start), "end_date": compact_date(end),
+             "fields": "ts_code,trade_date,open,high,low,close,vol,amount"},
             {"trade_date", "open", "high", "low", "close"},
             normalize=lambda raw: _normalize_requested_bars(raw, purpose, start, end),
         )
 
 
-def _whole_day_suspensions(result: MarketDataResult[pd.DataFrame]) -> MarketDataResult[pd.DataFrame]:
+def _whole_day_suspensions(result: FrameResult) -> FrameResult:
     try:
         frame = result.value
         # Only blank timing marks a full-day halt.
@@ -137,7 +117,7 @@ def _whole_day_suspensions(result: MarketDataResult[pd.DataFrame]) -> MarketData
     return replace(result, value=selected, row_count=len(selected))
 
 
-def _trading_calendar(result: MarketDataResult[pd.DataFrame], start: date, end: date) -> MarketDataResult[pd.DataFrame]:
+def _trading_calendar(result: FrameResult, start: date, end: date) -> FrameResult:
     try:
         frame = result.value
         frame["cal_date"] = frame["cal_date"].map(lambda value: parse_date(str(value)))
@@ -169,16 +149,13 @@ def to_tushare_index_code(symbol: str) -> str:
     raise ValueError(f"unsupported index symbol: {symbol}")
 
 
-def _normalize_tushare_bars(df: pd.DataFrame, source: str, purpose: str) -> MarketDataResult[pd.DataFrame]:
-    fetched_at = now()
-    normalized = df.rename(columns={"trade_date": "date", "vol": "volume"}).copy()
-    if purpose == "index_bars":
-        # Discard non-requested fields rather than inventing tradable OHLC/volume.
-        normalized = normalized[[col for col in ("date", "close") if col in normalized]]
-    keep = [col for col in ["date", "open", "high", "low", "close", "volume"] if col in normalized.columns]
+def _normalize_requested_bars(raw: FrameResult, purpose: str, start: date, end: date) -> FrameResult:
+    normalized = raw.value.rename(columns={"trade_date": "date", "vol": "volume"}).copy()
+    columns = ("date", "close") if purpose == "index_bars" else ("date", "open", "high", "low", "close", "volume")
+    keep = [col for col in columns if col in normalized]
     try:
-        normalized["date"] = normalized["date"].map(_iso_date)
-        for col in [c for c in ["open", "high", "low", "close", "volume"] if c in normalized.columns]:
+        normalized["date"] = normalized["date"].map(lambda value: parse_date(str(value)).isoformat())
+        for col in keep[1:]:  # The required date column is always first.
             normalized[col] = pd.to_numeric(normalized[col], errors="raise")
             invalid = normalized[col].map(
                 lambda value: not math.isfinite(float(value)) or value < 0 or (col != "volume" and value == 0)
@@ -196,75 +173,13 @@ def _normalize_tushare_bars(df: pd.DataFrame, source: str, purpose: str) -> Mark
             if inconsistent.any():
                 raise ValueError("inconsistent OHLC values")
     except Exception as exc:
-        return MarketDataResult(None, "failed", source, fetched_at, error_code=SCHEMA_CHANGED, error_message=str(exc))
-    return MarketDataResult(
-        normalized[keep].sort_values("date").reset_index(drop=True),
-        "ok",
-        source,
-        fetched_at,
-        adjusted="none",
-        volume_unit="unknown" if purpose == "index_bars" else TUSHARE_VOLUME_UNIT,
-    )
-
-
-def _normalize_requested_bars(
-    raw: MarketDataResult[pd.DataFrame],
-    purpose: str,
-    start: date,
-    end: date,
-) -> MarketDataResult[pd.DataFrame]:
-    normalized = _normalize_tushare_bars(raw.value, raw.source, purpose)
-    if normalized.value is None:
-        return MarketDataResult(
-            None,
-            "failed",
-            raw.source,
-            raw.fetched_at,
-            error_code=normalized.error_code,
-            error_message=normalized.error_message,
-            request_fingerprint=raw.request_fingerprint,
-            row_count=raw.row_count,
-        )
-    source_as_of = str(normalized.value["date"].max())
-    result = MarketDataResult(
-        normalized.value,
-        raw.status,
-        raw.source,
-        raw.fetched_at,
-        adjusted=normalized.adjusted,
-        volume_unit=normalized.volume_unit,
-        freshness_days=max(0, (end - date.fromisoformat(source_as_of)).days),
-        source_as_of=source_as_of,
-        request_fingerprint=raw.request_fingerprint,
-        row_count=len(normalized.value),
-    )
+        return schema_failure_result(raw, exc)
+    frame = normalized[keep].sort_values("date", ignore_index=True)
+    source_as_of = str(frame["date"].max())
+    result = replace(raw, value=frame, adjusted="none", volume_unit="unknown" if purpose == "index_bars" else TUSHARE_VOLUME_UNIT,
+                     freshness_days=max(0, (end - date.fromisoformat(source_as_of)).days),
+                     source_as_of=source_as_of, row_count=len(frame))
     if result.value["date"].min() < start.isoformat() or source_as_of > end.isoformat():
         return replace(result, value=None, status="failed", error_code=SOURCE_STALE,
                        error_message="source observation is outside requested date range")
     return result
-
-
-
-def _scalar_price_result(
-    result: MarketDataResult[pd.DataFrame], requested_date: date
-) -> MarketDataResult[float]:
-    assert result.value is not None and not result.value.empty
-    row = result.value.iloc[-1]
-    freshness = (requested_date - parse_date(str(row["date"]))).days
-    return MarketDataResult(
-        float(row["close"]),
-        "ok" if freshness == 0 else "degraded",
-        result.source,
-        result.fetched_at,
-        fallback_reason=None if freshness == 0 else "NEAREST_AVAILABLE_PRICE",
-        freshness_days=freshness,
-        adjusted=result.adjusted,
-        volume_unit=result.volume_unit,
-        source_as_of=result.source_as_of,
-        request_fingerprint=result.request_fingerprint,
-        row_count=result.row_count,
-    )
-
-
-def _iso_date(value: Any) -> str:
-    return parse_date(str(value)).isoformat()

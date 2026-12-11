@@ -304,8 +304,7 @@ def _receipt(value, *, error=False):
 
 
 def _prompts(stage: str, **facts) -> dict[str, str]:
-    """The system prompt holds the stage's instructions and the user prompt this run's inputs, so the provider
-    can cache the instructions across calls."""
+    """Separate cacheable stage instructions from run-specific user inputs."""
     return {"system_prompt": render_prompt(f"{stage}_system.j2"), "prompt": render_prompt(f"{stage}.j2", **facts)}
 
 
@@ -313,21 +312,18 @@ def explore_prompt(material: Material, *, material_block: str) -> dict[str, str]
     latest = max(material.extra["catalog"].items(), key=lambda item: item[1].get("period", ""), default=None)
     cards = [m["title"] for m in material.extra.get("method_catalog", []) if "card" in m]
     return _prompts("explore", latest=latest if latest and latest[1].get("period", "") > material.doc.period else None,
-                    cards=cards, material_block=material_block,
-                    **schema_facts(material))
+                    cards=cards, material_block=material_block, **schema_facts(material))
 
 
 def compose_prompt(material: Material, *, material_block: str) -> dict[str, str]:
-    return _prompts("compose", material_block=material_block,
-                    **schema_facts(material))
+    return _prompts("compose", material_block=material_block, **schema_facts(material))
 
 
 def review_prompt(material: Material, report: dict, binding: dict, *,
                   material_block: str, valuation: str) -> dict[str, str]:
     return _prompts("review", binding=json.dumps(binding, ensure_ascii=False),
                     report=json.dumps(report, ensure_ascii=False, indent=1),
-                    program_valuation=valuation,
-                    material_block=material_block,
+                    program_valuation=valuation, material_block=material_block,
                     # Only the reviewer judges absence claims; the author already saw each tool result.
                     searches=material.extra.get("announcement_searches") or [])
 
@@ -336,8 +332,7 @@ def repair_prompt(report: dict, problems: list[dict], *, acquire: bool,
                   material_block: str, valuation: str) -> dict[str, str]:
     return _prompts("repair", acquire=acquire, problems=json.dumps(problems, ensure_ascii=False, indent=1),
                     indexed_report=json.dumps(indexed_draft(report), ensure_ascii=False, indent=1),
-                    program_valuation=valuation,
-                    material_block=material_block)
+                    program_valuation=valuation, material_block=material_block)
 
 
 class ResearchSession:
@@ -385,10 +380,11 @@ class ResearchSession:
             db.update_run(self.conn, self.run_id, step=stage)
 
     def _context(self):
+        prompt = compose_prompt if self.evidence is None else explore_prompt
+        block = self.material_block()
         return {"run_id": self.run_id, "mode": "replay" if self.evidence is None else "run",
-                "material_block": self.material_block(), "question": self.material.extra.get("question", ""),
-                **(compose_prompt(self.material, material_block=self.material_block()) if self.evidence is None
-                   else explore_prompt(self.material, material_block=self.material_block())),
+                "material_block": block, "question": self.material.extra.get("question", ""),
+                **prompt(self.material, material_block=block),
                 "output_schema": output_schema(self.material), "profile_sha256": self.profile_sha256,
                 "stage_tools": STAGE_TOOLS, "compute_tools": sorted(COMPUTE_TOOLS),
                 "effective_model_call_limit": self.effective_model_call_limit,

@@ -104,24 +104,18 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     # with the plan they describe so an alternative's caveat is never read as the proposal's.
     unknowns = [item for item in dict.fromkeys(plans[0]['unknowns'] if plans else [])
                 if all(item in plan['unknowns'] for plan in plans[1:])]
-    if row['simulation'] is not None:
-        simulation = json.loads(row['simulation']) | dict(error=row['simulation_error'])
-    else:
-        simulation = dict(error=row['simulation_error']) if row['simulation_error'] is not None else None
+    simulation = None
+    if row['simulation'] is not None or row['simulation_error'] is not None:
+        simulation = (json.loads(row['simulation']) if row['simulation'] is not None else {}) | dict(error=row['simulation_error'])
     as_of_dt = datetime.fromisoformat(snapshot['as_of']).astimezone(db.SHANGHAI)
     count, = conn.execute("""
         SELECT count(*) FROM account_journal j JOIN account_batches b ON b.id=j.batch_id
         WHERE j.account_id=? AND b.created_at > ? AND j.event ->> '$.kind' IN ('buy','sell')
           AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id=j.id)
     """, (row['account_id'], as_of_dt.isoformat())).fetchone()
-    latest_batch = conn.execute(
-        "SELECT created_at FROM account_batches WHERE account_id=? AND status='posted' ORDER BY id DESC LIMIT 1",
-        (row['account_id'],),
-    ).fetchone()
-    ledger_updated = (
-        latest_batch is not None
-        and research_queries.aware_shanghai(latest_batch['created_at']) > as_of_dt
-    )
+    latest_batch = conn.execute("SELECT created_at FROM account_batches WHERE account_id=? AND status='posted' "
+                                "ORDER BY id DESC LIMIT 1", (row['account_id'],)).fetchone()
+    ledger_updated = latest_batch is not None and research_queries.aware_shanghai(latest_batch['created_at']) > as_of_dt
     if count:
         trade_notice = f'快照后已入账 {count} 笔成交，本建议未计入，可按最新账本重算'
     elif ledger_updated:
@@ -170,12 +164,7 @@ _KNOWN_BASIS_DIFFERENCES = (
 
 
 def _executable_legs(legs: list[dict], changes: list[dict]) -> list[dict]:
-    valid_until_by_index = {}
-    index = 0
-    for change in changes:
-        for _ in change['legs']:
-            valid_until_by_index[index] = change['valid_until']
-            index += 1
+    expiry = dict(enumerate(change['valid_until'] for change in changes for _ in change['legs']))
     counts = Counter()
     executable = []
     for leg in legs:
@@ -184,31 +173,19 @@ def _executable_legs(legs: list[dict], changes: list[dict]) -> list[dict]:
         signature = (leg['side'], leg['code'], int(leg['executed_shares']))
         occurrence = counts[signature]
         counts[signature] += 1
-        executable.append(dict(
-            side=leg['side'],
-            code=leg['code'],
-            shares=int(leg['executed_shares']),
-            valid_until=valid_until_by_index[leg['index']],
-            occurrence=occurrence,
-        ))
+        executable.append(dict(side=leg['side'], code=leg['code'], shares=signature[2],
+                               valid_until=expiry[leg['index']], occurrence=occurrence))
     return executable
 
 
 def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records: list[dict],
                     nav_view: dict | None = None) -> dict:
-    empty = dict(
-        unmatched_trades=dict(count=0, total_amount=Decimal('0.00'), items=[]),
-        unexecuted_legs_count=0,
-        pending_legs_count=0,
-        execution_basis_gap=None,
-        execution_basis_gap_reason=None,
-    )
+    empty = dict(unmatched_trades=dict(count=0, total_amount=Decimal('0.00'), items=[]),
+                 unexecuted_legs_count=0, pending_legs_count=0, execution_basis_gap=None, execution_basis_gap_reason=None)
     if not records or account_scope is None:
         return empty
     account_row = conn.execute(
-        "SELECT account_id FROM account_books "
-        "WHERE is_bound=1 AND account_scope=?",
-        (account_scope,),
+        "SELECT account_id FROM account_books WHERE is_bound=1 AND account_scope=?", (account_scope,),
     ).fetchone()
     if account_row is None or account_row[0] is None:
         return empty
@@ -232,18 +209,8 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
         event = json.loads(tr['event'])
         shares = int(event['shares'])
         price = Decimal(str(event['price']))
-        amount = (Decimal(shares) * price).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        trades.append(dict(
-            occurred_at=occurred,
-            date=occurred.date().isoformat(),
-            side=event['kind'],
-            code=event['code'],
-            price=price,
-            shares=shares,
-            remaining_shares=shares,
-            matched_rec_ids=set(),
-            amount=amount,
-        ))
+        trades.append(dict(occurred_at=occurred, date=occurred.date().isoformat(), side=event['kind'],
+                           code=event['code'], price=price, remaining_shares=shares, matched_rec_ids=set()))
 
     root_legs = []
     root_index: dict[tuple[int, str, str], list[dict]] = defaultdict(list)
@@ -252,15 +219,8 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
         for leg in rec['executable_legs']:
             valid_until = date.fromisoformat(leg['valid_until'])
             if rec['repeat_of'] is None:
-                entry = dict(
-                    rec_id=rec['id'],
-                    as_of=as_of,
-                    valid_until=valid_until,
-                    side=leg['side'],
-                    code=leg['code'],
-                    shares=leg['shares'],
-                    remaining_shares=leg['shares'],
-                )
+                entry = dict(rec_id=rec['id'], as_of=as_of, valid_until=valid_until, side=leg['side'],
+                             code=leg['code'], remaining_shares=leg['shares'])
                 root_legs.append(entry)
                 root_index[(rec['id'], leg['side'], leg['code'])].append(entry)
             else:
@@ -286,16 +246,8 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
         rem = trade['remaining_shares']
         if rem <= 0:
             continue
-        amount = trade['amount'] if rem == trade['shares'] else (
-            Decimal(rem) * trade['price']
-        ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        unmatched.append(dict(
-            date=trade['date'],
-            side=trade['side'],
-            code=trade['code'],
-            shares=rem,
-            amount=amount,
-        ))
+        amount = (Decimal(rem) * trade['price']).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        unmatched.append(dict(date=trade['date'], side=trade['side'], code=trade['code'], shares=rem, amount=amount))
     today = datetime.now(db.SHANGHAI).date()
     pending_legs_count = sum(1 for leg in root_legs if leg['remaining_shares'] > 0 and leg['valid_until'] >= today)
     unexecuted_legs_count = sum(1 for leg in root_legs if leg['remaining_shares'] > 0 and leg['valid_until'] < today)
@@ -329,14 +281,9 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
                         Decimal(latest_sim['simulation']['mark']['adopt_assets']) - Decimal(latest_sim['total_assets'])
                     ).quantize(Decimal('0.01'))
                     execution_basis_gap = dict(
-                        label='执行与模拟口径差',
-                        start_date=start_date,
-                        end_date=end_date,
-                        actual_change=actual_change,
-                        adopt_change=adopt_change,
-                        gap=(actual_change - adopt_change).quantize(Decimal('0.01')),
-                        known_differences=list(_KNOWN_BASIS_DIFFERENCES),
-                    )
+                        label='执行与模拟口径差', start_date=start_date, end_date=end_date, actual_change=actual_change,
+                        adopt_change=adopt_change, gap=(actual_change - adopt_change).quantize(Decimal('0.01')),
+                        known_differences=list(_KNOWN_BASIS_DIFFERENCES))
                 elif not legs_followed and window_unmatched:
                     execution_basis_gap_reason = '最新模拟建议存在未全额成交腿，且窗口内存在未匹配建议成交，暂不归因为结构性口径差'
                 elif not legs_followed:
@@ -344,22 +291,16 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
                 else:
                     execution_basis_gap_reason = '模拟窗口内存在未匹配建议成交，暂不归因为结构性口径差'
 
-    return dict(
-        unmatched_trades=dict(
-            count=len(unmatched),
-            total_amount=sum((trade['amount'] for trade in unmatched), Decimal('0.00')),
-            items=list(reversed(unmatched)),
-        ),
-        unexecuted_legs_count=unexecuted_legs_count,
-        pending_legs_count=pending_legs_count,
-        execution_basis_gap=execution_basis_gap,
-        execution_basis_gap_reason=execution_basis_gap_reason,
-    )
+    unmatched_trades = dict(count=len(unmatched), total_amount=sum((t['amount'] for t in unmatched), Decimal('0.00')),
+                            items=list(reversed(unmatched)))
+    return dict(unmatched_trades=unmatched_trades, unexecuted_legs_count=unexecuted_legs_count,
+                pending_legs_count=pending_legs_count, execution_basis_gap=execution_basis_gap,
+                execution_basis_gap_reason=execution_basis_gap_reason)
 
 
 def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_view: dict | None = None) -> dict:
     """Score each distinct change once: a repeat of an unexecuted change on unchanged shares is shown but not summed."""
-    rows, records, seen, seen_ids = [], [], {}, {}
+    rows, records, seen = [], [], {}
     totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     weighted_totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     bases = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
@@ -379,10 +320,9 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         origin = _origin(legs, json.loads(row['reductions'] or '{}'))
         key = tuple(sorted((leg['side'], leg['code'], holdings.get(leg['code'], {}).get('shares', 0))
                            for leg in legs if leg['executed_shares']))
-        repeat_of = seen.get(key) if key else None
+        repeat_of, root_id = seen.get(key, (None, row['id']))
         if key and repeat_of is None:
-            seen[key] = row['close_day']
-            seen_ids[key] = row['id']
+            seen[key] = (row['close_day'], root_id)
         simulation = json.loads(row['result']) if row['result'] is not None else None
         selection = []
         base_assets = Decimal(row['total_assets']) if row['total_assets'] is not None else Decimal(0)
@@ -410,16 +350,9 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         share = (Decimal(simulation['mark']['difference']) / base_assets * 100) if (simulation and base_assets > 0) else None
         rows.append(dict(close_day=row['close_day'], legs=legs, status=status, simulation=simulation, error=row['error'],
                          origin=origin, repeat_of=repeat_of, share=share, selection=selection))
-        records.append(dict(
-            id=row['id'],
-            root_id=seen_ids[key] if key and repeat_of is not None else row['id'],
-            close_day=row['close_day'],
-            as_of=row['as_of'],
-            repeat_of=repeat_of,
-            total_assets=row['total_assets'],
-            simulation=simulation,
-            executable_legs=_executable_legs(legs, changes),
-        ))
+        records.append(dict(id=row['id'], root_id=root_id, close_day=row['close_day'], as_of=row['as_of'],
+                            repeat_of=repeat_of, total_assets=row['total_assets'], simulation=simulation,
+                            executable_legs=_executable_legs(legs, changes)))
     weighted_mean_pct = {}
     for origin in ('host', 'ai'):
         means = {
@@ -527,11 +460,13 @@ def _policy(saved, holding=None):
     reference = {k: saved[k] for k in ('id', 'identity', 'activation_id', 'created_at')}
     reference.update(as_of=result['as_of'], account_version=saved['capture_context']['source']['account_version'],
                      path=f"/policy/evaluations/{saved['id']}", policy_path='/policy')
+    def issues(code):
+        return {key: [item for item in result[key] if item['code'] == code] for key in ('escalations', 'data_gaps')}
+
     if holding is None:
         return reference | {k: result[k] for k in ('action_status', 'review_status', 'data_status')} | {
             'status_text': models.monitor_status(models.MonitorSnapshot.model_validate(result)),
-            'escalations': [e for e in result['escalations'] if e['code'] is None],
-            'data_gaps': [g for g in result['data_gaps'] if g['code'] is None],
+            **issues(None),
             'figures': account_figures(result['account'])}
     captured = next((h for h in result['holdings'] if h['cycle_id'] == holding['cycle_id']), None)
     if captured is None:
@@ -540,8 +475,7 @@ def _policy(saved, holding=None):
     return reference | {'stop_risk_pct': captured['stop_risk_pct'],
                         'weight_pct': captured['portfolio_weight_pct'],
                         'gain_pct': _pct(value, shares * Decimal(str(cost))) - 100 if None not in (value, shares, cost) and cost else None,
-                        'escalations': [e for e in result['escalations'] if e['code'] == captured['code']],
-                        'data_gaps': [g for g in result['data_gaps'] if g['code'] == captured['code']]}
+                        **issues(captured['code'])}
 
 
 def _pct(part, whole):
@@ -636,16 +570,12 @@ def _overview(conn, code=None, *, history=None):
         else:
             account_gaps.extend(current['policy_gaps'])
         source = current['source'] if current else None
-        account = None
-        positions = {}
-        saved = None
+        account, positions, saved = None, {}, None
         if source:
-            account = dict(path='/policy#policy-source')
             account_id = source['account_id']
             opening = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account_id,)).fetchone()
-            account.update(account_id=account_id, version=source['account_version'], opened_at=opening['opened_at'],
-                           source_updated_at=_account_stamp(conn, account_id))
-            account.update(_receipt_refs(conn, account_id))
+            account = dict(path='/policy#policy-source', opened_at=opening['opened_at'],
+                           **_account_context(conn, source), **_receipt_refs(conn, account_id))
             positions = _positions(conn, source, code)
             try:
                 saved = _saved_monitor(conn)
@@ -684,12 +614,9 @@ def portfolio_alerts(conn):
 
 def current_attention(conn, saved):
     """Alerts of an evaluation that still matches the ledger; an older one no longer describes current holdings."""
-    if saved is None:
-        return None
-    source = saved['capture_context']['source']
-    if account_view.account_watermarks(conn) != source:
-        return None
-    return attention(saved)
+    if saved is not None and account_view.account_watermarks(conn) == saved['capture_context']['source']:
+        return attention(saved)
+    return None
 
 
 def attention(saved):
@@ -712,13 +639,15 @@ def portfolio_overview(conn: sqlite3.Connection) -> dict:
     return _overview(conn)
 
 
-def _account_stamp(conn, account_id):
-    return conn.execute("""
+def _account_context(conn, source):
+    account_id = source['account_id']
+    stamp = conn.execute("""
         SELECT max(stamp) FROM (
             SELECT created_at AS stamp FROM account_books WHERE account_id=?1
             UNION ALL SELECT created_at FROM account_batches WHERE account_id=?1 AND status='posted'
             UNION ALL SELECT created_at FROM account_observations WHERE account_id=?1)
     """, (account_id,)).fetchone()[0]
+    return dict(account_id=account_id, version=source['account_version'], source_updated_at=stamp)
 
 
 def _latest_asset(conn, account_id):
@@ -771,20 +700,15 @@ def _weight(position, close, asset) -> dict:
 
 
 def holdings_snapshot(conn: sqlite3.Connection, code: str, *, frozen_at: str) -> dict:
-    """The target company's position as accepted, from stored records only (no market or model calls).
-
-    held / unheld need a verified ledger binding; anything that cannot be verified is unverified, never unheld.
-    """
+    """Project the accepted position from stored records. Both held and unheld require a verified ledger binding."""
     code = stock_codes.normalize_key(code)
     snapshot = {'code': code, 'frozen_at': frozen_at}
     try:
-        current = account_view.verified_current(conn, verify_evidence=False,
-                                                gap_code=code)
+        current = account_view.verified_current(conn, verify_evidence=False, gap_code=code)
     except policies.PolicyError as exc:
         return snapshot | {'status': 'unverified', 'reason': str(exc)}
     source = current['source']
-    account = {'account_id': source['account_id'], 'version': source['account_version'],
-               'source_updated_at': _account_stamp(conn, source['account_id'])}
+    account = _account_context(conn, source)
     snapshot |= {'account': account, 'policy_gaps': current['policy_gaps']}
     if code not in current['codes']:
         return snapshot | {'status': 'unheld'}

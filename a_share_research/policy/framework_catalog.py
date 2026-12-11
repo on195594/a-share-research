@@ -51,35 +51,16 @@ FRAMEWORK_ROUTING = {
 
 _UNSUPPORTED_FINANCIAL_KEYWORDS = ("保险", "券商", "证券")
 DEFAULT_STOP_LOSS_PCT = (Decimal("0.85"), Decimal("0.8"))
-FRAMEWORK_ALIASES = {
-    "A": "A通用",
-    "A通用": "A通用",
-    "B": "B银行",
-    "B银行": "B银行",
-    "C": "C资源",
-    "C资源": "C资源",
-    "D": "D公用",
-    "D公用": "D公用",
-    "E": "E消费",
-    "E消费": "E消费",
-    "F": "F科技",
-    "F科技": "F科技",
-}
+FRAMEWORK_ALIASES = {alias: routing.portfolio_label for code, routing in FRAMEWORK_ROUTING.items()
+                     for alias in (code, routing.portfolio_label)}
 
 
 def is_unsupported_financial_industry(industry: str | None) -> bool:
-    return bool(
-        industry
-        and any(keyword in industry for keyword in _UNSUPPORTED_FINANCIAL_KEYWORDS)
-    )
+    return bool(industry and any(keyword in industry for keyword in _UNSUPPORTED_FINANCIAL_KEYWORDS))
 
 
 def infer_framework(industry: str | None) -> tuple[str, bool]:
-    if (
-        not industry
-        or "未知" in industry
-        or is_unsupported_financial_industry(industry)
-    ):
+    if not industry or "未知" in industry or is_unsupported_financial_industry(industry):
         return "A通用", False
     for routing in FRAMEWORK_ROUTING.values():
         if any(keyword in industry for keyword in routing.industry_keywords + routing.stop_only_keywords):

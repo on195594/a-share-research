@@ -289,7 +289,10 @@ def _score_snapshot(conn, path, feed, today, batches, hypotheses, validation, zo
     # The installed path-based loaders open their own connections. Use the same
     # read-only URI options even on an unwritable, checkpointed WAL backup.
     readers = SimpleNamespace(connect=lambda *args, **kwargs: _readonly(path))
-    with patch.object(validation, "sqlite3", readers), patch.object(zones, "sqlite3", readers):
+    with ExitStack() as scope:
+        scope.enter_context(patch.object(validation, "sqlite3", readers))
+        if hasattr(zones, "sqlite3"):  # v31 opens its own connection; v32 delegates to validation.
+            scope.enter_context(patch.object(zones, "sqlite3", readers))
         eligible = sorted(validation._load_eligible_reports(path), key=lambda r: (r["completed"], r["id"]))
         forecasts = validation.load_forecasts(path)
         agenda = validation.load_agenda(path)

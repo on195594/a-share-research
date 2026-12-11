@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Self, get_args
 from urllib.parse import urlencode, urlsplit
@@ -29,7 +29,6 @@ from a_share_research import api_keys, oauth_store, skill_bundle, template_filte
 from a_share_research.core import stock_codes
 from a_share_research import web_account, web_auth
 from a_share_research.web_auth import LEDGER_RETURN_COOKIE, login_required
-from a_share_research.web_auth import PENDING_COOKIE as PENDING_COOKIE, STATE_COOKIE as STATE_COOKIE
 from a_share_research.tools import Context, ToolError
 from a_share_research.tools.control import Gate
 from a_share_research.tools.remote_mcp import mcp_router
@@ -114,12 +113,9 @@ templates.env.filters.update(template_filters.FILTERS)
 # Busts browser caches of the stylesheet and script on each deploy that changes them.
 ASSET_VERSION = hashlib.sha256(b"".join(path.read_bytes() for path in sorted((HERE / "static").iterdir())
                                         if path.suffix in (".js", ".css"))).hexdigest()[:12]
-templates.env.globals["asset_version"] = ASSET_VERSION
-templates.env.globals["funnel_chart"] = charts.funnel
-templates.env.globals["citation_link"] = citation_link
-templates.env.globals["report_source_view"] = report_source_view
-templates.env.globals["stance_decision"] = reading.stance_decision
-templates.env.globals["batch_status_labels"] = batches.STATUS_LABELS
+templates.env.globals.update(asset_version=ASSET_VERSION, funnel_chart=charts.funnel, citation_link=citation_link,
+                             report_source_view=report_source_view, stance_decision=reading.stance_decision,
+                             batch_status_labels=batches.STATUS_LABELS)
 conn = ThreadLocalConnectionProxy()
 
 
@@ -221,17 +217,12 @@ async def save_models(request: Request):
     return RedirectResponse("/connections#models-heading", status_code=303)
 
 
-_hash = oauth_store.token_hash
 auth = web_auth.AuthRouter(_page_conn, _page_settings, render, connections_page, asset_version=ASSET_VERSION)
 message = auth.message
 current_session = auth.current_session
 csrf_token = auth.csrf_token
-csrf_ok = auth.csrf_ok
 owner_form_error = auth.owner_form_error
 set_cookie = auth.set_cookie
-start_session = auth.start_session
-remember_device = auth.remember_device
-logout = auth.logout
 
 
 # ---------- pages ----------
@@ -369,9 +360,8 @@ def _policy_page(request: Request, session: str, status: int = 200, **extra):
 
 @pages.get("/policy")
 def policy_page(request: Request):
-    if not (session := current_session(request)):
-        return login_required()
-    return _policy_page(request, session)
+    session = current_session(request)
+    return _policy_page(request, session) if session else login_required()
 
 
 def _form_number(text: str, label: str):
@@ -446,14 +436,12 @@ def home_page(request: Request, session: str, status: int = 200, **context) -> H
 
 @pages.get("/")
 def home(request: Request):
-    if not (session := current_session(request)):
-        return login_required()
-    return home_page(request, session, request_id=uuid.uuid4().hex)
+    session = current_session(request)
+    return home_page(request, session, request_id=uuid.uuid4().hex) if session else login_required()
 
 
 @pages.post("/capital/decision")
 async def request_capital_decision(request: Request):
-
     form = await request.form()
     session = current_session(request)
     if error := owner_form_error(request, session, str(form.get("csrf", ""))):
@@ -469,10 +457,9 @@ async def request_capital_decision(request: Request):
 def start_research(request: Request, q: str = Form(""), request_id: str = Form(""), csrf: str = Form(""),
                    again: str = Form(""), question: str = Form(""), parent_report_id: int | None = Form(None)):
     conn = _page_conn(request)
-    if not (session := current_session(request)):
-        return login_required()
-    if not csrf_ok(session, csrf, request):
-        return message(request, session, "页面已过期", "请返回首页重新提交。", 403)
+    session = current_session(request)
+    if error := owner_form_error(request, session, csrf, "请返回首页重新提交。"):
+        return error
     try:
         result = service.request_research(conn, "web-owner", request_id, q, question=question,
                                           parent_report_id=parent_report_id, form=True, again=bool(again))
@@ -534,36 +521,28 @@ def run_page(request: Request, run_id: int):
                   request_id=uuid.uuid4().hex)
 
 
-@pages.post('/runs/{run_id}/retry')
-def retry_run(request: Request, run_id: int, csrf: str = Form('')):
+def _retry_page(request: Request, run_id: int, csrf: str, retry, expired: str, title: str):
     conn = _page_conn(request)
-    if not (session := current_session(request)):
-        return login_required()
-    if not csrf_ok(session, csrf, request):
-        return message(request, session, '页面已过期', '请返回任务页面重新提交。', 403)
+    session = current_session(request)
+    if error := owner_form_error(request, session, csrf, expired):
+        return error
     if refused := _holdings_refusal(request, session, service.run_input_mode(conn, run_id)):
         return refused
     try:
-        next_run = service.retry_run(conn, run_id)
+        next_run = retry(conn, run_id)
     except service.RequestError as exc:
-        return message(request, session, '无法重试', str(exc), exc.status)
+        return message(request, session, title, str(exc), exc.status)
     return RedirectResponse(f'/runs/{next_run}', status_code=303)
+
+
+@pages.post('/runs/{run_id}/retry')
+def retry_run(request: Request, run_id: int, csrf: str = Form('')):
+    return _retry_page(request, run_id, csrf, service.retry_run, '请返回任务页面重新提交。', '无法重试')
 
 
 @pages.post('/runs/{run_id}/retry-feedback')
 def retry_feedback(request: Request, run_id: int, csrf: str = Form('')):
-    conn = _page_conn(request)
-    if not (session := current_session(request)):
-        return login_required()
-    if not csrf_ok(session, csrf, request):
-        return message(request, session, '页面已过期', '请返回核查任务重新提交。', 403)
-    if refused := _holdings_refusal(request, session, service.run_input_mode(conn, run_id)):
-        return refused
-    try:
-        next_run = service.retry_feedback(conn, run_id)
-    except service.RequestError as exc:
-        return message(request, session, '无法重试核查', str(exc), exc.status)
-    return RedirectResponse(f'/runs/{next_run}', status_code=303)
+    return _retry_page(request, run_id, csrf, service.retry_feedback, '请返回核查任务重新提交。', '无法重试核查')
 
 
 def _elapsed(run) -> int | None:
@@ -621,10 +600,9 @@ def report_page(request: Request, report_id: int):
 def submit_feedback(request: Request, report_id: int, location: str = Form(""), text: str = Form(""),
                     request_id: str = Form(""), csrf: str = Form("")):
     conn = _page_conn(request)
-    if not (session := current_session(request)):
-        return login_required()
-    if not csrf_ok(session, csrf, request):
-        return message(request, session, "页面已过期", "请返回报告重新提交。", 403)
+    session = current_session(request)
+    if error := owner_form_error(request, session, csrf, "请返回报告重新提交。"):
+        return error
     if refused := _holdings_refusal(request, session, service.report_input_mode(conn, report_id)):
         return refused
     try:
@@ -677,19 +655,16 @@ def stock_page(request: Request, code: str, report: int | None = None):
             if report is None or selected is not None:
                 # The newest non-replay report with an operating series lends its vitals to the company page,
                 # falling back to the newest non-replay report's saved T.* financial table when no series exists.
-                loaded = {}
-
-                def full(row):
-                    if row['id'] not in loaded:
-                        record = reading.report(conn, row['id'])
-                        loaded[row['id']] = (record, report_body.load(record['body']))
-                    return loaded[row['id']]
+                @cache
+                def full(report_id):
+                    record = reading.report(conn, report_id)
+                    return record, report_body.load(record['body'])
 
                 latest = next(((r, v) for r in ordered if r['operating_series']
                                and (v := charts.vitals({'series': json.loads(r['operating_series'])}))), None)
                 if latest is None:
                     for r in ordered:
-                        b = full(r)[1]
+                        b = full(r['id'])[1]
                         t = [x for x in (b.get("table") or []) if isinstance(x, dict) and str(x.get("id", "")).startswith("T.")]
                         if v := charts.vitals(b, t):
                             latest = (r, v)
@@ -699,12 +674,12 @@ def stock_page(request: Request, code: str, report: int | None = None):
                 if head is not None:
                     before = (next((r for r in ordered if r["passed"] and not r["replay_of"]), None)
                               if not head["passed"] else None)
-                    card = reading.card(head, full(head)[1], before, checks=service.card_checks(conn, head["id"])) | {
+                    card = reading.card(head, full(head['id'])[1], before, checks=service.card_checks(conn, head["id"])) | {
                         "check_failure": scan_history.checks.get((code, head["id"])),
                         "coverage": head["coverage"],
                         "created_at": head["created_at"]}
                 price = reading.latest_price(conn, code)
-                comp = reading.comparison(conn, full(selected)[0]) if selected is not None else None
+                comp = reading.comparison(conn, full(selected['id'])[0]) if selected is not None else None
     if not reports:
         return render(request, "message.html", session, 404, title="还没有研究过这家公司", text=code,
                       company_overview=overview)
@@ -721,10 +696,9 @@ def stock_page(request: Request, code: str, report: int | None = None):
 @pages.post("/price")
 def start_price(request: Request, code: str = Form(""), request_id: str = Form(""), csrf: str = Form("")):
     conn = _page_conn(request)
-    if not (session := current_session(request)):
-        return login_required()
-    if not csrf_ok(session, csrf, request):
-        return message(request, session, "页面已过期", "请返回首页重新提交。", 403)
+    session = current_session(request)
+    if error := owner_form_error(request, session, csrf, "请返回首页重新提交。"):
+        return error
     try:
         # The page shares one request ID between its price and research forms.
         receipt = service.request_price(conn, "web-owner", f"price:{request_id}", code)
@@ -771,8 +745,8 @@ def candidate_library(request: Request, filter: str = "all", sort: str = "defaul
         "unheld": sum(1 for r in all_rows if not r["held"]),
         "below": sum(1 for r in all_rows if r["distance"] is not None and r["distance"] <= 0),
     }
-    data["visible"] = _filter_candidates(data["visible"], filt, sort_by)
-    data["rest"] = _filter_candidates(data["rest"], filt, sort_by)
+    for group in ("visible", "rest"):
+        data[group] = _filter_candidates(data[group], filt, sort_by)
     return render(request, "candidates.html", session, **data, active_filter=filt, active_sort=sort_by, counts=counts)
 
 

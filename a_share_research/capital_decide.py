@@ -68,9 +68,10 @@ class CapitalSession:
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
         self.gaps = {code: card['gaps'] for code, card in self.cards.items() if card is not None}
         self.active_profile = active_profile
-        self.limit = self.active_profile.profile.limits.capital_decision_attempts
-        self.research_limit = self.active_profile.profile.limits.capital_research_requests
-        self.deadline = time.monotonic() + self.active_profile.profile.limits.run_seconds
+        limits = active_profile.profile.limits
+        self.limit = limits.capital_decision_attempts
+        self.research_limit = limits.capital_research_requests
+        self.deadline = time.monotonic() + limits.run_seconds
         self.attempt = 0
         self.evaluations = 0
         self.finished = False
@@ -94,6 +95,10 @@ class CapitalSession:
         self.last_error_kind = call['error_kind']
         return _receipt({'attempt': self.attempt})
 
+    def _rule(self, proposals):
+        legs = [Leg(**leg.model_dump()) for leg in proposals]
+        return capital_material.rule(self.snapshot, self.parameters, legs, cards=self.cards)
+
     def _evaluate_legs(self, arguments):
         if self.finished or not self.attempt:
             raise ValueError('交易腿试算须对应本任务尚未冻结的模型调用')
@@ -109,8 +114,7 @@ class CapitalSession:
                 candidate_codes=self.candidate_names, ready_codes=self.snapshot.ready_codes, frameworks=self.frameworks,
                 path_prefix='legs',
             )
-            legs = [Leg(**leg.model_dump()) for leg in parsed.legs]
-            return _receipt(capital_material.rule(self.snapshot, self.parameters, legs, cards=self.cards))
+            return _receipt(self._rule(parsed.legs))
         except ValidationError as exc:
             return _receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
         except capital_recommendations.ProposalError as exc:
@@ -132,15 +136,12 @@ class CapitalSession:
             return _receipt({'error': self.problem}, error=True)
 
     def _freeze(self, proposal, parsed):
-        legs = [Leg(**leg.model_dump()) for change in parsed.changes for leg in change.legs]
-        ruling = capital_material.rule(self.snapshot, self.parameters, legs, cards=self.cards)
+        ruling = self._rule(leg for change in parsed.changes for leg in change.legs)
         if parsed.alternatives:
-            # Owners read amounts the host computed, not the author's restatement of them.
-            ruling['alternatives'] = [
-                {k: v for k, v in capital_material.rule(
-                    self.snapshot, self.parameters, [Leg(**leg.model_dump()) for leg in alternative.legs],
-                    cards=self.cards).items() if k in ('legs', 'comparison')}
-                for alternative in parsed.alternatives]
+            # Only host-computed legs and comparisons are published for each alternative.
+            alternatives = (self._rule(alternative.legs) for alternative in parsed.alternatives)
+            ruling['alternatives'] = [{k: v for k, v in value.items() if k in ('legs', 'comparison')}
+                                      for value in alternatives]
         problems = [{k: leg[k] for k in ('index', 'code', 'reason_code', 'detail')}
                     for leg in ruling['legs'] if leg['status'] != 'executable']
         if problems and self.attempt < self.limit:
@@ -180,15 +181,14 @@ class CapitalSession:
         async def list_tools(ctx, params):
             return types.ListToolsResult(tools=tools)
 
+        handlers = {'record_call': self._record, 'evaluate_legs': self._evaluate_legs, 'submit_proposal': self._submit}
+
         async def call_tool(ctx, params):
             try:
-                if params.name == 'record_call':
-                    return self._record(params.arguments)
-                if params.name == 'evaluate_legs':
-                    return self._evaluate_legs(params.arguments)
-                if params.name == 'submit_proposal':
-                    return self._submit(params.arguments)
-                raise MCPError(types.INVALID_PARAMS, '未知资金决定工具')
+                handler = handlers.get(params.name)
+                if handler is None:
+                    raise MCPError(types.INVALID_PARAMS, '未知资金决定工具')
+                return handler(params.arguments)
             except Exception as exc:
                 self.failure = exc
                 scope.cancel()
@@ -207,15 +207,19 @@ def recover(conn) -> None:
                  "WHERE status='running'")
 
 
+def _score(conn, **params):
+    try:
+        capital_scoring.tick(conn, **params)
+    except Exception:
+        log.exception('Capital scoring tick failed')
+
+
 def tick(conn) -> bool:
     task = conn.execute("""UPDATE capital_decision_tasks SET status='running' WHERE id=(
         SELECT id FROM capital_decision_tasks WHERE status='queued' ORDER BY id LIMIT 1)
         RETURNING id,request_id,created_by""").fetchone()
     if task is None:
-        try:
-            capital_scoring.tick(conn, force=False)
-        except Exception:
-            log.exception('Capital scoring tick failed')
+        _score(conn, force=False)
         return False
     resolved_close_day = task['request_id'][-10:]
     try:
@@ -236,8 +240,5 @@ def tick(conn) -> bool:
         log.exception('Capital decision %s failed', task['id'])
         conn.execute("UPDATE capital_decision_tasks SET status='failed',error=? WHERE id=? AND status='running'",
                      (market.redact_error(exc), task['id']))
-    try:
-        capital_scoring.tick(conn, close_day=resolved_close_day, force=True)
-    except Exception:
-        log.exception('Capital scoring tick failed')
+    _score(conn, close_day=resolved_close_day, force=True)
     return True

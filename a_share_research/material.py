@@ -174,6 +174,12 @@ def _latest_rows(frame: pd.DataFrame, *, consolidated: bool) -> pd.DataFrame:
     return frame.sort_values(order, na_position="first").groupby("end_date").tail(1).set_index("end_date")
 
 
+def latest_statements(fin):
+    # Indicators have no report_type; the provider keeps that common column null.
+    return {name: _latest_rows(frame, consolidated=name in ("income", "cashflow", "balance"))
+            for name, frame in fin.items()}
+
+
 def _unreconciled_periods(frame: pd.DataFrame) -> dict[str, str]:
     """A later correction in the same financial year makes older versions uncertain, not zero."""
     corrections = {}
@@ -185,6 +191,10 @@ def _unreconciled_periods(frame: pd.DataFrame) -> dict[str, str]:
             if period[:4] in corrections and
             (str(row["f_ann_date"]) if pd.notna(row.get("f_ann_date")) else str(row.get("ann_date", "")))
             < corrections[period[:4]]}
+
+
+def _statement_row(frame, period):
+    return frame.loc[period] if period in frame.index else {}
 
 
 def _financial_value(row, column: str) -> Decimal | None:
@@ -203,14 +213,11 @@ def _financial_metric(row, key: str, column: str) -> tuple[Decimal | None, list[
         columns = [("fin_exp", 1), ("fin_exp_int_exp", -1), ("fin_exp_int_inc", 1)]
     elif key == "receivables" and _financial_value(row, column) is None:
         columns = [("notes_receiv", 1), ("accounts_receiv", 1)]
-    values = [_financial_value(row, c) for c, _ in columns]
-    if key == "interest_debt":
-        # A balance-sheet item left blank has no balance (e.g. no bonds issued). Requiring all four
-        # emptied this row for 16 of 25 companies in production; a period with no item stays missing.
-        present = [(v, weight) for v, (_, weight) in zip(values, columns) if v is not None]
-        return (sum(v * weight for v, weight in present) if present else None), columns
-    value = sum(v * weight for v, (_, weight) in zip(values, columns)) if all(v is not None for v in values) else None
-    return value, columns
+    amounts = [(v, weight) for field, weight in columns if (v := _financial_value(row, field)) is not None]
+    # A blank debt item means no balance. All other metrics need every component.
+    if not amounts or (key != "interest_debt" and len(amounts) != len(columns)):
+        return None, columns
+    return sum(v * weight for v, weight in amounts), columns
 
 
 SHARE_COUNT_RANGE = (Decimal("0.5"), Decimal("2"))
@@ -226,8 +233,8 @@ def _share_count_mismatches(statements: dict[str, pd.DataFrame], shares: dict[st
     balance, indicator = statements.get("balance", pd.DataFrame()), statements.get("indicator", pd.DataFrame())
     out = []
     for period, count in shares.items():
-        equity = _financial_value(balance.loc[period], "total_hldr_eqy_exc_min_int") if period in balance.index else None
-        bps = _financial_value(indicator.loc[period], "bps") if period in indicator.index else None
+        equity = _financial_value(_statement_row(balance, period), "total_hldr_eqy_exc_min_int")
+        bps = _financial_value(_statement_row(indicator, period), "bps")
         if equity and bps and equity > 0 and bps > 0:
             ratio = Decimal(count) * Decimal("1e8") / (equity / bps)
             if not SHARE_COUNT_RANGE[0] <= ratio <= SHARE_COUNT_RANGE[1]:
@@ -247,7 +254,7 @@ def pb_basis(market: dict, statements: dict[str, pd.DataFrame], latest: str) -> 
 
     def ratio(by: str, period: str) -> Decimal | None:
         frame = statements.get(columns[by][0], pd.DataFrame())
-        book = _financial_value(frame.loc[period], columns[by][1]) if period in frame.index else None
+        book = _financial_value(_statement_row(frame, period), columns[by][1])
         return candidates[by] / book if by in candidates and book and book > 0 else None
 
     periods = sorted({p for name in ("indicator", "balance") for p in statements.get(name, pd.DataFrame()).index
@@ -300,15 +307,19 @@ def dividend_row(ttm: dict, trade_date: str) -> dict:
     parts = [f"除权日 {e['ex_date']} 每股 {e['cash'].normalize():f} 元（{e['period']} 期"
              + (f"，其后送转折算为 {e['restated'].quantize(Decimal('0.0001')).normalize():f} 元" if e["restated"] != e["cash"] else "")
              + "）" for e in ttm["events"]]
-    return {"id": "M.dps_ttm", "label": "近 12 个月已实施每股现金分红（税前，按除权日计，折算到当前股本）", "unit": "元",
-            "values": {trade_date: f"{ttm['value']:.2f}"}, "exact_values": {trade_date: str(ttm["value"])},
-            "note": "；".join(parts) or "近 12 个月没有已实施的现金分红记录"}
+    row = _table_row("M.dps_ttm", "近 12 个月已实施每股现金分红（税前，按除权日计，折算到当前股本）", "元", {trade_date: ttm["value"]})
+    return row | {"note": "；".join(parts) or "近 12 个月没有已实施的现金分红记录"}
+
+
+def _table_row(key, label, unit, values):
+    """Keep display and exact strings derived from the same period-indexed measurements."""
+    return {"id": key, "label": label, "unit": unit, "values": {p: f"{v:.2f}" for p, v in values.items()},
+            "exact_values": {p: str(v) for p, v in values.items()}}
 
 
 def financial_table(fin: dict[str, pd.DataFrame], market: dict, dividends: pd.DataFrame | None = None) -> list[dict]:
     """Statement rows, then market rows when `market` is given; `dividends` adds the dividend anchor."""
-    # Indicators have no report_type; the provider keeps that common column null.
-    statements = {k: _latest_rows(v, consolidated=k in ("income", "cashflow", "balance")) for k, v in fin.items()}
+    statements = latest_statements(fin)
     ends = sorted(statements["income"].index)
     annual = [e for e in ends if e.endswith("12-31")][-3:]
     latest = ends[-1]
@@ -319,20 +330,19 @@ def financial_table(fin: dict[str, pd.DataFrame], market: dict, dividends: pd.Da
     for key, label, unit, statement, column, divisor in METRICS:
         frame = statements.get(statement, pd.DataFrame())
         uncertain = _unreconciled_periods(frame) if statement in ("income", "cashflow") else {}
-        values, exact_values = {}, {}
+        measurements = {}
         for p in periods:
-            raw, _ = _financial_metric(frame.loc[p] if p in frame.index else {}, key, column)
+            raw, _ = _financial_metric(_statement_row(frame, p), key, column)
             if raw is not None and p not in uncertain:
-                values[p] = f"{raw / Decimal(str(divisor)):.2f}"
-                exact_values[p] = str(raw / Decimal(str(divisor)))
-        row = {"id": f"T.{key}", "label": label, "unit": unit, "values": values, "exact_values": exact_values}
+                measurements[p] = raw / Decimal(str(divisor))
+        row = _table_row(f"T.{key}", label, unit, measurements)
         if unavailable := {p: f"同年{'利润表' if statement == 'income' else '现金流量表'}于 {uncertain[p]} 有更正，"
                               "本期未见同步版本，暂不作为可比数值；须补读披露核对。"
                            for p in periods if p in uncertain}:
             row["unavailable"] = unavailable
         if key == "total_share":
-            for p in _share_count_mismatches(statements, exact_values):
-                del values[p], exact_values[p]
+            for p in _share_count_mismatches(statements, row["exact_values"]):
+                del row["values"][p], row["exact_values"][p]
                 row.setdefault("unavailable", {})[p] = "期末总股本与归母权益 ÷ 每股净资产相差一倍以上，数据源版本有误；须核对定期报告股本。"
         table.append(row)
     table.extend(capital_return_rows(statements, periods, annual))
@@ -340,9 +350,7 @@ def financial_table(fin: dict[str, pd.DataFrame], market: dict, dividends: pd.Da
     for key, label, unit, divisor in MARKET:
         if pd.notna(market.get(key)):
             value = Decimal(str(market[key])) / Decimal(str(divisor))
-            row = {"id": f"M.{key}", "label": label, "unit": unit,
-                   "values": {market["trade_date"]: f"{value:.2f}"},
-                   "exact_values": {market["trade_date"]: str(value)}}
+            row = _table_row(f"M.{key}", label, unit, {market["trade_date"]: value})
             if key == "pb":
                 row["basis_meta"] = pb_basis(market, statements, latest)
             elif key == "dv_ttm":
@@ -363,25 +371,19 @@ def capital_return_rows(statements: dict[str, pd.DataFrame], periods: list[str],
     income, balance = statements.get("income", pd.DataFrame()), statements.get("balance", pd.DataFrame())
     uncertain = _unreconciled_periods(income)
 
-    def row_of(frame, period):
-        return frame.loc[period] if period in frame.index else None
-
     def ebit(period):
-        row = row_of(income, period)
-        profit = _financial_value(row, "total_profit") if row is not None and period not in uncertain else None
+        row = _statement_row(income, period)
+        profit = _financial_value(row, "total_profit") if period not in uncertain else None
         if profit is None:
             return None
         # A blank interest line has no amount, as with the debt items (TuShare leaves it null when nil).
         return profit + (_financial_value(row, "fin_exp_int_exp") or 0) - (_financial_value(row, "fin_exp_int_inc") or 0)
 
     def minority(period):
-        row = row_of(balance, period)
-        return _financial_value(row, "minority_int") if row is not None else None
+        return _financial_value(_statement_row(balance, period), "minority_int")
 
     def invested(period):
-        row = row_of(balance, period)
-        if row is None:
-            return None
+        row = _statement_row(balance, period)
         equity, cash = _financial_value(row, "total_hldr_eqy_exc_min_int"), _financial_value(row, "money_cap")
         debt, _ = _financial_metric(row, "interest_debt", "interest_debt")
         if None in (equity, cash, debt):
@@ -390,8 +392,8 @@ def capital_return_rows(statements: dict[str, pd.DataFrame], periods: list[str],
 
     def roic(period):
         operating, base = ebit(period), invested(f"{int(period[:4]) - 1}-12-31")
-        row = row_of(income, period)
-        profit, tax = (_financial_value(row, "total_profit"), _financial_value(row, "income_tax")) if row is not None else (None, None)
+        row = _statement_row(income, period)
+        profit, tax = _financial_value(row, "total_profit"), _financial_value(row, "income_tax")
         if None in (operating, base, profit, tax) or profit <= 0 or base <= 0:
             return None
         return operating * (1 - tax / profit) / base * 100
@@ -404,12 +406,8 @@ def capital_return_rows(statements: dict[str, pd.DataFrame], periods: list[str],
     ]
     rows = []
     for key, label, unit, compute, dates, divisor in specs:
-        values, exact_values = {}, {}
-        for period in dates:
-            if (raw := compute(period)) is not None:
-                values[period] = f"{raw / divisor:.2f}"
-                exact_values[period] = str(raw / divisor)
-        rows.append({"id": f"T.{key}", "label": label, "unit": unit, "values": values, "exact_values": exact_values})
+        values = {p: raw / divisor for p in dates if (raw := compute(p)) is not None}
+        rows.append(_table_row(f"T.{key}", label, unit, values))
     return rows
 
 
@@ -426,12 +424,8 @@ def _format_yi(value: Decimal | None) -> str | None:
 
 
 def region_table(regions: pd.DataFrame, income: pd.DataFrame, retrieved_at: str, code: str) -> dict | None:
-    """Cleaned raw TuShare fina_mainbz (type D) region mix for announced annual and interim periods.
-
-    fina_mainbz has no announcement date, so a period counts only once its consolidated income statement
-    is in the material and not awaiting a correction. Keeps CNY rows only and drops exact duplicate rows;
-    no domestic/overseas classification, ratio calculation or total reconciliation.
-    """
+    """Deduplicate CNY fina_mainbz (type D) rows without classifying or summing them. As the provider supplies
+    no announcement date, admit only periods with a disclosed, reconciled consolidated income statement."""
     if regions.empty:
         return None
     latest = _latest_rows(income, consolidated=True)
@@ -449,32 +443,16 @@ def region_table(regions: pd.DataFrame, income: pd.DataFrame, retrieved_at: str,
             currency = str(raw_currency).strip().upper() if pd.notna(raw_currency) else ""
             if not name or currency != "CNY":
                 continue
-            sales = _region_amount(getattr(row, "bz_sales", None))
-            cost = _region_amount(getattr(row, "bz_cost", None))
-            profit = _region_amount(getattr(row, "bz_profit", None))
-            if sales is None and cost is None and profit is None:
-                continue
-            key = (name, sales, cost, profit, currency)
-            if key in seen:
+            amounts = {field: _region_amount(getattr(row, f"bz_{field}", None)) for field in ("sales", "cost", "profit")}
+            key = (name, *amounts.values(), currency)
+            if all(v is None for v in amounts.values()) or key in seen:
                 continue
             seen.add(key)
-            rows.append({
-                "item": name,
-                "sales": _format_yi(sales),
-                "cost": _format_yi(cost),
-                "profit": _format_yi(profit),
-                "currency": currency,
-            })
+            rows.append({"item": name, **{k: _format_yi(v) for k, v in amounts.items()}, "currency": currency})
         if rows:
             entries.append({"period": period, "rows": rows})
-    if not entries:
-        return None
-    return {
-        "source": {"provider": "TuShare", "api": "fina_mainbz", "params": {"type": "D"},
-                   "code": code, "retrieved_at": retrieved_at},
-        "unit": "亿元",
-        "periods": entries,
-    }
+    source = {"provider": "TuShare", "api": "fina_mainbz", "params": {"type": "D"}, "code": code, "retrieved_at": retrieved_at}
+    return {"source": source, "unit": "亿元", "periods": entries} if entries else None
 
 
 def dividend_status(ttm: dict | None, market: dict) -> str:
@@ -498,12 +476,8 @@ def estimate_source(title: str) -> str | None:
 def estimate_rows(observations: list[dict], *, code: str, period: str, announced: str,
                   revenue_basis: tuple[bool | None, str | None], retrieved_at: str,
                   expected_source: str | None = None) -> tuple[list[dict], str | None]:
-    """Citable rows for the one forecast or express published on `announced`, or why there are none.
-
-    Takes disclosure_checks' normalized observations; carries disclosed figures only, never a judgment.
-    `expected_source` keeps a same-day record of the other kind from standing in for this announcement.
-    `revenue_basis` is disclosure_checks.revenue_basis for this company and period.
-    """
+    """Map normalized disclosure observations to citable figures. Match expected_source on the announcement day
+    and use the company-period revenue basis from disclosure_checks.revenue_basis."""
     wanted = {"forecast": "业绩预告", "express": "业绩快报"}.get(expected_source, "预告或快报")
     matches = [o for o in observations if o["period"] == period and o["announced"] == announced
                and expected_source in (None, o["source"])]
@@ -545,7 +519,7 @@ def estimate_rows(observations: list[dict], *, code: str, period: str, announced
 
 def financial_series(fin: dict[str, pd.DataFrame], code: str, retrieved_at: str) -> dict:
     """Human-readable operating history; the series itself stays outside model evidence."""
-    latest = {k: _latest_rows(v, consolidated=k in ("income", "cashflow", "balance")) for k, v in fin.items()}
+    latest = latest_statements(fin)
     quarters = ("03-31", "06-30", "09-30", "12-31")
 
     def recent_quarters(end: str) -> list[str]:
@@ -719,11 +693,7 @@ def _mdna_span_from_toc(doc: Document) -> tuple[int, int] | None:
 
 
 def mdna_pages(doc: Document) -> dict[int, str]:
-    """Pages of the 管理层讨论与分析 section, whitespace collapsed; empty when it cannot be located.
-
-    Preloading saves the researcher many page-by-page reads but is not a gate: a miss becomes MDNA_GAP
-    and the run goes on with read_disclosure. Do not add layout rules for each new report format.
-    """
+    """Preload 管理层讨论与分析 pages with whitespace collapsed. Unrecognised layouts fall back to MDNA_GAP and read_disclosure."""
     heads = [(i + 1, m[1]) for i, page in enumerate(doc.pages)
              for line in page.splitlines() if (m := HEADING.match(line))]
     starts = [p for p, title in heads if "管理层讨论与分析" in title]
@@ -750,11 +720,14 @@ def gather(code: str) -> Material:
     sources.fetch(annual)
     market, valuation_history = sources.valuation_with_history(code)
     gaps = set()
-    try:
-        dividends = sources.dividends(code)
-    except sources.SourceError as exc:
-        dividends = None
-        gaps.add(f"分红记录未取得：{exc}")
+    def optional(label, fetch, *args):
+        try:
+            return fetch(*args)
+        except sources.SourceError as exc:
+            gaps.add(f"{label}未取得：{exc}")
+            return None
+
+    dividends = optional("分红记录", sources.dividends, code)
     table = financial_table(fin, market, dividends)
     for row in table:
         row["source"] = {"provider": "TuShare", "code": annual.code, "retrieved_at": retrieved_at}
@@ -764,9 +737,8 @@ def gather(code: str) -> Material:
         reference = sources.pe_quantiles(valuation_history, code, market_date)
         for p in (30, 50, 70):
             value = reference[f"p{p}"]
-            table.append({"id": f"M.pe_ttm_5y_p{p}", "label": f"近 5 年 PE TTM {p}% 分位", "unit": "倍",
-                          "values": {market_date: f"{value:.2f}"}, "exact_values": {market_date: str(value)},
-                          "source": {**reference["source"], "retrieved_at": retrieved_at}})
+            row = _table_row(f"M.pe_ttm_5y_p{p}", f"近 5 年 PE TTM {p}% 分位", "倍", {market_date: value})
+            table.append(row | {"source": {**reference["source"], "retrieved_at": retrieved_at}})
     except sources.SourceError as exc:
         gaps.add(str(exc))
     try:
@@ -776,11 +748,7 @@ def gather(code: str) -> Material:
     except sources.SourceError as exc:
         region_mix = None
         gaps.add(f"主营构成按地区未取得：{exc}")
-    try:
-        ownership = sources.ownership(code)
-    except sources.SourceError as exc:
-        ownership = None
-        gaps.add(f"实控人企业性质未取得：{exc}")
+    ownership = optional("实控人企业性质", sources.ownership, code)
     if not (pages := mdna_pages(annual)):
         gaps.add(MDNA_GAP)
     return Material(

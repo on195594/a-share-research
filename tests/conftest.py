@@ -321,7 +321,7 @@ def bound_book(tmp_path):
 def owner_request(web):
     from support.web import page_request
 
-    cookie = web.start_session().headers["set-cookie"].split(";", 1)[0]
+    cookie = web.auth.start_session().headers["set-cookie"].split(";", 1)[0]
     return lambda path, **kwargs: page_request(path, cookie=cookie, **kwargs)
 
 

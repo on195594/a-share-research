@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from a_share_research import api_keys, oauth_store
+from a_share_research.web_auth import PENDING_COOKIE, STATE_COOKIE
 from support.mcp import BINDING, REDIRECT
 from support.web import legacy_web_proxy
 
@@ -120,7 +121,7 @@ def test_login_resumes_consent_and_keeps_states_and_callback_csp_separate(web, b
     # The offline login fixture completes the same session transition as GitHub.
     resumed = browser.post("/auth/dev", data={"resume": resume})
     assert resumed.status_code == 303
-    assert web.PENDING_COOKIE not in browser.cookies
+    assert PENDING_COOKIE not in browser.cookies
     consent = browser.get(resumed.headers["location"])
     assert all(text in consent.text for text in ("Browser", "可读账户", "追加账本", "发起付费研究"))
     csp = consent.headers["content-security-policy"]
@@ -171,7 +172,7 @@ def test_github_callback_exchanges_bound_code_and_only_signs_in_owner(web, monke
         assert ("session" in client.cookies) == (outcome == "owner")
         if outcome == "owner":
             assert response.headers["location"] == "/"
-            assert web.STATE_COOKIE not in client.cookies
+            assert STATE_COOKIE not in client.cookies
 
 
 def test_home_login_ignores_abandoned_consent(web, browser, params):
@@ -182,9 +183,9 @@ def test_home_login_ignores_abandoned_consent(web, browser, params):
     github = browser.get("/auth/github")
     state, = parse_qs(urlsplit(github.headers["location"]).query)["state"]
     assert state != abandoned
-    assert web.PENDING_COOKIE in browser.cookies
+    assert PENDING_COOKIE in browser.cookies
     assert browser.post("/auth/dev").headers["location"] == "/"
-    assert web.PENDING_COOKIE not in browser.cookies
+    assert PENDING_COOKIE not in browser.cookies
 
 
 @pytest.mark.parametrize("change", ["revoke_client", "remove_callback"])
@@ -196,7 +197,7 @@ def test_login_discards_invalidated_authorization(web, browser, params, change):
     else:
         web.conn.execute("UPDATE oauth_clients SET redirect_uris='[]' WHERE client_id=?", (params["client_id"],))
     assert browser.post("/auth/dev", data={"resume": resume}).headers["location"] == "/"
-    assert web.PENDING_COOKIE not in browser.cookies
+    assert PENDING_COOKIE not in browser.cookies
 
 
 def test_logout_clears_pending_authorization_and_login_state(web, browser, params):
@@ -206,9 +207,9 @@ def test_logout_clears_pending_authorization_and_login_state(web, browser, param
     # Cookies from an unfinished login can outlive the tab that started it.
     browser.cookies.update(pending.cookies)
     browser.get("/auth/github")
-    assert web.PENDING_COOKIE in browser.cookies and web.STATE_COOKIE in browser.cookies
+    assert PENDING_COOKIE in browser.cookies and STATE_COOKIE in browser.cookies
     assert browser.post("/logout", data={"csrf": csrf}).status_code == 303
-    assert web.PENDING_COOKIE not in browser.cookies and web.STATE_COOKIE not in browser.cookies
+    assert PENDING_COOKIE not in browser.cookies and STATE_COOKIE not in browser.cookies
 
 
 def test_authorization_validates_client_callback_and_request_before_consent(browser, params):

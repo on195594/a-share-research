@@ -8,9 +8,6 @@ import argparse
 import json
 import logging
 import math
-import sqlite3
-import statistics
-from contextlib import closing
 from datetime import date, datetime, timedelta
 from heapq import heappop, heappush
 from pathlib import Path
@@ -18,7 +15,6 @@ from pathlib import Path
 from a_share_research import market as market_gateway, report as report_body, validation, valuation
 from a_share_research.core.market_data import compact_date, positive_finite
 from a_share_research.db import SHANGHAI
-from a_share_research.research_queries import HOLDINGS_AWARE
 
 log = logging.getLogger(__name__)
 PE_RULE = "pe-percentile-5y"
@@ -144,14 +140,10 @@ def summarize(rows: list[dict]) -> list[dict]:
             done = [r for r in group if horizon in r["returns"]]
             values = [r["returns"][horizon]["excess"] for r in done]
             out.append({**identity, "profile_sha256": profile, "rule": rule, "zone": zone,
-                        "horizon": horizon, "n": len(done),
+                        "horizon": horizon, **validation.excess_stats(values),
                         "companies": len({r["code"] for r in done}), "observations": len(group),
                         "pending": len(group) - len(done),
-                        "periods": sorted({r["period"] for r in done if r.get("period")}),
-                        "mean": statistics.fmean(values) if values else None,
-                        "median": statistics.median(values) if values else None,
-                        "beat": sum(v > 0 for v in values) / len(values) if values else None,
-                        "left_tail": sum(v <= validation.LEFT_TAIL for v in values) / len(values) if values else None})
+                        "periods": sorted({r["period"] for r in done if r.get("period")})})
     return out
 
 
@@ -210,12 +202,7 @@ def _diagnostics(rows: list[dict]) -> dict:
 
 def load_reports(database: str, contract: int | None = None) -> list[dict]:
     """V0 eligibility, but retain every usable valuation report (no monthly dedup)."""
-    with closing(sqlite3.connect(Path(database).expanduser().resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-        rows = conn.execute(
-            f"SELECT r.id, r.code, r.name, r.created_at, u.intent, {HOLDINGS_AWARE}, {validation.HAS_QUESTION}, "
-            "r.body FROM reports r "
-            "JOIN runs u ON u.id = r.run_id WHERE r.passed = 1 AND u.kind = 'research' AND u.replay_of IS NULL"
-        ).fetchall()
+    rows = list(validation.original_report_rows(database, "r.body"))
     reports = []
     for report_id, code, name, created, intent, aware, has_question, body in rows:
         src = validation.source(intent, bool(aware), batch_question=bool(has_question))
@@ -252,10 +239,13 @@ def load_market(pro, reports: list[dict], today: date) -> tuple[list[str], dict,
     # Six calendar years comfortably cover the requested 1250 prior SSE sessions.
     calendar = market_gateway.trade_days(pro, compact_date(start - timedelta(days=6 * 366)), end)
 
+    def years(since):
+        for year in range(int(since[:4]), today.year + 1):
+            yield max(since, f"{year}0101"), min(end, f"{year}1231")
+
     def series(api, code, since, field):
         out = {}
-        for year in range(int(since[:4]), today.year + 1):
-            lo, hi = max(since, f"{year}0101"), min(end, f"{year}1231")
+        for lo, hi in years(since):
             frame = market_gateway.retrying_query(pro, api, ts_code=code, start_date=lo, end_date=hi,
                                      fields=f"trade_date,{field}")
             for day, value in zip(frame["trade_date"].astype(str), frame[field]):
@@ -274,8 +264,7 @@ def load_market(pro, reports: list[dict], today: date) -> tuple[list[str], dict,
         prior = [d for d in calendar if d < since]
         pe_start = prior[-PE_WINDOW] if len(prior) >= PE_WINDOW else calendar[0] if calendar else since
         closes, adjusted = {}, {}
-        for year in range(int(since[:4]), today.year + 1):
-            lo, hi = max(since, f"{year}0101"), min(end, f"{year}1231")
+        for lo, hi in years(since):
             for day, raw, adj in validation._closing_prices(pro, code, lo, hi):
                 closes[day], adjusted[day] = raw, adj
         market[code] = {"close": closes, "adjusted": adjusted,

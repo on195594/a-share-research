@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from datetime import date as CalendarDate, datetime
 from decimal import Decimal
 import json
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
 from pydantic import Field, StrictBool, StrictInt, field_validator, model_validator
 
@@ -95,10 +95,11 @@ class DataGap(Value):
 class _Signal(Value):
     code: Code
     candidate: Literal['review'] = 'review'
+    key_fields: ClassVar[tuple[str, ...]] = ()
 
     @property
     def dedup_key(self):
-        return (self.code, self.reason_code)
+        return (self.code, self.reason_code, *(getattr(self, name) for name in self.key_fields))
 
 
 class PriceStopEscalation(_Signal):
@@ -147,10 +148,7 @@ class TierReviewEscalation(_Signal):
 class AlertDueEscalation(_Signal):
     reason_code: Literal['alert_review_due'] = 'alert_review_due'
     alert_reason: str
-
-    @property
-    def dedup_key(self):
-        return (*super().dedup_key, self.alert_reason)
+    key_fields = ('alert_reason',)
 
     def render_zh(self) -> str:
         label = '第二档止损流动性延迟复核' if self.alert_reason == 'price_stop2_liquidity_defer' else self.alert_reason
@@ -165,6 +163,7 @@ class L3Escalation(_Signal):
     as_of: str | None = None
     next_review: str | None = None
     evidence_cadence: str | None = None
+    key_fields = ('condition_id', 'contract')
 
     @model_validator(mode='after')
     def condition_evidence(self):
@@ -176,10 +175,6 @@ class L3Escalation(_Signal):
         elif self.condition_id is None:
             raise ValueError('L3 条件提示缺少条件编号')
         return self
-
-    @property
-    def dedup_key(self):
-        return (*super().dedup_key, self.condition_id, self.contract)
 
     def render_zh(self) -> str:
         if self.contract:
@@ -263,10 +258,7 @@ class DenominatorMissingEscalation(_Signal):
 class DataConflictEscalation(_Signal):
     reason_code: Literal['data_conflict'] = 'data_conflict'
     source: Literal['quote', 'active_holding']
-
-    @property
-    def dedup_key(self):
-        return (*super().dedup_key, self.source)
+    key_fields = ('source',)
 
     def render_zh(self) -> str:
         return '行情来源之间有冲突' if self.source == 'quote' else '同一代码有多条在仓记录'
@@ -627,11 +619,10 @@ def monitor_status(policy: MonitorSnapshot) -> str:
     return ' · '.join(parts)
 
 
-def _monitor_names(policy: MonitorSnapshot) -> dict[str, str]:
-    names = {row['code']: row['card'].get('name') or row['code'] for group in ('candidates', 'holdings')
-             for row in policy.research.get(group, []) if row.get('card')}
-    names.update({h.code: h.name or h.code for h in policy.holdings})
-    return names
+def monitor_names(research: dict, holdings: Iterable[tuple[str, str | None]]) -> dict[str, str]:
+    names = {r['code']: r['card'].get('name') or r['code'] for group in ('candidates', 'holdings')
+             for r in research.get(group) or [] if r.get('card')}
+    return names | {code: name or code for code, name in holdings}
 
 
 def group_monitor_lines(items: Iterable[Escalation | DataGap], names: dict[str, str],
@@ -651,11 +642,12 @@ def group_monitor_lines(items: Iterable[Escalation | DataGap], names: dict[str, 
 
 
 def monitor_lines(policy: MonitorSnapshot, own_code: str | None = None) -> list[tuple[str, str]]:
-    return group_monitor_lines([*policy.escalations, *policy.data_gaps], _monitor_names(policy), own_code)
+    names = monitor_names(policy.research, ((h.code, h.name) for h in policy.holdings))
+    return group_monitor_lines([*policy.escalations, *policy.data_gaps], names, own_code)
 
 
 def monitor_attention(policy: MonitorSnapshot) -> dict:
-    names = _monitor_names(policy)
+    names = monitor_names(policy.research, ((h.code, h.name) for h in policy.holdings))
 
     urgent = sorted((e for e in policy.escalations if e.reason_code in _URGENT), key=lambda e: _URGENT.index(e.reason_code))
     review = [e for e in policy.escalations if e.reason_code not in (*_URGENT, 'l3_watch')]

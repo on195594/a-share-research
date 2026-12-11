@@ -57,18 +57,18 @@ def _tushare_cache_key(api: str, params: dict) -> str | None:
     if os.environ.get("TUSHARE_CACHE") == "0":
         return None
     today = datetime.now(SHANGHAI).date()
+    key = {"api": api, "params": params}
     if api in CONDITION_APIS:
         # A dated snapshot also covers catalogs and monthly publication/revision lag.
-        key = {"api": api, "params": params, "snapshot_day": today.isoformat()}
-        return hashlib.sha256(json.dumps(key, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    bound = params.get("trade_date") or params.get("end_date")
-    try:
-        historical = bool(bound) and date.fromisoformat(str(bound)) < today
-    except ValueError:
-        return None
-    if not historical or api not in FINANCIAL_APIS | HISTORICAL_APIS:
-        return None
-    key = {"api": api, "params": params}
+        key["snapshot_day"] = today.isoformat()
+    else:
+        bound = params.get("trade_date") or params.get("end_date")
+        try:
+            historical = bool(bound) and date.fromisoformat(str(bound)) < today
+        except ValueError:
+            return None
+        if not historical or api not in FINANCIAL_APIS | HISTORICAL_APIS:
+            return None
     return hashlib.sha256(json.dumps(key, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -86,9 +86,8 @@ def cached_response(api: str, params: dict) -> pd.DataFrame | None:
             if not isinstance(saved, dict) or set(saved) != {"data", "index", "columns"}:
                 raise ValueError("TuShare cache is not a split DataFrame")
             frame = pd.DataFrame(**saved)
-            if api == "report_rc" and frame.empty:
-                if _report_rc_expired(params["end_date"], row[1]):
-                    return None
+            if api == "report_rc" and frame.empty and _report_rc_expired(params["end_date"], row[1]):
+                return None
             return frame
     except (OSError, sqlite3.Error, ValueError, TypeError):
         log.warning("TuShare %s cache read failed; fetching upstream", api, exc_info=True)
@@ -320,10 +319,7 @@ def _upstream_query(pro, api: str, params: dict) -> pd.DataFrame:
 
 
 def validate_report_rc_day(frame: pd.DataFrame, day: str | None = None) -> pd.DataFrame:
-    """Validate a report_rc response and return its required columns with dates and np normalized.
-
-    With day, a daily query must never silently lend coverage to a different date.
-    """
+    """Validate required report_rc columns, normalize dates and profit, and verify coverage of the requested day."""
     if not isinstance(frame, pd.DataFrame):
         raise SourceError("TuShare report_rc 返回的不是数据表")
     if frame.empty:
@@ -338,6 +334,11 @@ def validate_report_rc_day(frame: pd.DataFrame, day: str | None = None) -> pd.Da
                                           np=pd.to_numeric(frame["np"], errors="raise"))
 
 
+def frame_records(frame: pd.DataFrame) -> list[dict]:
+    """Export provider rows with JSON nulls for missing measurements."""
+    return frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
+
+
 def report_rc_rows(frame: pd.DataFrame, day: str | None = None, code: str | None = None) -> list[dict]:
     """Validated sell-side rows for the pure consensus calculator."""
     selected = validate_report_rc_day(frame, day)
@@ -348,7 +349,7 @@ def report_rc_rows(frame: pd.DataFrame, day: str | None = None, code: str | None
     # TuShare np is 万元, not 元. The captured 603606 response has 2028Q4 np=217800
     # (21.78 亿元); np/eps implies ~8.25 亿 shares, matching current shares. Treat np
     # as attributable net profit on this evidence (inference); tp is total profit.
-    return selected.astype(object).where(pd.notna(selected), None).to_dict(orient="records")
+    return frame_records(selected)
 
 
 def _report_rc_limited(exc: Exception) -> bool:
@@ -388,10 +389,7 @@ def trade_days(pro, start: str, end: str) -> list[str]:
 
 
 def quote_session(current: datetime) -> str:
-    """The session quotes must belong to: today from the 09:30 open, otherwise the last completed session.
-
-    Without a calendar answer this stays on the calendar day, so off-session quotes remain stale.
-    """
+    """Use today from the 09:30 open or the previous session otherwise. A missing calendar leaves off-session quotes stale."""
     today = current.date()
     if os.environ.get('TUSHARE_TOKEN'):
         result = market_data_provider().fetch_trading_calendar((today - timedelta(days=40)).isoformat(),
@@ -446,20 +444,10 @@ def holding_quote(code: str, quote: PriceQuote | None, current: datetime,
 _MONITOR_SYMBOL_LIMIT = 3 * SINA_BATCH_SIZE
 
 
-def fetch_monitor_price_quotes(
-    codes: list[str],
-    industry_cache: Path,
-    *,
-    quote_day: str | None = None,
-    refresh_industry: bool = False,
-) -> tuple[
-    dict[str, PriceQuote | None],
-    MarketDataResult[dict[str, str]] | None,
-]:
-    """Fetch holdings and same-industry constituents in a bounded number of quote requests.
-
-    ``quote_day`` is the session the quotes must belong to (capture resolves the prior session
-    outside trading hours); it defaults to the calendar day."""
+def fetch_monitor_price_quotes(codes: list[str], industry_cache: Path, *, quote_day: str | None = None,
+                               refresh_industry: bool = False
+                               ) -> tuple[dict[str, PriceQuote | None], MarketDataResult[dict[str, str]] | None]:
+    """Fetch holdings and industry quotes in bounded batches for quote_day (default today). Capture resolves the prior session."""
     if not codes:
         return {}, None
     codes = sorted(set(codes))
@@ -472,85 +460,52 @@ def fetch_monitor_price_quotes(
     if refresh_industry and os.environ.get('TUSHARE_TOKEN'):
         provider.fetch_industry_map()
     industry_result = provider.read_cached_industry_map()
-    industry_map = (
-        industry_result.value
-        if industry_result.status == "ok" and industry_result.value is not None
-        else {}
-    )
-    requested_industries = {
-        industry_map[code] for code in codes if code in industry_map
-    }
-    members = {
-        code: industry
-        for code, industry in industry_map.items()
-        if industry in requested_industries
-    }
+    industry_map = industry_result.value if industry_result.status == "ok" and industry_result.value is not None else {}
+    requested_industries = {industry_map[code] for code in codes if code in industry_map}
+    members = {code: industry for code, industry in industry_map.items() if industry in requested_industries}
     expanded_codes = sorted(set(codes) | set(members))
     # Beyond the cap, use provider-side sector quotes instead of more requests.
     if len(expanded_codes) > _MONITOR_SYMBOL_LIMIT:
         members = {}
         expanded_codes = codes
-    request_codes = expanded_codes
-    raw = fetch_sina_batch_quotes(request_codes)
+    raw = fetch_sina_batch_quotes(expanded_codes)
 
     target_day = quote_day or datetime.now(SHANGHAI).date().isoformat()
     # A prior session's industry mean, like its holding quotes, counts only completed closes.
     earliest_time = "15:00:00" if target_day != datetime.now(SHANGHAI).date().isoformat() else ""
-    changes: dict[str, list[float]] = {
-        industry: [] for industry in requested_industries
-    }
-    industry_times: dict[str, list[str]] = {
-        industry: [] for industry in requested_industries
-    }
-    if members:
-        for code, industry in sorted(members.items()):
-            value = raw.get(code)
-            if value is None:
-                continue
-            price, quote_date, quote_time, previous_close = value
-            if (
-                quote_date == target_day
-                and quote_time
-                and quote_time >= earliest_time
-                and math.isfinite(price)
-                and previous_close is not None
-                and math.isfinite(previous_close)
-                and price > 0
-                and previous_close > 0
-            ):
-                try:
-                    datetime.strptime(quote_time, "%H:%M:%S")
-                except ValueError:
-                    continue
-                change = (price - previous_close) / previous_close * 100
-                if not math.isfinite(change):
-                    continue
-                changes[industry].append(change)
-                industry_times[industry].append(quote_time)
+    observations = {industry: [] for industry in requested_industries}
+    for code, industry in sorted(members.items()):
+        value = raw.get(code)
+        if value is None:
+            continue
+        price, quote_date, quote_time, previous_close = value
+        if (quote_date != target_day or not quote_time or quote_time < earliest_time or not math.isfinite(price)
+                or previous_close is None or not math.isfinite(previous_close) or price <= 0 or previous_close <= 0):
+            continue
+        try:
+            datetime.strptime(quote_time, "%H:%M:%S")
+        except ValueError:
+            continue
+        change = (price - previous_close) / previous_close * 100
+        if math.isfinite(change):
+            observations[industry].append((change, quote_time))
 
-    industry_quotes: dict[str, tuple[float, str]] = {}
-    for industry, values in changes.items():
+    industry_quotes = {}
+    for industry, points in observations.items():
         expected = sum(value == industry for value in members.values())
-        if expected and len(values) / expected >= 0.8:
-            industry_quotes[industry] = (
-                sum(values) / len(values),
-                f"{target_day}T{max(industry_times[industry])}+08:00",
-            )
+        if expected and len(points) / expected >= 0.8:
+            changes, times = zip(*points)
+            industry_quotes[industry] = (sum(changes) / len(changes), f"{target_day}T{max(times)}+08:00")
 
-    result: dict[str, PriceQuote | None] = {}
+    result: dict[str, PriceQuote | None] = dict.fromkeys(codes)
     for code in codes:
         value = raw.get(code)
         if value is None:
-            result[code] = None
             continue
         price, quote_date, quote_time, previous_close = value
         industry_quote = industry_quotes.get(industry_map.get(code, ""))
         result[code] = PriceQuote(
-            price=price,
-            quote_date=quote_date,
-            quote_time=quote_time,
-            source="sina",
-            previous_close=previous_close,
+            price=price, quote_date=quote_date, quote_time=quote_time, source="sina", previous_close=previous_close,
             industry_change_pct=industry_quote[0] if industry_quote else None,
             industry_source="sina.industry_mean" if industry_quote else None,
             industry_as_of=industry_quote[1] if industry_quote else None,
@@ -571,32 +526,15 @@ def _at_or_below(price: float, floor: float) -> bool:
     return round(price, 3) <= round(floor, 3)
 
 
-def limit_down_snapshot(
-    floors: Mapping[str, float],
-    prices: Mapping[str, float],
-    halted: set[str],
-    *,
-    as_of: datetime,
-    final: bool,
-) -> dict:
-    """Count A-shares priced at or below their published limit-down price.
-
-    ``floors`` is the A-share universe; ``prices`` holds every stock with a valid price
-    for the day; ``halted`` stocks cannot trade, and any other stock stays unresolved.
-    """
+def limit_down_snapshot(floors: Mapping[str, float], prices: Mapping[str, float], halted: set[str], *,
+                        as_of: datetime, final: bool) -> dict:
+    """Count prices at or below their published A-share floors. Halted stocks cannot trade, missing prices stay unresolved."""
     eligible = {code: price for code, price in prices.items() if code in floors and code not in halted}
     unresolved = len(floors.keys() - eligible.keys() - halted)
-    return dict(
-        limit_down_count=sum(_at_or_below(price, floors[code]) for code, price in eligible.items()),
-        universe=len(floors),
-        eligible_count=len(eligible),
-        unresolved_count=unresolved,
-        coverage="full" if unresolved == 0 else "partial",
-        status="final" if final else "live",
-        sources=list(_FINAL_SOURCES if final else _LIVE_SOURCES),
-        as_of=as_of.isoformat(),
-        is_final=final,
-    )
+    return dict(limit_down_count=sum(_at_or_below(price, floors[code]) for code, price in eligible.items()),
+                universe=len(floors), eligible_count=len(eligible), unresolved_count=unresolved,
+                coverage="full" if unresolved == 0 else "partial", status="final" if final else "live",
+                sources=list(_FINAL_SOURCES if final else _LIVE_SOURCES), as_of=as_of.isoformat(), is_final=final)
 
 
 def _sina_time(fields: list[str]) -> datetime | None:
@@ -677,12 +615,8 @@ def _full_day_halts(frame) -> set[str]:
 def fetch_stop_review(
     codes: list[str], quotes: Mapping[str, PriceQuote | None], now: datetime
 ) -> tuple[dict[str, PriceQuote | None], dict | None]:
-    """Tradability for second-stop review codes and the P3 full-market snapshot.
-
-    After 15:00 the published TuShare close is final; before it is published, or
-    during the session, Sina prices are counted against the same published limits.
-    Without published limits for the day nothing is added and P3 stays incomplete.
-    """
+    """Assess second-stop tradability and P3 using published limits. Use the final TuShare close after 15:00
+    when available, otherwise Sina prices. Missing limits leave P3 incomplete."""
 
     day, today = now.strftime("%Y%m%d"), now.date().isoformat()
     try:
@@ -690,14 +624,11 @@ def fetch_stop_review(
         floors = _a_share_floors(full_table(pro, "stk_limit", trade_date=day, fields="ts_code,down_limit"))
         if not floors:
             return dict(quotes), None
-        halted = _full_day_halts(
-            retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S")
-        ) & floors.keys()
-        closes = (
-            full_table(pro, "daily", trade_date=day, fields="ts_code,close")["close"]
-            if now.time() >= day_time(15)
-            else None
-        )
+        suspensions = retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S")
+        halted = _full_day_halts(suspensions) & floors.keys()
+        closes = None
+        if now.time() >= day_time(15):
+            closes = full_table(pro, "daily", trade_date=day, fields="ts_code,close")["close"]
         if closes is not None and not closes.empty:
             prices = {
                 str(ts_code)[:6]: float(close)

@@ -11,7 +11,7 @@ from typing import get_args
 from pydantic import BaseModel, ConfigDict, Field
 
 from a_share_research import report as report_body
-from a_share_research import api_keys, batches, companies, db, gate, model_profile, research_queries
+from a_share_research import api_keys, batches, companies, db, gate, model_profile, reading, research_queries
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import MarketDataError, ProviderTransportError
 from a_share_research.evidence import report_source_view, projection
@@ -110,45 +110,25 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
         registry._authorize(conn, principal)
         if account_view.bound_account_id(conn) != account:
             raise RequestError('取得交易日历期间账户绑定已变化，请重新发起', 409)
-        scope, = conn.execute("SELECT account_scope FROM account_books WHERE is_bound=1").fetchone()
-        book_version, = conn.execute('SELECT version FROM account_books WHERE account_id=?', (account,)).fetchone()
+        scope, version = conn.execute("SELECT account_scope, version FROM account_books WHERE is_bound=1").fetchone()
         latest, _ = latest_capital_task(conn, scope, close_day)
-        if latest is None:
-            key = capital_request_id(scope, close_day)
-            conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
-                            VALUES(?,?,?,'queued','[]')""",
-                         (key, principal.key_id, db.now()))
-        elif latest['status'] == 'failed':
-            key = latest['request_id']
+        key = latest['request_id'] if latest else capital_request_id(scope, close_day)
+        enqueue = latest is None
+        if latest and latest['status'] == 'failed':
             conn.execute("UPDATE capital_decision_tasks SET status='queued',error=NULL WHERE id=?", (latest['id'],))
-        elif latest['status'] in ('queued', 'running'):
-            key = latest['request_id']
-        else:
-            key = latest['request_id']
-            rec_id = latest['recommendation_id']
-            snapshot_as_of = None
-            if rec_id is not None:
-                rec_row = conn.execute(
-                    "SELECT snapshot ->> '$.as_of' AS as_of FROM capital_recommendations WHERE id=?",
-                    (rec_id,),
-                ).fetchone()
-                snapshot_as_of = rec_row['as_of'] if rec_row is not None else None
-            latest_batch = conn.execute(
-                "SELECT created_at FROM account_batches WHERE account_id=? AND status='posted' ORDER BY id DESC LIMIT 1",
-                (account,),
-            ).fetchone()
-            if (snapshot_as_of is not None and latest_batch is not None
-                    and aware_shanghai(latest_batch['created_at']) > aware_shanghai(snapshot_as_of)
-                    and book_version > 0):
-                candidate_key = capital_request_id(scope, close_day, version=book_version)
-                exists = conn.execute(
-                    'SELECT 1 FROM capital_decision_tasks WHERE request_id=?', (candidate_key,),
-                ).fetchone()
-                if exists is None:
+        elif latest and latest['status'] not in ('queued', 'running'):
+            stamps = conn.execute("""
+                SELECT r.snapshot ->> '$.as_of', b.created_at FROM capital_recommendations r, account_batches b
+                WHERE r.id=? AND b.account_id=? AND b.status='posted' ORDER BY b.id DESC LIMIT 1
+            """, (latest['recommendation_id'], account)).fetchone()
+            if stamps and stamps[0] is not None and aware_shanghai(stamps[1]) > aware_shanghai(stamps[0]) and version > 0:
+                candidate_key = capital_request_id(scope, close_day, version=version)
+                if not conn.execute("SELECT 1 FROM capital_decision_tasks WHERE request_id=?", (candidate_key,)).fetchone():
                     key = candidate_key
-                    conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
-                                    VALUES(?,?,?,'queued','[]')""",
-                                 (key, principal.key_id, db.now()))
+                    enqueue = True
+        if enqueue:
+            conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
+                            VALUES(?,?,?,'queued','[]')""", (key, principal.key_id, db.now()))
         return dict(conn.execute('SELECT id AS task_id,status,recommendation_id,error FROM capital_decision_tasks '
                                  'WHERE request_id=?', (key,)).fetchone())
 
@@ -189,7 +169,6 @@ def request_research(conn, requester: str, request_id: str, code: str, *, questi
             return {"q": code, "error": f"{name}属于银行、保险、券商等金融类公司，暂不支持研究。"}
         raise RequestError("金融类公司暂不支持研究")
     if form and not again and not question.strip() and parent_report_id is None and not holdings_context and not independent:
-        from a_share_research import reading
         if recent := reading.recent_report(conn, company["code"]):
             return {"q": company["code"], "recent": recent}
     run_id = submit(conn, company["code"], request_id, name=name, question=question, parent_report_id=parent_report_id,
@@ -238,10 +217,9 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
             shared["holdings_context"] = holdings_context
         if feedback is not None:
             run_request = report_body.FeedbackRun(parent_report_id=parent_report_id, feedback=feedback, **shared)
-        elif not question:
-            run_request = report_body.ContinuationRun(parent_report_id=parent_report_id, company_query=company_query, **shared)
         else:
-            run_request = report_body.UserQuestionRun(parent_report_id=parent_report_id, company_query=company_query, **shared)
+            model = report_body.UserQuestionRun if question else report_body.ContinuationRun
+            run_request = model(parent_report_id=parent_report_id, company_query=company_query, **shared)
     key = request_key(requester, request_id) if requester is not None else request_id
     return _queue_submission(conn, code, key, name, run_request)
 
@@ -300,9 +278,7 @@ def _queue_submission(conn: sqlite3.Connection, code: str, key: str, name: str |
 
 def feedback_retry_payload(run) -> dict | None:
     """Only an explicitly saved, failed feedback task can retry its original question."""
-    if run['kind'] != 'research' or run['status'] != 'failed':
-        return None
-    if run['replay_of'] is not None:
+    if run['kind'] != 'research' or run['status'] != 'failed' or run['replay_of'] is not None:
         return None
     request = json.loads(run['request'] or '{}') or {}
     parent, feedback = request.get('parent_report_id'), request.get('feedback')
@@ -353,11 +329,11 @@ def retry_run(conn, run_id: int) -> int:
             # another version serialized its request differently (e.g. independent before and after contract 25).
             if previous['kind'] != 'research' or previous['company_key'] != run['company_key']:
                 raise RequestError('重试编号已用于不同任务', 409)
-            conn.execute('UPDATE scan_events SET run_id=? WHERE run_id=?', (previous['id'], run_id))
-            return previous['id']
-        payload = json.loads(run['request'] or '{}') or {}
-        run_request = report_body.stored_run_request(run["intent"], payload)
-        retried = _queue_submission(conn, run["company_key"], key, run["name"], run_request)
+            retried = previous['id']
+        else:
+            payload = json.loads(run['request'] or '{}') or {}
+            run_request = report_body.stored_run_request(run["intent"], payload)
+            retried = _queue_submission(conn, run["company_key"], key, run["name"], run_request)
         # Scan events follow the retry, so their pending state tracks the task that can still finish.
         conn.execute('UPDATE scan_events SET run_id=? WHERE run_id=?', (retried, run_id))
         return retried
@@ -419,9 +395,7 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
     result["view"] = "compact"
     result["report"] = ({key: body[key] for key in
                          report_body.COMPACT_FIELDS if key in body} if row["passed"] else result["report"])
-    result["evidence"] = {"market_date": evidence["market_date"],
-                          "material_sha256": evidence["material_sha256"],
-                          "source_error": evidence["source_error"],
+    result["evidence"] = {**{key: evidence[key] for key in ("market_date", "material_sha256", "source_error")},
                           "sources": {key: {"document": source["document"],
                                               "pages_available": source["read_pages"], "state": source["state"]}
                                       for key, source in evidence["sources"].items()}}
@@ -434,41 +408,37 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
 
 def company_cards(conn: sqlite3.Connection, *, holdings: bool = False, verify_evidence: bool = True) -> dict:
     """Read subscribed cards, adding verified holdings and blind cards for the policy monitor."""
-    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
-        return _company_cards(conn, holdings, verify_evidence=verify_evidence)
-
-
-def _company_cards(conn, holdings, *, verify_evidence: bool):
     from a_share_research import scans
 
-    scope = {s['code']: s['origin'] for s in scans.subscription_scope(conn).values()}
-    result = {'version': VERSION}
-    if holdings:
-        from a_share_research.policy import account_view, registry
-        from a_share_research.policy.domain import BENCHMARK
+    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
+        scope = {s['code']: s['origin'] for s in scans.subscription_scope(conn).values()}
+        result = {'version': VERSION}
+        if holdings:
+            from a_share_research.policy import account_view, registry
+            from a_share_research.policy.domain import BENCHMARK
 
-        try:
-            holding_codes = account_view.current_holding_codes(conn, verify_evidence=verify_evidence)
-        except (registry.PolicyError, sqlite3.Error, OSError) as exc:
-            logging.getLogger(__name__).warning('Could not verify holdings for policy research cards: %s', exc)
-            result['holdings_available'] = False
-        else:
-            result['holdings_available'] = True
-            for code in holding_codes:
-                key = stock_codes.normalize_key(code)
-                if key != BENCHMARK:
-                    scope.setdefault(key, 'external')
-            for code in scans.blind_card_codes(conn):
-                scope.setdefault(code, 'card')
-    cards, missing = [], []
-    history = scans.ScanHistory(conn) if scope else None
-    for code, origin in scope.items():
-        card = scans.card_or_none(conn, code, history=history)
-        if card is None:
-            missing.append({'code': code, 'origin': origin})
-        else:
-            cards.append(card | {'origin': origin})
-    return result | {'cards': cards, 'missing': missing}
+            try:
+                holding_codes = account_view.current_holding_codes(conn, verify_evidence=verify_evidence)
+            except (registry.PolicyError, sqlite3.Error, OSError) as exc:
+                logging.getLogger(__name__).warning('Could not verify holdings for policy research cards: %s', exc)
+                result['holdings_available'] = False
+            else:
+                result['holdings_available'] = True
+                for code in holding_codes:
+                    key = stock_codes.normalize_key(code)
+                    if key != BENCHMARK:
+                        scope.setdefault(key, 'external')
+                for code in scans.blind_card_codes(conn):
+                    scope.setdefault(code, 'card')
+        cards, missing = [], []
+        history = scans.ScanHistory(conn) if scope else None
+        for code, origin in scope.items():
+            card = scans.card_or_none(conn, code, history=history)
+            if card is None:
+                missing.append({'code': code, 'origin': origin})
+            else:
+                cards.append(card | {'origin': origin})
+        return result | {'cards': cards, 'missing': missing}
 
 
 def run_budget(conn, run_id: int) -> dict:
@@ -509,7 +479,6 @@ def diagnostics(status: str, body: dict, *, gaps: list | None = None,
 
 
 def continuation(conn, row, body: dict, extra: dict) -> dict:
-    from a_share_research import reading
 
     compared = reading.comparison(conn, row)
     parent = compared.get("old", {})
@@ -565,7 +534,6 @@ def run_view(conn, *, run_id: int) -> dict:
 
 
 def run_summary(conn, run_id: int) -> dict:
-    from a_share_research import reading
     row = reading.api_run(conn, run_id)
     if row is None:
         raise RequestError("任务不存在", 404)
@@ -578,7 +546,6 @@ def run_summary(conn, run_id: int) -> dict:
 
 def research_status(conn, *, requester: str | None = None, request_id: str | None = None,
                     run_id: int | None = None, compact: bool = True) -> dict:
-    from a_share_research import reading
     if (run_id is None) == (request_id is None):
         raise RequestError("run_id 与 request_id 须提供且仅提供一个")
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
@@ -628,7 +595,6 @@ def research_search(conn, q: str, *, code: str | None = None, section: str | Non
                     history: bool = False, page: int = 1, whole_library: bool = False) -> dict:
     """Search saved research and recognize company names and codes."""
     from urllib.parse import urlencode
-    from a_share_research import reading
 
     if code is not None and not stock_codes.KEY_RE.fullmatch(code):
         raise RequestError("公司代码必须为六位数字")
@@ -716,17 +682,19 @@ def annual_batch(conn, year: str, *, submit: bool = False, principal: api_keys.P
     return {"version": VERSION, "year": year, "created": created, "batch": summary}
 
 
+def _price_key(code: str) -> str:
+    try:
+        return stock_codes.normalize_key(code)
+    except ValueError as exc:
+        raise RequestError("需要6位数字或带合法交易所后缀的股票代码", 400) from exc
+
+
 def submit_price(conn, code: str, request_id: str) -> int:
     if not request_id or not request_id.strip():
         raise RequestError("价格参考请求编号不能为空", 400)
-    try:
-        key = stock_codes.normalize_key(code)
-    except ValueError as exc:
-        raise RequestError("需要6位数字或带合法交易所后缀的股票代码", 400) from exc
-    report = conn.execute(
-        "SELECT code, name FROM reports WHERE company_key = ? ORDER BY id DESC LIMIT 1",
-        (key,),
-    ).fetchone()
+    key = _price_key(code)
+    report = conn.execute("SELECT code, name FROM reports WHERE company_key=? ORDER BY id DESC LIMIT 1",
+                          (key,)).fetchone()
     if report is None:
         raise RequestError("请先研究这家公司。", 404)
     run_code = report["code"] if "." in report["code"] else stock_codes.infer_ts_code(code)
@@ -735,10 +703,7 @@ def submit_price(conn, code: str, request_id: str) -> int:
 
 def request_price(conn, requester: str, request_id: str, code: str) -> dict:
     """Queue a price reference under the caller's own request ID; a replay returns the accepted task."""
-    try:
-        key = stock_codes.normalize_key(code)
-    except ValueError as exc:
-        raise RequestError("需要6位数字或带合法交易所后缀的股票代码", 400) from exc
+    key = _price_key(code)
     if not request_id.strip():
         raise RequestError("价格参考请求编号不能为空", 400)
     with db.transaction(conn):

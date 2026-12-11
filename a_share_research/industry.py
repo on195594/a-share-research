@@ -3,13 +3,13 @@
 import hashlib
 import time
 from datetime import date, datetime, timedelta
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from statistics import median
 
 import pandas as pd
 
-from a_share_research import conditions, db, sources
+from a_share_research import conditions, db, market, sources
 from a_share_research.core import stock_codes
 
 BASIS = ("当前申万成分回看，存在幸存者偏差，不是历史申万指数；收益用收盘价×复权因子，"
@@ -28,15 +28,8 @@ def industry_cache_path(data_dir: Path) -> Path:
 
 
 def number(value):
-    if value is None or pd.isna(value):
-        return None
-    try:
-        result = Decimal(str(value))
-    except InvalidOperation:
-        raise sources.SourceError("行业输入含非数值；请记录对应接口数据缺口") from None
-    if isinstance(value, bool) or not result.is_finite():
-        raise sources.SourceError("行业输入含非有限数值；请重新获取对应交易日截面")
-    return result
+    return conditions.source_number(value, invalid="行业输入含非数值；请记录对应接口数据缺口",
+                                    nonfinite="行业输入含非有限数值；请重新获取对应交易日截面")
 
 
 def days_from_calendar(sample):
@@ -69,6 +62,13 @@ def snapshot(sample, api, day, members=None):
     return result
 
 
+def _observation_dates(days):
+    end = days[-1]
+    month_ends = list({day[:6]: day for day in days if day[:6] < end[:6]}.values())[-60:]
+    starts = {window: days[-window - 1] for window in (20, 60, 120)}
+    return end, month_ends, starts, sorted({end, *starts.values()})
+
+
 def industry_rows(data):
     """Pure replay: validate identities, then calculate every aggregate with Decimal inputs."""
     level, code = data['level'], data['code']
@@ -86,12 +86,9 @@ def industry_rows(data):
     if code not in members or len(members) != len(set(members)):
         raise sources.SourceError("行业成员重复或不含研究公司；请重新查询当前成分")
     days = days_from_calendar(data['calendar'])
-    end = days[-1]
-    month_ends = list({d[:6]: d for d in days if d[:6] < end[:6]}.values())[-60:]
+    end, month_ends, starts, selected = _observation_dates(days)
     if len(month_ends) != 60:
         raise sources.SourceError("估值日历不足60个完整月份；请扩大日历范围")
-    starts = {w: days[-w-1] for w in (20, 60, 120)}
-    selected = sorted({end, *starts.values()})
     member_hash = hashlib.sha256(','.join(members).encode()).hexdigest()[:10]
     prefix = f'X.SW.{level}.{sector.split(".")[0]}.{stock_codes.normalize_key(code)}.{end}.{member_hash}'
     anchor = f'{prefix}.pe_median'
@@ -203,7 +200,7 @@ def industry_trend(code, level='l2'):
             raise sources.SourceError(f'{api} 达到6000行，可能截断；需升级分页取数，不能用不完整截面')
         if members is not None:
             frame = frame.loc[frame['ts_code'].isin(members)]
-        return {'api': api, 'params': params, 'rows': frame.astype(object).where(pd.notna(frame), None).to_dict('records')}
+        return {'api': api, 'params': params, 'rows': market.frame_records(frame)}
 
     data = {'code': code, 'level': level, 'retrieved_at': db.now()}
     data['subject'] = fetch('index_member_all', ts_code=code, is_new='Y')
@@ -214,13 +211,10 @@ def industry_trend(code, level='l2'):
     end = datetime.now(db.SHANGHAI).date() - timedelta(days=1)
     data['calendar'] = fetch('trade_cal', exchange='SSE', start_date=(end-timedelta(days=1900)).strftime('%Y%m%d'), end_date=end.strftime('%Y%m%d'), is_open='1')
     days = days_from_calendar(data['calendar'])
-    current = days[-1]
-    ends = list({d[:6]: d for d in days if d[:6] < current[:6]}.values())[-60:]
-    dates = sorted({current, *(days[-w-1] for w in (20, 60, 120))})
-    for api in FIELDS:
-        data[api] = {}
-        for day in sorted(set(dates + (ends if api == 'daily_basic' else []))):
-            data[api][day] = fetch(api, members=members, trade_date=day, fields=FIELDS[api])
+    current, ends, _, dates = _observation_dates(days)
+    for api, fields in FIELDS.items():
+        sample_dates = sorted({*dates, *ends}) if api == 'daily_basic' else dates
+        data[api] = {day: fetch(api, members=members, trade_date=day, fields=fields) for day in sample_dates}
     data['benchmark'] = fetch('index_daily', ts_code='000906.SH', start_date=dates[0], end_date=current, fields='ts_code,trade_date,close')
     rows = industry_rows(data)
     stats['seconds'] = round(time.monotonic()-started, 3)

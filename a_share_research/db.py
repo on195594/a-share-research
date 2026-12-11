@@ -527,27 +527,32 @@ def journal_mode(conn: sqlite3.Connection) -> str:
     return conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
 
 
+@contextmanager
+def _connection_setup(database, *, uri=False, timeout=30):
+    conn = sqlite3.connect(database, uri=uri, timeout=timeout, isolation_level=None, check_same_thread=False)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA temp_store=MEMORY")
+        yield conn
+        conn.execute("PRAGMA foreign_keys=ON")
+    except BaseException:
+        conn.close()
+        raise
+
+
 def open(path: Path | None = None, *, read_only: bool = False, timeout: float = 30) -> sqlite3.Connection:
     """Open an existing database at the schema version used by this code."""
     path = (path or DATA / "app.db").resolve()
     if not path.is_file():
         raise RuntimeError(f"数据库不存在：{path}；请先执行显式迁移 python -m a_share_research.db migrate")
     mode = "ro" if read_only else "rw"
-    conn = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=timeout, isolation_level=None,
-                           check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA temp_store=MEMORY")
+    with _connection_setup(f"{path.as_uri()}?mode={mode}", uri=True, timeout=timeout) as conn:
         version = _schema_version(conn)
         if version != SCHEMA_VERSION:
             raise RuntimeError(f"数据库 schema 版本为 {version}，需要 {SCHEMA_VERSION}；请先执行显式迁移 python -m a_share_research.db migrate")
         journal = journal_mode(conn)
         if journal != "wal":
             raise RuntimeError(f"数据库日志模式为 {journal}，需要 wal；请先执行显式迁移 python -m a_share_research.db migrate")
-        conn.execute("PRAGMA foreign_keys=ON")
-    except BaseException:
-        conn.close()
-        raise
     return conn
 
 
@@ -610,21 +615,12 @@ def migrate_database(path: Path | None = None) -> sqlite3.Connection:
             with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=30)) as probe:
                 _schema_version(probe)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    timeout = 30
-    conn = sqlite3.connect(path, timeout=timeout, isolation_level=None, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA temp_store=MEMORY")
+    with _connection_setup(path) as conn:
         if not in_memory:
-            _enable_wal(conn, timeout)
+            _enable_wal(conn, 30)
         migrate(conn)
         if not in_memory:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-        conn.execute("PRAGMA foreign_keys=ON")
-    except BaseException:
-        conn.close()
-        raise
     return conn
 
 

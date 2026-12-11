@@ -53,9 +53,9 @@ def h1_dates(entry: str, months: list[int], trade_days: list[str], last: str) ->
 
 
 def group_stats(values: list[float]) -> dict:
-    return {'n': len(values), 'mean': statistics.fmean(values) if values else None,
-            'median': statistics.median(values) if values else None,
-            'left_tail': sum(v <= validation.LEFT_TAIL for v in values) / len(values) if values else None}
+    stats = validation.excess_stats(values)
+    del stats['beat']
+    return stats
 
 
 def score_batch(batch: dict, trade_days: list[str], bench: dict, stocks: dict) -> dict:

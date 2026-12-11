@@ -48,12 +48,16 @@ def shutdown_requested() -> bool:
 def request_shutdown() -> None:
     global _shutdown_requested
     _shutdown_requested = True
-    proc = _active_proc
-    if proc is not None and proc.poll() is None:
+    if _active_proc is not None:
+        _terminate(_active_proc)
+
+
+def _terminate(proc) -> None:
+    if proc.poll() is None:
         try:
             proc.terminate()
         except OSError:
-            pass
+            pass  # The child may already have exited.
 
 
 def _command(*args: str, profile_path: Path = PROFILE_PATH) -> list[str]:
@@ -74,13 +78,10 @@ def _profile_file(profile_bytes: bytes):
     if profile_bytes == PROFILE_PATH.read_bytes():
         yield PROFILE_PATH
         return
-    with tempfile.NamedTemporaryFile(prefix="a-share-profile-", suffix=".json", delete=False) as tmp:
+    with tempfile.NamedTemporaryFile(prefix="a-share-profile-", suffix=".json") as tmp:
         tmp.write(profile_bytes)
-        path = Path(tmp.name)
-    try:
-        yield path
-    finally:
-        path.unlink(missing_ok=True)
+        tmp.flush()
+        yield Path(tmp.name)
 
 
 @contextmanager
@@ -163,13 +164,10 @@ def check_profile(active: ActiveProfile) -> dict:
 def _check_exit(code: int, model_error: str | None = None, stderr: str = ""):
     if code == 0:
         return
-    if code == 2:
+    if code in (2, 3):
         kind = model_error or "pi_runtime"
-        if detail := _stderr_detail(stderr):
+        if code == 2 and (detail := _stderr_detail(stderr)):
             raise RunnerError("model_error", f"模型配置或运行时错误：{detail}", kind=kind)
-        raise RunnerError("model_error", f"研究阶段未能完成（{kind}）；请核对模型配置与调用记录。", kind=kind)
-    if code == 3:
-        kind = model_error or "pi_runtime"
         raise RunnerError("model_error", f"研究阶段未能完成（{kind}）；请核对模型配置与调用记录。", kind=kind)
     if code == 4:
         raise RunnerError("run_limit", "模型调用次数或研究时限已达上限")
@@ -184,11 +182,8 @@ def _serve_process(args: list[str], session, deadline: float, *, profile: ModelP
         with subprocess.Popen(_command(*args, profile_path=profile_path), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=stderr_file, env=_env(profile)) as proc:
             _active_proc = proc
-            if _shutdown_requested and proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+            if _shutdown_requested:
+                _terminate(proc)
 
             def _kill_on_deadline() -> None:
                 nonlocal deadline_expired
@@ -200,10 +195,7 @@ def _serve_process(args: list[str], session, deadline: float, *, profile: ModelP
                 if proc.poll() is not None:
                     return
                 if _shutdown_requested and not deadline_expired:
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                    _terminate(proc)
                     try:
                         proc.wait(timeout=SHUTDOWN_WAIT_SECONDS)
                     except subprocess.TimeoutExpired:

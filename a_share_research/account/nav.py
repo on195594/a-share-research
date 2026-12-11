@@ -13,7 +13,7 @@ from itertools import pairwise
 from typing import TYPE_CHECKING
 
 from a_share_research import db
-from a_share_research.account import ledger
+from a_share_research.account import ledger, position_store
 from a_share_research.account.reconciliation import Event, Opening, project
 from a_share_research.core import account_nav
 from a_share_research.core.market_data import MarketDataError
@@ -42,8 +42,7 @@ def _book(conn, account_id):
     book = conn.execute('SELECT opened_at, opening FROM account_books WHERE account_id=?', (account_id,)).fetchone()
     if book is None:
         raise ledger.LedgerError('尚未建立账本期初', 404)
-    rows = conn.execute('SELECT j.event FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id '
-                        'WHERE j.account_id=? AND v.event_id IS NULL ORDER BY j.id', (account_id,))
+    rows = position_store.active_journal(conn, account_id)
     events = sorted((Event.model_validate_json(row['event']) for row in rows), key=lambda e: e.occurred_at)
     return datetime.fromisoformat(book['opened_at']), Opening.model_validate_json(book['opening']), events
 
@@ -82,13 +81,8 @@ def _close_on_or_before(closes: Closes, day: date):
 
 
 def _month_ago(day: date) -> date:
-    year, month = (day.year, day.month - 1) if day.month > 1 else (day.year - 1, 12)
-    for dom in range(day.day, 0, -1):
-        try:
-            return date(year, month, dom)
-        except ValueError:
-            continue
-    raise AssertionError('unreachable')
+    last_day = day.replace(day=1) - timedelta(days=1)
+    return last_day.replace(day=min(day.day, last_day.day))
 
 
 def _text(value: Decimal, places: str) -> str:

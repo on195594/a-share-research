@@ -123,10 +123,10 @@ def reports(code: str, days: int = 550) -> list[Document]:
             continue
         by_period.setdefault(doc.period, []).append(doc)
     # A later or explicitly revised version supersedes the original.
-    chosen = [
-        max(docs, key=lambda d: (d.announced, any(w in d.title for w in ("修订", "更新", "更正后"))))
-        for docs in by_period.values()
-    ]
+    def revision(doc):
+        return doc.announced, any(word in doc.title for word in ("修订", "更新", "更正后"))
+
+    chosen = (max(docs, key=revision) for docs in by_period.values())
     return sorted(chosen, key=lambda d: d.period, reverse=True)
 
 
@@ -308,34 +308,35 @@ def earnings_estimates(code: str, period: str) -> dict[str, list[dict]]:
     pro = market.client()
     ts_code = stock_codes.to_tushare_stock_code(code)
 
-    def rows(api: str, **params) -> list[dict]:
-        frame = market.query(pro, api, ts_code=ts_code, **params)
-        return frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
+    period = period.replace("-", "")
 
-    result = {api: rows(api, period=period.replace("-", "")) for api in ("forecast", "express")}
+    def rows(api, **params):
+        return market.frame_records(market.query(pro, api, ts_code=ts_code, **params))
+
+    result = {api: rows(api, period=period) for api in ("forecast", "express")}
     result["income"] = []
     if result["express"]:
         # An absent target statement leaves the latest disclosed basis as a dated reference only.
-        result["income"] = rows("income", period=period.replace("-", ""), report_type="1") or rows("income", report_type="1")
+        result["income"] = rows("income", period=period, report_type="1") or rows("income", report_type="1")
     return result
+
+
+def _valuation_history(code: str, end: date, days: int) -> pd.DataFrame:
+    provider = TushareValuationProvider(query_cache=market.cached_query)
+    return _frame(provider, provider.fetch_valuation_history, code,
+                  start_date=str(end - timedelta(days=days)), end_date=str(end))
 
 
 def valuation(code: str) -> dict:
     """Latest daily_basic row: close, PE(TTM), PB, dividend yield, market cap."""
-    end = datetime.now(SHANGHAI).date()
-    provider = TushareValuationProvider(query_cache=market.cached_query)
-    frame = _frame(provider, provider.fetch_valuation_history,
-                   code, start_date=(end - timedelta(days=14)).isoformat(), end_date=end.isoformat())
+    frame = _valuation_history(code, datetime.now(SHANGHAI).date(), 14)
     return frame.sort_values("trade_date").iloc[-1].to_dict()
 
 
 def valuation_with_history(code: str) -> tuple[dict, pd.DataFrame]:
-    """Fetch once for the latest valuation and the five-year PE reference."""
+    """Fetch once for the latest valuation and the five-year PE reference, including recent market closures."""
     end = datetime.now(SHANGHAI).date()
-    provider = TushareValuationProvider(query_cache=market.cached_query)
-    # Include the days before today's five-year boundary when the latest close is older.
-    frame = _frame(provider, provider.fetch_valuation_history, code,
-                   start_date=str(end - timedelta(days=5 * 366 + 14)), end_date=str(end))
+    frame = _valuation_history(code, end, 5 * 366 + 14)
     recent = frame.loc[pd.to_datetime(frame["trade_date"]).dt.date >= end - timedelta(days=14)]
     if recent.empty:
         raise SourceError(f"no valuation rows for {code}")
@@ -380,10 +381,8 @@ def report_rc_window(as_of: str, *, days: int = 90, code: str | None = None,
         log.warning("report_rc window %s: %s", as_of, reason)
 
     try:
-        pro = None
-        if start > end:
-            trading_days = []
-        else:
+        pro, trading_days = None, []
+        if start <= end:
             pro = market.client()
             trading_days = sorted(set(market.trade_days(
                 pro, start.strftime("%Y%m%d"), end.strftime("%Y%m%d"))), reverse=True)

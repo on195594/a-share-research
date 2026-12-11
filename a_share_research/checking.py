@@ -48,28 +48,36 @@ def _threshold_key(match: re.Match) -> tuple[Decimal, str]:
             (match["unit"] or "").replace("％", "%"))
 
 
+def _cited_rows(cites, rows):
+    """Follow the stored inputs of each cited calculation once, including shared or cyclic chains."""
+    pending = [c["ref"] for c in cites if isinstance(c.get("ref"), str)]
+    seen = set()
+    while pending:
+        ref = pending.pop()
+        if ref in seen or ref not in rows:
+            continue
+        seen.add(ref)
+        row = rows[ref]
+        calc = row.get("calculation") or {}
+        yield ref, row
+        pending.extend(i["ref"] for i in calc.get("inputs", []) if "ref" in i)
+
+
 def _checked_figures(text: str, material: Material, cites=()) -> list[tuple[float, int]]:
     """Only the explicit threshold occurrence is a question term; equal factual amounts still need sources."""
     # Session counts are measurement windows, not financial values. Derive them from
     # the cited calculation's actual stored daily series; never whitelist the numeral.
     rows = {r["id"]: r for r in material.table}
-    windows = set()
-    pending = [c.get("ref") for c in cites if isinstance(c.get("ref"), str)]
-    visited = set()
-    while pending:
-        ref = pending.pop()
-        if ref in visited:
-            continue
-        visited.add(ref)
-        row = rows.get(ref, {})
+    windows, names = set(), set()
+    for _, row in _cited_rows(cites, rows):
+        calc = row.get("calculation", {})
+        names.update(INDEX_NAME.findall(str(row.get("label", ""))))
         source = row.get("source", {})
         if source.get("api") == "industry_constituents" and source.get("window"):
             sessions = source.get("sessions", [])
             if (len(sessions) == source["window"] + 1 and sessions[0] == source["start"]
                     and sessions[-1] == source["end"]):
                 windows.add(source["window"])
-        calc = row.get("calculation", {})
-        pending.extend(i["ref"] for i in calc.get("inputs", []) if "ref" in i)
         inputs = calc.get("inputs", [])
         if calc.get("operation") != "change_pct" or len(inputs) != 2:
             continue
@@ -88,7 +96,6 @@ def _checked_figures(text: str, material: Material, cites=()) -> list[tuple[floa
 
     text = WINDOW_LIST.sub(drop_windows, text)
     # Index names ("中证800") are identifiers when a cited row in the chain is measured against that index.
-    names = {name for ref in visited for name in INDEX_NAME.findall(str(rows.get(ref, {}).get("label", "")))}
     if names:
         text = re.sub("(?:" + "|".join(map(re.escape, sorted(names, key=len, reverse=True))) + r")(?![\d.])", " ", text)
     question = str(material.extra.get("question") or "")
@@ -136,18 +143,8 @@ def _stale_valuation(cites: list[dict], material: Material, value) -> list[str]:
     """Program valuation rows (directly or through a calculation) must price this draft's scenarios."""
     rows = {r["id"]: r for r in material.table}
     current = valuation.pricing_inputs(value)
-    stale, seen = [], set()
-    pending = [c.get("ref") for c in cites if isinstance(c.get("ref"), str)]
-    while pending:
-        ref = pending.pop()
-        if ref in seen or ref not in rows:
-            continue
-        seen.add(ref)
-        calc = rows[ref].get("calculation") or {}
-        if calc.get("operation") == valuation.PROGRAM_OPERATION and calc.get("valuation") != current:
-            stale.append(ref)
-        pending.extend(i["ref"] for i in calc.get("inputs", []) if "ref" in i)
-    return sorted(stale)
+    return sorted(ref for ref, row in _cited_rows(cites, rows) if (calc := row.get("calculation"))
+                  and calc.get("operation") == valuation.PROGRAM_OPERATION and calc.get("valuation") != current)
 
 
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -234,10 +231,7 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
     if not isinstance(value, dict):
         return []
     if "not_priced" in value:
-        not_priced_cites = [
-            c for c in ((value.get("not_priced") or {}).get("cites") or [])
-            if isinstance(c, dict)
-        ]
+        not_priced_cites = [c for c in ((value.get("not_priced") or {}).get("cites") or []) if isinstance(c, dict)]
         if _has_revaluation_evidence(not_priced_cites, material, anchor):
             return []
         researched = anchor.get("researched") or "上次研究日"
@@ -257,34 +251,21 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
         return []
 
     drifted = []
-    old_basis = anchor.get("basis")
-    new_basis = value.get("basis")
+    old_basis, new_basis = anchor.get("basis"), value.get("basis")
     if old_basis and new_basis != old_basis:
         drifted.append(f"basis 由 {old_basis} 改为 {new_basis}")
 
-    old_neutral = (anchor.get("scenarios") or {}).get("中性") or {}
-    new_neutral = (value.get("scenarios") or {}).get("中性") or {}
-    old_profit = old_neutral.get("profit")
-    new_profit = new_neutral.get("profit")
-    if (isinstance(old_profit, list) and len(old_profit) == 3
-            and isinstance(new_profit, list) and len(new_profit) == 3):
-        old_y3 = valuation.finite_number(old_profit[2])
-        new_y3 = valuation.finite_number(new_profit[2])
-        if old_y3 is not None and old_y3 > 0 and new_y3 is not None:
-            pct = (new_y3 - old_y3) / old_y3
-            if abs(pct) > Decimal("0.08"):
-                drifted.append(
-                    f"中性情景 Y3 利润由 {float(old_y3):g} 亿元变为 {float(new_y3):g} 亿元（{float(pct):+.1%}，超出 ±8%）"
-                )
+    def neutral_inputs(pricing):
+        scenario = (pricing.get("scenarios") or {}).get("中性") or {}
+        profits = scenario.get("profit")
+        year_three = profits[2] if isinstance(profits, list) and len(profits) == 3 else None
+        return [valuation.finite_number(v) for v in (year_three, scenario.get("exit_pe"))]
 
-    old_pe = valuation.finite_number(old_neutral.get("exit_pe"))
-    new_pe = valuation.finite_number(new_neutral.get("exit_pe"))
-    if old_pe is not None and old_pe > 0 and new_pe is not None:
-        pct = (new_pe - old_pe) / old_pe
-        if abs(pct) > Decimal("0.08"):
-            drifted.append(
-                f"中性情景 exit_pe 由 {float(old_pe):g} 倍变为 {float(new_pe):g} 倍（{float(pct):+.1%}，超出 ±8%）"
-            )
+    for (label, unit), old, new in zip((("Y3 利润", "亿元"), ("exit_pe ", "倍")), neutral_inputs(anchor), neutral_inputs(value)):
+        if old is not None and old > 0 and new is not None:
+            pct = (new - old) / old
+            if abs(pct) > Decimal("0.08"):
+                drifted.append(f"中性情景 {label}由 {float(old):g} {unit}变为 {float(new):g} {unit}（{float(pct):+.1%}，超出 ±8%）")
 
     old_h = valuation.finite_number(anchor.get("hurdle_price"))
     if old_h is not None and old_h > 0:
@@ -296,9 +277,7 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
         if new_h is not None:
             pct = (new_h - old_h) / old_h
             if abs(pct) > Decimal("0.05"):
-                drifted.append(
-                    f"期望回报门槛价由 {float(old_h):g} 元变为 {round(float(new_h), 4):g} 元（{float(pct):+.1%}，超出 ±5%）"
-                )
+                drifted.append(f"期望回报门槛价由 {float(old_h):g} 元变为 {round(float(new_h), 4):g} 元（{float(pct):+.1%}，超出 ±5%）")
 
     if not drifted:
         return []
@@ -389,9 +368,8 @@ def check(report: dict, material: Material) -> list[dict]:
         sections.append("methods")
     if not material.extra.get("feedback") or "checkpoints" in report:
         sections.append("checkpoints")
-    if "checkpoints" in sections and not material.extra.get("feedback"):
-        if problem := forecasts.count_problem(report.get("checkpoints")):
-            problems.append({"where": "checkpoints", "problem": problem})
+    if not material.extra.get("feedback") and (problem := forecasts.count_problem(report.get("checkpoints"))):
+        problems.append({"where": "checkpoints", "problem": problem})
     item_sections = [(section, report.get(section)) for section in sections]
     prior_status = report.get("prior_status")
     if prior := material.extra.get("prior"):

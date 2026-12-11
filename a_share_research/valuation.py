@@ -20,8 +20,8 @@ def years(table: list[dict]) -> list[int]:
     return list(range(max(annual) + 1, max(annual) + 4)) if annual else []
 
 
-def finite_number(value) -> Decimal | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+def finite_number(value, *, accepted=(int, float, str, Decimal)) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, accepted):
         return None
     try:
         result = Decimal(str(value))

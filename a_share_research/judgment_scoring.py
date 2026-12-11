@@ -18,13 +18,15 @@ HORIZONS = ('20d', '60d', '120d')
 
 def signature(name, data):
     """Only mature counts belong here: pending samples and live prices cannot notify."""
-    if name == 'V0':
+    if name in ('V0', 'A3'):
+        if name == 'V0':
+            observations = ((r['source'], h, 1) for r in data['rows'] for h in HORIZONS if h in r['returns'])
+        else:
+            observations = ((g['rule'], g['horizon'], g['n']) for g in data['summary']
+                            if g['horizon'] in HORIZONS and g['n'])
         counts = {}
-        for row in data['rows']:
-            for horizon in HORIZONS:
-                if horizon in row['returns']:
-                    source = counts.setdefault(row['source'], dict.fromkeys(HORIZONS, 0))
-                    source[horizon] += 1
+        for group, horizon, count in observations:
+            counts.setdefault(group, dict.fromkeys(HORIZONS, 0))[horizon] += count
         return counts
     if name == 'V1':
         return {key: data['summary'][key] for key in ('scored', 'compared')}
@@ -37,13 +39,6 @@ def signature(name, data):
     if name == 'H3':
         return {g['direction']: {k: g[k] for k in ('matured', 'eligible')}
                 for g in data['summary']['h3']}
-    if name == 'A3':
-        counts = {}
-        for group in data['summary']:
-            if group['horizon'] in HORIZONS and group['n']:
-                rule = counts.setdefault(group['rule'], dict.fromkeys(HORIZONS, 0))
-                rule[group['horizon']] += group['n']
-        return counts
     raise ValueError('unknown scorer')
 
 
@@ -62,9 +57,7 @@ def compute(database: str, today) -> dict:
     for stage, run in stages:
         try:
             result = run()
-            names = ('H1', 'H3') if stage == 'H1/H3' else (stage,)
-            for name in names:
-                data[name] = result
+            data.update(dict.fromkeys(stage.split('/'), result))
         except Exception as exc:
             raise ScoringError(stage, exc) from exc
     return data

@@ -7,16 +7,18 @@ import re
 from contextlib import nullcontext
 from datetime import date, datetime
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from a_share_research import api_keys, db, research_queries, scans, service
+from a_share_research import api_keys, batches, db, overview, reading, research_queries, scans, service
 from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store
 from a_share_research.account.positions import Text
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.policy import account_view, registry as policies, service as policy_service
+from a_share_research.tools import scheduling
 from a_share_research.tools import Context, ToolError, domain_error, validation_message
 
 
@@ -250,29 +252,19 @@ def _research_status(ctx: Context, args: ResearchStatus) -> Payload:
 
 
 def _research_report(ctx: Context, args: Report) -> Payload:
-    from a_share_research import reading
     view = service.report_view(ctx.connection, args.report_id, compact=args.compact)
     view['followups'] = [dict(row) | service.run_link(row['id'])
                          for row in reading.followups(ctx.connection, view['code'], args.report_id)]
     return Payload(data=view)
 
 
-def _queue_research(ctx: Context, args: service.ResearchRequest | ReportFeedback) -> Payload:
-    submit = service.request_feedback if isinstance(args, ReportFeedback) else service.request_research
+def _queue_run(submit, ctx: Context, args: BaseModel) -> Payload:
     receipt = submit(ctx.connection, service.requester(ctx.connection, ctx.principal), **args.model_dump())
     summary = service.run_summary(ctx.connection, receipt['run_id'])
     return Payload(data=summary | receipt | {'request_id': args.request_id})
 
 
-def _request_price(ctx: Context, args: PriceRequest) -> Payload:
-    receipt = service.request_price(ctx.connection, service.requester(ctx.connection, ctx.principal),
-                                    args.request_id, args.code)
-    summary = service.run_summary(ctx.connection, receipt['run_id'])
-    return Payload(data=summary | receipt | {'request_id': args.request_id})
-
-
 def _price(ctx: Context, args: Company) -> Payload:
-    from a_share_research import reading
     price = reading.latest_price(ctx.connection, args.code)
     if price is not None:
         del price['ladder']  # Page layout for the chart, derived from `levels`.
@@ -287,7 +279,6 @@ def _retry(ctx: Context, args: RunRetry) -> Payload:
 
 
 def _research_queue(ctx: Context, args: Arguments) -> Payload:
-    from a_share_research import reading
     pending, more = reading.pending_reviews(ctx.connection)
     listed = {row['id'] for row in pending}
     active = [dict(row) | service.run_link(row['id']) for row in reading.active_runs(ctx.connection)
@@ -301,7 +292,6 @@ REPORTS_PAGE = 50
 
 
 def _company_reports(ctx: Context, args: CompanyReports) -> Payload:
-    from a_share_research import reading
     rows = [row for row in reading.stock_reports(ctx.connection, args.code)
             if args.include_holdings or row['input_mode'] == 'blind']
     start = (args.page - 1) * REPORTS_PAGE
@@ -312,13 +302,11 @@ def _company_reports(ctx: Context, args: CompanyReports) -> Payload:
 
 
 def _batch_list(ctx: Context, args: Arguments) -> Payload:
-    from a_share_research import batches, reading
     items = [_batch_summary(batches.load(row)) for row in reading.batch_list(ctx.connection)]
     return Payload(data=dict(batches=items, queried_at=db.now()))
 
 
 def _batch_summary(batch: dict) -> dict:
-    from a_share_research import batches
     created = datetime.fromisoformat(batch['created_at']).astimezone(db.SHANGHAI)
     summary = dict(batch_id=batch['id'], status=batch['status'], status_text=batches.STATUS_LABELS.get(batch['status'], batch['status']),
                    error=(batch['error'] or '')[:240] or None,
@@ -330,7 +318,6 @@ def _batch_summary(batch: dict) -> dict:
 
 
 def _batch(ctx: Context, args: BatchRead) -> Payload:
-    from a_share_research import batches, reading
     row = reading.batch(ctx.connection, args.batch_id)
     if row is None:
         raise ToolError('not_found', '批次不存在；可用 research_batch_list 查看全部批次', 404)
@@ -347,11 +334,10 @@ def _request_batch(ctx: Context, args: BatchRequest) -> Payload:
     return _batch(ctx, BatchRead(batch_id=batch_id))
 
 
-def _capital_scores(ctx: Context, args: Arguments) -> Payload:
-    from a_share_research import overview
+def _capital_view(read, ctx: Context, args: Arguments) -> Payload:
     conn = ctx.connection
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
-        return Payload(data=overview.capital_scores(conn, overview.bound_scope(conn)))
+        return Payload(data=read(conn, overview.bound_scope(conn), **dict(args)))
 
 
 def _company_lookup(ctx: Context, args: CompanyLookup) -> Payload:
@@ -376,45 +362,23 @@ def _annual_batch(ctx: Context, year: str, *, submit: bool = False, compact: boo
                                     'gaps': ['该年度尚无批次']})
     gaps = [batch['error'][:240]] if batch['error'] else []
     gaps.extend(batch['research_gaps'])
-    from a_share_research import batches
     data.update(batch_id=batch['id'], status=batch['status'], status_text=batches.STATUS_LABELS.get(batch['status'], batch['status']),
                 path=f"/batches/{batch['id']}", gaps=gaps, created_at=batch['created_at'],
                 frozen_at=batch['frozen_at'], as_of=batch['as_of'])
     return Payload(data=data)
 
 
-def _schedule_run(ctx: Context, args: ScheduleRun) -> Payload:
-    from a_share_research.tools import scheduling
-    return Payload(data=scheduling.run(ctx, args.job, args.slot))
+def _schedule(operation, ctx: Context, args: Arguments) -> Payload:
+    return Payload(data=operation(ctx, **dict(args)))
 
 
-def _schedule_ack(ctx: Context, args: ScheduleAck) -> Payload:
-    from a_share_research.tools import scheduling
-    return Payload(data=scheduling.ack(ctx, args.run_id))
+def _policy_evaluation(evaluate, ctx: Context, args: PolicyMonitor) -> Payload:
+    # Keep nested proposals as validated models when passing them to the policy service.
+    return Payload(data=evaluate(ctx.connection, ctx.principal, ctx.database, **dict(args)))
 
 
-def _monitor(ctx: Context, args: PolicyMonitor) -> Payload:
-    return Payload(data=policy_service.evaluate_monitor(ctx.connection, ctx.principal, ctx.database,
-                                                        args.request_id, args.expected_activation_id))
-
-
-def _current_account(ctx: Context, args: Arguments) -> Payload:
-    return Payload(data=account_view.current(ctx.connection, ctx.principal))
-
-
-def _holdings_check(ctx: Context, args: PolicyMonitor) -> Payload:
-    return Payload(data=policy_service.evaluate_holdings_check(ctx.connection, ctx.principal, ctx.database,
-                                                               args.request_id, args.expected_activation_id))
-
-
-def _position_size(ctx: Context, args: PolicyPositionSize) -> Payload:
-    return Payload(data=policy_service.position_size(ctx.connection, ctx.principal, ctx.database, args.request_id,
-                                                     args.expected_activation_id, args.monitor_evaluation_id, args.proposal))
-
-
-def _portfolio_scenario(ctx: Context, args: PolicyPortfolioScenario) -> Payload:
-    return Payload(data=policy_service.portfolio_scenario(ctx.connection, ctx.principal, ctx.database, args.request_id,
-                                                          args.expected_activation_id, args.monitor_evaluation_id, args.proposal))
+def _authorized_read(read, ctx: Context, args: Arguments) -> Payload:
+    return Payload(data=read(ctx.connection, ctx.principal, **dict(args)))
 
 
 def _cycle_current(ctx: Context, args: CycleAnalysis) -> Payload:
@@ -473,14 +437,6 @@ def _research_coverage(ctx: Context, args: Arguments) -> TradeRows:
         return TradeRows(rows=ledger.research_available_at_trade(conn, account_id))
 
 
-def _capital_recommendation(ctx: Context, args: CapitalRecommendation) -> Payload:
-    from a_share_research import overview
-    conn = ctx.connection
-    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
-        scope = overview.bound_scope(conn)
-        return Payload(data=overview.capital_recommendation(conn, scope, args.recommendation_id))
-
-
 def _method_catalog() -> tuple[list[dict], list[str]]:
     from a_share_research.research_tools import method_cards, method_cards_dir
 
@@ -508,46 +464,37 @@ def _research_method(ctx: Context, args: MethodCard) -> Payload:
     return Payload(data=dict(card=card, path=f'/methods/{args.card}', gaps=gaps))
 
 
-def _company_overview(ctx: Context, args: Company) -> Payload:
-    from a_share_research.overview import company_overview
+def _ledger_view(read, ctx: Context, args: Arguments) -> Payload:
     ledger.authorize(ctx.connection, ctx.principal)
-    return Payload(data=company_overview(ctx.connection, args.code))
-
-
-def _portfolio_overview(ctx: Context, args: Arguments) -> Payload:
-    from a_share_research.overview import portfolio_overview
-    ledger.authorize(ctx.connection, ctx.principal)
-    return Payload(data=portfolio_overview(ctx.connection))
+    return Payload(data=read(ctx.connection, **dict(args)))
 
 
 _TOOLS = (
     Tool('schedule_run', '按上海时段受理或查回定时任务；扫描运行中可按原时段轮询',
-         ScheduleRun, Payload, _schedule_run, access='write', collects=True),
+         ScheduleRun, Payload, partial(_schedule, scheduling.run), access='write', collects=True),
     Tool('schedule_ack', '打印正文后确认本凭据的定时运行；重复确认返回原记录',
-         ScheduleAck, Payload, _schedule_ack, access='write'),
+         ScheduleAck, Payload, partial(_schedule, scheduling.ack), access='write'),
     Tool('research_company_overview', '读取公司研究、公告复核、本次持仓周期与已保存的监控判断',
-         Company, Payload, _company_overview),
+         Company, Payload, partial(_ledger_view, overview.company_overview)),
     Tool('account_portfolio_overview', '读取已核实持仓的研究、在仓论点、监控判断与待补资料',
-         Arguments, Payload, _portfolio_overview),
+         Arguments, Payload, partial(_ledger_view, overview.portfolio_overview)),
     Tool('account_nav', '按绑定账本与收盘价逐日计算单位净值，对照 H00906 全收益给出开户以来、近1月、今年以来及可选区间的收益与超额',
          AccountNav, Payload, _account_nav, collects=True),
     Tool('policy_holdings_check', '采集并保存持仓检查与流动性延迟复核证据，保留市场数据缺口',
-         PolicyMonitor, Payload, _holdings_check, access='write', collects=True),
+         PolicyMonitor, Payload, partial(_policy_evaluation, policy_service.evaluate_holdings_check), access='write', collects=True),
     Tool('policy_portfolio_scenario', '基于已保存监控评估，按指定卖出股数和费用试算并保存静态风险情景',
-         PolicyPortfolioScenario, Payload, _portfolio_scenario, access='write'),
+         PolicyPortfolioScenario, Payload, partial(_policy_evaluation, policy_service.portfolio_scenario), access='write'),
     Tool('policy_position_size', '基于已保存监控评估，按拟买入条件试算并保存风险预算定仓',
-         PolicyPositionSize, Payload, _position_size, access='write'),
+         PolicyPositionSize, Payload, partial(_policy_evaluation, policy_service.position_size), access='write'),
     Tool('policy_monitor', '从已核对的绑定账本采集行情，按生效政策保存评估与原始输入；来源与时点随回执返回',
-         PolicyMonitor, Payload, _monitor, access='write', collects=True),
+         PolicyMonitor, Payload, partial(_policy_evaluation, policy_service.evaluate_monitor), access='write', collects=True),
     Tool('policy_current', '读取生效政策身份、参数与实装状态',
-         Arguments, Payload,
-         lambda c,a: Payload(data=policies.current(c.connection,c.principal))),
+         Arguments, Payload, partial(_authorized_read, policies.current)),
     Tool('policy_guide', '列出或读取当前运行镜像内的政策指南文档',
          PolicyGuide, Payload,
          lambda c,a: Payload(data=policies.guide(c.connection,c.principal,a.path))),
     Tool('policy_evaluation', '读取已保存的政策重放输入、结果与身份',
-         PolicyEvaluation, Payload,
-         lambda c,a: Payload(data=policies.evaluation(c.connection,c.principal,a.evaluation_id))),
+         PolicyEvaluation, Payload, partial(_authorized_read, policies.evaluation)),
     Tool('account_cycle_analysis_initialize', '以证据和生效政策初始化在仓周期的政策基线', CycleAnalysisInitialize, Payload,
          lambda c,a: Payload(data=policy_service.initialize_cycle_baseline(c.connection,c.principal,a.account_id,a.cycle_id,a.initialize)),
          access='write'),
@@ -556,26 +503,25 @@ _TOOLS = (
     Tool('account_cycle_analysis_history', '读取指定账户周期的不可变分析历史，保留已作废周期', CycleAnalysisHistory, Payload,
          lambda c,a: Payload(data=cycle_store.history(c.connection,a.account_id,a.cycle_id,after_version=a.after_version,limit=a.limit))),
     Tool('account_cycle_analysis_update', '追加指定账户周期的论点、L3、预警与Tier状态', CycleAnalysisUpdate, Payload,
-         _cycle_update,
-         access='write'),
+         _cycle_update, access='write'),
     Tool('account_positions', '读取新账本成本和周期投影；现金流仅自期初累计', Account, Payload,
-         lambda c, a: Payload(data=position_store.state(c.connection, c.principal, a.account_id))),
+         partial(_authorized_read, position_store.state)),
     Tool('account_current', '读取绑定账本的在仓公司代码与来源',
-         Arguments, Payload, _current_account),
+         Arguments, Payload, partial(_authorized_read, account_view.current)),
     Tool('account_evidence', '上传截图或交割单，可带文件名和标签；每次记录上传并返回内容 SHA-256',
          EvidenceUpload, Payload, _store_evidence, access='write', idempotent=False),
     Tool('account_evidence_recent', '按上传时间倒序列出凭证的 SHA-256、上传时间、文件名、标签、来源和字节数，同一哈希只列最近一次',
          RecentEvidence, Payload, _recent_evidence),
     Tool('account_state', '查询账户账本版本、股数与现金余额', Account, Payload,
-         lambda c,a: Payload(data=ledger.state(c.connection,c.principal,a.account_id))),
+         partial(_authorized_read, ledger.state)),
     Tool('account_submit', '完整对账后追加账户流水与回执，支持作废并提交更正流水', AccountSubmit, Payload,
          lambda c,a: Payload(data=ledger.submit(c.connection, c.principal, a.account_id, a.batch,
              _evidence_directory(c))),
          access='write', destructive=True),
     Tool('account_events', '分页读取原事件与作废状态，按事件编号更正', AccountEvents, Payload,
-         lambda c,a: Payload(data=ledger.events(c.connection,c.principal,a.account_id,after_id=a.after_id,limit=a.limit))),
+         partial(_authorized_read, ledger.events)),
     Tool('account_receipt', '查阅对账回执', AccountReceipt, Payload,
-         lambda c,a: Payload(data=ledger.receipt(c.connection,c.principal,a.account_id,a.receipt_id))),
+         partial(_authorized_read, ledger.receipt)),
     Tool('account_observe', '按凭证记录账户资产观察快照', AccountObserve, Payload,
          lambda c,a: Payload(data=ledger.observe(c.connection,c.principal,a.account_id,a.observation,
                                                 _evidence_directory(c),a.evidence_hash)), access='write'),
@@ -588,15 +534,15 @@ _TOOLS = (
          lambda c, a: Payload(data=service.request_capital_decision(c.connection, c.principal)),
          access='write', collects=True),
     Tool('capital_scores', '读取开户以来各资金决定的模拟记分明细与按期限累计的宿主及 AI 合计',
-         Arguments, Payload, _capital_scores),
+         Arguments, Payload, partial(_capital_view, overview.capital_scores)),
     Tool('capital_recommendation', '查询绑定账户范围的收盘资金建议与宿主裁决，省略建议编号取最新一条',
-         CapitalRecommendation, Payload, _capital_recommendation),
+         CapitalRecommendation, Payload, partial(_capital_view, overview.capital_recommendation)),
     Tool('research_request', '提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照；independent=true 仅用于为缺独立二检或首卡未覆盖重大披露的候选发起无自定义问题的开仓盲研二检',
-         service.ResearchRequest, Payload, _queue_research, access='write', collects=True),
+         service.ResearchRequest, Payload, partial(_queue_run, service.request_research), access='write', collects=True),
     Tool('research_status', '按任务编号或原凭据的请求编号查询研究状态，compact=false 展开诊断与预算',
          ResearchStatus, Payload, _research_status),
     Tool('research_feedback', '按报告段落提交纠错，返回核查任务编号、状态和进度页',
-         ReportFeedback, Payload, _queue_research, access='write'),
+         ReportFeedback, Payload, partial(_queue_run, service.request_feedback), access='write'),
     Tool('research_card', '读取指定公司论点卡', Company, Payload,
          lambda c, a: Payload(data=service.company_card(c.connection, a.code))),
     Tool('research_methods', '按空格分隔的关键词检索最多五张已审核方法卡，返回标题、含适用条件的正文与来源链接',
@@ -612,7 +558,7 @@ _TOOLS = (
     Tool('research_retry', '按原输入重试已失败的研究、纠错核查或价格参考；同一失败任务重复调用返回同一新任务',
          RunRetry, Payload, _retry, access='write', destructive=True),
     Tool('research_price_request', '为已研究过的公司提交价格参考任务，返回任务编号与进度页；按 research_status 查询',
-         PriceRequest, Payload, _request_price, access='write'),
+         PriceRequest, Payload, partial(_queue_run, service.request_price), access='write'),
     Tool('research_price', '读取指定公司最新价格参考的价位、依据收盘日、有效期与是否过期',
          Company, Payload, _price),
     Tool('research_scan_request', '按原凭据与请求编号提交或找回扫描，采集由 worker 执行',

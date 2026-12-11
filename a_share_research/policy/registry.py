@@ -11,6 +11,7 @@ from pathlib import Path
 
 from a_share_research import api_keys, db, gate, research_queries
 from a_share_research.policy import identity, risk
+from a_share_research.research_queries import read_policy_activation as _current
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -68,15 +69,8 @@ def register(conn, parameters: dict):
         return _register_in_tx(conn, parameters)
 
 
-def _current(conn):
-    return research_queries.read_policy_activation(conn)
-
-
 def _read_state(conn):
-    """Read in an already authorized caller's transaction; never infer a legacy fallback."""
-    activation = _current(conn)
-    manifest = _version(conn, activation['identity']) if activation else None
-    return dict(activation=activation, manifest=manifest, installed=identity.installed(manifest))
+    return research_queries.read_policy_state(conn, error_cls=PolicyError)
 
 
 def active_policy(conn):
@@ -130,25 +124,23 @@ def _activate_in_tx(conn, selected, *, expected_id, request_id, reason, activate
     return _current(conn)
 
 
-def _switch(conn, selected, *, expected_id, request_id, reason, activated_by):
-    request_id = _text(request_id, 'request_id')
-    reason = _text(reason, 'reason', 1000)
+def _check_expected_id(expected_id):
     if type(expected_id) is not int or expected_id < 0:
         raise PolicyError('expected_id 须为当前指针编号，首次为 0', 422)
-    saved = _saved_activation(conn, activated_by, request_id)
-    if saved is not None:
-        if (saved['identity'], saved['expected_id'], saved['reason']) != (selected, expected_id, reason):
-            raise PolicyError('request_id 已用于不同政策切换')
-        return saved
-    return _activate_in_tx(conn, selected, expected_id=expected_id, request_id=request_id,
-                           reason=reason, activated_by=activated_by)
 
 
 def activate(conn, selected, *, expected_id, request_id, reason, activated_by='local:deploy'):
     """Append a compare-and-swap pointer locally."""
     with db.transaction(conn):
-        return _switch(conn, selected, expected_id=expected_id, request_id=request_id,
-                       reason=reason, activated_by=activated_by)
+        request_id = _text(request_id, 'request_id')
+        reason = _text(reason, 'reason', 1000)
+        _check_expected_id(expected_id)
+        if (saved := _saved_activation(conn, activated_by, request_id)) is not None:
+            if (saved['identity'], saved['expected_id'], saved['reason']) != (selected, expected_id, reason):
+                raise PolicyError('request_id 已用于不同政策切换')
+            return saved
+        return _activate_in_tx(conn, selected, expected_id=expected_id, request_id=request_id,
+                               reason=reason, activated_by=activated_by)
 
 
 ADJUSTABLE = {
@@ -193,8 +185,7 @@ def _apply_adjust(base: dict, changes: dict) -> tuple[dict, list[str]]:
 def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:owner'):
     """Register the active parameters with owner edits applied and activate them; None in changes drops an optional field."""
     request_id = _text(request_id, 'request_id')
-    if type(expected_id) is not int or expected_id < 0:
-        raise PolicyError('expected_id 须为当前指针编号，首次为 0', 422)
+    _check_expected_id(expected_id)
     unknown = changes.keys() - ADJUSTABLE.keys()
     if unknown:
         raise PolicyError(f'不可在此调整：{sorted(unknown)}', 422)
@@ -297,11 +288,10 @@ def guide(conn, principal, name):
         return dict(identity=manifest['identity'], code_commit=commit, paths=sorted(guides))
     try:
         identity._path(name)
-    except identity.IdentityError:
-        raise PolicyError('该政策没有此指南，请先发现可用路径',404) from None
-    if name not in guides:
-        raise PolicyError('该政策没有此指南，请先发现可用路径',404)
-    return dict(identity=manifest['identity'], code_commit=commit, path=name, content=guides[name])
+        content = guides[name]
+    except (identity.IdentityError, KeyError):
+        raise PolicyError('该政策没有此指南，请先发现可用路径', 404) from None
+    return dict(identity=manifest['identity'], code_commit=commit, path=name, content=content)
 
 
 def _evaluation(row):

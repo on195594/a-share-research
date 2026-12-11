@@ -231,7 +231,7 @@ def test_load_reports_read_only_eligibility_and_no_monthly_dedup(tmp_path, monke
             connection.execute("CREATE TABLE forbidden (id INTEGER)")
         return connection
 
-    monkeypatch.setattr(zones.sqlite3, "connect", readonly_connection)
+    monkeypatch.setattr(sqlite3, "connect", readonly_connection)
     loaded = zones.load_reports(str(database))
     assert [r["id"] for r in loaded] == [29, 34, 35, 38]
     assert [r["source"] for r in loaded] == ["batch", "active", "active", "active"]

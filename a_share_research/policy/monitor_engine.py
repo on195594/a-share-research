@@ -80,9 +80,7 @@ class CycleRiskBasis(Value):
 
 def cycle_risk_basis(facts: CycleFacts) -> CycleRiskBasis:
     """Keep the full reference cost for risk attribution. Round only recalculated stop lines."""
-    with localcontext() as context:
-        context.prec = 28
-        context.rounding = ROUND_HALF_EVEN
+    with localcontext(prec=28, rounding=ROUND_HALF_EVEN):
         return _cycle_risk_basis(facts)
 
 
@@ -184,7 +182,7 @@ def _l3(facts: CycleFacts, today, gaps, escalations):
         gaps.append(models.DataGap(code=code, field='l3', action_code='complete_l3_contract'))
     check_conditions = contract == 'versioned'
     rows = []
-    unresolved = contract != 'versioned'
+    unresolved = not check_conditions
     for c in active:
         valid = bool(check_conditions and c.thesis_version_id == thesis.id
                      and c.condition_scope != 'legacy_unclassified' and c.action_level != 'legacy_unclassified'
@@ -195,23 +193,21 @@ def _l3(facts: CycleFacts, today, gaps, escalations):
             gaps.append(models.DataGap(code=code, field='l3', action_code='repair_l3_contract', condition_id=c.id))
         due = bool(check_conditions and c.next_review_date and c.next_review_date <= today)
         unresolved |= not valid or c.status == 'pending'
+        subject = dict(code=code, condition_id=c.id)
+        dates = dict(as_of=c.as_of.isoformat() if c.as_of else None,
+                     next_review=c.next_review_date.isoformat() if c.next_review_date else None)
         if due:
-            escalations.append(models.L3Escalation(code=code, reason_code='l3_review_due',
-                               condition_id=c.id, evidence_cadence=c.evidence_cadence))
+            escalations.append(models.L3Escalation(**subject, reason_code='l3_review_due', evidence_cadence=c.evidence_cadence))
         if c.status == 'watch':
-            escalations.append(models.L3Escalation(code=code, reason_code='l3_watch', condition_id=c.id,
-                               as_of=c.as_of.isoformat() if c.as_of else None,
-                               next_review=c.next_review_date.isoformat() if c.next_review_date else None, evidence_cadence=c.evidence_cadence))
+            escalations.append(models.L3Escalation(**subject, **dates, reason_code='l3_watch', evidence_cadence=c.evidence_cadence))
         if c.status == 'triggered':
             candidate = 'trade' if valid and c.action_level in ('reduce', 'exit') else 'review'
-            escalations.append(models.L3Escalation(code=code, reason_code='l3_candidate',
-                                                   condition_id=c.id, candidate=candidate))
-        rows.append(dict(id=c.id, thesis_version_id=c.thesis_version_id, status=c.status, condition=c.condition_text,
-                         as_of=c.as_of.isoformat() if c.as_of else None,
-                         next_review=c.next_review_date.isoformat() if c.next_review_date else None, evidence=c.evidence,
-                         temporary_exit_rule=c.temporary_exit_rule, scope=c.condition_scope, action=c.action_level,
-                         materiality_basis=c.materiality_basis, updated_at=c.updated_at.isoformat(),
-                         evidence_cadence=c.evidence_cadence, valid_for_action=valid, review_due=due))
+            escalations.append(models.L3Escalation(**subject, reason_code='l3_candidate', candidate=candidate))
+        fields = c.model_dump(include={'id', 'thesis_version_id', 'status', 'evidence', 'temporary_exit_rule',
+                                       'materiality_basis', 'evidence_cadence'})
+        rows.append(dict(**fields, **dates, updated_at=c.updated_at.isoformat(),
+                         condition=c.condition_text, scope=c.condition_scope, action=c.action_level,
+                         valid_for_action=valid, review_due=due))
     if unresolved:
         escalations.append(models.L3Escalation(code=code, reason_code='l3_candidate', contract=contract))
     current = thesis.model_dump(mode='json', include={'id', 'version', 'l1', 'l2', 'created_at'}) if thesis else None
@@ -224,14 +220,12 @@ def _quote_view(quote, code, session, today, gaps, escalations):
         status = 'conflicted'
         escalations.append(models.DataConflictEscalation(code=code, source='quote'))
         gaps.append(models.DataGap(code=code, field='quote', action_code='resolve_quote_conflict'))
-    elif quote and quote.quote_date and quote.quote_date != session:
-        status = 'stale'
-        escalations.append(models.QuoteGapEscalation(code=code, status=status))
-        gaps.append(models.DataGap(code=code, field='quote', action_code='refresh_quote'))
     elif not valid:
-        status = 'unavailable'
+        stale = quote and quote.quote_date and quote.quote_date != session
+        status = 'stale' if stale else 'unavailable'
         escalations.append(models.QuoteGapEscalation(code=code, status=status))
-        gaps.append(models.DataGap(code=code, field='quote', action_code='retrieve_quote'))
+        action = 'refresh_quote' if stale else 'retrieve_quote'
+        gaps.append(models.DataGap(code=code, field='quote', action_code=action))
     else:
         status = 'fresh' if session == today else 'prior_close'
     price = quote.price if valid else None
@@ -673,11 +667,7 @@ def evaluate_daily_brief(snapshot: models.MonitorSnapshot, dividends: models.Div
 
 
 # Action items need an owner decision today; watch items are context that changes no action.
-_BRIEF_ACTION_LABELS = {
-    "tier_review_due": "Tier 待复核",
-    "quote_gap": "行情缺失或过期",
-    "data_conflict": "数据冲突",
-}
+_BRIEF_ACTION_LABELS = {"tier_review_due": "Tier 待复核", "quote_gap": "行情缺失或过期", "data_conflict": "数据冲突"}
 _BRIEF_L3_ACTION = {"review": "复核", "reduce": "减仓", "exit": "清仓"}
 _BRIEF_ALERT_STATUS = {"active": "生效中", "pending": "待核实"}
 _BRIEF_P3_STATUS = {"untradeable": "P3 不可交易，暂缓"}
@@ -769,20 +759,13 @@ def _brief_signals(snapshot: dict, today: str) -> dict[str | None, dict[str, lis
         for alert in item["alerts"]:
             reason_text = alert["reason"] or "无说明"
             if alert["review_due_now"]:
-                text = (
-                    f"红色预警到期复核（{_BRIEF_ALERT_STATUS[alert['status']]}，"
-                    f"复核日 {alert['review_due']}）：{reason_text}"
-                    if alert["level"] == "red"
-                    else f"黄色预警到期复核：{reason_text}"
-                )
+                if alert["level"] == "red":
+                    text = f"红色预警到期复核（{_BRIEF_ALERT_STATUS[alert['status']]}，复核日 {alert['review_due']}）：{reason_text}"
+                else:
+                    text = f"黄色预警到期复核：{reason_text}"
                 add(code, "action", text)
             elif alert["level"] == "red":
-                add(
-                    code,
-                    "watch",
-                    f"红色预警（{_BRIEF_ALERT_STATUS[alert['status']]}，"
-                    f"复核日 {alert['review_due'] or '未设'}）：{reason_text}",
-                )
+                add(code, "watch", f"红色预警（{_BRIEF_ALERT_STATUS[alert['status']]}，复核日 {alert['review_due'] or '未设'}）：{reason_text}")
 
     horizon = (date.fromisoformat(today) + timedelta(days=7)).isoformat()
     for code, item in holdings.items():
@@ -799,10 +782,9 @@ def _brief_signals(snapshot: dict, today: str) -> dict[str | None, dict[str, lis
             elif due and due <= today:
                 label = {"watch": "到期复核（观察中，冻结新增风险）", "pending": "到期复核（待核实）"}
                 key = ("action", label.get(status, "到期复核"))
-            elif status == "watch":
-                key = ("watch", "观察中，冻结新增风险" + (f"，{due} 复核" if due else "，未设复核日"))
-            elif status == "pending":
-                key = ("watch", "待核实" + (f"，{due} 复核" if due else "，未设复核日"))
+            elif status in ("watch", "pending"):
+                label = "观察中，冻结新增风险" if status == "watch" else "待核实"
+                key = ("watch", label + (f"，{due} 复核" if due else "，未设复核日"))
             elif not due:
                 key = ("watch", "未触发，未设复核日")
             elif due <= horizon:
@@ -832,38 +814,28 @@ def _brief_stop_distance(item: dict) -> Decimal | None:
 def format_daily_brief(snapshot: dict, extra: list[str], today: str) -> str:
     """Plain-text post-close brief; empty when no holding has a quote for today."""
     holdings = snapshot["holdings"]
-    if not any(
-        item["quote"]["price"] and item["quote"]["quote_date"] == today
-        for item in holdings
-    ):
+    if not any(item["quote"]["price"] and item["quote"]["quote_date"] == today for item in holdings):
         return ""
     names = {item["code"]: item["name"] for item in holdings}
-    signals = _brief_signals(snapshot, today)
     action_lines, watch_lines = [], []
-    for code, found in signals.items():
+    for code, found in _brief_signals(snapshot, today).items():
         label = names.get(code) or code or "组合"
-        if found["action"]:
-            action_lines.append(f"- {label}：" + "；".join(found["action"] + found["watch"]))
-        elif found["watch"]:
-            watch_lines.append(f"- {label}：" + "；".join(found["watch"]))
-    action_lines += [f"- {text}" for text in extra]
+        target = action_lines if found["action"] else watch_lines
+        target.append(f"- {label}：" + "；".join(found["action"] + found["watch"]))
+    action_lines.extend(f"- {text}" for text in extra)
 
-    gaps = snapshot["data_gaps"]
-    scope_blocked = any(gap["field"] == "account_scope" for gap in gaps)
-    prev_gap_codes = {gap["code"] for gap in gaps if gap["field"] == "previous_close"}
-    ind_gap_codes = {gap["code"] for gap in gaps if gap["field"] == "industry_change_pct"}
-    gap_parts = []
-    if prev_gap_codes:
-        gap_parts.append(f"{len(prev_gap_codes)} 只缺昨收")
-    if ind_gap_codes:
-        gap_parts.append(f"{len(ind_gap_codes)} 只缺同日行业涨跌幅")
-    elif any(gap["field"] == "industry_context" for gap in gaps):
+    gaps = {}
+    for gap in snapshot["data_gaps"]:
+        field = gap["field"]
+        gaps.setdefault(field, set()).add(gap["code"] if field in ("previous_close", "industry_change_pct") else None)
+    gap_parts = [f"{len(gaps[field])} 只缺{label}" for field, label in
+                 (("previous_close", "昨收"), ("industry_change_pct", "同日行业涨跌幅")) if field in gaps]
+    if "industry_change_pct" not in gaps and "industry_context" in gaps:
         gap_parts.append("缺同日行业对比")
     if gap_parts:
         watch_lines.append("- 核查缺口：" + "；".join(gap_parts))
     # Concentration lines lead the watch list; a snapshot stored before the check has none.
-    watch_lines[:0] = [_brief_concentration(item, names)
-                       for item in snapshot["account"].get("concentration", [])]
+    watch_lines[:0] = [_brief_concentration(item, names) for item in snapshot["account"].get("concentration", [])]
 
     lines = [f"📈 持仓盘后简报 {snapshot['as_of'][5:16].replace('T', ' ')}"]
     if action_lines:
@@ -874,24 +846,20 @@ def format_daily_brief(snapshot: dict, extra: list[str], today: str) -> str:
         alert["level"] == "red" for item in holdings for alert in item["alerts"]
     ):
         missing_note = "缺失不视为未触发，" if gap_parts else ""
-        lines.append(
-            f"今日无即时触发项，但仍有待核实或未完成核查项；{missing_note}不覆盖未自动计算的基本面条件"
-        )
+        lines.append(f"今日无即时触发项，但仍有待核实或未完成核查项；{missing_note}不覆盖未自动计算的基本面条件")
     else:
-        lines.append(
-            "今日无需处理：程序检查（止损、跌幅、行业偏离、Tier、到期预警与L3、"
-            "研究论点、风险预算）均未触发；不覆盖未自动计算的基本面条件"
-        )
+        lines.append("今日无需处理：程序检查（止损、跌幅、行业偏离、Tier、到期预警与L3、"
+                     "研究论点、风险预算）均未触发；不覆盖未自动计算的基本面条件")
     if watch_lines:
         lines.append("留意：")
         lines += watch_lines
 
     lines.append("持仓（离第一档止损由近到远）：")
-    ordered = sorted(
-        holdings,
-        key=lambda item: (_brief_stop_distance(item) is None, _brief_stop_distance(item) or 0),
-    )
-    for item in ordered:
+    def order(item):
+        distance = _brief_stop_distance(item)
+        return distance is None, distance
+
+    for item in sorted(holdings, key=order):
         quote = item["quote"]
         price = quote["price"]
         if not price:
@@ -909,77 +877,52 @@ def format_daily_brief(snapshot: dict, extra: list[str], today: str) -> str:
             else "已破第一档" if distance < 0
             else f"距止损 {distance:.1%}"
         )
-        lines.append(
-            " ".join(
-                part
-                for part in (
-                    item["name"] or item["code"],
-                    f"{price:.2f}",
-                    f"{change:+.2f}%" if change is not None else "",
-                    f"仓位{weight:.1f}%" if weight is not None else "",
-                    f"｜{stop_text}",
-                )
-                if part
-            )
-        )
+        parts = [item["name"] or item["code"], f"{price:.2f}"]
+        if change is not None:
+            parts.append(f"{change:+.2f}%")
+        if weight is not None:
+            parts.append(f"仓位{weight:.1f}%")
+        parts.append(f"｜{stop_text}")
+        lines.append(" ".join(parts))
 
     account = snapshot["account"]
     value = account["portfolio_value"]
     if value is None:
         lines.append("总资产尚无保存记录；后续随账户截图更新。")
     else:
-        parts = []
         weight = account["stock_weight_pct"]
         as_of = account["portfolio_value_as_of"]
         recorded = (account.get("portfolio_value_recorded_at") or "")[5:10]
         scope_note = "，账户范围待核" if account["denominator_scope_status"] == "unknown" else ""
-        if as_of:
-            source_note = f"，{as_of[5:10]} 估值{scope_note}"
-        elif recorded:
-            source_note = f"，{recorded} 记录，估值时点待核{scope_note}"
+        source_note = f"{as_of[5:10]} 估值" if as_of else "估值时点待核"
+        if recorded and not as_of:
+            source_note = f"{recorded} 记录，{source_note}"
+        basis = f"总资产 {value:,.0f} 元，{source_note}{scope_note}"
+        if weight is None:
+            parts = [basis]
         else:
-            source_note = f"，估值时点待核{scope_note}"
-        basis = f"总资产 {value:,.0f} 元{source_note}"
-        if weight is not None:
-            label = (
-                "股票仓位"
-                if snapshot["valuation_status"] == "exact"
-                else "已取价股票仓位（下限）"
-            )
-            parts.append(f"{label} {weight:.1f}%（{basis}）")
-        else:
-            parts.append(basis)
+            label = "股票仓位" if snapshot["valuation_status"] == "exact" else "已取价股票仓位（下限）"
+            parts = [f"{label} {weight:.1f}%（{basis}）"]
         budget = account["risk_policy"]["max_portfolio_risk_pct"]
         risk, is_lb = _brief_portfolio_risk(account)
-        if scope_blocked:
+        if "account_scope" in gaps:
             # The known lower bound uses an unconfirmed denominator, so no ratio is shown.
             parts.append("账户范围待核，风险预算暂不可算")
         elif risk is None:
             parts.append("止损风险不完整，已知下限不视为完整风险")
         elif is_lb:
             parts.append(f"第二档止损风险不完整（下限 {risk:.2f}% / 预算 {budget:g}%）")
-        elif risk > budget:
-            parts.append(f"第二档止损风险 {risk:.1f}% / 预算 {budget:g}%（超 {risk - budget:.1f} 点）")
         else:
-            parts.append(f"第二档止损风险 {risk:.1f}% / 预算 {budget:g}%（余 {budget - risk:.1f} 点）")
+            margin = f"超 {risk - budget:.1f}" if risk > budget else f"余 {budget - risk:.1f}"
+            parts.append(f"第二档止损风险 {risk:.1f}% / 预算 {budget:g}%（{margin} 点）")
         lines.append("组合：" + "；".join(parts))
 
     # review_due only schedules a re-check; ongoing yellow alerts stay rolled up here.
-    yellow = [
-        (item, alert)
-        for item in holdings
-        for alert in item["alerts"]
-        if alert["level"] != "red" and not alert["review_due_now"]
-    ]
+    yellow = [(item["name"], alert["review_due"]) for item in holdings for alert in item["alerts"]
+              if alert["level"] != "red" and not alert["review_due_now"]]
     if yellow:
-        counts: dict[str, int] = {}
-        for item, _alert in yellow:
-            counts[item["name"]] = counts.get(item["name"], 0) + 1
-        dues = sorted(alert["review_due"] for _item, alert in yellow if alert["review_due"])
-        lines.append(
-            f"黄色预警 {len(yellow)} 条持续中（"
-            + "、".join(f"{name} {count}" for name, count in counts.items())
-            + "）"
-            + (f"，最近复核 {dues[0]}" if dues else "")
-        )
+        counts = Counter(name for name, due in yellow)
+        soonest = min((due for _, due in yellow if due), default=None)
+        names = "、".join(f"{name} {count}" for name, count in counts.items())
+        lines.append(f"黄色预警 {len(yellow)} 条持续中（{names}）" + (f"，最近复核 {soonest}" if soonest else ""))
     return "\n".join(lines)

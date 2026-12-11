@@ -23,16 +23,13 @@ from a_share_research.account.cycle_models import CycleBaselineInitRequest, Cycl
 from a_share_research.account.positions import Cycle, PositiveId
 from a_share_research.account.reconciliation import Code, Event, Money, Value, money
 from a_share_research.core.market_data import MarketDataResult
-from a_share_research.policy import account_view, domain, models, monitor_engine as engine, registry, risk
+from a_share_research.policy import domain, models, monitor_engine as engine, registry, risk
+from a_share_research.policy.account_view import account_watermarks as watermarks
 from a_share_research.policy.portfolio_scenario import compare
 from a_share_research.policy.position_size import size
 
 log = logging.getLogger(__name__)
 CAPTURE_TIMEOUT = 25
-
-
-def watermarks(conn: sqlite3.Connection) -> dict | None:
-    return account_view.account_watermarks(conn)
 
 
 def _active(conn, expected_id=None):
@@ -85,11 +82,7 @@ def cycle_facts(conn, account_id: str, *, seed_reference_cost: Money | None = No
     if row is None:
         raise registry.PolicyError('尚未建立账户成本期初')
     projection = json.loads(row[0])
-    active = conn.execute('''
-        SELECT j.batch_id,j.business_id,j.event FROM account_journal j
-        LEFT JOIN account_voids v ON v.event_id=j.id
-        WHERE j.account_id=? AND v.event_id IS NULL ORDER BY j.id
-    ''', (account_id,)).fetchall()
+    active = position_store.active_journal(conn, account_id)
     dividends = position_store.batch_context(account_id, position_store.active_batch_requests(conn, active),
                                              'position_distributions')
     events = {r['business_id']: Event.model_validate_json(r['event']) for r in active}
@@ -153,11 +146,11 @@ def _read_capture(conn, source, parameters, action, request) -> Capture:
 
 def _history(code: str) -> engine.DividendHistory:
     from a_share_research.core.providers.tushare_financials import TushareDividendProvider
+    from a_share_research.market import frame_records
 
     try:
         result = TushareDividendProvider().fetch_dividend_history(code)
-        rows = (None if result.value is None else
-                result.value.astype(object).where(result.value.notna(), None).to_dict('records'))
+        rows = frame_records(result.value) if result.value is not None else None
         return engine.DividendHistory(rows=rows, status=result.status, source=result.source,
                                       fetched_at=result.fetched_at, source_as_of=result.source_as_of,
                                       error_code=result.error_code)
@@ -248,11 +241,9 @@ def _calculate(action, capture):
     if action == 'holdings_check':
         return engine.evaluate_holdings_check(capture.cycles, capture.quotes, now=capture.now,
                                               market_snapshot=capture.market_snapshot)
-    snapshot = engine.evaluate_monitor(capture.cycles, capture.quotes, ledger_cash=capture.ledger_cash,
-                                       risk_policy=capture.risk_policy, account_scope=capture.account_scope,
-                                       now=capture.now, quote_day=capture.quote_day,
-                                       industry_result=capture.industry_result, research_result=capture.research_result,
-                                       valuation_quotes=capture.valuation_quotes)
+    inputs = {name: getattr(capture, name) for name in (
+        'ledger_cash', 'risk_policy', 'account_scope', 'now', 'quote_day', 'industry_result', 'research_result', 'valuation_quotes')}
+    snapshot = engine.evaluate_monitor(capture.cycles, capture.quotes, **inputs)
     if action == 'daily_brief':
         dividends = engine.check_unrecorded_dividends(capture.cycles, capture.histories, today=capture.now.date())
         return engine.evaluate_daily_brief(snapshot, dividends, today=capture.now.date())

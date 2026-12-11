@@ -32,21 +32,14 @@ class RiskParameters:
         has_value = self.portfolio_value is not None
         scope_known = has_value and self.account_scope is not None
         as_of_known = has_value and self.portfolio_value_as_of is not None
-        return {
-            "account_scope": self.account_scope,
-            "portfolio_value_as_of": self.portfolio_value_as_of,
-            "denominator_scope_status": "provided" if scope_known else "unknown",
-            "denominator_freshness_status": "as_of_provided"
-            if as_of_known
-            else "unknown",
-            "denominator_requires_review": not (scope_known and as_of_known),
-            "denominator_components": {
-                "account_value": money(self.portfolio_value) - money(self.off_account_strategy_cash),
-                "off_account_strategy_cash": money(self.off_account_strategy_cash),
-            }
-            if has_value
-            else None,
-        }
+        components = None
+        if has_value:
+            off_account = money(self.off_account_strategy_cash)
+            components = dict(account_value=money(self.portfolio_value) - off_account, off_account_strategy_cash=off_account)
+        return dict(account_scope=self.account_scope, portfolio_value_as_of=self.portfolio_value_as_of,
+                    denominator_scope_status="provided" if scope_known else "unknown",
+                    denominator_freshness_status="as_of_provided" if as_of_known else "unknown",
+                    denominator_requires_review=not (scope_known and as_of_known), denominator_components=components)
 
 
 def _limit(value: object, field: str) -> None:
@@ -69,14 +62,9 @@ def validate_decision_parameters(parameters: dict) -> None:
 
 def untradable_boards(value: object) -> list[str]:
     """Validate a policy's boards the account cannot trade."""
-    if (
-        not isinstance(value, list)
-        or any(item not in boards.RESTRICTABLE for item in value)
-        or len(set(value)) != len(value)
-    ):
-        raise RiskPolicyError(
-            f"untradable_boards must be a list of distinct values from {', '.join(boards.RESTRICTABLE)}"
-        )
+    if (not isinstance(value, list) or any(item not in boards.RESTRICTABLE for item in value)
+            or len(set(value)) != len(value)):
+        raise RiskPolicyError(f"untradable_boards must be a list of distinct values from {', '.join(boards.RESTRICTABLE)}")
     return list(value)
 
 
@@ -97,14 +85,9 @@ def loads_json(raw: str) -> dict:
 
 
 def _timestamp(value: object, field: str) -> datetime:
-    if isinstance(value, str):
-        try:
-            stamp = datetime.fromisoformat(value)
-        except ValueError:
-            pass
-        else:
-            if stamp.tzinfo is not None and stamp.utcoffset() is not None:
-                return stamp
+    stamp = _parse_time(value, default_tz=None)
+    if stamp is not None and stamp.utcoffset() is not None:
+        return stamp
     raise RiskPolicyError(f"parameters.{field} must be a timezone-aware ISO timestamp")
 
 
@@ -272,19 +255,7 @@ def assess(positions: list[dict], portfolio_value: Decimal | None, limits: dict,
                 breaches=breaches)
 
 
-OFFICIAL_SOURCE_MARKERS = (
-    "official",
-    "exchange",
-    "sse",
-    "szse",
-    "bse",
-    "csrc",
-    "证监会",
-    "交易所",
-    "公司公告",
-    "年报",
-    "审计",
-)
+OFFICIAL_SOURCE_MARKERS = ("official", "exchange", "sse", "szse", "bse", "csrc", "证监会", "交易所", "公司公告", "年报", "审计")
 _UNTRUSTED_SOURCE_MARKERS = ("news", "search", "media", "雪球", "东方财富", "新闻")
 # Market snapshots this system computes against TuShare's published exchange limit
 # prices, admitted by exact source list so a free-form label cannot borrow them.
@@ -307,27 +278,22 @@ def _sources(value: Any) -> list[str]:
 
 
 def _official(sources: list[str]) -> bool:
-    if not sources:
-        return False
     lowered = " ".join(sources).lower()
-    return not any(
-        marker.lower() in lowered for marker in _UNTRUSTED_SOURCE_MARKERS
-    ) and any(marker.lower() in lowered for marker in OFFICIAL_SOURCE_MARKERS)
+    return (not any(marker in lowered for marker in _UNTRUSTED_SOURCE_MARKERS)
+            and any(marker in lowered for marker in OFFICIAL_SOURCE_MARKERS))
 
 
-def _parse_time(value: Any) -> datetime | None:
+def _parse_time(value: Any, *, default_tz=CST) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=CST)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=default_tz)
 
 
-def market_snapshot_status(
-    snapshot: Mapping[str, Any] | None, now: datetime
-) -> dict[str, Any]:
+def market_snapshot_status(snapshot: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]:
     """Validate P3 market snapshot freshness and coverage without fetching it."""
     snap = snapshot or {}
     def count_value(value):
@@ -348,52 +314,25 @@ def market_snapshot_status(
     final = bool(snap.get("is_final", snap.get("final")))
     computed = COMPUTED_SNAPSHOT_SOURCES.get(tuple(sources))
     trusted = (computed is not None and (computed or not final)) or _official(sources)
-    fresh = as_of is not None and (
-        final
-        and as_of.date() == current.date()
-        or not final
-        and age is not None
-        and timedelta(seconds=-_CAPTURE_LAG_SECONDS) <= age <= timedelta(seconds=120)
-    )
-    complete = bool(
-        count is not None
-        and coverage_valid
-        # Unresolved stocks cannot move the count across the threshold.
-        and (
-            count > LIQUIDITY_SHOCK_LIMIT_DOWNS
-            or count + unresolved <= LIQUIDITY_SHOCK_LIMIT_DOWNS
-        )
-        and bool(snap.get("coverage", snap.get("coverage_status")))
-        and bool(snap.get("status", snap.get("snapshot_status")))
-        and trusted
-        and fresh
-    )
-    lower_bound_confirmed = bool(
-        count is not None and count > LIQUIDITY_SHOCK_LIMIT_DOWNS and trusted and fresh
-    )
-    return {
-        "status": "clear" if complete else "incomplete",
-        "complete": complete,
-        "lower_bound_confirmed": lower_bound_confirmed,
-        "limit_down_count": count,
-        "lower_bound": count,
-        "as_of": snap.get("as_of"),
-        "sources": sources,
-        "reason_code": "market_snapshot_valid"
-        if complete
-        else "market_snapshot_incomplete",
-    }
+    same_day_final = final and as_of is not None and as_of.date() == current.date()
+    live = not final and age is not None and timedelta(seconds=-_CAPTURE_LAG_SECONDS) <= age <= timedelta(seconds=120)
+    usable_source = trusted and (same_day_final or live)
+    lower_bound_confirmed = count is not None and count > LIQUIDITY_SHOCK_LIMIT_DOWNS and usable_source
+    # Coverage is sufficient only when unresolved stocks cannot change the gate.
+    complete = bool(count is not None and coverage_valid
+                    and (count > LIQUIDITY_SHOCK_LIMIT_DOWNS or count + unresolved <= LIQUIDITY_SHOCK_LIMIT_DOWNS)
+                    and snap.get("coverage", snap.get("coverage_status")) and snap.get("status", snap.get("snapshot_status"))
+                    and usable_source)
+    return dict(status="clear" if complete else "incomplete", complete=complete, lower_bound_confirmed=lower_bound_confirmed,
+                limit_down_count=count, lower_bound=count, as_of=snap.get("as_of"), sources=sources,
+                reason_code="market_snapshot_valid" if complete else "market_snapshot_incomplete")
 
 
 def liquidity_shock_gate(payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Pure P3 one-shot defer state machine for a second-stop candidate."""
     data: dict[str, Any] = dict(payload or {})
     if not data.get("stop_loss_triggered"):
-        return {
-            "status": "not_applicable",
-            "action_eligible": False,
-            "reason_code": "stop_loss_20_not_triggered",
-        }
+        return dict(status="not_applicable", action_eligible=False, reason_code="stop_loss_20_not_triggered")
     quote = data.get("quote")
     if quote is None:
         quote = {}
@@ -403,11 +342,7 @@ def liquidity_shock_gate(payload: Mapping[str, Any] | None = None) -> dict[str, 
     price = _number(quote.get("price", data.get("price")))
     line = _number(data.get("stop_loss_20"))
     if price is None or line is None or line <= 0:
-        return {
-            "status": "incomplete",
-            "action_eligible": False,
-            "reason_code": "quote_or_stop_line_missing",
-        }
+        return dict(status="incomplete", action_eligible=False, reason_code="quote_or_stop_line_missing")
     now = data.get("now")
     if not isinstance(now, datetime):
         raise ValueError("liquidity shock review requires the captured evaluation time")
@@ -422,16 +357,10 @@ def liquidity_shock_gate(payload: Mapping[str, Any] | None = None) -> dict[str, 
     if started is not None:
         line = _number(existing.get("original_stop_loss_20")) or line
         due = started + timedelta(hours=24)
-        result = {
-            "status": "deferred",
-            "action_eligible": False,
-            "reason_code": "price_stop2_liquidity_defer",
-            "defer_started_at": started.isoformat(),
-            "review_due": due.isoformat(),
-            "original_price": existing.get("original_price", price),
-            "original_stop_loss_20": existing.get("original_stop_loss_20", line),
-            "market_snapshot": data.get("market_snapshot"),
-        }
+        result = dict(status="deferred", action_eligible=False, reason_code="price_stop2_liquidity_defer",
+                      defer_started_at=started.isoformat(), review_due=due.isoformat(),
+                      original_price=existing.get("original_price", price),
+                      original_stop_loss_20=existing.get("original_stop_loss_20", line), market_snapshot=data.get("market_snapshot"))
         if now < due:
             return result
     elif not market["complete"]:

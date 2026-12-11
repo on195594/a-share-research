@@ -160,7 +160,7 @@ def test_execute_gathers_fresh_material_instead_of_interrupted_snapshot(conn, sn
 def test_resumed_run_clears_error_on_success(conn):
     run_id, _ = interrupted(conn)
     worker.recover(conn)
-    assert row(conn, run_id)["error"] == worker.AUTO_RESUME_ERROR
+    assert row(conn, run_id)["error"] == db.AUTO_RESUME_ERROR
     # Research passed branch clears error
     research.publish(conn, run_id, MATERIAL, "2025-12-31", True, "值得继续研究",
                      {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period, "summary": "值得继续研究"},
@@ -171,7 +171,7 @@ def test_resumed_run_clears_error_on_success(conn):
 
     # Price done branch clears error
     price_run = db.create_run(conn, "600519", "price-resume-1", run_request=PriceRun(), status="running")
-    db.update_run(conn, price_run, error=worker.AUTO_RESUME_ERROR)
+    db.update_run(conn, price_run, error=db.AUTO_RESUME_ERROR)
     price.publish(conn, price_run, "600519", "贵州茅台", {"as_of": "2026-10-31", "expires": "2026-11-01", "summary": "2025-12-31 估值"})
     finished_price = row(conn, price_run)
     assert finished_price["status"] == "done"
@@ -202,7 +202,7 @@ def test_recovery_only_changes_owned_work(conn, lane):
     worker.recover(conn, lane)
     assert [row(conn, run) for run in untouched] == before
     resumed = row(conn, runs[worker.LANE_KINDS[lane]])
-    assert (resumed["status"], resumed["error"]) == ("queued", worker.AUTO_RESUME_ERROR)
+    assert (resumed["status"], resumed["error"]) == ("queued", db.AUTO_RESUME_ERROR)
     decision = tuple(conn.execute("SELECT status,error FROM capital_decision_tasks").fetchone())
     scan_status = conn.execute("SELECT status FROM scans").fetchone()[0]
     batch_status = conn.execute("SELECT status FROM batches").fetchone()[0]
@@ -407,7 +407,7 @@ time.sleep(30)
     recovered_row = row(conn, run_id)
     assert recovered_row["status"] == "queued"
     assert recovered_row["step"] == "resumed"
-    assert recovered_row["error"] == worker.AUTO_RESUME_ERROR
+    assert recovered_row["error"] == db.AUTO_RESUME_ERROR
 
     scoring_row = conn.execute(
         "SELECT status, error_code, error, finished_at FROM scheduled_runs WHERE job='judgment_scoring'"

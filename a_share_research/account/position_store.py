@@ -51,6 +51,12 @@ def state(conn, principal, account_id: str) -> dict:
                 cash_flow_scope='since_opening',projection=json.loads(row['projection']))
 
 
+def active_journal(conn, account_id: str):
+    """Read the account's surviving financial events in their replay order."""
+    return conn.execute('SELECT j.* FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id '
+                        'WHERE j.account_id=? AND v.event_id IS NULL ORDER BY j.id', (account_id,)).fetchall()
+
+
 def active_batch_requests(conn, rows):
     """Yield each original request with its active business IDs in journal order."""
     active = {}
@@ -94,8 +100,7 @@ def inspect(conn, *, account_id: str | None = None):
             opening = Opening.model_validate_json(book['opening'])
             if positions.replay(seeds,[],{})['positions'] != {k:v for k,v in opening.positions.items() if v}:
                 raise ValueError('期初股数不一致')
-            rows = conn.execute('SELECT j.* FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id'
-                                ' WHERE j.account_id=? AND v.event_id IS NULL ORDER BY j.id',(account,)).fetchall()
+            rows = active_journal(conn, account)
             batches = list(active_batch_requests(conn, rows))
             replayed = positions.replay(seeds,[(r['business_id'],Event.model_validate_json(r['event'])) for r in rows],
                                         batch_context(account, batches, 'position_entries'),

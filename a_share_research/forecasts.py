@@ -5,7 +5,9 @@ a closed interval for one financial-table row in the next periodic report, in th
 period is disclosed it scores against the table: interval hit, and whether the interval midpoint beats the
 naive forecast that the base period simply continues. See docs/judgment-validation.md.
 """
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+
+from a_share_research import valuation
 
 CONFIDENCE = (60, 75, 90)
 MIN_FORECASTS = 2
@@ -29,13 +31,7 @@ def base_period(table: list[dict]) -> str | None:
 
 
 def _number(value) -> Decimal | None:
-    if isinstance(value, bool) or not isinstance(value, int | float | str):
-        return None
-    try:
-        number = Decimal(str(value))
-    except InvalidOperation:
-        return None
-    return number if number.is_finite() else None
+    return valuation.finite_number(value, accepted=(int, float, str))
 
 
 def problems(forecast, table: list[dict]) -> list[str]:

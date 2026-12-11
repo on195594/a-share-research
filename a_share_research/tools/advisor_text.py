@@ -11,6 +11,12 @@ from a_share_research.policy import models
 REASONS = {"major_risk": "发现风险公告", "pending_review": "有新信息待核实", "review_failed": "自动复核未完成",
            "judgment_changed": "研究更新", "current_zone_changed": "估值位置变化",
            "checkpoint_deviated": "披露偏离预测区间", "add_trigger_missed": "加仓条件未达到"}
+CONCLUSIONS = {
+    "major_risk": "发现风险公告，需要优先核实影响；不等于风险已确认或必须立即卖出。",
+    "review_failed": "自动复核没有完成，暂不能确认新信息的影响；失败不代表风险消失。",
+    "checkpoint_deviated": "披露值偏离原预测区间，需要复核判断及偏离原因。",
+    "add_trigger_missed": "披露值未达到原加仓条件，需要重新核对持仓判断。",
+}
 ZONES = {"测算支持区": "模型认为估值较有吸引力", "中性区": "模型认为估值居中",
          "测算透支区": "模型认为价格偏贵"}
 ACTIONS = {"covered": "已有报告", "queued_review": "已安排研究复核", "deferred": "等待研究复核",
@@ -41,18 +47,16 @@ def card_line(card: dict | None, *, summary: bool = True) -> str:
             parts.append(f"估值参考：较有吸引力≤{Decimal(str(z['support_below'])):.2f}元，偏贵≥{Decimal(str(z['stretched_above'])):.2f}元")
     if summary and current.get("note"):
         parts.append(current["note"])
-    failure = card.get("check_failure")
-    if failure:
+    if failure := card.get("check_failure"):
         parts.append(f"披露机械核对未完成：{failure['reason']}"
                      f"（报告 #{failure['report_id']}，扫描 #{failure['scan_id']}）")
     return "；".join(parts)
 
 
 def change_lines(item: dict) -> list[str]:
-    change = item.get("change")
-    if item["reason"] == "judgment_changed" and not change:
-        return ["变化明细未提供，暂不能判断具体改变了什么；请核对原报告。"]
-    if item["reason"] == "judgment_changed" and change:
+    if item["reason"] == "judgment_changed":
+        if not (change := item.get("change")):
+            return ["变化明细未提供，暂不能判断具体改变了什么；请核对原报告。"]
         before, after = change["before"], change["after"]
         lines = []
         if before.get("verdict") == after.get("verdict"):
@@ -79,18 +83,10 @@ def notice_text(item: dict, held_codes: set[str] | None, public_base: str = "") 
     reason, card = item["reason"], item.get("card")
     pending = bool(card and card.get("status") != "有效") or reason == "pending_review"
     zone = ((card or {}).get("current") or {}).get("current_zone")
-    if reason == "major_risk":
-        conclusion = "发现风险公告，需要优先核实影响；不等于风险已确认或必须立即卖出。"
-    elif reason == "review_failed":
-        conclusion = "自动复核没有完成，暂不能确认新信息的影响；失败不代表风险消失。"
-    elif reason == "checkpoint_deviated":
-        conclusion = "披露值偏离原预测区间，需要复核判断及偏离原因。"
-    elif reason == "add_trigger_missed":
-        conclusion = "披露值未达到原加仓条件，需要重新核对持仓判断。"
-    elif pending:
-        conclusion = "新信息尚未核实，旧估值区间暂不能作为决策依据。"
-    else:
-        conclusion = ZONES.get(zone or "", "研究已更新，当前估值位置尚不明确") + "。"
+    conclusion = CONCLUSIONS.get(reason)
+    if conclusion is None:
+        conclusion = ("新信息尚未核实，旧估值区间暂不能作为决策依据。" if pending else
+                      ZONES.get(zone or "", "研究已更新，当前估值位置尚不明确") + "。")
     # Subscription/L5 membership is not evidence of an account position.
     held = None if held_codes is None else item["code"] in held_codes
     if held is None:
