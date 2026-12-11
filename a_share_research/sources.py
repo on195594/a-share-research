@@ -206,7 +206,7 @@ def _pages(pdf: Path, sha: str, mode: str) -> list[str]:
     if pages is not None:
         return pages
     db.DATA.mkdir(parents=True, exist_ok=True)
-    with fs_atomic.file_lock(db.DATA / f".pdf-extract-{sha[:16]}.lock"):
+    with fs_atomic.file_lock(db.DATA / ".pdf-extract.lock"):
         pages = _read_cached_pages(cache, identity)
         if pages is not None:
             return pages

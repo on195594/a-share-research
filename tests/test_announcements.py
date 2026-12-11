@@ -160,7 +160,7 @@ def test_concurrent_cache_misses_extract_once(tmp_path, monkeypatch):
                 process.terminate()
                 process.join()
     assert extractions.value == 1
-    assert (data / f".pdf-extract-{SHA[:16]}.lock").is_file()
+    assert (data / ".pdf-extract.lock").is_file()
     monkeypatch.setattr(db, "DATA", data)
     with patch.object(fcntl, "flock", side_effect=AssertionError("缓存命中不应加锁")):
         assert "100,000.52万元" in sources._pages(pdf, SHA, "-layout")[0]

@@ -567,3 +567,37 @@ def test_sign_and_non_compound_currency_unit_consistency():
     assert any(p["where"] == "financial[0]" and "只来自显式假设的测算" in p["problem"] for p in problems), problems
 
 
+def test_sign_follows_candidate_across_currency_units_and_written_directions():
+    from copy import deepcopy
+
+    mat = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    # Values mirror real samples: 600309-style Q1 loss -0.24亿元 (tests/data/since-prior-600309.json),
+    # 603606 H1 operating cash outflow -1.57亿元 (tests/data/continuation-records.json).
+    mat.table.append({"id": "T.np_q1", "label": "归母净利润", "unit": "亿元",
+                      "values": {"2026-03-31": "-0.24"}, "exact_values": {"2026-03-31": "-0.24"}})
+    mat.table.append({"id": "T.ocf_h1", "label": "经营现金流净额", "unit": "亿元",
+                      "values": {"2026-06-30": "-1.57"}, "exact_values": {"2026-06-30": "-1.57"}})
+    mat.pages[12] = "前三季度医美板块营业收入同比下降42.20%。"
+    mat.raw_pages[12] = mat.pages[12]
+    decline_quote = {"source": "D0", "page": 12, "quote": mat.pages[12]}
+    np_q1 = [{"ref": "T.np_q1", "period": "2026-03-31"}]
+    ocf_h1 = [{"ref": "T.ocf_h1", "period": "2026-06-30"}]
+
+    for text, cites in (
+        ("前三季度医美板块营业收入同比增长率为-42.20%。", [decline_quote]),
+        ("前三季度医美板块营业收入同比下降42.20%。", [decline_quote]),
+        ("上半年录得1.57亿元的经营现金净流出。", ocf_h1),
+        ("上半年经营现金净流出1.57亿元。", ocf_h1),
+        ("一季度归母净利润为-24,000,000元。", np_q1),
+    ):
+        assert check(report(financial=[{"text": text, "cites": cites}]), deepcopy(mat)) == [], text
+
+    for bad_text, cites in (
+        # Synthetic forged variant: -0.24亿元 loss restated in 元 as a profit (explicit and implicit sign).
+        ("一季度归母净利润为+24,000,000元。", np_q1),
+        ("一季度归母净利润为24,000,000元。", np_q1),
+        # Synthetic forged variant: the outflow restated as an inflow.
+        ("上半年经营现金净流入1.57亿元。", ocf_h1),
+    ):
+        problems = check(report(financial=[{"text": bad_text, "cites": cites}]), deepcopy(mat))
+        assert [p["where"] for p in problems] == ["financial[0]"], (bad_text, problems)

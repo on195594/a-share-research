@@ -24,7 +24,6 @@ log = logging.getLogger(__name__)
 
 _shutdown_requested = False
 _active_proc: subprocess.Popen | None = None
-_PINNED_PI_RUNTIME: dict[Path, str] = {}
 
 
 class WorkerShutdown(BaseException):
@@ -74,30 +73,23 @@ def _agent_dir() -> Path:
     return Path(configured).resolve()
 
 
-def _resolve_pi_runtime(source: Path | None = None, *, refresh: bool = False) -> str | None:
-    """Resolve and pin install/releases/<version> so live workers ignore later version bumps."""
-    if source is None:
-        try:
-            source = _agent_dir()
-        except ValueError:
-            return None
-    if not refresh and source in _PINNED_PI_RUNTIME:
-        return _PINNED_PI_RUNTIME[source]
+def _resolve_pi_runtime() -> str | None:
+    """Resolve install/releases/<version> at each launch, so a run keeps one release while the
+    next run (and the hot-override preflight in its own process) sees the same current version."""
+    try:
+        source = _agent_dir()
+    except ValueError:
+        return None
     try:
         version = (source / "install" / "current-version").read_text(encoding="utf-8").strip()
     except OSError:
-        _PINNED_PI_RUNTIME.pop(source, None)
         return None
     if not version or "/" in version or "\\" in version or version in {".", ".."}:
-        _PINNED_PI_RUNTIME.pop(source, None)
         return None
     release_dir = (source / "install" / "releases" / version).resolve()
     if not (release_dir / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "index.js").is_file():
-        _PINNED_PI_RUNTIME.pop(source, None)
         return None
-    pinned = str(release_dir)
-    _PINNED_PI_RUNTIME[source] = pinned
-    return pinned
+    return str(release_dir)
 
 
 def _env(profile: ModelProfile) -> dict[str, str]:
@@ -165,7 +157,6 @@ def check_profile(active: ActiveProfile) -> dict:
     source = _agent_dir()
     if not source.is_dir():
         raise ValueError(f"PI_AGENT_DIR 目录不存在：{source}")
-    _resolve_pi_runtime(source, refresh=True)
     with tempfile.TemporaryDirectory() as directory:
         agent = Path(directory)
         for name in ("auth.json", "models-store.json"):

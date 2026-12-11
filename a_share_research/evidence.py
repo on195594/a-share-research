@@ -378,6 +378,7 @@ CURRENCY_FACTORS = {
 _CURRENCY_UNIT_RE = re.compile(r"\s*(万亿元|亿元|百万元|万元|千元|元)(?!\s*[/／每])")
 _RANGE_PREFIX_RE = re.compile(r"(?:\d|[%％倍元万亿股天点])$")
 _ANAPHORA_RE = re.compile(r"^\s*(?:若|如果|倘若|如|其|该|此|上述)")
+_CLAUSE_END_RE = re.compile(r"[，,。；;！？!?\n]")
 _NEGATIVE_CUE_RE = re.compile(
     r"减少|下降|下滑|下跌|回落|降低|缩减|收缩|萎缩|亏损|净流出|流出|负增长|负值|负数|"
     r"降幅|跌幅|折价|跑输|低于|弱于|落后|少于|差额|缺口|减值|计提|冲减|扣减|拖累|"
@@ -422,6 +423,12 @@ def _is_range_hyphen(token: str, before: str) -> bool:
     return token[:1] in ("-", "−", "－") and bool(_RANGE_PREFIX_RE.search(before))
 
 
+def _trailing_negative_cue(after: str) -> bool:
+    """A direction word following the figure in the same clause, e.g. "1.57亿元的经营现金净流出"."""
+    end = _CLAUSE_END_RE.search(after)
+    return bool(_NEGATIVE_CUE_RE.search(after[: end.start() if end else None][:16]))
+
+
 def checked_numbers(text: str) -> list[CheckedFigure]:
     cleaned = _blank_iso_dates(text)
     out = []
@@ -443,7 +450,8 @@ def checked_numbers(text: str) -> list[CheckedFigure]:
         boundary = max((cleaned.rfind(sep, 0, match.start()) for sep in ("。", "！", "？", "!", "?", "\n")), default=-1)
         clause = cleaned[boundary + 1 : match.start()]
         window = cleaned[max(0, match.start() - 40) : match.start()] if (boundary >= 0 and _ANAPHORA_RE.match(clause)) else clause[-40:]
-        allows_negative = (sign == -1) or (sign is None and bool(_NEGATIVE_CUE_RE.search(window)))
+        allows_negative = (sign == -1) or (sign is None and (bool(_NEGATIVE_CUE_RE.search(window))
+                                                            or _trailing_negative_cue(cleaned[match.end():])))
         unit_match = _CURRENCY_UNIT_RE.match(cleaned[match.end():])
         out.append(CheckedFigure(value=value, decimals=decimals, sign=sign,
                                  allows_negative=allows_negative,
@@ -473,6 +481,8 @@ def quote_candidates(text: str) -> list[SupportCandidate]:
                 out.append(SupportCandidate(-val))
             else:
                 out.extend((SupportCandidate(val), SupportCandidate(-val)))
+        elif val > 0 and (_NEGATIVE_CUE_RE.search(raw_before[-8:]) or _trailing_negative_cue(cleaned[match.end():])):
+            out.extend((SupportCandidate(val), SupportCandidate(-val)))
         else:
             out.append(SupportCandidate(val))
     return out
@@ -482,9 +492,9 @@ def supported_figure(figure: CheckedFigure, candidates: list[SupportCandidate]) 
     tolerance = 0.5 * 10 ** -figure.decimals + 1e-9
     for cand in candidates:
         if figure.value > tolerance:
-            if figure.sign == -1 and cand.value > tolerance:
+            if figure.sign == -1 and cand.value > 0:
                 continue
-            if (figure.sign == 1 or (figure.sign is None and not figure.allows_negative)) and cand.value < -tolerance:
+            if (figure.sign == 1 or (figure.sign is None and not figure.allows_negative)) and cand.value < 0:
                 continue
         if figure.unit is not None and cand.unit is not None:
             scales = (CURRENCY_FACTORS[cand.unit] / CURRENCY_FACTORS[figure.unit],)

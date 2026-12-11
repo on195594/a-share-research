@@ -478,7 +478,7 @@ def test_publish_override_locked_permissions_backup_and_resumed_run_guard(tmp_pa
         conn.close()
 
 
-def test_runner_env_pins_pi_runtime_until_check_profile_refreshes(tmp_path, monkeypatch):
+def test_runner_env_and_preflight_resolve_the_same_current_pi_release(tmp_path, monkeypatch):
     agent_dir = tmp_path / "pi-agent"
     install_dir = agent_dir / "install"
     install_dir.mkdir(parents=True)
@@ -490,19 +490,20 @@ def test_runner_env_pins_pi_runtime_until_check_profile_refreshes(tmp_path, monk
 
     monkeypatch.setenv("PI_AGENT_DIR", str(agent_dir))
     monkeypatch.delenv("PI_RUNTIME", raising=False)
-    monkeypatch.setattr(runner_process, "_PINNED_PI_RUNTIME", {})
 
     env1 = runner_process._env(PROFILE)
     expected_v1 = str((install_dir / "releases" / "1.0.0").resolve())
     assert env1["PI_RUNTIME"] == expected_v1
 
-    # Empty PI_RUNTIME (e.g. from .env) still falls back to the pinned release directory.
+    # Empty PI_RUNTIME (e.g. from .env) still falls back to the current release directory.
     monkeypatch.setenv("PI_RUNTIME", "")
     assert runner_process._env(PROFILE)["PI_RUNTIME"] == expected_v1
 
-    # Updating current-version on disk does not shift an active worker until refreshed.
+    # A host upgrade reaches the next launch of a long-lived worker, matching what the preflight
+    # (run in a separate process by `--apply`) validates.
     (install_dir / "current-version").write_text("1.1.0\n", encoding="utf-8")
-    assert runner_process._env(PROFILE)["PI_RUNTIME"] == expected_v1
+    expected_v2 = str((install_dir / "releases" / "1.1.0").resolve())
+    assert runner_process._env(PROFILE)["PI_RUNTIME"] == expected_v2
 
     seen_envs = []
 
@@ -512,7 +513,6 @@ def test_runner_env_pins_pi_runtime_until_check_profile_refreshes(tmp_path, monk
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     checked = runner_process.check_profile(model_profile.load_active())
-    expected_v2 = str((install_dir / "releases" / "1.1.0").resolve())
     assert checked["ok"] is True
     assert seen_envs[-1]["PI_RUNTIME"] == expected_v2
     assert runner_process._env(PROFILE)["PI_RUNTIME"] == expected_v2
