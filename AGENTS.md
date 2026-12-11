@@ -25,7 +25,7 @@
 ## 授权
 
 **常设授权（直接执行）**：
-- 端到端主导设计、编码、文档、验证与仓库提交推送；可自主识别改进项，调整提示词、研究工具、机械核验、方法卡、`a_share_research/policy/v0/`（规则实现、`RULES.md`、`guide/`）以及 [`model_profile.json`](a_share_research/model_profile.json)（角色与运行上限）和 `DATA_DIR/models.json`；可委派子任务，提交前须核验其改动与测试结果。
+- 端到端主导设计、编码、文档、验证与仓库提交推送；可自主识别改进项，调整提示词、研究工具、机械核验、方法卡、`a_share_research/policy/`（规则实现、`RULES.md`、`guide/`）以及 [`model_profile.json`](a_share_research/model_profile.json)（角色与运行上限）和 `DATA_DIR/models.json`；可委派子任务，提交前须核验其改动与测试结果。
 - 使用 `uv add` / `uv remove` 管理开发与生产依赖并提交 `uv.lock`（新增生产依赖自审必要性与镜像影响，无需逐次审批）；运行真实付费行情与模型研究/评估任务（含单股验证、评估集与同材料稳定性对照）。
 - 启停开发实例、常规运维 Web/MCP 与宿主客户端（含生产 `backup`/`integrity`、只读 MCP、`ops/hermes/install.py --apply`、`ops/clients/prepare.py` 与按需安装）。
 - 按[凭据与验收规程](README.md#凭据签发与发布后只读验收)签发 ≤15 分钟只读 `login_token`；私有临时状态仅用于只读页，跳过规程所列的 403 路径，用毕或异常须吊销并清理。
@@ -45,7 +45,7 @@
 
 ## 工程与数据规范
 
-- **代码分层、凭据与错误处理**：模块依赖方向与静态导入边界遵循[能力与状态归属](ARCHITECTURE.md#能力与状态归属)及 `tests/test_layering.py`。凭据严禁入库或经 stdout、命令行参数或日志明文输出，仓库外私有凭据文件权限须为 `0600`（宿主 pi 存储除外）。不得静默吞错：后台以 `logging` 记录，并在 Web/MCP/worker 入口边界返回明确且脱敏的错误状态；出现问题直接前向修复或回退提交。
+- **代码分层、凭据与错误处理**：模块依赖方向与静态导入边界遵循[能力与状态归属](ARCHITECTURE.md#能力与状态归属)及 `tests/test_layering.py`。v32 的 113 个模块按精确路径登记在九层 `TIER_MAP` 中，新增或移动模块须核对归属、子域隔离与全包无环门禁。非运维 Tier 3 的 SQL 放在所属查询或存储模块。凭据严禁入库或经 stdout、命令行参数或日志明文输出，仓库外私有凭据文件权限须为 `0600`（宿主 pi 存储除外）。不得静默吞错：后台以 `logging` 记录，并在 Web/MCP/worker 入口边界返回明确且脱敏的错误状态；出现问题直接前向修复或回退提交。
 - **迁移与幂等**：跨版本回退禁止用新版代码迁移恢复副本，见[数据层治理](ARCHITECTURE.md#数据层与迁移治理)与[跨版本回退](README.md#故障恢复与跨版本回退)。写接口的幂等键、凭据边界与非幂等操作以[工具注册表](a_share_research/tools/registry.py)及[工具契约](README.md#工具契约账户对账与政策操作)为准。
 
 ## 命令与测试
@@ -76,4 +76,4 @@
 | D2 资金决定与初筛记分 | 纯 `capital_decide`、年度初筛或前瞻记分逻辑 | 免增 `JUDGMENT_CONTRACT`：`capital_decide` 以确定性测试 + 隔离副本真实回放验收后经 `deploy` 发布；初筛与记分须通过确定性测试，并在隔离副本验证受影响案例与 1 个正常案例，满足历史回测依据、核查 `ENTRY_PATHS` 冻结批次影响并保持已冻结历史记分零漂移后经 `deploy` 发布 |
 | E 模型切换 | `DATA_DIR/models.json` 热覆写或默认档 `model_profile.json` | 热覆写在 worker 或同构环境经[热覆写入口](README.md#模型隔离热覆写与回归测试)完成合并校验、私有预检、在途检查、私有备份及原子安装，免发版。默认档改动跑 `tests/test_model_profile.py`，在无覆写的空 `/data` 预检裸默认档后发布（生产覆写可能遮蔽角色）。上线按 `profile_sha256` 分组观察[判断记分与稳定性](docs/judgment-validation.md#判断记分与稳定性) |
 | F 政策与账户 | `a_share_research/policy/`（规则实现、`RULES.md`、`guide/`）、`a_share_research/account/` 及鉴权/OAuth/MCP 权限边界 | 全类经 `deploy` 发布。发布前做确定性测试（鉴权/权限边界改动须含隔离负例验证）；改动 `a_share_research/policy/` 须实跑 `tests/test_policy_samples.py` 并核实非 `skipped`。`policy:IDENTITY`（`SCHEMA_VERSION = 4`）仅绑定所有者风险参数 `parameters`，规则实现与 `guide/` 文档版本随镜像 `GIT_COMMIT`（`code_commit`）固化并由 `policy_guide` 直读磁盘：改动 `.py` 投资规则语义须同步更新 `RULES.md` 与 `guide/`；发版由 `deploy.py` 只读校验生效政策与账本作用域，不自动轮换 `activation.id`（参数调整经 Web `/policy` 或 `policy.registry` 显式激活，见 [README](README.md#部署政策校验与回退)） |
-| G 迁移与配置 | 数据库迁移、`compose.yaml`、`.env`、`Dockerfile`、`pyproject.toml`/`uv.lock` | 迁移先在生产副本预演 `db migrate` 与 `integrity.py`；跨 schema 事前核对恢复步骤，需超轮替窗口留存时归档完整备份与旧镜像。配置变更先私下备份 `.env`（`0600`），保留 Web 健康端口映射，经 `deploy --allow-config` 发布；依赖/镜像变更须构建发布验收。失败或跨版本回退（恢复生产备份/切换数据目录仍须当次授权）按[故障恢复与跨版本回退](README.md#故障恢复与跨版本回退)执行 |
+| G 迁移与配置 | 数据库迁移、`compose.yaml`、`.env`、`Dockerfile`、`pyproject.toml`/`uv.lock` | v31 升 v32 先在隔离副本按 [README 离线切库规程](README.md#v31-至-v32-离线切库)导出并核对基准。33 表 `BASELINE_SCHEMA_V32` 以摘要冻结，后续升级在 `POST_BASELINE_MIGRATIONS` 追加，并在生产副本预演 `db migrate` 与 `integrity.py`。跨 schema 事前核对恢复步骤，需超轮替窗口留存时归档完整备份与旧镜像。配置变更先私下备份 `.env`（`0600`），保留 Web 健康端口映射，经 `deploy --allow-config` 发布；依赖/镜像变更须构建发布验收。失败或跨版本回退（恢复生产备份/切换数据目录仍须当次授权）按[故障恢复与跨版本回退](README.md#故障恢复与跨版本回退)执行 |

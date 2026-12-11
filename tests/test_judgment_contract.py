@@ -1,4 +1,60 @@
 import json
+from pathlib import Path
+
+from jinja2 import Environment, meta
+
+from a_share_research import contract, forecasts, gate, research_mcp, stance, valuation
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CONTRACT_27_DIGEST = "ff95ca6310d7cbfb6d25dad6fd44192ccf8ab95010f698cde0b7489b419b829c"
+
+
+def _contract_templates():
+    # Include the text behind {% include %}, including conditional output-schema sections.
+    pending = ["explore_system.j2", "compose_system.j2", "review_system.j2", "repair_system.j2",
+               "protocol.j2", "output_schema.j2", "patch_schema.j2", "events.j2"]
+    templates = {}
+    env = Environment()
+    while pending:
+        name = pending.pop()
+        if name in templates:
+            continue
+        source = (ROOT / "a_share_research" / "prompts" / name).read_text(encoding="utf-8")
+        templates[name] = source
+        pending.extend(meta.find_referenced_templates(env.parse(source)))
+    return templates
+
+
+def _surface_digest(templates):
+    def normalized(text):
+        return "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
+
+    tools = {tool.name: tool.input_schema for tool in research_mcp.CONTROL_TOOLS}
+    # gate owns canonical JSON encoding; the judgment thresholds in forecasts,
+    # stance and valuation modules belong to this contract surface.
+    return gate.digest({
+        "templates": {name: normalized(source) for name, source in templates.items()},
+        "tool_schemas": {name: tools[name] for name in ("submit_draft", "submit_patch", "review_decide")},
+        "gate": {name: value for name, value in vars(gate).items() if name.isupper()},
+        "forecasts": {"CONFIDENCE": forecasts.CONFIDENCE, "MIN_FORECASTS": forecasts.MIN_FORECASTS},
+        "stance": {"BOUNDARY": str(stance.BOUNDARY), "WAIT_MONTHS": stance.WAIT_MONTHS},
+        "valuation": {"HURDLE_RATE": str(valuation.HURDLE_RATE), "STRETCHED_RATE": str(valuation.STRETCHED_RATE),
+                      "MAX_EXIT_PE": valuation.MAX_EXIT_PE},
+        "method_cards": {p.name: normalized(p.read_text(encoding="utf-8")) for p in (ROOT / "method-cards").glob("*.md")},
+    })
+
+
+def test_contract_27_surface_digest():
+    assert contract.JUDGMENT_CONTRACT == 27
+    assert _surface_digest(_contract_templates()) == CONTRACT_27_DIGEST
+
+
+def test_contract_surface_detects_one_changed_template_character():
+    templates = _contract_templates()
+    original = _surface_digest(templates)
+    templates["review_system.j2"] = templates["review_system.j2"].replace("复核员", "复核人", 1)
+    assert _surface_digest(templates) != original
 
 
 def test_contract_filter_and_report_counts_use_captured_records(tmp_path, monkeypatch, caplog):

@@ -170,6 +170,9 @@ def test_github_callback_exchanges_bound_code_and_only_signs_in_owner(web, monke
         response = client.get("/oauth_callback", params={"state": state, "code": "test-code"})
         assert response.status_code == expected
         assert ("session" in client.cookies) == (outcome == "owner")
+        assert [row[0] for row in web.conn.execute("SELECT token_hash FROM sessions")] == (
+            [oauth_store.token_hash(client.cookies["session"])] if outcome == "owner" else []
+        )
         if outcome == "owner":
             assert response.headers["location"] == "/"
             assert STATE_COOKIE not in client.cookies

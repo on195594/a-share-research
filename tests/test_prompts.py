@@ -1,13 +1,17 @@
 """Render every research prompt with captured company data."""
 
+import asyncio
 import json
 from copy import deepcopy
 
-from a_share_research import drafts, model_profile, research, research_mcp, valuation
+from mcp import Client
+
+from a_share_research import db, drafts, model_profile, research, research_mcp, valuation
 from a_share_research.prompts import output_schema, render_capital_system_prompt
 from a_share_research.research_tools import method_cards
 from a_share_research.reviewing import ReviewLedger
 from support.continuation import BODY
+from support.reports import MATERIAL, report
 from support.valuation import DATA, assumptions, material
 
 
@@ -98,6 +102,47 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
     assert replay["prompt"].startswith("# 问题\n")
     assert baseline[3]["prompt"].startswith("# 补证与引用\n")
     assert baseline[3]["prompt"].split("\n\n# 问题", 1)[1] == replay["prompt"].removeprefix("# 问题")
+
+
+def test_four_stage_prefix_bytes_match_across_companies(scan_db):
+    problems = json.loads((DATA / "603606-review.json").read_text())["problems"]
+
+    async def start(mat, *, replay=False):
+        run_id = db.create_run(scan_db, mat.code, status="running")
+        session = research_mcp.ResearchSession(scan_db, run_id, mat, ReviewLedger(),
+                                               replay_sha256=mat.snapshot()["sha256"] if replay else None)
+        async with Client(session._server) as client:
+            resource = await client.read_resource(research_mcp.CONTEXT_URI)
+            context = json.loads(resource.contents[0].text)
+            catalog = (await client.list_tools()).tools
+        return context, catalog
+
+    async def prefixes(mat, draft):
+        live, live_catalog = await start(mat)
+        replay, replay_catalog = await start(mat, replay=True)
+        binding = ReviewLedger().request(draft, mat.snapshot()["sha256"])
+        stages = {"explore": live, "compose": replay, "review": review_prompt(mat, draft, binding),
+                  "repair": repair_prompt(mat, draft, problems, acquire=True)}
+        assert stages.keys() == live["stage_tools"].keys() == replay["stage_tools"].keys()
+        result = {}
+        for name, rendered in stages.items():
+            context, catalog = (replay, replay_catalog) if name == "compose" else (live, live_catalog)
+            assert mat.code in rendered["prompt"] and mat.name in rendered["prompt"]
+            spec = context["stage_tools"][name]
+            names = {spec["submit"], *spec["evidence"]}
+            if "fallback_submit" in spec:
+                names.add(spec["fallback_submit"])
+            declared = [t for t in catalog if t.name in names]
+            assert {t.name for t in declared} == names
+            tools = [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in declared]
+            # Preserve declaration, property and array order as seen by the runner.
+            result[name] = json.dumps([rendered["system_prompt"], spec, context["compute_tools"], tools],
+                                      ensure_ascii=False, separators=(",", ":")).encode()
+        return result
+
+    cable, moutai = material(), deepcopy(MATERIAL)
+    assert cable.code != moutai.code and cable.name != moutai.name and cable.table != moutai.table
+    assert asyncio.run(prefixes(cable, BODY[39])) == asyncio.run(prefixes(moutai, report()))
 
 
 def test_capital_prompt_uses_frozen_profile_limits():

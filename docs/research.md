@@ -15,7 +15,7 @@
 
 ### 知仓研究
 
-研究默认采用盲研模式。经 MCP `research_request(holdings_context=true)` 可显式发起知仓研究（未绑定账本时照常受理并将快照冻结为“未能核实”；Web 端不支持新建知仓研究，仅在启用 `web-owner-proxy` 且绑定有效账本时开放已有知仓报告的纠错与失败重试）；关联纠错（`FeedbackRequest` / `research_feedback`）不接受 `holdings_context` 参数，由服务端自动继承父报告的盲研/知仓模式（见 [`service.py`](../a_share_research/service.py)）：
+服务端按 `RunRequest` 的 `intent` 判别十类入队请求，并冻结 `runs.intent`。独立二检、年度补位、事件发现与公告复核只接收各自模型声明的公开字段。资金补证由宿主将 `ResearchAskTarget` 的卡片缺口或预设问题索引解析为公开问题后入队。研究默认采用盲研模式。经 MCP `research_request(holdings_context=true)` 可显式发起知仓研究（未绑定账本时照常受理并将快照冻结为“未能核实”；Web 端不支持新建知仓研究，仅在启用 `web-owner-proxy` 且绑定有效账本时开放已有知仓报告的纠错与失败重试）；关联纠错（`FeedbackRequest` / `research_feedback`）不接受 `holdings_context` 参数，由服务端自动继承父报告的盲研/知仓模式（见 [`service.py`](../a_share_research/service.py)）：
 - **冻结快照**：受理时在同一事务内从已存账本冻结目标公司持仓状态（在仓 / 未持有 / 未能核实，仓位权重仅用已存收盘价与已核实总资产，隐藏账户编号与总资产绝对额），重试与重放沿用原快照。
 - **反证定位与严格隔离**：在仓论点仅作寻找反证的起点，成本价、买入日与仓位权重独立于企业价值、目标价或等待价判断。盲研的前序议程、纠错上下文、方法库、扫描池、默认论点卡与开仓就绪只读取盲研报告；知仓前序与纠错仅读取知仓记录（知仓可引用盲父报告的公开事实）。
 
@@ -42,8 +42,9 @@
 ## 成文、机械核验与跨轮复核
 
 - **阶段编排与直接立论**：普通单股研究由 `author` 在 `explore` 自主取证、计算并提交初稿；`--replay` 则用冻结材料从 `compose` 提交初稿。两者都先经机械核验，退稿可直接进入 `repair`，通过后进入独立 `review`。修补稿再走相同核验与复核流程，`review_rounds` 只计实际独立复核次数。成文与修补以核心判断开篇，依次给出支撑证据、财务估值影响与待核事项；纯假设支撑的数字在同句写明条件标记，保留核心反证与数据缺口。
-- **机械检查与独立复核**：各阶段共享来源身份与已读页。[`checking.py`](../a_share_research/checking.py)（配合 [`evidence.py`](../a_share_research/evidence.py)）逐处校验引文页窗、逐字摘录、表行期间与正文数字出处（单位、正负号与计算输入在调用 `calculate` 时由 [`research_tools.py`](../a_share_research/research_tools.py) 核验）。通过机械检查后由独立复核员核验事实支持度、因果自洽、公告检索覆盖及重大遗漏；修补阶段可在共享额度内补证、提交索引补丁或在 `rebuttals` 中附 `evidence` 出处据理反驳，由独立复核员逐项裁决（`resolved` / `dismissed` / `unresolved`）。
-- **交付门禁（契约 20）**：末稿通过机械检查且完成复核时，未解 `omission` 及位于 `answer[i]`、`prior_status[i]`、`gaps[i]`、`valuation`、`missing` 的未解 `question` 作为具名缺口（`open_questions`）随报告透明交付；未解 `claim` 与其余位置 `question` 阻断发布，失败记录保留阶段诊断与已核实事实（见 [`drafts.py`](../a_share_research/drafts.py)）。
+- **机械检查与独立复核**：各阶段共享来源身份与已读页。Runner 从 `research://run/context` 读取 `stage_tools` 与 `compute_tools`，用 MCP 导出的工具 Schema 组装该阶段的工具表。四阶段各自的系统提示和工具定义跨公司字节一致。[`checking.py`](../a_share_research/checking.py)（配合 [`evidence.py`](../a_share_research/evidence.py)）逐处校验引文页窗、逐字摘录、表行期间与正文数字出处（单位、正负号与计算输入在调用 `calculate` 时由 [`research_tools.py`](../a_share_research/research_tools.py) 核验）。通过机械检查后由独立复核员核验事实支持度、因果自洽、公告检索覆盖及重大遗漏；修补阶段可在共享额度内补证、提交索引补丁或在 `rebuttals` 中附 `evidence` 出处据理反驳，由独立复核员逐项裁决（`resolved` / `dismissed` / `unresolved`）。
+- 契约 27 的新报告按 `CurrentReport` 写入，历史报告由较宽的 `Report` 读取，保留原有 `relative` 与 `producer`。事件公告核对读取稿件的 `SourceDoc.disposition`，结案条件见[公告复核](#论点卡披露扫描与买卖复核)。
+- **交付门禁（契约 20 起）**：末稿通过机械检查且完成复核时，未解 `omission` 及位于 `answer[i]`、`prior_status[i]`、`gaps[i]`、`valuation`、`missing` 的未解 `question` 作为具名缺口（`open_questions`）随报告透明交付；未解 `claim` 与其余位置 `question` 阻断发布，失败记录保留阶段诊断与已核实事实（见 [`drafts.py`](../a_share_research/drafts.py)）。
 
 ## 接续研究、议程账本与归因
 

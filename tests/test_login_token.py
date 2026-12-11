@@ -2,6 +2,7 @@ import hashlib
 import json
 import sys
 import time
+from contextlib import closing
 
 import pytest
 from fastapi.testclient import TestClient
@@ -29,51 +30,42 @@ def test_anonymous_login_skips_write_transaction(web, monkeypatch):
     assert not any(sql.startswith("BEGIN") for sql in statements)
 
 
-def test_minted_session_is_accepted_until_it_expires(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(db, "DATA", tmp_path)
-    monkeypatch.setenv("DEV_LOGIN", "1")
-    monkeypatch.setenv("PUBLIC_BASE_URL", "http://127.0.0.1:8617")
-    monkeypatch.setenv("SESSION_SECRET", "local-login-token-" * 3)
+def test_minted_session_is_accepted_until_it_expires(web_module, tmp_path, monkeypatch, capsys):
+    web = web_module
     destination = tmp_path / "session.json"
     monkeypatch.setattr(sys, "argv", ["login_token", "--minutes", "1", "--storage-state", str(destination)])
-    db.migrate_database().close()
     login_token.main()
     token = json.loads(destination.read_text())["cookies"][0]["value"]
     assert capsys.readouterr().out == ""
 
-    monkeypatch.delitem(sys.modules, "a_share_research.web", raising=False)
-    from a_share_research import web
+    def cookie(value):
+        return Request({"type": "http", "headers": [(b"cookie", f"session={value}".encode())]})
 
-    try:
-        cookie = lambda value: Request({"type": "http", "headers": [(b"cookie", f"session={value}".encode())]})
-        assert web.current_session(cookie(token)) == token_hash(token)
-        assert web.conn.execute("SELECT token_hash FROM sessions").fetchone()[0] == hashlib.sha256(token.encode()).hexdigest()
-        minted = mint(web.conn, 1)
-        assert web.current_session(cookie(minted)) == token_hash(minted)
-        web.conn.execute("INSERT INTO sessions VALUES (?, ?)",
-                         ("agent:" + token_hash("legacy-agent"), time.time() + 60))
-        assert web.current_session(cookie("legacy-agent")) is None
+    assert web.current_session(cookie(token)) == token_hash(token)
+    assert web.conn.execute("SELECT token_hash FROM sessions").fetchone()[0] == hashlib.sha256(token.encode()).hexdigest()
+    minted = mint(web.conn, 1)
+    assert web.current_session(cookie(minted)) == token_hash(minted)
+    web.conn.execute("INSERT INTO sessions VALUES (?, ?)",
+                     ("agent:" + token_hash("legacy-agent"), time.time() + 60))
+    assert web.current_session(cookie("legacy-agent")) is None
 
-        web.conn.execute("UPDATE sessions SET expires_at = ?", (time.time() - 1,))
-        assert web.current_session(cookie(token)) is None
+    web.conn.execute("UPDATE sessions SET expires_at = ?", (time.time() - 1,))
+    assert web.current_session(cookie(token)) is None
 
-        persistent = api_keys.create(web.conn, "skills-runtime")
-        replacement = api_keys.create(web.conn, "skills-runtime")
-        assert persistent != replacement
-        for value in (persistent, replacement):
-            assert web.current_session(cookie(value)) is None
-        # Browser login clears expired sessions but must not clear persistent credentials.
-        web.auth.start_session()
-        web.conn.close()
-        web.conn = db.migrate_database()
-        assert web.conn.execute("SELECT COUNT(*) FROM sessions WHERE expires_at < ?", (time.time(),)).fetchone()[0] == 0
-        key_id = api_keys.authenticate(web.conn, persistent).key_id
-        assert api_keys.revoke(web.conn, key_id)
-        assert web.conn.execute("SELECT revoked_at FROM api_keys WHERE id=?", (key_id,)).fetchone()[0]
-        assert api_keys.authenticate(web.conn, persistent) is None
-        assert api_keys.authenticate(web.conn, replacement) is not None
-    finally:
-        web.conn.close()
+    persistent = api_keys.create(web.conn, "skills-runtime")
+    replacement = api_keys.create(web.conn, "skills-runtime")
+    assert persistent != replacement
+    for value in (persistent, replacement):
+        assert web.current_session(cookie(value)) is None
+    # Verify the cleanup survived the login transaction using a fresh connection.
+    web.auth.start_session()
+    with closing(db.open()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sessions WHERE expires_at < ?", (time.time(),)).fetchone()[0] == 0
+        key_id = api_keys.authenticate(conn, persistent).key_id
+        assert api_keys.revoke(conn, key_id)
+        assert conn.execute("SELECT revoked_at FROM api_keys WHERE id=?", (key_id,)).fetchone()[0]
+        assert api_keys.authenticate(conn, persistent) is None
+        assert api_keys.authenticate(conn, replacement) is not None
 
 
 @pytest.mark.parametrize("origin,secure", [("http://127.0.0.1:8617", False), ("https://stock.keyi.win", True)])

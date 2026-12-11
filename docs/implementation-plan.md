@@ -41,12 +41,14 @@
 
 ## 当前部署
 
-- **代码与 Schema 静态基线**：数据库 Schema **v30**（`5a7050c` 起移除退役表 `progress_calls` 与 `research_progress` 并核验全库外键；库内含 `holdings_context=1` 记录，知仓隔离门禁常驻保留）；判断契约 **26**（历次契约定义见 [`contract.py`](../a_share_research/contract.py)；契约 26 已完成单股成对隔离对照，全量评估集与同材料稳定性按 D1 门禁见下方待观察项）；政策身份 Schema **3**。
+- **v32 分支待发布基线**。数据库 `SCHEMA_VERSION = 32`，`BASELINE_SCHEMA_V32` 冻结 33 张表，后续迁移追加到 `POST_BASELINE_MIGRATIONS`。113 个模块按九层无环依赖组织。八项门禁覆盖精确模块清单、环、子域、纯计算模型、入口 SQL、Web 启动、网络出口与 Runner 工具边界。[治理设计](designs/v32-architecture-governance.md)
+- **研究与账本**。判断契约 27 以 `runs.intent` 区分请求、以 `SourceDoc.disposition` 核销公告。政策身份 schema 4 绑定所有者参数，持仓开仓政策基线另随周期修订。维护窗口使用旧镜像导出基准，再以新镜像执行离线切库对照。生产上线时间以发布回执为准。
 - **线上实时状态查询**：实际运行版本核对 Web 与快慢 worker 三个容器的 `GIT_COMMIT`。本机 `http://127.0.0.1:8620/ready` 返回数据库就绪态与 schema 版本；最新 `~/.local/share/a-share-research-evaluations/deploy-*/release-state.json` 的 `code` 是发布目标，`status` 记录发布结果。生效政策激活编号与参数通过 `ashare call policy_current` 查询；账本版本通过 `ashare call account_state` 查询；角色模型覆写通过 `DATA_DIR/models.json` 管理（单次研究实际采用的模型与契约以 `runs.identity` 为准）。
-- **回退与灾难恢复**：同属 v30 的历史镜像回退以及跨数据库版本回退（如 `v30 → v29`，须获所有者当次授权并抬齐全部活跃自增表的序列高水位）统一遵循 [README 故障恢复与跨版本回退](../README.md#故障恢复与跨版本回退)。
+- **回退与灾难恢复**：同 Schema 镜像回退以及跨数据库版本回退（如 `v32 → v31`，须获所有者当次授权并抬齐全部活跃自增表的序列高水位）统一遵循 [README 故障恢复与跨版本回退](../README.md#故障恢复与跨版本回退)。
 
 ## 待真实事件的观察
 
+- **v32 首次离线切库与发版前预演**：v32 代码在停服前检查及 `backup verify`/`restore` 均会拒绝 v31 库与旧备份包，合入部署前须在维护窗口按 [README 离线切库与跨版本回退](../README.md#v31-至-v32-离线切库) 先在隔离环境预演完整切库与旧镜像回退路径；切库窗口完成且上线契约 27 后一周内，在隔离副本与独立 `EVAL_REPORT_DIR` 跑完 11 股 `EVAL_SET`，归档阶段结果与失败原因，并对 `600519`、`603606` 各做同材料稳定性对照，记录契约、配置哈希、立场一致率、门槛价极差和失败或未定价率。[评估集](research.md#方法库与评估集) · [对照口径](judgment-validation.md#同材料稳定性测量)
 - **账户、晚间调度与集中度**：观察多宿主账户读写、成交入账后 `/account/nav` 与券商资产一致性、止损提醒送达、20:37 扫描与 21:07 收盘资金决定的日常运行，以及首次触发行业集中（`account.concentration`）与外需敞口提示的表现。
 - **契约 26、PDF 跨页与严格解码**：观察上线后真实 `ready:*` 独立盲研二检与首卡的分歧/一致表现，并按 D1 类规范在一周内对契约 26 补跑固定评估集与同材料稳定性对照；同时继续观察自然重跑稳定性、方法卡检索率、复核通过率、跨页超 5 页表格单位与 strict 解码表现。
 - **外部行情与数据额度**：卖方预测窗口内 59/59 个交易日已回补，成功返回空表的日期也计入覆盖；申万二级行业背景已通过四股探针。预告与年报季观察 Signal A 真实入队漏斗、首次真实 `X.forecast`/`X.express` 机械核对与冷却阈值。

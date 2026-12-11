@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -114,6 +115,35 @@ def test_baseline_inventory_and_idempotence(tmp_path):
         conn.execute('CREATE TABLE unexpected(x)')
         with pytest.raises(RuntimeError, match='unexpected'):
             db.check_ready(conn)
+
+
+def test_baseline_schema_v32_sha256():
+    assert hashlib.sha256(db.BASELINE_SCHEMA_V32.encode()).hexdigest() == (
+        "88b1a6cbbf3cff49b8c8ad092a29266ea9ecec4dd443344b81dfd8a4901d45f7"
+    )
+
+
+@pytest.mark.parametrize("existing_v32", [False, True], ids=["empty", "v32"])
+def test_synthetic_v33_matches_direct_schema(tmp_path, monkeypatch, existing_v32):
+    path = tmp_path / "app.db"
+    if existing_v32:
+        db.migrate_database(path).close()
+
+    def _migrate_v33(conn):
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 32
+        conn.execute("CREATE INDEX runs_by_intent ON runs(intent)")
+
+    monkeypatch.setattr(db, "POST_BASELINE_MIGRATIONS", (_migrate_v33,))
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 33)
+    with closing(sqlite3.connect(":memory:")) as direct, closing(db.migrate_database(path)) as migrated:
+        direct.executescript(db.BASELINE_SCHEMA_V32 + """
+            CREATE INDEX runs_by_intent ON runs(intent);
+            PRAGMA user_version = 33;
+        """)
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == direct.execute("PRAGMA user_version").fetchone()[0] == 33
+        objects = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+        assert [tuple(row) for row in migrated.execute(objects)] == direct.execute(objects).fetchall()
+        db.migrate(migrated)  # A second pass must not attempt to create the index again.
 
 
 def test_account_books_scope_accepts_masked_broker_id_and_rejects_malformed_variants(book):

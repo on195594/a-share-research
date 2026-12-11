@@ -12,7 +12,7 @@
 |---|---|
 | `a_share_research/` | Web/OAuth/MCP 入口、资金决定、研究复核、初筛记分与运维主代码，含 `core/`、`account/`、`policy/`、`tools/` 子包（见[能力归属](ARCHITECTURE.md#能力与状态归属)）。 |
 | `agent-runner/` | Node 24 TypeScript 子进程，加载本机 `pi` 模型运行时执行研究、复核、修补与资金决定。 |
-| `method-cards/`、`skill/`、`scripts/` | 运行方法卡、可分发 `a-share` Skill、标准库 MCP 客户端 `ashare.py` 与稳定性测量 `stability.py`。 |
+| `method-cards/`、`skill/`、`scripts/` | 运行方法卡、可分发 `a-share` Skill、标准库 MCP 客户端 `ashare.py`、稳定性测量 `stability.py` 与 v31 离线切库脚本 `cutover_v32.py`。 |
 | `compose.yaml`、`ops/`、`docs/`、`tests/` | 单镜像三进程编排、宿主客户端打包与 Hermes 定时脚本、专题规范与实施计划、回归测试套件。 |
 
 准备 Python ≥3.13、`uv`、Node.js 24、本机 `pi`（模型运行时与凭据目录默认 `~/.pi/agent`）、`pdftotext` 与 `poppler-data`，执行 `uv sync`；部署连接与凭据示例（`PUBLIC_BASE_URL`、`SESSION_SECRET`、GitHub OAuth、`TUSHARE_TOKEN`、`PI_*`）见 [`.env.example`](.env.example)。非生产进程一律显式使用独立 `DATA_DIR`；开发 Web **禁止加载生产 `--env-file .env`**。在独立 shell 启动回环实例（另开进程时沿用同一组开发环境变量；行情令牌 `TUSHARE_TOKEN` 按需单独注入）：
@@ -49,7 +49,7 @@ uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
   ```
 - **在线模型验证**：OAuth（如 `openai-codex`）必须直接使用宿主 `PI_AGENT_DIR`（由 `pi` 运行时自动持文件锁），**禁止克隆 `auth.json` 至丢弃式目录**（单次有效的 refresh token 在临时目录刷新并被清理后会令宿主原凭据失效）；使用独立静态 `*_API_KEY` 时可用空 `0700` 临时目录，仅软链宿主 `install`。不混用两种配方，验证后仅清理本次副本。
 - **模型热覆写**：运维先将候选 JSON 私下放到 worker 可读位置（非生效路径），执行 `docker compose exec -T worker python -m a_share_research.runner_process --apply /data/candidate.json`（同构隔离环境用同一模块入口；仅预览时用 `python -m a_share_research.model_profile --file /data/candidate.json`）。程序合并[默认档](a_share_research/model_profile.json)、执行离线 `pi` 预检、在数据库写锁内拒绝在途研究与资金决定任务，以 `0600` 备份原文件至同目录 `models-backup-*.json`，再原子替换 `models.json`（若候选与默认档一致则移除覆写文件恢复默认），下次任务生效；回切旧配置用备份走同一入口。所有者亦可在 Web `/connections`（导航“设置”）修改角色，Web 与 CLI 共用同一在途任务写锁、`0600` 备份与原子替换，但 Web 容器未挂载宿主 `pi`，不做离线凭据预检。
-- **靶向回归**：在独立数据目录以 `nice -n 15 uv run pytest -x -q <测试路径>` 运行对应 `tests/test_<模块>*.py`、`tests/core/`、`tests/policy_v0/` 或 `tests/test_layering.py`。跨模块跑 `nice -n 15 uv run --no-sync --offline pytest -x -q tests/`；涉及 runner 或协议跑 `nice -n 15 node --test 'agent-runner/tests/*.test.ts'`。
+- **靶向回归**：在独立数据目录以 `nice -n 15 uv run pytest -x -q <测试路径>` 运行对应 `tests/test_<模块>*.py`、`tests/core/`、`tests/policy/`、`tests/test_cutover_v32.py` 或 `tests/test_layering.py`。跨模块跑 `nice -n 15 uv run --no-sync --offline pytest -x -q tests/`；涉及 runner 或协议跑 `nice -n 15 node --test 'agent-runner/tests/*.test.ts'`。
 
 ## Web、MCP 接入与宿主客户端
 
@@ -105,7 +105,7 @@ ashare call research_card --json '{"code":"600519"}'
 
 账户工具默认绑定唯一有效账本（Web 对应 `/portfolio/overview`、`/account/evidence`、`/account/ledger/new`、`/account/nav`，MCP 总览与持仓投影含 `account_portfolio_overview`、`account_positions`、`account_current`、`account_events`）：
 1. **存证与对账入账**：先经 `account_evidence` 上传原件（≤20 MiB，按 SHA-256 去重，`account_evidence_recent` 查最近哈希），再读 `account_state` 核对版本、股数与现金。具备完整凭证时用 `account_submit` 提交预期版本、流水事件（含现金收益 `cash_income`、新开仓 `position_entries`、分红绑定 `position_dividends`、每股除权 `position_distributions`，更正通过 `void_event_ids` 作废原事件并重提）与期末快照，核查 `posted` 回执（结果未明时用 `account_receipt` 查回）；仅资产截图用 `account_observe` 记录观察。
-2. **周期分析与单位净值**：用 `account_cycle_analysis_initialize` / `current` / `history` / `update` 管理持仓周期的论点、`L3`（论点失效条件）、预警与 `Tier`（盈利分批减仓阶梯，规则见 [`a_share_research/policy/RULES.md`](a_share_research/policy/RULES.md)）；`account_nav` 按交易时段修正 Dietz 即时计算相对 `H00906.CSI` 全收益的区间与逐日净值；`account_research_coverage` 对照成交指定报告与当时可查报告。
+2. **周期分析与单位净值**：普通股票新开仓后，用 `account_cycle_analysis_initialize` 将框架和生效政策止损参数绑定到该周期的 `policy_baseline`，基准仓 `515800` 免此步骤。用 `account_cycle_analysis_current` / `history` / `update` 查看或修订论点、`L3`（论点失效条件）、预警与 `Tier`（盈利分批减仓阶梯，规则见 [`a_share_research/policy/RULES.md`](a_share_research/policy/RULES.md)）；`account_nav` 按交易时段修正 Dietz 即时计算相对 `H00906.CSI` 全收益的区间与逐日净值；`account_research_coverage` 对照成交指定报告与当时可查报告。
 
 ### 政策登记、监控与测算
 
@@ -171,6 +171,21 @@ uv run python -m a_share_research.deploy "$release_code" \
 
 切换时先排空停服并复查，备份 SQLite 与原件至生产 `DATA_DIR/backup-pre-<code>-<timestamp>.db` 与 `.bundle`；镜像变化时给旧镜像打 `rollback-<code>` 标签。用目标镜像执行 `db migrate`、启动三容器，验收 8620/8621 的 `/ready`、双槽与生效政策状态（发版不改写 `policy_activations`，风险参数变更经 `/policy` 或 `policy.registry` 显式激活）。轮替保留最近 3 份备份与两级回退镜像。若构建期间主线前进，重新核对区间并构建，不得用回退开关绕过预检。
 
+### v31 至 v32 离线切库
+
+常规发布的 `db migrate` 只为新库安装 `BASELINE_SCHEMA_V32`（33 张业务表），并执行 `POST_BASELINE_MIGRATIONS` 中后续版本的增量。v31 升 v32 须在停机维护窗口使用一致的私有冷备副本，先在隔离环境完整预演；切库前须确认现库已激活 `schema_version = 4` 政策且无未撤销 `'research'` 角色密钥（冷备仍停在旧身份版本时，先在副本上用 v31 代码以相同参数登记并激活 v4 政策再导出对照）。将同一份 [cutover_v32.py](scripts/cutover_v32.py) 挂载到两个版本的镜像，分别以对应版本代码执行。以下路径指向冷备库、配套行情缓存及原件目录和独立输出目录。
+
+```bash
+# v31 镜像，从冻结副本导出旧代码计算的对照值
+python scripts/cutover_v32.py --source /cold/app.db --data-dir /cold --export-baseline /out/baseline_v31.json
+# v32 镜像，对同一副本转换并核验，新目标路径应尚不存在
+python scripts/cutover_v32.py --source /cold/app.db --data-dir /cold --target /out/app_v32.db --verify-baseline /out/baseline_v31.json
+```
+
+核实结果为 `schema_version=32`、`parity=passed`，核对公告审计清单。脚本在生成目标文件前检查账本、净值、止损、冻结判断与记分、外键及原件完整性。旧版政策评估回执留在冷备，目标库继承自增高水位。保留升级前完整备份与旧镜像。详见[离线切换设计](docs/designs/v32-architecture-governance.md)。
+
+首次生产切换还需衔接固定发布入口。当前发布器在停服前调用 `db.check_ready()`，[backup.py](a_share_research/backup.py) 的 `verify`/`restore` 经 `_metadata()` 也会走到同一检查，因此 v32 代码会同时拒绝 v31 库和 v31 备份包。恢复 v31 冷备时，`.bundle` 核验与恢复须在 v31 镜像或 v31 代码环境下执行，且 v32 发布器的回退预检也会遇到同一版本检查。全停服时，`--recover-offline` 只允许恢复相同提交，`--rollback` 只接受历史提交。生产窗口前须在隔离环境验证从 v31 切换至新镜像及回退的完整路径。切换生产 `DATA_DIR` 仍须所有者当次授权。[发布器](a_share_research/deploy.py)
+
 ### 故障恢复与跨版本回退
 
 先确认 `.git/ashare-deploy.lock` 未被持有，核查最新发布目录的 `release-state.json`、备份 manifest 与 `PRAGMA user_version`。回执的 `code` 是目标提交；实际版本和运行状态逐一查三容器的 `GIT_COMMIT` 与 `State.Running`，`/ready` 只用于就绪检查。迁移前中止并成功重启原容器为 `aborted_restarted`；迁移/启动/验收失败且已停服为 `failed_offline`。若 `restart_failed`、`stop_failed`，或进程被强杀/主机掉电只留下 `switching`，不能据此判定运行态；锁空闲且部分存活时只可先 `docker compose stop` 收敛至全停服，再按下表恢复。禁止在发布工具外执行 `docker compose up -d`。
@@ -181,13 +196,13 @@ uv run python -m a_share_research.deploy "$release_code" \
 | 已跟踪 Compose 配置错误 | 仍在线 · Schema 未递增 | 推送 `git revert` 恢复配置，按固定入口加 `--allow-config` 构建发布新 `HEAD` | `HEAD == origin/main` |
 | 已跟踪 Compose 配置错误导致停服 | `failed_offline` 全停服 · Schema 未递增 | 先推送 `git revert`，再用 `--rollback --allow-config` 重发上一已验证生产提交恢复在线，最后按固定入口发布新 `HEAD` | 全停服禁止直接推进新 `HEAD`；`--recover-offline` 不得跨提交 |
 | 同提交 `.env` 配置错误导致停服 | `failed_offline` 全停服且三容器均属 `HEAD` | 恢复事前 `0600` `.env` 私有备份，执行 `deploy <head_short> <evidence_dir> --recover-offline --allow-config` | 仍执行目标镜像 `agent-runner` 模型预检 |
-| 跨 Schema 版本回退（如 `v31 → v30`） | 已完成新版迁移 · Schema 已递增 | 获所有者当次授权确认回退窗口后，按下方 4 步恢复兼容备份并重发旧镜像 | 严禁对恢复副本执行新版 `HEAD` 的 `db migrate` |
+| 跨 Schema 版本回退（含 v32 切库，须先核实上节的发布与备份版本校验） | 已完成新版迁移 · Schema 已递增 | 获所有者当次授权确认回退窗口后，在 v31 镜像或旧提交代码下恢复兼容备份，再按下方 4 步重发旧镜像 | 严禁对恢复副本执行新版 `HEAD` 的 `db migrate`、`backup verify/restore` |
 
 **跨数据库版本回退步骤**
 
 若需超过自动轮替窗口长期留存，事前将已核验的完整 `.bundle` 另存 `DATA_DIR` 外。旧镜像使用不同于 `a-share-research-web` 的仓库名留存，或用 `docker save` 归档；轮替会删除 `a-share-research-web` 仓库中过期镜像的所有标签。
 
-1. **恢复升级前备份包至全新私有目录**：从生产 `DATA_DIR`（或外部归档）选取升级前 `backup-pre-*.bundle`，执行 `uv run python -m a_share_research.backup restore <backup-pre-*.bundle> /absolute/private/new-recovery`。
+1. **用目标旧版本镜像/代码恢复升级前备份包至全新私有目录**：v32 的 `backup verify`/`restore` 会拒绝 `user_version < 32` 的备份包，因此跨越 v32 回退至 v31 时须改用目标旧镜像（如 `a-share-research-web:<old_short>`）或检出的旧提交工作树，从生产 `DATA_DIR`（或外部归档）选取升级前 `backup-pre-*.bundle` 执行 `backup restore <backup-pre-*.bundle> /absolute/private/new-recovery`。
 2. **用目标旧镜像切回 WAL 并巡检**：确认旧镜像 ID 与成功发布回执一致，且 `a-share-research-web:<old_short>` 标签可用（必要时从归档加载并补打该标签），在隔离容器内完成旧版本迁移与原件完整性核查：
    ```bash
    docker run --rm --network none --user 1000:1000 -v /absolute/private/new-recovery:/data -e DATA_DIR=/data a-share-research-web:<old_short> python -m a_share_research.db migrate --database /data/app.db
