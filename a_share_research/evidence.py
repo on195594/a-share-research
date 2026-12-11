@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from decimal import Decimal
 from functools import lru_cache
 from urllib.parse import urldefrag, urlparse
@@ -368,9 +369,130 @@ def material_hash(data: dict) -> str:
                                     allow_nan=False).encode()).hexdigest()
 
 
-NUMBER = re.compile(r"[-−+]?\d[\d,]*(?:\.\d+)?(?![\d.])(?!\s*[年月日])")
+NUMBER = re.compile(r"[-−－+]?\d[\d,]*(?:\.\d+)?(?![\d.])(?!\s*[年月日])")
 ISO_DATE = re.compile(r"(?<!\d)(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])(?!\d)")
 SCALES = (1, 1e-2, 1e-3, 1e-4, 1e-6, 1e-8, 1e2, 1e4)
+CURRENCY_FACTORS = {
+    "元": 1.0, "千元": 1e3, "万元": 1e4, "百万元": 1e6, "亿元": 1e8, "万亿元": 1e12,
+}
+_CURRENCY_UNIT_RE = re.compile(r"\s*(万亿元|亿元|百万元|万元|千元|元)(?!\s*[/／每])")
+_RANGE_PREFIX_RE = re.compile(r"(?:\d|[%％倍元万亿股天点])$")
+_ANAPHORA_RE = re.compile(r"^\s*(?:若|如果|倘若|如|其|该|此|上述)")
+_NEGATIVE_CUE_RE = re.compile(
+    r"减少|下降|下滑|下跌|回落|降低|缩减|收缩|萎缩|亏损|净流出|流出|负增长|负值|负数|"
+    r"降幅|跌幅|折价|跑输|低于|弱于|落后|少于|差额|缺口|减值|计提|冲减|扣减|拖累|"
+    r"倒挂|收窄|缩水|赤字|减记|少增|多亏|转亏|下调|下修|压降|压缩|偏低|低估|"
+    r"支出|支付|净偿还|偿还|开支|回购|分红|派息|减持|净卖出|损失|坏账|减亏|"
+    r"下行|走弱|恶化|承压|回撤|负|亏|降|跌|少|低|占用|占款|消耗|经营性应收(?:项目)?增加"
+)
+
+
+@dataclass(frozen=True)
+class CheckedFigure:
+    value: float
+    decimals: int
+    sign: int | None = None
+    allows_negative: bool = False
+    unit: str | None = None
+    start: int = 0
+
+
+@dataclass(frozen=True)
+class SupportCandidate:
+    value: float
+    unit: str | None = None
+
+
+def normalize_currency_unit(unit: str | None) -> str | None:
+    if not isinstance(unit, str):
+        return None
+    cleaned = unit.strip().removeprefix("人民币").strip()
+    return cleaned if cleaned in CURRENCY_FACTORS else None
+
+
+def _blank_iso_dates(text: str) -> str:
+    return ISO_DATE.sub(lambda m: " " * len(m[0]), text)
+
+
+def _normalize_number_token(token: str) -> str:
+    return token.replace(",", "").replace("−", "-").replace("－", "-")
+
+
+def _is_range_hyphen(token: str, before: str) -> bool:
+    return token[:1] in ("-", "−", "－") and bool(_RANGE_PREFIX_RE.search(before))
+
+
+def checked_numbers(text: str) -> list[CheckedFigure]:
+    cleaned = _blank_iso_dates(text)
+    out = []
+    for match in NUMBER.finditer(cleaned):
+        token = match[0]
+        clean = _normalize_number_token(token)
+        decimals = len(clean.split(".")[1]) if "." in clean else 0
+        raw = float(clean)
+        value = abs(raw)
+        if decimals == 0 and (value <= 12 or 1900 <= value <= 2100):
+            continue  # ordinals, months, years
+        before = cleaned[:match.start()]
+        if token.startswith("+"):
+            sign: int | None = 1
+        elif token[:1] in ("-", "−", "－"):
+            sign = None if _is_range_hyphen(token, before) else -1
+        else:
+            sign = None
+        boundary = max((cleaned.rfind(sep, 0, match.start()) for sep in ("。", "！", "？", "!", "?", "\n")), default=-1)
+        clause = cleaned[boundary + 1 : match.start()]
+        window = cleaned[max(0, match.start() - 40) : match.start()] if (boundary >= 0 and _ANAPHORA_RE.match(clause)) else clause[-40:]
+        allows_negative = (sign == -1) or (sign is None and bool(_NEGATIVE_CUE_RE.search(window)))
+        unit_match = _CURRENCY_UNIT_RE.match(cleaned[match.end():])
+        out.append(CheckedFigure(value=value, decimals=decimals, sign=sign,
+                                 allows_negative=allows_negative,
+                                 unit=unit_match[1] if unit_match else None,
+                                 start=match.start()))
+    return out
+
+
+def quote_candidates(text: str) -> list[SupportCandidate]:
+    cleaned = _blank_iso_dates(text)
+    out = []
+    for match in NUMBER.finditer(cleaned):
+        token = match[0]
+        clean = _normalize_number_token(token)
+        decimals = len(clean.split(".")[1]) if "." in clean else 0
+        val = float(clean)
+        abs_val = abs(val)
+        if decimals == 0 and (abs_val <= 12 or 1900 <= abs_val <= 2100):
+            continue
+        raw_before = cleaned[:match.start()]
+        before, after = raw_before.rstrip(), cleaned[match.end():].lstrip()
+        if _is_range_hyphen(token, raw_before):
+            val = abs_val
+        if val >= 0 and any(before.endswith(left) and after.startswith(right)
+                            for left, right in (("(", ")"), ("（", "）"))):
+            if re.search(r"[,.]", token):
+                out.append(SupportCandidate(-val))
+            else:
+                out.extend((SupportCandidate(val), SupportCandidate(-val)))
+        else:
+            out.append(SupportCandidate(val))
+    return out
+
+
+def supported_figure(figure: CheckedFigure, candidates: list[SupportCandidate]) -> bool:
+    tolerance = 0.5 * 10 ** -figure.decimals + 1e-9
+    for cand in candidates:
+        if figure.value > tolerance:
+            if figure.sign == -1 and cand.value > tolerance:
+                continue
+            if (figure.sign == 1 or (figure.sign is None and not figure.allows_negative)) and cand.value < -tolerance:
+                continue
+        if figure.unit is not None and cand.unit is not None:
+            scales = (CURRENCY_FACTORS[cand.unit] / CURRENCY_FACTORS[figure.unit],)
+        else:
+            scales = SCALES
+        if any(abs(abs(cand.value) * s - figure.value) <= tolerance for s in scales):
+            return True
+    return False
 
 
 def signed_numbers(text: str) -> list:
@@ -381,7 +503,7 @@ def signed_numbers(text: str) -> list:
     """
     out = []
     for match in NUMBER.finditer(text):
-        token = Decimal(match[0].replace(",", "").replace("−", "-"))
+        token = Decimal(_normalize_number_token(match[0]))
         before, after = text[:match.start()].rstrip(), text[match.end():].lstrip()
         if token >= 0 and any(before.endswith(left) and after.startswith(right) for left, right in (("(", ")"), ("（", "）"))):
             out += [-token] if re.search(r"[,.]", match[0]) else [token, -token]
@@ -393,7 +515,7 @@ def signed_numbers(text: str) -> list:
 def numbers(text: str) -> list[tuple[float, int]]:
     out = []
     for token in NUMBER.findall(ISO_DATE.sub(" ", text)):
-        clean = token.replace(",", "").replace("−", "-")
+        clean = _normalize_number_token(token)
         decimals = len(clean.split(".")[1]) if "." in clean else 0
         value = abs(float(clean))
         if decimals == 0 and (value <= 12 or 1900 <= value <= 2100):

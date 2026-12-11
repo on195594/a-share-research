@@ -512,3 +512,58 @@ def test_prior_valuation_drift_accepts_post_prior_or_custom_unread_evidence_and_
     assert check(draft, legacy) == []
 
 
+def test_sign_and_non_compound_currency_unit_consistency():
+    from copy import deepcopy
+    from a_share_research.research_tools import calculate
+
+    mat = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    calc = calculate(mat.table, "现金流差额", "difference",
+                     {"ref": "T.op_cash", "period": "2025-12-31"},
+                     {"ref": "T.op_cash", "period": "2024-12-31"})
+    mat.table.append(calc)
+    mat.pages[12] = "冶炼产锌 22,932 20,612 -4.81 -0.97；每股收益 68.5 元/股；预计资本开支区间 10-20 亿元。"
+    mat.raw_pages[12] = mat.pages[12]
+    mat.table.append({
+        "id": "C.99", "label": "全角负值与每股收益", "unit": "元/股",
+        "values": {"result": "68.50"}, "exact_values": {"result": "68.5"},
+    })
+    table_quote = {"source": "D0", "page": 12, "quote": mat.pages[12]}
+
+    # Positive cases: negative phrasing, explicit minus, fullwidth minus, range hyphen, compound unit, scaling.
+    for text, cites in (
+        ("经营现金流同比减少309.42亿元。", [{"ref": calc["id"], "period": "result"}]),
+        ("经营现金流差额为-309.42亿元。", [{"ref": calc["id"], "period": "result"}]),
+        ("冶炼产锌为－4.81%（原文-4.81）。", [table_quote]),
+        ("预计资本开支在10-20亿元区间。", [table_quote]),
+        ("营业总收入172,054百万元。", [{"ref": "T.revenue", "period": "2025-12-31"}]),
+        ("每股收益68.5元/股。", [{"ref": "C.99"}]),
+        ("营业总收入1,720.54亿元（即172,054,000,000元）。", [{"ref": "T.revenue", "period": "2025-12-31"}]),
+    ):
+        assert check(report(financial=[{"text": text, "cites": cites}]), mat) == [], text
+
+    # Explicit forged variants: sign flips and currency unit mismatches must be rejected.
+    for bad_text, cites in (
+        # Synthetic forged variant: negative calculation -309.42 presented as positive profit/inflow.
+        ("经营现金流盈利309.42亿元。", [{"ref": calc["id"], "period": "result"}]),
+        # Synthetic forged variant: explicit + on negative calculation -309.42.
+        ("经营现金流变动+309.42亿元。", [{"ref": calc["id"], "period": "result"}]),
+        # Synthetic forged variant: explicit minus on strictly positive table figure 615.22.
+        ("经营现金流为-615.22亿元。", [{"ref": "T.op_cash", "period": "2025-12-31"}]),
+        # Synthetic forged variant: 亿元 table figure downgraded to 万元 or wrong 亿元 scale.
+        ("营业总收入1720.54万元。", [{"ref": "T.revenue", "period": "2025-12-31"}]),
+        ("营业总收入17.21亿元。", [{"ref": "T.revenue", "period": "2025-12-31"}]),
+    ):
+        problems = check(report(financial=[{"text": bad_text, "cites": cites}]), deepcopy(mat))
+        assert [p["where"] for p in problems] == ["financial[0]"], (bad_text, problems)
+
+    # Synthetic forged variant: negative explicit-assumption result cited in an anaphora sentence lacking assumption marks.
+    assumed = calculate(mat.table, "假设现金流减半", "multiply",
+                        {"ref": calc["id"], "period": "result"},
+                        {"assumption": "情景折半测算", "value": "0.5", "unit": "倍"})
+    mat.table.append(assumed)
+    unmarked_anaphora = "假设明年经营环境显著恶化导致利润大幅下滑。其变动规模达154.71亿元。"
+    problems = check(report(financial=[{"text": unmarked_anaphora, "cites": [{"ref": assumed["id"], "period": "result"}]}]),
+                     deepcopy(mat))
+    assert any(p["where"] == "financial[0]" and "只来自显式假设的测算" in p["problem"] for p in problems), problems
+
+
