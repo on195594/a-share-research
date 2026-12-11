@@ -17,10 +17,10 @@ from a_share_research.evidence import report_source_view, projection
 from a_share_research.research_queries import (
     LATEST_FORMAL_REPORT_ID as LATEST_FORMAL_REPORT_ID, VERSION, RequestError,
     aware_shanghai, capital_request_id, card_checks as card_checks, company_card as company_card,
-    enqueue_blind_run as enqueue_blind_run, latest_capital_task,
+    latest_capital_task,
     parse_capital_request_id as parse_capital_request_id, ready, request_key,
 )
-from a_share_research.reviewing import legacy_issue_view, audit_view, issue_view, binding_view
+from a_share_research.reviewing import audit_view, issue_view, binding_view
 
 class ResearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -47,21 +47,14 @@ def requester(conn: sqlite3.Connection, principal: api_keys.Principal) -> str:
     """The existing web/scan identity for a persistent credential."""
     if not api_keys.is_active(conn, principal.key_id):
         raise RequestError("研究凭据无效或已撤销", 403)
-    token_hash = conn.execute("SELECT token_hash FROM api_keys WHERE id=?", (principal.key_id,)).fetchone()[0]
-    # PATs keep the pre-v25 digest identity so earlier requests still replay; OAuth grants hold no PAT.
-    return "key:" + token_hash if token_hash else f"grant:{principal.key_id}"
+    kind, = conn.execute("SELECT kind FROM api_keys WHERE id=?", (principal.key_id,)).fetchone()
+    return f"key:{principal.key_id}" if kind == "pat" else f"grant:{principal.key_id}"
 
 
-def _previous_request(conn, requester: str, request_id: str, *, status_only: bool = False):
-    key = request_key(requester, request_id)
-    fields = "id" if status_only else "id, kind, company_key, name, request"
-    # Legacy web research and feedback shared bare IDs with system-generated tasks.
-    return conn.execute(
-        f"SELECT {fields} FROM runs u WHERE request_id=? "
-        "OR (request_id=? AND kind='research' AND request_id NOT GLOB 'batch-*' "
-        "AND request_id NOT GLOB 'scan-*' AND request_id NOT GLOB 'ready:*' AND request_id NOT GLOB 'web-retry:*') "
-        "ORDER BY request_id=? DESC LIMIT 1", (key, request_id, key),
-    ).fetchone()
+def _previous_request(conn, requester: str | None, request_id: str, *, status_only: bool = False):
+    key = request_key(requester, request_id) if requester is not None else request_id
+    fields = "id" if status_only else "id, kind, intent, company_key, name, request"
+    return conn.execute(f"SELECT {fields} FROM runs WHERE request_id=?", (key,)).fetchone()
 
 
 def run_input_mode(conn, run_id: int) -> str | None:
@@ -170,10 +163,10 @@ def request_research(conn, requester: str, request_id: str, code: str, *, questi
     if previous:
         saved = research_queries.request_intent(previous["request"])
         queries = (previous["company_key"], saved.get("company_query", previous["name"]))
-        if (previous["kind"] != "research" or query not in queries or saved.get("feedback") or saved.get("events")
+        if (previous["intent"] not in ("user_question", "continuation", "blind_second_check") or query not in queries
                 or saved.get("question", "") != question.strip() or saved.get("parent_report_id") != parent_report_id
                 or research_queries.input_mode(saved) != research_queries.input_mode({"holdings_context": holdings_context})
-                or bool(saved.get("independent")) != independent):
+                or (previous["intent"] == "blind_second_check") != independent):
             raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
         return run_link(previous["id"])
 
@@ -209,7 +202,7 @@ def request_feedback(conn, requester: str, report_id: int, request_id: str, loca
     previous = _previous_request(conn, requester, request_id)
     if previous:
         saved = research_queries.request_intent(previous["request"])
-        if (previous["kind"] != "research"
+        if (previous["intent"] != "feedback"
                 or saved.get("parent_report_id") != report_id or saved.get("feedback") != feedback):
             raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
         run_id = previous["id"]
@@ -226,14 +219,40 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
     """Queue one research run. holdings_context=None follows the parent for feedback and is blind otherwise;
     a holdings-aware run freezes the target's position in the same write transaction unless a retry passes
     the original snapshot."""
-    code, request = research_queries.prepare_run_request(
-        code, request_id, question, parent_report_id=parent_report_id, feedback=feedback, events=events,
-        company_query=company_query, independent=independent, holdings_context=holdings_context,
-    )
-    if parent_report_id is not None:
+    code = research_queries.submission_code(code, request_id, question, parent_report_id=parent_report_id)
+    question = question.strip()
+    research_queries.validate_independent(independent, question=question, parent_report_id=parent_report_id,
+                                          feedback=feedback, holdings_context=holdings_context)
+    if events and (question or parent_report_id is not None or feedback is not None or holdings_context or independent):
+        raise RequestError("公告核查不能携带自定义问题、前序报告、反馈、持仓上下文或独立二检", 400)
+    run_request: report_body.RunRequest
+    if independent or events:
+        if holdings_snapshot is not None:
+            raise RequestError("盲研究不能携带持仓快照")
+        run_request = (report_body.BlindSecondCheckRun() if independent else
+                       report_body.EventReviewRun.model_validate({"events": events}))
+    else:
+        shared = {"question": question, "holdings_snapshot": holdings_snapshot}
+        if holdings_context is not None:
+            shared["holdings_context"] = holdings_context
+        if feedback is not None:
+            run_request = report_body.FeedbackRun(parent_report_id=parent_report_id, feedback=feedback, **shared)
+        elif not question:
+            run_request = report_body.ContinuationRun(parent_report_id=parent_report_id, company_query=company_query, **shared)
+        else:
+            run_request = report_body.UserQuestionRun(parent_report_id=parent_report_id, company_query=company_query, **shared)
+    key = request_key(requester, request_id) if requester is not None else request_id
+    return _queue_submission(conn, code, key, name, run_request)
+
+
+def _queue_submission(conn: sqlite3.Connection, code: str, key: str, name: str | None,
+                      run_request: report_body.RunRequest) -> int:
+    if not isinstance(run_request, (report_body.UserQuestionRun, report_body.ContinuationRun, report_body.FeedbackRun)):
+        return research_queries.insert_research_run(conn, code, key, name, db.now(), run_request)
+    if run_request.parent_report_id is not None:
         parent = conn.execute(
             f"SELECT r.company_key, r.name, r.passed, r.body, u.status, u.kind, {research_queries.INPUT_MODE} AS input_mode"
-            " FROM reports r JOIN runs u ON u.id = r.run_id WHERE r.id = ?", (parent_report_id,),
+            " FROM reports r JOIN runs u ON u.id = r.run_id WHERE r.id = ?", (run_request.parent_report_id,),
         ).fetchone()
         if parent is None:
             raise RequestError("原报告不存在", 404)
@@ -246,14 +265,10 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
         if parent["company_key"] != code:
             raise RequestError("原报告与研究公司不一致")
         parent_aware = parent["input_mode"] == "holdings_context"
-        if feedback is not None:
-            if holdings_context is not None and holdings_context != parent_aware:
+        if isinstance(run_request, report_body.FeedbackRun):
+            if "holdings_context" in run_request.model_fields_set and run_request.holdings_context != parent_aware:
                 raise RequestError("纠错沿用原报告的输入模式，不能切换 holdings_context", 409)
-            holdings_context = parent_aware
-        elif parent_aware and not holdings_context:
-            raise RequestError("知仓报告不能作为盲研究的追问基础；请改用知仓模式或选择盲研究报告", 409)
-        if feedback is not None:
-            location, text = feedback.get("location", ""), feedback.get("text", "").strip()
+            location, text = run_request.feedback.get("location", ""), run_request.feedback.get("text", "").strip()
             body = report_body.load(parent["body"])
             content = body if "summary" in body else body.get("facts", {})
             match = re.fullmatch(r"(answer|risks|business|financial|methods|checkpoints|prior_status)\[(\d{1,4})\]", location)
@@ -262,30 +277,24 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
                 valid = int(match[2]) < len(content.get(match[1], []))
             if not valid or not 1 <= len(text) <= 4000:
                 raise RequestError("请指定报告中的有效段落位置，并提供 1–4000 字纠错说明")
-            request["feedback"] = {"location": location, "text": text}
-            request["question"] = f"核查原报告 {location}：{text}。判断反馈是否成立，说明证据、根因与最小改进建议。"
-    elif feedback is not None:
+            run_request = run_request.model_copy(update={
+                "holdings_context": parent_aware, "feedback": {"location": location, "text": text},
+                "question": f"核查原报告 {location}：{text}。判断反馈是否成立，说明证据、根因与最小改进建议。",
+            })
+        elif parent_aware and not run_request.holdings_context:
+            raise RequestError("知仓报告不能作为盲研究的追问基础；请改用知仓模式或选择盲研究报告", 409)
+    elif isinstance(run_request, report_body.FeedbackRun):
         raise RequestError("纠错必须关联原报告")
-    if requester is not None:
-        request_id = request_key(requester, request_id)
-    if holdings_context:
-        # Blind requests omit the key, so their payloads stay byte-identical to earlier ones.
-        request["holdings_context"] = True
-    elif holdings_snapshot is not None:
+    if not run_request.holdings_context and run_request.holdings_snapshot is not None:
         raise RequestError("盲研究不能携带持仓快照")
-    # Only a freshly captured snapshot needs a write transaction around the account read.
-    capture = holdings_context and holdings_snapshot is None
+    capture = run_request.holdings_context and run_request.holdings_snapshot is None
     with db.transaction(conn) if capture and not conn.in_transaction else nullcontext():
         created_at = db.now()
-        payload = request
-        if holdings_context:
+        if capture and not conn.execute("SELECT 1 FROM runs WHERE request_id=?", (key,)).fetchone():
             from a_share_research import overview  # account reads stay out of service import time
-            previous = conn.execute("SELECT id FROM runs WHERE request_id=?", (request_id,)).fetchone()
-            if previous is None:
-                snapshot = (overview.holdings_snapshot(conn, code, frozen_at=created_at)
-                            if capture else holdings_snapshot)
-                payload = request | {"holdings_snapshot": snapshot}
-        return research_queries.insert_research_run(conn, code, request_id, name, created_at, payload)
+            snapshot = overview.holdings_snapshot(conn, code, frozen_at=created_at)
+            run_request = run_request.model_copy(update={"holdings_snapshot": snapshot})
+        return research_queries.insert_research_run(conn, code, key, name, created_at, run_request)
 
 
 def feedback_retry_payload(run) -> dict | None:
@@ -325,7 +334,7 @@ def retry_view(run) -> dict:
 
 def retry_run(conn, run_id: int) -> int:
     """Retry the saved task once, even across refreshed pages or concurrent clicks."""
-    run = conn.execute('SELECT kind, code, company_key, name, status, replay_of, request FROM runs WHERE id=?',
+    run = conn.execute('SELECT kind, intent, code, company_key, name, status, replay_of, request FROM runs WHERE id=?',
                        (run_id,)).fetchone()
     if run is None:
         raise RequestError('任务不存在', 404)
@@ -346,12 +355,8 @@ def retry_run(conn, run_id: int) -> int:
             conn.execute('UPDATE scan_events SET run_id=? WHERE run_id=?', (previous['id'], run_id))
             return previous['id']
         payload = json.loads(run['request'] or '{}') or {}
-        retried = submit(conn, run['code'], key, name=run['name'], question=payload.get('question') or '',
-                         parent_report_id=payload.get('parent_report_id'), feedback=payload.get('feedback'),
-                         events=payload.get('events'),
-                         holdings_context=None if payload.get('feedback') else payload.get('holdings_context') is True,
-                         holdings_snapshot=payload.get('holdings_snapshot'),
-                         independent=payload.get('independent') is True)
+        run_request = report_body.stored_run_request(run["intent"], payload)
+        retried = _queue_submission(conn, run["company_key"], key, run["name"], run_request)
         # Scan events follow the retry, so their pending state tracks the task that can still finish.
         conn.execute('UPDATE scan_events SET run_id=? WHERE run_id=?', (retried, run_id))
         return retried
@@ -394,8 +399,7 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
             "question": (json.loads(row["request"] or "{}") or {}).get("question", ""),
             **mode_view(row["request"]),
             "report": body if row["passed"] else {key: body.get(key, default) for key, default in
-                                                   zip(report_body.FAILED_FIELDS, ({}, None, []))} |
-                                                   ({'producer': body['producer']} if 'producer' in body else {}),
+                                                   zip(report_body.FAILED_FIELDS, ({}, None, []))},
             "purpose": row["purpose"], "evidence": evidence, "identity": json.loads(row["identity"] or "null"),
             "model_calls": [{key: identity[key] for key in
                              ("requested", "actual", "pi_version", "node_version", "model_source", "extension",
@@ -505,7 +509,7 @@ def diagnostics(status: str, body: dict, *, gaps: list | None = None,
         next_step = ("先查看 error、具体核查问题与已取证材料，缩小到一个关键缺口；继续研究须另行确认，不自动重跑。"
                      if report_available else "尚未形成报告；先查看 error 与 diagnostics.gaps，缩小到一个关键缺口；继续研究须另行确认，不自动重跑。")
     return {"status": "passed" if status == "done" else "review_failed" if status == "failed" and problems else status,
-            "problems": problems, "issue_states": legacy_issue_view(problems),
+            "problems": problems,
             "failure": body.get("failure"), "review_audit": audit_view(body.get("review_audit")),
             "review_binding": binding_view(body.get("review_binding")),
             "stop_reasons": body.get("stop_reasons", []), "gaps": missing, "gaps_basis": gaps_basis, "next_step": next_step,
@@ -735,7 +739,7 @@ def submit_price(conn, code: str, request_id: str) -> int:
     if report is None:
         raise RequestError("请先研究这家公司。", 404)
     run_code = report["code"] if "." in report["code"] else stock_codes.infer_ts_code(code)
-    return db.create_run(conn, run_code, request_id, kind="price", name=report["name"])
+    return db.create_run(conn, run_code, request_id, run_request=report_body.PriceRun(), name=report["name"])
 
 
 def request_price(conn, requester: str, request_id: str, code: str) -> dict:

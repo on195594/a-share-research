@@ -33,8 +33,8 @@ class RepairFormatError(ValueError):
 
 def merge_repair_patch(report: dict, patch: dict, problems: list[dict], material: Material) -> dict:
     """Apply an atomic patch against original positions without mutating either input."""
-    if not isinstance(patch, dict) or set(patch) - {"ops", "verdict", "summary", "gaps", "valuation", "stance", "rebuttals"}:
-        raise RepairFormatError("补丁须为对象，只允许 ops、verdict、summary、gaps、valuation、stance、rebuttals；不要输出完整报告")
+    if not isinstance(patch, dict) or set(patch) - {"ops", "verdict", "summary", "gaps", "valuation", "stance", "sources", "rebuttals"}:
+        raise RepairFormatError("补丁须为对象，只允许 ops、verdict、summary、gaps、valuation、stance、sources、rebuttals；不要输出完整报告")
     if not isinstance(patch.get("ops", []), list):
         raise RepairFormatError("补丁 ops 必须是数组；无需改动条目时可省略或用 []")
     replacements, additions = {}, {}
@@ -102,7 +102,7 @@ def merge_repair_patch(report: dict, patch: dict, problems: list[dict], material
         merged[section].extend(deepcopy(additions.get(section, [])))
         if not merged[section] and section not in required:
             merged.pop(section)
-    merged.update({k: deepcopy(patch[k]) for k in ("verdict", "summary", "gaps", "valuation", "stance") if k in patch})
+    merged.update({k: deepcopy(patch[k]) for k in ("verdict", "summary", "gaps", "valuation", "stance", "sources") if k in patch})
     if patch.get("rebuttals"):
         merged["repair_rebuttals"] = deepcopy(patch["rebuttals"])
     return merged

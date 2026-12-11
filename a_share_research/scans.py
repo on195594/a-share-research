@@ -239,7 +239,7 @@ def submit_request(conn, requester: str, request_id: str) -> int:
     Identity comes from the API authenticator, never a client body. Invalid keys
     fail before writing; scan creation and the mapping commit together.
     """
-    if (not isinstance(requester, str) or re.fullmatch(r'(?:key|agent):[0-9a-f]{64}|grant:[1-9][0-9]*', requester) is None
+    if (not isinstance(requester, str) or re.fullmatch(r'agent:[0-9a-f]{64}|(?:key|grant):[1-9][0-9]*', requester) is None
             or not isinstance(request_id, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', request_id) is None):
         raise RequestError('扫描请求身份或编号格式无效', 400)
     with db.transaction(conn):
@@ -532,7 +532,8 @@ def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, price_deferred=fr
         queued = []
         for code in selected:
             frozen = [event_context(e) for e in eligible if e['code'] == code]
-            run_id = research_queries.enqueue_blind_run(conn, f'scan-{scan_id}-{code}', code=code, events=frozen)
+            run_id = research_queries.enqueue_blind_run(conn, f'scan-{scan_id}-{code}', code=code,
+                                                         run_request=report_body.EventReviewRun.model_validate({'events': frozen}))
             # Explicit at makes offline replay and midnight boundary behavior deterministic.
             conn.execute('UPDATE runs SET created_at=? WHERE id=?', (at, run_id))
             conn.executemany("UPDATE scan_events SET action='queued_review',run_id=? WHERE id=? AND action='deferred'",

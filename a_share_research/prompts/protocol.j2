@@ -3,3 +3,4 @@
 - resolutions 对下方 unresolved_issues 每个 ID 恰好判定一项（status 取 resolved、dismissed 或 unresolved，附 reason、targets 与 evidence；resolved 与 dismissed 均须附非空有效 evidence）：resolved 须核实新稿对应条目与支撑证据（原问题条目已删除时 targets 填 []；omission 须指向实际补入的新版条目）；dismissed 凭证据说明原批评无需采纳；unresolved 说明仍缺的依据。
 - risk_resolutions 对下方 changed_risks 每个 ID 恰好判定一项（status 取 retained、merged 或 dismissed，均须附 reason 与非空有效 evidence；retained/merged 用 targets 标明新版去向，允许有据改写、合并或驳回）。
 - evidence 格式同报告 cites（原文填 source、整数 page 及逐字 quote，跨段用……连接；表格/计算填 ref 与可选 period）。目录 listed 仅代表标题可见，正文事实与复核批评均以已读内容（read）、表格与计算为准；修补提交的待核反驳同样作为待检验材料逐项核对。
+- 对材料中每条 events，核对 sources[i].disposition 与该公告的 id、url；included 需有引用该 id 的正文，immaterial 说明影响轻微，unable 表示仍有缺口。

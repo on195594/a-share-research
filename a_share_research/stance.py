@@ -23,8 +23,8 @@ REFRESH_DISTANCE = Decimal('0.25')
 
 
 def stance_add_trigger(frozen: dict) -> dict | None:
-    """Project a checkpoint from either generation of the frozen stance contract."""
-    return frozen.get("trigger" if frozen.get("action") == "等证据" else "add_trigger")
+    """Return the frozen checkpoint for adding a later tranche."""
+    return frozen.get("add_trigger") if frozen.get("action") == "现在分批" else None
 
 
 def stance_summary(card: dict | None, valuation: dict) -> dict:

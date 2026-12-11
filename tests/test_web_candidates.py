@@ -5,6 +5,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 from a_share_research import api_keys, db, research_queries, service
+from a_share_research.report import BatchScreenRun, BlindSecondCheckRun, CapitalFollowupRun, DiscoveryScreenRun, UserQuestionRun
 from a_share_research.policy import registry
 from support import accounts
 from support.policy import bind_empty_ledger, scoped_parameters
@@ -12,9 +13,10 @@ from support.policy import bind_empty_ledger, scoped_parameters
 DATA = Path(__file__).parent / 'data'
 
 
-def publish(conn, sample, request_id, *, requester=None):
+def publish(conn, sample, request_id, *, run_request=UserQuestionRun(), requester=None):
     code = sample['code'][:6]
-    run = research_queries.enqueue_blind_run(conn, request_id, code=code, requester=requester)
+    key = research_queries.request_key(requester, request_id) if requester else request_id
+    run = db.create_run(conn, code, key, run_request=run_request)
     db.save_report(conn, run, code, sample['name'], sample['period'], True, sample['verdict'], sample['body'])
     db.update_run(conn, run, status='done', finished_at=db.now())
     return conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
@@ -38,11 +40,11 @@ def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(
 
     zijin, milk, repeat = json.loads((DATA / 'valuation-warning-reports-20261105.json').read_text())['reports'][:3]
     batch = service.create_batch(conn, 'candidate-library')
-    publish(conn, zijin, f'batch{batch}:601899', requester='screening-batch')
-    report = publish(conn, repeat, 'ready:601899:2026-09-30')
+    publish(conn, zijin, f'batch{batch}:601899', requester='screening-batch', run_request=BatchScreenRun())
+    report = publish(conn, repeat, 'ready:601899:2026-09-30', run_request=BlindSecondCheckRun())
     # Drop the stance to replay a pre-stance card with a frozen v2 hurdle.
     legacy = milk | {'body': {key: value for key, value in milk['body'].items() if key != 'stance_calc'}}
-    publish(conn, legacy, '20261103:002946', requester='event-discovery')
+    publish(conn, legacy, '20261103:002946', requester='event-discovery', run_request=DiscoveryScreenRun())
 
     # Use the saved capital request shape with the STAR capture, which has no scan close in this ledger.
     star = json.loads((DATA.parent / 'policy/fixtures/monitor/research-card-stance.json').read_text())['card']
@@ -51,7 +53,7 @@ def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(
         (request_id,created_at,created_by,content_hash,snapshot,proposal,ruling) VALUES (?,?,?,?,?,?,'{}')""",
         ('request', db.now(), owner.key_id, 'fixture', json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
     publish(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'])},
-            f'{rec}:{star["code"]}', requester='capital-decision')
+            f'{rec}:{star["code"]}', requester='capital-decision', run_request=CapitalFollowupRun())
     price = zijin['body']['valuation_calc']['close']
     scan = dict(closes={'601899': dict(last_close=price, last_close_date=zijin['body']['market_date'])})
     conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps(scan)))
@@ -141,7 +143,7 @@ def test_candidate_library_collapses_price_deferred_untradable_and_pre_stance_ne
         ('request-star', db.now(), owner.key_id, 'fixture', json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
     publish(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'],
                                        valuation_calc=star['current']['valuation'])},
-            f'{rec}:{star["code"]}', requester='capital-decision')
+            f'{rec}:{star["code"]}', requester='capital-decision', run_request=CapitalFollowupRun())
     conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
                  ('688578', db.now(), star['current']['last_close'], star['current']['last_close_date']))
 

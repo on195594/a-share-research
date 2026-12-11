@@ -25,7 +25,7 @@ def test_only_completed_revision_replaces_the_target_method(tmp_path):
     for row in CAPTURED:
         conn.execute("INSERT INTO runs(id,code,status,created_at,intent,request) VALUES (?,?,?,?,?,?)",
                      (row["run_id"], row["code"], "done", row["created_at"],
-                      db.derive_run_intent("research", None, row["request"]), json.dumps(row["request"])))
+                      "feedback" if (row["request"] or {}).get("feedback") else "user_question", json.dumps(row["request"])))
         conn.execute("INSERT INTO reports(id,run_id,code,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?)",
                      (row["id"], row["run_id"], row["code"], row["period"], row["passed"],
                       json.dumps(row["body"]), row["created_at"]))
@@ -65,6 +65,34 @@ def test_method_claims_must_have_evidence_in_this_material():
     problems = check(result, MATERIAL)
     assert problems and all(p["where"].startswith("methods[") for p in problems)
     assert check(report(methods=[]), MATERIAL) == []
+
+
+def test_only_feedback_publishes_methods_from_a_reviewed_draft(tmp_path, monkeypatch):
+    from a_share_research import research
+    from support.reports import SALES
+
+    method = {"text": "结合年报的变动原因说明核对销售费用。", "cites": [SALES]}
+    draft = report(methods=[method], answer=report()["business"])
+    monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
+
+    def reviewed(session, *, replay_of):
+        assert session._submit(draft)["status"] == "review"
+        session._review(dict(version=1, draft_sha256=research.digest(draft),
+                             material_sha256=session.material.snapshot()["sha256"], issues=[], resolutions=[], risk_resolutions=[]))
+
+    monkeypatch.setattr(research.runner_process, "run_research", reviewed)
+    with closing(db.migrate_database(tmp_path / "methods.db")) as conn:
+        run = service.submit(conn, "600519", "question", question="销售费用变化的原因是什么？")
+        research.execute(conn, run)
+        parent, body = conn.execute("SELECT id, body FROM reports WHERE run_id=? AND passed=1", (run,)).fetchone()
+        assert "methods" not in json.loads(body)
+
+        run = service.submit(conn, "600519", "feedback", parent_report_id=parent,
+                             feedback={"location": "summary", "text": "请核对费用变动原因。"})
+        research.execute(conn, run)
+        body, = conn.execute("SELECT body FROM reports WHERE run_id=? AND passed=1", (run,)).fetchone()
+        assert json.loads(body)["methods"] == [method]
+        assert [entry["method"] for entry in method_catalog(conn)] == [method]
 
 
 def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_identity(tmp_path, caplog):

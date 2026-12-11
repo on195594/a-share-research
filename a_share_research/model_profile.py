@@ -7,6 +7,7 @@ import os
 import platform
 import secrets
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, get_args
@@ -215,16 +216,14 @@ def publish_override_locked(conn: sqlite3.Connection, raw_bytes: bytes | None, *
             staged.unlink(missing_ok=True)
 
 
-def apply_override(candidate: Path) -> ActiveProfile:
+def apply_override(candidate: Path, *, verify_runner: Callable[[ActiveProfile], dict]) -> ActiveProfile:
     """Run in the worker environment; check and publish exactly the bytes that were staged."""
-    from a_share_research.runner_process import check_profile
-
     target = override_path()
     raw = candidate.read_bytes()
     staged = _write_private_temp(target.parent, ".models-", ".json", raw)
     try:
         active = load_active(override=staged)
-        check = check_profile(active)
+        check = verify_runner(active)
         if not check["ok"]:
             raise ValueError(f"模型预检失败：{check['error']}")
     finally:
@@ -233,27 +232,27 @@ def apply_override(candidate: Path) -> ActiveProfile:
         return publish_override_locked(conn, raw if active.override_used else None, target=target)
 
 
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Inspect the model configuration.")
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--file", type=Path, help="models.json override file to inspect")
-    group.add_argument("--apply", type=Path, help="preflight and atomically install an override in the worker environment")
-    args = parser.parse_args(argv)
-    if args.file is not None and not args.file.exists():
-        parser.exit(1, f"候选模型配置文件不存在：{args.file}\n")
-    try:
-        active = apply_override(args.apply) if args.apply is not None else load_active(override=args.file)
-    except (OSError, ValueError) as exc:
-        parser.exit(1, f"模型配置无效：{exc}\n")
-    target = args.file if args.file is not None else override_path()
-    summary = {
+def profile_summary(active: ActiveProfile, target: Path) -> dict:
+    return {
         "source": str(target) if active.override_used else str(PROFILE_PATH),
         "override_active": active.override_used,
         "profile_sha256": active.sha256,
         "author": active.profile.roles["author"].model_dump(),
         "reviewer": active.profile.roles["reviewer"].model_dump(),
     }
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Inspect the model configuration.")
+    parser.add_argument("--file", type=Path, help="models.json override file to inspect")
+    args = parser.parse_args(argv)
+    if args.file is not None and not args.file.exists():
+        parser.exit(1, f"候选模型配置文件不存在：{args.file}\n")
+    try:
+        active = load_active(override=args.file)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"模型配置无效：{exc}\n")
+    print(json.dumps(profile_summary(active, args.file or override_path()), ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

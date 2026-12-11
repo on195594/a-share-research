@@ -252,17 +252,18 @@ flowchart TD
 1. **阶段一（切换前在现役 v31 容器内执行 `--export-baseline`）**：停机停止 `worker`、`worker-fast`、`web` 后，先在**原 v31 容器环境**中只读挂载 `scripts/cutover_v32.py` 执行 `--export-baseline baseline_v31.json --source app.db --data-dir DATA_DIR`。该模式直接导入并调用 v31 现役函数（`account.nav`、`policy.monitor`、`validation`、`hypotheses`、`zones`、`capital_scoring`、`scans.open_events`、`ready_set`）将切库前真实基准指标完整序列化落盘。
 2. **阶段二（在 v32 新镜像环境内离线建库与全量保真转换）**：预检 `DATA_DIR` 可用空间 `>= 3 * size(app.db)`，以只读 URI 打开旧 `app.db`，在 `app_v32.db.tmp` 上执行 `db.BASELINE_SCHEMA_V32` 建 33 张表（`PRAGMA user_version = 32`）：
    * **活跃表全量保真直迁**：100% 全量迁移 `api_keys`（拒绝存在未清理 `'research'` 旧角色行）、`oauth_*`、`sessions`、`remembered_devices`、`device_sessions`、`subscriptions`、`calls`、`prompt_blocks`、`reports`（`body` 原字节零改动）、`prices`、`scan_requests`、`scan_events`、`disclosure_checks`、`policy_versions`（全量历史行保留以闭合外键，同时断言当前激活版本必为 `schema_version == 4`）、`policy_activations`（全量历史行保留）、`capital_decision_tasks`、`capital_recommendations`（`proposal`/`snapshot`/`content_hash` 原字节零改动）、`capital_simulations`、`account_batches`（`request`/`request_sha256` 原字节零改动）、`account_journal`、`account_voids`、`account_observations`、`account_evidence_uploads`；迁移 `scans` 时对历史缺少 `summary` JSON 的早期 v7 行一次性补齐归一化 `summary`（使运行期彻底删除 `scans.legacy_sql`）；迁移 `scheduled_runs` 全量行并将 `evaluation_id` 置 `NULL`（完整保留 `state` JSON 去重水位）；旧英文 `policy_evaluations` 留存原冷备库。
-   * **`runs.intent` 10 分支有序穷尽确定性回填**：保持 `runs.request`/`material`/`identity` 原字节不变，对每行按以下严格优先级计算关系列 `intent`：
+   * **`runs.intent` 10 分支有序穷尽确定性回填**：保持 `runs.request`/`material`/`identity` 原字节不变。`web-retry:N` 沿旧库 `runs.id=N` 逐级追溯并继承根任务的 `intent`；遇到循环或缺失的原任务则停止转换。对根任务按以下优先级分类，第 5–7 项的哈希键均用 v31 的 `request_key(requester, raw_key)` 重建：
      1. `kind == 'price'` -> `'price'`
      2. `kind == 'diagnostic'` -> `'diagnostic'`
      3. `req.get('feedback') is not None` -> `'feedback'`
      4. `req.get('independent') is True` -> `'blind_second_check'`
-     5. `(request_id or '').startswith('capital-decision:')` -> `'capital_followup'`
-     6. `(request_id or '').startswith('event-discovery:')` -> `'discovery_screen'`
-     7. `(request_id or '').startswith('screening-batch:')` 或 `req.get('question') == BATCH_QUESTION_V31` -> `'batch_screen'`
+     5. 旧库 `capital_recommendations` 的每条 `proposal.research[].code` 与建议 ID 组成 `request_key('capital-decision', f"{rec_id}:{code}")`。匹配该键或明文前缀 `capital-decision:` -> `'capital_followup'`
+     6. 从根任务的 `created_at[:10]` 当天起向前共查 `event_discovery.MAX_CALENDAR_LOOKBACK_DAYS` 个自然日。匹配 `request_key(event_discovery.REQUESTER, f"{day:%Y%m%d}:{company_key}")` 或明文前缀 `event-discovery:` -> `'discovery_screen'`
+     7. `batch_id IS NOT NULL`、匹配明文前缀 `screening-batch:`、问题为 `BATCH_QUESTION_V31`，或使用旧库任一 `batches.id` 匹配补位键 `request_key('screening-batch', f"batch{b}:{company_key}")` -> `'batch_screen'`
      8. `bool(req.get('events'))` 且（`(request_id or '').startswith('scan-')` 或 `not req.get('question')`） -> `'event_review'`
-     9. `req.get('parent_report_id') is not None` 且 `req.get('question') in ("", v31_prior_q_v1, v31_prior_q_v2)` -> `'continuation'`
-     10. 其余 `kind == 'research'` 记录 -> `'user_question'`
+     9. `kind == 'research'` 且问题为空、缺省或完整匹配旧版自动续研问句（`v31_prior_q_v1` 或 `v31_prior_q_v2`） -> `'continuation'`，适用于有无 `parent_report_id` 的请求。
+        v32 之前的回放若 `request` 为空，按本条回填为 `continuation`。正式记分查询排除回放，且空请求若继承 `event_review` 或 `feedback`，会因缺少必填的 `events` 或 `feedback` 而校验失败。旧版 `event_review` 回放使用的 v1 `prior_question` 问句已退役。
+     10. 其余记录 -> `'user_question'`
    * **账户单绑定、成本期初清洗与周期政策基线物化**：校验 `account_source.mode == 'ledger'`，将 `account_scope` 与 `is_bound = 1` 写入绑定 `account_books`；合并 `policy_v0_account_openings.evidence_hashes` 至 `account_position_books.evidence_hashes`，同时剥离 `PositionSeed` 与 `Cycle` 上的 `legacy_holding_id` 与 `policy_identity` 后重放全量流水核验期末股数、现金与成本一致；结合旧 `holdings`、`policy_v0_profiles`、`policy_v0_account_openings` 与 `account_analysis_history`（含 `account_id = ''` 期初行）为全部非 `515800` 股票周期物化 `(bound_account_id, cycle_id, version=0..N)` 的 `CycleAnalysisState`（每个版本均携带冻结的 `policy_baseline`，其中切账前期初种子填入已核实的 `seed_stop_loss`、`seed_reference_cost`、`seed_initial_shares`、`seed_main_entry_basis`、`seed_additions_since_main` 及 `dividend_checked_through = opened_at[:10]`）。
    * **初筛批次 8 列合一与 `sqlite_sequence` 单调高水位对齐**：按确定性映射将 `batches` 旧 8 列转换为 `groups: dict[str, TrackedGroup]` 与 `h1_meta`；对所有 `AUTOINCREMENT` 表（含新库为空表的 `policy_evaluations`），按 `max(source_sqlite_sequence, source_max_id, target_max_id)` 写入 `sqlite_sequence`，确保新生成主键严格高于冷归档历史 ID。
 3. **阶段三（内置 `--verify-baseline` Parity Gate 与完整性门禁）**：在 v32 代码环境下对 `app_v32.db.tmp` 运行 `PRAGMA integrity_check`、`PRAGMA foreign_key_check`、`integrity.check()`（校验 `json.loads(reports.body)["material_sha256"]`、`capital_recommendations.content_hash`、`account_batches.request_sha256`、`calls` 提示还原链与本地原件哈希）及 v32 净值/止损/记分引擎，与 `baseline_v31.json` 逐项做原生类型 `==` 断言（对 `scans.open_events()` / `ready_set`：不允许出现任何新未结案事件，若因移除 `'无法判断'` 假阳性解锁了存量事件则逐条校验其报告确实包含对应公告引文并打印审计清单，任何非预期差异立即非零退出并保留原库不动）。

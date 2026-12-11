@@ -288,7 +288,7 @@ def test_corrections_are_dropped_before_first_forecast_marking(tmp_path, request
                                          (CAPTURE['id'], CAPTURE['created_at'], request_json)):
             conn.execute('INSERT INTO runs(id,kind,code,status,created_at,intent,request) VALUES (?,?,?,?,?,?,?)',
                          (run_id, 'research', CAPTURE['code'], 'done', created,
-                          db.derive_run_intent('research', None, json.loads(request) if request else None), request))
+                          'feedback' if run_id == 90 and correction_request.get('feedback') else 'user_question', request))
             conn.execute('INSERT INTO reports(id,run_id,code,name,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?,?)',
                          (run_id, run_id, CAPTURE['code'], CAPTURE['body']['name'], CAPTURE['period'], 1,
                           json.dumps(CAPTURE['body'], ensure_ascii=False), created))

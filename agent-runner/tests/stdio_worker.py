@@ -18,6 +18,7 @@ from a_share_research import api_keys, db, model_profile
 from a_share_research.capital_decide import CapitalSession
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
 from a_share_research.material import Material
+from a_share_research.report import UserQuestionRun
 from a_share_research.research_mcp import ResearchSession
 from a_share_research.reviewing import ReviewLedger
 
@@ -27,7 +28,7 @@ async def main():
         if sys.argv[1] == "research":
             path = Path("tests/data/600519-frozen-run-7.json.gz")
             material = Material.from_snapshot(json.loads(gzip.decompress(path.read_bytes())))
-            run = db.create_run(conn, material.code, status="running")
+            run = db.create_run(conn, material.code, run_request=UserQuestionRun(), status="running")
             session = ResearchSession(conn, run, material, ReviewLedger(),
                                       effective_model_call_limit=2, deadline=time.monotonic() + 60)
         else:

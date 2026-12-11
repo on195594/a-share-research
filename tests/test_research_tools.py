@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -177,9 +178,12 @@ def test_multisource_and_calculation_replay_keeps_real_evidence():
 
 
 def test_idempotency_and_feedback_reference_real_report(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        ids = list(pool.map(lambda _: service.submit(conn, MATERIAL.code, "same", question="现金流为何减少？"), range(2)))
+    path = tmp_path / "app.db"
+    conn = db.migrate_database(path)
+    # Concurrent web requests use separate connections to the same database.
+    with closing(db.open(path)) as peer, ThreadPoolExecutor(max_workers=2) as pool:
+        ids = list(pool.map(lambda writer: service.submit(writer, MATERIAL.code, "same", question="现金流为何减少？"),
+                            (conn, peer)))
     assert ids[0] == ids[1]
     with pytest.raises(service.RequestError, match="不同内容"):
         service.submit(conn, MATERIAL.code, "same", question="营业收入为何减少？")

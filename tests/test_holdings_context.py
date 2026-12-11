@@ -11,6 +11,7 @@ import sys
 
 import pytest
 
+from a_share_research.report import UserQuestionRun
 from a_share_research import (agenda, api_keys, db, material as materials, overview, reading, research,
                               service, validation, zones)
 from a_share_research.account import ledger
@@ -183,10 +184,9 @@ def test_snapshot_is_frozen_once_per_request_and_inherited_by_retries(conn):
             service.submit(conn, '603606', 'aware', **change)
         assert error.value.status == 409
     assert conn.execute('SELECT request FROM runs WHERE id=?', (run_id,)).fetchone()[0] == saved['request']
-    # A blind request keeps its pre-contract payload byte for byte.
+    # The relational intent suffices for an ordinary blind request.
     blind = service.submit(conn, '603606', 'blind')
-    assert json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (blind,)).fetchone()[0]) == {
-        'question': '', 'parent_report_id': None, 'feedback': None}
+    assert json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (blind,)).fetchone()[0]) == {}
     with pytest.raises(service.RequestError):
         service.submit(conn, '603606', 'blind-with-snapshot', holdings_snapshot=snapshot)
 
@@ -255,7 +255,7 @@ def test_snapshot_renders_for_research_without_account_identity_and_survives_rep
     replayed = materials.replay_material(conn, run_id)
     assert replayed.extra['holdings_snapshot'] == held and replayed.prompt_block() == block
     code, source_id, request = research._replay_target(conn, run_id)
-    assert (code, source_id, request) == (aware.code, run_id, {'holdings_context': True, 'holdings_snapshot': held})
+    assert (code, source_id, request) == (aware.code, run_id, UserQuestionRun(holdings_context=True, holdings_snapshot=held))
     blind_target = db.create_run(conn, code, status='running')
     research.execute(conn, blind_target, replay_of=run_id)
     failure = conn.execute('SELECT status,error,material FROM runs WHERE id=?', (blind_target,)).fetchone()
@@ -338,7 +338,7 @@ def test_replay_cli_records_mode_at_insert_and_releases_batch_pages(conn, monkey
     research.main()
     aware, blind = [row[0] for row in conn.execute('SELECT request FROM accepted ORDER BY rowid')]
     assert json.loads(aware) == {'holdings_context': True, 'holdings_snapshot': SNAPSHOT}
-    assert blind is None
+    assert json.loads(blind) == {}
 
 
 # ---------- isolation of blind research ----------

@@ -4,6 +4,7 @@ from dataclasses import replace
 import pytest
 from fastapi.testclient import TestClient
 
+from a_share_research.report import PriceRun
 from a_share_research import api_keys, companies, db, service
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.tools.control import ControlError, Gate
@@ -22,13 +23,14 @@ def setup(tmp_path, mcp_app):
         yield path, tokens, client
 
 
-def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tmp_path, monkeypatch, mcp_app):
+@pytest.mark.parametrize(('question_args', 'intent'), [({}, 'continuation'), ({'question': '现金流'}, 'user_question')])
+def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tmp_path, monkeypatch, mcp_app, question_args, intent):
     company = dict(web.conn.execute("SELECT company_key AS code, name AS zwjc FROM reports WHERE id=39").fetchone())
     monkeypatch.setattr(companies, 'stock_list', lambda: {company['code']: company})
     first = api_keys.create(web.conn, 'first-caller')
     second = api_keys.create(web.conn, 'second-caller')
-    args = {'code': company['code'], 'request_id': 'x' * 128, 'question': '现金流'}
-    # Accepted before request IDs were scoped by caller; any caller may still recover it.
+    args = {'code': company['code'], 'request_id': 'x' * 128, **question_args}
+    # A bare legacy receipt remains reachable by run ID. A scoped key cannot claim it.
     legacy = args | {'request_id': 'before-caller-scoping'}
     old_run = service.submit(web.conn, **legacy)
     before = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
@@ -36,6 +38,7 @@ def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tm
     with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
         accepted = tool_data(tools, first, 'research_request', args)['data']
         run_id = accepted['run_id']
+        assert web.conn.execute('SELECT intent FROM runs WHERE id=?', (run_id,)).fetchone()[0] == intent
         assert (accepted['status'], accepted['path']) == ('queued', f'/runs/{run_id}')
         by_key = {'request_id': args['request_id']}
         assert tool_error(tools, second, 'research_status', by_key)['code'] == 'not_found'
@@ -47,10 +50,9 @@ def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tm
             raise ProviderTransportError('offline directory')
 
         monkeypatch.setattr(companies, 'stock_list', unavailable)
-        assert tool_data(tools, first, 'research_request', legacy)['data']['run_id'] == old_run
-        recovered = tool_data(tools, first, 'research_status', {'request_id': legacy['request_id'], 'compact': False})
-        assert recovered['data'] == (service.run_view(web.conn, run_id=old_run) | service.run_link(old_run)
-                                     | {'queue_ahead': 0, 'queue_blockers': {'batch': 0, 'scan': 0}})
+        assert tool_error(tools, first, 'research_request', legacy)['code'] == 'unavailable'
+        assert tool_error(tools, first, 'research_status', {'request_id': legacy['request_id']})['code'] == 'not_found'
+        assert tool_data(tools, first, 'research_status', {'run_id': old_run})['data']['id'] == old_run
         replay = tool_data(tools, first, 'research_request', args)['data']
         assert (replay['run_id'], replay['status'], replay['path']) == (run_id, 'queued', f'/runs/{run_id}')
         assert replay['created_at'] and replay['gaps'] == []
@@ -86,6 +88,9 @@ def test_owner_form_replays_the_accepted_short_name_during_directory_outage(web,
         args = {'csrf': form['csrf'], 'request_id': form['request_id'], 'q': company['zwjc'][:2], 'again': '1'}
         accepted = browser.post('/research', headers=origin, data=args)
         assert accepted.status_code == 303
+        run_id = accepted.headers['location'].split('/')[-1]
+        assert tuple(web.conn.execute("SELECT intent, request ->> '$.company_query' FROM runs WHERE id=?",
+                                      (run_id,)).fetchone()) == ('continuation', args['q'])
 
         def unavailable():
             raise ProviderTransportError('offline directory')
@@ -231,7 +236,7 @@ def test_price_request_scopes_ids_and_price_tools_read_the_saved_reference(web, 
         as_of = f'{day[:4]}-{day[4:6]}-{day[6:]}'
         body = {'code': '600900.SH', 'name': '长江电力', 'as_of': as_of, 'expires': as_of,
                 'levels': price.compute(data['stock'], data['benchmark'])}
-        done = db.create_run(web.conn, '600900.SH', kind='price', name=body['name'], status='done')
+        done = db.create_run(web.conn, '600900.SH', run_request=PriceRun(), name=body['name'], status='done')
         price.publish(web.conn, done, '600900.SH', body['name'], body)
         assert tool_data(tools, first, 'research_status', {'run_id': done})['data']['price'] == body
         assert tool_data(tools, first, 'research_status', {'run_id': done, 'compact': False})['data']['price'] == body
@@ -418,7 +423,8 @@ def test_research_request_independent_flag_idempotency_and_exclusivity(web, tmp_
                              {'code': '600519', 'request_id': 'ind-1', 'independent': True})['data']
         run_id = accepted['run_id']
         saved_req = json.loads(web.conn.execute('SELECT request FROM runs WHERE id=?', (run_id,)).fetchone()[0])
-        assert saved_req == {'question': '', 'parent_report_id': None, 'feedback': None, 'independent': True}
+        assert saved_req == {}
+        assert web.conn.execute('SELECT intent FROM runs WHERE id=?', (run_id,)).fetchone()[0] == 'blind_second_check'
         assert len(cninfo_calls) == 1
 
         monkeypatch.setattr(companies, 'stock_list',

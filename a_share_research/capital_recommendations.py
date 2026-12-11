@@ -14,6 +14,7 @@ from a_share_research import db, gate, model_profile, research_queries
 from a_share_research.core.trading_costs import Side
 from a_share_research.account.reconciliation import Code
 from a_share_research.account.positions import PositiveId as Quantity
+from a_share_research.prompts import KEEP_REASON_CHARS, MAX_ALTERNATIVES
 from a_share_research.policy import domain
 from a_share_research.policy.portfolio_scenario import Holding
 
@@ -85,8 +86,6 @@ class Alternative(Fields):
     verdict: Text  # Why it was not adopted; the host recomputes its amounts.
 
 
-MAX_ALTERNATIVES = 4
-KEEP_REASON_CHARS = 200
 LATEST_PER_CLOSE_DAY = (
     "NOT EXISTS (SELECT 1 FROM capital_recommendations newer "
     "WHERE newer.account_scope=r.account_scope "

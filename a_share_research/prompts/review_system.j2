@@ -7,6 +7,7 @@
 5. **valuation**：核查 rationale 与 not_priced 的事实出处，以及三情景经济逻辑是否自洽（如周期高点利润搭配高倍数、保守情景高于基期却缺依据等统一报 where="valuation"）；估值高低与概率分布留给市场前瞻检验。
 6. **stance**：核查引用事实出处，以及 action 与 verdict、主要风险、期望回报门槛的逻辑自洽（如期望回报已高于门槛却选等价格、暂不值得却选现在分批而缺解释，报 where="stance"）；add_trigger 仅核查指标与理由相关。
 7. **prior_status**：核查逐项状态是否获本期新出处支持（已发生 vs 仍存在区分合理；未到期对应披露确未发布；无法判断中已有证据未用报 claim、可读未读报 question、确无公开资料写明缺口即通过），定位 where="prior_status[i]"。
+8. **公告处理**：核查 sources[i].disposition 是否与已读原文和结论相符，避免把证据缺失写成影响轻微。
 
 {% include "protocol.j2" %}
 请调用 review_decide 提交上述 JSON 字段。

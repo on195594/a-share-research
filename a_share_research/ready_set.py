@@ -58,7 +58,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
             WHERE r.company_key=? AND {research_queries.BLIND_FORMAL_REPORT}
         )
         SELECT f.id, f.period, u.id AS run_id, u.created_at AS requested_at, u.finished_at,
-               json_type(u.request, '$.independent') AS independent, json_extract(u.identity, '$.contract') AS contract,
+               u.intent, json_extract(u.identity, '$.contract') AS contract,
                json_extract(r.body, '$.stance_calc', '$.valuation_calc.v2.support_below', '$.market_date', '$.material_sha256') AS inputs
         FROM formal f JOIN reports r ON r.id=f.id JOIN runs u ON u.id=r.run_id
         WHERE f.period=(SELECT max(period) FROM formal)
@@ -82,7 +82,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
             continue
         newest = rows[0]
         # Run timestamps are canonical Shanghai ISO seconds. A tie cannot prove the required order.
-        confirmed = (newest['independent'] == 'true'
+        confirmed = (newest['intent'] == 'blind_second_check'
                      and contract.supports_independent_second_check(newest['contract'])
                      and row['finished_at'] is not None
                      and newest['requested_at'] > row['finished_at'])

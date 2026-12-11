@@ -7,8 +7,10 @@ import importlib
 import re
 import json
 import sys
+from contextlib import closing
 from pathlib import Path
 
+import pytest
 from markupsafe import escape
 
 import a_share_research
@@ -20,6 +22,21 @@ from support.continuation import BODY, RECORDS, load
 from support.templates import render
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize(('question', 'intent'), [('', 'continuation'), ('现金流改善了吗？', 'user_question')])
+def test_cli_question_sets_run_intent(monkeypatch, question, intent):
+    from a_share_research import research
+
+    monkeypatch.setattr(sys, 'argv', ['research', '603606', '--question', question])
+    monkeypatch.setattr(research, 'execute', lambda conn, run_id, *, replay_of: None)
+    monkeypatch.setattr(research.eval_report, 'report_runs', lambda ids: None)
+    research.main()
+    with closing(db.open()) as conn:
+        row = conn.execute('SELECT intent,request FROM runs').fetchone()
+        assert row['intent'] == intent
+        assert json.loads(row['request']) == ({'question': question} if question else {})
+
 
 def test_prior_report_skips_real_feedback_and_replays_and_carries_only_the_agenda(tmp_path):
     conn = db.migrate_database(tmp_path / "app.db")
@@ -35,8 +52,8 @@ def test_prior_report_skips_real_feedback_and_replays_and_carries_only_the_agend
     assert (_prior_report(conn, "603606.SH", 999) or {}).get("report_id") == 39
     assert (_prior_report(conn, "603606.SH", 56) or {}).get("report_id") == 37
     assert _prior_report(conn, "603606.SH", 53) is None
-    # 39 asked the automatic question, which is how a replay of its frozen material recognises it.
-    assert BODY[39]["question"] == prior_question(BODY[39]["prior"]) and BODY[39]["prior"]["question_added"]
+    # The older automatic wording and its frozen label still load independently of the current template.
+    assert BODY[39]["prior"]["question_added"] and BODY[39]["question"] != prior_question(BODY[39]["prior"])
     conn.close()
 
 
@@ -312,6 +329,62 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(t
     conn.close()
 
 
+@pytest.mark.parametrize(('intent', 'request_args', 'expected_prior', 'question_added'), [
+    ('continuation', {}, 11, True), ('continuation', {'parent_report_id': 8}, 8, True),
+    ('batch_screen', {}, 11, True),
+    ('user_question', {'question': prior_question({'period': '2026-06-30'})}, 11, True),
+    ('user_question', {'question': '经营现金流改善了吗？'}, 11, False),
+    ('user_question', {'parent_report_id': 8, 'question': prior_question({'period': '2026-06-30'})}, None, False),
+])
+def test_run_intent_controls_default_question_and_explicit_continuation_parent(
+        tmp_path, monkeypatch, intent, request_args, expected_prior, question_added):
+    from copy import deepcopy
+    from a_share_research import agenda, checking, prompts, research, service
+    from a_share_research.report import BatchScreenRun
+    from support.reports import MATERIAL, SALES
+
+    conn = db.migrate_database(tmp_path / 'continuation.db')
+    load(conn, code='600519.SH')
+    if intent == 'batch_screen':
+        run = db.create_run(conn, '600519', 'batch-1-600519', run_request=BatchScreenRun())
+    else:
+        run = service.submit(conn, '600519', 'continued', **request_args)
+    material = deepcopy(MATERIAL)
+    material.doc.url = 'https://static.cninfo.com.cn/finalpage/2026-04-17/1225114741.PDF'
+    material.extra['catalog'] = {'D0': material.doc.info()}
+    monkeypatch.setattr(research, 'gather', lambda code: material)
+
+    def reviewed(session, *, replay_of):
+        draft = report(answer=report()['risks'])
+        if prior := session.material.extra.get('prior'):
+            draft['prior_status'] = [{'ref': ref, 'text': '缺少后续披露。', 'status': '无法判断', 'cites': []}
+                                     for ref in agenda.expected_refs(prior)]
+        assert session._submit(draft)['status'] == 'review'
+        session._review(dict(version=1, draft_sha256=research.digest(draft),
+                             material_sha256=session.material.snapshot()['sha256'], issues=[], resolutions=[], risk_resolutions=[]))
+
+    monkeypatch.setattr(research.runner_process, 'run_research', reviewed)
+    research.execute(conn, run)
+    row = conn.execute('SELECT intent, status, body FROM runs JOIN reports ON reports.run_id=runs.id WHERE runs.id=?', (run,)).fetchone()
+    assert row['status'] == 'done'
+    assert material.intent == row['intent'] == intent
+    assert prompts.schema_facts(material)['prior_pure'] is (intent == 'continuation')
+    body = json.loads(row['body'])
+    if expected_prior is not None:
+        assert body['prior'] == {'report_id': expected_prior, 'period': '2026-06-30', 'question_added': question_added}
+        # Same-period priced variant: the annual report was available but absent from the prior's source URLs.
+        prior = material.extra['prior']
+        assert material.doc.announced < prior['researched'] and material.doc.url not in material.extra['prior_source_urls']
+        prior['valuation_anchor'] = {'same_period_no_events': True, 'researched': prior['researched']}
+        changed = {'valuation': {'not_priced': {'cites': [SALES]}}}
+        drift = checking._prior_valuation_drift(changed, material)
+        assert [p['where'] for p in drift] == (['valuation.not_priced'] if intent == 'continuation' else [])
+    else:
+        assert 'prior' not in body and material.extra['context'][0]['report_id'] == request_args['parent_report_id']
+    assert body['question'] == (request_args.get('question') or prior_question(material.extra['prior']))
+    conn.close()
+
+
 def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(tmp_path, monkeypatch):
     from copy import deepcopy
     from a_share_research import research, service
@@ -338,7 +411,8 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(tm
         extra = session.material.extra
         seen["extra"] = deepcopy(extra)
         seen["prompt"] = session.material.prompt_block()
-        draft = report(answer=report()["risks"])
+        event, = extra["events"]
+        draft = report(answer=report()["risks"], sources=[{"id": event["source"], "url": event["url"], "disposition": "unable"}])
         receipt = session._submit(draft)
         assert receipt["status"] == "review", receipt
         session._review(dict(version=1, draft_sha256=research.digest(draft),

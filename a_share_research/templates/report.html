@@ -81,7 +81,7 @@
   </header>
   <hr class="perforation">
   {% set content = body if report.passed else body.facts %}
-  {% set answer_title = '核查' if feedback else ('与上次研究对照' if body.prior and body.prior.question_added else '你的问题') %}
+  {% set answer_title = '核查' if feedback else ('与上次研究对照' if body.prior and body.prior.question_added else ('你的问题' if intent == 'user_question' else '研究问题')) %}
   {% set focus = request.query_params.get("claim", "") if request else "" %}
   <nav aria-label="报告章节">
     <ul class="toc">

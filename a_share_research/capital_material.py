@@ -12,7 +12,6 @@ from a_share_research.core import boards, trading_costs
 from a_share_research.policy import domain, research_cards, portfolio_scenario
 from a_share_research.policy.domain import BENCHMARK
 
-DRIFT_PP = Decimal('0.03')
 COMPARISON_ASSUMPTIONS = [
     '预期收益按冻结收盘价下研究卡情景概率加权年化（expected_return）在同期限复利折算，非收益承诺。',
     f'卖出留现与换仓余钱按现金零息（0%）作基准；基准仓 {BENCHMARK} 是可随时卖出筹资的准现金，'
@@ -20,7 +19,7 @@ COMPARISON_ASSUMPTIONS = [
     f'现金不足时按最少整手卖出基准仓 {BENCHMARK} 补足买入（funded_by=cash_and_benchmark），与模拟路径同一规则。',
     '已知成本含政策滑点、佣金（最低 5 元/笔）、股票过户费及股票卖出印花税（交易所 ETF 免两者）；'
     '次日开盘价偏离、冲击成本与停牌/涨跌停未成交风险未知。',
-    '沿用估值卡冻结累计分红未付假设且不计红利税与再投资；同材料重跑存在约 ±3 个百分点期望年化漂移。',
+    f'沿用估值卡冻结累计分红未付假设且不计红利税与再投资；同材料重跑存在约 ±{(valuation.RETURN_DRIFT * 100).normalize()} 个百分点期望年化漂移。',
 ]
 
 
@@ -178,10 +177,10 @@ def _evaluate_ruling(snapshot: Snapshot, parameters: dict, ruling: dict, cards: 
 
     buy_adverse = sum(
         (_compound_gain(mv, Decimal(str(cards[c]['expected_return'])), horizon)
-         - _compound_gain(mv, Decimal(str(cards[c]['expected_return'])) - DRIFT_PP, horizon)
+         - _compound_gain(mv, Decimal(str(cards[c]['expected_return'])) - valuation.RETURN_DRIFT, horizon)
          for c, mv in net_mv.items() if mv > 0), Decimal(0))
     sell_adverse = sum(
-        (_compound_gain(-mv, Decimal(str(cards[c]['expected_return'])) + DRIFT_PP, horizon)
+        (_compound_gain(-mv, Decimal(str(cards[c]['expected_return'])) + valuation.RETURN_DRIFT, horizon)
          - _compound_gain(-mv, Decimal(str(cards[c]['expected_return'])), horizon)
          for c, mv in net_mv.items() if mv < 0), Decimal(0))
     drift_3pp_yuan = max(buy_adverse, sell_adverse)

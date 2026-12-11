@@ -5,14 +5,139 @@ require their identity and judgment binding; loading never validates or rewrites
 """
 import json
 import re
-from typing import Literal, NotRequired, Required, TypedDict
+from datetime import date
+from typing import Annotated, Literal, NotRequired, Required, TypedDict
 
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from a_share_research.core import stock_codes
 
 SCHEMA_VERSION = 2
 VERDICTS = ("值得继续研究", "需要谨慎", "暂不值得")  # best first; a report takes exactly one
+
+
+class PublicDisclosureEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: int
+    code: str
+    title: str
+    announced: str
+    url: str
+    kind: str
+
+
+RunIntent = Literal["user_question", "continuation", "event_review", "batch_screen", "discovery_screen",
+                    "blind_second_check", "capital_followup", "feedback", "price", "diagnostic"]
+
+
+class _QuestionWithHoldings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    question: str = ""
+    holdings_context: bool = False
+    holdings_snapshot: dict | None = None
+
+
+class UserQuestionRun(_QuestionWithHoldings):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    intent: Literal["user_question"] = "user_question"
+    parent_report_id: int | None = None
+    company_query: str | None = None
+
+
+class ContinuationRun(_QuestionWithHoldings):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    intent: Literal["continuation"] = "continuation"
+    parent_report_id: int | None = None
+    company_query: str | None = None
+
+
+class EventReviewRun(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    intent: Literal["event_review"] = "event_review"
+    events: list[PublicDisclosureEvent]
+
+
+class BatchScreenRun(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    intent: Literal["batch_screen"] = "batch_screen"
+
+
+class WindfallThresholds(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    min_growth: float
+    max_pe: int | float
+
+
+class DiscoveryTrigger(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["periodic", "forecast", "express"]
+    announced: date
+    period: date
+    yoy: float
+    acceleration: float
+    dynamic_pe: float
+    windfall: WindfallThresholds | None = None
+    one_off: bool = False
+
+
+class DiscoveryScreenRun(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    intent: Literal["discovery_screen"] = "discovery_screen"
+    events: list[PublicDisclosureEvent] = Field(default_factory=list)
+    trigger: DiscoveryTrigger | None = None
+
+
+class BlindSecondCheckRun(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    intent: Literal["blind_second_check"] = "blind_second_check"
+
+
+class CapitalFollowupRun(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    intent: Literal["capital_followup"] = "capital_followup"
+    question: str = ""
+
+
+class FeedbackRun(_QuestionWithHoldings):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    intent: Literal["feedback"] = "feedback"
+    feedback: dict
+    parent_report_id: int | None = None
+
+
+class PriceRun(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    intent: Literal["price"] = "price"
+
+
+class DiagnosticRun(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    intent: Literal["diagnostic"] = "diagnostic"
+
+
+RunRequest = Annotated[
+    UserQuestionRun | ContinuationRun | EventReviewRun | BatchScreenRun | DiscoveryScreenRun
+    | BlindSecondCheckRun | CapitalFollowupRun | FeedbackRun | PriceRun | DiagnosticRun,
+    Field(discriminator="intent"),
+]
+_RUN_ADAPTER = TypeAdapter(RunRequest)
+
+
+def request_payload(run_request: RunRequest) -> dict:
+    return run_request.model_dump(mode="json", exclude={"intent"}, exclude_defaults=True)
+
+
+def stored_run_request(intent: RunIntent, payload: dict) -> RunRequest:
+    """Restore a frozen request using its relational intent, including pre-v32 receipts."""
+    fields = {k: v for k, v in payload.items() if v is not None and k != "independent"}
+    if intent in ("blind_second_check", "batch_screen", "discovery_screen", "event_review"):
+        fields.pop("question", None)  # Old server-rendered questions are outside the blind write contract.
+    if intent == "blind_second_check":
+        fields.pop("company_query", None)
+    elif intent == "diagnostic":
+        for key in ("question", "source", "parent_report_id", "feedback"):
+            fields.pop(key, None)  # Retired K7 receipts; stored bytes stay unchanged.
+    return _RUN_ADAPTER.validate_python(fields | {"intent": intent})
 
 
 class Document(TypedDict, total=False):
@@ -26,9 +151,21 @@ class Document(TypedDict, total=False):
     retrieved_at: str
 
 
+Disposition = Literal['included', 'immaterial', 'unable']
+
+
+class SourceDoc(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    id: str = Field(min_length=1)
+    url: str = Field(min_length=1)
+    disposition: Disposition | None = None
+
+
 class Source(TypedDict):
     document: Document
     pages: list[int]
+    disposition: NotRequired[Disposition]
 
 
 class ReviewBinding(TypedDict):
@@ -83,7 +220,7 @@ class OpenQuestion(TypedDict):
     problem: str
 
 
-class Report(TypedDict, total=False):
+class _ReportFields(TypedDict, total=False):
     __pydantic_config__ = ConfigDict(extra='forbid')
 
     schema_version: Required[int]  # Program: stored body schema; absent historical versions load as 1.
@@ -109,7 +246,6 @@ class Report(TypedDict, total=False):
     replay_of: int | None  # Program: replay source task, when present.
     material_sha256: str  # Program: frozen material digest.
     judgment: Judgment  # Program: frozen judgment contract and configured model identities.
-    producer: Producer  # Program: external author provenance, absent on historical worker reports.
     verdict: str  # Model: checked conclusion.
     summary: str  # Model: checked summary.
     risks: list[dict]  # Model: risk and counterevidence entries.
@@ -131,10 +267,14 @@ class Report(TypedDict, total=False):
     facts: dict  # Program: verified model facts retained after failure.
     facts_reviewed: bool  # Program: whether retained facts received independent review.
     problems: list[dict]  # Program: checking and independent review problems.
+
+
+class Report(_ReportFields, total=False):
     relative: dict  # Historical model field: retired 2026-11-02; preserved on read.
+    producer: Producer  # Historical external author provenance.
 
 
-class CurrentReport(Report):
+class CurrentReport(_ReportFields):
     schema_version: Literal[2]
     code: str
     name: str
@@ -148,21 +288,20 @@ PUBLISHED_FIELDS = (
     'checkpoints', 'valuation', 'stance', 'prior_status',
 )
 COMPACT_FIELDS = (
-    'verdict', 'summary', 'relative', 'valuation', 'valuation_calc', 'stance', 'stance_calc',
+    'verdict', 'summary', 'valuation', 'valuation_calc', 'stance', 'stance_calc',
     'answer', 'open_questions', 'prior', 'prior_status', 'risks', 'business', 'financial',
-    'methods', 'checkpoints', 'judgment', 'producer',
+    'methods', 'checkpoints', 'judgment',
 )
-FAILED_FIELDS = ('facts', 'facts_reviewed', 'problems', 'producer')
-CARD_FIELDS = ('verdict', 'summary', 'risks', 'checkpoints', 'relative', 'valuation_calc',
+FAILED_FIELDS = ('facts', 'facts_reviewed', 'problems')
+CARD_FIELDS = ('verdict', 'summary', 'risks', 'checkpoints', 'valuation_calc',
                'stance', 'stance_calc', 'open_questions')
 
-_ADAPTER = TypeAdapter(Report)
 _CURRENT_ADAPTER = TypeAdapter(CurrentReport)
 
 
 def validate(body: dict) -> None:
     """Reject undeclared fields and malformed structures, with Pydantic field paths."""
-    (_CURRENT_ADAPTER if body.get('schema_version') == SCHEMA_VERSION else _ADAPTER).validate_python(body)
+    _CURRENT_ADAPTER.validate_python(body)
 
 
 def load(text: str) -> Report:
@@ -175,12 +314,13 @@ def load(text: str) -> Report:
 PERIOD = re.compile(r'(\d{4})\s*年?\s*(前三季度|第?三季度?|半年度|上半年|第?一季度?|年度|全年)')
 # Sections whose cited sources show a disclosure actually entered the reasoning.
 CITED_SECTIONS = ('answer', 'risks', 'business', 'financial', 'checkpoints', 'prior_status')
-RESOLVED = ('included', 'superseded')
+RESOLVED = ('included', 'immaterial', 'superseded')
 REVIEW_LABELS = {
     'included': '已纳入研究（不等于风险排除）',
+    'immaterial': '已核查与核心判断无关（不等于风险排除）',
     'superseded': '已由其后同期定期报告核对（不等于风险排除）',
     'open': '研究引用了该公告，但复核留有待核问题',
-    'unable': '研究读取后写明无法判断',
+    'unable': '本次研究无法判断该公告的影响',
     'read_uncited': '研究读取了该公告但未引用',
     'not_read': '研究未读取该公告',
     'awaiting_research': '等待研究（每日最多 5 家）',
@@ -201,25 +341,38 @@ def period_of(title: str) -> str | None:
 
 def event_context(event: dict) -> dict:
     """Public identity frozen into a research request; no scan verdicts or account data."""
-    return {key: event[key] for key in ('id', 'code', 'title', 'announced', 'url', 'kind')}
+    return {key: event[key] for key in PublicDisclosureEvent.model_fields}
 
 
-def _citing(body: dict, keys: set[str]) -> list[tuple[str, dict]]:
+def citing_items(body: dict, keys: set[str], *, explicit: bool) -> list[tuple[str, dict]]:
     """Locate report items whose quote citations reference the selected documents."""
-    return [(f'{section}[{index}]', item) for section in CITED_SECTIONS
-            for index, item in enumerate(body.get(section) or [])
-            # Table cites carry `ref`; only quote cites point at a document (default D0).
-            if isinstance(item, dict) and any(isinstance(cite, dict) and 'ref' not in cite and cite.get('source', 'D0') in keys
-                                              for cite in item.get('cites') or [])]
+    sections = {name: body.get(name) for name in CITED_SECTIONS}
+    singles = {}
+    if explicit:
+        value = body.get('valuation') or {}
+        sections['methods'] = body.get('methods')
+        singles['stance'] = body.get('stance')
+        if isinstance(value, dict):
+            sections['valuation.rationale'] = value.get('rationale')
+            singles['valuation.not_priced'] = value.get('not_priced')
+    items = [(f'{name}[{i}]', item) for name, entries in sections.items() if isinstance(entries, list)
+             for i, item in enumerate(entries)]
+    items.extend(singles.items())
+    # Table cites carry `ref`; only quote cites point at a document (default D0).
+    return [(ref, item) for ref, item in items if isinstance(item, dict) and isinstance(item.get('cites'), list)
+            and any(isinstance(c, dict) and 'ref' not in c and c.get('quote')
+                    and isinstance(c.get('source', 'D0'), str) and c.get('source', 'D0') in keys for c in item['cites'])]
 
 
-def _settled(body: dict, refs: list[tuple[str, dict]]) -> str:
-    """Classify cited items using their review questions and uncertainty statements."""
+def _settled(body: dict, refs: list[tuple[str, dict]], *, included: bool = False) -> str:
+    """Classify citations using review locations and the structured prior-agenda status."""
     # Review questions point at an item (`risks[2]`) or a whole section (`risks`).
     open_where = {q.get('where') for q in body.get('open_questions') or [] if isinstance(q, dict)}
-    unsettled = {ref for ref, _ in refs if ref in open_where or ref.split('[')[0] in open_where}
-    if any(ref not in unsettled and item.get('status') != '无法判断' and '无法判断' not in str(item.get('text', ''))
-           for ref, item in refs):
+    unsettled = {ref for ref, _ in refs if ref in open_where or ref.split('[')[0] in open_where
+                 or ref.split('.')[0] in open_where}
+    if included:
+        return 'open' if unsettled else 'included'
+    if any(ref not in unsettled and item.get('status') != '无法判断' for ref, item in refs):
         return 'included'
     return 'open' if unsettled else 'unable'
 
@@ -233,26 +386,29 @@ def _issuer(code) -> str | None:
 
 
 def event_evidence(body: dict, event: dict) -> dict:
-    """How one published report used an announcement, judged only from its read sources and citations.
-
-    A newer report or a passed review alone proves nothing: the announcement must have been read
-    and cited by a settled item. A forecast also counts once a later periodic report covering its
-    period was read and cited, since the official statements replace the estimate; that report must
-    name the forecast's issuer, so a peer's statements read for comparison never replace it.
-    """
+    """Resolve an explicit disposition, or infer coverage from citations and the forecast issuer/period."""
+    sources = body.get('sources') or {}
     documents = {'D0': body.get('document') or {}} | {
-        key: (source or {}).get('document') or {} for key, source in (body.get('sources') or {}).items()}
+        key: (source or {}).get('document') or {} for key, source in sources.items()}
     keys = {key for key, doc in documents.items() if doc.get('url') == event['url']}
-    refs = _citing(body, keys)
-    state = _settled(body, refs) if refs else 'read_uncited' if keys else 'not_read'
+    disposition = next((d for key in keys if (d := (sources.get(key) or {}).get('disposition'))), None)
+    refs = citing_items(body, keys, explicit=disposition is not None)
+    if disposition == 'immaterial':
+        state = 'immaterial' if any((sources.get(k) or {}).get('pages') for k in keys) else 'not_read'
+    elif disposition == 'unable':
+        state = 'unable'
+    elif refs:
+        state = _settled(body, refs, included=disposition == 'included')
+    else:
+        state = 'read_uncited' if keys else 'not_read'
     issuer = _issuer(event.get('code'))
-    if (state not in RESOLVED and event['kind'] == 'forecast' and issuer is not None
+    if (disposition is None and state not in RESOLVED and event['kind'] == 'forecast' and issuer is not None
             and (period := period_of(event['title']))):
         # A missing or unparsable issuer code proves nothing about whose statements these are.
         later = {key for key, doc in documents.items() if key not in keys and doc.get('period')
                  and _issuer(doc.get('code')) == issuer
                  and doc['period'] >= period and (doc.get('announced') or '') >= event['announced']}
-        covered = _citing(body, later)
+        covered = citing_items(body, later, explicit=False)
         if covered and _settled(body, covered) == 'included':
             keys, refs, state = later, covered, 'superseded'
     return {'state': state, 'label': REVIEW_LABELS[state], 'sources': sorted(keys), 'items': [ref for ref, _ in refs]}

@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import closing
-from typing import BinaryIO, Literal, NoReturn
+from typing import Annotated, BinaryIO, Literal, NoReturn
 
 import anyio
 from jsonschema import Draft202012Validator
@@ -16,15 +16,20 @@ from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
+from pydantic import BaseModel, Field, PositiveInt, create_model
 
 from a_share_research import agenda, db, forecasts, report, stance, valuation
 from a_share_research.checking import check
-from a_share_research.drafts import REPAIR_SECTIONS, RepairFormatError, indexed_draft, merge_repair_patch, program_valuation
+from a_share_research.core.json_schema import strict_tool_schema
+from a_share_research.drafts import RepairFormatError, indexed_draft, merge_repair_patch, program_valuation
 from a_share_research.evidence import EvidenceError
 from a_share_research.material import Material, replay_material
 from a_share_research.model_profile import ActiveProfile, load_active
 from a_share_research.prompts import output_schema, render_prompt, schema_facts
-from a_share_research.research_tools import TOOLS, TOOL_VALIDATORS, EvidenceSession
+from a_share_research.report import SourceDoc
+from a_share_research.research_tools import (
+    COMPUTE_TOOLS, EVIDENCE_EXPLORE_TOOLS, EVIDENCE_REPAIR_TOOLS, TOOLS, TOOL_VALIDATORS, EvidenceSession,
+)
 from a_share_research.reviewing import ReviewFormatError, ReviewLedger, digest
 
 log = logging.getLogger(__name__)
@@ -40,13 +45,9 @@ class ModelError(types.RequestParams):
     kind: Literal[*ERROR_KINDS]
 
 
-def _object_schema(fields, *, required=None):
-    return {"type": "object", "properties": fields, "required": list(fields if required is None else required),
+def _object_schema(fields):
+    return {"type": "object", "properties": fields, "required": list(fields),
             "additionalProperties": False}
-
-
-def _array_schema(items):
-    return {"type": "array", "items": items}
 
 
 def _tool(name, description, fields):
@@ -62,83 +63,200 @@ def record_call_tool(stages):
         "identity": {"type": "object"}, "stop_reason": {"type": ["string", "null"]}})
 
 
-_TEXT = {"type": "string", "minLength": 1}
-CITE_SCHEMA = {"oneOf": [
-    _object_schema({"source": _TEXT, "page": {"type": "integer", "minimum": 1}, "quote": _TEXT,
-                    "source_code": _TEXT, "source_period": _TEXT}, required=("source", "page", "quote")),
-    _object_schema({"ref": _TEXT, "period": _TEXT}, required=("ref",)),
-]}
-_CITES = _array_schema(CITE_SCHEMA)
-_CLAIM_FIELDS = {"text": _TEXT, "cites": _CITES}
-CLAIM_ITEM_SCHEMA = _object_schema(_CLAIM_FIELDS)
-_SCENARIO_SCHEMA = _object_schema({
-    "profit": _array_schema({"type": "number"}) | {"minItems": 3, "maxItems": 3},
-    "exit_pe": {"type": "number", "exclusiveMinimum": 0, "maximum": valuation.MAX_EXIT_PE},
-    "probability": {"type": "integer", "minimum": 5, "maximum": 90},
-})
-VALUATION_SCHEMA = {"oneOf": [
-    _object_schema({
-        "basis": {"enum": ["net_profit", "core_profit"]},
-        "years": _array_schema({"type": "integer"}) | {"minItems": 3, "maxItems": 3},
-        "scenarios": _object_schema(dict.fromkeys(valuation.SCENARIOS, _SCENARIO_SCHEMA)),
-        "payout_pct": {"type": "number", "minimum": 0, "maximum": 100},
-        "rationale": _array_schema(CLAIM_ITEM_SCHEMA) | {"minItems": 1},
-    }),
-    _object_schema({"not_priced": CLAIM_ITEM_SCHEMA, "next_evidence": _TEXT}),
-]}
-STANCE_SCHEMA = _object_schema({
-    "action": {"enum": list(stance.ACTIONS)}, **_CLAIM_FIELDS,
-    "add_trigger": _object_schema({"metric": _TEXT, "period": _TEXT, "op": {"enum": list(stance.OPERATORS)},
-                                   "value": {"type": "number"}}),
-}, required=("action", "text", "cites"))
-_CHECKPOINT_ITEM_SCHEMA = _object_schema({
-    **_CLAIM_FIELDS,
-    "forecast": _object_schema({"metric": _TEXT, "period": _TEXT, "low": {"type": "number"}, "high": {"type": "number"},
-                                "confidence": {"type": "integer", "enum": list(forecasts.CONFIDENCE)}}),
-}, required=_CLAIM_FIELDS)
-_PRIOR_ITEM_SCHEMA = _object_schema({
-    "ref": _TEXT, "status": {"enum": list(dict.fromkeys((*agenda.RISK_STATUSES, *agenda.CHECKPOINT_STATUSES)))},
-    **_CLAIM_FIELDS,
-}, required=("ref", "status", "text"))
+class Input(BaseModel, extra="forbid", strict=True):
+    pass
 
-_REPLACEABLE_FIELDS = {
-    "verdict": {"enum": list(report.VERDICTS)}, "summary": _TEXT, "gaps": _array_schema({"type": "string"}),
-    "valuation": VALUATION_SCHEMA, "stance": STANCE_SCHEMA,
-}
-DRAFT_SCHEMA = _object_schema({
-    **_REPLACEABLE_FIELDS, **dict.fromkeys(REPAIR_SECTIONS, _array_schema(CLAIM_ITEM_SCHEMA)),
-    "checkpoints": _array_schema(_CHECKPOINT_ITEM_SCHEMA), "prior_status": _array_schema(_PRIOR_ITEM_SCHEMA),
-}, required=(*report.PUBLISHED_REQUIRED_FIELDS, "gaps"))
 
-# A regular entry has the same shape as a checkpoint without a forecast.
-PATCH_ITEM_SCHEMA = {"oneOf": [_CHECKPOINT_ITEM_SCHEMA, _PRIOR_ITEM_SCHEMA]}
-PATCH_SCHEMA = _object_schema({
-    **_REPLACEABLE_FIELDS,
-    "ops": _array_schema({"oneOf": [
-        _object_schema({"op": {"const": "delete"}, "where": _TEXT}),
-        _object_schema({"op": {"enum": ["replace", "add"]}, "where": _TEXT, "value": PATCH_ITEM_SCHEMA}),
-    ]}),
-    "rebuttals": _array_schema(_object_schema({"id": _TEXT, "reason": _TEXT, "evidence": _CITES | {"minItems": 1}})),
-}, required=())
+Text = Annotated[str, Field(min_length=1)]
 
-_DECISION_FIELDS = {"id": _TEXT, "reason": _TEXT, "targets": _array_schema(_TEXT), "evidence": _CITES}
+
+def _exclusive(schema: dict) -> None:
+    # These closed object shapes are disjoint. Advertise oneOf so pi retains host-validated plain calls.
+    schema["oneOf"] = schema.pop("anyOf")
+
+
+class Quote(Input):
+    source: Text
+    page: PositiveInt
+    quote: Text
+    source_code: Text | None = None
+    source_period: Text | None = None
+
+
+class TableRef(Input):
+    ref: Text
+    period: Text | None = None
+
+
+type Cite = Annotated[Quote | TableRef, Field(json_schema_extra=_exclusive)]
+
+
+class Claim(Input):
+    text: Text
+    cites: list[Cite]
+
+
+class Scenario(Input):
+    profit: list[float] = Field(min_length=3, max_length=3)
+    exit_pe: float = Field(gt=0, le=valuation.MAX_EXIT_PE)
+    probability: int = Field(ge=5, le=90)
+
+
+Scenarios = create_model("Scenarios", __base__=Input, **dict.fromkeys(valuation.SCENARIOS, (Scenario, ...)))
+
+
+class Priced(Input):
+    basis: Literal["net_profit", "core_profit"]
+    years: list[int] = Field(min_length=3, max_length=3)
+    scenarios: Scenarios
+    payout_pct: float = Field(ge=0, le=100)
+    rationale: list[Claim] = Field(min_length=1)
+
+
+class Unpriced(Input):
+    not_priced: Claim
+    next_evidence: Text
+
+
+type Valuation = Annotated[Priced | Unpriced, Field(json_schema_extra=_exclusive)]
+
+
+class Trigger(Input):
+    metric: Text
+    period: Text
+    op: Literal[*stance.OPERATORS]
+    value: float
+
+
+class Stance(Claim):
+    action: Literal[*stance.ACTIONS]
+    add_trigger: Trigger | None = None
+
+
+class Forecast(Input):
+    metric: Text
+    period: Text
+    low: float
+    high: float
+    confidence: Literal[*forecasts.CONFIDENCE]
+
+
+class Checkpoint(Claim):
+    forecast: Forecast | None = None
+
+
+class PriorStatus(Input):
+    ref: Text
+    status: Literal[*agenda.RISK_STATUSES, *agenda.CHECKPOINT_STATUSES]
+    text: Text
+    cites: list[Cite] | None = None
+
+
+class Replacements(Input):
+    verdict: Literal[*report.VERDICTS] | None = None
+    summary: Text | None = None
+    gaps: list[str] | None = None
+    valuation: Valuation | None = None
+    stance: Stance | None = None
+    sources: list[SourceDoc] | None = None
+
+
+class DraftInput(Replacements):
+    verdict: Literal[*report.VERDICTS]
+    summary: Text
+    gaps: list[str]
+    risks: list[Claim]
+    business: list[Claim]
+    financial: list[Claim]
+    checkpoints: list[Checkpoint] | None = None
+    answer: list[Claim] | None = None
+    methods: list[Claim] | None = None
+    prior_status: list[PriorStatus] | None = None
+
+
+type PatchItem = Annotated[Checkpoint | PriorStatus, Field(json_schema_extra=_exclusive)]
+
+
+class DeleteOp(Input):
+    op: Literal["delete"]
+    where: Text
+
+
+class WriteOp(Input):
+    op: Literal["add", "replace"]
+    where: Text
+    value: PatchItem
+
+
+type PatchOp = Annotated[DeleteOp | WriteOp, Field(json_schema_extra=_exclusive)]
+
+
+class Rebuttal(Input):
+    id: Text
+    reason: Text
+    evidence: list[Cite] = Field(min_length=1)
+
+
+class PatchInput(Replacements):
+    ops: list[PatchOp] | None = None
+    rebuttals: list[Rebuttal] | None = None
+
+
+class ReviewIssue(Input):
+    type: Literal["omission", "claim", "question"]
+    where: Text
+    problem: Text
+    importance: Text
+    evidence: list[Cite]
+
+
+class Resolution(Input):
+    id: Text
+    reason: Text
+    targets: list[Text] | None = None
+    evidence: list[Cite] | None = None
+    status: Literal["resolved", "unresolved", "dismissed"]
+
+
+class RiskResolution(Input):
+    id: Text
+    reason: Text
+    targets: list[Text] | None = None
+    evidence: list[Cite]
+    status: Literal["retained", "merged", "dismissed"]
+
+
+class ReviewDecisionInput(Input):
+    version: Literal[1]
+    draft_sha256: Text
+    material_sha256: Text
+    issues: list[ReviewIssue]
+    resolutions: list[Resolution]
+    risk_resolutions: list[RiskResolution]
+
+
+DRAFT_SCHEMA = strict_tool_schema(DraftInput, omit_optional_nulls=True)
+PATCH_SCHEMA = strict_tool_schema(PatchInput, omit_optional_nulls=True)
+REVIEW_SCHEMA = strict_tool_schema(ReviewDecisionInput, omit_optional_nulls=True)
+CLAIM_ITEM_SCHEMA = DRAFT_SCHEMA["properties"]["risks"]["items"]
+CITE_SCHEMA = CLAIM_ITEM_SCHEMA["properties"]["cites"]["items"]
+VALUATION_SCHEMA = DRAFT_SCHEMA["properties"]["valuation"]
+STANCE_SCHEMA = DRAFT_SCHEMA["properties"]["stance"]
+PATCH_ITEM_SCHEMA = PATCH_SCHEMA["properties"]["ops"]["items"]["oneOf"][1]["properties"]["value"]
+
 CONTROL_TOOLS = [
     _tool("submit_draft", "提交完整研究稿，由程序核查并绑定本次材料。", {"draft": DRAFT_SCHEMA}),
-    _tool("review_decide", "提交绑定本轮草稿与材料的完整复核决议。", {
-        "version": {"type": "integer", "const": 1}, "draft_sha256": _TEXT, "material_sha256": _TEXT,
-        "issues": _array_schema(_object_schema({"type": {"enum": ["omission", "claim", "question"]}, "where": _TEXT,
-                                                "problem": _TEXT, "importance": _TEXT, "evidence": _CITES})),
-        "resolutions": _array_schema(_object_schema(
-            {**_DECISION_FIELDS, "status": {"enum": ["resolved", "unresolved", "dismissed"]}},
-            required=("id", "status", "reason"))),
-        "risk_resolutions": _array_schema(_object_schema(
-            {**_DECISION_FIELDS, "status": {"enum": ["retained", "merged", "dismissed"]}},
-            required=("id", "status", "reason", "evidence"))),
-    }),
-    _tool("submit_patch", "按原稿索引提交原子补丁，可含 ops/verdict/summary/gaps/valuation/stance/rebuttals。", {
-        "patch": PATCH_SCHEMA}),
+    types.Tool(name="review_decide", description="提交绑定本轮草稿与材料的完整复核决议。", input_schema=REVIEW_SCHEMA),
+    _tool("submit_patch", "按原稿索引提交原子补丁，可含 ops/verdict/summary/gaps/valuation/stance/sources/rebuttals。",
+          {"patch": PATCH_SCHEMA}),
     record_call_tool(("explore", "compose", "review", "repair")),
 ]
+STAGE_TOOLS = {
+    "explore": {"evidence": sorted(EVIDENCE_EXPLORE_TOOLS), "submit": "submit_draft"},
+    "compose": {"evidence": [], "submit": "submit_draft"},
+    "review": {"evidence": [], "submit": "review_decide"},
+    "repair": {"evidence": sorted(EVIDENCE_REPAIR_TOOLS), "submit": "submit_patch", "fallback_submit": "submit_draft"},
+}
 VALIDATORS = {tool.name: Draft202012Validator(tool.input_schema) for tool in CONTROL_TOOLS} | TOOL_VALIDATORS
 _DRAFT_VALIDATOR = Draft202012Validator(DRAFT_SCHEMA)
 _ONE_OF_HINTS = (
@@ -272,6 +390,7 @@ class ResearchSession:
                 **(compose_prompt(self.material, material_block=self.material_block()) if self.evidence is None
                    else explore_prompt(self.material, material_block=self.material_block())),
                 "output_schema": output_schema(self.material), "profile_sha256": self.profile_sha256,
+                "stage_tools": STAGE_TOOLS, "compute_tools": sorted(COMPUTE_TOOLS),
                 "effective_model_call_limit": self.effective_model_call_limit,
                 "remaining_ms": max(0, int((self.deadline - time.monotonic()) * 1000)) if self.deadline is not None else None}
 

@@ -1074,7 +1074,8 @@ def report_page(request: Request, report_id: int):
     comparison = reading.compare_with_parent(conn, row, body, run)
     rows = {r["id"]: r for r in body["table"]}
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
-    return render(request, "report.html", session, report=row, body=body, evidence=evidence, purpose=run["kind"], newer_report=newer_report,
+    return render(request, "report.html", session, report=row, body=body, evidence=evidence, purpose=run["kind"],
+                  intent=run["intent"], newer_report=newer_report,
                   source_view=report_source_view(body, (json.loads(run["material"] or "{}") or {}).get("data")),
                   figures=charts.financial_charts(body, fin), vitals=charts.vitals(body, fin),
                   peer_snapshots=reading.peer_snapshots(body) if row['passed'] else [],

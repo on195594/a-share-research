@@ -321,17 +321,15 @@ def test_apply_stages_checked_bytes_and_preserves_override_on_failure(tmp_path, 
     def preflight(active):
         assert active == checked
         return dict(ok=True)
-    monkeypatch.setattr(runner_process, "check_profile", preflight)
     conn.execute("UPDATE runs SET status='running' WHERE id=?", (run,))
     with pytest.raises(ValueError, match="running"):
-        model_profile.apply_override(candidate)
+        model_profile.apply_override(candidate, verify_runner=preflight)
     conn.execute("UPDATE runs SET status='done' WHERE id=?", (run,))
-    monkeypatch.setattr(runner_process,"check_profile",lambda _: dict(ok=False,error="offline refusal"))
     with pytest.raises(ValueError, match="offline refusal"):
-        model_profile.apply_override(candidate)
+        model_profile.apply_override(candidate, verify_runner=lambda _: dict(ok=False, error="offline refusal"))
     assert target.read_bytes() == original and not list(target.parent.glob("models-backup-*"))
     monkeypatch.setattr(runner_process, "check_profile", preflight)
-    model_profile.main(["--apply", str(candidate)])
+    runner_process.main(["--apply", str(candidate)])
     backup, = target.parent.glob("models-backup-*")
     assert backup.stat().st_mode & 0o777 == 0o600 and backup.read_bytes() == original
     assert model_profile.load_active() == checked and target.read_bytes() == candidate.read_bytes()
@@ -342,7 +340,7 @@ def test_apply_stages_checked_bytes_and_preserves_override_on_failure(tmp_path, 
     conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
                  "VALUES('cap-req',?,'now','running','[]')", (key_id,))
     with pytest.raises(ValueError, match="资金决定"):
-        model_profile.apply_override(candidate)
+        model_profile.apply_override(candidate, verify_runner=preflight)
     conn.execute("UPDATE capital_decision_tasks SET status='done'")
 
     # Applying a candidate matching built-in defaults backs up and removes models.json so it cannot shadow future defaults.
@@ -352,8 +350,7 @@ def test_apply_stages_checked_bytes_and_preserves_override_on_failure(tmp_path, 
         "reviewer": PROFILE.roles["reviewer"].model_dump(),
     }))
     expected_default = model_profile.load_active(override=default_candidate)
-    monkeypatch.setattr(runner_process, "check_profile", lambda active: (assert_eq := active == expected_default) and dict(ok=assert_eq))
-    applied_default = model_profile.apply_override(default_candidate)
+    applied_default = model_profile.apply_override(default_candidate, verify_runner=lambda active: dict(ok=active == expected_default))
     assert applied_default.override_used is False and not target.exists()
     assert len(list(target.parent.glob("models-backup-*"))) == 2
     conn.close()
@@ -367,13 +364,12 @@ def test_apply_override_chown_depends_on_root_euid(tmp_path, monkeypatch):
     target.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump()}))
     candidate = tmp_path / "candidate.json"
     candidate.write_text(json.dumps({"reviewer": PROFILE.roles["reviewer"].model_dump() | {"reasoning": "low"}}))
-    monkeypatch.setattr(runner_process, "check_profile", lambda _: dict(ok=True))
 
     chowns = []
     monkeypatch.setattr(os, "chown", lambda path, uid, gid: chowns.append((Path(path).name, uid, gid)))
 
     monkeypatch.setattr(os, "geteuid", lambda: 1001)
-    model_profile.apply_override(candidate)
+    model_profile.apply_override(candidate, verify_runner=lambda _: dict(ok=True))
     assert chowns == []
 
     monkeypatch.setattr(os, "geteuid", lambda: 0)
@@ -382,7 +378,7 @@ def test_apply_override_chown_depends_on_root_euid(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "stat", lambda self, *a, **kw: type("Stat", (), {"st_uid": 0, "st_mode": 0o600})()
                         if self.parent == target.parent and (self.name.startswith(".models-") or self.name.startswith("models-backup-"))
                         else real_stat(self, *a, **kw))
-    model_profile.apply_override(candidate)
+    model_profile.apply_override(candidate, verify_runner=lambda _: dict(ok=True))
     assert any(name.startswith("models-backup-") and uid == 1000 and gid == 1000 for name, uid, gid in chowns)
     assert any(name.startswith(".models-") and uid == 1000 and gid == 1000 for name, uid, gid in chowns)
 
@@ -408,7 +404,7 @@ def test_check_profile_validates_pi_dir_and_catches_timeout(tmp_path, monkeypatc
     candidate = tmp_path / "cand.json"
     candidate.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump() | {"reasoning": "low"}}))
     with pytest.raises(ValueError, match="超时"):
-        model_profile.apply_override(candidate)
+        model_profile.apply_override(candidate, verify_runner=runner_process.check_profile)
     assert not _override_file().exists()
 
 

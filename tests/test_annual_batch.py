@@ -6,6 +6,7 @@ from threading import Barrier
 
 import pytest
 
+from a_share_research.report import BatchScreenRun, UserQuestionRun
 from a_share_research import batches, charts, db, research_queries, screening, service
 from a_share_research.policy import registry
 from support.batches import LARGE_RULE, groups as tracked_groups
@@ -194,9 +195,10 @@ def test_freeze_queues_blind_research_for_eligible_candidates_once(tmp_path, mon
 
     # A blind report is usable. The same formal report in holdings mode cannot supply a blind card.
     for code, request in [(codes[1], {}), (codes[4], {'holdings_context': True})]:
-        ident = db.create_run(conn, code, f'report-{code}', status='done', request=request)
+        ident = db.create_run(conn, code, f'report-{code}', status='done', run_request=UserQuestionRun(**request))
         db.save_report(conn, ident, code, '虚构公司', '2025', True, None, {})
-    replay_id = service.submit(conn, codes[0], f'batch{batch_id}:{codes[0]}', requester='screening-batch')
+    replay_id = research_queries.enqueue_blind_run(conn, f'batch{batch_id}:{codes[0]}', code=codes[0],
+                                                  requester='screening-batch', run_request=BatchScreenRun())
     # Exercise the real submission error for an idempotency key bound to conflicting contents.
     failure_key = f'batch{batch_id}:{codes[3]}'
     service.submit(conn, codes[3], failure_key, requester='screening-batch', question='冲突请求')
@@ -211,7 +213,7 @@ def test_freeze_queues_blind_research_for_eligible_candidates_once(tmp_path, mon
     assert queued[0]['id'] == replay_id
     for row in (queued[0], queued[-1]):
         request = json.loads(row['request'])
-        assert row['kind'] == 'research' and request['question'] == '' and research_queries.input_mode(request) == 'blind'
+        assert row['kind'] == 'research' and row['intent'] == 'batch_screen' and 'question' not in request and research_queries.input_mode(request) == 'blind'
     conn.close()
 
 

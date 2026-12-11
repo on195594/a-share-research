@@ -10,12 +10,68 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
+
+
+# Frozen v31 wordings used only for the offline backfill.
+_BATCH_QUESTION_V31 = ("候选初筛深挖：从 6–12 个月持有角度，回报来源是什么？利润、现金与估值的改善是否依赖同一行业景气；"
+                       "是否存在周期高点低市盈率、低基数增长或杠杆推高 ROE；哪些证据会使判断失效？")
+_PRIOR_QUESTION_V31 = re.compile(
+    r"相对上次研究（资料至 [0-9]{4}-[0-9]{2}-[0-9]{2}），哪些风险与检查点发生了变化？"
+    r"|上次研究的财报期为 [0-9]{4}-[0-9]{2}-[0-9]{2}，(?:本公司公告检索截止日未记录|"
+    r"本公司公告检索最晚至 [0-9]{4}-[0-9]{2}-[0-9]{2}，覆盖范围以各次查询的关键词和实际返回目录为准)"
+    r"。优先核查新增或更正披露，沿用本次材料已有的原文与表值，按缺口补读历史原文。哪些风险与检查点发生了变化？"
+)
+
+
+def _derive_run_intent_v31(row, runs_by_id, capital_keys, batch_ids) -> str:
+    from a_share_research import event_discovery, research_queries
+
+    visited = set()
+    while retry := re.fullmatch(r"web-retry:([0-9]+)", row["request_id"] or ""):
+        if row["id"] in visited:
+            raise ValueError(f"runs.{row['id']}: web-retry 链成环")
+        visited.add(row["id"])
+        original = int(retry[1])
+        if original not in runs_by_id:
+            raise ValueError(f"runs.{row['id']}: web-retry 缺少原任务 {original}")
+        row = runs_by_id[original]
+
+    kind = row["kind"]
+    if kind in ("price", "diagnostic"):
+        return kind
+    req = json.loads(row["request"] or "{}") or {}
+    key = row["request_id"] or ""
+    question = req.get("question")
+    if req.get("feedback") is not None:
+        return "feedback"
+    if req.get("independent") is True:
+        return "blind_second_check"
+    if key in capital_keys or key.startswith("capital-decision:"):
+        return "capital_followup"
+    if key.startswith("event-discovery:"):
+        return "discovery_screen"
+    company_key = row["company_key"]
+    if key.startswith("research:"):
+        submitted = date.fromisoformat(row["created_at"][:10])
+        days = (submitted - timedelta(days=i) for i in range(event_discovery.MAX_CALENDAR_LOOKBACK_DAYS))
+        if any(key == research_queries.request_key(event_discovery.REQUESTER, f"{day:%Y%m%d}:{company_key}") for day in days):
+            return "discovery_screen"
+    if (row["batch_id"] is not None or key.startswith("screening-batch:") or question == _BATCH_QUESTION_V31
+            or (key.startswith("research:") and any(
+                key == research_queries.request_key("screening-batch", f"batch{b}:{company_key}") for b in batch_ids))):
+        return "batch_screen"
+    if req.get("events") and (key.startswith("scan-") or not question):
+        return "event_review"
+    if kind == "research" and (not question or (isinstance(question, str) and _PRIOR_QUESTION_V31.fullmatch(question))):
+        return "continuation"
+    return "user_question"
 
 
 def _json_default(value):
@@ -1105,6 +1161,11 @@ def _validate(tmp, data_dir, baseline):
         fk = conn.execute("PRAGMA foreign_key_check").fetchone()
         if fk:
             raise ValueError(f"foreign_key_check: {fk[0]} row {fk[1]}")
+        for row in conn.execute("SELECT id,intent,request FROM runs"):
+            try:
+                report.stored_run_request(row["intent"], json.loads(row["request"] or "{}"))
+            except ValueError as exc:
+                raise ValueError(f"runs.{row['id']}: 无法按 {row['intent']} 还原请求") from exc
         if baseline is not None:
             before = json.loads(baseline.read_text(encoding="utf-8"))
             current = _snapshot(conn, tmp, data_dir, _day(before["as_of"]), accounts_baseline_v32, batches, hypotheses,
@@ -1131,7 +1192,7 @@ def convert(source, target, data_dir, verify_baseline=None, overwrite=False):
 
 
 def _convert(source, target, data_dir, verify_baseline, overwrite):
-    from a_share_research import db
+    from a_share_research import db, research_queries
 
     if not source.is_file():
         raise ValueError("source database does not exist")
@@ -1168,8 +1229,15 @@ def _convert(source, target, data_dir, verify_baseline, overwrite):
                 out.executescript(db.BASELINE_SCHEMA_V32)
                 out.execute("PRAGMA user_version=32")
                 with out:
-                    _copy_table(src, out, "runs", lambda r: {"intent": db.derive_run_intent(
-                        r["kind"], r["request_id"], json.loads(r["request"] or "null"))})
+                    batch_ids = [r[0] for r in src.execute("SELECT id FROM batches")]
+                    capital_keys = {
+                        research_queries.request_key("capital-decision", f"{rec_id}:{code}") for rec_id, code in src.execute(
+                            "SELECT r.id, ask.value ->> '$.code' FROM capital_recommendations r, json_each(r.proposal, '$.research') ask")
+                    }
+                    runs_by_id = {r["id"]: r for r in src.execute(
+                        "SELECT id, kind, request_id, company_key, created_at, batch_id, request FROM runs")}
+                    _copy_table(src, out, "runs", lambda r: {"intent": _derive_run_intent_v31(
+                        r, runs_by_id, capital_keys, batch_ids)})
                     _copy_table(src, out, "scans", lambda r: {"summary": _scan_summary(r["summary"])})
                     _copy_table(src, out, "scheduled_runs", lambda r: {"evaluation_id": None})
                     _copy_table(src, out, "batches", _batch_columns)

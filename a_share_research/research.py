@@ -129,7 +129,8 @@ def _prior_source_urls(conn, report_id: int) -> list[str]:
         return []
     body = report_body.load(row["body"])
     docs = [body.get("document")] + [
-        item.get("document") for item in (body.get("sources") or {}).values() if isinstance(item, dict)
+        item.get("document") for item in (body.get("sources") or {}).values()
+        if isinstance(item, dict) and (item.get("pages") or not item.get("disposition"))
     ]
     return sorted({
         url for doc in docs
@@ -137,17 +138,19 @@ def _prior_source_urls(conn, report_id: int) -> list[str]:
     })
 
 
-def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False) -> dict | None:
+def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False, parent_id: int | None = None) -> dict | None:
     """The company's latest reviewed, non-replay, non-feedback report of the same input mode before this run,
     as an agenda to recheck.
 
     Carry its risks, checkpoints and coverage so the new judgment starts from evidence.
     """
     code = stock_codes.normalize_key(code)
+    selection = (research_queries.FORMAL_REPORT if parent_id is None
+                 else "r.id = ? AND r.passed = 1 AND u.status = 'done' AND u.kind = 'research'")
     row = conn.execute(
         "SELECT r.id, r.body, r.created_at, r.coverage, r.company_key FROM reports r JOIN runs u ON u.id = r.run_id"
-        f" WHERE r.company_key = ? AND r.run_id < ? AND {research_queries.FORMAL_REPORT}"
-        f" AND {_mode(holdings)} ORDER BY r.id DESC LIMIT 1", (code, run_id),
+        f" WHERE r.company_key = ? AND r.run_id < ? AND {selection} AND {_mode(holdings)} ORDER BY r.id DESC LIMIT 1",
+        (code, run_id) if parent_id is None else (code, run_id, parent_id),
     ).fetchone()
     return _agenda(row) if row else None
 
@@ -246,10 +249,7 @@ def scan_events(conn, material: Material, frozen: list[dict]) -> list[dict]:
 
 def prior_question(prior: dict) -> str:
     """The question a continuation asks when the user brought none."""
-    if "announcement_searches" not in prior:  # Recognize the original question on frozen replays.
-        return f"相对上次研究（资料至 {prior['period']}），哪些风险与检查点发生了变化？"
-    searches = prior["announcement_searches"]
-    cutoff = max((s["until"] for s in searches if s.get("until")), default=None)
+    cutoff = max((s["until"] for s in prior.get("announcement_searches", []) if s.get("until")), default=None)
     scope = (f"本公司公告检索最晚至 {cutoff}，覆盖范围以各次查询的关键词和实际返回目录为准"
              if cutoff else "本公司公告检索截止日未记录")
     return (f"上次研究的财报期为 {prior['period']}，{scope}。优先核查新增或更正披露，"
@@ -317,7 +317,7 @@ def _causes(exc: BaseException | None):
 
 
 def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
-    run = conn.execute("SELECT code, company_key, request, started_at, identity FROM runs WHERE id = ?",
+    run = conn.execute("SELECT code, company_key, intent, request, started_at, identity FROM runs WHERE id = ?",
                        (run_id,)).fetchone()
     code, request = run["code"], json.loads(run["request"] or "{}")
     prior_identity = json.loads(run["identity"]) if run["identity"] else {}
@@ -349,6 +349,7 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                 raise ResearchError(f"重放任务的输入模式（{run_mode}）与来源任务 {replay_of} 的材料快照"
                                     f"（{source_mode}）不一致；请按来源模式创建任务")
         material = loaded
+        material.intent = run["intent"]
         if stock_codes.normalize_key(material.code) != run["company_key"] or material.doc.code != material.code:
             raise ResearchError("重放材料与目标公司不一致")
         if replay_of is None:
@@ -357,13 +358,17 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                 # The frozen acceptance snapshot joins the hashed material; replays restore it from there.
                 material.extra["holdings_context"] = True
                 material.extra["holdings_snapshot"] = request["holdings_snapshot"]
-            material.extra["question"] = request.get("question", "")
+            trigger = request.get("trigger")
+            material.extra["question"] = (render_prompt("discovery_question.j2", event=trigger,
+                                                       trap=trigger.get("windfall"), one_off=trigger.get("one_off", False)).strip()
+                                          if run["intent"] == "discovery_screen" and trigger else request.get("question", ""))
             material.extra["feedback"] = request.get("feedback")
-            independent = request.get("independent") is True
+            independent = run["intent"] == "blind_second_check"
+            parent_id = request.get("parent_report_id")
             material.extra["context"] = [] if independent else _research_context(
-                conn, material.code, request.get("parent_report_id"), holdings=holdings)
-            if not (request.get("parent_report_id") or request.get("feedback")):
-                if not independent and (prior := _prior_report(conn, material.code, run_id, holdings=holdings)):
+                conn, material.code, parent_id, holdings=holdings)
+            if run["intent"] == "continuation" or not (parent_id or request.get("feedback")):
+                if not independent and (prior := _prior_report(conn, material.code, run_id, holdings=holdings, parent_id=parent_id)):
                     material.extra["prior"] = prior
                     material.extra["prior_source_urls"] = _prior_source_urls(conn, prior["report_id"])
                     if not material.extra["question"]:
@@ -378,7 +383,6 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                     current_period = max([material.doc.period]
                                          + [p for r in material.table if r["id"].startswith("T.") for p in r["values"]])
                     anchor["same_period_no_events"] = current_period == prior["period"] and not events
-                    anchor["pure_continuation"] = material.extra.get("question") == prior_question(prior)
             material.extra["method_catalog"] = run_method_catalog(
                 conn, before=started_at,
                 cards_dir=os.environ.get("METHOD_CARDS_DIR"))
@@ -421,9 +425,9 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
         if "series" in material.extra:
             body["series"] = material.extra["series"]
         if prior := material.extra.get("prior"):
-            # Derived from the frozen question so replays, including of older snapshots, keep the label.
             body["prior"] = {"report_id": prior["report_id"], "period": prior["period"],
-                             "question_added": material.extra.get("question") == prior_question(prior)}
+                             "question_added": (run["intent"] == "continuation"
+                                                or material.extra.get("question") == prior_question(prior))}
         if events := material.extra.get("events"):
             body["events"] = events
         if (unanswered := open_questions(problems, reviewed)) is not None:
@@ -442,9 +446,19 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                      "facts_reviewed": reviewed, "problems": problems}
         else:
             body |= published(report)
+            body["answer"] = report.get("answer", [])
             if material.extra.get("feedback"):
                 body["methods"] = report["methods"]
-            body["answer"] = report.get("answer", [])
+            if report.get("sources"):
+                registry = material.source_registry()
+                for source in report["sources"]:
+                    if disposition := source.get("disposition"):
+                        key = source["id"]
+                        if key == "D0":
+                            body["sources"][key] = {"document": body["document"], "pages": body["pages"]}
+                        elif key not in body["sources"]:
+                            body["sources"][key] = {"document": registry[key]["document"], "pages": registry[key]["read_pages"]}
+                        body["sources"][key]["disposition"] = disposition
             if events:
                 # The per-event outcome and the sources actually read, judged from the final body.
                 body["events"] = [e | {"evidence": report_body.event_evidence(body, e)} for e in events]
@@ -487,12 +501,13 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                 db.save_material(conn, run_id, material.snapshot())
 
 
-def _replay_target(conn, source_run: int) -> tuple[str, int, dict | None]:
+def _replay_target(conn, source_run: int) -> tuple[str, int, report_body.RunRequest]:
     """The company and input mode one replay needs; the page texts are released until execute reloads them."""
     material = replay_material(conn, source_run)
     # A replay keeps the source's input mode so readers, gates and scoring classify it the same way.
     mode = {key: material.extra[key] for key in ("holdings_context", "holdings_snapshot") if key in material.extra}
-    return material.code, source_run, mode or None
+    intent, request = conn.execute("SELECT intent, request FROM runs WHERE id=?", (source_run,)).fetchone()
+    return material.code, source_run, report_body.stored_run_request(intent, (json.loads(request or "null") or {}) | mode)
 
 
 def main() -> None:
@@ -514,13 +529,13 @@ def main() -> None:
         except (ResearchError, KeyError, TypeError, ValueError) as exc:
             parser.error(str(exc))
     else:
-        request = {"question": args.question} if args.question else None
+        request = report_body.UserQuestionRun(question=args.question) if args.question else report_body.ContinuationRun()
         targets = [(code, None, request) for code in args.codes or EVAL_SET]
     run_ids = []
     for code, replay_of, request in targets:
         started = time.monotonic()
         # Never 'queued', so a worker cannot also pick it up.
-        run_id = db.create_run(conn, code, status="running", request=request)
+        run_id = db.create_run(conn, code, status="running", run_request=request)
         run_ids.append(run_id)
         execute(conn, run_id, replay_of=replay_of)
         run = conn.execute("SELECT status, error FROM runs WHERE id = ?", (run_id,)).fetchone()

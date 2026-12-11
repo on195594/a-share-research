@@ -46,6 +46,15 @@ const usage = { input: 7, output: 3, totalTokens: 10, cacheRead: 0, cacheWrite: 
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const controls = ["submit_draft", "submit_patch", "review_decide", "record_call"];
 const evidence = ["calculate", "macro", "peers"];
+const researchTools = {
+  stage_tools: {
+    explore: { evidence, submit: "submit_draft" },
+    compose: { evidence: [], submit: "submit_draft" },
+    review: { evidence: [], submit: "review_decide" },
+    repair: { evidence: ["calculate", "macro"], submit: "submit_patch", fallback_submit: "submit_draft" },
+  },
+  compute_tools: ["calculate"],
+};
 const review = { status: "review",
   system_prompt: "reviewer instructions", prompt: "review material program value" };
 const repair = { status: "repair",
@@ -85,7 +94,7 @@ function fakeStream(turns: Turn[], requests: Request[]): StreamFn {
 
 type WorkerOptions = {
   replay?: boolean; auditError?: boolean; budget?: number; remainingMs?: number; memory?: boolean; context?: JsonObject;
-  profile?: Profile;
+  profile?: Profile; toolNames?: string[];
 };
 
 type RpcRequest = { id?: number; method: string; params?: any };
@@ -121,9 +130,9 @@ function worker(turns: Turn[], reply: (name: string) => object, options: WorkerO
       result = { contents: [{ uri: params.uri, text: JSON.stringify({ run_id: 1, question: "initial question",
         system_prompt: "author instructions", prompt: "initial question initial material", output_schema: "test report fields",
         remaining_ms: options.remainingMs ?? 60_000, effective_model_call_limit: options.budget ?? 30, mode: options.replay ? "replay" : "run",
-        profile_sha256: (options.profile ?? profile).sha256, ...options.context }) }] };
+        profile_sha256: (options.profile ?? profile).sha256, ...researchTools, ...options.context }) }] };
     } else if (method === "tools/list") {
-      result = { tools: [...controls, ...(options.replay ? [] : evidence)].map(name =>
+      result = { tools: (options.toolNames ?? [...controls, ...(options.replay ? [] : evidence)]).map(name =>
         ({ name, description: name, inputSchema: { type: "object", properties: {} } })) };
     } else if (method === "research/acquisition_stop") {
       events.push(params.reason);
@@ -314,6 +323,55 @@ test("a batch admits one submission attempt and no evidence fetch past its limit
   ]);
   assert.deepEqual(w.requests.map(r => r.tools), [[...evidence, "submit_draft"].sort(), ["calculate", "submit_draft"],
     ["review_decide"]]);
+});
+
+test("worker-advertised tool names drive evidence budgets, review, and the hidden rewrite fallback", async () => {
+  const toolNames = ["fetch_fact", "compute_fact", "send_first", "send_patch", "send_full", "decide", "record_call"];
+  const stage_tools = {
+    explore: { evidence: ["fetch_fact", "compute_fact"], submit: "send_first" },
+    compose: { evidence: [], submit: "send_first" },
+    review: { evidence: [], submit: "decide" },
+    repair: { evidence: [], submit: "send_patch", fallback_submit: "send_full" },
+  };
+  const w = worker([["fetch_fact"], ["compute_fact", "send_first"], ["send_patch"], ["send_full"], ["decide"]],
+    name => {
+      if (name === "send_first") return repair;
+      if (name === "send_patch") return rejected;
+      if (name === "send_full") return review;
+      if (name === "decide") return done;
+      return { charged: true, evidence_delta: 1 };
+    }, { toolNames, context: { stage_tools, compute_tools: ["compute_fact"] },
+      profile: { ...profile, limits: { ...profile.limits, fetch_calls: 1 } } });
+  await w.run();
+  assert.deepEqual(w.requests.map(r => r.tools), [
+    ["compute_fact", "fetch_fact", "send_first"], ["compute_fact", "send_first"],
+    ["send_patch"], ["send_full"], ["decide"],
+  ]);
+  assert.match(JSON.stringify(w.requests[3].messages.at(-1)), /请用 send_full 提交一份完整修订稿/);
+});
+
+test("repair retries the patch when the worker supplies no fallback", async () => {
+  const stage_tools = { ...researchTools.stage_tools, repair: { evidence: [], submit: "submit_patch" } };
+  let patches = 0;
+  const w = worker([["submit_draft"], ["submit_patch"], ["submit_patch"], ["review_decide"]], name => {
+    if (name === "submit_draft") return repair;
+    if (name === "submit_patch") return patches++ ? review : rejected;
+    return done;
+  }, { context: { stage_tools } });
+  await w.run();
+  assert.deepEqual(w.requests.slice(1).map(r => r.tools), [["submit_patch"], ["submit_patch"], ["review_decide"]]);
+});
+
+test("malformed stage and compute tools reject the research context before the first call", async () => {
+  const invalid: JsonObject[] = [
+    { stage_tools: { ...researchTools.stage_tools, repair: { evidence: [], submit: "send_patch", fallback_submit: 42 } } },
+    { compute_tools: [42] },
+  ];
+  for (const context of invalid) {
+    const w = worker([], () => done, { context });
+    await assert.rejects(w.run, { code: 2 });
+    assert.equal(w.requests.length, 0);
+  }
 });
 
 test("replay submits the frozen draft and stops after the configured review correction", async () => {
@@ -771,7 +829,7 @@ test("model resolution ignores agentDir/extensions and audits the explicitly loa
   const tools = [...controls, ...evidence];
   const runContext = {
     run_id: 1, mode: "run", effective_model_call_limit: 10, remaining_ms: 60_000,
-    profile_sha256: extProfile.sha256, system_prompt: "author", prompt: "research", output_schema: "{}",
+    profile_sha256: extProfile.sha256, system_prompt: "author", prompt: "research", output_schema: "{}", ...researchTools,
   };
   await overPipe(async ({ id, method, params }) => {
     if (id === undefined) return;
@@ -959,7 +1017,12 @@ for (const kind of ["research", "capital"] as const) {
             return [tool.name, tool.strict];
           }));
         if (kind === "research") {
-          assert.ok(names.includes("calculate"));
+          const { explore, compose, review, repair } = context.stage_tools;
+          assert.deepEqual(context.compute_tools, ["calculate", "valuation"]);
+          assert.deepEqual(explore.evidence, names.filter(name => !controls.includes(name)).sort());
+          assert.deepEqual([compose.evidence, review.evidence], [[], []]);
+          assert.deepEqual([compose.submit, review.submit, repair.submit, repair.fallback_submit],
+            [explore.submit, "review_decide", "submit_patch", explore.submit]);
           // pi 1.8.0 has no strict form for the submissions' object unions; valuation's free-form object would
           // be closed to {} and is rejected by Codex.
           const plain = ["submit_draft", "review_decide", "submit_patch", "valuation"];
@@ -1014,7 +1077,7 @@ test("SIGTERM aborts in-flight streaming immediately and drains settleCredential
   const rEvents: string[] = [];
   const rContext = {
     run_id: 1, mode: "run", effective_model_call_limit: 10, remaining_ms: 60_000,
-    profile_sha256: profile.sha256, system_prompt: "author", prompt: "research", output_schema: "{}",
+    profile_sha256: profile.sha256, system_prompt: "author", prompt: "research", output_schema: "{}", ...researchTools,
   };
   const researchRun = overPipe(async ({ id, method, params }) => {
     if (id === undefined) return;
@@ -1089,7 +1152,7 @@ ModelRuntime.prototype.streamSimple = function(model, _context, options) {
 
   const sigRunContext = {
     run_id: 1, mode: "run", effective_model_call_limit: 10, remaining_ms: 60_000,
-    profile_sha256: profile.sha256, system_prompt: "author", prompt: "analyze", output_schema: "{}",
+    profile_sha256: profile.sha256, system_prompt: "author", prompt: "analyze", output_schema: "{}", ...researchTools,
   };
 
   const child = spawn(process.execPath, ["--import", pathToFileURL(preloadPath).href, "agent-runner/main.ts", "run", "--run-id", "1", "--profile", profilePath], {

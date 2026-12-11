@@ -199,9 +199,11 @@ def peer_snapshots(body: dict) -> list[dict]:
     snapshots = []
     for peer in peers:
         prefix = f'P{peer}.'
-        names = {r['label'].rsplit('·', 1)[0] for key, label in metrics
-                 for r in indexed.get(prefix + 'T.' + key, [])
-                 if isinstance(r.get('label'), str) and r['label'].endswith('·' + label)}
+        peer_rows = [(r, label) for key, label in metrics for r in indexed.get(prefix + 'T.' + key, [])]
+        names = {name for r, _ in peer_rows if isinstance(name := mapping(r, 'source').get('name'), str) and name}
+        if not names:
+            names = {r['label'].rsplit('·', 1)[0] for r, label in peer_rows
+                     if isinstance(r.get('label'), str) and r['label'].endswith('·' + label)}
         name = next(iter(names)) if len(names) == 1 else peer
         item = {'name': name, 'code': peer, 'subject_name': body.get('name') or subject, 'subject_code': subject}
         common = periods('') & periods(prefix)
@@ -819,7 +821,8 @@ def report(conn, report_id: int):
 
 
 def report_run(conn, run_id: int):
-    return conn.execute("SELECT kind, status, request, request_id, identity, replay_of, material, batch_id FROM runs WHERE id = ?", (run_id,)).fetchone()
+    return conn.execute("SELECT kind, intent, status, request, request_id, identity, replay_of, material, batch_id "
+                        "FROM runs WHERE id = ?", (run_id,)).fetchone()
 
 
 def followups(conn, code: str, report_id: int):

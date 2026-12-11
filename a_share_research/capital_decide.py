@@ -15,8 +15,9 @@ from a_share_research import (
     research_queries, runner_process,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
+from a_share_research.report import CapitalFollowupRun
 from a_share_research.policy.portfolio_scenario import Leg
-from a_share_research.prompts import render_prompt
+from a_share_research.prompts import render_capital_system_prompt, render_prompt
 from a_share_research.research_mcp import _receipt, record_call_tool
 
 log = logging.getLogger(__name__)
@@ -78,7 +79,7 @@ class CapitalSession:
     def _context(self):
         return dict(task_id=self.task_id, max_attempts=self.limit, profile_sha256=self.active_profile.sha256,
                     remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
-                    system_prompt=render_prompt('capital_decide_system.j2'),
+                    system_prompt=render_capital_system_prompt(self.active_profile),
                     prompt=render_prompt('capital_decide.j2', material=gate.canonical(self.material)))
 
     def _record(self, call):
@@ -151,7 +152,7 @@ class CapitalSession:
             for ask in parsed.research:
                 research_queries.enqueue_blind_run(
                     self.conn, code=ask.code, request_id=f"{record['id']}:{ask.code}",
-                    requester='capital-decision', name=names[ask.code], question=ask.question,
+                    requester='capital-decision', name=names[ask.code], run_request=CapitalFollowupRun(question=ask.question),
                 )
             self.conn.execute("UPDATE capital_decision_tasks SET status='done',recommendation_id=? WHERE id=?",
                               (record['id'], self.task_id))

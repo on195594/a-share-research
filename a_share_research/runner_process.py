@@ -1,4 +1,5 @@
 """Worker-owned lifetime, pipes and failure mapping for the pi agent process."""
+import argparse
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import anyio
 
+from a_share_research import model_profile
 from a_share_research.model_profile import ActiveProfile, ModelProfile, PROFILE_PATH
 from a_share_research.research_mcp import ResearchSession, serve_stdio
 
@@ -261,3 +263,22 @@ def run_capital(session) -> None:
     active = session.active_profile
     _serve_process(["capital", "--task-id", str(session.task_id)], session, session.deadline,
                    profile=active.profile, profile_bytes=active.raw)
+
+
+def apply_override(candidate: Path) -> ActiveProfile:
+    return model_profile.apply_override(candidate, verify_runner=check_profile)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Install a model configuration in the worker environment.")
+    parser.add_argument("--apply", type=Path, required=True, help="preflight and atomically install an override")
+    args = parser.parse_args(argv)
+    try:
+        active = apply_override(args.apply)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"模型配置无效：{exc}\n")
+    print(json.dumps(model_profile.profile_summary(active, model_profile.override_path()), ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

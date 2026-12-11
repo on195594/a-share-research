@@ -89,15 +89,97 @@ def test_open_question_unable_and_uncited_states_stay_open():
     assert scans.event_evidence(questioned, event)['state'] == 'open'
     questioned['open_questions'][0]['where'] = 'answer'
     assert scans.event_evidence(questioned, event)['state'] == 'open'
-    unable = deepcopy(body)
-    unable['answer'][0]['text'] += '（变体：无法判断）'
-    assert scans.event_evidence(unable, event)['state'] == 'unable'
+    # A retrospective uncertainty statement has no bearing on this announcement's current disposition.
+    cited = deepcopy(body)
+    cited['answer'][0]['text'] += '（变体：上期无法判断，本期已核实）'
+    assert scans.event_evidence(cited, event)['state'] == 'included'
+    cited['sources']['D7']['disposition'] = 'included'
+    assert scans.event_evidence(cited, event)['state'] == 'included'
+    cited['open_questions'] = questioned['open_questions']
+    assert scans.event_evidence(cited, event)['state'] == 'open'
+    cited['sources']['D7']['disposition'] = 'unable'
+    assert scans.event_evidence(cited, event)['state'] == 'unable'
     uncited = deepcopy(body)
     uncited['answer'][0]['cites'] = [c for c in uncited['answer'][0]['cites'] if c.get('source') != 'D7']
     assert scans.event_evidence(uncited, event)['state'] == 'read_uncited'
     # A table cite (`ref`) is not a reading of the announcement.
     uncited['answer'][0]['cites'].append({'ref': 'T.revenue', 'source': 'D7'})
+    uncited['sources']['D7']['disposition'] = 'included'
     assert scans.event_evidence(uncited, event)['state'] == 'read_uncited'
+    uncited['sources']['D7']['disposition'] = 'immaterial'
+    # The reduced capture omitted read pages; restore the page recorded in its original quote.
+    uncited['sources']['D7']['pages'] = [c['page'] for c in body['answer'][0]['cites'] if c.get('source') == 'D7']
+    review = scans.event_evidence(uncited, event)
+    assert review['state'] == 'immaterial' and review['state'] in scans.RESOLVED
+    assert review['label'] == '已核查与核心判断无关（不等于风险排除）'
+
+
+def test_explicit_unable_forecast_is_not_superseded():
+    case = REVIEWS[6]
+    event = case['event']
+    body = deepcopy(case['body'])
+    body['sources']['D99'] = {'document': {'url': event['url']}, 'pages': [], 'disposition': 'unable'}
+    assert scans.event_evidence(body, event)['state'] == 'unable'
+    del body['sources']['D99']['disposition']
+    assert scans.event_evidence(body, event)['state'] == 'superseded'
+
+
+@pytest.mark.parametrize('location', ['stance', 'valuation.rationale[0]', 'valuation.not_priced', 'methods[0]'])
+def test_explicit_disposition_tracks_all_published_citation_locations(conn, location):
+    # Relocate the only quote for the actual event into another permitted part of the same report.
+    case = REVIEWS[11]
+    event, body = case['event'], deepcopy(case['body'])
+    claim = body['answer'].pop(0)
+    if location == 'stance':
+        body['stance'] = claim | {'action': '回避'}
+    elif location == 'methods[0]':
+        body['methods'] = [claim]
+    elif location == 'valuation.rationale[0]':
+        body['valuation'] = {'rationale': [claim]}
+    else:
+        body['valuation'] = {'not_priced': claim}
+    assert scans.event_evidence(body, event)['state'] == 'read_uncited'
+    body['sources']['D7']['disposition'] = 'included'
+    run = service.submit(conn, event['code'], 'relocated-citation')
+    db.save_report(conn, run, event['code'], '艾力斯', '2026-09-30', True, '需要谨慎', body)
+    db.update_run(conn, run, status='done', finished_at='2026-11-06T09:00:00+08:00')
+    linked = event | {'run_id': run, 'run_status': 'done', 'action': 'covered', 'severity': 2}
+    review, = scans.event_reviews(conn, event['code'], company_events=[linked])
+    assert review['review']['state'] == 'included' and review['review']['items'] == [location]
+    # One settled quote elsewhere cannot close the announcement while this quote is still disputed.
+    body['risks'].append(claim)
+    body['open_questions'] = [{'where': location.split('.')[0], 'problem': '变体：该处公告影响待核'}]
+    assert scans.event_evidence(body, event)['state'] == 'open'
+
+
+def test_dispositions_require_matching_unique_sources_and_quotes_on_frozen_events():
+    from a_share_research.checking import check
+    from a_share_research.drafts import merge_repair_patch
+    from support.reports import MATERIAL, SALES, report
+
+    material = deepcopy(MATERIAL)
+    docs = json.loads((DATA / 'unit-scope-pages.json').read_text())['documents']
+    annual = next(d['document'] for d in docs if d['document']['code'] == material.code)
+    material.doc = sources.Document(**annual)
+    raw = next(i['raw'] for i in CapturedSources().items if i['code'] == '600519')
+    announcement = sources.announcement_document(raw, '600519').info()
+    material.extra['catalog'] = {'D0': annual, 'D1': announcement}
+    draft = report()
+    assert check(draft, material) == []
+    material.extra['events'] = [{'source': k, 'url': d['url']} for k, d in material.extra['catalog'].items()]
+    d0 = {'id': 'D0', 'url': annual['url'], 'disposition': 'included'}
+    d1 = {'id': 'D1', 'url': announcement['url'], 'disposition': 'unable'}
+    fixed = merge_repair_patch(draft, {'sources': [d0, d1]}, [], material)
+    assert check(fixed, material) == [] and 'sources' not in draft
+    for entries in ([], [d0], [d0, d1, d1], [d0, d1 | {'id': 'D2'}],
+                    [d0, d1 | {'url': d0['url']}], [d0, d1 | {'disposition': None}],
+                    [d0, d1 | {'disposition': 'included'}], [d0, d1 | {'unrecognized': True}]):
+        problems = check(report(sources=entries), material)
+        assert problems and all(p['where'].startswith('sources') for p in problems), entries
+    # A fabricated citation is still checked against the pages actually acquired.
+    forged = report(sources=[d0, d1 | {'disposition': 'included'}],
+                    answer=[{'text': '变体：补充公告已核实。', 'cites': [SALES | {'source': 'D1'}]}])
+    assert any(p['where'] == 'answer[0]' for p in check(forged, material))
 
 
 def test_event_found_during_active_research_waits_then_is_frozen_once(conn):  # noqa: F811
@@ -139,9 +221,10 @@ def test_retry_keeps_frozen_events_and_moves_their_run(conn):  # noqa: F811
 
 def test_old_payloads_keep_their_idempotency_key(conn):  # noqa: F811
     old = service.submit(conn, '603606', 'scan-legacy')
+    payload = '{"feedback": null, "parent_report_id": null, "question": ""}'
+    conn.execute("UPDATE runs SET request=? WHERE id=?", (payload, old))
     assert service.submit(conn, '603606', 'scan-legacy', events=[]) == old
-    assert json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (old,)).fetchone()[0]) == {
-        'question': '', 'feedback': None, 'parent_report_id': None}
+    assert conn.execute('SELECT request FROM runs WHERE id=?', (old,)).fetchone()[0] == payload
 
 
 def test_weekly_keeps_open_events_failures_and_coverage_gap_after_recovery(scan_db):
@@ -213,16 +296,27 @@ def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):  
     assert scans.open_events(conn, '603606') == []
 
 
-def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, monkeypatch):
+@pytest.mark.parametrize('primary,disposition', [(True, 'included'), (False, 'unable'), (False, 'immaterial')])
+def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, monkeypatch, primary, disposition):
+    from a_share_research import agenda
+    from a_share_research.checking import check
+    from a_share_research.evidence import report_source_view
     from support.reports import MATERIAL, report
     connection = db.migrate_database(tmp_path / 'event-run.db')
+    if disposition == 'immaterial':
+        load(connection, code='600519.SH')
     raw = next(i['raw'] for i in CapturedSources().items if i['code'] == '600519')
     # Real announcement identity; the classifier skips this title, so the kind is a marked variant.
     event = {'id': 1, 'code': '600519', 'title': raw['announcementTitle'], 'kind': 'major_risk',
              'announced': sources.announcement_document(raw, '600519').announced,
              'url': 'https://static.cninfo.com.cn/' + raw['adjunctUrl']}
-    run = service.submit(connection, '600519', 'scan-1-600519', events=[scans.event_context(event)])
     material = deepcopy(MATERIAL)
+    if primary:
+        # Use the captured annual report and its supplied page excerpts as the event.
+        documents = json.loads((DATA / 'unit-scope-pages.json').read_text())['documents']
+        material.doc = sources.Document(**next(d['document'] for d in documents if d['document']['code'] == material.code))
+        event.update({k: getattr(material.doc, k) for k in ('title', 'announced', 'url')}, kind='periodic')
+    run = service.submit(connection, '600519', 'scan-1-600519', events=[scans.event_context(event)])
     material.extra['catalog'] = {'D0': material.doc.info()}  # gather() always lists the start report.
     snapshot = material.snapshot()
     seen = {}
@@ -231,7 +325,28 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
         material = session.material
         seen['question'], seen['events'] = material.extra['question'], material.extra['events']
         seen['prompt'] = material.prompt_block()
-        draft = report(answer=report()['risks'])
+        listed, = seen['events']
+        if disposition == 'immaterial':
+            # One-page fixture containing the captured announcement title.
+            def fetch(doc):
+                assert doc.url == listed['url']
+                doc.pages = doc.raw_pages = [event['title']]
+            monkeypatch.setattr(sources, 'fetch', fetch)
+            read, failed = session.evidence.call('read_disclosure', {'source': listed['source'], 'count': 1}, 'explore')
+            assert not failed and read['result']['pages'] == {1: event['title']}
+        entry = {'id': listed['source'], 'url': listed['url'], 'disposition': disposition}
+        draft = report(answer=report()['risks'], sources=[entry])
+        if prior := material.extra.get('prior'):
+            draft['prior_status'] = [{'ref': ref, 'text': '缺少后续披露。', 'status': '无法判断', 'cites': []}
+                                     for ref in agenda.expected_refs(prior)]
+        if primary:
+            # A quote in an unpublished method alone cannot settle the event.
+            draft['methods'] = draft['business']
+            table_claim = {'text': '本期经营现金流下降。', 'cites': [{'ref': 'T.op_cash'}]}
+            for section in ('risks', 'answer', 'business', 'financial'):
+                draft[section] = [table_claim]
+            assert [p['where'] for p in check(draft, material)] == ['sources[0]']
+            draft['business'] = draft['methods']
         receipt = session._submit(draft)
         assert receipt['status'] == 'review', receipt
         session._review(dict(version=1, draft_sha256=research.digest(draft), material_sha256=material.snapshot()['sha256'],
@@ -241,11 +356,24 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
     monkeypatch.setattr(research.runner_process, 'run_research', reviewed)
     research.execute(connection, run)
     body = json.loads(connection.execute('SELECT body FROM reports WHERE run_id=?', (run,)).fetchone()[0])
-    assert seen['question'] == research.EVENT_QUESTION
+    if disposition == 'immaterial':
+        assert body['prior']['question_added'] is True
+        assert seen['question'] == research.prior_question(body['prior'])
+    else:
+        assert seen['question'] == research.EVENT_QUESTION
     listed, = seen['events']
-    assert listed['url'] == event['url'] and listed['source'] != 'D0'
+    assert listed['url'] == event['url'] and (listed['source'] == 'D0') == primary
     assert event['url'] in seen['prompt'] and 'holding' not in seen['prompt']
     recorded, = body['events']
-    # The draft never read the announcement: published, but the event stays open.
-    assert recorded['evidence']['state'] == 'not_read'
+    assert recorded['evidence']['state'] == disposition
+    if primary:
+        assert recorded['evidence']['items'] == ['business[0]']
+        assert 'methods' not in body
+    source = body['sources'][listed['source']]
+    assert source['disposition'] == disposition and source['document']['url'] == event['url']
+    assert source['pages'] == (sorted(material.pages) if primary else [1] if disposition == 'immaterial' else [])
+    assert report_source_view(body)['error'] is None
+    if primary:
+        source['document'] = source['document'] | {'url': raw['adjunctUrl']}
+        assert report_source_view(body)['error']
     connection.close()

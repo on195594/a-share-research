@@ -103,9 +103,16 @@ def report_sources(body, material=None):
     """Read both old report-only manifests and full exported material without inventing page text."""
     data = material or {}
     extra = data.get("extra") or {}
+    saved_sources = body.get("sources")
+    if isinstance(saved_sources, dict) and "D0" in saved_sources:
+        main = saved_sources["D0"]
+        if (not isinstance(main, dict) or main.get("document") != body.get("document")
+                or main.get("pages") != body.get("pages")):
+            raise EvidenceError("报告 D0 的文档身份或已读页与基础来源冲突")
+        saved_sources = {key: value for key, value in saved_sources.items() if key != "D0"}
     registry = source_registry(data.get("doc", body.get("document")), data.get("pages", body.get("pages")),
-                               data.get("raw_pages"), extra.get("sources", body.get("sources")), extra.get("catalog"))
-    saved = source_registry(body.get("document"), body.get("pages"), sources=body.get("sources"))
+                               data.get("raw_pages"), extra.get("sources", saved_sources), extra.get("catalog"))
+    saved = source_registry(body.get("document"), body.get("pages"), sources=saved_sources)
     for key, fallback in saved.items():
         if key not in registry:
             registry[key] = fallback

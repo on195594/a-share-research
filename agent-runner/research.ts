@@ -9,7 +9,11 @@ import type { Models, Pi } from "./runtime.ts";
 
 // The worker owns all prompt wording; the runner only forwards it to the role chosen by the profile.
 function runContextSchema(s: typeof Schema, runId: number, profileSha256: string) {
+  const name = s.str({ minLength: 1 });
+  const stage = s.obj({ evidence: s.arr(name), submit: name, fallback_submit: s.opt(name) });
   return s.obj({
+    stage_tools: s.obj({ explore: stage, compose: stage, review: stage, repair: stage }),
+    compute_tools: s.arr(name),
     run_id: s.lit(runId), mode: s.oneOf(["run", "replay"]), effective_model_call_limit: safeInt(s),
     remaining_ms: s.num(), profile_sha256: s.lit(profileSha256),
     system_prompt: s.str({ minLength: 1 }), prompt: s.str({ minLength: 1 }), output_schema: s.str(),
@@ -26,14 +30,6 @@ function decision(data: JsonObject): Decision {
       && typeof prompt === "string" && prompt) return { status, system_prompt, prompt };
   throw new RunnerError(1, "Invalid worker control receipt");
 }
-
-// Schemas and material are supplied by this run's MCP server. Only role selection lives here.
-const repairEvidence = [
-  "disclosures", "announcements", "read_disclosure", "calculate", "valuation",
-  "macro", "commodities", "commodity", "industry_trend",
-];
-const authorEvidence = [...repairEvidence, "peers", "financials", "research_methods"];
-const computes = new Set(["calculate", "valuation"]);
 
 // pi's strict conversion closes an object that declares no properties to {}, and Codex rejects the request outright.
 // Other schemas prefer strict sampling; the submission tools' oneOf unions fall back to plain calls that the host checks.
@@ -57,10 +53,12 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
   const resource = await client.readResource("research://run/context");
   const contents = resource.contents[0];
   if (!contents || !("text" in contents)) throw new RunnerError(1, "Missing research context");
-  const start = JSON.parse(contents.text);
-  if (!pi.schema.compile(runContextSchema(pi.schema, runId, profile.sha256)).check(start)) {
+  const checked = pi.schema.compile(runContextSchema(pi.schema, runId, profile.sha256)).validate(JSON.parse(contents.text));
+  if (!checked.ok) {
     throw new RunnerError(2, "Research context or frozen profile mismatch");
   }
+  const start = checked.value;
+  const computeTools = new Set(start.compute_tools);
   const limits = profile.limits;
   const deadline = performance.now() + Math.min(start.remaining_ms, limits.run_seconds * 1000);
   const catalog = await client.listTools();
@@ -80,14 +78,14 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
     if (fetch && fetches >= limits.fetch_calls) return "fetch_limit";
   }
 
-  async function ask(step: Stage, systemPrompt: string, prompt: string): Promise<Submission> {
+  async function ask(step: keyof typeof start.stage_tools, systemPrompt: string, prompt: string): Promise<Submission> {
     if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
     const roleName = profile.role_for[step];
     const resolvedRole = models[roleName];
     if (!resolvedRole) throw new RunnerError(2, `Role ${roleName} was not resolved for stage ${step}`);
     const role = resolvedRole;
-    const evidence = step === "repair" ? repairEvidence : step === "explore" ? authorEvidence : [];
-    const submit = step === "review" ? "review_decide" : step === "repair" ? "submit_patch" : "submit_draft";
+    const { evidence, submit, fallback_submit } = start.stage_tools[step];
+    const fallback = step === "repair" ? fallback_submit : undefined;
     let outcome: Submission | undefined;
     const reportedStops = new Set<string>();
     async function recordStop(reason: string) {
@@ -95,7 +93,8 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       await client.request("research/acquisition_stop", { reason });
       reportedStops.add(reason);
     }
-    let rewrite = false, rewritesLeft = limits.full_rewrites_per_invalid_patch, rejectedReviews = 0;
+    let control = submit;
+    let rewritesLeft = limits.full_rewrites_per_invalid_patch, rejectedReviews = 0;
     let triedSubmission = false;
     let truncationRecovered = false;
     let sealed = false;
@@ -122,7 +121,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           result.details = { charged: data.charged, evidence_delta: data.evidence_delta };
           if (data.charged) {
             charged++;
-            if (!computes.has(name)) fetches++;
+            if (!computeTools.has(name)) fetches++;
           }
           return result;
         }
@@ -147,16 +146,15 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
     }
 
     const availableEvidence = catalog.some(tool => evidence.includes(tool.name));
-    const available: AgentTool[] = catalog.filter(tool => tool.name === submit || tool.name === "submit_draft"
+    const available: AgentTool[] = catalog.filter(tool => tool.name === submit || tool.name === fallback
       || evidence.includes(tool.name)).map(tool => ({
       name: tool.name, label: tool.name, description: tool.description ?? "", parameters: tool.inputSchema,
       ...researchSampling(tool.inputSchema),
       execute: (_id, args, signal) => execute(tool.name, args as Record<string, unknown>, signal),
     }));
     function loadout() {
-      const control = rewrite ? "submit_draft" : submit;
       return available.filter(tool => tool.name === control || (evidence.includes(tool.name)
-        && callsLeft > limits.draft_call_reserve && !acquisitionStop(step, !computes.has(tool.name))));
+        && callsLeft > limits.draft_call_reserve && !acquisitionStop(step, !computeTools.has(tool.name))));
     }
 
     const initialTools = loadout();
@@ -173,7 +171,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           triedSubmission = true;
           return undefined;
         }
-        const reason = acquisitionStop(step, !computes.has(toolCall.name));
+        const reason = acquisitionStop(step, !computeTools.has(toolCall.name));
         if (!reason) return undefined;
         try {
           await recordStop(reason);
@@ -205,21 +203,21 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         }
         if (sealed || message.stopReason === "error" || message.stopReason === "aborted") return { action: "end" };
         triedSubmission = false;
-        if (rewrite && message.stopReason !== "length" && toolResults.some(r => r.toolName === "submit_draft")) rewritesLeft--;
+        if (control === fallback && message.stopReason !== "length" && toolResults.some(r => r.toolName === fallback)) rewritesLeft--;
         let correction: string | undefined;
         if (step === "review") {
           // The worker can classify an audited review with no valid decision as review_format.
           canReturnDraft = true;
           if (++rejectedReviews > limits.review_format_corrections) return { action: "end" };
-          correction = "请用 review_decide 提交完整、有效的本轮决议。";
-        } else if (step === "repair" && message.stopReason !== "length"
-            && toolResults.some(r => r.toolName === "submit_patch" && r.isError)) {
-          rewrite = true;
-          correction = `补丁无效，请用 submit_draft 提交一份完整修订稿。\n${start.output_schema}`;
+          correction = `请用 ${submit} 提交完整、有效的本轮决议。`;
+        } else if (fallback && message.stopReason !== "length"
+            && toolResults.some(r => r.toolName === submit && r.isError)) {
+          control = fallback;
+          correction = `补丁无效，请用 ${fallback} 提交一份完整修订稿。\n${start.output_schema}`;
         } else if (!toolResults.length) {
-          correction = `请用 ${rewrite ? "submit_draft" : submit} 提交本轮结果。`;
+          correction = `请用 ${control} 提交本轮结果。`;
         }
-        if (rewrite && rewritesLeft <= 0) return { action: "end" };
+        if (control === fallback && rewritesLeft <= 0) return { action: "end" };
         if (canReturnDraft && (callsLeft <= 0 || performance.now() >= deadline)) return { action: "end" };
         // The loop polls steering right after this hook and appends the message to the next turn.
         if (correction) agent.steer({ role: "user", content: correction, timestamp: Date.now() });

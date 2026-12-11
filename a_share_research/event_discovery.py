@@ -19,7 +19,7 @@ from a_share_research.core import stock_codes
 from a_share_research.account import ledger
 from a_share_research.core import boards
 from a_share_research.core.providers import cninfo_disclosures
-from a_share_research.prompts import render_prompt
+from a_share_research.report import BlindSecondCheckRun, DiscoveryScreenRun, DiscoveryTrigger, PublicDisclosureEvent
 from a_share_research.screening_factors import windfall
 
 log = logging.getLogger(__name__)
@@ -940,7 +940,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
         latest = scans.card_or_none(conn, code)
         if latest is None or latest['report_id'] != first_report or latest['status'] != '有效':
             return False
-        run_id = research_queries.enqueue_blind_run(conn, request_id, code=code, name=name, independent=True)
+        run_id = research_queries.enqueue_blind_run(conn, request_id, code=code, name=name, run_request=BlindSecondCheckRun())
         log.info("event_discovery queued blind rerun %s for %s on %s", run_id, request_id, day)
         return True
 
@@ -1009,17 +1009,11 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
         return queued
     best = ranked[0]
     ann_compact = best["announced"].replace("-", "")
-    question = render_prompt(
-        "discovery_question.j2", event=best, trap=best["windfall"], one_off=best.get("one_off", False),
-    ).strip()
-    frozen_events = _trigger_events(best, as_of=at.date())
+    trigger = DiscoveryTrigger.model_validate({k: best[k] for k in DiscoveryTrigger.model_fields if k in best})
+    frozen_events = [PublicDisclosureEvent.model_validate(e) for e in _trigger_events(best, as_of=at.date())]
     run_id = research_queries.enqueue_blind_run(
-        conn,
-        f"{ann_compact}:{best['code']}",
-        code=best["code"], name=best["name"],
-        question=question,
-        requester=REQUESTER,
-        events=frozen_events or None,
+        conn, f"{ann_compact}:{best['code']}", code=best["code"], name=best["name"], requester=REQUESTER,
+        run_request=DiscoveryScreenRun(trigger=trigger, events=frozen_events),
     )
     _next_tick = time.monotonic() + AFTER_QUEUE_COOLDOWN_SECONDS
     log.info(

@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from a_share_research.report import BlindSecondCheckRun, DiagnosticRun, PriceRun, UserQuestionRun
 from a_share_research import db, reading, service
 from a_share_research.model_profile import PROFILE, PROFILE_PATH, judgment_identity, run_identity
 from support.continuation import load
@@ -96,7 +97,8 @@ def row(conn, report_id):
     ("old-price", "price"), ("old-diagnostic", "diagnostic"),
 ])
 def test_caller_can_use_a_request_id_already_owned_by_a_system_run(records, request_id, kind):
-    system_run = db.create_run(records, row(records, 11)["code"], request_id, kind=kind)
+    request = {"price": PriceRun(), "research": UserQuestionRun(), "diagnostic": DiagnosticRun()}[kind]
+    system_run = db.create_run(records, row(records, 11)["code"], request_id, run_request=request)
     with pytest.raises(service.RequestError) as error:
         service.research_status(records, requester="web-owner", request_id=request_id)
     assert error.value.status == 404
@@ -262,8 +264,8 @@ def test_frozen_budget_and_models_survive_a_failed_run(tmp_path, monkeypatch):
 
 
 def test_compact_existing_fields_keep_their_captured_values(records):
-    # This pre-change wire list is deliberately independent from the new projection owner.
-    legacy = ("verdict", "summary", "relative", "valuation", "valuation_calc", "stance", "stance_calc",
+    # Retained wire fields keep their original values across contract changes.
+    legacy = ("verdict", "summary", "valuation", "valuation_calc", "stance", "stance_calc",
               "answer", "open_questions", "prior", "prior_status", "risks", "business", "financial",
               "methods", "checkpoints")
     for row in records.execute("SELECT id, body FROM reports WHERE passed=1"):
@@ -273,7 +275,7 @@ def test_compact_existing_fields_keep_their_captured_values(records):
         assert set(actual) - set(legacy) <= {"judgment", "schema_version"}
 
 
-def test_retry_run_preserves_independent_flag_and_omits_it_for_ordinary_runs(tmp_path):
+def test_retry_run_preserves_independent_intent(tmp_path):
     conn = db.migrate_database(tmp_path / "retry-independent.db")
     ordinary = service.submit(conn, "600519", "ordinary-blind")
     ordinary_req = json.loads(conn.execute("SELECT request FROM runs WHERE id=?", (ordinary,)).fetchone()[0])
@@ -281,12 +283,13 @@ def test_retry_run_preserves_independent_flag_and_omits_it_for_ordinary_runs(tmp
 
     ready_run = service.submit(conn, "600519", "ready:600519:2026-09-30", independent=True)
     ready_req = json.loads(conn.execute("SELECT request FROM runs WHERE id=?", (ready_run,)).fetchone()[0])
-    assert ready_req["independent"] is True
+    assert ready_req == ordinary_req == {}
 
     db.update_run(conn, ready_run, status="failed")
     retried = service.retry_run(conn, ready_run)
     assert service.retry_run(conn, ready_run) == retried
     retried_req = json.loads(conn.execute("SELECT request FROM runs WHERE id=?", (retried,)).fetchone()[0])
+    assert {r[0] for r in conn.execute("SELECT intent FROM runs WHERE id IN (?,?)", (retried, ready_run))} == {"blind_second_check"}
     assert retried_req == ready_req
     conn.close()
 
@@ -302,7 +305,9 @@ def test_retry_run_reuses_an_existing_retry_across_independent_serialization(tmp
     other_version = {"question": "", "parent_report_id": None, "feedback": None}
     if not original_independent:
         other_version["independent"] = True
-    retried = db.create_run(conn, "600519", f"web-retry:{original}", request=other_version)
+    retried = db.create_run(conn, "600519", f"web-retry:{original}",
+                            run_request=UserQuestionRun() if original_independent else BlindSecondCheckRun())
+    db.update_run(conn, retried, request=json.dumps(other_version))
     conn.execute("INSERT INTO scans(id, status, requested_at) VALUES (1, 'done', ?)", (db.now(),))
     conn.execute("INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at,"
                  " action, run_id) VALUES (1, '600519', 'doc', '公告', '2026-12-01', 'https://example.invalid/a.pdf',"
@@ -324,7 +329,7 @@ def test_retry_run_rejects_a_retry_key_owned_by_another_task(tmp_path, owner):
     db.update_run(conn, original, status="failed")
     key = f"web-retry:{original}"
     if owner == "price":
-        db.create_run(conn, "600519", key, kind="price")
+        db.create_run(conn, "600519", key, run_request=PriceRun())
     else:
         service.submit(conn, "000858", key)
     with pytest.raises(service.RequestError, match="重试编号已用于不同任务") as error:

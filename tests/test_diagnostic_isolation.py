@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from a_share_research.report import DiagnosticRun, PriceRun
 from a_share_research import db, reading, research, service, validation, worker, zones
 from a_share_research.research_tools import method_catalog, research_methods
 
@@ -15,7 +16,7 @@ CODE = CAPTURED[0]["code"]
 def insert(conn, row, *, run_id, report_id, kind="research", request=None):
     payload = row["request"] if request is None else request
     conn.execute("INSERT INTO runs(id,kind,code,status,created_at,intent,request) VALUES (?,?,?,?,?,?,?)",
-                 (run_id, kind, row["code"], "done", row["created_at"], db.derive_run_intent(kind, None, payload),
+                 (run_id, kind, row["code"], "done", row["created_at"], kind if kind == "diagnostic" else "feedback" if (payload or {}).get("feedback") else "user_question",
                   json.dumps(payload)))
     conn.execute("INSERT INTO reports(id,run_id,code,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?)",
                  (report_id, run_id, row["code"], row["period"], row["passed"], json.dumps(row["body"]), row["created_at"]))
@@ -80,14 +81,15 @@ def test_diagnostic_is_not_a_base_for_formal_followups_and_stays_readable_by_id(
 def test_formal_submission_cannot_reuse_a_diagnostic_request(stored):
     conn, _ = stored
     payload = {'question': '核查缺口', 'parent_report_id': None, 'feedback': None}
-    db.create_run(conn, CODE[:6], "diag-1", kind="diagnostic", status="done", request=payload)
+    run = db.create_run(conn, CODE[:6], "diag-1", run_request=DiagnosticRun(), status="done")
+    db.update_run(conn, run, request=json.dumps(payload))
     with pytest.raises(service.RequestError):
         service.submit(conn, CODE[:6], 'diag-1', question='核查缺口')
 
 
 def test_worker_never_selects_legacy_diagnostics(stored):
     conn, _ = stored
-    db.create_run(conn, CODE, "legacy", kind="diagnostic")
+    db.create_run(conn, CODE, "legacy", run_request=DiagnosticRun())
     assert worker.claim_run(conn, "diagnostic") is None
     assert worker.claim_run(conn, "research") is None
     formal = service.submit(conn, CODE[:6], "formal-1", question="现金流")
@@ -97,7 +99,8 @@ def test_worker_never_selects_legacy_diagnostics(stored):
 def test_diagnostic_is_hidden_from_home_and_formal_followups(stored):
     conn, _ = stored
     parent = CAPTURED[0]["id"]
-    diagnostic = db.create_run(conn, CODE, kind="diagnostic", request={"parent_report_id": parent})
+    diagnostic = db.create_run(conn, CODE, run_request=DiagnosticRun())
+    db.update_run(conn, diagnostic, request=json.dumps({"parent_report_id": parent}))
     assert reading.active_runs(conn) == []
     assert reading.followups(conn, CODE, parent) == []
     db.update_run(conn, diagnostic, kind="research", intent="user_question")
@@ -107,8 +110,8 @@ def test_diagnostic_is_hidden_from_home_and_formal_followups(stored):
 
 def test_queue_count_excludes_queued_diagnostics_and_counts_running_work(stored):
     conn, _ = stored
-    db.create_run(conn, CODE, "price-running", kind="price", status="running")
-    diagnostic = db.create_run(conn, CODE, "diag-queue", kind="diagnostic")
+    db.create_run(conn, CODE, "price-running", run_request=PriceRun(), status="running")
+    diagnostic = db.create_run(conn, CODE, "diag-queue", run_request=DiagnosticRun())
     formal = service.submit(conn, CODE[:6], "owner-queue", question="现金流")
     assert reading.queue_ahead(conn, formal)[0] == 0
     assert reading.queue_ahead(conn, diagnostic)[0] == 1
@@ -121,11 +124,11 @@ def test_queue_count_excludes_queued_diagnostics_and_counts_running_work(stored)
 def test_queue_count_only_includes_worker_tasks_in_the_same_lane(stored, status):
     conn, _ = stored
     db.create_run(conn, CODE, "research-ahead", status=status)
-    db.create_run(conn, CODE, "price-ahead", kind="price", status=status)
-    db.create_run(conn, CODE, kind="price", status="running")  # Command-line run.
-    price = db.create_run(conn, CODE, "price-target", kind="price")
+    db.create_run(conn, CODE, "price-ahead", run_request=PriceRun(), status=status)
+    db.create_run(conn, CODE, run_request=PriceRun(), status="running")  # Command-line run.
+    price = db.create_run(conn, CODE, "price-target", run_request=PriceRun())
     research = db.create_run(conn, CODE, "research-target")
-    db.create_run(conn, CODE, "price-later", kind="price")
+    db.create_run(conn, CODE, "price-later", run_request=PriceRun())
     db.create_run(conn, CODE, "research-later")
     assert reading.queue_ahead(conn, price)[0] == 1
     assert reading.queue_ahead(conn, research)[0] == 1

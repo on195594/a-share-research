@@ -41,6 +41,29 @@ def test_captured_pair_preserves_values_negative_cash_and_exact_saved_ratios():
     assert '分母为归母净利润，范围不完全对应' in html
 
 
+def test_peer_snapshot_reads_structured_name_with_historical_label_fallback(monkeypatch):
+    from a_share_research import research_tools
+    from support.financials import CAPTURES, frames
+    from support.reports import MATERIAL
+
+    body = captured()
+    older, = reading.peer_snapshots(body)
+    assert older['name'] == '五粮液'
+    fin = frames(CAPTURES[older['code']])
+    fin['income']['comp_type'] = '1'  # The series capture omits the ordinary company's classification.
+    monkeypatch.setattr(research_tools.sources, 'financials', lambda code: fin)
+    monkeypatch.setattr(research_tools.sources, 'valuation', lambda code: {})
+    monkeypatch.setattr(research_tools.sources, 'dividends', lambda code: None)
+    monkeypatch.setattr(research_tools.sources, 'company', lambda code: {'zwjc': older['name']})
+    saved = research_tools.ResearchTools(copy.deepcopy(MATERIAL), None).financials(older['code'])
+    assert all(r['source']['name'] == older['name'] for r in saved)
+    for r in saved:  # A changed display prefix must not override the frozen company identity.
+        r['label'] = r['label'].replace(older['name'], '旧显示名')
+    body['table'] = [r for r in body['table'] if not r['id'].startswith('P000858.')] + saved
+    newer, = reading.peer_snapshots(body)
+    assert newer['name'] == older['name']
+
+
 def test_ratios_from_original_precision_still_map_to_the_saved_peer_rows():
     from support.financials import CAPTURES, frames
     from support.financials import FINANCIAL_DATA as DATA

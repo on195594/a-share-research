@@ -12,12 +12,16 @@ from unittest.mock import Mock
 
 import pytest
 
+from a_share_research.report import DiagnosticRun, PriceRun, UserQuestionRun
 from a_share_research import api_keys, capital_scoring, consensus_backfill, db, event_discovery, model_profile, price, research, scans, screening, service, worker
 from support.batches import groups
 from support.continuation import RECORDS
 from support.market_replay import DATA, PRICE_DATA
 from support.reports import MATERIAL
 from support.scans import CapturedSources
+
+
+REQUESTS = {"price": PriceRun(), "research": UserQuestionRun(), "diagnostic": DiagnosticRun()}
 
 
 @pytest.fixture
@@ -63,7 +67,7 @@ def test_first_restart_requeues_once_and_preserves_request_and_material(conn):
 
 @pytest.mark.parametrize(("request_json", "kind", "lane"), [(None, "research", "slow"), ("null", "price", "fast")])
 def test_legacy_null_requests_also_have_one_attempt(conn, request_json, kind, lane):
-    run_id = db.create_run(conn, MATERIAL.code, request_id="recovery", kind=kind, status="running")
+    run_id = db.create_run(conn, MATERIAL.code, request_id="recovery", run_request=REQUESTS[kind], status="running")
     db.update_run(conn, run_id, request=request_json)
     worker.recover(conn, lane)
     assert row(conn, run_id)["request"] == request_json
@@ -166,7 +170,7 @@ def test_resumed_run_clears_error_on_success(conn):
     assert finished["error"] is None
 
     # Price done branch clears error
-    price_run = db.create_run(conn, "600519", "price-resume-1", kind="price", status="running")
+    price_run = db.create_run(conn, "600519", "price-resume-1", run_request=PriceRun(), status="running")
     db.update_run(conn, price_run, error=worker.AUTO_RESUME_ERROR)
     price.publish(conn, price_run, "600519", "贵州茅台", {"as_of": "2026-10-31", "expires": "2026-11-01", "summary": "2025-12-31 估值"})
     finished_price = row(conn, price_run)
@@ -184,9 +188,9 @@ def capital_task(conn, status):
 
 @pytest.mark.parametrize("lane", worker.LANES)
 def test_recovery_only_changes_owned_work(conn, lane):
-    runs = {kind: db.create_run(conn, MATERIAL.code, kind, kind=kind, status="running")
+    runs = {kind: db.create_run(conn, MATERIAL.code, kind, run_request=REQUESTS[kind], status="running")
             for kind in ("price", "research", "diagnostic")}
-    cli = [db.create_run(conn, MATERIAL.code, kind=kind, status="running") for kind in ("price", "research")]
+    cli = [db.create_run(conn, MATERIAL.code, run_request=REQUESTS[kind], status="running") for kind in ("price", "research")]
     untouched = [*cli, *(run for kind, run in runs.items() if kind != worker.LANE_KINDS[lane])]
     before = [row(conn, run) for run in untouched]
     capital_task(conn, "running")
@@ -228,7 +232,7 @@ def test_worker_checks_research_keys_before_recovery(conn, monkeypatch):
 
 def test_concurrent_claims_are_unique_and_kind_specific(conn):
     kinds = ("price", "research")
-    expected = {kind: db.create_run(conn, MATERIAL.code, kind, kind=kind) for kind in kinds}
+    expected = {kind: db.create_run(conn, MATERIAL.code, kind, run_request=REQUESTS[kind]) for kind in kinds}
     start = Barrier(4)
 
     def claim(kind):
@@ -254,7 +258,7 @@ def test_submit_price_requires_request_id(conn, request_id):
 
 
 def test_fast_lane_scores_and_completes_price(conn, monkeypatch):
-    run = db.create_run(conn, "600900.SH", "price", kind="price", name="长江电力")
+    run = db.create_run(conn, "600900.SH", "price", run_request=PriceRun(), name="长江电力")
     started = "2026-10-20T16:00:00+08:00"
     db.update_run(conn, run, started_at=started)
     levels = price.compute(PRICE_DATA["stock"], PRICE_DATA["benchmark"])

@@ -1,10 +1,10 @@
 """判断口径有实质变化时手动加 1，并在 CHANGES 记一行。"""
 
-JUDGMENT_CONTRACT = 26
+JUDGMENT_CONTRACT = 27
 
 # Admit a version only after verifying the independent request and frozen input
 # isolation semantics. A new JUDGMENT_CONTRACT does not inherit admission.
-INDEPENDENT_SECOND_CHECK_CONTRACTS: frozenset[int] = frozenset({26})
+INDEPENDENT_SECOND_CHECK_CONTRACTS: frozenset[int] = frozenset({26, 27})
 
 
 def supports_independent_second_check(version: object) -> bool:
@@ -12,6 +12,7 @@ def supports_independent_second_check(version: object) -> bool:
 
 
 CHANGES = [
+    (27, "2026-12-10", "公告核销由 SourceDoc.disposition（included / immaterial / unable）记录，取代正文“无法判断”子串否决；判别联合 RunRequest 单源写入 runs.intent；CurrentReport 移除已退役的 relative 与 producer 字段。"),
     (26, "2026-12-08", "同期双盲研开仓补卡（ready:*，runs.request.independent=true）同步跳过同公司纠错上下文（context=[]），仅保留鲜活取材、方法库与未核验披露事件扫描，彻底隔离历史判断；常规续研、估值、立场与记分规则不变，历史判断保持原版本。"),
     (25, "2026-12-08", "同期双盲研开仓补卡（ready:*，runs.request.independent=true）跳过前序议程与 valuation_anchor 独立评估，保留纠错上下文与未核验披露事件扫描；常规同覆盖期续研、估值、立场与记分规则不变，历史判断保持原版本。"),
     (24, "2026-12-06", "重构研究与复核提示词及 7 张运行方法卡：移除探索阶段抑制工具调用的消极指令，支持围绕商业模式、周期位置、资本配置、偿债与政策外部敞口主动检索方法卡、同业与行业趋势；研究、估值、立场、检查点与复核提示词改为正向能力边界、机械门禁条件与可证伪条件表达；7 张方法卡统一为适配网页纯文本段落渲染的无标记正文并扩充检索关键词。估值、立场与记分计算公式保持原口径，历史判断保留原契约版本。"),

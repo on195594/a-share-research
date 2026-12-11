@@ -6,7 +6,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta
 
-from a_share_research import db, gate
+from a_share_research import db, gate, report
 from a_share_research.core import stock_codes
 from a_share_research.report import CITED_SECTIONS, RESOLVED, REVIEW_LABELS, event_evidence
 
@@ -247,7 +247,7 @@ def event_reviews(conn, code: str, *, company_events=None, include_no_card=False
     if not items:
         return []
     first = min(aware_shanghai(e['announced']).date() for e in items)
-    fields = ('document', 'sources', 'open_questions', *CITED_SECTIONS)
+    fields = ('document', 'sources', 'open_questions', *CITED_SECTIONS, 'methods', 'valuation', 'stance')
     paths = ','.join(f"'$.{field}'" for field in fields)
     # The coarse SQL date bound includes offset timestamps; compare Shanghai dates below.
     reports = [dict(r) for r in conn.execute(
@@ -289,15 +289,15 @@ def event_reviews(conn, code: str, *, company_events=None, include_no_card=False
 
 
 def open_events(conn, code: str) -> list[dict]:
-    """Events not yet shown to be read and cited by a published report: they stay visible until then."""
+    """Events still awaiting a resolved disposition or historical citation coverage."""
     return [e for e in event_reviews(conn, code) if e['review']['state'] not in RESOLVED]
 
 
 def request_intent(request: str | None) -> dict:
-    """What a request asked for; the server's holdings snapshot is not part of it."""
+    """User-visible input, normalized across old explicit defaults and compact v32 requests."""
     saved = json.loads(request or "null") or {}
-    saved.pop("holdings_snapshot", None)
-    return saved
+    return {k: v for k, v in saved.items() if v is not None and k not in ("holdings_snapshot", "independent")
+            and (k != "question" or v != "") and (k != "holdings_context" or v)}
 
 
 def validate_independent(independent: bool, *, question: str = "", parent_report_id: int | None = None,
@@ -308,57 +308,41 @@ def validate_independent(independent: bool, *, question: str = "", parent_report
         raise RequestError("独立盲研不能同时指定自定义问题、前序报告、反馈核查或知仓上下文", 400)
 
 
-def prepare_run_request(code: str, request_id: str, question: str, *, parent_report_id: int | None = None,
-                        feedback: dict | None = None, events: list[dict] | None = None,
-                        company_query: str | None = None, independent: bool = False,
-                        holdings_context: bool | None = None) -> tuple[str, dict]:
-    """Validate common submission fields and build the request without any account snapshot."""
+def submission_code(code: str, request_id: str, question: str = "", *, parent_report_id: int | None = None) -> str:
     valid_code = stock_codes.normalize_key(code) if stock_codes.CODE_RE.fullmatch(code) else ""
     if (not valid_code and (code or parent_report_id is None)) or not 1 <= len(request_id) <= 128 or len(question) > 4000:
         raise RequestError("需要 6 位公司代码、1–128 字请求编号；问题不超过 4000 字")
-    code = valid_code
-    question = question.strip()
-    validate_independent(independent, question=question, parent_report_id=parent_report_id,
-                          feedback=feedback, holdings_context=holdings_context)
-    request = {"question": question, "parent_report_id": parent_report_id, "feedback": feedback}
-    if company_query is not None:
-        request["company_query"] = company_query
-    if events:
-        # Frozen public announcement identities from the scanner; older requests keep their exact payload.
-        request["events"] = events
-    if independent:
-        request["independent"] = True
-    return code, request
+    return valid_code
 
 
-def insert_research_run(conn, code: str, request_id: str, name: str | None, created_at: str, payload: dict,
-                        *, intent: str | None = None) -> int:
-    """Insert a run or return its receipt when the same request was already accepted."""
-    if intent is None:
-        intent = db.derive_run_intent("research", request_id, payload)
-    row = conn.execute(
-        "INSERT INTO runs (request_id, kind, code, name, status, created_at, intent, request)"
-        " VALUES (?, 'research', ?, ?, 'queued', ?, ?, ?) ON CONFLICT(request_id) DO NOTHING RETURNING id",
-        (request_id, code, name, created_at, intent,
-         json.dumps(payload, ensure_ascii=False, sort_keys=True)),
-    ).fetchone()
-    if row:
-        return row["id"]
-    previous = conn.execute("SELECT id, kind, company_key, request FROM runs WHERE request_id=?",
-                            (request_id,)).fetchone()
-    request = {k: v for k, v in payload.items() if k != "holdings_snapshot"}
-    if previous["kind"] != "research" or previous["company_key"] != code or request_intent(previous["request"]) != request:
+def insert_research_run(conn: sqlite3.Connection, code: str, request_id: str, name: str | None, created_at: str,
+                        run_request: report.RunRequest) -> int:
+    """A repeated key must describe the same intent and inputs, excluding the server's snapshot."""
+    if isinstance(run_request, (report.PriceRun, report.DiagnosticRun)):
+        raise RequestError("此入口仅受理研究任务")
+    run_id = db.create_run(conn, code, request_id, name=name, run_request=run_request, created_at=created_at)
+    previous = conn.execute("SELECT kind, intent, company_key, request FROM runs WHERE id=?", (run_id,)).fetchone()
+    request = report.request_payload(run_request)
+    request.pop("holdings_snapshot", None)
+    if (previous["kind"] != "research" or previous["intent"] != run_request.intent
+            or previous["company_key"] != code or request_intent(previous["request"]) != request):
         raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
-    return previous["id"]
+    return run_id
 
 
-def enqueue_blind_run(conn, request_id: str, *, code: str, name: str | None = None, question: str = "",
-                      events: list[dict] | None = None, requester: str | None = None, independent: bool = False) -> int:
+BlindRun = (report.BatchScreenRun | report.DiscoveryScreenRun | report.BlindSecondCheckRun
+            | report.EventReviewRun | report.CapitalFollowupRun)
+
+
+def enqueue_blind_run(conn: sqlite3.Connection, request_id: str, *, code: str, run_request: BlindRun,
+                      name: str | None = None, requester: str | None = None) -> int:
     """Queue public research once, without account access or inheritance from a prior report."""
-    code, request = prepare_run_request(code, request_id, question, events=events, independent=independent)
+    if not isinstance(run_request, BlindRun):
+        raise RequestError("此入口仅受理盲研分派任务")
+    question = run_request.question if isinstance(run_request, report.CapitalFollowupRun) else ""
+    code = submission_code(code, request_id, question)
     key = request_key(requester, request_id) if requester is not None else request_id
-    intent = db.derive_run_intent("research", f"{requester}:{request_id}" if requester else request_id, request)
-    return insert_research_run(conn, code, key, name, db.now(), request, intent=intent)
+    return insert_research_run(conn, code, key, name, db.now(), run_request)
 
 
 def subscription_scope(conn):

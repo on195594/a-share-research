@@ -16,11 +16,12 @@ from a_share_research import db, research_mcp
 from a_share_research.drafts import program_valuation
 from a_share_research.evidence import EvidenceError
 from a_share_research.material import Material, replay_material
+from a_share_research.core.json_schema import strict_tool_schema
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import AcquisitionStop, ModelError, ResearchSession, repair_prompt
 from a_share_research.reviewing import ReviewLedger, digest
 from support.reports import report
-from support.valuation import STORED, with_probabilities
+from support.valuation import STORED, material as company_material, with_probabilities
 
 PROTOCOL = render_prompt("protocol.j2")
 
@@ -86,6 +87,20 @@ def test_control_schemas_validate_and_keep_optional_fields_non_nullable():
             assert '"null"' not in json.dumps(tool.input_schema)
 
 
+@pytest.mark.parametrize("tool,field,model", [
+    ("submit_draft", "draft", research_mcp.DraftInput), ("submit_patch", "patch", research_mcp.PatchInput),
+])
+def test_source_dispositions_in_strict_draft_and_patch_schemas(tool, field, model):
+    schema = research_mcp.VALIDATORS[tool].schema["properties"][field]
+    assert schema == strict_tool_schema(model, omit_optional_nulls=True)
+    validator = Draft202012Validator(schema["properties"]["sources"])
+    doc = {"id": "D0", "url": json.loads(gzip.decompress(SNAPSHOT.read_bytes()))["data"]["doc"]["url"]}
+    for source in (doc, *(doc | {"disposition": d} for d in ("included", "immaterial", "unable"))):
+        assert validator.is_valid([source])
+    for invalid in ({"disposition": None}, {"disposition": "complete"}, {"private": "x"}):
+        assert not validator.is_valid([doc | invalid])
+
+
 def test_unpriced_draft_and_prior_status_patch_accept_uncited_open_items():
     good = draft()
     prior = [{"ref": "risks[0]", "status": "无法判断", "text": "尚缺财务公司存款变动的拆解。"},
@@ -96,6 +111,23 @@ def test_unpriced_draft_and_prior_status_patch_accept_uncited_open_items():
     research_mcp.VALIDATORS["submit_patch"].validate({
         "patch": {"ops": [{"op": "add", "where": "prior_status", "value": item} for item in prior]},
     })
+
+
+async def test_explore_system_and_tool_declarations_match_across_captured_companies(scan_db):
+    moutai = bind(scan_db)
+    other = company_material()
+    assert other.code != moutai.material.code
+    run_id = db.create_run(scan_db, other.code, status="running")
+    prefixes = []
+    for run in (moutai, ResearchSession(scan_db, run_id, other, ReviewLedger())):
+        async with connected(run) as client:
+            resource = await client.read_resource("research://run/context")
+            ctx = json.loads(resource.contents[0].text)
+            stage = ctx["stage_tools"]["explore"]
+            tools = [t.model_dump_json(by_alias=True, exclude_none=True) for t in (await client.list_tools()).tools
+                     if t.name in [stage["submit"], *stage["evidence"]]]
+            prefixes.append((ctx["system_prompt"], tools))
+    assert prefixes[0] == prefixes[1]
 
 
 async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
@@ -111,6 +143,14 @@ async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
         assert [str(resource.uri) for resource in resources] == ["research://run/context"]
         context = json.loads((await client.read_resource(resources[0].uri)).contents[0].text)
         assert context["run_id"] == run.run_id and context["material_block"] == run.material.prompt_block()
+        assert context["compute_tools"] == ["calculate", "valuation"]
+        assert context["stage_tools"] == {
+            "explore": {"evidence": sorted(EVIDENCE_TOOLS), "submit": "submit_draft"},
+            "compose": {"evidence": [], "submit": "submit_draft"},
+            "review": {"evidence": [], "submit": "review_decide"},
+            "repair": {"evidence": sorted(EVIDENCE_TOOLS - {"peers", "financials", "research_methods"}),
+                       "submit": "submit_patch", "fallback_submit": "submit_draft"},
+        }
         listing = {tool.name: tool for tool in (await client.list_tools()).tools}
         assert listing.keys() == EVIDENCE_TOOLS | CONTROL_TOOLS
         assert "runner-only" in listing["record_call"].description.lower()

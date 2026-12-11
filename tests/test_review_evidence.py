@@ -12,7 +12,7 @@ from a_share_research.material import Material
 from a_share_research.checking import check
 from a_share_research.drafts import _verified_facts
 from a_share_research.prompts import render_prompt
-from a_share_research.reviewing import ReviewLedger, ReviewFormatError, digest, legacy_issue_view
+from a_share_research.reviewing import ReviewLedger, ReviewFormatError, digest
 from a_share_research import service, db, evidence
 from support.reports import MATERIAL, SALES, report
 from support.templates import ENV
@@ -244,11 +244,9 @@ def test_new_omission_needs_actual_evidence_and_relevance():
 
 
 def test_old_actual_43_opinions_remain_unresolved_unknown_not_silent_pass():
-    states = legacy_issue_view(FAILURE["problems"])
-    assert {i["status"] for i in states} == {"not_recorded"}
-    assert all(i["problem"] == old["problem"] for i, old in zip(states, FAILURE["problems"]))
     diagnostics = service.diagnostics("failed", FAILURE)
     assert diagnostics["failure"] is None and diagnostics["stop_reasons"] == []
+    assert "issue_states" not in diagnostics
     assert diagnostics["problems"] == FAILURE["problems"]  # Don't infer causality from old budget text.
 
 

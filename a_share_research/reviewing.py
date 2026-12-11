@@ -211,9 +211,3 @@ class ReviewLedger:
     def snapshot(self):
         return audit_view({"version": 1, "issues": list(self.issues.values()),
                            "protected_risks": self.risks, "rounds": self.rounds})
-
-
-def legacy_issue_view(issues):
-    """An old opinion has no reliable resolution state; do not backfill one."""
-    return [issue_view(i) | {"status": i["status"] if isinstance(i.get("status"), str) else "not_recorded"}
-            for i in issues if isinstance(i, dict)]

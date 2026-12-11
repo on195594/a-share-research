@@ -92,7 +92,7 @@ def test_oauth_grants_have_distinct_request_identities(grant):
     assert first == f"grant:{grant_id}" and second == f"grant:{other}"
     token = api_keys.create(conn, "pat")
     pat = api_keys.authenticate(conn, token)
-    assert service.requester(conn, pat).startswith("key:")
+    assert service.requester(conn, pat) == f"key:{pat.key_id}"
     conn.execute("UPDATE api_keys SET revoked_at='now' WHERE id=?", (grant_id,))
     with pytest.raises(service.RequestError, match="撤销"):
         service.requester(conn, api_keys.Principal(grant_id, "assistant"))

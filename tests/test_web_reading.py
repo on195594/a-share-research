@@ -8,6 +8,7 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 
 import pytest
+from a_share_research.report import DiagnosticRun
 from support.batches import LARGE_RULE, groups
 from support.delivery import FAILURE
 from support.templates import ENV, TEMPLATES
@@ -113,7 +114,7 @@ def test_diagnostic_queue_reports_formal_research_and_background_work(web):
     from a_share_research import db, scans, service
 
     conn = web.conn
-    diagnostic = db.create_run(conn, '603606.SH', 'queued-diagnostic', kind='diagnostic')
+    diagnostic = db.create_run(conn, '603606.SH', 'queued-diagnostic', run_request=DiagnosticRun())
     _, idle_key = run_progress(web, diagnostic)
     service.submit(conn, '603606', 'diagnostic-blocker-research')
     scans.submit(conn)
@@ -327,6 +328,18 @@ def test_report_page_exposes_prior_status(web):
     assert response.context['comparison'] == expected and response.context['prior_agenda'] == prior
     html = response.body.decode()
     assert entry['text'] in html and prior[0]['previous'] in html
+    assert '<h2>与上次研究对照</h2>' in html
+
+
+@pytest.mark.parametrize(('intent', 'title'), [('user_question', '你的问题'), ('discovery_screen', '研究问题')])
+def test_report_page_titles_question_by_run_intent(web, intent, title):
+    # Use the captured question and answer without an automatically supplied prior question.
+    web.conn.execute("UPDATE reports SET body=json_remove(body,'$.prior') WHERE id=39")
+    web.conn.execute("UPDATE runs SET intent=? WHERE id=(SELECT run_id FROM reports WHERE id=39)", (intent,))
+    request = page_request('/reports/39')
+    web.start_session(request)
+    response = web.report_page(request, 39)
+    assert response.status_code == 200 and f'<h2>{title}</h2>' in response.body.decode()
 
 
 def test_stock_page_renders_disclosure_checks_and_recovers(reading_server, monkeypatch):  # noqa: F811

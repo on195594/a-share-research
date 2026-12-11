@@ -105,7 +105,7 @@ def test_current_contract_version_records_changes():
     from a_share_research import contract
 
     changes = {version: note for version, _, note in contract.CHANGES}
-    assert type(contract.JUDGMENT_CONTRACT) is int and contract.JUDGMENT_CONTRACT >= 26
+    assert contract.JUDGMENT_CONTRACT == 27
     assert contract.CHANGES[0][0] == contract.JUDGMENT_CONTRACT == max(changes)
     assert changes[contract.JUDGMENT_CONTRACT].strip() and "valuation_anchor" in changes[19]
     assert "ready:*" in changes[26] and "independent" in changes[26]
@@ -116,6 +116,7 @@ def test_independent_second_check_admits_only_verified_contracts():
 
     assert contract.INDEPENDENT_SECOND_CHECK_CONTRACTS <= {v for v, _, _ in contract.CHANGES if v >= 26}
     assert contract.supports_independent_second_check(26)
+    assert contract.supports_independent_second_check(27)
     for version in (None, True, 25, '26', 26.0, contract.JUDGMENT_CONTRACT + 1):
         assert not contract.supports_independent_second_check(version)
 

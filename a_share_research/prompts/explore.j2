@@ -1,5 +1,6 @@
 {% if cards %}本次可检索的分析方法卡：{{ cards | join("；") }}。
 {% endif %}{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}）。结合问题优先读取其财务数据、业务变化和重大风险，自主决定阅读顺序与深度；目录不算已读证据，未能读取须记录缺口，不用年报叙事冒充当期解释。
+{% endif %}{% if events %}逐条对齐 events 与来源目录，保留原公告编号和链接供 sources[i].disposition 使用。
 {% endif %}# 本次输出格式
 {% include "output_schema.j2" %}
 

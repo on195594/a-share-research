@@ -3,8 +3,8 @@
 import json
 from copy import deepcopy
 
-from a_share_research import drafts, research, research_mcp, valuation
-from a_share_research.prompts import output_schema
+from a_share_research import drafts, model_profile, research, research_mcp, valuation
+from a_share_research.prompts import output_schema, render_capital_system_prompt
 from a_share_research.research_tools import method_cards
 from a_share_research.reviewing import ReviewLedger
 from support.continuation import BODY
@@ -100,6 +100,15 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
     assert baseline[3]["prompt"].split("\n\n# 问题", 1)[1] == replay["prompt"].removeprefix("# 问题")
 
 
+def test_capital_prompt_uses_frozen_profile_limits():
+    active = model_profile.load_active()
+    limits = active.profile.limits.model_copy(update={"capital_decision_attempts": 7, "capital_research_requests": 3})
+    frozen = active._replace(profile=active.profile.model_copy(update={"limits": limits}))
+    system = render_capital_system_prompt(frozen)
+    assert "至多 3 家" in system and "计入 7 轮" in system
+    assert "至多 4 个" in system and "200 字以内" in system
+
+
 def test_material_block_boundaries():
     mat = material()
     mat.table = []
@@ -129,16 +138,18 @@ def test_material_block_boundaries():
     anchored_mat = deepcopy(mat)
     anchored_mat.extra["prior"] = {
         **BODY[39]["prior"],
-        "valuation_anchor": {"same_period_no_events": True, "pure_continuation": True},
+        "valuation_anchor": {"same_period_no_events": True},
     }
+    anchored_mat.intent = "continuation"
     anchored_pure = output_schema(anchored_mat)
     assert "\n上述旧风险与检查点已计入 prior.valuation_anchor" in anchored_pure
     assert "基线报告未读过的原始出处" not in anchored_pure
     assert "样本" not in anchored_pure
 
-    anchored_mat.extra["prior"]["valuation_anchor"]["pure_continuation"] = False
+    # Replaying a frozen anchor under a custom question uses the persisted run intent.
+    anchored_mat.intent = "user_question"
     anchored_custom = output_schema(anchored_mat)
-    assert "基线报告未读过的原始出处" in anchored_custom
+    assert "本次非纯续研，也可引用基线报告未读过的原始出处" in anchored_custom
     assert "样本" not in anchored_custom
 
 

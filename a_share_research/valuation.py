@@ -10,6 +10,7 @@ RULE_V2 = "valuation-v2"  # shadow rule: probability-weighted expected return, s
 SCENARIOS = ("保守", "中性", "乐观")
 HURDLE_RATE = Decimal("0.10")  # expected annual return behind the v2 hurdle price
 STRETCHED_RATE = Decimal("0.03")
+RETURN_DRIFT = Decimal("0.03")  # Same-material annual-return sensitivity in capital comparisons.
 MAX_EXIT_PE = 200
 
 

@@ -228,3 +228,36 @@ def test_wal_startup_retries_a_concurrent_lock_upgrade(tmp_path, monkeypatch):
             assert not other.in_transaction
             assert conn.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
             assert conn.execute('PRAGMA synchronous').fetchone()[0] == 2
+
+
+def test_typed_run_intents_round_trip_without_redundant_json(tmp_path):
+    from pydantic import TypeAdapter, ValidationError
+    from a_share_research import report
+
+    adapter = TypeAdapter(report.RunRequest)
+    doc = MATERIAL.doc
+    event = dict(id=1, code=doc.code, title=doc.title, announced=doc.announced, url=doc.url, kind="periodic")
+    feedback = {"location": "summary", "text": "请核对原文"}
+    with closing(db.migrate_database(tmp_path / "app.db")) as conn:
+        with pytest.raises(TypeError, match="run_request"):
+            db.create_run(conn, doc.code, run_request={"intent": "price"})
+        for intent, payload in (
+            ("user_question", {"holdings_context": True}), ("continuation", {"parent_report_id": 7}),
+            ("feedback", {"parent_report_id": 7, "feedback": feedback}), ("price", {}), ("diagnostic", {}),
+            ("capital_followup", {"question": "经营现金流是否改善？"}), ("event_review", {"events": [event]}),
+            ("batch_screen", {}), ("blind_second_check", {}), ("discovery_screen", {"events": [event]}),
+        ):
+            request = adapter.validate_python(payload | {"intent": intent})
+            run = db.create_run(conn, doc.code, run_request=request)
+            row = conn.execute("SELECT * FROM runs WHERE id=?", (run,)).fetchone()
+            assert row["intent"] == intent and json.loads(row["request"]) == payload
+            assert row["parent_report_id"] == payload.get("parent_report_id")
+            assert bool(row["is_feedback"]) == (intent == "feedback")
+            assert report.stored_run_request(intent, json.loads(row["request"])) == request
+            if intent in {"batch_screen", "blind_second_check", "discovery_screen", "event_review"}:
+                for key in ("holdings_context", "holdings_snapshot", "question", "parent_report_id", "feedback"):
+                    with pytest.raises(ValidationError, match="extra_forbidden"):
+                        adapter.validate_python(request.model_dump() | {key: None})
+            if intent in {"batch_screen", "blind_second_check", "discovery_screen"}:
+                with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint"):
+                    conn.execute("UPDATE runs SET request=json_set(request,'$.holdings_context',0) WHERE id=?", (run,))

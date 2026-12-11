@@ -13,7 +13,7 @@ from a_share_research import api_keys, db, scans, service
 from support.mcp import ORIGIN, rpc, tool_data, tool_error
 
 
-REQUESTER = 'key:' + 'a' * 64
+REQUESTER = 'key:1'
 OTHER_REQUESTER = 'agent:' + 'b' * 64
 
 
@@ -138,7 +138,7 @@ def test_tools_resume_scan_with_same_credential_after_another_scan_starts(tools)
     assert (result['scan_id'], result['request_id'], result['status'], result['path']) == (
         scan_id, key, 'done', f'/scans/{scan_id}')
     mapping, = connection.execute('SELECT requester,scan_id FROM scan_requests')
-    assert tuple(mapping) == ('key:' + hashlib.sha256(token.encode()).hexdigest(), scan_id)
+    assert tuple(mapping) == (f'key:{api_keys.authenticate(connection, token).key_id}', scan_id)
 
 
 def test_retry_after_lost_response_and_bad_requests(tools):

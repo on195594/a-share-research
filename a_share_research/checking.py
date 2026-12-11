@@ -4,11 +4,14 @@ import re
 from datetime import date
 from decimal import Decimal
 
+from pydantic import TypeAdapter, ValidationError
+
 from a_share_research import agenda, evidence, forecasts, stance as stances, valuation
 from a_share_research.core import stock_codes
+from a_share_research.core.json_schema import validation_message
 from a_share_research.evidence import numbers as _numbers, supported as _supported
 from a_share_research.material import Material
-from a_share_research.report import VERDICTS
+from a_share_research.report import SourceDoc, VERDICTS, citing_items
 
 SECTIONS = {"risks": "主要风险与反证", "business": "业务", "financial": "财务"}
 REF_IN_TEXT = re.compile(r"(?<![A-Za-z])(?:[TM]\.[a-z_]+|C\.\d+|P\d{6}\.[TM]\.[a-z_]+|X\.(?:forecast|express)\.\d{6})")
@@ -180,7 +183,7 @@ def _has_revaluation_evidence(cites: list[dict], material: Material, anchor: dic
     """True when cites reference post-prior disclosures/estimates (or unread sources on custom questions)."""
     rows = {r["id"]: r for r in material.table}
     researched = _valid_iso_date(anchor.get("researched"))
-    allow_unread = not anchor.get("pure_continuation")
+    allow_unread = material.intent != "continuation"
     prior_urls = set(material.extra.get("prior_source_urls") or [])
 
     def doc_qualifies(src: str) -> bool:
@@ -240,7 +243,7 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
         researched = anchor.get("researched") or "上次研究日"
         evidence_hint = (
             f"在 valuation.not_priced 引用公告日（announced）晚于 {researched} 的新披露或研究日后预告快报行"
-            if anchor.get("pure_continuation")
+            if material.intent == "continuation"
             else f"在 valuation.not_priced 引用公告日（announced）晚于 {researched} 的新披露、研究日后预告快报行，或基线报告未读过的原始出处"
         )
         return [{
@@ -311,7 +314,7 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
     researched = anchor.get("researched") or "上次研究日"
     evidence_hint = (
         f"在 valuation.rationale 引用公告日（announced）晚于 {researched} 的新披露或新财报期/预告快报行"
-        if anchor.get("pure_continuation")
+        if material.intent == "continuation"
         else f"在 valuation.rationale 引用公告日（announced）晚于 {researched} 的新披露、新财报期/预告快报行，或基线报告未读过的原始出处"
     )
     return [{
@@ -325,13 +328,50 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
     }]
 
 
+_SOURCE_DOCS = TypeAdapter(list[SourceDoc])
+
+
+def _disposition_problems(report: dict, events: list[dict], registry: dict) -> list[dict]:
+    try:
+        sources = _SOURCE_DOCS.validate_python(report.get("sources", []), strict=True)
+    except ValidationError as exc:
+        return [{"where": "sources", "problem": f"sources 须为包含非空 id、url 和合法 disposition 的来源列表：{validation_message(exc.errors())}"}]
+
+    required = {event["url"]: event.get("source") for event in events}
+    seen_ids, seen_urls = set(), set()
+    problems = []
+    for index, source in enumerate(sources):
+        where = f"sources[{index}]"
+        if source.id in seen_ids or source.url in seen_urls:
+            problems.append({"where": where, "problem": f"来源编号或 URL 重复：{source.id} {source.url}"})
+        seen_ids.add(source.id)
+        seen_urls.add(source.url)
+        if (source.id not in registry or registry[source.id]["document"]["url"] != source.url
+                or required.get(source.url) not in (None, source.id)):
+            problems.append({"where": where, "problem": f"来源 {source.id} 与证据目录中的编号、URL 不匹配"})
+            continue
+        if source.url in required:
+            del required[source.url]
+            if source.disposition is None:
+                problems.append({"where": where, "problem": f"待核公告 {source.id} 必须填写 disposition"})
+        if source.disposition == "included" and not citing_items(report, {source.id}, explicit=True):
+            problems.append({"where": where, "problem": f"included 必须在正文引用公告 {source.id} 的原文"})
+        if source.disposition == "immaterial" and not registry[source.id]["read_pages"]:
+            problems.append({"where": where, "problem": f"immaterial 必须先读取公告 {source.id} 的原文页"})
+    for url in required:
+        problems.append({"where": "sources", "problem": f"缺少待核公告 {url} 的来源及 disposition"})
+    return problems
+
+
 def check(report: dict, material: Material) -> list[dict]:
     """Structural, citation and number checks; returns problems as {where, problem}."""
-    problems = []
     try:
         registry = material.source_registry()
     except evidence.EvidenceError as exc:
         return [{"where": "sources", "problem": str(exc), "type": "source_input"}]
+    # An included disclosure needs a citation that will survive publication.
+    disposition_body = report if material.extra.get("feedback") else report | {"methods": None}
+    problems = _disposition_problems(disposition_body, material.extra.get("events") or [], registry)
     if not isinstance(report.get("gaps", []), list) or not all(isinstance(g, str) for g in report.get("gaps", [])):
         problems.append({"where": "gaps", "problem": "gaps 必须是字符串数组"})
     if report.get("verdict") not in VERDICTS:

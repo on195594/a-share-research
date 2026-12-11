@@ -11,6 +11,7 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
+from a_share_research.report import BlindSecondCheckRun, CapitalFollowupRun, UserQuestionRun
 from a_share_research import (
     api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
     db, deploy, market, overview, ready_set, research_queries, service, stance,
@@ -34,9 +35,9 @@ KEEP = dict(decision='keep', holdings={}, changes=[], keep_reason='等待下份�
 SAMPLES = json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())['reports']
 
 
-def publish_sample(conn, report, *, request=None):
+def publish_sample(conn, report, *, request=UserQuestionRun()):
     code = report['code'][:6]
-    run = db.create_run(conn, code, status='done', request=request)
+    run = db.create_run(conn, code, status='done', run_request=request)
     # Structural provenance for captured judgments: not an assertion about the historical author's input.
     data = dict(market_date=report['body']['market_date'], capture=report['id'], extra={'context': []})
     db.update_run(conn, run, created_at=report['created_at'], finished_at=report['finished_at'], identity='{"contract":26}')
@@ -48,7 +49,7 @@ def publish_sample(conn, report, *, request=None):
 
 def publish_confirmed_zijin(conn):
     publish_sample(conn, SAMPLES[0])
-    return publish_sample(conn, SAMPLES[2], request={'independent': True})
+    return publish_sample(conn, SAMPLES[2], request=BlindSecondCheckRun())
 
 
 def buy(shares, valid_until='2026-12-07'):
@@ -158,7 +159,7 @@ def test_proposal_schema_uses_omission_for_optional_leg_framework():
 def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeypatch):
     ctx, owner = account
     conn = ctx.connection
-    db.create_run(conn, '600991', status='running', request=dict(holdings_context=True))
+    db.create_run(conn, '600991', status='running', run_request=UserQuestionRun(holdings_context=True))
     question = '利润是否转化为现金流？'
     proposal = KEEP | dict(research=[dict(code='600991', question=question)])
     first = invoke(ctx, 'capital_decision_request', {})['data']
@@ -177,9 +178,9 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
     run, = conn.execute("SELECT * FROM runs WHERE status='queued'")
     assert (run['kind'], run['code'], run['name']) == ('research', '600991', '候选')
     assert service.run_input_mode(conn, run['id']) == 'blind'
-    assert json.loads(run['request']) == dict(question=question, parent_report_id=None, feedback=None)
-    assert service.submit(conn, '600991', f"{record['id']}:600991", requester='capital-decision',
-                          name='候选', question=question) == run['id']
+    assert run['intent'] == 'capital_followup' and json.loads(run['request']) == dict(question=question)
+    assert research_queries.enqueue_blind_run(conn, f"{record['id']}:600991", code='600991', requester='capital-decision',
+                                              name='候选', run_request=CapitalFollowupRun(question=question)) == run['id']
 
 
 @pytest.mark.parametrize('code,problem', [('600999', '候选或持仓'), ('600991', '排队或运行中')])
@@ -274,7 +275,7 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
     conn = ctx.connection
     zijin, milk, zijin_repeat, milk_repeat = SAMPLES[:4]
     publish_sample(conn, milk)
-    publish_sample(conn, milk_repeat, request={'holdings_context': True})
+    publish_sample(conn, milk_repeat, request=UserQuestionRun(holdings_context=True))
 
     def candidate(code):
         snapshot, _, material = capital_material.prepare(conn)
@@ -288,7 +289,7 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
     assert confirmed['thresholds'] == z_prices and confirmed['ready']
     first = candidate('002946')
     assert first['thresholds'] == [m_price] and not first['ready']
-    publish_sample(conn, milk_repeat, request={'independent': True})
+    publish_sample(conn, milk_repeat, request=BlindSecondCheckRun())
     second = candidate('002946')
     assert second['thresholds'] == [milk_repeat['body']['stance_calc']['price'], m_price]
     assert not second['ready']  # The captured 16.90 close is between the two thresholds.
@@ -319,7 +320,7 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
     publish_sample(conn, zijin | {'period': '2026-12-31'})
     current = candidate('601899')
     assert not current['ready'] and current['thresholds'] == z_prices[-1:]
-    publish_sample(conn, zijin_repeat | {'period': '2026-12-31'}, request={'independent': True})
+    publish_sample(conn, zijin_repeat | {'period': '2026-12-31'}, request=BlindSecondCheckRun())
     assert candidate('601899')['ready']
     # A priced first card cannot substitute for missing pricing on another run in the same period.
     publish_sample(conn, zijin | {'period': '2026-12-31', 'body': zijin['body'] | {'valuation_calc': None}})
@@ -359,7 +360,7 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, monk
     assert second['contract'] == 26
     run = second['run_id']
     if variant == 'ordinary':
-        db.update_run(conn, run, request='{}')
+        db.update_run(conn, run, intent='user_question')
     elif variant == 'boolean_contract':
         conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', json('true')) WHERE id=?", (run,))
     elif variant in ('contract25', 'unknown_contract', 'unreviewed_successor', 'reviewed_successor'):
@@ -481,9 +482,7 @@ def test_material_event_missed_by_older_card_blocks_pair_until_rechecks_cover_it
         # Owner explicitly queues an independent blind recheck (question="") that reads every event so far.
         receipt = service.request_research(conn, 'owner-recheck', f'recheck-{code}-{label}', code, independent=True)
         run = receipt['run_id']
-        assert json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (run,)).fetchone()[0]) == {
-            'question': '', 'parent_report_id': None, 'feedback': None, 'independent': True,
-        }
+        assert tuple(conn.execute('SELECT intent, request FROM runs WHERE id=?', (run,)).fetchone()) == ('blind_second_check', '{}')
         data = dict(market_date=day, capture=label, extra={'context': []})
         db.update_run(conn, run, status='done', created_at=f'{day}T11:00:00+08:00',
                       finished_at=f'{day}T11:25:00+08:00', identity='{"contract":26}')

@@ -205,8 +205,8 @@ def test_duplicate_scan_is_idempotent_and_request_freezes_public_events(scan_db)
     request = conn.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
     assert request['request_id'] == f'scan-{scan_id}-603606'
     frozen = json.loads(request['request'])
-    assert frozen == {'question': '', 'feedback': None, 'parent_report_id': None,
-                      'events': [scans.event_context(e) for e in sorted(first['events'], key=lambda e: e['id'])]}
+    assert request['intent'] == 'event_review'
+    assert frozen == {'events': [scans.event_context(e) for e in sorted(first['events'], key=lambda e: e['id'])]}
     # Only public announcement identity is frozen: no severity, action, A4b outcome or account data.
     assert all(set(e) == {'id', 'code', 'title', 'announced', 'url', 'kind'} for e in frozen['events'])
     assert {e['run_id'] for e in scans.events(conn)} == {run_id}

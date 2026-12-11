@@ -96,8 +96,9 @@ def server(tmp_path):
     conn = db.migrate_database(tmp_path / "app.db")
     run, report = saved(conn)
     _, failed = saved(conn, passed=False)
-    queued = service.submit(conn, "600519", "lost-http-response", question="现金流")
     token = api_keys.create(conn, "isolated-http-test")
+    caller = service.requester(conn, api_keys.authenticate(conn, token))
+    queued = service.submit(conn, "600519", "lost-http-response", question="现金流", requester=caller)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen()
@@ -392,8 +393,9 @@ def reading_server(tmp_path, monkeypatch):
     monkeypatch.setattr(web, 'settings', web.Settings.from_env())
     run, report = saved(conn)
     _, failed = saved(conn, passed=False)
-    queued = service.submit(conn, '600519', 'lost-http-response', question='现金流')
     token = api_keys.create(conn, 'isolated-http-test')
+    caller = service.requester(conn, api_keys.authenticate(conn, token))
+    queued = service.submit(conn, "600519", "lost-http-response", question="现金流", requester=caller)
     monkeypatch.setattr(web, 'app', web.create_app())
     with TestClient(web.app, base_url='http://localhost',
                     headers={'Authorization': 'Bearer ' + token}) as client:

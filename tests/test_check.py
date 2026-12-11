@@ -21,6 +21,20 @@ def test_quote_not_in_cited_page_is_flagged():
     assert [p["where"] for p in check(bad, MATERIAL)] == ["business[0]"]
 
 
+def test_immaterial_requires_read_pages_but_unable_can_cover_an_unread_source():
+    from support.scans import CapturedSources
+    from a_share_research.sources import announcement_document
+
+    raw = next(item['raw'] for item in CapturedSources().items if item['code'] == '600519')
+    doc = announcement_document(raw, '600519').info()
+    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material.extra.update(catalog={'D1': doc}, events=[{'source': 'D1', 'url': doc['url']}])
+    entry = {'id': 'D1', 'url': doc['url']}
+    assert check(report(sources=[entry | {'disposition': 'immaterial'}]), material) == [
+        {'where': 'sources[0]', 'problem': 'immaterial 必须先读取公告 D1 的原文页'}]
+    assert check(report(sources=[entry | {'disposition': 'unable'}]), material) == []
+
+
 def test_years_and_months_are_not_checked_as_figures():
     ok = report(business=[{"text": "截至2025-12-31，600519在2025年12月销售费用增加主要因为广告宣传。", "cites": [SALES]}])
     assert check(ok, MATERIAL) == []
@@ -275,12 +289,13 @@ def test_note_number_above_an_amount_is_not_part_of_it():
     assert [p['where'] for p in check(bad, material())] == ['financial[0]']
 
 
-def _anchored_case(*, same_period_no_events=True, pure_continuation=True, prior_urls=()):
+def _anchored_case(*, same_period_no_events=True, intent="continuation", prior_urls=()):
     from copy import deepcopy
     from a_share_research import forecasts, valuation
     from support.valuation import assumptions, material as val_material
 
     mat = val_material()
+    mat.intent = intent
     base_val = assumptions()
     calc = valuation.compute(base_val, mat.table, mat.market_date)
     prior_period = max([mat.doc.period] + [p for r in mat.table if r["id"].startswith("T.") for p in r["values"]])
@@ -292,7 +307,6 @@ def _anchored_case(*, same_period_no_events=True, pure_continuation=True, prior_
         "hurdle_price": round(float(calc["v2"]["support_below"]), 4),
         "researched": "2026-11-28",
         "same_period_no_events": same_period_no_events,
-        "pure_continuation": pure_continuation,
     }
     mat.extra = {
         "prior": {
@@ -408,7 +422,7 @@ def test_prior_valuation_drift_accepts_post_prior_or_custom_unread_evidence_and_
     })
     assert check(cited_doc, with_new_doc) == []
 
-    # Same-day or earlier disclosure (announced == researched) does NOT qualify under pure_continuation=True.
+    # Same-day disclosures do not qualify for a continuation.
     same_day = deepcopy(with_new_doc)
     same_day.extra["sources"]["D1"]["document"]["announced"] = "2026-11-28"
     assert [p["where"] for p in check(cited_doc, same_day)] == ["valuation.rationale"]
@@ -454,8 +468,8 @@ def test_prior_valuation_drift_accepts_post_prior_or_custom_unread_evidence_and_
     })
     assert [p["where"] for p in check(cited_stale_calc, stale_forecast)] == ["valuation.rationale"]
 
-    # Custom-question run (pure_continuation=False): unread URL qualifies, previously-read URL and prior D0 URL do NOT.
-    custom_mat, _ = _anchored_case(pure_continuation=False, prior_urls=[
+    # A custom question can use an unread source to justify revaluation.
+    custom_mat, _ = _anchored_case(intent="user_question", prior_urls=[
         "https://example.com/old.pdf",
         mat.doc.url,
     ])
@@ -463,7 +477,7 @@ def test_prior_valuation_drift_accepts_post_prior_or_custom_unread_evidence_and_
     assert check(cited_doc, custom_mat) == []
     custom_mat.extra["prior_source_urls"] = ["https://example.com/post-prior.pdf", mat.doc.url]
     assert [p["where"] for p in check(cited_doc, custom_mat)] == ["valuation.rationale"]
-    # Citing only prior main document D0 under pure_continuation=False is rejected.
+    # Citing only the prior main document D0 is insufficient even for a custom question.
     custom_mat.pages = {1: "主报告原始经营描述保持不变。"}
     cited_d0 = deepcopy(draft)
     cited_d0["valuation"]["rationale"].append({

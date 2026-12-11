@@ -45,6 +45,15 @@ def captured_bodies():
 BODIES = list(captured_bodies())
 
 
+@pytest.mark.parametrize(('disposition', 'state'), [('immaterial', 'not_read'), ('unable', 'unable')])
+def test_unread_event_dispositions(disposition, state):
+    case = next(c for c in json.loads((DATA / 'scan-event-reviews.json').read_text())['cases'] if c['event']['id'] == 11)
+    # Mark the cited announcement as catalogued only. A disposition cannot supply the missing page.
+    body = case['body']
+    body['sources']['D7'].update(pages=[], disposition=disposition)
+    assert report.event_evidence(body, case['event'])['state'] == state
+
+
 @pytest.mark.parametrize('location,body', BODIES, ids=[item[0] for item in BODIES])
 def test_captured_report_bodies(location, body):
     loaded = report.load(json.dumps(body, ensure_ascii=False))
@@ -75,3 +84,19 @@ def test_loading_does_not_validate_or_change_existing_fields():
     # at the write boundary and must not break existing API reads.
     body = BODIES[0][1] | {'unknown_historical_field': 'preserved'}
     assert report.load(json.dumps(body)) == body | {'schema_version': 1}
+
+
+@pytest.mark.parametrize(('field', 'value'), [
+    ('relative', {'call': '跑输', 'confidence': 65}),
+    ('producer', {'kind': 'external', 'key_id': 1, 'submission_id': 1, 'account_aware': False}),
+])
+def test_historical_fields_are_readable_but_rejected_in_current_reports(field, value):
+    current = {'schema_version': 2, 'code': '600519.SH', 'name': '贵州茅台', 'period': '2025-12-31',
+               'judgment': model_profile.judgment_identity()}
+    report.validate(current)
+    historical = current | {field: value}
+    assert report.load(json.dumps(historical))[field] == value
+    with pytest.raises(ValidationError, match=field):
+        report.validate(historical)
+    with pytest.raises(ValidationError, match='schema_version'):
+        report.validate(current | {'schema_version': 1})

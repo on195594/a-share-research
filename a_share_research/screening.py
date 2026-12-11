@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 from a_share_research import db, market, research_queries, scans
+from a_share_research.report import BatchScreenRun
 from a_share_research.db import SHANGHAI
 from a_share_research.market import ScreenError
 from a_share_research.core import boards, stock_codes
@@ -400,7 +401,7 @@ def _submit_candidate_research(conn, batch: dict) -> list[str]:
             card = scans.card_or_none(conn, code, history=history)
             if card is None or card["status"] != "有效":
                 research_queries.enqueue_blind_run(conn, code=code, request_id=f"batch{batch['id']}:{code}",
-                                                   name=row.get("name"), requester="screening-batch")
+                                                   name=row.get("name"), requester="screening-batch", run_request=BatchScreenRun())
         except Exception as exc:
             log.exception("batch %s: cannot submit research for %s", batch["id"], row["code"])
             gaps.append(f"{row['code']}：{str(exc) or type(exc).__name__}")

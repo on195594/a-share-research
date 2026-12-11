@@ -4,12 +4,12 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from time import monotonic, sleep
+from typing import Any
 from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -55,16 +55,10 @@ CREATE TABLE runs (
 );
 CREATE INDEX runs_by_status ON runs(status);
 CREATE INDEX runs_by_replay_of ON runs(replay_of);
-CREATE TRIGGER runs_replay_of_ai
-AFTER INSERT ON runs WHEN NEW.identity IS NOT NULL
-BEGIN
-    UPDATE runs SET replay_of = json_extract(NEW.identity, '$.replay_of') WHERE id = NEW.id;
-END;
-CREATE TRIGGER runs_replay_of_au
-AFTER UPDATE OF identity ON runs
-BEGIN
-    UPDATE runs SET replay_of = json_extract(NEW.identity, '$.replay_of') WHERE id = NEW.id;
-END;
+CREATE TRIGGER runs_replay_of_ai AFTER INSERT ON runs WHEN NEW.identity IS NOT NULL
+BEGIN UPDATE runs SET replay_of = json_extract(NEW.identity, '$.replay_of') WHERE id = NEW.id; END;
+CREATE TRIGGER runs_replay_of_au AFTER UPDATE OF identity ON runs
+BEGIN UPDATE runs SET replay_of = json_extract(NEW.identity, '$.replay_of') WHERE id = NEW.id; END;
 CREATE INDEX runs_by_company_id ON runs(company_key, id);
 CREATE INDEX runs_by_parent_report ON runs(parent_report_id) WHERE parent_report_id IS NOT NULL;
 CREATE INDEX runs_by_batch ON runs(batch_id) WHERE batch_id IS NOT NULL;
@@ -105,16 +99,10 @@ CREATE TABLE reports (
 );
 CREATE INDEX reports_by_code ON reports(code, created_at);
 CREATE INDEX reports_by_code_coverage ON reports(code, coverage);
-CREATE TRIGGER reports_coverage_ai
-AFTER INSERT ON reports
-BEGIN
-    UPDATE reports SET coverage = (SELECT MAX(r.period, COALESCE((SELECT MAX(v.key) FROM json_each(r.body, '$.table') t, json_each(t.value, '$.values') v WHERE json_extract(t.value, '$.id') LIKE 'T.%'), '')) FROM reports r WHERE r.id = NEW.id) WHERE id = NEW.id;
-END;
-CREATE TRIGGER reports_coverage_au
-AFTER UPDATE OF body, period ON reports
-BEGIN
-    UPDATE reports SET coverage = (SELECT MAX(r.period, COALESCE((SELECT MAX(v.key) FROM json_each(r.body, '$.table') t, json_each(t.value, '$.values') v WHERE json_extract(t.value, '$.id') LIKE 'T.%'), '')) FROM reports r WHERE r.id = NEW.id) WHERE id = NEW.id;
-END;
+CREATE TRIGGER reports_coverage_ai AFTER INSERT ON reports
+BEGIN UPDATE reports SET coverage = (SELECT MAX(r.period, COALESCE((SELECT MAX(v.key) FROM json_each(r.body, '$.table') t, json_each(t.value, '$.values') v WHERE json_extract(t.value, '$.id') LIKE 'T.%'), '')) FROM reports r WHERE r.id = NEW.id) WHERE id = NEW.id; END;
+CREATE TRIGGER reports_coverage_au AFTER UPDATE OF body, period ON reports
+BEGIN UPDATE reports SET coverage = (SELECT MAX(r.period, COALESCE((SELECT MAX(v.key) FROM json_each(r.body, '$.table') t, json_each(t.value, '$.values') v WHERE json_extract(t.value, '$.id') LIKE 'T.%'), '')) FROM reports r WHERE r.id = NEW.id) WHERE id = NEW.id; END;
 CREATE INDEX reports_by_company_id ON reports(company_key, id);
 
 CREATE TABLE prices (
@@ -213,16 +201,10 @@ CREATE TABLE disclosure_checks (
     UNIQUE(report_id,item_ref,source_identity,version)
 );
 CREATE INDEX disclosure_checks_by_company_report ON disclosure_checks(company_key,report_id);
-CREATE TRIGGER disclosure_checks_no_update
-BEFORE UPDATE ON disclosure_checks
-BEGIN
-    SELECT RAISE(ABORT, 'disclosure_checks is append-only');
-END;
-CREATE TRIGGER disclosure_checks_no_delete
-BEFORE DELETE ON disclosure_checks
-BEGIN
-    SELECT RAISE(ABORT, 'disclosure_checks is append-only');
-END;
+CREATE TRIGGER disclosure_checks_no_update BEFORE UPDATE ON disclosure_checks
+BEGIN SELECT RAISE(ABORT, 'disclosure_checks is append-only'); END;
+CREATE TRIGGER disclosure_checks_no_delete BEFORE DELETE ON disclosure_checks
+BEGIN SELECT RAISE(ABORT, 'disclosure_checks is append-only'); END;
 
 CREATE TABLE subscriptions (
     code TEXT PRIMARY KEY,
@@ -284,11 +266,8 @@ CREATE TABLE api_keys (
     revoked_at TEXT,
     CHECK(kind='pat' AND client IS NULL OR kind='oauth' AND role='assistant' AND token_hash IS NULL AND client IS NOT NULL)
 );
-CREATE TRIGGER api_keys_role_immutable
-BEFORE UPDATE OF role ON api_keys WHEN NEW.role != OLD.role
-BEGIN
-    SELECT RAISE(ABORT, 'rotate key to change role');
-END;
+CREATE TRIGGER api_keys_role_immutable BEFORE UPDATE OF role ON api_keys WHEN NEW.role != OLD.role
+BEGIN SELECT RAISE(ABORT, 'rotate key to change role'); END;
 
 CREATE TABLE oauth_clients (
     client_id TEXT NOT NULL PRIMARY KEY,
@@ -330,11 +309,8 @@ CREATE TABLE account_books (
     opening TEXT NOT NULL,
     projection TEXT NOT NULL
 );
-CREATE TRIGGER account_opening_immutable
-BEFORE UPDATE OF account_id,account_scope,opened_at,opening_evidence,tolerance,opening ON account_books
-BEGIN
-    SELECT RAISE(ABORT,'account opening is immutable');
-END;
+CREATE TRIGGER account_opening_immutable BEFORE UPDATE OF account_id,account_scope,opened_at,opening_evidence,tolerance,opening ON account_books
+BEGIN SELECT RAISE(ABORT,'account opening is immutable'); END;
 CREATE UNIQUE INDEX account_books_single_bound ON account_books((1)) WHERE is_bound = 1;
 
 CREATE TABLE account_batches (
@@ -347,16 +323,10 @@ CREATE TABLE account_batches (
     request TEXT NOT NULL
 );
 CREATE UNIQUE INDEX account_posted_request ON account_batches(account_id,request_hash) WHERE status='posted';
-CREATE TRIGGER account_batches_no_update
-BEFORE UPDATE ON account_batches
-BEGIN
-    SELECT RAISE(ABORT,'account journal is append-only');
-END;
-CREATE TRIGGER account_batches_no_delete
-BEFORE DELETE ON account_batches
-BEGIN
-    SELECT RAISE(ABORT,'account journal is append-only');
-END;
+CREATE TRIGGER account_batches_no_update BEFORE UPDATE ON account_batches
+BEGIN SELECT RAISE(ABORT,'account journal is append-only'); END;
+CREATE TRIGGER account_batches_no_delete BEFORE DELETE ON account_batches
+BEGIN SELECT RAISE(ABORT,'account journal is append-only'); END;
 
 CREATE TABLE account_journal (
     id INTEGER PRIMARY KEY,
@@ -369,32 +339,20 @@ CREATE TABLE account_journal (
 );
 CREATE INDEX account_journal_business ON account_journal(account_id,business_id);
 CREATE INDEX account_journal_company ON account_journal(company_key,occurred_at);
-CREATE TRIGGER account_journal_no_update
-BEFORE UPDATE ON account_journal
-BEGIN
-    SELECT RAISE(ABORT,'account journal is append-only');
-END;
-CREATE TRIGGER account_journal_no_delete
-BEFORE DELETE ON account_journal
-BEGIN
-    SELECT RAISE(ABORT,'account journal is append-only');
-END;
+CREATE TRIGGER account_journal_no_update BEFORE UPDATE ON account_journal
+BEGIN SELECT RAISE(ABORT,'account journal is append-only'); END;
+CREATE TRIGGER account_journal_no_delete BEFORE DELETE ON account_journal
+BEGIN SELECT RAISE(ABORT,'account journal is append-only'); END;
 
 CREATE TABLE account_voids (
     event_id INTEGER PRIMARY KEY REFERENCES account_journal(id),
     batch_id INTEGER NOT NULL REFERENCES account_batches(id),
     created_at TEXT NOT NULL
 );
-CREATE TRIGGER account_voids_no_update
-BEFORE UPDATE ON account_voids
-BEGIN
-    SELECT RAISE(ABORT,'account journal is append-only');
-END;
-CREATE TRIGGER account_voids_no_delete
-BEFORE DELETE ON account_voids
-BEGIN
-    SELECT RAISE(ABORT,'account journal is append-only');
-END;
+CREATE TRIGGER account_voids_no_update BEFORE UPDATE ON account_voids
+BEGIN SELECT RAISE(ABORT,'account journal is append-only'); END;
+CREATE TRIGGER account_voids_no_delete BEFORE DELETE ON account_voids
+BEGIN SELECT RAISE(ABORT,'account journal is append-only'); END;
 
 CREATE TABLE account_observations (
     id INTEGER PRIMARY KEY,
@@ -405,16 +363,10 @@ CREATE TABLE account_observations (
     observation TEXT NOT NULL,
     UNIQUE(account_id,request_hash)
 );
-CREATE TRIGGER account_observations_no_update
-BEFORE UPDATE ON account_observations
-BEGIN
-    SELECT RAISE(ABORT,'account journal is append-only');
-END;
-CREATE TRIGGER account_observations_no_delete
-BEFORE DELETE ON account_observations
-BEGIN
-    SELECT RAISE(ABORT,'account journal is append-only');
-END;
+CREATE TRIGGER account_observations_no_update BEFORE UPDATE ON account_observations
+BEGIN SELECT RAISE(ABORT,'account journal is append-only'); END;
+CREATE TRIGGER account_observations_no_delete BEFORE DELETE ON account_observations
+BEGIN SELECT RAISE(ABORT,'account journal is append-only'); END;
 
 CREATE TABLE account_evidence_uploads (
     id INTEGER PRIMARY KEY,
@@ -425,16 +377,10 @@ CREATE TABLE account_evidence_uploads (
     label TEXT CHECK(label IS NULL OR length(label) BETWEEN 1 AND 80)
 );
 CREATE INDEX account_evidence_uploads_by_key ON account_evidence_uploads(key_id, id);
-CREATE TRIGGER account_evidence_uploads_no_update
-BEFORE UPDATE ON account_evidence_uploads
-BEGIN
-    SELECT RAISE(ABORT,'evidence uploads are append-only');
-END;
-CREATE TRIGGER account_evidence_uploads_no_delete
-BEFORE DELETE ON account_evidence_uploads
-BEGIN
-    SELECT RAISE(ABORT,'evidence uploads are append-only');
-END;
+CREATE TRIGGER account_evidence_uploads_no_update BEFORE UPDATE ON account_evidence_uploads
+BEGIN SELECT RAISE(ABORT,'evidence uploads are append-only'); END;
+CREATE TRIGGER account_evidence_uploads_no_delete BEFORE DELETE ON account_evidence_uploads
+BEGIN SELECT RAISE(ABORT,'evidence uploads are append-only'); END;
 
 CREATE TABLE account_position_books (
     account_id TEXT PRIMARY KEY REFERENCES account_books(account_id),
@@ -444,16 +390,10 @@ CREATE TABLE account_position_books (
     basis TEXT NOT NULL,
     projection TEXT NOT NULL
 );
-CREATE TRIGGER account_position_opening_immutable
-BEFORE UPDATE OF account_id,created_at,evidence_hashes,basis ON account_position_books
-BEGIN
-    SELECT RAISE(ABORT,'position opening is immutable');
-END;
-CREATE TRIGGER account_position_no_delete
-BEFORE DELETE ON account_position_books
-BEGIN
-    SELECT RAISE(ABORT,'position opening is immutable');
-END;
+CREATE TRIGGER account_position_opening_immutable BEFORE UPDATE OF account_id,created_at,evidence_hashes,basis ON account_position_books
+BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END;
+CREATE TRIGGER account_position_no_delete BEFORE DELETE ON account_position_books
+BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END;
 
 CREATE TABLE account_analysis_history (
     account_id TEXT NOT NULL REFERENCES account_books(account_id),
@@ -471,16 +411,10 @@ CREATE TABLE account_analysis_history (
     UNIQUE(account_id,cycle_id,request_hash)
 );
 CREATE INDEX account_analysis_company ON account_analysis_history(company_key,account_id,cycle_id,version);
-CREATE TRIGGER account_analysis_no_delete
-BEFORE DELETE ON account_analysis_history
-BEGIN
-    SELECT RAISE(ABORT,'analysis history is append-only');
-END;
-CREATE TRIGGER account_analysis_no_update
-BEFORE UPDATE ON account_analysis_history
-BEGIN
-    SELECT RAISE(ABORT,'analysis history is append-only');
-END;
+CREATE TRIGGER account_analysis_no_delete BEFORE DELETE ON account_analysis_history
+BEGIN SELECT RAISE(ABORT,'analysis history is append-only'); END;
+CREATE TRIGGER account_analysis_no_update BEFORE UPDATE ON account_analysis_history
+BEGIN SELECT RAISE(ABORT,'analysis history is append-only'); END;
 
 CREATE TABLE policy_versions (
     identity TEXT PRIMARY KEY,
@@ -489,16 +423,10 @@ CREATE TABLE policy_versions (
     created_by INTEGER NOT NULL,
     manifest TEXT NOT NULL
 );
-CREATE TRIGGER policy_versions_no_update
-BEFORE UPDATE ON policy_versions
-BEGIN
-    SELECT RAISE(ABORT, 'policy records are append-only');
-END;
-CREATE TRIGGER policy_versions_no_delete
-BEFORE DELETE ON policy_versions
-BEGIN
-    SELECT RAISE(ABORT, 'policy records are append-only');
-END;
+CREATE TRIGGER policy_versions_no_update BEFORE UPDATE ON policy_versions
+BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END;
+CREATE TRIGGER policy_versions_no_delete BEFORE DELETE ON policy_versions
+BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END;
 
 CREATE TABLE policy_activations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -510,16 +438,10 @@ CREATE TABLE policy_activations (
     expected_id INTEGER,
     reason TEXT
 );
-CREATE TRIGGER policy_activations_no_update
-BEFORE UPDATE ON policy_activations
-BEGIN
-    SELECT RAISE(ABORT, 'policy_activations is append-only');
-END;
-CREATE TRIGGER policy_activations_no_delete
-BEFORE DELETE ON policy_activations
-BEGIN
-    SELECT RAISE(ABORT, 'policy_activations is append-only');
-END;
+CREATE TRIGGER policy_activations_no_update BEFORE UPDATE ON policy_activations
+BEGIN SELECT RAISE(ABORT, 'policy_activations is append-only'); END;
+CREATE TRIGGER policy_activations_no_delete BEFORE DELETE ON policy_activations
+BEGIN SELECT RAISE(ABORT, 'policy_activations is append-only'); END;
 CREATE UNIQUE INDEX policy_activation_request ON policy_activations(activated_by,request_id) WHERE request_id IS NOT NULL;
 
 CREATE TABLE policy_evaluations (
@@ -534,16 +456,10 @@ CREATE TABLE policy_evaluations (
     capture_context TEXT,
     UNIQUE(created_by,request_id)
 );
-CREATE TRIGGER policy_evaluations_no_update
-BEFORE UPDATE ON policy_evaluations
-BEGIN
-    SELECT RAISE(ABORT, 'policy records are append-only');
-END;
-CREATE TRIGGER policy_evaluations_no_delete
-BEFORE DELETE ON policy_evaluations
-BEGIN
-    SELECT RAISE(ABORT, 'policy records are append-only');
-END;
+CREATE TRIGGER policy_evaluations_no_update BEFORE UPDATE ON policy_evaluations
+BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END;
+CREATE TRIGGER policy_evaluations_no_delete BEFORE DELETE ON policy_evaluations
+BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END;
 
 CREATE TABLE capital_decision_tasks (
     id INTEGER PRIMARY KEY,
@@ -570,21 +486,12 @@ CREATE TABLE capital_recommendations (
     ruling TEXT NOT NULL
 );
 CREATE INDEX capital_recommendations_by_scope ON capital_recommendations(account_scope, id);
-CREATE TRIGGER capital_recommendations_no_update
-BEFORE UPDATE ON capital_recommendations
-BEGIN
-    SELECT RAISE(ABORT, 'capital recommendations are append-only');
-END;
-CREATE TRIGGER capital_recommendations_no_delete
-BEFORE DELETE ON capital_recommendations
-BEGIN
-    SELECT RAISE(ABORT, 'capital recommendations are append-only');
-END;
-CREATE TRIGGER capital_recommendations_no_replace
-BEFORE INSERT ON capital_recommendations WHEN EXISTS (SELECT 1 FROM capital_recommendations WHERE id=NEW.id OR request_id=NEW.request_id)
-BEGIN
-    SELECT RAISE(ABORT, 'capital recommendations are append-only');
-END;
+CREATE TRIGGER capital_recommendations_no_update BEFORE UPDATE ON capital_recommendations
+BEGIN SELECT RAISE(ABORT, 'capital recommendations are append-only'); END;
+CREATE TRIGGER capital_recommendations_no_delete BEFORE DELETE ON capital_recommendations
+BEGIN SELECT RAISE(ABORT, 'capital recommendations are append-only'); END;
+CREATE TRIGGER capital_recommendations_no_replace BEFORE INSERT ON capital_recommendations WHEN EXISTS (SELECT 1 FROM capital_recommendations WHERE id=NEW.id OR request_id=NEW.request_id)
+BEGIN SELECT RAISE(ABORT, 'capital recommendations are append-only'); END;
 
 CREATE TABLE capital_simulations (
     recommendation_id INTEGER PRIMARY KEY REFERENCES capital_recommendations(id),
@@ -731,57 +638,25 @@ def transaction(conn: sqlite3.Connection, *, immediate: bool = True):
         raise
 
 
-# Frozen v31 wordings for callers that have not yet switched to typed run requests.
-_BATCH_QUESTION_V31 = ("候选初筛深挖：从 6–12 个月持有角度，回报来源是什么？利润、现金与估值的改善是否依赖同一行业景气；"
-                       "是否存在周期高点低市盈率、低基数增长或杠杆推高 ROE；哪些证据会使判断失效？")
-_PRIOR_QUESTION_V31 = re.compile(
-    r"相对上次研究（资料至 [0-9]{4}-[0-9]{2}-[0-9]{2}），哪些风险与检查点发生了变化？"
-    r"|上次研究的财报期为 [0-9]{4}-[0-9]{2}-[0-9]{2}，(?:本公司公告检索截止日未记录|"
-    r"本公司公告检索最晚至 [0-9]{4}-[0-9]{2}-[0-9]{2}，覆盖范围以各次查询的关键词和实际返回目录为准)"
-    r"。优先核查新增或更正披露，沿用本次材料已有的原文与表值，按缺口补读历史原文。哪些风险与检查点发生了变化？"
-)
-
-
-def derive_run_intent(kind: str, request_id: str | None, request: dict | None) -> str:
-    if kind in ("price", "diagnostic"):
-        return kind
-    req = request or {}
-    key = request_id or ""
-    question = req.get("question")
-    if req.get("feedback") is not None:
-        return "feedback"
-    if req.get("independent") is True:
-        return "blind_second_check"
-    if key.startswith("capital-decision:"):
-        return "capital_followup"
-    if key.startswith("event-discovery:"):
-        return "discovery_screen"
-    if key.startswith("screening-batch:") or question == _BATCH_QUESTION_V31:
-        return "batch_screen"
-    if req.get("events") and (key.startswith("scan-") or not question):
-        return "event_review"
-    if req.get("parent_report_id") is not None and (
-        question == "" or isinstance(question, str) and _PRIOR_QUESTION_V31.fullmatch(question)
-    ):
-        return "continuation"
-    if kind == "research":
-        return "user_question"
-    raise ValueError(f"未知任务类型：{kind}")
-
-
 def create_run(conn: sqlite3.Connection, code: str, request_id: str | None = None,
-               kind: str = "research", name: str | None = None, status: str = "queued",
-               request: dict | None = None, intent: str | None = None) -> int:
+               *, run_request: Any = None, name: str | None = None,
+               status: str = "queued", created_at: str | None = None) -> int:
     """Insert a queued run; a repeated request_id returns the existing run.
 
     `request` lands in the same insert, so a run is never visible without the input mode it carries."""
-    if intent is None:
-        intent = derive_run_intent(kind, request_id, request)
+    if run_request is None:
+        intent, payload = "user_question", {}
+    else:
+        if not (hasattr(run_request, "intent") and hasattr(run_request, "model_dump")):
+            raise TypeError("run_request 必须提供 intent 和 model_dump")
+        intent = run_request.intent
+        payload = run_request.model_dump(mode="json", exclude={"intent"}, exclude_defaults=True)
+    kind = intent if intent in ("price", "diagnostic") else "research"
     row = conn.execute(
         "INSERT INTO runs (request_id, kind, code, name, status, created_at, intent, request)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING RETURNING id",
-        (request_id, kind, code, name, status, now(), intent,
-         json.dumps(request, ensure_ascii=False, sort_keys=True) if request else None),
+        (request_id, kind, code, name, status, created_at or now(), intent,
+         json.dumps(payload, ensure_ascii=False, sort_keys=True)),
     ).fetchone()
     if row is None:
         row = conn.execute("SELECT id FROM runs WHERE request_id=?", (request_id,)).fetchone()

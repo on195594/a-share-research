@@ -30,7 +30,7 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {"exchange": {"type": "string", "enum": ["SHFE", "DCE", "CZCE", "INE", "GFEX"]}}, "required": [], "additionalProperties": False}},
     {"name": "commodity", "description": "查询 commodities 目录中的主力连续合约，返回可引用 X.* 价格序列、逐日主力合约映射及经 calculate 计算的近20/60/120个交易日变化 C.*。价格是未复权连续收盘，换月跳空会影响变化率，不是现货价格或投资收益率。",
      "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": False}},
-    {"name": "research_methods", "description": "按问题关键词检索方法线索，可跨公司；用空格分隔关键词。包括已通过核查的历史纠错方法（附原报告出处）和有公开来源的分析方法卡（附标题与来源链接）。返回最多五条。它们是待重新验证的方法线索，不能作为当前公司事实或投资政策。",
+    {"name": "research_methods", "explore_only": True, "description": "按问题关键词检索方法线索，可跨公司；用空格分隔关键词。包括已通过核查的历史纠错方法（附原报告出处）和有公开来源的分析方法卡（附标题与来源链接）。返回最多五条。它们是待重新验证的方法线索，不能作为当前公司事实或投资政策。",
      "parameters": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 80}},
                     "required": ["query"], "additionalProperties": False}},
     {"name": "announcements", "description": "检索公司官方临时公告，包括业绩预告/快报、中标、重大事项等；query 为标题关键词，留空看近期目录。默认近180天，最多550天；返回截断范围。period 为空时不要用公告日代替财务期间。随后用 read_disclosure 读取原文。",
@@ -38,7 +38,7 @@ TOOLS = [
          "code": {"type": "string", "pattern": stock_codes.KEY_PATTERN}, "query": {"type": "string", "maxLength": 40},
          "days": {"type": "integer", "minimum": 1, "maximum": 550}},
          "required": ["code"], "additionalProperties": False}},
-    {"name": "peers", "description": "按申万2021行业（与候选初筛相同的分类）列出与该公司同属一个行业的上市公司代码与名称。level 默认 l3（最细），可用 l2/l1 放宽。行业相同不等于业务可比：自主决定是否比较、比谁，正文说明可比性与业务差异；随后用 financials 或 disclosures 取数。",
+    {"name": "peers", "explore_only": True, "description": "按申万2021行业（与候选初筛相同的分类）列出与该公司同属一个行业的上市公司代码与名称。level 默认 l3（最细），可用 l2/l1 放宽。行业相同不等于业务可比：自主决定是否比较、比谁，正文说明可比性与业务差异；随后用 financials 或 disclosures 取数。",
      "parameters": {"type": "object", "properties": {
          "code": {"type": "string", "pattern": stock_codes.KEY_PATTERN}, "level": {"type": "string", "enum": ["l1", "l2", "l3"]}},
          "required": ["code"], "additionalProperties": False}},
@@ -50,12 +50,12 @@ TOOLS = [
          "source": {"type": "string"}, "query": {"type": "string"},
          "page": {"type": "integer", "minimum": 1}, "count": {"type": "integer", "minimum": 1, "maximum": 5}},
          "required": ["source"], "additionalProperties": False}},
-    {"name": "financials", "description": "查询本公司或同业的可比财务指标及行情。返回可用于计算和引用的行，缺失不填零。",
+    {"name": "financials", "explore_only": True, "description": "查询本公司或同业的可比财务指标及行情。返回可用于计算和引用的行，缺失不填零。",
      "parameters": {"type": "object", "properties": {"code": {"type": "string", "pattern": stock_codes.KEY_PATTERN}},
                     "required": ["code"], "additionalProperties": False}},
-    {"name": "valuation", "description": "按拟定三情景估值（与报告 valuation 同格式，rationale 可暂缺）生成可引用 C.n：期望回报门槛价、期望年化回报，保守/中性/乐观各自的年化和累计回报（后者不是概率加权结果，也不是最坏情景），以及现价隐含第三年利润（表内最高年利润为正时另给两者之比）。与报告页 valuation-v2 同源。正文引用时最终 valuation 的 basis/years/scenarios/payout_pct 须与测算输入一致，改动后重算。期限固定并返回实际年数；其他持有期用 calculate annual_return。相同定价输入重复调用返回已有行。",
+    {"name": "valuation", "compute": True, "description": "按拟定三情景估值（与报告 valuation 同格式，rationale 可暂缺）生成可引用 C.n：期望回报门槛价、期望年化回报，保守/中性/乐观各自的年化和累计回报（后者不是概率加权结果，也不是最坏情景），以及现价隐含第三年利润（表内最高年利润为正时另给两者之比）。与报告页 valuation-v2 同源。正文引用时最终 valuation 的 basis/years/scenarios/payout_pct 须与测算输入一致，改动后重算。期限固定并返回实际年数；其他持有期用 calculate annual_return。相同定价输入重复调用返回已有行。",
      "parameters": {"type": "object", "properties": {"valuation": {"type": "object"}}, "required": ["valuation"], "additionalProperties": False}},
-    {"name": "calculate", "description": "精确计算并生成可引用的 C.n 行。事实输入用表格/前序计算 {ref, period}，或已读披露原数 {source, page, quote, value, unit, period(可选), label(可选)}；原数含正负号、小数位必须匹配引文，会计括号表示负数。假设参数单独用 {assumption: 非空说明, value: 数字, unit: 单位}，不得混入事实出处；假设及其链式结果均标为假设测算，不是披露事实。multiply 用于数量乘无量纲系数（单位倍），如利润乘0.8检验下降20%；ratio 可除以倍数，其余比值要求同单位或可换算货币单位。annual_return 的 left 为退出价值加持有期间累计现金分红，right 为买入价值，另传 holding_years（正数，不超过50年），计算总回报的复合年化百分比；分红不再投资，不是IRR。growth_pct 只用于同指标相邻年度同月日同比；跨期、环比或异源变动用 change_pct。label 只记录目的，不证明财务含义。",
+    {"name": "calculate", "compute": True, "description": "精确计算并生成可引用的 C.n 行。事实输入用表格/前序计算 {ref, period}，或已读披露原数 {source, page, quote, value, unit, period(可选), label(可选)}；原数含正负号、小数位必须匹配引文，会计括号表示负数。假设参数单独用 {assumption: 非空说明, value: 数字, unit: 单位}，不得混入事实出处；假设及其链式结果均标为假设测算，不是披露事实。multiply 用于数量乘无量纲系数（单位倍），如利润乘0.8检验下降20%；ratio 可除以倍数，其余比值要求同单位或可换算货币单位。annual_return 的 left 为退出价值加持有期间累计现金分红，right 为买入价值，另传 holding_years（正数，不超过50年），计算总回报的复合年化百分比；分红不再投资，不是IRR。growth_pct 只用于同指标相邻年度同月日同比；跨期、环比或异源变动用 change_pct。label 只记录目的，不证明财务含义。",
      "parameters": {"type": "object", "properties": {
          "label": {"type": "string"},
          "operation": {"type": "string", "enum": ["difference", "sum", "multiply", "growth_pct", "change_pct", "ratio", "ratio_pct", "annual_return"]},
@@ -769,7 +769,7 @@ class ResearchTools:
         for row in table:
             row["id"] = f"P{code}." + row["id"]
             row["label"] = name + "·" + row["label"]
-            row["source"] = {"provider": "TuShare", "code": code, "retrieved_at": db.now()}
+            row["source"] = {"provider": "TuShare", "code": code, "name": name, "retrieved_at": db.now()}
         self.material.table.extend(table)
         self.financial_cache[code] = table
         return table
@@ -792,7 +792,9 @@ class ResearchTools:
 
 
 TOOL_VALIDATORS = {tool["name"]: Draft202012Validator(tool["parameters"]) for tool in TOOLS}
-COMPUTE_TOOLS = {"calculate", "valuation"}  # program arithmetic on held evidence, not evidence fetches
+EVIDENCE_EXPLORE_TOOLS = TOOL_VALIDATORS.keys()
+EVIDENCE_REPAIR_TOOLS = {tool["name"] for tool in TOOLS if not tool.get("explore_only")}
+COMPUTE_TOOLS = {tool["name"] for tool in TOOLS if tool.get("compute")}
 
 
 class EvidenceSession:

@@ -11,6 +11,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from a_share_research.report import DiscoveryScreenRun
 from a_share_research import api_keys, consensus_backfill, db, event_discovery, market, research_queries, service, sources, worker
 from a_share_research.policy import registry
 from support import accounts
@@ -257,15 +258,16 @@ def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, mo
     now = datetime.fromisoformat("2026-12-02T18:00:00+08:00")
     pro = StubPro()
 
-    # Tick 1 queues top 1 (000004) with Signal A context inside request.question.
+    # Tick 1 queues top 1 (000004) with a structured Signal A trigger.
     assert event_discovery.tick(conn, now=now, pro=pro) is True
-    runs = conn.execute("SELECT id, code, request_id, status, request FROM runs ORDER BY id").fetchall()
+    runs = conn.execute("SELECT id, code, request_id, status, intent, request FROM runs ORDER BY id").fetchall()
     assert len(runs) == 1
     assert runs[0]["request_id"] == research_queries.request_key("event-discovery", "20261202:000004")
     req_payload = json.loads(runs[0]["request"])
-    assert "事件驱动初筛触发" in req_payload["question"]
-    assert "2026-12-02" in req_payload["question"]
-    assert "命中利润跳升陷阱" in req_payload["question"] and "PE <10" in req_payload["question"]
+    assert runs[0]["intent"] == "discovery_screen" and "question" not in req_payload
+    trigger = req_payload["trigger"]
+    assert trigger["source"] == "forecast" and trigger["announced"] == "2026-12-02"
+    assert trigger["windfall"]["max_pe"] == 10
 
     # Immediate tick within cooldown does nothing.
     assert event_discovery.tick(conn, now=now, pro=pro) is False
@@ -348,15 +350,16 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
     quote["close"] = body["valuation_calc"]["close"]
     assert tick()
     request_id = f"ready:{code}:{report['period']}"
-    rerun = conn.execute("SELECT id,request FROM runs WHERE request_id=?", (request_id,)).fetchone()
-    assert json.loads(rerun["request"]) == {"question": "", "parent_report_id": None, "feedback": None, "independent": True}
+    rerun = conn.execute("SELECT id,intent,request FROM runs WHERE request_id=?", (request_id,)).fetchone()
+    assert rerun["intent"] == "blind_second_check" and json.loads(rerun["request"]) == {}
     db.update_run(conn, rerun["id"], status="failed")
     assert not tick()
     # Both discovery paths consume the same daily allowance, even after a failed run or worker restart.
     day = at.strftime("%Y%m%d")
     codes = [records[0]["code"][:6], records[1]["code"][:6]]
     for candidate in codes:
-        service.submit(conn, candidate, f"{day}:{candidate}", requester=event_discovery.REQUESTER)
+        research_queries.enqueue_blind_run(conn, f"{day}:{candidate}", code=candidate, requester=event_discovery.REQUESTER,
+                                           run_request=DiscoveryScreenRun())
     submitted, used = event_discovery.submitted_state(conn, [day], codes, today_iso=at.date().isoformat())
     assert submitted == {(day, candidate) for candidate in codes}
     assert used == event_discovery.DAILY_CAP

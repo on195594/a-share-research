@@ -208,7 +208,8 @@ def seed_policy_and_capital(conn, owner):
     request_id = f'capital-decision:{BROKER_SCOPE}:2026-11-12'
     proposal = dict(decision='change', holdings={}, changes=[dict(
         legs=[dict(side='buy', code='601899', shares=100, framework='C资源')], funding_source='账上现金',
-        destination='候选股', reason_vs_keep='结构测试', invalidating_evidence='价格偏离', valid_until='2026-11-20')])
+        destination='候选股', reason_vs_keep='结构测试', invalidating_evidence='价格偏离', valid_until='2026-11-20')],
+        research=[dict(code='601899', question='利润是否转化为现金流？')])
     ruling = dict(legs=[dict(index=0, side='buy', code='601899', executed_shares=100, cash_delta=-2678)],
                   reductions={}, cash_after=7322.0, total_stop_risk_pct=0.0)
     saved = recommendations.save(conn, request_id=request_id, created_by=owner.key_id, snapshot=snap,
@@ -221,7 +222,7 @@ def seed_policy_and_capital(conn, owner):
 
 
 def seed_runs(conn, data):
-    from a_share_research import db, research, validation
+    from a_share_research import db, research, service, validation
     from a_share_research.evidence import material_hash
     from support.backup import PDF, SHA
 
@@ -236,7 +237,7 @@ def seed_runs(conn, data):
 
     def report(run, document, body, verdict, at=AT):
         material = dict(doc=document, code=document['code'], name=document['name'], table=body.get('table', []),
-                        pages={}, raw_pages={}, extra={'context': []})
+                        pages={}, raw_pages={}, market_date=None, extra={'context': []})
         signature = material_hash(material)
         db.update_run(conn, run, status='done', started_at=at, finished_at=at,
                       material=json.dumps(dict(version=2, sha256=signature, data=material), ensure_ascii=False),
@@ -252,7 +253,7 @@ def seed_runs(conn, data):
     stance_body['document'].pop('sha256')
     run = db.create_run(conn, wait['code'], 'original-card', status='done')
     report(run, stance_body['document'], stance_body, wait['verdict'])
-    event = dict(code='601138', title=doc['title'], announced=doc['announced'], url=doc['url'], kind='periodic')
+    event = dict(id=1, code='601138', title=doc['title'], announced=doc['announced'], url=doc['url'], kind='periodic')
     failed = db.create_run(conn, doc['code'], 'scan-retry', request={'events': [event]}, status='failed')
     cited = db.create_run(conn, doc['code'], 'scan-cited', request={'events': [event]})
     for index, key, task, url in [(1, 'buyback-cited', cited, doc['url']),
@@ -272,7 +273,8 @@ def seed_runs(conn, data):
                 title='长江电力公告', url='https://example.invalid/600900.pdf')
     for key, coeff, stamp in [('priced-prior', older, '2026-07-16T15:00:00+08:00'),
                               ('scan-priced', newer, '2026-07-17T15:00:00+08:00')]:
-        req = {'events': [dict(code='600900', url=cdoc['url'])]} if key == 'scan-priced' else {}
+        req = {'events': [dict(id=3, code='600900', url=cdoc['url'], title=cdoc['title'],
+                               announced=cdoc['announced'], kind='periodic')]} if key == 'scan-priced' else {}
         task = db.create_run(conn, cdoc['code'], key, request=req)
         db.update_run(conn, task, created_at=stamp)
         report(task, cdoc, {'valuation_calc': coeff}, '值得继续研究', at=stamp)
@@ -290,22 +292,42 @@ def seed_runs(conn, data):
         call_id = db.log_call(conn, cited, 'research', prompt, base=previous, block=quote)
         previous = (call_id, prompt)
     events = [event]
+    diagnostic = next(row for row in captured('evolution-note-plan-20261106.json')['diagnostic_runs'] if row['id'] == 142)
     for key, kind, request in [
-        ('old-price', 'price', {'independent': True}), ('old-diagnostic', 'diagnostic', {'feedback': {}}),
+        ('old-price', 'price', {'independent': True}), ('old-diagnostic', 'diagnostic', json.loads(diagnostic['request'])),
+        ('diagnostic-with-parent', 'diagnostic', {'parent_report_id': 1}),
+        ('blind-with-company-query', 'research', {'independent': True, 'company_query': '东方电缆'}),
         ('feedback-wins', 'research', {'feedback': {}, 'independent': True}),
         ('capital-decision:blind', 'research', {'independent': True}),
-        ('capital-decision:question', 'research', {'events': events}),
+        ('capital-decision:question', 'research', {'question': '订单与收入增长能否持续？'}),
         ('event-discovery:question', 'research', {'events': events}),
-        ('screening-batch:question', 'research', {'events': events}),
+        ('screening-batch:question', 'research', {'question': ''}),
         ('old-batch-question', 'research', {'question': validation.BATCH_QUESTION}),
-        ('old-event', 'research', {'events': events, 'parent_report_id': 1}),
+        ('old-event', 'research', {'events': events}),
         ('follow', 'research', {'question': '', 'parent_report_id': 1}),
-        ('prior-without-search', 'research', {'parent_report_id': 1, 'question': research.prior_question({'period': '2025-12-31'})}),
+        ('unparented-rerun', 'research', {'question': ''}),
+        ('unparented-question', 'research', {'question': '现金流改善了吗？'}),
+        ('prior-without-search', 'research', {'question': research.prior_question({'period': '2025-12-31'})}),
         ('prior-with-search', 'research', {'parent_report_id': 1, 'question': research.prior_question({
             'period': '2025-12-31', 'announcement_searches': [{'until': '2026-11-03'}]})}),
         ('owner-question', 'research', {'question': '现金流改善了吗？', 'parent_report_id': 1}),
     ]:
         db.create_run(conn, wait['code'], key, kind=kind, status='done', request=request)
+
+    # Exercise the actual v31 submit/retry writers. The discovery retries run outside
+    # the original lookback window and retain the server-rendered question and events.
+    for day, frozen_events in [('20261107', events), ('20261113', None), ('20261106', None)]:
+        run = service.submit(conn, '601138', f'{day}:601138', requester='event-discovery',
+                             question='本期公告是否改变判断？', events=frozen_events)
+        db.update_run(conn, run, created_at=AT, status='failed')
+        conn.execute('UPDATE runs SET material=(SELECT material FROM runs WHERE id=?) WHERE id=?', (cited, run))
+        if frozen_events:
+            for _ in range(2):
+                run = service.retry_run(conn, run)
+                db.update_run(conn, run, created_at='2026-12-01T10:00:00+08:00', status='failed')
+    service.submit(conn, '601899', '1:601899', requester='capital-decision', question='利润是否转化为现金流？')
+    service.submit(conn, '601138', 'batch-1-601138')
+    service.submit(conn, '601138', 'batch2:601138', requester='screening-batch')
 
 
 def seed_batches(conn):
@@ -397,17 +419,19 @@ FROZEN_COLUMNS = {
 }
 EXPECTED_INTENTS = dict([
     ('old-price', 'price'), ('old-diagnostic', 'diagnostic'), ('feedback-wins', 'feedback'),
+    ('diagnostic-with-parent', 'diagnostic'), ('blind-with-company-query', 'blind_second_check'),
     ('capital-decision:blind', 'blind_second_check'), ('capital-decision:question', 'capital_followup'),
     ('event-discovery:question', 'discovery_screen'), ('screening-batch:question', 'batch_screen'),
     ('old-batch-question', 'batch_screen'), ('old-event', 'event_review'), ('follow', 'continuation'),
     ('owner-question', 'user_question'), ('scan-retry', 'event_review'), ('scan-cited', 'event_review'),
-    ('original-card', 'user_question'), ('priced-prior', 'user_question'), ('scan-priced', 'event_review'),
-    ('captured-forecast', 'user_question'), ('prior-with-search', 'continuation'), ('prior-without-search', 'continuation'),
+    ('unparented-rerun', 'continuation'), ('unparented-question', 'user_question'),
+    ('original-card', 'continuation'), ('priced-prior', 'continuation'), ('scan-priced', 'event_review'),
+    ('captured-forecast', 'continuation'), ('prior-with-search', 'continuation'), ('prior-without-search', 'continuation'),
 ])
 
 
 def test_two_environment_cutover_preserves_frozen_bytes_and_watermarks(frozen, converted, tmp_path):
-    from a_share_research import batches, db, integrity
+    from a_share_research import batches, db, integrity, report as report_body, research_queries
 
     data, baseline = frozen
     oracle = json.loads(baseline.read_text())
@@ -439,7 +463,21 @@ def test_two_environment_cutover_preserves_frozen_bytes_and_watermarks(frozen, c
             query = f'SELECT {fields} FROM {table} ORDER BY 1'
             source = old.execute(query).fetchall()
             assert source and new.execute(query).fetchall() == source, table
-        assert dict(new.execute('SELECT request_id,intent FROM runs')) == EXPECTED_INTENTS
+        discovery = research_queries.request_key('event-discovery', '20261107:601138')
+        expected = EXPECTED_INTENTS | {
+            discovery: 'discovery_screen',
+            research_queries.request_key('event-discovery', '20261113:601138'): 'discovery_screen',
+            research_queries.request_key('event-discovery', '20261106:601138'): 'user_question',
+            research_queries.request_key('capital-decision', '1:601899'): 'capital_followup',
+            research_queries.request_key('screening-batch', 'batch2:601138'): 'batch_screen',
+            'batch-1-601138': 'batch_screen',
+        }
+        key = discovery
+        for _ in range(2):
+            original, = old.execute('SELECT id FROM runs WHERE request_id=?', (key,)).fetchone()
+            key = f'web-retry:{original}'
+            expected[key] = 'discovery_screen'
+        assert dict(new.execute('SELECT request_id,intent FROM runs')) == expected
         assert new.execute('SELECT id,prompt_base FROM calls ORDER BY id').fetchall() == [(1, None), (2, 1), (3, 2)]
         assert new.execute('SELECT run_id FROM scan_events WHERE id=2').fetchone() == new.execute(
             "SELECT id FROM runs WHERE status='failed'").fetchone()
@@ -457,6 +495,8 @@ def test_two_environment_cutover_preserves_frozen_bytes_and_watermarks(frozen, c
             assert 'legacy_holding_id' not in row and 'policy_identity' not in row
         assert {p['code']: p['shares'] for p in json.loads(projection)['cycles']} == {'601600': 200, '515800': 100, '601899': 100}
         new.row_factory = sqlite3.Row
+        for row in new.execute('SELECT intent,request FROM runs'):
+            assert report_body.stored_run_request(row['intent'], json.loads(row['request'] or '{}')).intent == row['intent']
         history = list(new.execute('SELECT * FROM account_analysis_history ORDER BY company_key,version'))
         assert [(r['company_key'], r['version']) for r in history] == [('601600', 0), ('601600', 1), ('601600', 2), ('601899', 0)]
         for r in history:
@@ -483,6 +523,43 @@ def test_two_environment_cutover_preserves_frozen_bytes_and_watermarks(frozen, c
         inserted = conn.execute('INSERT INTO policy_evaluations(identity,activation_id,created_at,created_by,request_id,input,result) '
                                 "SELECT identity,id,?,1,'after-cutover','{}','{}' FROM policy_activations ORDER BY id DESC LIMIT 1", (AT,))
         assert inserted.lastrowid == 186
+
+
+@pytest.mark.parametrize(('day', 'has_events'), [('20261107', True), ('20261113', False)])
+def test_migrated_discovery_replay_and_retry_restore_public_events(converted, tmp_path, day, has_events):
+    from a_share_research import db, report, research, research_queries, service
+
+    target = tmp_path / 'retry.db'
+    shutil.copyfile(converted, target)
+    with closing(db.open(target)) as conn:
+        key = research_queries.request_key('event-discovery', f'{day}:601138')
+        original, payload = conn.execute('SELECT id,request FROM runs WHERE request_id=?', (key,)).fetchone()
+        original_payload = json.loads(payload)
+        assert original_payload['question']
+        _, _, request = research._replay_target(conn, original)
+        assert isinstance(request, report.DiscoveryScreenRun)
+        assert bool(request.events) is has_events
+        assert [e.model_dump() for e in request.events] == original_payload.get('events', [])
+        # The first case already has two v31 retry receipts. Retry the last failure via v32.
+        failed = original
+        if has_events:
+            for _ in range(2):
+                failed, = conn.execute('SELECT id FROM runs WHERE request_id=?', (f'web-retry:{failed}',)).fetchone()
+        retried = service.retry_run(conn, failed)
+        intent, payload = conn.execute('SELECT intent,request FROM runs WHERE id=?', (retried,)).fetchone()
+        assert json.loads(payload) == report.request_payload(request)
+        assert report.stored_run_request(intent, json.loads(payload)) == request
+
+
+def test_cutover_refuses_retry_cycle(frozen, tmp_path):
+    data, _ = frozen
+    source, target = tmp_path / 'app.db', tmp_path / 'v32.db'
+    shutil.copyfile(data / 'app.db', source)
+    with closing(sqlite3.connect(source)) as conn, conn:
+        conn.execute("UPDATE runs SET request_id='web-retry:' || id WHERE request_id='owner-question'")
+    result = invoke(ROOT, data, SCRIPT, '--source', source, '--target', target, '--data-dir', data)
+    assert result.returncode != 0 and 'web-retry 链成环' in result.stderr
+    assert not target.exists()
 
 
 def test_capital_scoring_resolves_masked_scope_before_first_simulation(converted, tmp_path):
@@ -571,7 +648,7 @@ def test_reference_cost_real_vs_decimal_precision_parity():
 
 def test_uncertainty_substring_release_prints_both_evidence_ids(frozen, converted):
     data, baseline = frozen
-    result = invoke(ROOT, data, __file__, '--inject-literal-fix', '--source', converted,
+    result = invoke(ROOT, data, SCRIPT, '--source', converted,
                     '--data-dir', data, '--verify-baseline', baseline)
     succeeded(result)
     assert 'event_id=1' in result.stderr and 'report_id=2' in result.stderr
@@ -685,16 +762,6 @@ def injected_cli(fault, args):
             return rows
 
         changed = patch.object(account_nav, 'series', plus_one_ulp)
-    elif fault == '--inject-literal-fix':
-        from a_share_research import report
-        native = report._settled
-
-        def classify_with_review_status(body, refs):
-            # Reproduce only the documented retirement of free-text substring matching.
-            items = [(ref, item | {'text': str(item.get('text', '')).replace('无法判断', '')}) for ref, item in refs]
-            return native(body, items)
-
-        changed = patch.object(report, '_settled', classify_with_review_status)
     else:
         assert fault == '--inject-disk-full'
         source = Path(args[args.index('--source') + 1])
