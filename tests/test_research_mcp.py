@@ -421,3 +421,57 @@ async def test_terminal_model_error_preserves_the_last_provider_attempt(scan_db)
         await client.send_request(request, types.EmptyResult)
         assert run.last_error_kind == "timeout"
         assert scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,)).fetchall() == rows
+
+
+async def test_warm_author_repair_compacts_call_chain_and_review_dedups_material_block(scan_db, tmp_path):
+    from a_share_research import integrity
+
+    run = bind(scan_db)
+    run.material.extra["methods_used"] = [{"card": "cyclical-earnings-normalization", "title": "周期利润正常化"}]
+    async with connected(run) as client:
+        ctx = json.loads((await client.read_resource("research://run/context")).contents[0].text)
+        block = run.material.prompt_block()
+        review_block = run.material.prompt_block(include_methods=False)
+        assert block != review_block and "methods_used" not in review_block
+        author_tools = [(await client.list_tools()).tools[0].model_dump(by_alias=True, exclude_none=True)]
+        m1 = [{"role": "user", "content": ctx["prompt"]}]
+        identity = {"requested": {"provider": "openai-codex", "model": "gpt-6.2-sol"},
+                    "actual": {"provider": "openai-codex", "model": "gpt-6.2-sol"}}
+        c1 = (await client.call_tool("record_call", {
+            "step": "explore", "messages": m1, "tools": author_tools, "response": "初稿完成",
+            "identity": identity, "usage": {"input": 100, "output": 10}, "seconds": 0.1,
+            "stop_reason": "toolUse", "error_kind": None,
+        })).structured_content["call_id"]
+
+        bad = draft() | {"summary": draft()["summary"].replace("1720.54", "9120.54")}
+        repair_receipt = (await client.call_tool("submit_draft", {"draft": bad})).structured_content
+        assert repair_receipt["status"] == "repair" and block not in repair_receipt["continuation_prompt"]
+
+        m2 = m1 + [
+            {"role": "assistant", "content": [{"type": "text", "text": "初稿完成"}]},
+            {"role": "user", "content": repair_receipt["continuation_prompt"]},
+        ]
+        c2 = (await client.call_tool("record_call", {
+            "step": "repair", "messages": m2, "tools": author_tools, "response": "补丁完成",
+            "identity": identity, "usage": {"input": 20, "cacheRead": 90, "output": 8}, "seconds": 0.1,
+            "stop_reason": "toolUse", "error_kind": None,
+        })).structured_content["call_id"]
+
+        rev_receipt = (await client.call_tool("submit_patch", {"patch": {"summary": draft()["summary"]}})).structured_content
+        assert rev_receipt["status"] == "review" and f"# 资料\n{review_block}" in rev_receipt["prompt"]
+        c3 = (await client.call_tool("record_call", {
+            "step": "review", "messages": [{"role": "user", "content": rev_receipt["prompt"]}], "tools": [],
+            "response": "复核完成", "identity": identity, "usage": {"input": 80, "output": 5}, "seconds": 0.1,
+            "stop_reason": "toolUse", "error_kind": None,
+        })).structured_content["call_id"]
+
+    rows = {r["id"]: r for r in scan_db.execute("SELECT id, step, prompt_base, prompt_block FROM calls WHERE run_id=?", (run.run_id,))}
+    assert rows[c2]["prompt_base"] == c1
+    assert rows[c3]["prompt_base"] is None and rows[c3]["prompt_block"] is not None
+    assert json.loads(rows[c3]["prompt_block"])["sha256"] != json.loads(rows[c1]["prompt_block"])["sha256"]
+    assert db.call_prompt(scan_db, c2) == json.dumps({"messages": m2, "tools": author_tools}, ensure_ascii=False)
+    assert db.call_prompt(scan_db, c3) == json.dumps({"messages": [{"role": "user", "content": rev_receipt["prompt"]}], "tools": []}, ensure_ascii=False)
+    scan_db.commit()
+    db_file = scan_db.execute("PRAGMA database_list").fetchone()[2]
+    problems, counts = integrity.check(Path(db_file), tmp_path / "pdf")
+    assert counts["calls"] == 3 and [p for p in problems if not p.startswith("PDF ")] == []

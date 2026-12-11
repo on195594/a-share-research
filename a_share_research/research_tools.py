@@ -20,6 +20,18 @@ from a_share_research.reviewing import digest
 
 log = logging.getLogger(__name__)
 
+_OPERAND_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "ref": {"type": "string"}, "period": {"type": "string"},
+        "source": {"type": "string"}, "page": {"type": "integer", "minimum": 1},
+        "quote": {"type": "string"}, "value": {"type": ["string", "number"]},
+        "unit": {"type": "string"}, "label": {"type": "string"},
+        "assumption": {"type": "string", "minLength": 1, "maxLength": 200},
+    },
+    "additionalProperties": False,
+}
+
 TOOLS = [
     {"name": "industry_trend", "description": "按公司当前申万成分合成行业趋势与估值。code 为六位公司代码，level 默认 l2，可用 l1/l2/l3。返回近20/60/120交易日复权收益中位数、起点流通市值加权收益及剔除本公司后的加权收益、上涨家数占比、中证800价格指数同期收益、本公司收益；C.* 给出加权口径相对中证800的差及本公司相对行业中位数、相对同业加权的差。收益中位数与市值加权的中证800风格不同，二者之差不是超额。正PE_TTM中位数及近五年60个月末分位走缓存。X.* 保存成分、交易日、API参数及可复算输入；当前成分回看有幸存者偏差，缺失不填零，指数不含分红再投资。冷缓存约76次查询，可能超过一分钟；同日复用缓存。",
      "parameters": {"type": "object", "properties": {"code": {"type": "string"}, "level": {"type": "string", "enum": ["l1", "l2", "l3"]}}, "required": ["code"], "additionalProperties": False}},
@@ -55,17 +67,14 @@ TOOLS = [
                     "required": ["code"], "additionalProperties": False}},
     {"name": "valuation", "compute": True, "description": "按拟定三情景估值（与报告 valuation 同格式，rationale 可暂缺）生成可引用 C.n：期望回报门槛价、期望年化回报，保守/中性/乐观各自的年化和累计回报（后者不是概率加权结果，也不是最坏情景），以及现价隐含第三年利润（表内最高年利润为正时另给两者之比）。与报告页 valuation-v2 同源。正文引用时最终 valuation 的 basis/years/scenarios/payout_pct 须与测算输入一致，改动后重算。期限固定并返回实际年数；其他持有期用 calculate annual_return。相同定价输入重复调用返回已有行。",
      "parameters": {"type": "object", "properties": {"valuation": {"type": "object"}}, "required": ["valuation"], "additionalProperties": False}},
-    {"name": "calculate", "compute": True, "description": "精确计算并生成可引用的 C.n 行。事实输入用表格/前序计算 {ref, period}，或已读披露原数 {source, page, quote, value, unit, period(可选), label(可选)}；原数含正负号、小数位必须匹配引文，会计括号表示负数。假设参数单独用 {assumption: 非空说明, value: 数字, unit: 单位}，不得混入事实出处；假设及其链式结果均标为假设测算，不是披露事实。multiply 用于数量乘无量纲系数（单位倍），如利润乘0.8检验下降20%；ratio 可除以倍数，其余比值要求同单位或可换算货币单位。annual_return 的 left 为退出价值加持有期间累计现金分红，right 为买入价值，另传 holding_years（正数，不超过50年），计算总回报的复合年化百分比；分红不再投资，不是IRR。growth_pct 只用于同指标相邻年度同月日同比；跨期、环比或异源变动用 change_pct。label 只记录目的，不证明财务含义。",
+    {"name": "calculate", "compute": True, "description": "精确计算并生成可引用的 C.n 行。事实输入用表格/前序计算 {ref, period}，或已读披露原数 {source, page, quote, value, unit, period(可选), label(可选)}；原数含正负号、小数位必须匹配引文，会计括号表示负数。假设参数单独用 {assumption: 非空说明, value: 数字, unit: 单位}，不得混入事实出处；假设及其链式结果均标为假设测算，不是披露事实。multiply 用于数量乘无量纲系数（单位倍），如利润乘0.8检验下降20%；ratio 可除以倍数，其余比值要求同单位或可换算货币单位；sum 可另传 more 数组（1–10 项）一次加总 3–12 项。annual_return 的 left 为退出价值加持有期间累计现金分红，right 为买入价值，另传 holding_years（正数，不超过50年），计算总回报的复合年化百分比；分红不再投资，不是IRR。growth_pct 只用于同指标相邻年度同月日同比；跨期、环比或异源变动用 change_pct。label 只记录目的，不证明财务含义。",
      "parameters": {"type": "object", "properties": {
          "label": {"type": "string"},
          "operation": {"type": "string", "enum": ["difference", "sum", "multiply", "growth_pct", "change_pct", "ratio", "ratio_pct", "annual_return"]},
          "holding_years": {"type": "number", "exclusiveMinimum": 0, "maximum": 50},
-         **{side: {"type": "object", "properties": {
-             "ref": {"type": "string"}, "period": {"type": "string"},
-             "source": {"type": "string"}, "page": {"type": "integer", "minimum": 1},
-             "quote": {"type": "string"}, "value": {"type": ["string", "number"]},
-             "unit": {"type": "string"}, "label": {"type": "string"}, "assumption": {"type": "string", "minLength": 1, "maxLength": 200}},
-             "additionalProperties": False} for side in ("left", "right")}},
+         "left": _OPERAND_SCHEMA,
+         "right": _OPERAND_SCHEMA,
+         "more": {"type": "array", "items": _OPERAND_SCHEMA, "minItems": 1, "maxItems": 10}},
          "required": ["label", "operation", "left", "right"], "additionalProperties": False}},
 ]
 
@@ -427,9 +436,15 @@ def _operand(side: dict, rows: dict, material) -> dict:
     raise ValueError("计算输入须为 {ref, period} 或带原文出处的 {source, page, quote, value, unit}")
 
 
-def calculate(table: list[dict], label: str, operation: str, left: dict, right: dict, *, material=None, holding_years=None) -> dict:
+def calculate(table: list[dict], label: str, operation: str, left: dict, right: dict, *,
+              material=None, holding_years=None, more=None) -> dict:
     if not isinstance(label, str) or not 1 <= len(label) <= 160:
         raise ValueError("计算名称须为 1–160 字")
+    if more is not None:
+        if operation != "sum":
+            raise ValueError("more 仅用于 sum 合计")
+        if not isinstance(more, list) or not 1 <= len(more) <= 10:
+            raise ValueError("more 须为 1–10 项计算输入数组")
     years = valuations.finite_number(holding_years)
     if operation == "annual_return":
         if years is None or not 0 < years <= 50:
@@ -437,75 +452,91 @@ def calculate(table: list[dict], label: str, operation: str, left: dict, right: 
     elif holding_years is not None:
         raise ValueError("holding_years 仅用于 annual_return")
     rows = {r["id"]: r for r in table}
-    inputs = [_operand(left, rows, material), _operand(right, rows, material)]
-    u0, u1 = inputs[0]["unit"], inputs[1]["unit"]
-    a, b = (Decimal(v["value"]) for v in inputs)
-    if not a.is_finite() or not b.is_finite():
+    inputs = [_operand(side, rows, material) for side in (left, right, *(more or []))]
+    units = [v["unit"] for v in inputs]
+    decimals = [Decimal(v["value"]) for v in inputs]
+    if not all(v.is_finite() for v in decimals):
         raise ValueError("计算输入必须是有限数字")
+    u0, u1 = units[0], units[1]
+    a, b = decimals[0], decimals[1]
     if operation == "annual_return" and not (u0 in CURRENCY_UNITS and u1 in CURRENCY_UNITS):
         raise ValueError("annual_return 的终值和买入价值须为金额，不能用增长率或百分比代替")
     scaling = (operation == "multiply" and "倍" in (u0, u1)) or (operation == "ratio" and u1 == "倍")
-    if scaling:
-        unit = u1 if operation == "multiply" and u0 == "倍" else u0
-    elif operation == "multiply":
-        raise ValueError("multiply 至少一项须为无量纲系数（单位倍），不能将两个金额相乘")
-    elif u0 == u1:
-        unit = u0
-    elif u0 in CURRENCY_UNITS and u1 in CURRENCY_UNITS:
-        # Convert both operands deterministically to the larger currency unit (e.g. 元 -> 亿元).
-        unit = u0 if CURRENCY_UNITS[u0] >= CURRENCY_UNITS[u1] else u1
-        a = a * CURRENCY_UNITS[u0] / CURRENCY_UNITS[unit]
-        b = b * CURRENCY_UNITS[u1] / CURRENCY_UNITS[unit]
+    if more is not None:
+        if len(set(units)) == 1:
+            unit, norm_values = u0, decimals
+        elif all(u in CURRENCY_UNITS for u in units):
+            unit = max(units, key=lambda u: CURRENCY_UNITS[u])
+            norm_values = [val * CURRENCY_UNITS[u] / CURRENCY_UNITS[unit] for val, u in zip(decimals, units)]
+        else:
+            refs = [item.get("ref", "") for item in inputs]
+            guides = [render_prompt("market_ratio_guidance.j2", ratio=key) for key in MARKET_RATIOS
+                      if any(ref.endswith(key) for ref in refs)]
+            raise ValueError("；".join([f"计算输入单位不同（{'、'.join(dict.fromkeys(units))}），不能直接比较", *guides]))
+        normalized_inputs = [{"value": str(val), "unit": unit} for val in norm_values]
+        result, formula = sum(norm_values, Decimal("0")), "sum(inputs)"
     else:
-        refs = [item.get("ref", "") for item in inputs]  # peer rows keep the M.* suffix
-        guides = [render_prompt("market_ratio_guidance.j2", ratio=key) for key in MARKET_RATIOS
-                  if any(ref.endswith(key) for ref in refs)]
-        raise ValueError("；".join([f"计算输入单位不同（{u0}、{u1}），不能直接比较", *guides]))
-    normalized_inputs = [{"value": str(value), "unit": original if scaling else unit}
-                         for value, original in zip((a, b), (u0, u1))]
-    if operation == "difference":
-        result, formula = a - b, "left - right"
-        unit = "个百分点" if unit == "%" else unit
-    elif operation == "sum":
-        result, formula = a + b, "left + right"
-    elif operation == "multiply":
-        result, formula = a * b, "left * right"
-    elif operation == "annual_return":
-        assert years is not None  # validated before resolving the operands
-        with localcontext() as context:
-            context.prec = 40
-            result = valuations.annual_return(a, b, years) * 100
-        formula, unit = f"((left / right)^(1 / {years}) - 1) * 100", "%"
-    elif operation == "growth_pct":
-        lp, rp = inputs[0]["period"], inputs[1]["period"]
-        same_metric = (
-            inputs[0]["ref"] == inputs[1]["ref"] if ("ref" in inputs[0] and "ref" in inputs[1])
-            else (bool(left.get("label") or right.get("label")) and inputs[0]["label"].split("·")[-1] == inputs[1]["label"].split("·")[-1])
-        )
-        if not same_metric:
-            raise ValueError("growth_pct 同比须为同一指标：表格两侧取同一 ref，PDF 原数用与披露科目一致的 label。"
-                             "异源相对变动用 change_pct，计算两项占比用 ratio_pct")
-        dated = re.fullmatch(r"\d{4}-\d{2}-\d{2}", lp)
-        if (not dated or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", rp)
-                or lp[4:] != rp[4:] or int(lp[:4]) != int(rp[:4]) + 1):
-            hint = f"；核对基期是否有 {int(lp[:4]) - 1:04d}{lp[4:]} 的同指标原数" if dated else ""
-            raise ValueError(f"growth_pct 收到 left.period={lp}，right.period={rp}；同比取本期与上年同月日（YYYY-MM-DD）{hint}。"
-                             "若要比较所选期间的相对变动且基期为正，改用 change_pct；若求差额，用 difference")
-        if b <= 0:
-            raise ValueError("right 基期非正数，增速不适用；改用 difference 计算差额并解释")
-        result, formula, unit = (a / b - 1) * 100, "(left / right - 1) * 100", "%"
-    elif operation == "change_pct":
-        if b <= 0:
-            raise ValueError("right 基期非正数，相对变动率不适用；改用 difference 计算差额并解释")
-        result, formula, unit = (a / b - 1) * 100, "(left / right - 1) * 100", "%"
-    elif operation in ("ratio", "ratio_pct"):
-        if b == 0:
-            raise ValueError("分母为零，不能计算比率")
-        result, formula, unit = a / b, "left / right", u0 if scaling else "倍"
-        if operation == "ratio_pct":
-            result, formula, unit = result * 100, "left / right * 100", "%"
-    else:
-        raise ValueError("未知计算操作")
+        if scaling:
+            unit = u1 if operation == "multiply" and u0 == "倍" else u0
+        elif operation == "multiply":
+            raise ValueError("multiply 至少一项须为无量纲系数（单位倍），不能将两个金额相乘")
+        elif u0 == u1:
+            unit = u0
+        elif u0 in CURRENCY_UNITS and u1 in CURRENCY_UNITS:
+            # Convert both operands deterministically to the larger currency unit (e.g. 元 -> 亿元).
+            unit = u0 if CURRENCY_UNITS[u0] >= CURRENCY_UNITS[u1] else u1
+            a = a * CURRENCY_UNITS[u0] / CURRENCY_UNITS[unit]
+            b = b * CURRENCY_UNITS[u1] / CURRENCY_UNITS[unit]
+        else:
+            refs = [item.get("ref", "") for item in inputs]  # peer rows keep the M.* suffix
+            guides = [render_prompt("market_ratio_guidance.j2", ratio=key) for key in MARKET_RATIOS
+                      if any(ref.endswith(key) for ref in refs)]
+            raise ValueError("；".join([f"计算输入单位不同（{u0}、{u1}），不能直接比较", *guides]))
+        normalized_inputs = [{"value": str(value), "unit": original if scaling else unit}
+                             for value, original in zip((a, b), (u0, u1))]
+        if operation == "difference":
+            result, formula = a - b, "left - right"
+            unit = "个百分点" if unit == "%" else unit
+        elif operation == "sum":
+            result, formula = a + b, "left + right"
+        elif operation == "multiply":
+            result, formula = a * b, "left * right"
+        elif operation == "annual_return":
+            assert years is not None  # validated before resolving the operands
+            with localcontext() as context:
+                context.prec = 40
+                result = valuations.annual_return(a, b, years) * 100
+            formula, unit = f"((left / right)^(1 / {years}) - 1) * 100", "%"
+        elif operation == "growth_pct":
+            lp, rp = inputs[0]["period"], inputs[1]["period"]
+            same_metric = (
+                inputs[0]["ref"] == inputs[1]["ref"] if ("ref" in inputs[0] and "ref" in inputs[1])
+                else (bool(left.get("label") or right.get("label")) and inputs[0]["label"].split("·")[-1] == inputs[1]["label"].split("·")[-1])
+            )
+            if not same_metric:
+                raise ValueError("growth_pct 同比须为同一指标：表格两侧取同一 ref，PDF 原数用与披露科目一致的 label。"
+                                 "异源相对变动用 change_pct，计算两项占比用 ratio_pct")
+            dated = re.fullmatch(r"\d{4}-\d{2}-\d{2}", lp)
+            if (not dated or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", rp)
+                    or lp[4:] != rp[4:] or int(lp[:4]) != int(rp[:4]) + 1):
+                hint = f"；核对基期是否有 {int(lp[:4]) - 1:04d}{lp[4:]} 的同指标原数" if dated else ""
+                raise ValueError(f"growth_pct 收到 left.period={lp}，right.period={rp}；同比取本期与上年同月日（YYYY-MM-DD）{hint}。"
+                                 "若要比较所选期间的相对变动且基期为正，改用 change_pct；若求差额，用 difference")
+            if b <= 0:
+                raise ValueError("right 基期非正数，增速不适用；改用 difference 计算差额并解释")
+            result, formula, unit = (a / b - 1) * 100, "(left / right - 1) * 100", "%"
+        elif operation == "change_pct":
+            if b <= 0:
+                raise ValueError("right 基期非正数，相对变动率不适用；改用 difference 计算差额并解释")
+            result, formula, unit = (a / b - 1) * 100, "(left / right - 1) * 100", "%"
+        elif operation in ("ratio", "ratio_pct"):
+            if b == 0:
+                raise ValueError("分母为零，不能计算比率")
+            result, formula, unit = a / b, "left / right", u0 if scaling else "倍"
+            if operation == "ratio_pct":
+                result, formula, unit = result * 100, "left / right * 100", "%"
+        else:
+            raise ValueError("未知计算操作")
     precision = "基于所列输入计算，显示结果四舍五入到两位"
     if any(value.get("value_field") == "values" for value in inputs):
         precision += "；部分输入仅有已保存表值，精度受该表值限制"

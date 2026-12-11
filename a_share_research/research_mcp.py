@@ -330,9 +330,14 @@ def review_prompt(material: Material, report: dict, binding: dict, *,
 
 def repair_prompt(report: dict, problems: list[dict], *, acquire: bool,
                   material_block: str, valuation: str) -> dict[str, str]:
-    return _prompts("repair", acquire=acquire, problems=json.dumps(problems, ensure_ascii=False, indent=1),
-                    indexed_report=json.dumps(indexed_draft(report), ensure_ascii=False, indent=1),
-                    program_valuation=valuation, material_block=material_block)
+    indexed = json.dumps(indexed_draft(report), ensure_ascii=False, indent=1)
+    text_problems = json.dumps(problems, ensure_ascii=False, indent=1)
+    return {
+        **_prompts("repair", acquire=acquire, problems=text_problems, indexed_report=indexed,
+                   program_valuation=valuation, material_block=material_block),
+        "continuation_prompt": render_prompt("repair_continuation.j2", acquire=acquire, problems=text_problems,
+                                             indexed_report=indexed, program_valuation=valuation),
+    }
 
 
 class ResearchSession:
@@ -359,19 +364,19 @@ class ResearchSession:
         self.failure: dict | None = None
         self.last_error_kind: str | None = None
         self._chains: dict[str, tuple[int, str]] = {}
-        self._material_block: str | None = None
+        self._material_blocks: dict[bool, str] = {}
         self._server = self._build_server()
 
     def flush(self):
         if self.evidence is not None:
             self.evidence.flush()
 
-    def material_block(self):
+    def material_block(self, *, include_methods: bool = True):
         # Evidence tools can change tables, sources, methods and gaps; traces alone
         # are not part of the prompt. Invalidate after each tool execution.
-        if self._material_block is None:
-            self._material_block = self.material.prompt_block()
-        return self._material_block
+        if include_methods not in self._material_blocks:
+            self._material_blocks[include_methods] = self.material.prompt_block(include_methods=include_methods)
+        return self._material_blocks[include_methods]
 
     def _stage(self, stage):
         self.flush()
@@ -393,7 +398,6 @@ class ResearchSession:
     def _repair_input(self):
         self.ledger.protect_risks(self.draft)
         self._stage("repair")
-        self._chains.pop("repair", None)
         return {"status": "repair", **repair_prompt(
             self.draft, self.problems, acquire=self.evidence is not None,
             material_block=self.material_block(), valuation=program_valuation(self.draft, self.material))}
@@ -412,7 +416,7 @@ class ResearchSession:
         self._chains.pop("review", None)
         binding = self.ledger.request(draft, self.material.snapshot()["sha256"])
         return {"status": "review", **review_prompt(
-            self.material, draft, binding, material_block=self.material_block(),
+            self.material, draft, binding, material_block=self.material_block(include_methods=False),
             valuation=program_valuation(draft, self.material))}
 
     def _review(self, args):
@@ -425,6 +429,7 @@ class ResearchSession:
 
     def _record_call(self, args):
         step = args["step"]
+        lane = "review" if step == "review" else "author"
         prompt = json.dumps({"messages": args["messages"], "tools": args["tools"]}, ensure_ascii=False)
         identity = args["identity"] | {"stop_reason": args["stop_reason"]}
         response, kind = args["response"], args["error_kind"]
@@ -436,8 +441,8 @@ class ResearchSession:
             call_id = db.log_call(self.conn, self.run_id, step, prompt,
                                   response=response, usage=args["usage"], seconds=args["seconds"],
                                   error=f"模型阶段未完成（{kind}）" if kind else None, identity=identity,
-                                  base=self._chains.get(step), block=self.material_block())
-        self._chains[step] = (call_id, prompt)
+                                  base=self._chains.get(lane), block=self.material_block(include_methods=step != "review"))
+        self._chains[lane] = (call_id, prompt)
         self.last_error_kind = kind
         return {"call_id": call_id}
 
@@ -480,7 +485,7 @@ class ResearchSession:
             value, failed = self.evidence.call(name, args, self.stage, validated=True)
             return _receipt(value, error=failed)
         finally:
-            self._material_block = None
+            self._material_blocks.clear()
 
     async def _abort(self, category, exc) -> NoReturn:
         self.failure = {"category": category, "stage": self.stage, "message": str(exc)}

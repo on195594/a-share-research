@@ -20,14 +20,18 @@ function runContextSchema(s: typeof Schema, runId: number, profileSha256: string
   }, { open: true });
 }
 
-type Decision = { status: "review" | "repair"; system_prompt: string; prompt: string }
+type Decision = { status: "review" | "repair"; system_prompt: string; prompt: string; continuation_prompt?: string }
   | { status: "complete" | "failed" };
 
 function decision(data: JsonObject): Decision {
-  const { status, system_prompt, prompt } = data;
+  const { status, system_prompt, prompt, continuation_prompt } = data;
   if (status === "complete" || status === "failed") return { status };
   if ((status === "review" || status === "repair") && typeof system_prompt === "string" && system_prompt
-      && typeof prompt === "string" && prompt) return { status, system_prompt, prompt };
+      && typeof prompt === "string" && prompt) {
+    return typeof continuation_prompt === "string" && continuation_prompt
+      ? { status, system_prompt, prompt, continuation_prompt }
+      : { status, system_prompt, prompt };
+  }
   throw new RunnerError(1, "Invalid worker control receipt");
 }
 
@@ -84,8 +88,10 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
     const resolvedRole = models[roleName];
     if (!resolvedRole) throw new RunnerError(2, `Role ${roleName} was not resolved for stage ${step}`);
     const role = resolvedRole;
+    let currentStep: keyof typeof start.stage_tools = step;
+    const canWarmRepair = step !== "review" && profile.role_for.repair === roleName;
     const { evidence, submit, fallback_submit } = start.stage_tools[step];
-    const fallback = step === "repair" ? fallback_submit : undefined;
+    let currentEvidence = evidence;
     let outcome: Submission | undefined;
     const reportedStops = new Set<string>();
     async function recordStop(reason: string) {
@@ -94,6 +100,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       reportedStops.add(reason);
     }
     let control = submit;
+    let fallback = step === "repair" ? fallback_submit : undefined;
     let rewritesLeft = limits.full_rewrites_per_invalid_patch, rejectedReviews = 0;
     let triedSubmission = false;
     let truncationRecovered = false;
@@ -116,7 +123,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           content: pi.mcp.toLlmContent(reply), structuredContent: data, isError: reply.isError,
           details: null,
         };
-        if (evidence.includes(name)) {
+        if (currentEvidence.includes(name)) {
           if (!data) throw new RunnerError(1, "Missing evidence receipt");
           result.details = { charged: data.charged, evidence_delta: data.evidence_delta };
           if (data.charged) {
@@ -132,10 +139,15 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         outcome = { ...decision(data), result };
         canReturnDraft = outcome.status !== "review";
         if (outcome.status === "review") {
-          if (step === "review") throw new RunnerError(1, "Unexpected nested review receipt");
+          if (currentStep === "review") throw new RunnerError(1, "Unexpected nested review receipt");
           if (callsLeft <= 0 || performance.now() >= deadline) throw new RunnerError(4, "No budget for required review");
           reviews++;
           outcome = await ask("review", outcome.system_prompt, outcome.prompt);
+        }
+        if (currentStep !== "review" && outcome.status === "repair") {
+          const compact = { status: "repair" };
+          return { content: [{ type: "text", text: JSON.stringify(compact) }], structuredContent: compact,
+                   isError: false, details: null, terminate: true };
         }
         return { ...(outcome.result ?? result), terminate: true };
       } catch (error) {
@@ -145,16 +157,19 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       }
     }
 
-    const availableEvidence = catalog.some(tool => evidence.includes(tool.name));
+    const repairStage = start.stage_tools.repair;
+    const repairTools = canWarmRepair ? new Set([repairStage.submit,
+      ...(repairStage.fallback_submit ? [repairStage.fallback_submit] : []), ...repairStage.evidence]) : new Set<string>();
+    const availableEvidence = () => catalog.some(tool => currentEvidence.includes(tool.name));
     const available: AgentTool[] = catalog.filter(tool => tool.name === submit || tool.name === fallback
-      || evidence.includes(tool.name)).map(tool => ({
+      || evidence.includes(tool.name) || repairTools.has(tool.name)).map(tool => ({
       name: tool.name, label: tool.name, description: tool.description ?? "", parameters: tool.inputSchema,
       ...researchSampling(tool.inputSchema),
       execute: (_id, args, signal) => execute(tool.name, args as Record<string, unknown>, signal),
     }));
     function loadout() {
-      return available.filter(tool => tool.name === control || (evidence.includes(tool.name)
-        && callsLeft > limits.draft_call_reserve && !acquisitionStop(step, !computeTools.has(tool.name))));
+      return available.filter(tool => tool.name === control || (currentEvidence.includes(tool.name)
+        && callsLeft > limits.draft_call_reserve && !acquisitionStop(currentStep, !computeTools.has(tool.name))));
     }
 
     const initialTools = loadout();
@@ -163,7 +178,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       sessionId: sessionId(systemPrompt, initialTools.map(pi.ai.toToolDeclaration)),
       toolExecution: "sequential",
       async beforeToolCall({ toolCall }) {
-        const isEvidence = evidence.includes(toolCall.name);
+        const isEvidence = currentEvidence.includes(toolCall.name);
         if (sealed || (!isEvidence && triedSubmission)) {
           return { block: true, reason: "该次提交已处理，本批后续调用已关闭。", terminate: sealed };
         }
@@ -171,7 +186,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           triedSubmission = true;
           return undefined;
         }
-        const reason = acquisitionStop(step, !computeTools.has(toolCall.name));
+        const reason = acquisitionStop(currentStep, !computeTools.has(toolCall.name));
         if (!reason) return undefined;
         try {
           await recordStop(reason);
@@ -182,8 +197,8 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         return { block: true, reason: "本项取证已到上限，请用已有资料完成提交。" };
       },
       async prepareRequest() {
-        if (!availableEvidence) return;
-        const reason = acquisitionStop(step, true) ?? (callsLeft <= limits.draft_call_reserve ? "model_limit" : null);
+        if (!availableEvidence()) return;
+        const reason = acquisitionStop(currentStep, true) ?? (callsLeft <= limits.draft_call_reserve ? "model_limit" : null);
         if (!reason) return;
         try {
           await recordStop(reason);
@@ -205,13 +220,13 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         triedSubmission = false;
         if (control === fallback && message.stopReason !== "length" && toolResults.some(r => r.toolName === fallback)) rewritesLeft--;
         let correction: string | undefined;
-        if (step === "review") {
+        if (currentStep === "review") {
           // The worker can classify an audited review with no valid decision as review_format.
           canReturnDraft = true;
           if (++rejectedReviews > limits.review_format_corrections) return { action: "end" };
           correction = `请用 ${submit} 提交完整、有效的本轮决议。`;
-        } else if (fallback && message.stopReason !== "length"
-            && toolResults.some(r => r.toolName === submit && r.isError)) {
+        } else if (fallback && control !== fallback && message.stopReason !== "length"
+            && toolResults.some(r => r.toolName === control && r.isError)) {
           control = fallback;
           correction = `补丁无效，请用 ${fallback} 提交一份完整修订稿。\n${start.output_schema}`;
         } else if (!toolResults.length) {
@@ -229,7 +244,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           fail(new RunnerError(4, "Research call or time limit reached"));
           throw fatal;
         }
-        const acquiring = pi.ai.getCurrentTools(context.messages).some(t => evidence.includes(t.name));
+        const acquiring = pi.ai.getCurrentTools(context.messages).some(t => currentEvidence.includes(t.name));
         callsLeft--;
         // Pi adds assistant partials and tool results to the live transcript during streaming.
         return auditedStream({
@@ -239,7 +254,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
             consume: () => { truncationRecovered = true; },
           },
         }, async call => {
-          const receipt = await client.callTool("record_call", { step, ...call });
+          const receipt = await client.callTool("record_call", { step: currentStep, ...call });
           if (receipt.isError) throw new RunnerError(1, "record_call failed");
         }, fail, {
           available: () => Math.max(0, callsLeft - (acquiring ? limits.draft_call_reserve : 0)),
@@ -247,18 +262,39 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         }, async kind => { await client.request("research/model_error", { kind }); });
       },
     });
-    if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
-    const onAbort = () => agent.abort();
-    shutdownSignal?.addEventListener("abort", onAbort, { once: true });
-    try {
-      await agent.prompt(prompt);
-    } finally {
-      shutdownSignal?.removeEventListener("abort", onAbort);
+    async function promptTurn(inputPrompt: string) {
+      if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
+      const onAbort = () => agent.abort();
+      shutdownSignal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        await agent.prompt(inputPrompt);
+      } finally {
+        shutdownSignal?.removeEventListener("abort", onAbort);
+      }
+      if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
+      if (fatal) throw fatal;
+      const last = agent.state.messages.findLast(m => m.role === "assistant");
+      if (!last || last.stopReason === "error" || last.stopReason === "aborted") throw new RunnerError(3, "pi_runtime");
     }
-    if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
-    if (fatal) throw fatal;
-    const last = agent.state.messages.findLast(m => m.role === "assistant");
-    if (!last || last.stopReason === "error" || last.stopReason === "aborted") throw new RunnerError(3, "pi_runtime");
+    await promptTurn(prompt);
+    while (canWarmRepair && outcome?.status === "repair" && outcome.continuation_prompt
+        && reviews < limits.review_rounds && callsLeft >= limits.draft_call_reserve
+        && performance.now() < deadline) {
+      const nextPrompt = outcome.continuation_prompt;
+      currentStep = "repair";
+      currentEvidence = repairStage.evidence;
+      control = repairStage.submit;
+      fallback = repairStage.fallback_submit;
+      rewritesLeft = limits.full_rewrites_per_invalid_patch;
+      triedSubmission = false;
+      truncationRecovered = false;
+      sealed = false;
+      canReturnDraft = true;
+      outcome = undefined;
+      reportedStops.clear();
+      agent.state.tools = loadout();
+      await promptTurn(nextPrompt);
+    }
     if (outcome) return outcome;
     // Rejected review/patch attempts leave the worker's last draft and unresolved issues intact.
     if (canReturnDraft) return { status: "failed" };

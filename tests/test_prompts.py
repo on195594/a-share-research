@@ -25,7 +25,7 @@ def compose_prompt(mat):
 
 
 def review_prompt(mat, draft, binding):
-    return research_mcp.review_prompt(mat, draft, binding, material_block=mat.prompt_block(),
+    return research_mcp.review_prompt(mat, draft, binding, material_block=mat.prompt_block(include_methods=False),
                                       valuation=drafts.program_valuation(draft, mat))
 
 
@@ -46,13 +46,20 @@ def test_render_prompts_from_captured_material():
     binding = ReviewLedger().request(draft, mat.snapshot()["sha256"])
     problems = json.loads((DATA / "603606-review.json").read_text())["problems"]
     block = mat.prompt_block()
+    review_block = mat.prompt_block(include_methods=False)
     explore = explore_prompt(mat)
     compose = compose_prompt(mat)
-    for stage in (explore, compose, review_prompt(mat, draft, binding),
-                  repair_prompt(mat, draft, problems, acquire=True)):
+    for stage in (explore, compose):
         # Stage instructions stay in the cacheable system prompt; this run's material only enters the user prompt.
         assert stage.keys() == {"system_prompt", "prompt"} and stage["system_prompt"]
         assert stage["prompt"].endswith(block) and block not in stage["system_prompt"]
+    reviewed = review_prompt(mat, draft, binding)
+    assert reviewed.keys() == {"system_prompt", "prompt"} and reviewed["system_prompt"]
+    assert reviewed["prompt"].startswith(f"# 资料\n{review_block}\n\n# 当前复核绑定") and review_block not in reviewed["system_prompt"]
+    repaired = repair_prompt(mat, draft, problems, acquire=True)
+    assert repaired.keys() == {"system_prompt", "prompt", "continuation_prompt"} and repaired["system_prompt"]
+    assert repaired["prompt"].startswith(f"# 资料\n{block}\n\n# 补证与引用") and block not in repaired["system_prompt"]
+    assert block not in repaired["continuation_prompt"] and "# 问题\n" in repaired["continuation_prompt"]
     # The captured catalog has a filing after the starting annual report; only the user prompt names it.
     assert explore["prompt"].startswith("起始年报之后已有更新定期报告 ") and "起始年报之后" not in explore["system_prompt"]
     for stage in (explore, compose):
@@ -99,9 +106,14 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
 
     replay = repair_prompt(mat, draft, problems, acquire=False)
     assert replay["system_prompt"] == baseline[3]["system_prompt"]
-    assert replay["prompt"].startswith("# 问题\n")
-    assert baseline[3]["prompt"].startswith("# 补证与引用\n")
-    assert baseline[3]["prompt"].split("\n\n# 问题", 1)[1] == replay["prompt"].removeprefix("# 问题")
+    assert replay["prompt"].startswith(f"# 资料\n{mat.prompt_block()}\n\n# 问题\n")
+    assert baseline[3]["prompt"].startswith(f"# 资料\n{mat.prompt_block()}\n\n# 补证与引用\n")
+    assert baseline[3]["prompt"].split("\n\n# 问题", 1)[1] == replay["prompt"].split("\n\n# 问题", 1)[1]
+    assert replay["continuation_prompt"].split("\n\n# 问题", 1)[1] == replay["prompt"].split("\n\n# 问题", 1)[1]
+    assert mat.prompt_block() not in replay["continuation_prompt"]
+
+    mat.extra["methods_used"] = cards
+    assert '"methods_used": [' in mat.prompt_block() and '"methods_used"' not in mat.prompt_block(include_methods=False)
 
 
 def test_four_stage_prefix_bytes_match_across_companies(scan_db):
@@ -170,6 +182,7 @@ def test_material_block_boundaries():
     assert f"[{missing['id']}] {missing['label']}（{missing['unit']}）：缺失\n" in block
     assert "secret-prior-url.pdf" not in block
     head, calculations = block.split("\n\n# 程序计算依据\n")
+    assert "[C." not in head and '"id": "C.' in calculations
     pending = json.loads(head.split("\n\n# 本次问题与待核查上下文（不是事实来源）\n")[1])
     assert pending == {"question": BODY[39]["question"], "context": None, "methods_used": None, "gaps": None,
                        "prior": BODY[39]["prior"]}
@@ -206,12 +219,12 @@ def test_review_prompt_shows_recorded_announcement_searches_only():
     binding = ReviewLedger().request(draft, mat.snapshot()["sha256"])
     heading = "\n\n# 本次公告目录检索记录（程序记录的查询范围，不是事实来源，不可引证）\n"
 
-    # Missing or empty coverage: nothing claims a search happened.
+    # Missing or empty coverage: material block leads so multi-round review keeps prefix cache.
     for extra in ({}, {"announcement_searches": []}):
         case = deepcopy(mat)
         case.extra.update(extra)
         prompt = review_prompt(case, draft, binding)["prompt"]
-        assert "公告目录检索" not in prompt and prompt.endswith(case.prompt_block())
+        assert "公告目录检索" not in prompt and prompt.startswith(f"# 资料\n{case.prompt_block(include_methods=False)}\n\n# 当前复核绑定")
 
     # Captured 603606 directory searches, plus one explicitly truncated variant.
     searches = deepcopy(draft["announcement_searches"])
@@ -219,7 +232,8 @@ def test_review_prompt_shows_recorded_announcement_searches_only():
     mat.extra["announcement_searches"] = [*searches, truncated]
     prompts = review_prompt(mat, draft, binding)
     prompt = prompts["prompt"]
-    section = prompt.split(mat.prompt_block(), 1)[1]
+    after_block = prompt.split(f"# 资料\n{mat.prompt_block(include_methods=False)}", 1)[1]
+    section = after_block.split("\n\n# 当前复核绑定", 1)[0]
     lines = section.removeprefix(heading).split("\n")
     assert section.startswith(heading) and lines[:3] == [
         "- 603606：2026-04-30 至 2026-10-27，全部标题，扫描目录 7 条，未截断",

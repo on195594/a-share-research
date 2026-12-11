@@ -354,13 +354,48 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
                                    'left': {'ref': 'T.op_cash', 'period': '2025-12-31'},
                                    'right': {'ref': 'T.op_cash', 'period': '2024-12-31'}})
         assert session._context()['material_block'] == material.prompt_block() != initial['material_block']
+        material.extra['methods_used'] = [{'card': 'earnings-quality-and-cash-conversion', 'title': '盈利质量'}]
+        assert 'methods_used' not in material.prompt_block(include_methods=False)
         draft = report()
         receipt = session._call('submit_draft', {'draft': draft}).structured_content
         binding = session.ledger.request(draft, material.snapshot()['sha256'])
         assert receipt == {'status': 'review', **research_mcp.review_prompt(
-            material, draft, binding, material_block=material.prompt_block(),
+            material, draft, binding, material_block=material.prompt_block(include_methods=False),
             valuation=program_valuation(draft, material))}
         # Submitting moved to a new stage, which persisted the tool evidence.
         assert replay_material(conn, run_id).extra['tools'] == session.evidence.traces
         session.evidence.stop('tool_limit', 'explore')
         assert replay_material(conn, run_id).extra['stop_reasons'][0]['reason'] == 'tool_limit'
+
+
+def test_calculate_multi_operand_sum_and_rendering():
+    table = financial_table({k: pd.DataFrame(v) for k, v in DATA["financials"].items()}, DATA["market"])
+    terms = [
+        {"ref": "T.revenue", "period": "2024-12-31"},
+        {"ref": "T.net_profit", "period": "2024-12-31"},
+        {"ref": "T.op_cash", "period": "2024-12-31"},
+        {"assumption": "示例补贴（万元）", "value": 50000, "unit": "万元"},
+    ]
+    total = calculate(table, "四项合计", "sum", terms[0], terms[1], more=terms[2:])
+    vals = {rid: Decimal(next(r["exact_values"]["2024-12-31"] for r in table if r["id"] == rid))
+            for rid in ("T.revenue", "T.net_profit", "T.op_cash")}
+    expected = (vals["T.revenue"] + vals["T.net_profit"] + vals["T.op_cash"] + Decimal("5.0")).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP)
+    assert total["unit"] == "亿元" and total["values"] == {"result": str(expected)}
+    assert total["calculation"]["formula"] == "sum(inputs)"
+    assert len(total["calculation"]["normalized_inputs"]) == 4
+    assert total["calculation"]["assumptions"] == [{"assumption": "示例补贴（万元）", "value": "50000", "unit": "万元"}]
+
+    env = Environment(loader=FileSystemLoader(Path(__file__).parents[1] / "a_share_research/templates"), autoescape=True)
+    html = env.from_string('{% from "_macros.html" import cites %}{{ cites(item, rows) }}').render(
+        item={"cites": [{"ref": total["id"]}]}, rows={r["id"]: r for r in table + [total]})
+    assert " + ".join(x["value"] for x in total["calculation"]["normalized_inputs"]) in html
+
+    with pytest.raises(ValueError, match="more 仅用于 sum"):
+        calculate(table, "误用差额", "difference", terms[0], terms[1], more=[terms[2]])
+    with pytest.raises(ValueError, match="1–10 项"):
+        calculate(table, "空数组", "sum", terms[0], terms[1], more=[])
+    with pytest.raises(ValueError, match="1–10 项"):
+        calculate(table, "超长数组", "sum", terms[0], terms[1], more=[terms[2]] * 11)
+    with pytest.raises(ValueError, match="单位"):
+        calculate(table, "混用百分比", "sum", terms[0], terms[1], more=[{"ref": "T.roe", "period": "2024-12-31"}])

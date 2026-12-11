@@ -121,15 +121,17 @@ class Material:
         return evidence.source_registry(self.doc.info(), self.pages, self.raw_pages,
                                         self.extra.get("sources"), self.extra.get("catalog"))
 
-    def prompt_block(self) -> str:
+    def prompt_block(self, *, include_methods: bool = True) -> str:
+        base_table = [r for r in self.table if not r["id"].startswith("C.")]
         pending = None
         if self.extra:
-            pending = {k: self.extra.get(k) for k in ("question", "context", "methods_used", "gaps")}
+            keys = ("question", "context", "methods_used", "gaps") if include_methods else ("question", "context", "gaps")
+            pending = {k: self.extra.get(k) for k in keys}
             for key in ("prior", "events"):
                 if self.extra.get(key):
                     pending[key] = self.extra[key]
         return render_prompt(
-            "material_block.j2", name=self.name, code=self.code, market_date=self.market_date, table=self.table,
+            "material_block.j2", name=self.name, code=self.code, market_date=self.market_date, table=base_table,
             ownership=self.extra.get("ownership"),
             region_mix=self.extra.get("region_mix"),
             holdings_snapshot=holdings_projection(self.extra.get("holdings_snapshot")),

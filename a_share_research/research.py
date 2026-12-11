@@ -3,7 +3,6 @@
 import argparse
 import json
 import logging
-import os
 import time
 from copy import deepcopy
 from datetime import date
@@ -23,7 +22,7 @@ from a_share_research.material import (Material, ResearchError, ScopeError, esti
                                         replay_material)
 from a_share_research.drafts import _verified_facts, open_questions, published
 from a_share_research.checking import SECTIONS
-from a_share_research.research_tools import run_method_catalog
+from a_share_research.research_tools import method_cards_dir, run_method_catalog
 
 log = logging.getLogger(__name__)
 
@@ -372,7 +371,7 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                         material.extra["question"] = EVENT_QUESTION
                 if (prior := material.extra.get("prior")) and (anchor := prior.get("valuation_anchor")):
                     anchor["same_period_no_events"] = _coverage_period(material) == prior["period"] and not events
-            material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=os.environ.get("METHOD_CARDS_DIR"))
+            material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=method_cards_dir())
         db.update_run(conn, run_id, code=material.code, name=material.name)
         source_sha = None
         if replay_of is not None:

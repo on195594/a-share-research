@@ -1204,3 +1204,79 @@ ModelRuntime.prototype.streamSimple = function(model, _context, options) {
   const trace = (await readFile(traceFile, "utf8")).trim().split("\n");
   assert.deepEqual(trace, ["streamAborted", "settleCredentialWrites", "cleanupSessionResources"]);
 });
+
+test("warm repair keeps the author prefix and tool delta across mechanical and post-review repairs", async () => {
+  const warmRepair = {
+    status: "repair", system_prompt: "cold repair instructions", prompt: "cold huge material",
+    continuation_prompt: "fix issue answer[0] compact delta",
+  };
+  let decisions = 0;
+  const w = worker([
+    ["peers"], ["submit_draft"], ["submit_patch"], ["review_decide"], ["submit_patch"], ["review_decide"],
+  ], name => {
+    if (name === "peers") return { charged: true, evidence_delta: 1 };
+    if (name === "submit_draft") return warmRepair;
+    if (name === "submit_patch") return review;
+    return decisions++ === 0 ? warmRepair : done;
+  }, { memory: true });
+  await w.run();
+  assert.deepEqual(w.audits.map(a => a.step), ["explore", "explore", "repair", "review", "repair", "review"]);
+  // Warm repair extends the explore prefix with compact toolResult {"status":"repair"} and a tool delta.
+  assert.deepEqual(w.requests[2].messages.slice(0, w.requests[1].messages.length), w.requests[1].messages);
+  assert.deepEqual(w.requests[4].messages.slice(0, w.requests[2].messages.length), w.requests[2].messages);
+  assert.deepEqual(w.requests[2].tools, ["calculate", "macro", "submit_patch"]);
+  assert.deepEqual(w.requests[4].tools, ["calculate", "macro", "submit_patch"]);
+  const serializedWarm = JSON.stringify(w.requests[2].messages) + JSON.stringify(w.requests[4].messages);
+  assert.doesNotMatch(serializedWarm, /cold huge material/);
+  assert.match(serializedWarm, /fix issue answer\[0\] compact delta/);
+  // Isolated reviews remain fresh standalone sessions on the reviewer role with zero author history.
+  for (const idx of [3, 5]) {
+    assert.deepEqual(w.requests[idx].messages.map(m => m.role), ["system", "user"]);
+    assert.equal(w.requests[idx].model, "gpt-4o-mini");
+    assert.doesNotMatch(JSON.stringify(w.requests[idx].messages), /initial material|author instructions|fix issue answer/);
+  }
+});
+
+test("distinct repair role bypasses warm continuation and launches a cold repair agent", async () => {
+  const splitProfile: Profile = {
+    ...profile,
+    roles: { ...profile.roles, reviewer: { ...config, model: "gpt-4o-mini" } },
+    role_for: { ...profile.role_for, repair: "reviewer" },
+  };
+  const warmRepair = {
+    status: "repair", system_prompt: "cold repair instructions", prompt: "cold repair material",
+    continuation_prompt: "should be ignored when role_for.repair differs",
+  };
+  let patches = 0;
+  const w = worker([["submit_draft"], ["submit_patch"], ["review_decide"]], name => {
+    if (name === "submit_draft") return warmRepair;
+    if (name === "submit_patch") return patches++ ? warmRepair : review;
+    return done;
+  }, { profile: splitProfile, memory: true });
+  await w.run();
+  assert.deepEqual(w.audits.map(a => a.step), ["explore", "repair", "review"]);
+  assert.equal(w.requests[1].model, "gpt-4o-mini");
+  assert.deepEqual(w.requests[1].messages.map(m => m.role), ["system", "user"]);
+  assert.match(JSON.stringify(w.requests[1].messages), /cold repair material/);
+  assert.doesNotMatch(JSON.stringify(w.requests[1].messages), /should be ignored/);
+});
+
+test("invalid submit_patch during warm repair falls back to submit_draft tool delta", async () => {
+  const warmRepair = {
+    status: "repair", system_prompt: "cold repair instructions", prompt: "cold huge material",
+    continuation_prompt: "fix issue answer[0] compact delta",
+  };
+  let reviews = 0;
+  const w = worker([
+    ["submit_draft"], ["submit_patch"], ["submit_draft"], ["review_decide"],
+  ], name => {
+    if (name === "submit_draft") return reviews++ === 0 ? warmRepair : review;
+    if (name === "submit_patch") return rejected;
+    return done;
+  }, { memory: true });
+  await w.run();
+  assert.deepEqual(w.audits.map(a => a.step), ["explore", "repair", "repair", "review"]);
+  assert.deepEqual(w.requests[1].tools, ["calculate", "macro", "submit_patch"]);
+  assert.deepEqual(w.requests[2].tools, ["calculate", "macro", "submit_draft"]);
+  assert.match(JSON.stringify(w.requests[2].messages.at(-1)), /补丁无效，请用 submit_draft 提交一份完整修订稿/);
+});

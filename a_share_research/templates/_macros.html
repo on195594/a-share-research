@@ -38,8 +38,8 @@
         {% if r.calculation.operation == 'valuation_v2' %}<p>按本报告三情景估值测算：{{ r.calculation.formula }}（退出日 {{ r.calculation.exit_date }}）</p>
         {% else %}
         {% set operands = r.calculation.normalized_inputs %}
-        {% if not operands and r.calculation.inputs[0].unit == r.calculation.inputs[1].unit %}{% set operands = r.calculation.inputs %}{% endif %}
-        {% if operands %}<p>{{ '计算输入统一为' ~ operands[0].unit if operands[0].unit == operands[1].unit else '输入单位分别为' ~ operands[0].unit ~ '、' ~ operands[1].unit }}：{{ r.calculation.formula | replace('left', operands[0].value) | replace('right', operands[1].value) }}</p>
+        {% if not operands and r.calculation.inputs | length == 2 and r.calculation.inputs[0].unit == r.calculation.inputs[1].unit %}{% set operands = r.calculation.inputs %}{% endif %}
+        {% if operands %}{% if r.calculation.operation == 'sum' and (operands | length) > 2 %}<p>计算输入统一为{{ operands[0].unit }}：{{ operands | map(attribute='value') | join(' + ') }}</p>{% else %}<p>{{ '计算输入统一为' ~ operands[0].unit if operands[0].unit == operands[1].unit else '输入单位分别为' ~ operands[0].unit ~ '、' ~ operands[1].unit }}：{{ r.calculation.formula | replace('left', operands[0].value) | replace('right', operands[1].value) }}</p>{% endif %}
         {% else %}<p>原始输入单位不同；该历史记录未保存换算后的操作数，故不展示代入算式。</p>{% endif %}
         {% endif %}
         <p>{% for value in r.calculation.inputs %}{{ value.label or rows[value.ref].label }}（{{ value.source ~ '第' ~ value.page ~ '页·' if value.source and value.page else '' }}{{ value.period }}）= {{ value.value }} {{ value.unit }}{% if not loop.last %}；{% endif %}{% endfor %}</p>

@@ -227,3 +227,26 @@ def test_release_method_cards_parse_multiline_sources_via_mcp(tmp_path, monkeypa
             found = invoke(ctx, "research_methods", {"query": query})["data"]["cards"]
             assert [card["card"] for card in found] == ["china-policy-and-external-exposure"]
             assert len(found[0]["source_urls"]) == 5
+
+
+def test_research_execute_loads_repo_method_cards_by_default(tmp_path, monkeypatch):
+    from a_share_research import research
+
+    monkeypatch.delenv("METHOD_CARDS_DIR", raising=False)
+    monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
+    captured = {}
+
+    def fake_run_research(session, *, replay_of):
+        captured["cards"] = [m["card"] for m in session.material.extra.get("method_catalog", []) if "card" in m]
+        draft = report()
+        assert session._submit(draft)["status"] == "review"
+        session._review({"version": 1, "draft_sha256": research.digest(draft),
+                         "material_sha256": session.material.snapshot()["sha256"],
+                         "issues": [], "resolutions": [], "risk_resolutions": []})
+
+    monkeypatch.setattr(research.runner_process, "run_research", fake_run_research)
+    with closing(db.migrate_database(tmp_path / "app.db")) as conn:
+        run_id = service.submit(conn, "600519", "question", question="销售费用率如何变化？")
+        research.execute(conn, run_id)
+    assert len(captured["cards"]) == 7
+    assert "earnings-quality-and-cash-conversion" in captured["cards"]
