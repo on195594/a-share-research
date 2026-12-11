@@ -7,13 +7,13 @@ from a_share_research import contract, forecasts, gate, research_mcp, stance, va
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTRACT_27_DIGEST = "ff95ca6310d7cbfb6d25dad6fd44192ccf8ab95010f698cde0b7489b419b829c"
+CONTRACT_27_DIGEST = "b4b6b6fdca79fdc6167653ef619aacd270ab8fc6479adeb5dbd1e24cbd9c78d2"
 
 
 def _contract_templates():
     # Include the text behind {% include %}, including conditional output-schema sections.
     pending = ["explore_system.j2", "compose_system.j2", "review_system.j2", "repair_system.j2",
-               "protocol.j2", "output_schema.j2", "patch_schema.j2", "events.j2"]
+               "repair_continuation.j2", "protocol.j2", "output_schema.j2", "patch_schema.j2", "events.j2"]
     templates = {}
     env = Environment()
     while pending:

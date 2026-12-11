@@ -1280,3 +1280,52 @@ test("invalid submit_patch during warm repair falls back to submit_draft tool de
   assert.deepEqual(w.requests[2].tools, ["calculate", "macro", "submit_draft"]);
   assert.match(JSON.stringify(w.requests[2].messages.at(-1)), /补丁无效，请用 submit_draft 提交一份完整修订稿/);
 });
+
+test("warm repair resets control to submit_patch and rewrite quota after a prior submit_draft fallback", async () => {
+  const warmRepair = {
+    status: "repair", system_prompt: "cold repair instructions", prompt: "cold huge material",
+    continuation_prompt: "fix issue answer[0] compact delta",
+  };
+  let reviews = 0;
+  let decisions = 0;
+  const w = worker([
+    ["submit_draft"],
+    ["submit_patch"], ["submit_draft"], ["review_decide"],
+    ["submit_patch"], ["submit_draft"], ["review_decide"],
+  ], name => {
+    if (name === "submit_draft") return reviews++ === 0 ? warmRepair : review;
+    if (name === "submit_patch") return rejected;
+    return decisions++ === 0 ? warmRepair : done;
+  }, { memory: true });
+  await w.run();
+  assert.deepEqual(w.audits.map(a => a.step), ["explore", "repair", "repair", "review", "repair", "repair", "review"]);
+  assert.deepEqual(w.requests[4].tools, ["calculate", "macro", "submit_patch"]);
+  assert.deepEqual(w.requests[5].tools, ["calculate", "macro", "submit_draft"]);
+});
+
+test("warm repair exits without cold fallback when review_rounds or draft_call_reserve is exhausted", async () => {
+  const warmRepair = {
+    status: "repair", system_prompt: "cold repair instructions", prompt: "cold huge material",
+    continuation_prompt: "fix issue answer[0] compact delta",
+  };
+  const roundLimited: Profile = {
+    ...profile,
+    limits: { ...profile.limits, review_rounds: 1 },
+  };
+  const byReviews = worker([
+    ["submit_draft"], ["submit_patch"], ["review_decide"],
+  ], name => {
+    if (name === "submit_draft") return warmRepair;
+    if (name === "submit_patch") return review;
+    return warmRepair;
+  }, { profile: roundLimited, memory: true });
+  await byReviews.run();
+  assert.deepEqual(byReviews.audits.map(a => a.step), ["explore", "repair", "review"]);
+
+  // budget: 5 with draft_call_reserve: 4 spends 2 calls (peers + submit_draft), leaving 3 < 4.
+  const byReserve = worker([
+    ["peers"], ["submit_draft"],
+  ], name => (name === "peers" ? { charged: true, evidence_delta: 1 } : warmRepair), { budget: 5, memory: true });
+  await byReserve.run();
+  assert.deepEqual(byReserve.audits.map(a => a.step), ["explore", "explore"]);
+});

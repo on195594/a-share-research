@@ -397,5 +397,5 @@ def test_calculate_multi_operand_sum_and_rendering():
         calculate(table, "空数组", "sum", terms[0], terms[1], more=[])
     with pytest.raises(ValueError, match="1–10 项"):
         calculate(table, "超长数组", "sum", terms[0], terms[1], more=[terms[2]] * 11)
-    with pytest.raises(ValueError, match="单位"):
+    with pytest.raises(ValueError, match="不能直接加总"):
         calculate(table, "混用百分比", "sum", terms[0], terms[1], more=[{"ref": "T.roe", "period": "2024-12-31"}])

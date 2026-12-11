@@ -465,13 +465,33 @@ async def test_warm_author_repair_compacts_call_chain_and_review_dedups_material
             "stop_reason": "toolUse", "error_kind": None,
         })).structured_content["call_id"]
 
+        rev_reject = (await client.call_tool("review_decide", {
+            "version": 1, "draft_sha256": digest(draft()), "material_sha256": run.material.snapshot()["sha256"],
+            "issues": [{"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
+                        "importance": "关系到现金转化判断。", "evidence": []}],
+            "resolutions": [], "risk_resolutions": [],
+        })).structured_content
+        assert rev_reject["status"] == "repair" and block not in rev_reject["continuation_prompt"]
+
+        m4 = m2 + [
+            {"role": "assistant", "content": [{"type": "text", "text": "补丁完成"}]},
+            {"role": "user", "content": rev_reject["continuation_prompt"]},
+        ]
+        c4 = (await client.call_tool("record_call", {
+            "step": "repair", "messages": m4, "tools": author_tools, "response": "二次补丁完成",
+            "identity": identity, "usage": {"input": 25, "cacheRead": 100, "output": 8}, "seconds": 0.1,
+            "stop_reason": "toolUse", "error_kind": None,
+        })).structured_content["call_id"]
+
     rows = {r["id"]: r for r in scan_db.execute("SELECT id, step, prompt_base, prompt_block FROM calls WHERE run_id=?", (run.run_id,))}
     assert rows[c2]["prompt_base"] == c1
     assert rows[c3]["prompt_base"] is None and rows[c3]["prompt_block"] is not None
     assert json.loads(rows[c3]["prompt_block"])["sha256"] != json.loads(rows[c1]["prompt_block"])["sha256"]
+    assert rows[c4]["prompt_base"] == c2
     assert db.call_prompt(scan_db, c2) == json.dumps({"messages": m2, "tools": author_tools}, ensure_ascii=False)
     assert db.call_prompt(scan_db, c3) == json.dumps({"messages": [{"role": "user", "content": rev_receipt["prompt"]}], "tools": []}, ensure_ascii=False)
+    assert db.call_prompt(scan_db, c4) == json.dumps({"messages": m4, "tools": author_tools}, ensure_ascii=False)
     scan_db.commit()
     db_file = scan_db.execute("PRAGMA database_list").fetchone()[2]
     problems, counts = integrity.check(Path(db_file), tmp_path / "pdf")
-    assert counts["calls"] == 3 and [p for p in problems if not p.startswith("PDF ")] == []
+    assert counts["calls"] == 4 and [p for p in problems if not p.startswith("PDF ")] == []

@@ -69,4 +69,4 @@
 
 ## 方法库与评估集
 
-[`method-cards/`](../method-cards/) 提供经 [共享 Wiki](https://github.com/on195594/wiki/tree/main/concepts/company-analysis) 提炼的分析视角与边界清单（非公司事实出处）；单股研究启动时冻结数据库内已生效的盲研纠错方法；配置 `METHOD_CARDS_DIR` 时并入该目录的稳定卡。方法卡变更按 [D1 门禁](../AGENTS.md#验证与交付)判断是否影响契约语义。[`research.py`](../a_share_research/research.py) 维护含范围外反例的固定评估集，[评估产物](../a_share_research/eval_report.py)逐股记录状态、阶段调用、耗时与 token 变化；评估通过率按纳入范围另算，范围外反例单独验收。
+[`method-cards/`](../method-cards/) 提供经 [共享 Wiki](https://github.com/on195594/wiki/tree/main/concepts/company-analysis) 提炼的分析视角与边界清单（非公司事实出处）；单股研究启动时冻结数据库内已生效的盲研纠错方法，并默认并入仓内 `method-cards/` 的稳定卡（可用 `METHOD_CARDS_DIR` 覆写）。方法卡变更按 [D1 门禁](../AGENTS.md#验证与交付)判断是否影响契约语义。[`research.py`](../a_share_research/research.py) 维护含范围外反例的固定评估集，[评估产物](../a_share_research/eval_report.py)逐股记录状态、阶段调用、耗时与 token 变化；评估通过率按纳入范围另算，范围外反例单独验收。

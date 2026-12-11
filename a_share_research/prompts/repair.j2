@@ -1,12 +1,7 @@
 # 资料
 {{ material_block }}
 
-{% if acquire %}# 补证与引用
-先区分已有原文未引用、需要补读、仍无法取得的证据。已有页直接给支持主张的 cites；
-缺页或跨期/同业口径不全时可用只读披露工具补证及 calculate，不凭表值伪造原文。
-补证、补丁及格式失败后的完整改写共用剩余额度；工具失败或无新证据时明确缺口。
-公告问题须核对 sources[i].disposition，选 included 时补齐对应的正文引文。
-重要遗漏与用户要求不能靠一句“未知”自动关闭，仍须独立复核。按本轮输出格式作答。
+{% if acquire %}{% include "repair_acquire.j2" %}
 
 {% endif %}# 问题
 {{ problems }}
