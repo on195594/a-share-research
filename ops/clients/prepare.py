@@ -62,7 +62,8 @@ def prepare(output: Path, home: Path, mcp_url: str) -> dict:
     dump('configs/hermes.config.json', {'mcp_servers': {'ashare': http('hermes', enabled=False, connect_timeout=10, timeout=40)}})
     dump('configs/pi.mcp.json', {
         '$schema': 'https://pi.dev/schemas/mcp.schema.json',
-        'mcpServers': {'ashare': http('pi', enabled=False, timeout=40)},
+        'mcpServers': {'ashare': http(
+            'pi', description='连接 A 股研究、账户账本与政策监控 MCP 服务。', enabled=False, timeout=40)},
     })
     # AGY substitutes plugin setup variables in headers, not process environment variables.
     dump('configs/agy/ashare/plugin.json', {

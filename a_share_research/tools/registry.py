@@ -9,9 +9,9 @@ from datetime import date, datetime
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Callable, Literal
+from typing import Annotated, Callable, Literal, NotRequired, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, create_model, with_config
 
 from a_share_research import api_keys, batches, db, overview, reading, research_queries, scans, service
 from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store
@@ -212,6 +212,484 @@ class RecentEvidence(Arguments):
 
 class Payload(BaseModel):
     data: dict
+
+
+_OPEN = ConfigDict(extra='allow')
+
+
+def _payload(name: str, data: type) -> type[Payload]:
+    return create_model(name, __base__=Payload, __config__=ConfigDict(from_attributes=True), data=(data, ...))
+
+
+@with_config(_OPEN)
+class CompanyOverviewItem(TypedDict):
+    code: str
+    name: str | None
+    path: str
+    evidence_path: str
+    held: bool
+    position: dict | None
+    research: dict | None
+    holdings_research: dict | None
+    announcements: list[dict]
+    policy: dict | None
+    gaps: list[str]
+
+
+@with_config(_OPEN)
+class CompanyOverviewData(CompanyOverviewItem):
+    account: dict | None
+    account_gaps: list[str]
+
+
+@with_config(_OPEN)
+class PortfolioOverviewData(TypedDict):
+    account: dict | None
+    policy: dict | None
+    attention: dict[str, list[dict]] | None
+    gaps: list[str]
+    holdings: list[CompanyOverviewItem] | None
+
+
+@with_config(_OPEN)
+class NavDay(TypedDict):
+    date: str
+    total_assets: str
+    flow: str
+    nav: str
+    benchmark: str
+
+
+@with_config(_OPEN)
+class AccountNavData(TypedDict):
+    account_id: str
+    method: str
+    benchmark: str
+    basis: str
+    opened_at: str
+    as_of: str
+    periods: list[dict]
+    gaps: list[str]
+    days: list[NavDay]
+
+
+@with_config(_OPEN)
+class PolicyCurrentData(TypedDict):
+    activation: dict | None
+    manifest: dict | None
+    installed: bool
+
+
+@with_config(_OPEN)
+class PolicyGuideData(TypedDict):
+    identity: str
+    code_commit: str
+    paths: NotRequired[list[str]]
+    path: NotRequired[str]
+    content: NotRequired[str]
+
+
+@with_config(_OPEN)
+class PolicyEvaluationData(TypedDict):
+    id: int
+    identity: str
+    activation_id: int | None
+    created_at: str
+    created_by: int
+    request_id: str
+    mode: str
+    input: dict
+    result: dict
+    capture_context: dict
+
+
+@with_config(_OPEN)
+class CycleRevisionData(TypedDict):
+    account_id: str
+    cycle_id: str
+    company_key: str | None
+    version: int
+    source: str
+    actor_key_id: int | None
+    recorded_at: str
+    request_hash: str
+    evidence_hashes: list[str]
+    snapshot: dict
+
+
+@with_config(_OPEN)
+class CycleHistoryData(TypedDict):
+    revisions: list[CycleRevisionData]
+    next_after_version: int
+
+
+@with_config(_OPEN)
+class AccountPositionsData(TypedDict):
+    account_id: str
+    version: int
+    cash_flow_scope: str
+    projection: dict
+
+
+@with_config(_OPEN)
+class AccountCurrentData(TypedDict):
+    codes: list[str]
+    source: dict | None
+    policy_gaps: list[str]
+
+
+@with_config(_OPEN)
+class AccountEvidenceRecentData(TypedDict):
+    evidence: list[dict]
+
+
+@with_config(_OPEN)
+class AccountStateData(TypedDict):
+    account_id: str
+    version: int
+    account_scope: str
+    is_bound: bool
+    projection: dict
+    tolerance: str
+    cost_basis_configured: bool
+
+
+@with_config(_OPEN)
+class AccountEventsData(TypedDict):
+    events: list[dict]
+    next_after_id: int
+
+
+@with_config(_OPEN)
+class AccountReceiptData(TypedDict):
+    receipt_id: int
+    account_id: str
+    status: str
+    version: int
+    request_hash: str
+    key_id: int
+    evidence_hashes: list[str]
+    before: NotRequired[dict]
+    after: NotRequired[dict]
+    added: NotRequired[int]
+    duplicates: NotRequired[int]
+    voided: NotRequired[int]
+    problems: NotRequired[list[dict]]
+
+
+@with_config(_OPEN)
+class ResearchSearchData(TypedDict):
+    version: str
+    page: int
+    more: bool
+    companies: list[dict]
+    items: list[dict]
+    queried_at: str
+    status: str
+    gaps: list[str]
+    path: NotRequired[str]
+
+
+@with_config(_OPEN)
+class ResearchCardsData(TypedDict):
+    version: str
+    cards: list[dict]
+    missing: list[dict]
+    holdings_available: NotRequired[bool]
+
+
+@with_config(_OPEN)
+class CapitalScoresData(TypedDict):
+    rows: list[dict]
+    totals: dict[str, dict]
+    weighted_mean_pct: dict[str, dict[str, float]]
+    horizons: list[int | str]
+    selection: list[dict]
+    owner_activity: dict | None
+
+
+@with_config(_OPEN)
+class CapitalTaskStatus(TypedDict):
+    close_day: str | None
+    status: str
+    error: str | None
+
+
+@with_config(_OPEN)
+class CapitalRecommendationItem(TypedDict):
+    id: int
+    close_day: str
+    created_at: str
+    decision: str
+    keep_reason: str | None
+    changes: list[dict]
+    simulation: dict | None
+    holdings: list[dict]
+    cash_after: float | str
+    total_stop_risk_pct: float | str
+    policy_notice: str | None
+    comparison: dict | None
+    alternatives: list[dict]
+    unknowns: list[str]
+    trade_notice: str | None
+
+
+@with_config(_OPEN)
+class CapitalRecommendationData(TypedDict):
+    recommendation: CapitalRecommendationItem | None
+    task: CapitalTaskStatus | None
+
+
+@with_config(_OPEN)
+class ResearchStatusData(TypedDict):
+    version: str
+    id: int
+    kind: str
+    code: str | None
+    name: str | None
+    status: str
+    step: str | None
+    error: str | None
+    created_at: str
+    finished_at: str | None
+    report_id: int | None
+    path: str
+    gaps: NotRequired[list[str]]
+    budget: NotRequired[dict]
+    diagnostics: NotRequired[dict]
+    price: NotRequired[dict | None]
+    input_mode: NotRequired[str]
+    queue_ahead: NotRequired[int]
+    queue_blockers: NotRequired[dict[str, int]]
+
+
+@with_config(_OPEN)
+class ResearchCardData(TypedDict):
+    version: str
+    code: str
+    name: str
+    report_id: int
+    period: str | None
+    created_at: str
+    completed_at: str | None
+    status: str
+    current: dict
+    pending_events: list[dict]
+    checks: list[dict]
+    check_failure: dict | None
+    risks: list[str]
+    checkpoints: list[dict]
+    valuation_calc: dict | None
+    open_questions: list
+
+
+@with_config(_OPEN)
+class ResearchMethodsData(TypedDict):
+    cards: list[dict]
+    gaps: list[str]
+
+
+@with_config(_OPEN)
+class ResearchMethodData(TypedDict):
+    card: dict | None
+    path: str
+    gaps: list[str]
+
+
+@with_config(_OPEN)
+class ResearchReportData(TypedDict):
+    version: str
+    id: int
+    run_id: int
+    code: str
+    name: str
+    created_at: str
+    status: str
+    passed: bool
+    error: str | None
+    purpose: str
+    question: str
+    report: dict
+    evidence: dict
+    followups: list[dict]
+    model_calls: NotRequired[list[dict | None]]
+    input_mode: NotRequired[str]
+    view: NotRequired[str]
+    continuation: NotRequired[dict | None]
+
+
+@with_config(_OPEN)
+class CompanyReportsData(TypedDict):
+    code: str
+    reports: list[dict]
+    page: int
+    more: bool
+    path: str
+    gaps: list[str]
+
+
+@with_config(_OPEN)
+class CompanyLookupData(TypedDict):
+    company: dict | None
+    choices: list[dict]
+    gaps: list[str]
+
+
+@with_config(_OPEN)
+class ResearchQueueData(TypedDict):
+    active: list[dict]
+    pending_reviews: list[dict]
+    pending_more: bool
+    queried_at: str
+
+
+@with_config(_OPEN)
+class ResearchPriceData(TypedDict):
+    code: str
+    price: dict | None
+    path: str
+    queried_at: str
+    gaps: list[str]
+
+
+@with_config(_OPEN)
+class ScanReadData(TypedDict):
+    version: str
+    id: int
+    status: str
+    requested_at: str
+    started_at: str | None
+    finished_at: str | None
+    error: str | None
+    event_count: NotRequired[int]
+    notification_count: NotRequired[int]
+    gaps: NotRequired[list[dict]]
+    path: NotRequired[str]
+    summary: NotRequired[dict]
+    events: NotRequired[list[dict]]
+    notify: NotRequired[list[dict]]
+
+
+@with_config(_OPEN)
+class ScanWeeklyData(TypedDict):
+    version: str
+    since: str
+    as_of: str
+    status_distribution: dict[str, int]
+    zone_distribution: dict[str, int]
+    checkpoint_count: int
+    forecast_count: int
+    failures: list[dict]
+    last_scan: dict | None
+    coverage_gaps: list[dict]
+    scan_id: NotRequired[int | None]
+    status: NotRequired[str]
+    event_count: NotRequired[int]
+    backlog_count: NotRequired[int]
+    review_failure_count: NotRequired[int]
+    path: NotRequired[str]
+    subscriptions: NotRequired[list[dict]]
+    scan_scope: NotRequired[list[dict]]
+    coverage: NotRequired[list[dict]]
+    events: NotRequired[list[dict]]
+    checkpoints: NotRequired[list[dict]]
+    backlog: NotRequired[list[dict]]
+    open_events: NotRequired[list[dict]]
+    review_failures: NotRequired[list[dict]]
+
+
+@with_config(_OPEN)
+class SubscriptionsData(TypedDict):
+    version: str
+    subscriptions: list[dict]
+    status: str
+    as_of: str
+    path: str
+    gaps: list[dict]
+
+
+@with_config(_OPEN)
+class BatchGroupSummary(TypedDict):
+    codes: list[str]
+    seats: int
+
+
+@with_config(_OPEN)
+class BatchSummaryData(TypedDict):
+    batch_id: int
+    status: str
+    status_text: str
+    error: str | None
+    created_at: str
+    as_of: str | None
+    frozen_at: str | None
+    path: str
+    groups: dict[str, BatchGroupSummary]
+    h1_meta: dict | None
+    year: NotRequired[str]
+    month: NotRequired[str]
+
+
+@with_config(_OPEN)
+class BatchListData(TypedDict):
+    batches: list[BatchSummaryData]
+    queried_at: str
+
+
+@with_config(_OPEN)
+class BatchData(BatchSummaryData):
+    returns: dict | None
+    batch: NotRequired[dict]
+
+
+@with_config(_OPEN)
+class AnnualBatchData(TypedDict):
+    year: str
+    batch_id: int | None
+    status: str
+    status_text: str
+    path: str
+    queried_at: str
+    gaps: list[str]
+    created_at: NotRequired[str]
+    frozen_at: NotRequired[str | None]
+    as_of: NotRequired[str | None]
+    batch: NotRequired[dict]
+
+
+CompanyOverviewPayload = _payload('CompanyOverviewPayload', CompanyOverviewData)
+PortfolioOverviewPayload = _payload('PortfolioOverviewPayload', PortfolioOverviewData)
+AccountNavPayload = _payload('AccountNavPayload', AccountNavData)
+PolicyCurrentPayload = _payload('PolicyCurrentPayload', PolicyCurrentData)
+PolicyGuidePayload = _payload('PolicyGuidePayload', PolicyGuideData)
+PolicyEvaluationPayload = _payload('PolicyEvaluationPayload', PolicyEvaluationData)
+CycleRevisionPayload = _payload('CycleRevisionPayload', CycleRevisionData)
+CycleHistoryPayload = _payload('CycleHistoryPayload', CycleHistoryData)
+AccountPositionsPayload = _payload('AccountPositionsPayload', AccountPositionsData)
+AccountCurrentPayload = _payload('AccountCurrentPayload', AccountCurrentData)
+AccountEvidenceRecentPayload = _payload('AccountEvidenceRecentPayload', AccountEvidenceRecentData)
+AccountStatePayload = _payload('AccountStatePayload', AccountStateData)
+AccountEventsPayload = _payload('AccountEventsPayload', AccountEventsData)
+AccountReceiptPayload = _payload('AccountReceiptPayload', AccountReceiptData)
+ResearchSearchPayload = _payload('ResearchSearchPayload', ResearchSearchData)
+ResearchCardsPayload = _payload('ResearchCardsPayload', ResearchCardsData)
+CapitalScoresPayload = _payload('CapitalScoresPayload', CapitalScoresData)
+CapitalRecommendationPayload = _payload('CapitalRecommendationPayload', CapitalRecommendationData)
+ResearchStatusPayload = _payload('ResearchStatusPayload', ResearchStatusData)
+ResearchCardPayload = _payload('ResearchCardPayload', ResearchCardData)
+ResearchMethodsPayload = _payload('ResearchMethodsPayload', ResearchMethodsData)
+ResearchMethodPayload = _payload('ResearchMethodPayload', ResearchMethodData)
+ResearchReportPayload = _payload('ResearchReportPayload', ResearchReportData)
+CompanyReportsPayload = _payload('CompanyReportsPayload', CompanyReportsData)
+CompanyLookupPayload = _payload('CompanyLookupPayload', CompanyLookupData)
+ResearchQueuePayload = _payload('ResearchQueuePayload', ResearchQueueData)
+ResearchPricePayload = _payload('ResearchPricePayload', ResearchPriceData)
+ScanReadPayload = _payload('ScanReadPayload', ScanReadData)
+ScanWeeklyPayload = _payload('ScanWeeklyPayload', ScanWeeklyData)
+SubscriptionsPayload = _payload('SubscriptionsPayload', SubscriptionsData)
+BatchListPayload = _payload('BatchListPayload', BatchListData)
+BatchPayload = _payload('BatchPayload', BatchData)
+AnnualBatchPayload = _payload('AnnualBatchPayload', AnnualBatchData)
 
 
 class TradeRows(BaseModel):
@@ -475,11 +953,11 @@ _TOOLS = (
     Tool('schedule_ack', '打印正文后确认本凭据的定时运行；重复确认返回原记录',
          ScheduleAck, Payload, partial(_schedule, scheduling.ack), access='write'),
     Tool('research_company_overview', '读取公司研究、公告复核、本次持仓周期与已保存的监控判断',
-         Company, Payload, partial(_ledger_view, overview.company_overview)),
+         Company, CompanyOverviewPayload, partial(_ledger_view, overview.company_overview)),
     Tool('account_portfolio_overview', '读取已核实持仓的研究、在仓论点、监控判断与待补资料',
-         Arguments, Payload, partial(_ledger_view, overview.portfolio_overview)),
+         Arguments, PortfolioOverviewPayload, partial(_ledger_view, overview.portfolio_overview)),
     Tool('account_nav', '按绑定账本与收盘价逐日计算单位净值，对照 H00906 全收益给出开户以来、近1月、今年以来及可选区间的收益与超额',
-         AccountNav, Payload, _account_nav, collects=True),
+         AccountNav, AccountNavPayload, _account_nav, collects=True),
     Tool('policy_holdings_check', '采集并保存持仓检查与流动性延迟复核证据，保留市场数据缺口',
          PolicyMonitor, Payload, partial(_policy_evaluation, policy_service.evaluate_holdings_check), access='write', collects=True),
     Tool('policy_portfolio_scenario', '基于已保存监控评估，按指定卖出股数和费用试算并保存静态风险情景',
@@ -489,85 +967,85 @@ _TOOLS = (
     Tool('policy_monitor', '从已核对的绑定账本采集行情，按生效政策保存评估与原始输入；来源与时点随回执返回',
          PolicyMonitor, Payload, partial(_policy_evaluation, policy_service.evaluate_monitor), access='write', collects=True),
     Tool('policy_current', '读取生效政策身份、参数与实装状态',
-         Arguments, Payload, partial(_authorized_read, policies.current)),
+         Arguments, PolicyCurrentPayload, partial(_authorized_read, policies.current)),
     Tool('policy_guide', '列出或读取当前运行镜像内的政策指南文档',
-         PolicyGuide, Payload,
+         PolicyGuide, PolicyGuidePayload,
          lambda c,a: Payload(data=policies.guide(c.connection,c.principal,a.path))),
     Tool('policy_evaluation', '读取已保存的政策重放输入、结果与身份',
-         PolicyEvaluation, Payload, partial(_authorized_read, policies.evaluation)),
+         PolicyEvaluation, PolicyEvaluationPayload, partial(_authorized_read, policies.evaluation)),
     Tool('account_cycle_analysis_initialize', '以证据和生效政策初始化在仓周期的政策基线', CycleAnalysisInitialize, Payload,
          lambda c,a: Payload(data=policy_service.initialize_cycle_baseline(c.connection,c.principal,a.account_id,a.cycle_id,a.initialize)),
          access='write'),
-    Tool('account_cycle_analysis_current', '读取指定账户与周期的最新分析状态', CycleAnalysis, Payload,
+    Tool('account_cycle_analysis_current', '读取指定账户与周期的最新分析状态', CycleAnalysis, CycleRevisionPayload,
          _cycle_current),
-    Tool('account_cycle_analysis_history', '读取指定账户周期的不可变分析历史，保留已作废周期', CycleAnalysisHistory, Payload,
+    Tool('account_cycle_analysis_history', '读取指定账户周期的不可变分析历史，保留已作废周期', CycleAnalysisHistory, CycleHistoryPayload,
          lambda c,a: Payload(data=cycle_store.history(c.connection,a.account_id,a.cycle_id,after_version=a.after_version,limit=a.limit))),
     Tool('account_cycle_analysis_update', '追加指定账户周期的论点、L3、预警与Tier状态', CycleAnalysisUpdate, Payload,
          _cycle_update, access='write'),
-    Tool('account_positions', '读取新账本成本和周期投影；现金流仅自期初累计', Account, Payload,
+    Tool('account_positions', '读取新账本成本和周期投影；现金流仅自期初累计', Account, AccountPositionsPayload,
          partial(_authorized_read, position_store.state)),
     Tool('account_current', '读取绑定账本的在仓公司代码与来源',
-         Arguments, Payload, partial(_authorized_read, account_view.current)),
+         Arguments, AccountCurrentPayload, partial(_authorized_read, account_view.current)),
     Tool('account_evidence', '上传截图或交割单，可带文件名和标签；每次记录上传并返回内容 SHA-256',
          EvidenceUpload, Payload, _store_evidence, access='write', idempotent=False),
     Tool('account_evidence_recent', '按上传时间倒序列出凭证的 SHA-256、上传时间、文件名、标签、来源和字节数，同一哈希只列最近一次',
-         RecentEvidence, Payload, _recent_evidence),
-    Tool('account_state', '查询账户账本版本、股数与现金余额', Account, Payload,
+         RecentEvidence, AccountEvidenceRecentPayload, _recent_evidence),
+    Tool('account_state', '查询账户账本版本、股数与现金余额', Account, AccountStatePayload,
          partial(_authorized_read, ledger.state)),
     Tool('account_submit', '完整对账后追加账户流水与回执，支持作废并提交更正流水', AccountSubmit, Payload,
          lambda c,a: Payload(data=ledger.submit(c.connection, c.principal, a.account_id, a.batch,
              _evidence_directory(c))),
          access='write', destructive=True),
-    Tool('account_events', '分页读取原事件与作废状态，按事件编号更正', AccountEvents, Payload,
+    Tool('account_events', '分页读取原事件与作废状态，按事件编号更正', AccountEvents, AccountEventsPayload,
          partial(_authorized_read, ledger.events)),
-    Tool('account_receipt', '查阅对账回执', AccountReceipt, Payload,
+    Tool('account_receipt', '查阅对账回执', AccountReceipt, AccountReceiptPayload,
          partial(_authorized_read, ledger.receipt)),
     Tool('account_observe', '按凭证记录账户资产观察快照', AccountObserve, Payload,
          lambda c,a: Payload(data=ledger.observe(c.connection,c.principal,a.account_id,a.observation,
                                                 _evidence_directory(c),a.evidence_hash)), access='write'),
-    Tool('research_search', '按公司或内容检索已有报告，返回匹配段落摘要和链接', ResearchSearch, Payload,
+    Tool('research_search', '按公司或内容检索已有报告，返回匹配段落摘要和链接', ResearchSearch, ResearchSearchPayload,
          lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump()))),
-    Tool('research_cards', '读取论点卡', Arguments, Payload,
+    Tool('research_cards', '读取论点卡', Arguments, ResearchCardsPayload,
          lambda c, a: Payload(data=service.company_cards(c.connection))),
     Tool('capital_decision_request', '为绑定资金范围的最近收盘日发起资金决定；重复发起返回同一任务和状态，快照后账本有新入账时追加按最新账本重算的新任务',
          Arguments, Payload,
          lambda c, a: Payload(data=service.request_capital_decision(c.connection, c.principal)),
          access='write', collects=True),
     Tool('capital_scores', '读取开户以来各资金决定的模拟记分明细与按期限累计的宿主及 AI 合计',
-         Arguments, Payload, partial(_capital_view, overview.capital_scores)),
+         Arguments, CapitalScoresPayload, partial(_capital_view, overview.capital_scores)),
     Tool('capital_recommendation', '查询绑定账户范围的收盘资金建议与宿主裁决，省略建议编号取最新一条',
-         CapitalRecommendation, Payload, partial(_capital_view, overview.capital_recommendation)),
+         CapitalRecommendation, CapitalRecommendationPayload, partial(_capital_view, overview.capital_recommendation)),
     Tool('research_request', '提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照；independent=true 仅用于为缺独立二检或首卡未覆盖重大披露的候选发起无自定义问题的开仓盲研二检',
          service.ResearchRequest, Payload, partial(_queue_run, service.request_research), access='write', collects=True),
     Tool('research_status', '按任务编号或原凭据的请求编号查询研究状态，compact=false 展开诊断与预算',
-         ResearchStatus, Payload, _research_status),
+         ResearchStatus, ResearchStatusPayload, _research_status),
     Tool('research_feedback', '按报告段落提交纠错，返回核查任务编号、状态和进度页',
          ReportFeedback, Payload, partial(_queue_run, service.request_feedback), access='write'),
-    Tool('research_card', '读取指定公司论点卡', Company, Payload,
+    Tool('research_card', '读取指定公司论点卡', Company, ResearchCardPayload,
          lambda c, a: Payload(data=service.company_card(c.connection, a.code))),
     Tool('research_methods', '按空格分隔的关键词检索最多五张已审核方法卡，返回标题、含适用条件的正文与来源链接',
-         MethodQuery, Payload, _research_methods),
-    Tool('research_report', '读取报告及证据', Report, Payload, _research_report),
+         MethodQuery, ResearchMethodsPayload, _research_methods),
+    Tool('research_report', '读取报告及证据', Report, ResearchReportPayload, _research_report),
     Tool('research_reports', '分页列出指定公司的研究报告编号、期间、复核结果与结论，新报告在前；默认只列盲研究',
-         CompanyReports, Payload, _company_reports),
+         CompanyReports, CompanyReportsPayload, _company_reports),
     Tool('research_company_lookup', '按六位代码或简称片段在巨潮目录中查找公司，重名时返回候选',
-         CompanyLookup, Payload, _company_lookup, collects=True),
-    Tool('research_method', '按卡片编号读取一张已审核方法卡全文与来源', MethodCard, Payload, _research_method),
+         CompanyLookup, CompanyLookupPayload, _company_lookup, collects=True),
+    Tool('research_method', '按卡片编号读取一张已审核方法卡全文与来源', MethodCard, ResearchMethodPayload, _research_method),
     Tool('research_queue', '读取排队、运行中与近期未重试的失败任务，以及未闭环的报告纠错核查',
-         Arguments, Payload, _research_queue),
+         Arguments, ResearchQueuePayload, _research_queue),
     Tool('research_retry', '按原输入重试已失败的研究、纠错核查或价格参考；同一失败任务重复调用返回同一新任务',
          RunRetry, Payload, _retry, access='write', destructive=True),
     Tool('research_price_request', '为已研究过的公司提交价格参考任务，返回任务编号与进度页；按 research_status 查询',
          PriceRequest, Payload, partial(_queue_run, service.request_price), access='write'),
     Tool('research_price', '读取指定公司最新价格参考的价位、依据收盘日、有效期与是否过期',
-         Company, Payload, _price),
+         Company, ResearchPricePayload, _price),
     Tool('research_scan_request', '按原凭据与请求编号提交或找回扫描，采集由 worker 执行',
          ScanRequest, Payload, _request_scan, access='write'),
     Tool('research_scan_read', '读取扫描状态、事件数和缺口，compact=false 展开事件及通知',
-         ScanRead, Payload, lambda c, a: Payload(data=scans.view(c.connection, a.scan_id, compact=a.compact))),
+         ScanRead, ScanReadPayload, lambda c, a: Payload(data=scans.view(c.connection, a.scan_id, compact=a.compact))),
     Tool('research_scan_weekly', '读取近七日扫描分布和覆盖缺口，compact=false 展开周报',
-         ScanView, Payload, lambda c, a: Payload(data=scans.weekly(c.connection, compact=a.compact))),
-    Tool('research_subscriptions', '读取显式订阅及最近收盘时点', Arguments, Payload,
+         ScanView, ScanWeeklyPayload, lambda c, a: Payload(data=scans.weekly(c.connection, compact=a.compact))),
+    Tool('research_subscriptions', '读取显式订阅及最近收盘时点', Arguments, SubscriptionsPayload,
          lambda c, a: Payload(data=scans.subscription_view(scans.subscriptions(c.connection)))),
     Tool('research_subscriptions_replace', '按公司代码完整替换外部订阅，提交空列表清空外部订阅',
          SubscriptionCodes, Payload, lambda c, a: Payload(data=scans.subscription_view(
@@ -578,13 +1056,13 @@ _TOOLS = (
     Tool('research_batch_annual_request', '上海当年 4 月 30 日后的第三个交易日至 11 月底受理年度初筛，已有未失败批次时返回原编号和状态',
          AnnualBatch, Payload, lambda c, a: _annual_batch(c, a.year, submit=True), access='write', collects=True),
     Tool('research_batch_list', '按编号倒序列出初筛批次、状态、基准日与冻结名单',
-         Arguments, Payload, _batch_list),
+         Arguments, BatchListPayload, _batch_list),
     Tool('research_batch', '按批次编号读取状态、名单与区间收益，compact=false 展开冻结候选、选择与行情记录',
-         BatchRead, Payload, _batch),
+         BatchRead, BatchPayload, _batch),
     Tool('research_batch_request', '在年度初筛受理窗口内手动建批，失败后可重开，同号重放返回原批次',
          BatchRequest, Payload, _request_batch, access='write', collects=True),
     Tool('research_batch_annual_status', '按年度查询机械初筛批次状态，可展开冻结的候选和机械组合名单',
-         AnnualBatchStatus, Payload, lambda c, a: _annual_batch(c, a.year, compact=a.compact)),
+         AnnualBatchStatus, AnnualBatchPayload, lambda c, a: _annual_batch(c, a.year, compact=a.compact)),
     Tool('account_research_coverage', '分开读取成交明确采用的报告与成交时可查的报告',
          Arguments, TradeRows, _research_coverage),
 )

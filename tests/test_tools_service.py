@@ -140,7 +140,7 @@ def test_service_connection_enforces_declared_access(setup, monkeypatch):
         run_id = service.submit(ctx.connection, '600519', 'lost-http-response', question=args.question)
         return Payload(data={'run_id': run_id})
 
-    tool = replace(TOOLS['research_cards'], name='test_submit', arguments=Submission, handler=submit)
+    tool = replace(TOOLS['research_cards'], name='test_submit', arguments=Submission, result=Payload, handler=submit)
     monkeypatch.setitem(TOOLS, tool.name, tool)
     token = tokens['assistant']
     args = {'question': '现金流'}
@@ -189,7 +189,7 @@ def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx
     sync_levels = []
     tool = TOOLS['research_cards']
     monkeypatch.setitem(TOOLS, 'test_sync', replace(
-        tool, name='test_sync', access='write',
+        tool, name='test_sync', access='write', result=Payload,
         handler=lambda ctx, args: sync_levels.append(ctx.connection.execute('PRAGMA synchronous').fetchone()[0]) or Payload(data={}),
     ))
 

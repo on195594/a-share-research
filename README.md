@@ -66,7 +66,7 @@ DATA_DIR=/path/to/data uv run python -m a_share_research.api_keys web-proxy enab
 
 - **角色与轮换前置核查**：外部 MCP PAT 一律使用默认 `--role assistant`。`owner` 访问 `/mcp` 返回 401。未撤销的旧 `research` 凭据会阻止 Web 和 worker 冷启动，此时 Web 无探针响应；已运行的 Web 若在库中发现这类凭据，`/ready` 返回 503。用 `revoke` 撤销旧凭据。`create` 以 `0600` 独占新建凭据文件，不向终端输出明文 bearer；`strip-token` 仅清空外部 bearer 哈希而保留进程内 `key_id` 审计记录。轮换/撤销在用 Hermes PAT 或停用网页代理前，核对 `scheduled_runs` 去重和代理影响。在途请求结果未明时，沿用原身份与 `request_id` 查回执。
 
-生成各宿主（Claude Code、Codex、Hermes、AGY、pi 1.8.0）的隔离配置包（生成前须提交 `ops/clients`、`scripts/ashare.py`、`skill` 改动，`--output` 父目录须已存在且目标目录尚不存在）：
+生成各宿主（Claude Code、Codex、Hermes、AGY、pi 1.9.1）的隔离配置包（生成前须提交 `ops/clients`、`scripts/ashare.py`、`skill` 改动，`--output` 父目录须已存在且目标目录尚不存在）：
 
 ```bash
 python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /home/lin --mcp-url https://stock.keyi.win/mcp

@@ -5,7 +5,7 @@ description: 通过统一 A 股服务读取研究报告与论点卡、处理账�
 
 # A 股服务入口
 
-沿用宿主已配置的服务与私有凭据，先通过 MCP `tools/list`（返回 `inputSchema`/`outputSchema`）或 CLI `ashare --config <私有配置> tools`（映射为 `input_schema`/`output_schema`）发现当前授权可见的工具与参数约束，以实时发现结果为准组织调用。凭据令牌由宿主配置管理（原生 MCP 配置通过环境变量引用，CLI 存于私有 JSON 配置文件中），勿在输出或命令参数中明文回显。服务连接、鉴权或数据存在缺口时，直接根据回执错误码说明缺失项与恢复步骤。
+沿用宿主已配置的服务与私有凭据，先通过 MCP `tools/list`（返回 `inputSchema`/`outputSchema`；pi Codemode 宿主直接用 `api({ query, namespace: "mcp__ashare" })` 或 `api("<工具名>")` 按需查询类型签名并读取 `structuredContent`）或 CLI `ashare --config <私有配置> tools`（映射为 `input_schema`/`output_schema`）发现当前授权可见的工具与参数约束，以实时发现结果为准组织调用。凭据令牌由宿主配置管理（原生 MCP 配置通过环境变量引用，CLI 存于私有 JSON 配置文件中），勿在输出或命令参数中明文回显。服务连接、鉴权或数据存在缺口时，直接根据回执错误码说明缺失项与恢复步骤。
 
 ## 核心不变量与表达原则
 

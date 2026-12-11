@@ -73,6 +73,7 @@ def test_bundle_is_parseable_disabled_and_keeps_host_state_untouched(tmp_path):
     assert all(records[host]['enabled'] is False for host in ('codex','hermes','pi'))
     pi_config = json.loads((output/'configs/pi.mcp.json').read_text())
     assert pi_config['$schema'] == 'https://pi.dev/schemas/mcp.schema.json'
+    assert records['pi']['description'] == '连接 A 股研究、账户账本与政策监控 MCP 服务。'
     assert records['pi']['timeout'] == 40
     assert records['claude']['type']=='http' and 'enabled' not in records['claude']
     assert records['hermes']['timeout']==40 and 'tool_timeout' not in records['hermes']

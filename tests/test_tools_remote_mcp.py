@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from a_share_research import api_keys, db, oauth_store, service
 from a_share_research.core.market_data import ProviderTransportError
@@ -115,11 +116,23 @@ def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(rem
         assert actual['inputSchema'] == tool['input_schema'] and actual['outputSchema'] == tool['output_schema']
         assert actual['annotations']['readOnlyHint'] == (tool['access'] == 'read')
         assert actual['annotations']['idempotentHint'] == tool['idempotent']
+        if tool['access'] == 'read' and 'data' in actual['outputSchema']['properties']:
+            ref = actual['outputSchema']['properties']['data']['$ref'].removeprefix('#/$defs/')
+            data_schema = actual['outputSchema']['$defs'][ref]
+            assert data_schema['properties'] and data_schema['additionalProperties'] is True
     assert 'account_evidence_recent' in catalog
     assert catalog['research_subscriptions_replace']['annotations']['destructiveHint'] is True
     assert catalog['account_submit']['annotations']['destructiveHint'] is True
     assert catalog['account_evidence']['annotations']['destructiveHint'] is False
     assert catalog['account_evidence']['annotations']['idempotentHint'] is False
+    # NotRequired fields stay omitted when absent, extra fields survive, and a forged wrong-typed variant is rejected.
+    guide_list = TOOLS['policy_guide'].result.model_validate({'data': {
+        'identity': 'policy:test', 'code_commit': 'deadbeef', 'paths': ['SKILL.md'], 'extra_note': 'kept',
+    }}).model_dump(mode='json')['data']
+    assert 'path' not in guide_list and 'content' not in guide_list and guide_list['extra_note'] == 'kept'
+    with pytest.raises(ValidationError):
+        # Synthetic malformed variant: version must be str ('research-v1'), not int.
+        TOOLS['research_cards'].result.model_validate({'data': {'version': 1, 'cards': [], 'missing': []}})
 
 
 def test_legacy_initialize_and_call_share_the_registry_result(remote, database):
