@@ -7,9 +7,9 @@ import re
 from contextlib import nullcontext
 from datetime import date, datetime
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
-from typing import Annotated, Callable, Literal, NotRequired, TypedDict
+from typing import Annotated, Callable, Literal, NotRequired, TypedDict, is_typeddict
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, create_model, with_config
 
@@ -217,7 +217,9 @@ class Payload(BaseModel):
 _OPEN = ConfigDict(extra='allow')
 
 
-def _payload(name: str, data: type) -> type[Payload]:
+@cache
+def _payload(data: type) -> type[Payload]:
+    name = f"{data.__name__.removesuffix('Data')}Payload"
     return create_model(name, __base__=Payload, __config__=ConfigDict(from_attributes=True), data=(data, ...))
 
 
@@ -657,41 +659,6 @@ class AnnualBatchData(TypedDict):
     batch: NotRequired[dict]
 
 
-CompanyOverviewPayload = _payload('CompanyOverviewPayload', CompanyOverviewData)
-PortfolioOverviewPayload = _payload('PortfolioOverviewPayload', PortfolioOverviewData)
-AccountNavPayload = _payload('AccountNavPayload', AccountNavData)
-PolicyCurrentPayload = _payload('PolicyCurrentPayload', PolicyCurrentData)
-PolicyGuidePayload = _payload('PolicyGuidePayload', PolicyGuideData)
-PolicyEvaluationPayload = _payload('PolicyEvaluationPayload', PolicyEvaluationData)
-CycleRevisionPayload = _payload('CycleRevisionPayload', CycleRevisionData)
-CycleHistoryPayload = _payload('CycleHistoryPayload', CycleHistoryData)
-AccountPositionsPayload = _payload('AccountPositionsPayload', AccountPositionsData)
-AccountCurrentPayload = _payload('AccountCurrentPayload', AccountCurrentData)
-AccountEvidenceRecentPayload = _payload('AccountEvidenceRecentPayload', AccountEvidenceRecentData)
-AccountStatePayload = _payload('AccountStatePayload', AccountStateData)
-AccountEventsPayload = _payload('AccountEventsPayload', AccountEventsData)
-AccountReceiptPayload = _payload('AccountReceiptPayload', AccountReceiptData)
-ResearchSearchPayload = _payload('ResearchSearchPayload', ResearchSearchData)
-ResearchCardsPayload = _payload('ResearchCardsPayload', ResearchCardsData)
-CapitalScoresPayload = _payload('CapitalScoresPayload', CapitalScoresData)
-CapitalRecommendationPayload = _payload('CapitalRecommendationPayload', CapitalRecommendationData)
-ResearchStatusPayload = _payload('ResearchStatusPayload', ResearchStatusData)
-ResearchCardPayload = _payload('ResearchCardPayload', ResearchCardData)
-ResearchMethodsPayload = _payload('ResearchMethodsPayload', ResearchMethodsData)
-ResearchMethodPayload = _payload('ResearchMethodPayload', ResearchMethodData)
-ResearchReportPayload = _payload('ResearchReportPayload', ResearchReportData)
-CompanyReportsPayload = _payload('CompanyReportsPayload', CompanyReportsData)
-CompanyLookupPayload = _payload('CompanyLookupPayload', CompanyLookupData)
-ResearchQueuePayload = _payload('ResearchQueuePayload', ResearchQueueData)
-ResearchPricePayload = _payload('ResearchPricePayload', ResearchPriceData)
-ScanReadPayload = _payload('ScanReadPayload', ScanReadData)
-ScanWeeklyPayload = _payload('ScanWeeklyPayload', ScanWeeklyData)
-SubscriptionsPayload = _payload('SubscriptionsPayload', SubscriptionsData)
-BatchListPayload = _payload('BatchListPayload', BatchListData)
-BatchPayload = _payload('BatchPayload', BatchData)
-AnnualBatchPayload = _payload('AnnualBatchPayload', AnnualBatchData)
-
-
 class TradeRows(BaseModel):
     rows: list[dict]
 
@@ -947,124 +914,130 @@ def _ledger_view(read, ctx: Context, args: Arguments) -> Payload:
     return Payload(data=read(ctx.connection, **dict(args)))
 
 
+def _tool(name: str, description: str, arguments: type[BaseModel], result: type,
+          handler: Callable[[Context, BaseModel], BaseModel], **kwargs) -> Tool:
+    model = _payload(result) if is_typeddict(result) else result
+    return Tool(name, description, arguments, model, handler, **kwargs)
+
+
 _TOOLS = (
-    Tool('schedule_run', '按上海时段受理或查回定时任务；扫描运行中可按原时段轮询',
-         ScheduleRun, Payload, partial(_schedule, scheduling.run), access='write', collects=True),
-    Tool('schedule_ack', '打印正文后确认本凭据的定时运行；重复确认返回原记录',
-         ScheduleAck, Payload, partial(_schedule, scheduling.ack), access='write'),
-    Tool('research_company_overview', '读取公司研究、公告复核、本次持仓周期与已保存的监控判断',
-         Company, CompanyOverviewPayload, partial(_ledger_view, overview.company_overview)),
-    Tool('account_portfolio_overview', '读取已核实持仓的研究、在仓论点、监控判断与待补资料',
-         Arguments, PortfolioOverviewPayload, partial(_ledger_view, overview.portfolio_overview)),
-    Tool('account_nav', '按绑定账本与收盘价逐日计算单位净值，对照 H00906 全收益给出开户以来、近1月、今年以来及可选区间的收益与超额',
-         AccountNav, AccountNavPayload, _account_nav, collects=True),
-    Tool('policy_holdings_check', '采集并保存持仓检查与流动性延迟复核证据，保留市场数据缺口',
-         PolicyMonitor, Payload, partial(_policy_evaluation, policy_service.evaluate_holdings_check), access='write', collects=True),
-    Tool('policy_portfolio_scenario', '基于已保存监控评估，按指定卖出股数和费用试算并保存静态风险情景',
-         PolicyPortfolioScenario, Payload, partial(_policy_evaluation, policy_service.portfolio_scenario), access='write'),
-    Tool('policy_position_size', '基于已保存监控评估，按拟买入条件试算并保存风险预算定仓',
-         PolicyPositionSize, Payload, partial(_policy_evaluation, policy_service.position_size), access='write'),
-    Tool('policy_monitor', '从已核对的绑定账本采集行情，按生效政策保存评估与原始输入；来源与时点随回执返回',
-         PolicyMonitor, Payload, partial(_policy_evaluation, policy_service.evaluate_monitor), access='write', collects=True),
-    Tool('policy_current', '读取生效政策身份、参数与实装状态',
-         Arguments, PolicyCurrentPayload, partial(_authorized_read, policies.current)),
-    Tool('policy_guide', '列出或读取当前运行镜像内的政策指南文档',
-         PolicyGuide, PolicyGuidePayload,
-         lambda c,a: Payload(data=policies.guide(c.connection,c.principal,a.path))),
-    Tool('policy_evaluation', '读取已保存的政策重放输入、结果与身份',
-         PolicyEvaluation, PolicyEvaluationPayload, partial(_authorized_read, policies.evaluation)),
-    Tool('account_cycle_analysis_initialize', '以证据和生效政策初始化在仓周期的政策基线', CycleAnalysisInitialize, Payload,
-         lambda c,a: Payload(data=policy_service.initialize_cycle_baseline(c.connection,c.principal,a.account_id,a.cycle_id,a.initialize)),
-         access='write'),
-    Tool('account_cycle_analysis_current', '读取指定账户与周期的最新分析状态', CycleAnalysis, CycleRevisionPayload,
-         _cycle_current),
-    Tool('account_cycle_analysis_history', '读取指定账户周期的不可变分析历史，保留已作废周期', CycleAnalysisHistory, CycleHistoryPayload,
-         lambda c,a: Payload(data=cycle_store.history(c.connection,a.account_id,a.cycle_id,after_version=a.after_version,limit=a.limit))),
-    Tool('account_cycle_analysis_update', '追加指定账户周期的论点、L3、预警与Tier状态', CycleAnalysisUpdate, Payload,
-         _cycle_update, access='write'),
-    Tool('account_positions', '读取新账本成本和周期投影；现金流仅自期初累计', Account, AccountPositionsPayload,
-         partial(_authorized_read, position_store.state)),
-    Tool('account_current', '读取绑定账本的在仓公司代码与来源',
-         Arguments, AccountCurrentPayload, partial(_authorized_read, account_view.current)),
-    Tool('account_evidence', '上传截图或交割单，可带文件名和标签；每次记录上传并返回内容 SHA-256',
-         EvidenceUpload, Payload, _store_evidence, access='write', idempotent=False),
-    Tool('account_evidence_recent', '按上传时间倒序列出凭证的 SHA-256、上传时间、文件名、标签、来源和字节数，同一哈希只列最近一次',
-         RecentEvidence, AccountEvidenceRecentPayload, _recent_evidence),
-    Tool('account_state', '查询账户账本版本、股数与现金余额', Account, AccountStatePayload,
-         partial(_authorized_read, ledger.state)),
-    Tool('account_submit', '完整对账后追加账户流水与回执，支持作废并提交更正流水', AccountSubmit, Payload,
-         lambda c,a: Payload(data=ledger.submit(c.connection, c.principal, a.account_id, a.batch,
-             _evidence_directory(c))),
-         access='write', destructive=True),
-    Tool('account_events', '分页读取原事件与作废状态，按事件编号更正', AccountEvents, AccountEventsPayload,
-         partial(_authorized_read, ledger.events)),
-    Tool('account_receipt', '查阅对账回执', AccountReceipt, AccountReceiptPayload,
-         partial(_authorized_read, ledger.receipt)),
-    Tool('account_observe', '按凭证记录账户资产观察快照', AccountObserve, Payload,
-         lambda c,a: Payload(data=ledger.observe(c.connection,c.principal,a.account_id,a.observation,
-                                                _evidence_directory(c),a.evidence_hash)), access='write'),
-    Tool('research_search', '按公司或内容检索已有报告，返回匹配段落摘要和链接', ResearchSearch, ResearchSearchPayload,
-         lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump()))),
-    Tool('research_cards', '读取论点卡', Arguments, ResearchCardsPayload,
-         lambda c, a: Payload(data=service.company_cards(c.connection))),
-    Tool('capital_decision_request', '为绑定资金范围的最近收盘日发起资金决定；重复发起返回同一任务和状态，快照后账本有新入账时追加按最新账本重算的新任务',
-         Arguments, Payload,
-         lambda c, a: Payload(data=service.request_capital_decision(c.connection, c.principal)),
-         access='write', collects=True),
-    Tool('capital_scores', '读取开户以来各资金决定的模拟记分明细与按期限累计的宿主及 AI 合计',
-         Arguments, CapitalScoresPayload, partial(_capital_view, overview.capital_scores)),
-    Tool('capital_recommendation', '查询绑定账户范围的收盘资金建议与宿主裁决，省略建议编号取最新一条',
-         CapitalRecommendation, CapitalRecommendationPayload, partial(_capital_view, overview.capital_recommendation)),
-    Tool('research_request', '提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照；independent=true 仅用于为缺独立二检或首卡未覆盖重大披露的候选发起无自定义问题的开仓盲研二检',
-         service.ResearchRequest, Payload, partial(_queue_run, service.request_research), access='write', collects=True),
-    Tool('research_status', '按任务编号或原凭据的请求编号查询研究状态，compact=false 展开诊断与预算',
-         ResearchStatus, ResearchStatusPayload, _research_status),
-    Tool('research_feedback', '按报告段落提交纠错，返回核查任务编号、状态和进度页',
-         ReportFeedback, Payload, partial(_queue_run, service.request_feedback), access='write'),
-    Tool('research_card', '读取指定公司论点卡', Company, ResearchCardPayload,
-         lambda c, a: Payload(data=service.company_card(c.connection, a.code))),
-    Tool('research_methods', '按空格分隔的关键词检索最多五张已审核方法卡，返回标题、含适用条件的正文与来源链接',
-         MethodQuery, ResearchMethodsPayload, _research_methods),
-    Tool('research_report', '读取报告及证据', Report, ResearchReportPayload, _research_report),
-    Tool('research_reports', '分页列出指定公司的研究报告编号、期间、复核结果与结论，新报告在前；默认只列盲研究',
-         CompanyReports, CompanyReportsPayload, _company_reports),
-    Tool('research_company_lookup', '按六位代码或简称片段在巨潮目录中查找公司，重名时返回候选',
-         CompanyLookup, CompanyLookupPayload, _company_lookup, collects=True),
-    Tool('research_method', '按卡片编号读取一张已审核方法卡全文与来源', MethodCard, ResearchMethodPayload, _research_method),
-    Tool('research_queue', '读取排队、运行中与近期未重试的失败任务，以及未闭环的报告纠错核查',
-         Arguments, ResearchQueuePayload, _research_queue),
-    Tool('research_retry', '按原输入重试已失败的研究、纠错核查或价格参考；同一失败任务重复调用返回同一新任务',
-         RunRetry, Payload, _retry, access='write', destructive=True),
-    Tool('research_price_request', '为已研究过的公司提交价格参考任务，返回任务编号与进度页；按 research_status 查询',
-         PriceRequest, Payload, partial(_queue_run, service.request_price), access='write'),
-    Tool('research_price', '读取指定公司最新价格参考的价位、依据收盘日、有效期与是否过期',
-         Company, ResearchPricePayload, _price),
-    Tool('research_scan_request', '按原凭据与请求编号提交或找回扫描，采集由 worker 执行',
-         ScanRequest, Payload, _request_scan, access='write'),
-    Tool('research_scan_read', '读取扫描状态、事件数和缺口，compact=false 展开事件及通知',
-         ScanRead, ScanReadPayload, lambda c, a: Payload(data=scans.view(c.connection, a.scan_id, compact=a.compact))),
-    Tool('research_scan_weekly', '读取近七日扫描分布和覆盖缺口，compact=false 展开周报',
-         ScanView, ScanWeeklyPayload, lambda c, a: Payload(data=scans.weekly(c.connection, compact=a.compact))),
-    Tool('research_subscriptions', '读取显式订阅及最近收盘时点', Arguments, SubscriptionsPayload,
-         lambda c, a: Payload(data=scans.subscription_view(scans.subscriptions(c.connection)))),
-    Tool('research_subscriptions_replace', '按公司代码完整替换外部订阅，提交空列表清空外部订阅',
-         SubscriptionCodes, Payload, lambda c, a: Payload(data=scans.subscription_view(
-             scans.replace_subscriptions(c.connection, a.codes,
-                                         authorize=lambda conn: authorize_tool(replace(c, connection=conn),
-                                                                               TOOLS['research_subscriptions_replace'])))),
-         access='write', collects=True, destructive=True),
-    Tool('research_batch_annual_request', '上海当年 4 月 30 日后的第三个交易日至 11 月底受理年度初筛，已有未失败批次时返回原编号和状态',
-         AnnualBatch, Payload, lambda c, a: _annual_batch(c, a.year, submit=True), access='write', collects=True),
-    Tool('research_batch_list', '按编号倒序列出初筛批次、状态、基准日与冻结名单',
-         Arguments, BatchListPayload, _batch_list),
-    Tool('research_batch', '按批次编号读取状态、名单与区间收益，compact=false 展开冻结候选、选择与行情记录',
-         BatchRead, BatchPayload, _batch),
-    Tool('research_batch_request', '在年度初筛受理窗口内手动建批，失败后可重开，同号重放返回原批次',
-         BatchRequest, Payload, _request_batch, access='write', collects=True),
-    Tool('research_batch_annual_status', '按年度查询机械初筛批次状态，可展开冻结的候选和机械组合名单',
-         AnnualBatchStatus, AnnualBatchPayload, lambda c, a: _annual_batch(c, a.year, compact=a.compact)),
-    Tool('account_research_coverage', '分开读取成交明确采用的报告与成交时可查的报告',
-         Arguments, TradeRows, _research_coverage),
+    _tool('schedule_run', '按上海时段受理或查回定时任务；扫描运行中可按原时段轮询',
+          ScheduleRun, Payload, partial(_schedule, scheduling.run), access='write', collects=True),
+    _tool('schedule_ack', '打印正文后确认本凭据的定时运行；重复确认返回原记录',
+          ScheduleAck, Payload, partial(_schedule, scheduling.ack), access='write'),
+    _tool('research_company_overview', '读取公司研究、公告复核、本次持仓周期与已保存的监控判断',
+          Company, CompanyOverviewData, partial(_ledger_view, overview.company_overview)),
+    _tool('account_portfolio_overview', '读取已核实持仓的研究、在仓论点、监控判断与待补资料',
+          Arguments, PortfolioOverviewData, partial(_ledger_view, overview.portfolio_overview)),
+    _tool('account_nav', '按绑定账本与收盘价逐日计算单位净值，对照 H00906 全收益给出开户以来、近1月、今年以来及可选区间的收益与超额',
+          AccountNav, AccountNavData, _account_nav, collects=True),
+    _tool('policy_holdings_check', '采集并保存持仓检查与流动性延迟复核证据，保留市场数据缺口',
+          PolicyMonitor, Payload, partial(_policy_evaluation, policy_service.evaluate_holdings_check), access='write', collects=True),
+    _tool('policy_portfolio_scenario', '基于已保存监控评估，按指定卖出股数和费用试算并保存静态风险情景',
+          PolicyPortfolioScenario, Payload, partial(_policy_evaluation, policy_service.portfolio_scenario), access='write'),
+    _tool('policy_position_size', '基于已保存监控评估，按拟买入条件试算并保存风险预算定仓',
+          PolicyPositionSize, Payload, partial(_policy_evaluation, policy_service.position_size), access='write'),
+    _tool('policy_monitor', '从已核对的绑定账本采集行情，按生效政策保存评估与原始输入；来源与时点随回执返回',
+          PolicyMonitor, Payload, partial(_policy_evaluation, policy_service.evaluate_monitor), access='write', collects=True),
+    _tool('policy_current', '读取生效政策身份、参数与实装状态',
+          Arguments, PolicyCurrentData, partial(_authorized_read, policies.current)),
+    _tool('policy_guide', '列出或读取当前运行镜像内的政策指南文档',
+          PolicyGuide, PolicyGuideData,
+          lambda c,a: Payload(data=policies.guide(c.connection,c.principal,a.path))),
+    _tool('policy_evaluation', '读取已保存的政策重放输入、结果与身份',
+          PolicyEvaluation, PolicyEvaluationData, partial(_authorized_read, policies.evaluation)),
+    _tool('account_cycle_analysis_initialize', '以证据和生效政策初始化在仓周期的政策基线', CycleAnalysisInitialize, Payload,
+          lambda c,a: Payload(data=policy_service.initialize_cycle_baseline(c.connection,c.principal,a.account_id,a.cycle_id,a.initialize)),
+          access='write'),
+    _tool('account_cycle_analysis_current', '读取指定账户与周期的最新分析状态', CycleAnalysis, CycleRevisionData,
+          _cycle_current),
+    _tool('account_cycle_analysis_history', '读取指定账户周期的不可变分析历史，保留已作废周期', CycleAnalysisHistory, CycleHistoryData,
+          lambda c,a: Payload(data=cycle_store.history(c.connection,a.account_id,a.cycle_id,after_version=a.after_version,limit=a.limit))),
+    _tool('account_cycle_analysis_update', '追加指定账户周期的论点、L3、预警与Tier状态', CycleAnalysisUpdate, Payload,
+          _cycle_update, access='write'),
+    _tool('account_positions', '读取新账本成本和周期投影；现金流仅自期初累计', Account, AccountPositionsData,
+          partial(_authorized_read, position_store.state)),
+    _tool('account_current', '读取绑定账本的在仓公司代码与来源',
+          Arguments, AccountCurrentData, partial(_authorized_read, account_view.current)),
+    _tool('account_evidence', '上传截图或交割单，可带文件名和标签；每次记录上传并返回内容 SHA-256',
+          EvidenceUpload, Payload, _store_evidence, access='write', idempotent=False),
+    _tool('account_evidence_recent', '按上传时间倒序列出凭证的 SHA-256、上传时间、文件名、标签、来源和字节数，同一哈希只列最近一次',
+          RecentEvidence, AccountEvidenceRecentData, _recent_evidence),
+    _tool('account_state', '查询账户账本版本、股数与现金余额', Account, AccountStateData,
+          partial(_authorized_read, ledger.state)),
+    _tool('account_submit', '完整对账后追加账户流水与回执，支持作废并提交更正流水', AccountSubmit, Payload,
+          lambda c,a: Payload(data=ledger.submit(c.connection, c.principal, a.account_id, a.batch,
+              _evidence_directory(c))),
+          access='write', destructive=True),
+    _tool('account_events', '分页读取原事件与作废状态，按事件编号更正', AccountEvents, AccountEventsData,
+          partial(_authorized_read, ledger.events)),
+    _tool('account_receipt', '查阅对账回执', AccountReceipt, AccountReceiptData,
+          partial(_authorized_read, ledger.receipt)),
+    _tool('account_observe', '按凭证记录账户资产观察快照', AccountObserve, Payload,
+          lambda c,a: Payload(data=ledger.observe(c.connection,c.principal,a.account_id,a.observation,
+                                                 _evidence_directory(c),a.evidence_hash)), access='write'),
+    _tool('research_search', '按公司或内容检索已有报告，返回匹配段落摘要和链接', ResearchSearch, ResearchSearchData,
+          lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump()))),
+    _tool('research_cards', '读取论点卡', Arguments, ResearchCardsData,
+          lambda c, a: Payload(data=service.company_cards(c.connection))),
+    _tool('capital_decision_request', '为绑定资金范围的最近收盘日发起资金决定；重复发起返回同一任务和状态，快照后账本有新入账时追加按最新账本重算的新任务',
+          Arguments, Payload,
+          lambda c, a: Payload(data=service.request_capital_decision(c.connection, c.principal)),
+          access='write', collects=True),
+    _tool('capital_scores', '读取开户以来各资金决定的模拟记分明细与按期限累计的宿主及 AI 合计',
+          Arguments, CapitalScoresData, partial(_capital_view, overview.capital_scores)),
+    _tool('capital_recommendation', '查询绑定账户范围的收盘资金建议与宿主裁决，省略建议编号取最新一条',
+          CapitalRecommendation, CapitalRecommendationData, partial(_capital_view, overview.capital_recommendation)),
+    _tool('research_request', '提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照；independent=true 仅用于为缺独立二检或首卡未覆盖重大披露的候选发起无自定义问题的开仓盲研二检',
+          service.ResearchRequest, Payload, partial(_queue_run, service.request_research), access='write', collects=True),
+    _tool('research_status', '按任务编号或原凭据的请求编号查询研究状态，compact=false 展开诊断与预算',
+          ResearchStatus, ResearchStatusData, _research_status),
+    _tool('research_feedback', '按报告段落提交纠错，返回核查任务编号、状态和进度页',
+          ReportFeedback, Payload, partial(_queue_run, service.request_feedback), access='write'),
+    _tool('research_card', '读取指定公司论点卡', Company, ResearchCardData,
+          lambda c, a: Payload(data=service.company_card(c.connection, a.code))),
+    _tool('research_methods', '按空格分隔的关键词检索最多五张已审核方法卡，返回标题、含适用条件的正文与来源链接',
+          MethodQuery, ResearchMethodsData, _research_methods),
+    _tool('research_report', '读取报告及证据', Report, ResearchReportData, _research_report),
+    _tool('research_reports', '分页列出指定公司的研究报告编号、期间、复核结果与结论，新报告在前；默认只列盲研究',
+          CompanyReports, CompanyReportsData, _company_reports),
+    _tool('research_company_lookup', '按六位代码或简称片段在巨潮目录中查找公司，重名时返回候选',
+          CompanyLookup, CompanyLookupData, _company_lookup, collects=True),
+    _tool('research_method', '按卡片编号读取一张已审核方法卡全文与来源', MethodCard, ResearchMethodData, _research_method),
+    _tool('research_queue', '读取排队、运行中与近期未重试的失败任务，以及未闭环的报告纠错核查',
+          Arguments, ResearchQueueData, _research_queue),
+    _tool('research_retry', '按原输入重试已失败的研究、纠错核查或价格参考；同一失败任务重复调用返回同一新任务',
+          RunRetry, Payload, _retry, access='write', destructive=True),
+    _tool('research_price_request', '为已研究过的公司提交价格参考任务，返回任务编号与进度页；按 research_status 查询',
+          PriceRequest, Payload, partial(_queue_run, service.request_price), access='write'),
+    _tool('research_price', '读取指定公司最新价格参考的价位、依据收盘日、有效期与是否过期',
+          Company, ResearchPriceData, _price),
+    _tool('research_scan_request', '按原凭据与请求编号提交或找回扫描，采集由 worker 执行',
+          ScanRequest, Payload, _request_scan, access='write'),
+    _tool('research_scan_read', '读取扫描状态、事件数和缺口，compact=false 展开事件及通知',
+          ScanRead, ScanReadData, lambda c, a: Payload(data=scans.view(c.connection, a.scan_id, compact=a.compact))),
+    _tool('research_scan_weekly', '读取近七日扫描分布和覆盖缺口，compact=false 展开周报',
+          ScanView, ScanWeeklyData, lambda c, a: Payload(data=scans.weekly(c.connection, compact=a.compact))),
+    _tool('research_subscriptions', '读取显式订阅及最近收盘时点', Arguments, SubscriptionsData,
+          lambda c, a: Payload(data=scans.subscription_view(scans.subscriptions(c.connection)))),
+    _tool('research_subscriptions_replace', '按公司代码完整替换外部订阅，提交空列表清空外部订阅',
+          SubscriptionCodes, Payload, lambda c, a: Payload(data=scans.subscription_view(
+              scans.replace_subscriptions(c.connection, a.codes,
+                                          authorize=lambda conn: authorize_tool(replace(c, connection=conn),
+                                                                                TOOLS['research_subscriptions_replace'])))),
+          access='write', collects=True, destructive=True),
+    _tool('research_batch_annual_request', '上海当年 4 月 30 日后的第三个交易日至 11 月底受理年度初筛，已有未失败批次时返回原编号和状态',
+          AnnualBatch, Payload, lambda c, a: _annual_batch(c, a.year, submit=True), access='write', collects=True),
+    _tool('research_batch_list', '按编号倒序列出初筛批次、状态、基准日与冻结名单',
+          Arguments, BatchListData, _batch_list),
+    _tool('research_batch', '按批次编号读取状态、名单与区间收益，compact=false 展开冻结候选、选择与行情记录',
+          BatchRead, BatchData, _batch),
+    _tool('research_batch_request', '在年度初筛受理窗口内手动建批，失败后可重开，同号重放返回原批次',
+          BatchRequest, Payload, _request_batch, access='write', collects=True),
+    _tool('research_batch_annual_status', '按年度查询机械初筛批次状态，可展开冻结的候选和机械组合名单',
+          AnnualBatchStatus, AnnualBatchData, lambda c, a: _annual_batch(c, a.year, compact=a.compact)),
+    _tool('account_research_coverage', '分开读取成交明确采用的报告与成交时可查的报告',
+          Arguments, TradeRows, _research_coverage),
 )
 TOOLS = {tool.name: tool for tool in _TOOLS}
 assert len(TOOLS) == len(_TOOLS), 'Duplicate tool names in registry'

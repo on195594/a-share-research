@@ -29,12 +29,9 @@
       {% if body.stance is mapping and body.stance.action %}{% set sc = body.stance_calc or {} %}{% set vc = body.valuation_calc or {} %}
       {% set sd = stance_decision(body.stance, sc, vc) if stance_decision is defined else None %}
       <div class="stance" id="stance">
-        {% set wait_parts = namespace(items=[]) %}
-        {% if body.stance.action == '等价格' and sc.price is number %}
-          {% if not (sd and sd.has_prices) %}{% set wait_parts.items = wait_parts.items + ['期望回报门槛价 <span class="num">' ~ ('%.2f' | format(sc.price)) ~ '</span> 元'] %}{% endif %}
-          {% if sc.valid_until %}{% set wait_parts.items = wait_parts.items + ['有效至 ' ~ (sc.valid_until | e)] %}{% endif %}
-        {% endif %}
-        <p class="relative-call">研究立场：<strong>{{ body.stance.action }}</strong>{% if wait_parts.items %}（{{ wait_parts.items | join('，') | safe }}）{% elif body.stance.action == '等证据' and body.stance.trigger %}{% set t = body.stance.trigger %}（{{ t.period }} {{ rows[t.metric].label if t.metric in rows else t.metric }} {{ '≥' if t.op == '>=' else '≤' }} <span class="num">{{ t.value }}</span>{{ rows[t.metric].unit if t.metric in rows else '' }}）{% endif %}</p>
+        {% set show_wait_price = body.stance.action == '等价格' and sc.price is number and not (sd and sd.has_prices) %}
+        {% set show_wait_until = body.stance.action == '等价格' and sc.price is number and sc.valid_until %}
+        <p class="relative-call">研究立场：<strong>{{ body.stance.action }}</strong>{% if show_wait_price or show_wait_until %}（{% if show_wait_price %}期望回报门槛价 <span class="num">{{ '%.2f' | format(sc.price) }}</span> 元{% endif %}{% if show_wait_price and show_wait_until %}，{% endif %}{% if show_wait_until %}有效至 {{ sc.valid_until }}{% endif %}）{% elif body.stance.action == '等证据' and body.stance.trigger %}{% set t = body.stance.trigger %}（{{ t.period }} {{ rows[t.metric].label if t.metric in rows else t.metric }} {{ '≥' if t.op == '>=' else '≤' }} <span class="num">{{ t.value }}</span>{{ rows[t.metric].unit if t.metric in rows else '' }}）{% endif %}</p>
         {% if sd and sd.has_prices %}{% set stance_close_shown.value = true %}
         <dl class="snapshot stance-snapshot" aria-label="立场价格与门槛对照">
           <div><dt>报告收盘价</dt><dd class="num">{{ '%.2f' | format(sd.close) }}<small>元</small></dd></div>

@@ -27,6 +27,7 @@ from a_share_research.tools.control import ControlError, Gate
 
 # Space for a 20 MiB evidence object, base64 encoding and the request envelope.
 MAX_BODY_SIZE = 28 * 1024 * 1024
+_THREADPOOL_JSON_BYTES = 64 * 1024
 
 
 class BodyTooLarge(ValueError):
@@ -130,7 +131,10 @@ class _BearerEndpoint:
 
         try:
             body = await read_body(request)
-            parse_object(body)
+            if len(body) > _THREADPOOL_JSON_BYTES:
+                await run_in_threadpool(parse_object, body)
+            else:
+                parse_object(body)
         except ValueError as exc:
             response = JSONResponse({'jsonrpc': '2.0', 'id': None,
                                      'error': {'code': types.PARSE_ERROR, 'message': str(exc)}},

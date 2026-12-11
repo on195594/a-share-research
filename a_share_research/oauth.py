@@ -88,19 +88,34 @@ def callback(uri: str, state: str | None, **result: str) -> str:
     return urlunsplit(url._replace(query=(url.query + "&" if url.query else "") + urlencode(result)))
 
 
+def sign_ticket(purpose: str, secret: str, ttl_seconds: int, *, binding: str = "", payload: str = "") -> str:
+    body = f"{int(time.time()) + ttl_seconds}.{secrets.token_urlsafe(16)}.{payload}"
+    mac = hmac.digest(secret.encode(), f"{purpose}\x00{binding}\x00{body}".encode(), "sha256").hex()
+    return f"{mac}.{body}"
+
+
+def verify_ticket(ticket: str, purpose: str, secret: str, *, binding: str = "") -> str | None:
+    mac, sep, body = ticket.partition(".")
+    if not sep:
+        return None
+    expected = hmac.digest(secret.encode(), f"{purpose}\x00{binding}\x00{body}".encode(), "sha256").hex()
+    if not hmac.compare_digest(mac.encode(), expected.encode()):
+        return None
+    parts = body.split(".", 2)
+    if len(parts) != 3:
+        return None
+    expiry, nonce, payload = parts
+    if not expiry.isdigit() or not nonce or int(expiry) <= time.time():
+        return None
+    return payload
+
+
 def consent_form(auth: Authorization, session: str, secret: str) -> str:
-    payload = f"{int(time.time()) + CONSENT_SECONDS}.{secrets.token_urlsafe(16)}.{auth.query()}"
-    mac = hmac.digest(secret.encode(), f"consent:{session}:{payload}".encode(), "sha256").hex()
-    return f"{mac}.{payload}"
+    return sign_ticket("consent", secret, CONSENT_SECONDS, binding=session, payload=auth.query())
 
 
 def read_consent(ticket: str, session: str, secret: str) -> str | None:
-    mac, _, payload = ticket.partition(".")
-    expected = hmac.digest(secret.encode(), f"consent:{session}:{payload}".encode(), "sha256").hex()
-    if not hmac.compare_digest(mac.encode(), expected.encode()):
-        return None
-    expiry, _, query = payload.split(".", 2)
-    return query if int(expiry) > time.time() else None
+    return verify_ticket(ticket, "consent", secret, binding=session)
 
 
 def approve(conn: sqlite3.Connection, auth: Authorization, ticket: str, secret: str) -> str:

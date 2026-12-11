@@ -246,16 +246,60 @@ if (main) {
   const showConnection = (text) => {
     if (connection.textContent !== text) connection.textContent = text;
   };
-  const focusable = () => [...main.querySelectorAll("a, button, summary, input, select, textarea")];
+  const detailsKeys = (root) => {
+    const counts = new Map();
+    return [...root.querySelectorAll("details")].map((d) => {
+      const summary = d.querySelector(":scope > summary")?.textContent?.trim().replace(/\s+/g, " ") || "";
+      const base = d.id ? `id:${d.id}` : d.dataset.key ? `key:${d.dataset.key}` : `summary:${summary}`;
+      const seen = counts.get(base) || 0;
+      counts.set(base, seen + 1);
+      return [`${base}#${seen}`, d];
+    });
+  };
+  const focusKeyMap = (root, detailsByEl) => {
+    const counts = new Map();
+    const map = new Map();
+    for (const el of root.querySelectorAll("a, button, summary, input, select, textarea")) {
+      let base;
+      if (el.id) base = `id:${el.id}`;
+      else if (el.tagName === "SUMMARY" && el.parentElement && detailsByEl.has(el.parentElement)) {
+        base = `summary-of:${detailsByEl.get(el.parentElement)}`;
+      } else if (el.getAttribute("name")) {
+        base = `${el.tagName}:name:${el.getAttribute("name")}`;
+      } else if (el.tagName === "A" && el.getAttribute("href")) {
+        base = `A:href:${el.getAttribute("href")}`;
+      } else {
+        base = `${el.tagName}:text:${el.textContent?.trim().replace(/\s+/g, " ") || ""}`;
+      }
+      const seen = counts.get(base) || 0;
+      counts.set(base, seen + 1);
+      map.set(el, `${base}#${seen}`);
+    }
+    return map;
+  };
 
   const swap = (doc, next) => {
-    const open = [...main.querySelectorAll("details")].map((d) => d.open);
-    const focused = focusable().indexOf(document.activeElement);
+    const oldDetails = detailsKeys(main);
+    const openByKey = new Map(oldDetails.map(([k, d]) => [k, d.open]));
+    const active = document.activeElement;
+    const focusedKey = active && main.contains(active)
+      ? focusKeyMap(main, new Map(oldDetails.map(([k, d]) => [d, k]))).get(active)
+      : undefined;
     // Move the parsed nodes over rather than re-serialising them through innerHTML.
     main.replaceChildren(...document.adoptNode(next).childNodes);
     main.dataset.key = next.dataset.key;
-    main.querySelectorAll("details").forEach((d, i) => { if (open[i]) d.open = true; });
-    if (focused >= 0) focusable()[focused]?.focus({ preventScroll: true });
+    const newDetails = detailsKeys(main);
+    for (const [k, d] of newDetails) {
+      if (openByKey.has(k)) d.open = openByKey.get(k);
+    }
+    if (focusedKey) {
+      for (const [el, k] of focusKeyMap(main, new Map(newDetails.map(([k, d]) => [d, k])))) {
+        if (k === focusedKey) {
+          el.focus({ preventScroll: true });
+          break;
+        }
+      }
+    }
     document.title = doc.title;
     tick();
   };

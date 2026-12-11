@@ -369,3 +369,43 @@ def test_management_only_revokes_mcp_grants_and_checks_registration(web, browser
                                                          "csrf": csrf})
     assert invalid.status_code == 400 and "通配" in invalid.text
     assert web.conn.execute("SELECT 1 FROM oauth_clients").fetchone() is None
+
+
+def test_signed_tickets_reject_tampering_expiry_and_cross_purpose_replay(web, monkeypatch):
+    from a_share_research import oauth
+    from a_share_research.web_auth import AuthRouter
+
+    secret = web.settings.session_secret
+    now = [1_700_000_000]
+    monkeypatch.setattr(oauth.time, "time", lambda: now[0])
+
+    state_ticket = oauth.sign_ticket("oauth_state", secret, 600)
+    assert oauth.verify_ticket(state_ticket, "oauth_state", secret) == ""
+    assert oauth.verify_ticket(state_ticket, "consent", secret) is None
+
+    auth = oauth.Authorization("browser", CALLBACK, web.settings.base_url + "/mcp", "a" * 43, "s")
+    consent_ticket = oauth.consent_form(auth, "sess-1", secret)
+    assert oauth.read_consent(consent_ticket, "sess-1", secret) == auth.query()
+    # Cross-binding and cross-purpose replays must fail.
+    assert oauth.read_consent(consent_ticket, "sess-2", secret) is None
+    assert oauth.verify_ticket(consent_ticket, "oauth_state", secret, binding="sess-1") is None
+    assert oauth.verify_ticket(consent_ticket, "oauth_state", secret) is None
+
+    # Tampering, malformed tokens, and expiry are rejected.
+    mac, body = consent_ticket.split(".", 1)
+    tampered = ("0" if mac[0] != "0" else "1") + mac[1:] + "." + body
+    assert oauth.read_consent(tampered, "sess-1", secret) is None
+    for malformed in ("", "no-dot", "deadbeef.only-one", "deadbeef.notdigit.nonce.payload"):
+        assert oauth.verify_ticket(malformed, "consent", secret, binding="sess-1") is None
+    now[0] += oauth.CONSENT_SECONDS + 1
+    assert oauth.read_consent(consent_ticket, "sess-1", secret) is None
+    assert oauth.verify_ticket(state_ticket, "oauth_state", secret) is None
+
+    # AuthRouter.state_ok validates binding, HMAC, expiry, and non-ASCII resilience.
+    now[0] = 1_700_000_000
+    router = AuthRouter(lambda r: web.conn, lambda r: web.settings, lambda *a, **kw: None, None, asset_version="v1")
+    state = router.new_state()
+    assert router.state_ok(state, state) is True
+    assert router.state_ok(state, "") is False
+    assert router.state_ok(consent_ticket, consent_ticket) is False
+    assert router.state_ok("非ASCII", state) is False

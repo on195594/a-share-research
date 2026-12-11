@@ -357,3 +357,31 @@ def test_preauthenticated_mcp_read_tool_uses_physical_read_only_connection(remot
     assert result['isError'] is True
     with closing(db.migrate_database(path)) as conn:
         assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == 0
+
+
+def test_large_json_request_offloads_parse_to_threadpool(remote, monkeypatch):
+    client, tokens = remote
+    offloaded = []
+    real_threadpool = remote_mcp.run_in_threadpool
+
+    async def spy(func, *args, **kwargs):
+        if func is remote_mcp.parse_object:
+            offloaded.append(len(args[0]))
+        return await real_threadpool(func, *args, **kwargs)
+
+    monkeypatch.setattr(remote_mcp, 'run_in_threadpool', spy)
+    assert rpc(client, tokens['assistant'], 'tools/list').status_code == 200
+    assert offloaded == []
+
+    big_valid = call(client, tokens['assistant'], 'research_search', {'query': 'a' * 70000})
+    assert big_valid.get('isError') is True
+    assert len(offloaded) == 1 and offloaded[0] > 64 * 1024
+
+    big_bad = client.post(
+        '/mcp',
+        content=b'{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "pad": "' + b'x' * 70000,
+        headers={'Authorization': f'Bearer {tokens["assistant"]}', 'Accept': 'application/json',
+                 'Content-Type': 'application/json', 'Mcp-Protocol-Version': MODERN},
+    )
+    assert big_bad.status_code == 400
+    assert len(offloaded) == 2 and offloaded[1] > 64 * 1024

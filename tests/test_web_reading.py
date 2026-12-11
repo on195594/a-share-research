@@ -519,3 +519,24 @@ def test_method_page_requires_login_and_serves_reviewed_cards(reading_server, mo
         assert str(escape(card['method']['text'].splitlines()[0])) in page.text
         assert all(f'href="{source}"' in page.text for source in card['source_urls'])
     assert client.get('/methods/unknown-slug').status_code == 404
+
+
+def test_report_stance_wait_line_escapes_without_safe():
+    template_text = (ROOT / 'a_share_research/templates/report.html').read_text(encoding='utf-8')
+    assert '| safe' not in template_text
+    snippet = template_text[template_text.index('{% set show_wait_price ='):template_text.index('{% if sd and sd.has_prices %}')]
+    tpl = ENV.from_string(snippet)
+    html_both = tpl.render(
+        body={'stance': {'action': '等价格'}},
+        sc={'price': 123.45, 'valid_until': '2026-12-31<script>x</script>'},
+        sd=None, rows={},
+    )
+    assert '期望回报门槛价 <span class="num">123.45</span> 元，有效至 2026-12-31&lt;script&gt;x&lt;/script&gt;' in html_both
+    assert '<script>' not in html_both
+    html_until_only = tpl.render(
+        body={'stance': {'action': '等价格'}},
+        sc={'price': 123.45, 'valid_until': '2026-12-31'},
+        sd={'has_prices': True}, rows={},
+    )
+    assert '（有效至 2026-12-31）' in html_until_only
+    assert '门槛价' not in html_until_only

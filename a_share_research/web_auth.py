@@ -204,20 +204,13 @@ class AuthRouter(APIRouter):
             return self.after_login(request, resume)
         return self.render(request, "login.html", None, dev_login=settings.dev_login, resume=resume)
 
-    def _sign(self, message: str, request: Request | None = None) -> str:
-        settings = self.page_settings(request)
-        return hmac.new(settings.session_secret.encode(), b"oauth:" + message.encode(), hashlib.sha256).hexdigest()
-
     def new_state(self, request: Request | None = None) -> str:
-        # Self-verifying (nonce.expiry.mac): no server-side table an anonymous client could fill.
-        message = f"{secrets.token_urlsafe(16)}.{int(time.time()) + 600}"
-        return f"{message}.{self._sign(message, request)}"
+        # Self-verifying signed ticket: no server-side table an anonymous client could fill.
+        return oauth.sign_ticket("oauth_state", self.page_settings(request).session_secret, 600)
 
     def state_ok(self, state: str, bound: str, request: Request | None = None) -> bool:
-        message, _, mac = state.rpartition(".")
-        expiry = message.rpartition(".")[2]
-        return (bool(bound) and hmac.compare_digest(state, bound) and hmac.compare_digest(mac, self._sign(message, request))
-                and expiry.isdigit() and int(expiry) > time.time())
+        return (bool(bound) and hmac.compare_digest(state.encode(), bound.encode())
+                and oauth.verify_ticket(state, "oauth_state", self.page_settings(request).session_secret) is not None)
 
     def github_start(self, request: Request, resume: str = ""):
         settings = self.page_settings(request)
