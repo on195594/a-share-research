@@ -578,3 +578,41 @@ def test_snapshot_hash_tracks_nested_edits_and_order(change):
     restored = Material.from_snapshot(json.loads(json.dumps(after)))
     assert restored.snapshot()['sha256'] == after['sha256']
     assert material.snapshot() == after
+
+
+def test_linear_calls_verification_matches_db_call_prompt_and_verified_files_catches_tampering(tmp_path):
+    conn, run_id = research_db(tmp_path)
+    system = "系统前缀提示块" * 20
+    p0 = json.dumps({"messages": [{"role": "user", "content": system}], "tools": ["read_disclosure"]}, ensure_ascii=False)
+    c0 = db.log_call(conn, run_id, "explore", p0, response="ok-0", seconds=0.1, block=system)
+    p1 = json.dumps({"messages": [{"role": "user", "content": system}, {"role": "assistant", "content": "a1"}],
+                     "tools": ["read_disclosure"]}, ensure_ascii=False)
+    c1 = db.log_call(conn, run_id, "explore", p1, response="ok-1", seconds=0.1, base=(c0, p0))
+    p2 = json.dumps({"messages": [{"role": "user", "content": system}, {"role": "assistant", "content": "a1"},
+                                  {"role": "assistant", "content": "a2"}], "tools": ["read_disclosure"]}, ensure_ascii=False)
+    c2 = db.log_call(conn, run_id, "compose", p2, response="ok-2", seconds=0.1, base=(c1, p1))
+    assert [db.call_prompt(conn, cid) for cid in (c0, c1, c2)] == [p0, p1, p2]
+
+    problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
+    assert problems == [] and counts["calls"] == 3
+
+    # Corrupt chain (cycle) must still be caught cleanly by the linear checker.
+    other = db.create_run(conn, MATERIAL.code, status="done")
+    bad = db.log_call(conn, other, "explore", p0, response="bad", seconds=0.1)
+    conn.execute("UPDATE calls SET prompt_base = ? WHERE id = ?", (bad, bad))
+    broken, _ = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
+    assert any(f"模型调用 {bad}" in p for p in broken)
+    conn.close()
+
+    # verified_files matches full check on valid PDF, and detects size tampering immediately.
+    pdf_dir = tmp_path / "pdf"
+    pdf_dir.mkdir()
+    pdf_path = pdf_dir / (hashlib.sha256(b"%PDF-1.4 sample").hexdigest() + ".pdf")
+    pdf_path.write_bytes(b"%PDF-1.4 sample")
+    pdf_path.chmod(0o600)
+    db_clean = tmp_path / "clean.db"
+    db.migrate_database(db_clean).close()
+    valid_meta = {f"pdf/{pdf_path.name}": {"sha256": pdf_path.stem, "size": len(b"%PDF-1.4 sample")}}
+    assert integrity.check(db_clean, pdf_dir, verified_files=valid_meta)[0] == []
+    tampered_meta = {f"pdf/{pdf_path.name}": {"sha256": pdf_path.stem, "size": 999}}
+    assert any("大小与已核验清单不符" in p for p in integrity.check(db_clean, pdf_dir, verified_files=tampered_meta)[0])

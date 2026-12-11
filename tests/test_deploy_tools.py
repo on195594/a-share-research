@@ -111,12 +111,12 @@ def operations(tmp_path, monkeypatch, local_policy):
 
         backup = deploy.create_release_backup
 
-        def create_backup(database, destination):
+        def create_backup(database, destination, **kwargs):
             state.events.append(('backup',))
             assert not any(state.running.values())
             if failure == 'backup':
                 raise RuntimeError('backup failure')
-            return backup(database, destination)
+            return backup(database, destination, **kwargs)
 
         def ready(port, expected_schema=None):
             state.events.append(('ready', port))

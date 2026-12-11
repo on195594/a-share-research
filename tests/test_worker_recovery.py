@@ -414,3 +414,21 @@ time.sleep(30)
     ).fetchone()
     assert (scoring_row["status"], scoring_row["error_code"]) == ("failed", "unavailable")
     assert "判断记分中断" in scoring_row["error"] and scoring_row["finished_at"] is not None
+
+
+def test_worker_lane_lock_rejects_second_same_lane_and_allows_other_lane(conn, monkeypatch):
+    from a_share_research import fs_atomic
+
+    conn.close()
+    recover_calls = []
+    monkeypatch.setattr(worker, "recover", lambda *a, **kw: recover_calls.append(a))
+
+    with fs_atomic.file_lock(db.DATA / ".worker-slow.lock", blocking=False):
+        with pytest.raises(SystemExit) as exc:
+            worker.main(["--lane", "slow"])
+        assert exc.value.code != 0
+        assert recover_calls == []
+
+        # A different lane (fast) is independent and can still hold its own lock.
+        with fs_atomic.file_lock(db.DATA / ".worker-fast.lock", blocking=False):
+            pass

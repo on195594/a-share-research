@@ -399,3 +399,31 @@ def test_posted_batch_cannot_hide_invalid_evidence(ref_conn,payload):
     ref_conn.execute('INSERT INTO account_batches VALUES (?,?)',('posted',payload))
     with pytest.raises(ValueError):
         backup.required(ref_conn)
+
+
+def test_prestop_staged_originals_merges_delta_and_passes_untrusted_verify(backup_source, tmp_path):
+    source = backup_source
+    directory, conn, principal, sha, _ = source
+    pdf = attach_storage_pdf(source)
+    staging = tmp_path / 'staging'
+    staged_files = backup.stage_originals(directory, staging)
+    assert f'pdf/{pdf.name}' in staged_files
+    assert f'account-evidence/{sha}' in staged_files
+
+    # Add a new original AFTER pre-stop staging (delta during shutdown drain window).
+    delta_bytes = b'Invented post-staging deposit evidence'
+    delta_sha = evidence.store(directory / 'account-evidence', delta_bytes)
+    result = ledger.submit(
+        conn, principal, 'structural',
+        ledger.Batch(expected_version=0, evidence_hashes=[delta_sha],
+                     events=[dict(kind='deposit', cash='50', occurred_at='2026-11-03T10:00:00+08:00')],
+                     snapshot=dict(positions={}, cash='10050', market_values={}, total_assets='10050')),
+        directory / 'account-evidence',
+    )
+    assert result['status'] == 'posted'
+
+    bundle = tmp_path / 'bundle'
+    manifest = backup.create(directory / 'app.db', bundle, staged_dir=staging, staged_files=staged_files)
+    assert f'account-evidence/{delta_sha}' in manifest['files']
+    assert f'pdf/{pdf.name}' in manifest['files']
+    assert backup.verify(bundle)['ok'] is True

@@ -285,3 +285,59 @@ def test_model_preflight_script_checks_the_effective_profile_without_writing_the
         assert sorted(p.name for p in source.iterdir()) == ['auth.json']
     finally:
         source.chmod(0o700)
+
+
+def test_deploy_prestop_staging_cleans_up_on_abort_without_touching_database(backup_source, tmp_path, monkeypatch):
+    source_dir, conn, _, sha, _ = backup_source
+    conn.execute("UPDATE runs SET status='done'")
+    conn.commit()
+    evidence_dir = tmp_path / 'evidence'
+    before_bytes = (source_dir / 'app.db').read_bytes()
+    commands = []
+
+    def fake_run(*args):
+        commands.append(args)
+        if args[:2] == ('git', 'rev-parse'):
+            return 'a' * 40
+        if args[:2] == ('git', 'merge-base'):
+            return 'a' * 40
+        if args[:2] == ('git', 'status'):
+            return ''
+        if args[:2] == ('docker', 'image'):
+            return 'sha256:' + 'b' * 64
+        if args[:2] == ('docker', 'inspect') and '--format' in args:
+            return str(source_dir)
+        if args[:2] == ('docker', 'inspect'):
+            return json.dumps([{'Image': 'sha256:' + 'c' * 64, 'State': {'Running': True},
+                               'Config': {'Labels': {'com.docker.compose.config-hash': 'h'}, 'Env': ['GIT_COMMIT=' + 'a' * 40]}}])
+        if args[:2] == ('docker', 'ps'):
+            return 'cid'
+        if args[:2] == ('docker', 'run') and 'Settings' in args[-1]:
+            return ''
+        return ''
+
+    def fake_compose(*args):
+        if args[:2] == ('config', '--hash'):
+            return f'{args[2]} h'
+        if args[:2] == ('stop', '-t') and 'web' in args:
+            # Verify pre-stop staging happened while services were still running, then abort before backup.
+            assert any(p.name.startswith('.backup-staging-') for p in source_dir.iterdir())
+            raise RuntimeError('injected stop abort')
+        return ''
+
+    (tmp_path / '.git').mkdir()
+    monkeypatch.setattr(deploy, 'ROOT', tmp_path)
+    monkeypatch.setattr(deploy, 'run', fake_run)
+    monkeypatch.setattr(deploy, 'compose', fake_compose)
+    monkeypatch.setattr(deploy, 'verify_active_policy', lambda database: {'activation_id': 1, 'identity': 'ok'})
+    monkeypatch.setattr(deploy, 'model_preflight', lambda img, d: {'ok': True, 'pi_version': '1.0', 'profile_sha256': '0' * 64})
+    monkeypatch.setattr(deploy, 'entry_code_changed', lambda *a: False)
+
+    with pytest.raises(RuntimeError, match='injected stop abort'):
+        deploy.deploy('aaaaaaa', evidence_dir)
+
+    assert not any(p.name.startswith('.backup-staging-') for p in source_dir.iterdir())
+    assert (source_dir / 'app.db').read_bytes() == before_bytes
+    assert (source_dir / 'account-evidence' / sha).is_file()
+    state = json.loads((evidence_dir / 'release-state.json').read_text())
+    assert state['status'] == 'aborted_restarted'

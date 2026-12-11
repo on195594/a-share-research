@@ -7,8 +7,8 @@ import logging
 import signal
 import time
 
-from a_share_research import (api_keys, capital_decide, consensus_backfill, db, event_discovery, judgment_scoring,
-                              runner_process, screening, scans)
+from a_share_research import (api_keys, capital_decide, consensus_backfill, db, event_discovery, fs_atomic,
+                              judgment_scoring, runner_process, screening, scans)
 from a_share_research.db import claim_run
 from a_share_research.price import execute as execute_price
 from a_share_research.research import execute as execute_research
@@ -104,19 +104,25 @@ def main(argv: list[str] | None = None) -> None:
     runner_process.clear_shutdown()
     previous_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
-        with closing(db.open()) as conn:
-            api_keys.assert_no_active_research_keys(conn)
-            recover(conn, lane)
-            log.info("worker[%s] ready", lane)
-            try:
-                while not _stopping():
-                    if not run_once(conn, lane):
-                        if _stopping():
-                            break
-                        time.sleep(2)
-            except runner_process.WorkerShutdown:
-                pass
-            log.info("worker[%s] drained on SIGTERM", lane)
+        try:
+            lock_cm = fs_atomic.file_lock(db.DATA / f".worker-{lane}.lock", blocking=False)
+            with lock_cm:
+                with closing(db.open()) as conn:
+                    api_keys.assert_no_active_research_keys(conn)
+                    recover(conn, lane)
+                    log.info("worker[%s] ready", lane)
+                    try:
+                        while not _stopping():
+                            if not run_once(conn, lane):
+                                if _stopping():
+                                    break
+                                time.sleep(2)
+                    except runner_process.WorkerShutdown:
+                        pass
+                    log.info("worker[%s] drained on SIGTERM", lane)
+        except BlockingIOError:
+            log.error("worker[%s] 已有同槽位实例运行中；拒绝启动", lane)
+            raise SystemExit(1) from None
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
         stop_requested = False

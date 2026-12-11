@@ -6,12 +6,16 @@ backup, after a restore, or after an incident; it makes no network or model call
 """
 
 import argparse
+from collections.abc import Mapping
 import hashlib
 import json
+import os
 import sqlite3
+import stat
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
+from typing import Any
 
 from a_share_research import batches, db, gate, research_queries
 from a_share_research.account import audit, evidence, position_store
@@ -20,10 +24,69 @@ from a_share_research.policy import registry
 from a_share_research.evidence import material_hash
 
 
-def check(database: Path, pdf_dir: Path, evidence_dir: Path | None = None) -> tuple[list[str], dict]:
+def _verify_pdf_file(pdf: Path, expected: Mapping[str, Any] | None) -> str | None:
+    if expected is not None and expected.get("sha256") == pdf.stem and isinstance(expected.get("size"), int):
+        try:
+            st = os.lstat(pdf)
+        except OSError as exc:
+            return f"PDF {pdf.name}：无法读取原件（{exc.strerror}）"
+        if stat.S_ISREG(st.st_mode):
+            if st.st_size != expected["size"]:
+                return f"PDF {pdf.name}：大小与已核验清单不符"
+            return None
+    try:
+        with pdf.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != pdf.stem:
+                return f"PDF {pdf.name}：内容与文件名哈希不符"
+    except OSError as exc:
+        return f"PDF {pdf.name}：无法读取原件（{exc.strerror}）"
+    return None
+
+
+def _verify_evidence_files(
+    evidence_dir: Path, hashes: list[str], verified_files: Mapping[str, Mapping[str, Any]] | None
+) -> list[str]:
+    if not hashes:
+        return []
+    if verified_files is None:
+        return evidence.inspect_files(evidence_dir, hashes)
+    try:
+        dir_stat = os.lstat(evidence_dir)
+    except OSError:
+        return evidence.inspect_files(evidence_dir, hashes)
+    if not stat.S_ISDIR(dir_stat.st_mode) or stat.S_IMODE(dir_stat.st_mode) != 0o700:
+        return evidence.inspect_files(evidence_dir, hashes)
+    recheck: list[str] = []
+    problems: list[str] = []
+    for sha in sorted(set(hashes)):
+        expected = verified_files.get(f"account-evidence/{sha}")
+        if expected is not None and expected.get("sha256") == sha and isinstance(expected.get("size"), int):
+            try:
+                st = os.lstat(evidence_dir / sha)
+                if stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600:
+                    if st.st_size != expected["size"]:
+                        problems.append(f"账户凭证 {sha}：大小与已核验清单不符")
+                    continue
+            except OSError:
+                pass
+        recheck.append(sha)
+    if recheck:
+        problems.extend(evidence.inspect_files(evidence_dir, recheck))
+    return problems
+
+
+def check(
+    database: Path,
+    pdf_dir: Path,
+    evidence_dir: Path | None = None,
+    *,
+    verified_files: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[list[str], dict]:
     """Return (problems, counts); a missing directory or database file is itself a problem.
 
     evidence_dir defaults to account-evidence beside the database, as in the data directory and backups.
+    When verified_files is passed by an in-process caller that just streamed and hashed those bytes,
+    pdf and account-evidence files matching expected mode and size skip duplicate hashing.
     """
     if not database.is_file():
         return [f"数据库不存在：{database}"], {}
@@ -45,20 +108,16 @@ def check(database: Path, pdf_dir: Path, evidence_dir: Path | None = None) -> tu
         return [f"数据库完整性检查失败：{exc}"], {}
     finally:
         conn.close()
-    if hashes:
-        problems.extend(evidence.inspect_files(Path(evidence_dir or database.parent / "account-evidence").absolute(),
-                                               hashes))
+    evidence_path = Path(evidence_dir or database.parent / "account-evidence").absolute()
+    problems.extend(_verify_evidence_files(evidence_path, hashes, verified_files))
     counts["account_evidence"] = len(hashes)
     pdfs = sorted(pdf_dir.glob("*.pdf")) if pdf_dir.is_dir() else []
     for sha in sorted(set(required_pdfs) - {path.stem for path in pdfs}):
         problems.append(f"PDF {sha}.pdf：缺少已引用的原件")
     for pdf in pdfs:
-        try:
-            with pdf.open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != pdf.stem:
-                    problems.append(f"PDF {pdf.name}：内容与文件名哈希不符")
-        except OSError as exc:
-            problems.append(f"PDF {pdf.name}：无法读取原件（{exc.strerror}）")
+        expected = verified_files.get(f"pdf/{pdf.name}") if verified_files is not None else None
+        if problem := _verify_pdf_file(pdf, expected):
+            problems.append(problem)
     counts["pdfs"] = len(pdfs)
     return problems, counts
 
@@ -95,19 +154,15 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
             problems.append(f"任务 {run['id']}：运行身份无法解析")
         elif identity.get("material_sha256") not in (None, sha):
             problems.append(f"任务 {run['id']}：运行身份记录的材料哈希与快照不符")
+    blocks: dict[str, str] = {}
     for block in conn.execute("SELECT sha256, text FROM prompt_blocks"):
+        blocks[block["sha256"]] = block["text"]
         if hashlib.sha256(block["text"].encode()).hexdigest() != block["sha256"]:
             problems.append(f"共享提示块 {block['sha256']}：内容与哈希不符")
     for call in conn.execute("SELECT c.id FROM calls c JOIN calls p ON p.id=c.prompt_base WHERE c.run_id!=p.run_id"):
         problems.append(f"模型调用 {call['id']}：提示链引用了其他任务")
-    # Calls may store only appended rounds and cut out shared blocks; every call prompt must rebuild cleanly.
-    calls = 0
-    for call in conn.execute("SELECT id FROM calls ORDER BY id"):
-        calls += 1
-        try:
-            db.call_prompt(conn, call["id"])
-        except (ValueError, KeyError, TypeError):
-            problems.append(f"模型调用 {call['id']}：提示无法还原（前一轮或共享块缺失）")
+    # Calls may store only appended rounds and cut out shared blocks; verify in O(N) over topological chains.
+    calls = _verify_calls_linear(conn, blocks, problems)
     for run in conn.execute(
         "SELECT id FROM runs WHERE CASE WHEN identity IS NULL OR json_valid(identity)"
         " THEN replay_of IS NOT json_extract(identity, '$.replay_of') ELSE 1 END ORDER BY id"
@@ -145,6 +200,51 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
     _check_cycle_history(conn, problems)
     return problems, {"runs_with_material": len(materials), "calls": calls, "reports": reports,
                       **_check_relations(conn, problems)}
+
+
+def _resolve_call_prompt(text: str, ref_json: str | None, base_prompt: str | None, blocks: dict[str, str]) -> str:
+    if ref_json is not None:
+        ref = json.loads(ref_json)
+        sha = ref["sha256"]
+        if sha not in blocks:
+            raise ValueError(f"共享块 {sha} 不存在")
+        block_text = blocks[sha]
+        form = db._escaped(block_text) if ref["escaped"] else block_text
+        at = ref["at"]
+        if type(at) is not int or not 0 <= at <= len(text):
+            raise ValueError("共享块偏移量无效")
+        text = text[:at] + form + text[at:]
+    if base_prompt is not None:
+        return db.expand_prompt(base_prompt, text)
+    return text
+
+
+def _verify_calls_linear(conn: sqlite3.Connection, blocks: dict[str, str], problems: list[str]) -> int:
+    ref_count: dict[int, int] = dict(
+        conn.execute("SELECT prompt_base, COUNT(*) FROM calls WHERE prompt_base IS NOT NULL GROUP BY prompt_base")
+    )
+    resolved: dict[int, str] = {}
+    calls = 0
+    for call in conn.execute("SELECT id, prompt, prompt_base, prompt_block FROM calls ORDER BY id"):
+        calls += 1
+        call_id, base_id = call["id"], call["prompt_base"]
+        try:
+            if base_id is None or base_id in resolved:
+                prompt = _resolve_call_prompt(
+                    call["prompt"], call["prompt_block"], resolved[base_id] if base_id is not None else None, blocks
+                )
+                if ref_count.get(call_id, 0) > 0:
+                    resolved[call_id] = prompt
+            else:
+                db.call_prompt(conn, call_id)
+        except (ValueError, KeyError, TypeError):
+            problems.append(f"模型调用 {call_id}：提示无法还原（前一轮或共享块缺失）")
+        finally:
+            if base_id is not None and base_id in resolved:
+                ref_count[base_id] -= 1
+                if ref_count[base_id] <= 0:
+                    del resolved[base_id]
+    return calls
 
 
 def _check_cycle_history(conn: sqlite3.Connection, problems: list[str]) -> None:

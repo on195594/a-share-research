@@ -1,7 +1,6 @@
 """Release a prebuilt local image for a commit on origin/main."""
 
 import argparse
-import fcntl
 import json
 import logging
 import os
@@ -11,13 +10,15 @@ import signal
 import sqlite3
 import subprocess
 import time
+from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
 
-from a_share_research import backup as recovery, db
+from a_share_research import backup as recovery, db, fs_atomic
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE_REPOSITORY = "a-share-research-web"
@@ -87,16 +88,24 @@ def prune_backups(data: Path, keep: int = KEEP_BACKUPS) -> list[str]:
     return removed
 
 
-def create_release_backup(database: Path, destination: Path) -> dict:
+def create_release_backup(
+    database: Path,
+    destination: Path,
+    *,
+    staged_dir: Path | None = None,
+    staged_files: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict:
     """Keep the existing .db recovery entry alongside its verified raw-evidence bundle."""
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
-    manifest = recovery.create(database,destination.with_suffix('.bundle'))
+    manifest = recovery.create(
+        database, destination.with_suffix('.bundle'), staged_dir=staged_dir, staged_files=staged_files
+    )
     # A standalone copy preserves the documented .db entry and cannot mutate bundle bytes.
-    if recovery._copy(destination.with_suffix('.bundle')/'app.db',destination) != manifest['files']['app.db']:
+    if recovery._copy(destination.with_suffix('.bundle') / 'app.db', destination) != manifest['files']['app.db']:
         raise recovery.BackupError('发布备份数据库复制不一致')
-    recovery._sync_directory(destination.parent)
-    return dict(bundle=str(destination.with_suffix('.bundle')),files=len(manifest['files']),
+    fs_atomic.sync_directory(destination.parent)
+    return dict(bundle=str(destination.with_suffix('.bundle')), files=len(manifest['files']),
                 pdfs=sum(name.startswith('pdf/') for name in manifest['files']),
                 account_evidence=sum(name.startswith('account-evidence/') for name in manifest['files']))
 
@@ -156,24 +165,17 @@ def prune_images(current: dict[str, str], keep: int = KEEP_ROLLBACK_IMAGES) -> d
 @contextmanager
 def release_lock():
     """Serialize releases on this host."""
-    with (ROOT / '.git' / 'ashare-deploy.lock').open('a') as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError('已有发布正在运行') from None
-        yield
+    try:
+        with fs_atomic.file_lock(ROOT / '.git' / 'ashare-deploy.lock', blocking=False):
+            yield
+    except BlockingIOError:
+        raise RuntimeError('已有发布正在运行') from None
 
 
 def save_evidence(directory, name, value):
     """Write release evidence atomically."""
-    temporary = directory / (name + '.tmp')
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, directory / name)
-    recovery._sync_directory(directory)
+    payload = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8')
+    fs_atomic.write_bytes_atomic(directory / name, payload, mode=0o600)
 
 
 def verify_active_policy(database: Path, *, now: datetime | None = None) -> dict | None:
@@ -400,31 +402,43 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
             if not preflight['ok']:
                 raise RuntimeError(f"agent-runner 模型预检失败：{preflight.get('error')}；未切换服务")
         backup = data / f"backup-pre-{code}-{datetime.now(db.SHANGHAI):%Y%m%d-%H%M%S}.db"
-        manifest = dict(code=revision, before=before, new=images, backup=str(backup),
-                        backup_bundle=str(backup.with_suffix('.bundle')))
-        save('manifest.json', manifest)
-        save('release-state.json', state | dict(status='switching'))
+        staging = data / f".backup-staging-{code}-{os.getpid()}"
+        staged_files = None
         try:
-            if not offline:
-                compose('stop', '-t', '65', 'web')
-                idle(database, hold_frozen)  # Catch requests accepted before shutdown while workers can still finish.
-                compose('stop', '-t', '30', *(s for s in existing_services if s != 'web'))
-            idle(database, hold_frozen)
-            manifest['backup_counts'] = create_release_backup(database, backup)
-            if before['web']['image'] != images['web']:
-                run('docker', 'tag', before['web']['image'], f'{IMAGE_REPOSITORY}:rollback-{code}')
-            run('docker', 'tag', images['web'], f'{IMAGE_REPOSITORY}:latest')
-        except BaseException:
-            # Before migration the retained containers can reopen their original database.
-            status = 'failed_offline'
+            if (data / 'pdf').exists() or (data / 'account-evidence').exists():
+                staged_files = recovery.stage_originals(data, staging)
+            manifest = dict(code=revision, before=before, new=images, backup=str(backup),
+                            backup_bundle=str(backup.with_suffix('.bundle')))
+            save('manifest.json', manifest)
+            save('release-state.json', state | dict(status='switching'))
             try:
                 if not offline:
-                    status = 'restart_failed'
-                    compose('start', *existing_services)
-                    status = 'aborted_restarted'
-            finally:
-                save('release-state.json', state | dict(status=status))
-            raise
+                    compose('stop', '-t', '65', 'web')
+                    idle(database, hold_frozen)  # Catch requests accepted before shutdown while workers can still finish.
+                    compose('stop', '-t', '30', *(s for s in existing_services if s != 'web'))
+                idle(database, hold_frozen)
+                manifest['backup_counts'] = (
+                    create_release_backup(database, backup, staged_dir=staging, staged_files=staged_files)
+                    if staged_files is not None
+                    else create_release_backup(database, backup)
+                )
+                if before['web']['image'] != images['web']:
+                    run('docker', 'tag', before['web']['image'], f'{IMAGE_REPOSITORY}:rollback-{code}')
+                run('docker', 'tag', images['web'], f'{IMAGE_REPOSITORY}:latest')
+            except BaseException:
+                # Before migration the retained containers can reopen their original database.
+                status = 'failed_offline'
+                try:
+                    if not offline:
+                        status = 'restart_failed'
+                        compose('start', *existing_services)
+                        status = 'aborted_restarted'
+                finally:
+                    save('release-state.json', state | dict(status=status))
+                raise
+        finally:
+            if staging.exists() or staging.is_symlink():
+                shutil.rmtree(staging, ignore_errors=True)
 
         try:
             output = run('docker', 'run', '--rm', '--user', '1000:1000', '-v', f'{data}:/data', '-e', 'DATA_DIR=/data',
