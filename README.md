@@ -27,7 +27,7 @@ uv run python -m a_share_research.db migrate
 uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 ```
 
-- **单股运行与行情窗口**：按需运行 `uv run python -m a_share_research.worker --lane slow`（或 `fast`）、`uv run python -m a_share_research.research 600519 --question '最新财报改变了什么？'`；无参数运行固定评估集。非归档单股与回放的 `EVAL_REPORT_DIR` 须留在会话目录。优先 `--replay`；实时行情或以 SQLite 只读在线备份复制行情缓存时避开盘中与[定时窗口](#hermes-定时任务与同步)，不专测 `report_rc`（TuShare 卖方盈利预测接口）的在线验证设 `REPORT_RC_DAILY_BUDGET=0`。`TUSHARE_CACHE=0` 仅关闭响应缓存，不关闭日预算与冷却。不得裸 `cp` 运行中的生产数据库。
+- **单股运行与行情窗口**：按需运行 `uv run python -m a_share_research.worker --lane slow`（或 `fast`）、`METHOD_CARDS_DIR="$PWD/method-cards" uv run python -m a_share_research.research 600519 --question '最新财报改变了什么？'`；无参数运行固定评估集（宿主机直接调用 CLI 须显式传入 `METHOD_CARDS_DIR="$PWD/method-cards"`，以与 `compose.yaml` 中容器一致地加载运行方法卡）。非归档单股与回放的 `EVAL_REPORT_DIR` 须留在会话目录。优先 `--replay`；实时行情或以 SQLite 只读在线备份复制行情缓存时避开盘中与[定时窗口](#hermes-定时任务与同步)，不专测 `report_rc`（TuShare 卖方盈利预测接口）的在线验证设 `REPORT_RC_DAILY_BUDGET=0`。`TUSHARE_CACHE=0` 仅关闭响应缓存，不关闭日预算与冷却。不得裸 `cp` 运行中的生产数据库。
 
 ### 模型隔离、热覆写与回归测试
 
