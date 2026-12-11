@@ -1,10 +1,8 @@
 """Official disclosures from cninfo and structured financials from TuShare."""
 
-import fcntl
 import hashlib
 import json
 import logging
-import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -18,7 +16,7 @@ from a_share_research.core.providers.tushare_financials import TushareDividendPr
 from a_share_research.core.providers.tushare_valuation import TushareValuationProvider
 
 from a_share_research.db import DATA, SHANGHAI
-from a_share_research import db, market
+from a_share_research import db, fs_atomic, market
 from a_share_research.core import stock_codes
 from a_share_research.companies import SourceError, company
 
@@ -208,8 +206,7 @@ def _pages(pdf: Path, sha: str, mode: str) -> list[str]:
     if pages is not None:
         return pages
     db.DATA.mkdir(parents=True, exist_ok=True)
-    with open(db.DATA / ".pdf-extract.lock", "a+b") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with fs_atomic.file_lock(db.DATA / f".pdf-extract-{sha[:16]}.lock"):
         pages = _read_cached_pages(cache, identity)
         if pages is not None:
             return pages
@@ -239,9 +236,7 @@ def _read_cached_pages(cache: Path, identity: dict) -> list[str] | None:
 
 def _write_atomic(path: Path, payload: bytes) -> None:
     # A crash mid-write must not leave a truncated PDF or cache under the final name.
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_bytes(payload)
-    os.replace(tmp, path)
+    fs_atomic.write_bytes_atomic(path, payload, mode=0o644)
 
 
 def _frame(provider, fetch, *args, **kwargs) -> pd.DataFrame:

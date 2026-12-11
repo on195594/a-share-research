@@ -22,7 +22,7 @@ PURE_EXTRA = {
     "account/reconciliation.py", "account/positions.py", "account/cycle_models.py", "capital_simulation.py",
 } | RESEARCH_MODELS
 INFRA_MODULES = {
-    "db.py", "research_queries.py", "skill_bundle.py", "screening_factors.py", "companies.py", "market.py",
+    "db.py", "fs_atomic.py", "research_queries.py", "skill_bundle.py", "screening_factors.py", "companies.py", "market.py",
     "sources.py", "conditions.py", "industry.py", "evidence.py", "disclosure_checks.py", "price.py",
     "consensus_backfill.py", "api_keys.py", "oauth_store.py", "oauth.py", "login_token.py",
 }
@@ -151,7 +151,7 @@ def _assert_subdomain(path, target):
     edge = f"{path} -> {target}"
     assert path != "db.py", edge
     if source_domain == "core":
-        assert domain == "core", edge
+        assert domain == "core" or (path.startswith("core/providers/") and target == "fs_atomic.py"), edge
     if source_domain == "account":
         assert domain not in {"policy", "tools", "research", "research_tools", "screening", "web", "worker"}, edge
         assert target not in RESEARCH_MODELS, edge

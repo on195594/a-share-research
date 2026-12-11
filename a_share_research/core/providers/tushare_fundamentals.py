@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
 import time
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from a_share_research import fs_atomic
 from a_share_research.core.market_data import CACHE_MISSING, CACHE_STALE, MarketDataResult, now
 from a_share_research.core.providers.tushare_common import TushareProviderBase, TushareRateLimiter, request_fingerprint
 
@@ -91,17 +90,5 @@ class TushareFundamentalsProvider(TushareProviderBase):
                                 error_code=CACHE_MISSING, error_message=message, request_fingerprint=fingerprint)
 
     def _write_cache(self, industry_map: dict[str, str]) -> None:
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"industry_map": industry_map, "fetched_at": now()}, ensure_ascii=False)
-        temp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.cache_path.parent,
-                                             prefix=f".{self.cache_path.name}.", suffix=".tmp", delete=False) as temp_file:
-                temp_path = Path(temp_file.name)
-                temp_file.write(payload)
-                temp_file.flush()
-                os.fsync(temp_file.fileno())
-            temp_path.replace(self.cache_path)
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+        payload = json.dumps({"industry_map": industry_map, "fetched_at": now()}, ensure_ascii=False).encode("utf-8")
+        fs_atomic.write_bytes_atomic(self.cache_path, payload, mode=0o600)

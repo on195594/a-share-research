@@ -1,12 +1,11 @@
 """Principal-scoped scheduled captures and delivery acknowledgements."""
 from datetime import date, datetime, timedelta
-import fcntl
 import json
 import logging
 import os
 from urllib.parse import urlsplit
 
-from a_share_research import batches, db, gate, judgment_scoring, scans, service
+from a_share_research import batches, db, fs_atomic, gate, judgment_scoring, scans, service
 from a_share_research.account.ledger import LedgerError
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.market import redact_error
@@ -311,23 +310,19 @@ def run(ctx: Context, job: str, slot: str) -> dict:
     _slot_start(job, slot, datetime.fromisoformat(db.now()))
     # No SQLite write lock across collection. flock also releases on process death.
     lock = ctx.database.parent / f'.schedule-{ctx.principal.key_id}-{job}.lock'
-    with lock.open('a') as stream:
-        if ctx.nonblocking_schedule_lock:
-            try:
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ToolError('busy', '该定时任务正在执行，请稍后按原时段重试', 503) from None
-        else:
-            fcntl.flock(stream, fcntl.LOCK_EX)
-        row, start = _accept(ctx, job, slot, datetime.fromisoformat(db.now()))
-        replay = row['status'] != 'running'
-        if not replay:
-            _complete(ctx, row, start)
-        conn = ctx.connection
-        with db.transaction(conn):
-            registry._authorize(conn, ctx.principal)
-            row = service.scheduled_run(conn, ctx.principal, row['id'])
-            return _replay(conn, row) if replay else _view(row)
+    try:
+        with fs_atomic.file_lock(lock, blocking=not ctx.nonblocking_schedule_lock):
+            row, start = _accept(ctx, job, slot, datetime.fromisoformat(db.now()))
+            replay = row['status'] != 'running'
+            if not replay:
+                _complete(ctx, row, start)
+            conn = ctx.connection
+            with db.transaction(conn):
+                registry._authorize(conn, ctx.principal)
+                row = service.scheduled_run(conn, ctx.principal, row['id'])
+                return _replay(conn, row) if replay else _view(row)
+    except BlockingIOError:
+        raise ToolError('busy', '该定时任务正在执行，请稍后按原时段重试', 503) from None
 
 
 def ack(ctx: Context, run_id: int) -> dict:
