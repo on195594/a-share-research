@@ -42,7 +42,7 @@
 
 ## 当前部署
 
-- **当前线上生产基线**：已合入推送并部署至生产（`ab4e4e8`，`SCHEMA_VERSION = 32`，`BASELINE_SCHEMA_V32` 冻结 33 张表，后续迁移追加至 `POST_BASELINE_MIGRATIONS`）。全包按四层目录约定（`pure / infra / domain / entry`）组织，八项静态门禁覆盖单向依赖、0-SCC 无环、子域与认知隔离、纯计算闭合、非运维入口零 SQL、Web 轻启动、单一网络出口与 Runner 工具边界。[治理设计](designs/v32-architecture-governance.md)
+- **当前线上生产基线**：已合入推送并部署至生产（`ab4e4e8`，`SCHEMA_VERSION = 32`，`BASELINE_SCHEMA_V32` 冻结 33 张表，后续迁移追加至 `POST_BASELINE_MIGRATIONS`）。全包按四层目录约定（`pure / infra / domain / entry`）组织，八项静态门禁覆盖单向依赖、0-SCC 无环、子域与认知隔离、纯计算闭合、非运维入口零 SQL、Web 轻启动、单一网络出口与 Runner 工具边界（历史 v32 方案稿归档于提交 `cb56ade`）。
 - **研究与账本**。判断契约 27 以 `runs.intent` 区分请求、以 `SourceDoc.disposition` 核销公告。政策身份 schema 4 绑定所有者参数，持仓开仓政策基线另随周期修订。维护窗口使用旧镜像导出基准，再以新镜像执行离线切库对照。生产上线时间以发布回执为准。
 - **线上实时状态查询**：实际运行版本核对 Web 与快慢 worker 三个容器的 `GIT_COMMIT`。本机 `http://127.0.0.1:8620/ready` 返回数据库就绪态与 schema 版本；最新 `~/.local/share/a-share-research-evaluations/deploy-*/release-state.json` 的 `code` 是发布目标，`status` 记录发布结果。生效政策激活编号与参数通过 `ashare call policy_current` 查询；账本版本通过 `ashare call account_state` 查询；角色模型覆写通过 `DATA_DIR/models.json` 管理（单次研究实际采用的模型与契约以 `runs.identity` 为准）。
 - **回退与灾难恢复**：同 Schema 镜像回退以及跨数据库版本回退（如 `v32 → v31`，须获所有者当次授权并抬齐全部活跃自增表的序列高水位）统一遵循 [README 故障恢复与跨版本回退](../README.md#故障恢复与跨版本回退)。
