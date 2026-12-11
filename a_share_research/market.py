@@ -16,13 +16,18 @@ from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
-from a_share_research.core.market_data import EMPTY_RESPONSE, UNKNOWN_ERROR, MarketDataError, MarketDataResult
+from a_share_research.core.market_data import (
+    AUTH_MISSING, EMPTY_RESPONSE, INVALID_ARGUMENT, PERMISSION_DENIED, UNKNOWN_ERROR,
+    MarketDataError, MarketDataResult,
+)
 from a_share_research.core.providers.sina_quotes import (
     PriceQuote, SINA_BATCH_SIZE, fetch_current_price_quotes as fetch_current_price_quotes,
     fetch_sina_batch_quotes, fetch_sina_lines, positive_field, sina_fields,
 )
 from a_share_research.core.providers.http_common import redact_credentials
-from a_share_research.core.providers.tushare_common import checked_client, classify_tushare_exception
+from a_share_research.core.providers.tushare_common import (
+    TushareHTTPError, checked_client, classify_tushare_exception, is_transient_network_error,
+)
 from a_share_research.core.stock_codes import to_tushare_stock_code
 
 from a_share_research import db
@@ -47,6 +52,9 @@ HISTORICAL_APIS = {"daily", "daily_basic", "adj_factor", "fund_daily", "fund_adj
 CONDITION_APIS = {"index_member_all", "fut_basic", "fut_mapping", "fut_daily", "cn_pmi", "cn_m", "sf_month",
                   "shibor", "shibor_lpr", "cn_cpi", "cn_ppi", "us_tycr", "fx_daily"}
 _condition_last_call = 0.0
+_condition_lock = threading.Lock()
+_pruned_snapshot_day: tuple[Path, str] | None = None
+_pruned_snapshot_lock = threading.Lock()
 REPORT_RC_DAILY_BUDGET = 8
 REPORT_RC_ROW_CAP = 3000  # 上限未经官方文档核实，达到即视为可能截断
 REPORT_RC_MIN_INTERVAL = 61  # Leave margin around TuShare's one-request-per-minute quota.
@@ -60,15 +68,17 @@ def _tushare_cache_key(api: str, params: dict) -> str | None:
     key = {"api": api, "params": params}
     if api in CONDITION_APIS:
         # A dated snapshot also covers catalogs and monthly publication/revision lag.
-        key["snapshot_day"] = today.isoformat()
-    else:
-        bound = params.get("trade_date") or params.get("end_date")
-        try:
-            historical = bool(bound) and date.fromisoformat(str(bound)) < today
-        except ValueError:
-            return None
-        if not historical or api not in FINANCIAL_APIS | HISTORICAL_APIS:
-            return None
+        day = today.isoformat()
+        key["snapshot_day"] = day
+        digest = hashlib.sha256(json.dumps(key, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        return f"snapshot:{day}:{digest}"
+    bound = params.get("trade_date") or params.get("end_date")
+    try:
+        historical = bool(bound) and date.fromisoformat(str(bound)) < today
+    except ValueError:
+        return None
+    if not historical or api not in FINANCIAL_APIS | HISTORICAL_APIS:
+        return None
     return hashlib.sha256(json.dumps(key, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -278,10 +288,27 @@ def query(pro, api: str, *, normalize: Callable[[Any], MarketDataResult[pd.DataF
         try:
             # Python's JSON float encoding preserves precision and leaves date/code strings intact.
             data = json.dumps(frame.to_dict(orient="split"), ensure_ascii=False)
-            _cache_connection().execute("INSERT OR REPLACE INTO tushare_cache VALUES (?, ?, ?)", (key, data, db.now()))
+            conn = _cache_connection()
+            if api in CONDITION_APIS:
+                _prune_stale_snapshots(conn)
+            conn.execute("INSERT OR REPLACE INTO tushare_cache VALUES (?, ?, ?)", (key, data, db.now()))
         except Exception:
             log.warning("TuShare %s cache write failed", api, exc_info=True)
     return result
+
+
+def _prune_stale_snapshots(conn: sqlite3.Connection) -> None:
+    """Drop prior-day snapshot:* entries once per Shanghai day per cache path."""
+    global _pruned_snapshot_day
+    today = datetime.now(SHANGHAI).date().isoformat()
+    cache_path = (db.DATA / "tushare_cache.db").resolve()
+    marker = (cache_path, today)
+    with _pruned_snapshot_lock:
+        if _pruned_snapshot_day == marker:
+            return
+        conn.execute("DELETE FROM tushare_cache WHERE key LIKE 'snapshot:%' AND key NOT LIKE ?",
+                     (f"snapshot:{today}:%",))
+        _pruned_snapshot_day = marker
 
 
 def _upstream_query(pro, api: str, params: dict) -> pd.DataFrame:
@@ -299,8 +326,11 @@ def _upstream_query(pro, api: str, params: dict) -> pd.DataFrame:
             conn.execute("INSERT OR REPLACE INTO tushare_cache VALUES ('shibor_lpr:last-call', '{}', ?)", (at.isoformat(),))
     if api in CONDITION_APIS:
         global _condition_last_call
-        time.sleep(max(0, 0.35 - (time.monotonic() - _condition_last_call)))
-        _condition_last_call = time.monotonic()
+        with _condition_lock:
+            wait = max(0.0, 0.35 - (time.monotonic() - _condition_last_call))
+            if wait > 0:
+                time.sleep(wait)
+            _condition_last_call = time.monotonic()
     try:
         frame = pro.query(api, **params)
         if api == "report_rc":
@@ -361,13 +391,26 @@ class ScreenError(Exception):
     pass
 
 
+def _non_retryable_query_error(exc: Exception) -> bool:
+    if isinstance(exc, (ReportRCBudgetExhausted, ReportRCCoolingDown)):
+        return True
+    if isinstance(exc, TushareHTTPError):
+        return not is_transient_network_error(exc)
+    if isinstance(exc.__cause__, TushareHTTPError) and not is_transient_network_error(exc.__cause__):
+        return True
+    code, message = classify_tushare_exception(exc, os.environ.get("TUSHARE_TOKEN"))
+    if code in (PERMISSION_DENIED, AUTH_MISSING, INVALID_ARGUMENT):
+        return True
+    return isinstance(exc, SourceError) and message.startswith((PERMISSION_DENIED, AUTH_MISSING, INVALID_ARGUMENT))
+
+
 def retrying_query(pro, api: str, **params) -> pd.DataFrame:
-    """Cached TuShare call with two retries; the last error names the endpoint and parameters."""
+    """Cached TuShare call with two retries for transient errors; fails fast on non-retryable errors."""
     for attempt in range(3):
         try:
             return query(pro, api, **params)
         except Exception as exc:
-            if attempt == 2:
+            if attempt == 2 or _non_retryable_query_error(exc):
                 raise ScreenError(f"{api} {params.get('ts_code') or params.get('trade_date') or ''}: {exc}") from exc
             time.sleep(1 + attempt * 2)
     raise AssertionError("unreachable")

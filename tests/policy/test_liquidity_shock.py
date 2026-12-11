@@ -224,8 +224,9 @@ def serve_day(monkeypatch, day, sina_text=""):
 
     monkeypatch.setattr(market, "full_table", full_table)
     monkeypatch.setattr(market, "retrying_query", retrying_query)
-    request = MagicMock(return_value=MagicMock(text=sina_text))
-    monkeypatch.setattr(sina_quotes.requests, "get", request)
+    import httpx
+    request = MagicMock(return_value=httpx.Response(200, content=sina_text.encode("gbk")))
+    monkeypatch.setattr(sina_quotes._CLIENT, "get", request)
     return request
 
 
@@ -357,7 +358,7 @@ def test_unpublished_limits_add_nothing(monkeypatch):
 
     monkeypatch.setattr(market, "client", lambda: object())
     monkeypatch.setattr(market, "full_table", lambda *a, **kw: pd.DataFrame(columns=["down_limit"]))
-    monkeypatch.setattr(sina_quotes.requests, "get", lambda *a, **kw: pytest.fail("no quote request"))
+    monkeypatch.setattr(sina_quotes._CLIENT, "get", lambda *a, **kw: pytest.fail("no quote request"))
     quote = sina_quotes.PriceQuote(42.0, "2026-12-07", "08:50:00", "sina")
     now = datetime(2026, 12, 7, 8, 50, tzinfo=CST)
     assert market.fetch_stop_review(["600036"], {"600036": quote}, now) == ({"600036": quote}, None)

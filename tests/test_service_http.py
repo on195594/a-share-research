@@ -3,7 +3,6 @@ import json
 
 import httpx
 import pytest
-import requests
 
 from a_share_research import service
 from support.batches import groups
@@ -77,19 +76,17 @@ def test_historical_diagnostics_remain_read_only_and_labeled(server):
     # The captured successful report exercises the historical diagnostic case reading path.
     conn.execute("UPDATE runs SET kind='diagnostic',intent='diagnostic',request=? WHERE id=?",
                  (json.dumps({'source': {'event': 'evolution_case', 'evolution_id': root}}), run))
-    browser = requests.Session()
-    browser.trust_env = False
-    assert browser.post(url + '/auth/dev', headers={'Origin': url}, timeout=3).status_code == 200
-    before = conn.total_changes
-    for run_id in (root, run):
-        assert service.run_summary(conn, run_id)['kind'] == 'diagnostic'
-        page = browser.get(url + f'/runs/{run_id}', timeout=3)
+    with httpx.Client(trust_env=False, follow_redirects=True) as browser:
+        assert browser.post(url + '/auth/dev', headers={'Origin': url}, timeout=3).status_code == 200
+        before = conn.total_changes
+        for run_id in (root, run):
+            assert service.run_summary(conn, run_id)['kind'] == 'diagnostic'
+            page = browser.get(url + f'/runs/{run_id}', timeout=3)
+            assert page.status_code == 200 and '研究诊断' in page.text
+        assert service.report_view(conn, report)['purpose'] == 'diagnostic'
+        page = browser.get(url + f'/reports/{report}', timeout=3)
         assert page.status_code == 200 and '研究诊断' in page.text
-    assert service.report_view(conn, report)['purpose'] == 'diagnostic'
-    page = browser.get(url + f'/reports/{report}', timeout=3)
-    assert page.status_code == 200 and '研究诊断' in page.text
-    assert conn.total_changes == before
-    browser.close()
+        assert conn.total_changes == before
 
 
 def test_report_schema_describes_public_views():

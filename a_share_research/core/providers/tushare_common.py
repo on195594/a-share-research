@@ -8,16 +8,17 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import date, datetime
+from functools import partial
 from typing import Any, TypeVar, cast
 
+import httpx
 import pandas as pd
-import requests
 
 from a_share_research.core.market_data import (
     AUTH_MISSING, EMPTY_RESPONSE, INVALID_ARGUMENT, MISSING_COLUMNS, PERMISSION_DENIED, RATE_LIMITED,
     REMOTE_DISCONNECTED, SCHEMA_CHANGED, TIMEOUT, UNKNOWN_ERROR, MarketDataErrorCode, MarketDataResult, now,
 )
-from a_share_research.core.providers.http_common import redact_credentials
+from a_share_research.core.providers.http_common import RETRY_STATUS_CODES, make_client, redact_credentials
 
 T = TypeVar("T")
 Clock = Callable[[], float]
@@ -52,6 +53,10 @@ class TushareRateLimiter:
 _GLOBAL_RATE_LIMITER = TushareRateLimiter()
 
 
+TUSHARE_API_URL = "http://api.waditu.com/dataapi"
+_DEFAULT_HTTP_CLIENT = make_client(timeout=30.0)
+
+
 class TushareHTTPError(ConnectionError):
     """TuShare answered with an HTTP error status (e.g. its gateway's 502)."""
 
@@ -60,36 +65,53 @@ class TushareHTTPError(ConnectionError):
         super().__init__(f"TuShare {api} 返回 HTTP {status}，上游暂不可用，请稍后重试")
 
 
-def checked_client(token: str, timeout: int = 30) -> Any:
-    """A TuShare client that raises on HTTP error statuses.
+class TushareClient:
+    """Thread-safe TuShare HTTP client replacing tushare.pro.client.DataApi."""
 
-    tushare 1.4.29's DataApi.query returns an empty DataFrame for any non-2xx response, which
-    downstream reads as missing columns or no data, and report_rc would cache as a real empty day.
-    """
-    from tushare.pro.client import DataApi
+    def __init__(
+        self,
+        token: str,
+        timeout: float = 30.0,
+        *,
+        limiter: TushareRateLimiter | None = None,
+        http_client: httpx.Client | None = None,
+        url: str = TUSHARE_API_URL,
+    ) -> None:
+        self.token = token
+        self.timeout = timeout
+        self._limiter = limiter
+        self._http = http_client or _DEFAULT_HTTP_CLIENT
+        self._url = url
 
-    class CheckedDataApi(DataApi):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            # Screening shares one client across threads and requests.Session is not guaranteed thread-safe.
-            self._local = threading.local()
+    def query(self, api_name: str, fields: str = "", **kwargs: Any) -> pd.DataFrame:
+        if self._limiter is not None:
+            self._limiter.wait()
+        params = {"ts_type_name": self._url, **kwargs}
+        payload = {"api_name": api_name, "token": self.token, "params": params, "fields": fields}
+        res = self._http.post(f"{self._url}/{api_name}", json=payload, timeout=self.timeout)
+        status = getattr(res, "status_code", 200 if getattr(res, "ok", True) else 500)
+        if not 200 <= status < 300:
+            raise TushareHTTPError(api_name, status)
+        result = json.loads(res.text)
+        if result["code"] != 0:
+            raise Exception(result["msg"])
+        return pd.DataFrame(result["data"]["items"], columns=result["data"]["fields"])
 
-        # Preserve SDK request/decoding while pooling connections and checking HTTP status.
-        def query(self, api_name, fields="", **kwargs):
-            url = getattr(self, "_DataApi__http_url")
-            kwargs.setdefault("ts_type_name", url)
-            payload = {"api_name": api_name, "token": token, "params": kwargs, "fields": fields}
-            if not hasattr(self._local, "session"):
-                self._local.session = requests.Session()
-            res = self._local.session.post(f"{url}/{api_name}", json=payload, timeout=timeout)
-            if not res.ok:
-                raise TushareHTTPError(api_name, res.status_code)
-            result = json.loads(res.text)
-            if result["code"] != 0:
-                raise Exception(result["msg"])
-            return pd.DataFrame(result["data"]["items"], columns=result["data"]["fields"])
+    def __getattr__(self, name: str) -> Callable[..., pd.DataFrame]:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return partial(self.query, name)
 
-    return CheckedDataApi(token=token, timeout=timeout)
+
+def checked_client(
+    token: str,
+    timeout: float = 30.0,
+    *,
+    limiter: TushareRateLimiter | None = _GLOBAL_RATE_LIMITER,
+    http_client: httpx.Client | None = None,
+) -> TushareClient:
+    """A pooled, thread-safe TuShare client that raises on HTTP error statuses and enforces throttling."""
+    return TushareClient(token=token, timeout=timeout, limiter=limiter, http_client=http_client)
 
 
 def _exception_class_names(exc: Exception) -> set[str]:
@@ -97,6 +119,10 @@ def _exception_class_names(exc: Exception) -> set[str]:
 
 
 def is_transient_network_error(exc: Exception) -> bool:
+    if isinstance(exc, TushareHTTPError):
+        return exc.status in RETRY_STATUS_CODES
+    if isinstance(exc, httpx.TransportError):
+        return True
     return not _exception_class_names(exc).isdisjoint({
         "TimeoutError", "Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError"
     })
@@ -117,7 +143,18 @@ def call_with_network_retry(func: Callable[..., T], *args: Any, limiter: Tushare
 def classify_tushare_exception(exc: Exception, token: str | None = None) -> tuple[MarketDataErrorCode, str]:
     message = redact_credentials(str(exc), token)
     lowered = message.lower()
-    if is_transient_network_error(exc):
+    if isinstance(exc, TushareHTTPError):
+        if exc.status == 429:
+            code = RATE_LIMITED
+        elif exc.status == 403:
+            code = PERMISSION_DENIED
+        elif exc.status == 401:
+            code = AUTH_MISSING
+        elif 400 <= exc.status < 500:
+            code = INVALID_ARGUMENT
+        else:
+            code = REMOTE_DISCONNECTED
+    elif is_transient_network_error(exc):
         code = TIMEOUT if "timeout" in " ".join(_exception_class_names(exc)).lower() else REMOTE_DISCONNECTED
     elif any(marker in message for marker in ("权限", "积分")) or "permission" in lowered:
         code = PERMISSION_DENIED
@@ -231,7 +268,8 @@ class TushareProviderBase:
         return decode(value)
 
     def _build_client(self) -> Any:
-        return checked_client(cast(str, self.token))
+        # _request_frame already waits on self._rate_limiter before dispatching.
+        return checked_client(cast(str, self.token), limiter=None)
 
     @staticmethod
     def _frame_error(value: Any, source: str, fingerprint: str,

@@ -497,22 +497,16 @@ TUSHARE_502 = ("<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\
 
 
 def _tushare_response(status, text):
-    import requests
-    res = requests.Response()
-    res.status_code, res._content = status, text.encode()
-    return res
+    import httpx
+    return httpx.Response(status, content=text.encode())
 
 
 def test_tushare_http_error_names_the_status_instead_of_an_empty_frame(tmp_path, monkeypatch):
-    import requests
+    import httpx
     from a_share_research import research
-    from tushare.pro.client import DataApi
     monkeypatch.setenv("TUSHARE_TOKEN", "captured-response-only")
     monkeypatch.setenv("TUSHARE_CACHE", "0")
-    monkeypatch.setattr(requests.Session, "post", lambda *a, **k: _tushare_response(502, TUSHARE_502))
-    monkeypatch.setattr(requests, "post", lambda *a, **k: _tushare_response(502, TUSHARE_502))
-    # The unchecked SDK client is why the failure used to read as "返回数据缺少必要列".
-    assert DataApi("captured-response-only").fina_indicator(ts_code="601600.SH").shape == (0, 0)
+    monkeypatch.setattr(httpx.Client, "post", lambda *a, **k: _tushare_response(502, TUSHARE_502))
 
     conn = db.migrate_database(tmp_path / "isolated.db")
     run = db.create_run(conn, "601600")
@@ -525,22 +519,22 @@ def test_tushare_http_error_names_the_status_instead_of_an_empty_frame(tmp_path,
 
 
 def test_checked_tushare_client_keeps_sdk_decoding(monkeypatch):
-    import requests
+    import httpx
     from a_share_research.core.providers.tushare_common import checked_client
     calls = []
 
-    def post(session, url, json, timeout):
+    def post(client, url, json, timeout):
         calls.append((url, json, timeout))
         body = '{"code": 0, "msg": "", "data": {"fields": ["ts_code", "end_date"], "items": [["601600.SH", "20250930"]]}}'
         return _tushare_response(200, body)
-    pro = checked_client("captured-response-only")
-    monkeypatch.setattr(requests.Session, "post", post)
+    pro = checked_client("captured-response-only", limiter=None)
+    monkeypatch.setattr(httpx.Client, "post", post)
     frame = pro.fina_indicator(ts_code="601600.SH", fields="ts_code,end_date")
     assert frame.to_dict("records") == [{"ts_code": "601600.SH", "end_date": "20250930"}]
     url, payload, timeout = calls[0]
     assert url == "http://api.waditu.com/dataapi/fina_indicator" and timeout == 30
     assert payload["token"] == "captured-response-only" and payload["params"]["ts_code"] == "601600.SH"
     rate_limited = '{"code": 40203, "msg": "抱歉，您每分钟最多访问该接口200次", "data": null}'
-    monkeypatch.setattr(requests.Session, "post", lambda *a, **k: _tushare_response(200, rate_limited))
+    monkeypatch.setattr(httpx.Client, "post", lambda *a, **k: _tushare_response(200, rate_limited))
     with pytest.raises(Exception, match="每分钟最多访问"):
         pro.fina_indicator(ts_code="601600.SH")

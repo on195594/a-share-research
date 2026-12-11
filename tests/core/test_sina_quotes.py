@@ -7,7 +7,7 @@ minimal, named edits of a captured line, never new quote rows.
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import requests
+import httpx
 
 from a_share_research.core.providers import sina_quotes
 
@@ -17,9 +17,14 @@ INTRADAY = (CAPTURES / "20261119-0931-intraday.txt").read_text(encoding="utf-8")
 CODES = ["600036", "000001", "920189", "600900"]
 
 
+def _reply(text, status=200):
+    return httpx.Response(status, content=text.encode("gbk"))
+
+
 def _serve(monkeypatch, text):
-    request = MagicMock(return_value=MagicMock(text=text))
-    monkeypatch.setattr(requests, "get", request)
+    request = MagicMock(return_value=_reply(text))
+    monkeypatch.setattr(sina_quotes._CLIENT, "get", request)
+    monkeypatch.setattr("a_share_research.core.providers.http_common.time.sleep", lambda _: None)
     return request
 
 
@@ -56,9 +61,9 @@ def test_missing_symbol_and_network_failure_leave_no_quote(monkeypatch):
     request = _serve(monkeypatch, only_one)
     quotes = sina_quotes.fetch_current_price_quotes(["600036", "000001"])
     assert quotes["600036"].price == 43.33 and quotes["000001"] is None
-    request.side_effect = requests.RequestException("network down")
+    request.side_effect = httpx.ConnectError("network down")
     assert sina_quotes.fetch_current_price_quotes(["600036", "000001"]) == dict.fromkeys(["600036", "000001"])
-    assert request.call_count == 2
+    assert request.call_count == 3
 
 
 def test_batches_split_at_the_size_limit_and_fail_independently(monkeypatch):
@@ -69,16 +74,14 @@ def test_batches_split_at_the_size_limit_and_fail_independently(monkeypatch):
     assert [call.args[0].split("list=")[1] for call in request.call_args_list] == [
         "sh600036,sz000001,bj920189", "sh600900"]
     assert all(quotes[code] is not None for code in CODES)
-    request.side_effect = [MagicMock(text=INTRADAY), requests.RequestException("network down")]
+    request.side_effect = [_reply(INTRADAY), httpx.ConnectError("network down"), httpx.ConnectError("network down")]
     quotes = sina_quotes.fetch_sina_batch_quotes(CODES)
     assert quotes["600036"] is not None and quotes["600900"] is None
 
 
 def test_http_error_discards_the_batch_even_if_it_contains_quote_lines(monkeypatch):
-    response = requests.Response()
-    response.status_code = 503
-    response._content = INTRADAY.encode("gbk")
-    monkeypatch.setattr(requests, "get", MagicMock(return_value=response))
+    monkeypatch.setattr(sina_quotes._CLIENT, "get", MagicMock(return_value=_reply(INTRADAY, status=503)))
+    monkeypatch.setattr("a_share_research.core.providers.http_common.time.sleep", lambda _: None)
     assert sina_quotes.fetch_current_price_quotes(CODES) == dict.fromkeys(CODES)
 
 
@@ -94,3 +97,11 @@ def test_empty_batch_does_not_fetch(monkeypatch):
     request = _serve(monkeypatch, PREOPEN)
     assert sina_quotes.fetch_current_price_quotes([]) == {}
     request.assert_not_called()
+
+
+def test_redirect_response_is_rejected(monkeypatch, caplog):
+    monkeypatch.setattr(sina_quotes._CLIENT, "get", MagicMock(return_value=_reply(INTRADAY, status=302)))
+    monkeypatch.setattr("a_share_research.core.providers.http_common.time.sleep", lambda _: None)
+    with caplog.at_level("WARNING"):
+        assert sina_quotes.fetch_current_price_quotes(CODES) == dict.fromkeys(CODES)
+    assert any("HTTP 302" in record.message for record in caplog.records)

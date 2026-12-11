@@ -16,11 +16,11 @@ def activate(conn,**changes):
 
 def test_policy_page_requires_owner_session_not_an_api_key(server):
     conn,client,url,*_=server
-    response=client.get(url+'/policy',allow_redirects=False)
+    response=client.get(url+'/policy',follow_redirects=False)
     assert response.status_code==303 and response.headers['location']=='/login'
     assert '风险参数' not in response.text
     owner_token=api_keys.create(conn,'web-owner-not-a-session',role='owner')
-    response=client.get(url+'/policy',headers={'Authorization':'Bearer '+owner_token},allow_redirects=False)
+    response=client.get(url+'/policy',headers={'Authorization':'Bearer '+owner_token},follow_redirects=False)
     assert response.status_code==303
     client.post(url+'/auth/dev',headers={'Origin':url})
     page=client.get(url+'/policy')
@@ -107,7 +107,7 @@ def test_owner_adjusts_parameters_on_web_with_compare_and_swap(server):
     assert '回撤观察目标' not in page.text
     form=_adjust_form(page)|dict(max_position_risk_pct='3',max_portfolio_risk_pct='8',drawdown_halt_amount='20000',
                                    slippage_bps='10',off_account_strategy_cash='',untradable_boards=['STAR','BSE'])
-    response=client.post(url+'/policy/parameters',data=form,headers={'Origin':url},allow_redirects=False)
+    response=client.post(url+'/policy/parameters',data=form,headers={'Origin':url},follow_redirects=False)
     assert response.status_code==303
     current=registry._read_state(conn)
     parameters=current['manifest']['parameters']
@@ -116,7 +116,7 @@ def test_owner_adjusts_parameters_on_web_with_compare_and_swap(server):
     assert '单一持仓参考风险预算（%） 2.0→3' in current['activation']['reason']
     assert '组合参考风险预算' not in current['activation']['reason']
     # A resubmitted form is a no-op; a stale pointer is refused without adding a policy_versions row.
-    assert client.post(url+'/policy/parameters',data=form,headers={'Origin':url},allow_redirects=False).status_code==303
+    assert client.post(url+'/policy/parameters',data=form,headers={'Origin':url},follow_redirects=False).status_code==303
     assert registry._current(conn)['id']==current['activation']['id']
     versions_before=conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]
     stale=form|dict(max_position_risk_pct='4',request_id='another')
@@ -146,7 +146,7 @@ def test_policy_form_rejects_ambiguous_numbers_and_unknown_boards_and_ignores_bo
     same_order=_adjust_form(page)|dict(max_position_risk_pct='2',max_portfolio_risk_pct='8',
                                        drawdown_halt_amount='15000',slippage_bps='10',
                                        off_account_strategy_cash='',untradable_boards=['STAR','BSE'])
-    assert client.post(url+'/policy/parameters',data=same_order,headers={'Origin':url},allow_redirects=False).status_code==303
+    assert client.post(url+'/policy/parameters',data=same_order,headers={'Origin':url},follow_redirects=False).status_code==303
     assert registry._current(conn)['id']==before_id
     assert conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]==before_versions
 

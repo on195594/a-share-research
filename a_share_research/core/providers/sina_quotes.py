@@ -5,12 +5,17 @@ import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-import requests
-
 from a_share_research.core.market_data import ProviderTransportError
-from a_share_research.core.providers.http_common import DEFAULT_TIMEOUT, transport_errors
+from a_share_research.core.providers.http_common import (
+    DEFAULT_TIMEOUT,
+    check_status,
+    make_client,
+    request_with_retry,
+    transport_errors,
+)
 
 logger = logging.getLogger(__name__)
+_CLIENT = make_client(headers={"Referer": "https://finance.sina.com.cn"}, timeout=DEFAULT_TIMEOUT)
 
 
 @dataclass(frozen=True)
@@ -94,18 +99,20 @@ def fetch_sina_lines(codes: list[str], workers: int = 1) -> dict[str, str]:
     def fetch(batch: list[str]) -> dict[str, str]:
         try:
             with transport_errors("Sina quotes"):
-                response = requests.get(
+                response = request_with_retry(
+                    _CLIENT,
+                    "GET",
                     f"https://hq.sinajs.cn/list={','.join(sina_query_prefix(code) + code for code in batch)}",
-                    headers={"Referer": "https://finance.sina.com.cn"},
                     timeout=DEFAULT_TIMEOUT,
+                    max_attempts=2,
                 )
-                response.raise_for_status()
-                response.encoding = "gbk"
+                check_status(response)
+                text = response.content.decode("gbk", errors="replace")
         except ProviderTransportError as exc:
             logger.warning("Batch fetch current prices failed for %d symbols: %s", len(batch), exc)
             return {}
         wanted = set(batch)
-        return {parsed[0]: line for line in response.text.split("\n") if (parsed := sina_fields(line, wanted)) is not None}
+        return {parsed[0]: line for line in text.split("\n") if (parsed := sina_fields(line, wanted)) is not None}
 
     batches = [codes[start : start + SINA_BATCH_SIZE] for start in range(0, len(codes), SINA_BATCH_SIZE)]
     lines: dict[str, str] = {}

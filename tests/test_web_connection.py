@@ -102,7 +102,7 @@ def test_owner_switches_and_resets_research_models_on_settings_page(server, tmp_
     form = {"csrf": csrf, "author_provider": "openai-codex", "author_model": "candidate-model", "author_reasoning": "high",
             "author_max_tokens": "32000", "reviewer_provider": "openai-codex", "reviewer_model": "gpt-6.1-sol",
             "reviewer_reasoning": "high", "reviewer_max_tokens": "48000"}
-    assert client.post(url + "/connections/models", data=form, headers={"Origin": url}, allow_redirects=False).status_code == 303
+    assert client.post(url + "/connections/models", data=form, headers={"Origin": url}, follow_redirects=False).status_code == 303
     saved = json.loads((tmp_path / "models.json").read_text())
     assert saved["author"] == {"provider": "openai-codex", "model": "candidate-model", "reasoning": "high", "max_tokens": 32000}
     assert "已改用自定义模型" in client.get(url + "/connections").text

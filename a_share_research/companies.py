@@ -1,21 +1,33 @@
 """Public company identities and disclosure deadlines; no market-provider dependencies."""
 
 import re
-from datetime import date
-from functools import cache
+import threading
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from a_share_research.core import stock_codes
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+_STOCK_LIST_LOCK = threading.Lock()
+_STOCK_LIST_CACHE: tuple[str, dict[str, dict]] | None = None
 
 
 class SourceError(Exception):
     pass
 
 
-@cache
 def stock_list() -> dict[str, dict]:
+    """Fetch the listed A-share directory once per Shanghai day."""
+    global _STOCK_LIST_CACHE
     from a_share_research.core.providers import cninfo_disclosures
 
-    return cninfo_disclosures.fetch_stock_list()
+    today = datetime.now(SHANGHAI).date().isoformat()
+    with _STOCK_LIST_LOCK:
+        if _STOCK_LIST_CACHE is not None and _STOCK_LIST_CACHE[0] == today:
+            return _STOCK_LIST_CACHE[1]
+        fetched = cninfo_disclosures.fetch_stock_list()
+        _STOCK_LIST_CACHE = (today, fetched)
+        return fetched
 
 
 def company(code: str) -> dict:

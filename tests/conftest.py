@@ -88,7 +88,7 @@ def server(tmp_path):
     import time
     from pathlib import Path
 
-    import requests
+    import httpx
 
     from a_share_research import api_keys, db, service
     from support.delivery import saved
@@ -113,9 +113,7 @@ def server(tmp_path):
                                cwd=Path(__file__).resolve().parents[1],
                                stdout=log, stderr=log)
     listener.close()
-    client = requests.Session()
-    client.trust_env = False
-    client.headers["Authorization"] = f"Bearer {token}"
+    client = httpx.Client(trust_env=False, headers={"Authorization": f"Bearer {token}"})
     try:
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -123,7 +121,7 @@ def server(tmp_path):
             try:
                 if client.get(url + "/login", timeout=1).status_code == 200:
                     break
-            except (requests.ConnectionError, requests.Timeout):
+            except httpx.TransportError:
                 pass
             time.sleep(0.05)
         else:

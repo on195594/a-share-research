@@ -1,12 +1,12 @@
 """HTTP contracts for CNINFO disclosures and GitHub sign-in."""
 
-import io
+from contextlib import contextmanager
 import json
 from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 import pytest
-import requests
 
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.core.providers import cninfo_disclosures as cninfo
@@ -17,20 +17,29 @@ ANNOUNCEMENT = json.loads((DATA / "periodic-announcements.json").read_text())["i
 URL = cninfo.PDF_BASE + ANNOUNCEMENT["adjunctUrl"]
 
 
-def json_reply(value):
-    response = requests.Response()
-    response.status_code = 200
-    response._content = json.dumps(value).encode()
-    return response
+def json_reply(value, status=200):
+    return httpx.Response(status, content=json.dumps(value).encode())
 
 
 def pdf_reply(body, *, length=None, status=200):
-    response = requests.Response()
-    response.status_code = status
-    response.raw = io.BytesIO(body)
-    if length is not None:
-        response.headers["Content-Length"] = length
-    return response
+    headers = {"Content-Length": length} if length is not None else {}
+    return httpx.Response(status, content=body, headers=headers)
+
+
+def _stream_returning(side_effect):
+    items = iter(side_effect) if isinstance(side_effect, list) else None
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        item = next(items) if items is not None else side_effect
+        if isinstance(item, Exception):
+            raise item
+        try:
+            yield item
+        finally:
+            item.close()
+
+    return Mock(side_effect=stream)
 
 
 def test_stock_directory_retains_a_share_identities(monkeypatch):
@@ -38,13 +47,13 @@ def test_stock_directory_retains_a_share_identities(monkeypatch):
     row = {"code": ANNOUNCEMENT["secCode"], "zwjc": ANNOUNCEMENT["secName"],
            "orgId": ANNOUNCEMENT["orgId"], "category": "A股"}
     get = Mock(return_value=json_reply({"stockList": [row, row | {"code": "200001", "category": "B股"}]}))
-    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(cninfo._CLIENT, "get", get)
     assert cninfo.fetch_stock_list() == {row["code"]: row}
     assert get.call_args.args == ("https://www.cninfo.com.cn/new/data/szse_stock.json",)
 
 
 def test_stock_directory_transport_failure_is_safe(monkeypatch):
-    monkeypatch.setattr(requests.Session, "get", Mock(side_effect=requests.Timeout("private-proxy-detail")))
+    monkeypatch.setattr(cninfo._CLIENT, "get", Mock(side_effect=httpx.ReadTimeout("private-proxy-detail")))
     with pytest.raises(ProviderTransportError, match="巨潮公司目录") as failure:
         cninfo.fetch_stock_list()
     assert "private-proxy-detail" not in str(failure.value)
@@ -55,7 +64,7 @@ def test_company_search_pages_keep_filters_and_coverage(monkeypatch):
 
     post = Mock(side_effect=[json_reply({"announcements": [ANNOUNCEMENT], "hasMore": True}),
                              json_reply({"announcements": None, "hasMore": False})])
-    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setattr(cninfo._CLIENT, "post", post)
     monkeypatch.setattr(sources, "company", lambda code: {"orgId": ANNOUNCEMENT["orgId"]})
     code = ANNOUNCEMENT["secCode"]
     rows, coverage = sources._query_announcements(code, 7, "季度报告", sources.PERIODIC_CATEGORY, 5)
@@ -82,30 +91,33 @@ def test_discovery_rejects_malformed_announcement_rows():
 
 def test_pdf_exact_limit_preserves_original_bytes(monkeypatch):
     body = (DATA / "601138-buyback-announcement.pdf").read_bytes()
-    get = Mock(return_value=pdf_reply(body, length=str(len(body))))
-    monkeypatch.setattr(requests.Session, "get", get)
+    response = pdf_reply(body, length=str(len(body)))
+    stream = _stream_returning(response)
+    monkeypatch.setattr(httpx.Client, "stream", stream)
     assert cninfo.download_pdf(URL, max_bytes=len(body)) == body
-    assert get.call_args.kwargs["stream"] is True
-    assert get.call_args.kwargs["allow_redirects"] is False
+    assert cninfo._CLIENT.follow_redirects is False
+    assert response.is_closed
 
 
 @pytest.mark.parametrize("length", [None, "1", "malformed"])
 def test_pdf_actual_size_limit_survives_missing_or_false_content_length(monkeypatch, length):
     body = (DATA / "601138-buyback-announcement.pdf").read_bytes()
     response = pdf_reply(body, length=length)
-    monkeypatch.setattr(requests.Session, "get", Mock(return_value=response))
+    monkeypatch.setattr(httpx.Client, "stream", _stream_returning(response))
     with pytest.raises(ValueError, match="字节上限"):
         cninfo.download_pdf(URL, max_bytes=len(body) - 1)
-    assert response.raw.closed
+    assert response.is_closed
 
 
 def test_pdf_rejects_declared_oversize_before_read(monkeypatch):
-    response = pdf_reply(b"", length="100")
-    response.iter_content = Mock(side_effect=AssertionError("oversize body opened"))
-    monkeypatch.setattr(requests.Session, "get", Mock(return_value=response))
+    response = Mock(status_code=200, headers={"Content-Length": "100"})
+    response.raise_for_status = Mock()
+    response.iter_bytes = Mock(side_effect=AssertionError("oversize body opened"))
+    response.close = Mock()
+    monkeypatch.setattr(httpx.Client, "stream", _stream_returning(response))
     with pytest.raises(ValueError, match="字节上限"):
         cninfo.download_pdf(URL, max_bytes=99)
-    assert response.raw.closed
+    response.close.assert_called_once()
 
 
 def test_source_rejects_non_pdf_before_extraction(monkeypatch):
@@ -113,7 +125,7 @@ def test_source_rejects_non_pdf_before_extraction(monkeypatch):
 
     body = (DATA / "601138-buyback-announcement.pdf").read_bytes()
     # Damage only the captured signature; the remaining original bytes include valid PDF data.
-    monkeypatch.setattr(requests.Session, "get", Mock(return_value=pdf_reply(b"HTML" + body[4:])))
+    monkeypatch.setattr(httpx.Client, "stream", _stream_returning(pdf_reply(b"HTML" + body[4:])))
     doc = sources.announcement_document(ANNOUNCEMENT, ANNOUNCEMENT["secCode"])
     with pytest.raises(sources.SourceError, match="PDF"):
         sources.fetch(doc)
@@ -121,72 +133,113 @@ def test_source_rejects_non_pdf_before_extraction(monkeypatch):
 
 
 def test_pdf_stays_on_official_origin(monkeypatch):
-    response = pdf_reply(b"", status=302)
-    response.headers["Location"] = "https://elsewhere.invalid/document.pdf"
-    response.raw = Mock(spec=io.BytesIO, wraps=response.raw)
-    response.raw.read.side_effect = AssertionError("redirect body should stay unread")
-    # Keep Session's real redirect handling, including preparation of Response.next.
-    send = Mock(return_value=response)
-    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    called = []
+
+    def handler(request):
+        called.append(request.url)
+        return httpx.Response(302, headers={"Location": "https://elsewhere.invalid/document.pdf"}, content=b"redirect")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
+    monkeypatch.setattr(cninfo, "_CLIENT", client)
     with pytest.raises(ValueError, match="地址无效"):
         cninfo.download_pdf(URL.replace("cninfo.com.cn/", "cninfo.com.cn.example/"))
-    send.assert_not_called()
+    assert called == []
     with pytest.raises(ProviderTransportError, match="302"):
         cninfo.download_pdf(URL)
-    send.assert_called_once()
-    response.raw.read.assert_not_called()
-    response.raw.close.assert_called_once()
+    assert len(called) == 1
+    client.close()
 
 
 def test_pdf_http_error_and_interrupted_stream_are_transport_failures(monkeypatch):
-    unavailable = pdf_reply(b"", status=503)
-    unavailable.url = URL + "?token=private-detail"
-    interrupted = pdf_reply(b"")
-    interrupted.iter_content = Mock(side_effect=requests.exceptions.ChunkedEncodingError("private-detail"))
-    monkeypatch.setattr(requests.Session, "get", Mock(side_effect=[unavailable, interrupted]))
-    for response, detail in [(unavailable, "503"), (interrupted, "巨潮公告附件")]:
-        with pytest.raises(ProviderTransportError, match=detail) as failure:
-            cninfo.download_pdf(URL)
-        assert "private-detail" not in str(failure.value)
-        assert response.raw.closed
+    monkeypatch.setattr(cninfo.time, "sleep", lambda _: None)
+    unavailable = [pdf_reply(b"", status=503) for _ in range(3)]
+    interrupted_resp = Mock(status_code=200, headers={})
+    interrupted_resp.raise_for_status = Mock()
+    interrupted_resp.iter_bytes = Mock(side_effect=httpx.RemoteProtocolError("private-detail"))
+    interrupted_resp.close = Mock()
+    monkeypatch.setattr(httpx.Client, "stream", _stream_returning(unavailable))
+    with pytest.raises(ProviderTransportError, match="503") as failure:
+        cninfo.download_pdf(URL)
+    assert "private-detail" not in str(failure.value)
+    assert all(r.is_closed for r in unavailable)
+
+    monkeypatch.setattr(httpx.Client, "stream", _stream_returning([interrupted_resp] * 3))
+    with pytest.raises(ProviderTransportError, match="巨潮公告附件") as failure:
+        cninfo.download_pdf(URL)
+    assert "private-detail" not in str(failure.value)
+    assert interrupted_resp.close.call_count == 3
 
 
 def test_github_oauth_exchanges_code_then_looks_up_user(monkeypatch):
     grant = dict(client_id="client", client_secret="test-secret", code="test-code",
                  redirect_uri="https://client.example/oauth_callback")
     user = {"id": 123, "login": "owner"}
-    post = Mock(return_value=json_reply({"access_token": "test-token"}))
-    get = Mock(return_value=json_reply(user))
-    monkeypatch.setattr(requests, "post", post)
-    monkeypatch.setattr(requests.Session, "get", get)
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, str(request.url), dict(request.headers), request.content.decode()))
+        if request.url.host == "github.com":
+            return json_reply({"access_token": "test-token"})
+        return json_reply(user)
+
+    monkeypatch.setattr(github_oauth, "make_client",
+                        lambda **kw: httpx.Client(transport=httpx.MockTransport(handler), **kw))
     token = github_oauth.exchange_code(**grant)
     assert github_oauth.fetch_user(token) == user
-    assert post.call_args.args == ("https://github.com/login/oauth/access_token",)
-    assert post.call_args.kwargs["data"] == grant
-    assert get.call_args.args == ("https://api.github.com/user",)
-    assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer test-token"
-    for call in (post.call_args, get.call_args):
-        assert call.kwargs["allow_redirects"] is False and call.kwargs["timeout"] > 0
+    assert seen[0][:2] == ("POST", "https://github.com/login/oauth/access_token")
+    assert "code=test-code" in seen[0][3] and "client_secret=test-secret" in seen[0][3]
+    assert seen[1][:2] == ("GET", "https://api.github.com/user")
+    assert seen[1][2]["authorization"] == "Bearer test-token"
 
 
 def test_github_exchange_rejects_error_payload_and_hides_connection_details(monkeypatch):
-    post = Mock(side_effect=[json_reply({"error": "bad_verification_code", "error_description": "private-code"}),
-                             requests.ConnectionError("private-code")])
-    monkeypatch.setattr(requests, "post", post)
-    for detail in ("access token", "ConnectionError"):
-        with pytest.raises(ProviderTransportError, match=detail) as failure:
-            github_oauth.exchange_code(client_id="client", client_secret="secret", code="private-code",
-                                       redirect_uri="https://client.example/oauth_callback")
-        assert "private-code" not in str(failure.value)
+    def bad_payload(self, url, **kw):
+        return json_reply({"error": "bad_verification_code", "error_description": "private-code"})
+
+    monkeypatch.setattr(httpx.Client, "post", bad_payload)
+    with pytest.raises(ProviderTransportError, match="access token") as failure:
+        github_oauth.exchange_code(client_id="client", client_secret="secret", code="private-code",
+                                   redirect_uri="https://client.example/oauth_callback")
+    assert "private-code" not in str(failure.value)
+
+    monkeypatch.setattr(httpx.Client, "post", Mock(side_effect=httpx.ConnectError("private-code")))
+    with pytest.raises(ProviderTransportError, match="ConnectError") as failure:
+        github_oauth.exchange_code(client_id="client", client_secret="secret", code="private-code",
+                                   redirect_uri="https://client.example/oauth_callback")
+    assert "private-code" not in str(failure.value)
 
 
 @pytest.mark.parametrize("status, body", [(401, b""), (307, b""), (200, b"bad JSON"), (200, b"{}")])
 def test_github_user_rejects_http_and_json_failures(monkeypatch, status, body):
-    response = requests.Response()
-    response.status_code = status
-    response.url = "https://api.github.com/user?private-detail"
-    response._content = body
-    monkeypatch.setattr(requests.Session, "get", Mock(return_value=response))
+    monkeypatch.setattr(github_oauth, "make_client", lambda **kw: httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(status, content=body)), **kw))
+    monkeypatch.setattr("a_share_research.core.providers.http_common.time.sleep", lambda _: None)
     with pytest.raises(ProviderTransportError) as failure:
         github_oauth.fetch_user("private-detail")
     assert "private-detail" not in str(failure.value)
+
+
+def test_stock_list_refreshes_across_shanghai_days(monkeypatch):
+    from datetime import datetime as real_datetime
+    from a_share_research import companies
+
+    days = iter(["2026-12-10", "2026-12-10", "2026-12-11"])
+    fetches = 0
+
+    class FakeDate:
+        @classmethod
+        def now(cls, tz=None):
+            return real_datetime.fromisoformat(next(days) + "T10:00:00+08:00")
+
+    def fake_fetch():
+        nonlocal fetches
+        fetches += 1
+        return {"600519": {"code": "600519", "zwjc": f"贵州茅台{fetches}"}}
+
+    monkeypatch.setattr(companies, "_STOCK_LIST_CACHE", None)
+    monkeypatch.setattr(companies, "datetime", FakeDate)
+    monkeypatch.setattr(cninfo, "fetch_stock_list", fake_fetch)
+    first = companies.stock_list()
+    second = companies.stock_list()
+    third = companies.stock_list()
+    assert first == second and fetches == 2 and third["600519"]["zwjc"] == "贵州茅台2"

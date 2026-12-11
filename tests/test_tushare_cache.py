@@ -222,3 +222,58 @@ def test_readonly_legacy_cache_without_budget_table_serves_hit(pro, monkeypatch)
         assert fresh.calls == []
     finally:
         cache_path.chmod(0o644)
+
+
+def test_retrying_query_fails_fast_on_permission_denied(monkeypatch):
+    calls = 0
+    waits = []
+
+    class Denied:
+        def query(self, api, **params):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("抱歉，您没有权限访问该接口，权限由积分决定")
+
+    monkeypatch.delenv("TUSHARE_CACHE", raising=False)
+    monkeypatch.setattr(market.time, "sleep", waits.append)
+    with pytest.raises(screening.ScreenError, match="PERMISSION_DENIED"):
+        market.retrying_query(Denied(), "daily", ts_code="600519.SH")
+    assert calls == 1 and waits == []
+
+
+def test_snapshot_pruning_drops_stale_days_and_keeps_historical_keys(monkeypatch):
+    monkeypatch.delenv("TUSHARE_CACHE", raising=False)
+    monkeypatch.setattr(market, "_pruned_snapshot_day", None)
+
+    class DayQueries:
+        def query(self, api, **params):
+            return pd.DataFrame([{"cal_date": "20261112", "value": 1}])
+
+    pro = DayQueries()
+    # Store one bounded historical entry first; pruning must never touch non-snapshot historical hashes.
+    hist_params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"]}
+    market.query(pro, "income", **hist_params)
+    hist_key = market._tushare_cache_key("income", hist_params)
+
+    current_day = datetime(2026, 12, 10, 10, 0, tzinfo=db.SHANGHAI)
+
+    class FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current_day
+
+    monkeypatch.setattr(market, "datetime", FakeDateTime)
+    monkeypatch.setattr(market.time, "sleep", lambda _: None)
+    market.query(pro, "cn_pmi", m="202611")
+    day1_key = market._tushare_cache_key("cn_pmi", {"m": "202611"})
+    assert day1_key.startswith("snapshot:2026-12-10:")
+
+    current_day = datetime(2026, 12, 11, 10, 0, tzinfo=db.SHANGHAI)
+    market.query(pro, "cn_pmi", m="202611")
+    day2_key = market._tushare_cache_key("cn_pmi", {"m": "202611"})
+
+    with closing(sqlite3.connect(db.DATA / "tushare_cache.db")) as conn:
+        keys = {row[0] for row in conn.execute("SELECT key FROM tushare_cache").fetchall()}
+    assert day1_key not in keys
+    assert day2_key in keys
+    assert hist_key in keys

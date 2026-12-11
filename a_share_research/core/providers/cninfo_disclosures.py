@@ -1,23 +1,37 @@
 """CNINFO stock directory, announcement search and official PDF downloads."""
 
-from requests import Response, Session
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import httpx
 
 from a_share_research.core.market_data import ProviderTransportError
-from a_share_research.core.providers.http_common import make_session, transport_errors
+from a_share_research.core.providers.http_common import (
+    RETRY_BACKOFFS,
+    RETRY_STATUS_CODES,
+    check_status,
+    make_client,
+    request_with_retry,
+    transport_errors,
+)
 
 CNINFO = "https://www.cninfo.com.cn/new"
 PDF_BASE = "https://static.cninfo.com.cn/"
 MAX_PDF_BYTES = 64 * 1024 * 1024
 
 # The announcement search is an idempotent POST, so it can be retried like the GETs.
-_SESSION = make_session(allowed_methods=("GET", "POST"))
-_SESSION.headers.update({"User-Agent": "Mozilla/5.0", "Referer": "https://www.cninfo.com.cn/"})
+_CLIENT = make_client(
+    headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.cninfo.com.cn/"},
+    timeout=30.0,
+)
 
 
 def fetch_stock_list() -> dict[str, dict]:
     with transport_errors("巨潮公司目录"):
-        response = _SESSION.get(f"{CNINFO}/data/szse_stock.json", timeout=30)
-        response.raise_for_status()
+        response = request_with_retry(_CLIENT, "GET", f"{CNINFO}/data/szse_stock.json", timeout=30.0)
+        check_status(response)
         data = response.json()
     rows = data.get("stockList") if isinstance(data, dict) else None
     if not isinstance(rows, list):
@@ -35,20 +49,26 @@ def fetch_stock_list() -> dict[str, dict]:
 
 def query_announcements(
     *, since: str, until: str, stock: str, query: str, category: str,
-    page_size: int, max_pages: int, session: Session | None = None,
+    page_size: int, max_pages: int, session: Any | None = None,
 ) -> tuple[list[dict], bool]:
     """Fetch the bounded CNINFO result set and report whether more pages exist."""
-    http = _SESSION if session is None else session
+    http = _CLIENT if session is None else session
     rows: list[dict] = []
     has_more = False
     for page in range(1, max_pages + 1):
         with transport_errors("巨潮公告目录"):
-            response = http.post(f"{CNINFO}/hisAnnouncement/query", timeout=30, data={
-                "stock": stock, "tabName": "fulltext", "pageSize": str(page_size), "pageNum": str(page),
-                "column": "", "plate": "", "searchkey": query, "secid": "", "category": category,
-                "seDate": f"{since}~{until}", "sortName": "", "sortType": "", "isHLtitle": "false",
-            })
-            response.raise_for_status()
+            response = request_with_retry(
+                http,
+                "POST",
+                f"{CNINFO}/hisAnnouncement/query",
+                timeout=30.0,
+                data={
+                    "stock": stock, "tabName": "fulltext", "pageSize": str(page_size), "pageNum": str(page),
+                    "column": "", "plate": "", "searchkey": query, "secid": "", "category": category,
+                    "seDate": f"{since}~{until}", "sortName": "", "sortType": "", "isHLtitle": "false",
+                },
+            )
+            check_status(response)
             data = response.json()
         if not isinstance(data, dict) or "announcements" not in data:
             raise ValueError("巨潮公告目录返回格式异常")
@@ -64,13 +84,6 @@ def query_announcements(
     return rows, has_more
 
 
-def _reject_pdf_redirect(response: Response, **kwargs) -> None:
-    # Session would buffer the redirect body to prepare Response.next even with allow_redirects=False.
-    if 300 <= response.status_code < 400:
-        response.close()
-        raise ProviderTransportError(f"巨潮公告附件返回重定向 HTTP {response.status_code}")
-
-
 def download_pdf(url: str, *, max_bytes: int = MAX_PDF_BYTES) -> bytes:
     """Read at most max_bytes of PDF content from the official attachment host."""
     if not url.startswith(PDF_BASE):
@@ -78,21 +91,36 @@ def download_pdf(url: str, *, max_bytes: int = MAX_PDF_BYTES) -> bytes:
     if max_bytes <= 0:
         raise ValueError("PDF 下载字节上限须为正数")
     too_large = f"巨潮公告附件超过 {max_bytes} 字节上限"
-    payload = bytearray()
+    timeout = httpx.Timeout(120.0, connect=10.0)
     with transport_errors("巨潮公告附件"):
-        with _SESSION.get(url, timeout=(10, 120), stream=True, allow_redirects=False,
-                          hooks={"response": _reject_pdf_redirect}) as response:
-            response.raise_for_status()
+        for attempt in range(3):
+            payload = bytearray()
+            retry = False
             try:
-                length = int(response.headers.get("Content-Length", "0"))
-            except ValueError:
-                length = 0  # The stream itself is bounded even when this hint is unusable.
-            if length > max_bytes:
-                raise ValueError(too_large)
-            for chunk in response.iter_content(chunk_size=64 * 1024):
-                if len(payload) + len(chunk) > max_bytes:
-                    raise ValueError(too_large)
-                payload.extend(chunk)
+                with _CLIENT.stream("GET", url, timeout=timeout) as response:
+                    if 300 <= response.status_code < 400:
+                        raise ProviderTransportError(f"巨潮公告附件返回重定向 HTTP {response.status_code}")
+                    if response.status_code in RETRY_STATUS_CODES and attempt < 2:
+                        retry = True
+                    else:
+                        check_status(response)
+                        try:
+                            length = int(response.headers.get("Content-Length", "0"))
+                        except ValueError:
+                            length = 0  # The stream itself is bounded even when this hint is unusable.
+                        if length > max_bytes:
+                            raise ValueError(too_large)
+                        for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                            if len(payload) + len(chunk) > max_bytes:
+                                raise ValueError(too_large)
+                            payload.extend(chunk)
+                if not retry:
+                    break
+            except httpx.TransportError:
+                if attempt >= 2:
+                    raise
+            # Backoff before retrying transient 5xx or transport errors.
+            time.sleep(RETRY_BACKOFFS[min(attempt, len(RETRY_BACKOFFS) - 1)])
     if not payload.startswith(b"%PDF"):
         raise ValueError("巨潮公告附件不是 PDF")
     return bytes(payload)

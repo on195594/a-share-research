@@ -8,9 +8,9 @@ import time
 from contextlib import closing
 from datetime import date, datetime, timedelta
 
+import httpx
 import pandas as pd
 import pytest
-import requests
 
 from a_share_research import market, db, sources, valuation
 from a_share_research.core.providers.tushare_valuation import TushareValuationProvider, VALUATION_FIELDS
@@ -436,13 +436,11 @@ def test_combined_valuation_fetches_daily_basic_once(monkeypatch, age):
     # Replay a captured raw row at the HTTP boundary through the real provider.
     body = json.dumps({"code": 0, "data": {"fields": list(MARKET), "items": [list(MARKET.values())]}}).encode()
 
-    def post(session, url, json, timeout):
+    def post(client, url, json, timeout):
         calls.append(json)
-        reply = requests.Response()
-        reply.status_code, reply._content = 200, body
-        return reply
+        return httpx.Response(200, content=body)
 
-    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setattr(httpx.Client, "post", post)
     if age > 14:
         with pytest.raises(sources.SourceError, match="no valuation rows"):
             sources.valuation_with_history("600519")

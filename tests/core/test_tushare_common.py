@@ -5,8 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pandas as pd
-import requests
 
 import pytest
 
@@ -161,27 +161,39 @@ def captured_market_frame():
     return pd.DataFrame([json.loads(path.read_text())["market"]])
 
 
-def test_checked_client_pools_one_session_per_thread(monkeypatch):
+def test_checked_client_pools_one_client_and_respects_limiter(monkeypatch):
     from a_share_research.core.providers.tushare_common import checked_client
 
     frame = captured_market_frame()
-    reply = SimpleNamespace(ok=True, text=json.dumps({"code": 0, "data": {
-        "fields": list(frame.columns), "items": frame.values.tolist()}}))
+    reply = httpx.Response(200, content=json.dumps({"code": 0, "data": {
+        "fields": list(frame.columns), "items": frame.values.tolist()}}).encode())
     calls = []
 
-    def post(session, url, **kwargs):
-        calls.append((session, kwargs))
+    def post(self, url, **kwargs):
+        calls.append((self, kwargs))
         return reply
 
-    monkeypatch.setattr(requests.Session, "post", post)
-    client = checked_client("captured-response-only", timeout=17)
+    monkeypatch.setattr(httpx.Client, "post", post)
+    waits = []
+    limiter = SimpleNamespace(wait=lambda: waits.append(1))
+    client = checked_client("captured-response-only", timeout=17, limiter=limiter)
     for _ in range(2):
         pd.testing.assert_frame_equal(client.daily_basic(ts_code="600519.SH"), frame)
     with ThreadPoolExecutor(1) as pool:
         pool.submit(client.daily_basic, ts_code="600519.SH").result()
-    sessions = [session for session, _ in calls]
-    assert sessions[0] is sessions[1] and sessions[2] is not sessions[0]
+    clients = [http for http, _ in calls]
+    assert clients[0] is clients[1] is clients[2]
     assert {kwargs["timeout"] for _, kwargs in calls} == {17}
+    assert len(waits) == 3
+
+
+def test_non_retryable_tushare_http_error_does_not_retry():
+    from a_share_research.core.providers.tushare_common import TushareHTTPError, is_transient_network_error
+
+    assert is_transient_network_error(TushareHTTPError("daily", 502)) is True
+    assert is_transient_network_error(TushareHTTPError("daily", 429)) is True
+    assert is_transient_network_error(TushareHTTPError("daily", 403)) is False
+    assert is_transient_network_error(httpx.ReadTimeout("timeout")) is True
 
 
 @pytest.mark.parametrize("inject_client", [False, True])
@@ -206,3 +218,17 @@ def test_provider_cache_skips_limiter_and_respects_injected_clients(monkeypatch,
         assert result.status == "ok" and result.value["close"].tolist() == [series[day]]
     assert len(remote_calls) == len(waits) == (2 if inject_client else 1)
     assert (db.DATA / "tushare_cache.db").exists() is (not inject_client)
+
+
+def test_market_query_client_uses_global_rate_limiter(monkeypatch):
+    from a_share_research.core.providers import tushare_common
+
+    waits = []
+    monkeypatch.setenv("TUSHARE_TOKEN", "captured-response-only")
+    monkeypatch.setenv("TUSHARE_CACHE", "0")
+    monkeypatch.setattr(tushare_common._GLOBAL_RATE_LIMITER, "wait", lambda: waits.append(1))
+    reply = httpx.Response(200, content=b'{"code": 0, "data": {"fields": ["ts_code"], "items": [["600519.SH"]]}}')
+    monkeypatch.setattr(tushare_common._DEFAULT_HTTP_CLIENT, "post", lambda *a, **kw: reply)
+    frame = market.query(market.client(), "daily", ts_code="600519.SH", trade_date="20261112")
+    assert frame.to_dict("records") == [{"ts_code": "600519.SH"}]
+    assert waits == [1]

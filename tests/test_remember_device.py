@@ -4,7 +4,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import requests
+import httpx
 
 
 def digest(token):
@@ -19,14 +19,13 @@ def csrf(client, url):
 def register(client, url):
     client.post(url + '/auth/dev', headers={'Origin': url})
     response = client.post(url + '/auth/remember-device', data={'csrf': csrf(client, url)},
-                           headers={'Origin': url}, allow_redirects=False)
+                           headers={'Origin': url}, follow_redirects=False)
     assert response.status_code == 303
     return client.cookies.get('remember_device')
 
 
 def peer(client):
-    other = requests.Session()
-    other.trust_env = False
+    other = httpx.Client(trust_env=False)
     other.cookies.update(client.cookies)
     return other
 
@@ -40,12 +39,12 @@ def test_register_existing_session_and_restore_deep_link(server):
     assert 30 * 86400 - 5 < deadline - time.time() <= 30 * 86400
     old = client.cookies.get('session')
     conn.execute('UPDATE sessions SET expires_at=0')
-    response = client.get(url + '/policy', allow_redirects=False)
+    response = client.get(url + '/policy', follow_redirects=False)
     assert response.status_code == 200 and '投资政策' in response.text
     assert client.cookies.get('session') != old
     assert conn.execute('SELECT expires_at FROM remembered_devices').fetchone()[0] == deadline
     assert 'HttpOnly' in response.headers['set-cookie'] and 'SameSite=lax' in response.headers['set-cookie']
-    assert client.get(url + '/login', allow_redirects=False).headers['location'] == '/'
+    assert client.get(url + '/login', follow_redirects=False).headers['location'] == '/'
 
 
 def test_logout_revokes_device_and_all_its_sessions_only(server):
@@ -55,14 +54,13 @@ def test_logout_revokes_device_and_all_its_sessions_only(server):
     stolen.cookies.clear()
     stolen.cookies.set('remember_device', a.cookies.get('remember_device'))
     assert stolen.get(url + '/policy').status_code == 200
-    b = requests.Session()
-    b.trust_env = False
+    b = httpx.Client(trust_env=False)
     register(b, url)
-    response = a.post(url + '/logout', data={'csrf': csrf(a, url)}, headers={'Origin': url}, allow_redirects=False)
+    response = a.post(url + '/logout', data={'csrf': csrf(a, url)}, headers={'Origin': url}, follow_redirects=False)
     assert response.status_code == 303
     assert len(conn.execute('SELECT * FROM remembered_devices').fetchall()) == 1
-    assert stolen.get(url + '/policy', allow_redirects=False).headers['location'] == '/login'
-    assert b.get(url + '/policy', allow_redirects=False).status_code == 200
+    assert stolen.get(url + '/policy', follow_redirects=False).headers['location'] == '/login'
+    assert b.get(url + '/policy', follow_redirects=False).status_code == 200
 
 
 def test_csrf_cross_site_and_api_are_not_bypassed(server):
@@ -75,11 +73,11 @@ def test_csrf_cross_site_and_api_are_not_bypassed(server):
     register(client, url)
     conn.execute('UPDATE sessions SET expires_at=0')
     other = peer(client)
-    assert other.post(url + '/auth/remember-device', headers={'Origin': url}, allow_redirects=False).headers['location'] == '/login'
+    assert other.post(url + '/auth/remember-device', headers={'Origin': url}, follow_redirects=False).headers['location'] == '/login'
     # The device cookie restores page reads only: machine endpoints and writes never mint a session from it.
     for path in ('/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource/mcp'):
-        assert 'session' not in other.get(url + path, allow_redirects=False).cookies
-    write = other.post(url + '/connections/clients', headers={'Origin': url}, allow_redirects=False)
+        assert 'session' not in other.get(url + path, follow_redirects=False).cookies
+    write = other.post(url + '/connections/clients', headers={'Origin': url}, follow_redirects=False)
     assert write.headers['location'] == '/login' and 'session' not in write.cookies
     assert other.post(url + '/logout', headers={'Origin': url}).status_code == 403
 
@@ -88,13 +86,13 @@ def test_expiry_owner_change_and_malformed_tokens(server):
     conn, client, url, *_ = server
     register(client, url)
     conn.execute('UPDATE remembered_devices SET expires_at=?', (time.time() - 1,))
-    assert client.get(url + '/policy', allow_redirects=False).headers['location'] == '/login'
+    assert client.get(url + '/policy', follow_redirects=False).headers['location'] == '/login'
     register(client, url)
     conn.execute("UPDATE remembered_devices SET owner_id='different-owner'")
-    assert client.get(url + '/policy', allow_redirects=False).headers['location'] == '/login'
+    assert client.get(url + '/policy', follow_redirects=False).headers['location'] == '/login'
     client.cookies.clear()
     client.cookies.set('remember_device', 'invalid')
-    assert client.get(url + '/policy', allow_redirects=False).headers['location'] == '/login'
+    assert client.get(url + '/policy', follow_redirects=False).headers['location'] == '/login'
 
 
 def test_concurrent_recovery_and_logout(server):
@@ -112,12 +110,12 @@ def test_concurrent_recovery_and_logout(server):
         copy.cookies.clear()
         copy.cookies.set('remember_device', client.cookies.get('remember_device'))
     with ThreadPoolExecutor(max_workers=9) as pool:
-        pending = [pool.submit(c.get, url + '/policy', allow_redirects=False) for c in copies]
-        response = client.post(url + '/logout', data={'csrf': valid_csrf}, headers={'Origin': url}, allow_redirects=False)
+        pending = [pool.submit(c.get, url + '/policy', follow_redirects=False) for c in copies]
+        response = client.post(url + '/logout', data={'csrf': valid_csrf}, headers={'Origin': url}, follow_redirects=False)
         assert response.status_code == 303
         [p.result() for p in pending]
     assert conn.execute('SELECT COUNT(*) FROM device_sessions').fetchone()[0] == 0
-    assert all(c.get(url + '/policy', allow_redirects=False).status_code == 303 for c in copies)
+    assert all(c.get(url + '/policy', follow_redirects=False).status_code == 303 for c in copies)
 
 
 def test_restored_session_never_outlives_device(server):
@@ -177,7 +175,7 @@ def test_registration_returns_to_local_page_only(server):
     conn, client, url, *_ = server
     register(client, url)
     for path, expected in (('/policy', '/policy'), ('https://evil.example', '/'), ('//evil.example', '/'), ('/\\evil.example', '/'), ('/policy?next=evil', '/')):
-        response = client.post(url + '/auth/remember-device', data={'csrf': csrf(client, url), 'return_path': path}, headers={'Origin': url}, allow_redirects=False)
+        response = client.post(url + '/auth/remember-device', data={'csrf': csrf(client, url), 'return_path': path}, headers={'Origin': url}, follow_redirects=False)
         assert response.status_code == 303 and response.headers['location'] == expected
 
 
@@ -187,11 +185,11 @@ def test_lost_registration_response_does_not_leave_live_orphan(server):
     original_session = client.cookies.get('session')
     client.cookies.clear()
     client.cookies.set('session', original_session)
-    response = client.post(url + '/auth/remember-device', data={'csrf': csrf(client, url)}, headers={'Origin': url}, allow_redirects=False)
+    response = client.post(url + '/auth/remember-device', data={'csrf': csrf(client, url)}, headers={'Origin': url}, follow_redirects=False)
     assert response.status_code == 303
     assert conn.execute('SELECT COUNT(*) FROM remembered_devices').fetchone()[0] == 1
     assert not conn.execute('SELECT 1 FROM remembered_devices WHERE token_hash=?', (digest(token),)).fetchone()
-    assert client.get(url + '/policy', allow_redirects=False).status_code == 200
+    assert client.get(url + '/policy', follow_redirects=False).status_code == 200
 
 
 def test_concurrent_registration_tokens_all_revoked_on_logout(server):
@@ -200,12 +198,12 @@ def test_concurrent_registration_tokens_all_revoked_on_logout(server):
     valid_csrf = csrf(client, url)
     copies = [peer(client) for _ in range(2)]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        responses = list(pool.map(lambda c: c.post(url + '/auth/remember-device', data={'csrf': valid_csrf}, headers={'Origin': url}, allow_redirects=False), copies))
+        responses = list(pool.map(lambda c: c.post(url + '/auth/remember-device', data={'csrf': valid_csrf}, headers={'Origin': url}, follow_redirects=False), copies))
     assert all(r.status_code == 303 for r in responses)
     tokens = [c.cookies.get('remember_device') for c in copies]
     assert conn.execute('SELECT COUNT(*) FROM remembered_devices').fetchone()[0] == 1
-    assert client.post(url + '/logout', data={'csrf': valid_csrf}, headers={'Origin': url}, allow_redirects=False).status_code == 303
+    assert client.post(url + '/logout', data={'csrf': valid_csrf}, headers={'Origin': url}, follow_redirects=False).status_code == 303
     for c, token in zip(copies, tokens):
         c.cookies.clear()
         c.cookies.set('remember_device', token)
-        assert c.get(url + '/policy', allow_redirects=False).headers['location'] == '/login'
+        assert c.get(url + '/policy', follow_redirects=False).headers['location'] == '/login'
