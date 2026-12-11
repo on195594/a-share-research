@@ -7,6 +7,7 @@ from pathlib import Path
 import json
 
 import anyio
+import jsonschema
 import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
@@ -117,7 +118,7 @@ def scripted(monkeypatch, proposals):
                 declared = {t.name: t.input_schema for t in (await client.list_tools()).tools}
                 assert declared.keys() == {'submit_proposal', 'evaluate_legs', 'record_call'}
                 held = sorted(session.snapshot.holdings)
-                assert declared['submit_proposal'] == capital_decide.proposal_schema(held)
+                assert declared['submit_proposal'] == capital_decide.proposal_schema(held, session.research_limit)
                 assert declared['submit_proposal']['properties']['holdings']['required'] == held
                 assert declared['evaluate_legs'] == capital_decide.EVALUATE_LEGS_SCHEMA
                 assert '$defs' not in declared['evaluate_legs']
@@ -151,9 +152,54 @@ def test_evaluate_legs_schema_inlines_the_leg_without_changing_its_constraints()
 
 
 def test_proposal_schema_uses_omission_for_optional_leg_framework():
-    leg = capital_decide.proposal_schema([])['properties']['changes']['items']['properties']['legs']['items']
+    leg = capital_decide.proposal_schema([], 2)['properties']['changes']['items']['properties']['legs']['items']
     assert 'framework' not in leg['required']
     assert leg['properties']['framework'] == {'type': 'string', 'pattern': r'\S', 'title': 'Framework'}
+
+
+def test_research_target_tool_schema_matches_strict_write_model():
+    asks = capital_decide.proposal_schema([], 3)['properties']['research']
+    assert asks['maxItems'] == 3
+    ask = asks['items']
+    assert set(ask['properties']) == {'target'}
+    target = ask['properties']['target']
+    assert 'discriminator' not in target and '#/$defs/' not in json.dumps(target)
+    assert target['properties']['kind']['enum'] == ['card_gap', 'preset_question']
+    assert target['additionalProperties'] is False
+    for kind in ('card_gap', 'preset_question'):
+        ref = dict(kind=kind, code='600991', index=0)
+        jsonschema.validate(dict(target=ref), ask)
+        capital_recommendations.ResearchAsk.model_validate(dict(target=ref))
+        for invalid in (ref | dict(index=-1), ref | dict(index=True), ref | dict(index='0'),
+                        ref | dict(kind='text'), ref | dict(question='账户持仓')):
+            with pytest.raises(jsonschema.ValidationError):
+                jsonschema.validate(dict(target=invalid), ask)
+            with pytest.raises(ValueError):
+                capital_recommendations.ResearchAsk.model_validate(dict(target=invalid))
+
+
+@pytest.mark.parametrize('limit', [1, 3])
+def test_session_uses_frozen_research_limit(ready_account, monkeypatch, limit):
+    ctx, _ = ready_account
+    active = capital_decide.model_profile.load_active()
+    limits = active.profile.limits.model_copy(update={'capital_research_requests': limit})
+    frozen = active._replace(profile=active.profile.model_copy(update={'limits': limits}))
+    monkeypatch.setattr(capital_decide.model_profile, 'load_active', lambda: frozen)
+    asks = [dict(target=dict(kind='preset_question', code=code, index=0))
+            for code in ('600991', '600993', '601899')]
+    proposals = [KEEP | dict(research=asks)]
+    if limit < len(asks):
+        proposals.append(KEEP | dict(research=asks[:limit]))
+    invoke(ctx, 'capital_decision_request', {})
+    replies = scripted(monkeypatch, proposals)
+    assert capital_decide.tick(ctx.connection) and not replies[-1].is_error
+    if limit < len(asks):
+        assert replies[0].is_error and f'至多可请求 {limit} 家' in replies[0].structured_content['error']
+    calls, = ctx.connection.execute('SELECT calls FROM capital_decision_tasks').fetchone()
+    first = json.loads(calls)[0]
+    assert first['tools'][0]['parameters']['properties']['research']['maxItems'] == limit
+    assert f'至多 {limit} 家' in first['messages'][0]['content']
+    assert ctx.connection.execute("SELECT COUNT(*) FROM runs WHERE intent='capital_followup'").fetchone()[0] == limit
 
 
 def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeypatch):
@@ -161,7 +207,7 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
     conn = ctx.connection
     db.create_run(conn, '600991', status='running', run_request=UserQuestionRun(holdings_context=True))
     question = '利润是否转化为现金流？'
-    proposal = KEEP | dict(research=[dict(code='600991', question=question)])
+    proposal = KEEP | dict(research=[dict(target=dict(kind='preset_question', code='600991', index=1))])
     first = invoke(ctx, 'capital_decision_request', {})['data']
     scheduled = invoke(ctx, 'schedule_run', dict(job='capital_decide', slot='2026-11-27'))['data']
     assert scheduled['status'] == 'ready' and scheduled['text'] == '' and scheduled['result'] == first
@@ -190,12 +236,12 @@ def test_research_error_is_returned_for_correction(account, monkeypatch, code, p
     db.create_run(conn, '600991', status='running')
     db.create_run(conn, '600992', status='queued')
     invoke(ctx, 'capital_decision_request', {})
-    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(code=code, question='订单与收入增长能否持续？')]), KEEP])
+    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(target=dict(kind='preset_question', code=code, index=0))]), KEEP])
     assert capital_decide.tick(conn)
     rejected, accepted = replies
     assert rejected.is_error and not accepted.is_error
     error = rejected.structured_content['error']
-    assert 'research[0].code' in error and problem in error
+    assert 'research[0].target.code' in error and problem in error
     calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
     material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
     assert material['active_research'] == ['600991', '600992']
@@ -208,25 +254,26 @@ CARD_GAPS = ['缺三季末主要客户的合同到期日、逾期账龄及期后
              '缺应付票据逐月到期额、可提取授信和客户回款排期，无法判断集中到期时的资金余量。']
 
 
-# Edited wording, and a verbatim gap asked of a company whose card does not hold it, are both rejected.
-@pytest.mark.parametrize('code,question', [('600991', CARD_GAPS[0][:-1]), ('600991', CARD_GAPS[1].replace('缺', '缺少', 1)),
-                                           ('600993', CARD_GAPS[1])])
-def test_research_question_copies_a_blind_card_gap(account, monkeypatch, code, question):
+@pytest.mark.parametrize('code,index,size', [('600991', 2, 2), ('600993', 1, 0)])
+def test_research_question_resolves_index_on_the_selected_blind_card(account, monkeypatch, code, index, size):
     ctx, _ = account
     conn = ctx.connection
     real = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
         'reports'] if r['code'] == '601899.SH')
     run = db.create_run(conn, '600991', status='done')
     db.save_report(conn, run, '600991', '候选', real['period'], True, real['verdict'], real['body'] | dict(gaps=CARD_GAPS))
+    # A newer holdings-aware variant must never supply gap text for a blind follow-up.
+    private = db.create_run(conn, '600991', status='done', run_request=UserQuestionRun(holdings_context=True))
+    db.save_report(conn, private, '600991', '候选', real['period'], True, real['verdict'],
+                   real['body'] | dict(gaps=['知仓私有缺口']))
     invoke(ctx, 'capital_decision_request', {})
-    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(code=code, question=question)]),
-                                     KEEP | dict(research=[dict(code='600991', question=CARD_GAPS[1])])])
+    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(target=dict(kind='card_gap', code=code, index=index))]),
+                                     KEEP | dict(research=[dict(target=dict(kind='card_gap', code='600991', index=1))])])
     assert capital_decide.tick(conn)
     rejected, accepted = replies
     error = rejected.structured_content['error']
-    assert 'research[0].question' in error and not accepted.is_error
-    # The correction quotes only the asked company's copyable gaps.
-    assert (CARD_GAPS[1] in error, '没有 gaps' in error) == ((True, False) if code == '600991' else (False, True))
+    assert 'research[0].target.index' in error and not accepted.is_error
+    assert f'{code} 卡片 gaps' in error and f'共 {size} 项' in error
     calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
     material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
     assert material['research_questions'] == list(capital_recommendations.RESEARCH_QUESTIONS)
@@ -242,7 +289,7 @@ def test_research_question_copies_a_blind_card_gap(account, monkeypatch, code, q
     (buy(101), buy(100), 'rounded_to_lot', 'executable'),
     (dict(buy(100), changes=[dict(buy(100)['changes'][0], legs=[dict(side='buy', code='601899', shares=100, framework='A')])]),
      buy(100), 'framework 须为 C资源', 'executable'),
-    (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research[0].question', 'executable'),
+    (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research.0.question', 'executable'),
     (buy(100, valid_until='2026-11-27'), buy(100), 'valid_until', 'executable'),
     (buy('bad'), buy(100), 'changes.0.legs.0.shares', 'executable'),
 ])

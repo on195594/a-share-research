@@ -3,23 +3,23 @@ import copy
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 
 import pytest
 
-from a_share_research import validation
+from a_share_research import db, validation
 
 CAPTURE = json.loads(Path(__file__).with_name('data').joinpath('k7a-forecast-report.json').read_text())['report']
 
 
 def database(path):
-    with sqlite3.connect(path) as conn:
-        conn.execute('CREATE TABLE runs (id INTEGER, kind TEXT, replay_of INTEGER)')
-        conn.execute('CREATE TABLE reports (id INTEGER, run_id INTEGER, code TEXT, name TEXT, created_at TEXT, body TEXT, passed INTEGER)')
-        conn.execute("INSERT INTO runs VALUES (1, 'research', NULL)")
-        conn.execute('INSERT INTO reports VALUES (?,1,?,?,?,?,1)',
-                     (CAPTURE['id'], CAPTURE['code'], CAPTURE['body']['name'], CAPTURE['created_at'], json.dumps(CAPTURE['body'])))
+    with closing(db.migrate_database(path)) as conn, conn:
+        run_id = db.create_run(conn, CAPTURE['code'], status='done')
+        conn.execute('INSERT INTO reports (id,run_id,code,name,period,created_at,body,passed) VALUES (?,?,?,?,?,?,?,1)',
+                     (CAPTURE['id'], run_id, CAPTURE['code'], CAPTURE['body']['name'], CAPTURE['period'],
+                      CAPTURE['created_at'], json.dumps(CAPTURE['body'])))
     return str(path)
 
 
@@ -276,7 +276,6 @@ FEEDBACK = json.loads(Path(__file__).with_name('data').joinpath('research-method
 @pytest.mark.parametrize('request_json', [None, '{}', json.dumps({'question': '', 'feedback': None, 'parent_report_id': None})],
                          ids=['legacy-null', 'empty', 'current'])
 def test_corrections_are_dropped_before_first_forecast_marking(tmp_path, request_json):
-    from a_share_research import db
     assert FEEDBACK['feedback'] and FEEDBACK['parent_report_id']  # Real correction request of production run 17.
 
     def stored(name, correction_request):
@@ -303,6 +302,3 @@ def test_corrections_are_dropped_before_first_forecast_marking(tmp_path, request
     # Mutual check: the same earlier run without feedback is ordinary research and takes the first slot.
     plain = validation.load_forecasts(stored('plain', FEEDBACK | {'feedback': None}))
     assert sorted((i['report'], i['first']) for i in plain) == [(90, True)] * 2 + [(CAPTURE['id'], False)] * 2
-    # Old fixture schema: runs without a request column still load every captured forecast as first.
-    old = validation.load_forecasts(database(tmp_path / 'old-schema.db'))
-    assert [(i['report'], i['first']) for i in old] == [(CAPTURE['id'], True)] * 2

@@ -1,7 +1,7 @@
 """Offline v31 → v32 rehearsal in separate Python processes, using the archived v31 writers.
 
-The account, ETF close and report routing are structural variants. Equity closes, the legacy
-stance, batch candidates and the buyback announcement are checked-in historical captures.
+The account, ETF close and batch report routing (including its flat 601138 price) are structural
+variants. The other equity closes, legacy stance, batch candidates and buyback announcement are captures.
 """
 import hashlib
 import io
@@ -129,10 +129,10 @@ def seed_market(data):
     from a_share_research import market
 
     bars = captured('account-nav-closes-202611.json')
-    # Two complete sessions. The stable ETF at par is an explicit fixture assumption.
+    # Two complete sessions. The ETF at par and the flat 601138 close for A3 routing are structural variants.
     days = ['2026-11-12', '2026-11-13']
     series = {'601600.SH': bars['closes']['601600'], '601899.SH': bars['closes']['601899'],
-              '515800.SH': dict.fromkeys(days, 1.0), 'H00906.CSI': bars['index']}
+              '515800.SH': dict.fromkeys(days, 1.0), '601138.SH': dict.fromkeys(days, 50.0), 'H00906.CSI': bars['index']}
     with closing(sqlite3.connect(data / 'tushare_cache.db')) as conn, conn:
         conn.execute('CREATE TABLE tushare_cache(key TEXT PRIMARY KEY,data TEXT,created_at TEXT)')
 
@@ -178,6 +178,8 @@ def seed_market(data):
                   [[code, row['date'], row[field]] for code, row in mark['prices'].items()])
         frame('adj_factor', window | {'ts_code': '601600.SH'}, ['ts_code', 'trade_date', 'adj_factor'],
               [['601600.SH', day, mark['prices']['601600.SH']['adj']] for day in dates])
+        frame('adj_factor', window | {'ts_code': '601138.SH'}, ['ts_code', 'trade_date', 'adj_factor'],
+              [['601138.SH', day, 1.0] for day in dates])
 
 
 def seed_policy_and_capital(conn, owner):
@@ -302,7 +304,6 @@ def seed_runs(conn, data):
         ('capital-decision:question', 'research', {'question': '订单与收入增长能否持续？'}),
         ('event-discovery:question', 'research', {'events': events}),
         ('screening-batch:question', 'research', {'question': ''}),
-        ('old-batch-question', 'research', {'question': validation.BATCH_QUESTION}),
         ('old-event', 'research', {'events': events}),
         ('follow', 'research', {'question': '', 'parent_report_id': 1}),
         ('unparented-rerun', 'research', {'question': ''}),
@@ -327,7 +328,14 @@ def seed_runs(conn, data):
                 db.update_run(conn, run, created_at='2026-12-01T10:00:00+08:00', status='failed')
     service.submit(conn, '601899', '1:601899', requester='capital-decision', question='利润是否转化为现金流？')
     service.submit(conn, '601138', 'batch-1-601138')
-    service.submit(conn, '601138', 'batch2:601138', requester='screening-batch')
+    seat = service.submit(conn, '601138', 'batch2:601138', requester='screening-batch')
+    deep = service.submit(conn, '601600', 'old-batch-question', question=validation.BATCH_QUESTION)
+    # Reuse captured stance and valuation terms in both routing variants. The seat establishes
+    # 601138's provenance before scan-cited; both reports have a prior period eligible for V5.
+    for run, document in [(seat, doc), (deep, fdoc)]:
+        db.update_run(conn, run, created_at=OPENED)
+        report(run, document, dict(stance_calc=stance_body['stance_calc'], valuation_calc=older,
+                                   prior={'period': '2024-12-31'}, prior_status=[]), '需要谨慎', at=OPENED)
 
 
 def seed_batches(conn):
@@ -452,7 +460,7 @@ def test_two_environment_cutover_preserves_frozen_bytes_and_watermarks(frozen, c
     assert any(row['observation'] and row['entry'] for row in oracle['zones']['rows'])
     problems, counts = integrity.check(converted, data / 'pdf', data / 'account-evidence')
     assert problems == []
-    assert (counts['reports'], counts['calls'], counts['pdfs'], counts['account_evidence']) == (5, 3, 1, 2)
+    assert (counts['reports'], counts['calls'], counts['pdfs'], counts['account_evidence']) == (7, 3, 1, 2)
     with closing(sqlite3.connect(data / 'app.db')) as old, closing(sqlite3.connect(converted)) as new:
         assert new.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
         assert new.execute('PRAGMA foreign_key_check').fetchall() == []
@@ -508,11 +516,17 @@ def test_two_environment_cutover_preserves_frozen_bytes_and_watermarks(frozen, c
                 assert Decimal(line['seed_main_entry_basis']) == 1000 and Decimal(line['seed_additions_since_main']) == 0
                 assert line['dividend_checked_through'] == OPENED[:10]
         three = [batches.load(row) for row in new.execute('SELECT * FROM batches ORDER BY id')]
-        assert set(three[0]['groups']) >= {'L5', 'Q5', 'Q20', 'SQ3', 'SL3', 'TOP', 'BOTTOM'}
+        assert set(three[0]['groups']) == {'L5', 'Q5', 'Q20', 'SQ3', 'SL3', 'TOP', 'BOTTOM'}
         assert set(three[1]['groups']) == {'Q5', 'Q20', 'SQ3', 'S10'}
         assert set(three[2]['groups']) == {'Q20', 'S10'}
-        assert three[0]['groups']['Q20']['candidates'] == captured('batch-candidate-matrix.json')['rows']
-        assert three[0]['h1_meta']['order'] == captured('hypotheses_v3.json')['batch']['selection']['ranking']['order']
+        rows = captured('batch-candidate-matrix.json')['rows']
+        assert three[0]['groups']['Q20']['candidates'] == rows
+        assert three[0]['groups']['SQ3']['candidates'] == rows[:10]
+        order = captured('hypotheses_v3.json')['batch']['selection']['ranking']['order']
+        assert three[0]['h1_meta']['order'] == order
+        half = len(order) // 2
+        assert batches.ranking_halves(three[0]) == (order[:half], order[-half:])
+        assert [[b['id'], batches.returns(b)] for b in three] == oracle['hypotheses']['returns']
         assert three[0]['h1_meta']['judgment']['contract'] == 26 and three[0]['h1_meta']['frozen_by'] == 'owner'
         assert all(b['h1_meta'] is None for b in three[1:])
         assert new.execute('SELECT count(*) FROM policy_versions').fetchone()[0] == 2
@@ -523,6 +537,31 @@ def test_two_environment_cutover_preserves_frozen_bytes_and_watermarks(frozen, c
         inserted = conn.execute('INSERT INTO policy_evaluations(identity,activation_id,created_at,created_by,request_id,input,result) '
                                 "SELECT identity,id,?,1,'after-cutover','{}','{}' FROM policy_activations ORDER BY id DESC LIMIT 1", (AT,))
         assert inserted.lastrowid == 186
+
+
+def test_batch_scoring_and_seat_fill_provenance_survive_cutover(frozen, converted):
+    from a_share_research import candidates, db, research_queries
+
+    data, baseline = frozen
+    seat_key = research_queries.request_key('screening-batch', 'batch2:601138')
+    with closing(sqlite3.connect(data / 'app.db')) as old:
+        seat, question, batch_id = old.execute(
+            "SELECT r.id, u.request ->> '$.question', u.batch_id FROM reports r JOIN runs u ON u.id=r.run_id "
+            "WHERE u.request_id=?", (seat_key,)).fetchone()
+        assert question == '' and batch_id is None
+        deep, = old.execute("SELECT r.id FROM reports r JOIN runs u ON u.id=r.run_id "
+                            "WHERE u.request_id='old-batch-question' AND u.request ->> '$.question' != ''").fetchone()
+    # The converted fixture verifies every row against this archived v31 scoring output.
+    oracle = json.loads(baseline.read_text())
+    expected = {seat: 'active', deep: 'batch'}
+    for metric in ('V0', 'V4', 'V5'):
+        rows = oracle['validation'][metric]['rows']
+        assert {r['id']: r['source'] for r in rows if r['id'] in expected and 'latest' in r['returns']} == expected, metric
+    assert {r['report']: r['source'] for r in oracle['zones']['rows'] if r['report'] in expected} == expected
+    with closing(db.open(converted, read_only=True)) as conn:
+        library = candidates.library(conn)
+    row, = (r for r in library['visible'] + library['rest'] if r['code'] == '601138')
+    assert row['source'] == '年度池'
 
 
 @pytest.mark.parametrize(('day', 'has_events'), [('20261107', True), ('20261113', False)])

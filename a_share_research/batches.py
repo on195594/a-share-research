@@ -7,17 +7,12 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, model
 
 from a_share_research.core import stock_codes
 
-Code = Annotated[str, Field(pattern=stock_codes.CODE_RE.pattern)]
-PositiveId = Annotated[StrictInt, Field(gt=0)]
 
-
-class Value(BaseModel):
+class TrackedGroup(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-
-class TrackedGroup(Value):
-    codes: list[Code]
-    seats: PositiveId
+    codes: list[Annotated[str, Field(pattern=stock_codes.CODE_RE.pattern)]]
+    seats: Annotated[StrictInt, Field(gt=0)]
     candidates: list[dict[str, Any]] | None = None
 
     @model_validator(mode="after")
@@ -67,18 +62,11 @@ def group_return(entry: dict, mark: dict, codes: list[str], seats: int, cost: fl
     return (total / seats) * (1 - cost) - 1
 
 
-def _ordered_halves(batch: dict) -> tuple[list[str], list[str]]:
-    order = (batch.get("h1_meta") or {}).get("order") or []
-    half = len(order) // 2
-    return order[:half], order[len(order) - half:]
-
-
 def ranking_halves(batch: dict) -> tuple[list[str], list[str]] | None:
-    """Use frozen halves when present and otherwise split the forced order, omitting its odd middle."""
-    top, bottom = _ordered_halves(batch)
+    """H1 compares the two groups materialized when the ranking was frozen."""
     groups = batch["groups"]
-    top = groups.get("TOP", {}).get("codes", top)
-    bottom = groups.get("BOTTOM", {}).get("codes", bottom)
+    top = groups.get("TOP", {}).get("codes")
+    bottom = groups.get("BOTTOM", {}).get("codes")
     return (top, bottom) if top and bottom else None
 
 
@@ -86,11 +74,12 @@ def returns(batch: dict) -> dict | None:
     entry, mark, rule = batch.get("entry"), (batch.get("marks") or {}).get("latest"), batch["rule"]
     if not entry or not mark:
         return None
-    out = {name: group_return(entry, mark, group["codes"], group["seats"], rule["cost"])
-           for name, group in batch["groups"].items()}
-    for name, codes in zip(("TOP", "BOTTOM"), _ordered_halves(batch), strict=True):
-        if codes and name not in out:
-            out[name] = group_return(entry, mark, codes, len(codes), rule["cost"])
+    out = {}
+    for name, group in batch["groups"].items():
+        if group.get("candidates") is not None and not group["codes"]:
+            out[name] = None
+        else:
+            out[name] = group_return(entry, mark, group["codes"], group["seats"], rule["cost"])
     for code, b in mark["benchmarks"].items():
         out[code] = b["value"] / entry["benchmarks"][code]["value"] - 1
     return {"date": mark["date"], "values": out}
@@ -123,9 +112,7 @@ NEW_RULE = {
 
 
 def entry_codes(batch: dict) -> list[str]:
-    codes = [code for group in batch["groups"].values() for code in group["codes"]]
-    codes.extend((batch.get("h1_meta") or {}).get("order") or [])
-    return list(dict.fromkeys(codes))
+    return list(dict.fromkeys(code for group in batch["groups"].values() for code in group["codes"]))
 
 
 def small_rule(rule: dict) -> dict:

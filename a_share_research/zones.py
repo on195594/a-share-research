@@ -18,6 +18,7 @@ from pathlib import Path
 from a_share_research import market as market_gateway, report as report_body, validation, valuation
 from a_share_research.core.market_data import compact_date, positive_finite
 from a_share_research.db import SHANGHAI
+from a_share_research.research_queries import HOLDINGS_AWARE
 
 log = logging.getLogger(__name__)
 PE_RULE = "pe-percentile-5y"
@@ -211,12 +212,13 @@ def load_reports(database: str, contract: int | None = None) -> list[dict]:
     """V0 eligibility, but retain every usable valuation report (no monthly dedup)."""
     with closing(sqlite3.connect(Path(database).expanduser().resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         rows = conn.execute(
-            "SELECT r.id, r.code, r.name, r.created_at, u.request, r.body FROM reports r "
+            f"SELECT r.id, r.code, r.name, r.created_at, u.intent, {HOLDINGS_AWARE}, {validation.HAS_QUESTION}, "
+            "r.body FROM reports r "
             "JOIN runs u ON u.id = r.run_id WHERE r.passed = 1 AND u.kind = 'research' AND u.replay_of IS NULL"
         ).fetchall()
     reports = []
-    for report_id, code, name, created, request, body in rows:
-        src = validation.source(json.loads(request) if request else {})
+    for report_id, code, name, created, intent, aware, has_question, body in rows:
+        src = validation.source(intent, bool(aware), batch_question=bool(has_question))
         if src is None:
             continue
         body = report_body.load(body)

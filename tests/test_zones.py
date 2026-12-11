@@ -22,6 +22,7 @@ PE = {day.replace("-", ""): float(value)
       for table in PE_CAPTURE["tables"].values() for row in table if row["id"] == "M.pe_ttm"
       for day, value in row["values"].items()}
 METADATA = {r["id"]: r for r in V0["reports"]}
+INTENTS = {10: "feedback", 29: "batch_screen", 34: "user_question", 35: "user_question", 38: "user_question"}
 CAL = V0["trade_cal"]
 RAW = V0["daily"]
 ADJUSTED = {day: price * V0["adj_factor"][day] for day, price in RAW.items()}
@@ -32,7 +33,7 @@ def report(report_id=29, **changes):
     meta = METADATA[report_id]
     return {"id": report_id, "code": meta["code"], "name": meta["code"],
             "completed": datetime.fromisoformat(meta["created_at"]),
-            "source": validation.source(meta["request"]), "period": None,
+            "source": "batch" if report_id == 29 else "active", "period": None,
             "valuation_calc": {"rule": "valuation-v1", "zones": BOUNDS}} | changes
 
 
@@ -202,7 +203,7 @@ def test_load_reports_read_only_eligibility_and_no_monthly_dedup(tmp_path, monke
     database = tmp_path / "app.db"
     calc = {"rule": "valuation-v1", "zones": BOUNDS}
     with sqlite3.connect(database) as conn:
-        conn.executescript("CREATE TABLE runs (id INTEGER, kind TEXT, replay_of INTEGER, request TEXT);"
+        conn.executescript("CREATE TABLE runs (id INTEGER, kind TEXT, replay_of INTEGER, intent TEXT, request TEXT);"
                            "CREATE TABLE reports (id INTEGER, run_id INTEGER, code TEXT, name TEXT, "
                            "created_at TEXT, passed INTEGER, body TEXT);")
         cases = [(34, "research", None, 1, calc), (35, "research", None, 1, calc),
@@ -215,7 +216,8 @@ def test_load_reports_read_only_eligibility_and_no_monthly_dedup(tmp_path, monke
                  (29, "research", None, 1, calc)]
         for run_id, (report_id, kind, replay, passed, valuation) in enumerate(cases):
             meta = METADATA[report_id]
-            conn.execute("INSERT INTO runs VALUES (?, ?, ?, ?)", (run_id, kind, replay, json.dumps(meta["request"])))
+            conn.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)",
+                         (run_id, kind, replay, INTENTS[report_id], json.dumps(meta["request"])))
             conn.execute("INSERT INTO reports VALUES (?, ?, ?, ?, ?, ?, ?)",
                          (report_id, run_id, meta["code"], meta["code"], meta["created_at"], passed,
                           json.dumps({"valuation_calc": valuation})))

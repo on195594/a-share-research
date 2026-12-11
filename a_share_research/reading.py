@@ -831,7 +831,7 @@ def followups(conn, code: str, report_id: int):
     except ValueError:
         return []
     return conn.execute(
-        "SELECT u.id, u.status, COALESCE(NULLIF(json_extract(u.request, '$.question'), ''),"
+        "SELECT u.id, u.status, u.intent, COALESCE(NULLIF(json_extract(u.request, '$.question'), ''),"
         " json_extract(f.body, '$.question')) AS question,"
         " json_extract(u.request, '$.feedback.text') AS feedback_text,"
         " json_extract(f.body, '$.prior.report_id') AS prior_report_id"

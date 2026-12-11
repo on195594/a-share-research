@@ -17,11 +17,19 @@ def _completed(report_id: int) -> datetime:
     return datetime.fromisoformat(REPORTS[report_id]["created_at"])
 
 
-def test_source_separates_batches_active_research_and_feedback_checks():
-    assert validation.source(REPORTS[29]["request"]) == "batch"
-    assert validation.source(REPORTS[34]["request"]) == "active"
-    assert validation.source(REPORTS[36]["request"]) == "active"  # empty question is still owner research
-    assert validation.source(REPORTS[10]["request"]) is None  # feedback check is not a new judgment
+@pytest.mark.parametrize(("intent", "blind_source"), [
+    ("user_question", "active"), ("continuation", "active"), ("event_review", "active"),
+    ("discovery_screen", "active"), ("blind_second_check", "active"), ("capital_followup", "active"),
+    ("batch_screen", "active"), ("feedback", None), ("price", None), ("diagnostic", None),
+])
+def test_source_separates_intents_and_holdings_context(intent, blind_source):
+    assert validation.source(intent, False) == blind_source
+    assert validation.source(intent, True) == ("holdings_context" if blind_source else None)
+
+
+def test_batch_source_uses_the_frozen_question_to_distinguish_deep_dives_from_seat_fills():
+    assert validation.source("batch_screen", False, batch_question=True) == "batch"
+    assert validation.source("batch_screen", False, batch_question=False) == "active"
 
 
 def test_entry_is_first_full_session_after_completion():
@@ -32,7 +40,7 @@ def test_entry_is_first_full_session_after_completion():
 
 
 def test_first_report_per_source_code_and_month_is_kept():
-    reports = [{"id": i, "code": REPORTS[i]["code"], "source": validation.source(REPORTS[i]["request"]),
+    reports = [{"id": i, "code": REPORTS[i]["code"], "source": "active",
                 "completed": _completed(i)} for i in (38, 34, 35, 36)]
     assert [r["id"] for r in validation.first_per_month(reports)] == [34, 36]
 

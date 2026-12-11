@@ -19,6 +19,10 @@ def test_contract_filter_and_report_counts_use_captured_records(tmp_path, monkey
             conn.execute(f"CREATE TABLE {table} ({','.join(columns)})")
             conn.executemany(f"INSERT INTO {table} VALUES ({','.join('?' for _ in columns)})",
                              [[row[k] for k in columns] for row in records])
+        # Give the archived rows their v32 intents without rewriting their requests.
+        conn.execute("ALTER TABLE runs ADD COLUMN intent")
+        conn.execute("UPDATE runs SET intent=CASE WHEN id=16 THEN 'feedback' WHEN id=88 THEN 'event_review' "
+                     "WHEN id>=89 THEN 'continuation' ELSE 'user_question' END")
         conn.execute("ALTER TABLE reports ADD COLUMN coverage")
         conn.execute("UPDATE reports SET coverage=json_extract(body, '$.coverage')")
         conn.commit()
@@ -53,13 +57,14 @@ def test_batch_contract_is_taken_from_scored_ranking():
     from pathlib import Path
 
     from a_share_research import hypotheses, model_profile, validation
+    from support.batches import ranked_groups
 
     capture = json.loads(Path(__file__).with_name('data').joinpath('hypotheses_v3.json').read_text())
     batch = deepcopy(capture['batch'])
-    batch['groups'] = {}
     batch['h1_meta'] = batch.pop('selection')['ranking'] | {
         'judgment': model_profile.judgment_identity() | {'contract': 1},
     }
+    batch['groups'] = ranked_groups(batch['h1_meta']['order'])
     result = hypotheses.score_batch(batch, [], {}, {})
     assert result['contract'] == 1 and result['profile_sha256'] == model_profile.PROFILE_SHA256
     assert validation.contract_counts([result]) == [{'contract': 1, 'label': '1', 'count': 1}]

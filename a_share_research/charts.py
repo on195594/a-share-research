@@ -10,6 +10,7 @@ figure width (the chart follows the column on any screen) and y in pixels (text 
 import math
 from datetime import date
 from decimal import Decimal, DecimalException
+from typing import Literal
 
 from a_share_research import batches, report
 
@@ -21,6 +22,7 @@ GUTTER = 11.0
 QUARTER = {"03-31": 1, "06-30": 2, "09-30": 3, "12-31": 4}
 CUMULATIVE = {"03-31": "一季度", "06-30": "上半年", "09-30": "前三季度", "12-31": "全年"}
 VERDICTS = tuple(reversed(report.VERDICTS))  # chart rows, worst first
+FlowMode = Literal["operating", "free_cash_flow", "capex"]
 
 
 def _plot_value(value: float) -> float | None:
@@ -183,7 +185,7 @@ def waterfall(items: list[dict], start: float = 47.0, end: float = 82.0) -> dict
                     "x_from": x0, "x_to": x1, "missing": missing})
     connectors = []
     for i, r in enumerate(out):
-        if r.get("bridged") and not r["missing"]:
+        if r.get("flow_mode") == "capex" and not r["missing"]:
             if i > 0 and not out[i - 1]["missing"]:
                 connectors.append({"x": out[i - 1]["x_to"], "y1": out[i - 1]["y"] + 23, "y2": r["y"] + 9})
             if i + 1 < len(out) and not out[i + 1]["missing"]:
@@ -340,9 +342,11 @@ def financial_charts(body: dict, fin: list[dict]) -> list[dict]:
                                   "资产负债率为期末时点值。"}
 
     def cash_bridge():
-        steps = (("net_profit", "归母净利润", "profit"), ("core_profit", "扣非归母净利润", "core"),
-                 ("op_cash", "经营活动现金流净额", "cash"), ("capex", "购建长期资产支付的现金", "step"),
-                 ("fcf", "经营现金流减购建长期资产现金", "fcf"))
+        steps: tuple[tuple[str, str, FlowMode | None], ...] = (
+            ("net_profit", "归母净利润", None), ("core_profit", "扣非归母净利润", None),
+            ("op_cash", "经营活动现金流净额", "operating"), ("capex", "购建长期资产支付的现金", "capex"),
+            ("fcf", "经营现金流减购建长期资产现金", "free_cash_flow"),
+        )
         ttm_p = (series.get("ttm") or {}).get("periods") or []
         ann_p = (series.get("annual") or {}).get("periods") or []
         ttm_ok = bool(ttm_p and row("ttm", "op_cash")
@@ -365,18 +369,17 @@ def financial_charts(body: dict, fin: list[dict]) -> list[dict]:
             texts = {k: table[f"T.{k}"]["values"].get(period) if f"T.{k}" in table else None for k, _, _ in steps}
             tips = {k: f"{period} {lb}：{texts[k] + ' 亿元' if texts[k] is not None else '缺失'}" for k, lb, _ in steps}
             source = "财务数据表"
-        v_ocf, v_fcf = number(texts.get("op_cash")), number(texts.get("fcf"))
-        items = []
-        for k, lb, role in steps:
-            val = number(texts.get(k))
-            bridged = bool(role == "step" and val is not None and v_ocf is not None and v_fcf is not None)
-            if role == "step":
-                a, b = (v_fcf, v_ocf) if bridged else (None, None)
+
+        def bridge_row(key: str, label: str, mode: FlowMode | None) -> dict:
+            val = number(texts.get(key))
+            if mode == "capex":
+                a, b = (number(texts["fcf"]), number(texts["op_cash"])) if val is not None else (None, None)
             else:
                 a, b = (0.0, val) if val is not None else (None, None)
-            items.append({"label": lb, "from": a, "to": b, "role": role, "bridged": bridged,
-                          "text": texts.get(k) or "—", "tip": tips[k]})
-        chart = waterfall(items)
+            return {"id": key, "label": label, "from": a, "to": b, "flow_mode": mode,
+                    "text": texts.get(key) or "—", "tip": tips[key]}
+
+        chart = waterfall([bridge_row(*step) for step in steps])
         return chart and {"kind": "waterfall", "title": f"盈利与现金流转化 · {period_text}",
                           "headline": f"归母净利润 {texts.get('net_profit') or '—'} → 经营活动现金流净额 {texts.get('op_cash') or '—'} → 经营现金流减购建长期资产现金 {texts.get('fcf') or '—'} 亿元",
                           "chart": chart, "source": source,
@@ -787,8 +790,8 @@ def batch_returns(batch: dict, results: dict | None, names: dict) -> dict | None
             "entry": batch["entry"]["date"], "date": results["date"]}
 
 
-def funnel(batch: dict, labels: list[tuple[str, str]]) -> dict | None:
-    counts = batch["universe"]["funnel"]
+def funnel(universe: dict, labels: list[tuple[str, str]]) -> dict | None:
+    counts = universe["funnel"]
     rows = [{"label": label, "value": float(counts[key]), "text": f"{counts[key]:,}",
              "tip": f"{label}：{counts[key]:,} 家"} for key, label in labels if isinstance(counts.get(key), int)]
     return bars(rows, start=40.0, end=86.0)

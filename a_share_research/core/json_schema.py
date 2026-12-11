@@ -3,6 +3,25 @@
 from pydantic import BaseModel
 
 
+def _inline_tagged_union(schema: dict) -> dict:
+    """Fold equal object branches into a tag enum that pi can sample strictly."""
+    tag = schema.pop('discriminator')['propertyName']
+    shapes, tags = [], []
+    for branch in schema['oneOf']:
+        props = branch.get('properties', {})
+        tag_schema = props.get(tag, {})
+        if 'const' not in tag_schema or tag not in branch.get('required', ()):
+            return schema
+        tags.append(tag_schema['const'])
+        common = props | {tag: {k: v for k, v in tag_schema.items() if k != 'const'}}
+        shapes.append({k: v for k, v in branch.items() if k != 'title'} | {'properties': common})
+    if any(shape != shapes[0] for shape in shapes[1:]):
+        return schema  # Distinct shapes require oneOf and host-validated plain calls.
+    shared = shapes[0]
+    shared['properties'][tag]['enum'] = tags
+    return shared | {k: v for k, v in schema.items() if k != 'oneOf'}
+
+
 def inline_json_schema_defs(schema: dict) -> dict:
     """Inline references to local Pydantic definitions, retaining field overrides."""
     definitions = schema.get('$defs', {})
@@ -15,7 +34,10 @@ def inline_json_schema_defs(schema: dict) -> dict:
         if '$ref' in node:
             target = definitions[node['$ref'].removeprefix('#/$defs/')]
             node = target | {key: value for key, value in node.items() if key != '$ref'}
-        return {key: expand(value) for key, value in node.items()}
+        result = {key: expand(value) for key, value in node.items()}
+        if 'discriminator' in result and 'oneOf' in result:
+            return _inline_tagged_union(result)
+        return result
 
     return expand({key: value for key, value in schema.items() if key != '$defs'})
 

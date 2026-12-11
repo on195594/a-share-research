@@ -144,6 +144,7 @@ DATA_DIR="$score_dir" REPORT_RC_DAILY_BUDGET=0 uv run --env-file .env python -m 
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.backtest --out DIR --start 201601 --end 202510
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.validation --database /path/to/app.db --forecasts --frozen --html review.html --json review.json
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.validation --database /path/to/app.db --stances
+DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.judgment_scoring --database /path/to/app.db --hypotheses
 uv run python scripts/stability.py --db /path/to/app.db
 docker exec a-share-research-worker python -m a_share_research.consensus_backfill
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --database /path/to/app.db

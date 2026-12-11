@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from a_share_research.db import SHANGHAI
+from a_share_research.judgment_scoring import HORIZONS, ScoringError, signature
 from a_share_research.policy import models
 
 
@@ -226,3 +227,64 @@ def scan_text(result, public_base, today):
     opportunities = render_opportunities(result['opportunities'], public_base)
     holding_note = f"【持仓核对】{result['holding_note']}" if result['holding_note'] else ''
     return '\n\n'.join(part for part in (text, holding_note, opportunities) if part)
+
+
+def pct(value, signed=False):
+    return '—' if value is None else (f'{value:+.1%}' if signed else f'{value:.0%}')
+
+
+def _judgment_lines(name, data, counts):
+    lines = []
+    if name == 'V0':
+        for source in sorted(counts):
+            horizon = next(h for h in reversed(HORIZONS) if counts[source][h])
+            groups = [g for g in data['summary']['verdict']
+                      if g['source'] == source and g['horizon'] == horizon]
+            parts = [f"{g['verdict']} n={g['n']} 均值{pct(g['mean'], True)} "
+                     f"跑赢{pct(g['beat'])} 左尾≤−30% {pct(g['left_tail'])}" for g in groups]
+            lines.append(f'V0 {source} {horizon}：' + '；'.join(parts))
+        if not counts:
+            lines.append('V0：暂无到期样本')
+    if name == 'V1':
+        s = data['summary']
+        hits = sum(g['n'] * g['hit'] for g in s['by_confidence'].values())
+        hit = hits / s['scored'] if s['scored'] else None
+        lines.append(f"V1：兑现 n={s['scored']} 命中{pct(hit)}；胜过朴素{pct(s['beat_baseline'])}（n={s['compared']}）")
+    if name == 'H1':
+        g = next((g for g in data['summary']['h1'] if g['horizon'] == '6m'), None)
+        k = counts['6m']
+        b = g['mean'] if g else None
+        label = '未完成检验（仅描述已冻结批次）'
+        if k == 12:
+            label = '正式检验（第12批，仅一次）'
+        elif k > 12:
+            label = '扩样描述；正式检验仅第12批一次'
+        value = '—' if b is None else f'{b * 100:+.2f}pp'
+        lines.append(f'H1 6m：成熟批次 {k}/12，B={value}（逐批 BOTTOM−TOP 差的均值）；{label}；'
+                     '冻结阈值 B < −6.09pp 通过，B ≥ 0 否定，其间证据不足')
+        lines.append(f"H1 辅助：3m {counts['3m']} 批，12m {counts['12m']} 批")
+    if name == 'H3':
+        for g in data['summary']['h3']:
+            lines.append(f"H3 {g['direction']}：一致率{pct(g['consistency'])}（有效 n={g['eligible']}，到期 {g['matured']}）")
+    if name == 'A3':
+        parts = [rule + ' ' + '/'.join(f'{h}={horizons[h]}' for h in HORIZONS)
+                 for rule, horizons in sorted(counts.items())]
+        lines.append('A3：可记分观测 ' + ('；'.join(parts) if parts else '暂无') + '（按规则分别计数，非独立样本）')
+    return lines
+
+
+def render_judgment_digest(data: dict, previous: dict | None, day: str) -> tuple[dict, str]:
+    state, lines = {}, []
+    for name, result in data.items():
+        try:
+            state[name] = signature(name, result)
+            section = _judgment_lines(name, result, state[name])
+        except Exception as exc:
+            raise ScoringError(name, exc) from exc
+        if previous is None or state[name] != previous.get(name):
+            if not lines:
+                lines.append(f'【判断记分周报】{day}')
+            lines.extend(section)
+    if not lines:
+        return state, ''
+    return state, '\n'.join([*lines, '仅描述样本；正式判据见 judgment-validation.md', ''])

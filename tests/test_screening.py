@@ -13,10 +13,11 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 from a_share_research import batches, db, screening, service
 from a_share_research.batches import NEW_RULE, small_rule
-from support.batches import LARGE_RULE as RULE, groups as tracked_groups
+from support.batches import LARGE_RULE as RULE, groups as tracked_groups, ranked_groups
 from a_share_research.screening_factors import (
     cycle_peak, liquidity_mask, market_cap_mask, market_filters, pick, rank_candidates,
 )
@@ -120,18 +121,35 @@ def test_windfall_flag_needs_both_a_profit_jump_and_a_low_multiple():
     assert screening.windfall({"growth": 0.7764, "pe": 16.2376}) is None  # 燕京啤酒: jump at a normal multiple
 
 
-def test_returns_add_ranking_halves_and_skip_the_middle_of_an_odd_count():
+def test_returns_use_frozen_groups_and_never_derive_extra_groups_from_h1_metadata():
     codes = list(PRICES["entry"]["prices"])
+    groups = tracked_groups([{"code": code} for code in codes], l5=codes, q5=codes)
     batch = {"entry": PRICES["entry"], "marks": {"latest": PRICES["mark"]}, "rule": RULE,
-             "groups": tracked_groups([{"code":c} for c in codes], l5=codes, q5=codes),
-             "h1_meta": {"order": codes}}
+             "groups": groups | ranked_groups(codes), "h1_meta": {"order": codes}}
     half = len(codes) // 2
     assert batches.ranking_halves(batch) == (codes[:half], codes[-half:])
     out = screening.returns(batch)["values"]
     assert out["TOP"] == pytest.approx(screening.group_return(PRICES["entry"], PRICES["mark"], codes[:half], half, 0.002))
     assert out["BOTTOM"] == pytest.approx(screening.group_return(PRICES["entry"], PRICES["mark"], codes[-half:], half, 0.002))
-    unranked = screening.returns(batch | {"h1_meta": {"order": None, "error": "x"}})["values"]
+    unranked = screening.returns(batch | {"groups": groups})["values"]
     assert "TOP" not in unranked and "BOTTOM" not in unranked
+
+
+def test_tracked_group_rejects_invalid_seats_and_duplicate_company_codes():
+    # Variants of one captured tradeable code, including its six-digit alias.
+    code = next(iter(PRICES["entry"]["prices"]))
+    key = code[:6]
+    valid = {"codes": [code], "seats": 1}
+    assert batches.TrackedGroup.model_validate(valid).codes == [code]
+    for invalid in (
+        {"codes": [key, code], "seats": 2},
+        valid | {"seats": 0},
+        valid | {"seats": True},
+        valid | {"codes": [code, "invalid"]},
+        valid | {"unexpected": 1},
+    ):
+        with pytest.raises(ValidationError):
+            batches.TrackedGroup.model_validate(invalid)
 
 
 # --- Small-Cap Screening Tests ---
@@ -324,14 +342,14 @@ def test_queued_batch_uses_saved_rule_through_screen(tmp_path, monkeypatch):
     assert screening.tick(worker)
     batch = screening.load(worker.execute('SELECT * FROM batches').fetchone())
     assert batch['status'] == 'frozen' and batch['rule'] == saved == seen[0]
-    assert batch['marks'] is None and batch['h1_meta'] is None and batch['groups']['L5']['codes'] == []
-    assert batch['groups']['SL3']['codes'] == []
+    assert batch['marks'] is None and batch['h1_meta'] is None
+    assert set(batch['groups']) == {'Q20', 'S10'}
     assert [r['code'] for r in batch['groups']['S10']['candidates']] == codes[-1:]
     assert batch['universe']['small']['rows'][0]['code'] == codes[-1]
     assert worker.execute('SELECT count(*) FROM runs').fetchone()[0] == 0
     assert '生效政策尚未启用' in batch['universe']['research_gaps'][0]
     assert [r['code'] for r in batch['groups']['Q20']['candidates']] == [codes[2], codes[0]]
-    assert batch['groups']['Q5']['codes'] == [codes[2], codes[0]] and batch['groups']['SQ3']['codes'] == codes[-1:]
+    assert batch['groups']['Q20']['codes'] == [codes[2], codes[0]] and batch['groups']['S10']['codes'] == codes[-1:]
     assert [r['code'] for r in batch['universe']['rows'] if r['windfall'] == saved['windfall_flag']] == [codes[1]]
     assert {r['code'] for r in batch['groups']['Q20']['candidates'] if r['cycle_peak']} == {codes[0]}
     assert batch['groups']['S10']['candidates'][0]['cycle_peak'] is False

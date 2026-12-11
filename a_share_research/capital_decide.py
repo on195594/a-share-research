@@ -40,7 +40,7 @@ EVALUATE_LEGS = types.Tool(
 )
 
 
-def proposal_schema(held: Iterable[str]) -> dict:
+def proposal_schema(held: Iterable[str], research_limit: int) -> dict:
     """The Proposal schema with holdings closed to the frozen held codes, each required.
 
     Strict tool schemas reject open-keyed maps; fixed keys also keep the decoder from dropping a holding or adding
@@ -49,6 +49,7 @@ def proposal_schema(held: Iterable[str]) -> dict:
     drops a null only where the schema does not allow it, so frozen proposals keep omitting unused fields.
     """
     schema = strict_tool_schema(capital_recommendations.Proposal, omit_optional_nulls=True)
+    schema['properties']['research']['maxItems'] = research_limit
     holdings = schema['properties']['holdings']
     decision, = holdings.pop('patternProperties').values()
     codes = sorted(held)
@@ -68,6 +69,7 @@ class CapitalSession:
         self.gaps = {code: card['gaps'] for code, card in self.cards.items() if card is not None}
         self.active_profile = active_profile
         self.limit = self.active_profile.profile.limits.capital_decision_attempts
+        self.research_limit = self.active_profile.profile.limits.capital_research_requests
         self.deadline = time.monotonic() + self.active_profile.profile.limits.run_seconds
         self.attempt = 0
         self.evaluations = 0
@@ -120,7 +122,7 @@ class CapitalSession:
         try:
             parsed = capital_recommendations.validate_proposal(proposal, self.snapshot, self.candidate_names,
                                                                self.material['active_research'], self.frameworks,
-                                                               self.gaps)
+                                                               self.gaps, limit=self.research_limit)
             return self._freeze(capital_recommendations.resolved(proposal, parsed), parsed)
         except ValidationError as exc:
             self.problem = validation_message(exc.errors(include_input=False))
@@ -150,9 +152,11 @@ class CapitalSession:
                                                   candidate_codes=self.candidate_names, parsed=parsed)
             names = self.material['holding_names'] | self.candidate_names
             for ask in parsed.research:
+                code = ask.target.code
+                question = ask.public_questions(self.gaps)[ask.target.index]
                 research_queries.enqueue_blind_run(
-                    self.conn, code=ask.code, request_id=f"{record['id']}:{ask.code}",
-                    requester='capital-decision', name=names[ask.code], run_request=CapitalFollowupRun(question=ask.question),
+                    self.conn, code=code, request_id=f"{record['id']}:{code}",
+                    requester='capital-decision', name=names[code], run_request=CapitalFollowupRun(question=question),
                 )
             self.conn.execute("UPDATE capital_decision_tasks SET status='done',recommendation_id=? WHERE id=?",
                               (record['id'], self.task_id))
@@ -161,8 +165,8 @@ class CapitalSession:
 
     async def serve(self, read_stream, write_stream):
         resource = types.Resource(uri=CONTEXT_URI, name='task_context', mime_type='application/json')
-        tools = [EVALUATE_LEGS, types.Tool(name='submit_proposal', input_schema=proposal_schema(self.snapshot.holdings)),
-                 AUDIT]
+        schema = proposal_schema(self.snapshot.holdings, self.research_limit)
+        tools = [EVALUATE_LEGS, types.Tool(name='submit_proposal', input_schema=schema), AUDIT]
 
         async def list_resources(ctx, params):
             return types.ListResourcesResult(resources=[resource])

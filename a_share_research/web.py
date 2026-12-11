@@ -1061,7 +1061,7 @@ def report_page(request: Request, report_id: int):
     latest = reading.latest_reports(conn, codes=[row['code']]) if run['kind'] == 'research' else []
     newer_report = latest[0] if latest and latest[0]['id'] > report_id else None
     body = report_body.load(row["body"])
-    feedback = (json.loads(run["request"] or "{}") or {}).get("feedback")
+    feedback = json.loads(run["request"])["feedback"] if run["intent"] == "feedback" else None
     feedback_label = ""
     if feedback:
         section, _, index = feedback["location"].partition("[")
@@ -1074,8 +1074,8 @@ def report_page(request: Request, report_id: int):
     comparison = reading.compare_with_parent(conn, row, body, run)
     rows = {r["id"]: r for r in body["table"]}
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
-    return render(request, "report.html", session, report=row, body=body, evidence=evidence, purpose=run["kind"],
-                  intent=run["intent"], newer_report=newer_report,
+    return render(request, "report.html", session, report=row, body=body, evidence=evidence, run=run,
+                  newer_report=newer_report,
                   source_view=report_source_view(body, (json.loads(run["material"] or "{}") or {}).get("data")),
                   figures=charts.financial_charts(body, fin), vitals=charts.vitals(body, fin),
                   peer_snapshots=reading.peer_snapshots(body) if row['passed'] else [],
@@ -1274,7 +1274,9 @@ def batch_page(request: Request, batch_id: int):
     definitions = [("Q20", "Q5", "L5", "", "大市值组 · Q20" if annual else "大市值组 · Q20 / Q5",
                     "总市值 ≥100 亿元，近 20 日日均成交额 ≥1 亿元。", "前五")]
     if dual:
-        definitions.append(("S10", "SQ3", "SL3", "small-", "小市值组 · S10" if annual else "小市值组 · S10 / SQ3",
+        # An untracked small-cap candidate pool is stored on its tracked mechanical group.
+        candidate_group = "S10" if "S10" in groups else "SQ3"
+        definitions.append((candidate_group, "SQ3", "SL3", "small-", "小市值组 · S10" if annual else "小市值组 · S10 / SQ3",
                             "30 亿元 ≤ 总市值 <100 亿元，近 20 日日均成交额 ≥3000 万元。", "前三"))
     candidates = [row for key, *_ in definitions for row in groups.get(key, {}).get("candidates", [])]
     linked = [row for row in candidates if row.get("run_id")]

@@ -80,12 +80,12 @@
   {% for r in c.rows %}
   <g class="slot" data-tip="{{ r.tip }}">
     <rect class="hit" x="0" y="{{ r.y }}" width="100%" height="32"/>
-    <text class="label{{ ' strong' if r.role in ('cash', 'fcf') }}" x="0" y="{{ r.y + 20 }}">{{ r.label }}</text>
+    <text class="label{{ ' strong' if r.flow_mode in ('operating', 'free_cash_flow') }}" x="0" y="{{ r.y + 20 }}">{{ r.label }}</text>
     {% if not r.missing %}
-    <rect class="bar {{ 'outline s1' if r.role == 'step' else ('s1' if r.role == 'fcf' else ('dim' if r.role == 'core' else 's0')) }}"
+    <rect class="bar {{ 'outline s1' if r.flow_mode == 'capex' else ('s1' if r.flow_mode == 'free_cash_flow' else ('dim' if r.id == 'core_profit' else 's0')) }}"
           x="{{ r.x }}%" y="{{ r.y + 9 }}" width="{{ r.w }}%" height="14" rx="2"/>
     {% endif %}
-    <text class="value{{ ' strong' if r.role in ('cash', 'fcf') }}" x="100%" y="{{ r.y + 20 }}" text-anchor="end">{{ r.text }}</text>
+    <text class="value{{ ' strong' if r.flow_mode in ('operating', 'free_cash_flow') }}" x="100%" y="{{ r.y + 20 }}" text-anchor="end">{{ r.text }}</text>
     <title>{{ r.tip }}</title>
   </g>
   {% endfor %}

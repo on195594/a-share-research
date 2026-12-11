@@ -141,7 +141,7 @@ def test_report_labels_diagnostics_and_offers_only_valid_actions(stored, kind):
     insert(conn, CAPTURED[1], run_id=500, report_id=500, kind=kind)
     saved = dict(reading.report(conn, 500))
     body = json.loads(saved["body"])
-    html = render("report.html", report=saved, body=body, purpose=reading.report_run(conn, 500)["kind"],
+    html = render("report.html", report=saved, body=body, run=reading.report_run(conn, 500),
                   rows={r["id"]: r for r in body["table"]}, fin=[], market=[], price=None,
                   comparison=reading.comparison(conn, saved), followups=[])
     assert ("研究诊断 · 用于核查研究方法" in html) == (kind == "diagnostic")

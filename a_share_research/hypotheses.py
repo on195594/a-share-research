@@ -60,8 +60,8 @@ def group_stats(values: list[float]) -> dict:
 
 def score_batch(batch: dict, trade_days: list[str], bench: dict, stocks: dict) -> dict:
     entry = batch['entry']
-    groups = dict(zip(('TOP', 'BOTTOM'), batches.ranking_halves(batch)))
-    identity = validation.scoring_identity(batch.get('h1_meta') or {})
+    groups = {name: batch['groups'][name]['codes'] for name in ('TOP', 'BOTTOM')}
+    identity = validation.scoring_identity(batch['h1_meta'] or {})
     out = {'batch': batch['id'], **identity, 'entry': entry['date'], 'rows': [], 'horizons': {},
            'configured_horizons': [f'{m}m' for m in batch['rule']['horizons_months']],
            'unfilled': {g: sum(not entry['prices'].get(c, {}).get('filled') for c in codes)
@@ -191,11 +191,10 @@ def summarize_h3(rows: list[dict]) -> list[dict]:
 def score(database: str, pro, today: date, contract: int | None = None) -> dict:
     with closing(sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        selected = [b for r in conn.execute("SELECT id,rule,entry,groups,h1_meta FROM batches "
-                                            "WHERE status IN (?, ?) AND entry IS NOT NULL", batches.ENTERED)
-                    if (b := batches.load(r)).get('entry') and batches.ranking_halves(b)]
-        selected = [b | validation.scoring_identity(b.get('h1_meta') or {})
-                    for b in selected]
+        rows = conn.execute("SELECT id,rule,entry,groups,h1_meta FROM batches "
+                            "WHERE status IN (?, ?) AND entry IS NOT NULL", batches.ENTERED)
+        selected = [b | validation.scoring_identity(b['h1_meta'] or {}) for b in map(batches.load, rows)
+                    if b['entry'] and batches.ranking_halves(b)]
         selected = validation.filter_contract(selected, contract)
         samples = validation.filter_contract(load_samples(conn), contract)
     starts = [b['entry']['date'] for b in selected] + [s['completed'][:10].replace('-', '') for s in samples]

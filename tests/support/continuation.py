@@ -14,7 +14,8 @@ def load(conn, *, code: str | None = None) -> None:
             continue
         conn.execute("INSERT INTO runs(id,request_id,kind,code,status,created_at,intent,identity,request) VALUES (?,?,?,?,?,?,?,?,?)",
                      (run["id"], run["request_id"], run["kind"], rep["code"], run["status"], rep["created_at"],
-                      {18: "feedback", 32: "batch_screen"}.get(run["id"], "user_question"),
+                      {18: "feedback", 32: "batch_screen"}.get(
+                          run["id"], "user_question" if (run["request"] or {}).get("question") else "continuation"),
                       json.dumps(run["identity"]) if run["identity"] else None, json.dumps(run["request"], ensure_ascii=False)))
         conn.execute("INSERT INTO reports(id,run_id,code,name,period,passed,verdict,body,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                      (rep["id"], run["id"], rep["code"], rep["name"], rep["period"], rep["passed"], rep["verdict"],

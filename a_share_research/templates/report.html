@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 {% from "_macros.html" import holdings_summary, items, cites, research_form, price_block, snapshot_date_notice, financial_period, followup_link, feedback_retry_form, flip_sensitivity %}
 {% from "_charts.html" import figure, verdict_scale, vitals as vitals_panel %}
-{% block title %}{{ report.name }} · {{ '研究诊断' if purpose == 'diagnostic' else '研究报告' }}{% endblock %}
+{% block title %}{{ report.name }} · {{ '研究诊断' if run.intent == 'diagnostic' else '研究报告' }}{% endblock %}
 {% block main %}
 {% set source_view = source_view if source_view is defined else report_source_view(body) %}
 {% set documents = source_view.sources %}
 <article class="report">
   <header class="stub">
     <h1>{{ report.name }}</h1>
-    {% if purpose == 'diagnostic' %}<p class="notice" role="status">研究诊断 · 用于核查研究方法，正式投资报告与记分保持原记录。</p>{% endif %}
+    {% if run.intent == 'diagnostic' %}<p class="notice" role="status">研究诊断 · 用于核查研究方法，正式投资报告与记分保持原记录。</p>{% endif %}
     <p class="meta"><span class="code">{{ report.code }}</span> · <span class="date">生成于 {{ report.created_at[:16].replace("T", " ") }}</span> · <span title="经营所属期，非公告日期">财务至 {{ evidence.coverage if evidence and evidence.coverage else '未记录' }}</span></p>
     {% if newer_report %}<p class="notice caution" role="status">正在阅读历史报告，以下判断与价格属于本报告时点。<a href="/reports/{{ newer_report.id }}">查看 {{ newer_report.created_at[:10] }} 的最新正式研究（{{ '复核通过' if newer_report.passed else '复核未通过' }}）</a>。</p>{% endif %}
     {% set holdings_aware = mode.input_mode == 'holdings_context' %}
@@ -81,7 +81,7 @@
   </header>
   <hr class="perforation">
   {% set content = body if report.passed else body.facts %}
-  {% set answer_title = '核查' if feedback else ('与上次研究对照' if body.prior and body.prior.question_added else ('你的问题' if intent == 'user_question' else '研究问题')) %}
+  {% set answer_title = '核查' if run.intent == 'feedback' else ('你的问题' if run.intent == 'user_question' else ('与上次研究对照' if run.intent == 'continuation' and body.prior else '研究问题')) %}
   {% set focus = request.query_params.get("claim", "") if request else "" %}
   <nav aria-label="报告章节">
     <ul class="toc">
@@ -93,7 +93,7 @@
       {% if report.passed and body.valuation %}<li><a href="#valuation">情景测算</a></li>{% endif %}
       {% if content.checkpoints %}<li><a href="#checkpoints">检查点<small class="num">{{ content.checkpoints | length }}</small></a></li>{% endif %}
       {% if content.prior_status %}<li><a href="#prior-status">旧议程<small class="num">{{ content.prior_status | length }}</small></a></li>{% endif %}
-      {% if purpose != 'diagnostic' %}
+      {% if run.intent != 'diagnostic' %}
       {% if report.passed %}<li><a href="#price">价格参考</a></li>{% endif %}
       <li><a href="#more">继续研究</a></li>
       {% endif %}
@@ -102,7 +102,7 @@
 
   <section id="risks" class="risks" tabindex="-1">
     <h2>主要风险与反证</h2>
-    {% if content.risks %}{{ items(content.risks, rows, "可列出的风险", documents, "risks", focus, followup=purpose != 'diagnostic' and not replay_of and not holdings_aware) }}
+    {% if content.risks %}{{ items(content.risks, rows, "可列出的风险", documents, "risks", focus, followup=run.intent != 'diagnostic' and not replay_of and not holdings_aware) }}
     {% else %}<p class="muted">本报告未记录可列出的风险。</p>{% endif %}
   </section>
   {% if body.question or content.answer %}
@@ -200,7 +200,7 @@
   <section id="checkpoints" tabindex="-1">
     <h2>下期检查点</h2>
     <p class="muted">标“预测”的条目在下一期披露后由程序记分。</p>
-    {{ items(content.checkpoints, rows, "检查点", documents, "checkpoints", focus, followup=purpose != 'diagnostic' and not replay_of and not holdings_aware) }}
+    {{ items(content.checkpoints, rows, "检查点", documents, "checkpoints", focus, followup=run.intent != 'diagnostic' and not replay_of and not holdings_aware) }}
   </section>
   {% endif %}
   {% if prior_agenda %}
@@ -234,7 +234,7 @@
   </details>
   {% endif %}
 
-  {% if report.passed and purpose != 'diagnostic' %}{{ price_block(price, report.code, csrf, request_id) }}{% endif %}
+  {% if report.passed and run.intent != 'diagnostic' %}{{ price_block(price, report.code, csrf, request_id) }}{% endif %}
 
   <details class="about" id="research-scope" tabindex="-1" {% if request and request.query_params.get('scope') == '1' %}open{% endif %}>
     <summary>研究范围与原文</summary>
@@ -251,7 +251,7 @@
     <p><a href="?evidence=1#evidence">展开证据日期与本报告记录的缺口</a></p>
   </details>
 
-  {% if purpose != 'diagnostic' %}<section id="more">
+  {% if run.intent != 'diagnostic' %}<section id="more">
     <h2>继续研究</h2>
     {% if holdings_aware %}
     <p class="hint">知仓报告的追问请通过 MCP 发起（<code>research_request</code> 带 <code>holdings_context=true</code>）。</p>
@@ -294,11 +294,11 @@
 
   <div class="actions">
     <a class="btn secondary" href="/stock/{{ report.code }}">公司档案</a>
-    {% if purpose != 'diagnostic' and not replay_of %}
+    {% if run.intent != 'diagnostic' and not replay_of %}
       {% if report.passed %}{{ research_form(report.code[:6], csrf, request_id, "重新研究") }}
       {% elif not feedback_retry and not holdings_blocked %}<form method="post" action="/runs/{{ report.run_id }}/retry"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn" type="submit">{{ retry.label }}</button></form>{% endif %}
     {% endif %}
   </div>
-  {% if purpose != 'diagnostic' and not replay_of and not report.passed and not feedback_retry and not holdings_blocked and retry.note %}<p class="hint">{{ retry.note }}</p>{% endif %}
+  {% if run.intent != 'diagnostic' and not replay_of and not report.passed and not feedback_retry and not holdings_blocked and retry.note %}<p class="hint">{{ retry.note }}</p>{% endif %}
 </article>
 {% endblock %}

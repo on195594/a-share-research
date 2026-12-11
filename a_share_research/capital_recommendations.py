@@ -1,5 +1,5 @@
 """Pre-trade capital recommendations and their frozen host inputs and ruling."""
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -76,6 +76,7 @@ class Change(Fields):
         return value
 
 
+# Append-only: frozen PresetQuestionRef entries reference these questions by zero-based index.
 RESEARCH_QUESTIONS = ('订单与收入增长能否持续？', '利润是否转化为现金流？', '估值依赖哪些关键假设？',
                       '资产负债表有哪些风险？', '近期披露是否改变原有论点？',
                       '行业监管定价、外部关税管制或汇率波动是否改变盈利与估值假设？')
@@ -94,11 +95,29 @@ LATEST_PER_CLOSE_DAY = (
 )
 
 
-class ResearchAsk(Fields):
+class _QuestionRef(Fields):
     code: Code
-    # Only public text may cross from an account-aware author into blind research: a fixed host question
-    # or a gap copied verbatim from the company's blind card, checked in validate_proposal.
-    question: Text
+    index: int = Field(ge=0)
+
+
+class CardGapRef(_QuestionRef):
+    kind: Literal['card_gap']
+
+
+class PresetQuestionRef(_QuestionRef):
+    kind: Literal['preset_question']
+
+
+ResearchAskTarget = Annotated[CardGapRef | PresetQuestionRef, Field(discriminator='kind')]
+
+
+class ResearchAsk(Fields):
+    target: ResearchAskTarget
+
+    def public_questions(self, gaps: Mapping[str, Sequence[str]]) -> Sequence[str]:
+        if isinstance(self.target, CardGapRef):
+            return gaps.get(self.target.code, ())
+        return RESEARCH_QUESTIONS
 
 
 class Proposal(Fields):
@@ -107,7 +126,7 @@ class Proposal(Fields):
     changes: list[Change]
     keep_reason: Text | None = None
     alternatives: list[Alternative] = Field(default_factory=list, max_length=MAX_ALTERNATIVES)
-    research: list[ResearchAsk] = Field(default_factory=list, max_length=model_profile.PROFILE.limits.capital_research_requests)
+    research: list[ResearchAsk] = Field(default_factory=list)
 
 
 def active_research(conn: sqlite3.Connection) -> list[str]:
@@ -122,8 +141,8 @@ class ProposalError(ValueError):
 
 def _check_research_queue(research: list[ResearchAsk], active_codes: Collection[str]) -> None:
     for i, ask in enumerate(research):
-        if ask.code in active_codes:
-            raise ProposalError(f'proposal.research[{i}].code 已有排队或运行中的盲深研')
+        if ask.target.code in active_codes:
+            raise ProposalError(f'proposal.research[{i}].target.code 已有排队或运行中的盲深研')
 
 
 def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candidate_codes: Collection[str],
@@ -159,7 +178,7 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
 
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
                       active_codes: Collection[str], frameworks: Mapping[str, str | None] | None = None,
-                      gaps: Mapping[str, Collection[str]] | None = None) -> Proposal:
+                      gaps: Mapping[str, Sequence[str]] | None = None, *, limit: int) -> Proposal:
     """Check a proposal and resolve each holding's 'sell' by its net sold shares.
 
     frameworks maps a candidate to the framework its material opening used; a new position must use it,
@@ -167,21 +186,24 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
     its blind card in the material.
     """
     parsed = Proposal.model_validate(proposal)
+    if len(parsed.research) > limit:
+        raise ProposalError(f'proposal.research 至多可请求 {limit} 家公司')
     held = snapshot.holdings.keys()
     requested = set()
     for i, ask in enumerate(parsed.research):
-        path = f'proposal.research[{i}].code'
-        if ask.code not in held and ask.code not in candidate_codes:
-            raise ProposalError(f'{path} 须为本次材料中的候选或持仓代码')
-        if ask.code in requested:
-            raise ProposalError(f'{path} 重复请求同一家公司')
-        requested.add(ask.code)
-        allowed = (gaps or {}).get(ask.code, ())
-        if ask.question not in RESEARCH_QUESTIONS and ask.question not in allowed:
-            # Quote the copyable gaps so a slip costs only this correction, not the remaining attempt.
-            raise ProposalError(f'proposal.research[{i}].question 须为 research_questions 之一' + (
-                f'，或逐字照抄 {ask.code} 卡片 gaps 中的一项：{json.dumps(list(allowed), ensure_ascii=False)}'
-                if allowed else f'（{ask.code} 卡片没有 gaps）'))
+        target = ask.target
+        path = f'proposal.research[{i}].target'
+        if target.code not in held and target.code not in candidate_codes:
+            raise ProposalError(f'{path}.code 须为本次材料中的候选或持仓代码')
+        if target.code in requested:
+            raise ProposalError(f'{path}.code 重复请求同一家公司')
+        requested.add(target.code)
+        choices = ask.public_questions(gaps or {})
+        if target.index >= len(choices):
+            source = f'{target.code} 卡片 gaps' if isinstance(target, CardGapRef) else 'research_questions'
+            raise ProposalError(f'{path}.index 超出 {source} 范围（共 {len(choices)} 项，索引从 0 起）')
+        if not choices[target.index].strip():
+            raise ProposalError(f'{path}.index 指向空白问题，请选择有内容的一项')
     _check_research_queue(parsed.research, active_codes)
     if parsed.holdings.keys() != held:
         raise ProposalError(f'proposal.holdings 缺少 {sorted(held - parsed.holdings.keys())}，'
@@ -244,7 +266,8 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()
         if row is None:
             if parsed is None:
-                parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn))
+                limit = model_profile.load_active().profile.limits.capital_research_requests
+                parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn), limit=limit)
             elif parsed.research:
                 # A blind run can be queued after the session's material was frozen.
                 _check_research_queue(parsed.research, active_research(conn))

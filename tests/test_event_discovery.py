@@ -13,6 +13,7 @@ import pytest
 
 from a_share_research.report import DiscoveryScreenRun
 from a_share_research import api_keys, consensus_backfill, db, event_discovery, market, research_queries, service, sources, worker
+from a_share_research.account import ledger
 from a_share_research.policy import registry
 from support import accounts
 from support.policy import bind_empty_ledger, scoped_parameters
@@ -294,7 +295,7 @@ def test_tick_propagates_unexpected_error_to_worker_slow_lane(conn, monkeypatch)
     _seed_batch(conn, [{"code": "000001.SZ", "name": "样本", "status": "ok", "total_mv_yi": 100.0, "growth": 0.05}])
     monkeypatch.setattr(consensus_backfill, "tick", lambda: False)
     monkeypatch.setattr(worker.screening, "tick", lambda connection: False)
-    monkeypatch.setattr(worker.judgment_scoring, "tick", lambda connection: False)
+    monkeypatch.setattr(worker.judgment_scoring, "tick", lambda connection, render_digest: False)
     monkeypatch.setattr(event_discovery, "DISCLOSURE_PRIORITY_HOUR", -1)
     monkeypatch.setattr(event_discovery, "recent_trade_days", lambda pro, at: (_ for _ in ()).throw(RuntimeError("boom")))
     with pytest.raises(RuntimeError, match="boom"):
@@ -422,7 +423,7 @@ def test_ready_rerun_checks_board_permissions_and_account_evidence(conn, tmp_pat
     original = evidence.read_bytes()
     # Same-size tampering distinguishes a full standalone read from the candidate page's metadata check.
     evidence.write_bytes(bytes([original[0] ^ 1]) + original[1:])
-    with pytest.raises(service.RequestError, match="无法核对账本凭证"):
+    with pytest.raises(ledger.LedgerError, match="无法核对账本凭证"):
         event_discovery._queue_ready(conn, [code], day, Replay())
     assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
     evidence.write_bytes(original)
@@ -547,13 +548,13 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path, m
             return pd.DataFrame([dict(ts_code=f"{code}.SH", trade_date=params["trade_date"], close=current["last_close"])])
 
     statements, accounts_read = [], []
-    resolve = service.verified_research_account
+    resolve = ledger.verified_bound_account
 
     def spy(connection, **kwargs):
         accounts_read.append((len(statements), kwargs.get("verify_evidence", True)))
         return resolve(connection, **kwargs)
 
-    monkeypatch.setattr(service, "verified_research_account", spy)
+    monkeypatch.setattr(ledger, "verified_bound_account", spy)
     conn.set_trace_callback(statements.append)
     try:
         assert event_discovery._queue_ready(conn, [code], day, Replay()) is True

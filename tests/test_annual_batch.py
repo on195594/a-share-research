@@ -284,6 +284,14 @@ def test_empty_group_with_seats_is_cash(seats):
     assert batches.group_return(PRICES['entry'], PRICES['mark'], [], 0, LARGE_RULE['cost']) is None
 
 
+def test_empty_candidate_pool_has_no_return_while_empty_selection_pays_cost():
+    batch = {'rule': V13_RULE, 'entry': PRICES['entry'], 'marks': {'latest': PRICES['mark']},
+             'groups': {'S10': {'codes': [], 'candidates': [], 'seats': 10}, 'L5': {'codes': [], 'seats': 5}}}
+    values = batches.returns(batch)['values']
+    assert values['S10'] is None
+    assert values['L5'] == pytest.approx(-V13_RULE['cost'])
+
+
 @pytest.mark.parametrize('rule', [LARGE_RULE, V12_RULE, V13_RULE], ids=['v11', 'v12', 'v13'])
 @pytest.mark.parametrize('status', batches.ENTERED)
 def test_cash_returns_render_while_missing_marks_and_zero_seats_stay_uncomputed(rule, status):
@@ -293,10 +301,10 @@ def test_cash_returns_render_while_missing_marks_and_zero_seats_stay_uncomputed(
     results = batches.returns(batch)
     groups = ['L5', 'Q5'] + (['SQ3', 'SL3'] if 'small' in rule else [])
     assert all(results['values'][g] == pytest.approx(-rule['cost']) for g in groups)
-    assert results['values']['Q20'] == pytest.approx(-rule['cost'])
+    assert results['values']['Q20'] is None
     performance = charts.batch_returns(batch, results, {})
     assert performance['groups']['rows'][0]['text'] == '-0.20%'
-    assert performance['groups']['rows'][2]['text'] == '-0.20%'
+    assert performance['groups']['rows'][2]['text'] == '—'
     # Both legacy and dual-pool pages consume the same saved horizon result and pct macro.
     batch['marks']['horizons'] = {'6m': results}
     html = ENV.get_template('batch.html').render(batch=batch, results=results, performance=performance,

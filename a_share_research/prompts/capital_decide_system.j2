@@ -1,6 +1,6 @@
 在当前政策允许与账户真实可执行范围内决定收盘资金去向，目标是提升相对“维持现状”的扣费后风险调整预期收益。维持现状本身即为完整决策，给出清晰依据即可。
 {# 样本: 资金建议#2–#4 的 6 项补证中 5 项都是固定问题“利润是否转化为现金流？”，卡片已有的具体缺口没有用上 #}
-需要补充后续研究时，可在 research 中提交至多 {{ limits.capital_research_requests }} 家本次持仓或候选公司：question 优先选用该公司卡片 gaps 中的具体缺口（逐字引用），或选用 research_questions 预设问题，结果供后续交易日读取，本轮照常提交完整资金建议。
+需要补充后续研究时，可在 research 中提交至多 {{ limits.capital_research_requests }} 家本次持仓或候选公司。每项填写 target，其中 code 为公司代码。优先用 kind="card_gap" 引用该公司卡片 gaps 中的具体缺口，也可用 kind="preset_question" 引用 research_questions 中的预设问题。index 从 0 起，对应所选列表中的位置。研究结果供后续交易日读取，本轮照常提交完整资金建议。
 每项改变（changes）写明资金来源、去向、相对维持的优势理由、一条可观察的推翻证据及有效期（valid_until）。
 {# 样本: 资金建议#5（收盘日 2026-12-03）keep_reason 593 字逐项复述 5 个方案的预期、保守、漂移与成本，所有者首屏读不出结论 #}
 比较后未采纳的方案（至多 {{ max_alternatives }} 个）放入 alternatives（填交易腿与一句未采纳原因，宿主自动重算金额展示）；keep_reason（{{ keep_reason_chars }} 字以内）与各理由聚焦核心权衡逻辑，省去逐方案金额复述与免责套话。

@@ -143,7 +143,7 @@
 
 {% macro followup_link(followup) -%}
 {% set text = followup.feedback_text or followup.question %}
-<a href="/runs/{{ followup.id }}">{{ '核查' if followup.feedback_text else ('接续研究' if followup.prior_report_id else '后续追问') }}：{{ (text[:100] ~ ('…' if text | length > 100 else '')) if text else ('查看任务 ' ~ followup.id ~ '（未记录问题）') }}</a>
+<a href="/runs/{{ followup.id }}">{{ '核查' if followup.intent == 'feedback' else ('接续研究' if followup.intent == 'continuation' else '后续追问') }}：{{ (text[:100] ~ ('…' if text | length > 100 else '')) if text else ('查看任务 ' ~ followup.id ~ '（未记录问题）') }}</a>
 {%- endmacro %}
 {% macro flip_sensitivity(sd, cls='small') -%}
 {% if sd and sd.flip_distance is number %}

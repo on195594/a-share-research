@@ -333,8 +333,7 @@ def test_report_page_exposes_prior_status(web):
 
 @pytest.mark.parametrize(('intent', 'title'), [('user_question', '你的问题'), ('discovery_screen', '研究问题')])
 def test_report_page_titles_question_by_run_intent(web, intent, title):
-    # Use the captured question and answer without an automatically supplied prior question.
-    web.conn.execute("UPDATE reports SET body=json_remove(body,'$.prior') WHERE id=39")
+    # An intent-only variant retains the full captured prior, including its old question_added marker.
     web.conn.execute("UPDATE runs SET intent=? WHERE id=(SELECT run_id FROM reports WHERE id=39)", (intent,))
     request = page_request('/reports/39')
     web.start_session(request)
@@ -412,16 +411,20 @@ def test_frozen_batch_links_reports_by_name_but_not_deleted_runs(reading_server)
     # Missing verdict and deleted failed run are variants of the captured batch rows.
     unreviewed['verdict'] = None
     failed.update(run_id=999999, report_id=None, verdict=None, research_status='failed', research_error='模型超时')
-    rule = {'version': 'screen-v1.1', 'picks': 5, 'picks_per_industry': 2, 'cost': 0.002, 'benchmarks': {}}
+    rule = LARGE_RULE | {'version': 'screen-v1.3', 'small': {'picks': 3}}
+    tracked = groups([passed, unreviewed, failed], l5=[], sq3=[passed['code']])
+    # v1.3 retained the complete small-cap candidate list on its scored SQ3 group.
+    tracked['SQ3']['candidates'] = [passed, unreviewed]
     historical = json.loads((ROOT / 'tests/data/hypotheses_v3.json').read_text())['batch']['selection']['ranking']
     cursor = conn.execute(
         "INSERT INTO batches (status, as_of, rule, groups, h1_meta, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ('frozen', '20261101', json.dumps(rule), json.dumps(groups([passed, unreviewed, failed], l5=[])),
+        ('frozen', '20261101', json.dumps(rule), json.dumps(tracked),
          json.dumps(historical), '2026-11-01T10:00:00+08:00', '2026-11-01T10:00:00+08:00'),
     )
     response = client.get(f'/batches/{cursor.lastrowid}')
     assert response.status_code == 200
     page = BeautifulSoup(response.text, 'html.parser')
+    assert page.select_one('#small-candidates').get_text() == '候选 2 家'
     assert page.select_one('a[href="#comparison"]')
     assert [code.get_text() for code in page.select('#comparison ~ ol .code')] == historical['order']
     for row, label in ((passed, passed['verdict']), (unreviewed, '复核未通过')):

@@ -431,16 +431,6 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
     return result
 
 
-def verified_research_account(conn: sqlite3.Connection, *, verify_evidence: bool = True) -> str:
-    """Resolve the account in the caller's snapshot with the source checks used for research."""
-    from a_share_research.account import ledger
-
-    try:
-        return ledger.verified_bound_account(conn, verify_evidence=verify_evidence)
-    except ledger.LedgerError as exc:
-        raise RequestError(str(exc), exc.status) from exc
-
-
 def company_cards(conn: sqlite3.Connection, *, holdings: bool = False, verify_evidence: bool = True) -> dict:
     """Read subscribed cards, adding verified holdings and blind cards for the policy monitor."""
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):

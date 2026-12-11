@@ -111,7 +111,7 @@ def test_report_pages_render_for_reports_before_and_after_checkpoints(tmp_path):
     for report_id in (37, 39):
         record = next(r["report"] for r in RECORDS if r["report"]["id"] == report_id)
         body = record["body"]
-        html = render("report.html", report=record, body=body, feedback=None, feedback_label="", replay_of=None,
+        html = render("report.html", report=record, body=body, run=reading.report_run(conn, record["run_id"]), feedback=None, feedback_label="", replay_of=None,
                       rows={r["id"]: r for r in body["table"]}, price=None, followups=[],
                       comparison=reading.comparison(conn, conn.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone()),
                       market=[r for r in body["table"] if r["id"].startswith("M.")],

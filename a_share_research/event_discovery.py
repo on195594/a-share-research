@@ -13,7 +13,7 @@ import time
 import pandas as pd
 
 from a_share_research import (
-    companies, db, disclosure_checks, market, material, ready_set, research_queries, scans, service, sources,
+    companies, db, disclosure_checks, market, material, ready_set, research_queries, scans, sources,
 )
 from a_share_research.core import stock_codes
 from a_share_research.account import ledger
@@ -904,7 +904,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
     candidate = None
     with db.transaction(conn, immediate=False):
         untradable = research_queries.active_untradable_boards(conn)
-        account = service.verified_research_account(conn)
+        account = ledger.verified_bound_account(conn)
         held = set(ledger.holding_codes(conn, account))
         _, active = excluded_companies(conn)
         history = scans.ScanHistory(conn)
@@ -930,7 +930,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
         # Holdings, board permissions and exclusions may change while the scan ran outside the write lock.
         # The evidence files were verified above; this recheck only reads the locked snapshot.
         untradable = research_queries.active_untradable_boards(conn)
-        account = service.verified_research_account(conn, verify_evidence=False)
+        account = ledger.verified_bound_account(conn, verify_evidence=False)
         held = set(ledger.holding_codes(conn, account))
         _, active = excluded_companies(conn)
         if (code in held or code in active or not boards.advisable(code, untradable)

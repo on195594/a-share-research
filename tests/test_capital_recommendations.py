@@ -57,9 +57,9 @@ def ruling(snapshot, proposal):
     return capital_material.rule(snapshot, PARAMETERS, legs)
 
 
-def test_frozen_record_idempotency_and_immutability(account):
+def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
     conn, creator, snapshot = account
-    proposal = rotation() | dict(research=[dict(code='600981', question='利润是否转化为现金流？')])
+    proposal = rotation() | dict(research=[dict(target=dict(kind='preset_question', code='600981', index=1))])
     result = ruling(snapshot, proposal)
     args = dict(request_id='rotation', created_by=creator, snapshot=snapshot, proposal=proposal, ruling=result,
                 candidate_codes=snapshot.candidate_closes)
@@ -72,6 +72,7 @@ def test_frozen_record_idempotency_and_immutability(account):
         identity=snapshot.identity, activation_id=snapshot.activation_id, evidence_refs=snapshot.evidence_refs)
     assert first['content_hash'] == gate.digest({k: first[k] for k in ('snapshot', 'proposal', 'ruling')})
     assert (first['request_id'], first['created_by']) == ('rotation', creator)
+    monkeypatch.setattr(ledger.model_profile, 'load_active', lambda: pytest.fail('frozen retries must not read the profile'))
     assert ledger.save(conn, **(args | dict(proposal=dict(reversed(proposal.items()))))) == first
     for changed in (dict(snapshot=replace(snapshot, evidence_refs={'report_ids': [12]})),
                     dict(proposal=proposal | dict(holdings={'600981': dict(action='reduce', reason='依据改变')})),
@@ -94,16 +95,33 @@ def _latest(conn, scope):
     return ledger.get(conn, row[0]) if row is not None else None
 
 
-def test_prevalidated_research_conflict_at_freeze(account):
+def test_frozen_free_text_proposal_is_read_without_revalidation(account):
     conn, creator, snapshot = account
     proposal = rotation() | dict(research=[dict(code='600981', question='利润是否转化为现金流？')])
-    parsed = ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, [])
+    frozen = dict(snapshot=ledger.SNAPSHOT.dump_python(snapshot, mode='json'), proposal=proposal,
+                  ruling=ruling(snapshot, proposal))
+    digest = gate.digest(frozen)
+    fields = [gate.canonical(frozen[key]) for key in ('snapshot', 'proposal', 'ruling')]
+    record_id, = conn.execute("""INSERT INTO capital_recommendations
+        (request_id, created_at, created_by, content_hash, snapshot, proposal, ruling)
+        VALUES ('historical', ?, ?, ?, ?, ?, ?) RETURNING id""", (db.now(), creator, digest, *fields)).fetchone()
+    read = ledger.get(conn, record_id)
+    assert read['proposal'] == proposal and read['content_hash'] == digest
+    assert gate.digest({k: read[k] for k in frozen}) == digest
+    with pytest.raises(ValidationError, match='question'):
+        ledger.Proposal.model_validate(proposal)
+
+
+def test_prevalidated_research_conflict_at_freeze(account):
+    conn, creator, snapshot = account
+    proposal = rotation() | dict(research=[dict(target=dict(kind='preset_question', code='600981', index=1))])
+    parsed = ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, [], limit=2)
     with pytest.raises(ValueError, match='入账内容须与已校验提案一致'):
         ledger.save(conn, request_id='mismatched', created_by=creator, snapshot=snapshot,
                     proposal=proposal | dict(research=[]), parsed=parsed, ruling=ruling(snapshot, proposal),
                     candidate_codes=snapshot.candidate_closes)
     db.create_run(conn, '600981', status='queued')
-    with pytest.raises(ledger.ProposalError, match=r'research\[0\]\.code 已有排队或运行中的盲深研'):
+    with pytest.raises(ledger.ProposalError, match=r'research\[0\]\.target\.code 已有排队或运行中的盲深研'):
         ledger.save(conn, request_id='queue-changed', created_by=creator, snapshot=snapshot,
                     proposal=proposal, parsed=parsed, ruling=ruling(snapshot, proposal),
                     candidate_codes=snapshot.candidate_closes)
@@ -142,21 +160,21 @@ def test_proposal_reports_field_paths_before_writing(account):
     proposal = rotation()
     del proposal['changes'][0]['legs'][1]['framework']
     with pytest.raises(ValueError, match=r'changes\[0\]\.legs\[1\]\.framework'):
-        ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, [])
+        ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, [], limit=2)
     with pytest.raises(ValueError, match='holdings.*600981'):
-        ledger.validate_proposal(proposal | dict(holdings={}), snapshot, snapshot.candidate_closes, [])
+        ledger.validate_proposal(proposal | dict(holdings={}), snapshot, snapshot.candidate_closes, [], limit=2)
     with pytest.raises(ValueError, match='keep_reason'):
         ledger.validate_proposal(dict(decision='keep', holdings={'600981': dict(action='keep', reason='等待订单')},
-                                      changes=[]), snapshot, snapshot.candidate_closes, [])
+                                      changes=[]), snapshot, snapshot.candidate_closes, [], limit=2)
     keep = dict(decision='keep', holdings={'600981': dict(action='keep', reason='等待订单')}, changes=[])
     # Recommendation #5 (close 2026-12-03) restated five plans' amounts in a 593-character keep_reason.
     with pytest.raises(ValueError, match=r'keep_reason 共 201 字.*alternatives'):
-        ledger.validate_proposal(keep | dict(keep_reason='等' * 201), snapshot, snapshot.candidate_closes, [])
-    ledger.validate_proposal(keep | dict(keep_reason='等' * 200), snapshot, snapshot.candidate_closes, [])
+        ledger.validate_proposal(keep | dict(keep_reason='等' * 201), snapshot, snapshot.candidate_closes, [], limit=2)
+    ledger.validate_proposal(keep | dict(keep_reason='等' * 200), snapshot, snapshot.candidate_closes, [], limit=2)
     with pytest.raises(ValueError, match=r'alternatives\[0\]\.legs\[0\]\.code'):
         ledger.validate_proposal(keep | dict(keep_reason='等待订单', alternatives=[
             dict(legs=[dict(side='buy', code='600999', shares=100, framework='A')], verdict='不在材料中')]),
-            snapshot, snapshot.candidate_closes, [])
+            snapshot, snapshot.candidate_closes, [], limit=2)
 
 
 def test_sell_action_resolves_by_net_sold_shares_and_new_positions_keep_the_material_framework(account):
@@ -165,7 +183,7 @@ def test_sell_action_resolves_by_net_sold_shares_and_new_positions_keep_the_mate
     partial = rotation()
     partial['holdings']['600981']['action'] = 'sell'
     jsonschema.validate(partial, ledger.Proposal.model_json_schema())
-    parsed = ledger.validate_proposal(partial, snapshot, snapshot.candidate_closes, [])
+    parsed = ledger.validate_proposal(partial, snapshot, snapshot.candidate_closes, [], limit=2)
     assert parsed.holdings['600981'].action == 'reduce'
     with pytest.raises(ValueError, match='sell 须先按卖出腿解析'):
         ledger.save(conn, request_id='unresolved', created_by=creator, snapshot=snapshot, proposal=partial,
@@ -181,7 +199,7 @@ def test_sell_action_resolves_by_net_sold_shares_and_new_positions_keep_the_mate
         proposal['holdings']['600981']['action'] = 'sell'
         proposal['changes'] = [proposal['changes'][0] | dict(legs=[dict(side=side, code='600981', shares=n)])
                                for side, n in legs]
-        return ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, []).holdings['600981'].action
+        return ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, [], limit=2).holdings['600981'].action
 
     assert action(('sell', 300), ('sell', 100)) == 'exit'
     assert action(('sell', 400), ('buy', 100)) == 'reduce'
@@ -190,16 +208,16 @@ def test_sell_action_resolves_by_net_sold_shares_and_new_positions_keep_the_mate
 
     # A new position takes the framework its material opening priced; aliases of it are accepted.
     with pytest.raises(ValueError, match=r'legs\[1\]\.framework 须为 C资源'):
-        ledger.validate_proposal(rotation(), snapshot, snapshot.candidate_closes, [], {'000982': 'C资源'})
+        ledger.validate_proposal(rotation(), snapshot, snapshot.candidate_closes, [], {'000982': 'C资源'}, limit=2)
     swapped = rotation()
     swapped['changes'][0]['legs'][1]['framework'] = 'C'
-    ledger.validate_proposal(swapped, snapshot, snapshot.candidate_closes, [], {'000982': 'C资源'})
+    ledger.validate_proposal(swapped, snapshot, snapshot.candidate_closes, [], {'000982': 'C资源'}, limit=2)
     # An unconfirmed industry gives no framework, so no framework opens the position.
     for framework in ('A通用', 'C'):
         unconfirmed = rotation()
         unconfirmed['changes'][0]['legs'][1]['framework'] = framework
         with pytest.raises(ValueError, match=r'legs\[1\]\.code 000982 的行业未确认'):
-            ledger.validate_proposal(unconfirmed, snapshot, snapshot.candidate_closes, [], {'000982': None})
+            ledger.validate_proposal(unconfirmed, snapshot, snapshot.candidate_closes, [], {'000982': None}, limit=2)
 
 
 @pytest.fixture
@@ -456,8 +474,18 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
 def test_external_shock_question_is_a_public_research_question(account):
     _, _, snapshot = account
     question = '行业监管定价、外部关税管制或汇率波动是否改变盈利与估值假设？'
-    proposal = rotation() | dict(research=[dict(code='600981', question=question)])
-    assert ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, []).research[0].question == question
+    target = dict(kind='preset_question', code='600981', index=ledger.RESEARCH_QUESTIONS.index(question))
+    proposal = rotation() | dict(research=[dict(target=target)])
+    ask, = ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, [], limit=2).research
+    assert ask.public_questions({})[ask.target.index] == question
     with pytest.raises(ValueError, match='research_questions'):
-        ledger.validate_proposal(rotation() | dict(research=[dict(code='600981', question=question[:-1])]),
-                                 snapshot, snapshot.candidate_closes, [])
+        ledger.validate_proposal(rotation() | dict(research=[dict(target=target | dict(index=len(ledger.RESEARCH_QUESTIONS)))]),
+                                 snapshot, snapshot.candidate_closes, [], limit=2)
+
+
+def test_card_gap_index_cannot_queue_an_empty_question(account):
+    _, _, snapshot = account
+    target = dict(kind='card_gap', code='600981', index=0)
+    with pytest.raises(ledger.ProposalError, match=r'research\[0\]\.target\.index 指向空白问题'):
+        ledger.validate_proposal(rotation() | dict(research=[dict(target=target)]), snapshot,
+                                 snapshot.candidate_closes, [], gaps={'600981': ['  ']}, limit=2)

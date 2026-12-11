@@ -1,17 +1,19 @@
 """V3 uses captured production records and prices; only eligibility metadata is mutated."""
 import json
 import sqlite3
+import sys
 from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
-from a_share_research import batches, hypotheses, valuation
+from a_share_research import batches, hypotheses, judgment_scoring, valuation
+from support.batches import ranked_groups
 
 DATA = Path(__file__).with_name('data')
 CAPTURE = json.loads((DATA / 'hypotheses_v3.json').read_text())
-CAPTURE['batch']['groups'] = {}
 CAPTURE['batch']['h1_meta'] = CAPTURE['batch'].pop('selection')['ranking']
+CAPTURE['batch']['groups'] = ranked_groups(CAPTURE['batch']['h1_meta']['order'])
 V0 = json.loads((DATA / 'validation_v0.json').read_text())
 OLD = json.loads((DATA / 'valuation-stored-20261101.json').read_text())['records'][2]['valuation_calc']
 NEW = json.loads(next(r['body'] for r in CAPTURE['reports'] if r['id'] == 70))['valuation_calc']
@@ -210,7 +212,7 @@ def test_h3_mature_outcome_direction_and_rate_denominator(conn):
     assert pending['result'] is None
 
 
-def test_closed_batch_stays_in_h1_sample(conn, tmp_path):
+def test_closed_batch_stays_in_h1_sample(conn, tmp_path, monkeypatch):
     from datetime import date
     import pandas as pd
 
@@ -244,6 +246,10 @@ def test_closed_batch_stays_in_h1_sample(conn, tmp_path):
         # A tracked mechanical batch contributes no forced ranking.
         saved.execute("INSERT INTO batches (id,status,rule,entry,groups) VALUES (?,?,?,?,?)",
                       (3, "tracking", json.dumps(batches.NEW_RULE), json.dumps(batch["entry"]), "{}"))
-    closed = hypotheses.score(str(database), Replay(), date(2026, 11, 2))
+    output = tmp_path / 'closed.json'
+    monkeypatch.setattr(hypotheses.market, 'client', Replay)
+    monkeypatch.setattr(sys, 'argv', ['judgment_scoring', '--hypotheses', '--database', str(database), '--json', str(output)])
+    judgment_scoring.main()
+    closed = json.loads(output.read_text())
     assert len(closed['rows']['h1']) == 1
     assert closed == original

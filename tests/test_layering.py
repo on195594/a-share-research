@@ -29,7 +29,7 @@ LAYER_FORBIDDEN = {
     },
     "ready_set.py": {"policy"},
     "candidates.py": {"policy"},
-    "event_discovery.py": {"policy"},
+    "event_discovery.py": {"policy", "service"},
 }
 
 

@@ -19,7 +19,8 @@ from pathlib import Path
 from a_share_research import agenda, forecasts, market, report as report_body, stance as stances
 from a_share_research.core.market_data import compact_date, positive_finite
 from a_share_research.db import SHANGHAI
-from a_share_research.research_queries import RESEARCH_ORIGINAL, input_mode
+from a_share_research.report import RunIntent
+from a_share_research.research_queries import HOLDINGS_AWARE
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ BENCHMARK = "H00906.CSI"  # 中证800全收益
 HORIZONS = (20, 60, 120)  # trading days after entry
 LEFT_TAIL = -0.30
 SESSION_OPEN = time(9, 30)
+HAS_QUESTION = "coalesce(json_extract(u.request, '$.question'), '') != ''"
 
 
 # ---------- pure functions ----------
@@ -94,22 +96,12 @@ def contract_line(rows: list[dict]) -> str:
     return "按判断契约的入样数：" + ("，".join(f"{g['label']} {g['count']}" for g in contract_counts(rows)) or "无")
 
 
-BATCH_QUESTION = "候选初筛深挖：从 6–12 个月持有角度，回报来源是什么？利润、现金与估值的改善是否依赖同一行业景气；是否存在周期高点低市盈率、低基数增长或杠杆推高 ROE；哪些证据会使判断失效？"
-
-
-def source(request: dict) -> str | None:
-    """'batch' for historical BATCH_QUESTION deep dives, 'active' for standard blind research
-    (owner, screening-batch seat fills, event-discovery, capital-decision, ready), 'holdings_context'
-    for research that saw a frozen position snapshot, None for feedback checks.
-
-    Scoring groups by research style rather than discovery channel provenance (`candidates._sources`),
-    and isolates holdings-aware research so first-report dedup never shares a blind sample's slot.
-    """
-    if request.get("feedback"):
+def source(intent: RunIntent, holdings_aware: bool, *, batch_question: bool = False) -> str | None:
+    if intent in ("feedback", "price", "diagnostic"):
         return None
-    if input_mode(request) == "holdings_context":
+    if holdings_aware:
         return "holdings_context"
-    return "batch" if request.get("question") == BATCH_QUESTION else "active"
+    return "batch" if intent == "batch_screen" and batch_question else "active"
 
 
 def entry_day(completed: datetime, trade_days: list[str]) -> str | None:
@@ -428,21 +420,16 @@ def size_bucket(mv: float | None, cuts: tuple[float, float]) -> str:
 def load_forecasts(database: str, contract: int | None = None) -> list[dict]:
     """Passed original research only, before any forecast can claim a first slot."""
     with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
-        columns = {row[1] for row in conn.execute("PRAGMA table_xinfo(runs)")}
-        original = RESEARCH_ORIGINAL
-        if "is_feedback" not in columns:
-            # Older snapshots predate the generated flag. Some have no request metadata at all.
-            original = "u.kind = 'research' AND u.replay_of IS NULL"
-            if "request" in columns:
-                original += " AND json_extract(u.request, '$.feedback') IS NULL"
-        request = "u.request" if "request" in columns else "NULL"
         rows = conn.execute(
-            f"SELECT r.id, r.code, r.name, r.created_at, r.body, {request} FROM reports r JOIN runs u ON u.id = r.run_id "
-            f"WHERE r.passed = 1 AND {original} "
+            f"SELECT r.id, r.code, r.name, r.created_at, r.body, u.intent, {HOLDINGS_AWARE}, {HAS_QUESTION} "
+            "FROM reports r JOIN runs u ON u.id = r.run_id "
+            "WHERE r.passed = 1 AND u.kind = 'research' AND u.replay_of IS NULL "
             "AND r.body LIKE '%\"forecast\"%'").fetchall()
     out = []
-    for report_id, code, name, created, body, request in rows:
-        mode = input_mode(json.loads(request or "null"))
+    for report_id, code, name, created, body, intent, aware, has_question in rows:
+        if source(intent, bool(aware), batch_question=bool(has_question)) is None:
+            continue
+        mode = "holdings_context" if aware else "blind"
         body = report_body.load(body)
         table = body.get("table") or []
         base = forecasts.base_period(table)
@@ -480,13 +467,13 @@ def _load_eligible_reports(database: str, contract: int | None = None) -> list[d
     reports = []
     with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
         rows = conn.execute(
-            "SELECT r.id, r.code, r.name, r.verdict, r.created_at, u.request, "
+            f"SELECT r.id, r.code, r.name, r.verdict, r.created_at, u.intent, {HOLDINGS_AWARE}, {HAS_QUESTION}, "
             "json_extract(r.body, '$.judgment', '$.stance_calc', '$.stance.trigger', '$.valuation_calc') "
             "FROM reports r "
             "JOIN runs u ON u.id = r.run_id WHERE r.passed = 1 AND u.kind = 'research' AND u.replay_of IS NULL"
         )
-        for report_id, code, name, verdict, created, request, fields in rows:
-            src = source(json.loads(request) if request else {})
+        for report_id, code, name, verdict, created, intent, aware, has_question, fields in rows:
+            src = source(intent, bool(aware), batch_question=bool(has_question))
             if src is None:
                 continue
             judgment, calc, trigger, valuation_calc = json.loads(fields)
@@ -512,15 +499,15 @@ def load_agenda(database: str, contract: int | None = None) -> list[dict]:
     """Passed, non-replay, non-feedback continuations with their prior period and status, if recorded."""
     with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
         rows = conn.execute(
-            "SELECT r.id, r.code, r.name, r.created_at, r.coverage, u.request, "
+            f"SELECT r.id, r.code, r.name, r.created_at, r.coverage, u.intent, {HOLDINGS_AWARE}, {HAS_QUESTION}, "
             "r.body FROM reports r "
             "JOIN runs u ON u.id = r.run_id WHERE r.passed = 1 AND u.kind = 'research' AND u.replay_of IS NULL "
             "AND json_type(r.body, '$.prior') = 'object'"
         ).fetchall()
     reports = []
-    for report_id, code, name, created, coverage, request, body in rows:
+    for report_id, code, name, created, coverage, intent, aware, has_question, body in rows:
         body = report_body.load(body)
-        if src := source(json.loads(request or "{}") or {}):
+        if src := source(intent, bool(aware), batch_question=bool(has_question)):
             reports.append({"id": report_id, "code": code, "name": name, "source": src, "period": coverage,
                             "completed": datetime.fromisoformat(created), "prior_period": body["prior"].get("period"),
                             **scoring_identity(body), "prior_status": body.get("prior_status")})
@@ -673,8 +660,8 @@ def _pct(v: float | None) -> str:
     return f"{v * 100:+.1f}%" if v is not None else "—"
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="V0：已有报告的事后超额（只读，不调用模型）")
+def cli_parser():
+    parser = argparse.ArgumentParser(description="已有报告的前瞻记分（只读，不调用模型）")
     parser.add_argument("--database", required=True, help="生产或隔离库 app.db，只读打开")
     parser.add_argument("--json", help="另存逐份结果与汇总的 JSON 路径")
     parser.add_argument("--html", help="V1：另存可直接打开的只读复盘快照 HTML")
@@ -682,17 +669,20 @@ def main() -> None:
     parser.add_argument("--contract", type=int, help="只看指定判断契约；0 表示未记录")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--forecasts", action="store_true", help="V1：为检查点预测记分，而不是计算事后超额")
-    modes.add_argument("--hypotheses", action="store_true", help="V3：H1 避坑与 H3 读得快假设记分")
     modes.add_argument("--stances", action="store_true", help="V4：研究立场、加仓检查点与历史等证据兑现与等待代价")
     modes.add_argument("--agenda", action="store_true", help="V5：接续报告对旧风险与检查点的逐项状态及各状态组后续表现")
+    return parser, modes
+
+
+def scoring_args(parser):
     args = parser.parse_args()
     if (args.html or args.frozen) and not args.forecasts:
         parser.error("--html / --frozen 仅适用于 --forecasts")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    if args.hypotheses:
-        from a_share_research import hypotheses
-        hypotheses.run(args.database, args.json, args.contract)
-        return
+    return args
+
+
+def run(args) -> None:
     if args.forecasts:
         items = load_forecasts(args.database, args.contract)
         scored = frozen_forecasts(items) if args.frozen else score_forecasts(items)
@@ -837,6 +827,11 @@ def main() -> None:
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
             json.dump(result, fh, ensure_ascii=False, indent=1, default=str)
+
+
+def main() -> None:
+    parser, _ = cli_parser()
+    run(scoring_args(parser))
 
 
 if __name__ == "__main__":

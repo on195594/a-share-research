@@ -715,7 +715,7 @@ def test_judgment_scoring_runs_on_slow_worker_and_notifies_only_acked_changes(co
     # No acknowledged baseline: the first run reports every cohort.
     assert ready['status'] == 'ready' and ready['text'].startswith('【判断记分周报】2026-10-22\nV0 manual 20d')
     assert ready['state']['V0'] == {'manual': {'20d': 1, '60d': 0, '120d': 0}}
-    assert not judgment_scoring.tick(conn)
+    assert not judgment_scoring.tick(conn, worker.render_judgment_digest)
     ack(ctx, ready)
 
     clock[0] = '2026-10-29T19:07:00+08:00'
@@ -738,7 +738,7 @@ def test_judgment_scoring_runs_on_slow_worker_and_notifies_only_acked_changes(co
     retry = invoke(ctx, 'schedule_run', dict(job='judgment_scoring', slot='2026-W45'))['data']
     assert retry['status'] == 'running' and retry['attempts'] == 2
     outputs.append(scoring_payload(3))
-    judgment_scoring.execute(conn, stale)
+    judgment_scoring.execute(conn, stale, worker.render_judgment_digest)
     assert run(ctx, 'judgment_scoring', '2026-W45')['status'] == 'running'
     outputs.append(scoring_payload(3))
     worker.run_once(conn, 'slow')

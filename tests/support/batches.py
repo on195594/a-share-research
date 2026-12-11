@@ -16,3 +16,9 @@ def groups(large, *, q5=None, l5=None, small=None, sq3=None, sl3=None):
         if codes is not None:
             result[name] = dict(codes=codes, seats=seats)
     return result
+
+
+def ranked_groups(order):
+    """Map a captured v31 forced order to its two independently stored v32 groups."""
+    half = len(order) // 2
+    return {'TOP': dict(codes=order[:half], seats=half), 'BOTTOM': dict(codes=order[-half:], seats=half)}

@@ -38,7 +38,7 @@
 <nav id="batch-sections" aria-label="批次章节" tabindex="-1">
   <ul class="toc">
     {% if results %}<li><a href="#returns">模拟收益</a></li>{% endif %}
-    {% if "small" in (batch.get("rule") or {}) %}<li><a href="#pool">大市值组</a></li><li><a href="#small-pool">小市值组</a></li>{% endif %}
+    {% if dual %}<li><a href="#pool">大市值组</a></li><li><a href="#small-pool">小市值组</a></li>{% endif %}
     {% if batch.groups.L5 %}<li><a href="#selected">选定公司</a></li>{% endif %}
     {% if batch.h1_meta and batch.h1_meta.order %}<li><a href="#comparison">强制排序</a></li>{% endif %}
     {% if batch.groups.Q20 and batch.groups.Q20.candidates %}<li><a href="#candidates">候选名单</a></li>{% endif %}

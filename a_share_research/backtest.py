@@ -21,7 +21,7 @@ from pathlib import Path
 import pandas as pd
 
 from a_share_research import market, screening
-from a_share_research.batches import NEW_RULE
+from a_share_research.batches import NEW_RULE, TrackedGroup, returns
 from a_share_research.market import ScreenError
 
 log = logging.getLogger(__name__)
@@ -253,19 +253,23 @@ def batch(m: Market, as_of: str, workers: int) -> dict:
     failed = [c["code"] for c in companies if str(c.get("reason", "")).startswith("取数失败")]
     if failed:  # a provider error must not pass for a data gap; the batch is not saved, so a rerun fetches again
         raise ScreenError(f"{len(failed)} 家公司取数失败：{failed[:10]}")
-    groups = {"Q20": ([r["code"] for r in q20], BACKTEST_RULE["q20"]), "Q5": ([r["code"] for r in q5], BACKTEST_RULE["picks"]),
-              "U": ([r["code"] for r in ranked], len(ranked))}
-    prices = entry(m, day, groups["U"][0])
+    groups = {"Q20": TrackedGroup(codes=[r["code"] for r in q20], seats=BACKTEST_RULE["q20"]),
+              "Q5": TrackedGroup(codes=[r["code"] for r in q5], seats=BACKTEST_RULE["picks"])}
+    universe_codes = [r["code"] for r in ranked]
+    if universe_codes:
+        groups["U"] = TrackedGroup(codes=universe_codes, seats=len(universe_codes))
+    prices = entry(m, day, universe_codes)
     bench_entry = screening.benchmark_prices(m.pro, day, day, "open", BACKTEST_RULE["benchmarks"])
+    batch_data = {"rule": BACKTEST_RULE, "entry": {"prices": prices, "benchmarks": bench_entry},
+                  "groups": {name: group.model_dump(exclude_none=True) for name, group in groups.items()}}
     horizons = {}
     for horizon, hday in m.horizon_dates(day).items():
         marks = mark(m, day, hday, [c for c, p in prices.items() if p["filled"]])
-        values = {name: screening.group_return({"prices": prices}, {"prices": marks}, codes, seats, BACKTEST_RULE["cost"])
-                  for name, (codes, seats) in groups.items()}
         bench = screening.benchmark_prices(m.pro, day, hday, "close", BACKTEST_RULE["benchmarks"])
-        values |= {code: bench[code]["value"] / bench_entry[code]["value"] - 1 for code in bench}
-        horizons[horizon] = {"date": hday, "values": values,
-                             "stale": sorted(c for c, p in marks.items() if p.get("stale"))}
+        snapshot = {"date": hday, "prices": marks, "benchmarks": bench}
+        result = returns(batch_data | {"marks": {"latest": snapshot}})
+        result["values"].setdefault("U", None)
+        horizons[horizon] = result | {"stale": sorted(c for c, p in marks.items() if p.get("stale"))}
     log.info("%s: %s ranked, %s, Q5 %s", as_of, len(ranked), counts, [r["name"] for r in q5])
     return {"rule_version": BACKTEST_RULE["version"], "as_of": as_of, "entry": day,
             "funnel": funnel | {f"factor_{k}": v for k, v in counts.items()},
@@ -273,7 +277,7 @@ def batch(m: Market, as_of: str, workers: int) -> dict:
             "q20": [{k: r.get(k) for k in ("code", "name", "industry", "score", "roe", "cash", "growth", "pe")}
                     for r in q20],
             "q5": [r["code"] for r in q5],
-            "unfilled": {c: p["reason"] for c, p in prices.items() if not p["filled"] and c in groups["Q20"][0]},
+            "unfilled": {c: p["reason"] for c, p in prices.items() if not p["filled"] and c in groups["Q20"].codes},
             "horizons": horizons}
 
 

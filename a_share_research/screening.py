@@ -180,17 +180,12 @@ def screen(rule: dict = NEW_RULE) -> dict:
     large, small = results
     large["universe"]["small"] = small["universe"]
     groups = {}
-    for pool, pool_name, pool_size, mechanical, selected, picks in (
-        (large, "Q20", rule["q20"], "Q5", "L5", 5),
-        (small, "S10", rule["small"]["q20"], "SQ3", "SL3", 3),
-    ):
+    for pool, pool_name, pool_size in ((large, "Q20", rule["q20"]), (small, "S10", rule["small"]["q20"])):
         rows = pool["candidates"]
         codes = [row["code"] for row in rows]
-        groups[pool_name] = TrackedGroup(codes=codes, seats=len(codes) or pool_size, candidates=rows)
-        groups[mechanical] = TrackedGroup(codes=codes[:picks], seats=picks)
-        groups[selected] = TrackedGroup(codes=[], seats=picks)
-    return {"as_of": as_of, "universe": large["universe"], "h1_meta": None,
-            "groups": {name: group.model_dump(mode="json", exclude_none=True) for name, group in groups.items()}}
+        group = TrackedGroup(codes=codes, seats=len(codes) or pool_size, candidates=rows)
+        groups[pool_name] = group.model_dump(mode="json")
+    return {"as_of": as_of, "universe": large["universe"], "h1_meta": None, "groups": groups}
 
 
 # ---------- simulation ----------

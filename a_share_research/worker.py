@@ -9,6 +9,7 @@ import time
 
 from a_share_research import (api_keys, capital_decide, consensus_backfill, db, event_discovery, judgment_scoring, price,
                               research, runner_process, screening, scans)
+from a_share_research.tools.advisor_text import render_judgment_digest
 
 log = logging.getLogger(__name__)
 
@@ -104,7 +105,7 @@ def run_once(conn, lane: str) -> bool:
         return True
     if _stopping():
         return False
-    if judgment_scoring.tick(conn):
+    if judgment_scoring.tick(conn, render_judgment_digest):
         return True
     if _stopping():
         return False
