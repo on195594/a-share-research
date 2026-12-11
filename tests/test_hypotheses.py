@@ -210,6 +210,10 @@ def test_h3_mature_outcome_direction_and_rate_denominator(conn):
     # A lagging benchmark prevents maturation even when the stock calendar has 61 bars.
     pending = hypotheses.score_sample(sample, days, {d: v for d, v in bench.items() if d < days[-1]}, raw, raw)
     assert pending['result'] is None
+    # Unequal direction counts: two misses and one hit, not the mean of the two rates.
+    assert hypotheses.overall_h3([row, row, up, late, flat, pending]) == {
+        'consistent': 1, 'eligible': 3, 'consistency': pytest.approx(1 / 3)}
+    assert hypotheses.overall_h3([late, flat, pending]) == {'consistent': 0, 'eligible': 0, 'consistency': None}
 
 
 def test_closed_batch_stays_in_h1_sample(conn, tmp_path, monkeypatch):

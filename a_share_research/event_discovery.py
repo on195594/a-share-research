@@ -58,6 +58,8 @@ AMOUNT_FALL = re.compile(r'减少|下降|增亏')
 AMOUNT_LOSS = re.compile(r'亏损|损失')
 DEDUCTED_YOY = re.compile(_DEDUCTED + r'[^。；]{0,40}?(?:同比|[比较]上年同期)(增长|增加|上升|上涨|下降|减少|变动)[约为了]?\s*'
                           + _NUM + r'%(?:\s*' + _TO + _NUM + r'%)?')
+# A loss immediately qualifying the same percentage (not a loss attributed to another metric or period).
+YOY_THEN_LOSS = re.compile(r'\s*[，,]?\s*(?:但|预计|仍|本期|将|为)*亏损[约为：:\s]*' + _AMOUNT)
 # 比上年同期 and 与上年同期相比 compare against last year without naming it as the period of a figure.
 PRIOR_PERIOD = re.compile(r'(?<![比较与])(?:上年同期|去年同期|上年|去年|上期)|(?<![比较与年])同期')
 CURRENT_PERIOD = re.compile(r'本期|本报告期|报告期内|当期|本年|预计')
@@ -301,19 +303,20 @@ def _latest_market_rows(rows: list[dict], pool: dict[str, dict], covered: dict[s
     return latest
 
 
-def _current_matches(pattern: re.Pattern, text: str):
+def _period_matches(pattern: re.Pattern, text: str, *, prior_year: bool = False):
     starts = [0, *(i + 1 for i, ch in enumerate(text) if ch in "。；")]
     for m in pattern.finditer(text):
         prefix = text[max(b for b in starts if b <= m.start()):m.start()]
-        prior = [p.end() for p in PRIOR_PERIOD.finditer(prefix)]
-        current = [c.end() for c in CURRENT_PERIOD.finditer(prefix)]
-        if not prior or (current and current[-1] > prior[-1]):
+        prior = list(PRIOR_PERIOD.finditer(prefix))
+        current = list(CURRENT_PERIOD.finditer(prefix))
+        is_prior = bool(prior and (not current or prior[-1].end() > current[-1].end()))
+        if is_prior == prior_year and (not prior_year or prior[-1].group() in ('上年同期', '去年同期')):
             yield m
 
 
-def _current_amount_wan(pattern: re.Pattern, text: str) -> tuple[float, bool] | None:
-    """First signed current-period midpoint (万元) and whether it is a YoY change. Skip directionless changes."""
-    for m in _current_matches(pattern, text):
+def _amount_wan(pattern: re.Pattern, text: str, *, prior_year: bool = False) -> tuple[float, bool] | None:
+    """Signed midpoint (万元) and whether it is a change, from the requested period."""
+    for m in _period_matches(pattern, text, prior_year=prior_year):
         gap, low, low_unit, high, high_unit = m.groups()
         clause = re.split(r'[，,]', gap)[-1]
         if PRIOR_PERIOD.search(clause):
@@ -323,7 +326,7 @@ def _current_amount_wan(pattern: re.Pattern, text: str) -> tuple[float, bool] | 
             values.append(float(high.replace(',', '')) * _WAN[high_unit])
         amount = sum(values) / len(values)
         if not AMOUNT_CHANGE.search(clause):
-            return (-amount if AMOUNT_LOSS.search(clause) else amount), False
+            return (-abs(amount) if AMOUNT_LOSS.search(clause) else amount), False
         if AMOUNT_FALL.search(clause):
             return -amount, True
         if AMOUNT_RISE.search(clause):
@@ -354,35 +357,44 @@ def _forecast_text(row: dict) -> str:
 def forecast_deducted_yoy(row: dict, period: str, mid_wan: float, last_wan: float, u_row: dict) -> float | None:
     """Deducted YoY a forecast states or implies, or None when its text or same-basis prior gives no answer.
 
-    The stated YoY wins; otherwise a stated deducted profit, or 归母 minus a stated non-recurring
-    amount, is set against the frozen prior deducted profit. A stated change of either is applied to last
-    year's figures. Non-positive deducted profit is -inf even without a prior deducted figure, a turnaround
-    from a deducted loss is +inf, and missing a same-basis prior returns None instead of falling back to 归母.
+    Current amounts decide the sign even when a YoY is stated. A qualifying stated YoY needs
+    positive current profit or a positive same-period base. -inf rejects an ineligible disclosure;
+    None means the note gives no usable deducted-growth comparison.
     """
     text = _forecast_text(row)
-    if m := next(_current_matches(DEDUCTED_YOY, text), None):
-        direction, low, high = m.groups()
-        values = [float(v.replace(',', '')) for v in (low, high) if v is not None]
-        return sum(values) / len(values) / 100 * (-1 if direction in ("下降", "减少") else 1)
+    stated = next(_period_matches(DEDUCTED_YOY, text), None)
     base = _prior_deducted_wan(u_row, period)
-    if found := _current_amount_wan(DEDUCTED_AMOUNT, text):
+    if stated and (prior := _amount_wan(DEDUCTED_AMOUNT, text, prior_year=True)) and not prior[1]:
+        base = prior[0]
+    deducted = None
+    if found := _amount_wan(DEDUCTED_AMOUNT, text):
         amount, change = found
-        if not change and amount <= 0:
-            return -math.inf
-        if base is None:
-            return None
-        deducted = base + amount if change else amount
-    elif found := _current_amount_wan(NONRECURRING_AMOUNT, text):
+        if not change:
+            deducted = amount
+        elif base is not None:
+            deducted = base + amount
+    if found := _amount_wan(NONRECURRING_AMOUNT, text):
         amount, change = found
-        if not change and mid_wan - amount <= 0:
+        implied = mid_wan - amount
+        if change:
+            implied = base + implied - last_wan if base is not None else None
+        if implied is not None and implied <= 0:
             return -math.inf
-        if base is None:
-            return None
-        deducted = base + (mid_wan - last_wan) - amount if change else mid_wan - amount
-    else:
-        return None
-    if deducted <= 0:
+        if deducted is None:
+            deducted = implied
+    if deducted is not None and deducted <= 0:
         return -math.inf
+    if stated:
+        if YOY_THEN_LOSS.match(text, stated.end()):
+            return -math.inf
+        direction, low, high = stated.groups()
+        values = [float(v.replace(',', '')) for v in (low, high) if v is not None]
+        yoy = sum(values) / len(values) / 100 * (-1 if direction in ("下降", "减少") else 1)
+        if yoy >= MIN_DEDUCTED_YOY and deducted is None and (base is None or base <= 0):
+            return -math.inf
+        return yoy
+    if deducted is None or base is None:
+        return None
     return (deducted - base) / base if base > 0 else math.inf
 
 

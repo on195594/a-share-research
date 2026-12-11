@@ -687,7 +687,7 @@ def scoring_payload(matured):
     v0 = {'rows': [{'source': 'manual', 'returns': {'20d': {}}}] * matured,
           'summary': {'verdict': [{'source': 'manual', 'horizon': '20d', 'verdict': '值得深挖', 'n': matured,
                                    'mean': .01, 'beat': .5, 'left_tail': 0.0}]}}
-    hypotheses = {'summary': {'h1': [], 'h3': []}}
+    hypotheses = {'summary': {'h1': [], 'h3': [], 'h3_overall': {'consistent': 0, 'eligible': 0, 'consistency': None}}}
     return {'V0': v0, 'V1': {'summary': {'scored': 0, 'compared': 0, 'by_confidence': {}, 'beat_baseline': None}},
             'H1': hypotheses, 'H3': hypotheses, 'A3': {'summary': []}}
 
@@ -714,6 +714,7 @@ def test_judgment_scoring_runs_on_slow_worker_and_notifies_only_acked_changes(co
     ready = run(ctx, 'judgment_scoring', '2026-W43')
     # No acknowledged baseline: the first run reports every cohort.
     assert ready['status'] == 'ready' and ready['text'].startswith('【判断记分周报】2026-10-22\nV0 manual 20d')
+    assert 'H3 总体：一致率未定（一致/有效 0/0）' in ready['text']
     assert ready['state']['V0'] == {'manual': {'20d': 1, '60d': 0, '120d': 0}}
     assert not judgment_scoring.tick(conn, worker.render_judgment_digest)
     ack(ctx, ready)

@@ -260,6 +260,10 @@ def _judgment_lines(name, data, counts):
                      '冻结阈值 B < −6.09pp 通过，B ≥ 0 否定，其间证据不足')
         lines.append(f"H1 辅助：3m {counts['3m']} 批，12m {counts['12m']} 批")
     if name == 'H3':
+        overall = data['summary']['h3_overall']
+        rate = overall['consistency']
+        comparison = '未定' if rate is None else f"{rate:.2%}，{'高于' if 2 * overall['consistent'] > overall['eligible'] else '不高于'}50%"
+        lines.append(f"H3 总体：一致率{comparison}（一致/有效 {overall['consistent']}/{overall['eligible']}）")
         for g in data['summary']['h3']:
             lines.append(f"H3 {g['direction']}：一致率{pct(g['consistency'])}（有效 n={g['eligible']}，到期 {g['matured']}）")
     if name == 'A3':

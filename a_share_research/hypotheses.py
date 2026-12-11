@@ -176,6 +176,12 @@ def score_sample(sample: dict, trade_days: list[str], bench: dict, raw: dict, ad
     return row
 
 
+def overall_h3(rows: list[dict]) -> dict:
+    outcomes = [row['consistent'] for row in rows if row['consistent'] is not None]
+    hits = sum(outcomes)
+    return {'consistent': hits, 'eligible': len(outcomes), 'consistency': hits / len(outcomes) if outcomes else None}
+
+
 def summarize_h3(rows: list[dict]) -> list[dict]:
     out = []
     for direction_name in ('上调', '下调', '不变'):
@@ -225,7 +231,7 @@ def score(database: str, pro, today: date, contract: int | None = None) -> dict:
             'profile_groups': {kind: [identity | {'summary': summarize(group)} for identity, group in validation.profile_groups(rows)]
                                for kind, rows, summarize in (('h1', h1, summarize_h1), ('h3', h3, summarize_h3))},
             'rows': {'h1': h1, 'h3': h3}, 'summary': {'h1': summarize_h1(h1), 'h3': summarize_h3(h3),
-            'h3_total': len(h3), 'h3_excluded': sum(bool(r.get('reason')) for r in h3),
+            'h3_overall': overall_h3(h3), 'h3_total': len(h3), 'h3_excluded': sum(bool(r.get('reason')) for r in h3),
             'h3_pending_direction': sum('direction' not in r and not r.get('reason') for r in h3)}}
 
 
@@ -255,6 +261,8 @@ def run(database: str, output: str | None, contract: int | None = None) -> None:
     for r in result['rows']['h3']:
         log.info('H3 #%s %s %s 延迟 %s 天%s %s', r['report'], r['code'], r.get('direction', '—'),
                  r['latency_days'], '（超时）' if r['late'] else '', r.get('reason') or r.get('pending') or r['result'] or '待到期')
+    overall = result['summary']['h3_overall']
+    log.info('H3 总体 %s/%s 一致率 %s', overall['consistent'], overall['eligible'], validation._pct(overall['consistency']))
     for g in result['summary']['h3']:
         log.info('H3 汇总 %s n=%s 到期 %s 有效 %s 一致率 %s 延迟中位 %s 天 待到期 %s 超时 %s',
                  g['direction'], g['n'], g['matured'], g['eligible'], validation._pct(g['consistency']),

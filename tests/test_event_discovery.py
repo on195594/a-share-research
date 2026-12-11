@@ -670,6 +670,27 @@ def test_forecast_one_off_profit_is_filtered_or_demoted_from_real_change_reasons
     assert "deducted_yoy" not in evaluate(pool)["002849"]
 
 
+def test_forecast_stated_growth_must_support_positive_current_deducted_profit():
+    # 002849 discloses both a current deducted profit and YoY. Only the reason is varied below.
+    row = json.loads((DATA / "forecast-nonrecurring.json").read_text())["rows"]["002849.SZ"]
+    pool = {"002849": {"code": row["ts_code"], "name": "002849", "status": "ok", "growth": 0.0,
+                       "total_mv_yi": 20 * (row["net_profit_min"] + row["net_profit_max"]) / 2 / 1e4}}
+
+    def selected(reason):
+        return event_discovery.evaluate_forecast_rows([row | {"change_reason": reason}], pool, {}, set(), row["ann_date"])
+
+    assert selected(row["change_reason"])
+    yoy = "扣除非经常性损益后的净利润同比增长71.03%。"
+    assert not selected(yoy)  # No same-period base or current amount; not the no-clue fallback.
+    assert not selected("本期扣除非经常性损益后的净利润较上年同期增加100万元。本期非经常性损益为1亿元。")
+    assert not selected("扣除非经常性损益后的净利润预计亏损：-200万元，同比增长71.03%。")
+    pool["002849"].update(years=["2024"], profit_dedt=[1000 * 1e4])
+    assert selected(yoy)
+    assert not selected(yoy.rstrip("。") + "，但仍亏损200万元。")
+    assert not selected(yoy + "扣除非经常性损益后的净利润亏损200万元。")
+    assert not selected(yoy + "非经常性损益为1亿元。")
+
+
 def test_forecast_deducted_yoy_reads_losses_changes_and_comparatives():
     rows = json.loads((DATA / "forecast-nonrecurring.json").read_text())["rows"]
     # Labelled variants: prior deducted profit 10,000万, 归母 12,000万 this year against 10,000万 last year.
@@ -726,6 +747,7 @@ def test_forecast_deducted_yoy_reads_losses_changes_and_comparatives():
         ) == pytest.approx(-0.4)
     # 688363 with its stated deducted YoY cut: only last year's deducted profit remains, which is no current figure.
     note = rows["688363.SH"]["change_reason"]
+    assert event_discovery.forecast_deducted_yoy(rows["688363.SH"], "2025-12-31", 29500, 17426.74, {}) == pytest.approx(0.78985)
     cut = note.replace("，归属于母公司所有者的扣除非经常性损益的净利润同比增长55.68%到102.29%", "")
     assert cut != note and deducted(cut) is None
 
