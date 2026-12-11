@@ -330,7 +330,7 @@ def compose(*args):
 
 
 def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_entry: bool = False,
-           rollback: bool = False, recover_offline: bool = False) -> None:
+           rollback: bool = False, recover_offline: bool = False, after_cutover: bool = False) -> None:
     with release_lock():
         revision = run('git', 'rev-parse', f'{code}^{{commit}}')
         head = run('git', 'rev-parse', 'HEAD')
@@ -352,7 +352,13 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
             raise RuntimeError('--recover-offline 仅限全停服时用 --allow-config 恢复 HEAD 配置')
         if recover_offline and any(info['commit'] != revision for info in before.values()):
             raise RuntimeError('--recover-offline 不得跨提交恢复配置')
-        if not all(info['running'] for info in before.values()) and not (offline and (rollback or recover_offline)):
+        if after_cutover and not (offline and not rollback and not recover_offline):
+            raise RuntimeError('--after-cutover 仅限全停服时向前发布 HEAD')
+        if after_cutover and any(image_schema_version(img) >= db.SCHEMA_VERSION
+                                 for img in {info['image'] for info in before.values()}):
+            raise RuntimeError('--after-cutover 仅限旧版 schema 容器离线切库后首次发布')
+        if not all(info['running'] for info in before.values()) and not (
+                offline and (rollback or recover_offline or after_cutover)):
             raise RuntimeError('现有服务未同时运行；全停服时须显式回退或恢复配置')
         config_changed = existing_services != COMPOSE_SERVICES or any(
             compose('config', '--hash', s).split() != [s, before[s]['config_hash']] for s in existing_services)
@@ -454,6 +460,8 @@ def main() -> None:
     parser.add_argument('evidence', type=Path, help='new private directory for release evidence')
     parser.add_argument('--rollback', action='store_true', help='release an earlier commit instead of HEAD')
     parser.add_argument('--recover-offline', action='store_true', help='recover HEAD configuration while fully stopped')
+    parser.add_argument('--after-cutover', action='store_true',
+                        help='release HEAD after an offline cross-schema cutover while fully stopped')
     parser.add_argument("--allow-config", action="store_true",
                         help="allow authorized Compose or environment configuration changes")
     parser.add_argument("--allow-frozen-entry", action="store_true",
@@ -466,7 +474,7 @@ def main() -> None:
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     deploy(args.code, args.evidence, allow_config=args.allow_config, allow_frozen_entry=args.allow_frozen_entry,
-           rollback=args.rollback, recover_offline=args.recover_offline)
+           rollback=args.rollback, recover_offline=args.recover_offline, after_cutover=args.after_cutover)
 
 
 if __name__ == "__main__":

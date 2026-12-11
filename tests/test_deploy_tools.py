@@ -416,3 +416,37 @@ def test_online_same_image_config_change_keeps_rollback_tag(operations):
     assert all(state.running.values())
     assert not any(e[:2] == ('docker', 'tag') and e[3] == 'a-share-research-web:rollback-revision' for e in state.events)
     assert ('docker', 'tag', 'new-web', 'a-share-research-web:latest') in state.events
+
+
+def test_after_cutover_requires_offline_head_and_older_image_schema(operations, monkeypatch):
+    state = operations(previous_schema=31)
+    with pytest.raises(RuntimeError, match='--after-cutover'):
+        release(state, after_cutover=True)
+
+    state.running = dict.fromkeys(state.running, False)
+    with pytest.raises(RuntimeError, match='--after-cutover|--recover-offline'):
+        release(state, recover_offline=True, allow_config=True, after_cutover=True)
+    with pytest.raises(RuntimeError, match='--after-cutover'):
+        deploy.deploy('previous', state.evidence.parent / 'rollback-cutover', rollback=True, after_cutover=True)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(deploy, 'image_schema_version', lambda _image: db.SCHEMA_VERSION)
+        with pytest.raises(RuntimeError, match='旧版 schema 容器'):
+            release(state, after_cutover=True)
+
+    release(state, after_cutover=True)
+    steps = [*state.events]
+    ordered = [
+        ('backup',),
+        ('docker', 'tag', 'old-web', 'a-share-research-web:rollback-revision'),
+        ('docker', 'tag', 'new-web', 'a-share-research-web:latest'),
+        UP,
+        ('ready', 8620),
+        ('ready', 8621),
+    ]
+    assert [steps.index(s) for s in ordered] == sorted(steps.index(s) for s in ordered)
+    assert all(state.running[s] and state.containers[s] == 'new-web' for s in deploy.COMPOSE_SERVICES)
+    assert (state.evidence / 'model-preflight.json').exists()
+    released = json.loads((state.evidence / 'release-state.json').read_text())
+    assert released['status'] == 'succeeded'
+    assert released['actual_policy'] == state.policy.summary

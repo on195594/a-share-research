@@ -184,7 +184,7 @@ python scripts/cutover_v32.py --source /cold/app.db --data-dir /cold --target /o
 
 核实结果为 `schema_version=32`、`parity=passed`，核对公告审计清单。脚本在生成目标文件前检查账本、净值、止损、冻结判断与记分、外键及原件完整性。旧版政策评估回执留在冷备，目标库继承自增高水位。保留升级前完整备份与旧镜像。详见[离线切换设计](docs/designs/v32-architecture-governance.md)。
 
-首次生产切换还需衔接固定发布入口。当前发布器在停服前调用 `db.check_ready()`，[backup.py](a_share_research/backup.py) 的 `verify`/`restore` 经 `_metadata()` 也会走到同一检查，因此 v32 代码会同时拒绝 v31 库和 v31 备份包。恢复 v31 冷备时，`.bundle` 核验与恢复须在 v31 镜像或 v31 代码环境下执行，且 v32 发布器的回退预检也会遇到同一版本检查。全停服时，`--recover-offline` 只允许恢复相同提交，`--rollback` 只接受历史提交。生产窗口前须在隔离环境验证从 v31 切换至新镜像及回退的完整路径。切换生产 `DATA_DIR` 仍须所有者当次授权。[发布器](a_share_research/deploy.py)
+首次生产切换还需衔接固定发布入口。离线切库替换 `app.db` 且旧版 schema 容器处于全停服状态时，通过固定发布入口追加 `--after-cutover`（`uv run python -m a_share_research.deploy "$release_code" <evidence_dir> --after-cutover`）完成首次 v32 发布；此外当前发布器在停服前调用 `db.check_ready()`，[backup.py](a_share_research/backup.py) 的 `verify`/`restore` 经 `_metadata()` 也会走到同一检查，因此 v32 代码会同时拒绝 v31 库和 v31 备份包。恢复 v31 冷备时，`.bundle` 核验与恢复须在 v31 镜像或 v31 代码环境下执行，且 v32 发布器的 `--rollback` 预检在恢复 v31 库前也会遇到同一版本检查。全停服时，`--recover-offline` 只允许恢复相同提交，`--rollback` 只接受历史提交，`--after-cutover` 仅限旧版 schema 容器全停服后向前发布 `HEAD`。生产窗口前须在隔离环境验证从 v31 切换至新镜像及回退的完整路径。切换生产 `DATA_DIR` 仍须所有者当次授权。[发布器](a_share_research/deploy.py)
 
 ### 故障恢复与跨版本回退
 
