@@ -399,3 +399,33 @@ def test_calculate_multi_operand_sum_and_rendering():
         calculate(table, "超长数组", "sum", terms[0], terms[1], more=[terms[2]] * 11)
     with pytest.raises(ValueError, match="不能直接加总"):
         calculate(table, "混用百分比", "sum", terms[0], terms[1], more=[{"ref": "T.roe", "period": "2024-12-31"}])
+
+
+def test_evidence_tool_schemas_are_strict_non_nullable_and_ref_free():
+    from jsonschema import Draft202012Validator
+    from a_share_research.research_tools import TOOL_VALIDATORS, TOOLS
+
+    assert len(TOOLS) == 12
+    for tool in TOOLS:
+        schema = tool["parameters"]
+        Draft202012Validator.check_schema(schema)
+        dumped = json.dumps(schema, ensure_ascii=False)
+        assert '"null"' not in dumped
+        assert '"$ref"' not in dumped
+        assert schema["additionalProperties"] is False
+    calc_validator = TOOL_VALIDATORS["calculate"]
+    assert calc_validator.is_valid({
+        "label": "合计", "operation": "sum",
+        "left": {"assumption": "税率", "value": 0.25, "unit": "倍"},
+        "right": {"assumption": "基数", "value": "100", "unit": "亿元"},
+    })
+    assert not calc_validator.is_valid({
+        "label": "布尔误传", "operation": "sum",
+        "left": {"assumption": "税率", "value": True, "unit": "倍"},
+        "right": {"ref": "T.revenue", "period": "2024-12-31"},
+    })
+    assert not calc_validator.is_valid({
+        "label": "多余字段", "operation": "sum",
+        "left": {"ref": "T.revenue", "unknown": 1},
+        "right": {"ref": "T.net_profit"},
+    })

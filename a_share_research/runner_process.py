@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 
 _shutdown_requested = False
 _active_proc: subprocess.Popen | None = None
+_PINNED_PI_RUNTIME: dict[Path, str] = {}
 
 
 class WorkerShutdown(BaseException):
@@ -64,13 +65,51 @@ def _command(*args: str, profile_path: Path = PROFILE_PATH) -> list[str]:
     return ["node", str(MAIN), *args, "--profile", str(profile_path)]
 
 
+def _agent_dir() -> Path:
+    configured = os.environ.get("PI_AGENT_DIR")
+    if configured is None:
+        return (Path.home() / ".pi" / "agent").resolve()
+    if not configured.strip():
+        raise ValueError("PI_AGENT_DIR 不能为空")
+    return Path(configured).resolve()
+
+
+def _resolve_pi_runtime(source: Path | None = None, *, refresh: bool = False) -> str | None:
+    """Resolve and pin install/releases/<version> so live workers ignore later version bumps."""
+    if source is None:
+        try:
+            source = _agent_dir()
+        except ValueError:
+            return None
+    if not refresh and source in _PINNED_PI_RUNTIME:
+        return _PINNED_PI_RUNTIME[source]
+    try:
+        version = (source / "install" / "current-version").read_text(encoding="utf-8").strip()
+    except OSError:
+        _PINNED_PI_RUNTIME.pop(source, None)
+        return None
+    if not version or "/" in version or "\\" in version or version in {".", ".."}:
+        _PINNED_PI_RUNTIME.pop(source, None)
+        return None
+    release_dir = (source / "install" / "releases" / version).resolve()
+    if not (release_dir / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "index.js").is_file():
+        _PINNED_PI_RUNTIME.pop(source, None)
+        return None
+    pinned = str(release_dir)
+    _PINNED_PI_RUNTIME[source] = pinned
+    return pinned
+
+
 def _env(profile: ModelProfile) -> dict[str, str]:
     # The worker also has market and service credentials. Pass only pi's environment.
     names = {"PATH", "HOME", "PI_AGENT_DIR", "PI_RUNTIME", "PI_EXTENSION",
              "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
     for role in profile.roles.values():
         names.add(role.provider.upper().replace("-", "_") + "_API_KEY")
-    return {key: os.environ[key] for key in names if key in os.environ} | {"PI_OFFLINE": "1"}
+    env = {key: os.environ[key] for key in names if key in os.environ} | {"PI_OFFLINE": "1"}
+    if not env.get("PI_RUNTIME") and (runtime := _resolve_pi_runtime()):
+        env["PI_RUNTIME"] = runtime
+    return env
 
 
 @contextmanager
@@ -123,15 +162,10 @@ def _stderr_detail(stderr: str) -> str:
 
 def check_profile(active: ActiveProfile) -> dict:
     """Resolve the merged profile offline, with private disposable pi state (never run a model here)."""
-    configured = os.environ.get("PI_AGENT_DIR")
-    if configured is None:
-        source = (Path.home() / ".pi" / "agent").resolve()
-    elif not configured.strip():
-        raise ValueError("PI_AGENT_DIR 不能为空")
-    else:
-        source = Path(configured).resolve()
+    source = _agent_dir()
     if not source.is_dir():
         raise ValueError(f"PI_AGENT_DIR 目录不存在：{source}")
+    _resolve_pi_runtime(source, refresh=True)
     with tempfile.TemporaryDirectory() as directory:
         agent = Path(directory)
         for name in ("auth.json", "models-store.json"):

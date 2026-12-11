@@ -49,7 +49,8 @@ def omit_null(node):
     if not isinstance(node, dict):
         return node
     if node.get('default', ...) is None and {'type': 'null'} in node.get('anyOf', ()):
-        value, = (branch for branch in node['anyOf'] if branch != {'type': 'null'})
+        branches = [branch for branch in node['anyOf'] if branch != {'type': 'null'}]
+        value = branches[0] if len(branches) == 1 else {'anyOf': branches}
         node = value | {key: item for key, item in node.items() if key not in ('anyOf', 'default')}
     return {key: omit_null(value) for key, value in node.items()}
 
