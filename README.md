@@ -6,14 +6,7 @@
 
 ## 项目目录与本地运行
 
-### 目录职责与回环开发实例
-
-| 路径 | 职责 |
-|---|---|
-| `a_share_research/` | Web/OAuth/MCP 入口、资金决定、研究复核、初筛记分与运维主代码，含 `core/`、`account/`、`policy/`、`tools/` 子包（见[能力归属](ARCHITECTURE.md#能力与状态归属)）。 |
-| `agent-runner/` | Node 24 TypeScript 子进程，加载本机 `pi` 模型运行时执行研究、复核、修补与资金决定。 |
-| `method-cards/`、`skill/`、`scripts/` | 运行方法卡、可分发 `a-share` Skill、标准库 MCP 客户端 `ashare.py`、稳定性测量 `stability.py` 与发布后只读 Web 验收脚本 `readonly_web_check.py`。 |
-| `compose.yaml`、`ops/`、`docs/`、`tests/` | 单镜像三进程编排、宿主客户端打包与 Hermes 定时脚本、专题规范与实施计划、回归测试套件。 |
+目录与边界见[架构](ARCHITECTURE.md#能力与状态归属)。
 
 准备 Python ≥3.13、`uv`、Node.js 24、本机 `pi`（模型运行时与凭据目录默认 `~/.pi/agent`）、`pdftotext` 与 `poppler-data`，执行 `uv sync`；部署连接与凭据示例（`PUBLIC_BASE_URL`、`SESSION_SECRET`、GitHub OAuth、`TUSHARE_TOKEN`、`PI_*`）见 [`.env.example`](.env.example)。非生产进程一律显式使用独立 `DATA_DIR`；开发 Web **禁止加载生产 `--env-file .env`**。在独立 shell 启动回环实例（另开进程时沿用同一组开发环境变量；行情令牌 `TUSHARE_TOKEN` 按需单独注入）：
 
@@ -49,7 +42,9 @@ uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
   ```
 - **在线模型验证**：OAuth（如 `openai-codex`）必须直接使用宿主 `PI_AGENT_DIR`（由 `pi` 运行时自动持文件锁），**禁止克隆 `auth.json` 至丢弃式目录**（单次有效的 refresh token 在临时目录刷新并被清理后会令宿主原凭据失效）；使用独立静态 `*_API_KEY` 时可用空 `0700` 临时目录，仅软链宿主 `install`。不混用两种配方，验证后仅清理本次副本。
 - **模型热覆写**：运维先将候选 JSON 私下放到 worker 可读位置（非生效路径），执行 `docker compose exec -T worker python -m a_share_research.runner_process --apply /data/candidate.json`（同构隔离环境用同一模块入口；仅预览时用 `python -m a_share_research.model_profile --file /data/candidate.json`）。程序合并[默认档](a_share_research/model_profile.json)、执行离线 `pi` 预检、在数据库写锁内拒绝在途研究与资金决定任务，以 `0600` 备份原文件至同目录 `models-backup-*.json`，再原子替换 `models.json`（若候选与默认档一致则移除覆写文件恢复默认），下次任务生效；回切旧配置用备份走同一入口。所有者亦可在 Web `/connections`（导航“设置”）修改角色，Web 与 CLI 共用同一在途任务写锁、`0600` 备份与原子替换，但 Web 容器未挂载宿主 `pi`，不做离线凭据预检。
-- **靶向回归**：在独立数据目录以 `nice -n 15 uv run pytest -x -q <测试路径>` 运行对应 `tests/test_<模块>*.py`、`tests/core/`、`tests/policy/` 或 `tests/test_layering.py`。跨模块跑 `nice -n 15 uv run --no-sync --offline pytest -x -q tests/`；涉及 runner 或协议跑 `nice -n 15 node --test 'agent-runner/tests/*.test.ts'`。
+- **本地检查**：先 `uv sync --frozen`。GNU Make 串行执行；首次用 uvx 获取固定版本开发工具。可选 `uvx pre-commit@4.7.0 run --all-files`，要启用提交钩子再执行同版本的 install（只跑 Ruff，不替代专项验收）。
+- `make check` 阻断应用 Ruff 规则、ty 试点模块、Import Linter 和分层测试的失败。`make audit` 只统计扩展规则债务，不要求清零。新增模块逐步纳入 ty。
+- `make test TESTS=tests/test_service_delivery.py` 定向回归，省略 TESTS 跑全量。测试自动创建并清理独立数据和报告目录；`make research` 跑研究协议与 Node，`make policy` 单跑真实样本（可设 POLICY_SAMPLES，须确认非跳过）再跑政策回归。先按 [Agent 规则](AGENTS.md)核查资源。
 
 ## Web、MCP 接入与宿主客户端
 
@@ -76,36 +71,17 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 ### CLI 与退出码
 
-`ashare` 默认读取 `0600` `~/.config/ashare/client.json`（Hermes 用 `hermes-assistant.json`，本机 cron 可加 `"connect": "http://127.0.0.1:8621"` 直连回环端口；大文件支持 `--json - < upload.json` 标准输入，≤28 MiB）：
-
-```bash
-ashare tools
-ashare call research_card --json '{"code":"600519"}'
-```
-
-| 退出码 | 含义与恢复方式 | Hermes 定时脚本动作 |
-|---|---|---|
-| `0` | 成功返回 JSON 封套 `{"ok": true, "result": ...}`（多数工具为 `result.data`，`account_research_coverage` 为 `result.rows`；`ashare tools` 返回 `{"tools": [...]}`）至 stdout | 按 `result.data.status` 处理：`ready` 时按需输出正文并调 `schedule_ack`；`failed`/`expired` 即使含部分正文也不调 `schedule_ack` |
-| `21` | 限流、满槽（`busy`）或暂未受理 | 预算内按原时段或 `run_id` 重试 |
-| `22` | 502、超时或断连，结果待确认 | 按原身份与 `request_id`/时段查回回执 |
-| `20` | 生效政策已切换且原请求未落库 | 交互调用重读 `policy_current`；定时按失败结束 |
-| `23` / `1` | 回执超 64 MiB 上限 / 凭据或参数错误（见 stderr） | 按失败结束并核查配置参数 |
+`ashare tools` 列契约；`ashare call research_card --json '{"code":"600519"}'` 验权。默认配置 ~/.config/ashare/client.json（0600），Hermes 用 hermes-assistant.json，cron 可配 connect 指向 http://127.0.0.1:8621。大文件用 `--json - < upload.json`（≤28 MiB）。
+- 0：成功，读 result.data（account_research_coverage 读 result.rows），定时确认见[调度](#hermes-定时任务与同步)。
+- 21：满槽、限流或未受理，预算内按原时段或 run_id 重试。22：超时、断连或 502，按原身份与原键查回执。
+- 20：政策已切换且未落库，交互重读 policy_current，定时失败。23：回执超 64 MiB。1：检查凭据与参数。
 
 ## 工具契约、账户对账与政策操作
 
-所有工具的完整名称、输入输出 Schema、读写属性与错误码以 [`a_share_research/tools/registry.py`](a_share_research/tools/registry.py) 单源定义为准，运行时通过 `ashare tools` 或 MCP `tools/list` 实时获取（`errors` 字段仅列通用基础错误码，运行时还可能返回 `policy_activation_changed`、并发控制错误或 `service_failure`）。
-
-- **写接口幂等与凭据边界**：带 `request_id` 的写请求仅在同一未轮换、未 `strip-token` 的凭据下按 `request_id` 幂等复用；无外部 `request_id` 入参的工具按各自业务键复用或覆盖（如 `capital_decision_request` 首单键为 `capital:<scope>:<收盘日>`，排队、运行或失败重试复用原键；仅在建议已完成且快照之后有新批次入账时，再次受理可追加 `capital:<scope>#v<账本版本>:<收盘日>`，`research_retry` 按 `run_id`，`research_subscriptions_replace` 按 `codes`）；`account_evidence` 为非幂等写入（重复上传复用文件哈希但新增上传记录）。
-
-### 研究、初筛、扫描与资金决定
-
-涵盖检索与读卡（`research_search`、`research_cards`、`research_card`、`research_report`、`research_reports`、`research_methods`、`research_method`、`research_company_lookup`、`research_company_overview`；未绑定账本也可读公司总览中的研究，账户缺口见 `account_gaps`；`compact=false` 展开原文或明细）、研究与纠错受理（`research_request` 支持 `holdings_context=true`、`research_feedback`、`research_status`、`research_queue`、`research_retry`）、短期价格参考（`research_price_request`、`research_price`）、年度批次（`research_batch*`）、扫描与订阅（`research_scan_*`、`research_subscriptions*`）及收盘资金决定与模拟记分（`capital_decision_request`、`capital_recommendation`、`capital_scores`）。
-
-### 账户凭证、周期分析与净值
-
-账户工具默认绑定唯一有效账本（Web 对应 `/portfolio/overview`、`/account/evidence`、`/account/ledger/new`、`/account/nav`，MCP 总览与持仓投影含 `account_portfolio_overview`、`account_positions`、`account_current`、`account_events`）：
-1. **存证与对账入账**：先经 `account_evidence` 上传原件（≤20 MiB，按 SHA-256 去重，`account_evidence_recent` 查最近哈希），再读 `account_state` 核对版本、股数与现金。具备完整凭证时用 `account_submit` 提交预期版本、流水事件（含现金收益 `cash_income`、新开仓 `position_entries`、分红绑定 `position_dividends`、每股除权 `position_distributions`，更正通过 `void_event_ids` 作废原事件并重提）与期末快照，核查 `posted` 回执（结果未明时用 `account_receipt` 查回）；仅资产截图用 `account_observe` 记录观察。
-2. **周期分析与单位净值**：普通股票新开仓后，用 `account_cycle_analysis_initialize` 将框架和生效政策止损参数绑定到该周期的 `policy_baseline`，基准仓 `515800` 免此步骤。用 `account_cycle_analysis_current` / `history` / `update` 查看或修订论点、`L3`（论点失效条件）、预警与 `Tier`（盈利分批减仓阶梯，规则见 [`a_share_research/policy/RULES.md`](a_share_research/policy/RULES.md)）；`account_nav` 按交易时段修正 Dietz 即时计算相对 `H00906.CSI` 全收益的区间与逐日净值；`account_research_coverage` 对照成交指定报告与当时可查报告。
+以[工具注册表](a_share_research/tools/registry.py)和 tools/list 为准；运行时还可返回政策切换、并发和服务错误。公司总览未绑账本也能读研究，缺口见 account_gaps。研究请求默认盲研，holdings_context=true 才知仓。
+- 带 request_id 的写入仅在同一未轮换、未 strip-token 的凭据下复用。无此参数时按业务键：研究重试按 run_id，订阅按 codes 覆盖；资金决定按范围和收盘日，完成后快照有新入账才追加账本版本。上传原件按哈希复用文件但新增记录。
+- 唯一账本：account_evidence 上传 ≤20 MiB 原件，account_state 核对版本、股数和现金。凭完整证据用 account_submit 提交预期版本、流水和期末快照，更正作废后重提。确认 posted，结果未明查 account_receipt，仅有截图用 account_observe。
+- 普通股新仓用 account_cycle_analysis_initialize 绑定周期框架与止损基线，515800 豁免。后续修订见[政策规则](a_share_research/policy/RULES.md)。account_nav 按修正 Dietz 对照 H00906.CSI 全收益，account_research_coverage 核对成交时可用报告。
 
 ### 政策登记、监控与测算
 
@@ -152,7 +128,7 @@ DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --
 
 ## 部署、政策校验与回退
 
-生产三容器（`web` 映射 `127.0.0.1:8620/8621:8620`，两槽 worker 挂载 `/home/lin/.pi`）共用镜像 `a-share-research-web:<commit>`、`.env` 与 `/home/lin/a-share-research-data`，Nginx 转发 `https://stock.keyi.win`（`/mcp` 与 `/account/evidence` 请求体上限 `28m`）。从干净的生产运维 shell（不继承开发用 `DATA_DIR` 等 Compose 覆盖变量）在与 `origin/main` 同步的 `HEAD` 上执行固定发布入口；发布前 `deploy.py` 会校验构建与应用路径（`a_share_research`、`agent-runner`、`Dockerfile`、`compose.yaml`、`method-cards`、`pyproject.toml`、`uv.lock`、`skill`、`README.md`、`.dockerignore`）无未提交改动，并以只读连接核验生效政策参数与绑定账本作用域。意外命中配置门禁先核对三服务配置哈希，不要盲加开关（改配置加 `--allow-config`）：
+生产拓扑见[架构](ARCHITECTURE.md)，Nginx 转发 https://stock.keyi.win（/mcp 与 /account/evidence 上限 28m）。主工作区用干净生产 shell，不继承开发环境。先 `make release-check BASE=<线上完整提交>` 查看区间和 ENTRY_PATHS；它不查在线状态或授权，不发布。逐笔验收后才运行下列固定入口。发布器另查构建路径、政策、账本作用域与三服务配置哈希；确认配置变更再加 --allow-config。
 
 ```bash
 set -e -o pipefail
@@ -173,9 +149,7 @@ uv run python -m a_share_research.deploy "$release_code" \
 
 ### v31 至 v32 离线切库
 
-常规发布的 `db migrate` 只为新库安装 `BASELINE_SCHEMA_V32`（33 张业务表），并执行 `POST_BASELINE_MIGRATIONS` 中后续版本的增量。生产库已于 2026-12-11 完成从 v31 到 v32 的离线切库，一次性切库工具已从主工作树归档卸载（若需追溯或复查，可通过 `git show ab4e4e8:scripts/cutover_v32.py` 检出）。
-
-离线切库替换 `app.db` 且旧版 schema 容器处于全停服状态时，通过固定发布入口追加 `--after-cutover`（`uv run python -m a_share_research.deploy "$release_code" <evidence_dir> --after-cutover`）完成首次 v32 发布；此外当前发布器在停服前调用 `db.check_ready()`，[backup.py](a_share_research/backup.py) 的 `verify`/`restore` 经 `_metadata()` 也会走到同一检查，因此 v32 代码会同时拒绝 v31 库和 v31 备份包。恢复 v31 冷备时，`.bundle` 核验与恢复须在 v31 镜像或 v31 代码环境下执行，且 v32 发布器的 `--rollback` 预检在恢复 v31 库前也会遇到同一版本检查。全停服时，`--recover-offline` 只允许恢复相同提交，`--rollback` 只接受历史提交，`--after-cutover` 仅限旧版 schema 容器全停服后向前发布 `HEAD`。切换生产 `DATA_DIR` 仍须所有者当次授权。[发布器](a_share_research/deploy.py)
+已完成，脚本见 `ab4e4e8:scripts/cutover_v32.py`。v32 发布前检查和备份工具都拒绝 v31，不能直接用新版 --rollback 恢复旧库。三容器全停时 --recover-offline 仅恢复同提交，--rollback 仅历史提交，--after-cutover 仅旧版全停且离线切库后前进到 HEAD。
 
 ### 故障恢复与跨版本回退
 
@@ -217,25 +191,9 @@ uv run python -m a_share_research.deploy "$release_code" \
 
 ### 凭据签发与发布后只读验收
 
-在主机生产运维 shell 指定正确的生产 `DATA_DIR` 与 `PUBLIC_BASE_URL`（须与站点外网域名一致，如 `https://stock.keyi.win`，直接访问 `127.0.0.1` 会触发 Host 403 拦截；不可用开发登录），可直接使用复用脚本在隔离会话完成桌面与手机只读页验收，并自动吊销及清理会话文件：
-
-```bash
-uv run python scripts/readonly_web_check.py
-```
-
-服务端对只读验收会话拦截一切非 `GET`/`HEAD` 请求，并对 `GET /account/evidence`、`/account/ledger/new`、`/auth/*`、`/oauth/*`、`/oauth_callback` 与 `/mcp` 直接返回 `403 Read-only browser session`（巡检时跳过上述写表单入口）；旧版签发的普通验收会话须登出或等其过期。手工扩展验收时按以下子 shell 模板签发并在退出时吊销清理：
-
-```bash
-(
-  set -e
-  umask 077
-  state_dir=$(mktemp -d)
-  state="$state_dir/state.json"
-  uv run python -m a_share_research.login_token --minutes 15 --storage-state "$state"
-  trap 'uv run python -m a_share_research.login_token revoke --storage-state "$state" && rm -f "$state" && rmdir "$state_dir"' EXIT
-  # 在此使用 "$state" 完成只读浏览器验收；不得输出文件或 cookie。
-)
-```
+在生产运维 shell 指定生产 DATA_DIR 与站点 PUBLIC_BASE_URL（不能直连回环地址或用开发登录）。运行 `uv run python scripts/readonly_web_check.py`，脚本隔离桌面和手机会话，自动吊销清理。
+- 手工扩展按[同一脚本](scripts/readonly_web_check.py)签发 ≤15 分钟只读状态，私有目录、umask 077，不输出状态或 cookie，退出或异常时先 revoke 再删除。旧普通会话须登出或等过期。
+- 仅 GET/HEAD；跳过 /account/evidence、/account/ledger/new、/auth/*、/oauth/*、/oauth_callback 和 /mcp（403）。
 
 ## Hermes 定时任务与同步
 

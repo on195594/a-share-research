@@ -78,7 +78,7 @@ def test_forecast_bounds_become_citable_rows(tmp_path, monkeypatch):
     assert Decimal(width["exact_values"]["result"]) == Decimal("0.0650")
     cites = [{"ref": r["id"], "period": "2025-12-31"} for r in (low, high)]
     supported = checking._candidates(cites, held)
-    assert all(checking._supported(value, decimals, supported)
+    assert all(evidence.supported(value, decimals, supported)
                for value, decimals in checking._checked_figures("预告2,691万元至3,341万元。", held, cites))
     assert low["note"] in held.prompt_block()
     # The year has no income query without an express row, and no scan judgment travels.
@@ -216,7 +216,7 @@ def test_market_ratio_rows_state_their_basis_and_stay_citable():
         cites = [{"ref": key, "period": day}]
         value = rows[key]["values"][day]
         assert evidence.citation_errors(cites, held.source_registry(), table) == []
-        assert all(checking._supported(v, d, checking._candidates(cites, held))
+        assert all(evidence.supported(v, d, checking._candidates(cites, held))
                    for v, d in checking._checked_figures(f"当前为{value}。", held, cites))
 
 

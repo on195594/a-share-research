@@ -1,0 +1,10 @@
+[importlinter]
+root_package = a_share_research
+
+[importlinter:contract:account]
+name = Account ledger cannot invoke policy evaluation, even indirectly
+type = forbidden
+source_modules = a_share_research.account
+forbidden_modules =
+    a_share_research.policy.monitor_engine
+    a_share_research.policy.service

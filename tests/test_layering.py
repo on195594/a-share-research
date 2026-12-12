@@ -1,6 +1,7 @@
 """Static governance of the package import graph, cognitive isolation, and runner boundaries."""
 
 import ast
+from graphlib import CycleError, TopologicalSorter
 from functools import cache
 from pathlib import Path
 import re
@@ -113,32 +114,10 @@ def test_package_four_tier_import_direction(trees):
 
 
 def _assert_acyclic(graph):
-    """Tarjan's SCCs. A singleton is a cycle only when it imports itself."""
-    indices, low, stack, active = {}, {}, [], set()
-
-    def visit(path):
-        indices[path] = low[path] = len(indices)
-        stack.append(path)
-        active.add(path)
-        for target in sorted(graph[path]):
-            if target not in indices:
-                visit(target)
-                low[path] = min(low[path], low[target])
-            elif target in active:
-                low[path] = min(low[path], indices[target])
-        if low[path] == indices[path]:
-            component = []
-            while True:
-                member = stack.pop()
-                active.remove(member)
-                component.append(member)
-                if member == path:
-                    break
-            assert len(component) == 1 and path not in graph[path], f"import cycle: {sorted(component)}"
-
-    for path in sorted(graph):
-        if path not in indices:
-            visit(path)
+    try:
+        TopologicalSorter(graph).prepare()
+    except CycleError as exc:
+        raise AssertionError(f"import cycle: {exc.args[1]}") from exc
 
 
 def test_package_import_graph_has_no_cycles(trees):

@@ -17,24 +17,10 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 
 ## 能力与状态归属
 
-全包按四层目录约定组成有向无环图（0-SCC），层间单向依赖且同层不可成环；并强制 `account/` 与 `policy/` 隔离、`RESEARCH_CORE`/研究模型与 `account/`/`policy/` 隔离、以及 `policy/` 有状态服务与 `screening*`/`scans`/`capital_*` 隔离。模块归属、延迟导入、纯模块闭合与无环边界由[分层测试](tests/test_layering.py)静态校验。
-
-| 层级 | `pure` | `infra` | `domain` | `entry` |
-|---|---|---|---|---|
-| 职责 | 纯 Pydantic 模型与无副作用计算（`core/`、`policy/` 无状态规则、`report`/`stance`/`account/cycle_models` 等） | 数据库基线与只读查询、外部 HTTP 网关、行情/公告采集、凭据与 OAuth 存储 | 经济账本（`account/`）、有状态政策服务、盲研核心、初筛/扫描/前瞻记分、资金决定与 `service` 门面 | Web/OAuth 路由、worker 调度、统一工具注册与暴露、备份、完整性巡检与发布运维 |
-
-| 模块 | 职责与状态归属 |
-|---|---|
-| `core/`、`market.py`、`sources.py`、`conditions.py`、`companies.py`、`industry.py`、`price.py`、`consensus_backfill.py` | TuShare Provider、行情与宏观网关、公告与卖方预测采集、公司目录与行业分类、代码规范化（[`stock_codes.py`](a_share_research/core/stock_codes.py)）与确定性计算。 |
-| `capital_*.py` | 冻结账户与行情快照、组装候选材料、通过 `capital_decide` 收集模型提案并由宿主裁决，维护建议账本与双路径模拟记分。 |
-| `screening*.py`、`batches.py`、`event_discovery.py`、`ready_set.py`、`candidates.py`、`backtest.py`、`validation.py`、`judgment_scoring.py`、`hypotheses.py`、`forecasts.py`、`stance.py`、`agenda.py`、`zones.py` | 年度双组初筛、机械基线跟踪、慢槽事件驱动发现、同期双盲研就绪判定、候选库、历史回测与 V0–V5/A3 前瞻记分。 |
-| `research.py`、`research_queries.py`、`research_mcp.py`、`research_tools.py`、`runner_process.py`、`material.py`、`evidence.py`、`report.py`、`valuation.py`、`scans.py`、`disclosure_checks.py`、`prompts.py`、`drafts.py`、`checking.py`、`reviewing.py`、`contract.py`、`model_profile.py`、`eval_report.py` | 冻结研究身份、契约与模型配置、采集研究材料与证据、披露扫描与核对、承载父侧 stdio MCP 并启动 runner、渲染 `prompts/` 模板、原子合并补丁、机械核验引文算式与跨轮复核决议。 |
-| `agent-runner/` | Node 24 TypeScript 子进程，加载宿主 `pi` `ModelRuntime` 按阶段分配 `author`、`reviewer` 的模型、工具与调用上限，对话保存在子进程内存。普通研究从 `explore` 提交初稿，重放从 `compose` 提交。两者均先机械核验，退稿可直接进 `repair`，通过后进 `review`；`review_rounds` 只计实际独立复核次数。资金决定单用 `capital_decide` 阶段。 |
-| `account/`、`overview.py`、`reading.py` | 凭证存储、账本事件、资产观察、对账回执、即时修正 Dietz 净值（`core/account_nav.py`）、周期分析（`account/cycle_models.py` 定义状态与开仓政策基线，`account/cycle_store.py` 保存历次修订，包括在仓论点、`L3` 论点失效条件、预警与 `Tier` 盈利分批减仓阶梯）及公司/组合/报告检索视图。 |
-| `policy/` | `domain.py`、`framework_catalog.py` 定义领域值与框架。`models.py` 定义监控结果和告警的中文呈现，`monitor_engine.py` 与 `research_cards.py` 核对周期风险和研究卡，`risk.py`、`position_size.py`、`portfolio_scenario.py` 计算预算、定仓与交易方案。`service.py` 采集输入并保存评估回执。政策身份 schema 4 绑定风险参数，规则索引和指南随镜像发布。见 [RULES.md](a_share_research/policy/RULES.md) 与 [guide/](a_share_research/policy/guide/)。 |
-| `web.py`、`web_auth.py`、`web_account.py`、`oauth.py`、`oauth_store.py`、`api_keys.py`、`login_token.py`、`charts.py`、`template_filters.py` | `web_auth.py` 集中处理网页登录、设备会话和 MCP OAuth 路由，`oauth_store.py` 承担会话与授权存储。页面与路由通过服务和查询模块访问数据库，图表与模板过滤器从结果生成展示值。 |
-| `worker.py`、`service.py`、`db.py`、`gate.py`、`deploy.py`、`backup.py`、`integrity.py` | 双槽调度、应用受理、SQLite 基线与事务、严格 JSON 编码和哈希、发布、备份与完整性巡检。 |
-| `tools/`、`skill/a-share/`、`skill_bundle.py`、`ops/` | 统一工具注册表、权限控制与 `scheduled_runs` 定时服务；构建分发外部 Skill、客户端配置包与 Hermes 调度脚本。 |
+四层职责依次为纯计算、基础设施、业务、入口。新模块默认 domain，pure/infra/entry 在[分层测试](tests/test_layering.py)显式归类。依赖单向、同层无环，纯计算闭合，非运维入口不写 SQL。
+- `make check` 用 [Import Linter](.importlinter) 禁止账本经任何路径调用政策评估引擎和服务；查询层可读取政策身份。专项测试另查延迟导入、子域、认知隔离和网络边界。
+- account/ 负责凭证、流水与周期修订；policy/ 负责[规则](a_share_research/policy/RULES.md)、采集和回执。两者不直接相依，盲研核心不依赖两者，政策有状态服务不依赖初筛、扫描与资金决定。
+- [研究流程](docs/research.md)由 research.py 主持，agent-runner/ 在内存分配作者与独立复核角色；[初筛与记分](docs/judgment-validation.md)分离候选发现与事后评价。tools/ 注册工具与权限，service.py 受理，db.py 管理事务。
 
 ## 进程、双入口与调度边界
 

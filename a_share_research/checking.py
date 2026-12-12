@@ -11,7 +11,7 @@ from a_share_research.core import stock_codes
 from a_share_research.core.json_schema import validation_message
 from a_share_research.evidence import (
     CheckedFigure, SupportCandidate, checked_numbers as _checked_numbers,
-    normalize_currency_unit as _normalize_currency_unit, supported as _supported,
+    normalize_currency_unit as _normalize_currency_unit,
     supported_figure as _supported_figure,
 )
 from a_share_research.material import Material
