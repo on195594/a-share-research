@@ -513,6 +513,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
             proposal=proposal,
             ruling=dict(legs=ruling_legs, reductions=reductions, cash_after=10000.0, total_stop_risk_pct=5.0),
             candidate_codes=snap.candidate_closes,
+            close_day=close_day,
         )
         if sim_result is not None:
             conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
@@ -666,6 +667,7 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
             proposal=proposal,
             ruling=dict(legs=ruling_legs, reductions={}, cash_after=10000.0, total_stop_risk_pct=5.0),
             candidate_codes=snap.candidate_closes,
+            close_day=close_day,
         )
         if sim_result is not None:
             conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',

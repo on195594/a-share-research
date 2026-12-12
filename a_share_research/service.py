@@ -110,8 +110,9 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
         if account_view.bound_account_id(conn) != account:
             raise RequestError('取得交易日历期间账户绑定已变化，请重新发起', 409)
         scope, version = conn.execute("SELECT account_scope, version FROM account_books WHERE is_bound=1").fetchone()
-        latest, _ = capital_recommendations.latest_task(conn, scope, close_day)
+        latest = capital_recommendations.latest_task(conn, scope, close_day)
         key = latest['request_id'] if latest else capital_recommendations.task_key(scope, close_day)
+        task_version: int | None = None
         enqueue = latest is None
         if latest and latest['status'] == 'failed':
             conn.execute("UPDATE capital_decision_tasks SET status='queued',error=NULL WHERE id=?", (latest['id'],))
@@ -119,13 +120,20 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
             saved = conn.execute("SELECT snapshot FROM capital_recommendations WHERE id=?",
                                  (latest['recommendation_id'],)).fetchone()
             if saved and version > 0 and capital_recommendations.postings_since(conn, account, json.loads(saved[0]))[0]:
-                candidate_key = capital_recommendations.task_key(scope, close_day, version=version)
-                if not conn.execute("SELECT 1 FROM capital_decision_tasks WHERE request_id=?", (candidate_key,)).fetchone():
-                    key = candidate_key
+                if not conn.execute(
+                    "SELECT 1 FROM capital_decision_tasks WHERE scope=? AND close_day=? AND ledger_version=?",
+                    (scope, close_day, version),
+                ).fetchone():
+                    key = capital_recommendations.task_key(scope, close_day, version=version)
+                    task_version = version
                     enqueue = True
         if enqueue:
-            conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
-                            VALUES(?,?,?,'queued','[]')""", (key, principal.key_id, db.now()))
+            conn.execute(
+                """INSERT INTO capital_decision_tasks
+                   (request_id,scope,close_day,ledger_version,created_by,created_at,status,calls)
+                   VALUES(?,?,?,?,?,?,'queued','[]')""",
+                (key, scope, close_day, task_version, principal.key_id, db.now()),
+            )
         return dict(conn.execute('SELECT id AS task_id,status,recommendation_id,error FROM capital_decision_tasks '
                                  'WHERE request_id=?', (key,)).fetchone())
 

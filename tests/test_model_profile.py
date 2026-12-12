@@ -119,8 +119,8 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     owner_key = api_keys.authenticate(conn, api_keys.create(conn, "capital-freeze", role="owner"))
     override.write_text(json.dumps({"author": new_author}), encoding="utf-8")
     req_id = capital_recommendations.task_key("scope", "2026-12-01")
-    conn.execute("""INSERT INTO capital_decision_tasks(request_id, created_by, created_at, status, calls)
-                    VALUES (?, ?, ?, 'queued', '[]')""", (req_id, owner_key.key_id, db.now()))
+    conn.execute("""INSERT INTO capital_decision_tasks(request_id, scope, close_day, created_by, created_at, status, calls)
+                    VALUES (?, 'scope', '2026-12-01', ?, ?, 'queued', '[]')""", (req_id, owner_key.key_id, db.now()))
 
     clock = [1000.0]
     monkeypatch.setattr(capital_decide.time, "monotonic", lambda: clock[0])
@@ -147,8 +147,8 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     assert seen_capital == [(active, active.sha256, expected_deadline, active.profile.limits.run_seconds * 1000)]
 
     # When models.json is already invalid before tick(), capital decision fails without calling prepare().
-    conn.execute("""INSERT INTO capital_decision_tasks(request_id, created_by, created_at, status, calls)
-                    VALUES (?, ?, ?, 'queued', '[]')""",
+    conn.execute("""INSERT INTO capital_decision_tasks(request_id, scope, close_day, created_by, created_at, status, calls)
+                    VALUES (?, 'scope', '2026-12-02', ?, ?, 'queued', '[]')""",
                  (capital_recommendations.task_key("scope", "2026-12-02"), owner_key.key_id, db.now()))
     monkeypatch.setattr(capital_decide.capital_material, "prepare",
                         lambda c: pytest.fail("prepare must not run when models.json is already invalid"))

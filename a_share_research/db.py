@@ -1,9 +1,11 @@
 """SQLite storage: runs, model calls, reports and candidate batches."""
 
 import argparse
+from collections.abc import Callable
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime
@@ -14,8 +16,7 @@ from zoneinfo import ZoneInfo
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-SCHEMA_VERSION = 32
-POST_BASELINE_MIGRATIONS = ()
+SCHEMA_VERSION = 33
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "prompt_blocks", "reports",
     "prices", "batches", "scans", "scan_requests",
@@ -504,6 +505,54 @@ CREATE TABLE capital_simulations (
 """
 
 
+def _migrate_v33(conn: sqlite3.Connection) -> None:
+    """Store the capital task key's scope, close day and ledger version as columns, backfilled from old keys."""
+    key = re.compile(r"capital(-base)?:(.+):([0-9]{4}-[0-9]{2}-[0-9]{2})", re.DOTALL)
+    version = re.compile(r"#v([1-9][0-9]*)$")
+
+    def parse(row_id: int, request_id: str) -> tuple[str, str, int | None]:
+        match = key.fullmatch(request_id)
+        if match is None:
+            raise RuntimeError(f"v33 迁移无法解析资金键 #{row_id}：{request_id!r}")
+        base, scope, close_day = match.groups()
+        if not base and (suffix := version.search(scope)) and suffix.start():
+            return scope[:suffix.start()], close_day, int(suffix[1])
+        return scope, close_day, None
+
+    def add_columns(table: str, columns: dict[str, str]) -> None:
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, definition in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+    day = "TEXT CHECK(close_day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')"
+    ledger = "INTEGER CHECK(ledger_version > 0)"
+    add_columns("capital_decision_tasks",
+                {"scope": "TEXT CHECK(length(scope) > 0 AND scope = trim(scope))", "close_day": day, "ledger_version": ledger})
+    # Recommendations already derive account_scope from their snapshot.
+    add_columns("capital_recommendations", {"close_day": day, "ledger_version": ledger})
+
+    tasks = conn.execute("SELECT id, request_id FROM capital_decision_tasks WHERE close_day IS NULL").fetchall()
+    conn.executemany("UPDATE capital_decision_tasks SET scope=?, close_day=?, ledger_version=? WHERE id=?",
+                     [(*parse(*row), row[0]) for row in tasks])
+    recommendations = conn.execute("SELECT id, request_id FROM capital_recommendations WHERE close_day IS NULL").fetchall()
+    if recommendations:
+        # The append-only trigger is lifted only for this one-time backfill and restored verbatim.
+        conn.execute("DROP TRIGGER capital_recommendations_no_update")
+        conn.executemany("UPDATE capital_recommendations SET close_day=?, ledger_version=? WHERE id=?",
+                         [(*parse(*row)[1:], row[0]) for row in recommendations])
+        conn.execute("CREATE TRIGGER capital_recommendations_no_update BEFORE UPDATE ON capital_recommendations\n"
+                     "BEGIN SELECT RAISE(ABORT, 'capital recommendations are append-only'); END")
+
+    conn.execute("CREATE INDEX IF NOT EXISTS capital_decision_tasks_by_scope_day"
+                 " ON capital_decision_tasks(scope, close_day, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS capital_recommendations_by_scope_day"
+                 " ON capital_recommendations(account_scope, close_day, id)")
+
+
+POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_migrate_v33,)
+
+
 def now() -> str:
     return datetime.now(SHANGHAI).isoformat(timespec="seconds")
 
@@ -565,7 +614,7 @@ def _schema_version(conn: sqlite3.Connection) -> int:
 
 
 def check_ready(conn: sqlite3.Connection) -> int:
-    """Check the version, exact application table inventory and readable v32 columns."""
+    """Check the version, exact application table inventory and readable schema columns."""
     version = _schema_version(conn)
     if version != SCHEMA_VERSION:
         raise RuntimeError(f"数据库 schema 版本为 {version}，需要 {SCHEMA_VERSION}")
@@ -577,7 +626,9 @@ def check_ready(conn: sqlite3.Connection) -> int:
                   "SELECT is_bound,account_scope FROM account_books",
                   "SELECT account_id,cycle_id,version,snapshot FROM account_analysis_history",
                   "SELECT capture_context FROM policy_evaluations",
-                  "SELECT role,kind,client,revoked_at,token_hash FROM api_keys"):
+                  "SELECT role,kind,client,revoked_at,token_hash FROM api_keys",
+                  "SELECT scope,close_day,ledger_version FROM capital_decision_tasks",
+                  "SELECT close_day,ledger_version FROM capital_recommendations"):
         conn.execute(query + " LIMIT 1").fetchone()
     return version
 

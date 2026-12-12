@@ -87,7 +87,6 @@ class Alternative(Fields):
     verdict: Text  # Why it was not adopted; the host recomputes its amounts.
 
 
-_TASK_KEY = re.compile(r'capital(-base)?:(.+):([0-9]{4}-[0-9]{2}-[0-9]{2})', re.DOTALL)
 _TASK_VERSION = re.compile(r'#v([1-9][0-9]*)$')
 
 
@@ -100,39 +99,24 @@ def task_key(scope: str, close_day: str, *, version: int | None = None) -> str:
     return f'capital:{scope}{suffix}:{close_day}'
 
 
-def parse_task_key(request_id: str) -> tuple[str, str, int | None] | None:
-    """Read the scope, close day and optional ledger version from a task key."""
-    match = _TASK_KEY.fullmatch(request_id)
-    if match is None:
-        return None
-    base, scope, close_day = match.groups()
-    if not base and (suffix := _TASK_VERSION.search(scope)) and suffix.start():
-        return scope[:suffix.start()], close_day, int(suffix[1])
-    return scope, close_day, None
-
-
-def close_day_sql(alias: str) -> str:
-    """SQL for the exchange close day that ends every task key; the snapshot date can differ."""
-    return f'substr({alias}.request_id,-10)'
-
-
 def latest_task(conn: sqlite3.Connection, scope: str | None,
-                close_day: str | None = None) -> tuple[sqlite3.Row | None, str | None]:
+                close_day: str | None = None) -> sqlite3.Row | None:
     """Find the latest task in the requested scope, optionally for a single close."""
     if scope is None:
-        return None, None
-    for row in conn.execute("""
-        SELECT id, request_id, status, recommendation_id, error
+        return None
+    if close_day is None:
+        return conn.execute("""
+            SELECT id, request_id, scope, close_day, ledger_version, status, recommendation_id, error
+            FROM capital_decision_tasks
+            WHERE scope=?
+            ORDER BY id DESC LIMIT 1
+        """, (scope,)).fetchone()
+    return conn.execute("""
+        SELECT id, request_id, scope, close_day, ledger_version, status, recommendation_id, error
         FROM capital_decision_tasks
-        ORDER BY id DESC
-    """):
-        parsed = parse_task_key(row['request_id'])
-        if parsed is None:
-            continue
-        row_scope, row_day, _ = parsed
-        if row_scope == scope and (close_day is None or row_day == close_day):
-            return row, row_day
-    return None, None
+        WHERE scope=? AND close_day=?
+        ORDER BY id DESC LIMIT 1
+    """, (scope, close_day)).fetchone()
 
 
 def postings_since(conn: sqlite3.Connection, account_id: str, snapshot: dict) -> tuple[bool, int]:
@@ -159,7 +143,7 @@ def postings_since(conn: sqlite3.Connection, account_id: str, snapshot: dict) ->
 LATEST_PER_CLOSE_DAY = (
     "NOT EXISTS (SELECT 1 FROM capital_recommendations newer "
     "WHERE newer.account_scope=r.account_scope "
-    f"AND {close_day_sql('newer')}={close_day_sql('r')} "
+    "AND newer.close_day=r.close_day "
     "AND newer.id>r.id)"
 )
 
@@ -327,6 +311,7 @@ def get(conn: sqlite3.Connection, recommendation_id: int) -> dict | None:
 
 def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
          snapshot: Snapshot, proposal: dict, ruling: dict, candidate_codes: Collection[str],
+         close_day: str, ledger_version: int | None = None,
          parsed: Proposal | None = None) -> dict:
     """Freeze the requested and executable directions only after adjudication."""
     frozen = SNAPSHOT.dump_python(snapshot, mode='json',
@@ -351,10 +336,12 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
                     (leg['index'], leg['code'], leg['side'], leg['requested_shares']) for leg in ruled]:
                 raise ValueError('裁决腿与已校验提案不一致')
             row = conn.execute("""INSERT INTO capital_recommendations
-                (request_id, created_at, created_by, content_hash, snapshot, proposal, ruling)
-                VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *""",
-                (request_id, db.now(), created_by, content_hash,
+                (request_id, close_day, ledger_version, created_at, created_by, content_hash, snapshot, proposal, ruling)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
+                (request_id, close_day, ledger_version, db.now(), created_by, content_hash,
                  gate.canonical(frozen), gate.canonical(resolved), gate.canonical(ruling))).fetchone()
-        elif row['content_hash'] != content_hash:
+        elif (row['content_hash'] != content_hash
+              or row['close_day'] != close_day
+              or row['ledger_version'] != ledger_version):
             raise ValueError('request_id 已用于不同内容的资金变动建议')
         return _record(row)

@@ -424,7 +424,7 @@ def test_nav_page_renders_weighted_mean_and_owner_activity(web, book, bind_accou
                   reductions={}, cash_after=5000.0, total_stop_risk_pct=5.0)
     saved = cap_rec.save(conn, request_id=cap_rec.task_key('real', '2026-11-12'),
                          created_by=principal.key_id, snapshot=snap, proposal=proposal, ruling=ruling,
-                         candidate_codes=snap.candidate_closes)
+                         candidate_codes=snap.candidate_closes, close_day='2026-11-12')
     sim_state = dict(result=dict(
         legs=[dict(index=0, side='buy', code='601899', shares=200, status='filled')],
         trades=[],
@@ -492,7 +492,7 @@ def test_nav_page_renders_execution_basis_gap_when_followed(web, book, bind_acco
                   reductions={}, cash_after=5000.0, total_stop_risk_pct=5.0)
     saved = cap_rec.save(conn, request_id=cap_rec.task_key('real', '2026-11-12'),
                          created_by=principal.key_id, snapshot=snap, proposal=proposal, ruling=ruling,
-                         candidate_codes=snap.candidate_closes)
+                         candidate_codes=snap.candidate_closes, close_day='2026-11-12')
     sim_state = dict(result=dict(
         legs=[dict(index=0, side='buy', code='601899', shares=200, status='filled')],
         trades=[], first_fill='2026-11-13', finished=False,

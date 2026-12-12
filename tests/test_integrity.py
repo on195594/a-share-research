@@ -441,9 +441,9 @@ def decision_store(backup_source):
     saved = cap_rec.save(conn, request_id=request_id, created_by=principal.key_id, snapshot=snapshot,
                          proposal=dict(decision='keep', holdings={}, changes=[], keep_reason='现金等待'),
                          ruling=dict(legs=[], reductions={}, cash_after=10000.0, total_stop_risk_pct=0.0),
-                         candidate_codes=snapshot.candidate_closes)
-    conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,recommendation_id,calls)"
-                 " VALUES(?,?,?,'done',?,'[]')", (request_id, principal.key_id, db.now(), saved['id']))
+                         candidate_codes=snapshot.candidate_closes, close_day='2026-11-12')
+    conn.execute("INSERT INTO capital_decision_tasks(request_id,scope,close_day,created_by,created_at,status,recommendation_id,calls)"
+                 " VALUES(?,'structural-scope','2026-11-12',?,?,'done',?,'[]')", (request_id, principal.key_id, db.now(), saved['id']))
     conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
                  (saved['id'], 'structural', gate.canonical(dict(result=dict(legs=[], finished=False)))))
     conn.execute("INSERT INTO scheduled_runs(principal_key_id,job,slot,status,created_at,state,result)"

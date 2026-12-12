@@ -212,12 +212,28 @@ def test_scope_ending_in_version_does_not_share_another_accounts_rerun(account):
     base = capital_recommendations.task_key('pool#v1', day)
     rerun = capital_recommendations.task_key('pool', day, version=1)
     assert base != rerun
-    for key in (base, rerun):
-        conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
-                     "VALUES (?,?,?,'queued','[]')", (key, ctx.principal.key_id, db.now()))
-    for scope, key in (('pool#v1', base), ('pool', rerun)):
-        row, close_day = capital_recommendations.latest_task(conn, scope)
-        assert (row['request_id'], close_day) == (key, day)
+    for scope, version, key in (('pool#v1', None, base), ('pool', 1, rerun)):
+        conn.execute("INSERT INTO capital_decision_tasks(request_id,scope,close_day,ledger_version,created_by,created_at,status,calls) "
+                     "VALUES (?,?,?,?,?,?,'queued','[]')", (key, scope, day, version, ctx.principal.key_id, db.now()))
+    for scope, version, key in (('pool#v1', None, base), ('pool', 1, rerun)):
+        row = capital_recommendations.latest_task(conn, scope)
+        assert (row['request_id'], row['scope'], row['close_day'], row['ledger_version']) == (key, scope, day, version)
+
+
+def test_tick_reads_task_columns_directly(account, monkeypatch):
+    ctx, _ = account
+    conn = ctx.connection
+    conn.execute(
+        "INSERT INTO capital_decision_tasks(request_id,scope,close_day,created_by,created_at,status,calls) "
+        "VALUES ('opaque-key','real','2026-11-27',?,?,'queued','[]')",
+        (ctx.principal.key_id, db.now()),
+    )
+    replies = scripted(monkeypatch, [KEEP])
+    assert capital_decide.tick(conn) and not replies[0].is_error
+    rec = capital_recommendations.get(conn, 1)
+    assert (rec['request_id'], rec['account_scope'], rec['close_day'], rec['ledger_version']) == (
+        'opaque-key', 'real', '2026-11-27', None
+    )
 
 
 def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeypatch):
@@ -1236,7 +1252,8 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
     with closing(db.migrate_database(tmp_path / 'lifecycle.db')) as conn:
         owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner', role='owner'))
         session = capital_decide.CapitalSession(
-            conn, dict(id=1, request_id='r', created_by=owner.key_id), None, {},
+            conn, dict(id=1, request_id='r', scope='real', close_day='2026-11-27', ledger_version=None, created_by=owner.key_id),
+            None, {},
             dict(candidates=[], holding_names={}, holding_cards={}, active_research=[]),
             active_profile=capital_decide.model_profile.load_active(),
         )
@@ -1283,8 +1300,12 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     rerun = invoke(ctx, 'capital_decision_request', {})['data']
     assert rerun['task_id'] > first['task_id'] and rerun['status'] == 'queued'
     assert invoke(ctx, 'capital_decision_request', {})['data'] == rerun
-    task_row = conn.execute('SELECT request_id FROM capital_decision_tasks WHERE id=?', (rerun['task_id'],)).fetchone()
+    task_row = conn.execute(
+        'SELECT request_id, scope, close_day, ledger_version FROM capital_decision_tasks WHERE id=?',
+        (rerun['task_id'],),
+    ).fetchone()
     assert task_row['request_id'] == capital_recommendations.task_key('real', '2026-11-27', version=1)
+    assert (task_row['scope'], task_row['close_day'], task_row['ledger_version']) == ('real', '2026-11-27', 1)
     assert overview.capital_recommendation(conn, 'real')['task'] == dict(
         close_day='2026-11-27', status='queued', error=None)
 
@@ -1307,6 +1328,8 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     assert new_rec['snapshot']['posted_batch_id'] == posted['receipt_id']
     assert overview.capital_recommendation(conn, 'real')['recommendation']['trade_notice'] is None
     assert new_rec['request_id'] == task_row['request_id']
+    assert (old_rec['account_scope'], old_rec['close_day'], old_rec['ledger_version']) == ('real', '2026-11-27', None)
+    assert (new_rec['account_scope'], new_rec['close_day'], new_rec['ledger_version']) == ('real', '2026-11-27', 1)
     assert new_rec['snapshot']['cash'] == '13995' and new_rec['snapshot']['holdings']['600991']['sellable_shares'] == 100
     calls = json.loads(conn.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (rerun['task_id'],)).fetchone()[0])
     assert len(calls) == 2 and calls[0] == {'step': 'capital_decide'}

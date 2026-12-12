@@ -105,7 +105,7 @@ def test_existing_prebaseline_versions_require_offline_cutover(tmp_path, version
 def test_baseline_inventory_and_idempotence(tmp_path):
     path = tmp_path / 'app.db'
     with closing(db.migrate_database(path)) as conn:
-        assert db.check_ready(conn) == 32
+        assert db.check_ready(conn) == db.SCHEMA_VERSION
         assert len(db.REQUIRED_TABLES) == 33
         load(conn)
         before = list(conn.iterdump())
@@ -123,27 +123,150 @@ def test_baseline_schema_v32_sha256():
     )
 
 
-@pytest.mark.parametrize("existing_v32", [False, True], ids=["empty", "v32"])
-def test_synthetic_v33_matches_direct_schema(tmp_path, monkeypatch, existing_v32):
+@pytest.mark.parametrize("existing_current", [False, True], ids=["empty", "current"])
+def test_synthetic_post_baseline_migration_matches_direct_schema(tmp_path, monkeypatch, existing_current):
     path = tmp_path / "app.db"
-    if existing_v32:
+    if existing_current:
         db.migrate_database(path).close()
 
-    def _migrate_v33(conn):
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 32
+    base_version = db.SCHEMA_VERSION
+    next_version = base_version + 1
+
+    def _migrate_next(conn):
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == base_version
         conn.execute("CREATE INDEX runs_by_intent ON runs(intent)")
 
-    monkeypatch.setattr(db, "POST_BASELINE_MIGRATIONS", (_migrate_v33,))
-    monkeypatch.setattr(db, "SCHEMA_VERSION", 33)
-    with closing(sqlite3.connect(":memory:")) as direct, closing(db.migrate_database(path)) as migrated:
-        direct.executescript(db.BASELINE_SCHEMA_V32 + """
-            CREATE INDEX runs_by_intent ON runs(intent);
-            PRAGMA user_version = 33;
-        """)
-        assert migrated.execute("PRAGMA user_version").fetchone()[0] == direct.execute("PRAGMA user_version").fetchone()[0] == 33
+    with closing(db.migrate_database(Path(":memory:"))) as direct:
+        direct.execute("CREATE INDEX runs_by_intent ON runs(intent)")
+        direct.execute(f"PRAGMA user_version = {next_version}")
+        expected_objects = direct.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+
+    monkeypatch.setattr(db, "POST_BASELINE_MIGRATIONS", (*db.POST_BASELINE_MIGRATIONS, _migrate_next))
+    monkeypatch.setattr(db, "SCHEMA_VERSION", next_version)
+    with closing(db.migrate_database(path)) as migrated:
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == next_version
         objects = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
-        assert [tuple(row) for row in migrated.execute(objects)] == direct.execute(objects).fetchall()
+        assert [tuple(row) for row in migrated.execute(objects)] == [tuple(row) for row in expected_objects]
         db.migrate(migrated)  # A second pass must not attempt to create the index again.
+
+
+def test_v33_backfills_all_key_shapes_and_is_reentrant(tmp_path):
+    from a_share_research import capital_recommendations as cap_rec
+
+    path = tmp_path / "v32.db"
+    with closing(sqlite3.connect(path)) as legacy:
+        legacy.executescript(db.BASELINE_SCHEMA_V32 + "\nPRAGMA user_version = 32;\n")
+        legacy.execute("INSERT INTO api_keys(id,name,token_hash,created_at,role) VALUES (1,'owner','h','2026-11-27T15:00:00+08:00','owner')")
+        legacy.execute("INSERT INTO policy_versions(identity,policy,created_at,created_by,manifest) VALUES ('policy:v33','v0','2026-11-27T15:00:00+08:00',1,'{}')")
+        legacy.execute("INSERT INTO policy_activations(id,policy,activated_at,activated_by,identity) VALUES (1,'v0','2026-11-27T15:00:00+08:00','local','policy:v33')")
+        cases = [
+            ("capital:pool:2026-11-27", "pool", "2026-11-27", None),
+            ("capital-base:pool#v1:2026-11-27", "pool#v1", "2026-11-27", None),
+            ("capital:pool#v1:2026-11-27", "pool", "2026-11-27", 1),
+            ("capital:pool#v2:2026-11-27", "pool", "2026-11-27", 2),
+            ("capital:pool:2026-11-28", "pool", "2026-11-28", None),
+        ]
+        for idx, (request_id, scope, _day, _version) in enumerate(cases, start=1):
+            snap = json.dumps({"account_scope": scope, "identity": "policy:v33", "activation_id": 1})
+            legacy.execute(
+                "INSERT INTO capital_recommendations(id,request_id,created_at,created_by,content_hash,snapshot,proposal,ruling) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (idx, request_id, "2026-11-27T15:30:00+08:00", 1, f"hash-{idx}", snap, '{"decision":"keep"}', '{"legs":[]}'),
+            )
+            legacy.execute(
+                "INSERT INTO capital_decision_tasks(id,request_id,created_by,created_at,status,recommendation_id,calls) "
+                "VALUES (?,?,1,'2026-11-27T15:25:00+08:00','done',?,'[]')",
+                (idx, request_id, idx),
+            )
+        legacy.commit()
+
+    with closing(db.migrate_database(path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 33
+        assert db.check_ready(conn) == 33
+
+        for table, scope_col in (("capital_decision_tasks", "scope"), ("capital_recommendations", "account_scope")):
+            rows = [
+                (r["request_id"], r[scope_col], r["close_day"], r["ledger_version"])
+                for r in conn.execute(f"SELECT request_id, {scope_col}, close_day, ledger_version FROM {table} ORDER BY id")
+            ]
+            assert rows == cases
+
+        # Column-based latest_task and LATEST_PER_CLOSE_DAY queries work across all key shapes.
+        base_task = cap_rec.latest_task(conn, "pool#v1")
+        assert (base_task["request_id"], base_task["scope"], base_task["close_day"], base_task["ledger_version"]) == (
+            "capital-base:pool#v1:2026-11-27", "pool#v1", "2026-11-27", None,
+        )
+        rerun_task = cap_rec.latest_task(conn, "pool", "2026-11-27")
+        assert (rerun_task["request_id"], rerun_task["scope"], rerun_task["close_day"], rerun_task["ledger_version"]) == (
+            "capital:pool#v2:2026-11-27", "pool", "2026-11-27", 2,
+        )
+        latest_recs = [
+            (r["id"], r["account_scope"], r["close_day"], r["ledger_version"])
+            for r in conn.execute(
+                f"SELECT r.id, r.account_scope, r.close_day, r.ledger_version FROM capital_recommendations r "
+                f"WHERE {cap_rec.LATEST_PER_CLOSE_DAY} ORDER BY r.id"
+            )
+        ]
+        assert latest_recs == [
+            (2, "pool#v1", "2026-11-27", None),
+            (4, "pool", "2026-11-27", 2),
+            (5, "pool", "2026-11-28", None),
+        ]
+
+        # Schema objects match a fresh empty DB migrated directly to v33 (including append-only trigger SQL).
+        with closing(db.migrate_database(Path(":memory:"))) as fresh:
+            objects = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+            assert [tuple(r) for r in conn.execute(objects)] == [tuple(r) for r in fresh.execute(objects)]
+
+        # Append-only trigger on capital_recommendations remains enforced after backfill.
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("UPDATE capital_recommendations SET close_day='2026-11-29' WHERE id=1")
+
+        # Re-entrancy: both migrate() and direct invocation of v33 migration are no-ops.
+        before = list(conn.iterdump())
+        changes_before = conn.total_changes
+        db.POST_BASELINE_MIGRATIONS[0](conn)
+        assert conn.total_changes == changes_before
+        assert list(conn.iterdump()) == before
+
+        conn.execute("PRAGMA user_version = 32")
+        db.migrate(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 33
+        assert conn.total_changes == changes_before
+        assert list(conn.iterdump()) == before
+
+    with closing(db.migrate_database(path)) as reopened:
+        assert reopened.total_changes == 0
+        assert list(reopened.iterdump()) == before
+
+
+@pytest.mark.parametrize("table", ["capital_decision_tasks", "capital_recommendations"])
+def test_v33_rejects_unparseable_legacy_request_id(tmp_path, table):
+    path = tmp_path / "broken_v32.db"
+    with closing(sqlite3.connect(path)) as legacy:
+        legacy.executescript(db.BASELINE_SCHEMA_V32 + "\nPRAGMA user_version = 32;\n")
+        legacy.execute("INSERT INTO api_keys(id,name,token_hash,created_at,role) VALUES (1,'owner','h','2026-11-27T15:00:00+08:00','owner')")
+        if table == "capital_decision_tasks":
+            legacy.execute(
+                "INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
+                "VALUES ('invalid-key',1,'2026-11-27T15:25:00+08:00','queued','[]')"
+            )
+        else:
+            legacy.execute("INSERT INTO policy_versions(identity,policy,created_at,created_by,manifest) VALUES ('policy:v33','v0','2026-11-27T15:00:00+08:00',1,'{}')")
+            legacy.execute("INSERT INTO policy_activations(id,policy,activated_at,activated_by,identity) VALUES (1,'v0','2026-11-27T15:00:00+08:00','local','policy:v33')")
+            snap = json.dumps({"account_scope": "pool", "identity": "policy:v33", "activation_id": 1})
+            legacy.execute(
+                "INSERT INTO capital_recommendations(request_id,created_at,created_by,content_hash,snapshot,proposal,ruling) "
+                "VALUES ('invalid-key','2026-11-27T15:30:00+08:00',1,'h',?,?,?)",
+                (snap, '{"decision":"keep"}', '{"legs":[]}'),
+            )
+        legacy.commit()
+    with pytest.raises(RuntimeError, match="v33 迁移无法解析"):
+        db.migrate_database(path)
+    with closing(sqlite3.connect(path)) as after:
+        assert after.execute("PRAGMA user_version").fetchone()[0] == 32
 
 
 def test_account_books_scope_accepts_masked_broker_id_and_rejects_malformed_variants(book):

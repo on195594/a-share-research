@@ -62,7 +62,7 @@ def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
     proposal = rotation() | dict(research=[dict(target=dict(kind='preset_question', code='600981', index=1))])
     result = ruling(snapshot, proposal)
     args = dict(request_id='rotation', created_by=creator, snapshot=snapshot, proposal=proposal, ruling=result,
-                candidate_codes=snapshot.candidate_closes)
+                candidate_codes=snapshot.candidate_closes, close_day='2026-11-27')
     first = ledger.save(conn, **args)
     assert first['proposal'] == proposal | dict(holdings={
         '600981': dict(reason='降低单股止损风险', proposed_action='reduce', action='reduce')})
@@ -73,12 +73,15 @@ def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
         candidate_closes={'000982': '10.25'}, ready_codes=['000982'], pool_high_water='13150', pool_drawdown='150',
         identity=snapshot.identity, activation_id=snapshot.activation_id, evidence_refs=snapshot.evidence_refs)
     assert first['content_hash'] == gate.digest({k: first[k] for k in ('snapshot', 'proposal', 'ruling')})
-    assert (first['request_id'], first['created_by']) == ('rotation', creator)
+    assert (first['request_id'], first['account_scope'], first['close_day'], first['ledger_version'], first['created_by']) == (
+        'rotation', 'fixture-pool', '2026-11-27', None, creator)
     monkeypatch.setattr(ledger.model_profile, 'load_active', lambda: pytest.fail('frozen retries must not read the profile'))
     assert ledger.save(conn, **(args | dict(proposal=dict(reversed(proposal.items()))))) == first
     for changed in (dict(snapshot=replace(snapshot, evidence_refs={'report_ids': [12]})),
                     dict(proposal=proposal | dict(holdings={'600981': dict(reason='依据改变')})),
-                    dict(ruling=ruling(snapshot, dict(changes=[])))):
+                    dict(ruling=ruling(snapshot, dict(changes=[]))),
+                    dict(close_day='2026-11-28'),
+                    dict(ledger_version=1)):
         with pytest.raises(ValueError, match='request_id'):
             ledger.save(conn, **(args | changed))
 
@@ -122,12 +125,12 @@ def test_prevalidated_research_conflict_at_freeze(account):
     with pytest.raises(ValueError, match='入账内容须与已校验提案一致'):
         ledger.save(conn, request_id='mismatched', created_by=creator, snapshot=snapshot,
                     proposal=proposal | dict(research=[]), parsed=parsed, ruling=ruling(snapshot, proposal),
-                    candidate_codes=snapshot.candidate_closes)
+                    candidate_codes=snapshot.candidate_closes, close_day='2026-11-27')
     db.create_run(conn, '600981', status='queued')
     with pytest.raises(ledger.ProposalError, match=r'research\[0\]\.target\.code 已有排队或运行中的盲深研'):
         ledger.save(conn, request_id='queue-changed', created_by=creator, snapshot=snapshot,
                     proposal=proposal, parsed=parsed, ruling=ruling(snapshot, proposal),
-                    candidate_codes=snapshot.candidate_closes)
+                    candidate_codes=snapshot.candidate_closes, close_day='2026-11-27')
     assert _latest(conn, snapshot.account_scope) is None
 
 
@@ -136,11 +139,15 @@ def test_latest_keep_is_scoped_and_uses_append_order(account):
     assert _latest(conn, snapshot.account_scope) is None and ledger.get(conn, 1) is None
     keep = dict(decision='keep', holdings={'600981': dict(reason='缺下一期订单数据')},
                 changes=[], keep_reason='等待订单数据披露')
-    for request_id, scope, proposal in [('first', 'fixture-pool', rotation()), ('second', 'fixture-pool', keep),
-                                        ('third', 'other-pool', keep)]:
+    for request_id, scope, version, proposal in [
+        ('first', 'fixture-pool', None, rotation()),
+        ('second', 'fixture-pool', 1, keep),
+        ('third', 'other-pool', None, keep),
+    ]:
         frozen = replace(snapshot, account_scope=scope)
         ledger.save(conn, request_id=request_id, created_by=creator, snapshot=frozen, proposal=proposal,
-                    ruling=ruling(frozen, proposal), candidate_codes=frozen.candidate_closes)
+                    ruling=ruling(frozen, proposal), candidate_codes=frozen.candidate_closes,
+                    close_day='2026-11-27', ledger_version=version)
     latest = _latest(conn, 'fixture-pool')
     assert latest['request_id'] == 'second'
     assert latest['proposal']['holdings']['600981'] == dict(action='keep', proposed_action='keep', reason='缺下一期订单数据')
@@ -157,7 +164,7 @@ def test_proposal_reports_field_paths_before_writing(account):
     change['valid_until'] = '2026-02-30'
     with pytest.raises(ValidationError) as error:
         ledger.save(conn, request_id='fixable', created_by=creator, snapshot=snapshot, proposal=proposal, ruling=result,
-                    candidate_codes=snapshot.candidate_closes)
+                    candidate_codes=snapshot.candidate_closes, close_day='2026-11-27')
     assert {e['loc'] for e in error.value.errors()} == {
         ('changes', 0, 'funding_source'), ('changes', 0, 'legs', 0, 'shares'), ('changes', 0, 'valid_until')}
     assert _latest(conn, snapshot.account_scope) is None
@@ -202,7 +209,8 @@ def test_holding_actions_follow_requested_and_executed_quantities(account, legs,
     proposal['changes'][0]['legs'] = [dict(side=side, code='600981', shares=n) for side, n in legs]
     jsonschema.validate(proposal, ledger.Proposal.model_json_schema())
     record = ledger.save(conn, request_id='resolved', created_by=creator, snapshot=snapshot, proposal=proposal,
-                         ruling=ruling(snapshot, proposal), candidate_codes=snapshot.candidate_closes)
+                         ruling=ruling(snapshot, proposal), candidate_codes=snapshot.candidate_closes,
+                         close_day='2026-11-27')
     holding = record['proposal']['holdings']['600981']
     assert (holding['proposed_action'], holding['action']) == (proposed, executable)
     if legs == [('sell', 400)]:
@@ -248,7 +256,8 @@ def bound_snapshot(account, bind_account, monkeypatch, tmp_path):
 
 def save_for_close(conn, creator, snapshot, day, proposal):
     return ledger.save(conn, request_id=ledger.task_key(snapshot.account_scope, day), created_by=creator,
-                       snapshot=snapshot, proposal=proposal, ruling=ruling(snapshot, proposal), candidate_codes=snapshot.candidate_closes)
+                       snapshot=snapshot, proposal=proposal, ruling=ruling(snapshot, proposal),
+                       candidate_codes=snapshot.candidate_closes, close_day=day)
 
 
 def test_old_snapshot_compares_each_posting_at_its_recorded_precision(bound_snapshot):
@@ -348,8 +357,11 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     proxy_panel = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent
     rerun_form = proxy_panel.find('form', action='/capital/decision')
     assert rerun_form is not None and rerun_form.find('button').get_text(strip=True) == '按最新账本重算'
-    conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) VALUES (?,?,?,'queued','[]')",
-                 (ledger.task_key(snapshot.account_scope, '2026-11-26', version=1), creator, db.now()))
+    conn.execute(
+        "INSERT INTO capital_decision_tasks(request_id,scope,close_day,ledger_version,created_by,created_at,status,calls) "
+        "VALUES (?,?,?,?,?,?,'queued','[]')",
+        (ledger.task_key(snapshot.account_scope, '2026-11-26', version=1), snapshot.account_scope, '2026-11-26', 1, creator, db.now()),
+    )
     queued_panel = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent
     assert queued_panel.find('form', action='/capital/decision') is None
 
@@ -387,7 +399,7 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     ruled['alternatives'] = [dict(legs=r['legs'], comparison=r['comparison']) for r in (alternative, unvalued)]
     saved = ledger.save(conn, request_id=ledger.task_key(snapshot.account_scope, '2026-11-28'),
                         created_by=creator, snapshot=snapshot, proposal=proposal, ruling=ruled,
-                        candidate_codes=snapshot.candidate_closes)
+                        candidate_codes=snapshot.candidate_closes, close_day='2026-11-28')
     read = overview.capital_recommendation(conn, snapshot.account_scope)
     assert read['recommendation']['id'] == saved['id']
     assert read['recommendation']['comparison'] == ruled['comparison']
@@ -429,7 +441,7 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     halted_ruled['alternatives'] = [dict(legs=halted_alt['legs'], comparison=halted_alt['comparison'])]
     ledger.save(conn, request_id=ledger.task_key(snapshot.account_scope, '2026-11-29'),
                 created_by=creator, snapshot=halted_snapshot, proposal=keep, ruling=halted_ruled,
-                candidate_codes=halted_snapshot.candidate_closes)
+                candidate_codes=halted_snapshot.candidate_closes, close_day='2026-11-29')
     halted_read = overview.capital_recommendation(conn, snapshot.account_scope)
     notice = halted_read['recommendation']['policy_notice']
     assert notice is not None and '停买线' in notice and '禁止新增买入' in notice and '不强迫卖出' in notice
@@ -446,8 +458,8 @@ def test_home_empty_failed_newer_task_and_keep(bound_snapshot, web):
     conn, creator, snapshot, _, _ = bound_snapshot
     assert '尚未生成' in web.home_page(page_request('/'), 'owner').body.decode()
     def task(scope, day, status, error):
-        conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls,error)
-                        VALUES (?,?,?,?,'[]',?)""", (ledger.task_key(scope, day), creator, db.now(), status, error))
+        conn.execute("""INSERT INTO capital_decision_tasks(request_id,scope,close_day,created_by,created_at,status,calls,error)
+                        VALUES (?,?,?,?,?,?,'[]',?)""", (ledger.task_key(scope, day), scope, day, creator, db.now(), status, error))
 
     task(snapshot.account_scope, '2026-11-27', 'failed', '收盘价缺失')
     task(snapshot.account_scope + ':secondary', '2026-11-30', 'failed', '其他账户的失败')

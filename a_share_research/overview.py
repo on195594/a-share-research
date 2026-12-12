@@ -61,8 +61,8 @@ def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
 
 def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, recommendation_id: int | None = None) -> dict:
     """Project a frozen recommendation and later ledger activity in the caller's read transaction."""
-    row = conn.execute(f"""
-        SELECT r.id, r.request_id, {capital_recommendations.close_day_sql('r')} AS close_day, r.created_at,
+    row = conn.execute("""
+        SELECT r.id, r.request_id, r.close_day, r.created_at,
                r.snapshot, r.proposal, r.ruling,
                s.result AS simulation, s.error AS simulation_error,
                (SELECT account_id FROM account_books
@@ -71,10 +71,11 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         WHERE r.account_scope=? AND (? IS NULL OR r.id=?)
         ORDER BY r.id DESC LIMIT 1
     """, (account_scope, recommendation_id, recommendation_id)).fetchone()
-    # The request key ends in the exchange close day, which can precede the snapshot date.
-    latest_task, task_day = capital_recommendations.latest_task(conn, account_scope)
+    # Compare by exchange close day, which can precede the snapshot date.
+    latest_task = capital_recommendations.latest_task(conn, account_scope)
     task = None
     if latest_task is not None and latest_task['status'] != 'done':
+        task_day = latest_task['close_day']
         if row is None or task_day > row['close_day'] or (
                 task_day == row['close_day'] and latest_task['request_id'] != row['request_id']):
             task = dict(close_day=task_day, status=latest_task['status'], error=latest_task['error'])
@@ -298,14 +299,14 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     weighted_totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     bases = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     for row in conn.execute(f"""
-        SELECT r.id, {capital_recommendations.close_day_sql('r')} AS close_day, r.snapshot ->> '$.as_of' AS as_of,
+        SELECT r.id, r.close_day, r.snapshot ->> '$.as_of' AS as_of,
                r.proposal -> '$.changes' AS changes, r.ruling -> '$.legs' AS legs,
                r.ruling -> '$.reductions' AS reductions, r.snapshot -> '$.holdings' AS holdings,
                r.snapshot ->> '$.total_assets' AS total_assets, s.result, s.error
         FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
         WHERE r.account_scope=? AND r.proposal ->> '$.decision'='change'
           AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
-        ORDER BY close_day, r.id
+        ORDER BY r.close_day, r.id
     """, (account_scope,)):
         legs = json.loads(row['legs'])
         changes = json.loads(row['changes'])

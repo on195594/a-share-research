@@ -62,6 +62,7 @@ class CapitalSession:
                  active_profile: model_profile.ActiveProfile):
         self.conn, self.task_id = conn, task['id']
         self.request_id, self.created_by = task['request_id'], task['created_by']
+        self.close_day, self.ledger_version = task['close_day'], task['ledger_version']
         self.snapshot, self.parameters, self.material = snapshot, parameters, material
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
         self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
@@ -150,7 +151,8 @@ class CapitalSession:
         with db.transaction(self.conn):
             record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
                                                   snapshot=self.snapshot, proposal=proposal, ruling=ruling,
-                                                  candidate_codes=self.candidate_names, parsed=parsed)
+                                                  candidate_codes=self.candidate_names, close_day=self.close_day,
+                                                  ledger_version=self.ledger_version, parsed=parsed)
             names = self.material['holding_names'] | self.candidate_names
             for ask in parsed.research:
                 code = ask.target.code
@@ -217,16 +219,12 @@ def _score(conn, **params):
 def tick(conn) -> bool:
     task = conn.execute("""UPDATE capital_decision_tasks SET status='running' WHERE id=(
         SELECT id FROM capital_decision_tasks WHERE status='queued' ORDER BY id LIMIT 1)
-        RETURNING id,request_id,created_by""").fetchone()
+        RETURNING id,request_id,scope,close_day,ledger_version,created_by""").fetchone()
     if task is None:
         _score(conn, force=False)
         return False
-    resolved_close_day = None
+    scope, resolved_close_day = task['scope'], task['close_day']
     try:
-        parsed = capital_recommendations.parse_task_key(task['request_id'])
-        if parsed is None:
-            raise ValueError('资金任务键格式无效')
-        scope, resolved_close_day, _ = parsed
         try:
             active_profile = model_profile.load_active()
         except (OSError, ValueError) as exc:
