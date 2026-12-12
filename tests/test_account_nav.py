@@ -385,7 +385,7 @@ def test_menu_marks_the_section_a_page_belongs_to(web, path, current):
 
 def test_nav_page_renders_weighted_mean_and_owner_activity(web, book, bind_account, nav_market, owner_request):
     from bs4 import BeautifulSoup
-    from a_share_research import capital_recommendations as cap_rec, gate, service
+    from a_share_research import capital_recommendations as cap_rec, gate
     from a_share_research.policy import registry
     from support.policy import scoped_parameters as risk_policy
 
@@ -422,7 +422,7 @@ def test_nav_page_renders_weighted_mean_and_owner_activity(web, book, bind_accou
     ruling = dict(legs=[dict(index=0, side='buy', code='601899', requested_shares=200,
                              executed_shares=200, status='executable')],
                   reductions={}, cash_after=5000.0, total_stop_risk_pct=5.0)
-    saved = cap_rec.save(conn, request_id=service.capital_request_id('real', '2026-11-12'),
+    saved = cap_rec.save(conn, request_id=cap_rec.task_key('real', '2026-11-12'),
                          created_by=principal.key_id, snapshot=snap, proposal=proposal, ruling=ruling,
                          candidate_codes=snap.candidate_closes)
     sim_state = dict(result=dict(
@@ -456,7 +456,7 @@ def test_nav_page_renders_weighted_mean_and_owner_activity(web, book, bind_accou
 
 def test_nav_page_renders_execution_basis_gap_when_followed(web, book, bind_account, nav_market, owner_request):
     from bs4 import BeautifulSoup
-    from a_share_research import capital_recommendations as cap_rec, gate, service
+    from a_share_research import capital_recommendations as cap_rec, gate
     from a_share_research.policy import registry
     from support.policy import scoped_parameters as risk_policy
 
@@ -490,7 +490,7 @@ def test_nav_page_renders_execution_basis_gap_when_followed(web, book, bind_acco
     ruling = dict(legs=[dict(index=0, side='buy', code='601899', requested_shares=200,
                              executed_shares=200, status='executable')],
                   reductions={}, cash_after=5000.0, total_stop_risk_pct=5.0)
-    saved = cap_rec.save(conn, request_id=service.capital_request_id('real', '2026-11-12'),
+    saved = cap_rec.save(conn, request_id=cap_rec.task_key('real', '2026-11-12'),
                          created_by=principal.key_id, snapshot=snap, proposal=proposal, ruling=ruling,
                          candidate_codes=snap.candidate_closes)
     sim_state = dict(result=dict(

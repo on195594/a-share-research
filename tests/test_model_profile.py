@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from a_share_research import capital_decide, db, model_profile, research, runner_process, service
+from a_share_research import capital_decide, capital_recommendations, db, model_profile, research, runner_process
 from a_share_research.model_profile import PROFILE, PROFILE_PATH, PROFILE_SHA256
 from support.reports import MATERIAL, report
 
@@ -118,7 +118,7 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     assert "deadline" not in inspect.signature(capital_decide.CapitalSession.__init__).parameters
     owner_key = api_keys.authenticate(conn, api_keys.create(conn, "capital-freeze", role="owner"))
     override.write_text(json.dumps({"author": new_author}), encoding="utf-8")
-    req_id = service.capital_request_id("scope", "2026-12-01")
+    req_id = capital_recommendations.task_key("scope", "2026-12-01")
     conn.execute("""INSERT INTO capital_decision_tasks(request_id, created_by, created_at, status, calls)
                     VALUES (?, ?, ?, 'queued', '[]')""", (req_id, owner_key.key_id, db.now()))
 
@@ -149,7 +149,7 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     # When models.json is already invalid before tick(), capital decision fails without calling prepare().
     conn.execute("""INSERT INTO capital_decision_tasks(request_id, created_by, created_at, status, calls)
                     VALUES (?, ?, ?, 'queued', '[]')""",
-                 (service.capital_request_id("scope", "2026-12-02"), owner_key.key_id, db.now()))
+                 (capital_recommendations.task_key("scope", "2026-12-02"), owner_key.key_id, db.now()))
     monkeypatch.setattr(capital_decide.capital_material, "prepare",
                         lambda c: pytest.fail("prepare must not run when models.json is already invalid"))
     assert capital_decide.tick(conn) is True

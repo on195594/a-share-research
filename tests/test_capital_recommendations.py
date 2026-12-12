@@ -11,7 +11,7 @@ import pytest
 from bs4 import BeautifulSoup
 from pydantic import ValidationError
 
-from a_share_research import api_keys, capital_material, capital_recommendations as ledger, db, gate, overview, service
+from a_share_research import api_keys, capital_material, capital_recommendations as ledger, db, gate, overview
 from a_share_research.account import evidence, ledger as account_ledger
 from a_share_research.policy import registry
 from a_share_research.policy.portfolio_scenario import Leg
@@ -247,7 +247,7 @@ def bound_snapshot(account, bind_account, monkeypatch, tmp_path):
 
 
 def save_for_close(conn, creator, snapshot, day, proposal):
-    return ledger.save(conn, request_id=service.capital_request_id(snapshot.account_scope, day), created_by=creator,
+    return ledger.save(conn, request_id=ledger.task_key(snapshot.account_scope, day), created_by=creator,
                        snapshot=snapshot, proposal=proposal, ruling=ruling(snapshot, proposal), candidate_codes=snapshot.candidate_closes)
 
 
@@ -349,7 +349,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     rerun_form = proxy_panel.find('form', action='/capital/decision')
     assert rerun_form is not None and rerun_form.find('button').get_text(strip=True) == '按最新账本重算'
     conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) VALUES (?,?,?,'queued','[]')",
-                 (service.capital_request_id(snapshot.account_scope, '2026-11-26', version=1), creator, db.now()))
+                 (ledger.task_key(snapshot.account_scope, '2026-11-26', version=1), creator, db.now()))
     queued_panel = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent
     assert queued_panel.find('form', action='/capital/decision') is None
 
@@ -385,7 +385,7 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     alternative = capital_material.rule(snapshot, PARAMETERS, [Leg('sell', '600981', 100)], cards=cards)
     unvalued = capital_material.rule(snapshot, PARAMETERS, [Leg('sell', '000980', 100)], cards=cards)
     ruled['alternatives'] = [dict(legs=r['legs'], comparison=r['comparison']) for r in (alternative, unvalued)]
-    saved = ledger.save(conn, request_id=service.capital_request_id(snapshot.account_scope, '2026-11-28'),
+    saved = ledger.save(conn, request_id=ledger.task_key(snapshot.account_scope, '2026-11-28'),
                         created_by=creator, snapshot=snapshot, proposal=proposal, ruling=ruled,
                         candidate_codes=snapshot.candidate_closes)
     read = overview.capital_recommendation(conn, snapshot.account_scope)
@@ -427,7 +427,7 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     halted_ruled = capital_material.rule(halted_snapshot, PARAMETERS, [])
     halted_alt = capital_material.rule(halted_snapshot, PARAMETERS, [Leg('sell', '600981', 100)], cards=cards)
     halted_ruled['alternatives'] = [dict(legs=halted_alt['legs'], comparison=halted_alt['comparison'])]
-    ledger.save(conn, request_id=service.capital_request_id(snapshot.account_scope, '2026-11-29'),
+    ledger.save(conn, request_id=ledger.task_key(snapshot.account_scope, '2026-11-29'),
                 created_by=creator, snapshot=halted_snapshot, proposal=keep, ruling=halted_ruled,
                 candidate_codes=halted_snapshot.candidate_closes)
     halted_read = overview.capital_recommendation(conn, snapshot.account_scope)
@@ -447,7 +447,7 @@ def test_home_empty_failed_newer_task_and_keep(bound_snapshot, web):
     assert '尚未生成' in web.home_page(page_request('/'), 'owner').body.decode()
     def task(scope, day, status, error):
         conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls,error)
-                        VALUES (?,?,?,?,'[]',?)""", (service.capital_request_id(scope, day), creator, db.now(), status, error))
+                        VALUES (?,?,?,?,'[]',?)""", (ledger.task_key(scope, day), creator, db.now(), status, error))
 
     task(snapshot.account_scope, '2026-11-27', 'failed', '收盘价缺失')
     task(snapshot.account_scope + ':secondary', '2026-11-30', 'failed', '其他账户的失败')

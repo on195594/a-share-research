@@ -388,6 +388,28 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
     conn.close()
 
 
+def test_legacy_blind_question_is_read_back_without_entering_the_request():
+    from a_share_research import report as report_body, research
+    from a_share_research.material import ResearchError
+
+    legacy = {'question': '经营现金流改善了吗？'}  # Pre-v32 server-rendered queue payload.
+    batch = report_body.stored_run_request('batch_screen', legacy)
+    assert batch == report_body.BatchScreenRun() and research._request_question(batch, legacy) == legacy['question']
+    assert research._request_question(batch, {'question': None}) == ''
+    with pytest.raises(ResearchError, match='已存研究问题格式无效'):
+        research._request_question(batch, {'question': 3})
+    # A discovery trigger renders its own question over any legacy one.
+    trigger = report_body.DiscoveryTrigger(source='forecast', announced='2026-01-23', period='2025-12-31', yoy=1.0,
+                                           acceleration=1.0, dynamic_pe=20.0, one_off=True)
+    question = research._request_question(report_body.DiscoveryScreenRun(trigger=trigger), legacy)
+    assert question != legacy['question'] and '一次性' in question
+    # The independent second check never inherits a stored question.
+    second = report_body.stored_run_request('blind_second_check', legacy)
+    assert second == report_body.BlindSecondCheckRun() and research._request_question(second, legacy) == ''
+    assert research._request_question(report_body.CapitalFollowupRun(question='补证'), {}) == '补证'
+    assert research._request_question(report_body.PriceRun(), legacy) == ''
+
+
 def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(tmp_path, monkeypatch):
     from copy import deepcopy
     from a_share_research import research, service

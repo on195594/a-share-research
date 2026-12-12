@@ -507,7 +507,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
         reductions = {'600001': {'required_shares': legs[0]['shares']}} if origin_host else {}
         saved = cap_rec.save(
             conn,
-            request_id=service.capital_request_id('real', close_day),
+            request_id=cap_rec.task_key('real', close_day),
             created_by=principal.key_id,
             snapshot=snap,
             proposal=proposal,
@@ -660,7 +660,7 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
         ]
         saved = cap_rec.save(
             conn,
-            request_id=service.capital_request_id('real', close_day),
+            request_id=cap_rec.task_key('real', close_day),
             created_by=principal.key_id,
             snapshot=snap,
             proposal=proposal,

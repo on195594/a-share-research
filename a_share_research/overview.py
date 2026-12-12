@@ -61,8 +61,9 @@ def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
 
 def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, recommendation_id: int | None = None) -> dict:
     """Project a frozen recommendation and later ledger activity in the caller's read transaction."""
-    row = conn.execute("""
-        SELECT r.id, r.request_id, substr(r.request_id,-10) AS close_day, r.created_at, r.snapshot, r.proposal, r.ruling,
+    row = conn.execute(f"""
+        SELECT r.id, r.request_id, {capital_recommendations.close_day_sql('r')} AS close_day, r.created_at,
+               r.snapshot, r.proposal, r.ruling,
                s.result AS simulation, s.error AS simulation_error,
                (SELECT account_id FROM account_books
                 WHERE is_bound=1 AND account_scope=r.account_scope) AS account_id
@@ -71,7 +72,7 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         ORDER BY r.id DESC LIMIT 1
     """, (account_scope, recommendation_id, recommendation_id)).fetchone()
     # The request key ends in the exchange close day, which can precede the snapshot date.
-    latest_task, task_day = research_queries.latest_capital_task(conn, account_scope)
+    latest_task, task_day = capital_recommendations.latest_task(conn, account_scope)
     task = None
     if latest_task is not None and latest_task['status'] != 'done':
         if row is None or task_day > row['close_day'] or (
@@ -107,7 +108,7 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     simulation = None
     if row['simulation'] is not None or row['simulation_error'] is not None:
         simulation = (json.loads(row['simulation']) if row['simulation'] is not None else {}) | dict(error=row['simulation_error'])
-    ledger_updated, count = research_queries.capital_postings(conn, row['account_id'], snapshot)
+    ledger_updated, count = capital_recommendations.postings_since(conn, row['account_id'], snapshot)
     if count:
         trade_notice = f'快照后已入账 {count} 笔成交，本建议未计入，可按最新账本重算'
     elif ledger_updated:
@@ -297,7 +298,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     weighted_totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     bases = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     for row in conn.execute(f"""
-        SELECT r.id, substr(r.request_id,-10) AS close_day, r.snapshot ->> '$.as_of' AS as_of,
+        SELECT r.id, {capital_recommendations.close_day_sql('r')} AS close_day, r.snapshot ->> '$.as_of' AS as_of,
                r.proposal -> '$.changes' AS changes, r.ruling -> '$.legs' AS legs,
                r.ruling -> '$.reductions' AS reductions, r.snapshot -> '$.holdings' AS holdings,
                r.snapshot ->> '$.total_assets' AS total_assets, s.result, s.error

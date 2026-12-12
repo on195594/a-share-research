@@ -51,6 +51,7 @@ _P3_REASONS = {
     'review_quote_tradability_missing': '缺少复核行情可交易性信息', 'review_quote_untradeable': '复核时不可交易',
     'market_snapshot_incomplete': '市场流动性快照不完整', 'quote_tradability_missing': '缺少个股可交易性信息',
     'quote_untradeable': '个股当前不可交易',
+    'defer_start_invalid': '未解除延迟预警缺少有效起始时间，需核实预警证据',
 }
 _CACHE_ERRORS = {'CACHE_STALE': '缓存已过期', 'CACHE_MISSING': '缓存缺失', 'unknown': '原因未知'}
 _L3_CONTRACTS = {'versioned': '有条件尚待核实', 'legacy': '缺少当前生效的论点版本',

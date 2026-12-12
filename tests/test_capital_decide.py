@@ -209,14 +209,14 @@ def test_scope_ending_in_version_does_not_share_another_accounts_rerun(account):
     ctx, _ = account
     conn = ctx.connection
     day = '2026-11-27'
-    base = research_queries.capital_request_id('pool#v1', day)
-    rerun = research_queries.capital_request_id('pool', day, version=1)
+    base = capital_recommendations.task_key('pool#v1', day)
+    rerun = capital_recommendations.task_key('pool', day, version=1)
     assert base != rerun
     for key in (base, rerun):
         conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
                      "VALUES (?,?,?,'queued','[]')", (key, ctx.principal.key_id, db.now()))
     for scope, key in (('pool#v1', base), ('pool', rerun)):
-        row, close_day = research_queries.latest_capital_task(conn, scope)
+        row, close_day = capital_recommendations.latest_task(conn, scope)
         assert (row['request_id'], close_day) == (key, day)
 
 
@@ -1284,7 +1284,7 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     assert rerun['task_id'] > first['task_id'] and rerun['status'] == 'queued'
     assert invoke(ctx, 'capital_decision_request', {})['data'] == rerun
     task_row = conn.execute('SELECT request_id FROM capital_decision_tasks WHERE id=?', (rerun['task_id'],)).fetchone()
-    assert task_row['request_id'] == service.capital_request_id('real', '2026-11-27', version=1)
+    assert task_row['request_id'] == capital_recommendations.task_key('real', '2026-11-27', version=1)
     assert overview.capital_recommendation(conn, 'real')['task'] == dict(
         close_day='2026-11-27', status='queued', error=None)
 

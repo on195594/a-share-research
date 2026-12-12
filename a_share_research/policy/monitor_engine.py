@@ -149,21 +149,21 @@ def _stock_cycles(cycles: Sequence[CycleFacts]) -> list[CycleFacts]:
                   key=lambda f: (f.cycle.code, f.cycle.cycle_id))
 
 
-def _defer(facts: CycleFacts, *, holdings_check: bool = False):
+def _stop_breached(price, line) -> bool:
+    """Shared stop rule for every entry: touching the line breaches it, a missing or zero line never does."""
+    return price is not None and bool(line) and price <= line
+
+
+def _defer(facts: CycleFacts):
+    """Evidence of the outstanding defer, {} when unreadable, or None only when there is no such alert."""
     for alert in facts.analysis.alerts:
         if alert.reason_code == 'price_stop2_liquidity_defer' and alert.status != 'resolved':
             try:
-                evidence = risk.loads_json(alert.evidence) if alert.evidence is not None else {}
+                return risk.loads_json(alert.evidence) if alert.evidence is not None else {}
             except ValueError:
                 logging.getLogger(__name__).warning('持仓 %s 预警 %s 的延迟复核证据不是有效 JSON 对象',
                                                     facts.cycle.code, alert.id)
-                evidence = {}
-            if holdings_check:
-                evidence = {key: evidence.get(key) for key in
-                            ('original_price', 'original_stop_loss_20', 'defer_started_at', 'review_due')}
-                evidence['review_due'] = evidence['review_due'] or alert.review_due
-                evidence = {key: value for key, value in evidence.items() if value is not None}
-            return evidence
+                return {}
     return None
 
 
@@ -261,8 +261,10 @@ def _monitor_row(facts, quote, session, now, denominator, duplicate, industry, g
                                           denominator, basis.reference_cost)
     if values['stop_risk'] is None:
         gaps.append(models.DataGap(code=code, field='stop_risk', action_code='restore_risk_inputs'))
+    # Persisted snapshots keep this shape without action_eligible. Unlike the holdings check, an outstanding
+    # defer above the current line stays a review item (alerts below) and passes no market breadth to P3.
     p3 = dict(status='not_applicable', reason_code='stop_loss_20_not_triggered')
-    if price is not None and basis.stop_loss_20 and price <= basis.stop_loss_20:
+    if _stop_breached(price, basis.stop_loss_20):
         escalations.append(models.PriceStopEscalation(reason_code='price_stop_2', code=code,
                            price=price, stop_price=basis.stop_loss_20, candidate='trade'))
         p3 = risk.liquidity_shock_gate(dict(stop_loss_triggered=True, stop_loss_20=basis.stop_loss_20,
@@ -270,7 +272,7 @@ def _monitor_row(facts, quote, session, now, denominator, duplicate, industry, g
         if not p3['action_eligible']:
             gaps.append(models.DataGap(code=code, field='p3_liquidity_gate', action_code='complete_p3_review',
                                        reason=p3['reason_code']))
-    elif price is not None and basis.stop_loss_15 and price <= basis.stop_loss_15:
+    elif _stop_breached(price, basis.stop_loss_15):
         escalations.append(models.PriceStopEscalation(reason_code='price_stop_1', code=code,
                                                      price=price, stop_price=basis.stop_loss_15))
     if q['daily_change_pct'] is not None and q['daily_change_pct'] <= -3:
@@ -526,7 +528,7 @@ def evaluate_stop_alert(cycles: Sequence[CycleFacts], quotes: Mapping[str, Price
         basis = cycle_risk_basis(facts)
         first, second = basis.stop_loss_15, basis.stop_loss_20
         price = quote.price
-        level = ('stop2' if second and price <= second else 'stop1' if first and price <= first else
+        level = ('stop2' if _stop_breached(price, second) else 'stop1' if _stop_breached(price, first) else
                  'near' if first and price <= first * Decimal('1.03') else None)
         if level is not None:
             triggered[code] = level, facts.cycle.name, quote, first, second
@@ -570,12 +572,13 @@ def evaluate_holdings_check(cycles: Sequence[CycleFacts], quotes: Mapping[str, P
         else:
             label, status, alert = evaluate_holding_status(code, name, basis.stop_loss_15, basis.stop_loss_20,
                                                           quote, today, now)
-        defer = _defer(facts, holdings_check=True)
-        breached = bool(alert and quote and basis.stop_loss_20 and quote.price <= basis.stop_loss_20)
-        # An outstanding defer can request a review even without a current, verifiable quote.
+        defer = _defer(facts)
+        breached = bool(alert and quote) and _stop_breached(quote.price, basis.stop_loss_20)
+        # An outstanding defer, even with unreadable evidence, requests a review without a current, verifiable quote.
         current = quote if risk.valid_quote(quote, today) else None
-        p3 = risk.liquidity_shock_gate(dict(stop_loss_triggered=bool(defer) or breached, stop_loss_20=basis.stop_loss_20,
-                                            quote=current, existing_defer=defer, market_snapshot=market_snapshot, now=now))
+        p3 = risk.liquidity_shock_gate(dict(stop_loss_triggered=defer is not None or breached,
+                                            stop_loss_20=basis.stop_loss_20, quote=current, existing_defer=defer,
+                                            market_snapshot=market_snapshot, now=now))
         if p3['action_eligible']:
             if p3['reason_code'] == 'stop_loss_20_reconfirmed':
                 status = f"🔴 P3 到期复核仍不高于原止损线，价格{quote.price:.2f}"
@@ -585,6 +588,8 @@ def evaluate_holdings_check(cycles: Sequence[CycleFacts], quotes: Mapping[str, P
             status += '，P3 复核已回升至原止损线以上，暂不执行'
         elif p3['status'] in ('deferred', 'untradeable', 'incomplete'):
             status += f"，暂不可执行 | P3:{p3['status']}({p3['reason_code']})"
+            if p3['reason_code'] == 'defer_start_invalid':
+                status += '，请核实延迟预警的起始时间'
             alert = True
         if alert:
             alerts.append(f'    {label}: {status}')
@@ -732,6 +737,7 @@ _BRIEF_P3_INCOMPLETE = {
     "market_snapshot_incomplete": "市场快照不全",
     "quote_tradability_missing": "缺可交易性资料",
     "review_quote_tradability_missing": "缺可交易性资料",
+    "defer_start_invalid": "延迟起点待核实",
 }
 
 

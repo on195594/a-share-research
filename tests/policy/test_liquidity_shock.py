@@ -144,6 +144,32 @@ def test_due_recovered_price_clears_candidate_without_action():
     assert result["reason_code"] == "stop_loss_20_recovered"
 
 
+@pytest.mark.parametrize("count", [500, 501])
+@pytest.mark.parametrize("price", [8.5, 7.9])
+def test_outstanding_defer_requires_a_verifiable_start(count, price):
+    now = datetime(2026, 9, 7, 10, 0, tzinfo=CST)
+
+    def gate(**existing):
+        return risk.liquidity_shock_gate({"stop_loss_triggered": True, "stop_loss_20": 8, "quote": quote(price),
+                                          "market_snapshot": snapshot(now, count), "now": now, **existing})
+
+    # Date-only starts would default to midnight and pass this morning; a start after now cannot be recorded yet,
+    # and the far-future one would overflow the 24-hour addition.
+    starts = (None, "bad", "2026-09-06", "20260906", "2026-09-06T10+08:00",
+              "2026-09-07T10:01:00+08:00", "9999-12-31T00:00:00+08:00")
+    for existing in ({}, {"original_stop_loss_20": 8}, *({"defer_started_at": start} for start in starts)):
+        assert gate(existing_defer=existing) == dict(status="incomplete", action_eligible=False,
+                                                    reason_code="defer_start_invalid")
+    # A legacy local start without a zone keeps its time of day: due exactly at now, still deferred one second later.
+    legacy = gate(existing_defer={"defer_started_at": "2026-09-06T10:00:00"})
+    assert (legacy["status"], legacy["action_eligible"]) == ("clear", price <= 8)
+    assert gate(existing_defer={"defer_started_at": "2026-09-06T10:00:01"})["status"] == "deferred"
+    if price < 8:
+        # Without history only a real breach reaches the gate.
+        assert gate()["reason_code"] == ("price_stop2_liquidity_defer" if count > 500 else "stop_loss_20_clear")
+        assert gate(existing_defer=None) == gate()
+
+
 def test_untradeable_never_becomes_a_sell_quantity():
     now = datetime(2026, 9, 7, 10, 0, tzinfo=CST)
     result = risk.liquidity_shock_gate(

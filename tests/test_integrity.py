@@ -437,7 +437,7 @@ def decision_store(backup_source):
         pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'),
         identity=manifest['identity'], activation_id=active['id'],
         evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []})
-    request_id = service.capital_request_id('structural-scope', '2026-11-12')
+    request_id = cap_rec.task_key('structural-scope', '2026-11-12')
     saved = cap_rec.save(conn, request_id=request_id, created_by=principal.key_id, snapshot=snapshot,
                          proposal=dict(decision='keep', holdings={}, changes=[], keep_reason='现金等待'),
                          ruling=dict(legs=[], reductions={}, cash_after=10000.0, total_stop_risk_pct=0.0),

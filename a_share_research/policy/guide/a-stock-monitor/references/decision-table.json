@@ -44,7 +44,7 @@
     {
       "id": "D04",
       "priority": 70,
-      "condition": "p3_status == clear AND price <= stored_second_stop",
+      "condition": "p3_gate.action_eligible == true AND price <= stored_second_stop",
       "effect": "propose_trade",
       "action_source": "target_reduce_50_percent",
       "requires_user_confirmation": true,

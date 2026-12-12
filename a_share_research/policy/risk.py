@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 import math
+import re
 from typing import Any, Mapping
 
 from a_share_research.account.reconciliation import money
@@ -293,6 +294,14 @@ def _parse_time(value: Any, *, default_tz=CST) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=default_tz)
 
 
+def _defer_start(value: Any, now: datetime) -> datetime | None:
+    # fromisoformat fills missing hours/minutes with zeros, which can release the 24-hour hold early.
+    if not isinstance(value, str) or not re.search(r"[Tt ]\d{2}:?\d{2}", value):
+        return None
+    started = _parse_time(value)
+    return started if started is not None and started <= now else None
+
+
 def market_snapshot_status(snapshot: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]:
     """Validate P3 market snapshot freshness and coverage without fetching it."""
     snap = snapshot or {}
@@ -349,18 +358,26 @@ def liquidity_shock_gate(payload: Mapping[str, Any] | None = None) -> dict[str, 
     if now.tzinfo is None:
         now = now.replace(tzinfo=CST)
     market = market_snapshot_status(data.get("market_snapshot"), now)
-    existing = data["existing_defer"] if isinstance(data.get("existing_defer"), Mapping) else {}
-    started = _parse_time(existing.get("defer_started_at"))
-    if started is None and market.get("lower_bound_confirmed") is True:
-        started = now
+    existing = data.get("existing_defer")
+    if existing is None:
+        existing, started = {}, now if market["lower_bound_confirmed"] else None
+    else:
+        # Only no history may start a defer or pass as a first breach. An outstanding defer, even with empty or
+        # unreadable evidence, without a verifiable start can neither clear nor restart the 24-hour window.
+        started = _defer_start(existing.get("defer_started_at"), now) if isinstance(existing, Mapping) else None
+        if started is None:
+            return dict(status="incomplete", action_eligible=False, reason_code="defer_start_invalid")
     result = {"action_eligible": False}
     if started is not None:
-        line = _number(existing.get("original_stop_loss_20")) or line
+        original_line = existing.get("original_stop_loss_20")
+        line = _number(original_line) or line
+        original_price = existing.get("original_price")
         due = started + timedelta(hours=24)
         result = dict(status="deferred", action_eligible=False, reason_code="price_stop2_liquidity_defer",
                       defer_started_at=started.isoformat(), review_due=due.isoformat(),
-                      original_price=existing.get("original_price", price),
-                      original_stop_loss_20=existing.get("original_stop_loss_20", line), market_snapshot=data.get("market_snapshot"))
+                      original_price=price if original_price is None else original_price,
+                      original_stop_loss_20=line if original_line is None else original_line,
+                      market_snapshot=data.get("market_snapshot"))
         if now < due:
             return result
     elif not market["complete"]:

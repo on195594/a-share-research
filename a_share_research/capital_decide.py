@@ -223,7 +223,7 @@ def tick(conn) -> bool:
         return False
     resolved_close_day = None
     try:
-        parsed = research_queries.parse_capital_request_id(task['request_id'])
+        parsed = capital_recommendations.parse_task_key(task['request_id'])
         if parsed is None:
             raise ValueError('资金任务键格式无效')
         scope, resolved_close_day, _ = parsed

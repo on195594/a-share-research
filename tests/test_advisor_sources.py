@@ -105,6 +105,40 @@ def test_report_window_distinguishes_missing_calendar_from_a_bug(daily_reports, 
         sources.report_rc_window('2026-09-18')
 
 
+@pytest.mark.parametrize(("code", "message", "reason"), [
+    (sqlite3.SQLITE_BUSY, "database is locked", "繁忙"),
+    (sqlite3.SQLITE_LOCKED, "database table is locked", "繁忙"),
+    (sqlite3.SQLITE_READONLY, "attempt to write a readonly database", "无法登记"),
+    (sqlite3.SQLITE_ERROR, "no such table: report_rc_budget", "无法登记"),
+])
+def test_report_window_names_only_known_cache_gaps(daily_reports, monkeypatch, code, message, reason):
+    def unavailable():
+        error = sqlite3.OperationalError(message)
+        error.sqlite_errorcode = code
+        raise error
+
+    # The budget is read before any client or calendar request.
+    monkeypatch.setattr(market, "client", lambda: pytest.fail("must not reach the client"))
+    monkeypatch.setattr(market, "report_rc_status", unavailable)
+    with pytest.raises(sources.ReportRCUnavailable, match=reason) as raised:
+        sources.report_rc_window("2026-09-18", code="603606")
+    assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
+
+
+@pytest.mark.parametrize("error", [RuntimeError("internal"), sqlite3.OperationalError("no such table: tushare_cache")])
+def test_report_window_does_not_swallow_internal_errors(daily_reports, monkeypatch, error):
+    if isinstance(error, sqlite3.OperationalError):
+        error.sqlite_errorcode = sqlite3.SQLITE_ERROR
+
+    def broken():
+        raise error
+
+    monkeypatch.setattr(market, "report_rc_status", broken)
+    with pytest.raises(type(error)) as raised:
+        sources.report_rc_window("2026-09-18", code="603606")
+    assert raised.value is error
+
+
 def test_window_budget_accumulates_across_calls_and_recent_days_first(daily_reports):
     first = sources.report_rc_window("2026-09-18", days=1, code="603606")
     assert daily_reports.calls == ["20260918", "20260917"]

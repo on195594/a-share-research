@@ -18,7 +18,7 @@ COOLDOWN_SECONDS = 900
 _PENDING = f"""FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
     LEFT JOIN account_books a ON a.is_bound=1 AND a.account_scope=r.account_scope
     WHERE r.proposal ->> '$.decision'='change' AND s.finished IS NOT 1
-      AND substr(r.request_id,-10)<=?
+      AND {capital_recommendations.close_day_sql('r')}<=?
       AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
       AND EXISTS (SELECT 1 FROM json_each(r.ruling,'$.legs') WHERE value ->> '$.executed_shares'>0)"""
 _ACCOUNT_ID = "coalesce(s.account_id, a.account_id)"
@@ -168,8 +168,8 @@ def _advance(conn, row, through, trading_days, session):
 
 def advance_all(conn, close_day: str) -> None:
     through = date.fromisoformat(close_day)
-    rows = conn.execute(f'SELECT r.id, substr(r.request_id,-10) AS close_day, s.state, {_ACCOUNT_ID} AS account_id {_PENDING} ORDER BY r.id',
-                        (close_day,)).fetchall()
+    rows = conn.execute(f'SELECT r.id, {capital_recommendations.close_day_sql("r")} AS close_day, s.state, '
+                        f'{_ACCOUNT_ID} AS account_id {_PENDING} ORDER BY r.id', (close_day,)).fetchall()
 
     client = cache(market.client)
 

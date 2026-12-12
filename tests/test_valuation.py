@@ -253,6 +253,14 @@ def test_busy_report_cache_does_not_block_valuation(monkeypatch):
     assert result['consensus']['status'] == 'unavailable' and '繁忙' in result['consensus']['reason']
     assert result['v2'] == research.calculate_valuation(assumptions(), material(), replay=True)['v2']
 
+    def broken():
+        raise RuntimeError('internal')
+
+    # Only the source boundary's known gaps degrade; an internal error fails the run.
+    monkeypatch.setattr(research.market, 'report_rc_status', broken)
+    with pytest.raises(RuntimeError, match='internal'):
+        research.calculate_valuation(assumptions(), material())
+
 
 def test_zero_base_core_basis_and_inverted_zones():
     value = assumptions()

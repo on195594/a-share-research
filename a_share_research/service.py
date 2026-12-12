@@ -17,8 +17,7 @@ from a_share_research.core.market_data import MarketDataError, ProviderTransport
 from a_share_research.evidence import report_source_view, projection
 from a_share_research.research_queries import (
     LATEST_FORMAL_REPORT_ID as LATEST_FORMAL_REPORT_ID, VERSION, RequestError,
-    capital_request_id, card_checks as card_checks, company_card as company_card,
-    latest_capital_task,
+    card_checks as card_checks, company_card as company_card,
     ready, request_key,
 )
 from a_share_research.reviewing import audit_view, issue_view, binding_view
@@ -99,7 +98,7 @@ def run_link(run_id: int) -> dict:
 
 def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Principal) -> dict:
     """Queue the bound pool once per exchange close, or append a rerun after newer ledger postings."""
-    from a_share_research import capital_snapshot, market
+    from a_share_research import capital_recommendations, capital_snapshot, market
     from a_share_research.policy import account_view, registry
 
     registry._authorize(conn, principal)
@@ -111,16 +110,16 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
         if account_view.bound_account_id(conn) != account:
             raise RequestError('取得交易日历期间账户绑定已变化，请重新发起', 409)
         scope, version = conn.execute("SELECT account_scope, version FROM account_books WHERE is_bound=1").fetchone()
-        latest, _ = latest_capital_task(conn, scope, close_day)
-        key = latest['request_id'] if latest else capital_request_id(scope, close_day)
+        latest, _ = capital_recommendations.latest_task(conn, scope, close_day)
+        key = latest['request_id'] if latest else capital_recommendations.task_key(scope, close_day)
         enqueue = latest is None
         if latest and latest['status'] == 'failed':
             conn.execute("UPDATE capital_decision_tasks SET status='queued',error=NULL WHERE id=?", (latest['id'],))
         elif latest and latest['status'] not in ('queued', 'running'):
             saved = conn.execute("SELECT snapshot FROM capital_recommendations WHERE id=?",
                                  (latest['recommendation_id'],)).fetchone()
-            if saved and version > 0 and research_queries.capital_postings(conn, account, json.loads(saved[0]))[0]:
-                candidate_key = capital_request_id(scope, close_day, version=version)
+            if saved and version > 0 and capital_recommendations.postings_since(conn, account, json.loads(saved[0]))[0]:
+                candidate_key = capital_recommendations.task_key(scope, close_day, version=version)
                 if not conn.execute("SELECT 1 FROM capital_decision_tasks WHERE request_id=?", (candidate_key,)).fetchone():
                     key = candidate_key
                     enqueue = True

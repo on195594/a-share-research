@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 import json
+import re
 import sqlite3
 from typing import Annotated, Literal
 
@@ -86,10 +87,79 @@ class Alternative(Fields):
     verdict: Text  # Why it was not adopted; the host recomputes its amounts.
 
 
+_TASK_KEY = re.compile(r'capital(-base)?:(.+):([0-9]{4}-[0-9]{2}-[0-9]{2})', re.DOTALL)
+_TASK_VERSION = re.compile(r'#v([1-9][0-9]*)$')
+
+
+def task_key(scope: str, close_day: str, *, version: int | None = None) -> str:
+    """Build the durable task and recommendation key for a scope and exchange close."""
+    # Otherwise the first decision for "pool#v1" would reuse the rerun key for "pool".
+    if version is None and _TASK_VERSION.search(scope):
+        return f'capital-base:{scope}:{close_day}'
+    suffix = f'#v{version}' if version is not None else ''
+    return f'capital:{scope}{suffix}:{close_day}'
+
+
+def parse_task_key(request_id: str) -> tuple[str, str, int | None] | None:
+    """Read the scope, close day and optional ledger version from a task key."""
+    match = _TASK_KEY.fullmatch(request_id)
+    if match is None:
+        return None
+    base, scope, close_day = match.groups()
+    if not base and (suffix := _TASK_VERSION.search(scope)) and suffix.start():
+        return scope[:suffix.start()], close_day, int(suffix[1])
+    return scope, close_day, None
+
+
+def close_day_sql(alias: str) -> str:
+    """SQL for the exchange close day that ends every task key; the snapshot date can differ."""
+    return f'substr({alias}.request_id,-10)'
+
+
+def latest_task(conn: sqlite3.Connection, scope: str | None,
+                close_day: str | None = None) -> tuple[sqlite3.Row | None, str | None]:
+    """Find the latest task in the requested scope, optionally for a single close."""
+    if scope is None:
+        return None, None
+    for row in conn.execute("""
+        SELECT id, request_id, status, recommendation_id, error
+        FROM capital_decision_tasks
+        ORDER BY id DESC
+    """):
+        parsed = parse_task_key(row['request_id'])
+        if parsed is None:
+            continue
+        row_scope, row_day, _ = parsed
+        if row_scope == scope and (close_day is None or row_day == close_day):
+            return row, row_day
+    return None, None
+
+
+def postings_since(conn: sqlite3.Connection, account_id: str, snapshot: dict) -> tuple[bool, int]:
+    """New economic postings and still-effective trades. Old snapshots have only a clock boundary."""
+    last = snapshot.get('posted_batch_id')
+    rows = conn.execute("""
+        SELECT b.created_at, count(j.id)
+        FROM account_batches b LEFT JOIN account_journal j ON j.batch_id=b.id
+            AND j.event ->> '$.kind' IN ('buy','sell')
+            AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id=j.id)
+        WHERE b.account_id=? AND b.status='posted' AND b.id > ?
+            AND (b.receipt ->> '$.added' > 0 OR b.receipt ->> '$.voided' > 0)
+        GROUP BY b.id
+    """, (account_id, last or 0))
+    # Old batches mix second and microsecond precision, even within one second.
+    if last is None:
+        frozen_at = research_queries.aware_shanghai(snapshot['as_of'])
+        rows = ((stamp, count) for stamp, count in rows if research_queries.aware_shanghai(stamp) > frozen_at)
+    counts = [count for _, count in rows]
+    return bool(counts), sum(counts)
+
+
+# The newest recommendation of any decision wins its close day, so a later keep stops an earlier change.
 LATEST_PER_CLOSE_DAY = (
     "NOT EXISTS (SELECT 1 FROM capital_recommendations newer "
     "WHERE newer.account_scope=r.account_scope "
-    "AND substr(newer.request_id,-10)=substr(r.request_id,-10) "
+    f"AND {close_day_sql('newer')}={close_day_sql('r')} "
     "AND newer.id>r.id)"
 )
 

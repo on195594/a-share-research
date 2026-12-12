@@ -234,6 +234,10 @@ def test_due_review_uses_original_stop_for_advice():
     gate = result.checks[0]['p3']
     assert gate['status'] == 'clear' and gate['action_eligible'] is False
     assert '建议立即止损' not in result.text and '暂不执行' in result.text
+    # 7.80 breaches the current line 7.901 in both entries, and both review it against the original 7.50.
+    snapshot = monitor([stock], {CODE: trade})
+    assert snapshot.holdings[0].p3_gate == gate
+    assert any(g.field == 'p3_liquidity_gate' and g.reason == 'stop_loss_20_recovered' for g in snapshot.data_gaps)
 
     # Conversely the original line can be higher than both current stops.
     alert.evidence = alert.evidence.replace('7.50', '9.00')
@@ -241,10 +245,63 @@ def test_due_review_uses_original_stop_for_advice():
     result = engine.evaluate_holdings_check([stock], {CODE: trade}, now=NOW)
     assert result.checks[0]['p3']['action_eligible'] and result.checks[0]['is_alert']
     assert '原止损线' in result.text and '建议立即止损' in result.text
+    # The monitor triggers only on the current line, so the defer stays a review item there.
+    snapshot = monitor([stock], {CODE: trade})
+    assert snapshot.holdings[0].p3_gate == {'status': 'not_applicable', 'reason_code': 'stop_loss_20_not_triggered'}
+    assert not any(e.reason_code == 'price_stop_2' for e in snapshot.escalations)
 
     trade.quote_time = None
     result = engine.evaluate_holdings_check([stock], {CODE: trade}, now=NOW)
     assert not result.checks[0]['p3']['action_eligible'] and '建议立即止损' not in result.text
+
+
+BREADTH = dict(limit_down_count=10, universe=5000, eligible_count=4800, unresolved_count=0, coverage='full',
+               status='final', source='official exchange', as_of=NOW.isoformat(), is_final=True)
+
+
+def test_fresh_second_stop_gate_matches_across_entries_except_market_breadth():
+    stock = facts(policy=seeded())
+    trade = quote('7.901').model_copy(update=dict(suspended=False, limit_down_locked=False, trading_status='trading'))
+    gate = monitor([stock], {CODE: trade}).holdings[0].p3_gate
+    assert gate == engine.evaluate_holdings_check([stock], {CODE: trade}, now=NOW).checks[0]['p3']
+    assert gate == dict(status='incomplete', action_eligible=False, reason_code='market_snapshot_incomplete')
+    # Only the holdings check captures market breadth; the portfolio monitor never clears P3 on its own.
+    cleared = engine.evaluate_holdings_check([stock], {CODE: trade}, now=NOW, market_snapshot=BREADTH).checks[0]['p3']
+    assert cleared['action_eligible'] and cleared['reason_code'] == 'stop_loss_20_clear'
+
+
+# Minimal variants of the defer alert above: no evidence with only review_due, an empty object, an original
+# line without a start, an unparseable start, duplicate keys, and a date-only start that midnight would pass.
+@pytest.mark.parametrize(('evidence', 'review_due'), [
+    (None, '2026-12-11T09:30:00+08:00'), ('{}', None), ('{"original_stop_loss_20":7.50}', None),
+    ('{"defer_started_at":"sensitive-value","original_stop_loss_20":7.50}', '2026-12-11T09:30:00+08:00'),
+    ('{"defer_started_at":"sensitive-value","defer_started_at":0}', None),
+    ('{"defer_started_at":"2026-12-09"}', None),
+])
+@pytest.mark.parametrize('price', ['10', '7.8'])
+def test_outstanding_defer_without_a_verifiable_start_never_clears_or_restarts(evidence, review_due, price):
+    alert = CycleAlert(id=7, code=CODE, level='red', category='holding_deterioration',
+                       reason_code='price_stop2_liquidity_defer', reason='待复核', opened_at=NOW, updated_at=NOW,
+                       evidence=evidence, review_due=review_due)
+    stock = facts(analysis=CycleAnalysisState(policy_baseline=seeded(), alerts=[alert]))
+    trade = quote(price).model_copy(update=dict(suspended=False, limit_down_locked=False, trading_status='trading'))
+    unverified = dict(status='incomplete', action_eligible=False, reason_code='defer_start_invalid')
+    # Missing, clear and shock breadth alike: the gate neither passes a new breach nor restarts 24 hours.
+    for breadth in (None, BREADTH, BREADTH | dict(limit_down_count=501)):
+        result = engine.evaluate_holdings_check([stock], {CODE: trade}, now=NOW, market_snapshot=breadth)
+        check, = result.checks
+        assert check['p3'] == unverified and check['is_alert']
+        assert '建议立即止损' not in result.text and '请核实延迟预警的起始时间' in result.text
+        assert 'sensitive-value' not in result.text
+    snapshot = monitor([stock], {CODE: trade})
+    gaps = [g for g in snapshot.data_gaps if g.field == 'p3_liquidity_gate']
+    if price == '7.8':
+        assert snapshot.holdings[0].p3_gate == unverified
+        assert [g.reason for g in gaps] == ['defer_start_invalid'] and '需核实' in gaps[0].render_zh()
+    else:
+        # The monitor triggers only on the current line; the open alert itself stays a review item.
+        assert snapshot.holdings[0].p3_gate == dict(status='not_applicable', reason_code='stop_loss_20_not_triggered')
+        assert not gaps
 
 
 def test_defer_evidence_preserves_exact_prices_and_logs_malformed_json(caplog):

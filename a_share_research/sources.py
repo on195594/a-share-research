@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 import subprocess
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -366,9 +367,25 @@ def pe_quantiles(frame: pd.DataFrame, code: str, market_date: str) -> dict:
             "method": "positive daily observations; linear quantile"}}
 
 
+class ReportRCUnavailable(SourceError):
+    """The shared report_rc cache is busy or cannot register its budget; a known, recoverable consensus gap."""
+
+
 def report_rc_window(as_of: str, *, days: int = 90, code: str | None = None,
                      max_calls: int | None = None, include_rows: bool = True) -> dict:
     """Read daily market-wide reports within the shared daily budget."""
+    try:
+        return _report_rc_window(as_of, days=days, code=code, max_calls=max_calls, include_rows=include_rows)
+    except sqlite3.OperationalError as exc:
+        # A read-only legacy cache can serve prices but has no report_rc budget table.
+        if exc.sqlite_errorcode & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise ReportRCUnavailable("卖方预测缓存繁忙") from exc
+        if exc.sqlite_errorcode & 0xFF == sqlite3.SQLITE_READONLY or str(exc) == "no such table: report_rc_budget":
+            raise ReportRCUnavailable("卖方预测缓存无法登记调用预算") from exc
+        raise
+
+
+def _report_rc_window(as_of: str, *, days: int, code: str | None, max_calls: int | None, include_rows: bool) -> dict:
     cutoff = date.fromisoformat(as_of)
     end = min(cutoff, datetime.now(SHANGHAI).date() - timedelta(days=1))
     start = cutoff - timedelta(days=days)
