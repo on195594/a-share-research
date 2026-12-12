@@ -177,10 +177,32 @@ def test_evaluate_express_rows_with_real_captured_express():
     assert cands[0]["dynamic_pe"] == pytest.approx(80.0 / 3.657832, rel=1e-2)
 
 
-def test_periodic_cninfo_intersection_and_single_quarter_inflection():
+@pytest.mark.parametrize("api,missing", [
+    ("fina_indicator", "20260630"), ("fina_indicator", "20250331"),
+    ("income", "20260630"), ("income", "20251231"), ("income", None),
+])
+@pytest.mark.parametrize("today", [17, 18])
+def test_periodic_signal_recovers_after_late_data(conn, monkeypatch, api, missing, today):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 8, today, 13, tzinfo=tz)
+
+    monkeypatch.setattr(market, "datetime", Clock)
     screen_fin = json.loads((DATA / "screen-financials.json").read_text())["companies"]["002648.SZ"]
-    ind_df = pd.DataFrame(screen_fin["indicator"])
-    inc_df = pd.DataFrame(screen_fin["income"])
+    monkeypatch.setenv("TUSHARE_CACHE", "1")
+    calls = []
+
+    class Replay:
+        def query(self, endpoint, **params):
+            calls.append(endpoint)
+            frame = pd.DataFrame(screen_fin["indicator" if endpoint == "fina_indicator" else "income"])
+            if endpoint == api and calls.count(endpoint) == 1:
+                if missing is None:
+                    return frame.iloc[:0]
+                # A late row is not available at the original announcement cutoff.
+                frame.loc[frame.end_date == missing, ["ann_date", "f_ann_date"]] = "20260816"
+            return frame
     announcements = json.loads((DATA / "periodic-announcements.json").read_text())["items"]
     raw_rows = [item["raw"] for item in announcements]
 
@@ -197,13 +219,45 @@ def test_periodic_cninfo_intersection_and_single_quarter_inflection():
         [*raw_rows, q2_ann], pool, covered={"603606": "2026-09-30"}, excluded=set(), day_iso="2026-08-15"
     )
     assert set(matched) == {"002648"}
-    assert event_discovery.periodic_indicator_precheck(ind_df, "2026-06-30", as_of="20260815")
 
-    cand = event_discovery.evaluate_periodic_signal("002648", pool["002648"], "2026-06-30", "2026-08-15", ind_df, inc_df)
+    def discover(mv=838.79):
+        return event_discovery._periodic_signal(Replay(), "002648", pool["002648"], "2026-06-30", "2026-08-15", "20260817", mv)
+
+    assert discover() is None
+    cand = discover()
     assert cand is not None
     assert cand["source"] == "periodic"
     assert cand["yoy"] > 1.5
     assert 0 < cand["dynamic_pe"] <= event_discovery.MAX_DYNAMIC_PE
+    assert discover(100000) is None
+    pool["002648"]["growth"] = 20
+    assert discover() is None
+    assert calls.count(api) == 2 and len(calls) == 3
+
+
+def test_periodic_budget_advances_past_unavailable_companies(conn, monkeypatch):
+    now = datetime.fromisoformat("2026-08-17T16:00:00+08:00")
+    codes = [f"{i:06}" for i in range(1, 62)]
+    matched = {c: {"period": "2026-06-30", "announced": "2026-08-15"} for c in codes}
+    pool = {c: {"total_mv_yi": 100} for c in codes}
+    calls = []
+
+    class Missing:
+        def query(self, api, **params):
+            calls.append(params["ts_code"][:6])
+            return pd.DataFrame()
+
+    def batch():
+        calls.clear()
+        assert not list(event_discovery._periodic_batch(Missing(), matched, pool, {}, "20260817", now))
+        return calls.copy()
+
+    assert batch() == codes[:60]
+    assert batch()[0] == codes[60]
+    event_discovery.reset_cooldown()
+    clock = iter([0, 44, 45])
+    monkeypatch.setattr(event_discovery.time, "monotonic", lambda: next(clock))
+    assert batch() == codes[:1]
 
 
 def test_rank_candidates_uses_report_rc_only_as_tie_breaker():
@@ -431,7 +485,7 @@ def test_ready_rerun_checks_board_permissions_and_account_evidence(conn, tmp_pat
     assert event_discovery._queue_ready(conn, [code], day, Replay())
 
 
-def test_lookback_dedup_eval_cache_and_conditional_report_rc(conn, monkeypatch):
+def test_lookback_dedup_financial_cache_and_conditional_report_rc(conn, monkeypatch):
     disclosures = json.loads((DATA / "disclosure-checks.json").read_text())["tushare"]
     screen_fin = json.loads((DATA / "screen-financials.json").read_text())["companies"]["002648.SZ"]
     _seed_batch(
@@ -471,7 +525,7 @@ def test_lookback_dedup_eval_cache_and_conditional_report_rc(conn, monkeypatch):
         "secCode": "002648", "secName": "卫星化学", "announcementTitle": "2026年半年度报告",
         "announcementTime": int(datetime.fromisoformat("2026-08-15T18:00:00+08:00").timestamp() * 1000),
     }
-    monkeypatch.setattr(market, "cached_response", lambda api, params: None)
+    monkeypatch.setenv("TUSHARE_CACHE", "1")
     monkeypatch.setattr(event_discovery, "fetch_cninfo_periodic", lambda day_iso, **kw: ([q2_ann], False))
     monkeypatch.setattr(sources, "report_rc_window", lambda day_iso, **kw: rc_calls.append(day_iso) or {"rows": []})
 
@@ -483,6 +537,25 @@ def test_lookback_dedup_eval_cache_and_conditional_report_rc(conn, monkeypatch):
         today_iso="2026-08-17", now=now_mon.replace(hour=20), pro=LookbackPro(),
     )
     assert ranked_20 == [] and fin_calls == []
+
+    # A live tick can cross into the disclosure window while collecting announcements.
+    class Clock(datetime):
+        at = now_mon.replace(hour=19, minute=59, second=59)
+
+        @classmethod
+        def now(cls, tz):
+            return cls.at
+
+    def at_twenty(*args, **kwargs):
+        Clock.at = now_mon.replace(hour=20)
+        return [q2_ann], False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(event_discovery, "datetime", Clock)
+        patch.setattr(event_discovery, "fetch_cninfo_periodic", at_twenty)
+        assert not event_discovery.tick(conn, pro=LookbackPro())
+        assert fin_calls == []
+    event_discovery.reset_cooldown()
     ranked, used = event_discovery.discover(
         conn, "20260817", lookback_days=["20260813", "20260814", "20260815", "20260816", "20260817"],
         today_iso="2026-08-17", now=now_mon.replace(hour=16), pro=LookbackPro(),
@@ -494,13 +567,22 @@ def test_lookback_dedup_eval_cache_and_conditional_report_rc(conn, monkeypatch):
     assert rc_calls == []
     assert fin_calls == ["002648.SZ"]
 
-    # Second discover without submitting uses _evaluated_cache (zero additional fina_indicator fetches).
+    # Second discover without submitting uses complete historical tables (zero additional fina_indicator fetches).
     ranked2, _ = event_discovery.discover(
         conn, "20260817", lookback_days=["20260815", "20260816", "20260817"],
         today_iso="2026-08-17", now=now_mon, pro=LookbackPro(),
     )
     assert [c["code"] for c in ranked2] == ["002648"]
     assert fin_calls == ["002648.SZ"]
+
+    # A malformed timestamp cannot suppress a valid filing. Exhausted fetches cannot hide a warm candidate.
+    broken = q2_ann | {"announcementTime": q2_ann["announcementTime"] * 1000}
+    with monkeypatch.context() as patch:
+        patch.setattr(event_discovery, "fetch_cninfo_periodic", lambda *a, **kw: ([broken, q2_ann], False))
+        patch.setattr(event_discovery, "MAX_PERIODIC_FETCHES", 0)
+        warm, _ = event_discovery.discover(conn, "20260817", now=now_mon, pro=LookbackPro())
+        assert [c["code"] for c in warm] == ["002648"]
+        assert fin_calls == ["002648.SZ"]
 
     # Queue via tick: uses announcement day request_id (20260815:002648), so next day lookback won't resubmit.
     assert event_discovery.tick(conn, now=now_mon, pro=LookbackPro()) is True

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from functools import partial
@@ -17,6 +18,7 @@ from a_share_research import (
     companies, db, disclosure_checks, market, material, ready_set, research_queries, scans, sources,
 )
 from a_share_research.core import stock_codes
+from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.account import ledger
 from a_share_research.core import boards
 from a_share_research.core.providers import cninfo_disclosures
@@ -76,7 +78,6 @@ CNINFO_SKIP_WORDS = (*sources.PERIODIC_SKIP_WORDS, "说明会")
 CNINFO_MAX_PAGES = 100
 MAX_PERIODIC_FETCHES = 60
 TIME_BUDGET_SECONDS = 45.0
-EVAL_CACHE_MAX = 2000
 DISCLOSURE_PRIORITY_HOUR = 20
 
 QUARTERS = ("03-31", "06-30", "09-30", "12-31")
@@ -88,16 +89,13 @@ INDICATOR_FIELDS = "ts_code,ann_date,end_date,profit_dedt,dt_netprofit_yoy,netpr
 INCOME_FIELDS = "ts_code,ann_date,f_ann_date,end_date,report_type,n_income_attr_p,n_income,update_flag"
 
 _next_tick = 0.0
-_evaluated_cache: dict[tuple[str, str, str], dict | None] = {}
-_mv_cache: dict[str, dict[str, float]] = {}
+_last_periodic = ""
 
 
 def reset_cooldown() -> None:
-    """Reset the in-memory tick cooldown and bounded evaluation caches (for tests)."""
-    global _next_tick
+    global _next_tick, _last_periodic
     _next_tick = 0.0
-    _evaluated_cache.clear()
-    _mv_cache.clear()
+    _last_periodic = ""
 
 
 def _finite(value: object) -> float | None:
@@ -201,9 +199,7 @@ def submitted_state(conn, lookback_days: list[str], codes, *, today_iso: str) ->
 
 
 def _fetch_market_values(pro, trade_day: str) -> dict[str, float]:
-    """Cached whole-market total market cap in 亿元 from TuShare `daily_basic` on `trade_day`."""
-    if trade_day in _mv_cache:
-        return _mv_cache[trade_day]
+    """Whole-market total market cap in 亿元; market.query owns historical caching."""
     frame = market.retrying_query(pro, "daily_basic", trade_date=trade_day, fields="ts_code,total_mv")
     mvs: dict[str, float] = {}
     if frame is not None and not frame.empty:
@@ -212,10 +208,6 @@ def _fetch_market_values(pro, trade_day: str) -> dict[str, float]:
             mv_wan = _finite(row.get("total_mv"))
             if len(raw_code) >= 6 and raw_code[:6].isdigit() and mv_wan is not None and mv_wan > 0:
                 mvs[raw_code[:6]] = mv_wan / 1e4
-    if mvs:
-        if len(_mv_cache) >= 8:
-            _mv_cache.clear()
-        _mv_cache[trade_day] = mvs
     return mvs
 
 
@@ -448,21 +440,16 @@ evaluate_forecast_rows = partial(_evaluate_market_rows, "forecast")
 evaluate_express_rows = partial(_evaluate_market_rows, "express")
 
 
-def _series_by_period(frame: pd.DataFrame, column: str, *, consolidated: bool, as_of: str | None = None) -> dict[str, float]:
-    if frame is None or frame.empty or column not in frame.columns:
+def _series_by_period(frame: pd.DataFrame, *, consolidated: bool, as_of: str) -> dict[str, float]:
+    column = "profit_dedt"
+    if consolidated:
+        column = "n_income_attr_p" if "n_income_attr_p" in frame else "n_income"
+    if frame.empty or not {"ann_date", "end_date", column} <= set(frame):
         return {}
-    work = frame.copy()
-    if as_of is not None and "ann_date" in work.columns:
-        day = work["f_ann_date"].where(work["f_ann_date"].notna(), work["ann_date"]) if "f_ann_date" in work.columns else work["ann_date"]
-        compact = day.map(_compact_day)
-        work = work[compact.notna() & (compact <= as_of)]
-    if work.empty:
-        return {}
+    compact = frame.get("f_ann_date", frame["ann_date"]).fillna(frame["ann_date"]).map(_compact_day)
+    work = frame[compact.notna() & (compact <= as_of)].copy()
     work["end_date"] = work["end_date"].map(_iso_period)
-    work = work[work["end_date"].notna()]
-    if work.empty:
-        return {}
-    dedup = material._latest_rows(work, consolidated=consolidated and "report_type" in work.columns)
+    dedup = material._latest_rows(work.dropna(subset=["end_date"]), consolidated=consolidated and "report_type" in work)
     return {str(period): value for period, raw in dedup[column].items() if (value := _finite(raw)) is not None}
 
 
@@ -498,37 +485,35 @@ def _quarter_pair(series, period):
     return current, prior
 
 
-def periodic_indicator_precheck(indicator_df: pd.DataFrame, period: str, *, as_of: str | None = None) -> bool:
-    """Fast pre-check on `fina_indicator` before fetching `income`."""
-    dedt = _series_by_period(indicator_df, "profit_dedt", consolidated=False, as_of=as_of)
-    current, prior = _quarter_pair(dedt, period)
-    return (current is not None and current > 0 and prior is not None
-            and (prior <= 0 or (current - prior) / prior >= MIN_DEDUCTED_YOY))
+def _periodic_series(pro, window, period, as_of, *, income):
+    """Re-fetch only the cached table missing a required quarter or TTM input."""
+    series = partial(_series_by_period, consolidated=income, as_of=as_of)
+
+    def complete(frame):
+        values = series(frame)
+        current, prior = _quarter_pair(values, period)
+        return current is not None and (current <= 0 or prior is not None and (
+            not income or _ttm_value(values, period) is not None))
+
+    api, fields = ("income", INCOME_FIELDS) if income else ("fina_indicator", INDICATOR_FIELDS)
+    return series(market.retrying_query(pro, api, fields=fields, accept_cached=complete, **window))
 
 
-def evaluate_periodic_signal(code: str, u_row: dict, period: str, announced: str, indicator_df: pd.DataFrame,
-                             income_df: pd.DataFrame, *, mv_yi_override: float | None = None) -> dict | None:
-    """Evaluate Signal A from single-company periodic `fina_indicator` and `income` statements."""
-    as_of = _compact_day(announced)
-    mv_yi = mv_yi_override if (mv_yi_override is not None and mv_yi_override > 0) else _finite(u_row.get("total_mv_yi"))
+def _periodic_signal(pro, code, u_row, period, announced, trade_day, mv_yi, *, before_fetch=None):
+    mv_yi = mv_yi or _finite(u_row.get("total_mv_yi"))
     if mv_yi is None or mv_yi <= 0:
         return None
-
-    dedt = _series_by_period(indicator_df, "profit_dedt", consolidated=False, as_of=as_of)
-    np_col = "n_income_attr_p" if "n_income_attr_p" in income_df.columns else "n_income"
-    np_map = _series_by_period(income_df, np_col, consolidated=True, as_of=as_of)
-
-    sq_np, sq_np_prev = _quarter_pair(np_map, period)
-    sq_dedt, sq_dedt_prev = _quarter_pair(dedt, period)
-    if None in (sq_np, sq_np_prev, sq_dedt, sq_dedt_prev) or sq_np <= 0 or sq_dedt <= 0:
+    window = dict(before_fetch=before_fetch, ts_code=stock_codes.to_tushare_stock_code(code),
+                  start_date=f"{int(trade_day[:4]) - 3}0101", end_date=trade_day)
+    fetch = partial(_periodic_series, pro, window, period, _compact_day(announced))
+    current, prior = _quarter_pair(fetch(income=False), period)
+    if current is None or current <= 0 or prior is None or prior > 0 and (current - prior) / prior < MIN_DEDUCTED_YOY:
         return None
-
+    np_map = fetch(income=True)
+    sq_np, sq_np_prev = _quarter_pair(np_map, period)
+    if sq_np is None or sq_np <= 0 or sq_np_prev is None:
+        return None
     yoy = _earnings_growth(sq_np, sq_np_prev, loss_floor=1e7)
-
-    if sq_dedt_prev > 0:
-        dedt_yoy = (sq_dedt - sq_dedt_prev) / sq_dedt_prev
-        if dedt_yoy < MIN_DEDUCTED_YOY:
-            return None
 
     prior_q = _previous_quarter(period)
     prior, base = _quarter_pair(np_map, prior_q)
@@ -564,11 +549,11 @@ def match_cninfo_periodic(raw_rows: list[dict], pool: dict[str, dict], covered: 
         if period is None or covered.get(code, "") >= period:
             continue
         ts = raw.get("announcementTime")
-        announced = (
-            datetime.fromtimestamp(ts / 1000, db.SHANGHAI).date().isoformat()
-            if isinstance(ts, (int, float))
-            else day_iso
-        )
+        try:
+            announced = day_iso if ts is None else sources.announcement_day(ts)
+        except sources.SourceError:
+            log.warning("event_discovery cninfo %s invalid announcementTime", code)
+            continue
         ann_compact = _compact_day(announced)
         if submitted_events and ann_compact and (ann_compact, code) in submitted_events:
             continue
@@ -597,10 +582,41 @@ def fetch_cninfo_periodic(
     return rows, truncated
 
 
-def _cache_eval(key: tuple[str, str, str], value: dict | None) -> None:
-    if len(_evaluated_cache) >= EVAL_CACHE_MAX:
-        _evaluated_cache.clear()
-    _evaluated_cache[key] = value
+class _Deferred(Exception):
+    """No new upstream company may start in this window."""
+
+
+def _periodic_batch(pro, matched, pool, mv_overrides, trade_day, now):
+    """Rotate only cache misses. Fully cached companies always compete for today's seats."""
+    deadline = time.monotonic() + TIME_BUDGET_SECONDS
+    admitted = set()
+    closed = False
+
+    def admit(code):
+        global _last_periodic
+        nonlocal closed
+        if code in admitted:
+            return
+        closed = (closed or len(admitted) >= MAX_PERIODIC_FETCHES or time.monotonic() >= deadline
+                  or (now or datetime.now(db.SHANGHAI)).hour == DISCLOSURE_PRIORITY_HOUR)
+        if closed:
+            raise _Deferred
+        admitted.add(code)
+        _last_periodic = code
+
+    codes = sorted(matched)
+    start = bisect_right(codes, _last_periodic)
+    for code in codes[start:] + codes[:start]:
+        info = matched[code]
+        try:
+            cand = _periodic_signal(pro, code, pool[code], info["period"], info["announced"],
+                                    trade_day, mv_overrides.get(code), before_fetch=partial(admit, code))
+            if cand is not None:
+                yield cand
+        except _Deferred:
+            continue
+        except market.ScreenError as exc:
+            log.warning("event_discovery periodic %s %s failed: %s", code, info["period"], market.redact_error(exc))
 
 
 def _dedup_candidates(candidates: list[dict]) -> dict[str, dict]:
@@ -653,7 +669,7 @@ def discover(conn, trade_day: str, *, lookback_days: list[str] | None = None, to
 
     try:
         mv_overrides = _fetch_market_values(pro, trade_day)
-    except Exception as exc:
+    except market.ScreenError as exc:
         log.warning("event_discovery daily_basic %s failed (using pool MV): %s", trade_day, market.redact_error(exc))
         mv_overrides = {}
 
@@ -665,7 +681,7 @@ def discover(conn, trade_day: str, *, lookback_days: list[str] | None = None, to
                 frame = market.retrying_query(pro, api, ann_date=query_day)
                 if not frame.empty:
                     all_rows.extend(market.frame_records(frame))
-            except Exception as exc:
+            except market.ScreenError as exc:
                 log.warning("event_discovery %s %s failed: %s", api, query_day, market.redact_error(exc))
         if all_rows:
             candidates.extend(evaluator(all_rows, pool, covered, excluded, days, mv_overrides=mv_overrides, **filters))
@@ -677,41 +693,11 @@ def discover(conn, trade_day: str, *, lookback_days: list[str] | None = None, to
         if truncated:
             log.warning("event_discovery cninfo window %s~%s partial results may miss late filings", start_iso, end_iso)
         matched = match_cninfo_periodic(raw_periodic, pool, covered, excluded, end_iso, **filters)
-    except Exception as exc:
+    except (companies.SourceError, ProviderTransportError) as exc:
         log.warning("event_discovery cninfo %s~%s failed: %s", start_iso, end_iso, market.redact_error(exc))
         matched = {}
 
-    deadline = time.monotonic() + TIME_BUDGET_SECONDS
-    since = f"{int(trade_day[:4]) - 3}0101"
-    fetches = 0
-    for code, info in sorted(matched.items()):
-        cache_key = (code, info["period"], info["announced"])
-        if cache_key in _evaluated_cache:
-            cached_cand = _evaluated_cache[cache_key]
-            if cached_cand is not None:
-                candidates.append(dict(cached_cand))
-            continue
-        if fetches >= MAX_PERIODIC_FETCHES or time.monotonic() >= deadline:
-            break
-        if (now or datetime.now(db.SHANGHAI)).hour == DISCLOSURE_PRIORITY_HOUR:
-            break
-        fetches += 1
-        window = dict(ts_code=stock_codes.to_tushare_stock_code(code), start_date=since, end_date=trade_day)
-        try:
-            ind = market.retrying_query(pro, "fina_indicator", fields=INDICATOR_FIELDS, **window)
-            if not periodic_indicator_precheck(ind, info["period"], as_of=trade_day):
-                _cache_eval(cache_key, None)
-                continue
-            inc = market.retrying_query(pro, "income", fields=INCOME_FIELDS, **window)
-            cand = evaluate_periodic_signal(
-                code, pool[code], info["period"], info["announced"], ind, inc,
-                mv_yi_override=mv_overrides.get(code),
-            )
-            _cache_eval(cache_key, cand)
-            if cand is not None:
-                candidates.append(cand)
-        except Exception as exc:
-            log.warning("event_discovery periodic %s %s failed: %s", code, info["period"], market.redact_error(exc))
+    candidates.extend(_periodic_batch(pro, matched, pool, mv_overrides, trade_day, now))
 
     merged = _dedup_candidates(candidates)
     strengths = [round(c["strength"], 2) for c in merged.values()]
@@ -829,7 +815,7 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
         for offset in range((at.date() - start_cal).days + 1)
     ]
     ranked, daily_used = discover(
-        conn, latest_day, lookback_days=lookback_days, today_iso=at.date().isoformat(), now=at, pro=pro,
+        conn, latest_day, lookback_days=lookback_days, today_iso=at.date().isoformat(), now=now, pro=pro,
     )
     if daily_used >= DAILY_CAP:
         return False
