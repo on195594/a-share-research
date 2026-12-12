@@ -7,15 +7,16 @@ import re
 import time
 from copy import deepcopy
 from pathlib import Path
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal, DecimalException, ROUND_HALF_UP, localcontext
 from typing import Any, Literal
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, validators
 from pydantic import BaseModel, ConfigDict, Field
 
 from a_share_research import report as report_body
-from a_share_research import db, evidence, market, research_queries, sources, valuation as valuations
+from a_share_research import conditions, db, evidence, market, research_queries, sources, valuation as valuations
 from a_share_research.core import stock_codes
+from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.core.json_schema import strict_tool_schema
 from a_share_research.material import financial_table
 from a_share_research.prompts import render_prompt
@@ -37,11 +38,6 @@ class _OperandArgs(_StrictArgs):
     unit: str | None = None
     label: str | None = None
     assumption: str | None = Field(default=None, min_length=1, max_length=200)
-
-
-class _IndustryTrendArgs(_StrictArgs):
-    code: str
-    level: Literal["l1", "l2", "l3"] | None = None
 
 
 class _MacroArgs(_StrictArgs):
@@ -78,13 +74,9 @@ class _DisclosuresArgs(_StrictArgs):
 
 class _ReadDisclosureArgs(_StrictArgs):
     source: str
-    query: str | None = None
+    query: str | None = Field(default=None, max_length=120)
     page: int | None = Field(default=None, ge=1)
     count: int | None = Field(default=None, ge=1, le=5)
-
-
-class _FinancialsArgs(_StrictArgs):
-    code: str = Field(pattern=stock_codes.KEY_PATTERN)
 
 
 class _ValuationArgs(_StrictArgs):
@@ -112,7 +104,7 @@ def _tool(name: str, description: str, schema_model: type[BaseModel],
 
 
 TOOLS = [
-    _tool("industry_trend", "按公司当前申万成分合成行业趋势与估值。code 为六位公司代码，level 默认 l2，可用 l1/l2/l3。返回近20/60/120交易日复权收益中位数、起点流通市值加权收益及剔除本公司后的加权收益、上涨家数占比、中证800价格指数同期收益、本公司收益；C.* 给出加权口径相对中证800的差及本公司相对行业中位数、相对同业加权的差。收益中位数与市值加权的中证800风格不同，二者之差不是超额。正PE_TTM中位数及近五年60个月末分位走缓存。X.* 保存成分、交易日、API参数及可复算输入；当前成分回看有幸存者偏差，缺失不填零，指数不含分红再投资。冷缓存约76次查询，可能超过一分钟；同日复用缓存。", _IndustryTrendArgs),
+    _tool("industry_trend", "按公司当前申万成分合成行业趋势与估值。code 为六位公司代码，level 默认 l2，可用 l1/l2/l3。返回近20/60/120交易日复权收益中位数、起点流通市值加权收益及剔除本公司后的加权收益、上涨家数占比、中证800价格指数同期收益、本公司收益；C.* 给出加权口径相对中证800的差及本公司相对行业中位数、相对同业加权的差。收益中位数与市值加权的中证800风格不同，二者之差不是超额。正PE_TTM中位数及近五年60个月末分位走缓存。X.* 保存成分、交易日、API参数及可复算输入；当前成分回看有幸存者偏差，缺失不填零，指数不含分红再投资。冷缓存约76次查询，可能超过一分钟；同日复用缓存。", _PeersArgs),
     _tool("macro", "查询最近已公布的宏观序列（缺失不填零）：pmi 制造业PMI，money M1/M2，financing 社融增量，lpr 贷款利率，shibor 拆借利率，cpi/ppi 价格同比环比，us_treasury 美国两年期与十年期国债收益率，usdcnh 美元兑离岸人民币（FXCM，无在岸中间价）。count 默认12，最多24期；月度键为YYYY-MM，日度键为YYYY-MM-DD；us_treasury 与 usdcnh 取每月最后一个观测日，count 按月计；值与来源注册为可引用 X.* 行，也可交给 calculate。月度数据是当前可得版本，不代表当月已知。", _MacroArgs),
     _tool("commodities", "查期货可用品种主力连续代码、名称及报价单位；exchange 可用 SHFE（如铝）、DCE（如LPG）、CZCE、INE（如原油）、GFEX（如碳酸锂）。按目录代码调用 commodity，不凭记忆猜代码。", _CommoditiesArgs),
     _tool("commodity", "查询 commodities 目录中的主力连续合约，返回可引用 X.* 价格序列、逐日主力合约映射及经 calculate 计算的近20/60/120个交易日变化 C.*。价格是未复权连续收盘，换月跳空会影响变化率，不是现货价格或投资收益率。", _CommodityArgs),
@@ -121,7 +113,7 @@ TOOLS = [
     _tool("peers", "按申万2021行业（与候选初筛相同的分类）列出与该公司同属一个行业的上市公司代码与名称。level 默认 l3（最细），可用 l2/l1 放宽。行业相同不等于业务可比：自主决定是否比较、比谁，正文说明可比性与业务差异；随后用 financials 或 disclosures 取数。", _PeersArgs, explore_only=True),
     _tool("disclosures", "列出本公司或同业的官方定期报告，最新在前。code 为六位代码。", _DisclosuresArgs),
     _tool("read_disclosure", "从已列出的文档读取原文。query 支持空格分隔多关键词同页匹配，返回匹配页号及最多 count 页原文（结合 page 可跳过目录或向后翻页）；不传 query 则从 page 起连续读 count 页（最多5页）。unit_hints 按页给出本页单位声明 declared，以及从连续已读前序页承接到页首的 carried（来源页 from_page）；续表计算前须先连续读到写明单位的表头页。", _ReadDisclosureArgs),
-    _tool("financials", "查询本公司或同业的可比财务指标及行情。返回可用于计算和引用的行，缺失不填零。", _FinancialsArgs, explore_only=True),
+    _tool("financials", "查询本公司或同业的可比财务指标及行情。返回可用于计算和引用的行，缺失不填零。", _DisclosuresArgs, explore_only=True),
     _tool("valuation", "按拟定三情景估值（与报告 valuation 同格式，rationale 可暂缺）生成可引用 C.n：期望回报门槛价、期望年化回报，保守/中性/乐观各自的年化和累计回报（后者不是概率加权结果，也不是最坏情景），以及现价隐含第三年利润（表内最高年利润为正时另给两者之比）。与报告页 valuation-v2 同源。正文引用时最终 valuation 的 basis/years/scenarios/payout_pct 须与测算输入一致，改动后重算。期限固定并返回实际年数；其他持有期用 calculate annual_return。相同定价输入重复调用返回已有行。", _ValuationArgs, compute=True),
     _tool("calculate", "精确计算并生成可引用的 C.n 行。事实输入用表格/前序计算 {ref, period}，或已读披露原数 {source, page, quote, value, unit, period(可选), label(可选)}；原数含正负号、小数位必须匹配引文，会计括号表示负数。假设参数单独用 {assumption: 非空说明, value: 数字, unit: 单位}，不得混入事实出处；假设及其链式结果均标为假设测算，不是披露事实。multiply 用于数量乘无量纲系数（单位倍），如利润乘0.8检验下降20%；ratio 可除以倍数，其余比值要求同单位或可换算货币单位；sum 可另传 more 数组（1–10 项）一次加总 3–12 项。annual_return 的 left 为退出价值加持有期间累计现金分红，right 为买入价值，另传 holding_years（正数，不超过50年），计算总回报的复合年化百分比；分红不再投资，不是IRR。growth_pct 只用于同指标相邻年度同月日同比；跨期、环比或异源变动用 change_pct。label 只记录目的，不证明财务含义。", _CalculateArgs, compute=True),
 ]
@@ -256,7 +248,7 @@ def run_method_catalog(conn, *, before, cards_dir=None) -> list[dict]:
 
 def research_methods(conn, query: str, *, catalog=None) -> list[dict]:
     if not isinstance(query, str) or not 1 <= len(query.strip()) <= 80:
-        raise ValueError("方法检索关键词须为 1–80 字")
+        raise ToolInputError("方法检索关键词须为 1–80 字")
     methods = method_catalog(conn) if catalog is None else catalog
     terms = query.split()
     found = [method for method in methods if any(term in method["method"]["text"] for term in terms)]
@@ -383,7 +375,7 @@ def _check_unit(unit: str, cite: dict, registry: dict, value: Decimal) -> None:
     source = registry[source_id]
     located = evidence.figure_positions(cite | {"source": source_id}, registry, value)
     if not located or not located[1]:
-        raise ValueError("无法在引文中定位该数值，请在引文中完整摘录原数")
+        raise valuations.CalculationError("无法在引文中定位该数值，请在引文中完整摘录原数")
     layer, positions = located
     # Every quoted occurrence must carry the unit: an excerpt joining two tables cannot lend one to the other.
     for page, index, rest in positions:
@@ -394,64 +386,64 @@ def _check_unit(unit: str, cite: dict, registry: dict, value: Decimal) -> None:
                 adjacent = "亿元"
         if adjacent is not None:
             if adjacent.replace("％", "%") != unit:
-                raise ValueError(f"引文中该数值后紧邻单位为 {adjacent}，不能按 {unit} 输入")
+                raise valuations.CalculationError(f"引文中该数值后紧邻单位为 {adjacent}，不能按 {unit} 输入")
             continue
         scope = unit_scope(source["pages"] | {page: text}, page, index)
         column = _column_unit(scope["region"], text[index:].partition("\n")[0])
         if column:
             if column.replace("％", "%") != unit:
-                raise ValueError(f"所引页面中未见单位 {unit}：该数值所在行或列声明单位为 {column}（遇新表标题即停止）")
+                raise valuations.CalculationError(f"所引页面中未见单位 {unit}：该数值所在行或列声明单位为 {column}（遇新表标题即停止）")
             continue
         declared = {u.replace("％", "%") for u in scope["units"]}
         if len(declared) > 1:
-            raise ValueError(f"{source_id}第{scope['page']}页同一行声明多个单位，无法确认该数值所属列；请改引列头或紧邻单位清晰的原数")
+            raise valuations.CalculationError(f"{source_id}第{scope['page']}页同一行声明多个单位，无法确认该数值所属列；请改引列头或紧邻单位清晰的原数")
         if declared:
             if unit not in declared:
-                raise ValueError(f"页面声明单位为 {scope['units'][-1]}（{source_id}第{scope['page']}页，"
+                raise valuations.CalculationError(f"页面声明单位为 {scope['units'][-1]}（{source_id}第{scope['page']}页，"
                                  f"第{page}页引文上方最近的单位声明），不能按 {unit} 输入")
             continue
         if scope["stop"] == "unread":
             first = max(page - UNIT_LOOKBACK_PAGES, 1)
-            raise ValueError(f"{source_id}第{page}页引文上方未见单位声明，第{scope['page']}页尚未读取，无法确认能否按 {unit} 输入；"
+            raise valuations.CalculationError(f"{source_id}第{page}页引文上方未见单位声明，第{scope['page']}页尚未读取，无法确认能否按 {unit} 输入；"
                              f"请先调用 read_disclosure(source={source_id}, page={first}, count={scope['page'] - first + 1}) "
                              "读取前序连续表头页，使单位声明进入已读页面后再计算")
         # Only where no table declaration reaches does the document-wide default ("除有特别说明外…") apply.
         if scope["stop"] == "non_amount":
-            raise ValueError(f"所引页面中未见单位 {unit}：人数、数量或占比表不能沿用全文金额单位")
+            raise valuations.CalculationError(f"所引页面中未见单位 {unit}：人数、数量或占比表不能沿用全文金额单位")
         if default := default_unit(source["pages"] | {page: text}, page, index):
             if default[0] != unit:
-                raise ValueError(f"{source_id}第{page}页该数值所在表未声明单位，按第{default[1]}页全文单位声明应为 {default[0]}，"
+                raise valuations.CalculationError(f"{source_id}第{page}页该数值所在表未声明单位，按第{default[1]}页全文单位声明应为 {default[0]}，"
                                  f"不能按 {unit} 输入")
             continue
-        raise ValueError(f"所引页面中未见单位 {unit}：{source_id}第{page}页该数值上方及承接的已读页没有“单位：{unit}”声明"
+        raise valuations.CalculationError(f"所引页面中未见单位 {unit}：{source_id}第{page}页该数值上方及承接的已读页没有“单位：{unit}”声明"
                          f"或（{unit}）、人民币{unit}表头（遇新表标题或回溯超过{UNIT_LOOKBACK_PAGES}页即停止）；"
                          "请核对原表单位，改引写明单位的披露位置或 financials 表行")
 
 
 def _operand(side: dict, rows: dict, material) -> dict:
     if not isinstance(side, dict):
-        raise ValueError("计算输入须为对象")
+        raise valuations.CalculationError("计算输入须为对象")
     clean = {k: v for k, v in side.items() if v is not None and v != ""}
     if "assumption" in side:
         if (set(side) != {"assumption", "value", "unit"}
                 or not isinstance(side["assumption"], str) or not 1 <= len(side["assumption"].strip()) <= 200
                 or not isinstance(side["unit"], str) or not side["unit"].strip()
                 or valuations.finite_number(side["value"]) is None):
-            raise ValueError("假设输入仅用 {assumption: 非空说明, value: 有限数字, unit: 单位}，不得混入事实出处")
+            raise valuations.CalculationError("假设输入仅用 {assumption: 非空说明, value: 有限数字, unit: 单位}，不得混入事实出处")
         return {"assumption": side["assumption"].strip(), "label": side["assumption"].strip(),
                 "value": str(valuations.finite_number(side["value"])), "unit": side["unit"].strip(), "period": "假设"}
     if set(clean) <= {"ref", "period"} and "ref" in clean and not (set(side) - {"ref", "period", "source", "page", "quote", "value", "unit", "label"}):
         if clean["ref"] not in rows:
-            raise ValueError(f"表中没有 {clean['ref']}；可引用 financials 返回的行或此前计算得到的 C.n")
+            raise valuations.CalculationError(f"表中没有 {clean['ref']}；可引用 financials 返回的行或此前计算得到的 C.n")
         row = rows[clean["ref"]]
         value_field = "exact_values" if "exact_values" in row else "values"
         period = clean.get("period") or ("result" if set(row.get(value_field, {})) == {"result"} else None)
         if reason := row.get("unavailable", {}).get(period):
-            raise ValueError(f"{period} 更正版本待核对：{reason}")
+            raise valuations.CalculationError(f"{period} 更正版本待核对：{reason}")
         if period not in row.get(value_field, {}):
             # Tell the model what exists so it can retry instead of guessing.
             problem = f"没有期间 {period}" if period else "须指定 period"
-            raise ValueError(f"{clean['ref']} {problem}；可用期间：{'、'.join(sorted(row.get(value_field, {}))) or '无'}")
+            raise valuations.CalculationError(f"{clean['ref']} {problem}；可用期间：{'、'.join(sorted(row.get(value_field, {}))) or '无'}")
         result = {"ref": clean["ref"], "period": period, "label": row["label"],
                   "value": row[value_field][period], "unit": row["unit"], "value_field": value_field}
         if assumptions := row.get("calculation", {}).get("assumptions"):
@@ -460,60 +452,59 @@ def _operand(side: dict, rows: dict, material) -> dict:
     if {"page", "quote", "value", "unit"} <= set(clean) and not clean.get("ref"):
         registry = material.source_registry() if material is not None else None
         if registry is None or not evidence.quote_match(side, registry):
-            raise ValueError("计算输入的原文引文在已读取页面中找不到")
+            raise valuations.CalculationError("计算输入的原文引文在已读取页面中找不到")
         raw = str(side["value"]).replace(",", "").replace("−", "-").strip()
         try:
             num = Decimal(raw)
         except ArithmeticError as exc:
-            raise ValueError("计算输入必须是有限数字") from exc
+            raise valuations.CalculationError("计算输入必须是有限数字") from exc
         tokens = (evidence.signed_numbers(str(side["quote"]))
                   + evidence.rejoined_numbers(side, registry))
         if not num.is_finite() or not any(num == t and num.as_tuple().exponent == t.as_tuple().exponent for t in tokens):
-            raise ValueError("计算输入的数值（含正负号与小数位）须与所引原文中的原数完全一致")
+            raise valuations.CalculationError("计算输入的数值（含正负号与小数位）须与所引原文中的原数完全一致")
         source = str(side.get("source") or "D0")
         page = side["page"]
         unit = str(side["unit"]).strip()
         if not unit:
-            raise ValueError("计算输入须注明单位")
+            raise valuations.CalculationError("计算输入须注明单位")
         unit = "亿元" if unit == "亿" else unit.replace("％", "%")
         _check_unit(unit, side, registry, num)
         loc = f"{source}第{page}页"
         return {"source": source, "page": page, "quote": side["quote"],
                 "period": str(side.get("period") or loc), "label": str(side.get("label") or loc),
                 "value": str(num), "unit": unit}
-    raise ValueError("计算输入须为 {ref, period} 或带原文出处的 {source, page, quote, value, unit}")
+    raise valuations.CalculationError("计算输入须为 {ref, period} 或带原文出处的 {source, page, quote, value, unit}")
 
 
 def calculate(table: list[dict], label: str, operation: str, left: dict, right: dict, *,
               material=None, holding_years=None, more=None) -> dict:
     if not isinstance(label, str) or not 1 <= len(label) <= 160:
-        raise ValueError("计算名称须为 1–160 字")
+        raise valuations.CalculationError("计算名称须为 1–160 字")
     if more is not None:
         if operation != "sum":
-            raise ValueError("more 仅用于 sum 合计")
+            raise valuations.CalculationError("more 仅用于 sum 合计")
         if not isinstance(more, list) or not 1 <= len(more) <= 10:
-            raise ValueError("more 须为 1–10 项计算输入数组")
+            raise valuations.CalculationError("more 须为 1–10 项计算输入数组")
     years = valuations.finite_number(holding_years)
     if operation == "annual_return":
         if years is None or not 0 < years <= 50:
-            raise ValueError("annual_return 须传 holding_years：大于0、不超过50年的有限数字")
+            raise valuations.CalculationError("annual_return 须传 holding_years：大于0、不超过50年的有限数字")
     elif holding_years is not None:
-        raise ValueError("holding_years 仅用于 annual_return")
+        raise valuations.CalculationError("holding_years 仅用于 annual_return")
     rows = {r["id"]: r for r in table}
     inputs = [_operand(side, rows, material) for side in (left, right, *(more or []))]
     units = [v["unit"] for v in inputs]
     decimals = [Decimal(v["value"]) for v in inputs]
     if not all(v.is_finite() for v in decimals):
-        raise ValueError("计算输入必须是有限数字")
+        raise valuations.CalculationError("计算输入必须是有限数字")
     u0, u1 = units[0], units[1]
-    a, b = decimals[0], decimals[1]
     if operation == "annual_return" and not (u0 in CURRENCY_UNITS and u1 in CURRENCY_UNITS):
-        raise ValueError("annual_return 的终值和买入价值须为金额，不能用增长率或百分比代替")
+        raise valuations.CalculationError("annual_return 的终值和买入价值须为金额，不能用增长率或百分比代替")
     scaling = (operation == "multiply" and "倍" in (u0, u1)) or (operation == "ratio" and u1 == "倍")
     if scaling:
         unit, norm_values = u1 if operation == "multiply" and u0 == "倍" else u0, decimals
     elif operation == "multiply":
-        raise ValueError("multiply 至少一项须为无量纲系数（单位倍），不能将两个金额相乘")
+        raise valuations.CalculationError("multiply 至少一项须为无量纲系数（单位倍），不能将两个金额相乘")
     elif len(set(units)) == 1:
         unit, norm_values = u0, decimals
     elif all(u in CURRENCY_UNITS for u in units):
@@ -525,7 +516,7 @@ def calculate(table: list[dict], label: str, operation: str, left: dict, right: 
         guides = [render_prompt("market_ratio_guidance.j2", ratio=key) for key in MARKET_RATIOS
                   if any(ref.endswith(key) for ref in refs)]
         verb = "加总" if operation == "sum" else "比较"
-        raise ValueError("；".join([f"计算输入单位不同（{'、'.join(dict.fromkeys(units))}），不能直接{verb}", *guides]))
+        raise valuations.CalculationError("；".join([f"计算输入单位不同（{'、'.join(dict.fromkeys(units))}），不能直接{verb}", *guides]))
     normalized_inputs = [{"value": str(val), "unit": orig if scaling else unit} for val, orig in zip(norm_values, units)]
     a, b = norm_values[0], norm_values[1]
     if operation == "difference":
@@ -548,29 +539,29 @@ def calculate(table: list[dict], label: str, operation: str, left: dict, right: 
             else (bool(left.get("label") or right.get("label")) and inputs[0]["label"].split("·")[-1] == inputs[1]["label"].split("·")[-1])
         )
         if not same_metric:
-            raise ValueError("growth_pct 同比须为同一指标：表格两侧取同一 ref，PDF 原数用与披露科目一致的 label。"
+            raise valuations.CalculationError("growth_pct 同比须为同一指标：表格两侧取同一 ref，PDF 原数用与披露科目一致的 label。"
                              "异源相对变动用 change_pct，计算两项占比用 ratio_pct")
         dated = re.fullmatch(r"\d{4}-\d{2}-\d{2}", lp)
         if (not dated or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", rp)
                 or lp[4:] != rp[4:] or int(lp[:4]) != int(rp[:4]) + 1):
             hint = f"；核对基期是否有 {int(lp[:4]) - 1:04d}{lp[4:]} 的同指标原数" if dated else ""
-            raise ValueError(f"growth_pct 收到 left.period={lp}，right.period={rp}；同比取本期与上年同月日（YYYY-MM-DD）{hint}。"
+            raise valuations.CalculationError(f"growth_pct 收到 left.period={lp}，right.period={rp}；同比取本期与上年同月日（YYYY-MM-DD）{hint}。"
                              "若要比较所选期间的相对变动且基期为正，改用 change_pct；若求差额，用 difference")
         if b <= 0:
-            raise ValueError("right 基期非正数，增速不适用；改用 difference 计算差额并解释")
+            raise valuations.CalculationError("right 基期非正数，增速不适用；改用 difference 计算差额并解释")
         result, formula, unit = (a / b - 1) * 100, "(left / right - 1) * 100", "%"
     elif operation == "change_pct":
         if b <= 0:
-            raise ValueError("right 基期非正数，相对变动率不适用；改用 difference 计算差额并解释")
+            raise valuations.CalculationError("right 基期非正数，相对变动率不适用；改用 difference 计算差额并解释")
         result, formula, unit = (a / b - 1) * 100, "(left / right - 1) * 100", "%"
     elif operation in ("ratio", "ratio_pct"):
         if b == 0:
-            raise ValueError("分母为零，不能计算比率")
+            raise valuations.CalculationError("分母为零，不能计算比率")
         result, formula, unit = a / b, "left / right", u0 if scaling else "倍"
         if operation == "ratio_pct":
             result, formula, unit = result * 100, "left / right * 100", "%"
     else:
-        raise ValueError("未知计算操作")
+        raise valuations.CalculationError("未知计算操作")
     precision = "基于所列输入计算，显示结果四舍五入到两位"
     if any(value.get("value_field") == "values" for value in inputs):
         precision += "；部分输入仅有已保存表值，精度受该表值限制"
@@ -604,6 +595,12 @@ def price_changes(table, row):
                                           operation="change_pct", left={"ref": row["id"], "period": days[-1]},
                                           right={"ref": row["id"], "period": days[-window - 1]})
     return {"changes": changes, "gaps": gaps}
+
+
+class ToolInputError(ValueError):
+    def __init__(self, message, *, charged=False):
+        self.charged = charged
+        super().__init__(message)
 
 
 class ResearchTools:
@@ -642,24 +639,20 @@ class ResearchTools:
             self.documents.update(additions)
         return found
 
-    def run(self, name: str, args: dict, *, validated: bool = False) -> dict | list:
-        if not isinstance(args, dict):
-            raise ValueError("工具参数须为对象")
+    def run(self, name: str, args: dict) -> dict | list:
+        if name not in TOOL_VALIDATORS:
+            raise ToolInputError(f"未知工具 {name}")
+        if problem := next(TOOL_VALIDATORS[name].iter_errors(args), None):
+            raise ToolInputError(f"{problem.json_path}: {problem.message}")
+        if "code" in args and name != "commodity":
+            try:
+                stock_codes.to_tushare_stock_code(args["code"])
+            except ValueError as exc:
+                raise ToolInputError(str(exc)) from exc
         key = json.dumps([name, args], sort_keys=True, ensure_ascii=False)
-        if not validated:
-            if name not in TOOL_VALIDATORS:
-                raise ValueError(f"未知工具 {name}")
-            if problem := next(TOOL_VALIDATORS[name].iter_errors(args), None):
-                raise ValueError(f"{problem.json_path}: {problem.message}")
         if key not in self.cache:
             self.cache[key] = getattr(self, name)(**args)
         return self.cache[key]
-
-    @staticmethod
-    def code(value):
-        if not isinstance(value, str) or not stock_codes.KEY_RE.fullmatch(value):
-            raise ValueError("公司代码必须为六位数字")
-        return value
 
     def _condition_rows(self, rows):
         from a_share_research.industry import validate_rows
@@ -669,7 +662,7 @@ class ResearchTools:
             if row["id"] in existing:
                 old = existing[row["id"]]
                 if any(p in old["values"] and old["values"][p] != v for p, v in row["values"].items()):
-                    raise ValueError("同一外部序列返回了不同版本，未覆盖已引用数值；请记录版本缺口")
+                    raise sources.SourceError("同一外部序列返回了不同版本，未覆盖已引用数值；请记录版本缺口")
                 for field in ("values", "exact_values"):
                     old[field].update(row[field])
             else:
@@ -678,7 +671,7 @@ class ResearchTools:
 
     def industry_trend(self, code: str, level: str = "l2"):
         from a_share_research.industry import industry_trend
-        result = industry_trend(self.code(code), level)
+        result = industry_trend(code, level)
         rows = self._condition_rows(result['rows'])
         changes = []
         by_metric = {r['id'].rsplit('.', 1)[-1]: r for r in rows}
@@ -700,15 +693,12 @@ class ResearchTools:
         return result | {'changes': changes}
 
     def macro(self, series: str, count: int = 12):
-        from a_share_research import conditions
         return self._condition_rows(conditions.macro(series, count))
 
     def commodities(self, exchange: str = "SHFE"):
-        from a_share_research import conditions
         return {"source": "TuShare fut_basic", "retrieved_at": db.now(), "items": conditions.commodities(exchange)}
 
     def commodity(self, code: str):
-        from a_share_research import conditions
         rows = self._condition_rows(conditions.commodity(code))
         row = rows[0]
         result = price_changes(self.material.table, row)
@@ -716,19 +706,17 @@ class ResearchTools:
         return {"rows": rows, **result, "basis": "主力连续收盘（换月未复权），不是现货价格或可实现投资收益"}
 
     def peers(self, code: str, level: str = "l3"):
-        result = sources.industry_peers(self.code(code), level)
+        result = sources.industry_peers(code, level)
         if len(result["members"]) > 80:
             result |= {"members": result["members"][:80], "truncated": True}
         return result
 
     def disclosures(self, code: str):
-        code = self.code(code)
         if code not in self.disclosure_cache:
             self.disclosure_cache[code] = self._register_documents(sources.reports(code))
         return self.disclosure_cache[code]
 
     def announcements(self, code: str, query: str = "", days: int = 180):
-        code = self.code(code)
         docs, coverage = sources.announcements(code, query, days)
         found = self._register_documents(docs)
         self.material.extra.setdefault("announcement_searches", []).append({"code": code, **coverage})
@@ -745,16 +733,15 @@ class ResearchTools:
         return found
 
     def read_disclosure(self, source: str, query: str = "", page: int = 1, count: int = 3):
-        if not isinstance(query, str) or len(query) > 120 or type(page) is not int or page < 1 or type(count) is not int or not 1 <= count <= 5:
-            raise ValueError("关键词最多 120 字；页码须为正整数，一次最多五页")
         catalog = self.material.extra["catalog"]
-        if not isinstance(source, str) or source not in catalog:
-            raise ValueError("文档未列出，请先调用 disclosures 或 announcements")
+        if source not in catalog:
+            raise ToolInputError("文档未列出，请先调用 disclosures 或 announcements")
         # Fetch into a candidate: neither a new PDF nor conflicting pages may mutate old evidence.
         doc = deepcopy(self.documents.get(source) or sources.Document(**catalog[source]))
         existing = self.material.source_registry().get(source, {})
         expected = existing.get("document", {})
-        if not doc.pages:
+        fetched = not doc.pages
+        if fetched:
             sources.fetch(doc)
         if field := evidence.identity_conflict(expected, doc.info(),
                                                ("code", "period", "url", "sha256", "title", "announced")):
@@ -762,7 +749,7 @@ class ResearchTools:
         if expected.get("retrieved_at"):
             doc.retrieved_at = expected["retrieved_at"]
         if page > len(doc.pages):
-            raise ValueError(f"文档只有 {len(doc.pages)} 页")
+            raise ToolInputError(f"文档只有 {len(doc.pages)} 页", charged=fetched)
         terms = [re.sub(r"\s+", "", t) for t in query.split() if t]
         hits = [i + 1 for i, text in enumerate(doc.pages)
                 if terms and (squashed := re.sub(r"\s+", "", text)) and all(t in squashed for t in terms)]
@@ -800,12 +787,11 @@ class ResearchTools:
                 "unit_hints": unit_hints(self.material.source_registry()[source]["pages"], selected)}
 
     def financials(self, code: str):
-        code = self.code(code)
         if code in self.financial_cache:
             return self.financial_cache[code]
         fin = sources.financials(code)
         if str(fin["income"].sort_values("end_date")["comp_type"].iloc[-1]) != "1":
-            raise ValueError("金融公司不适用当前财务口径")
+            raise sources.SourceError("金融公司不适用当前财务口径")
         try:
             dividends = sources.dividends(code)
         except sources.SourceError:
@@ -823,7 +809,10 @@ class ResearchTools:
         return table
 
     def calculate(self, **args):
-        row = calculate(self.material.table, **args, material=self.material)
+        try:
+            row = calculate(self.material.table, **args, material=self.material)
+        except DecimalException as exc:
+            raise valuations.CalculationError("计算超出可表示的数值范围，请核对单位、金额和持有年数") from exc
         self.material.table.append(row)
         return row
 
@@ -839,7 +828,10 @@ class ResearchTools:
         return rows
 
 
-TOOL_VALIDATORS = {tool["name"]: Draft202012Validator(tool["parameters"]) for tool in TOOLS}
+# JSON Schema integer also accepts 1.0, but slicing and day counts require Python integers.
+ToolValidator = validators.extend(Draft202012Validator, type_checker=Draft202012Validator.TYPE_CHECKER.redefine(
+    "integer", lambda checker, value: type(value) is int))
+TOOL_VALIDATORS = {tool["name"]: ToolValidator(tool["parameters"]) for tool in TOOLS}
 EVIDENCE_EXPLORE_TOOLS = TOOL_VALIDATORS.keys()
 EVIDENCE_REPAIR_TOOLS = {tool["name"] for tool in TOOLS if not tool.get("explore_only")}
 COMPUTE_TOOLS = {tool["name"] for tool in TOOLS if tool.get("compute")}
@@ -890,38 +882,31 @@ class EvidenceSession:
         self._dirty = True
         self.flush()
 
-    def _execute(self, name, args, *, validated: bool = False):
-        try:
-            return self.toolkit.run(name, args, validated=validated), False
-        except evidence.EvidenceError:
-            raise
-        except Exception as exc:
-            message = market.redact_error(exc)
-            log.warning("run %s tool %s: %s", self.run_id, name, message)
-            return {"error": message}, True
-
-    def call(self, name: str, args: dict, stage: str, *, validated: bool = False) -> tuple[dict, bool]:
+    def call(self, name: str, args: dict, stage: str) -> tuple[dict, bool]:
         started = time.monotonic()
+        before = self._evidence_key or self.evidence_key()
+        # Even a same-value calculation adds an ID that can unlock a failed reference.
+        key = (json.dumps([name, args], sort_keys=True, ensure_ascii=False), before,
+               tuple(row["id"] for row in self.material.table))
+        if key in self.failures:
+            return {"result": self.failures[key], "evidence_delta": 0, "charged": False}, True
+        failed = False
         try:
-            before = self._evidence_key if self._evidence_key is not None else self.evidence_key()
-            # A same-value C.n is not progress, but its new ID may unlock a failed reference.
-            key = (json.dumps([name, args], sort_keys=True, ensure_ascii=False), before,
-                   tuple(row["id"] for row in self.material.table))
-            if key in self.failures:
-                return {"result": self.failures[key], "evidence_delta": 0, "charged": False}, True
-            result, failed = self._execute(name, args, validated=validated)
-            after = self.evidence_key()
-            self._evidence_key = after
-            delta = int(after != before)
+            result = self.toolkit.run(name, args)
         except evidence.EvidenceError as exc:
             self._evidence_key = None
             self._record(name, args, stage, {"error": str(exc)}, True, started)
             raise
-        if failed:
+        except (ToolInputError, conditions.CommodityError, sources.SourceError,
+                ProviderTransportError, valuations.CalculationError) as exc:
+            result, failed = {"error": market.redact_error(exc)}, True
+            if isinstance(exc, conditions.CommodityError) or isinstance(exc, ToolInputError) and not exc.charged:
+                return {"result": result, "evidence_delta": 0, "charged": False}, True
             self.failures[key] = result
-            if name not in COMPUTE_TOOLS:
+            if isinstance(exc, (sources.SourceError, ProviderTransportError)) and name not in COMPUTE_TOOLS:
                 gap = f"{name}：{result['error']}"
                 if gap not in self.material.extra["gaps"]:
                     self.material.extra["gaps"].append(gap)
+        self._evidence_key = self.evidence_key()
         self._record(name, args, stage, result, failed, started)
-        return {"result": result, "evidence_delta": delta, "charged": True}, failed
+        return {"result": result, "evidence_delta": int(self._evidence_key != before), "charged": True}, failed

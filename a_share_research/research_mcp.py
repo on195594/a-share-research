@@ -28,7 +28,7 @@ from a_share_research.model_profile import ActiveProfile, load_active
 from a_share_research.prompts import output_schema, render_prompt, schema_facts
 from a_share_research.report import SourceDoc
 from a_share_research.research_tools import (
-    COMPUTE_TOOLS, EVIDENCE_EXPLORE_TOOLS, EVIDENCE_REPAIR_TOOLS, TOOLS, TOOL_VALIDATORS, EvidenceSession,
+    COMPUTE_TOOLS, EVIDENCE_EXPLORE_TOOLS, EVIDENCE_REPAIR_TOOLS, TOOLS, EvidenceSession,
 )
 from a_share_research.reviewing import ReviewFormatError, ReviewLedger, digest
 
@@ -257,7 +257,7 @@ STAGE_TOOLS = {
     "review": {"evidence": [], "submit": "review_decide"},
     "repair": {"evidence": sorted(EVIDENCE_REPAIR_TOOLS), "submit": "submit_patch", "fallback_submit": "submit_draft"},
 }
-VALIDATORS = {tool.name: Draft202012Validator(tool.input_schema) for tool in CONTROL_TOOLS} | TOOL_VALIDATORS
+VALIDATORS = {tool.name: Draft202012Validator(tool.input_schema) for tool in CONTROL_TOOLS}
 _DRAFT_VALIDATOR = Draft202012Validator(DRAFT_SCHEMA)
 _ONE_OF_HINTS = (
     (CITE_SCHEMA, "原文引文须含 source、page、quote，表格引文须含 ref（可选 period），二者不可混用且不可为 null"),
@@ -482,7 +482,7 @@ class ResearchSession:
                 raise RepairFormatError("合并后的草稿格式无效：" + message)
             return _receipt(self._submit(merged))
         try:
-            value, failed = self.evidence.call(name, args, self.stage, validated=True)
+            value, failed = self.evidence.call(name, args, self.stage)
             return _receipt(value, error=failed)
         finally:
             self._material_blocks.clear()
@@ -508,13 +508,12 @@ class ResearchSession:
             if name not in catalog:
                 raise MCPError(types.INVALID_PARAMS, f"工具 {name} 不可用；请用 tools/list 查询本次工具集")
             try:
-                if message := _schema_error(VALIDATORS[name], args):
+                if name in VALIDATORS and (message := _schema_error(VALIDATORS[name], args)):
                     if name == "record_call":
                         raise ValueError("调用审计字段无效：" + message.partition(": ")[0])
                     if name == "review_decide":
                         raise ReviewFormatError(message)
-                    return _receipt({"result": {"error": message}, "evidence_delta": 0, "charged": False}
-                                    if name in evidence_tools else {"error": message}, error=True)
+                    return _receipt({"error": message}, error=True)
                 return self._call(name, args)
             except ReviewFormatError as exc:
                 if self.stage == "review" and self.reviewed_binding is None:

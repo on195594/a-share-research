@@ -18,6 +18,31 @@ PEER_CAPTURE = json.loads(Path(__file__).with_name('data').joinpath('sw-industry
 PEER_SUBJECT, PEER_MEMBERS = pd.DataFrame(PEER_CAPTURE['subject']), pd.DataFrame(PEER_CAPTURE['l3_members'])
 
 
+def test_industry_fetch_rejects_missing_columns_before_filtering(monkeypatch):
+    from datetime import datetime, timedelta
+    from a_share_research import conditions
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(DATA["calendar"]["params"]["end_date"]).replace(tzinfo=tz) + timedelta(days=1)
+
+    monkeypatch.setattr(industry, "datetime", Clock)
+
+    def query(api, **params):
+        if api == "index_member_all":
+            return pd.DataFrame(DATA["subject" if "ts_code" in params else "membership"]["rows"])
+        if api == "trade_cal":
+            assert params == DATA["calendar"]["params"]
+            return pd.DataFrame(DATA["calendar"]["rows"])
+        assert api == "daily"
+        return pd.DataFrame(next(iter(DATA["daily"].values()))["rows"]).drop(columns="ts_code")
+
+    monkeypatch.setattr(conditions, "query", query)
+    with pytest.raises(SourceError, match="daily 缺少"):
+        industry.industry_trend(DATA["code"], DATA["level"])
+
+
 def test_live_aggregates_have_exact_reproducible_inputs():
     rows = industry.industry_rows(DATA)
     industry.validate_rows(rows, rows)

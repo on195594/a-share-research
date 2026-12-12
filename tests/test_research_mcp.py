@@ -130,6 +130,20 @@ async def test_explore_system_and_tool_declarations_match_across_captured_compan
     assert prefixes[0] == prefixes[1]
 
 
+@pytest.mark.parametrize("years", [0.01, 1e-10])
+async def test_out_of_range_calculation_is_correctable(scan_db, years):
+    run = bind(scan_db)
+    args = dict(label="年化回报", operation="annual_return", holding_years=years,
+                left=dict(assumption="终值", value=2, unit="元"), right=dict(assumption="买入", value=1, unit="元"))
+    async with connected(run) as client:
+        bad = await client.call_tool("calculate", args)
+        assert bad.is_error and "数值范围" in bad.structured_content["result"]["error"]
+        assert bad.structured_content["evidence_delta"] == 0
+        fixed = await client.call_tool("calculate", args | {"holding_years": 1})
+        assert fixed.structured_content["result"]["values"] == {"result": "100.00"}
+    assert not run.failure and not run.material.extra["gaps"]
+
+
 async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
     run = bind(scan_db)
     args = {"label": "经营现金流差额", "operation": "difference",
@@ -334,6 +348,95 @@ async def test_replay_eof_detects_changed_evidence(scan_db):
             await client.list_tools()
             # Simulate an erroneous host-side change after the freeze.
             del run.material.pages[9]
+
+
+async def test_rejects_bad_arguments_before_download_and_charges_only_real_fetches(scan_db, monkeypatch):
+    from a_share_research import sources
+
+    run = bind(scan_db)
+    calls = []
+    doc = run.material.doc
+    pages = [run.material.pages.get(i, "") for i in range(1, max(run.material.pages) + 1)]
+    raw = [run.material.raw_pages.get(i, "") for i in range(1, len(pages) + 1)]
+    doc.pages = doc.raw_pages = []
+    before = run.material.source_registry()
+
+    def download(candidate):
+        calls.append(candidate.url)
+        candidate.pages, candidate.raw_pages = pages, raw
+
+    monkeypatch.setattr(sources, "fetch", download)
+    async with connected(run) as client:
+        for args in ({"page": 0}, {"page": 1.0}, {"count": 1.0}, {"query": "字" * 121}, {"source": "D99"}):
+            rejected = await client.call_tool("read_disclosure", {"source": "D0"} | args)
+            assert rejected.is_error and not rejected.structured_content["charged"]
+        for tool, args in [("announcements", {"code": "600519", "days": 1.0}),
+                           ("industry_trend", {"code": "123456"}), ("macro", {"series": "pmi", "count": 1.0})]:
+            rejected = await client.call_tool(tool, args)
+            assert rejected.is_error and not rejected.structured_content["charged"]
+        assert not calls
+        for charged in (True, False):
+            rejected = await client.call_tool("read_disclosure", {"source": "D0", "page": len(pages) + 1})
+            assert rejected.is_error and rejected.structured_content["charged"] is charged
+        assert len(calls) == 1 and run.material.source_registry() == before
+        good = await client.call_tool("read_disclosure", {"source": "D0", "page": 1, "count": 1, "query": "字" * 120})
+        assert not good.is_error
+        cached = await client.call_tool("read_disclosure", {"source": "D0", "page": len(pages) + 2})
+        assert cached.is_error and not cached.structured_content["charged"]
+        assert not run.material.extra["gaps"]
+
+
+@pytest.mark.parametrize("fault", ["bad_date", "internal"])
+async def test_financial_normalization_at_tool_boundary(scan_db, monkeypatch, fault):
+    import pandas as pd
+    from a_share_research.core.providers import tushare_common, tushare_financials
+
+    run = bind(scan_db)
+    monkeypatch.setenv("TUSHARE_TOKEN", "fixture")
+    frame = pd.DataFrame([dict(ts_code="002648.SZ", ann_date="20260324", end_date="20251231",
+                               update_flag="1", profit_dedt=6291539606.92)])
+    monkeypatch.setattr(tushare_common.TushareClient, "query", lambda *_a, **_kw: frame)
+    if fault == "bad_date":
+        frame.loc[0, "ann_date"] = "20260230"
+        async with connected(run) as client:
+            result = await client.call_tool("financials", {"code": "002648"})
+            assert result.is_error and "SCHEMA_CHANGED" in result.content[0].text
+            assert not (await client.call_tool("research_methods", {"query": "风险"})).is_error
+        assert run.material.extra["gaps"] and not run.failure
+    else:
+        def broken(*args, **kwargs):
+            raise TypeError("internal defect")
+
+        monkeypatch.setattr(tushare_financials, "normalize_columns", broken)
+        with pytest.raises(RuntimeError, match="研究服务执行失败"):
+            async with connected(run) as client:
+                with pytest.raises(MCPError):
+                    await client.call_tool("financials", {"code": "002648"})
+        assert run.failure["category"] == "pipeline_error"
+        assert not run.evidence.failures and not run.evidence.traces and not run.material.extra["gaps"]
+
+
+@pytest.mark.parametrize("tool", ["peers", "financials"])
+async def test_internal_failure_is_not_a_source_gap(scan_db, monkeypatch, tool):
+    from a_share_research import market
+
+    run = bind(scan_db)
+
+    def broken(*args, **kwargs):
+        raise TypeError("internal defect")
+
+    if tool == "peers":
+        monkeypatch.setattr(market, "client", broken)
+    else:
+        from a_share_research.core.providers.tushare_common import TushareClient
+        monkeypatch.setenv("TUSHARE_TOKEN", "fixture")
+        monkeypatch.setattr(TushareClient, "query", broken)
+    with pytest.raises(RuntimeError, match="研究服务执行失败"):
+        async with connected(run) as client:
+            with pytest.raises(MCPError):
+                await client.call_tool(tool, {"code": "002648"})
+    assert run.failure["category"] == "pipeline_error"
+    assert not run.evidence.failures and not run.evidence.traces and not run.material.extra["gaps"]
 
 
 async def test_source_conflict_disconnects_and_keeps_held_page(scan_db):

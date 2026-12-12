@@ -85,15 +85,10 @@ def _membership(frame, level: str, *, single: bool = True):
 
 def industry_peers(code: str, level: str = "l3") -> dict:
     """Companies in the same current SW2021 industry (TuShare), the screen's own classification."""
-    try:
-        pro = market.client()
-        subject = market.query(pro, "index_member_all", ts_code=stock_codes.to_tushare_stock_code(code), is_new="Y")
-        row = _membership(subject, level)
-        members = market.query(pro, "index_member_all", **{f"{level}_code": row[f"{level}_code"]}, is_new="Y")
-    except SourceError:
-        raise
-    except Exception as exc:
-        raise SourceError(f"TuShare index_member_all: {exc}") from exc
+    pro = market.client()
+    subject = market.query(pro, "index_member_all", ts_code=stock_codes.to_tushare_stock_code(code), is_new="Y")
+    row = _membership(subject, level)
+    members = market.query(pro, "index_member_all", **{f"{level}_code": row[f"{level}_code"]}, is_new="Y")
     return peer_members(subject, members, level)
 
 
@@ -219,10 +214,13 @@ def _pages(pdf: Path, sha: str, mode: str) -> list[str]:
             return pages
         if cache.exists():
             log.warning("re-extracting %s: cached text is damaged or from another PDF/extractor", cache.name)
-        text = subprocess.run(
-            ["pdftotext", mode, "-enc", "UTF-8", str(pdf), "-"],
-            capture_output=True, text=True, check=True, timeout=120,
-        ).stdout
+        try:
+            text = subprocess.run(
+                ["pdftotext", mode, "-enc", "UTF-8", str(pdf), "-"],
+                capture_output=True, text=True, check=True, timeout=120,
+            ).stdout
+        except (subprocess.SubprocessError, UnicodeDecodeError) as exc:
+            raise SourceError("PDF 文本提取失败") from exc
         pages = text.split("\f")[:-1] if text.endswith("\f") else text.split("\f")
         saved = identity | {"pages": pages}
         _write_atomic(cache, json.dumps(saved, ensure_ascii=False).encode())

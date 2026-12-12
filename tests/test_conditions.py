@@ -60,7 +60,7 @@ def test_changes_register_and_check_without_granting_unseen_numbers():
     assert any(p['where'] == 'stance' for p in checking.check(draft, mat))
     corrupted = deepcopy(row)
     corrupted['values'][days[-1]] = '987654.32'
-    with pytest.raises(ValueError, match='不同版本'):
+    with pytest.raises(sources.SourceError, match='不同版本'):
         tools._condition_rows([corrupted])
 
 

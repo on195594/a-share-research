@@ -41,7 +41,10 @@ def days_from_calendar(sample):
         raise sources.SourceError("trade_cal 缺少日期/开市/交易所列；请重新取 SSE 交易日历")
     days = []
     for row in frame.to_dict("records"):
-        day = date.fromisoformat(str(row["cal_date"])).strftime("%Y%m%d")
+        try:
+            day = date.fromisoformat(str(row["cal_date"])).strftime("%Y%m%d")
+        except ValueError:
+            raise sources.SourceError("trade_cal 交易日期格式异常") from None
         if row['exchange'] != 'SSE' or str(row['is_open']) != '1' or not params['start_date'] <= day <= params['end_date']:
             raise sources.SourceError("trade_cal 交易日身份或范围不符；请重新取 SSE 开市日历")
         days.append(day)
@@ -198,6 +201,8 @@ def industry_trend(code, level='l2'):
             raise sources.SourceError(f'{api} 无数据：{params}；请检查该交易日数据是否已发布，稍后重试')
         if len(frame) >= 6000:
             raise sources.SourceError(f'{api} 达到6000行，可能截断；需升级分页取数，不能用不完整截面')
+        if 'fields' in params and not set(params['fields'].split(',')) <= set(frame.columns):
+            raise sources.SourceError(f'{api} 缺少请求的行业截面字段')
         if members is not None:
             frame = frame.loc[frame['ts_code'].isin(members)]
         return {'api': api, 'params': params, 'rows': market.frame_records(frame)}

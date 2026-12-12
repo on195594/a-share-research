@@ -8,6 +8,10 @@ import pandas as pd
 
 from a_share_research import market, db, sources
 
+class CommodityError(ValueError):
+    """A user-supplied symbol is invalid or missing from the current directory."""
+
+
 MACRO = {
     "pmi": ("cn_pmi", {"pmi010000": ("制造业PMI", "指数"), "pmi010400": ("制造业生产指数", "指数"),
                        "pmi010500": ("制造业新订单指数", "指数")}),
@@ -33,7 +37,7 @@ EXCHANGES = {"SHFE": "SHF", "DCE": "DCE", "CZCE": "ZCE", "INE": "INE", "GFEX": "
 def query(api, **params):
     try:
         return market.query(market.client(), api, **params)
-    except Exception as exc:
+    except sources.SourceError as exc:
         message = market.redact_error(exc)
         raise sources.SourceError(f"TuShare {api} 未取得数据：{message}；请检查品种/交易所参数；权限或频次问题请记录缺口并使用其他已取得证据") from None
 
@@ -134,11 +138,11 @@ def commodities(exchange="SHFE"):
 
 def commodity(code):
     if not isinstance(code, str) or not re.fullmatch(r"[A-Z]{1,3}\.(SHF|DCE|ZCE|INE|GFE)", code):
-        raise ValueError("code 须为主力连续代码；先用 commodities(exchange) 查目录，例如 AL.SHF")
+        raise CommodityError("code 须为主力连续代码；先用 commodities(exchange) 查目录，例如 AL.SHF")
     exchange = next(k for k, v in EXCHANGES.items() if v == code.split('.')[1])
     item = next((r for r in commodities(exchange) if r["code"] == code), None)
     if not item or not isinstance(item["unit"], str) or not item["unit"].strip():
-        raise ValueError("目录中未找到该品种及报价单位；请用 commodities 查可用代码")
+        raise CommodityError("目录中未找到该品种及报价单位；请用 commodities 查可用代码")
     end = datetime.now(db.SHANGHAI).date() - timedelta(days=1)
     params = {"ts_code": code, "start_date": (end - timedelta(days=400)).strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d")}
     frame = query("fut_daily", **params)

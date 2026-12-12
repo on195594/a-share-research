@@ -14,6 +14,10 @@ RETURN_DRIFT = Decimal("0.03")  # Same-material annual-return sensitivity in cap
 MAX_EXIT_PE = 200
 
 
+class CalculationError(ValueError):
+    """An unsupported calculation or missing input the author can correct."""
+
+
 def years(table: list[dict]) -> list[int]:
     annual = [int(p[:4]) for row in table if row["id"].startswith("T.")
               for p in row.get("values", {}) if re.fullmatch(r"\d{4}-12-31", p)]
@@ -33,7 +37,7 @@ def finite_number(value, *, accepted=(int, float, str, Decimal)) -> Decimal | No
 def annual_return(total: Decimal, cost: Decimal, years: Decimal) -> Decimal:
     """Compound annual return of `total` (exit value plus undistributed-reinvested dividends) over `cost`."""
     if total < 0 or cost <= 0:
-        raise ValueError("年化回报要求退出价值加累计分红非负、买入价值为正；请调整正常化假设或用 not_priced")
+        raise CalculationError("年化回报要求退出价值加累计分红非负、买入价值为正；请调整正常化假设或用 not_priced")
     with localcontext() as context:
         context.prec = 40
         return (total / cost) ** (1 / years) - 1
@@ -105,7 +109,7 @@ def json_numbers(value):
     if isinstance(value, Decimal):
         result = float(value)
         if not (-float('inf') < result < float('inf')):
-            raise ValueError("情景测算数值超出 JSON 可表示范围，请核对假设")
+            raise CalculationError("情景测算数值超出 JSON 可表示范围，请核对假设")
         return result
     if isinstance(value, dict):
         return {key: json_numbers(item) for key, item in value.items()}
@@ -127,7 +131,7 @@ def _cell(table: list[dict], ref: str, period: str) -> Decimal:
     raw = row.get("exact_values", {}).get(period, row.get("values", {}).get(period))
     value = finite_number(raw)
     if value is None:
-        raise ValueError(f"缺少有效的 {ref}[{period}]，请补齐报告财务或行情表")
+        raise CalculationError(f"缺少有效的 {ref}[{period}]，请补齐报告财务或行情表")
     return value
 
 
@@ -152,7 +156,7 @@ def expected(totals: dict, probabilities: dict, *, close, cap, base_close, base_
     """
     weights = {name: Decimal(probabilities[name]) for name in SCENARIOS}
     if sum(weights.values()) != 1 or min(weights.values()) < 0:
-        raise ValueError("情景概率须非负且合计为 1")
+        raise CalculationError("情景概率须非负且合计为 1")
     total = sum(weights[name] * totals[name] for name in SCENARIOS)
     support = base_close * total / (base_cap * (1 + r) ** horizon)
     stretched = base_close * total / (base_cap * (1 + r_low) ** horizon)
@@ -224,14 +228,14 @@ def at(calc: dict, close, day: str) -> dict:
 def _compute(value, table, market_date, pe_reference, consensus):
     errors = problems(value, table)
     if errors:
-        raise ValueError("；".join(errors))
+        raise CalculationError("；".join(errors))
     as_of = date.fromisoformat(market_date)
     close = _cell(table, "M.close", market_date)
     if "not_priced" in value:
         return {"rule": RULE, "not_priced": True, "as_of": market_date, "close": close}
     cap = _cell(table, "M.total_mv", market_date)
     if close <= 0 or cap <= 0:
-        raise ValueError("M.close 与 M.total_mv 须为正数，无法计算当前价格下的回报")
+        raise CalculationError("M.close 与 M.total_mv 须为正数，无法计算当前价格下的回报")
     r, r_low = HURDLE_RATE, STRETCHED_RATE
     target_years = years(table)
     base_year = target_years[0] - 1
@@ -239,7 +243,7 @@ def _compute(value, table, market_date, pe_reference, consensus):
     exit_date = date(target_years[-1] + 1, 4, 30)
     horizon = Decimal((exit_date - as_of).days) / Decimal("365.25")
     if horizon <= 0:
-        raise ValueError(f"行情日须早于退出日 {exit_date.isoformat()}")
+        raise CalculationError(f"行情日须早于退出日 {exit_date.isoformat()}")
     payout = finite_number(value["payout_pct"]) / 100
 
     def price(total, rate):
@@ -356,7 +360,7 @@ def program_rows(value, table: list[dict], market_date: str) -> list[dict]:
     """
     priced = pricing_inputs(value)
     if priced is None:
-        raise ValueError("valuation 须为三情景对象（basis、years、scenarios、payout_pct）；not_priced 不测算价格")
+        raise CalculationError("valuation 须为三情景对象（basis、years、scenarios、payout_pct）；not_priced 不测算价格")
     # Rationale is checked in the report itself; a draft may price its scenarios before writing it.
     calc = compute(priced | {"rationale": [{"text": "valuation 工具测算", "cites": []}]}, table, market_date)
     v2 = calc["v2"]

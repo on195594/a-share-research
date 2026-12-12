@@ -252,8 +252,7 @@ def test_full_width_submission_is_rejected_by_the_request_model():
 def test_full_width_input_gets_each_boundary_error():
     assert not stock_codes.KEY_RE.fullmatch('６０３６０６')
     assert not stock_codes.CODE_RE.fullmatch('６０３６０６.SH')
-    with pytest.raises(ValueError, match='公司代码必须为六位数字'):
-        research_tools.ResearchTools.code('６０３６０６')
+    assert not research_tools.TOOL_VALIDATORS["industry_trend"].is_valid({"code": "６０３６０６"})
 
 
 @pytest.mark.parametrize('code', ['６０３６０６', '603606.SS', '60360'])
