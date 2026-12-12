@@ -195,7 +195,7 @@ def test_freeze_queues_blind_research_for_eligible_candidates_once(tmp_path, mon
 
     # A blind report is usable. The same formal report in holdings mode cannot supply a blind card.
     for code, request in [(codes[1], {}), (codes[4], {'holdings_context': True})]:
-        ident = db.create_run(conn, code, f'report-{code}', status='done', run_request=UserQuestionRun(**request))
+        ident = db.create_run(conn, code, f'report-{code}', status='done', **UserQuestionRun(**request).db_fields())
         db.save_report(conn, ident, code, '虚构公司', '2025', True, None, {})
     replay_id = research_queries.enqueue_blind_run(conn, f'batch{batch_id}:{codes[0]}', code=codes[0],
                                                   requester='screening-batch', run_request=BatchScreenRun())

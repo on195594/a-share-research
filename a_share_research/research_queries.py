@@ -320,9 +320,10 @@ def insert_research_run(conn: sqlite3.Connection, code: str, request_id: str, na
     """A repeated key must describe the same intent and inputs, excluding the server's snapshot."""
     if isinstance(run_request, (report.PriceRun, report.DiagnosticRun)):
         raise RequestError("此入口仅受理研究任务")
-    run_id = db.create_run(conn, code, request_id, name=name, run_request=run_request, created_at=created_at)
+    fields = run_request.db_fields()
+    run_id = db.create_run(conn, code, request_id, name=name, created_at=created_at, **fields)
     previous = conn.execute("SELECT kind, intent, company_key, request FROM runs WHERE id=?", (run_id,)).fetchone()
-    request = report.request_payload(run_request)
+    request = fields["payload"]
     request.pop("holdings_snapshot", None)
     if (previous["kind"] != "research" or previous["intent"] != run_request.intent
             or previous["company_key"] != code or request_intent(previous["request"]) != request):

@@ -30,35 +30,39 @@ RunIntent = Literal["user_question", "continuation", "event_review", "batch_scre
                     "blind_second_check", "capital_followup", "feedback", "price", "diagnostic"]
 
 
-class _QuestionWithHoldings(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class _Run(BaseModel, extra="forbid", strict=True):
+    intent: RunIntent
+
+    def db_fields(self) -> dict:
+        payload = self.model_dump(mode="json", exclude={"intent"}, exclude_defaults=True)
+        return {"intent": self.intent, "payload": payload}
+
+
+class _QuestionWithHoldings(_Run):
     question: str = ""
     holdings_context: bool = False
     holdings_snapshot: dict | None = None
+    parent_report_id: int | None = None
 
 
-class UserQuestionRun(_QuestionWithHoldings):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class _CompanyRun(_QuestionWithHoldings):
+    company_query: str | None = None
+
+
+class UserQuestionRun(_CompanyRun):
     intent: Literal["user_question"] = "user_question"
-    parent_report_id: int | None = None
-    company_query: str | None = None
 
 
-class ContinuationRun(_QuestionWithHoldings):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class ContinuationRun(_CompanyRun):
     intent: Literal["continuation"] = "continuation"
-    parent_report_id: int | None = None
-    company_query: str | None = None
 
 
-class EventReviewRun(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class EventReviewRun(_Run):
     intent: Literal["event_review"] = "event_review"
     events: list[PublicDisclosureEvent]
 
 
-class BatchScreenRun(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class BatchScreenRun(_Run):
     intent: Literal["batch_screen"] = "batch_screen"
 
 
@@ -80,38 +84,31 @@ class DiscoveryTrigger(BaseModel):
     one_off: bool = False
 
 
-class DiscoveryScreenRun(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class DiscoveryScreenRun(_Run):
     intent: Literal["discovery_screen"] = "discovery_screen"
     events: list[PublicDisclosureEvent] = Field(default_factory=list)
     trigger: DiscoveryTrigger | None = None
 
 
-class BlindSecondCheckRun(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class BlindSecondCheckRun(_Run):
     intent: Literal["blind_second_check"] = "blind_second_check"
 
 
-class CapitalFollowupRun(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class CapitalFollowupRun(_Run):
     intent: Literal["capital_followup"] = "capital_followup"
     question: str = ""
 
 
 class FeedbackRun(_QuestionWithHoldings):
-    model_config = ConfigDict(extra="forbid", strict=True)
     intent: Literal["feedback"] = "feedback"
     feedback: dict
-    parent_report_id: int | None = None
 
 
-class PriceRun(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class PriceRun(_Run):
     intent: Literal["price"] = "price"
 
 
-class DiagnosticRun(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+class DiagnosticRun(_Run):
     intent: Literal["diagnostic"] = "diagnostic"
 
 
@@ -121,10 +118,6 @@ RunRequest = Annotated[
     Field(discriminator="intent"),
 ]
 _RUN_ADAPTER = TypeAdapter(RunRequest)
-
-
-def request_payload(run_request: RunRequest) -> dict:
-    return run_request.model_dump(mode="json", exclude={"intent"}, exclude_defaults=True)
 
 
 def stored_run_request(intent: RunIntent, payload: dict) -> RunRequest:

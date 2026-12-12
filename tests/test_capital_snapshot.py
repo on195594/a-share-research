@@ -283,7 +283,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     for code in ('600991', '600995', '600997'):
         run = db.create_run(conn, code, status='done')
         db.save_report(conn, run, code, '候选' + code, '2026Q3', True, body['verdict'], body)
-    run = db.create_run(conn, '600991', status='done', run_request=UserQuestionRun(holdings_context=True))
+    run = db.create_run(conn, '600991', status='done', **UserQuestionRun(holdings_context=True).db_fields())
     db.save_report(conn, run, '600991', '敏感报告', '2026Q3', True, body['verdict'], body | dict(summary='other account', gaps=['账户持仓 100 股的回款排期']))
     conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES (? ,?,'20261201','{}',?)",
                  ('researching', AS_OF.isoformat(), json.dumps(tracked_groups([{'code': '600991.SH', 'name': '持仓'}], small=[{'code': '600996.SH', 'name': '机械前列', 'industry': '有色金属'}]))))

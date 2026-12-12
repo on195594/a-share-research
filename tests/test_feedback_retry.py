@@ -108,7 +108,7 @@ def test_retry_keeps_followup_and_price_kind_and_is_idempotent(web):
     original = web.conn.execute('SELECT request FROM runs WHERE id=?', (followup,)).fetchone()[0]
     assert web.conn.execute('SELECT request FROM runs WHERE id=?', (retry,)).fetchone()[0] == original
     assert followup not in [r['id'] for r in reading.active_runs(web.conn)]
-    price = db.create_run(web.conn, '600519.SH', 'price-failed', run_request=PriceRun(), status='failed')
+    price = db.create_run(web.conn, '600519.SH', 'price-failed', **PriceRun().db_fields(), status='failed')
     html = web.run_page(request, price).body.decode()
     assert '重试价格参考' in html and 'action="/research"' not in html
     new_price = service.retry_run(web.conn, price)
@@ -211,7 +211,7 @@ def test_historical_report_links_newer_formal_even_when_it_failed(web):
 
 def test_price_progress_is_not_research_progress(web):
     request, _ = browser_request(web)
-    run = db.create_run(web.conn, '600519.SH', 'local-price-progress', run_request=PriceRun(), status='running')
+    run = db.create_run(web.conn, '600519.SH', 'local-price-progress', **PriceRun().db_fields(), status='running')
     db.update_run(web.conn, run, step='price', started_at=db.now())
     html = web.run_page(request, run).body.decode()
     assert '正在获取行情并计算价格参考' in html

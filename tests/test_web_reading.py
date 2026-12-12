@@ -117,7 +117,7 @@ def test_diagnostic_queue_reports_formal_research_and_background_work(web):
     from a_share_research import db, scans, service
 
     conn = web.conn
-    diagnostic = db.create_run(conn, '603606.SH', 'queued-diagnostic', run_request=DiagnosticRun())
+    diagnostic = db.create_run(conn, '603606.SH', 'queued-diagnostic', **DiagnosticRun().db_fields())
     _, idle_key = run_progress(web, diagnostic)
     service.submit(conn, '603606', 'diagnostic-blocker-research')
     scans.submit(conn)

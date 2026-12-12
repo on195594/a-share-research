@@ -236,7 +236,7 @@ def test_price_request_scopes_ids_and_price_tools_read_the_saved_reference(web, 
         as_of = f'{day[:4]}-{day[4:6]}-{day[6:]}'
         body = {'code': '600900.SH', 'name': '长江电力', 'as_of': as_of, 'expires': as_of,
                 'levels': price.compute(data['stock'], data['benchmark'])}
-        done = db.create_run(web.conn, '600900.SH', run_request=PriceRun(), name=body['name'], status='done')
+        done = db.create_run(web.conn, '600900.SH', **PriceRun().db_fields(), name=body['name'], status='done')
         price.publish(web.conn, done, '600900.SH', body['name'], body)
         assert tool_data(tools, first, 'research_status', {'run_id': done})['data']['price'] == body
         assert tool_data(tools, first, 'research_status', {'run_id': done, 'compact': False})['data']['price'] == body

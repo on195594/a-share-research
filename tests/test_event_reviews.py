@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import db, prompts, research, scans, service, sources
+from a_share_research import db, prompts, research, research_queries, scans, service, sources
+from a_share_research.report import EventReviewRun
 from a_share_research.material import Material
 from support.valuation import BODY, RECORD
 from support.continuation import load
@@ -223,8 +224,9 @@ def test_old_payloads_keep_their_idempotency_key(conn):  # noqa: F811
     old = service.submit(conn, '603606', 'scan-legacy')
     payload = '{"feedback": null, "parent_report_id": null, "question": ""}'
     conn.execute("UPDATE runs SET request=? WHERE id=?", (payload, old))
-    assert service.submit(conn, '603606', 'scan-legacy', events=[]) == old
-    assert conn.execute('SELECT request FROM runs WHERE id=?', (old,)).fetchone()[0] == payload
+    assert service.submit(conn, '603606', 'scan-legacy') == old
+    saved = conn.execute('SELECT intent, request FROM runs WHERE id=?', (old,)).fetchone()
+    assert tuple(saved) == ('continuation', payload)
 
 
 def test_weekly_keeps_open_events_failures_and_coverage_gap_after_recovery(scan_db):
@@ -316,7 +318,8 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
         documents = json.loads((DATA / 'unit-scope-pages.json').read_text())['documents']
         material.doc = sources.Document(**next(d['document'] for d in documents if d['document']['code'] == material.code))
         event.update({k: getattr(material.doc, k) for k in ('title', 'announced', 'url')}, kind='periodic')
-    run = service.submit(connection, '600519', 'scan-1-600519', events=[scans.event_context(event)])
+    run = research_queries.enqueue_blind_run(connection, 'scan-1-600519', code='600519',
+                                              run_request=EventReviewRun(events=[scans.event_context(event)]))
     material.extra['catalog'] = {'D0': material.doc.info()}  # gather() always lists the start report.
     snapshot = material.snapshot()
     seen = {}

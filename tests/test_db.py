@@ -278,7 +278,7 @@ def test_typed_run_intents_round_trip_without_redundant_json(tmp_path):
             ("batch_screen", {}), ("blind_second_check", {}), ("discovery_screen", {"events": [event]}),
         ):
             request = adapter.validate_python(payload | {"intent": intent})
-            run = db.create_run(conn, doc.code, run_request=request)
+            run = db.create_run(conn, doc.code, **request.db_fields())
             row = conn.execute("SELECT * FROM runs WHERE id=?", (run,)).fetchone()
             assert row["intent"] == intent and json.loads(row["request"]) == payload
             assert row["parent_report_id"] == payload.get("parent_report_id")

@@ -16,7 +16,7 @@ DATA = Path(__file__).parent / 'data'
 def publish(conn, sample, request_id, *, run_request=UserQuestionRun(), requester=None):
     code = sample['code'][:6]
     key = research_queries.request_key(requester, request_id) if requester else request_id
-    run = db.create_run(conn, code, key, run_request=run_request)
+    run = db.create_run(conn, code, key, **run_request.db_fields())
     db.save_report(conn, run, code, sample['name'], sample['period'], True, sample['verdict'], sample['body'])
     db.update_run(conn, run, status='done', finished_at=db.now())
     return conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]

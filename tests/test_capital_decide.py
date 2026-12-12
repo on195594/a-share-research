@@ -38,7 +38,7 @@ SAMPLES = json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20
 
 def publish_sample(conn, report, *, request=UserQuestionRun()):
     code = report['code'][:6]
-    run = db.create_run(conn, code, status='done', run_request=request)
+    run = db.create_run(conn, code, status='done', **request.db_fields())
     # Structural provenance for captured judgments: not an assertion about the historical author's input.
     data = dict(market_date=report['body']['market_date'], capture=report['id'], extra={'context': []})
     db.update_run(conn, run, created_at=report['created_at'], finished_at=report['finished_at'], identity='{"contract":26}')
@@ -205,7 +205,7 @@ def test_session_uses_frozen_research_limit(ready_account, monkeypatch, limit):
 def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeypatch):
     ctx, owner = account
     conn = ctx.connection
-    db.create_run(conn, '600991', status='running', run_request=UserQuestionRun(holdings_context=True))
+    db.create_run(conn, '600991', status='running', **UserQuestionRun(holdings_context=True).db_fields())
     question = '利润是否转化为现金流？'
     proposal = KEEP | dict(research=[dict(target=dict(kind='preset_question', code='600991', index=1))])
     first = invoke(ctx, 'capital_decision_request', {})['data']
@@ -263,7 +263,7 @@ def test_research_question_resolves_index_on_the_selected_blind_card(account, mo
     run = db.create_run(conn, '600991', status='done')
     db.save_report(conn, run, '600991', '候选', real['period'], True, real['verdict'], real['body'] | dict(gaps=CARD_GAPS))
     # A newer holdings-aware variant must never supply gap text for a blind follow-up.
-    private = db.create_run(conn, '600991', status='done', run_request=UserQuestionRun(holdings_context=True))
+    private = db.create_run(conn, '600991', status='done', **UserQuestionRun(holdings_context=True).db_fields())
     db.save_report(conn, private, '600991', '候选', real['period'], True, real['verdict'],
                    real['body'] | dict(gaps=['知仓私有缺口']))
     invoke(ctx, 'capital_decision_request', {})

@@ -28,7 +28,7 @@ async def main():
         if sys.argv[1] == "research":
             path = Path("tests/data/600519-frozen-run-7.json.gz")
             material = Material.from_snapshot(json.loads(gzip.decompress(path.read_bytes())))
-            run = db.create_run(conn, material.code, run_request=UserQuestionRun(), status="running")
+            run = db.create_run(conn, material.code, status="running", **UserQuestionRun().db_fields())
             session = ResearchSession(conn, run, material, ReviewLedger(),
                                       effective_model_call_limit=2, deadline=time.monotonic() + 60)
         else:

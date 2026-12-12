@@ -262,7 +262,7 @@ def test_integrity_rejects_tampered_cycle_history(bound_book, field, value, prob
 
 def test_price_reference_and_run_status_commit_together(tmp_path):
     conn = db.migrate_database(tmp_path / "app.db")
-    run_id = db.create_run(conn, "600900.SH", run_request=PriceRun(), name="长江电力", status="running")
+    run_id = db.create_run(conn, "600900.SH", **PriceRun().db_fields(), name="长江电力", status="running")
     body = price.compute(PRICES["stock"], PRICES["benchmark"]) | {"as_of": "2026-10-20", "expires": "2026-10-27"}
     conn.execute("CREATE TRIGGER fail_finish BEFORE UPDATE OF status ON runs"
                  " BEGIN SELECT RAISE(ABORT, 'injected failure'); END")

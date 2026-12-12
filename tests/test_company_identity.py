@@ -111,7 +111,7 @@ def test_latest_price_resolves_both_code_forms(conn, stored_code):
     as_of = f"{day[:4]}-{day[4:6]}-{day[6:]}"
     # Expiry is deliberately set to the captured day; only cache identity is under test.
     body = {"code": "600900.SH", "name": "长江电力", "as_of": as_of, "expires": as_of, "levels": levels}
-    run_id = db.create_run(conn, stored_code, run_request=PriceRun(), name=body["name"])
+    run_id = db.create_run(conn, stored_code, **PriceRun().db_fields(), name=body["name"])
     price.publish(conn, run_id, stored_code, body["name"], body)
     bare = reading.latest_price(conn, "600900")
     suffixed = reading.latest_price(conn, "600900.SH")

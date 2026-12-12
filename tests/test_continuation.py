@@ -346,7 +346,7 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
     conn = db.migrate_database(tmp_path / 'continuation.db')
     load(conn, code='600519.SH')
     if intent == 'batch_screen':
-        run = db.create_run(conn, '600519', 'batch-1-600519', run_request=BatchScreenRun())
+        run = db.create_run(conn, '600519', 'batch-1-600519', **BatchScreenRun().db_fields())
     else:
         run = service.submit(conn, '600519', 'continued', **request_args)
     material = deepcopy(MATERIAL)

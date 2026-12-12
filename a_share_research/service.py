@@ -193,7 +193,7 @@ def request_feedback(conn, requester: str, report_id: int, request_id: str, loca
 
 def submit(conn, code: str, request_id: str, *, name: str | None = None,
            question: str = "", parent_report_id: int | None = None, feedback: dict | None = None,
-           events: list[dict] | None = None, requester: str | None = None, company_query: str | None = None,
+           requester: str | None = None, company_query: str | None = None,
            holdings_context: bool | None = None, holdings_snapshot: dict | None = None,
            independent: bool = False) -> int:
     """Queue one research run. holdings_context=None follows the parent for feedback and is blind otherwise;
@@ -203,14 +203,10 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
     question = question.strip()
     research_queries.validate_independent(independent, question=question, parent_report_id=parent_report_id,
                                           feedback=feedback, holdings_context=holdings_context)
-    if events and (question or parent_report_id is not None or feedback is not None or holdings_context or independent):
-        raise RequestError("公告核查不能携带自定义问题、前序报告、反馈、持仓上下文或独立二检", 400)
-    run_request: report_body.RunRequest
-    if independent or events:
+    if independent:
         if holdings_snapshot is not None:
             raise RequestError("盲研究不能携带持仓快照")
-        run_request = (report_body.BlindSecondCheckRun() if independent else
-                       report_body.EventReviewRun.model_validate({"events": events}))
+        run_request = report_body.BlindSecondCheckRun()
     else:
         shared = {"question": question, "holdings_snapshot": holdings_snapshot}
         if holdings_context is not None:
@@ -698,7 +694,7 @@ def submit_price(conn, code: str, request_id: str) -> int:
     if report is None:
         raise RequestError("请先研究这家公司。", 404)
     run_code = report["code"] if "." in report["code"] else stock_codes.infer_ts_code(code)
-    return db.create_run(conn, run_code, request_id, run_request=report_body.PriceRun(), name=report["name"])
+    return db.create_run(conn, run_code, request_id, name=report["name"], **report_body.PriceRun().db_fields())
 
 
 def request_price(conn, requester: str, request_id: str, code: str) -> dict:

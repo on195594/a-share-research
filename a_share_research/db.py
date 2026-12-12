@@ -9,7 +9,6 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Any
 from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -638,24 +637,17 @@ def transaction(conn: sqlite3.Connection, *, immediate: bool = True):
 
 
 def create_run(conn: sqlite3.Connection, code: str, request_id: str | None = None,
-               *, run_request: Any = None, name: str | None = None,
+               *, intent: str = "user_question", payload: dict | None = None, name: str | None = None,
                status: str = "queued", created_at: str | None = None) -> int:
     """Insert a queued run; a repeated request_id returns the existing run.
 
     `request` lands in the same insert, so a run is never visible without the input mode it carries."""
-    if run_request is None:
-        intent, payload = "user_question", {}
-    else:
-        if not (hasattr(run_request, "intent") and hasattr(run_request, "model_dump")):
-            raise TypeError("run_request 必须提供 intent 和 model_dump")
-        intent = run_request.intent
-        payload = run_request.model_dump(mode="json", exclude={"intent"}, exclude_defaults=True)
     kind = intent if intent in ("price", "diagnostic") else "research"
     row = conn.execute(
         "INSERT INTO runs (request_id, kind, code, name, status, created_at, intent, request)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING RETURNING id",
         (request_id, kind, code, name, status, created_at or now(), intent,
-         json.dumps(payload, ensure_ascii=False, sort_keys=True)),
+         json.dumps(payload if payload is not None else {}, ensure_ascii=False, sort_keys=True)),
     ).fetchone()
     if row is None:
         row = conn.execute("SELECT id FROM runs WHERE request_id=?", (request_id,)).fetchone()

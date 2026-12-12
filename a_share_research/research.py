@@ -519,7 +519,7 @@ def main() -> None:
     for code, replay_of, request in targets:
         started = time.monotonic()
         # Never 'queued', so a worker cannot also pick it up.
-        run_id = db.create_run(conn, code, status="running", run_request=request)
+        run_id = db.create_run(conn, code, status="running", **request.db_fields())
         run_ids.append(run_id)
         execute(conn, run_id, replay_of=replay_of)
         run = conn.execute("SELECT status, error FROM runs WHERE id = ?", (run_id,)).fetchone()

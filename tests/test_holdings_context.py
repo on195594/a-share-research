@@ -171,6 +171,47 @@ def test_stock_page_with_only_holdings_reports_keeps_history_without_card_or_vit
 
 # ---------- snapshot freezing ----------
 
+@pytest.mark.parametrize('second', ['现金流', '分红'])
+def test_concurrent_requests_recheck_intent_under_write_lock(tmp_path, monkeypatch, second):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / 'race.db'
+    db.migrate_database(path).close()
+    directory = Barrier(2, timeout=5)
+    snapshots = []
+    freeze = overview.holdings_snapshot
+
+    def company(code):
+        directory.wait()  # Both receipt lookups missed; neither writer holds a lock yet.
+        return {'code': code, 'zwjc': '东方电缆'}
+
+    def capture(*args, **kwargs):
+        snapshots.append(freeze(*args, **kwargs))
+        return snapshots[-1]
+
+    def submit(question):
+        with closing(db.open(path)) as connection:
+            try:
+                return service.request_research(connection, 'web-owner', 'race', '603606', question=question,
+                                                holdings_context=True)['run_id']
+            except service.RequestError as exc:
+                assert exc.status == 409
+                return None
+
+    monkeypatch.setattr(service.companies, 'company', company)
+    monkeypatch.setattr(overview, 'holdings_snapshot', capture)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, ['现金流', second]))
+    with closing(db.open(path)) as connection:
+        row, = connection.execute('SELECT id,request FROM runs')
+    expected = [row['id'], row['id']] if second == '现金流' else [row['id'], None]
+    assert results == expected or results == expected[::-1]
+    saved = json.loads(row['request'])
+    assert saved['question'] == ['现金流', second][results.index(row['id'])]
+    assert snapshots == [saved['holdings_snapshot']]
+
+
 def test_snapshot_is_frozen_once_per_request_and_inherited_by_retries(conn):
     run_id = service.submit(conn, '603606', 'aware', holdings_context=True)
     saved = conn.execute('SELECT created_at, request FROM runs WHERE id=?', (run_id,)).fetchone()

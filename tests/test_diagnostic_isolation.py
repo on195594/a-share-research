@@ -81,7 +81,7 @@ def test_diagnostic_is_not_a_base_for_formal_followups_and_stays_readable_by_id(
 def test_formal_submission_cannot_reuse_a_diagnostic_request(stored):
     conn, _ = stored
     payload = {'question': '核查缺口', 'parent_report_id': None, 'feedback': None}
-    run = db.create_run(conn, CODE[:6], "diag-1", run_request=DiagnosticRun(), status="done")
+    run = db.create_run(conn, CODE[:6], "diag-1", **DiagnosticRun().db_fields(), status="done")
     db.update_run(conn, run, request=json.dumps(payload))
     with pytest.raises(service.RequestError):
         service.submit(conn, CODE[:6], 'diag-1', question='核查缺口')
@@ -89,7 +89,7 @@ def test_formal_submission_cannot_reuse_a_diagnostic_request(stored):
 
 def test_worker_never_selects_legacy_diagnostics(stored):
     conn, _ = stored
-    db.create_run(conn, CODE, "legacy", run_request=DiagnosticRun())
+    db.create_run(conn, CODE, "legacy", **DiagnosticRun().db_fields())
     assert worker.claim_run(conn, "diagnostic") is None
     assert worker.claim_run(conn, "research") is None
     formal = service.submit(conn, CODE[:6], "formal-1", question="现金流")
@@ -99,7 +99,7 @@ def test_worker_never_selects_legacy_diagnostics(stored):
 def test_diagnostic_is_hidden_from_home_and_formal_followups(stored):
     conn, _ = stored
     parent = CAPTURED[0]["id"]
-    diagnostic = db.create_run(conn, CODE, run_request=DiagnosticRun())
+    diagnostic = db.create_run(conn, CODE, **DiagnosticRun().db_fields())
     db.update_run(conn, diagnostic, request=json.dumps({"parent_report_id": parent}))
     assert reading.active_runs(conn) == []
     assert reading.followups(conn, CODE, parent) == []
@@ -110,8 +110,8 @@ def test_diagnostic_is_hidden_from_home_and_formal_followups(stored):
 
 def test_queue_count_excludes_queued_diagnostics_and_counts_running_work(stored):
     conn, _ = stored
-    db.create_run(conn, CODE, "price-running", run_request=PriceRun(), status="running")
-    diagnostic = db.create_run(conn, CODE, "diag-queue", run_request=DiagnosticRun())
+    db.create_run(conn, CODE, "price-running", **PriceRun().db_fields(), status="running")
+    diagnostic = db.create_run(conn, CODE, "diag-queue", **DiagnosticRun().db_fields())
     formal = service.submit(conn, CODE[:6], "owner-queue", question="现金流")
     assert reading.queue_ahead(conn, formal)[0] == 0
     assert reading.queue_ahead(conn, diagnostic)[0] == 1
@@ -124,11 +124,11 @@ def test_queue_count_excludes_queued_diagnostics_and_counts_running_work(stored)
 def test_queue_count_only_includes_worker_tasks_in_the_same_lane(stored, status):
     conn, _ = stored
     db.create_run(conn, CODE, "research-ahead", status=status)
-    db.create_run(conn, CODE, "price-ahead", run_request=PriceRun(), status=status)
-    db.create_run(conn, CODE, run_request=PriceRun(), status="running")  # Command-line run.
-    price = db.create_run(conn, CODE, "price-target", run_request=PriceRun())
+    db.create_run(conn, CODE, "price-ahead", **PriceRun().db_fields(), status=status)
+    db.create_run(conn, CODE, **PriceRun().db_fields(), status="running")  # Command-line run.
+    price = db.create_run(conn, CODE, "price-target", **PriceRun().db_fields())
     research = db.create_run(conn, CODE, "research-target")
-    db.create_run(conn, CODE, "price-later", run_request=PriceRun())
+    db.create_run(conn, CODE, "price-later", **PriceRun().db_fields())
     db.create_run(conn, CODE, "research-later")
     assert reading.queue_ahead(conn, price)[0] == 1
     assert reading.queue_ahead(conn, research)[0] == 1
