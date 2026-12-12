@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+from support.continuation import insert_captured_report
 from a_share_research import validation
 
 DATA = json.loads(Path(__file__).with_name("data").joinpath("validation_v0.json").read_text(encoding="utf-8"))
@@ -325,7 +326,7 @@ def test_load_legacy_wait_and_new_frozen_add_without_migration():
     captured = json.loads(Path(__file__).with_name('data').joinpath('legacy-stance-20261104.json').read_text())
     with db.migrate_database() as conn:
         run = db.create_run(conn, captured['code'], status='done')
-        db.save_report(conn, run, captured['code'], captured['name'], captured['body']['document']['period'],
+        insert_captured_report(conn, run, captured['code'], captured['name'], captured['body']['document']['period'],
                        True, captured['verdict'], captured['body'])
         loaded = validation.load_reports(str(db.DATA / 'app.db'))
         assert loaded[0]['stance'] == '等证据'
@@ -364,7 +365,7 @@ def test_stance_dedup_ignores_earlier_same_month_unrecorded_report(tmp_path, mon
         ):
             run_id = db.create_run(conn, captured['code'], status='done')
             conn.execute('UPDATE runs SET created_at=?, request=? WHERE id=?', (created, request, run_id))
-            db.save_report(conn, run_id, captured['code'], captured['name'],
+            insert_captured_report(conn, run_id, captured['code'], captured['name'],
                            recorded_body['document']['period'], True, captured['verdict'], body)
             conn.execute('UPDATE reports SET id=?, created_at=? WHERE run_id=?', (report_id, created, run_id))
         conn.commit()

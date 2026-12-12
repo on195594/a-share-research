@@ -128,7 +128,8 @@ def _assert_subdomain(path, target):
     source_domain = path.split("/")[0]
     domain = target.split("/")[0].removesuffix(".py")
     edge = f"{path} -> {target}"
-    assert path != "db.py", edge
+    if path == "db.py":
+        assert target == "report.py", edge
     if source_domain == "core":
         assert domain == "core" or (path.startswith("core/providers/") and target == "fs_atomic.py"), edge
     if source_domain == "account":

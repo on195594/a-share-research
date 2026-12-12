@@ -18,7 +18,7 @@ from a_share_research import db, reading
 from a_share_research.research import _prior_report, _research_context, _verified_facts, prior_question
 from a_share_research.reading import since_prior
 from support.reports import report
-from support.continuation import BODY, RECORDS, load
+from support.continuation import read_body, BODY, RECORDS, load
 from support.templates import render
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -238,10 +238,10 @@ def test_continuation_answer_is_never_folded_and_company_card_links_to_it(tmp_pa
     plain = {k: v for k, v in body.items() if k != "prior"}
     assert "展开其余 4 条" in answer_section(plain)
     # The company card links to the continuation answer only when the report continued an earlier one.
-    assert reading.card(record, body)["prior"]["report_id"] == 37
-    assert reading.card(record, plain)["prior"] is None
-    assert reading.card(record | {"passed": 0}, body)["prior"] is None
-    card = reading.card(record, body) | {"coverage": "2026-06-30", "created_at": record["created_at"]}
+    assert reading.card(record, read_body(body))["prior"]["report_id"] == 37
+    assert reading.card(record, read_body(plain))["prior"] is None
+    assert reading.card(record | {"passed": 0}, read_body(body))["prior"] is None
+    card = reading.card(record, read_body(body)) | {"coverage": "2026-06-30", "created_at": record["created_at"]}
     meta = {**record, "replay_of": None, "question": body.get("question"), "parent_report_id": None,
             "feedback_text": None, "prior_report_id": 37}
     stock = render("stock.html", reports=[meta], code=record["code"], vitals=None, vitals_report=None,

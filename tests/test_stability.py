@@ -33,9 +33,9 @@ def _insert(conn, run_id: int, code: str, *, passed: int = 1, created_at: str = 
     )
     body: dict = {
         'period': '2026-09-30',
-        'stance': {'action': action},
-        'stance_calc': {'price': hurdle} if hurdle is not None else {},
-        'valuation_calc': {'close': 7.8, 'v2': {'support_below': hurdle}},
+        'stance': {'action': action, 'text': '', 'cites': []},
+        'stance_calc': {'action': action, **({'price': hurdle} if hurdle is not None else {})},
+        'valuation_calc': {'close': 7.8, 'v2': SAMPLES[116]['valuation_calc']['v2'] | {'support_below': hurdle}},
     }
     if replay_of is not None:
         body['replay_of'] = replay_of
@@ -121,8 +121,8 @@ def _trial(conn, run_id: int, sample: dict, *, status='done', passed=1, verdict=
                   json.dumps(_material(sample, **material), ensure_ascii=False)))
     if status != 'done':
         return
-    body = body or {'period': '2026-09-30', 'stance': {'action': sample['action']},
-                    'valuation_calc': sample['valuation_calc'], 'prior': {'report_id': material.get('prior', 37)}}
+    body = body or {'period': '2026-09-30', 'stance': {'action': sample['action'], 'text': '', 'cites': []},
+                    'valuation_calc': sample['valuation_calc'], 'prior': {'report_id': material.get('prior', 37), 'period': '2026-06-30'}}
     conn.execute("INSERT INTO reports (id, run_id, code, period, passed, verdict, created_at, body) "
                  "VALUES (?, ?, ?, '2026-09-30', ?, ?, '2026-11-05T17:00:00+08:00', ?)",
                  (run_id, run_id, sample['code'], passed, verdict, json.dumps(body, ensure_ascii=False)))
@@ -137,9 +137,9 @@ def test_experiment_counts_only_listed_runs_with_every_outcome(tmp_path):
     _trial(conn, 117, SAMPLES[117])  # A real rerun of the same day that is not part of this group.
     _trial(conn, 9001, SAMPLES[116], status='failed')
     unpriced = {'rule': 'valuation-v1', 'not_priced': True, 'as_of': '2026-11-05', 'close': 41.0}
-    _trial(conn, 9003, SAMPLES[116], body={'period': '2026-09-30', 'stance': {'action': '回避'},
-                                           'valuation_calc': unpriced, 'prior': {'report_id': 37}})
-    _trial(conn, 9004, SAMPLES[118], passed=0, body={'period': '2026-09-30', 'failure': {'category': 'citation_calculation'}})
+    _trial(conn, 9003, SAMPLES[116], body={'period': '2026-09-30', 'stance': {'action': '回避', 'text': '', 'cites': []},
+                                           'valuation_calc': unpriced, 'prior': {'report_id': 37, 'period': '2026-06-30'}})
+    _trial(conn, 9004, SAMPLES[118], passed=0, body={'period': '2026-09-30', 'failure': {'stage': 'check', 'category': 'citation_calculation'}})
     _trial(conn, 9005, SAMPLES[118], status='running')
     conn.commit()
     conn.close()

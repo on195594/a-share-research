@@ -46,8 +46,8 @@ def _research_context(conn, code: str, parent_id: int | None, *, holdings: bool 
     ).fetchall()
     context = []
     for parent in parents:
-        body = report_body.load(parent["body"])
-        content = body if parent["passed"] else body.get("facts", {})
+        body = report_body.load_report_body(parent["body"])
+        content = body["stored"] if parent["passed"] else body.get("facts", {})
         claims = {k: content.get(k) for k in ("summary", "answer", "methods", "checkpoints", "prior_status", *SECTIONS)}
         # Retired methods must not return through automatic same-company context.
         if parent["id"] != parent_id:
@@ -66,10 +66,12 @@ def _research_context(conn, code: str, parent_id: int | None, *, holdings: bool 
     return context
 
 
-def _corrected_agenda(conn, body: dict) -> dict | None:
+def _corrected_agenda(conn, body: report_body.Report) -> dict | None:
     """The old items a corrected report's prior_status refs point into, unavailable in its own risks and checkpoints."""
+    if body["prior"] is None:
+        return None
     row = conn.execute("SELECT id, body, created_at, coverage, company_key FROM reports WHERE id = ?",
-                       ((body.get("prior") or {}).get("report_id"),)).fetchone()
+                       (body["prior"]["report_id"],)).fetchone()
     if row is None:
         return None
     item = _agenda(row)
@@ -77,29 +79,28 @@ def _corrected_agenda(conn, body: dict) -> dict | None:
     return {"note": "prior_status 的 ref 指这里的旧条目（上一份报告），不是 claims_to_recheck 里的 risks 或 checkpoints", **item}
 
 
-def _baseline_window(row, body: dict) -> dict:
+def _baseline_window(row, body: report_body.Report) -> dict:
     # Each search has its own until, keyword and truncation status. A peer's search cannot cover this company.
     return {"period": row["coverage"], "announcement_searches": [
         search for search in body.get("announcement_searches", []) if search.get("code") == row["company_key"]
     ]}
 
 
-def _valuation_anchor(body: dict, researched: str) -> dict | None:
+def _valuation_anchor(body: report_body.Report, researched: str) -> dict | None:
     """Priced valuation summary from a prior report for same-period continuation drift checks."""
     value = body.get("valuation")
-    support_below = ((body.get("valuation_calc") or {}).get("v2") or {}).get("support_below")
-    if (not isinstance(value, dict) or "not_priced" in value
-            or not isinstance(support_below, (int, float)) or isinstance(support_below, bool) or support_below <= 0):
+    support_below = stances.hurdle_price(body)
+    if value is None or "not_priced" in value or support_below is None or support_below <= 0:
         return None
     scenarios = value.get("scenarios")
     inputs = ("basis", "years", "payout_pct")
     fields = ("profit", "exit_pe", "probability")
-    if not isinstance(scenarios, dict) or any(k not in value for k in inputs):
+    if scenarios is None or any(k not in value for k in inputs):
         return None
     anchored = {}
     for name in valuation.SCENARIOS:
         scenario = scenarios.get(name)
-        if not isinstance(scenario, dict) or any(k not in scenario for k in fields):
+        if scenario is None or any(k not in scenario for k in fields):
             return None
         anchored[name] = {k: scenario[k] for k in fields}
     return {**{k: value[k] for k in inputs}, "scenarios": anchored,
@@ -107,12 +108,12 @@ def _valuation_anchor(body: dict, researched: str) -> dict | None:
 
 
 def _agenda(row) -> dict:
-    body = report_body.load(row["body"])
+    body = report_body.load_report_body(row["body"])
     researched = row["created_at"][:10]
     out = {"report_id": row["id"], "researched": researched, **_baseline_window(row, body),
            "market_date": body.get("market_date"),
-           "risks": [item["text"] for item in body.get("risks", [])],
-           "checkpoints": [item["text"] for item in body.get("checkpoints", [])]}
+           "risks": [item["text"] for item in body["risks"]],
+           "checkpoints": [item["text"] for item in body["checkpoints"]]}
     if anchor := _valuation_anchor(body, researched):
         out["valuation_anchor"] = anchor
     return out
@@ -123,15 +124,11 @@ def _prior_source_urls(conn, report_id: int) -> list[str]:
     row = conn.execute("SELECT body FROM reports WHERE id = ?", (report_id,)).fetchone()
     if row is None:
         return []
-    body = report_body.load(row["body"])
+    body = report_body.load_report_body(row["body"])
     docs = [body.get("document")] + [
-        item.get("document") for item in (body.get("sources") or {}).values()
-        if isinstance(item, dict) and (item.get("pages") or not item.get("disposition"))
+        item["document"] for item in body["sources"].values() if item.get("pages") or not item.get("disposition")
     ]
-    return sorted({
-        url for doc in docs
-        if isinstance(doc, dict) and isinstance((url := doc.get("url")), str) and url
-    })
+    return sorted({doc["url"] for doc in docs if doc and doc.get("url")})
 
 
 def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False, parent_id: int | None = None) -> dict | None:
@@ -250,7 +247,6 @@ def publish(conn, run_id: int, material: Material, period: str, passed: bool,
     """Save the report and finish its run together, so a crash never leaves one without the other."""
     body["schema_version"] = report_body.SCHEMA_VERSION
     body["judgment"] = judgment
-    report_body.validate(body)
     with db.transaction(conn):
         db.save_report(conn, run_id, material.code, material.name, period, passed, verdict, body)
         db.update_run(conn, run_id, status="done" if passed else "failed", step=None, finished_at=db.now(),
@@ -598,7 +594,7 @@ def main() -> None:
         execute(conn, run_id, replay_of=replay_of)
         run = conn.execute("SELECT status, error FROM runs WHERE id = ?", (run_id,)).fetchone()
         report = conn.execute("SELECT verdict, body FROM reports WHERE run_id = ?", (run_id,)).fetchone()
-        body = report_body.load(report["body"]) if report else {}
+        body = report_body.load_report_body(report["body"]) if report else {}
         print(f"{code} run={run_id} {run['status']} {time.monotonic() - started:.0f}s "
               f"calls={body.get('calls')} {report['verdict'] if report else ''} "
               f"{run['error'] or body.get('summary', '')}", flush=True)

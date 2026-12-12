@@ -1,6 +1,7 @@
 """Render A1 from the captured report table and computed results; no model or provider calls."""
 from copy import deepcopy
 
+from support.continuation import read_body
 from a_share_research import reading, valuation
 from support.templates import ENV, render
 from support.valuation import BODY, RECORD, ROWS, assumptions
@@ -69,7 +70,7 @@ def test_partial_coverage_keeps_statistics_and_appears_on_cards():
     assert note in html and '部分覆盖' in html and '可能截断' in html
     for stats in comparison['years'].values():
         assert f'{stats["median"]:.2f}' in html
-    card = reading.card(RECORD | {'passed': True}, body)
+    card = reading.card(RECORD | {'passed': True}, read_body(body))
     template = ENV.get_template('_card.html').module
     # The sell-side coverage note belongs to the full card; summary cards stay terse.
     assert note in template.full_card(card) and note not in template.summary_card(card)
@@ -126,15 +127,15 @@ def test_stance_decision_handles_zero_negative_and_missing_prices():
     # Invalid price combinations
     for close, hurdle in [(0, 10), (10, None)]:
         sd = reading.stance_decision(
-            {"action": "等价格"},
+            {"action": "等价格", "text": "", "cites": []},
             {"price": hurdle},
-            {"close": close, "v2": {"support_below": hurdle}}
+            {"close": close, "v2": {"support_below": hurdle, "annual_return": 0.0772, "zone": "中性区"}}
         )
         assert sd["has_prices"] is False
 
     # Valid waiting: close > hurdle
     sd_wait = reading.stance_decision(
-        {"action": "等价格"},
+        {"action": "等价格", "text": "", "cites": []},
         {"price": 27.77, "valid_until": "2027-05-04"},
         {"close": 29.25, "v2": {"support_below": 27.77, "annual_return": 0.0772, "zone": "中性区"}}
     )
@@ -145,7 +146,7 @@ def test_stance_decision_handles_zero_negative_and_missing_prices():
 
     # Valid batch: close <= hurdle
     sd_batch = reading.stance_decision(
-        {"action": "现在分批"},
+        {"action": "现在分批", "text": "", "cites": []},
         {"price": 9.64},
         {"close": 8.83, "v2": {"support_below": 9.64, "annual_return": 0.139, "zone": "测算支持区"}}
     )
@@ -158,8 +159,8 @@ def test_page_renders_without_500_on_adversarial_stance_data():
     body = calculated()
     # Injected dirty values that previously triggered 500 or display bugs
     for close, hurdle in [(0, 0), (0, -3.2), (-1, 0), (29.25, -5.0)]:
-        body["stance"] = {"action": "等价格", "text": "等价格"}
-        body["stance_calc"] = {"price": hurdle, "valid_until": "2027-01-01"}
+        body["stance"] = {"action": "等价格", "text": "等价格", "cites": []}
+        body["stance_calc"] = {"action": "等价格", "price": hurdle, "valid_until": "2027-01-01"}
         body["valuation_calc"]["close"] = close
         body["valuation_calc"]["v2"]["support_below"] = hurdle
         html = page(body)
@@ -176,11 +177,11 @@ def test_valuation_versions_and_company_stance_keep_saved_values_distinct():
     html = page(body)
     assert '保守／中性情景边界（v1）' in html and '概率加权期望回报（v2）' in html
     assert '同为“中性区”不表示门槛价相同' in html
-    card = reading.card(RECORD, body)
+    card = reading.card(RECORD, read_body(body))
     full = ENV.get_template('_card.html').module.full_card(card)
     assert '报告时点研究立场：等价格' in full and '未按现价更新' in full
     assert body['market_date'] in full and f"{body['stance_calc']['price']:.2f}" in full
-    failed = reading.card(RECORD | {'passed': False}, body)
+    failed = reading.card(RECORD | {'passed': False}, read_body(body))
     assert failed['stance'] is None
     assert '报告时点研究立场' not in ENV.get_template('_card.html').module.full_card(failed)
 
@@ -213,7 +214,7 @@ def test_report_market_snapshot_dedupes_close_merges_pe_bands_and_skips_empty_gr
     assert 'aria-label="估值快照' not in empty_html
 
     # Missing valid_until on 等价格 never leaves empty parentheses or dangling label.
-    body['stance_calc'] = {'price': body['stance_calc']['price']}
+    del body['stance_calc']['valid_until']
     no_valid = page(body)
     assert '有效至' not in no_valid and '（）' not in no_valid
 

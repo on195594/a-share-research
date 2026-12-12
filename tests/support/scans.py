@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import date
 from pathlib import Path
 
+from support.continuation import insert_captured_report
 from a_share_research import db, scans, service, valuation
 from support.valuation import BODY, RECORD, assumptions
 
@@ -78,7 +79,7 @@ def citing(body, events):
     body = deepcopy(body)
     for i, event in enumerate(events):
         key = f'DV{i}'
-        body['sources'][key] = {'document': {'code': event['code'], 'title': event['title'], 'period': None,
+        body['sources'][key] = {'document': {'code': event['code'], 'title': event['title'],
                                              'announced': event['announced'], 'url': event['url']}, 'pages': [1]}
         body['risks'][0]['cites'].append({'source': key, 'page': 1, 'quote': event['title']})
     return body
@@ -111,13 +112,13 @@ def replay_disclosure(conn):
     body = deepcopy(BODY)
     body['checkpoints'] = report['checkpoints'][:1]
     body['checkpoints'][0]['forecast']['period'] = '2025-12-31'
-    body['stance'] = {'action': report['stance']}
-    body['stance_calc'] = report['stance_calc']
+    body['stance'] = {'action': report['stance'], 'text': '', 'cites': []}
+    body['stance_calc'] = report['stance_calc'] | {'action': report['stance']}
     # Metric/period variant makes the captured add threshold testable by forecasts.
     body['stance_calc']['add_trigger'].update(metric='T.net_profit', period='2025-12-31')
     code = '603960'
     run = service.submit(conn, code, 'disclosure-replay')
-    db.save_report(conn, run, code, code, '2025-12-31', True, RECORD['verdict'], body)
+    insert_captured_report(conn, run, code, code, '2025-12-31', True, RECORD['verdict'], body)
     db.update_run(conn, run, status='done', finished_at='2026-01-01T18:00:00+08:00')
     conn.execute('INSERT INTO subscriptions(code,added_at) VALUES (?,?)', (code, AT))
     # Announcement identity/company variant of the captured directory, used only

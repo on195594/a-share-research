@@ -56,12 +56,17 @@ def test_unread_event_dispositions(disposition, state):
 
 @pytest.mark.parametrize('location,body', BODIES, ids=[item[0] for item in BODIES])
 def test_captured_report_bodies(location, body):
-    loaded = report.load(json.dumps(body, ensure_ascii=False))
-    assert loaded == body | {'schema_version': body.get('schema_version', 1)}
+    if location.startswith("scan-event-reviews.json/"):
+        # The citation-only capture redacts unrelated claims to {} to retain indices.
+        with pytest.raises(ValidationError, match="text"):
+            report.load_report_body(json.dumps(body))
+        body = body | {k: [v for v in body[k] if v] for k in report.CITED_SECTIONS}
+    loaded = report.load_report_body(json.dumps(body, ensure_ascii=False))
+    assert loaded["stored"] == body | {'schema_version': body.get('schema_version', 1)}
 
 
 def test_top_level_and_required_core_are_checked():
-    body = report.load(json.dumps(BODIES[0][1]))
+    body = report.load_report_body(json.dumps(BODIES[0][1]))['stored']
     with pytest.raises(ValidationError, match='undeclared'):
         report.validate(body | {'undeclared': True})
     del body['schema_version']
@@ -70,7 +75,7 @@ def test_top_level_and_required_core_are_checked():
 
 
 def test_current_report_requires_judgment():
-    body = report.load(json.dumps(BODIES[0][1])) | {'schema_version': 2}
+    body = report.load_report_body(json.dumps(BODIES[0][1]))['stored'] | {'schema_version': 2}
     with pytest.raises(ValidationError, match='judgment'):
         report.validate(body)
     current = model_profile.judgment_identity()
@@ -79,11 +84,9 @@ def test_current_report_requires_judgment():
         report.validate(body | {'judgment': current})
 
 
-def test_loading_does_not_validate_or_change_existing_fields():
-    # Deliberately malformed historical data is read unchanged; validation belongs
-    # at the write boundary and must not break existing API reads.
+def test_loading_retains_unknown_historical_metadata():
     body = BODIES[0][1] | {'unknown_historical_field': 'preserved'}
-    assert report.load(json.dumps(body)) == body | {'schema_version': 1}
+    assert report.load_report_body(json.dumps(body))["stored"] == body | {'schema_version': 1}
 
 
 @pytest.mark.parametrize(('field', 'value'), [
@@ -95,8 +98,76 @@ def test_historical_fields_are_readable_but_rejected_in_current_reports(field, v
                'judgment': model_profile.judgment_identity()}
     report.validate(current)
     historical = current | {field: value}
-    assert report.load(json.dumps(historical))[field] == value
+    assert report.load_report_body(json.dumps(historical))[field] == value
     with pytest.raises(ValidationError, match=field):
         report.validate(historical)
     with pytest.raises(ValidationError, match='schema_version'):
         report.validate(current | {'schema_version': 1})
+
+
+def test_legacy_defaults_preserve_missing_identity_and_original_fields():
+    # Minimal pre-profile identity and financial row from the annual-report excerpt.
+    source = {'judgment': {'contract': 1, 'surface_sha256': 'a' * 64},
+              'table': [{'id': 'T.revenue', 'label': '营业总收入', 'unit': '亿元',
+                         'values': {'2025-12-31': '1720.54'}}]}
+    body = report.load_report_body(json.dumps(source))
+    assert body['stored'] == source | {'schema_version': 1}
+    assert 'profile_sha256' not in body['judgment']
+    assert body['prior'] is body['parent_report_id'] is body['stance'] is body['stance_calc'] is body['valuation_calc'] is None
+    assert body['risks'] == body['checkpoints'] == body['prior_status'] == body['open_questions'] == []
+    assert body['series']['annual']['periods'] == ['2025-12-31']
+    assert body['series']['annual']['rows'][0]['values']['2025-12-31']['display'] == '1720.54'
+    assert body['series']['quarterly']['periods'] == body['series']['ttm']['periods'] == []
+
+
+@pytest.mark.parametrize(('bad', 'field'), [
+    ({'stance': {'action': '回避', 'text': '核查', 'cites': {}}}, 'stance.cites'),
+    ({'stance_calc': {'action': '等价格', 'price': True}}, 'stance_calc.price'),
+    ({'valuation_calc': {'v2': []}}, 'valuation_calc.v2'),
+    ({'valuation_calc': {'close': '12.3'}}, 'valuation_calc.close'),
+    ({'valuation_calc': {'zones': {'support_below': 12.3, 'stretched_above': 17, 'inverted': 0}}},
+     'valuation_calc.zones.inverted'),
+    ({'prior': {'report_id': '1', 'period': '2025-12-31', 'question_added': False}}, 'prior.report_id'),
+    ({'parent_report_id': False}, 'parent_report_id'),
+    ({'table': [{'id': 'T.revenue', 'label': '营业总收入', 'unit': '亿元', 'values': {'2025-12-31': 1720.54}}]},
+     'table.0.values.2025-12-31'),
+    ({'risks': [{'text': 1}]}, 'risks.0.text'),
+])
+def test_invalid_frozen_fields_are_rejected_on_write_and_read(tmp_path, bad, field):
+    from a_share_research import db
+
+    # Change one type at a time. Direct writes must enforce the publication contract too.
+    core = {'code': '600519.SH', 'name': '贵州茅台', 'period': '2025-12-31', 'schema_version': 2,
+            'judgment': model_profile.judgment_identity()}
+    conn = db.migrate_database(tmp_path / 'app.db')
+    run = db.create_run(conn, core['code'])
+    try:
+        with pytest.raises(ValidationError, match=field):
+            db.save_report(conn, run, core['code'], core['name'], core['period'], True, None, core | bad)
+        assert not conn.execute('SELECT 1 FROM reports').fetchone()
+    finally:
+        conn.close()
+    with pytest.raises(ValidationError, match=field):
+        report.load_report_body(json.dumps(bad))
+    with pytest.raises(ValidationError, match=field):
+        report.load_report_body(json.dumps([*bad.values(), None]), fields=(*bad, 'summary'))
+
+
+def test_unversioned_excerpt_is_readable_but_cannot_be_published(tmp_path):
+    from a_share_research import db
+
+    excerpt = {'code': '600519.SH', 'name': '贵州茅台', 'period': '2025-12-31'}
+    assert report.load_report_body(json.dumps(excerpt))['schema_version'] == 1
+    conn = db.migrate_database(tmp_path / 'app.db')
+    try:
+        run = db.create_run(conn, excerpt['code'])
+        with pytest.raises(ValidationError, match='judgment'):
+            db.save_report(conn, run, excerpt['code'], excerpt['name'], excerpt['period'], False, None, excerpt)
+        assert not conn.execute('SELECT 1 FROM reports').fetchone()
+    finally:
+        conn.close()
+
+
+def test_document_projection_must_start_from_an_object():
+    with pytest.raises(ValidationError):
+        report.load_report_body('[{}, {}]', only=('document', 'sources'))

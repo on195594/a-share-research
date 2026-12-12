@@ -17,7 +17,10 @@ from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from a_share_research import batches, db, gate, research_queries
+from a_share_research.report import load_report_body
 from a_share_research.account import audit, evidence, position_store
 from a_share_research.account.cycle_models import CycleAnalysisState
 from a_share_research.policy import registry
@@ -171,14 +174,22 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
     reports = 0
     for report in conn.execute("SELECT id, run_id, body FROM reports ORDER BY id"):
         reports += 1
-        body = _object(report["body"])
-        if body is None:
+        mismatch = f"报告 {report['id']}：引用的材料快照与任务 {report['run_id']} 记录不符"
+        try:
+            body = load_report_body(report["body"])
+        except ValidationError as exc:
+            loc = exc.errors(include_input=False)[0]["loc"]
+            if loc == ("material_sha256",):
+                problems.append(mismatch)
+            elif loc:
+                problems.append(f"报告 {report['id']}：正文字段 {loc[0]} 格式无效")
+            else:
+                problems.append(f"报告 {report['id']}：正文不是 JSON 对象")
+        except ValueError:
             problems.append(f"报告 {report['id']}：正文不是 JSON 对象")
-        elif body.get("material_sha256") is not None and (
-            not isinstance(body.get("material_sha256"), str)
-            or materials.get(report["run_id"]) != body["material_sha256"]
-        ):
-            problems.append(f"报告 {report['id']}：引用的材料快照与任务 {report['run_id']} 记录不符")
+        else:
+            if "material_sha256" in body and materials.get(report["run_id"]) != body["material_sha256"]:
+                problems.append(mismatch)
     for report in conn.execute(f"SELECT id FROM reports r WHERE CASE WHEN json_valid(body)"
                                f" THEN coverage IS NOT {research_queries.COVERAGE} END ORDER BY id"):
         problems.append(f"报告 {report['id']}：coverage 与正文重算不一致")

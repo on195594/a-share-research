@@ -15,7 +15,7 @@ from a_share_research import api_keys, companies, db, disclosure_checks, overvie
 from a_share_research.tools import Context
 from a_share_research.tools.registry import invoke
 from support.batches import groups
-from support.continuation import BODY as CAPTURED_BODIES, load
+from support.continuation import insert_captured_report, BODY as CAPTURED_BODIES, load
 from support.valuation import BODY, RECORD, STORED, assumptions
 from support.scans import (
     ANNOUNCEMENTS,
@@ -245,7 +245,7 @@ def test_lazy_refresh_uses_scan_close_and_keeps_holdings_and_subscriptions(scan_
     # Move only the wait price to put the actual captured close exactly at the 25% boundary.
     body['stance_calc']['price'] = round(calc['close'] / 1.25, 2)
     run = db.create_run(scan_db, code, status='done')
-    db.save_report(scan_db, run, code, record['name'], record['period'], True, record['verdict'], body)
+    insert_captured_report(scan_db, run, code, record['name'], record['period'], True, record['verdict'], body)
     db.update_run(scan_db, run, finished_at=record['finished_at'])
     if origin == 'external':
         scans.replace_subscriptions(scan_db, [code], catalog={code: record['name']})
@@ -343,7 +343,7 @@ def test_pending_state_and_failed_review_completion(conn):
     assert failure['latencies'][0]['judgment_completed_at'] == '2026-10-31T10:00:00+08:00'
     assert service.company_card(conn, '603606')['status'] == '待复核'
     body = deepcopy(BODY)
-    db.save_report(conn, run, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], body)
+    insert_captured_report(conn, run, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], body)
     db.update_run(conn, run, status='done', finished_at='2026-10-31T19:00:00+08:00')
     # The captured report quotes its own annual (D0) and half-year (D1) reports, so those two
     # announcements are included; the two it never read stay visible.
@@ -424,7 +424,7 @@ def test_dispatch_reserves_a_slot_for_a_new_major_risk(conn, slots, case):
     for code in ('000963', '002050', '600900'):
         report = next(r for r in reversed(records) if r['code'][:6] == code and r['passed'])
         run = service.submit(conn, code, f'backlog-card-{code}')
-        db.save_report(conn, run, report['code'], report['name'], report['period'], True, report['verdict'],
+        insert_captured_report(conn, run, report['code'], report['name'], report['period'], True, report['verdict'],
                        json.loads(report['body']))
         db.update_run(conn, run, status='done')
     complete_cards_at(conn, [*ordinary, risk_code])
@@ -659,7 +659,7 @@ def test_judgment_change_is_notified_once_and_weekly_counts_current_agenda(scan_
     body['checkpoints'] = deepcopy(CAPTURED_BODIES[39]['checkpoints'])
     body['valuation_calc'] = valuation.compute(assumptions(), body['table'], body['market_date'])
     body = citing(body, first['events'])
-    db.save_report(conn, run_id, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], body)
+    insert_captured_report(conn, run_id, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], body)
     db.update_run(conn, run_id, status='done', finished_at='2026-10-31T10:00:00+08:00')
     second = run_scan(conn, at='2026-10-31T18:00:00+08:00')
     notice = next(n for n in second['notify'] if n['reason'] == 'judgment_changed')
@@ -1045,7 +1045,7 @@ def test_no_card_disclosure_closes_only_after_a_formal_report_cites_it(conn):
     assert event['action'] == 'no_card'
 
     run = service.submit(conn, code, 'after-no-card')
-    db.save_report(conn, run, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], BODY)
+    insert_captured_report(conn, run, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], BODY)
     db.update_run(conn, run, status='done', finished_at='2026-11-01T10:00:00+08:00')
     before, = overview.company_overview(conn, code)['announcements']
     assert before['unresolved']
@@ -1074,7 +1074,7 @@ def test_price_deferred_card_only_filing_suppresses_pending_notice_and_backlog_u
     calc = body['valuation_calc']
     body['stance_calc']['price'] = round(calc['close'] / 1.25, 2)
     run = db.create_run(scan_db, code, status='done')
-    db.save_report(scan_db, run, code, record['name'], record['period'], True, record['verdict'], body)
+    insert_captured_report(scan_db, run, code, record['name'], record['period'], True, record['verdict'], body)
     complete_cards_at(scan_db, [code], at='2026-10-29T18:00:00+08:00')
 
     event = next(e for e in json.loads((DATA / 'hypotheses_v3.json').read_text())['scan_events'] if e['code'] == code)

@@ -219,12 +219,11 @@ def _period_label(period: str, kind: str) -> str:
     return period[2:7].replace("-", ".")
 
 
-def _cell_tip(label: str, period_text: str, cell: dict | None, unit: str) -> str:
-    cell = cell or {}
-    if cell.get("display") is None:
-        return f"{period_text} {label}：{'更正版本待核对' if cell.get('unreconciled') else '缺失'}"
-    yoy = (cell.get("yoy") or {}).get("value")
-    return f"{period_text} {label}：{cell['display']} {unit}" + (f"，同比 {yoy}%" if yoy else "")
+def _cell_tip(label: str, period_text: str, cell: report.SeriesCell | None, unit: str, *, show_yoy=True) -> str:
+    if cell is None or cell["display"] is None:
+        return f"{period_text} {label}：{'更正版本待核对' if cell and cell.get('unreconciled') else '缺失'}"
+    yoy = cell["yoy"].get("value") if cell.get("yoy") else None
+    return f"{period_text} {label}：{cell['display']} {unit}" + (f"，同比 {yoy}%" if show_yoy and yoy else "")
 
 
 def _headline(label: str, period_text: str, text: str | None, yoy: str | None, unit: str) -> str:
@@ -233,50 +232,41 @@ def _headline(label: str, period_text: str, text: str | None, yoy: str | None, u
     return f"{period_text} {text} {unit}" + (f" · 同比 {yoy}%" if yoy else "")
 
 
-def financial_charts(body: dict, fin: list[dict]) -> list[dict]:
-    """Figures for the report's financial section, from the saved operating series when present,
-    otherwise from the saved financial table (annual and latest cumulative values only)."""
-    series = body.get("series") or {}
+def financial_charts(body: report.Report, fin: list[report.TableRow]) -> list[dict]:
+    """Figures from saved observations. Keep the source and time basis visible."""
+    series = body["series"]
     table = {r["id"]: r for r in fin}
+    cumulative = series.get("cumulative")
+    source = "财务数据表" if cumulative else "经营序列"
 
     def row(kind, key):
-        return next((r for r in (series.get(kind) or {}).get("rows", []) if r.get("id") == key), None)
+        return next((r for r in series[kind]["rows"] if r["id"] == key), None)
 
     def annual_columns(keys, labels, title, note):
-        periods = (series.get("annual") or {}).get("periods") or []
-        ttm = (series.get("ttm") or {}).get("periods") or []
+        periods = series["annual"]["periods"]
+        ttm = series["ttm"]["periods"]
         rows = [row("annual", k) for k in keys]
-        if periods and all(rows):
-            unit = "亿元"
-
-            def series_group(period, series_rows, label, when):
-                cells = [r["values"].get(period) or {} for r in series_rows]
-                return {"label": label, "points": [{"text": c.get("display")} for c in cells],
-                        "tip": "；".join(_cell_tip(lb, when, c, unit) for lb, c in zip(labels, cells))}
-
-            groups = [series_group(p, rows, p[:4], f"{p[:4]} 年") for p in periods]
-            last = groups[-1]
-            yoy = ((rows[0]["values"].get(periods[-1]) or {}).get("yoy") or {}).get("value") if len(rows) == 1 else None
-            ttm_rows = [row("ttm", k) for k in keys]
-            if ttm and all(ttm_rows) and ttm[-1] > periods[-1]:
-                groups.append(series_group(ttm[-1], ttm_rows, "近12月", f"截至 {ttm[-1]} 近 12 个月") | {"outline": True})
-                note += f"末根为截至 {ttm[-1]} 的近 12 个月（TTM），用空心柱区分。"
-            source = "经营序列"
-        else:
-            trows = [table.get(f"T.{k}") for k in keys]
-            if not all(trows):
+        if not periods or not all(rows):
+            return None
+        if cumulative:
+            periods = [p for p in periods if any(p in r["values"] for r in rows)]
+            if len(periods) < 2:
                 return None
-            annual = sorted({p for r in trows for p in r["values"] if p.endswith("-12-31")})
-            if len(annual) < 2:
-                return None
-            unit = trows[0]["unit"]
-            yoy_row = table.get({"revenue": "T.revenue_yoy", "net_profit": "T.profit_yoy"}.get(keys[0], ""))
-            yoy = yoy_row["values"].get(annual[-1]) if yoy_row and len(trows) == 1 else None
-            groups = [{"label": p[:4], "points": [{"text": r["values"].get(p)} for r in trows],
-                       "tip": "；".join(f"{p[:4]} 年 {lb}：{r['values'].get(p) or '缺失'} {unit}"
-                                       for lb, r in zip(labels, trows))} for p in annual]
-            last = groups[-1]
-            source = "财务数据表"
+        unit = "亿元"
+
+        def series_group(period, series_rows, label, when):
+            cells = [r["values"].get(period) for r in series_rows]
+            return {"label": label, "points": [{"text": c["display"] if c else None} for c in cells],
+                    "tip": "；".join(_cell_tip(lb, when, c, unit, show_yoy=not cumulative)
+                                    for lb, c in zip(labels, cells))}
+
+        groups = [series_group(p, rows, p[:4], f"{p[:4]} 年") for p in periods]
+        last = groups[-1]
+        yoy = (rows[0]["values"].get(periods[-1], {}).get("yoy") or {}).get("value") if len(rows) == 1 else None
+        ttm_rows = [row("ttm", k) for k in keys]
+        if ttm and all(ttm_rows) and ttm[-1] > periods[-1]:
+            groups.append(series_group(ttm[-1], ttm_rows, "近12月", f"截至 {ttm[-1]} 近 12 个月") | {"outline": True})
+            note += f"末根为截至 {ttm[-1]} 的近 12 个月（TTM），用空心柱区分。"
         when = f"{last['label']} 年"
         if len(labels) == 1:
             headline = _headline(labels[0], when, last["points"][0]["text"], yoy, unit)
@@ -303,19 +293,11 @@ def financial_charts(body: dict, fin: list[dict]) -> list[dict]:
                           "note": "年初至报告期末累计口径的同比，来自财务数据表。"}
 
     def balance():
-        group = series.get("balance") or {}
         cash, debt = row("balance", "cash"), row("balance", "interest_debt")
-        if cash and debt and group.get("periods"):
-            periods = group["periods"]
-            texts = [[r["values"].get(p, {}).get("display") for p in periods] for r in (cash, debt)]
-            source = "经营序列"
-        else:
-            cash, debt = table.get("T.cash"), table.get("T.interest_debt")
-            if not cash or not debt:
-                return None
-            periods = sorted(set(cash["values"]) | set(debt["values"]))
-            texts = [[r["values"].get(p) for p in periods] for r in (cash, debt)]
-            source = "财务数据表"
+        periods = series["balance"]["periods"]
+        if not cash or not debt or not periods:
+            return None
+        texts = [[r["values"].get(p, {}).get("display") for p in periods] for r in (cash, debt)]
         chart = lines(periods, [_period_label(p, "balance") for p in periods],
                       [{"label": "货币资金", "texts": texts[0]}, {"label": "四项债务合计", "texts": texts[1]}])
         return chart and {"kind": "lines", "title": "货币资金与四项债务合计", "chart": chart, "source": source,
@@ -336,55 +318,41 @@ def financial_charts(body: dict, fin: list[dict]) -> list[dict]:
             ("op_cash", "经营活动现金流净额", "operating"), ("capex", "购建长期资产支付的现金", "capex"),
             ("fcf", "经营现金流减购建长期资产现金", "free_cash_flow"),
         )
-        ttm_p = (series.get("ttm") or {}).get("periods") or []
-        ann_p = (series.get("annual") or {}).get("periods") or []
+        ttm_p, ann_p = series["ttm"]["periods"], series["annual"]["periods"]
         ttm_ok = bool(ttm_p and row("ttm", "op_cash")
-                      and (row("ttm", "op_cash")["values"].get(ttm_p[-1]) or {}).get("display") is not None)
-        kind = "ttm" if ttm_ok else ("annual" if ann_p else ("ttm" if ttm_p else None))
-        if kind and row(kind, "op_cash") and row(kind, "fcf"):
-            period = (ttm_p if kind == "ttm" else ann_p)[-1]
-            period_text = f"截至 {period} 近12月" if kind == "ttm" else f"{period[:4]} 年"
-            raw = {k: (row(kind, k)["values"].get(period) or {}) if row(kind, k) else {} for k, _, _ in steps}
-            texts = {k: c.get("display") for k, c in raw.items()}
-            tips = {k: _cell_tip(lb, period_text, raw[k], "亿元") for k, lb, _ in steps}
-            source = "经营序列"
-        else:
-            if "T.op_cash" not in table or "T.fcf" not in table:
-                return None
-            period = max((p for k, _, _ in steps if f"T.{k}" in table for p in table[f"T.{k}"]["values"]), default=None)
-            if not period:
-                return None
-            period_text = f"{period[:4]} 年{CUMULATIVE.get(period[5:], '')}"
-            texts = {k: table[f"T.{k}"]["values"].get(period) if f"T.{k}" in table else None for k, _, _ in steps}
-            tips = {k: f"{period} {lb}：{texts[k] + ' 亿元' if texts[k] is not None else '缺失'}" for k, lb, _ in steps}
-            source = "财务数据表"
+                      and row("ttm", "op_cash")["values"].get(ttm_p[-1], {}).get("display") is not None)
+        kind = "cumulative" if cumulative else "ttm" if ttm_ok or not ann_p else "annual"
+        periods = series[kind]["periods"]
+        if not periods or not row(kind, "op_cash") or not row(kind, "fcf"):
+            return None
+        period = periods[-1]
+        period_text = f"截至 {period} 近12月" if kind == "ttm" else f"{period[:4]} 年"
+        if cumulative:
+            period_text += CUMULATIVE.get(period[5:], "")
+        raw = {k: r["values"].get(period) if (r := row(kind, k)) else None for k, _, _ in steps}
+        texts = {k: c["display"] if c else None for k, c in raw.items()}
+        tips = {k: _cell_tip(lb, period if cumulative else period_text, raw[k], "亿元", show_yoy=not cumulative)
+                for k, lb, _ in steps}
 
         def bridge_row(key: str, label: str, mode: FlowMode | None) -> dict:
-            val = number(texts.get(key))
+            val = number(texts[key])
             if mode == "capex":
                 a, b = (number(texts["fcf"]), number(texts["op_cash"])) if val is not None else (None, None)
             else:
                 a, b = (0.0, val) if val is not None else (None, None)
             return {"id": key, "label": label, "from": a, "to": b, "flow_mode": mode,
-                    "text": texts.get(key) or "—", "tip": tips[key]}
+                    "text": texts[key] or "—", "tip": tips[key]}
 
         chart = waterfall([bridge_row(*step) for step in steps])
         return chart and {"kind": "waterfall", "title": f"盈利与现金流转化 · {period_text}",
-                          "headline": f"归母净利润 {texts.get('net_profit') or '—'} → 经营活动现金流净额 {texts.get('op_cash') or '—'} → 经营现金流减购建长期资产现金 {texts.get('fcf') or '—'} 亿元",
+                          "headline": f"归母净利润 {texts['net_profit'] or '—'} → 经营活动现金流净额 {texts['op_cash'] or '—'} → 经营现金流减购建长期资产现金 {texts['fcf'] or '—'} 亿元",
                           "chart": chart, "source": source,
                           "note": "展示同期间利润、经营活动现金流净额、购建长期资产支付的现金与经营现金流减购建长期资产现金的转化关系；"
                                   "经营现金流为合并口径，归母与扣非净利为归属母公司股东口径。"}
 
     def balance_structure():
-        periods = (series.get("balance") or {}).get("periods") or []
-        series_rows = {k: r for k, _ in STOCKS if (r := row("balance", k))}
-        if periods and series_rows:
-            data = {k: r["values"] for k, r in series_rows.items()}
-            source = "经营序列"
-        else:
-            data = {k: table[f"T.{k}"]["values"] for k, _ in STOCKS if f"T.{k}" in table}
-            periods = sorted({p for values in data.values() for p in values})
-            source = "财务数据表"
+        periods = series["balance"]["periods"]
+        data = {k: r["values"] for k, _ in STOCKS if (r := row("balance", k))}
         if not periods:
             return None
         latest = periods[-1]
@@ -392,8 +360,7 @@ def financial_charts(body: dict, fin: list[dict]) -> list[dict]:
         if prior not in periods:
             return None
         def value(k, p):
-            raw = data[k].get(p)
-            return (raw or {}).get("display") if source == "经营序列" else raw
+            return data[k].get(p, {}).get("display")
 
         pairs = [(lb, value(k, prior), value(k, latest)) for k, lb in STOCKS if k in data]
         items = [{"label": lb, "v0": number(b), "v1": number(a), "t0": b, "t1": a,
@@ -480,76 +447,57 @@ def _spark(values, dates, tips, *, flow):
     return spark
 
 
-def vitals(body: dict, fin: list[dict] | None = None) -> dict | None:
-    """Small multiples from saved quarterly flows and balance sheets, or the legacy financial table."""
-    series = body.get("series") or {}
-    legacy = not series and bool(fin)
-    if legacy:
-        table = {r["id"]: r for r in fin if isinstance(r, dict) and isinstance(r.get("id"), str)}
-        every = sorted({p for r in table.values() for p in (r.get("values") or {})})
-        if not every:
-            return None
-        latest = every[-1]
-        flows = [p for p in every if p.endswith("-12-31")][-8:]
-        balances = every[-8:]
+def vitals(series: report.Series) -> dict | None:
+    """Show up to eight observations, keeping annual and quarterly flows distinct."""
+    cumulative = series.get("cumulative")
+    flow_group = series["annual"] if cumulative else series["quarterly"]
+    flows = flow_group["periods"][-8:]
+    every = series["balance"]["periods"]
+    balances = every[-8:]
+    if not flows and not balances:
+        return None
+    if cumulative:
+        latest = cumulative["periods"][-1]
         flow_period = f"{latest[2:4]}年{CUMULATIVE.get(latest[5:], '')}"
         flow_span = flows and f"{flows[0][:4]}–{flows[-1][:4]}"
         span = f"历年 {len(flows)} 期与最新期" if flows else f"近 {len(balances)} 期"
     else:
-        flows = ((series.get("quarterly") or {}).get("periods") or [])[-8:]
-        every = (series.get("balance") or {}).get("periods") or []
-        balances = every[-8:]
         flow_period = flows and _period_label(flows[-1], "quarterly")
         flow_span = flows and f"{_period_label(flows[0], 'quarterly')}–{flow_period}"
         span = f"近 {max(len(flows), len(balances))} 期"
-
     year_ago = balances and f"{int(balances[-1][:4]) - 1}{balances[-1][4:]}"
     year_ago = year_ago if year_ago in every else None
 
-    def panel_rows(kind, metrics, dates):
-        rows = []
+    def panel_rows(group, metrics, dates, *, flow, latest_group=None):
         if not dates:
-            return rows
-        flow = kind == "quarterly"
-        indexed = table if legacy else {r.get("id"): r for r in (series.get(kind) or {}).get("rows", [])}
+            return []
+        indexed = {r["id"]: r["values"] for r in group["rows"]}
+        current = {r["id"]: r["values"] for r in latest_group["rows"]} if latest_group else indexed
+        last_period = latest_group["periods"][-1] if latest_group else dates[-1]
+        rows = []
         for key, label in metrics:
-            row = indexed.get(f"T.{key}" if legacy else key)
-            if row is None:
+            cells = indexed.get(key)
+            if cells is None:
                 continue
-            if legacy:
-                cells = row.get("values") or {}
-                missing = row.get("unavailable") or {}
-                values = [number(cells.get(p)) for p in dates]
-                tips = []
-                for p in dates:
-                    text = cells[p] + " 亿元" if cells.get(p) is not None else "更正版本待核对" if p in missing else "缺失"
-                    tips.append(f"{p[:4] + ' 年' if flow else p} {label}：{text}")
-                last, unreconciled = cells.get(latest), latest in missing
-                if flow:
-                    yoy_key = {"revenue": "T.revenue_yoy", "net_profit": "T.profit_yoy", "core_profit": "T.core_profit_yoy"}
-                    comparison = ((table.get(yoy_key.get(key, "")) or {}).get("values") or {}).get(latest)
-                else:
-                    comparison = cells.get(year_ago) if year_ago else None
-            else:
-                cells = row["values"]
-                values = [number((cells.get(p) or {}).get("display")) for p in dates]
-                tips = [_cell_tip(label, _period_label(p, kind) if flow else p, cells.get(p), "亿元") for p in dates]
-                last_cell = cells.get(dates[-1]) or {}
-                last, unreconciled = last_cell.get("display"), bool(last_cell.get("unreconciled"))
-                comparison = ((last_cell.get("yoy") or {}).get("value") if flow
-                              else (cells.get(year_ago) or {}).get("display") if year_ago else None)
+            values = [number(cells.get(p, {}).get("display")) for p in dates]
+            labels = [p if not flow else p[:4] + " 年" if cumulative else _period_label(p, "quarterly") for p in dates]
+            tips = [_cell_tip(label, when, cells.get(p), "亿元", show_yoy=not cumulative) for p, when in zip(dates, labels)]
+            last_cell = current[key].get(last_period, {})
+            last = last_cell.get("display")
+            comparison = ((last_cell.get("yoy") or {}).get("value") if flow
+                          else cells.get(year_ago, {}).get("display") if year_ago else None)
             spark = _spark(values, dates, tips, flow=flow)
-            # A balance with a single valid reading still displays when it cannot draw a line.
-            present = any(v is not None for v in values) or bool(legacy and flow and last is not None)
-            rows.append({"label": label, "spark": spark, "latest": last, "unreconciled": unreconciled,
+            present = any(v is not None for v in values) or last is not None
+            rows.append({"label": label, "spark": spark, "latest": last, "unreconciled": bool(last_cell.get("unreconciled")),
                          "present": present, ("yoy" if flow else "year_ago"): comparison, "data": tips})
         return rows
 
-    flow_rows, stock_rows = panel_rows("quarterly", FLOWS, flows), panel_rows("balance", STOCKS, balances)
+    flow_rows = panel_rows(flow_group, FLOWS, flows, flow=True, latest_group=cumulative)
+    stock_rows = panel_rows(series["balance"], STOCKS, balances, flow=False)
     if not any(r["present"] for r in flow_rows + stock_rows):
         return None
-    return {"flows": flow_rows, "stocks": stock_rows, "flow_heading": "历年" if legacy else "单季",
-            "source": "财务数据表" if legacy else "经营序列", "span_title": span,
+    return {"flows": flow_rows, "stocks": stock_rows, "flow_heading": "历年" if cumulative else "单季",
+            "source": "财务数据表" if cumulative else "经营序列", "span_title": span,
             "flow_period": flow_period, "flow_span": flow_span,
             "stock_period": balances and _period_label(balances[-1], "balance"),
             "year_ago": year_ago and _period_label(year_ago, "balance"),

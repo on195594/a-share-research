@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from support.continuation import insert_captured_report
 from a_share_research import db, service
 from support.reports import MATERIAL
 
@@ -16,7 +17,7 @@ def saved(conn, *, passed=True, parent=None):
     run = service.submit(conn, source["code"], f"request-{parent}-{passed}", parent_report_id=parent)
     body = source["body"] if passed else {key: FAILURE[key] for key in ("problems", "gaps", "announcement_searches")}
     period = source["period"] if passed else max(source["coverage_periods"])
-    db.save_report(conn, run, source["code"], source["name"], period, passed,
+    insert_captured_report(conn, run, source["code"], source["name"], period, passed,
                    source.get("verdict") if passed else None, body)
     # Real captured annual-report excerpts supplement the captured same-company success body.
     db.update_run(conn, run, status="done" if passed else "failed", finished_at=db.now(),

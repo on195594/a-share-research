@@ -14,7 +14,7 @@ from a_share_research import db, prompts, research, research_queries, scans, ser
 from a_share_research.report import EventReviewRun
 from a_share_research.material import Material
 from support.valuation import BODY, RECORD
-from support.continuation import load
+from support.continuation import insert_captured_report, load
 from support.scans import AT, CATALOG, CapturedSources, captured_events, citing, complete_cards_at, run_scan
 
 DATA = Path(__file__).parent / 'data'
@@ -132,6 +132,9 @@ def test_explicit_disposition_tracks_all_published_citation_locations(conn, loca
     case = REVIEWS[11]
     event, body = case['event'], deepcopy(case['body'])
     claim = body['answer'].pop(0)
+    # The rest of this excerpt consists of redacted positional placeholders.
+    assert not any(body['answer'])
+    body['answer'] = []
     if location == 'stance':
         body['stance'] = claim | {'action': '回避'}
     elif location == 'methods[0]':
@@ -143,7 +146,7 @@ def test_explicit_disposition_tracks_all_published_citation_locations(conn, loca
     assert scans.event_evidence(body, event)['state'] == 'read_uncited'
     body['sources']['D7']['disposition'] = 'included'
     run = service.submit(conn, event['code'], 'relocated-citation')
-    db.save_report(conn, run, event['code'], '艾力斯', '2026-09-30', True, '需要谨慎', body)
+    insert_captured_report(conn, run, event['code'], '艾力斯', '2026-09-30', True, '需要谨慎', body)
     db.update_run(conn, run, status='done', finished_at='2026-11-06T09:00:00+08:00')
     linked = event | {'run_id': run, 'run_status': 'done', 'action': 'covered', 'severity': 2}
     review, = scans.event_reviews(conn, event['code'], company_events=[linked])
@@ -293,12 +296,12 @@ def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):  
     scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
     source = CapturedSources([i for i in CapturedSources().items if i['code'] == '603606' and i.get('period') == '2026-09-30'])
     run_id, = run_scan(conn, source)['summary']['queued_runs']
-    db.save_report(conn, run_id, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], deepcopy(BODY))
+    insert_captured_report(conn, run_id, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], deepcopy(BODY))
     db.update_run(conn, run_id, status='done', finished_at='2026-10-31T10:00:00+08:00')
     event, = scans.open_events(conn, '603606')
     assert event['review']['state'] == 'not_read'
     manual = service.submit(conn, '603606', 'manual-cites')
-    db.save_report(conn, manual, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'],
+    insert_captured_report(conn, manual, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'],
                    citing(BODY, captured_events(source, '603606')))
     db.update_run(conn, manual, status='done', finished_at='2026-11-01T10:00:00+08:00')
     assert scans.open_events(conn, '603606') == []

@@ -156,7 +156,7 @@ def test_cli_all_compared_baselines_distorted(tmp_path, monkeypatch, caplog):
 
     written = material.financial_table(through("2021-12-31"), {})
     forecast = {"metric": "T.op_cash", "period": "2022-03-31", "low": 10, "high": 15, "confidence": 75}
-    body = {"table": written, "checkpoints": [{"forecast": forecast}]}
+    body = {"table": written, "checkpoints": [{"text": "经营现金流", "forecast": forecast}]}
     path = database(tmp_path / "capture.db")
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE reports SET code=?, name=?, body=?",

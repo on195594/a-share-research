@@ -14,6 +14,7 @@ from support.templates import ENV
 from support.batches import groups as tracked_groups
 from support.financials import CAPTURES, build, frames
 
+from support.continuation import read_body
 from a_share_research import charts, reading, screening
 from a_share_research.material import financial_series
 from a_share_research.price import compute
@@ -50,7 +51,7 @@ def test_captured_financial_charts_have_finite_geometry(code):
         chart = figure["chart"]
         # A strict JSON encoding catches nonfinite geometry before it reaches SVG attributes.
         json.dumps(chart, allow_nan=False)
-    json.dumps(charts.vitals({"series": series}), allow_nan=False)
+    json.dumps(charts.vitals(series), allow_nan=False)
 
 
 def test_real_tiny_goodwill_and_negative_cash_keep_proportional_widths():
@@ -128,21 +129,21 @@ def test_missing_and_unreconciled_cells_draw_nothing_and_say_why():
     reconciled = copy.deepcopy(series)
     cell = next(r for r in reconciled["quarterly"]["rows"] if r["id"] == "net_profit")["values"][target]
     cell.update(display=None, value=None, unreconciled={target: "2026-01-01"})
-    before = vital(charts.vitals({"series": series}), "归母净利润")
-    after = vital(charts.vitals({"series": reconciled}), "归母净利润")
+    before = vital(charts.vitals(series), "归母净利润")
+    after = vital(charts.vitals(reconciled), "归母净利润")
     index = quarterly["periods"][-8:].index(target)
     assert not before["spark"]["bars"][index]["missing"] and "h" in before["spark"]["bars"][index]
     assert before["spark"]["bars"][index]["tip"].startswith(f"{charts._period_label(target, 'quarterly')} 归母净利润："
                                                             f"{row['values'][target]['display']} 亿元")
     assert after["spark"]["bars"][index]["missing"] and "h" not in after["spark"]["bars"][index]
     assert after["spark"]["bars"][index]["tip"].endswith("更正版本待核对")
-    html = str(ENV.get_template("_charts.html").module.vitals(charts.vitals({"series": reconciled})))
+    html = str(ENV.get_template("_charts.html").module.vitals(charts.vitals(reconciled)))
     assert "更正版本待核对" in html
 
 
 def test_vitals_reuse_saved_latest_values_and_sit_on_zero():
     series = build("000858")
-    panel = charts.vitals({"series": series})
+    panel = charts.vitals(series)
     periods = series["quarterly"]["periods"][-8:]
     for key, label in charts.FLOWS:
         saved = next(r for r in series["quarterly"]["rows"] if r["id"] == key)["values"]
@@ -172,7 +173,7 @@ def sparse_debt_series():
 
 
 def test_vitals_keep_a_balance_row_with_too_few_values():
-    panel = charts.vitals({"series": sparse_debt_series()})
+    panel = charts.vitals(sparse_debt_series())
     debt = vital(panel, "四项债务合计")
     cash = vital(panel, "货币资金")
     assert debt["spark"] is None and debt["latest"] is None
@@ -189,7 +190,7 @@ def test_vitals_skip_groups_without_periods_and_keep_single_readings():
         for period, cell in row["values"].items():
             if period != last:
                 cell.update(display=None, value=None)
-    panel = charts.vitals({"series": series})
+    panel = charts.vitals(series)
     assert panel["flows"] == [] and all(r["spark"] is None for r in panel["stocks"])
     saved = {r["id"]: r["values"][last]["display"] for r in series["balance"]["rows"]}
     assert vital(panel, "货币资金")["latest"] == saved["cash"]
@@ -204,7 +205,7 @@ def test_balance_values_without_neighbours_are_drawn_as_dots():
     cash = next(r for r in gapped["balance"]["rows"] if r["id"] == "cash")["values"]
     for period in periods[1::2]:  # keep every other period end, the latest among the blanks
         cash[period].update(display=None, value=None)
-    spark = vital(charts.vitals({"series": gapped}), "货币资金")["spark"]
+    spark = vital(charts.vitals(gapped), "货币资金")["spark"]
     assert spark["segments"] == [] and len(spark["dots"]) == 4 and all(d["isolated"] for d in spark["dots"])
 
 
@@ -212,7 +213,7 @@ def test_balance_year_ago_column_reuses_the_saved_period_end():
     series = build("000858")
     periods = series["balance"]["periods"]
     year_ago = f"{int(periods[-1][:4]) - 1}{periods[-1][4:]}"
-    panel = charts.vitals({"series": series})
+    panel = charts.vitals(series)
     assert year_ago in periods and panel["year_ago"] == charts._period_label(year_ago, "balance")
     for key, label in charts.STOCKS:
         row = next((r for r in series["balance"]["rows"] if r["id"] == key), None)
@@ -241,7 +242,7 @@ def test_dumbbell_compares_saved_ratios_with_the_same_period_a_year_earlier():
 def test_reports_without_series_fall_back_to_the_saved_financial_table():
     body = next(r["report"]["body"] for r in RECORDS if r["report"]["id"] == 37)
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
-    figures = charts.financial_charts(body, fin)
+    figures = charts.financial_charts(read_body(body), fin)
     revenue = figure(figures, "营业总收入")
     assert revenue["source"] == "财务数据表"
     saved = next(r for r in fin if r["id"] == "T.revenue")["values"]
@@ -376,7 +377,7 @@ def test_waterfall_cash_bridge_and_paired_balance_structure_on_real_series_and_t
     assert not any(f["title"].startswith("资金与营运结构") for f in charts.financial_charts({"series": no_prior}, []))
     legacy_body = next(r["report"]["body"] for r in RECORDS if r["report"]["id"] == 37)
     legacy_fin = [r for r in legacy_body["table"] if r["id"].startswith("T.")]
-    legacy_figs = charts.financial_charts(legacy_body, legacy_fin)
+    legacy_figs = charts.financial_charts(read_body(legacy_body), legacy_fin)
     assert figure(legacy_figs, "盈利与现金流转化")["source"] == "财务数据表"
     assert figure(legacy_figs, "资金与营运结构")["source"] == "财务数据表"
 
@@ -385,8 +386,8 @@ def test_vitals_falls_back_to_financial_table_and_stock_template_labels_source()
     rec = next(r for r in RECORDS if r["report"]["id"] == 37)
     body = rec["report"]["body"]
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
-    assert charts.vitals(body) is None
-    panel = charts.vitals(body, fin)
+    assert "series" not in body
+    panel = charts.vitals(read_body(body)["series"])
     assert panel["source"] == "财务数据表"
     assert panel["flow_period"] == "26年上半年"
     saved_rev = next(r for r in fin if r["id"] == "T.revenue")["values"]
@@ -397,7 +398,7 @@ def test_vitals_falls_back_to_financial_table_and_stock_template_labels_source()
     mutated = copy.deepcopy(fin)
     years = sorted(p for p in saved_rev if p.endswith("-12-31"))
     next(r for r in mutated if r["id"] == "T.revenue")["values"].pop(years[0])
-    rev_after = vital(charts.vitals(body, mutated), "营业总收入")
+    rev_after = vital(charts.vitals(read_body({"table": mutated})["series"]), "营业总收入")
     assert rev_after["spark"]["bars"][0]["missing"] and "h" not in rev_after["spark"]["bars"][0]
     # Stock page template must report the vitals source ("财务数据表") rather than hardcoding "经营序列".
     report_meta = {**rec["report"], "replay_of": None, "question": body.get("question"),
@@ -406,7 +407,7 @@ def test_vitals_falls_back_to_financial_table_and_stock_template_labels_source()
         reports=[report_meta], code=rec["report"]["code"], vitals=panel, vitals_report=report_meta,
         comparison={"old": None, "reason": "未记录明确关联", "diff": None, "excluded": []},
         price=None, csrf="t", request_id="r", track=None, due=None,
-        card=reading.card(rec["report"], body) | {"coverage": "2026-06-30", "created_at": rec["report"]["created_at"]},
+        card=reading.card(rec["report"], read_body(body)) | {"coverage": "2026-06-30", "created_at": rec["report"]["created_at"]},
     )
     assert "保存的财务数据表" in stock_html and "保存的经营序列" not in stock_html
 

@@ -4,6 +4,8 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.requests import Request
 
+from support.continuation import read_body
+
 from a_share_research import batches, reading, template_filters
 from a_share_research.evidence import report_source_view, citation_link
 
@@ -20,7 +22,7 @@ ENV.globals.update(report_source_view=report_source_view, citation_link=citation
 def render(name: str, **context) -> str:
     if name == 'report.html':
         context.setdefault('run', {'intent': 'user_question'})
-        context['evidence'] = reading.evidence_context(context['body'], context['report'].get('period'))
+        context['evidence'] = reading.evidence_context(read_body(context['body']), context['report'].get('period'))
         context.setdefault('mode', {'input_mode': 'blind', 'holdings_snapshot': None})
     return ENV.get_template(name).render(csrf="", steps={}, request_id="r", **context)
 

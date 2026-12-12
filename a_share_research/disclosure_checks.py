@@ -178,17 +178,17 @@ def _shape(value: object, kind: str) -> bool:
 def items(body: dict) -> list[dict]:
     """Extract valid frozen items in checkpoint order, followed by the active trigger."""
     out = []
-    checkpoints = body.get("checkpoints")
-    for i, checkpoint in enumerate(checkpoints if isinstance(checkpoints, list) else []):
-        value = checkpoint.get("forecast") if isinstance(checkpoint, dict) else None
+    for i, checkpoint in enumerate(body.get("checkpoints", [])):
+        value = checkpoint.get("forecast")
         if _shape(value, "forecast"):
             out.append(value | {"ref": f"checkpoints[{i}]", "kind": "forecast"})
-    stance = body.get("stance")
+    decision = body.get("stance")
     calc = body.get("stance_calc")
-    stance = stance if isinstance(stance, dict) else {}
-    calc = calc if isinstance(calc, dict) else {}
-    kind = {"现在分批": "add_trigger", "等证据": "trigger"}.get(stance.get("action"))
-    value = calc.get(kind, stance.get("trigger") if kind == "trigger" else None)
+    if not decision:
+        return out
+    kind = {"现在分批": "add_trigger", "等证据": "trigger"}.get(decision["action"])
+    fallback = decision.get("trigger") if kind == "trigger" else None
+    value = calc.get(kind, fallback) if calc else fallback
     if kind and _shape(value, kind):
         out.append(value | {"ref": kind, "kind": kind})
     return out

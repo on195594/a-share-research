@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from support.continuation import read_body, insert_captured_report
 from a_share_research import checking, db, drafts, prompts, reading, research, reviewing, service, stance, validation, valuation
 from a_share_research.material import Material
 from a_share_research.sources import Document
@@ -162,7 +163,7 @@ def test_edges_of_the_band():
 
 def test_page_view_flags_boundary_only_inside_the_band():
     for run in BOUNDARY_RUNS:
-        view = reading.stance_decision({"action": run["action"]}, {}, run["valuation_calc"])
+        view = reading.stance_decision({"text": "", "cites": [], "action": run["action"]}, {}, run["valuation_calc"])
         assert view["boundary"] is (stance.on_boundary(run["valuation_calc"]) is True)
 
 
@@ -193,7 +194,7 @@ def test_real_distance_reaches_close_and_matches_hurdle_side(sample):
     hurdle = calc['close'] * total / (calc['market_cap'] * (1 + calc['r']) ** calc['horizon'])
     assert hurdle == pytest.approx(calc['close'], rel=1e-6)
     assert calc == original
-    view = reading.stance_decision({'action': sample['action']}, {}, calc)
+    view = reading.stance_decision({'text': '', 'cites': [], 'action': sample['action']}, {}, calc)
     assert view['flip_distance'] == distance
 
 
@@ -212,10 +213,10 @@ def test_invalid_variants_return_none(variant):
 def test_sensitivity_sits_with_the_stance():
     sample = FLIP_SAMPLES[0]
     calc = sample['valuation_calc']
-    body = {'stance': {'action': sample['action']}, 'valuation_calc': calc, 'market_date': calc['as_of']}
+    body = {'stance': {'action': sample['action'], 'text': '', 'cites': []}, 'valuation_calc': calc, 'market_date': calc['as_of']}
     rep = {'id': sample['report_id'], 'code': sample['code'], 'name': sample['code'],
            'created_at': calc['as_of'], 'passed': True, 'verdict': None}
-    card = reading.card(rep, body)
+    card = reading.card(rep, read_body(body))
     cards = ENV.get_template('_card.html').module
     distance = stance.flip_distance(calc)
     for html in (render('report.html', report=rep, body=body, rows={}, comparison=None), cards.full_card(card)):
@@ -231,7 +232,7 @@ def test_exact_hurdle_has_zero_distance_and_no_direction_claim():
                              for n, w in calc['v2']['probabilities'].items())
     calc['v2']['support_below'] = calc['close']
     assert stance.flip_distance(calc) == 0
-    view = reading.stance_decision({'action': '现在分批'}, {}, calc)
+    view = reading.stance_decision({'text': '', 'cites': [], 'action': '现在分批'}, {}, calc)
     html = str(ENV.get_template('_macros.html').module.flip_sensitivity(view))
     assert '报告收盘价已等于门槛价' in html
     assert '立场可能由' not in html
@@ -239,18 +240,18 @@ def test_exact_hurdle_has_zero_distance_and_no_direction_claim():
 
 
 def test_critical_sensitivity_boundary_note():
-    view_116 = reading.stance_decision({'action': '现在分批'}, {}, FLIP_SAMPLES[0]['valuation_calc'])
+    view_116 = reading.stance_decision({'text': '', 'cites': [], 'action': '现在分批'}, {}, FLIP_SAMPLES[0]['valuation_calc'])
     html_116 = str(ENV.get_template('_macros.html').module.flip_sensitivity(view_116))
     assert '距离不足 2%，属于假设临界敏感区间，立场易受估值微调扰动' in html_116
 
-    view_avoid = reading.stance_decision({'action': '回避'}, {}, FLIP_SAMPLES[0]['valuation_calc'])
+    view_avoid = reading.stance_decision({'text': '', 'cites': [], 'action': '回避'}, {}, FLIP_SAMPLES[0]['valuation_calc'])
     html_avoid = str(ENV.get_template('_macros.html').module.flip_sensitivity(view_avoid))
     assert '距离不足 2%' not in html_avoid
     assert '立场易受估值微调扰动' not in html_avoid
     assert '到门槛价。' in html_avoid
 
     sample_132 = next(s for s in FLIP_SAMPLES if s['report_id'] == 132)
-    view_132 = reading.stance_decision({'action': '等价格'}, {}, sample_132['valuation_calc'])
+    view_132 = reading.stance_decision({'text': '', 'cites': [], 'action': '等价格'}, {}, sample_132['valuation_calc'])
     html_132 = str(ENV.get_template('_macros.html').module.flip_sensitivity(view_132))
     assert '距离不足 2%' not in html_132
     assert '8.7%' in html_132
@@ -263,8 +264,8 @@ def test_service_projects_report_and_current_basis_without_writing(tmp_path, pri
     conn = db.migrate_database(tmp_path / 'flip.db')
     code = sample['code'][:6]
     run = service.submit(conn, code, 'flip-sample')
-    body = {'valuation_calc': calc, 'stance': {'action': sample['action']}}
-    db.save_report(conn, run, sample['code'], code, '2026-09-30', True, '需要谨慎', body)
+    body = {'valuation_calc': calc, 'stance': {'action': sample['action'], 'text': '', 'cites': []}}
+    insert_captured_report(conn, run, sample['code'], code, '2026-09-30', True, '需要谨慎', body)
     db.update_run(conn, run, status='done')
     close = calc['close'] * price_factor
     conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)",

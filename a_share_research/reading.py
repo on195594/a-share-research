@@ -13,56 +13,48 @@ PAGE_SIZE = 20
 RECENT_FAILURE_DAYS = 30
 
 
-def stance_decision(stance: dict | None, stance_calc: dict | None, valuation_calc: dict | None) -> dict | None:
+def stance_decision(stance: report_body.Stance | None, stance_calc: report_body.StanceCalc | None,
+                    valuation_calc: report_body.ValuationCalc | None) -> dict | None:
     """Display the saved stance, its valid price barrier and the valuation boundary."""
-    if not isinstance(stance, dict) or not stance.get("action"):
+    if not stance:
         return None
     action = stance["action"]
-    out = dict(action=action, text=stance.get("text", ""),
-               cites=stance["cites"] if isinstance(stance.get("cites"), list) else [], has_prices=False,
-               close=None, hurdle=None, valid_until=None, annual_return=None)
+    out = dict(action=action, text=stance["text"], cites=stance["cites"],
+               has_prices=False, close=None, hurdle=None, valid_until=None, annual_return=None)
     for key, applicable in (("add_trigger", "现在分批"), ("trigger", "等证据")):
-        out[key] = stance[key] if action == applicable and isinstance(stance.get(key), dict) else None
+        out[key] = stance.get(key) if action == applicable else None
 
-    sc = stance_calc if isinstance(stance_calc, dict) else {}
-    vc = valuation_calc if isinstance(valuation_calc, dict) else {}
-    v2 = vc.get("v2") if isinstance(vc.get("v2"), dict) else {}
-
-    close = vc.get("close")
-    hurdle = sc.get("price")
-    if hurdle is None:
-        hurdle = v2.get("support_below")
-
-    if isinstance(close, (int, float)) and close > 0 and isinstance(hurdle, (int, float)) and hurdle > 0:
+    close = valuation_calc.get("close") if valuation_calc else None
+    v2 = valuation_calc.get("v2") if valuation_calc else None
+    hurdle = stance_calc.get("price") if stance_calc else None
+    if hurdle is None and v2:
+        hurdle = v2["support_below"]
+    if close is not None and close > 0 and hurdle is not None and hurdle > 0:
         out.update(has_prices=True, close=round(float(close), 2), hurdle=round(float(hurdle), 2))
-
-    if action == "等价格":
-        out["valid_until"] = sc.get("valid_until")
-
-    if isinstance(v2.get("annual_return"), (int, float)):
+    if action == "等价格" and stance_calc:
+        out["valid_until"] = stance_calc.get("valid_until")
+    if v2:
         out["annual_return"] = round(float(v2["annual_return"]) * 100, 1)
-
-    out["zone"] = v2.get("zone") or vc.get("zone")
-    out["boundary"] = stances.on_boundary(vc) is True
-    out["flip_distance"] = stances.flip_distance(vc)
+    out["zone"] = (v2 and v2["zone"]) or (valuation_calc.get("zone") if valuation_calc else None)
+    out["boundary"] = stances.on_boundary(valuation_calc) is True
+    out["flip_distance"] = stances.flip_distance(valuation_calc)
     return out
 
 
-def peer_snapshots(body: dict) -> list[dict]:
+def peer_snapshots(body: report_body.Report) -> list[dict]:
     """Project saved cumulative peer data. Only the two known T.* definitions and C.* ratios on those exact operands qualify."""
     metrics = (('net_profit', '归母净利润'), ('op_cash', '经营活动现金流净额'))
-    table = [r for r in (body.get('table') or []) if isinstance(r, dict)]
+    table = body['table']
     indexed = {}
     for row in table:
-        if isinstance(row.get('id'), str):
-            indexed.setdefault(row['id'], []).append(row)
+        indexed.setdefault(row['id'], []).append(row)
 
     def code(value):
         match = stock_codes.CODE_RE.fullmatch(str(value))
         return match[1] if match else None
 
     def number(value):
-        if not isinstance(value, str):
+        if value is None:
             return None
         try:
             parsed = Decimal(value)
@@ -70,27 +62,23 @@ def peer_snapshots(body: dict) -> list[dict]:
         except DecimalException:
             return None
 
-    def mapping(row, key):
-        return row[key] if isinstance(row.get(key), dict) else {}
-
     def period_conflict(*records):
         # Old T.* rows inherit the generator's cumulative/consolidated contract.
         # Explicit contrary (or unrecognised) metadata must never be overridden by a date.
-        for record in records:
-            for metadata in (record, mapping(record, 'source')):
-                kind, report_type = metadata.get('period_type'), metadata.get('report_type')
-                if kind is not None and kind != 'cumulative':
-                    return True
-                if report_type is not None and (type(report_type) not in (str, int) or str(report_type) != '1'):
-                    return True
+        for metadata in records:
+            kind, report_type = metadata.get('period_type'), metadata.get('report_type')
+            if kind is not None and kind != 'cumulative':
+                return True
+            if report_type is not None and (type(report_type) not in (str, int) or str(report_type) != '1'):
+                return True
         return False
 
     def periods(prefix):
         result = set()
         for key, _ in metrics:
             for row in indexed.get(prefix + 'T.' + key, []):
-                for period in mapping(row, 'values').keys() | mapping(row, 'unavailable').keys():
-                    if isinstance(period, str) and len(period) == 10 and period[5:] in ('03-31', '06-30', '09-30', '12-31'):
+                for period in row['values'].keys() | row.get('unavailable', {}).keys():
+                    if len(period) == 10 and period[5:] in ('03-31', '06-30', '09-30', '12-31'):
                         try:
                             result.add(date.fromisoformat(period).isoformat())
                         except ValueError:
@@ -104,22 +92,21 @@ def peer_snapshots(body: dict) -> list[dict]:
         if len(candidates) != 1:
             return result | {'reason': '记录标识重复，无法确定口径' if candidates else result['reason']}
         row = candidates[0]
-        row_label = row.get('label', '')
-        known_label = (isinstance(row_label, str) and
-                       (row_label == label if not prefix else row_label.endswith('·' + label) and row_label != '·' + label))
-        if not known_label or row.get('unit') != '亿元':
+        row_label = row['label']
+        known_label = row_label == label if not prefix else row_label.endswith('·' + label) and row_label != '·' + label
+        if not known_label or row['unit'] != '亿元':
             return result | {'reason': '指标定义或单位不一致'}
         source = row.get('source')
-        if not isinstance(source, dict) or source.get('provider') != 'TuShare' or code(source.get('code')) != company:
+        if not source or source.get('provider') != 'TuShare' or code(source.get('code')) != company:
             return result | {'reason': '来源或公司标识不完整/不一致'}
-        if period_conflict(row):
+        if period_conflict(row, source):
             return result | {'reason': '显式期间或报表类型与累计合并口径不一致或无法识别'}
-        unavailable = mapping(row, 'unavailable')
+        unavailable = row.get('unavailable', {})
         if period in unavailable:
             reason = unavailable[period]
-            return result | {'reason': reason if isinstance(reason, str) and reason.strip()
+            return result | {'reason': reason if reason and reason.strip()
                              else '该期间已标记不可用，原因未记录'}
-        value = mapping(row, 'values').get(period)
+        value = row['values'].get(period)
         if number(value) is None:
             return result | {'reason': '该共同期间未记录有效数值'}
         period_note = ('原行明确记录累计期间类型；本页未重新核对原始资料。'
@@ -138,32 +125,31 @@ def peer_snapshots(body: dict) -> list[dict]:
         matches = []
         for row in table:
             calculation = row.get('calculation')
-            if (not isinstance(row.get('id'), str) or not row['id'].startswith('C.')
-                    or len(indexed[row['id']]) != 1 or not isinstance(calculation, dict)):
+            if not row['id'].startswith('C.') or len(indexed[row['id']]) != 1 or calculation is None:
                 continue
-            operands = calculation.get('inputs')
-            if (calculation.get('operation') != 'ratio' or calculation.get('formula') != 'left / right'
-                    or row.get('unit') != '倍' or not isinstance(operands, list) or len(operands) != 2):
+            operands = calculation['inputs']
+            if (calculation['operation'] != 'ratio' or calculation['formula'] != 'left / right'
+                    or row['unit'] != '倍' or len(operands) != 2):
                 continue
-            if any(not isinstance(v, dict) or v.get('ref') != c['ref'] or v.get('period') != period
-                   or v.get('unit') != '亿元' or v.get('value_field', 'values') not in ('values', 'exact_values')
+            if any(v.get('ref') != c['ref'] or v.get('period') != period
+                   or v['unit'] != '亿元' or v.get('value_field', 'values') not in ('values', 'exact_values')
                    for v, c in zip(operands, (cash, profit))):
                 continue
-            expected_inputs = [number(mapping(indexed[c['ref']][0], v.get('value_field', 'values')).get(period))
+            expected_inputs = [number(indexed[c['ref']][0].get(v.get('value_field', 'values'), {}).get(period))
                                for v, c in zip(operands, (cash, profit))]
-            if any(expected is None or number(v.get('value')) != expected
+            if any(expected is None or number(v['value']) != expected
                    for v, expected in zip(operands, expected_inputs)):
                 continue
-            if period_conflict(row, calculation, *operands):
+            if period_conflict(row, row.get('source', {}), calculation, *operands):
                 continue
             normalized = calculation.get('normalized_inputs')
-            if normalized is not None and (not isinstance(normalized, list) or len(normalized) != 2 or
-                    any(not isinstance(v, dict) or v.get('unit') != '亿元' or number(v.get('value')) != expected
+            if normalized is not None and (len(normalized) != 2 or
+                    any(v['unit'] != '亿元' or number(v['value']) != expected
                         for v, expected in zip(normalized, expected_inputs))):
                 continue
             if normalized is not None and period_conflict(*normalized):
                 continue
-            value = mapping(row, 'values').get('result')
+            value = row['values'].get('result')
             try:
                 expected = (expected_inputs[0] / expected_inputs[1]).quantize(Decimal('.01'), rounding=ROUND_HALF_UP)
             except DecimalException:
@@ -182,10 +168,10 @@ def peer_snapshots(body: dict) -> list[dict]:
     for peer in peers:
         prefix = f'P{peer}.'
         peer_rows = [(r, label) for key, label in metrics for r in indexed.get(prefix + 'T.' + key, [])]
-        names = {name for r, _ in peer_rows if isinstance(name := mapping(r, 'source').get('name'), str) and name}
+        names = {name for r, _ in peer_rows if (name := r.get('source', {}).get('name'))}
         if not names:
             names = {r['label'].rsplit('·', 1)[0] for r, label in peer_rows
-                     if isinstance(r.get('label'), str) and r['label'].endswith('·' + label)}
+                     if r['label'].endswith('·' + label)}
         name = next(iter(names)) if len(names) == 1 else peer
         item = {'name': name, 'code': peer, 'subject_name': body.get('name') or subject, 'subject_code': subject}
         common = periods('') & periods(prefix)
@@ -236,15 +222,15 @@ def pending_reviews(conn, limit: int = PAGE_SIZE) -> tuple[list, bool]:
             for r in rows[:limit]], len(rows) > limit
 
 
-def evidence_context(body: dict, coverage: str | None) -> dict:
+def evidence_context(body: report_body.Report, coverage: str | None) -> dict:
     """Keep report dates separate. A partial source set is never an evidence cutoff."""
-    documents = [body.get('document')] + [s.get('document') for s in (body.get('sources') or {}).values()]
+    documents = [body.get('document')] + [s['document'] for s in body['sources'].values()]
     dates = set()
     missing = 0
     for document in documents:
-        raw = document.get('announced') if isinstance(document, dict) else None
+        raw = document.get('announced') if document else None
         try:
-            parsed = date.fromisoformat(raw) if isinstance(raw, str) and len(raw) == 10 else None
+            parsed = date.fromisoformat(raw) if raw and len(raw) == 10 else None
         except ValueError:
             parsed = None
         if parsed:
@@ -252,7 +238,7 @@ def evidence_context(body: dict, coverage: str | None) -> dict:
         else:
             missing += 1
     return {'coverage': coverage, 'announced': sorted(dates), 'missing_dates': missing,
-            'gaps': list(dict.fromkeys(body.get('gaps') or []))}
+            'gaps': list(dict.fromkeys(body.get('gaps', [])))}
 
 
 def _company_key(code):
@@ -325,7 +311,7 @@ def search_items(conn, query: str, *, code: str | None = None, section: str | No
         raise research_queries.RequestError("章节仅限：" + "、".join(SEARCH_SECTIONS))
     # Select lightweight metadata first: extracting JSON before sorting/fetchall would parse every
     # candidate even when the first few reports already fill the requested page.
-    fields = {name: 'stance.text' if name == 'stance' else name for name in SEARCH_SECTIONS}
+    fields = tuple(SEARCH_SECTIONS)
     rows = conn.execute(f"""
         SELECT id, code, name, created_at, coverage FROM (
             SELECT r.id, r.code, r.name, r.created_at, r.coverage,
@@ -340,10 +326,14 @@ def search_items(conn, query: str, *, code: str | None = None, section: str | No
         bodies = _report_fields(conn, [row['id'] for row in batch], fields)
         # Keep metadata order and tolerate maintenance deletions between reads.
         for row in batch:
-            for name, value in bodies.get(row['id'], {}).items():
+            body = bodies.get(row['id'])
+            if body is None:
+                continue
+            for name in fields:
+                value = body.get(name)
                 if not value or section not in (None, name):
                     continue
-                entries = [(name, value)] if name == 'stance' else [(f"{name}[{i}]", item['text']) for i, item in enumerate(value)]
+                entries = [(name, value['text'])] if name == 'stance' else [(f"{name}[{i}]", item['text']) for i, item in enumerate(value)]
                 for location, text in entries:
                     if all(term in text.casefold() for term in terms):
                         matched.append({'report_id': row['id'], 'code': row['code'], 'name': row['name'],
@@ -402,19 +392,17 @@ def library_results(conn, query: str, *, history: bool = False, whole_library: b
     return results | {"more": more or hits_more}
 
 
-def prior_agenda(conn, body: dict) -> list[dict]:
+def prior_agenda(conn, body: report_body.Report) -> list[dict]:
     """prior_status with each old item's wording, resolved against the immutable prior report."""
-    entries = body.get('prior_status') or []
+    entries = body['prior_status']
     if not entries:
         return []
-    report_id = (body.get('prior') or {}).get('report_id')
-    row = conn.execute("SELECT json_extract(body, '$.risks') AS risks, json_extract(body, '$.checkpoints') AS checkpoints"
-                       " FROM reports WHERE id = ?", (report_id,)).fetchone()
-    previous = {name: json.loads(row[name] or '[]') if row else [] for name in ('risks', 'checkpoints')}
+    report_id = body['prior']['report_id'] if body['prior'] else None
+    previous = _report_fields(conn, [report_id], ('risks', 'checkpoints')).get(report_id)
     resolved = []
     for entry in entries:
         name, index = entry['ref'][:-1].split('[')
-        items = previous[name]
+        items = previous[name] if previous else []
         found = items[int(index)] if int(index) < len(items) else None
         resolved.append(entry | {'previous': found['text'] if found else None,
                                  'previous_label': f"{'旧风险' if name == 'risks' else '旧检查点'}第 {int(index) + 1} 条",
@@ -434,19 +422,19 @@ CARD_BODY_FIELDS = (
 )
 
 
-def _report_fields(conn, ids, fields):
+def _report_fields(conn, ids, fields: tuple[str, ...]) -> dict[int, report_body.Report]:
     """Project only named paths from a batch of report bodies, keeping their schema order."""
-    paths = ', '.join(f"'$.{path}'" for path in fields.values())
+    projection = research_queries.report_fields_sql(fields, column='body')
     marks = ','.join('?' for _ in ids)
-    rows = conn.execute(f"SELECT id, json_extract(body, {paths}) AS fields FROM reports WHERE id IN ({marks})", ids)
-    return {r['id']: {k: v for k, v in zip(fields, json.loads(r['fields'] or '[]')) if v is not None} for r in rows}
+    rows = conn.execute(f"SELECT id, {projection} AS fields FROM reports WHERE id IN ({marks})", ids)
+    return {r['id']: report_body.load_report_body(r['fields'], fields=fields) for r in rows}
 
 
 def report_cards(conn, reports: list) -> list[dict]:
     """Compact home-page cards."""
     if not reports:
         return []
-    bodies = _report_fields(conn, [report['id'] for report in reports], {k: k for k in CARD_BODY_FIELDS})
+    bodies = _report_fields(conn, [report['id'] for report in reports], CARD_BODY_FIELDS)
     checks = research_queries.ScanHistory(conn, fields=('check_failures', 'checks_succeeded')).checks
     return [card(r, bodies[r['id']])
             | {'from_batch': r['from_batch'],
@@ -455,20 +443,25 @@ def report_cards(conn, reports: list) -> list[dict]:
 
 
 def comparison(conn, report) -> dict:
-    body = report_body.load(report['body'])
+    body = report_body.load_report_body(report['body'])
     run = conn.execute('SELECT request, status FROM runs WHERE id = ?', (report['run_id'],)).fetchone()
     return compare_with_parent(conn, report, body, run)
 
 
-def compare_with_parent(conn, report, body: dict, run) -> dict:
+def compare_with_parent(conn, report, body: report_body.Report, run) -> dict:
     """Resolve only saved parent/prior identities, never chronological neighbours."""
     request = (json.loads(run['request'] or '{}') or {}) if run else {}
-    parents = {x for x in (request.get('parent_report_id'), body.get('parent_report_id')) if isinstance(x, int)}
-    if len(parents) > 1:
+    requested = request.get('parent_report_id')
+    parent = body['parent_report_id']
+    if not isinstance(requested, int):
+        requested = None
+    if parent is not None and requested is not None and requested != parent:
         return {'parent_report_id': None, 'baseline_status': 'conflict',
                 'reason': '关联原报告记录不一致，无法可靠对照。'}
-    parent = next(iter(parents), None) or (body.get('prior') or {}).get('report_id')
-    if not isinstance(parent, int) or parent == report['id']:
+    parent = parent or requested
+    if not parent and body['prior']:
+        parent = body['prior']['report_id']
+    if parent is None or parent == report['id']:
         return {'parent_report_id': None, 'baseline_status': 'not_linked',
                 'reason': '未记录明确关联的原报告，不能按研究时间自动配对。'}
     old = conn.execute('SELECT r.id, r.run_id, r.code, r.name, r.period, r.passed, r.verdict, r.created_at,'
@@ -478,49 +471,44 @@ def compare_with_parent(conn, report, body: dict, run) -> dict:
     if old is None or old['code'] != report['code']:
         return {'parent_report_id': parent, 'baseline_status': 'missing' if old is None else 'not_same_code',
                 'reason': '关联原报告不存在或不属于同一家公司，无法对照。'}
-    before = report_body.load(old['body'])
+    before = report_body.load_report_body(old['body'])
     previous_request = json.loads(old['request'] or '{}') or {}
     baseline_status = ('ready' if old['status'] == 'done' and old['passed']
                        else 'failed' if old['status'] == 'failed' and not old['passed'] else 'not_ready')
     result = {'parent_report_id': parent, 'baseline_status': baseline_status,
-              'old': dict(old), 'new': dict(report),
+              'old': dict(old) | {'body': before}, 'new': dict(report) | {'body': body},
               'old_question': previous_request.get('question') or before.get('question'),
               'new_question': request.get('question') or body.get('question'),
               'old_document': before.get('document'), 'new_document': body.get('document'),
               'old_ready': research_queries.ready(old['status'], old['passed']),
               'new_ready': bool(run and research_queries.ready(run['status'], report['passed']))}
-    old_rows, new_rows = before.get('table'), body.get('table')
+    old_rows, new_rows = before['table'], body['table']
     if not result['new_ready'] or not result['old_ready']:
         result['reason'] = '至少一份报告尚未就绪，暂不能对照。'
-    elif not isinstance(old_rows, list) or not isinstance(new_rows, list) or not old_rows or not new_rows:
+    elif not old_rows or not new_rows:
         result['reason'] = '至少一份报告未记录财务表，无法计算指标变化。'
     else:
         result.update(table_comparison(old_rows, new_rows))
     return result
 
 
-def table_comparison(old_rows: list, new_rows: list) -> dict:
+def table_comparison(old_rows: list[report_body.TableRow], new_rows: list[report_body.TableRow]) -> dict:
     """Compare same-definition statement and valuation rows, collecting dropped periods and excluded metrics.
     Peer rows and per-report C.* ids are outside this comparison. Unknown identities are reported as exclusions."""
     def compared(row):
-        if not (isinstance(row, dict) and isinstance(row.get('id'), str)):
-            return True  # unknown identity: surfaced as excluded, never silently dropped
         return row['id'].startswith('T.') or row['id'] in VALUATION
     old_rows = [r for r in old_rows if compared(r)]
     new_rows = [r for r in new_rows if compared(r)]
     # K2's deterministic comparison assumes identical row semantics. Exclude mismatched
     # units/labels and incomplete legacy rows instead of comparing unlike quantities.
     def valid(row):
-        return (isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k] for k in ('id', 'label', 'unit'))
-                and isinstance(row.get('values'), dict))
+        return row['id'] and row['label'] and row['unit']
     old_map = {r['id']: r for r in old_rows if valid(r)}
     new_map = {r['id']: r for r in new_rows if valid(r)}
     incompatible = {key for key in old_map.keys() & new_map.keys()
                     if any(old_map[key][k] != new_map[key][k] for k in ('unit', 'label'))}
-    def label(row):
-        return next((row[k] for k in ('label', 'id') if isinstance(row, dict)
-                     and isinstance(row.get(k), str) and row[k]), '未知指标')
-    excluded = sorted({label(r) for r in old_rows + new_rows if not valid(r) or r.get('id') in incompatible})
+    excluded = sorted({r['label'] or r['id'] or '未知指标' for r in old_rows + new_rows
+                       if not valid(r) or r['id'] in incompatible})
     old_table = [r for key, r in old_map.items() if key not in incompatible]
     new_table = [r for key, r in new_map.items() if key not in incompatible]
     if not old_table or not new_table:
@@ -556,7 +544,7 @@ def without_verdict(summary: str, verdict: str | None) -> str:
     return summary
 
 
-def card(report, body: dict, last_passed=None, *, checks: list[dict] | None = None) -> dict:
+def card(report, body: report_body.Report, last_passed=None, *, checks: list[dict] | None = None) -> dict:
     """Project the saved investment card. A failed review hides conclusions and figures and dates any prior pass separately."""
     report = dict(report)  # sqlite3.Row has no .get
     passed = bool(report['passed'])
@@ -564,10 +552,9 @@ def card(report, body: dict, last_passed=None, *, checks: list[dict] | None = No
     summary = without_verdict(body.get('summary') or '', verdict) if passed else ''
 
     def texts(key):
-        return [i['text'] for i in body.get(key) or []
-                if isinstance(i, dict) and isinstance(i.get('text'), str) and i['text'].strip()] if passed else []
+        return [i['text'] for i in body[key] if i['text'].strip()] if passed else []
 
-    table = {r['id']: r for r in body.get('table') or [] if isinstance(r, dict) and isinstance(r.get('id'), str)}
+    table = {r['id']: r for r in body['table']}
     items = {item['ref']: item for item in disclosure_checks.items(body)}
     check_views = {}
     for check in checks or []:
@@ -579,7 +566,7 @@ def card(report, body: dict, last_passed=None, *, checks: list[dict] | None = No
             'unit': row.get('unit', ''), 'label': row.get('label', check['metric']),
             'condition': (f"{item['op'].replace('>=', '≥').replace('<=', '≤')} {item['value']:g}"
                           if item['kind'] != 'forecast' else None)}
-    periods = {p for k, r in table.items() if k.startswith('T.') for p in r.get('values') or {}}
+    periods = {p for k, r in table.items() if k.startswith('T.') for p in r['values']}
     latest = max(periods) if periods else None
     prior = (f"{int(latest[:4]) - 1}{latest[4:]}"
              if latest and len(latest) >= 4 and latest[:4].isdigit() else None)
@@ -590,9 +577,9 @@ def card(report, body: dict, last_passed=None, *, checks: list[dict] | None = No
         at, before = (day, None) if key.startswith('M.') else (latest, prior)
         if not (passed and row and at):
             continue
-        values = row.get('values') or {}
-        metrics[key] = {'label': label, 'unit': row.get('unit') or '', 'value': values.get(at), 'signed': key.endswith('_yoy'),
-                        'unavailable': at in (row.get('unavailable') or {}),
+        values = row['values']
+        metrics[key] = {'label': label, 'unit': row['unit'], 'value': values.get(at), 'signed': key.endswith('_yoy'),
+                        'unavailable': at in row.get('unavailable', {}),
                         'prior': values.get(before) if before else None}
     dims = [{'label': label, 'metrics': [metrics[k] for k, _ in group if k in metrics]}
             for label, group in CARD_DIMENSIONS]
@@ -601,27 +588,26 @@ def card(report, body: dict, last_passed=None, *, checks: list[dict] | None = No
     bucket = verdict or '复核未通过'
     created_at = report.get('created_at') or ''
     coverage = report.get('coverage') or (latest or report.get('period'))
-    continued = body.get('prior')
-    continued = continued if isinstance(continued, dict) else {}
+    calc = body['valuation_calc'] if passed else None
     period_label = (f"{latest[2:4]}年{charts.CUMULATIVE.get(latest[5:], latest[5:])}"
                     if latest and len(latest) >= 7 and latest[:4].isdigit() else (latest or None))
     return {'id': report['id'], 'code': report['code'], 'name': report['name'], 'passed': passed,
             'verdict': verdict, 'bucket': bucket, 'summary': summary,
-            'consensus': (body.get('valuation_calc') or {}).get('consensus') if passed else None,
+            'consensus': calc.get('consensus') if calc else None,
             'risks': texts('risks'), 'checkpoints': texts('checkpoints'), 'dims': dims,
             'checks': check_views,
-            'open_questions': body.get('open_questions', []) if passed else [],
-            'boundary': stances.on_boundary(body.get('valuation_calc')) if passed else None,
-            'flip_distance': stances.flip_distance(body.get('valuation_calc')) if passed else None,
-            'stance': stance_decision(body.get('stance'), body.get('stance_calc'), body.get('valuation_calc')) if passed else None,
-            'stance_market_date': body.get('market_date') if passed else None,
+            'open_questions': body['open_questions'] if passed else [],
+            'boundary': stances.on_boundary(calc) if passed else None,
+            'flip_distance': stances.flip_distance(calc) if passed else None,
+            'stance': stance_decision(body['stance'], body['stance_calc'], calc) if passed else None,
+            'stance_market_date': day if passed else None,
             'figures': [metrics[k] for k in CARD_KEYS if k in metrics],
             'period': period_label, 'created_at': created_at, 'coverage': coverage,
             'market_date': day, 'last_passed': dict(last_passed) if last_passed else None,
             # A continuation restates the prior report's risks and checkpoints with sources:
             # item by item in prior_status, or at the end of the answer in reports before that field.
-            'prior': continued if passed and isinstance(continued.get('report_id'), int) else None,
-            'prior_status': bool(body.get('prior_status')) if passed else False}
+            'prior': body['prior'] if passed else None,
+            'prior_status': passed and bool(body['prior_status'])}
 
 
 VALUATION = ("M.pe_ttm", "M.pb", "M.dv_ttm")
@@ -734,28 +720,56 @@ def report_run(conn, run_id: int):
                         "FROM runs WHERE id = ?", (run_id,)).fetchone()
 
 
-_QUESTION = "COALESCE(NULLIF(json_extract(u.request, '$.question'), ''), json_extract(r.body, '$.question'))"
-_FEEDBACK = "json_extract(u.request, '$.feedback.text') AS feedback_text, json_extract(r.body, '$.prior.report_id') AS prior_report_id"
+_HISTORY_FIELDS = ('question', 'prior', 'parent_report_id')
+
+
+def _history_columns(fields):
+    return f"""NULLIF(json_extract(u.request, '$.question'), '') AS question,
+               json_extract(u.request, '$.feedback.text') AS feedback_text,
+               {research_queries.report_fields_sql(fields)} AS fields"""
+
+
+def _history(rows, fields):
+    result = []
+    for row in rows:
+        item = dict(row)
+        raw = item.pop('fields')
+        body = report_body.load_report_body(raw, fields=fields) if raw else None
+        item['question'] = item['question'] or (body.get('question') if body else None)
+        item['prior_report_id'] = body['prior']['report_id'] if body and body['prior'] else None
+        if body and 'series' in fields:
+            item['operating_series'] = body['stored'].get('series')
+            if item['parent_report_id'] is None:
+                item['parent_report_id'] = body['parent_report_id']
+        result.append(item)
+    return result
 
 
 def followups(conn, code: str, report_id: int):
     key = _company_key(code)
     if key is None:
         return []
-    return conn.execute(f"""
-        SELECT u.id, u.status, u.intent, {_QUESTION} AS question, {_FEEDBACK}
+    return _history(conn.execute(f"""
+        SELECT u.id, u.status, u.intent, {_history_columns(_HISTORY_FIELDS)}
         FROM runs u LEFT JOIN reports r ON r.run_id = u.id
         WHERE u.kind = 'research' AND u.company_key = ?1 AND (u.parent_report_id = ?2 OR
               (r.company_key = ?1 AND (json_extract(r.body, '$.parent_report_id') = ?2 OR json_extract(r.body, '$.prior.report_id') = ?2)))
         ORDER BY u.id DESC
-    """, (key, report_id)).fetchall()
+    """, (key, report_id)), _HISTORY_FIELDS)
 
 
 def api_run(conn, run_id: int):
-    return conn.execute("SELECT u.id, u.kind, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
-        " r.id AS report_id,"
-        " COALESCE(json_extract(r.body, '$.gaps'), json_extract(u.material, '$.data.extra.gaps')) AS gaps"
+    row = conn.execute(
+        "SELECT u.id, u.kind, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
+        " r.id AS report_id, r.body -> '$.gaps' AS gaps, json_extract(u.material, '$.data.extra.gaps') AS fallback"
         " FROM runs u LEFT JOIN reports r ON r.run_id = u.id WHERE u.id = ?", (run_id,)).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    fallback = result.pop('fallback')
+    result['gaps'] = (report_body.load_report_body(result['gaps'], fields=('gaps',))['gaps']
+                      if result['gaps'] else json.loads(fallback or "[]"))
+    return result
 
 
 def stock_reports(conn, code: str):
@@ -763,13 +777,13 @@ def stock_reports(conn, code: str):
     if key is None:
         return []
     # History needs metadata and saved series, not every report's full evidence body.
-    return conn.execute(f"""
+    fields = _HISTORY_FIELDS + ('series',)
+    return _history(conn.execute(f"""
         SELECT r.id,r.run_id,r.code,r.name,r.created_at,r.period,r.passed,r.verdict,r.coverage,
-               json_extract(r.body, '$.series') AS operating_series, u.replay_of, {research_queries.INPUT_MODE} AS input_mode,
-               {_QUESTION} AS question, COALESCE(u.parent_report_id, json_extract(r.body, '$.parent_report_id')) AS parent_report_id,
-               {_FEEDBACK} FROM reports r JOIN runs u ON u.id = r.run_id
+               u.replay_of, {research_queries.INPUT_MODE} AS input_mode, u.parent_report_id,
+               {_history_columns(fields)} FROM reports r JOIN runs u ON u.id = r.run_id
         WHERE r.company_key = ? AND u.kind = 'research' ORDER BY r.id DESC
-    """, (key,)).fetchall()
+    """, (key,)), fields)
 
 
 def batch_list(conn):

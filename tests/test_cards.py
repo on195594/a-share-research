@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from support.continuation import BODY, load
+from support.continuation import read_body, BODY, load
 from support.templates import ENV
 from a_share_research import db, reading
 
@@ -18,7 +18,7 @@ CARD = ENV.get_template('_card.html').module
 def test_card_carries_saved_verdict_risks_checkpoints_and_closing_values():
     report = RECORDS[39]
     body = report['body']
-    card = reading.card(report, body)
+    card = reading.card(report, read_body(body))
     assert card['verdict'] == '需要谨慎' and card['bucket'] == '需要谨慎'
     # The verdict prefix is dropped only because the scale beside it already says it.
     assert body['summary'].startswith('需要谨慎：') and body['summary'].endswith(card['summary'])
@@ -46,7 +46,7 @@ def test_card_carries_saved_verdict_risks_checkpoints_and_closing_values():
 def test_failed_card_shows_no_judgement_only_the_dated_last_pass():
     report = dict(RECORDS[39], passed=0)
     last = {'id': 37, 'verdict': '需要谨慎', 'created_at': RECORDS[37]['created_at']}
-    card = reading.card(report, report['body'], last)
+    card = reading.card(report, read_body(report['body']), last)
     assert card['verdict'] is None and card['bucket'] == '复核未通过'
     assert card['summary'] == '' and card['risks'] == [] and card['checkpoints'] == []
     assert card['dims'] == [] and card['figures'] == []
@@ -58,7 +58,7 @@ def test_failed_card_shows_no_judgement_only_the_dated_last_pass():
 
 def test_card_text_is_never_truncated():
     report = RECORDS[39]
-    card = reading.card(report, report['body']) | {'coverage': '2026-06-30', 'created_at': report['created_at']}
+    card = reading.card(report, read_body(report['body'])) | {'coverage': '2026-06-30', 'created_at': report['created_at']}
     compact = str(CARD.summary_card(card))
     full = str(CARD.full_card(card, ('2026-09-30', '2026 年三季报')))
     escaped = lambda t: str(ENV.from_string('{{ t }}').render(t=t))  # noqa: E731
@@ -72,7 +72,7 @@ def test_card_text_is_never_truncated():
 
 def test_card_renders_standalone_with_report_dates():
     report = RECORDS[39]
-    card = reading.card(report, report['body'])
+    card = reading.card(report, read_body(report['body']))
     # Standalone card has created_at and coverage populated from report
     assert card['created_at'] == report['created_at']
     assert card['coverage'] is not None
@@ -88,7 +88,7 @@ def test_report_cards_match_cards(tmp_path):
         cards = reading.report_cards(conn, reports)
         assert len(cards) == len(reports) > 0
         for item, report in zip(cards, reports):
-            assert item == reading.card(report, BODY[report['id']]) | {
+            assert item == reading.card(report, read_body(BODY[report['id']])) | {
                 'from_batch': report['from_batch'], 'check_failure': None}
             assert item['last_passed'] is None
         assert reading.report_cards(conn, []) == []
@@ -108,7 +108,7 @@ def warning_report():
 def test_both_web_cards_preserve_boundary_and_full_open_questions_before_the_fold(macro):
     report = warning_report()
     original = deepcopy(report['body'])
-    card = reading.card(report, report['body'])
+    card = reading.card(report, read_body(report['body']))
     assert card['boundary'] is True and card['open_questions'] == original['open_questions']
     assert card['verdict'] == report['verdict'] and card['bucket'] == report['verdict']
     html = str(getattr(CARD, macro)(card))
@@ -128,7 +128,7 @@ def test_ordinary_and_legacy_web_cards_do_not_invent_cautions(macro, priced):
     record = deepcopy(json.loads((ROOT / 'tests/data/valuation-warning-reports-20261105.json').read_text())['reports'][5])
     if not priced:
         record['body'].pop('valuation_calc')  # Explicit legacy/missing-basis mutation.
-    card = reading.card(record | {'passed': 1}, record['body'])
+    card = reading.card(record | {'passed': 1}, read_body(record['body']))
     assert card['boundary'] is (False if priced else None)
     assert card['open_questions'] == []
     html = str(getattr(CARD, macro)(card))
@@ -138,7 +138,7 @@ def test_ordinary_and_legacy_web_cards_do_not_invent_cautions(macro, priced):
 @pytest.mark.parametrize('macro', ['summary_card', 'full_card'])
 def test_failed_web_card_does_not_present_cautions_as_a_passed_judgment(macro):
     report = warning_report() | {'passed': 0}
-    card = reading.card(report, report['body'])
+    card = reading.card(report, read_body(report['body']))
     assert card['boundary'] is None and card['open_questions'] == [] and card['verdict'] is None
     html = str(getattr(CARD, macro)(card))
     assert '最新一次研究复核未通过' in html
@@ -164,12 +164,12 @@ def test_disclosure_display_variants(outcome, direction, bounds, source, reason,
     # bounds, 605016 express point, 603960 income point; outcomes exercise UI labels,
     # not investment evidence or the pure judge (covered by test_disclosure_checks).
     legacy = next(r for r in capture['reports'] if r['report_id'] == 86)
-    body['stance'] = {'action': legacy['stance'], 'trigger': legacy['stance_trigger']}
-    body['stance_calc'] = legacy['stance_calc']
+    body['stance'] = {'action': legacy['stance'], 'trigger': legacy['stance_trigger'], 'text': '', 'cites': []}
+    body['stance_calc'] = legacy['stance_calc'] | {'action': legacy['stance']}
     item = next(i for i in disclosure_checks.items(body) if i['ref'] == 'trigger')
     check = {**item, 'observed': dict(zip(('low', 'high'), bounds)), 'source': source,
              'announced': '2026-01-23', 'outcome': outcome, 'direction': direction, 'reason': reason}
-    card = reading.card(report, body, checks=[check])
+    card = reading.card(report, read_body(body), checks=[check])
     html = str(CARD.full_card(card))
     assert 'data-disclosure-trigger="trigger"' in html
     assert '等待证据条件' in html and '1000' in html and expected in html
@@ -182,5 +182,5 @@ def test_disclosure_display_variants(outcome, direction, bounds, source, reason,
         assert '≥ <span class="num">0.2691</span> 亿元' in html
     elif bounds[0] == bounds[1]:
         assert f'<span class="num">{bounds[0]}</span> 亿元' in html
-    failed = reading.card(dict(report, passed=0), body, checks=[check])
+    failed = reading.card(dict(report, passed=0), read_body(body), checks=[check])
     assert 'data-disclosure-' not in str(CARD.full_card(failed))

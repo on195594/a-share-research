@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+from a_share_research import db, report
+
 ROOT = Path(__file__).resolve().parents[2]
 RECORDS = json.loads((ROOT / "tests/data/continuation-records.json").read_text())["records"]
 BODY = {r["report"]["id"]: r["report"]["body"] for r in RECORDS}
@@ -21,3 +23,12 @@ def load(conn, *, code: str | None = None) -> None:
                      (rep["id"], run["id"], rep["code"], rep["name"], rep["period"], rep["passed"], rep["verdict"],
                       json.dumps(rep["body"], ensure_ascii=False), rep["created_at"]))
 
+
+def read_body(body) -> report.Report:
+    return report.load_report_body(json.dumps(body, ensure_ascii=False))
+
+
+def insert_captured_report(conn, run, code, name, period, passed, verdict, body):
+    """Seed an existing report or excerpt without attributing today's judgment identity to it."""
+    conn.execute("INSERT INTO reports(run_id,code,name,period,passed,verdict,body,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                 (run, code, name, period, passed, verdict, json.dumps(body, ensure_ascii=False), db.now()))

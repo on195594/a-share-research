@@ -6,9 +6,11 @@ import re
 import sqlite3
 from datetime import datetime, timedelta
 
+from pydantic import ValidationError
+
 from a_share_research import db, gate, report
 from a_share_research.core import stock_codes
-from a_share_research.report import CITED_SECTIONS, RESOLVED, REVIEW_LABELS, event_evidence
+from a_share_research.report import CITED_SECTIONS, RESOLVED, REVIEW_LABELS, event_evidence, load_report_body
 
 VERSION = "research-v1"
 
@@ -23,6 +25,12 @@ class RequestError(ValueError):
 
 RESEARCH_ORIGINAL = "u.kind = 'research' AND u.replay_of IS NULL AND NOT u.is_feedback"
 FORMAL_REPORT = f"{RESEARCH_ORIGINAL} AND r.passed = 1 AND u.status = 'done'"
+
+
+def report_fields_sql(fields: tuple[str, ...], *, column: str = "r.body") -> str:
+    """Project fixed report paths in the same order load_report_body decodes them."""
+    paths = ", ".join(f"'$.{field}'" for field in fields)
+    return f"json_extract({column}, {paths})"
 
 
 def holdings_aware(alias: str = "u") -> str:
@@ -90,8 +98,15 @@ def referenced_pdfs(conn: sqlite3.Connection) -> list[str]:
         documents(data['doc'], obj(data.get('extra', {}), column).get('sources'), column)
     for (raw,) in conn.execute('SELECT body FROM reports'):
         column = 'reports.body'
-        body = obj(gate.loads_strict(raw), column)
-        documents(body.get('document'), body.get('sources'), column)
+        try:
+            body = load_report_body(raw, only=('document', 'sources'))
+        except ValidationError as exc:
+            if any(error['loc'][-1:] == ('sha256',) for error in exc.errors(include_input=False)):
+                raise ValueError(f'{column}: invalid SHA256 reference') from exc
+            raise ValueError(f'{column}: expected JSON object') from exc
+        except ValueError as exc:
+            raise ValueError(f'{column}: expected JSON object') from exc
+        documents(body.get('document'), body['sources'], column)
     return sorted(hashes)
 
 
@@ -210,19 +225,18 @@ def event_reviews(conn, code: str, *, company_events=None, include_no_card=False
         return []
     first = min(aware_shanghai(e['announced']).date() for e in items)
     fields = ('document', 'sources', 'open_questions', *CITED_SECTIONS, 'methods', 'valuation', 'stance')
-    paths = ','.join(f"'$.{field}'" for field in fields)
     # The coarse SQL date bound includes offset timestamps; compare Shanghai dates below.
     reports = [dict(r) for r in conn.execute(
         'SELECT r.id, r.run_id, COALESCE(u.finished_at, r.created_at) AS completed_at, '
-        f'json_extract(r.body,{paths}) AS sections FROM reports r '
+        f'{report_fields_sql(fields)} AS sections FROM reports r '
         f'JOIN runs u ON u.id=r.run_id WHERE r.company_key=? AND {BLIND_FORMAL_REPORT} '
         'AND completed_at >= ? ORDER BY r.id DESC', (code, (first - timedelta(days=2)).isoformat()))]
 
-    def evidence(report, event):
+    def evidence(record, event):
         """Decode report sections once across all events for this company."""
-        if 'body' not in report:
-            report['body'] = dict(zip(fields, json.loads(report.pop('sections'))))
-        return event_evidence(report['body'], event)
+        if 'body' not in record:
+            record['body'] = load_report_body(record.pop('sections'), fields=fields)
+        return event_evidence(record['body'], event)
 
     result = []
     for event in items:
@@ -355,11 +369,11 @@ def card_checks(conn: sqlite3.Connection, report_id: int) -> list[dict]:
 
 def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = None, history=None, reviews=None) -> dict:
     """A2 read-only projection of the latest reviewed, non-feedback blind company research."""
-    from a_share_research import report as report_body, stance, valuation
+    from a_share_research import stance, valuation
 
     if not stock_codes.KEY_RE.fullmatch(code):
         raise RequestError("公司代码必须为六位数字")
-    keys = ",".join(f"'{key}'" for key in report_body.CARD_FIELDS)
+    keys = ",".join(f"'{key}'" for key in report.CARD_FIELDS)
     row = conn.execute(
         "SELECT r.id, r.name, r.created_at, COALESCE(u.finished_at,r.created_at) AS completed_at, r.period, "
         f"(SELECT json_group_object(key, r.body -> fullkey) FROM json_each(r.body) WHERE key IN ({keys})) AS body "
@@ -368,16 +382,16 @@ def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = N
     ).fetchone()
     if row is None:
         raise RequestError("暂无通过复核的非纠错研究报告", 404)
-    body = json.loads(row["body"])
-    calc = body.get("valuation_calc")
+    body = load_report_body(row["body"])
+    calc = body["valuation_calc"]
     summary = None
-    if isinstance(calc, dict):
+    if calc is not None:
         summary = {k: calc[k] for k in ("rule", "zone", "zones", "implied", "consensus", "as_of", "close", "not_priced", "error")
                    if k in calc}
         if "scenarios" in calc:
             summary["scenarios"] = {name: {"annual_return": scenario["annual_return"]}
                                     for name, scenario in calc["scenarios"].items()}
-        if isinstance(calc.get("v2"), dict):
+        if calc.get("v2") is not None:
             summary["v2"] = {k: calc["v2"][k] for k in ("rule", "probabilities", "annual_return", "zone", "support_below")}
         summary["boundary"] = stance.on_boundary(calc)
         summary["flip_distance"] = stance.flip_distance(calc)
@@ -406,13 +420,13 @@ def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = N
             "status": "待复核" if pending else "有效",
             "checks": card_checks(conn, row["id"]),
             "check_failure": history.checks.get((code, row["id"])),
-            **{key: body.get(key) for key in report_body.CARD_FIELDS},
+            **{key: body.get(key) for key in report.CARD_FIELDS},
             # Four card fields are reshaped rather than copied from the stored body.
-            "risks": [item["text"] for item in body.get("risks", [])[:3]],
+            "risks": [item["text"] for item in body["risks"][:3]],
             "checkpoints": [{k: item[k] for k in ("text", "forecast") if k in item}
-                            for item in body.get("checkpoints", [])],
+                            for item in body["checkpoints"]],
             "valuation_calc": summary,
-            "open_questions": body.get("open_questions", [])}
+            "open_questions": body["open_questions"]}
 
 
 def card_or_none(conn, code: str, *, scan_id: int | None = None, history=None, reviews=None) -> dict | None:

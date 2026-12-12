@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from a_share_research import companies, db, integrity, reading, research, research_tools, scans, service
 from a_share_research.core import stock_codes
 from support.backup import research_db
-from support.continuation import BODY
+from support.continuation import insert_captured_report, BODY
 from support.reports import MATERIAL
 from support.valuation import BODY as VALUATION_BODY, RECORD
 
@@ -32,7 +32,7 @@ def test_rebuilt_tables_keep_payload_last_and_ids_are_never_reused(conn):
     conn.execute("DELETE FROM reports WHERE run_id=?", (first,))
     conn.execute("DELETE FROM runs WHERE id=?", (first,))
     second = db.create_run(conn, report['code'])
-    db.save_report(conn, second, report['code'], report['name'], report['period'], report['passed'],
+    insert_captured_report(conn, second, report['code'], report['name'], report['period'], report['passed'],
                    report['verdict'], json.loads(report['body']))
     assert second > first
     assert conn.execute("SELECT MAX(id) FROM reports").fetchone()[0] > report['id']
@@ -49,7 +49,7 @@ def insert_company(conn, table, code):
         capture = json.loads((Path(__file__).with_name('data') / 'disclosure-checks.json').read_text())
         report = next(r for r in capture['reports'] if r['report_id'] == 156)
         # Period-shift and cross-company pairing are storage-only identity variants.
-        item = disclosure_checks.items(report)[0] | {'period': '2025-12-31'}
+        item = disclosure_checks.items({'checkpoints': report['checkpoints']})[0] | {'period': '2025-12-31'}
         observation = disclosure_checks.normalize_forecast(capture['tushare']['forecast']['603960.SH'], '603960')[0]
         check = disclosure_checks.judge(item, observation)
         conn.execute('INSERT INTO disclosure_checks(code,report_id,item_ref,kind,metric,period,source,'
@@ -69,7 +69,7 @@ def insert_company(conn, table, code):
     else:
         run = db.create_run(conn, RECORD['code'])
         if table == 'reports':
-            db.save_report(conn, run, code, RECORD['name'], RECORD['period'], RECORD['passed'],
+            insert_captured_report(conn, run, code, RECORD['name'], RECORD['period'], RECORD['passed'],
                            RECORD['verdict'], VALUATION_BODY)
         else:
             # Price payload is opaque to storage; use captured close evidence, not invented prices.
@@ -142,7 +142,7 @@ def test_two_starts_at_once_migrate_once_and_both_open(tmp_path):
 
 def test_integrity_reports_dangling_and_cross_company_relations(tmp_path):
     conn, parent_run = research_db(tmp_path)
-    db.save_report(conn, parent_run, MATERIAL.code, MATERIAL.name, MATERIAL.doc.period, True, None,
+    insert_captured_report(conn, parent_run, MATERIAL.code, MATERIAL.name, MATERIAL.doc.period, True, None,
                    {"table": MATERIAL.table, "material_sha256": MATERIAL.snapshot()["sha256"]})
     parent = conn.execute("SELECT id FROM reports").fetchone()[0]
     other = db.create_run(conn, "000333.SZ")

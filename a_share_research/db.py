@@ -13,6 +13,8 @@ from pathlib import Path
 from time import monotonic, sleep
 from zoneinfo import ZoneInfo
 
+from a_share_research import report
+
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
@@ -835,8 +837,9 @@ def save_material(conn, run_id: int, snapshot: dict) -> str:
 
 
 def save_report(conn, run_id: int, code: str, name: str, period: str, passed: bool,
-                verdict: str | None, body: dict) -> None:
-    text = json.dumps(body, ensure_ascii=False)
+                verdict: str | None, body: report.CurrentReport) -> None:
+    report.validate(body)
+    text = json.dumps(body, ensure_ascii=False, allow_nan=False)
     conn.execute(
         "INSERT INTO reports (run_id, code, name, period, passed, verdict, body, created_at)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 from jinja2 import Environment, FileSystemLoader
 
+from support.continuation import insert_captured_report
 from a_share_research import db, industry, service
 from a_share_research.material import Material, financial_table
 from a_share_research.checking import check
@@ -196,7 +197,7 @@ def test_idempotency_and_feedback_reference_real_report(tmp_path):
     ]
     gaps = ["尚未完成剔除财务公司影响后的酒业经营现金流与利润勾稽，不能给出调整后现金转化率。"]
     body = report() | {"table": MATERIAL.table + peer_rows, "gaps": gaps}
-    db.save_report(conn, run_id, MATERIAL.code, MATERIAL.name, MATERIAL.doc.period, True, body["verdict"], body)
+    insert_captured_report(conn, run_id, MATERIAL.code, MATERIAL.name, MATERIAL.doc.period, True, body["verdict"], body)
     report_id = conn.execute("SELECT id FROM reports").fetchone()[0]
     with pytest.raises(service.RequestError, match="尚未就绪"):
         service.report_view(conn, report_id)
@@ -227,7 +228,7 @@ def test_failed_report_feedback_uses_the_visible_fact_positions(tmp_path):
     facts = _verified_facts(captured["report"], captured["problems"], reviewed=True)
     conn = db.migrate_database(tmp_path / "app.db")
     run_id = db.create_run(conn, "603606.SH", status="failed")
-    db.save_report(conn, run_id, "603606.SH", "东方电缆", "2026-06-30", False, None,
+    insert_captured_report(conn, run_id, "603606.SH", "东方电缆", "2026-06-30", False, None,
                    {"facts": facts, "facts_reviewed": True, "problems": captured["problems"]})
     report_id = conn.execute("SELECT id FROM reports").fetchone()[0]
     assert service.report_view(conn, report_id)["report"]["facts_reviewed"] is True
@@ -259,7 +260,7 @@ def test_failed_report_api_preserves_review_status_without_inference(tmp_path):
         body = {"facts": captured["report"], "problems": captured["problems"]}
         if reviewed is not None:
             body["facts_reviewed"] = reviewed
-        db.save_report(conn, run_id, "603606.SH", "东方电缆", "2026-06-30", False, None, body)
+        insert_captured_report(conn, run_id, "603606.SH", "东方电缆", "2026-06-30", False, None, body)
         report_id = conn.execute("SELECT max(id) FROM reports").fetchone()[0]
         assert service.report_view(conn, report_id)["report"]["facts_reviewed"] is reviewed
     conn.close()

@@ -72,13 +72,18 @@ def test_legacy_missing_table_and_incomplete_units_are_not_compared(conn):
     conn.execute('UPDATE reports SET body=? WHERE id=39', (json.dumps(body),))
     assert '未记录财务表' in reading.comparison(conn, report_row(conn, 39))['reason']
     body = json.loads(original)
-    body['table'][0].pop('unit')
-    # Inject None row and None-id row to guard against TypeError when sorting excluded.
-    body['table'].extend([None, {'id': None, 'label': None, 'unit': None, 'values': {}}])
+    body['table'][0]['unit'] = ''
     conn.execute('UPDATE reports SET body=? WHERE id=39', (json.dumps(body),))
     result = reading.comparison(conn, report_row(conn, 39))
-    assert '未知指标' in result['excluded']
+    assert body['table'][0]['label'] in result['excluded']
     assert all(r['label'] != body['table'][0]['label'] for r in result['diff']['revised'])
+
+    # Invalid row shapes fail at the boundary before any comparison is attempted.
+    body['table'][0].pop('unit')
+    body['table'].extend([None, {'id': None, 'label': None, 'unit': None, 'values': {}}])
+    conn.execute('UPDATE reports SET body=? WHERE id=39', (json.dumps(body),))
+    with pytest.raises(ValueError, match='table.0.unit'):
+        reading.comparison(conn, report_row(conn, 39))
 
 
 def test_search_render_escapes_query_and_uses_get_without_research_action():
@@ -131,7 +136,7 @@ def test_company_history_summaries_preserve_metadata_and_saved_series(conn):
     for summary in summaries:
         original = reading.report(conn, summary['id'])
         assert 'body' not in summary.keys()
-        assert json.loads(summary['operating_series'] or 'null') == json.loads(original['body']).get('series')
+        assert summary['operating_series'] == json.loads(original['body']).get('series')
         for key in ('id', 'run_id', 'code', 'name', 'created_at', 'period', 'passed', 'verdict', 'coverage'):
             assert summary[key] == original[key]
 

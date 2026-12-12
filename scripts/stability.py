@@ -89,10 +89,13 @@ def company_key(code) -> str | None:
         return None
 
 
-def hurdle_of(body: dict):
-    calc = body.get('stance_calc') or {}
-    v2 = (body.get('valuation_calc') or {}).get('v2') or {}
-    return calc.get('price') if calc.get('price') is not None else v2.get('support_below')
+def hurdle_of(body: report_body.Report):
+    calc = body['stance_calc']
+    if calc and calc.get('price') is not None:
+        return calc['price']
+    valuation = body['valuation_calc']
+    v2 = valuation.get('v2') if valuation else None
+    return v2['support_below'] if v2 else None
 
 
 def _explore_model(conn, run_id: int) -> str | None:
@@ -113,16 +116,17 @@ def observed(conn, since: str, code: str | None) -> dict:
         "ORDER BY substr(r.code, 1, 6), r.id", (since, code, company_key(code) or code)).fetchall()
     groups: dict[tuple, list[dict]] = {}
     for row in rows:
-        body: dict = dict(report_body.load(row['body']))
-        if not body.get('stance') or body.get('replay_of') is not None:
+        body = report_body.load_report_body(row['body'])
+        if body['stance'] is None or body.get('replay_of') is not None:
             continue
         # 600900 and 600900.SH are one company; grouping on the raw code would split it.
         mode = row['input_mode']
-        contract = (body.get('judgment') or {}).get('contract', row['contract'])
+        contract = body['judgment']['contract'] if 'judgment' in body else row['contract']
+        calc = body['valuation_calc']
         groups.setdefault((company_key(row['code']) or row['code'], body.get('period'), row['profile'] or '未记录',
                            contract, mode), []).append(dict(
             report=row['id'], date=row['created_at'][:10], code_commit=row['code_commit'], model=((_object(row['identity']) or {}).get('actual') or {}).get('model'),
-            close=(body.get('valuation_calc') or {}).get('close'), verdict=row['verdict'], action=body['stance'].get('action'),
+            close=calc.get('close') if calc else None, verdict=row['verdict'], action=body['stance']['action'],
             hurdle=hurdle_of(body)))
     result = []
     for (company, period, profile, contract, mode), items in groups.items():
@@ -237,9 +241,9 @@ def trial(conn, run_id: int) -> dict:
     snapshot = _object(run['material']) if 'material' in columns else None
     data = (snapshot or {}).get('data') if isinstance((snapshot or {}).get('data'), dict) else {}
     report = conn.execute('SELECT id, passed, verdict, body FROM reports WHERE run_id = ?', (run_id,)).fetchone()
-    body: dict = dict(report_body.load(report['body'])) if report else {}
-    calc = body.get('valuation_calc') if isinstance(body.get('valuation_calc'), dict) else {}
-    judgment = body.get('judgment') or {}
+    body = report_body.load_report_body(report['body']) if report else {}
+    calc = body['valuation_calc'] if report and body['valuation_calc'] else {}
+    judgment = body.get('judgment', {})
     replay = run['replay_of'] if 'replay_of' in columns else identity.get('replay_of')
     kind = run['kind'] if 'kind' in columns else 'research'
     record = dict(run=run_id, code=company_key(run['code']), status=run['status'], period=body.get('period'),
@@ -252,7 +256,7 @@ def trial(conn, run_id: int) -> dict:
                               reviewer=identity.get('reviewer', judgment.get('reviewer')),
                               explore_model=_explore_model(conn, run_id)),
                   controls=_controls(request, data, body, calc))
-    action = (body.get('stance') or {}).get('action') if isinstance(body.get('stance'), dict) else None
+    action = body['stance']['action'] if report and body['stance'] else None
     if replay is not None or body.get('replay_of') is not None or kind not in ('research', 'diagnostic'):
         return record | dict(outcome='excluded', reason=f'重放或非全流程研究（kind={kind}, replay_of={replay}）')
     if run['status'] in ('queued', 'running'):

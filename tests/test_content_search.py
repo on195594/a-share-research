@@ -114,7 +114,7 @@ def test_latest_metadata_includes_other_code_formats(conn, history):
 
 def test_stale_known_metadata_is_refreshed(conn, monkeypatch):
     body = json.loads(conn.execute("SELECT body FROM reports WHERE id = 39").fetchone()["body"])
-    body["stance"] = {"text": "东方电缆新增通过报告"}
+    body["stance"] = {"action": "等价格", "text": "东方电缆新增通过报告", "cites": []}
     conn.execute("UPDATE reports SET body = ? WHERE id = 39", (json.dumps(body, ensure_ascii=False),))
     original = reading.search_reports
 

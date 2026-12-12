@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 
 import pytest
+from support.continuation import insert_captured_report
 from a_share_research import api_keys, db
 from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Event, Opening
@@ -200,7 +201,7 @@ def test_explicit_basis_rejects_other_company_future_and_failed_reports(book):
     conn=book[0]
     for code,passed,created in [('000858',1,'2026-10-01'),('600519',1,'2026-10-09'),('600519',0,'2026-10-01')]:
         run=db.create_run(conn,code,status='done')
-        db.save_report(conn,run,code,'test structure','2025-12-31',passed,None,{})
+        insert_captured_report(conn,run,code,'test structure','2025-12-31',passed,None,{})
         rid=conn.execute('SELECT id FROM reports WHERE run_id=?',(run,)).fetchone()[0]
         conn.execute('UPDATE reports SET created_at=? WHERE id=?',(created,rid))
         assert submit(book,batch(book,events=[buy(report_id=rid)]))['status']=='conflict'
@@ -230,7 +231,7 @@ def test_append_guards_and_observation_never_infer_trades(book):
 def test_valid_explicit_basis_is_kept_on_event(book):
     conn=book[0]
     run=db.create_run(conn,'600519',status='done')
-    db.save_report(conn,run,'600519','structural','2025-12-31',True,None,{})
+    insert_captured_report(conn,run,'600519','structural','2025-12-31',True,None,{})
     rid=conn.execute('SELECT id FROM reports WHERE run_id=?',(run,)).fetchone()[0]
     conn.execute("UPDATE reports SET created_at='2026-10-01T09:00:00+08:00' WHERE id=?",(rid,))
     assert submit(book,batch(book,events=[buy(report_id=rid)]))['status']=='posted'

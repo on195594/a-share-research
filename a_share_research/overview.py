@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import sqlite3
 
-from a_share_research import capital_recommendations, db, reading, research_queries, scans
+from a_share_research import capital_recommendations, db, reading, report, research_queries, scans
 from a_share_research.core import stock_codes
 from a_share_research.account import cycle_store
 from a_share_research.evidence import safe_url
@@ -528,13 +528,17 @@ def _company(conn, code, held, position, saved, history):
         gaps.append('暂无通过复核的研究报告')
     # Holdings-aware research sits beside the blind card; it never replaces it.
     aware = conn.execute(
-        "SELECT r.id, r.created_at, r.verdict, json_extract(r.body, '$.summary') AS summary,"
+        "SELECT r.id, r.created_at, r.verdict, r.body,"
         " json_extract(u.request, '$.holdings_snapshot.status') AS snapshot_status,"
         " json_extract(u.request, '$.holdings_snapshot.frozen_at') AS frozen_at"
         " FROM reports r JOIN runs u ON u.id = r.run_id WHERE r.company_key = ?"
         f" AND {research_queries.RESEARCH_ORIGINAL} AND {research_queries.HOLDINGS_AWARE} AND r.passed = 1 AND u.status = 'done'"
         " ORDER BY r.created_at DESC, r.id DESC LIMIT 1", (code,)).fetchone()
-    holdings_research = (dict(aware) | {'path': f"/reports/{aware['id']}"}) if aware else None
+    holdings_research = None
+    if aware:
+        holdings_research = dict(aware)
+        body = report.load_report_body(holdings_research.pop('body'))
+        holdings_research.update(summary=body.get('summary'), path=f"/reports/{aware['id']}")
     if failure := history.announcements.get(code):
         gaps.append(failure['reason'])
 

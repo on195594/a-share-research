@@ -92,7 +92,7 @@ def observations(reports: list[dict], trade_days: list[str], closes: dict[str, f
         by_day[day] = active
         valuations[day] = zone_of(closes.get(day), active["valuation_calc"]["zones"])
         v2 = active["valuation_calc"].get("v2")
-        shadows[day] = zone_of(closes.get(day), v2) if isinstance(v2, dict) else None
+        shadows[day] = zone_of(closes.get(day), v2) if v2 is not None else None
         # Both rules must be observable in the same report/price window.
         percentiles[day] = pe_labels.get(day) if day in closes else None
     rows = []
@@ -208,25 +208,25 @@ def load_reports(database: str, contract: int | None = None) -> list[dict]:
         src = validation.source(intent, bool(aware), batch_question=bool(has_question))
         if src is None:
             continue
-        body = report_body.load(body)
-        calc = body.get("valuation_calc")
-        if not isinstance(calc, dict) or calc.get("not_priced") or "error" in calc:
+        body = report_body.load_report_body(body)
+        calc = body["valuation_calc"]
+        if calc is None or calc.get("not_priced") or "error" in calc:
             continue
         zones = calc.get("zones")
-        if not isinstance(zones, dict) or zones.get("inverted") is not False:
+        if zones is None or zones["inverted"]:
             continue
         v2 = calc.get("v2")
-        bounds = [zones.get(key) for key in ("support_below", "stretched_above")]
+        bounds = [zones["support_below"], zones["stretched_above"]]
         if v2 is not None:
-            bounds += [v2.get(key) if isinstance(v2, dict) else None for key in ("support_below", "stretched_above")]
-        if (not isinstance(calc.get("rule"), str) or not calc["rule"]
+            bounds += [v2.get(key) for key in ("support_below", "stretched_above")]
+        if (not calc.get("rule")
                 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
                        for v in bounds) or bounds[0] > bounds[1] or (len(bounds) == 4 and bounds[2] > bounds[3])):
             raise ValueError(f"报告 #{report_id} valuation_calc 的规则或区间阈值无效")
         reports.append({"id": report_id, "code": code, "name": name, "source": src,
                         "completed": datetime.fromisoformat(created), "valuation_calc": calc,
                         **validation.scoring_identity(body),
-                        "period": validation.forecasts.base_period(body.get("table") or [])})
+                        "period": validation.forecasts.base_period(body["table"])})
     return sorted(validation.filter_contract(reports, contract), key=lambda r: (r["completed"], r["id"]))
 
 

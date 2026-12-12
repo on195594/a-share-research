@@ -402,16 +402,17 @@ def completed_reviews(conn, since: str | None, at: str) -> list[dict]:
                 (stock_codes.normalize_key(row['code']), current['id'])).fetchone()
             if previous:
                 def judgment(body):
-                    body = report_body.load(body)
-                    return {'zone': (body.get('valuation_calc') or {}).get('zone'), 'verdict': body.get('verdict')}
+                    body = report_body.load_report_body(body)
+                    calc = body['valuation_calc']
+                    return {'zone': calc.get('zone') if calc else None, 'verdict': body.get('verdict')}
                 item['change'] = {'before': judgment(previous['body']), 'after': judgment(current['body'])}
                 item['changed'] = item['change']['before'] != item['change']['after']
         result.append(item)
     return result
 
 
-def check_detail(check: dict, item: dict, body: dict) -> str:
-    row = next((r for r in body.get('table', []) if r['id'] == item['metric']), {})
+def check_detail(check: dict, item: dict, body: report_body.Report) -> str:
+    row = next((r for r in body['table'] if r['id'] == item['metric']), {})
     label = row.get('label', item['metric'])
     unit = row.get('unit', '')
     observed = check['observed']
@@ -428,7 +429,7 @@ def _check_disclosures(conn, source, code: str, card: dict | None, scan_id: int,
                if e['kind'] in ('forecast', 'periodic') and after_card(e, card['completed_at'])]
     if not pending:
         return None
-    body = report_body.load(conn.execute('SELECT body FROM reports WHERE id=?', (card['report_id'],)).fetchone()['body'])
+    body = report_body.load_report_body(conn.execute('SELECT body FROM reports WHERE id=?', (card['report_id'],)).fetchone()['body'])
     items = disclosure_checks.items(body)
     if not items:
         return None
@@ -669,7 +670,7 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
                        if e['scan_id'] == scan_id or e['run_id'] in {r['id'] for r in completed}]
             checks = stored_checks(conn, card['report_id']) if card else []
             if checks:
-                body = report_body.load(conn.execute('SELECT body FROM reports WHERE id=?', (card['report_id'],)).fetchone()['body'])
+                body = report_body.load_report_body(conn.execute('SELECT body FROM reports WHERE id=?', (card['report_id'],)).fetchone()['body'])
                 items = {i['ref']: i for i in disclosure_checks.items(body)}
                 checks = [c | {'detail': check_detail(c, items[c['ref']], body)} for c in checks if c['ref'] in items]
             for reason in notification_reasons(before, card, [e for e in new_events if e['code'] == code],

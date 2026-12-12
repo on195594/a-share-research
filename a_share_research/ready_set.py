@@ -2,7 +2,6 @@
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
-import json
 import sqlite3
 from typing import Literal
 
@@ -27,7 +26,9 @@ def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_repo
     if not items:
         return False
     row = conn.execute("SELECT body FROM reports WHERE id = ?", (older_report_id,)).fetchone()
-    older_body = json.loads(row['body']) if row and row['body'] else {}
+    if row is None:
+        return True
+    older_body = report.load_report_body(row['body'])
     return any(report.event_evidence(older_body, e)['state'] not in report.RESOLVED for e in items)
 
 
@@ -51,6 +52,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
     """The two newest formal blind runs with a stance on the newest coverage, newest first."""
     if card is None:
         return PeriodEvidence([], '无卡')
+    inputs = ('stance_calc', 'valuation_calc', 'market_date', 'material_sha256')
     rows = conn.execute(f"""
         WITH formal AS (
             SELECT r.id, r.created_at, coalesce(r.coverage,r.period) AS period
@@ -59,7 +61,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
         )
         SELECT f.id, f.period, u.id AS run_id, u.created_at AS requested_at, u.finished_at,
                u.intent, json_extract(u.identity, '$.contract') AS contract,
-               json_extract(r.body, '$.stance_calc', '$.valuation_calc.v2.support_below', '$.market_date', '$.material_sha256') AS inputs
+               {research_queries.report_fields_sql(inputs)} AS inputs
         FROM formal f JOIN reports r ON r.id=f.id JOIN runs u ON u.id=r.run_id
         WHERE f.period=(SELECT max(period) FROM formal)
         ORDER BY f.created_at DESC, f.id DESC
@@ -68,16 +70,17 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
         return PeriodEvidence([], '无卡')
     result = []
     for row in rows:
-        frozen, hurdle, market_date, material_sha256 = json.loads(row['inputs'])
+        body = report.load_report_body(row['inputs'], fields=inputs)
+        frozen = body['stance_calc']
         if frozen is None:
             if row['id'] == card['report_id']:
                 return PeriodEvidence([], '无卡')
             # Reports before the stance contract carry no threshold and cannot confirm or block readiness.
             continue
-        fields = stance.stance_summary({'stance_calc': frozen}, {})
+        fields = stance.stance_summary(body, {})
         result.append(dict(report_id=row['id'], run_id=row['run_id'], contract=row['contract'], period=row['period'],
-                           market_date=market_date, material_sha256=material_sha256,
-                           stance_action=fields['stance_action'], threshold=stance.buy_threshold(fields, hurdle, day)))
+                           market_date=body.get('market_date'), material_sha256=body.get('material_sha256'),
+                           stance_action=fields['stance_action'], threshold=stance.buy_threshold(fields, stance.hurdle_price(body), day)))
         if len(result) == 1:
             continue
         newest = rows[0]

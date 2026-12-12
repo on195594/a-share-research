@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from support.continuation import insert_captured_report
 from a_share_research.report import UserQuestionRun
 from a_share_research import api_keys, capital_material, capital_snapshot, db, gate, market
 from a_share_research.account import evidence, ledger, position_store
@@ -63,7 +64,7 @@ def account(tmp_path, bind_account, monkeypatch):
         for code, passed in [('600991', True), ('600991', True), ('600991', False), ('600993', True)]:
             run = db.create_run(conn, code)
             db.update_run(conn, run, status='done')
-            db.save_report(conn, run, code, 'fixture', '2026Q3', passed, None, {})
+            insert_captured_report(conn, run, code, 'fixture', '2026Q3', passed, None, {})
 
         initialize_open_baselines(conn, assistant, 'fixture', sha)
         from policy.helpers import stock
@@ -264,7 +265,7 @@ def test_prepare_uses_report_published_after_freeze(account, tmp_path, monkeypat
             assert frozen.evidence_refs['report_ids'] == [2, 4]
             with db.transaction(writer):
                 run = db.create_run(writer, '600991', status='done')
-                db.save_report(writer, run, '600991', '持仓公司', '2026Q3', True, '值得继续研究',
+                insert_captured_report(writer, run, '600991', '持仓公司', '2026Q3', True, '值得继续研究',
                                dict(summary='新报告核实回款改善'))
             return frozen
 
@@ -283,9 +284,9 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
                 gaps=['缺客户回款排期'])
     for code in ('600991', '600995', '600997'):
         run = db.create_run(conn, code, status='done')
-        db.save_report(conn, run, code, '候选' + code, '2026Q3', True, body['verdict'], body)
+        insert_captured_report(conn, run, code, '候选' + code, '2026Q3', True, body['verdict'], body)
     run = db.create_run(conn, '600991', status='done', **UserQuestionRun(holdings_context=True).db_fields())
-    db.save_report(conn, run, '600991', '敏感报告', '2026Q3', True, body['verdict'], body | dict(summary='other account', gaps=['账户持仓 100 股的回款排期']))
+    insert_captured_report(conn, run, '600991', '敏感报告', '2026Q3', True, body['verdict'], body | dict(summary='other account', gaps=['账户持仓 100 股的回款排期']))
     conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES (? ,?,'20261201','{}',?)",
                  ('researching', AS_OF.isoformat(), json.dumps(tracked_groups([{'code': '600991.SH', 'name': '持仓'}], small=[{'code': '600996.SH', 'name': '机械前列', 'industry': '有色金属'}]))))
     # 600998 has no cached industry: it stays a candidate but has no framework to open with.
@@ -294,7 +295,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
     run = db.create_run(conn, '600998', status='done')
     fresh = body | dict(stance_calc=dict(action='现在分批'))
-    db.save_report(conn, run, '600998', '分批候选', '2026Q3', True, fresh['verdict'], fresh)
+    insert_captured_report(conn, run, '600998', '分批候选', '2026Q3', True, fresh['verdict'], fresh)
 
     monkeypatch.setattr(db, 'now', lambda: '2026-12-02T08:00:00+08:00')
     snapshot, _, material = capital_material.prepare(conn)
@@ -363,7 +364,7 @@ def test_pool_and_researched_candidates_read_one_industry_map(account, monkeypat
     monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
     body = dict(verdict='值得继续研究', summary='分批', stance_calc=dict(action='现在分批'), risks=[])
     run = db.create_run(conn, '600998', status='done')
-    db.save_report(conn, run, '600998', '候选', '2026Q3', True, body['verdict'], body)
+    insert_captured_report(conn, run, '600998', '候选', '2026Q3', True, body['verdict'], body)
     industries(monkeypatch, {} if industry is None else {'600998': industry})
 
     def opening():
@@ -414,7 +415,7 @@ def test_returns_roll_to_frozen_closes_and_stay_empty_without_one_or_under_revie
     # mechanical 600996 (31.5) and 600999, which has no frozen close but an older subscription close.
     for code in ('600991', '600993', '600996', '600999'):
         run = db.create_run(conn, code, status='done')
-        db.save_report(conn, run, code, '样本' + code, REAL_REPORT['period'], True, REAL_REPORT['verdict'], REAL_REPORT['body'])
+        insert_captured_report(conn, run, code, '样本' + code, REAL_REPORT['period'], True, REAL_REPORT['verdict'], REAL_REPORT['body'])
     conn.execute("INSERT INTO subscriptions (code, added_at, last_close, last_close_date) VALUES (?,?,?,?)",
                  ('600999', AS_OF.isoformat(), 29.25, '2026-11-04'))
     conn.execute("INSERT INTO scans (status, requested_at, finished_at, summary) VALUES ('done', ?, ?, ?)",
@@ -557,7 +558,7 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
         assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
         initialize_open_baselines(conn, assistant, 'fixture', sha)
         run = db.create_run(conn, '600995', status='done')
-        db.save_report(conn, run, '600995', '候选', '2026Q3', True, '值得继续研究', dict(summary='核对回款'))
+        insert_captured_report(conn, run, '600995', '候选', '2026Q3', True, '值得继续研究', dict(summary='核对回款'))
 
         monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
         monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())

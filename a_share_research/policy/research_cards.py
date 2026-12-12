@@ -12,13 +12,15 @@ from a_share_research.report import VERDICTS
 
 def research_cautions(card: dict | None) -> dict:
     """Preserve supplied cautions; an absent legacy field is not false or an empty list."""
-    card = card or {}
+    if card is None:
+        return {}
     out = {"open_questions": deepcopy(card["open_questions"])} if "open_questions" in card else {}
+    current = card.get("current")
     for field, values in (
-        ("report_boundary", card.get("valuation_calc") or {}),
-        ("current_boundary", ((card.get("current") or {}).get("valuation") or {})),
+        ("report_boundary", card.get("valuation_calc")),
+        ("current_boundary", current.get("valuation") if current else None),
     ):
-        if "boundary" in values:
+        if values is not None and "boundary" in values:
             out[field] = values["boundary"]
     return out
 
@@ -27,8 +29,7 @@ def _row(code: str, card: dict | None) -> dict:
     current = card["current"] if card else {}
     valuation = current.get("valuation") or {}
     returns = valuation.get("annual_returns") or {}
-    frozen = (card or {}).get("stance_calc") or {}
-    v2 = valuation.get("v2") or {}
+    summary = stance.stance_summary(card, valuation)
     return {
         "code": code,
         "card": card,
@@ -45,12 +46,7 @@ def _row(code: str, card: dict | None) -> dict:
         "note": current.get("note") or valuation.get("reason") or current.get("reason"),
         # Research's caveat for rolled returns (e.g. unverified cumulative dividends).
         "assumption": valuation.get("assumption"),
-        "stance_action": frozen.get("action"),
-        "stance_price": frozen.get("price"),
-        "stance_valid_until": frozen.get("valid_until"),
-        "stance_add_trigger": frozen.get("add_trigger") if frozen.get("action") == "现在分批" else None,
-        "expected_return": v2.get("annual_return"),
-        "v2_zone": v2.get("zone"),
+        **summary,
     }
 
 

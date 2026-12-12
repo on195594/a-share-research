@@ -6,7 +6,7 @@ from decimal import Decimal, localcontext
 import json
 import sqlite3
 
-from a_share_research import capital_recommendations, capital_snapshot, db, ready_set, research_queries, stance, valuation
+from a_share_research import capital_recommendations, capital_snapshot, db, ready_set, report, research_queries, stance, valuation
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards, trading_costs
 from a_share_research.policy import domain, research_cards, portfolio_scenario
@@ -258,7 +258,7 @@ def _opening(code, close, industry, total_assets, parameters):
 def _summary(conn, card):
     if card is None:
         return None
-    gaps, = conn.execute("SELECT body -> '$.gaps' FROM reports WHERE id=?", (card['report_id'],)).fetchone()
+    raw, = conn.execute("SELECT body -> '$.gaps' FROM reports WHERE id=?", (card['report_id'],)).fetchone()
     row = research_cards._row(card['code'], card)
     # Holding and buying share one yardstick: returns rolled to the frozen close, not the cost basis.
     # A card under review suspends its range reading, so it carries the reason instead of returns.
@@ -270,7 +270,7 @@ def _summary(conn, card):
     } | ({'note': row['note']} if paused else {}) | {
         'summary': card['summary'], 'risks': list(card['risks']),
         # The blind researcher's own open evidence, offered as public follow-up questions.
-        'gaps': json.loads(gaps) if gaps is not None else [],
+        'gaps': report.load_report_body(raw, fields=('gaps',))['gaps'] if raw else [],
         'hurdle_price': stance.hurdle_price(card)}
 
 

@@ -131,10 +131,10 @@ def load_samples(conn) -> list[dict]:
                 "AND julianday(COALESCE(u.finished_at,r.created_at)) < julianday(?) "
                 "ORDER BY r.created_at DESC,r.id DESC LIMIT 1", (r['company_key'], r['created'])).fetchone()
             grouped[r['report']] = {k: r[k] for k in ('report', 'run_id', 'code', 'created', 'completed', 'announced')}
-            body = report_body.load(r['body'])
+            body = report_body.load_report_body(r['body'])
             grouped[r['report']].update(**validation.scoring_identity(body), doc_keys=[], prior_report=prior['id'] if prior else None,
-                                       prior_calc=report_body.load(prior['body']).get('valuation_calc') if prior else None,
-                                       followup_calc=body.get('valuation_calc'))
+                                       prior_calc=report_body.load_report_body(prior['body'])['valuation_calc'] if prior else None,
+                                       followup_calc=body['valuation_calc'])
         if r['doc_key'] not in grouped[r['report']]['doc_keys']:
             grouped[r['report']]['doc_keys'].append(r['doc_key'])
     return list(grouped.values())

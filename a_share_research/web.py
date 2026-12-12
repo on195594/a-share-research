@@ -565,7 +565,7 @@ def report_page(request: Request, report_id: int):
         return message(request, session, "报告尚未就绪", "报告尚未就绪或状态不一致", 409)
     latest = reading.latest_reports(conn, codes=[row['code']]) if run['kind'] == 'research' else []
     newer_report = latest[0] if latest and latest[0]['id'] > report_id else None
-    body = report_body.load(row["body"])
+    body = report_body.load_report_body(row["body"])
     feedback = json.loads(run["request"])["feedback"] if run["intent"] == "feedback" else None
     feedback_label = ""
     if feedback:
@@ -579,10 +579,10 @@ def report_page(request: Request, report_id: int):
     comparison = reading.compare_with_parent(conn, row, body, run)
     rows = {r["id"]: r for r in body["table"]}
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
-    return render(request, "report.html", session, report=row, body=body, evidence=evidence, run=run,
+    return render(request, "report.html", session, report=row, body=body["stored"], evidence=evidence, run=run,
                   newer_report=newer_report,
                   source_view=report_source_view(body, (json.loads(run["material"] or "{}") or {}).get("data")),
-                  figures=charts.financial_charts(body, fin), vitals=charts.vitals(body, fin),
+                  figures=charts.financial_charts(body, fin), vitals=charts.vitals(body["series"]),
                   peer_snapshots=reading.peer_snapshots(body) if row['passed'] else [],
                   feedback_retry=service.feedback_retry_payload(run) is not None,
                   retry=service.retry_view(run),
@@ -658,15 +658,14 @@ def stock_page(request: Request, code: str, report: int | None = None):
                 @cache
                 def full(report_id):
                     record = reading.report(conn, report_id)
-                    return record, report_body.load(record['body'])
+                    return record, report_body.load_report_body(record['body'])
 
                 latest = next(((r, v) for r in ordered if r['operating_series']
-                               and (v := charts.vitals({'series': json.loads(r['operating_series'])}))), None)
+                               and (v := charts.vitals(r['operating_series']))), None)
                 if latest is None:
                     for r in ordered:
                         b = full(r['id'])[1]
-                        t = [x for x in (b.get("table") or []) if isinstance(x, dict) and str(x.get("id", "")).startswith("T.")]
-                        if v := charts.vitals(b, t):
+                        if v := charts.vitals(b['series']):
                             latest = (r, v)
                             break
                 latest = latest or (None, None)

@@ -12,6 +12,7 @@ import httpx
 import pandas as pd
 import pytest
 
+from support.continuation import insert_captured_report
 from a_share_research.report import DiscoveryScreenRun
 from a_share_research import api_keys, consensus_backfill, db, event_discovery, market, research_queries, service, sources, worker
 from a_share_research.account import ledger
@@ -59,7 +60,7 @@ def _save_formal_report(conn, code, *, coverage, holdings_context=False, passed=
     for row in body["table"]:
         if row["id"].startswith("T."):
             row["values"][coverage] = "1.00"
-    db.save_report(conn, run_id, code, code, coverage, passed, RECORD["verdict"], body)
+    insert_captured_report(conn, run_id, code, code, coverage, passed, RECORD["verdict"], body)
     db.update_run(conn, run_id, status=status, finished_at=db.now())
 
 
@@ -393,10 +394,10 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
     # An otherwise near card with an adverse stance stays on cooldown through that report period.
     earlier = body | {"period": "2026-06-30", "stance_calc": {"action": "回避"}}
     earlier_run = db.create_run(conn, code, status="done")
-    db.save_report(conn, earlier_run, report["code"], report["name"], earlier["period"], True, report["verdict"], earlier)
+    insert_captured_report(conn, earlier_run, report["code"], report["name"], earlier["period"], True, report["verdict"], earlier)
     assert not tick()
     run = db.create_run(conn, code, status="done")
-    db.save_report(conn, run, report["code"], report["name"], report["period"], True, report["verdict"], body)
+    insert_captured_report(conn, run, report["code"], report["name"], report["period"], True, report["verdict"], body)
     assert not tick(at.replace(hour=14))
     # A stale or out-of-range quote cannot trigger a run, even with the right requested trade date.
     quote["trade_date"] = "20261103"
@@ -438,7 +439,7 @@ def test_ready_rerun_skips_holdings_and_already_researched_periods(conn, tmp_pat
         assert accounts.submit(book, batch)["status"] == "posted"
     for report in [first, reports[2]] if excluded_by == "second_card" else [first]:
         run = db.create_run(conn, code, status="done")
-        db.save_report(conn, run, report["code"], report["name"], report["period"], True, report["verdict"], report["body"])
+        insert_captured_report(conn, run, report["code"], report["name"], report["period"], True, report["verdict"], report["body"])
 
     class Replay:
         def query(self, api, **params):
@@ -461,7 +462,7 @@ def test_ready_rerun_checks_board_permissions_and_account_evidence(conn, tmp_pat
     current = card["current"]
     body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
     run = db.create_run(conn, code, status="done")
-    db.save_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
+    insert_captured_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
     day = datetime.fromisoformat(current["last_close_date"]).date()
 
     class Replay:
@@ -616,7 +617,7 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path, m
     current = card["current"]
     body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
     run = db.create_run(conn, code, status="done")
-    db.save_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
+    insert_captured_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
     day = datetime.fromisoformat(current["last_close_date"]).date()
 
     class Replay:
@@ -662,7 +663,7 @@ def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_pat
     current = card["current"]
     body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
     run = db.create_run(conn, code, status="done")
-    db.save_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
+    insert_captured_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
     day = datetime.fromisoformat(current["last_close_date"]).date()
     price = current["last_close"]
 
@@ -685,7 +686,7 @@ def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_pat
                     assert accounts.submit(book, batch)["status"] == "posted"
                 elif change == "second_card":
                     second = db.create_run(other, code, status="done")
-                    db.save_report(other, second, code, card["name"], card["period"], True, card["verdict"], body)
+                    insert_captured_report(other, second, code, card["name"], card["period"], True, card["verdict"], body)
                 else:
                     latest, _ = registry.active_policy(other)
                     registry.adjust(other, {"untradable_boards": ["STAR"]}, expected_id=latest["id"],

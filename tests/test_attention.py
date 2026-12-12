@@ -5,7 +5,7 @@ import json
 import pytest
 
 from a_share_research import reading
-from support.continuation import BODY, RECORDS
+from support.continuation import read_body, BODY, RECORDS
 from support.templates import render
 
 
@@ -65,7 +65,7 @@ def test_evidence_dates_keep_all_recorded_disclosures_and_missing_distinct():
     body['document'].pop('announced')
     info = reading.evidence_context(body, None)
     assert info['missing_dates'] == 1 and info['coverage'] is None
-    assert reading.evidence_context({}, None) == {'coverage': None, 'announced': [], 'missing_dates': 1, 'gaps': []}
+    assert reading.evidence_context(read_body({}), None) == {'coverage': None, 'announced': [], 'missing_dates': 1, 'gaps': []}
     body['gaps'] += body['gaps']  # repeated source text is shown once, order preserved
     assert reading.evidence_context(body, None)['gaps'] == BODY[39]['gaps']
 

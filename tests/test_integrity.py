@@ -21,7 +21,7 @@ from a_share_research.material import Material
 from a_share_research.model_profile import judgment_identity
 from a_share_research.research import publish
 from support.backup import PDF, SHA, research_db
-from support.continuation import BODY, RECORDS
+from support.continuation import insert_captured_report, BODY, RECORDS
 from support.market_replay import PRICE_DATA as PRICES
 from support.policy import bind_empty_ledger
 from support.reports import MATERIAL
@@ -342,7 +342,7 @@ def test_derived_column_mismatch_is_reported_read_only(tmp_path, column):
     assert report["code"] == MATERIAL.code
     digest = MATERIAL.snapshot()["sha256"]
     db.update_run(conn, run, identity=json.dumps(record["run"]["identity"] | {"material_sha256": digest}))
-    db.save_report(conn, run, report["code"], report["name"], report["period"], report["passed"],
+    insert_captured_report(conn, run, report["code"], report["name"], report["period"], report["passed"],
                    report["verdict"], report["body"] | {"material_sha256": digest})
     assert integrity.check(tmp_path / "app.db", tmp_path / "pdf")[0] == []
     if column == "replay_of":

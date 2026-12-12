@@ -20,7 +20,7 @@ from a_share_research import agenda, forecasts, market, report as report_body, s
 from a_share_research.core.market_data import compact_date, positive_finite
 from a_share_research.db import SHANGHAI
 from a_share_research.report import RunIntent
-from a_share_research.research_queries import HOLDINGS_AWARE
+from a_share_research.research_queries import HOLDINGS_AWARE, report_fields_sql
 
 log = logging.getLogger(__name__)
 
@@ -418,12 +418,12 @@ def load_forecasts(database: str, contract: int | None = None) -> list[dict]:
         if source(intent, bool(aware), batch_question=bool(has_question)) is None:
             continue
         mode = "holdings_context" if aware else "blind"
-        body = report_body.load(body)
-        table = body.get("table") or []
+        body = report_body.load_report_body(body)
+        table = body["table"]
         base = forecasts.base_period(table)
         written = {r["id"]: r for r in table}
-        for i, item in enumerate(body.get("checkpoints") or []):
-            forecast = item.get("forecast") if isinstance(item, dict) else None
+        for i, item in enumerate(body["checkpoints"]):
+            forecast = item.get("forecast")
             if base and forecast and not forecasts.problems(forecast, table):
                 out.append({"report": report_id, "code": code, "name": name, "created": created, "index": i,
                             **_mode_key(mode), **scoring_identity(body), "models": model_roles(body), "base": base, "forecast": forecast, "written": written[forecast["metric"]]})
@@ -457,19 +457,21 @@ def score_forecasts(items: list[dict], today: date | None = None) -> list[dict]:
 def _load_eligible_reports(database: str, contract: int | None = None) -> list[dict]:
     """Passed, non-replay, non-feedback research reports from a read-only connection, before monthly dedup."""
     reports = []
-    rows = original_report_rows(database, "r.verdict, json_extract(r.body, '$.judgment', '$.stance_calc',"
-                        " '$.stance.trigger', '$.valuation_calc')")
+    keys = ("judgment", "stance_calc", "stance", "valuation_calc")
+    rows = original_report_rows(database, f"r.verdict, {report_fields_sql(keys)}")
     for report_id, code, name, created, intent, aware, has_question, verdict, fields in rows:
         src = source(intent, bool(aware), batch_question=bool(has_question))
         if src is None:
             continue
-        judgment, calc, trigger, valuation_calc = json.loads(fields)
+        body = report_body.load_report_body(fields, fields=keys)
+        calc = body["stance_calc"]
+        trigger = body["stance"].get("trigger") if body["stance"] else None
         reports.append({"id": report_id, "code": code, "name": name, "verdict": verdict, "source": src,
-                        "completed": datetime.fromisoformat(created), **scoring_identity({"judgment": judgment}),
+                        "completed": datetime.fromisoformat(created), **scoring_identity(body),
                         "stance": calc["action"] if calc else "未记录", "stance_calc": calc,
                         "trigger": calc.get("trigger", trigger) if calc else None,
                         "add_trigger": calc.get("add_trigger") if calc else None,
-                        "boundary": stances.on_boundary(valuation_calc)})
+                        "boundary": stances.on_boundary(body["valuation_calc"])})
     return filter_contract(reports, contract)
 
 
@@ -487,11 +489,11 @@ def load_agenda(database: str, contract: int | None = None) -> list[dict]:
     rows = list(original_report_rows(database, "r.coverage, r.body", "AND json_type(r.body, '$.prior') = 'object'"))
     reports = []
     for report_id, code, name, created, intent, aware, has_question, coverage, body in rows:
-        body = report_body.load(body)
+        body = report_body.load_report_body(body)
         if src := source(intent, bool(aware), batch_question=bool(has_question)):
             reports.append({"id": report_id, "code": code, "name": name, "source": src, "period": coverage,
-                            "completed": datetime.fromisoformat(created), "prior_period": body["prior"].get("period"),
-                            **scoring_identity(body), "prior_status": body.get("prior_status")})
+                            "completed": datetime.fromisoformat(created), "prior_period": body["prior"]["period"],
+                            **scoring_identity(body), "prior_status": body["stored"].get("prior_status")})
     return filter_contract(reports, contract)
 
 

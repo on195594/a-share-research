@@ -167,7 +167,7 @@ def scored_readers(conn, path, code):
 def test_plain_research_shaped_run_is_scored_only_when_formal(tmp_path, kind, counted):
     # Not correction-shaped, so only the kind filter stands between it and every score.
     row = REAL[0]
-    body = row["body"] | {"prior": {"report_id": 1, "period": "2026-06-30"}, "prior_status": {"risks": [], "checkpoints": []},
+    body = row["body"] | {"prior": {"report_id": 1, "period": "2026-06-30"}, "prior_status": [],
                           "table": FORECAST["body"]["table"], "checkpoints": FORECAST["body"]["checkpoints"]}
     conn = db.migrate_database(tmp_path / "app.db")
     insert(conn, {**row, "body": body, "passed": 1, "request": {"question": "现金流", "feedback": None}},

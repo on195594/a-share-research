@@ -163,7 +163,7 @@ OPERATION_NAMES = {"difference": "差额", "sum": "合计", "growth_pct": "相�
 
 # Shortcut: scan existing report JSON; add an index only when measured history size needs it.
 ACTIVE_METHODS = (
-    "SELECT r.id, r.code, r.created_at, r.body, m.key, m.value FROM reports r"
+    "SELECT r.id, r.code, r.created_at, r.body, m.key FROM reports r"
     " JOIN runs u ON u.id = r.run_id JOIN json_each(r.body, '$.methods') m"
     " WHERE r.passed = 1 AND u.status = 'done' AND u.kind = 'research'"
     " AND json_type(u.request, '$.feedback') = 'object'"
@@ -188,13 +188,14 @@ def method_catalog(conn, *, before=None) -> list[dict]:
                         (before, before, before, before)).fetchall()
     found = []
     for row in rows:
-        body, method = report_body.load(row["body"]), json.loads(row["value"])
-        sources_by_id = {"D0": {"document": body.get("document", {})}, **body.get("sources", {})}
+        body = report_body.load_report_body(row["body"])
+        method = body["methods"][row["key"]]
+        sources_by_id = {"D0": {"document": body.get("document", {})}, **body["sources"]}
         found.append({"report_id": row["id"], "code": row["code"], "created_at": row["created_at"],
                       "location": f"methods[{row['key']}]", "method": method,
                       "sources": {c.get("source", "D0"): sources_by_id.get(c.get("source", "D0"))
                                   for c in method["cites"] if "ref" not in c},
-                      "table": [r for r in body.get("table", [])
+                      "table": [r for r in body["table"]
                                 if r["id"] in {c.get("ref") for c in method["cites"]}]})
     return found
 

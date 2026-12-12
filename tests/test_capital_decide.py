@@ -12,6 +12,7 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
+from support.continuation import insert_captured_report
 from a_share_research.report import BlindSecondCheckRun, CapitalFollowupRun, UserQuestionRun
 from a_share_research import (
     api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
@@ -43,7 +44,7 @@ def publish_sample(conn, report, *, request=UserQuestionRun()):
     data = dict(market_date=report['body']['market_date'], capture=report['id'], extra={'context': []})
     db.update_run(conn, run, created_at=report['created_at'], finished_at=report['finished_at'], identity='{"contract":26}')
     sha = db.save_material(conn, run, dict(version=1, data=data, sha256=material_hash(data)))
-    db.save_report(conn, run, code, report['name'], report['period'], True, report['verdict'],
+    insert_captured_report(conn, run, code, report['name'], report['period'], True, report['verdict'],
                    report['body'] | dict(material_sha256=sha))
     return run
 
@@ -79,7 +80,7 @@ def account(tmp_path, bind_account, monkeypatch):
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         for code in ('600991', '600993'):
             run = db.create_run(conn, code, status='done')
-            db.save_report(conn, run, code, '候选', '2026Q3', True, '值得继续研究', dict(summary='核对回款'))
+            insert_captured_report(conn, run, code, '候选', '2026Q3', True, '值得继续研究', dict(summary='核对回款'))
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date()})
         quote = PriceQuote(10, '2026-11-27', '15:00:00', 'fixture')
         # Real Tushare stock_basic label of 300750, a confirmed (F科技) industry.
@@ -295,10 +296,10 @@ def test_research_question_resolves_index_on_the_selected_blind_card(account, mo
     real = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
         'reports'] if r['code'] == '601899.SH')
     run = db.create_run(conn, '600991', status='done')
-    db.save_report(conn, run, '600991', '候选', real['period'], True, real['verdict'], real['body'] | dict(gaps=CARD_GAPS))
+    insert_captured_report(conn, run, '600991', '候选', real['period'], True, real['verdict'], real['body'] | dict(gaps=CARD_GAPS))
     # A newer holdings-aware variant must never supply gap text for a blind follow-up.
     private = db.create_run(conn, '600991', status='done', **UserQuestionRun(holdings_context=True).db_fields())
-    db.save_report(conn, private, '600991', '候选', real['period'], True, real['verdict'],
+    insert_captured_report(conn, private, '600991', '候选', real['period'], True, real['verdict'],
                    real['body'] | dict(gaps=['知仓私有缺口']))
     invoke(ctx, 'capital_decision_request', {})
     replies = scripted(monkeypatch, [KEEP | dict(research=[dict(target=dict(kind='card_gap', code=code, index=index))]),
@@ -568,7 +569,7 @@ def test_material_event_missed_by_older_card_blocks_pair_until_rechecks_cover_it
         db.update_run(conn, run, status='done', created_at=f'{day}T11:00:00+08:00',
                       finished_at=f'{day}T11:25:00+08:00', identity='{"contract":26}')
         sha = db.save_material(conn, run, dict(version=1, data=data, sha256=material_hash(data)))
-        db.save_report(conn, run, code, SAMPLES[2]['name'], SAMPLES[2]['period'], True, SAMPLES[2]['verdict'],
+        insert_captured_report(conn, run, code, SAMPLES[2]['name'], SAMPLES[2]['period'], True, SAMPLES[2]['verdict'],
                        SAMPLES[2]['body'] | dict(material_sha256=sha))
         report = conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
         conn.execute('UPDATE reports SET created_at=? WHERE id=?', (f'{day}T11:25:00+08:00', report))
@@ -903,7 +904,7 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
         initialize_open_baselines(conn, assistant, 'fictional-asset-book', sha)
         run = db.create_run(conn, '600990', status='done')
-        db.save_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
+        insert_captured_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
         publish_confirmed_zijin(conn)
         pool = groups([dict(code='601899.SH', name='候选')], q5=['601899.SH'], small=[], sq3=[])
         conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
@@ -984,7 +985,7 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
         initialize_open_baselines(conn, assistant, 'fictional-asset-book', sha)
         run = db.create_run(conn, '600990', status='done')
-        db.save_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
+        insert_captured_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
         publish_confirmed_zijin(conn)
         pool = groups([dict(code='601899.SH', name='候选')], q5=['601899.SH'], small=[], sq3=[])
         conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
@@ -1134,7 +1135,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
         initialize_open_baselines(conn, assistant, 'fictional-asset-book', sha)
         for code in ('600990', '600992'):
             run = db.create_run(conn, code, status='done')
-            db.save_report(conn, run, code, '样本' + code, real_report['period'], True, real_report['verdict'], real_report['body'])
+            insert_captured_report(conn, run, code, '样本' + code, real_report['period'], True, real_report['verdict'], real_report['body'])
         publish_confirmed_zijin(conn)
         publish_sample(conn, SAMPLES[1])
         pool = groups([dict(code='601899.SH', name='候选'), dict(code='600992.SH', name='无行业')], q5=['601899.SH'], small=[], sq3=[])

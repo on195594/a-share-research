@@ -4,6 +4,7 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
+from support.continuation import insert_captured_report
 from a_share_research import api_keys, db, research_queries, service
 from a_share_research.report import BatchScreenRun, BlindSecondCheckRun, CapitalFollowupRun, DiscoveryScreenRun, UserQuestionRun
 from a_share_research.policy import registry
@@ -17,7 +18,7 @@ def publish(conn, sample, request_id, *, run_request=UserQuestionRun(), requeste
     code = sample['code'][:6]
     key = research_queries.request_key(requester, request_id) if requester else request_id
     run = db.create_run(conn, code, key, **run_request.db_fields())
-    db.save_report(conn, run, code, sample['name'], sample['period'], True, sample['verdict'], sample['body'])
+    insert_captured_report(conn, run, code, sample['name'], sample['period'], True, sample['verdict'], sample['body'])
     db.update_run(conn, run, status='done', finished_at=db.now())
     return conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
 

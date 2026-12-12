@@ -1,15 +1,11 @@
-"""Stored report bodies and public projections; model content remains checking's responsibility.
-
-Legacy snapshots and captured excerpts may omit identity fields. Version 2 writes
-require their identity and judgment binding; loading never validates or rewrites them.
-"""
-import json
+"""Stored report bodies and public projections. Model content is checked before publication."""
 import re
 from datetime import date
-from typing import Annotated, Literal, NotRequired, Required, TypedDict
+from typing import Annotated, Literal, NotRequired, Required, TypedDict, cast
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, with_config
 
+from a_share_research import gate
 from a_share_research.core import stock_codes
 
 SCHEMA_VERSION = 2
@@ -161,6 +157,12 @@ class Source(TypedDict):
     disposition: NotRequired[Disposition]
 
 
+class SavedSource(TypedDict):
+    document: Document
+    pages: NotRequired[list[int]]
+    disposition: NotRequired[Disposition]
+
+
 class ReviewBinding(TypedDict):
     draft_sha256: str
     material_sha256: str
@@ -179,11 +181,25 @@ class Prior(TypedDict):
     question_added: bool
 
 
+class SavedPrior(TypedDict):
+    report_id: int
+    period: str
+    question_added: NotRequired[bool]
+
+
 class Model(TypedDict):
     provider: str | None
     model: str | None
     reasoning: str
     max_tokens: NotRequired[int]
+
+
+class SavedJudgment(TypedDict):
+    contract: int
+    profile_sha256: NotRequired[str]
+    surface_sha256: NotRequired[str]
+    author: NotRequired[Model]
+    reviewer: NotRequired[Model]
 
 
 class Judgment(TypedDict):
@@ -213,24 +229,158 @@ class OpenQuestion(TypedDict):
     problem: str
 
 
-class _ReportFields(TypedDict, total=False):
-    __pydantic_config__ = ConfigDict(extra='forbid')
+class Trigger(TypedDict):
+    metric: str
+    period: str
+    op: str
+    value: int | float
 
-    schema_version: Required[int]  # Program: stored body schema; absent historical versions load as 1.
-    code: str  # Program: company code.
-    name: str  # Program: company name.
-    period: str  # Program: latest covered period.
+
+class Stance(TypedDict):
+    action: str
+    text: str
+    cites: list[dict]
+    trigger: NotRequired[Trigger]
+    add_trigger: NotRequired[Trigger]
+
+
+class StanceCalc(TypedDict):
+    action: str
+    price: NotRequired[int | float]
+    valid_until: NotRequired[str]
+    trigger: NotRequired[Trigger]
+    add_trigger: NotRequired[Trigger]
+
+
+class WeightedReturn(TypedDict):
+    rule: str
+    probabilities: dict[str, int | float]
+    annual_return: int | float
+    support_below: int | float | None
+    stretched_above: NotRequired[int | float | None]
+    zone: str | None
+
+
+class Scenario(TypedDict):
+    annual_return: int | float
+    dividends: NotRequired[int | float]
+    exit_cap: NotRequired[int | float]
+
+
+class Zones(TypedDict):
+    support_below: int | float | None
+    stretched_above: int | float | None
+    inverted: bool
+
+
+@with_config(extra="allow")
+class ValuationCalc(TypedDict, total=False):
+    rule: str
+    as_of: str
+    close: int | float
+    market_cap: int | float
+    implied: dict
+    zone: str | None
+    zones: Zones
+    scenarios: dict[str, Scenario]
+    consensus: dict
+    v2: WeightedReturn | None
+    not_priced: bool
+    error: str
+
+
+@with_config(extra="allow")
+class Valuation(TypedDict, total=False):
+    not_priced: dict
+    rationale: list[dict]
+    scenarios: dict[str, dict]
+    basis: str
+    years: list[int]
+    payout_pct: int | float
+
+
+class Operand(TypedDict):
+    value: str
+    unit: str
+    ref: NotRequired[str]
+    period: NotRequired[str]
+    value_field: NotRequired[str]
+
+
+class Calculation(TypedDict):
+    operation: str
+    formula: str
+    inputs: list[Operand]
+    normalized_inputs: NotRequired[list[Operand]]
+
+
+class RowSource(TypedDict, total=False):
+    provider: str
+    code: str
+    name: str
+
+
+@with_config(extra="allow")
+class TableRow(TypedDict):
+    id: str
+    label: str
+    unit: str
+    values: dict[str, str]
+    unavailable: NotRequired[dict[str, str | None]]
+    exact_values: NotRequired[dict[str, str]]
+    source: NotRequired[RowSource]
+    calculation: NotRequired[Calculation]
+
+
+class Item(TypedDict):
+    text: str
+    cites: NotRequired[list[dict]]
+    forecast: NotRequired[dict]
+
+
+class PriorStatus(Item):
+    ref: str
+    status: str
+
+
+class YearOverYear(TypedDict):
+    value: str | None
+
+
+class SeriesCell(TypedDict):
+    display: str | None
+    unreconciled: NotRequired[dict[str, str] | bool]
+    yoy: NotRequired[YearOverYear | None]
+
+
+class SeriesRow(TypedDict):
+    id: str
+    values: dict[str, SeriesCell]
+
+
+class SeriesGroup(TypedDict):
+    periods: list[str]
+    rows: list[SeriesRow]
+
+
+@with_config(extra="allow")
+class Series(TypedDict):
+    annual: SeriesGroup
+    quarterly: SeriesGroup
+    balance: SeriesGroup
+    ttm: SeriesGroup
+    cumulative: NotRequired[SeriesGroup]
+
+
+class _ReportFields(TypedDict, total=False):
     document: Document  # Program: primary disclosure identity.
     pages: list[int]  # Program: pages acquired from the primary disclosure.
-    table: list[dict]  # Program: registered evidence rows and calculations.
     market_date: str  # Program: frozen market date.
     calls: int  # Program: model call count.
     review_audit: dict  # Program: independently checked review ledger.
     review_binding: ReviewBinding  # Program: review-to-evidence digest binding.
     stop_reasons: list[StopReason]  # Program: acquisition stop records.
     question: str  # Program: frozen user research question.
-    parent_report_id: int | None  # Program: continuation parent, when present.
-    sources: dict[str, Source]  # Program: acquired source documents and page indices.
     gaps: list  # Model and program: unresolved evidence gaps; item types are checking's job, so a
     # malformed model list still reaches a failed report instead of aborting the write.
     tool_calls: int  # Program: evidence tool call count.
@@ -238,23 +388,13 @@ class _ReportFields(TypedDict, total=False):
     methods_used: list[dict]  # Program: retrieved research methods.
     replay_of: int | None  # Program: replay source task, when present.
     material_sha256: str  # Program: frozen material digest.
-    judgment: Judgment  # Program: frozen judgment contract and configured model identities.
     verdict: str  # Model: checked conclusion.
     summary: str  # Model: checked summary.
-    risks: list[dict]  # Model: risk and counterevidence entries.
-    business: list[dict]  # Model: business analysis entries.
-    financial: list[dict]  # Model: financial analysis entries.
-    checkpoints: list[dict]  # Model: evidence checkpoints and forecasts.
-    valuation: dict  # Model: valuation assumptions or reason for not pricing.
-    stance: dict  # Model: investment stance and triggers.
-    prior_status: list[dict]  # Model: treatment of prior research questions.
-    answer: list[dict]  # Model: response to the user's question.
+    business: list[Item]  # Model: business analysis entries.
+    financial: list[Item]  # Model: financial analysis entries.
+    valuation: Valuation  # Model: valuation assumptions or reason for not pricing.
+    answer: list[Item]  # Model: response to the user's question.
     methods: list[dict]  # Model: correction-derived method entries.
-    valuation_calc: dict | None  # Program: verified valuation and frozen scoring inputs; legacy captures may store null.
-    stance_calc: dict  # Program: frozen stance scoring inputs.
-    open_questions: list[OpenQuestion]  # Program: unresolved review questions allowed at publication.
-    series: dict  # Program: historical financial series.
-    prior: Prior  # Program: prior formal report reference.
     events: list[dict]  # Program: frozen scan announcements and, once published, how each was read and cited.
     failure: Failure  # Program: failed report stage and category.
     facts: dict  # Program: verified model facts retained after failure.
@@ -262,17 +402,61 @@ class _ReportFields(TypedDict, total=False):
     problems: list[dict]  # Program: checking and independent review problems.
 
 
-class Report(_ReportFields, total=False):
-    relative: dict  # Historical model field: retired 2026-11-02; preserved on read.
-    producer: Producer  # Historical external author provenance.
+class _StoredFields(_ReportFields, total=False):
+    table: list[TableRow]  # Program: registered evidence rows and calculations.
+    risks: list[Item]  # Model: risk and counterevidence entries.
+    checkpoints: list[Item]  # Model: evidence checkpoints and forecasts.
+    open_questions: list[OpenQuestion]  # Program: unresolved review questions allowed at publication.
+    prior_status: list[PriorStatus]  # Model: treatment of prior research questions.
+    parent_report_id: int | None  # Program: continuation parent, when present.
+    stance: Stance  # Model: investment stance and triggers.
+    stance_calc: StanceCalc  # Program: frozen stance scoring inputs.
+    valuation_calc: ValuationCalc | None  # Program: verified valuation and frozen scoring inputs; legacy captures may store null.
+    series: Series  # Program: historical financial series.
 
 
-class CurrentReport(_ReportFields):
+class _HistoricalFields(TypedDict, total=False):
+    schema_version: Required[int]
+    code: str  # Program: company code.
+    name: str  # Program: company name.
+    period: str  # Program: latest covered period.
+    judgment: SavedJudgment  # Program: frozen judgment contract and configured model identities.
+    relative: dict  # Retired in 2026-11. Preserve the original display.
+    producer: Producer
+
+
+@with_config(extra="allow", allow_inf_nan=False, hide_input_in_errors=True)
+class StoredReport(_StoredFields, _HistoricalFields, total=False):
+    prior: SavedPrior
+    sources: dict[str, SavedSource]
+
+
+class Report(_ReportFields, _HistoricalFields):
+    """Read model. Keep the exact sparse payload for evidence and public responses."""
+    stored: StoredReport
+    table: list[TableRow]
+    sources: dict[str, SavedSource]
+    risks: list[Item]
+    checkpoints: list[Item]
+    open_questions: list[OpenQuestion]
+    prior_status: list[PriorStatus]
+    prior: SavedPrior | None
+    parent_report_id: int | None
+    stance: Stance | None
+    stance_calc: StanceCalc | None
+    valuation_calc: ValuationCalc | None
+    series: Series
+
+
+@with_config(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
+class CurrentReport(_StoredFields):
     schema_version: Literal[2]
     code: str
     name: str
     period: str
     judgment: Judgment
+    prior: NotRequired[Prior]
+    sources: NotRequired[dict[str, Source]]
 
 
 PUBLISHED_REQUIRED_FIELDS = ('verdict', 'summary', 'risks', 'business', 'financial')
@@ -290,18 +474,88 @@ CARD_FIELDS = ('verdict', 'summary', 'risks', 'checkpoints', 'valuation_calc',
                'stance', 'stance_calc', 'open_questions')
 
 _CURRENT_ADAPTER = TypeAdapter(CurrentReport)
+_STORED_ADAPTER = TypeAdapter(StoredReport)
 
 
-def validate(body: dict) -> None:
-    """Reject undeclared fields and malformed structures, with Pydantic field paths."""
-    _CURRENT_ADAPTER.validate_python(body)
+def validate(body: CurrentReport) -> None:
+    """Check the original Python types before JSON encoding can coerce them."""
+    _CURRENT_ADAPTER.validate_python(body, strict=True)
 
 
-def load(text: str) -> Report:
-    """Read without changing historical values or fabricating missing metadata."""
-    body = json.loads(text)
-    body.setdefault('schema_version', 1)
-    return body
+def _table_series(table: list[TableRow]) -> Series:
+    """Reuse the saved cumulative amounts and ratios. Never infer quarterly flows."""
+    rows = {r["id"][2:]: r for r in table if r["id"].startswith("T.")}
+    periods = sorted({p for r in rows.values() for p in r["values"]})
+    ratios = {"revenue": "revenue_yoy", "net_profit": "profit_yoy", "core_profit": "core_profit_yoy"}
+    annual = [p for p in periods if p.endswith("-12-31")]
+    flows: list[SeriesRow] = []
+    balances: list[SeriesRow] = []
+    for key, row in rows.items():
+        if row["unit"] != "亿元":
+            continue
+        comparison = rows.get(ratios.get(key, ""))
+        cells: dict[str, SeriesCell] = {}
+        for period, value in row["values"].items():
+            cells[period] = {"display": value, "yoy": {"value": comparison["values"].get(period)} if comparison else None}
+        for period in row.get("unavailable", {}):
+            cells.setdefault(period, {"display": None})["unreconciled"] = True
+        if key in ("cash", "interest_debt", "receivables", "inventory", "contract_liab", "goodwill",
+                   "equity_parent", "rd_capitalized"):
+            balances.append({"id": key, "values": cells})
+        else:
+            flows.append({"id": key, "values": cells})
+    annual_rows: list[SeriesRow] = [
+        {"id": row["id"], "values": {p: cell for p, cell in row["values"].items() if p in annual}}
+        for row in flows
+    ]
+    return {"annual": {"periods": annual, "rows": annual_rows},
+            "cumulative": {"periods": periods, "rows": flows},
+            "balance": {"periods": periods, "rows": balances},
+            "quarterly": {"periods": [], "rows": []}, "ttm": {"periods": [], "rows": []}}
+
+
+def load_report_body(text: str, *, fields: tuple[str, ...] = (), only: tuple[str, ...] = ()) -> Report:
+    """Decode a report or an ordered SQL projection (fields).
+
+    Use only to inspect selected keys of a complete JSON object for backup.
+    Read stored to distinguish missing fields from defaults.
+    """
+    raw = gate.loads_strict(text)
+    if len(fields) == 1:
+        raw = {fields[0]: raw}
+    elif fields:
+        # json_extract with multiple paths returns null for absent fields.
+        if not isinstance(raw, list):
+            raise ValueError("Expected a JSON array from json_extract")
+        raw = {k: v for k, v in zip(fields, raw, strict=True) if v is not None}
+    if isinstance(raw, dict):
+        if only:
+            # Backup scans verify the complete JSON but only interpret document references.
+            raw = {k: raw[k] for k in only if k in raw}
+        raw.setdefault("schema_version", 1)
+        if raw["schema_version"] == 1:
+            # A null manifest in a pre-schema excerpt means the identity was unrecorded.
+            for key in ("document", "sources", "table"):
+                if raw.get(key) is None:
+                    raw.pop(key, None)
+            if isinstance(raw.get("sources"), dict):
+                for source in raw["sources"].values():
+                    if isinstance(source, dict) and source.get("document") is None:
+                        source["document"] = {}
+    # Validate without re-serializing: nested provider metadata, field order and numeric
+    # representation must survive the round trip, including retired identity fields.
+    _STORED_ADAPTER.validate_python(raw, strict=True)
+    stored = cast(StoredReport, raw)
+    table = stored.get("table", [])
+    series = stored.get("series")
+    if series is None:
+        series = _table_series(table if not fields or "series" in fields else [])
+    return {**stored, "stored": stored, "table": table, "sources": stored.get("sources", {}),
+            "risks": stored.get("risks", []), "checkpoints": stored.get("checkpoints", []),
+            "open_questions": stored.get("open_questions", []), "prior_status": stored.get("prior_status", []),
+            "prior": stored.get("prior"), "parent_report_id": stored.get("parent_report_id"),
+            "stance": stored.get("stance"), "stance_calc": stored.get("stance_calc"),
+            "valuation_calc": stored.get("valuation_calc"), "series": series}
 
 
 PERIOD = re.compile(r'(\d{4})\s*年?\s*(前三季度|第?三季度?|半年度|上半年|第?一季度?|年度|全年)')

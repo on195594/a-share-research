@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from a_share_research import db, scans, service, stance, valuation
-from support.continuation import load
+from support.continuation import insert_captured_report, load
 from support.mcp import rpc, tool_data, tool_error
 from support.valuation import BODY, RECORD, ROWS, STORED, assumptions
 from support.market_replay import CALENDAR
@@ -39,7 +39,7 @@ def test_card_latest_passed_non_feedback_and_read_only(tmp_path):
     body['stance_calc'] = research.stance_calc(body['stance'], body['valuation_calc'], body['market_date'])
     # Add the new fields to an actual saved report using the normal persistence API.
     run = service.submit(conn, '603606', 'a2-current')
-    report_id = db.save_report(conn, run, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], body)
+    report_id = insert_captured_report(conn, run, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], body)
     db.update_run(conn, run, status='done')
     report_id = conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
     total = conn.total_changes
@@ -63,7 +63,7 @@ def test_card_latest_passed_non_feedback_and_read_only(tmp_path):
     # Later feedback, failed, running, and replay rows must not replace the reviewed research.
     for label in ['feedback', 'failed', 'running', 'replay']:
         newer = service.submit(conn, '603606', 'a2-' + label)
-        db.save_report(conn, newer, RECORD['code'], RECORD['name'], RECORD['period'], label != 'failed', RECORD['verdict'], body)
+        insert_captured_report(conn, newer, RECORD['code'], RECORD['name'], RECORD['period'], label != 'failed', RECORD['verdict'], body)
         db.update_run(conn, newer, status='running' if label == 'running' else 'failed' if label == 'failed' else 'done')
         if label == 'feedback':
             conn.execute('UPDATE runs SET request=? WHERE id=?', (json.dumps({'feedback': {'location': 'summary', 'text': body['summary']}}), newer))
@@ -110,7 +110,7 @@ def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
     for record in STORED:
         code = record['code'][:6]
         run = service.submit(conn, code, 'batch-b-' + code)
-        db.save_report(conn, run, record['code'], record['name'], record['period'], True, record['verdict'], record)
+        insert_captured_report(conn, run, record['code'], record['name'], record['period'], True, record['verdict'], record)
         db.update_run(conn, run, status='done')
     record = STORED[2]
     calc = record['valuation_calc']
@@ -173,7 +173,7 @@ def test_manual_passed_card_supersedes_old_failed_scan_review(tmp_path, failed_a
                   finished_at='2026-10-31T10:00:00+08:00')
     assert service.company_card(conn, '603606')['status'] == '待复核'
     manual = service.submit(conn, '603606', 'manual-after-failure')
-    db.save_report(conn, manual, RECORD['code'], RECORD['name'], RECORD['period'],
+    insert_captured_report(conn, manual, RECORD['code'], RECORD['name'], RECORD['period'],
                    True, RECORD['verdict'], citing(BODY, first['events']) if cites else deepcopy(BODY))
     report = conn.execute('SELECT id FROM reports WHERE run_id=?', (manual,)).fetchone()[0]
     completed_at = '2026-11-01T10:00:00+08:00'
@@ -277,7 +277,7 @@ def _saved_caution_card(conn, record, *, day=None):
     body = record['body']
     calc = body.get('valuation_calc') or {}
     run = service.submit(conn, code, 'cautions-' + str(record['id']), name=record['name'])
-    db.save_report(conn, run, record['code'], record['name'], record['period'], True, record['verdict'], body)
+    insert_captured_report(conn, run, record['code'], record['name'], record['period'], True, record['verdict'], body)
     db.update_run(conn, run, status='done', finished_at=record['finished_at'])
     conn.execute('UPDATE reports SET created_at=? WHERE run_id=?', (record['created_at'], run))
     conn.execute("INSERT INTO subscriptions(code,added_at) VALUES (?,?)", (code, record['created_at']))

@@ -249,7 +249,7 @@ def _queue_submission(conn: sqlite3.Connection, code: str, key: str, name: str |
             if "holdings_context" in run_request.model_fields_set and run_request.holdings_context != parent_aware:
                 raise RequestError("纠错沿用原报告的输入模式，不能切换 holdings_context", 409)
             location, text = run_request.feedback.get("location", ""), run_request.feedback.get("text", "").strip()
-            body = report_body.load(parent["body"])
+            body = report_body.load_report_body(parent["body"])
             content = body if "summary" in body else body.get("facts", {})
             match = re.fullmatch(r"(answer|risks|business|financial|methods|checkpoints|prior_status)\[(\d{1,4})\]", location)
             valid = location == "summary" and bool(content.get("summary"))
@@ -340,11 +340,8 @@ def retry_run(conn, run_id: int) -> int:
         return retried
 
 
-def _table_periods(body: dict) -> list[str]:
-    rows = body.get("table")
-    return sorted({p for row in (rows if isinstance(rows, list) else [])
-                   if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].startswith("T.")
-                   and isinstance(row.get("values"), dict) for p in row["values"] if isinstance(p, str)})
+def _table_periods(body: report_body.Report) -> list[str]:
+    return sorted({p for row in body["table"] if row["id"].startswith("T.") for p in row["values"]})
 
 
 def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = False) -> dict:
@@ -359,13 +356,14 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
         raise RequestError("报告不存在", 404)
     if not ready(row["status"], row["passed"]):
         raise RequestError("报告尚未就绪或状态不一致", 409)
-    body = report_body.load(row["body"])
-    if "review_audit" in body:
-        body["review_audit"] = audit_view(body["review_audit"])
+    body = report_body.load_report_body(row["body"])
+    stored = body["stored"]
+    if "review_audit" in stored:
+        stored = stored | {"review_audit": audit_view(stored["review_audit"])}
     material = json.loads(row["material"] or "null")
     data = material["data"] if material else {}
     extra = data.get("extra", {})
-    evidence = {"table": body.get("table", []),
+    evidence = {"table": body["table"],
                 "market_date": body.get("market_date"), "material_sha256": body.get("material_sha256"),
                 "methods_used": extra.get("methods_used", [])}
     source_view = report_source_view(body, data)
@@ -376,7 +374,7 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
             "passed": bool(row["passed"]), "error": row["error"],
             "question": (json.loads(row["request"] or "{}") or {}).get("question", ""),
             **mode_view(row["request"]),
-            "report": body if row["passed"] else {key: body.get(key, default) for key, default in
+            "report": stored if row["passed"] else {key: body.get(key, default) for key, default in
                                                    zip(report_body.FAILED_FIELDS, ({}, None, []))},
             "purpose": row["purpose"], "evidence": evidence, "identity": json.loads(row["identity"] or "null"),
             "model_calls": [{key: identity[key] for key in
@@ -389,13 +387,13 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
                          "missing": body.get("gaps", extra.get("gaps", [])),
                          "announcement_searches": extra.get("announcement_searches", []),
                          "limits": "覆盖已读取的披露和财务数据；公告检索范围单独列出，历史结果不自动刷新。"}}
-    result["diagnostics"] = diagnostics(row["status"], body, gaps=extra.get("gaps"),
+    result["diagnostics"] = diagnostics(row["status"], stored, gaps=extra.get("gaps"),
                                         announcement_searches=extra.get("announcement_searches"))
     if not compact:
         return result  # Keep the original full evidence wire contract.
     result["view"] = "compact"
-    result["report"] = ({key: body[key] for key in
-                         report_body.COMPACT_FIELDS if key in body} if row["passed"] else result["report"])
+    result["report"] = ({key: stored[key] for key in
+                         report_body.COMPACT_FIELDS if key in stored} if row["passed"] else result["report"])
     result["evidence"] = {**{key: evidence[key] for key in ("market_date", "material_sha256", "source_error")},
                           "sources": {key: {"document": source["document"],
                                               "pages_available": source["read_pages"], "state": source["state"]}
@@ -459,7 +457,7 @@ def run_budget(conn, run_id: int) -> dict:
 
 def diagnostics(status: str, body: dict, *, gaps: list | None = None,
                 announcement_searches: list | None = None, report_available: bool = True) -> dict:
-    problems = body.get("problems", [i for i in (body.get("review_audit") or {}).get("issues", [])
+    problems = body.get("problems", [i for i in body.get("review_audit", {}).get("issues", [])
                                      if i.get("status") == "unresolved"])
     problems = [issue_view(i) for i in problems if isinstance(i, dict)]
     missing = body.get("gaps", gaps or [])
@@ -479,30 +477,29 @@ def diagnostics(status: str, body: dict, *, gaps: list | None = None,
             "limits": "缺口与预算提示仅反映本次运行状态。"}
 
 
-def continuation(conn, row, body: dict, extra: dict) -> dict:
-
-    compared = reading.comparison(conn, row)
+def continuation(conn, row, body: report_body.Report, extra: dict) -> dict:
+    compared = reading.compare_with_parent(conn, row, body, row)
     parent = compared.get("old", {})
-    previous = report_body.load(parent["body"]) if parent else {}
+    previous = parent.get("body")
     baseline_status = compared["baseline_status"]
     changes = {key: compared[key] for key in ("diff", "excluded", "missing", "reason") if key in compared}
     if not row["passed"] or baseline_status != "ready":
         changes.pop("diff", None)
         changes.setdefault("reason", "至少一份报告未通过核查，不形成已核查报告差值。")
     documents = [source["document"] for source in extra.get("sources", {}).values()]
-    documents += [body.get("document") or {}]
+    documents.append(body.get("document"))
     return {"parent_report_id": compared["parent_report_id"],
             "baseline_status": baseline_status,
             "baseline": {"generated_at": parent.get("created_at"),
-                         "financial_period": max([parent.get("period") or "", *_table_periods(previous)]) or None,
-                         "market_date": previous.get("market_date"),
-                         "document": previous.get("document"),
-                         "announcement_searches": previous.get("announcement_searches", []),
+                         "financial_period": max([parent["period"], *_table_periods(previous)]) if previous else None,
+                         "market_date": previous.get("market_date") if previous else None,
+                         "document": previous.get("document") if previous else None,
+                         "announcement_searches": previous.get("announcement_searches", []) if previous else [],
                          "status": parent.get("status"), "passed": bool(parent["passed"]) if parent else None},
-            "previous_checkpoints": previous.get("checkpoints", []) if baseline_status == "ready" else [],
+            "previous_checkpoints": previous["checkpoints"] if previous and baseline_status == "ready" else [],
             "previous_checkpoints_basis": "agenda_to_recheck_not_current_facts",
-            "previous_risks": previous.get("risks", []) if baseline_status == "ready" else [],
-            "current_checkpoints": body.get("checkpoints", []) if row["passed"] else [],
+            "previous_risks": previous["risks"] if previous and baseline_status == "ready" else [],
+            "current_checkpoints": body["checkpoints"] if row["passed"] else [],
             "table_changes": changes,
             "generated_at": row["created_at"], "financial_period": max([row["period"], *_table_periods(body)]),
             "market_date": body.get("market_date"),
@@ -519,7 +516,7 @@ def run_view(conn, *, run_id: int) -> dict:
                        " WHERE u.id = ? AND u.kind IN ('research', 'diagnostic')", (run_id,)).fetchone()
     if row is None:
         raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
-    body = report_body.load(row["report_body"]) if row["report_body"] else {}
+    body = report_body.load_report_body(row["report_body"]) if row["report_body"] else {}
     material = (json.loads(row["material"]) or {}) if row["material"] else {}
     extra = material.get("data", {}).get("extra", {})
     metadata = json.loads(row["identity"] or "{}") or {}
@@ -540,7 +537,7 @@ def run_summary(conn, run_id: int) -> dict:
         raise RequestError("任务不存在", 404)
     result = {"version": VERSION, **dict(row),
               **mode_view(conn.execute("SELECT request FROM runs WHERE id=?", (run_id,)).fetchone()[0])}
-    gaps = json.loads(result["gaps"] or "[]")
+    gaps = result["gaps"]
     result["gaps"] = ([row["error"]] if row["error"] else []) + gaps
     return result
 

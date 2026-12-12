@@ -13,7 +13,7 @@ from a_share_research.prompts import output_schema
 from a_share_research.drafts import _verified_facts, merge_repair_patch, open_questions, published
 from a_share_research.research import _research_context
 from a_share_research.reviewing import target_exists
-from support.continuation import BODY, load
+from support.continuation import read_body, BODY, load
 from support.reports import MATERIAL, report
 from support.templates import render
 
@@ -155,7 +155,7 @@ def test_status_entries_resolve_the_old_wording_against_the_prior_report(tmp_pat
     assert resolved[0]["previous"] == BODY[37]["risks"][last]["text"]
     assert resolved[0]["previous_url"] == f"/reports/37?claim=risks:{last}#claim-risks-{last}"
     assert resolved[1]["previous"] is None  # a position the old report lacks is shown without wording
-    assert reading.prior_agenda(conn, BODY[39]) == []
+    assert reading.prior_agenda(conn, read_body(BODY[39])) == []
     conn.close()
 
 

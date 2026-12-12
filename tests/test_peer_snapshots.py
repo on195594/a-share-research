@@ -7,7 +7,7 @@ import json
 import pytest
 
 from a_share_research import reading
-from support.continuation import BODY
+from support.continuation import read_body, BODY
 from support.templates import render
 from support.web import browser_request
 
@@ -88,7 +88,8 @@ def test_ratios_from_original_precision_still_map_to_the_saved_peer_rows():
 
 
 def test_no_peer_or_old_empty_report_does_not_add_an_empty_shell():
-    for body in (BODY[37], {}, {'table': None}):
+    for raw in (BODY[37], {}, {'table': None}):
+        body = read_body(raw)
         assert reading.peer_snapshots(body) == []
         assert panel(body).strip() == ''
 
@@ -129,7 +130,11 @@ def test_uncertain_definition_identity_and_values_are_excluded(change):
     if change == 'company': target['source']['code'] = body['code']
     if change == 'duplicate': body['table'].append(copy.deepcopy(target))
     if change == 'nonfinite': target['values']['2026-06-30'] = 'NaN'
-    if change == 'null-values': target['values'] = None
+    if change == 'null-values':
+        target['values'] = None
+        with pytest.raises(ValueError, match='values'):
+            read_body(body)
+        return
     peer, = reading.peer_snapshots(body)
     assert peer['rows'][0]['cells'][1]['value'] is None
     assert peer['rows'][-1]['cells'][1]['value'] is None

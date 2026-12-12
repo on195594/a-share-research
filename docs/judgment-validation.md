@@ -6,6 +6,8 @@
 
 估值计算、立场阈值与有效期、财务预测记分口径、复核放行门或盲研/知仓/独立二检的输入认知隔离边界发生变化时，递增并记录[判断契约](../a_share_research/contract.py)（日常提示词脚手架、方法卡文案、界面与内部重构免升契约，统一按运行身份冻结的 `code_commit` 与 `profile_sha256` 溯源），历史报告与评分保持原版本。记分将盲研与[知仓研究](research.md#知仓研究)严格分列；主口径跨契约合并统计以保障检验样本量，契约与配置档作为分组维度展示。
 
+读取历史正文时沿用冻结身份，不用旧 `surface_sha256` 补填 `profile_sha256`。续研记分按原文是否记录 `prior_status` 选样，读取时的空列表默认值不参与选样。
+
 当前代码的 `JUDGMENT_CONTRACT = 27`。联合 SHA-256 锁定四阶段系统模板及协议、输出、补丁和事件模板、三项 MCP 提交与复核 Schema、判断常量及方法卡。修改这些输入时须审查摘要差异及 D1 契约语义。见[契约门禁](../tests/test_judgment_contract.py)。
 
 每次契约升级的 D1 验收须明确记录新版本的**独立二检兼容结论**：核查独立请求仍在首卡完成后受理，冻结材料仍绑定运行与报告且隔离前报与历史纠错，并运行 `tests/test_judgment_contract.py` 与 `tests/test_capital_decide.py -k zijin_confirmation`（分别执行）。只有经隔离验证确认语义未变，才将版本显式加入 `contract.INDEPENDENT_SECOND_CHECK_CONTRACTS`；未验证或不兼容均保持拒绝，不能用当前契约号或版本下限自动放行。验收区分真实生产历史、隔离副本研究和构造测试。
