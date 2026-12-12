@@ -80,7 +80,7 @@ class TushareFinancialProvider(TushareProviderBase):
             return result
         try:
             normalized = normalize_columns(result.value, ("end_date",), ("bz_sales", "bz_profit", "bz_cost"))
-        except Exception as exc:
+        except (ValueError, OverflowError) as exc:
             return schema_failure_result(result, exc)
         return replace_frame_result(result, normalized, _maximum_date(normalized, "end_date"))
 
@@ -122,7 +122,7 @@ def _normalize_history(result: FrameResult, endpoint: str) -> FrameResult:
             frame = normalize_columns(frame, FINANCIAL_DATE_COLUMNS)
             primary = None if endpoint == "fina_indicator" else "f_ann_date"
         frame = frame.sort_values(["end_date", "ann_date"], ignore_index=True)
-    except Exception as exc:
+    except (ValueError, OverflowError) as exc:
         return schema_failure_result(result, exc)
     return replace_frame_result(result, frame, _maximum_date(frame, "ann_date", primary))
 

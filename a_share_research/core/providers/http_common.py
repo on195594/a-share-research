@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 import re
 import time
@@ -31,19 +31,9 @@ def make_client(
     )
 
 
-def check_status(response: Any) -> None:
-    """Raise HTTPStatusError for non-2xx HTTP statuses (including 3xx when redirects are disabled)."""
-    if isinstance(response, httpx.Response):
-        if response.is_error or not 200 <= response.status_code < 300:
-            request = response._request if response._request is not None else httpx.Request("GET", "https://invalid.local")
-            raise httpx.HTTPStatusError(f"HTTP {response.status_code}", request=request, response=response)
-        return
-    status = getattr(response, "status_code", None)
-    if type(status) is int and not 200 <= status < 300:
-        response.raise_for_status()
-        request = httpx.Request("GET", "https://invalid.local")
-        raise httpx.HTTPStatusError(f"HTTP {status}", request=request, response=response)
-    response.raise_for_status()
+def check_status(response: httpx.Response) -> None:
+    if not response.is_success:
+        raise httpx.HTTPStatusError(f"HTTP {response.status_code}", request=response.request, response=response)
 
 
 def request_with_retry(
@@ -55,7 +45,7 @@ def request_with_retry(
     max_attempts: int = 3,
     sleep: Callable[[float], None] | None = None,
     **kwargs: Any,
-) -> Any:
+) -> httpx.Response:
     """Run an HTTP request with bounded exponential backoff for transient transport/5xx errors."""
     attempts = max_attempts if retryable else 1
     sender = getattr(client, method.lower())
@@ -67,12 +57,9 @@ def request_with_retry(
             if attempt + 1 >= attempts:
                 raise
         else:
-            status = getattr(response, "status_code", 200)
-            if not (retryable and status in RETRY_STATUS_CODES and attempt + 1 < attempts):
+            if not retryable or response.status_code not in RETRY_STATUS_CODES or attempt + 1 >= attempts:
                 return response
-            close = getattr(response, "close", None)
-            if callable(close):
-                close()
+            response.close()
         backoff = RETRY_BACKOFFS[min(attempt, len(RETRY_BACKOFFS) - 1)]
         wait(backoff)
     raise AssertionError("unreachable")
@@ -90,7 +77,7 @@ def redact_credentials(message: str, *secrets: str | None) -> str:
 
 
 @contextmanager
-def transport_errors(operation: str) -> Iterator[None]:
+def transport_errors(operation: str) -> Generator[None]:
     """Keep only the operation label and HTTP status or error type at the boundary."""
     try:
         yield

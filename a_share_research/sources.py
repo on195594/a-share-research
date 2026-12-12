@@ -134,6 +134,13 @@ def title_period(title: str) -> str:
     return f"{match[1]}-{KINDS[match[2].removeprefix('第')]}" if match else ""
 
 
+def announcement_day(timestamp) -> str:
+    try:
+        return datetime.fromtimestamp(timestamp / 1000, SHANGHAI).date().isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        raise SourceError("巨潮公告时间戳格式异常") from None
+
+
 def announcement_document(raw: dict, code: str) -> Document | None:
     """Keep official company PDFs; an event date is never a financial period."""
     if raw.get("secCode") != stock_codes.normalize_key(code) or not PDF_PATH.fullmatch(raw.get("adjunctUrl", "")):
@@ -142,7 +149,7 @@ def announcement_document(raw: dict, code: str) -> Document | None:
     return Document(
         code=stock_codes.to_tushare_stock_code(code), name=raw.get("secName", ""), title=title,
         period=title_period(title),
-        announced=datetime.fromtimestamp(raw["announcementTime"] / 1000, SHANGHAI).date().isoformat(),
+        announced=announcement_day(raw.get("announcementTime")),
         url=cninfo_disclosures.PDF_BASE + raw["adjunctUrl"],
     )
 

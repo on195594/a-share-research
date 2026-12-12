@@ -30,6 +30,6 @@ def _normalize_valuation(result: FrameResult) -> FrameResult:
     try:
         frame = normalize_columns(result.value, ("trade_date",), VALUATION_NUMERIC_COLUMNS)
         frame = frame.sort_values(["trade_date", "ts_code"], ignore_index=True)
-    except Exception as exc:
+    except (ValueError, OverflowError) as exc:
         return schema_failure_result(result, exc)
     return replace_frame_result(result, frame, str(frame["trade_date"].max()))

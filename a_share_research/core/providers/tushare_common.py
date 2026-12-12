@@ -57,6 +57,18 @@ TUSHARE_API_URL = "http://api.waditu.com/dataapi"
 _DEFAULT_HTTP_CLIENT = make_client(timeout=30.0)
 
 
+class TushareAPIError(Exception):
+    """An explicit rejection in the TuShare response envelope."""
+
+    def __init__(self, message: str, *, code: int | None = None):
+        self.code = code
+        super().__init__(message)
+
+
+class TusharePayloadError(Exception):
+    """A successful HTTP response with an unreadable envelope or table."""
+
+
 class TushareHTTPError(ConnectionError):
     """TuShare answered with an HTTP error status (e.g. its gateway's 502)."""
 
@@ -89,13 +101,23 @@ class TushareClient:
         params = {"ts_type_name": self._url, **kwargs}
         payload = {"api_name": api_name, "token": self.token, "params": params, "fields": fields}
         res = self._http.post(f"{self._url}/{api_name}", json=payload, timeout=self.timeout)
-        status = getattr(res, "status_code", 200 if getattr(res, "ok", True) else 500)
+        status = res.status_code
         if not 200 <= status < 300:
             raise TushareHTTPError(api_name, status)
-        result = json.loads(res.text)
-        if result["code"] != 0:
-            raise Exception(result["msg"])
-        return pd.DataFrame(result["data"]["items"], columns=result["data"]["fields"])
+        try:
+            result = res.json()
+            if type(result["code"]) is not int:
+                raise ValueError
+            if result["code"]:
+                raise TushareAPIError(redact_credentials(str(result["msg"]), self.token), code=result["code"])
+            fields, rows = result["data"]["fields"], result["data"]["items"]
+            if not isinstance(fields, list) or not all(isinstance(k, str) for k in fields) or len(set(fields)) != len(fields):
+                raise ValueError
+            if not isinstance(rows, list) or any(not isinstance(r, list) or len(r) != len(fields) for r in rows):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise TusharePayloadError(f"TuShare {api_name} 返回格式异常") from None
+        return pd.DataFrame(rows, columns=fields)
 
     def __getattr__(self, name: str) -> Callable[..., pd.DataFrame]:
         if name.startswith("__") and name.endswith("__"):
@@ -114,18 +136,14 @@ def checked_client(
     return TushareClient(token=token, timeout=timeout, limiter=limiter, http_client=http_client)
 
 
-def _exception_class_names(exc: Exception) -> set[str]:
-    return {cls.__name__ for cls in type(exc).mro()}
+NETWORK_ERRORS = (httpx.TransportError, TimeoutError, ConnectionError)
+TUSHARE_ERRORS = (*NETWORK_ERRORS, TushareAPIError, TusharePayloadError, httpx.DecodingError)
 
 
 def is_transient_network_error(exc: Exception) -> bool:
     if isinstance(exc, TushareHTTPError):
         return exc.status in RETRY_STATUS_CODES
-    if isinstance(exc, httpx.TransportError):
-        return True
-    return not _exception_class_names(exc).isdisjoint({
-        "TimeoutError", "Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError"
-    })
+    return isinstance(exc, NETWORK_ERRORS)
 
 
 def call_with_network_retry(func: Callable[..., T], *args: Any, limiter: TushareRateLimiter, **kwargs: Any) -> T:
@@ -133,7 +151,7 @@ def call_with_network_retry(func: Callable[..., T], *args: Any, limiter: Tushare
     limiter.wait()
     try:
         return func(*args, **kwargs)
-    except Exception as exc:
+    except NETWORK_ERRORS as exc:
         if not is_transient_network_error(exc):
             raise
     limiter.wait()
@@ -154,8 +172,10 @@ def classify_tushare_exception(exc: Exception, token: str | None = None) -> tupl
             code = INVALID_ARGUMENT
         else:
             code = REMOTE_DISCONNECTED
+    elif isinstance(exc, (TusharePayloadError, httpx.DecodingError)):
+        code = SCHEMA_CHANGED
     elif is_transient_network_error(exc):
-        code = TIMEOUT if "timeout" in " ".join(_exception_class_names(exc)).lower() else REMOTE_DISCONNECTED
+        code = TIMEOUT if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else REMOTE_DISCONNECTED
     elif any(marker in message for marker in ("权限", "积分")) or "permission" in lowered:
         code = PERMISSION_DENIED
     elif any(marker in message for marker in ("频次", "限频")) or "rate limit" in lowered or "over limit" in lowered:
@@ -227,8 +247,7 @@ class TushareProviderBase:
                  rate_limiter: TushareRateLimiter | None = None, query_cache: FrameCache | None = None) -> None:
         self.token = token if token is not None else os.environ.get("TUSHARE_TOKEN")
         self._client = client
-        self._query_cache = query_cache
-        self._uses_default_client = client is None
+        self._query_cache = query_cache if client is None else None
         self._rate_limiter = rate_limiter or (_GLOBAL_RATE_LIMITER if client is None else TushareRateLimiter(10**9))
         # Exception behind the latest failed request; MarketDataResult is a serialized contract and stays exception-free.
         self.last_error: Exception | None = None
@@ -248,9 +267,15 @@ class TushareProviderBase:
             return call_with_network_retry(method, limiter=self._rate_limiter, **dict(params))
 
         def decode(value: Any) -> FrameResult:
-            error = self._frame_error(value, source, fingerprint, required_columns, allow_empty)
-            if error is not None:
-                return error
+            if value is None:
+                return _failure(source, fingerprint, EMPTY_RESPONSE)
+            if not isinstance(value, pd.DataFrame):
+                return _failure(source, fingerprint, SCHEMA_CHANGED, f"expected pandas.DataFrame, got {type(value).__name__}")
+            missing = required_columns - set(value.columns)
+            if missing:
+                return _failure(source, fingerprint, MISSING_COLUMNS, f"missing columns: {sorted(missing)}")
+            if value.empty and not allow_empty:
+                return _failure(source, fingerprint, EMPTY_RESPONSE)
             raw = MarketDataResult(value.copy(), "ok", source, now(), request_fingerprint=fingerprint, row_count=len(value))
             return normalize(raw) if normalize is not None else raw
 
@@ -258,10 +283,10 @@ class TushareProviderBase:
             if self._client is None:
                 self._client = self._build_client()
             # A caller that still has endpoint checks to run must not publish the raw frame.
-            if self._query_cache is not None and self._uses_default_client and normalize is not None:
+            if self._query_cache is not None and normalize is not None:
                 return self._query_cache(endpoint, dict(params), fetcher, decode)
             value = fetcher()
-        except Exception as exc:
+        except TUSHARE_ERRORS as exc:
             self.last_error = exc
             code, message = classify_tushare_exception(exc, self.token)
             return _failure(source, fingerprint, code, message)
@@ -270,20 +295,6 @@ class TushareProviderBase:
     def _build_client(self) -> Any:
         # _request_frame already waits on self._rate_limiter before dispatching.
         return checked_client(cast(str, self.token), limiter=None)
-
-    @staticmethod
-    def _frame_error(value: Any, source: str, fingerprint: str,
-                     required_columns: set[str], allow_empty: bool) -> FrameResult | None:
-        if value is None:
-            return _failure(source, fingerprint, EMPTY_RESPONSE)
-        if not isinstance(value, pd.DataFrame):
-            return _failure(source, fingerprint, SCHEMA_CHANGED, f"expected pandas.DataFrame, got {type(value).__name__}")
-        missing = required_columns - set(value.columns)
-        if missing:
-            return _failure(source, fingerprint, MISSING_COLUMNS, f"missing columns: {sorted(missing)}")
-        if value.empty and not allow_empty:
-            return _failure(source, fingerprint, EMPTY_RESPONSE)
-        return None
 
 
 def _failure(source: str, fingerprint: str | None, code: MarketDataErrorCode, message: str | None = None) -> FrameResult:

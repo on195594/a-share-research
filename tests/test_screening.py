@@ -48,6 +48,55 @@ def test_factors_match_hand_calculation():
     assert out["growth"] == pytest.approx(0.049233, abs=1e-6)
 
 
+@pytest.mark.parametrize("fault", ["business", "html", "missing_data", "defect", "recover"])
+def test_company_fetch_distinguishes_upstream_failures_from_defects(monkeypatch, fault):
+    import httpx
+    from a_share_research import market
+    from a_share_research.core.providers.tushare_common import checked_client
+
+    code = "002648.SZ"
+    calls, waits = [], []
+    monkeypatch.setattr(market.time, "sleep", waits.append)
+
+    def reply(req):
+        calls.append(req.url.path)
+        if fault == "defect":
+            raise TypeError("internal defect")
+        if fault == "business":
+            return httpx.Response(200, json={"code": -1, "msg": "timeout fixture-secret"})
+        if fault == "html":
+            return httpx.Response(200, text="<html>fixture-secret</html>")
+        if fault == "missing_data":
+            return httpx.Response(200, json={"code": 0})
+        if len(calls) == 1:
+            return httpx.Response(502)
+        # Replay the real indicator after the transient error.
+        indicator = frames(code)[0]
+        return httpx.Response(200, json={"code": 0, "data": {"fields": list(indicator), "items": json.loads(indicator.to_json(orient="values"))}})
+
+    def fetch(api, fields=None):
+        if api == "fina_indicator":
+            return market.retrying_query(client, api, ts_code=code, end_date=FIN["as_of"], fields=fields)
+        if api == "fina_audit":
+            return pd.DataFrame([dict(end_date="20251231", ann_date="20260324", audit_result=screening.STANDARD_AUDIT)])
+        return frames(code)[1 if api == "income" else 2]
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as http:
+        client = checked_client("fixture-secret", http_client=http, limiter=None)
+        if fault == "defect":
+            with pytest.raises(TypeError, match="internal defect"):
+                screening.evaluate_company({"pe": 10}, FIN["as_of"], fetch)
+        else:
+            result = screening.evaluate_company({"pe": 10}, FIN["as_of"], fetch)
+            if fault == "recover":
+                assert result["status"] == "ok"
+            else:
+                assert result["status"] == "gap" and "fina_indicator" in result["reason"]
+                assert "fixture-secret" not in result["reason"]
+    assert len(calls) == (2 if fault == "recover" else 1)
+    assert waits == ([1] if fault == "recover" else [])
+
+
 def test_only_reports_announced_by_the_screen_date_count():
     # On 2026-03-01 the 2025 annual report (announced 2026-03-24) was not yet public.
     out = screening.factors(*frames("002648.SZ"), "20260301")

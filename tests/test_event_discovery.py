@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 
+import httpx
 import pandas as pd
 import pytest
 
@@ -514,18 +515,11 @@ def test_lookback_dedup_eval_cache_and_conditional_report_rc(conn, monkeypatch):
 
 
 def test_fetch_cninfo_periodic_reports_truncation():
-    class FakeResp:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {"announcements": [{"secCode": "002648"}], "hasMore": True}
-
-    class FakeSession:
-        def post(self, url, **kw):
-            return FakeResp()
-
-    rows, truncated = event_discovery.fetch_cninfo_periodic("2026-01-25", end_iso="2026-01-26", session=FakeSession(), max_pages=2)
+    transport = httpx.MockTransport(lambda req: httpx.Response(
+        200, json={"announcements": [{"secCode": "002648"}], "hasMore": True}))
+    with httpx.Client(transport=transport) as session:
+        rows, truncated = event_discovery.fetch_cninfo_periodic(
+            "2026-01-25", end_iso="2026-01-26", session=session, max_pages=2)
     assert len(rows) == 2 and truncated is True
 
 

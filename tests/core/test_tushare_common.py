@@ -187,6 +187,41 @@ def test_checked_client_pools_one_client_and_respects_limiter(monkeypatch):
     assert len(waits) == 3
 
 
+@pytest.mark.parametrize("body", [b"not JSON", b"{}", b'{"code":0,"data":{"items":[[]],"fields":["x"]}}'])
+def test_invalid_200_is_a_protocol_failure_not_an_internal_defect(body):
+    from a_share_research.core.providers.tushare_common import checked_client, TusharePayloadError
+    from a_share_research.core.market_data import SCHEMA_CHANGED
+
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, content=body))) as http:
+        client = checked_client("fixture", http_client=http, limiter=None)
+        with pytest.raises(TusharePayloadError) as caught:
+            client.query("daily")
+        assert classify_tushare_exception(caught.value)[0] == SCHEMA_CHANGED
+
+
+@pytest.mark.parametrize("status,attempts", [(200, 1), (403, 1), (502, 3)])
+def test_gateway_distinguishes_business_and_http_failures(monkeypatch, status, attempts):
+    from a_share_research.core.providers.tushare_common import checked_client, TushareAPIError
+    calls, waits = [], []
+
+    def reply(req):
+        calls.append(req.url.path)
+        # Synthetic business rejection deliberately contains misleading network text.
+        return httpx.Response(status, json={"code": -1, "msg": "timeout fixture-secret"})
+
+    monkeypatch.setattr(market.time, "sleep", waits.append)
+    with httpx.Client(transport=httpx.MockTransport(reply)) as http:
+        client = checked_client("fixture-secret", http_client=http, limiter=None)
+        with pytest.raises(market.ScreenError) as error:
+            market.trade_days(client, "20260101", "20260102")
+    assert len(calls) == attempts and waits == [1, 3][:attempts - 1]
+    assert "fixture-secret" not in str(error.value)
+    if status == 200:
+        upstream = error.value.__cause__.__cause__
+        assert isinstance(upstream, TushareAPIError) and upstream.code == -1
+        assert "fixture-secret" not in str(upstream)
+
+
 def test_non_retryable_tushare_http_error_does_not_retry():
     from a_share_research.core.providers.tushare_common import TushareHTTPError, is_transient_network_error
 

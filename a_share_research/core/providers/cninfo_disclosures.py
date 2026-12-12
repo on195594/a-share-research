@@ -32,7 +32,10 @@ def fetch_stock_list() -> dict[str, dict]:
     with transport_errors("巨潮公司目录"):
         response = request_with_retry(_CLIENT, "GET", f"{CNINFO}/data/szse_stock.json", timeout=30.0)
         check_status(response)
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError:
+            raise ProviderTransportError("巨潮公司目录返回格式异常") from None
     rows = data.get("stockList") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise ProviderTransportError("巨潮公司目录返回格式异常")

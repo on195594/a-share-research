@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pandas as pd
 from a_share_research.core.market_data import (
-    AUTH_MISSING, EMPTY_RESPONSE, INVALID_ARGUMENT, PERMISSION_DENIED, UNKNOWN_ERROR,
+    EMPTY_RESPONSE,
     MarketDataError, MarketDataResult,
 )
 from a_share_research.core.providers.sina_quotes import (
@@ -26,7 +26,7 @@ from a_share_research.core.providers.sina_quotes import (
 )
 from a_share_research.core.providers.http_common import redact_credentials
 from a_share_research.core.providers.tushare_common import (
-    TushareHTTPError, checked_client, classify_tushare_exception, is_transient_network_error,
+    TUSHARE_ERRORS, checked_client, classify_tushare_exception, is_transient_network_error,
 )
 from a_share_research.core.stock_codes import to_tushare_stock_code
 
@@ -38,7 +38,9 @@ log = logging.getLogger(__name__)
 
 
 def client():
-    return checked_client(os.environ["TUSHARE_TOKEN"])
+    if not (token := os.environ.get("TUSHARE_TOKEN")):
+        raise SourceError("TUSHARE_TOKEN is not configured")
+    return checked_client(token)
 
 
 def redact_error(exc: Exception) -> str:
@@ -61,12 +63,14 @@ REPORT_RC_MIN_INTERVAL = 61  # Leave margin around TuShare's one-request-per-min
 REPORT_RC_CONTROL_KEY = "report_rc:cooldown-v1"
 
 
-def _tushare_cache_key(api: str, params: dict) -> str | None:
+def _tushare_cache_key(api: str, params: dict, *, checked_window=False) -> str | None:
     if os.environ.get("TUSHARE_CACHE") == "0":
         return None
     today = datetime.now(SHANGHAI).date()
     key = {"api": api, "params": params}
-    if api in CONDITION_APIS:
+    # Only callers checking completeness may reuse today's financial window.
+    if api in CONDITION_APIS or (checked_window and api in FINANCIAL_APIS
+                                 and params.get("end_date") == today.strftime("%Y%m%d")):
         # A dated snapshot also covers catalogs and monthly publication/revision lag.
         day = today.isoformat()
         key["snapshot_day"] = day
@@ -83,7 +87,10 @@ def _tushare_cache_key(api: str, params: dict) -> str | None:
 
 
 def cached_response(api: str, params: dict) -> pd.DataFrame | None:
-    key = _tushare_cache_key(api, params)
+    return _read_cached(api, params, _tushare_cache_key(api, params))
+
+
+def _read_cached(api: str, params: dict, key: str | None) -> pd.DataFrame | None:
     if key is None:
         return None
     try:
@@ -266,11 +273,14 @@ class CloseHistory:
         return {date.fromisoformat(str(day)) for day in result.value['trade_date']}
 
 
-def query(pro, api: str, *, normalize: Callable[[Any], MarketDataResult[pd.DataFrame]] | None = None,
+def query(pro, api: str, *, accept_cached: Callable[[pd.DataFrame], bool] | None = None,
+          before_fetch: Callable[[], None] | None = None,
+          normalize: Callable[[Any], MarketDataResult[pd.DataFrame]] | None = None,
           fetcher: Callable[[], Any] | None = None, **params) -> pd.DataFrame | MarketDataResult[pd.DataFrame]:
     """Cache raw rows; normalize both hits and fresh responses before accepting them."""
-    cached = cached_response(api, params)
-    if cached is not None:
+    key = _tushare_cache_key(api, params, checked_window=accept_cached is not None)
+    cached = _read_cached(api, params, key)
+    if cached is not None and (accept_cached is None or accept_cached(cached)):
         cached.attrs["cache_hit"] = True
         if normalize is None:
             return cached
@@ -278,9 +288,10 @@ def query(pro, api: str, *, normalize: Callable[[Any], MarketDataResult[pd.DataF
         if result.status == "ok":
             return result
         log.warning("TuShare %s cached frame rejected (%s); refetching", api, result.error_code)
+    if before_fetch is not None:
+        before_fetch()
     frame = fetcher() if fetcher is not None else _upstream_query(pro, api, params)
     result = normalize(frame) if normalize is not None else frame
-    key = _tushare_cache_key(api, params)
     if key is None or (normalize is not None and result.status != "ok"):
         return result
     # Only report_rc caches empty historical days, with a bounded retry TTL.
@@ -289,10 +300,10 @@ def query(pro, api: str, *, normalize: Callable[[Any], MarketDataResult[pd.DataF
             # Python's JSON float encoding preserves precision and leaves date/code strings intact.
             data = json.dumps(frame.to_dict(orient="split"), ensure_ascii=False)
             conn = _cache_connection()
-            if api in CONDITION_APIS:
+            if key.startswith("snapshot:"):
                 _prune_stale_snapshots(conn)
             conn.execute("INSERT OR REPLACE INTO tushare_cache VALUES (?, ?, ?)", (key, data, db.now()))
-        except Exception:
+        except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
             log.warning("TuShare %s cache write failed", api, exc_info=True)
     return result
 
@@ -336,15 +347,14 @@ def _upstream_query(pro, api: str, params: dict) -> pd.DataFrame:
         if api == "report_rc":
             day = params.get("end_date") if params.get("start_date") == params.get("end_date") else None
             validate_report_rc_day(frame, day)
-    except Exception as exc:
+    except (SourceError, *TUSHARE_ERRORS) as exc:
         if api == "report_rc":
             _defer_report_rc(exc)
         if isinstance(exc, SourceError):
             raise
         code, message = classify_tushare_exception(exc, os.environ.get("TUSHARE_TOKEN"))
-        if code == UNKNOWN_ERROR and message == str(exc):
-            raise
-        raise SourceError(f"{code} {message}") from (exc if message == str(exc) else None)
+        error = _TransientQueryError if is_transient_network_error(exc) else SourceError
+        raise error(f"{code} {message}") from (exc if message == str(exc) else None)
     return frame
 
 
@@ -357,11 +367,15 @@ def validate_report_rc_day(frame: pd.DataFrame, day: str | None = None) -> pd.Da
     required = {"ts_code", "report_date", "org_name", "quarter", "np"}
     if not required <= set(frame.columns):
         raise SourceError("TuShare report_rc 缺少 ts_code、report_date、org_name、quarter 或 np")
-    dates = pd.to_datetime(frame["report_date"], errors="raise")
+    try:
+        dates = pd.to_datetime(frame["report_date"], errors="raise", format="ISO8601")
+        profit = pd.to_numeric(frame["np"], errors="raise")
+    except (ValueError, OverflowError, TypeError):
+        raise SourceError("TuShare report_rc 日期或净利润格式异常") from None
     if day is not None and not dates.dt.date.eq(date.fromisoformat(str(day))).all():
         raise SourceError(f"report_rc {day} 返回了其他日期的预测")
     return frame[sorted(required)].assign(report_date=dates.dt.strftime("%Y-%m-%d"),
-                                          np=pd.to_numeric(frame["np"], errors="raise"))
+                                          np=profit)
 
 
 def frame_records(frame: pd.DataFrame) -> list[dict]:
@@ -391,17 +405,8 @@ class ScreenError(Exception):
     pass
 
 
-def _non_retryable_query_error(exc: Exception) -> bool:
-    if isinstance(exc, (ReportRCBudgetExhausted, ReportRCCoolingDown)):
-        return True
-    if isinstance(exc, TushareHTTPError):
-        return not is_transient_network_error(exc)
-    if isinstance(exc.__cause__, TushareHTTPError) and not is_transient_network_error(exc.__cause__):
-        return True
-    code, message = classify_tushare_exception(exc, os.environ.get("TUSHARE_TOKEN"))
-    if code in (PERMISSION_DENIED, AUTH_MISSING, INVALID_ARGUMENT):
-        return True
-    return isinstance(exc, SourceError) and message.startswith((PERMISSION_DENIED, AUTH_MISSING, INVALID_ARGUMENT))
+class _TransientQueryError(SourceError):
+    """Retryable even after the upstream message has been redacted."""
 
 
 def retrying_query(pro, api: str, **params) -> pd.DataFrame:
@@ -409,8 +414,8 @@ def retrying_query(pro, api: str, **params) -> pd.DataFrame:
     for attempt in range(3):
         try:
             return query(pro, api, **params)
-        except Exception as exc:
-            if attempt == 2 or _non_retryable_query_error(exc):
+        except SourceError as exc:
+            if attempt == 2 or not isinstance(exc, _TransientQueryError):
                 raise ScreenError(f"{api} {params.get('ts_code') or params.get('trade_date') or ''}: {exc}") from exc
             time.sleep(1 + attempt * 2)
     raise AssertionError("unreachable")

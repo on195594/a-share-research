@@ -18,12 +18,12 @@ URL = cninfo.PDF_BASE + ANNOUNCEMENT["adjunctUrl"]
 
 
 def json_reply(value, status=200):
-    return httpx.Response(status, content=json.dumps(value).encode())
+    return httpx.Response(status, request=httpx.Request("POST", "https://example.org"), content=json.dumps(value).encode())
 
 
 def pdf_reply(body, *, length=None, status=200):
     headers = {"Content-Length": length} if length is not None else {}
-    return httpx.Response(status, content=body, headers=headers)
+    return httpx.Response(status, request=httpx.Request("GET", "https://example.org"), content=body, headers=headers)
 
 
 def _stream_returning(side_effect):
@@ -50,6 +50,17 @@ def test_stock_directory_retains_a_share_identities(monkeypatch):
     monkeypatch.setattr(cninfo._CLIENT, "get", get)
     assert cninfo.fetch_stock_list() == {row["code"]: row}
     assert get.call_args.args == ("https://www.cninfo.com.cn/new/data/szse_stock.json",)
+
+
+def test_malformed_directory_and_document_time_are_external_failures(monkeypatch):
+    from a_share_research import sources
+
+    monkeypatch.setattr(cninfo._CLIENT, "get", Mock(return_value=pdf_reply(b"<html>private-proxy-detail")))
+    with pytest.raises(ProviderTransportError, match="巨潮公司目录") as failure:
+        cninfo.fetch_stock_list()
+    assert "private-proxy-detail" not in str(failure.value)
+    with pytest.raises(sources.SourceError, match="时间戳"):
+        sources.announcement_document(ANNOUNCEMENT | {"announcementTime": 10**30}, ANNOUNCEMENT["secCode"])
 
 
 def test_stock_directory_transport_failure_is_safe(monkeypatch):

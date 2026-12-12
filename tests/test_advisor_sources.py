@@ -281,6 +281,22 @@ def test_upstream_failure_sets_durable_cooldown(daily_reports, monkeypatch, mess
     assert market.cached_response("report_rc", dict(start_date="20260918", end_date="20260918")) is None
 
 
+@pytest.mark.parametrize("field", ["report_date", "np"])
+def test_invalid_report_field_uses_shared_backoff(daily_reports, monkeypatch, field):
+    query = daily_reports.query
+
+    def corrupted(api, **params):
+        frame = query(api, **params)
+        return frame.assign(**{field: "broken"}) if api == "report_rc" else frame
+
+    monkeypatch.setattr(daily_reports, "query", corrupted)
+    before = datetime.now(db.SHANGHAI)
+    assert sources.report_rc_window("2026-09-18")["covered_days"] == 0
+    assert (datetime.fromisoformat(market.report_rc_status()["retry_at"]) - before).total_seconds() >= 300
+    sources.report_rc_window("2026-09-18")
+    assert daily_reports.calls == ["20260918"] and budget_calls() == 1
+
+
 def test_provider_daily_limit_defers_to_next_shanghai_day(daily_reports):
     daily_reports.error = "每天最多访问10次"
     sources.report_rc_window("2026-09-18")

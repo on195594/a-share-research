@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from a_share_research import market, db, screening
+from a_share_research.core.providers.tushare_common import TushareAPIError
 
 DATA = Path(__file__).parent / "data"
 FIN = json.loads((DATA / "screen-financials.json").read_text())
@@ -170,16 +171,16 @@ def test_gateway_calendar_preserves_retries_and_screen_error(pro, monkeypatch, f
         def query(self, api, **params):
             self.attempts += 1
             if self.attempts <= failures:
-                raise RuntimeError("calendar transport interrupted")
+                raise ConnectionError("calendar transport interrupted")
             return super().query(api, **params)
 
     replay = InterruptedCalendar()
     waits = []
     monkeypatch.setattr(market.time, "sleep", waits.append)
     if failures == 3:
-        with pytest.raises(screening.ScreenError, match="^trade_cal : calendar transport interrupted$") as error:
+        with pytest.raises(screening.ScreenError, match="^trade_cal : REMOTE_DISCONNECTED calendar transport interrupted$") as error:
             market.trade_days(replay, "20260101", "20261023")
-        assert isinstance(error.value.__cause__, RuntimeError)
+        assert isinstance(error.value.__cause__.__cause__, ConnectionError)
     else:
         assert market.trade_days(replay, "20260101", "20261023") == sorted(
             row["cal_date"] for row in MARKET["trade_cal"])
@@ -224,6 +225,17 @@ def test_readonly_legacy_cache_without_budget_table_serves_hit(pro, monkeypatch)
         cache_path.chmod(0o644)
 
 
+@pytest.mark.parametrize("defect", [TypeError, RuntimeError])
+def test_internal_error_is_not_a_transport_failure(monkeypatch, defect):
+    class Bug:
+        def query(self, api, **params):
+            raise defect("internal timeout defect")
+
+    monkeypatch.setattr(market.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(defect, match="internal timeout defect"):
+        market.retrying_query(Bug(), "daily")
+
+
 def test_retrying_query_fails_fast_on_permission_denied(monkeypatch):
     calls = 0
     waits = []
@@ -232,7 +244,7 @@ def test_retrying_query_fails_fast_on_permission_denied(monkeypatch):
         def query(self, api, **params):
             nonlocal calls
             calls += 1
-            raise RuntimeError("抱歉，您没有权限访问该接口，权限由积分决定")
+            raise TushareAPIError("抱歉，您没有权限访问该接口，权限由积分决定")
 
     monkeypatch.delenv("TUSHARE_CACHE", raising=False)
     monkeypatch.setattr(market.time, "sleep", waits.append)

@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from a_share_research import db
+from a_share_research.core.providers.tushare_common import TushareAPIError
 
 PRICE_DATA = json.loads((Path(__file__).resolve().parents[1] / "data" / "600900-61d.json").read_text())
 DATA = Path(__file__).resolve().parents[1] / "data"
@@ -32,7 +33,7 @@ class DailyReports:
         assert params["start_date"] == params["end_date"]
         self.calls.append(params["start_date"])
         if self.error:
-            raise RuntimeError(self.error)
+            raise TushareAPIError(self.error)
         return pd.DataFrame([r for r in ROWS if r["report_date"] == params["start_date"]],
                             columns=pd.DataFrame(ROWS).columns)
 

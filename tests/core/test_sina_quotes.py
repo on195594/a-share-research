@@ -18,7 +18,7 @@ CODES = ["600036", "000001", "920189", "600900"]
 
 
 def _reply(text, status=200):
-    return httpx.Response(status, content=text.encode("gbk"))
+    return httpx.Response(status, request=httpx.Request("GET", "https://example.org"), content=text.encode("gbk"))
 
 
 def _serve(monkeypatch, text):
