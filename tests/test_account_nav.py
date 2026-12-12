@@ -414,7 +414,7 @@ def test_nav_page_renders_weighted_mean_and_owner_activity(web, book, bind_accou
     )
     proposal = dict(
         decision='change',
-        holdings={'601600': dict(action='keep', reason='继续持有')},
+        holdings={'601600': dict(reason='继续持有')},
         changes=[dict(legs=[dict(side='buy', code='601899', shares=200, framework='A')],
                       funding_source='现金', destination='601899', reason_vs_keep='试仓',
                       invalidating_evidence='跌破支撑', valid_until='2026-11-20')],
@@ -482,7 +482,7 @@ def test_nav_page_renders_execution_basis_gap_when_followed(web, book, bind_acco
     )
     proposal = dict(
         decision='change',
-        holdings={'601600': dict(action='keep', reason='继续持有')},
+        holdings={'601600': dict(reason='继续持有')},
         changes=[dict(legs=[dict(side='buy', code='601899', shares=200, framework='A')],
                       funding_source='现金', destination='601899', reason_vs_keep='试仓',
                       invalidating_evidence='跌破支撑', valid_until='2026-11-20')],

@@ -386,7 +386,7 @@ def report_rc_window(as_of: str, *, days: int = 90, code: str | None = None,
             pro = market.client()
             trading_days = sorted(set(market.trade_days(
                 pro, start.strftime("%Y%m%d"), end.strftime("%Y%m%d"))), reverse=True)
-    except Exception as exc:
+    except (SourceError, market.ScreenError) as exc:
         failure(exc)
         return result
     result["trading_days"] = len(trading_days)
@@ -411,7 +411,7 @@ def report_rc_window(as_of: str, *, days: int = 90, code: str | None = None,
                 result["empty_days"].append(day)
             if len(frame) >= market.REPORT_RC_ROW_CAP:
                 result["truncated_days"].append(day)
-        except Exception as exc:
+        except SourceError as exc:
             if isinstance(exc, (market.ReportRCBudgetExhausted, market.ReportRCCoolingDown)):
                 result["reason"] = str(exc)
             else:

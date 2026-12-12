@@ -446,9 +446,8 @@ def report_cards(conn, reports: list) -> list[dict]:
     """Compact home-page cards."""
     if not reports:
         return []
-    from a_share_research import scans
     bodies = _report_fields(conn, [report['id'] for report in reports], {k: k for k in CARD_BODY_FIELDS})
-    checks = scans.ScanHistory(conn, fields=('check_failures', 'checks_succeeded')).checks
+    checks = research_queries.ScanHistory(conn, fields=('check_failures', 'checks_succeeded')).checks
     return [card(r, bodies[r['id']])
             | {'from_batch': r['from_batch'],
                'check_failure': checks.get((stock_codes.normalize_key(r['code']), r['id']))}

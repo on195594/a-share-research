@@ -93,9 +93,10 @@
     <p class="small muted decision-summary">裁决后现金 <span class="num">{{ recommendation.cash_after | decimal_format(',.2f') }}</span> 元 · 组合止损风险 <span class="num">{{ recommendation.total_stop_risk_pct | decimal_format('.2f') }}%</span></p>
     {% set kept = recommendation.holdings | selectattr('action', 'equalto', 'keep') | list %}
     {% if kept %}
+    {% set requested_codes = recommendation.changes | map(attribute='legs') | sum(start=[]) | map(attribute='code') | list %}
     <details class="card-fold">
       <summary>维持 {{ kept | length }} 只</summary>
-      <ul class="list">{% for holding in kept %}<li>{% if holding.name %}{{ holding.name }} {% endif %}<a class="code" href="/stock/{{ holding.code }}/overview">{{ holding.code }}</a> · {{ holding.reason }}</li>{% endfor %}</ul>
+      <ul class="list">{% for holding in kept %}<li>{% if holding.name %}{{ holding.name }} {% endif %}<a class="code" href="/stock/{{ holding.code }}/overview">{{ holding.code }}</a> · {% if holding.proposed_action is defined and holding.code in requested_codes %}裁决后维持，原提案理由：{% endif %}{{ holding.reason }}</li>{% endfor %}</ul>
     </details>
     {% endif %}
     {% endif %}

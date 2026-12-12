@@ -332,6 +332,7 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(t
 @pytest.mark.parametrize(('intent', 'request_args', 'expected_prior', 'question_added'), [
     ('continuation', {}, 11, True), ('continuation', {'parent_report_id': 8}, 8, True),
     ('batch_screen', {}, 11, True),
+    ('batch_screen', {'question': '经营现金流改善了吗？'}, 11, False),
     ('user_question', {'question': prior_question({'period': '2026-06-30'})}, 11, True),
     ('user_question', {'question': '经营现金流改善了吗？'}, 11, False),
     ('user_question', {'parent_report_id': 8, 'question': prior_question({'period': '2026-06-30'})}, None, False),
@@ -347,6 +348,8 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
     load(conn, code='600519.SH')
     if intent == 'batch_screen':
         run = db.create_run(conn, '600519', 'batch-1-600519', **BatchScreenRun().db_fields())
+        if request_args:  # Before v32 the server froze a rendered question in the queue.
+            db.update_run(conn, run, request=json.dumps(request_args))
     else:
         run = service.submit(conn, '600519', 'continued', **request_args)
     material = deepcopy(MATERIAL)

@@ -127,7 +127,7 @@ class CapitalSession:
             parsed = capital_recommendations.validate_proposal(proposal, self.snapshot, self.candidate_names,
                                                                self.material['active_research'], self.frameworks,
                                                                self.gaps, limit=self.research_limit)
-            return self._freeze(capital_recommendations.resolved(proposal, parsed), parsed)
+            return self._freeze(proposal, parsed)
         except ValidationError as exc:
             self.problem = validation_message(exc.errors(include_input=False))
             return _receipt({'error': self.problem}, error=True)
@@ -221,16 +221,18 @@ def tick(conn) -> bool:
     if task is None:
         _score(conn, force=False)
         return False
-    resolved_close_day = task['request_id'][-10:]
+    resolved_close_day = None
     try:
+        parsed = research_queries.parse_capital_request_id(task['request_id'])
+        if parsed is None:
+            raise ValueError('资金任务键格式无效')
+        scope, resolved_close_day, _ = parsed
         try:
             active_profile = model_profile.load_active()
         except (OSError, ValueError) as exc:
             raise ValueError(f'模型配置无效：{exc}') from exc
         snapshot, parameters, material = capital_material.prepare(conn)
-        resolved_close_day = material['close_day']
-        parsed = research_queries.parse_capital_request_id(task['request_id'])
-        if parsed is None or (snapshot.account_scope, resolved_close_day) != parsed[:2]:
+        if snapshot.account_scope != scope or material['close_day'] != resolved_close_day:
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
         session = CapitalSession(conn, task, snapshot, parameters, material, active_profile=active_profile)
         runner_process.run_capital(session)

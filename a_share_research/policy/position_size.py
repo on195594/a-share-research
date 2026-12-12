@@ -18,10 +18,7 @@ from a_share_research.policy.models import MonitorSnapshot
 TRANCHES = (("1/3", 1), ("2/3", 2), ("1", 3))
 
 
-def size(snapshot: MonitorSnapshot | dict, code: str, price: Decimal, framework: str, *, cash: Decimal | None = None) -> dict:
-    if not isinstance(snapshot, MonitorSnapshot):
-        snapshot = MonitorSnapshot.model_validate(snapshot)
-    snapshot = snapshot.model_dump()
+def size(snapshot: MonitorSnapshot, code: str, price: Decimal, framework: str, *, cash: Decimal | None = None) -> dict:
     if not re.fullmatch(r"[0-9]{6}", code):
         raise ValueError("代码须为六位数字")
     if not risk.positive_number(price):
@@ -32,12 +29,12 @@ def size(snapshot: MonitorSnapshot | dict, code: str, price: Decimal, framework:
         raise ValueError("515800 为准现金基准仓，无个股止损线，无法按止损风险定仓")
     price = money(price)
     cash = money(cash) if cash is not None else None
-    account = snapshot["account"]
-    total = account.get("portfolio_value")
-    if (not risk.positive_number(total) or account.get("denominator_status") != "explicit"
-            or account.get("denominator_requires_review") is not False):
+    account = snapshot.account
+    total = account.portfolio_value
+    if (not risk.positive_number(total) or account.denominator_status != "explicit"
+            or account.denominator_requires_review is not False):
         raise ValueError("缺少已确认的组合总资产分母，不能按风险预算定仓")
-    if account.get("total_stop_risk") is None:
+    if account.total_stop_risk is None:
         raise ValueError("快照组合止损风险不完整，无法确定剩余组合预算")
     label = domain.FRAMEWORK_ALIASES.get(framework)
     if label is None:
@@ -46,13 +43,13 @@ def size(snapshot: MonitorSnapshot | dict, code: str, price: Decimal, framework:
     per_share = price - stop
     if per_share <= 0:
         raise ValueError("第二档止损价不低于拟买入价，无法定仓")
-    policy = account["risk_policy"]
+    policy = account.risk_policy
     if not boards.advisable(code, policy.get("untradable_boards")):
         raise ValueError(f"账户无{boards.LABELS[boards.board(code)]}交易权限（风险政策 untradable_boards），不定仓；研究不受影响")
-    holding = next((h for h in snapshot["holdings"] if h["code"] == code), None)
-    existing = (holding or {}).get("stop_risk") or Decimal(0)
+    holding = next((h for h in snapshot.holdings if h.code == code), None)
+    existing = holding.stop_risk if holding and holding.stop_risk is not None else Decimal(0)
     single = total * money(policy["max_position_risk_pct"]) / 100 - existing
-    portfolio = total * money(policy["max_portfolio_risk_pct"]) / 100 - account["total_stop_risk"]
+    portfolio = total * money(policy["max_portfolio_risk_pct"]) / 100 - account.total_stop_risk
     budget = min(single, portfolio)
     limits = {"single_stock_remaining": single, "portfolio_remaining": portfolio}
     risk_shares = int(max(budget, 0) // per_share)
@@ -67,7 +64,7 @@ def size(snapshot: MonitorSnapshot | dict, code: str, price: Decimal, framework:
     # shifted forward, so a "first tranche only" cap can always read tranches[0].
     tranches = [{"stage": stage, "cumulative_shares": boards.whole_lots(code, shares * thirds // 3)}
                 for stage, thirds in TRANCHES]
-    research = snapshot.get("research") or {}
+    research = snapshot.research
     row = next((r for group in ("holdings", "candidates") for r in research.get(group, [])
                 if r["code"] == code), {})
     frozen = (row.get("card") or {}).get("stance_calc") or {}
@@ -84,7 +81,7 @@ def size(snapshot: MonitorSnapshot | dict, code: str, price: Decimal, framework:
         "limits": limits, "binding_limit": binding if shares else "budget_below_one_lot",
         "max_shares": shares, "amount": shares * price, "weight_pct": shares * price / total * 100,
         "stop_risk_pct": shares * per_share / total * 100, "tranches": tranches,
-        "snapshot_as_of": snapshot.get("as_of"),
+        "snapshot_as_of": snapshot.as_of,
         "action_status": "not_formed", "execution_status": "not_checked",
         "note": note,
     }

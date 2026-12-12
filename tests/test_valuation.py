@@ -240,6 +240,20 @@ def test_not_priced_error_and_replay_degrade_without_fetching(caplog):
     assert 'valuation 603606.SH failed' in caplog.text
 
 
+def test_busy_report_cache_does_not_block_valuation(monkeypatch):
+    import sqlite3
+
+    def busy():
+        error = sqlite3.OperationalError('database is locked')
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+
+    monkeypatch.setattr(research.market, 'report_rc_status', busy)
+    result = research.calculate_valuation(assumptions(), material())
+    assert result['consensus']['status'] == 'unavailable' and '繁忙' in result['consensus']['reason']
+    assert result['v2'] == research.calculate_valuation(assumptions(), material(), replay=True)['v2']
+
+
 def test_zero_base_core_basis_and_inverted_zones():
     value = assumptions()
     value['basis'] = 'core_profit'
@@ -415,6 +429,19 @@ def test_tool_errors_are_actionable():
     broken['scenarios']['保守']['probability'] = 80
     with pytest.raises(ValueError, match='probability'):
         ResearchTools(mat, None).run('valuation', {'valuation': broken})
+
+
+@pytest.mark.parametrize('weights', [(25.0, 50, 25), (25.5, 50, 24.5), (25, 50, 30)])
+def test_tool_and_report_reject_invalid_probabilities_even_on_cache_hits(weights):
+    mat = _tool_material()
+    tool = ResearchTools(mat, None)
+    valid = with_probabilities(assumptions(), (25, 50, 25))
+    tool.run('valuation', {'valuation': valuation.pricing_inputs(valid)})
+    invalid = with_probabilities(assumptions(), weights)
+    with pytest.raises(valuation.CalculationError, match='probability'):
+        tool.run('valuation', {'valuation': invalid})
+    assert valuation.problems(invalid, mat.table)
+    assert valuation.program_summary(invalid, mat.table, mat.market_date) is None
 
 
 def test_program_summary_matches_the_page_price():

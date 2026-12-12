@@ -140,7 +140,9 @@ def test_unmatched_or_unusable_estimates_add_no_figures(tmp_path, monkeypatch, c
 def test_unavailable_estimates_leave_a_gap_and_do_not_block(tmp_path, monkeypatch, fault):
     rows = deepcopy(ROWS)
     if fault == "network":
-        rows = {}  # Any query raises, as an upstream failure would.
+        def offline(self, api, **params):
+            raise TimeoutError("TuShare unavailable")
+        monkeypatch.setattr(Replay, "query", offline)
     else:  # Marked variant: the endpoint answers with another company's row.
         rows["forecast"][FORECAST] = ROWS["forecast"]["300024.SZ"]
     held, item, _ = listed(tmp_path, monkeypatch, FORECAST, rows)

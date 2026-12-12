@@ -55,6 +55,9 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
 
             opened, projection = conn.execute('SELECT opened_at,projection FROM account_books '
                                                        'WHERE account_id=?', (account_id,)).fetchone()
+            posted_batch_id, = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM account_batches WHERE account_id=? AND status='posted'",
+                (account_id,)).fetchone()
             book = Projection.model_validate_json(projection)
             cycles = service.cycle_facts(conn, account_id)
             book_snapshot = nav._book(conn, account_id)
@@ -112,7 +115,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
                 monitor = None
         refs = dict(report_ids=reports, monitor_evaluation_ids=[monitor['id']] if monitor is not None else [])
         return FrozenSnapshot(close_day=close_day, holding_names=holding_names, candidate_industries=candidate_industries,
-                              as_of=now, account_scope=scope, cash=book.cash,
+                              as_of=now, account_scope=scope, cash=book.cash, posted_batch_id=posted_batch_id,
                               total_assets=assets, holdings=holdings, candidate_closes=candidates,
                               pool_high_water=high,
                               pool_drawdown=high - assets, identity=activation['identity'],

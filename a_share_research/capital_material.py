@@ -6,7 +6,7 @@ from decimal import Decimal, localcontext
 import json
 import sqlite3
 
-from a_share_research import capital_recommendations, capital_snapshot, db, ready_set, scans, stance, valuation
+from a_share_research import capital_recommendations, capital_snapshot, db, ready_set, research_queries, stance, valuation
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards, trading_costs
 from a_share_research.policy import domain, research_cards, portfolio_scenario
@@ -450,23 +450,23 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
 
 
 def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
-    codes = scans.blind_card_codes(conn)
+    codes = research_queries.blind_card_codes(conn)
     snapshot = capital_snapshot.freeze(conn, candidate_codes=tuple(codes))
     with db.transaction(conn, immediate=False):
         parameters = capital_snapshot.decision_parameters(conn, snapshot)
-        history = scans.ScanHistory(conn)
+        history = research_queries.ScanHistory(conn)
         close_day = snapshot.close_day.isoformat()
         closes = snapshot.candidate_closes | {code: h.close for code, h in snapshot.holdings.items()}
         # Only frozen closes: an older scan or subscription close would present stale returns as current.
         history.closes = {code: dict(last_close=float(close), last_close_date=close_day) for code, close in closes.items()}
-        held_cards = {c: scans.card_or_none(conn, c, history=history) for c in sorted(snapshot.holdings)}
+        held_cards = {c: research_queries.card_or_none(conn, c, history=history) for c in sorted(snapshot.holdings)}
         held = {c: _summary(conn, card) for c, card in held_cards.items()}
         holding_report_ids = [card['report_id'] for card in held_cards.values() if card is not None]
         candidates, report_ids = [], []
         for code in codes:
             if code in held or not boards.advisable(code, parameters.get('untradable_boards')):
                 continue
-            card = scans.card_or_none(conn, code, history=history)
+            card = research_queries.card_or_none(conn, code, history=history)
             if card is None or card['status'] != '有效':
                 continue
             evidence = ready_set.period_evidence(conn, card, snapshot.as_of.date())

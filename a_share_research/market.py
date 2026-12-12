@@ -654,7 +654,9 @@ def _a_share_floors(frame) -> dict[str, float]:
     return floors
 
 
-def _full_day_halts(frame) -> set[str]:
+def full_day_halts(frame) -> set[str]:
+    if frame.empty:
+        return set()
     timing = frame["suspend_timing"]
     selected = frame.loc[frame["suspend_type"].eq("S") & (timing.isna() | timing.eq(""))]
     return {str(ts_code)[:6] for ts_code in selected["ts_code"]}
@@ -673,7 +675,7 @@ def fetch_stop_review(
         if not floors:
             return dict(quotes), None
         suspensions = retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S")
-        halted = _full_day_halts(suspensions) & floors.keys()
+        halted = full_day_halts(suspensions) & floors.keys()
         closes = None
         if now.time() >= day_time(15):
             closes = full_table(pro, "daily", trade_date=day, fields="ts_code,close")["close"]

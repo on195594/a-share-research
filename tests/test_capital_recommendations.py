@@ -44,7 +44,7 @@ def account(tmp_path):
 
 
 def rotation():
-    return dict(decision='change', holdings={'600981': dict(action='reduce', reason='降低单股止损风险')},
+    return dict(decision='change', holdings={'600981': dict(reason='降低单股止损风险')},
                 changes=[dict(legs=[dict(side='sell', code='600981', shares=100),
                                     dict(side='buy', code='000982', shares=100, framework='A通用')],
                               funding_source='减持回款', destination='候选股与剩余现金',
@@ -64,7 +64,9 @@ def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
     args = dict(request_id='rotation', created_by=creator, snapshot=snapshot, proposal=proposal, ruling=result,
                 candidate_codes=snapshot.candidate_closes)
     first = ledger.save(conn, **args)
-    assert first['proposal'] == proposal and first['ruling'] == result
+    assert first['proposal'] == proposal | dict(holdings={
+        '600981': dict(reason='降低单股止损风险', proposed_action='reduce', action='reduce')})
+    assert first['ruling'] == result
     assert first['snapshot'] == dict(
         as_of='2026-11-27T15:00:00+08:00', account_scope='fixture-pool', cash='5000', total_assets='13000',
         holdings={'600981': dict(shares=400, sellable_shares=300, stop_loss_20='18', framework='A', suspended=False, close='20')},
@@ -75,7 +77,7 @@ def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
     monkeypatch.setattr(ledger.model_profile, 'load_active', lambda: pytest.fail('frozen retries must not read the profile'))
     assert ledger.save(conn, **(args | dict(proposal=dict(reversed(proposal.items()))))) == first
     for changed in (dict(snapshot=replace(snapshot, evidence_refs={'report_ids': [12]})),
-                    dict(proposal=proposal | dict(holdings={'600981': dict(action='reduce', reason='依据改变')})),
+                    dict(proposal=proposal | dict(holdings={'600981': dict(reason='依据改变')})),
                     dict(ruling=ruling(snapshot, dict(changes=[])))):
         with pytest.raises(ValueError, match='request_id'):
             ledger.save(conn, **(args | changed))
@@ -98,7 +100,8 @@ def _latest(conn, scope):
 def test_frozen_free_text_proposal_is_read_without_revalidation(account):
     conn, creator, snapshot = account
     proposal = rotation() | dict(research=[dict(code='600981', question='利润是否转化为现金流？')])
-    frozen = dict(snapshot=ledger.SNAPSHOT.dump_python(snapshot, mode='json'), proposal=proposal,
+    proposal['holdings']['600981']['action'] = 'exit'  # Historical, even if inconsistent with the legs.
+    frozen = dict(snapshot=ledger.SNAPSHOT.dump_python(snapshot, mode='json', exclude_none=True), proposal=proposal,
                   ruling=ruling(snapshot, proposal))
     digest = gate.digest(frozen)
     fields = [gate.canonical(frozen[key]) for key in ('snapshot', 'proposal', 'ruling')]
@@ -131,7 +134,7 @@ def test_prevalidated_research_conflict_at_freeze(account):
 def test_latest_keep_is_scoped_and_uses_append_order(account):
     conn, creator, snapshot = account
     assert _latest(conn, snapshot.account_scope) is None and ledger.get(conn, 1) is None
-    keep = dict(decision='keep', holdings={'600981': dict(action='keep', reason='缺下一期订单数据')},
+    keep = dict(decision='keep', holdings={'600981': dict(reason='缺下一期订单数据')},
                 changes=[], keep_reason='等待订单数据披露')
     for request_id, scope, proposal in [('first', 'fixture-pool', rotation()), ('second', 'fixture-pool', keep),
                                         ('third', 'other-pool', keep)]:
@@ -139,7 +142,8 @@ def test_latest_keep_is_scoped_and_uses_append_order(account):
         ledger.save(conn, request_id=request_id, created_by=creator, snapshot=frozen, proposal=proposal,
                     ruling=ruling(frozen, proposal), candidate_codes=frozen.candidate_closes)
     latest = _latest(conn, 'fixture-pool')
-    assert latest['request_id'] == 'second' and latest['proposal'] == keep
+    assert latest['request_id'] == 'second'
+    assert latest['proposal']['holdings']['600981'] == dict(action='keep', proposed_action='keep', reason='缺下一期订单数据')
     assert _latest(conn, 'other-pool')['request_id'] == 'third'
 
 
@@ -164,9 +168,9 @@ def test_proposal_reports_field_paths_before_writing(account):
     with pytest.raises(ValueError, match='holdings.*600981'):
         ledger.validate_proposal(proposal | dict(holdings={}), snapshot, snapshot.candidate_closes, [], limit=2)
     with pytest.raises(ValueError, match='keep_reason'):
-        ledger.validate_proposal(dict(decision='keep', holdings={'600981': dict(action='keep', reason='等待订单')},
+        ledger.validate_proposal(dict(decision='keep', holdings={'600981': dict(reason='等待订单')},
                                       changes=[]), snapshot, snapshot.candidate_closes, [], limit=2)
-    keep = dict(decision='keep', holdings={'600981': dict(action='keep', reason='等待订单')}, changes=[])
+    keep = dict(decision='keep', holdings={'600981': dict(reason='等待订单')}, changes=[])
     # Recommendation #5 (close 2026-12-03) restated five plans' amounts in a 593-character keep_reason.
     with pytest.raises(ValueError, match=r'keep_reason 共 201 字.*alternatives'):
         ledger.validate_proposal(keep | dict(keep_reason='等' * 201), snapshot, snapshot.candidate_closes, [], limit=2)
@@ -177,35 +181,37 @@ def test_proposal_reports_field_paths_before_writing(account):
             snapshot, snapshot.candidate_closes, [], limit=2)
 
 
-def test_sell_action_resolves_by_net_sold_shares_and_new_positions_keep_the_material_framework(account):
+def test_direction_cannot_override_legs(account):
+    _, _, snapshot = account
+    proposal = rotation()
+    proposal['holdings']['600981']['action'] = 'exit'
+    with pytest.raises(ValueError, match='action'):
+        ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, [], limit=2)
+
+
+@pytest.mark.parametrize('legs, proposed, executable', [
+    ([('sell', 100)], 'reduce', 'reduce'),
+    ([('sell', 400)], 'exit', 'keep'),  # 300 sellable; the entire leg is rejected.
+    ([('sell', 300), ('sell', 100)], 'exit', 'reduce'),
+    ([('sell', 100), ('buy', 100)], 'keep', 'reduce'),  # Buy fails the frozen risk budget.
+    ([('sell', 101)], 'reduce', 'reduce'),
+])
+def test_holding_actions_follow_requested_and_executed_quantities(account, legs, proposed, executable):
     conn, creator, snapshot = account
-    # Recommendation #3 (close 2026-12-01) first wrote action 'sell'; pi rejects arguments outside the declared schema.
-    partial = rotation()
-    partial['holdings']['600981']['action'] = 'sell'
-    jsonschema.validate(partial, ledger.Proposal.model_json_schema())
-    parsed = ledger.validate_proposal(partial, snapshot, snapshot.candidate_closes, [], limit=2)
-    assert parsed.holdings['600981'].action == 'reduce'
-    with pytest.raises(ValueError, match='sell 须先按卖出腿解析'):
-        ledger.save(conn, request_id='unresolved', created_by=creator, snapshot=snapshot, proposal=partial,
-                    ruling=ruling(snapshot, partial), candidate_codes=snapshot.candidate_closes)
-    stored = ledger.resolved(partial, parsed)
-    assert stored['holdings']['600981'] == dict(action='reduce', reason='降低单股止损风险')
-    record = ledger.save(conn, request_id='resolved', created_by=creator, snapshot=snapshot, proposal=stored,
-                         ruling=ruling(snapshot, stored), candidate_codes=snapshot.candidate_closes)
-    assert record['proposal']['holdings']['600981']['action'] == 'reduce'
+    proposal = rotation()
+    proposal['changes'][0]['legs'] = [dict(side=side, code='600981', shares=n) for side, n in legs]
+    jsonschema.validate(proposal, ledger.Proposal.model_json_schema())
+    record = ledger.save(conn, request_id='resolved', created_by=creator, snapshot=snapshot, proposal=proposal,
+                         ruling=ruling(snapshot, proposal), candidate_codes=snapshot.candidate_closes)
+    holding = record['proposal']['holdings']['600981']
+    assert (holding['proposed_action'], holding['action']) == (proposed, executable)
+    if legs == [('sell', 400)]:
+        leg, = record['ruling']['legs']
+        assert (leg['requested_shares'], leg['executed_shares'], leg['reason_code']) == (400, 0, 'insufficient_sellable')
 
-    def action(*legs):
-        proposal = rotation()
-        proposal['holdings']['600981']['action'] = 'sell'
-        proposal['changes'] = [proposal['changes'][0] | dict(legs=[dict(side=side, code='600981', shares=n)])
-                               for side, n in legs]
-        return ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, [], limit=2).holdings['600981'].action
 
-    assert action(('sell', 300), ('sell', 100)) == 'exit'
-    assert action(('sell', 400), ('buy', 100)) == 'reduce'
-    with pytest.raises(ValueError, match='净卖出腿'):
-        action(('sell', 100), ('buy', 100))
-
+def test_new_positions_keep_the_material_framework(account):
+    _, _, snapshot = account
     # A new position takes the framework its material opening priced; aliases of it are accepted.
     with pytest.raises(ValueError, match=r'legs\[1\]\.framework 须为 C资源'):
         ledger.validate_proposal(rotation(), snapshot, snapshot.candidate_closes, [], {'000982': 'C资源'}, limit=2)
@@ -245,10 +251,46 @@ def save_for_close(conn, creator, snapshot, day, proposal):
                        snapshot=snapshot, proposal=proposal, ruling=ruling(snapshot, proposal), candidate_codes=snapshot.candidate_closes)
 
 
+def test_old_snapshot_compares_each_posting_at_its_recorded_precision(bound_snapshot):
+    conn, creator, snapshot, _, _ = bound_snapshot
+    proposal = rotation()
+    proposal['holdings']['000980'] = dict(reason='订单仍按期交付')
+    saved = save_for_close(conn, creator, snapshot, '2026-11-26', proposal)
+    assert 'posted_batch_id' not in saved['snapshot']
+    # Explicit valuations keep microseconds; the following ordinary batch only records seconds.
+    for i, stamp in enumerate((snapshot.as_of.replace(microsecond=500000), snapshot.as_of)):
+        conn.execute("INSERT INTO account_batches(account_id,request_hash,status,created_at,receipt,request) "
+                     "VALUES ('book',?,'posted',?,?, '{}')", (str(i), stamp.isoformat(), gate.canonical({'added': 1})))
+    assert overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']['trade_notice']
+
+
+@pytest.mark.parametrize('proposed', ['exit', 'keep'])
+def test_rejected_legs_are_shown_as_a_proposal_not_a_reason_to_keep(bound_snapshot, web, mcp_http, proposed):
+    conn, creator, snapshot, token, _ = bound_snapshot
+    proposal = rotation()
+    proposal['holdings']['000980'] = dict(reason='订单仍按期交付')
+    proposal['changes'][0]['legs'] = [dict(side='sell', code='600981', shares=400)]
+    if proposed == 'keep':  # A suspended stock: both directions rejected, even though the requested net is zero.
+        held = replace(snapshot.holdings['600981'], suspended=True, sellable_shares=0)
+        snapshot = replace(snapshot, holdings=snapshot.holdings | {'600981': held})
+        proposal['changes'][0]['legs'].append(dict(side='buy', code='600981', shares=400))
+    saved = save_for_close(conn, creator, snapshot, '2026-11-26', proposal)
+    rec = tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation']
+    page = web.home_page(page_request('/'), 'owner')
+    assert page.context['recommendation'] == rec
+    holding = next(h for h in rec['holdings'] if h['code'] == '600981')
+    assert (holding['proposed_action'], holding['action']) == (proposed, 'keep')
+    assert all(leg['status'] == 'rejected' for leg in rec['changes'][0]['legs'])
+    assert holding['reason'] == saved['proposal']['holdings']['600981']['reason']
+    text = page.body.decode()
+    assert '裁决后维持，原提案理由：降低单股止损风险' in text
+    assert text.count('裁决后维持，原提案理由：') == 1  # No trading legs for 000980.
+
+
 def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, web, mcp_http, tmp_path, monkeypatch):
     conn, creator, snapshot, token, sha = bound_snapshot
     proposal = rotation()
-    proposal['holdings']['000980'] = dict(action='keep', reason='订单仍按期交付')
+    proposal['holdings']['000980'] = dict(reason='订单仍按期交付')
     change, = proposal['changes']
     change['valid_until'] = '2026-11-29'
     sell, buy = change['legs']
@@ -313,7 +355,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
 
     later_snapshot = replace(snapshot, as_of=datetime.fromisoformat('2026-11-30T15:00:00+08:00'))
     later_keep = dict(decision='keep', changes=[], keep_reason='等待披露',
-                      holdings={c: dict(action='keep', reason='观察') for c in later_snapshot.holdings})
+                      holdings={c: dict(reason='观察') for c in later_snapshot.holdings})
     non_trade_saved = save_for_close(conn, creator, later_snapshot, '2026-11-27', later_keep)
     assert non_trade_saved['id'] != saved['id']
     monkeypatch.setattr(db, 'now', lambda: '2026-11-30T16:00:00+08:00')
@@ -331,7 +373,7 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     from a_share_research import capital_material
     conn, creator, snapshot, token, _ = bound_snapshot
     proposal = rotation()
-    proposal['holdings']['000980'] = dict(action='keep', reason='订单稳定')
+    proposal['holdings']['000980'] = dict(reason='订单稳定')
     cards = {
         '600981': {'card_status': '有效', 'expected_return': 0.0435, 'conservative_return': -0.02, 'horizon_years': 2.41},
         '000982': {'card_status': '有效', 'expected_return': 0.1085, 'conservative_return': 0.01, 'horizon_years': 2.41},
@@ -380,7 +422,7 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     halted_snapshot = replace(snapshot, pool_high_water=snapshot.total_assets + Decimal('15000'),
                               pool_drawdown=Decimal('15000'))
     keep = dict(decision='keep', changes=[], keep_reason='已达回撤停买线，现有持仓不强迫卖出',
-                holdings={code: dict(action='keep', reason='继续观察') for code in snapshot.holdings},
+                holdings={code: dict(reason='继续观察') for code in snapshot.holdings},
                 alternatives=proposal['alternatives'][:1])
     halted_ruled = capital_material.rule(halted_snapshot, PARAMETERS, [])
     halted_alt = capital_material.rule(halted_snapshot, PARAMETERS, [Leg('sell', '600981', 100)], cards=cards)
@@ -412,7 +454,7 @@ def test_home_empty_failed_newer_task_and_keep(bound_snapshot, web):
     response = web.home_page(page_request('/'), 'owner')
     assert '收盘价缺失' in response.body.decode() and '其他账户的失败' not in response.body.decode()
     keep = dict(decision='keep', changes=[], keep_reason='等待订单数据披露',
-                holdings={code: dict(action='keep', reason='逐股维持理由') for code in snapshot.holdings})
+                holdings={code: dict(reason='逐股维持理由') for code in snapshot.holdings})
     save_for_close(conn, creator, snapshot, '2026-11-26', keep)
     response = web.home_page(page_request('/'), 'owner')
     html = response.body.decode()
@@ -425,7 +467,7 @@ def test_home_empty_failed_newer_task_and_keep(bound_snapshot, web):
 def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_snapshot, web, owner_request, mcp_http):
     conn, creator, snapshot, token, _ = bound_snapshot
     proposal = rotation()
-    proposal['holdings']['000980'] = dict(action='keep', reason='订单稳定')
+    proposal['holdings']['000980'] = dict(reason='订单稳定')
     proposal['changes'][0]['legs'] = proposal['changes'][0]['legs'][:1]
     first_fill = '2026-05-29'
     mark = dict(date='2026-11-30', adopt_assets='14020.30', hold_assets='14000.00', difference='20.30')

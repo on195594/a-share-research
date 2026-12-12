@@ -164,9 +164,10 @@ def test_weekend_prior_close_restores_risk_view_without_clean_gate() -> None:
     account = payload["account"]
     assert account["denominator_status"] == "explicit" and account["denominator_requires_review"] is False
     assert account["total_stop_risk"] == pytest.approx(500 * 20)
-    sizing = position_size.size(payload, "600900", 50.0, "A")
+    snapshot = models.MonitorSnapshot.model_validate(payload)
+    sizing = position_size.size(snapshot, "600900", 50.0, "A")
     assert sizing["max_shares"] > 0 and sizing["portfolio_value"] == 1_000_000
-    scenario = portfolio_scenario.compare(payload, {"600036": 100}, fees=5.0)
+    scenario = portfolio_scenario.compare(snapshot, {"600036": 100}, fees=5.0)
     assert scenario["after"]["total_stop_risk"] == pytest.approx(400 * 20)
 
 

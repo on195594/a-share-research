@@ -17,9 +17,9 @@ from a_share_research.core.market_data import MarketDataError, ProviderTransport
 from a_share_research.evidence import report_source_view, projection
 from a_share_research.research_queries import (
     LATEST_FORMAL_REPORT_ID as LATEST_FORMAL_REPORT_ID, VERSION, RequestError,
-    aware_shanghai, capital_request_id, card_checks as card_checks, company_card as company_card,
+    capital_request_id, card_checks as card_checks, company_card as company_card,
     latest_capital_task,
-    parse_capital_request_id as parse_capital_request_id, ready, request_key,
+    ready, request_key,
 )
 from a_share_research.reviewing import audit_view, issue_view, binding_view
 
@@ -117,11 +117,9 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
         if latest and latest['status'] == 'failed':
             conn.execute("UPDATE capital_decision_tasks SET status='queued',error=NULL WHERE id=?", (latest['id'],))
         elif latest and latest['status'] not in ('queued', 'running'):
-            stamps = conn.execute("""
-                SELECT r.snapshot ->> '$.as_of', b.created_at FROM capital_recommendations r, account_batches b
-                WHERE r.id=? AND b.account_id=? AND b.status='posted' ORDER BY b.id DESC LIMIT 1
-            """, (latest['recommendation_id'], account)).fetchone()
-            if stamps and stamps[0] is not None and aware_shanghai(stamps[1]) > aware_shanghai(stamps[0]) and version > 0:
+            saved = conn.execute("SELECT snapshot FROM capital_recommendations WHERE id=?",
+                                 (latest['recommendation_id'],)).fetchone()
+            if saved and version > 0 and research_queries.capital_postings(conn, account, json.loads(saved[0]))[0]:
                 candidate_key = capital_request_id(scope, close_day, version=version)
                 if not conn.execute("SELECT 1 FROM capital_decision_tasks WHERE request_id=?", (candidate_key,)).fetchone():
                     key = candidate_key
@@ -424,12 +422,12 @@ def company_cards(conn: sqlite3.Connection, *, holdings: bool = False, verify_ev
                     key = stock_codes.normalize_key(code)
                     if key != BENCHMARK:
                         scope.setdefault(key, 'external')
-                for code in scans.blind_card_codes(conn):
+                for code in research_queries.blind_card_codes(conn):
                     scope.setdefault(code, 'card')
         cards, missing = [], []
-        history = scans.ScanHistory(conn) if scope else None
+        history = research_queries.ScanHistory(conn) if scope else None
         for code, origin in scope.items():
-            card = scans.card_or_none(conn, code, history=history)
+            card = research_queries.card_or_none(conn, code, history=history)
             if card is None:
                 missing.append({'code': code, 'origin': origin})
             else:

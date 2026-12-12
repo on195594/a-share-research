@@ -111,7 +111,7 @@ def _advance(conn, row, through, trading_days, session):
     account_id = row['account_id']
     if account_id is None:
         raise ValueError('冻结建议的资金范围未绑定可读账本，无法归属后续出入金')
-    origin = date.fromisoformat(record['request_id'][-10:])
+    origin = date.fromisoformat(row['close_day'])
     frozen_at = datetime.fromisoformat(snap['as_of'])
     if row['state'] is None:
         state = capital_simulation.start(record, origin.isoformat())
@@ -168,7 +168,7 @@ def _advance(conn, row, through, trading_days, session):
 
 def advance_all(conn, close_day: str) -> None:
     through = date.fromisoformat(close_day)
-    rows = conn.execute(f'SELECT r.id, s.state, {_ACCOUNT_ID} AS account_id {_PENDING} ORDER BY r.id',
+    rows = conn.execute(f'SELECT r.id, substr(r.request_id,-10) AS close_day, s.state, {_ACCOUNT_ID} AS account_id {_PENDING} ORDER BY r.id',
                         (close_day,)).fetchall()
 
     client = cache(market.client)

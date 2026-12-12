@@ -152,7 +152,10 @@ def test_evaluate_legs_schema_inlines_the_leg_without_changing_its_constraints()
 
 
 def test_proposal_schema_uses_omission_for_optional_leg_framework():
-    leg = capital_decide.proposal_schema([], 2)['properties']['changes']['items']['properties']['legs']['items']
+    schema = capital_decide.proposal_schema(['600981'], 2)
+    decision = schema['properties']['holdings']['properties']['600981']
+    assert set(decision['properties']) == {'reason'} and not decision['additionalProperties']
+    leg = schema['properties']['changes']['items']['properties']['legs']['items']
     assert 'framework' not in leg['required']
     assert leg['properties']['framework'] == {'type': 'string', 'pattern': r'\S', 'title': 'Framework'}
 
@@ -200,6 +203,21 @@ def test_session_uses_frozen_research_limit(ready_account, monkeypatch, limit):
     assert first['tools'][0]['parameters']['properties']['research']['maxItems'] == limit
     assert f'至多 {limit} 家' in first['messages'][0]['content']
     assert ctx.connection.execute("SELECT COUNT(*) FROM runs WHERE intent='capital_followup'").fetchone()[0] == limit
+
+
+def test_scope_ending_in_version_does_not_share_another_accounts_rerun(account):
+    ctx, _ = account
+    conn = ctx.connection
+    day = '2026-11-27'
+    base = research_queries.capital_request_id('pool#v1', day)
+    rerun = research_queries.capital_request_id('pool', day, version=1)
+    assert base != rerun
+    for key in (base, rerun):
+        conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
+                     "VALUES (?,?,?,'queued','[]')", (key, ctx.principal.key_id, db.now()))
+    for scope, key in (('pool#v1', base), ('pool', rerun)):
+        row, close_day = research_queries.latest_capital_task(conn, scope)
+        assert (row['request_id'], close_day) == (key, day)
 
 
 def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeypatch):
@@ -887,7 +905,7 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
         invoke(ctx, 'capital_decision_request', {})
         bad_buy = dict(
             decision='change',
-            holdings={'600990': dict(action='reduce', reason='换仓至更高预期收益标的')},
+            holdings={'600990': dict(reason='换仓至更高预期收益标的')},
             changes=[dict(
                 legs=[dict(side='sell', code='600990', shares=1000),
                       dict(side='buy', code='601899', shares=1000, framework='C')],
@@ -897,7 +915,7 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
         )
         keep = dict(
             decision='keep',
-            holdings={'600990': dict(action='keep', reason='回撤已达停买线，持仓超限不强迫卖出')},
+            holdings={'600990': dict(reason='回撤已达停买线，持仓超限不强迫卖出')},
             changes=[],
             keep_reason='资金池回落已触发停买线禁止新增买入；现有持仓继续观察，不因仓位超限强迫卖出',
         )
@@ -968,7 +986,7 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
         invoke(ctx, 'capital_decision_request', {})
         proposal = dict(
             decision='change',
-            holdings={'600990': dict(action='sell', reason='换仓至更高预期收益标的')},
+            holdings={'600990': dict(reason='换仓至更高预期收益标的')},
             changes=[dict(
                 legs=[dict(side='sell', code='600990', shares=500),
                       dict(side='buy', code='601899', shares=1000, framework='C')],
@@ -1172,7 +1190,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                     # 5. Infeasible submit_proposal is rejected on attempts 1..3 and force-frozen on attempt 4.
                     infeasible = dict(
                         decision='change',
-                        holdings={'600990': dict(action='keep', reason='试算超额买入')},
+                        holdings={'600990': dict(reason='试算超额买入')},
                         changes=[dict(
                             legs=[dict(side='buy', code='601899', shares=90000, framework='C')],
                             funding_source='账户现金', destination='601899',
@@ -1203,7 +1221,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
         # Validation parity: validate_proposal and _evaluate_legs enforce identical code & framework rules.
         out_of_universe = dict(
             decision='change',
-            holdings={'600990': dict(action='keep', reason='对比')},
+            holdings={'600990': dict(reason='对比')},
             changes=[dict(legs=[dict(side='buy', code='600999', shares=100, framework='A')],
                           funding_source='现金', destination='600999', reason_vs_keep='对比',
                           invalidating_evidence='无', valid_until='2026-12-07')],
@@ -1226,7 +1244,8 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
             session._evaluate_legs({'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
 
 
-def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_account, monkeypatch):
+@pytest.mark.parametrize("delay_minutes", [0, 20])
+def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_account, monkeypatch, delay_minutes):
     from a_share_research.account.reconciliation import Event, Snapshot as BookSnapshot
 
     ctx, owner = ready_account
@@ -1236,9 +1255,14 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     assert capital_decide.tick(conn)
     assert invoke(ctx, 'capital_decision_request', {})['data'] == first | dict(status='done', recommendation_id=1)
 
+    # A book revision without a new posting cannot start a second decision.
+    conn.execute("UPDATE account_books SET version=1")
+    assert invoke(ctx, 'capital_decision_request', {})['data']['task_id'] == first['task_id']
+    conn.execute("UPDATE account_books SET version=0")
+
     # Post a trade on the same close day after recommendation #1 was frozen.
     sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
-    monkeypatch.setattr(db, 'now', lambda: (CLOSE + timedelta(minutes=20)).isoformat())
+    monkeypatch.setattr(db, 'now', lambda: (CLOSE + timedelta(minutes=delay_minutes)).isoformat())
     posted = ledger.submit(
         conn, ctx.principal, 'fictional-asset-book',
         dict(
@@ -1269,7 +1293,7 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
                  (rerun['task_id'],))
     assert invoke(ctx, 'capital_decision_request', {})['data'] == rerun
     second_proposal = KEEP | dict(
-        holdings={'600991': dict(action='keep', reason='等待下期回款验证')},
+        holdings={'600991': dict(reason='等待下期回款验证')},
         keep_reason='新成交入账后重新核对，保持现有持仓与现金',
     )
     replies = scripted(monkeypatch, [second_proposal])
@@ -1277,7 +1301,11 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     assert conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 2
     old_rec = capital_recommendations.get(conn, 1)
     new_rec = capital_recommendations.get(conn, 2)
-    assert old_rec['proposal']['decision'] == 'change' and new_rec['proposal'] == second_proposal
+    assert old_rec['proposal']['decision'] == 'change'
+    assert new_rec['proposal'] == second_proposal | dict(holdings={
+        '600991': dict(action='keep', proposed_action='keep', reason='等待下期回款验证')})
+    assert new_rec['snapshot']['posted_batch_id'] == posted['receipt_id']
+    assert overview.capital_recommendation(conn, 'real')['recommendation']['trade_notice'] is None
     assert new_rec['request_id'] == task_row['request_id']
     assert new_rec['snapshot']['cash'] == '13995' and new_rec['snapshot']['holdings']['600991']['sellable_shares'] == 100
     calls = json.loads(conn.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (rerun['task_id'],)).fetchone()[0])

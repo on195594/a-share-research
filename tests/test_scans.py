@@ -11,7 +11,7 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
-from a_share_research import api_keys, companies, db, disclosure_checks, overview, scans, service, stance, valuation
+from a_share_research import api_keys, companies, db, disclosure_checks, overview, research_queries, scans, service, stance, valuation
 from a_share_research.tools import Context
 from a_share_research.tools.registry import invoke
 from support.batches import groups
@@ -55,7 +55,7 @@ def test_consensus_prefetch_runs_without_subscriptions(scan_db, monkeypatch):
     assert '预算' in prefetch['reason']
     assert result['status'] == 'done' and result['summary']['failures'] == []
     assert result['summary']['scope'] == []
-    assert scans.ScanHistory(scan_db, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get('603606') is None
+    assert research_queries.ScanHistory(scan_db, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get('603606') is None
 
 
 def test_consensus_prefetch_error_is_not_an_announcement_failure(scan_db):
@@ -69,7 +69,7 @@ def test_consensus_prefetch_error_is_not_an_announcement_failure(scan_db):
     assert result['status'] == 'done' and result['summary']['failures'] == []
     assert result['summary']['announcements_succeeded'] == ['603606']
     assert '频次超限' in result['summary']['consensus_prefetch']['reason']
-    assert scans.ScanHistory(scan_db, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get('603606') is None
+    assert research_queries.ScanHistory(scan_db, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get('603606') is None
 
 
 def test_classify_captured_titles_and_adversarial_mutations():
@@ -179,12 +179,12 @@ def test_closing_prices_merge_last_scan_id_with_dated_subscription(conn):
     conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
                  ('600900.SH', AT, early['last_close'], early['last_close_date']))
     expected = {'600900': middle, '603606': other}
-    assert scans.ScanHistory(conn).closes == expected
+    assert research_queries.ScanHistory(conn).closes == expected
     assert scans._closing_prices(conn, codes=['600900']) == {'600900': middle}
     # Same-date correction from a subscription takes precedence; supplied history skips scans.
     conn.execute('UPDATE subscriptions SET last_close=?,last_close_date=?', (early['last_close'], middle['last_close_date']))
     corrected = middle | {'last_close': early['last_close']}
-    assert scans.ScanHistory(conn).closes == (expected | {'600900': corrected})
+    assert research_queries.ScanHistory(conn).closes == (expected | {'600900': corrected})
     assert scans._closing_prices(conn, {'600900': middle}) == {'600900': corrected}
 
 
@@ -876,7 +876,7 @@ def test_disclosure_failure_does_not_change_announcement_window(scan_db):
     assert first['status'] == 'done' and first['summary']['failures'] == []
     assert first['summary']['check_failures'] == [{'code': code, 'report_id': service.company_card(conn, code)['report_id'],
                                                   'stage': 'disclosure_checks', 'reason': '披露取数暂不可用'}]
-    assert scans.ScanHistory(conn, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get(code) is None
+    assert research_queries.ScanHistory(conn, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get(code) is None
     card = service.company_card(conn, code)
     second = run_scan(conn, failing, '2026-10-31T18:00:00+08:00')
     assert second['status'] == 'done' and failing.windows == [(code, 30), (code, 3)]

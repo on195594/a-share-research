@@ -159,10 +159,7 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
                 total_stop_risk_pct=sum(risks.values(), Decimal(0)) * 100 / denominator)
 
 
-def compare(snapshot: MonitorSnapshot | dict, sales: dict[str, int], *, fees: Decimal, cash: Decimal | None = None) -> dict:
-    if not isinstance(snapshot, MonitorSnapshot):
-        snapshot = MonitorSnapshot.model_validate(snapshot)
-    snapshot = snapshot.model_dump()
+def compare(snapshot: MonitorSnapshot, sales: dict[str, int], *, fees: Decimal, cash: Decimal | None = None) -> dict:
     if not sales or any(not re.fullmatch(r"[0-9]{6}", code) or not risk.valid_shares(n)
                         for code, n in sales.items()):
         raise ValueError("须明确指定代码和正整数卖出股数")
@@ -170,34 +167,34 @@ def compare(snapshot: MonitorSnapshot | dict, sales: dict[str, int], *, fees: De
         raise ValueError("费用须为显式、有限、非负数")
     if cash is not None and (not risk.finite_number(cash) or cash < 0):
         raise ValueError("同一快照时点的现金须为有限非负数")
-    account = snapshot["account"]
-    total = account.get("portfolio_value")
-    if (not risk.positive_number(total) or account.get("denominator_status") != "explicit"
-            or account.get("denominator_requires_review") is not False
-            or not snapshot["quote_coverage"]["complete"] or snapshot["valuation_status"] != "exact"):
+    account = snapshot.account
+    total = account.portfolio_value
+    if (not risk.positive_number(total) or account.denominator_status != "explicit"
+            or account.denominator_requires_review is not False
+            or not snapshot.quote_coverage.complete or snapshot.valuation_status != "exact"):
         raise ValueError("缺少已确认分母或完整估值，不能形成组合情景")
     fees = money(fees)
     cash = money(cash) if cash is not None else None
     if fees >= total:
         raise ValueError("费用必须小于组合总资产")
-    policy = account["risk_policy"]  # Already checked by the monitor contract.
-    holdings = snapshot["holdings"]
-    codes = [h["code"] for h in holdings]
+    policy = account.risk_policy  # Already checked by the monitor contract.
+    holdings = snapshot.holdings
+    codes = [h.code for h in holdings]
     if len(codes) != len(set(codes)) or not set(sales) <= set(codes):
         raise ValueError("持仓代码重复或指定股票不在快照中")
     before, after, trades = [], [], []
     gross = Decimal(0)
     for holding in holdings:
-        code, shares, quote = holding["code"], holding.get("shares"), holding["quote"]
-        price, stop = quote.get("price"), holding.get("stop_loss_20")
-        if (not risk.valid_shares(shares) or quote.get("status") not in {"fresh", "prior_close"}
-                or not quote.get("as_of") or not quote.get("source")
+        code, shares, quote = holding.code, holding.shares, holding.quote
+        price, stop = quote.price, holding.stop_loss_20
+        if (not risk.valid_shares(shares) or quote.status not in {"fresh", "prior_close"}
+                or not quote.as_of or not quote.source
                 or not risk.positive_number(price) or (code != domain.BENCHMARK and not risk.positive_number(stop))):
             raise ValueError(f"{code} 缺少快照当时的完整报价、股数或止损线")
         sold = sales.get(code, 0)
         if sold > shares:
             raise ValueError(f"{code} 指定卖出数量超过持仓；不代表已验证可卖数量")
-        reference = holding.get("reference_cost")
+        reference = holding.reference_cost
         benchmark = code == domain.BENCHMARK
         original = risk.calculate_position_risk(shares, price, stop, total, reference, benchmark=benchmark)
         remaining = risk.calculate_position_risk(shares - sold, price, stop, total - fees, reference, benchmark=benchmark)
@@ -211,7 +208,7 @@ def compare(snapshot: MonitorSnapshot | dict, sales: dict[str, int], *, fees: De
             proceeds = sold * price
             gross += proceeds
             trades.append({"code": code, "shares": sold, "assumed_price": price,
-                           "quote_as_of": quote["as_of"], "gross_proceeds": proceeds})
+                           "quote_as_of": quote.as_of, "gross_proceeds": proceeds})
     if fees > gross:
         raise ValueError("费用大于卖出所得；请检查输入")
 
@@ -220,22 +217,22 @@ def compare(snapshot: MonitorSnapshot | dict, sales: dict[str, int], *, fees: De
         return {"portfolio_value": value, "stock_market_value": market_value,
                 "stock_weight_pct": market_value / value * 100,
                 **risk.assess(items, value, policy,
-                                     account_scope=account.get("account_scope"),
+                                     account_scope=account.account_scope,
                                      denominator_source="static_snapshot")}
 
     baseline = totals(before, total)
     for key in ("stock_market_value", "total_stop_risk", "total_stop_risk_pct"):
-        if account.get(key) is None:
+        if getattr(account, key) is None:
             continue
-        observed, calculated = money(account[key]), baseline[key]
+        observed, calculated = money(getattr(account, key)), baseline[key]
         tolerance = max(Decimal("1e-8"), Decimal("1e-9") * max(abs(observed), abs(calculated)))
         if abs(observed - calculated) > tolerance:
             raise ValueError(f"快照汇总 {key} 与明细冲突；先核对，不能用情景覆盖")
     if cash is not None and cash + sum(item["market_value"] for item in before) > total + Decimal("0.01"):
         raise ValueError("现金与股票市值超过组合分母；检查同一时点和账户范围")
     result = {"version": "portfolio-scenario-v1", "kind": "static_sell_comparison",
-              "snapshot_as_of": snapshot["as_of"], "account_scope": account.get("account_scope"),
-              "source_denominator": {key: account.get(key) for key in
+              "snapshot_as_of": snapshot.as_of, "account_scope": account.account_scope,
+              "source_denominator": {key: getattr(account, key) for key in
                                      ("denominator_components", "denominator_status", "portfolio_value_as_of",
                                       "denominator_scope_status", "denominator_freshness_status",
                                       "denominator_requires_review")},
@@ -244,10 +241,10 @@ def compare(snapshot: MonitorSnapshot | dict, sales: dict[str, int], *, fees: De
               "estimated_fees": fees, "cash_delta": gross - fees,
               "cash_before": cash, "cash_after": cash + gross - fees if cash is not None else None,
               "action_status": "not_formed", "execution_status": "not_checked", "writes": False,
-              "source_action_status": snapshot["action_status"],
-              "source_review_status": snapshot["review_status"], "source_data_status": snapshot["data_status"],
-              "source_data_gaps": snapshot["data_gaps"],
-              "source_escalations": snapshot["escalations"],
+              "source_action_status": snapshot.action_status,
+              "source_review_status": snapshot.review_status, "source_data_status": snapshot.data_status,
+              "source_data_gaps": [gap.model_dump() for gap in snapshot.data_gaps],
+              "source_escalations": [item.model_dump() for item in snapshot.escalations],
               "limits": ["仅按历史快照价格静态比较，不代表当前报价或投资建议；未生成交易候选。",
                          "费用为用户估计；成交价、滑点、T+1可卖数量、交易单位和成交可行性均未核验。",
                          "卖出所得转为现金，不重复计入总资产；总资产仅扣估计费用。",

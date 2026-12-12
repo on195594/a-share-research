@@ -736,12 +736,12 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
 
     with db.transaction(conn, immediate=False):
         blocked, untradable = exclusions(verify_evidence=True)
-        history = scans.ScanHistory(conn)
+        history = research_queries.ScanHistory(conn)
         for code in codes:
             close = closes.get(stock_codes.to_tushare_stock_code(code))
             if close is None or code in blocked or not boards.advisable(code, untradable):
                 continue
-            card = scans.card_or_none(conn, code, history=history)
+            card = research_queries.card_or_none(conn, code, history=history)
             if card is None or card["status"] != "有效":
                 continue
             evidence = ready_set.period_evidence(conn, card, day)
@@ -762,7 +762,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
                 or conn.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone()):
             return False
         # A second publication or unresolved disclosure can also land between the two transactions.
-        latest = scans.card_or_none(conn, code)
+        latest = research_queries.card_or_none(conn, code)
         if latest is None or latest['report_id'] != first_report or latest['status'] != '有效':
             return False
         run_id = research_queries.enqueue_blind_run(conn, request_id, code=code, name=name, run_request=BlindSecondCheckRun())
@@ -798,7 +798,7 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
 
     at = now or datetime.now(db.SHANGHAI)
     _, pool = load_eligible_pool(conn)
-    card_codes = scans.blind_card_codes(conn) if at.hour >= 15 else []
+    card_codes = research_queries.blind_card_codes(conn) if at.hour >= 15 else []
     if not pool and not card_codes:
         return False
     pro = pro or market.client()

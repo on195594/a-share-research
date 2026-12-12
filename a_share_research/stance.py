@@ -154,8 +154,8 @@ def wait_price(value, table: list[dict], market_date: str) -> tuple[float | None
     if not isinstance(value, dict) or "not_priced" in value:
         return None, "等价格需要三情景估值；未定价时请选择现在分批或回避，并说明依据与风险"
     try:
-        calc = valuation.compute(value, table, market_date)
-    except ValueError as exc:
+        calc = valuation.compute_validated(value, table, market_date)
+    except valuation.CalculationError as exc:
         return None, f"等价格需要可测算的三情景估值：{exc}"
     price = calc["v2"]["support_below"]
     if price is None or price <= 0:

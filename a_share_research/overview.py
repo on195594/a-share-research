@@ -107,15 +107,7 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     simulation = None
     if row['simulation'] is not None or row['simulation_error'] is not None:
         simulation = (json.loads(row['simulation']) if row['simulation'] is not None else {}) | dict(error=row['simulation_error'])
-    as_of_dt = datetime.fromisoformat(snapshot['as_of']).astimezone(db.SHANGHAI)
-    count, = conn.execute("""
-        SELECT count(*) FROM account_journal j JOIN account_batches b ON b.id=j.batch_id
-        WHERE j.account_id=? AND b.created_at > ? AND j.event ->> '$.kind' IN ('buy','sell')
-          AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id=j.id)
-    """, (row['account_id'], as_of_dt.isoformat())).fetchone()
-    latest_batch = conn.execute("SELECT created_at FROM account_batches WHERE account_id=? AND status='posted' "
-                                "ORDER BY id DESC LIMIT 1", (row['account_id'],)).fetchone()
-    ledger_updated = latest_batch is not None and research_queries.aware_shanghai(latest_batch['created_at']) > as_of_dt
+    ledger_updated, count = research_queries.capital_postings(conn, row['account_id'], snapshot)
     if count:
         trade_notice = f'快照后已入账 {count} 笔成交，本建议未计入，可按最新账本重算'
     elif ledger_updated:
@@ -518,7 +510,7 @@ def _company(conn, code, held, position, saved, history):
     benchmark = code == BENCHMARK  # quasi-cash fund: no research report or position thesis to expect
     events = scans.events(conn, code=code)
     reviews = scans.event_reviews(conn, code, company_events=events, include_no_card=True)
-    card = scans.card_or_none(conn, code, history=history, reviews=reviews)
+    card = research_queries.card_or_none(conn, code, history=history, reviews=reviews)
     gaps = []
     research = None
     path = f'/stock/{code}' if card else f'/stock/{code}/overview'
@@ -585,7 +577,7 @@ def _overview(conn, code=None, *, history=None):
                 if saved is None:
                     account_gaps.append('暂无绑定账户的已保存监控评估')
         if history is None and (code is not None or (current and current['codes'])):
-            history = scans.ScanHistory(conn)
+            history = research_queries.ScanHistory(conn)
         if code is not None:
             held = code in current['codes'] if current else None
             result = _company(conn, code, held, positions.get(code), saved, history)

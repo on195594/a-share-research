@@ -38,6 +38,7 @@ class Snapshot:
     activation_id: int
     evidence_refs: dict[str, list[int]]
     ready_codes: tuple[str, ...] = ()
+    posted_batch_id: int | None = None
 
 
 SNAPSHOT = TypeAdapter(Snapshot)
@@ -49,8 +50,6 @@ class Fields(BaseModel, strict=True, extra='forbid'):
 
 
 class HoldingDecision(Fields):
-    # Legs say sell, so authors carry the word over; validation resolves it to exit or reduce by the legs.
-    action: Literal['keep', 'reduce', 'exit', 'add', 'sell']
     reason: Text  # Rationale or a named evidence gap.
 
 
@@ -179,7 +178,7 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
                       active_codes: Collection[str], frameworks: Mapping[str, str | None] | None = None,
                       gaps: Mapping[str, Sequence[str]] | None = None, *, limit: int) -> Proposal:
-    """Check a proposal and resolve each holding's 'sell' by its net sold shares.
+    """Check the proposal against the frozen decision material.
 
     frameworks maps a candidate to the framework its material opening used; a new position must use it,
     and a candidate whose industry left it None cannot be opened. gaps maps a company to the gaps of
@@ -216,34 +215,35 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
         if len(parsed.keep_reason) > KEEP_REASON_CHARS:
             raise ProposalError(f'proposal.keep_reason 共 {len(parsed.keep_reason)} 字，须不超过 {KEEP_REASON_CHARS} 字：'
                                 '只写维持的判断与依据，比较过的方案列入 proposal.alternatives，金额由宿主重算展示')
-        for code, holding in parsed.holdings.items():
-            if holding.action != 'keep':
-                raise ProposalError(f'proposal.holdings.{code}.action 在 keep 时须为 keep')
     opened = set(held)
-    net_sold = {}
     for i, change in enumerate(parsed.changes):
         if date.fromisoformat(change.valid_until) <= snapshot.as_of.date():
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
         opened = validate_legs(change.legs, held=held, candidate_codes=candidate_codes, ready_codes=snapshot.ready_codes,
                                frameworks=frameworks, path_prefix=f'proposal.changes[{i}].legs', opened=opened)
-        for leg in change.legs:
-            net_sold[leg.code] = net_sold.get(leg.code, 0) + (leg.shares if leg.side == 'sell' else -leg.shares)
     for i, alternative in enumerate(parsed.alternatives):
         validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, ready_codes=snapshot.ready_codes,
                       frameworks=frameworks, path_prefix=f'proposal.alternatives[{i}].legs')
-    for code, holding in parsed.holdings.items():
-        if holding.action == 'sell':
-            sold = net_sold.get(code, 0)
-            if sold <= 0:
-                raise ProposalError(f'proposal.holdings.{code}.action 为 sell 时须有该股的净卖出腿；不卖出请用 keep 或 add')
-            holding.action = 'exit' if sold >= snapshot.holdings[code].shares else 'reduce'
     return parsed
 
 
-def resolved(proposal: dict, parsed: Proposal) -> dict:
-    """The submitted proposal with each holding action as validation resolved it."""
-    return proposal | {'holdings': {code: holding | {'action': parsed.holdings[code].action}
-                                    for code, holding in proposal['holdings'].items()}}
+def _holding_actions(snapshot: Snapshot, legs: list[dict], quantity: str) -> dict[str, str]:
+    net = dict.fromkeys(snapshot.holdings, 0)
+    for leg in legs:
+        if leg['code'] in net:
+            net[leg['code']] += leg[quantity] if leg['side'] == 'buy' else -leg[quantity]
+    return {code: ('keep' if delta == 0 else 'add' if delta > 0 else
+                   'exit' if -delta >= snapshot.holdings[code].shares else 'reduce')
+            for code, delta in net.items()}
+
+
+def _resolved(snapshot: Snapshot, proposal: dict, ruling: dict) -> dict:
+    requested = [leg for change in proposal['changes'] for leg in change['legs']]
+    proposed = _holding_actions(snapshot, requested, 'shares')
+    executable = _holding_actions(snapshot, ruling['legs'], 'executed_shares')
+    return proposal | {'holdings': {
+        code: holding | dict(proposed_action=proposed[code], action=executable[code])
+        for code, holding in proposal['holdings'].items()}}
 
 
 def _record(row: sqlite3.Row) -> dict:
@@ -258,10 +258,9 @@ def get(conn: sqlite3.Connection, recommendation_id: int) -> dict | None:
 def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
          snapshot: Snapshot, proposal: dict, ruling: dict, candidate_codes: Collection[str],
          parsed: Proposal | None = None) -> dict:
-    """Save a resolved proposal. If provided, parsed is its validation against the session's frozen material."""
-    frozen = SNAPSHOT.dump_python(snapshot, mode='json')
-    proposal_json = gate.canonical(proposal)
-    content_hash = gate.digest(dict(snapshot=frozen, proposal=proposal, ruling=ruling))
+    """Freeze the requested and executable directions only after adjudication."""
+    frozen = SNAPSHOT.dump_python(snapshot, mode='json',
+                                  exclude={'posted_batch_id'} if snapshot.posted_batch_id is None else set())
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()
         if row is None:
@@ -271,13 +270,21 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
             elif parsed.research:
                 # A blind run can be queued after the session's material was frozen.
                 _check_research_queue(parsed.research, active_research(conn))
-            if gate.canonical(parsed.model_dump(exclude_unset=True)) != proposal_json:
-                raise ValueError('入账内容须与已校验提案一致，proposal.holdings 中的 sell 须先按卖出腿解析为 exit 或 reduce')
+            if gate.canonical(parsed.model_dump(exclude_unset=True)) != gate.canonical(proposal):
+                raise ValueError('入账内容须与已校验提案一致')
+        resolved = _resolved(snapshot, proposal, ruling)
+        content_hash = gate.digest(dict(snapshot=frozen, proposal=resolved, ruling=ruling))
+        if row is None:
+            requested = [leg for change in parsed.changes for leg in change.legs]
+            ruled = sorted(ruling['legs'], key=lambda leg: leg['index'])
+            if [(i, leg.code, leg.side, leg.shares) for i, leg in enumerate(requested)] != [
+                    (leg['index'], leg['code'], leg['side'], leg['requested_shares']) for leg in ruled]:
+                raise ValueError('裁决腿与已校验提案不一致')
             row = conn.execute("""INSERT INTO capital_recommendations
                 (request_id, created_at, created_by, content_hash, snapshot, proposal, ruling)
                 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *""",
                 (request_id, db.now(), created_by, content_hash,
-                 gate.canonical(frozen), proposal_json, gate.canonical(ruling))).fetchone()
+                 gate.canonical(frozen), gate.canonical(resolved), gate.canonical(ruling))).fetchone()
         elif row['content_hash'] != content_hash:
             raise ValueError('request_id 已用于不同内容的资金变动建议')
         return _record(row)

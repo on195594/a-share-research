@@ -221,6 +221,11 @@ def test_readonly_legacy_cache_without_budget_table_serves_hit(pro, monkeypatch)
         cached = market.retrying_query(fresh, "income", **params)
         pd.testing.assert_frame_equal(cached, expected, check_exact=True)
         assert fresh.calls == []
+        # Optional sell-side estimates cannot use this cache's budget; pricing still works.
+        from a_share_research import research
+        from support.valuation import assumptions, material
+        result = research.calculate_valuation(assumptions(), material())
+        assert result['consensus']['status'] == 'unavailable' and result['v2']['support_below'] > 0
     finally:
         cache_path.chmod(0o644)
 

@@ -495,7 +495,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
         )
         proposal = dict(
             decision='change',
-            holdings={'600001': dict(action='reduce', reason='降低集中度')},
+            holdings={'600001': dict(reason='降低集中度')},
             changes=[dict(legs=legs, funding_source='现金', destination='调整', reason_vs_keep='示例',
                           invalidating_evidence='证伪', valid_until=valid_until)],
         )
@@ -649,7 +649,7 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
         )
         proposal = dict(
             decision='change',
-            holdings={'600001': dict(action='reduce', reason='调整')},
+            holdings={'600001': dict(reason='调整')},
             changes=[dict(legs=legs, funding_source='现金', destination='调整', reason_vs_keep='示例',
                           invalidating_evidence='证伪', valid_until=valid_until)],
         )

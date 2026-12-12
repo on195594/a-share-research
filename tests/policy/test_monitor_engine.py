@@ -223,6 +223,30 @@ def test_stop_alert_once_per_level_per_day_and_holdings_check():
     assert '暂不可执行' in holdings.text
 
 
+def test_due_review_uses_original_stop_for_advice():
+    alert = CycleAlert(id=7, code=CODE, level='red', category='holding_deterioration',
+                       reason_code='price_stop2_liquidity_defer', reason='待复核',
+                       opened_at=NOW, updated_at=NOW,
+                       evidence='{"original_stop_loss_20":7.50,"defer_started_at":"2026-12-09T09:30:00+08:00"}')
+    stock = facts(analysis=CycleAnalysisState(policy_baseline=seeded(), alerts=[alert]))
+    trade = quote('7.80').model_copy(update=dict(suspended=False, limit_down_locked=False, trading_status='trading'))
+    result = engine.evaluate_holdings_check([stock], {CODE: trade}, now=NOW)
+    gate = result.checks[0]['p3']
+    assert gate['status'] == 'clear' and gate['action_eligible'] is False
+    assert '建议立即止损' not in result.text and '暂不执行' in result.text
+
+    # Conversely the original line can be higher than both current stops.
+    alert.evidence = alert.evidence.replace('7.50', '9.00')
+    trade.price = D('8.80')
+    result = engine.evaluate_holdings_check([stock], {CODE: trade}, now=NOW)
+    assert result.checks[0]['p3']['action_eligible'] and result.checks[0]['is_alert']
+    assert '原止损线' in result.text and '建议立即止损' in result.text
+
+    trade.quote_time = None
+    result = engine.evaluate_holdings_check([stock], {CODE: trade}, now=NOW)
+    assert not result.checks[0]['p3']['action_eligible'] and '建议立即止损' not in result.text
+
+
 def test_defer_evidence_preserves_exact_prices_and_logs_malformed_json(caplog):
     evidence = '{"original_price":7.8999999999999999999,"defer_started_at":"2026-12-10T09:30:00+08:00"}'
     alert = CycleAlert(id=7, code=CODE, level='red', category='holding_deterioration',
@@ -303,12 +327,26 @@ def test_quotes_provenance_failure_and_budget_equality():
     assert snap.account.portfolio_value is None and snap.holdings[0].quote.price is None
 
 
+@pytest.mark.parametrize('changed', [dict(seed_stop_loss=(D('8.5'), D('7'))), dict(seed_reference_cost=D(11))])
+def test_read_snapshot_rejects_internally_consistent_substituted_basis(changed):
+    stock = facts(policy=seeded(seed_stop_loss=(D('8.5'), D('8'))))
+    quotes = {CODE: quote('7.90')}
+    capture = engine.Capture(risk_policy=POLICY, account_scope='paper', ledger_cash=9000, cycles=[stock],
+                             now=NOW, quote_day=NOW.date(), quotes=quotes)
+    good = monitor([stock], quotes)
+    assert engine.read_snapshot(good.model_dump(mode='json'), capture) == good
+    altered = facts(policy=seeded(**(dict(seed_stop_loss=(D('8.5'), D('8'))) | changed)))
+    forged = monitor([altered], quotes)
+    with pytest.raises(ValueError, match='冻结周期'):
+        engine.read_snapshot(forged.model_dump(mode='json'), capture)
+
+
 def test_derived_calculators_consume_the_persisted_monitor_snapshot():
     from a_share_research.policy import portfolio_scenario, position_size
 
     stock = facts(analysis=reviewed())
     snapshot = monitor([stock], {CODE: quote()}, ledger_cash=D('59000'))
-    wire = snapshot.model_dump(mode='json')
+    wire = MonitorSnapshot.model_validate_json(snapshot.model_dump_json())
     size = position_size.size(wire, '600036', D('30'), 'A', cash=D(59000))
     assert size['stop_loss_20'] == 24 and size['max_shares'] == 200
     sale = portfolio_scenario.compare(wire, {CODE: 50}, fees=D('5.02'), cash=D(59000))

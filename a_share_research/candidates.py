@@ -3,7 +3,7 @@ from datetime import date
 from decimal import Decimal
 import sqlite3
 
-from a_share_research import db, overview, ready_set, research_queries, scans, stance
+from a_share_research import db, overview, ready_set, research_queries, stance
 from a_share_research.account import ledger
 from a_share_research.core import boards
 
@@ -48,10 +48,10 @@ def library(conn: sqlite3.Connection) -> dict:
             blocked = None
 
         sources = _sources(conn)
-        history = scans.ScanHistory(conn)
+        history = research_queries.ScanHistory(conn)
         day = date.fromisoformat(db.now()[:10])
         for code in sorted(held | sources.keys(), key=lambda c: (c not in held, c)):
-            card = scans.card_or_none(conn, code, history=history)
+            card = research_queries.card_or_none(conn, code, history=history)
             valid = card is not None and card['status'] == '有效'
             if code not in held and (card is None or history.announcements.get(code)):
                 continue

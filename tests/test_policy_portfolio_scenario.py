@@ -71,7 +71,7 @@ def test_ready_captured_snapshot_transport_matches_pure_comparison(policy_setup)
     parent = service.evaluate_monitor(conn, principals['assistant'], path, 'captured-scenario', active['id'])
     saved = run(policy_setup, parent)
     assert saved['result']['status'] == 'ready'
-    expected = service.ScenarioResult(status='ready', scenario=compare(parent['result'], PROPOSAL['sales'], fees=PROPOSAL['fees']))
+    expected = service.ScenarioResult(status='ready', scenario=compare(registry.evaluation(conn, principals['assistant'], parent['id']).snapshot, PROPOSAL['sales'], fees=PROPOSAL['fees']))
     assert saved['result'] == expected.model_dump(mode='json')
     assert account_rows(conn) == before and registry.inspect(conn) == []
 

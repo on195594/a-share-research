@@ -42,6 +42,53 @@ def row(conn, run_id):
     return dict(conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
 
 
+def test_worker_rejects_invalid_blind_request_before_gathering(conn, monkeypatch):
+    run_id = db.create_run(conn, MATERIAL.code, intent='blind_second_check',
+                           payload={'holdings_snapshot': {'private': 'not-for-output'}})
+    monkeypatch.setattr(research, 'gather', lambda code: pytest.fail('must not gather'))
+    research.execute(conn, run_id)
+    failed = row(conn, run_id)
+    assert failed['status'] == 'failed' and failed['material'] is None
+    assert 'not-for-output' not in failed['error'] + failed['identity']
+    assert json.loads(failed['identity'])['failure']['category'] == 'pipeline_error'
+
+
+@pytest.mark.parametrize('extra', [{'prior': {'report_id': 1}}, {'context': [{'report_id': 1}]},
+                                  {'holdings_snapshot': {'status': 'held'}}])
+def test_second_check_replay_rejects_contaminated_material_before_saving(conn, monkeypatch, extra):
+    material = deepcopy(MATERIAL)
+    material.extra.update({'context': []} | extra)
+    source = db.create_run(conn, material.code, intent='blind_second_check', status='failed')
+    db.save_material(conn, source, material.snapshot())
+    target = db.create_run(conn, material.code, intent='blind_second_check')
+    monkeypatch.setattr(research.runner_process, 'run_research', lambda *a, **kw: pytest.fail('must not run'))
+    research.execute(conn, target, replay_of=source)
+    failed = row(conn, target)
+    assert failed['status'] == 'failed' and failed['material'] is None
+
+
+def test_internal_valuation_error_fails_instead_of_publishing_empty_prices(conn, monkeypatch):
+    from support.reports import report
+
+    run_id = db.create_run(conn, MATERIAL.code)
+    monkeypatch.setattr(research, 'gather', lambda code: deepcopy(MATERIAL))
+
+    def reviewed(session, *, replay_of):
+        session.draft = report()
+        session.reviewed_binding = (research.digest(session.draft), session.material.snapshot()['sha256'])
+
+    def broken(*args, **kwargs):
+        raise TypeError('not-for-output')
+
+    monkeypatch.setattr(research.runner_process, 'run_research', reviewed)
+    monkeypatch.setattr(research.valuation, 'compute', broken)
+    research.execute(conn, run_id)
+    failed = row(conn, run_id)
+    assert failed['status'] == 'failed' and 'not-for-output' not in failed['error'] + failed['identity']
+    assert json.loads(failed['identity'])['failure']['category'] == 'pipeline_error'
+    assert not conn.execute('SELECT 1 FROM reports WHERE run_id=?', (run_id,)).fetchone()
+
+
 def test_first_restart_requeues_once_and_preserves_request_and_material(conn):
     run_id, _ = interrupted(conn)
     db.save_material(conn, run_id, MATERIAL.snapshot())

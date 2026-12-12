@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
-from a_share_research import db, market, research_queries, scans
+from a_share_research import db, market, research_queries
 from a_share_research.report import BatchScreenRun
 from a_share_research.db import SHANGHAI
 from a_share_research.market import ScreenError
@@ -283,9 +283,10 @@ def mark_on(pro, batch: dict, day: str, previous: dict | None = None) -> dict:
         raise ScreenError(f"{day} 日线或复权因子尚未发布")
     tickers = {code: stock_codes.infer_ts_code(code) for code in codes}
     missing = [ticker for ticker in tickers.values() if ticker not in daily.index]
-    suspended = set(market.retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S")["ts_code"]) if missing else set()
-    if unconfirmed := [c for c in missing if c not in suspended]:
-        raise ScreenError(f"{day} {'、'.join(unconfirmed)} 行情未发布且无停牌记录")
+    if missing:
+        suspended = market.full_day_halts(market.retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S"))
+        if unconfirmed := [c for c in missing if c[:6] not in suspended]:
+            raise ScreenError(f"{day} {'、'.join(unconfirmed)} 行情未发布且无全天停牌记录")
     prices = {}
     for code, ticker in tickers.items():
         if ticker in daily.index:
@@ -365,7 +366,7 @@ def _marks_through(pro, batch: dict, day: str, stamp: str) -> dict:
 def _submit_candidate_research(conn, batch: dict) -> list[str]:
     try:
         blocked = research_queries.active_untradable_boards(conn)
-        history = scans.ScanHistory(conn)
+        history = research_queries.ScanHistory(conn)
     except Exception as exc:
         log.exception("batch %s: cannot prepare candidate research", batch["id"])
         return [str(exc) or type(exc).__name__]
@@ -377,7 +378,7 @@ def _submit_candidate_research(conn, batch: dict) -> list[str]:
             code = stock_codes.normalize_key(row["code"])
             if not boards.advisable(code, blocked):
                 continue
-            card = scans.card_or_none(conn, code, history=history)
+            card = research_queries.card_or_none(conn, code, history=history)
             if card is None or card["status"] != "有效":
                 research_queries.enqueue_blind_run(conn, code=code, request_id=f"batch{batch['id']}:{code}",
                                                    name=row.get("name"), requester="screening-batch", run_request=BatchScreenRun())

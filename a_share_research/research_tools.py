@@ -819,11 +819,15 @@ class ResearchTools:
     def valuation(self, valuation: dict):
         # Rationale wording does not change prices: reuse rows already priced from the same inputs.
         priced = valuations.pricing_inputs(valuation)
+        if priced is None:
+            raise valuations.CalculationError("valuation 须为三情景对象（basis、years、scenarios、payout_pct）；not_priced 不测算价格")
+        if errors := valuations.pricing_problems(priced, self.material.table):
+            raise valuations.CalculationError("；".join(errors))
         if existing := [r for r in self.material.table
                         if (r.get("calculation") or {}).get("operation") == valuations.PROGRAM_OPERATION
                         and r["calculation"].get("valuation") == priced]:
             return existing
-        rows = valuations.program_rows(valuation, self.material.table, self.material.market_date)
+        rows = valuations.program_rows(priced, self.material.table, self.material.market_date)
         self.material.table.extend(rows)
         return rows
 

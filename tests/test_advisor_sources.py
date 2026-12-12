@@ -89,6 +89,22 @@ def daily_reports(monkeypatch):
     return pro
 
 
+def test_report_window_distinguishes_missing_calendar_from_a_bug(daily_reports, monkeypatch):
+    def missing(*args):
+        raise market.ScreenError('trade_cal unavailable')
+
+    monkeypatch.setattr(market, 'trade_days', missing)
+    result = sources.report_rc_window('2026-09-18')
+    assert not result['rows'] and 'trade_cal unavailable' in result['reason']
+
+    def broken(*args):
+        raise TypeError('unexpected')
+
+    monkeypatch.setattr(market, 'trade_days', broken)
+    with pytest.raises(TypeError, match='unexpected'):
+        sources.report_rc_window('2026-09-18')
+
+
 def test_window_budget_accumulates_across_calls_and_recent_days_first(daily_reports):
     first = sources.report_rc_window("2026-09-18", days=1, code="603606")
     assert daily_reports.calls == ["20260918", "20260917"]

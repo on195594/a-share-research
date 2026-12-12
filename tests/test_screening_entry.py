@@ -82,6 +82,43 @@ def test_saved_mechanical_rule_controls_research_and_enters_independently(versio
     conn.close()
 
 
+def test_mark_only_carries_a_close_for_a_full_day_halt(market):
+    code = CODE[:6]
+    batch = dict(entry=dict(date=DAY, prices={code: dict(filled=True)}), rule=LARGE_RULE)
+    previous = s.mark_on(market, batch, DAY)
+    assert previous["prices"][code]["close"] == 24.9
+    # screen-entry-market: remove just this ticker's bar, leaving the daily feed populated.
+    market.data["daily"][0]["ts_code"] = "000001.SZ"
+    halt = dict(ts_code=CODE, suspend_type="S", suspend_timing="13:00-13:30")
+    market.data["suspend_d"] = [halt]
+    with pytest.raises(s.ScreenError, match="行情未发布"):
+        s.mark_on(market, batch, DAY, previous)
+    halt["suspend_timing"] = None
+    assert s.mark_on(market, batch, DAY, previous)["prices"] == previous["prices"]
+
+
+def test_late_bar_does_not_move_a_due_horizon_to_the_retry_day(market, monkeypatch):
+    code = CODE[:6]
+    entry = dict(date=DAY, prices=s.entry_prices(market, DAY, [code]),
+                 benchmarks=s.benchmark_prices(market, DAY, DAY, 'open', LARGE_RULE['benchmarks']))
+    batch = dict(entry=entry, rule=LARGE_RULE | {'horizons_months': [0]},
+                 groups=tracked_groups([{'code': code}], q5=[code], l5=[code]))
+    original = s.mark_on(market, batch, DAY)
+    market.data['daily'][0]['ts_code'] = '000001.SZ'
+    market.data['suspend_d'] = [dict(ts_code=CODE, suspend_type='S', suspend_timing='13:00-13:30')]
+    with pytest.raises(s.ScreenError, match='行情未发布'):
+        s.update_marks(market, batch, DAY)
+    assert 'marks' not in batch
+    # Use the next session only as a clock; keep the captured prices unchanged.
+    later = '20261026'
+    market.data['daily'][0]['ts_code'] = CODE
+    monkeypatch.setattr(s.market, 'trade_days', lambda *args: [DAY, later])
+    monkeypatch.setattr(s, 'benchmark_prices', lambda *args: original['benchmarks'])
+    marks = s.update_marks(market, batch, later)
+    assert marks['latest']['date'] == later
+    assert marks['horizons']['0m'] == s.returns(batch | {'marks': {'latest': original}})
+
+
 def test_published_entry_and_benchmarks_keep_original_formula(market):
     assert s.entry_prices(market, DAY, [CODE])[CODE] == {"filled": True, "open": 24.42, "adj": 13.2697}
     entry = s.benchmark_prices(market, DAY, DAY, "open", LARGE_RULE["benchmarks"])

@@ -348,6 +348,10 @@ def read_snapshot(raw, inputs):
         cycle = facts.cycle
         if (row.cycle_id, row.code, row.shares) != (cycle.cycle_id, cycle.code, cycle.shares):
             raise ValueError('监控持仓与冻结周期不符')
+        basis = cycle_risk_basis(facts)
+        if (row.reference_cost, row.stop_loss_15, row.stop_loss_20) != (
+                basis.reference_cost, basis.stop_loss_15, basis.stop_loss_20):
+            raise ValueError('监控参考成本或止损线与冻结周期不符')
         expected = _quote_view(frozen.quotes.get(row.code), row.code, day.isoformat(), now.date().isoformat(), [], [])
         if row.quote.model_dump() != expected:
             raise ValueError('监控行情与冻结报价不符')
@@ -567,11 +571,20 @@ def evaluate_holdings_check(cycles: Sequence[CycleFacts], quotes: Mapping[str, P
             label, status, alert = evaluate_holding_status(code, name, basis.stop_loss_15, basis.stop_loss_20,
                                                           quote, today, now)
         defer = _defer(facts, holdings_check=True)
-        triggered = bool(defer or alert and quote and basis.stop_loss_20 and quote.price <= basis.stop_loss_20)
-        p3 = risk.liquidity_shock_gate(dict(stop_loss_triggered=triggered, stop_loss_20=basis.stop_loss_20,
-                                            quote=quote, existing_defer=defer, market_snapshot=market_snapshot, now=now))
-        if p3['status'] in ('deferred', 'untradeable', 'incomplete'):
-            status = status.replace('建议立即止损', '暂不可执行') + f" | P3:{p3['status']}({p3['reason_code']})"
+        breached = bool(alert and quote and basis.stop_loss_20 and quote.price <= basis.stop_loss_20)
+        # An outstanding defer can request a review even without a current, verifiable quote.
+        current = quote if risk.valid_quote(quote, today) else None
+        p3 = risk.liquidity_shock_gate(dict(stop_loss_triggered=bool(defer) or breached, stop_loss_20=basis.stop_loss_20,
+                                            quote=current, existing_defer=defer, market_snapshot=market_snapshot, now=now))
+        if p3['action_eligible']:
+            if p3['reason_code'] == 'stop_loss_20_reconfirmed':
+                status = f"🔴 P3 到期复核仍不高于原止损线，价格{quote.price:.2f}"
+                alert = True
+            status += '，建议立即止损'
+        elif p3['reason_code'] == 'stop_loss_20_recovered':
+            status += '，P3 复核已回升至原止损线以上，暂不执行'
+        elif p3['status'] in ('deferred', 'untradeable', 'incomplete'):
+            status += f"，暂不可执行 | P3:{p3['status']}({p3['reason_code']})"
             alert = True
         if alert:
             alerts.append(f'    {label}: {status}')

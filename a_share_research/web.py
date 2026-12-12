@@ -639,11 +639,11 @@ def stock_page(request: Request, code: str, report: int | None = None):
         code = stock_codes.normalize_key(code)
     except ValueError:
         return not_found(request, session, "公司代码不存在。")
-    from a_share_research import scans
+    from a_share_research import research_queries
     selected = None
     with db.transaction(conn, immediate=False):
         reports = reading.stock_reports(conn, code)
-        scan_history = scans.ScanHistory(conn)
+        scan_history = research_queries.ScanHistory(conn)
         overview = _overview().company_overview(conn, code, history=scan_history)
         if reports:
             # Formal research heads the page; a feedback check or replay leads only when nothing else exists.

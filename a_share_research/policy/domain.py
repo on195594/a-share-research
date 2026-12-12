@@ -61,7 +61,7 @@ def _stop_status(current: Decimal, first: Decimal, second: Decimal, intraday: bo
     price = f"{'现价' if intraday else '收盘价'}{current:.2f}"
     if current <= second:
         label = "🚨 盘中" if intraday else "🔴 "
-        return f"{label}已跌破20%止损线（{second:.3f}），{price}，建议立即止损", True
+        return f"{label}已跌破20%止损线（{second:.3f}），{price}", True
     if current <= first:
         label = "🚨 盘中" if intraday else "⚠️ "
         return f"{label}已跌破15%止损线（{first:.3f}），{price}，需提高警惕", True

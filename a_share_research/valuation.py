@@ -63,6 +63,13 @@ def problems(value, table: list[dict]) -> list[str]:
     out = []
     if set(value) != {"basis", "years", "scenarios", "payout_pct", "rationale"}:
         out.append("valuation 情景对象只含 basis、years、scenarios、payout_pct、rationale 五项")
+    if not isinstance(value.get("rationale"), list) or not value["rationale"]:
+        out.append("valuation.rationale 须至少一条 {text: 支撑假设的事实与推理, cites: [出处]}")
+    return out + pricing_problems(value, table)
+
+
+def pricing_problems(value: dict, table: list[dict]) -> list[str]:
+    out = []
     if value.get("basis") not in ("net_profit", "core_profit"):
         out.append("valuation.basis 可用 net_profit（归母净利）或 core_profit（扣非归母净利），单位亿元")
     expected = years(table)
@@ -100,8 +107,6 @@ def problems(value, table: list[dict]) -> list[str]:
     payout = _assumption(value.get("payout_pct"))
     if payout is None or not 0 <= payout <= 100:
         out.append("valuation.payout_pct 须为 0–100 的派息率数字（%）")
-    if not isinstance(value.get("rationale"), list) or not value["rationale"]:
-        out.append("valuation.rationale 须至少一条 {text: 支撑假设的事实与推理, cites: [出处]}")
     return out
 
 
@@ -136,6 +141,13 @@ def _cell(table: list[dict], ref: str, period: str) -> Decimal:
 
 
 def compute(valuation, table, market_date, *, pe_reference=None, consensus=None) -> dict:
+    """Validate a report valuation before computing its prices."""
+    if errors := problems(valuation, table):
+        raise CalculationError("；".join(errors))
+    return compute_validated(valuation, table, market_date, pe_reference=pe_reference, consensus=consensus)
+
+
+def compute_validated(valuation, table, market_date, *, pe_reference=None, consensus=None) -> dict:
     """Frozen inputs; fractions are ratios, profit/cap 亿元, prices 元. JSON-ready output."""
     with localcontext() as context:
         context.prec = 40
@@ -226,9 +238,6 @@ def at(calc: dict, close, day: str) -> dict:
 
 
 def _compute(value, table, market_date, pe_reference, consensus):
-    errors = problems(value, table)
-    if errors:
-        raise CalculationError("；".join(errors))
     as_of = date.fromisoformat(market_date)
     close = _cell(table, "M.close", market_date)
     if "not_priced" in value:
@@ -352,17 +361,13 @@ def pricing_inputs(value) -> dict | None:
     return {k: deepcopy(value.get(k)) for k in PRICING_FIELDS} if isinstance(value, dict) and "not_priced" not in value else None
 
 
-def program_rows(value, table: list[dict], market_date: str) -> list[dict]:
+def program_rows(priced: dict, table: list[dict], market_date: str) -> list[dict]:
     """Citable C.n rows for v2 pricing plus each scenario's annual and cumulative return.
 
     They are the same numbers the report page shows after review, frozen with the pricing inputs
     so a later draft that changes the scenarios cannot keep citing them (see checking).
     """
-    priced = pricing_inputs(value)
-    if priced is None:
-        raise CalculationError("valuation 须为三情景对象（basis、years、scenarios、payout_pct）；not_priced 不测算价格")
-    # Rationale is checked in the report itself; a draft may price its scenarios before writing it.
-    calc = compute(priced | {"rationale": [{"text": "valuation 工具测算", "cites": []}]}, table, market_date)
+    calc = compute_validated(priced, table, market_date)
     v2 = calc["v2"]
     rows = {r["id"]: r for r in table}
     inputs = [{"ref": ref, "period": market_date, "label": rows[ref]["label"],
@@ -416,11 +421,11 @@ def program_rows(value, table: list[dict], market_date: str) -> list[dict]:
 
 def program_summary(value, table: list[dict], market_date: str) -> dict | None:
     """What the report page will show for this draft's valuation, for the reviewer and the repair writer."""
-    if pricing_inputs(value) is None or problems(value, table):
+    if not isinstance(value, dict) or "not_priced" in value or problems(value, table):
         return None
     try:
-        calc = compute(value, table, market_date)
-    except ValueError as exc:
+        calc = compute_validated(value, table, market_date)
+    except CalculationError as exc:
         return {"error": str(exc)}
     v2 = calc["v2"]
     return {"rule": RULE_V2, "close": calc["close"], "hurdle_price": round(v2["support_below"], 2),

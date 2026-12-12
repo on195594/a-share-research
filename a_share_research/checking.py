@@ -302,7 +302,7 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
     old_h = valuation.finite_number(anchor.get("hurdle_price"))
     if old_h is not None and old_h > 0:
         try:
-            calc = valuation.compute(value, material.table, material.market_date)
+            calc = valuation.compute_validated(value, material.table, material.market_date)
             new_h = valuation.finite_number((calc.get("v2") or {}).get("support_below"))
         except ValueError:
             new_h = None
@@ -421,7 +421,7 @@ def check(report: dict, material: Material) -> list[dict]:
     stance = report.get("stance")
     if not material.extra.get("feedback") or stance is not None:
         problems += [{"where": "stance", "problem": p}
-                     for p in stances.problems(stance, material.table, value, material.market_date)]
+                     for p in stances.problems(stance, material.table, None if val_problems else value, material.market_date)]
     if isinstance(stance, dict):
         item_sections.append(("stance.text", [stance]))
     for section, items in item_sections:
