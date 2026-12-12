@@ -93,6 +93,89 @@ def test_storage_fault_does_not_save_receipt(policy_setup):
     assert conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()[0]==0
 
 
+def test_internally_balanced_cash_tamper_cannot_increase_sizing_budget(policy_setup):
+    from a_share_research import gate
+    from a_share_research.policy.models import MonitorSnapshot
+
+    path, conn, principals, _, active, _, _ = policy_setup
+    saved = run(policy_setup)
+    account = saved["result"]["account"]
+    account["ledger_cash"] = account["portfolio_value"] = "1000000"
+    account["denominator_components"]["account_value"] = "1000000"
+    MonitorSnapshot.model_validate(saved["result"])  # internally consistent, but not the frozen input
+    conn.execute("DROP TRIGGER policy_evaluations_no_update")
+    conn.execute("UPDATE policy_evaluations SET result=? WHERE id=?", (gate.canonical(saved["result"]), saved["id"]))
+    with pytest.raises(registry.PolicyError, match="评估记录或采集来源损坏"):
+        service.position_size(conn, principals["assistant"], path, "cash", active["id"], saved["id"],
+                              dict(code="600900", price=29.5, framework="A"))
+    assert registry.inspect(conn)
+    assert conn.execute("SELECT count(*) FROM policy_evaluations").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("action", ["monitor", "daily_brief"])
+@pytest.mark.parametrize("tamper", ["action", "fresh", "quote_day", "now", "offset"])
+def test_cross_day_signal_cannot_be_promoted_on_read(policy_setup, action, tamper):
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    from a_share_research import gate, overview
+    from a_share_research.policy.domain import PriceQuote
+    from a_share_research.tools.registry import Context, ToolError, invoke
+    from policy.helpers import stock
+
+    path, conn, principals, _, active, bundle, _ = policy_setup
+    bundle.now = datetime.fromisoformat("2026-12-06T10:00:00+08:00")
+    if tamper == "offset":
+        bundle.now = datetime.fromisoformat("2026-12-05T08:00:00+08:00")
+    bundle.quote_day = date(2026, 12, 4)
+    position = stock(shares=500)
+    condition, = position.analysis.l3_conditions
+    condition.status, condition.action_level = "triggered", "exit"
+    bundle.cycles = [position]
+    bundle.ledger_cash = Decimal(950000)
+    bundle.quotes = {"600036": PriceQuote(price=100, quote_date="2026-12-04", quote_time="15:00:03",
+                                           previous_close=100, industry_change_pct=0, source="sina")}
+    ctx = Context(conn, path, principals["assistant"])
+    request = dict(request_id="weekend", expected_activation_id=active["id"])
+    evaluate = service.evaluate_monitor if action == "monitor" else service.evaluate_daily_brief
+    saved = evaluate(conn, principals["assistant"], path, **request)
+    args = dict(evaluation_id=saved["id"])
+    assert invoke(ctx, "policy_evaluation", args)["data"] == saved
+    result, inputs = saved["result"], saved["input"]
+    snapshot = result if action == "monitor" else result["snapshot"]
+    assert snapshot["action_status"] == "review_candidate" and snapshot["data_status"] == "complete"
+    assert any(item["candidate"] == "trade" for item in snapshot["escalations"])
+    if tamper == "offset":
+        snapshot.update(as_of="2026-12-04T23:00:00-01:00", action_status="trade_candidate", requires_user_confirmation=True)
+        snapshot["holdings"][0]["quote"]["status"] = "fresh"
+    elif tamper == "action":
+        snapshot.update(action_status="trade_candidate", requires_user_confirmation=True)
+    elif tamper == "fresh":
+        snapshot["holdings"][0]["quote"]["status"] = "fresh"
+    elif tamper == "quote_day":
+        inputs["quote_day"] = "2026-12-06"
+    else:
+        inputs["now"] = "2026-12-06T11:00:00+08:00"
+    conn.execute("DROP TRIGGER policy_evaluations_no_update")
+    conn.execute("UPDATE policy_evaluations SET input=?,result=? WHERE id=?",
+                 (gate.canonical(inputs), gate.canonical(result), saved["id"]))
+    with pytest.raises(ToolError) as rejected:
+        invoke(ctx, "policy_evaluation", args)
+    assert rejected.value.status == 409
+    with pytest.raises(registry.PolicyError, match="评估记录或采集来源损坏"):
+        evaluate(conn, principals["assistant"], path, **request)
+    if action == "monitor":
+        with pytest.raises(overview.research_queries.RequestError) as caught:
+            overview.monitor_detail(conn, saved["id"])
+        assert caught.value.status == 409
+        for tool, proposal in [("position_size", dict(code="600900", price=29.5, framework="A")),
+                               ("portfolio_scenario", dict(sales={"600036": 100}, fees=5.0))]:
+            with pytest.raises(registry.PolicyError, match="评估记录或采集来源损坏"):
+                getattr(service, tool)(conn, principals["assistant"], path, tool, active["id"], saved["id"], proposal)
+    assert registry.inspect(conn)
+    assert conn.execute("SELECT count(*) FROM policy_evaluations").fetchone()[0] == 1
+
+
 def test_context_tamper_is_found_in_read_and_inspection(policy_setup):
     setup = policy_setup
     _,conn,principals,_,_,_,_=setup

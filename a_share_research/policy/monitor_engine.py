@@ -335,6 +335,34 @@ def _denominator(cycles, quotes, cash, now, session, parameters, account_scope):
                                off_account_strategy_cash=off_account)
 
 
+def read_snapshot(raw, inputs):
+    """Check a persisted result against the session and valuation inputs frozen with it."""
+    frozen = Capture.model_validate(inputs)
+    now, day = _shanghai(frozen.now), frozen.quote_day
+    snapshot = models.MonitorSnapshot.model_validate(raw)
+    if datetime.fromisoformat(snapshot.as_of) != now or day > now.date():
+        raise ValueError('评估时间与冻结输入不符')
+    if day != now.date() and snapshot.action_status != 'review_candidate':
+        raise ValueError('跨日监控只能形成复核候选')
+    for row, facts in zip(snapshot.holdings, _stock_cycles(frozen.cycles), strict=True):
+        cycle = facts.cycle
+        if (row.cycle_id, row.code, row.shares) != (cycle.cycle_id, cycle.code, cycle.shares):
+            raise ValueError('监控持仓与冻结周期不符')
+        expected = _quote_view(frozen.quotes.get(row.code), row.code, day.isoformat(), now.date().isoformat(), [], [])
+        if row.quote.model_dump() != expected:
+            raise ValueError('监控行情与冻结报价不符')
+    quotes = frozen.quotes if frozen.valuation_quotes is None else frozen.valuation_quotes
+    params = _denominator(frozen.cycles, quotes, frozen.ledger_cash, now, day.isoformat(),
+                          frozen.risk_policy, frozen.account_scope)
+    account = snapshot.account
+    if account.risk_policy != risk.snapshot_parameters(frozen.risk_policy):
+        raise ValueError('监控风险参数与冻结输入不符')
+    if (account.ledger_cash != frozen.ledger_cash or account.portfolio_value != params.portfolio_value
+            or any(getattr(account, k) != v for k, v in params.denominator_evidence().items())):
+        raise ValueError('监控分母与冻结的现金、持仓或估值行情不符')
+    return snapshot
+
+
 def _concentration(rows, industries, denominator, limit):
     groups = {}
     for row in rows:
@@ -440,7 +468,7 @@ def evaluate_monitor(
     prior_close = session != now.date()
     clean = (status == 'complete' and not prior_close and not escalations and not gaps and
              valuation == 'exact' and active == priced and budget['risk_budget_status'] == 'within_budget')
-    trade = status == 'complete' and not prior_close and any(e.candidate == 'trade' for e in escalations)
+    trade = models.trade_candidate(status, not prior_close, escalations)
     review = 'blocked' if status in ('stale', 'unavailable', 'conflicted') else 'cleared' if clean else 'review_required'
     stop_reason = 'clean_fast_gate' if clean else None
     source = 'ledger_cash_and_quotes'
@@ -571,6 +599,22 @@ class DividendHistory(Value):
     source_as_of: date | None = None
     error_code: str | None = None
     error_type: str | None = None
+
+
+class Capture(Value):
+    risk_policy: dict
+    account_scope: str
+    ledger_cash: Money
+    cycles: list[CycleFacts]
+    now: datetime
+    quote_day: date
+    quotes: dict[str, PriceQuote | None] = Field(default_factory=dict)
+    valuation_quotes: dict[str, PriceQuote | None] | None = None
+    industry_result: MarketDataResult[dict[str, str]] | None = None
+    research_result: dict | None = None
+    previous_state: models.StopState | None = None
+    market_snapshot: dict | None = None
+    histories: dict[str, DividendHistory] = Field(default_factory=dict)
 
 
 def _implemented(row):

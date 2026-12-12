@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from a_share_research import api_keys, db, gate, research_queries
-from a_share_research.policy import identity, risk
+from a_share_research.policy import identity, models, risk
 from a_share_research.research_queries import read_policy_activation as _current
 
 
@@ -294,9 +294,14 @@ def guide(conn, principal, name):
     return dict(identity=manifest['identity'], code_commit=commit, path=name, content=content)
 
 
+class Evaluation(dict):
+    """Preserve the stored JSON verbatim; reuse its checked model within this read."""
+    snapshot: models.MonitorSnapshot | None = None
+
+
 def _evaluation(row):
     try:
-        result = dict(row)
+        result = Evaluation(row)
         for field in ('input', 'result', 'capture_context'):
             result[field] = gate.loads_strict(result[field])
             if not isinstance(result[field], dict):
@@ -310,12 +315,16 @@ def _evaluation(row):
                 or context['request']['expected_activation_id'] != result['activation_id']):
             raise ValueError('评估来源或激活指针不一致')
         result['mode'] = context['mode']
+        if action in ('policy.monitor', 'policy.daily_brief'):
+            raw = result['result'] if action == 'policy.monitor' else result['result']['snapshot']
+            from a_share_research.policy.monitor_engine import read_snapshot
+            result.snapshot = read_snapshot(raw, result['input'])
         return result
     except (ValueError, KeyError, TypeError) as exc:
         raise PolicyError('评估记录或采集来源损坏') from exc
 
 
-def _checked_evaluation(conn, row):
+def _checked_evaluation(conn, row, *, parent=None):
     receipt = _evaluation(row)
     if receipt['mode'] in ('derived_position_size', 'derived_portfolio_scenario'):
         try:
@@ -324,15 +333,16 @@ def _checked_evaluation(conn, row):
             parent_id = reference['id']
             if type(parent_id) is not int or not 0 < parent_id < receipt['id']:
                 raise ValueError('父评估编号无效')
-            parent_row = conn.execute('SELECT * FROM policy_evaluations WHERE id=?', (parent_id,)).fetchone()
-            if parent_row is None:
-                raise ValueError('父评估不存在')
-            parent = _evaluation(parent_row)
+            if parent is None:
+                parent_row = conn.execute('SELECT * FROM policy_evaluations WHERE id=?', (parent_id,)).fetchone()
+                if parent_row is None:
+                    raise ValueError('父评估不存在')
+                parent = _evaluation(parent_row)
             if (parent['mode'] != 'service_monitor_capture' or parent['identity'] != receipt['identity']
                     or parent['activation_id'] != receipt['activation_id']
                     or parent['capture_context']['source'] != context['source']
                     or parent['input']['risk_policy'] != bundle['risk_policy']
-                    or reference != dict(id=parent_id, input_hash=gate.digest(parent['input']),
+                    or reference != dict(id=parent['id'], input_hash=gate.digest(parent['input']),
                                          result_hash=gate.digest(parent['result']))
                     or context['request']['monitor_evaluation_id'] != parent_id
                     or context['request']['proposal'] != bundle['proposal']):

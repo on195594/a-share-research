@@ -9,6 +9,7 @@ from typing import Annotated, ClassVar, Literal
 from pydantic import Field, StrictBool, StrictInt, field_validator, model_validator
 
 from a_share_research.account.reconciliation import Code, Money, Value
+from a_share_research.core.market_data import SHANGHAI_TZ
 from a_share_research.policy import research_cards, risk
 
 
@@ -372,6 +373,11 @@ class MonitorAccountSummary(Value):
         risk.validate_parameters(parameters)
         return parameters
 
+
+def trade_candidate(status, same_day, escalations):
+    return status == 'complete' and same_day and any(e.candidate == 'trade' for e in escalations)
+
+
 class MonitorSnapshot(Value):
     as_of: str
     schema_version: Literal[2] = 2
@@ -397,6 +403,7 @@ class MonitorSnapshot(Value):
         stamp = datetime.fromisoformat(self.as_of)
         if stamp.utcoffset() is None:
             raise ValueError('监控快照须有时区')
+        stamp = stamp.astimezone(SHANGHAI_TZ)
         priced = sum(row.quote.status in ('fresh', 'prior_close') for row in self.holdings)
         if (self.quote_coverage.priced, self.quote_coverage.active) != (priced, len(self.holdings)):
             raise ValueError('行情覆盖范围与持仓报价不一致')
@@ -413,17 +420,16 @@ class MonitorSnapshot(Value):
             raise ValueError('评估时点不在政策生效期间')
         self._verify_risk()
         self._verify_research(stamp.date())
-        if self.requires_user_confirmation != (self.action_status == 'trade_candidate'):
-            raise ValueError('交易候选必须由所有者确认')
-        if self.action_status == 'trade_candidate' and (
-            self.data_status != 'complete' or not any(e.candidate == 'trade' for e in self.escalations)
-        ):
-            raise ValueError('交易候选缺少完整资料或交易信号')
+        same_day = all(h.quote.status == 'fresh' and h.quote.quote_date == stamp.date().isoformat()
+                       for h in self.holdings)
+        trade = trade_candidate(self.data_status, same_day, self.escalations)
+        if (self.action_status == 'trade_candidate') != trade or self.requires_user_confirmation != trade:
+            raise ValueError('交易候选及确认要求与当日行情或信号不一致')
         if (self.review_status == 'cleared' or self.action_status == 'no_action' or self.stop_reason) and not (
             self.stop_reason == 'clean_fast_gate' and self.review_status == 'cleared' and self.action_status == 'no_action'
             and self.data_status == 'complete' and self.valuation_status == 'exact'
             and self.account.risk_budget_status == 'within_budget' and self.account.portfolio_value is not None
-            and self.quote_coverage.complete and not self.escalations and not self.data_gaps
+            and same_day and self.quote_coverage.complete and not self.escalations and not self.data_gaps
             and all(h.quote.status == 'fresh' and h.quote.price is not None and h.quote.price > 0
                     and h.shares is not None and h.shares > 0 and h.framework and h.framework_confident
                     and h.stop_loss_15 is not None and h.quote.price > h.stop_loss_15

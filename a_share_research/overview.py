@@ -465,7 +465,7 @@ def _policy(saved, holding=None):
 
     if holding is None:
         return reference | {k: result[k] for k in ('action_status', 'review_status', 'data_status')} | {
-            'status_text': models.monitor_status(models.MonitorSnapshot.model_validate(result)),
+            'status_text': models.monitor_status(saved.snapshot),
             **issues(None),
             'figures': account_figures(result['account'])}
     captured = next((h for h in result['holdings'] if h['cycle_id'] == holding['cycle_id']), None)
@@ -623,7 +623,8 @@ def attention(saved):
     """The saved evaluation's alerts grouped by urgency, worded as the evaluation page words them."""
     if saved is None:
         return None
-    groups = models.monitor_attention(models.MonitorSnapshot.model_validate(saved['result']))
+    snapshot = saved.snapshot if isinstance(saved, policies.Evaluation) else models.MonitorSnapshot.model_validate(saved['result'])
+    groups = models.monitor_attention(snapshot)
     return {k: [{'who': who, 'text': text} for who, text in groups[k]] for k in ('urgent', 'review', 'watch')}
 
 

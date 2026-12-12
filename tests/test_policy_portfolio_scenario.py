@@ -1,5 +1,6 @@
 """Derived scenario transport contracts; fixture scenarios are NOT financial evidence."""
 from copy import deepcopy
+from decimal import Decimal
 import sqlite3
 
 from fastapi.testclient import TestClient
@@ -8,7 +9,7 @@ import pytest
 from a_share_research import api_keys
 from a_share_research.policy import registry, service
 from a_share_research.policy.portfolio_scenario import compare
-from policy.helpers import snapshot, stock
+from policy.helpers import stock
 from support.mcp import ORIGIN, tool_data, tool_error
 from a_share_research import gate
 
@@ -60,15 +61,17 @@ def test_unavailable_reference_hashes_idempotence_no_capture_or_account_write(po
             run(setup, parent, **changed)
 
 
-def test_ready_captured_snapshot_transport_matches_pure_comparison(policy_setup, monkeypatch):
-    path, conn, principals, manifest, active, _, _ = policy_setup
-    view = snapshot([stock('600000', shares=100, price=10)], policy=manifest['parameters'], ledger_cash=99000)
-    monkeypatch.setattr(service, '_calculate', lambda *args: view)
+def test_ready_captured_snapshot_transport_matches_pure_comparison(policy_setup):
+    path, conn, principals, _, active, bundle, _ = policy_setup
+    bundle.cycles = [stock('600000', shares=100, price=10, now=bundle.now)]
+    bundle.ledger_cash = Decimal(99000)
+    bundle.quotes = {'600000': service.domain.PriceQuote(price=10, previous_close=10, industry_change_pct=0,
+                      quote_date=bundle.quote_day.isoformat(), quote_time='15:00:00', source='fixture')}
     before = account_rows(conn)
     parent = service.evaluate_monitor(conn, principals['assistant'], path, 'captured-scenario', active['id'])
     saved = run(policy_setup, parent)
     assert saved['result']['status'] == 'ready'
-    expected = service.ScenarioResult(status='ready', scenario=compare(view, PROPOSAL['sales'], fees=PROPOSAL['fees']))
+    expected = service.ScenarioResult(status='ready', scenario=compare(parent['result'], PROPOSAL['sales'], fees=PROPOSAL['fees']))
     assert saved['result'] == expected.model_dump(mode='json')
     assert account_rows(conn) == before and registry.inspect(conn) == []
 

@@ -66,22 +66,23 @@ def account(tmp_path, bind_account, monkeypatch):
             db.save_report(conn, run, code, 'fixture', '2026Q3', passed, None, {})
 
         initialize_open_baselines(conn, assistant, 'fixture', sha)
-        context = dict(mode='service_monitor_capture', request=dict(action='policy.monitor', expected_activation_id=1),
-                       source=policy_service.watermarks(conn))
-        opportunity = dict(code='600995', close=7, close_date='2026-12-01', verdict='值得继续研究', card_status='有效',
-                           stance_action='等价格', stance_price=7, stance_valid_until='2026-12-31')
-        result = dict(as_of=AS_OF.isoformat(), account=dict(total_stop_risk_pct=5, risk_policy=PARAMETERS),
-                      escalations=[dict(code='600991', reason_code='risk_budget_exceeded', detail='private scope')],
-                      holdings=[dict(code='600991', stop_risk_pct=3, alerts=[
-                          dict(level='red', category='holding_deterioration', reason_code='margin', status='active',
-                               review_due='2026-12-04', evidence='private broker receipt')])],
-                      review_prompts=[dict(code='600995', kind='research_opportunity', detail='long alert text')],
-                      research=dict(candidates=[opportunity]))
-        conn.execute("""INSERT INTO policy_evaluations
-            (identity,activation_id,created_at,created_by,request_id,input,result,capture_context)
-            VALUES (?,1,?,?,'monitor','{}',?,?)""",
-            (manifest['identity'], AS_OF.isoformat(), owner.key_id,
-             gate.canonical(result), gate.canonical(context)))
+        from policy.helpers import stock
+
+        alert = dict(level='red', category='holding_deterioration', reason_code='margin', reason='private scope',
+                     opened_at=AS_OF, updated_at=AS_OF, review_due='2026-12-04', evidence='private broker receipt')
+        card = dict(code='600995', report_id=5, status='有效', verdict='值得继续研究',
+                    current=dict(last_close=7, last_close_date='2026-12-01', note='long alert text'),
+                    stance_calc=dict(action='等价格', price=7, valid_until='2026-12-31'))
+        # An earlier standalone capture: 300 × 2.00 stop exposure / 20000 portfolio = 3%.
+        capture = policy_service.Capture(
+            risk_policy=PARAMETERS, account_scope=PARAMETERS['account_scope'], ledger_cash=17000,
+            cycles=[stock('600991', shares=300, price=10, now=AS_OF, alerts=[alert])],
+            now=AS_OF, quote_day=AS_OF.date(), research_result=dict(status='ok', cards=[card]),
+            quotes={'600991': policy_service.domain.PriceQuote(price=10, previous_close=10, industry_change_pct=0,
+                      quote_date='2026-12-01', quote_time='15:00:00', source='fixture')})
+        with monkeypatch.context() as patch:
+            patch.setattr(policy_service, '_bounded_collect', lambda *_: capture)
+            policy_service.evaluate_monitor(conn, assistant, tmp_path / 'app.db', 'monitor', 1)
 
         history = {'600991': ['10.02', '15', '14'], '600992': [None, '12', '11'], '600993': [None, None, '9']}
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
@@ -337,7 +338,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         dict(code='600998', name='分批候选', ready=False, thresholds=[None], reason='研究立场为现在分批（报告 7 日内）',
              card=material['holding_cards']['600991'] | dict(stance_action='现在分批', stance_price=None, stance_valid_until=None))]
     assert snapshot.evidence_refs == dict(report_ids=[5, 4], monitor_evaluation_ids=[1], candidate_report_ids=[6, 7, 9])
-    assert material['monitor'] == dict(as_of=AS_OF.isoformat(), over_budget=[dict(code='600991', risk_pct=3, limit_pct=2)],
+    assert material['monitor'] == dict(as_of=AS_OF.isoformat(), over_budget=[dict(code='600991', risk_pct='3.00', limit_pct='2.0')],
         at_wait_price=[dict(code='600995', close_date='2026-12-01', close=7, stance_price=7, stance_valid_until='2026-12-31')],
         alerts=[dict(code='600991', level='red', category='holding_deterioration', reason_code='margin',
                      status='active', review_due='2026-12-04')])

@@ -160,7 +160,9 @@ def adjudicate(holdings: dict[str, Holding], closes: dict[str, Decimal], legs: l
 
 
 def compare(snapshot: MonitorSnapshot | dict, sales: dict[str, int], *, fees: Decimal, cash: Decimal | None = None) -> dict:
-    snapshot = MonitorSnapshot.model_validate(snapshot).model_dump()
+    if not isinstance(snapshot, MonitorSnapshot):
+        snapshot = MonitorSnapshot.model_validate(snapshot)
+    snapshot = snapshot.model_dump()
     if not sales or any(not re.fullmatch(r"[0-9]{6}", code) or not risk.valid_shares(n)
                         for code, n in sales.items()):
         raise ValueError("须明确指定代码和正整数卖出股数")

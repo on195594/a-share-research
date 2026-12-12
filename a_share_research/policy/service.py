@@ -22,11 +22,11 @@ from a_share_research.account import cycle_store, ledger, position_store
 from a_share_research.account.cycle_models import CycleBaselineInitRequest, CyclePolicyBaseline
 from a_share_research.account.positions import Cycle, PositiveId
 from a_share_research.account.reconciliation import Code, Event, Money, Value, money
-from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import domain, models, monitor_engine as engine, registry, risk
 from a_share_research.policy.account_view import account_watermarks as watermarks
 from a_share_research.policy.portfolio_scenario import compare
 from a_share_research.policy.position_size import size
+from a_share_research.policy.monitor_engine import Capture
 
 log = logging.getLogger(__name__)
 CAPTURE_TIMEOUT = 25
@@ -106,22 +106,6 @@ def cycle_facts(conn, account_id: str, *, seed_reference_cost: Money | None = No
                                        events=steps, position_distributions=distributions[cid],
                                        seed_reference_cost=seed_reference_cost if seeded_sleeve else None))
     return facts
-
-
-class Capture(Value):
-    risk_policy: dict
-    account_scope: str
-    ledger_cash: Money
-    cycles: list[engine.CycleFacts]
-    now: datetime
-    quote_day: date
-    quotes: dict[str, domain.PriceQuote | None] = Field(default_factory=dict)
-    valuation_quotes: dict[str, domain.PriceQuote | None] | None = None
-    industry_result: MarketDataResult[dict[str, str]] | None = None
-    research_result: dict | None = None
-    previous_state: models.StopState | None = None
-    market_snapshot: dict | None = None
-    histories: dict[str, engine.DividendHistory] = Field(default_factory=dict)
 
 
 def _read_capture(conn, source, parameters, action, request) -> Capture:
@@ -262,15 +246,16 @@ def _existing(conn, principal, request_id, request):
     return saved
 
 
-def _save(conn, principal, request_id, request, manifest, source, mode, bundle, result):
+def _save(conn, principal, request_id, request, manifest, source, mode, bundle, result, *, parent=None):
     stamp = db.now()
     context = dict(request=request, source=source, mode=mode, code_commit=os.environ.get('GIT_COMMIT') or None)
     cursor = conn.execute('''
         INSERT INTO policy_evaluations(identity,activation_id,created_at,created_by,request_id,input,result,capture_context)
-        VALUES(?,?,?,?,?,?,?,?)
+        VALUES(?,?,?,?,?,?,?,?) RETURNING *
     ''', (manifest['identity'], request['expected_activation_id'], stamp, principal.key_id, request_id,
           gate.canonical(bundle), gate.canonical(result.model_dump(mode='json')), gate.canonical(context)))
-    return registry.evaluation(conn, principal, cursor.lastrowid)
+    # _existing authorized this write transaction; the parent was read under the same lock.
+    return registry._checked_evaluation(conn, cursor.fetchone(), parent=parent)
 
 
 def _request(action, expected_activation_id, **fields):
@@ -371,12 +356,7 @@ def _derived(conn, principal, request_id, expected_id, parent_id, proposal):
                 or parent['activation_id'] != expected_id or source != watermarks(conn)
                 or parent['input'].get('risk_policy') != manifest['parameters']):
             raise registry.PolicyError('请先取得当前账本与生效政策的监控回执')
-        try:
-            snapshot = models.MonitorSnapshot.model_validate(parent['result'])
-        except ValueError as exc:
-            raise registry.PolicyError('父监控评估结果损坏') from exc
-        if snapshot.account.risk_policy != risk.snapshot_parameters(manifest['parameters']):
-            raise registry.PolicyError('父监控评估结果与生效风险参数不一致')
+        snapshot = parent.snapshot
         reference = dict(id=parent_id, input_hash=gate.digest(parent['input']), result_hash=gate.digest(parent['result']))
         bundle = dict(risk_policy=manifest['parameters'], monitor_evaluation=reference, proposal=request['proposal'])
         try:
@@ -386,7 +366,7 @@ def _derived(conn, principal, request_id, expected_id, parent_id, proposal):
                 result = ScenarioResult(status='ready', scenario=compare(snapshot, **proposal.model_dump()))
         except (ValueError, OverflowError) as exc:
             result = (PositionResult if position else ScenarioResult)(status='unavailable', error=str(exc))
-        return _save(conn, principal, request_id, request, manifest, source, f'derived_{action}', bundle, result)
+        return _save(conn, principal, request_id, request, manifest, source, f'derived_{action}', bundle, result, parent=parent)
 
 
 def position_size(conn, principal, database, request_id, expected_activation_id, monitor_evaluation_id, proposal):

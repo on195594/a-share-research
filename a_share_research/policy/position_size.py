@@ -19,7 +19,9 @@ TRANCHES = (("1/3", 1), ("2/3", 2), ("1", 3))
 
 
 def size(snapshot: MonitorSnapshot | dict, code: str, price: Decimal, framework: str, *, cash: Decimal | None = None) -> dict:
-    snapshot = MonitorSnapshot.model_validate(snapshot).model_dump()
+    if not isinstance(snapshot, MonitorSnapshot):
+        snapshot = MonitorSnapshot.model_validate(snapshot)
+    snapshot = snapshot.model_dump()
     if not re.fullmatch(r"[0-9]{6}", code):
         raise ValueError("代码须为六位数字")
     if not risk.positive_number(price):

@@ -8,7 +8,7 @@ import pytest
 
 from a_share_research import market
 from a_share_research.core.providers import tushare_fundamentals
-from a_share_research.policy import portfolio_scenario, position_size
+from a_share_research.policy import models, portfolio_scenario, position_size
 from a_share_research.policy.domain import PriceQuote
 from policy.helpers import snapshot, stock
 
@@ -192,6 +192,11 @@ def test_closed_market_never_forms_a_trade_candidate(now, action) -> None:
     assert [(item["reason_code"], item["candidate"]) for item in payload["escalations"]] == [("l3_candidate", "trade")]
     assert payload["action_status"] == action
     assert payload["requires_user_confirmation"] is (action == "trade_candidate")
+    assert models.MonitorSnapshot.model_validate(payload).action_status == action
+    if now == SUNDAY:
+        with pytest.raises(ValueError, match="交易候选"):
+            models.MonitorSnapshot.model_validate(payload | {"action_status": "trade_candidate",
+                                                              "requires_user_confirmation": True})
 
 
 @pytest.mark.parametrize("now, quote_day, quote_time, status", [

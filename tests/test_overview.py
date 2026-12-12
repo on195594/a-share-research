@@ -172,15 +172,19 @@ def test_archived_monitor_detail_keeps_a_readable_permalink(ledger_monitor, web,
     assert '已归档' in html(web.monitor_detail(owner_request('/policy/evaluations/1316'), 1316))
 
 
-def test_corrupt_monitor_is_a_gap_in_overviews_and_a_conflict_on_its_deep_link(ledger_monitor, web, owner_request):
+@pytest.mark.parametrize("corruption", ["activation", "cross_day"])
+def test_corrupt_monitor_is_a_gap_in_overviews_and_a_conflict_on_its_deep_link(ledger_monitor, web, owner_request, corruption):
     configured = ledger_monitor
     (_, conn, _, _, _), _, _, _ = configured
     receipt = save_monitor(configured)
     conn.execute('DROP TRIGGER policy_evaluations_no_update')
-    tampered_ctx = json.loads(json.dumps(receipt['capture_context']))
-    tampered_ctx['request']['expected_activation_id'] = 999999
-    conn.execute("UPDATE policy_evaluations SET capture_context=? WHERE id=?",
-                 (json.dumps(tampered_ctx), receipt['id']))
+    if corruption == "activation":
+        receipt['capture_context']['request']['expected_activation_id'] = 999999
+    else:
+        receipt['input']['quote_day'] = '2026-11-01'
+        receipt['result'].update(action_status='trade_candidate', requires_user_confirmation=True)
+    conn.execute("UPDATE policy_evaluations SET capture_context=?,input=?,result=? WHERE id=?",
+                 tuple(json.dumps(receipt[k]) for k in ('capture_context', 'input', 'result')) + (receipt['id'],))
 
     portfolio = overview.portfolio_overview(conn)
     holding, = portfolio['holdings']
