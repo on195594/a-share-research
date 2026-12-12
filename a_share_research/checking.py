@@ -383,11 +383,7 @@ def check(report: dict, material: Material) -> list[dict]:
     # An included disclosure needs a citation that will survive publication.
     disposition_body = report if material.extra.get("feedback") else report | {"methods": None}
     problems = _disposition_problems(disposition_body, material.extra.get("events") or [], registry)
-    if not isinstance(report.get("gaps", []), list) or not all(isinstance(g, str) for g in report.get("gaps", [])):
-        problems.append({"where": "gaps", "problem": "gaps 必须是字符串数组"})
-    if report.get("verdict") not in VERDICTS:
-        problems.append({"where": "verdict", "problem": f"verdict 必须是 {VERDICTS} 之一"})
-    summary = str(report.get("summary", ""))
+    summary = report.get("summary", "")
     if not summary.startswith(tuple(VERDICTS)):
         problems.append({"where": "summary", "problem": "summary 必须以结论词开头"})
     if REF_IN_TEXT.search(summary):
@@ -407,7 +403,7 @@ def check(report: dict, material: Material) -> list[dict]:
     if prior := material.extra.get("prior"):
         problems += agenda.problems(prior_status, prior)
         # An empty agenda legitimately yields []; structure was just checked above.
-        if isinstance(prior_status, list) and prior_status:
+        if prior_status:
             item_sections.append(("prior_status", prior_status))
     elif "prior_status" in report:
         problems.append({"where": "prior_status", "problem": "本次没有旧议程（无 prior），不应输出 prior_status"})
@@ -430,20 +426,16 @@ def check(report: dict, material: Material) -> list[dict]:
         item_sections.append(("stance.text", [stance]))
     for section, items in item_sections:
         whole = section.split(".")[0] if "." in section else None  # one-object fields: valuation, stance
-        if not isinstance(items, list) or (not items and section != "methods"):
+        if items is None or (not items and section != "methods"):
             problems.append({"where": whole or section, "problem": f"{section} 该段缺失或为空"})
             continue
         for i, item in enumerate(items):
             where = whole or f"{section}[{i}]"
-            if (not isinstance(item, dict) or not isinstance(item.get("text"), str)
-                    or whole and not item["text"].strip()):
+            if whole and not item["text"].strip():
                 problems.append({"where": where, "problem": "条目必须包含 text 和 cites"})
                 continue
             cites = item.get("cites") or []
-            if not isinstance(cites, list) or not all(isinstance(c, dict) for c in cites):
-                problems.append({"where": where, "problem": "cites 必须是出处对象数组"})
-                continue
-            if REF_IN_TEXT.search(str(item.get("text", ""))):
+            if REF_IN_TEXT.search(item["text"]):
                 problems.append({"where": where, "problem": "text 中不要写出处编号"})
             status = item.get("status")
             if not cites and not (section == "prior_status" and isinstance(status, str) and status in agenda.NO_EVIDENCE):

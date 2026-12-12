@@ -306,6 +306,10 @@ async def test_null_patch_and_forged_issue_id_cannot_change_the_bound_draft(scan
     async with connected(run) as client:
         submitted = await client.call_tool("submit_draft", {"draft": good})
         assert not submitted.is_error and submitted.structured_content["status"] == "review"
+        for broken in ({}, {"version": 1}, {"issues": []}, decision | {"version": 1.0},
+                       decision | {"resolutions": [{"id": "issue-1", "status": "done", "reason": "理由"}]}):
+            invalid = await client.call_tool("review_decide", broken)
+            assert invalid.is_error and not run.ledger.rounds and run.draft == good and run.stage == "review"
         forged = await client.call_tool("review_decide", decision | {"issues": [question | {"id": "issue-1"}]})
         assert forged.is_error and "$.issues[0]" in forged.structured_content["error"]
         assert not run.ledger.rounds
@@ -320,9 +324,22 @@ async def test_null_patch_and_forged_issue_id_cannot_change_the_bound_draft(scan
 
         issue_id = run.ledger.pending()[0]["id"]
         risk = good["risks"][0]
-        # Keep the original citations and distinguish the observed decline from its persistence.
         revised = risk | {"text": risk["text"] + "是否持续仍需下一期披露。"}
         rebuttal = {"id": issue_id, "reason": "原稿已列出观察现金流恢复的检查点。", "evidence": risk["cites"]}
+        binding = run.ledger.snapshot()
+        for patch, path in [
+            ([], "$.patch"), ({"ops": [], "risks": good["risks"]}, "$.patch"), ({"ops": [None]}, "$.patch.ops[0]"),
+            ({"ops": [{"op": "replace", "where": "risks[0]", "value": None}]}, "$.patch.ops[0].value"),
+            ({"verdict": None}, "$.patch.verdict"), ({"summary": []}, "$.patch.summary"),
+            ({"gaps": [risk]}, "$.patch.gaps[0]"), ({"rebuttals": rebuttal}, "$.patch.rebuttals"),
+            ({"rebuttals": [rebuttal | {"status": "resolved"}]}, "$.patch.rebuttals[0]"),
+            ({"rebuttals": [rebuttal | {"evidence": []}]}, "$.patch.rebuttals[0].evidence"),
+            ({"rebuttals": [rebuttal | {"evidence": [risk["text"]]}]}, "$.patch.rebuttals[0].evidence[0]"),
+        ]:
+            rejected = await client.call_tool("submit_patch", {"patch": patch})
+            assert rejected.is_error and path in rejected.structured_content["error"]
+            assert run.draft == good and run.stage == "repair" and run.ledger.snapshot() == binding
+        # Keep the original citations and distinguish the observed decline from its persistence.
         patched = await client.call_tool("submit_patch", {"patch": {
             "ops": [{"op": "delete", "where": "risks[0]"}, {"op": "add", "where": "risks", "value": revised},
                     {"op": "replace", "where": "checkpoints[0]", "value": good["checkpoints"][0]}],

@@ -97,14 +97,10 @@ def test_optional_scalar_replacements_do_not_rewrite_other_fields():
 
 
 @pytest.mark.parametrize("patch,match", [
-    ([], "补丁须为对象"),
-    ({"ops": [], "risks": BODY["risks"]}, "不要输出完整报告"),
-    ({"ops": [None]}, r"ops\[0\]"),
     ({"ops": [replace("risks[-1]")]}, "章节或位置不存在"),
     ({"ops": [replace(f"risks[{len(BODY['risks'])}]")]}, "越界"),
     ({"ops": [replace(), replace()]}, "重复操作"),
     ({"ops": [replace(), {"op": "delete", "where": "risks[2]"}]}, "既删又改"),
-    ({"ops": [replace(value=None)]}, "条目对象"),
 ])
 def test_malformed_patches_are_actionable_and_atomic(patch, match):
     draft, before = deepcopy(BODY), deepcopy(patch)
@@ -165,12 +161,6 @@ def test_feedback_missing_methods_can_be_repaired_to_empty_without_inventing_a_m
     merged = merge_repair_patch(draft, {}, [], material)
     assert merged["methods"] == []
     assert not any(p["where"] == "methods" for p in check(merged, material))
-
-
-def test_content_shape_errors_are_left_to_check_after_safe_merge():
-    patch = {"ops": [replace(value={"text": ITEM["text"]})], "verdict": None, "summary": [], "gaps": [ITEM]}
-    merged = merge_repair_patch(BODY, patch, [], MATERIAL)
-    assert {"verdict", "summary", "gaps", "risks[2]"} <= {p["where"] for p in check(merged, MATERIAL)}
 
 
 def test_unmentioned_item_mutation_invalidates_the_bound_review():
@@ -269,17 +259,13 @@ def test_rebuttal_carries_reason_and_id_but_only_independent_review_can_dismiss(
     assert ledger.accept(response, draft, {}, BODY["table"], digest(BODY)) == []
 
 
-@pytest.mark.parametrize("mutation", ["unknown", "duplicate", "status", "empty_reason", "empty_evidence", "bad_evidence", "not_array"])
+@pytest.mark.parametrize("mutation", ["unknown", "duplicate", "empty_reason"])
 def test_malformed_rebuttals_cannot_claim_resolution(mutation):
     ledger = pending_ledger()
     note = rebuttal(ledger)
     notes = [note]
     if mutation == "unknown": note["id"] = "unknown"
     if mutation == "duplicate": notes *= 2
-    if mutation == "status": note["status"] = "resolved"
     if mutation == "empty_reason": note["reason"] = " "
-    if mutation == "empty_evidence": note["evidence"] = []
-    if mutation == "bad_evidence": note["evidence"] = [ITEM["text"]]
-    if mutation == "not_array": notes = note
     with pytest.raises(RepairFormatError, match="rebuttals"):
         merge_repair_patch(BODY, {"ops": [], "rebuttals": notes}, ledger.pending(), MATERIAL)

@@ -149,14 +149,14 @@ def pending_ledger():
 
 @pytest.mark.parametrize("broken", [None, {}, {"issues": []}, {"version": 1}, []])
 def test_invalid_or_empty_review_is_not_legal_empty_issues(broken):
+    from a_share_research.research_mcp import VALIDATORS
     ledger = ReviewLedger()
-    with pytest.raises(ReviewFormatError):
-        accept(ledger, broken)
+    assert not VALIDATORS["review_decide"].is_valid(broken)
     assert ledger.rounds == []
     assert accept(ledger, payload(ledger, REVIEW["report"])) == []
 
 
-@pytest.mark.parametrize("mutation", ["missing", "unknown", "duplicate", "invalid_status", "no_evidence", "bad_target"])
+@pytest.mark.parametrize("mutation", ["missing", "unknown", "duplicate", "no_evidence", "bad_target"])
 def test_pending_issue_cannot_disappear_or_be_closed_by_invalid_resolution(mutation):
     ledger = pending_ledger()
     before = ledger.snapshot()
@@ -166,7 +166,6 @@ def test_pending_issue_cannot_disappear_or_be_closed_by_invalid_resolution(mutat
     if mutation == "missing": resolutions = []
     if mutation == "unknown": decision["id"] = "unknown"
     if mutation == "duplicate": resolutions *= 2
-    if mutation == "invalid_status": decision["status"] = "done"
     if mutation == "no_evidence": decision["evidence"] = []
     if mutation == "bad_target": decision["targets"] = ["risks[99]"]
     with pytest.raises(ReviewFormatError):
@@ -235,7 +234,7 @@ def test_risk_merge_requires_reviewed_destination_not_original_count_or_wording(
 
 def test_new_omission_needs_actual_evidence_and_relevance():
     ledger = ReviewLedger()
-    for key, bad in (("evidence", []), ("evidence", [{"ref": "no-such-row"}]), ("importance", ""), ("id", "old-id")):
+    for key, bad in (("evidence", []), ("evidence", [{"ref": "no-such-row"}]), ("importance", " ")):
         with pytest.raises(ReviewFormatError):
             accept(ledger, payload(ledger, REVIEW["report"], issues=[issue() | {key: bad}]))
         assert not ledger.rounds

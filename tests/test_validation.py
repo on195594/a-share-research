@@ -190,9 +190,12 @@ def test_output_schema_does_not_contain_relative():
 
 
 def test_repair_patch_rejects_relative_call():
-    from a_share_research.drafts import merge_repair_patch, RepairFormatError
-    with pytest.raises(RepairFormatError, match="只允许 ops、verdict、summary、gaps、valuation、stance、sources、rebuttals"):
-        merge_repair_patch(report(), {"relative": {"call": "跑赢", "confidence": 55}}, [], MATERIAL)
+    from a_share_research.research_mcp import VALIDATORS
+    from jsonschema import ValidationError
+
+    with pytest.raises(ValidationError, match="relative") as rejected:
+        VALIDATORS["submit_patch"].validate({"patch": {"relative": {"call": "跑赢", "confidence": 55}}})
+    assert rejected.value.json_path == "$.patch"
 
 
 def test_report_header_shows_relative_call():

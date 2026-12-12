@@ -132,10 +132,9 @@ class ReviewLedger:
     def accept(self, payload, report, registry, table, material_sha256):
         """Validate atomically; malformed or incomplete output leaves all pending issues intact."""
         draft = digest(report)
-        if (not isinstance(payload, dict) or type(payload.get("version")) is not int or payload.get("version") != 1
-                or payload.get("draft_sha256") != draft
-                or payload.get("material_sha256") != material_sha256
-                or not all(isinstance(payload.get(k), list) for k in ("issues", "resolutions", "risk_resolutions"))):
+        # JSON Schema const 1 also accepts 1.0; the protocol requires an integer.
+        if (type(payload["version"]) is not int or payload["draft_sha256"] != draft
+                or payload["material_sha256"] != material_sha256):
             raise ReviewFormatError("复核格式或草稿/材料绑定无效，未接受解决声明")
 
         def proof(item, *, targets=False, removable=False):
@@ -149,16 +148,12 @@ class ReviewLedger:
                 raise ReviewFormatError(label + "复核决定证据无效：" + "；".join(errors))
             listed = item.get("targets")
             # An empty list records that the flagged item itself was deleted from the new draft.
-            if targets and (not isinstance(listed, list) or not (listed or removable)
-                            or not all(isinstance(t, str) and target_exists(t, report) for t in listed)):
-                invalid = [t for t in listed if not (isinstance(t, str) and target_exists(t, report))] \
-                    if isinstance(listed, list) else listed
+            invalid = [t for t in listed or [] if not target_exists(t, report)]
+            if targets and (listed is None or not (listed or removable) or invalid):
                 raise ReviewFormatError(label + f"复核决定缺少新版条目去向：{invalid or '[]'} 不是新报告中存在的位置"
                                         + "（如 risks[0]、gaps[1]、summary" + ("；原条目已删除时为 []" if removable else "") + "）")
 
         def decisions(items, expected):
-            if any(not isinstance(i, dict) or not isinstance(i.get("id"), str) for i in items):
-                raise ReviewFormatError("复核决定 ID 无效")
             ids = [i["id"] for i in items]
             if len(ids) != len(set(ids)) or set(ids) != set(expected):
                 raise ReviewFormatError(f"复核决定 ID 须恰好为 {sorted(expected)}，实际为 {ids}")
@@ -167,9 +162,9 @@ class ReviewLedger:
         decisions(payload["resolutions"], pending)
         updated = deepcopy(self.issues)
         for resolution in payload["resolutions"]:
-            status = resolution.get("status")
-            if status not in ("resolved", "unresolved", "dismissed") or not _text(resolution.get("reason")):
-                raise ReviewFormatError(f"{resolution['id']}：复核问题状态须为 resolved/unresolved/dismissed 且附理由")
+            status = resolution["status"]
+            if status == "unresolved" and not _text(resolution["reason"]):
+                raise ReviewFormatError(f"{resolution['id']}：未解决的复核问题须附理由")
             if status != "unresolved":
                 original = pending[resolution["id"]]
                 proof(resolution, targets=status == "resolved",
@@ -180,22 +175,18 @@ class ReviewLedger:
         changes = self.risk_changes(report)
         decisions(payload["risk_resolutions"], changes)
         for resolution in payload["risk_resolutions"]:
-            if resolution.get("status") not in ("retained", "merged", "dismissed"):
-                raise ReviewFormatError(f"{resolution['id']}：原风险去向须为 retained/merged/dismissed")
             proof(resolution, targets=resolution["status"] != "dismissed")
 
         # IDs are assigned here, not by the writer or reviewer. New issues cannot impersonate old ones.
         seen = set()
         for index, issue in enumerate(payload["issues"]):
-            if (not isinstance(issue, dict) or "id" in issue or issue.get("type") not in ("omission", "claim", "question")
-                    or not all(_text(issue.get(k)) for k in ("where", "problem", "importance"))
+            if (not all(_text(issue[k]) for k in ("where", "problem", "importance"))
                     or issue["where"] != "missing" and not target_exists(issue["where"], report)):
                 raise ReviewFormatError(f"issues[{index}]：须有 type、problem、importance，where 须为新报告中存在的单个位置或 missing")
-            cites = issue.get("evidence")
-            if (not isinstance(cites, list) or (errors := citation_errors(cites, registry, table))
-                    or issue["type"] != "question" and not cites):
+            cites = issue["evidence"]
+            if (errors := citation_errors(cites, registry, table)) or issue["type"] != "question" and not cites:
                 raise ReviewFormatError(f"issues[{index}]：omission/claim 必须指向有效的已存证据"
-                                        + ("：" + "；".join(errors) if isinstance(cites, list) and errors else ""))
+                                        + ("：" + "；".join(errors) if errors else ""))
             clean_issue = issue_view(issue)
             key = digest(clean_issue)
             if key in seen:

@@ -33,32 +33,19 @@ class RepairFormatError(ValueError):
 
 def merge_repair_patch(report: dict, patch: dict, problems: list[dict], material: Material) -> dict:
     """Apply an atomic patch against original positions without mutating either input."""
-    if not isinstance(patch, dict) or set(patch) - {"ops", "verdict", "summary", "gaps", "valuation", "stance", "sources", "rebuttals"}:
-        raise RepairFormatError("补丁须为对象，只允许 ops、verdict、summary、gaps、valuation、stance、sources、rebuttals；不要输出完整报告")
-    if not isinstance(patch.get("ops", []), list):
-        raise RepairFormatError("补丁 ops 必须是数组；无需改动条目时可省略或用 []")
     replacements, additions = {}, {}
     for i, op in enumerate(patch.get("ops", [])):
         label = f"ops[{i}]："
-        if not isinstance(op, dict) or op.get("op") not in ("replace", "delete", "add"):
-            raise RepairFormatError(label + "op 必须是 replace/delete/add")
-        kind, where = op["op"], op.get("where")
-        keys = {"op", "where"} if kind == "delete" else {"op", "where", "value"}
-        if not keys <= op.keys():
-            raise RepairFormatError(label + f"{kind} 必须包含字段 {sorted(keys)}")
-        match = re.fullmatch(r"([a-z_]+)\[(0|[1-9]\d*)\]", where) if isinstance(where, str) else None
+        kind, where = op["op"], op["where"]
+        match = re.fullmatch(r"([a-z_]+)\[(0|[1-9]\d*)\]", where)
         section = where if kind == "add" else match[1] if match else None
-        if not isinstance(section, str) or section not in REPAIR_SECTIONS:
+        if section not in REPAIR_SECTIONS:
             raise RepairFormatError(label + f"章节或位置不存在：{where}；replace/delete 用章节[序号]，add 用章节名；章节仅 {', '.join(REPAIR_SECTIONS)}")
         items = report.get(section, [])
         if kind == "add" and items is None:
             items = []
         if not isinstance(items, list):
             raise RepairFormatError(label + f"原报告 {section} 不是条目数组，不能按序号操作")
-        if kind != "delete":
-            item = op["value"]
-            if not isinstance(item, dict):
-                raise RepairFormatError(label + "value 必须是条目对象")
         if kind == "add":
             additions.setdefault(section, []).append(op["value"])
             continue
@@ -72,14 +59,8 @@ def merge_repair_patch(report: dict, patch: dict, problems: list[dict], material
     if "rebuttals" in patch:
         pending_ids = {p["id"] for p in problems if p.get("id")}
         seen = set()
-        if not isinstance(patch["rebuttals"], list):
-            raise RepairFormatError("rebuttals 必须是数组")
         for i, note in enumerate(patch["rebuttals"]):
-            if (not isinstance(note, dict) or set(note) != {"id", "reason", "evidence"}
-                    or not isinstance(note["id"], str) or note["id"] not in pending_ids or note["id"] in seen
-                    or not isinstance(note["reason"], str) or not note["reason"].strip()
-                    or not isinstance(note["evidence"], list) or not note["evidence"]
-                    or not all(isinstance(cite, dict) for cite in note["evidence"])):
+            if note["id"] not in pending_ids or note["id"] in seen or not note["reason"].strip():
                 raise RepairFormatError(f"rebuttals[{i}] 须含唯一的未解决问题 id、非空 reason、非空出处对象数组 evidence；不能自行指定解决状态")
             seen.add(note["id"])
     merged = deepcopy(report)
