@@ -225,6 +225,7 @@ def test_old_payloads_keep_their_idempotency_key(conn):  # noqa: F811
     payload = '{"feedback": null, "parent_report_id": null, "question": ""}'
     conn.execute("UPDATE runs SET request=? WHERE id=?", (payload, old))
     assert service.submit(conn, '603606', 'scan-legacy') == old
+    assert service.submit(conn, '603606', 'scan-legacy', events=[]) == old
     saved = conn.execute('SELECT intent, request FROM runs WHERE id=?', (old,)).fetchone()
     assert tuple(saved) == ('continuation', payload)
 
@@ -318,8 +319,12 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
         documents = json.loads((DATA / 'unit-scope-pages.json').read_text())['documents']
         material.doc = sources.Document(**next(d['document'] for d in documents if d['document']['code'] == material.code))
         event.update({k: getattr(material.doc, k) for k in ('title', 'announced', 'url')}, kind='periodic')
+    events = [scans.event_context(event)]
     run = research_queries.enqueue_blind_run(connection, 'scan-1-600519', code='600519',
-                                              run_request=EventReviewRun(events=[scans.event_context(event)]))
+                                             run_request=EventReviewRun(events=events))
+    assert service.submit(connection, '600519', 'scan-1-600519', events=events) == run
+    with pytest.raises(service.RequestError, match='盲研究不能携带持仓快照'):
+        service.submit(connection, '600519', 'bad-event', events=events, holdings_snapshot={})
     material.extra['catalog'] = {'D0': material.doc.info()}  # gather() always lists the start report.
     snapshot = material.snapshot()
     seen = {}
