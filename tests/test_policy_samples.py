@@ -5,6 +5,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import re
 
 import pytest
 
@@ -13,7 +14,7 @@ from a_share_research.account.reconciliation import Event
 from a_share_research.core.market_data import MarketDataResult, SHANGHAI_TZ
 from a_share_research.core.trading_costs import COMMISSION_RATE, STAMP_TAX_RATE
 from a_share_research.policy import monitor_engine as engine
-from a_share_research.policy.domain import PriceQuote
+from a_share_research.policy.domain import PriceQuote, stop_phrase
 from a_share_research.policy.models import DailyDropEscalation, L3Escalation, StopState
 from policy.helpers import holding_facts
 
@@ -23,6 +24,13 @@ if not SOURCE.exists():
     pytest.skip(f'private policy samples not found: {SOURCE}', allow_module_level=True)
 with gzip.open(SOURCE, 'rt', encoding='utf-8') as stream:
     SAMPLES = json.load(stream)
+
+
+def reword_stop_lines(stdout):
+    """Archived stdout predates the tier wording of 1bd3409. Only the stop lines are rewritten; the rest stays exact."""
+    stdout = re.sub(r'（止损15%:([\d.]+) 20%:([\d.]+)）', r'（第一档止损 \1，第二档 \2）', stdout)
+    return re.sub(r'现价([\d.]+) 已跌破(第.档)止损([\d.]+)',
+                  lambda m: f'现价{m[1]}，{stop_phrase(m[2], Decimal(m[1]), Decimal(m[3]))}，止损线{m[3]}', stdout)
 
 
 def assert_values(current, archived):
@@ -145,7 +153,7 @@ def test_policy_sample(sample):
         result = engine.evaluate_stop_alert(cycles, quotes, now=now,
                                             previous_state=StopState.model_validate(bundle['previous_state']))
         assert result.status == expected['status']
-        assert result.text == expected['stdout']
+        assert result.text == reword_stop_lines(expected['stdout'])
         assert result.state.model_dump(mode='json') == StopState.model_validate(expected['state']).model_dump(mode='json')
         assert [a.model_dump() for a in result.alerts] == expected['alerts']
     elif action == 'policy.holdings_check':
@@ -153,9 +161,10 @@ def test_policy_sample(sample):
         cycles = [holding_facts(dict(zip(fields, h, strict=True)), now.date()) for h in bundle['holdings']]
         result = engine.evaluate_holdings_check(cycles, quotes, now=now, market_snapshot=bundle['market_snapshot'])
         assert result.status == expected['status']
-        assert result.text == expected['stdout']
+        assert result.text == reword_stop_lines(expected['stdout'])
         assert_values(result.checks, [{k: v for k, v in h.items() if k != 'holding_id'}
-                                     | {'cycle_id': f"legacy:{h['holding_id']}"} for h in expected['checks']])
+                                     | {'cycle_id': f"legacy:{h['holding_id']}", 'status': reword_stop_lines(h['status'])}
+                                     for h in expected['checks']])
     else:
         assert action in ('policy.monitor', 'policy.daily_brief')
         cycles = [holding_facts(h, now.date()) for h in bundle['local']['holdings']]

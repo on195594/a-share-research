@@ -41,7 +41,7 @@ def test_cycle_state_preserves_decimal_seed_and_rejects_unknown_or_coerced_field
 
 
 @pytest.mark.parametrize(('reason', 'fields', 'expected'), [
-    ('price_stop_1', {'price': '6', 'stop_price': '6.1'}, '现价跌破第一档止损（低于止损线 1.7%）'),
+    ('price_stop_1', {'price': '6', 'stop_price': '6.1'}, '现价跌破第一档止损（低于止损线 1.6%）'),
     ('price_stop_2', {'price': '5', 'stop_price': '5.1'}, '现价跌破第二档止损（低于止损线 2.0%）'),
     ('daily_drop', {'change_pct': '-3.569'}, '当日涨跌 -3.57%，已到 -3% 提醒线'),
     ('relative_underperformance', {'change_pct': '-2'}, '相对行业 -2.00 个百分点，已到 -2 个百分点提醒线'),

@@ -60,7 +60,7 @@ def test_monitor_page_orders_stops_and_renders_decimal_prices_from_a_saved_snaps
                      quotes={'601899': quote('24.7'), '000963': quote('24.02'), '603606': None}).model_dump(mode='json')
     page = template_filters.monitor_page(saved)
     assert page['figures']['cash'] == Decimal('12665.53')
-    assert page['urgent'][0] == ('华东医药', '现价跌破第一档止损（低于止损线 3.3%）')
+    assert page['urgent'][0] == ('华东医药', '现价跌破第一档止损（低于止损线 3.2%）')
     assert [h['name'] for h in page['holdings']] == ['华东医药', '紫金矿业', '东方电缆']
     assert round(page['holdings'][0]['distance_pct'], 1) == Decimal('-3.2')
     assert page['holdings'][-1]['distance_pct'] is None and page['review']
@@ -409,7 +409,7 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     from support.templates import ENV as TEMPLATE_ENV, render as render_template
     # Alert grouping is tested against persisted snapshots above. Here the same rendered lines feed all three pages.
     stop_signal = dict(reason_code='price_stop_1', code='000963', price='24.02', stop_price='24.824')
-    alerts = {'urgent': [dict(who='华东医药', text='现价跌破第一档止损（低于止损线 3.3%）')],
+    alerts = {'urgent': [dict(who='华东医药', text='现价跌破第一档止损（低于止损线 3.2%）')],
               'review': [dict(who='紫金矿业', text='L3 持仓论点待核实')],
               'watch': [dict(who='东方电缆', text='观察中')]}
     policy = {'path': '/policy/evaluations/1433', 'as_of': '2026-12-07T10:29:12+08:00', 'account_version': 5,
@@ -434,16 +434,16 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     stale_view = view | {'account': ledger, 'attention': None, 'holdings': [view['holdings'][0], stale_company]}
     newer = render_template('overview.html', view=stale_view, session=None)
     assert '500 股' in newer and '账本已更新到版本 6' in newer
-    for leak in ('华东医药 · ', '现价跌破第一档止损（低于止损线 3.3%）', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%'):
+    for leak in ('华东医药 · ', '现价跌破第一档止损（低于止损线 3.2%）', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%'):
         assert leak not in newer
     stale_detail = render_template('overview.html', view=stale_company | {'account': ledger, 'account_gaps': []}, session=None)
     assert '账本已更新到版本 6' in stale_detail and '暂无待补证据与公告记录' in stale_detail
-    for leak in ('现价跌破第一档止损（低于止损线 3.3%）', '4.56%', '<h3>待补证据与公告</h3>'):
+    for leak in ('现价跌破第一档止损（低于止损线 3.2%）', '4.56%', '<h3>待补证据与公告</h3>'):
         assert leak not in stale_detail
     current_detail = render_template(
         'overview.html', view=stale_company | {'account': ledger | {'version': 5}, 'account_gaps': []}, session=None,
     )
-    assert '4.56%' in current_detail and '<h3>待补证据与公告</h3>' in current_detail and '现价跌破第一档止损（低于止损线 3.3%）' in current_detail
+    assert '4.56%' in current_detail and '<h3>待补证据与公告</h3>' in current_detail and '现价跌破第一档止损（低于止损线 3.2%）' in current_detail
     stale_link = TEMPLATE_ENV.from_string(
         "{% from '_overview.html' import stock_overview_link %}{{ stock_overview_link(company) }}"
     ).render(company=held | {'code': '000963', 'account': ledger,

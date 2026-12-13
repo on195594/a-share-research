@@ -61,7 +61,7 @@ def stop_phrase(tier: str, price: Decimal, stop: Decimal) -> str:
     """The one wording for a reached stop line. Tier percentages depend on the framework, so name the tier."""
     if price == stop:
         return f"触及{tier}止损"
-    below = (stop - price) / price
+    below = (stop - price) / stop
     gap = f"低于止损线 {below:.1%}" if round(below * 100, 1) > 0 else "略低于止损线"
     return f"跌破{tier}止损（{gap}）"
 

@@ -43,7 +43,7 @@ uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 - **在线模型验证**：OAuth（如 `openai-codex`）必须直接使用宿主 `PI_AGENT_DIR`（由 `pi` 运行时自动持文件锁），**禁止克隆 `auth.json` 至丢弃式目录**（单次有效的 refresh token 在临时目录刷新并被清理后会令宿主原凭据失效）；使用独立静态 `*_API_KEY` 时可用空 `0700` 临时目录，仅软链宿主 `install`。不混用两种配方，验证后仅清理本次副本。
 - **模型热覆写**：运维先将候选 JSON 私下放到 worker 可读位置（非生效路径），执行 `docker compose exec -T worker python -m a_share_research.runner_process --apply /data/candidate.json`（同构隔离环境用同一模块入口；仅预览时用 `python -m a_share_research.model_profile --file /data/candidate.json`）。程序合并[默认档](a_share_research/model_profile.json)、执行离线 `pi` 预检、在数据库写锁内拒绝在途研究与资金决定任务，以 `0600` 备份原文件至同目录 `models-backup-*.json`，再原子替换 `models.json`（若候选与默认档一致则移除覆写文件恢复默认），下次任务生效；回切旧配置用备份走同一入口。所有者亦可在 Web `/connections`（导航“设置”）修改角色，Web 与 CLI 共用同一在途任务写锁、`0600` 备份与原子替换，但 Web 容器未挂载宿主 `pi`，不做离线凭据预检。
 - **本地检查**：先 `uv sync --frozen`。GNU Make 串行执行；首次用 uvx 获取固定版本开发工具。可选 `uvx pre-commit@4.7.0 run --all-files`，要启用提交钩子再执行同版本的 install（只跑 Ruff，不替代专项验收）。
-- `make check` 阻断应用 Ruff 规则、ty 试点模块、Import Linter 和分层测试的失败。`make audit` 只统计扩展规则债务，不要求清零。新增模块逐步纳入 ty。
+- `make check` 阻断应用 Ruff 规则、ty、Import Linter 和分层测试的失败。ty 检查整个包，`pyproject.toml` 的 `[tool.ty.src] exclude` 列出尚有诊断的模块，只减不增：修好一个删一条。`make audit` 只统计扩展规则债务，不要求清零。
 - `make test TESTS=tests/test_service_delivery.py` 定向回归，省略 TESTS 跑全量。测试自动创建并清理独立数据和报告目录；`make research` 跑研究协议与 Node，`make policy` 单跑真实样本（可设 POLICY_SAMPLES，须确认非跳过）再跑政策回归。先按 [Agent 规则](AGENTS.md)核查资源。
 
 ## Web、MCP 接入与宿主客户端

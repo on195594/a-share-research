@@ -428,7 +428,7 @@ def test_derived_calculators_consume_the_persisted_monitor_snapshot():
 
 @pytest.mark.parametrize(('price', 'stop', 'expected'), [
     ('7.5', '7.5', '触及第二档止损'),
-    ('7.4', '7.5', '跌破第二档止损（低于止损线 1.4%）'),
+    ('7.4', '7.5', '跌破第二档止损（低于止损线 1.3%）'),
     ('7.4999', '7.5', '跌破第二档止损（略低于止损线）'),
 ])
 def test_stop_phrase_is_one_wording_for_every_channel(price, stop, expected):
@@ -441,7 +441,7 @@ def test_holdings_check_and_stop_alert_name_tiers_not_fixed_percentages():
     # A framework with 18% / 25% stops (reference 10 -> 8.2 / 7.5) must not be labelled 15% / 20%.
     f = facts(policy=seeded(seed_stop_loss=(D('8.2'), D('7.5'))))
     holdings = engine.evaluate_holdings_check([f], {CODE: quote('7.4')}, now=NOW)
-    assert '跌破第二档止损（低于止损线 1.4%），止损线7.500' in holdings.text
+    assert '跌破第二档止损（低于止损线 1.3%），止损线7.500' in holdings.text
     assert '15%' not in holdings.text and '20%' not in holdings.text
     normal = engine.evaluate_holdings_check([f], {CODE: quote('9')}, now=NOW)
     assert '第一档止损 8.200，第二档 7.500' in normal.text
