@@ -178,7 +178,8 @@ def test_independent_second_check_admits_known_contracts_from_the_minimum_unless
     assert contract.MIN_INDEPENDENT_SECOND_CHECK_CONTRACT == 26
     assert contract.REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS <= {v for v, _, _ in contract.CHANGES if v >= 26}
     for version in range(26, contract.JUDGMENT_CONTRACT + 1):
-        assert contract.supports_independent_second_check(version)
+        expected = version not in contract.REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS
+        assert contract.supports_independent_second_check(version) is expected
     for version in (None, True, 25, '26', 26.0, contract.JUDGMENT_CONTRACT + 1):
         assert not contract.supports_independent_second_check(version)
     monkeypatch.setattr(contract, 'REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS', frozenset({27}))
