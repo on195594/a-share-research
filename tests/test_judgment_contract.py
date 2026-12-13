@@ -172,14 +172,18 @@ def test_current_contract_version_records_changes():
     assert "ready:*" in changes[26] and "independent" in changes[26]
 
 
-def test_independent_second_check_admits_only_verified_contracts():
+def test_independent_second_check_admits_known_contracts_from_the_minimum_unless_revoked(monkeypatch):
     from a_share_research import contract
 
-    assert contract.INDEPENDENT_SECOND_CHECK_CONTRACTS <= {v for v, _, _ in contract.CHANGES if v >= 26}
-    assert contract.supports_independent_second_check(26)
-    assert contract.supports_independent_second_check(27)
+    assert contract.MIN_INDEPENDENT_SECOND_CHECK_CONTRACT == 26
+    assert contract.REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS <= {v for v, _, _ in contract.CHANGES if v >= 26}
+    for version in range(26, contract.JUDGMENT_CONTRACT + 1):
+        assert contract.supports_independent_second_check(version)
     for version in (None, True, 25, '26', 26.0, contract.JUDGMENT_CONTRACT + 1):
         assert not contract.supports_independent_second_check(version)
+    monkeypatch.setattr(contract, 'REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS', frozenset({27}))
+    assert contract.supports_independent_second_check(26)
+    assert not contract.supports_independent_second_check(27)
 
 
 def test_isolated_blind_material_sql_accepts_event_question_and_rejects_contamination(tmp_path):

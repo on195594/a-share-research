@@ -38,7 +38,7 @@
 
 - **已做**：工具模型已约束的分页参数和研究工具参数，不再在 `ledger.events`、`cycle_store.history`、`conditions.macro`、`sources.announcements` 内部复查；`cycle_store` 版本 CAS 只比较值（`Version` 为 `StrictInt`）；`Gate` 不再校验内部常量。边界负例见 `test_tools_account.py`、`test_research_tools.py`。保留 `policy/service._request` 与 `registry._check_expected_id`：传 `None` 会跳过 `_active` 的 CAS，且属于 F 档。
 - **已做（续）**：提示还原只保留 `db.resolve_prompt` 一份实现，`call_prompt` 与 `integrity` 的 O(N) 巡检共用；删除 `integrity._resolve_call_prompt`。
-- **待决**：`INDEPENDENT_SECOND_CHECK_CONTRACTS` 逐版本白名单漏加会静默关闭独立二检；改为最低版本加撤销集合须所有者确认，属 D1。
+- **已做（所有者 2026-12-13 确认）**：独立二检准入从逐版本白名单改为最低版本 26 加撤销集合。升契约漏改白名单曾会静默关闭独立二检；现在新契约默认继承准入，不兼容版本须显式撤销。
 - **评估后不做**：
   - 提示词改为逐条压缩全文：以 `explore-call-chain.json.gz` 的 3 轮实测，全文 zlib 共 113 KB，增量链 124 KB。全文每轮都包含前序消息，长工具循环下逐条压缩近乎平方增长，增量链线性增长，因此保留增量链格式。
   - `reports.coverage`、`runs.replay_of` 改生成列：coverage 依赖 `json_each` 子查询，SQLite 生成列不支持；replay_of 已由触发器维护，改生成列要重建 `runs` 表，收益只是删两个触发器和一条巡检。

@@ -411,7 +411,7 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
 
 @pytest.mark.parametrize('variant, confirmed', [
     ('ordinary', False), ('contract25', False), ('unknown_contract', False), ('boolean_contract', False),
-    ('unreviewed_successor', False), ('reviewed_successor', True), ('overlap', False), ('tie', False),
+    ('admitted_successor', True), ('revoked_successor', False), ('overlap', False), ('tie', False),
     ('unbound_first', False), ('unbound_second', False), ('inherited', False), ('feedback_context', False),
     ('later_ordinary', False),
 ])
@@ -445,16 +445,15 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, monk
         db.update_run(conn, run, intent='user_question')
     elif variant == 'boolean_contract':
         conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', json('true')) WHERE id=?", (run,))
-    elif variant in ('contract25', 'unknown_contract', 'unreviewed_successor', 'reviewed_successor'):
+    elif variant in ('contract25', 'unknown_contract', 'admitted_successor', 'revoked_successor'):
         successor = contract.JUDGMENT_CONTRACT + 1
         version = {'contract25': 25, 'unknown_contract': None}.get(variant, successor)
         if version == successor:
             monkeypatch.setattr(contract, 'JUDGMENT_CONTRACT', successor)
             assert check(True) == [second, first]  # a version bump alone must keep the historical C26 pair
-        if variant == 'reviewed_successor':
-            monkeypatch.setattr(contract, 'INDEPENDENT_SECOND_CHECK_CONTRACTS',
-                                contract.INDEPENDENT_SECOND_CHECK_CONTRACTS | {successor})
-            assert check(True) == [second, first]  # admitting the successor must keep the C26 pair too
+        if variant == 'revoked_successor':
+            monkeypatch.setattr(contract, 'REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS', frozenset({successor}))
+            assert check(True) == [second, first]  # revoking the successor must keep the C26 pair
         conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', ?) WHERE id=?",
                      (version, run))
     elif variant in ('overlap', 'tie'):
