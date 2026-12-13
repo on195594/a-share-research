@@ -213,23 +213,6 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
                       **_check_relations(conn, problems)}
 
 
-def _resolve_call_prompt(text: str, ref_json: str | None, base_prompt: str | None, blocks: dict[str, str]) -> str:
-    if ref_json is not None:
-        ref = json.loads(ref_json)
-        sha = ref["sha256"]
-        if sha not in blocks:
-            raise ValueError(f"共享块 {sha} 不存在")
-        block_text = blocks[sha]
-        form = db._escaped(block_text) if ref["escaped"] else block_text
-        at = ref["at"]
-        if type(at) is not int or not 0 <= at <= len(text):
-            raise ValueError("共享块偏移量无效")
-        text = text[:at] + form + text[at:]
-    if base_prompt is not None:
-        return db.expand_prompt(base_prompt, text)
-    return text
-
-
 def _verify_calls_linear(conn: sqlite3.Connection, blocks: dict[str, str], problems: list[str]) -> int:
     ref_count: dict[int, int] = dict(
         conn.execute("SELECT prompt_base, COUNT(*) FROM calls WHERE prompt_base IS NOT NULL GROUP BY prompt_base")
@@ -241,9 +224,8 @@ def _verify_calls_linear(conn: sqlite3.Connection, blocks: dict[str, str], probl
         call_id, base_id = call["id"], call["prompt_base"]
         try:
             if base_id is None or base_id in resolved:
-                prompt = _resolve_call_prompt(
-                    call["prompt"], call["prompt_block"], resolved[base_id] if base_id is not None else None, blocks
-                )
+                prompt = db.resolve_prompt(call["prompt"], call["prompt_block"], blocks.get,
+                                           resolved[base_id] if base_id is not None else None)
                 if ref_count.get(call_id, 0) > 0:
                     resolved[call_id] = prompt
             else:
