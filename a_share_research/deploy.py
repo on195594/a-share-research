@@ -53,7 +53,7 @@ def idle(database: Path, hold_frozen: bool = True) -> None:
     (step 'entry') and every other batch step still block."""
     waiting = "" if hold_frozen else " AND NOT (status = 'frozen' AND step IS NULL)"
     with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
-        db.check_ready(conn)
+        db.check_migratable(conn)
         active = conn.execute("SELECT id FROM runs WHERE status IN ('queued','running')").fetchall()
         busy = conn.execute("SELECT id FROM batches WHERE status NOT IN ('failed','done','closed')"
                             " AND (status != 'tracking' OR step IS NOT NULL)" + waiting).fetchall()
@@ -184,7 +184,7 @@ def verify_active_policy(database: Path, *, now: datetime | None = None) -> dict
         raise RuntimeError(f'数据库不存在：{database}')
     with closing(sqlite3.connect(f'{database.resolve().as_uri()}?mode=ro', uri=True, timeout=30)) as conn:
         conn.row_factory = sqlite3.Row
-        db.check_ready(conn)
+        db.check_migratable(conn)
         from a_share_research.policy import presentation, registry
         from a_share_research.policy.identity import SCHEMA_VERSION as POLICY_VERSION
         from a_share_research.policy.risk import validate_parameters

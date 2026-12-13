@@ -117,7 +117,7 @@ def _metadata(database):
             raise BackupError('备份数据库必须为独立回滚日志格式，不能依赖 WAL 文件')
     with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, isolation_level=None)) as conn:
         conn.execute('BEGIN')
-        version = db.check_ready(conn)
+        version = db.check_migratable(conn)
         sequences = dict(conn.execute('SELECT name,seq FROM sqlite_sequence'))
         return dict(user_version=version, sqlite_sequences=sequences, required=required(conn))
 

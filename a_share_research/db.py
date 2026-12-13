@@ -615,6 +615,14 @@ def _schema_version(conn: sqlite3.Connection) -> int:
     return version
 
 
+def check_migratable(conn: sqlite3.Connection) -> int:
+    """Check a database before release migration: any initialized version from the v32 baseline up to SCHEMA_VERSION."""
+    version = _schema_version(conn)
+    if version == 0:
+        raise RuntimeError("数据库 schema 版本为 0，尚未初始化")
+    return version
+
+
 def check_ready(conn: sqlite3.Connection) -> int:
     """Check the version, exact application table inventory and readable schema columns."""
     version = _schema_version(conn)

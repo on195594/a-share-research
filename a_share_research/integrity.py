@@ -98,7 +98,7 @@ def check(
     try:
         # One read transaction: a report published mid-check must not be compared with an older run row.
         conn.execute("BEGIN")
-        db.check_ready(conn)
+        db.check_migratable(conn)
         problems, counts = _check_rows(conn)
         hashes = _evidence_hashes(conn, problems)
         try:
