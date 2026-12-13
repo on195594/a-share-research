@@ -36,8 +36,7 @@ def test_history_normalizes_dates_values_and_preserves_missing_pe():
     assert result.status == "ok"
     assert result.source == DAILY_BASIC_SOURCE
     assert result.source_as_of == "2026-07-17"
-    assert result.row_count == 2
-    assert result.request_fingerprint and result.fetched_at
+    assert result.fetched_at
     assert result.value["trade_date"].tolist() == ["2026-07-16", "2026-07-17"]
     assert result.value.iloc[0]["close"] == pytest.approx(44.02)
     assert pd.isna(result.value.iloc[1]["pe_ttm"])
@@ -73,4 +72,3 @@ def test_history_failure_is_structured(value, error):
     assert result.value is None
     assert result.error_code == error
     assert result.source == DAILY_BASIC_SOURCE
-    assert result.request_fingerprint

@@ -167,7 +167,7 @@ def test_policy_sample(sample):
                   cost_price=1, buy_date=now.date(), exit_date=now.date())) for i in range(bundle['local']['closed_count'])]
         current = engine.evaluate_monitor([*cycles, *closed], quotes, ledger_cash=cash, risk_policy=bundle['risk_policy'],
                                           account_scope=bundle['denominator_evidence']['account_scope'], now=now,
-                                          industry_result=MarketDataResult(**bundle['industry_result']),
+                                          industry_result=MarketDataResult(**engine.drop_retired_result_fields(bundle['industry_result'])),
                                           research_result=bundle['research_result'])
         recorded = expected.get('snapshot', expected)
         assert_snapshot(current, recorded)

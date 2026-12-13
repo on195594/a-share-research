@@ -17,7 +17,6 @@ DAILY_SOURCE = "tushare.daily"
 INDEX_DAILY_SOURCE = "tushare.index_daily"
 SUSPEND_SOURCE = "tushare.suspend_d"
 TRADE_CAL_SOURCE = "tushare.trade_cal"
-TUSHARE_VOLUME_UNIT = "hand"
 
 
 class TushareMarketDataProvider(TushareProviderBase):
@@ -37,8 +36,7 @@ class TushareMarketDataProvider(TushareProviderBase):
         row = result.value.iloc[-1]
         freshness = (target - parse_date(str(row["date"]))).days
         return replace(result, value=float(row["close"]), status="ok" if freshness == 0 else "degraded",
-                       fallback_source=None, error_code=None, error_message=None, freshness_days=freshness,
-                       fallback_reason=None if freshness == 0 else "NEAREST_AVAILABLE_PRICE")
+                       error_code=None, error_message=None, freshness_days=freshness)
 
     def fetch_daily_bars(self, code: str, start_date: str, end_date: str) -> FrameResult:
         """Unadjusted daily bars; suspended days have no row."""
@@ -114,7 +112,7 @@ def _whole_day_suspensions(result: FrameResult) -> FrameResult:
         selected["trade_date"] = selected["trade_date"].map(lambda value: compact_date(str(value)))
     except (TypeError, ValueError) as exc:
         return schema_failure_result(result, exc)
-    return replace(result, value=selected, row_count=len(selected))
+    return replace(result, value=selected)
 
 
 def _trading_calendar(result: FrameResult, start: date, end: date) -> FrameResult:
@@ -176,9 +174,8 @@ def _normalize_requested_bars(raw: FrameResult, purpose: str, start: date, end: 
         return schema_failure_result(raw, exc)
     frame = normalized[keep].sort_values("date", ignore_index=True)
     source_as_of = str(frame["date"].max())
-    result = replace(raw, value=frame, adjusted="none", volume_unit="unknown" if purpose == "index_bars" else TUSHARE_VOLUME_UNIT,
-                     freshness_days=max(0, (end - date.fromisoformat(source_as_of)).days),
-                     source_as_of=source_as_of, row_count=len(frame))
+    result = replace(raw, value=frame, freshness_days=max(0, (end - date.fromisoformat(source_as_of)).days),
+                     source_as_of=source_as_of)
     if result.value["date"].min() < start.isoformat() or source_as_of > end.isoformat():
         return replace(result, value=None, status="failed", error_code=SOURCE_STALE,
                        error_message="source observation is outside requested date range")

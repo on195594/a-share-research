@@ -8,7 +8,7 @@ from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 import logging
 from typing import Annotated, Literal
 
-from pydantic import Field, StrictInt, model_validator
+from pydantic import BeforeValidator, Field, StrictInt, model_validator
 
 from a_share_research.account.cycle_models import CycleAnalysisState
 from a_share_research.account.positions import Cycle, Text
@@ -619,6 +619,17 @@ class DividendHistory(Value):
     error_type: str | None = None
 
 
+# Receipts frozen before 2026-12-13 carry market result fields that nothing read; drop exactly those.
+RETIRED_RESULT_FIELDS = frozenset({'fallback_source', 'fallback_reason', 'adjusted', 'volume_unit',
+                                   'request_fingerprint', 'row_count'})
+
+
+def drop_retired_result_fields(value):
+    if isinstance(value, Mapping):
+        return {k: v for k, v in value.items() if k not in RETIRED_RESULT_FIELDS}
+    return value
+
+
 class Capture(Value):
     risk_policy: dict
     account_scope: str
@@ -628,7 +639,7 @@ class Capture(Value):
     quote_day: date
     quotes: dict[str, PriceQuote | None] = Field(default_factory=dict)
     valuation_quotes: dict[str, PriceQuote | None] | None = None
-    industry_result: MarketDataResult[dict[str, str]] | None = None
+    industry_result: Annotated[MarketDataResult[dict[str, str]] | None, BeforeValidator(drop_retired_result_fields)] = None
     research_result: dict | None = None
     previous_state: models.StopState | None = None
     market_snapshot: dict | None = None

@@ -40,10 +40,8 @@ def test_fetch_industry_map_returns_ok_with_mapping(tmp_path):
     result = provider.fetch_industry_map()
     assert result.status == "ok"
     assert result.value == {"600036": "银行", "002594": "汽车整车"}
-    assert result.request_fingerprint is not None
     assert result.freshness_days == 0
     assert result.source_as_of is None
-    assert result.row_count == 2
 
 
 def test_fetch_industry_map_uses_cache_within_ttl(tmp_path):
@@ -56,8 +54,6 @@ def test_fetch_industry_map_uses_cache_within_ttl(tmp_path):
     assert result.status == "ok"
     assert result.value == {"600036": "银行"}
     assert result.source_as_of is None
-    assert result.request_fingerprint
-    assert result.row_count == 1
 
 
 @pytest.mark.parametrize("unusable", ["stale", "corrupt"])
@@ -119,7 +115,6 @@ def test_fetch_industry_map_degrades_when_cache_write_fails(tmp_path, monkeypatc
 
     assert result.status == "degraded"
     assert result.value == {"600036": "银行", "002594": "汽车整车"}
-    assert result.fallback_reason == "CACHE_WRITE_FAILED"
 
 
 def test_fetch_industry_map_empty_response_fails(tmp_path):
@@ -200,7 +195,6 @@ def test_read_cached_industry_map_is_cache_only_and_returns_fresh_mapping(
     assert result.status == "ok"
     assert result.value == {"600036": "银行"}
     assert result.error_code is None
-    assert result.fallback_reason is None
     assert cache_path.read_bytes() == before
 
 
@@ -216,7 +210,6 @@ def test_read_cached_industry_map_rejects_stale_or_future_timestamp(
 
     assert result.status == "failed"
     assert result.error_code == error_code
-    assert result.fallback_reason == error_code
     assert result.value is None
 
 
@@ -231,7 +224,6 @@ def test_read_cached_industry_map_treats_unusable_cache_as_missing(tmp_path, con
     assert result.status == "failed"
     assert result.value is None
     assert result.error_code == "CACHE_MISSING"
-    assert result.fallback_reason == "CACHE_MISSING"
 
 
 @pytest.mark.parametrize("industry_map", [{"bad": "银行"}, {"600036": "   "}])

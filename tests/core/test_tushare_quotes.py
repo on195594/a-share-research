@@ -70,8 +70,7 @@ def test_index_close_only_contract(symbol):
     assert result.source == "tushare.index_daily"
     assert result.source_as_of == "2026-06-23"
     assert result.freshness_days == 1
-    assert result.volume_unit == "unknown"
-    assert result.row_count == 2 and result.request_fingerprint and result.fetched_at
+    assert result.fetched_at
     assert client.calls == [{"ts_code": symbol, "start_date": "20260601",
                              "end_date": "20260624", "fields": "trade_date,close"}]
 
@@ -105,7 +104,6 @@ def test_index_fails_closed(frame, error):
     )
     assert result.status == "failed" and result.value is None
     assert result.error_code == error
-    assert result.request_fingerprint
 
 
 @pytest.mark.parametrize('defect, expected_error', [
@@ -148,8 +146,6 @@ def test_nearest_close_retains_observation_date(target, status, age):
     assert result.status == status and result.value == 10.5
     assert result.source_as_of == "2026-06-23"
     assert result.freshness_days == age
-    assert result.fallback_reason == ("NEAREST_AVAILABLE_PRICE" if age else None)
-    assert result.row_count == 2 and result.request_fingerprint
     assert client.calls[0]["end_date"] == target.replace("-", "")
 
 

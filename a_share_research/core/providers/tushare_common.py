@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import threading
 import time
@@ -191,12 +189,6 @@ def classify_tushare_exception(exc: Exception, token: str | None = None) -> tupl
     return cast(MarketDataErrorCode, code), message
 
 
-def request_fingerprint(endpoint: str, params: Mapping[str, Any]) -> str:
-    payload = json.dumps({"endpoint": endpoint, "params": dict(params)}, ensure_ascii=False,
-                         separators=(",", ":"), sort_keys=True)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
 def parse_date(value: str | date) -> date:
     """Parse ``date``, ISO ``YYYY-MM-DD[...]`` or TuShare ``YYYYMMDD`` input."""
     if isinstance(value, datetime):
@@ -258,9 +250,8 @@ class TushareProviderBase:
         *, normalize: Callable[[FrameResult], FrameResult] | None = None,
     ) -> FrameResult:
         self.last_error = None
-        fingerprint = request_fingerprint(endpoint, params)
         if not self.token:
-            return _failure(source, fingerprint, AUTH_MISSING, "TUSHARE_TOKEN is not configured")
+            return _failure(source, AUTH_MISSING, "TUSHARE_TOKEN is not configured")
 
         def fetcher():
             method = getattr(self._client, endpoint)
@@ -268,15 +259,15 @@ class TushareProviderBase:
 
         def decode(value: Any) -> FrameResult:
             if value is None:
-                return _failure(source, fingerprint, EMPTY_RESPONSE)
+                return _failure(source, EMPTY_RESPONSE)
             if not isinstance(value, pd.DataFrame):
-                return _failure(source, fingerprint, SCHEMA_CHANGED, f"expected pandas.DataFrame, got {type(value).__name__}")
+                return _failure(source, SCHEMA_CHANGED, f"expected pandas.DataFrame, got {type(value).__name__}")
             missing = required_columns - set(value.columns)
             if missing:
-                return _failure(source, fingerprint, MISSING_COLUMNS, f"missing columns: {sorted(missing)}")
+                return _failure(source, MISSING_COLUMNS, f"missing columns: {sorted(missing)}")
             if value.empty and not allow_empty:
-                return _failure(source, fingerprint, EMPTY_RESPONSE)
-            raw = MarketDataResult(value.copy(), "ok", source, now(), request_fingerprint=fingerprint, row_count=len(value))
+                return _failure(source, EMPTY_RESPONSE)
+            raw = MarketDataResult(value.copy(), "ok", source, now())
             return normalize(raw) if normalize is not None else raw
 
         try:
@@ -289,7 +280,7 @@ class TushareProviderBase:
         except TUSHARE_ERRORS as exc:
             self.last_error = exc
             code, message = classify_tushare_exception(exc, self.token)
-            return _failure(source, fingerprint, code, message)
+            return _failure(source, code, message)
         return decode(value)
 
     def _build_client(self) -> Any:
@@ -297,27 +288,26 @@ class TushareProviderBase:
         return checked_client(cast(str, self.token), limiter=None)
 
 
-def _failure(source: str, fingerprint: str | None, code: MarketDataErrorCode, message: str | None = None) -> FrameResult:
-    return MarketDataResult(None, "failed", source, now(), error_code=code, error_message=message,
-                            request_fingerprint=fingerprint)
+def _failure(source: str, code: MarketDataErrorCode, message: str | None = None) -> FrameResult:
+    return MarketDataResult(None, "failed", source, now(), error_code=code, error_message=message)
 
 
 def invalid_argument_result(source: str, exc: Exception) -> MarketDataResult[Any]:
     """Structured failure for caller input rejected before any remote request."""
-    return _failure(source, None, INVALID_ARGUMENT, str(exc))
+    return _failure(source, INVALID_ARGUMENT, str(exc))
 
 
 def schema_failure_result(result: MarketDataResult[Any], exc: Exception) -> MarketDataResult[Any]:
     """Structured failure for a fetched payload that could not be normalized."""
     return MarketDataResult(None, "failed", result.source, result.fetched_at, error_code=SCHEMA_CHANGED,
-                            error_message=str(exc), request_fingerprint=result.request_fingerprint, row_count=result.row_count)
+                            error_message=str(exc))
 
 
 def replace_frame_result(result: FrameResult, frame: pd.DataFrame, source_as_of: str | None) -> FrameResult:
     freshness = result.freshness_days
     if freshness is None:
         freshness = _freshness_days(result.fetched_at, source_as_of)
-    return replace(result, value=frame, source_as_of=source_as_of, freshness_days=freshness, row_count=len(frame))
+    return replace(result, value=frame, source_as_of=source_as_of, freshness_days=freshness)
 
 
 def _freshness_days(fetched_at: str, source_as_of: str | None) -> int | None:

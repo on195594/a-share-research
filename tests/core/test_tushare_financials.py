@@ -96,7 +96,6 @@ def test_indicator_history_keeps_unavailable_common_keys_null() -> None:
 
     assert result.status == "ok"
     assert result.source == FINA_INDICATOR_SOURCE
-    assert result.row_count == 1
     assert result.source_as_of == "2026-04-25"
     assert result.value is not None
     row = result.value.iloc[0]
@@ -147,8 +146,6 @@ def test_statement_history_preserves_point_in_time_keys(
     assert row["report_type"] == "1"
     assert row["comp_type"] == "2"
     assert row["update_flag"] == "1"
-    assert result.row_count == 1
-    assert result.request_fingerprint
     assert result.fetched_at
     numeric = {"income": "n_income_attr_p", "balancesheet": "total_assets", "cashflow": "n_cashflow_act"}[endpoint]
     assert row[numeric] == "148000000000"  # statement payloads retain source units/types
@@ -216,6 +213,5 @@ def test_empty_dividend_history_is_valid_no_event_result() -> None:
     result = provider.fetch_dividend_history("600036")
 
     assert result.status == "ok"
-    assert result.row_count == 0
     assert result.value is not None
     assert result.value.empty

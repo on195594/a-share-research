@@ -9,8 +9,6 @@ def test_market_data_result_defaults() -> None:
 
     assert result.value == 1.23
     assert result.status == "ok"
-    assert result.adjusted == "none"
-    assert result.volume_unit == "unknown"
     assert result.error_code is None
 
 

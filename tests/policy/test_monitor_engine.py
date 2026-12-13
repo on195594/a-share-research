@@ -398,6 +398,20 @@ def test_read_snapshot_rejects_internally_consistent_substituted_basis(changed):
         engine.read_snapshot(forged.model_dump(mode='json'), capture)
 
 
+def test_frozen_capture_accepts_retired_market_result_fields_only():
+    stock = facts(analysis=reviewed())
+    industry = engine.MarketDataResult({CODE: '银行'}, 'ok', 'tushare.stock_basic', NOW.isoformat(), freshness_days=0)
+    wire = engine.Capture(risk_policy=POLICY, account_scope='paper', ledger_cash=9000, cycles=[stock], now=NOW,
+                          quote_day=NOW.date(), industry_result=industry).model_dump(mode='json')
+    # Key set of the two production receipts frozen before the fields were retired (2026-12-13).
+    legacy = wire | {'industry_result': wire['industry_result'] | dict(
+        fallback_source=None, fallback_reason=None, adjusted='none', volume_unit='unknown',
+        request_fingerprint='f' * 64, row_count=1)}
+    assert engine.Capture.model_validate(legacy).industry_result == industry
+    with pytest.raises(ValidationError):
+        engine.Capture.model_validate(wire | {'industry_result': wire['industry_result'] | {'unexpected': 1}})
+
+
 def test_derived_calculators_consume_the_persisted_monitor_snapshot():
     from a_share_research.policy import portfolio_scenario, position_size
 

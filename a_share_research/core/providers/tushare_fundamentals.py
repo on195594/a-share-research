@@ -10,7 +10,7 @@ from typing import Any
 
 from a_share_research import fs_atomic
 from a_share_research.core.market_data import CACHE_MISSING, CACHE_STALE, MarketDataResult, now
-from a_share_research.core.providers.tushare_common import TushareProviderBase, TushareRateLimiter, request_fingerprint
+from a_share_research.core.providers.tushare_common import TushareProviderBase, TushareRateLimiter
 
 TUSHARE_FUNDAMENTALS_SOURCE = "tushare.stock_basic"
 _INDUSTRY_PARAMS = {"exchange": "", "list_status": "L", "fields": "ts_code,industry"}
@@ -42,33 +42,31 @@ class TushareFundamentalsProvider(TushareProviderBase):
             if industry and row.ts_code:
                 industry_map[str(row.ts_code).split(".")[0]] = industry
         mapped = MarketDataResult(industry_map, result.status, result.source, result.fetched_at,
-                                  freshness_days=0, request_fingerprint=result.request_fingerprint, row_count=len(industry_map))
+                                  freshness_days=0)
         try:
             self._write_cache(industry_map)
         except OSError as exc:
-            return replace(mapped, status="degraded", fallback_reason="CACHE_WRITE_FAILED", error_message=str(exc))
+            return replace(mapped, status="degraded", error_message=str(exc))
         return mapped
 
     def read_cached_industry_map(self) -> MarketDataResult[dict[str, str]]:
         """Read and validate the configured cache without network access or writes."""
-        fingerprint = request_fingerprint("stock_basic", _INDUSTRY_PARAMS)
         try:
             payload = json.loads(self.cache_path.read_text(encoding="utf-8"))
             fetched_at = payload["fetched_at"]
             epoch = datetime.fromisoformat(fetched_at).timestamp()
             industry_map = self._validated_industry_map(payload["industry_map"])
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            return self._cache_failure(fingerprint, str(exc))
+            return self._cache_failure(str(exc))
 
         age_seconds = time.time() - epoch
         if age_seconds < 0 or industry_map is None:
-            return self._cache_failure(fingerprint)
+            return self._cache_failure()
 
         cached = MarketDataResult(industry_map, "ok", TUSHARE_FUNDAMENTALS_SOURCE, fetched_at,
-                                  freshness_days=int(age_seconds / 86400), request_fingerprint=fingerprint,
-                                  row_count=len(industry_map))
+                                  freshness_days=int(age_seconds / 86400))
         if age_seconds > self.ttl_seconds:
-            return replace(cached, value=None, status="failed", fallback_reason=CACHE_STALE, error_code=CACHE_STALE)
+            return replace(cached, value=None, status="failed", error_code=CACHE_STALE)
         return cached
 
     @staticmethod
@@ -85,9 +83,9 @@ class TushareFundamentalsProvider(TushareProviderBase):
         return result
 
     @staticmethod
-    def _cache_failure(fingerprint: str, message: str | None = None) -> MarketDataResult[dict[str, str]]:
-        return MarketDataResult(None, "failed", TUSHARE_FUNDAMENTALS_SOURCE, now(), fallback_reason=CACHE_MISSING,
-                                error_code=CACHE_MISSING, error_message=message, request_fingerprint=fingerprint)
+    def _cache_failure(message: str | None = None) -> MarketDataResult[dict[str, str]]:
+        return MarketDataResult(None, "failed", TUSHARE_FUNDAMENTALS_SOURCE, now(), error_code=CACHE_MISSING,
+                                error_message=message)
 
     def _write_cache(self, industry_map: dict[str, str]) -> None:
         payload = json.dumps({"industry_map": industry_map, "fetched_at": now()}, ensure_ascii=False).encode("utf-8")

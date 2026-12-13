@@ -82,16 +82,10 @@ class MarketDataResult(Generic[T]):
     status: MarketDataStatus
     source: str
     fetched_at: str
-    fallback_source: str | None = None
-    fallback_reason: str | None = None
     error_code: MarketDataErrorCode | None = None
     error_message: str | None = None
     freshness_days: int | None = None
-    adjusted: str = "none"
-    volume_unit: str = "unknown"
     source_as_of: str | None = None
-    request_fingerprint: str | None = None
-    row_count: int | None = None
 
 
 def now() -> str:
