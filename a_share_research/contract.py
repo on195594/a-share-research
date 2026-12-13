@@ -2,13 +2,17 @@
 
 JUDGMENT_CONTRACT = 27
 
-# Admit a version only after verifying the independent request and frozen input
-# isolation semantics. A new JUDGMENT_CONTRACT does not inherit admission.
-INDEPENDENT_SECOND_CHECK_CONTRACTS: frozenset[int] = frozenset({26, 27})
+# Contracts from 26 on admit independent second checks; a later contract inherits admission.
+# A contract whose D1 review breaks the independent request or frozen-input isolation goes in
+# REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS.
+MIN_INDEPENDENT_SECOND_CHECK_CONTRACT = 26
+REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS: frozenset[int] = frozenset()
 
 
 def supports_independent_second_check(version: object) -> bool:
-    return type(version) is int and version in INDEPENDENT_SECOND_CHECK_CONTRACTS
+    """Admission for a stored run's contract; stored JSON may hold booleans or unknown versions."""
+    return (type(version) is int and MIN_INDEPENDENT_SECOND_CHECK_CONTRACT <= version <= JUDGMENT_CONTRACT
+            and version not in REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS)
 
 
 CHANGES = [
