@@ -211,8 +211,6 @@ def receipt(conn, principal, account_id, receipt_id):
 def events(conn, principal, account_id: str, *, after_id: int = 0, limit: int = 100) -> dict:
     """Page immutable events with their current void status so corrections can name original IDs."""
     authorize(conn, principal)
-    if type(after_id) is not int or after_id < 0 or type(limit) is not int or not 1 <= limit <= 1000:
-        raise LedgerError('事件分页参数无效', 422)
     rows = conn.execute('SELECT j.id,j.batch_id,j.business_id,j.event,v.event_id AS voided'
                         ' FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id'
                         ' WHERE j.account_id=? AND j.id>? ORDER BY j.id LIMIT ?',

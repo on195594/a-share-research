@@ -152,8 +152,6 @@ def announcement_document(raw: dict, code: str) -> Document | None:
 
 def announcements(code: str, query: str = "", days: int = 180) -> tuple[list[Document], dict]:
     """Search recent official announcements, including forecasts, flash reports and events."""
-    if not isinstance(query, str) or len(query) > 40 or type(days) is not int or not 1 <= days <= 550:
-        raise ValueError("公告关键词最多 40 字；回看范围为 1–550 天")
     rows, coverage = _query_announcements(code, days, query, "", ANNOUNCEMENT_MAX_PAGES)
     docs = [doc for raw in rows if (doc := announcement_document(raw, code)) is not None]
     return sorted(docs, key=lambda d: d.announced, reverse=True), coverage

@@ -90,9 +90,7 @@ def series_rows(frame, *, api, params, key, fields, prefix, retrieved_at):
             for field, (label, unit) in fields.items() if values[field]]
 
 
-def macro(series, count=12):
-    if not isinstance(series, str) or series not in MACRO or type(count) is not int or not 1 <= count <= 24:
-        raise ValueError(f"series 可用 {', '.join(MACRO)}，count 须为 1–24")
+def macro(series: str, count: int = 12):
     api, fields = MACRO[series]
     end = datetime.now(db.SHANGHAI).date() - timedelta(days=1)
     if series in DAILY:

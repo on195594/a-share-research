@@ -42,8 +42,6 @@ def current_all(conn: sqlite3.Connection, account_id: str) -> dict[str, dict]:
 
 def history(conn: sqlite3.Connection, account_id: str, cycle_id: str, *, after_version: int = -1,
             limit: int = 100) -> dict:
-    if type(after_version) is not int or after_version < -1 or type(limit) is not int or not 1 <= limit <= 1000:
-        raise LedgerError('历史分页参数无效', 422)
     rows = conn.execute('SELECT * FROM account_analysis_history WHERE account_id=? AND cycle_id=? AND version>? '
                         'ORDER BY version LIMIT ?', (account_key(account_id), cycle_id, after_version, limit)).fetchall()
     return {'revisions': [_revision(row) for row in rows],
@@ -81,7 +79,7 @@ def _append(conn, account_id, cycle_id, code, version, source, actor_key_id, req
 
 
 def _check_version(expected, actual):
-    if expected != actual or (expected is not None and type(expected) is not int):
+    if expected != actual:
         raise LedgerError(f'分析状态版本冲突，当前版本 {actual}')
 
 
@@ -104,7 +102,7 @@ def initialize_baseline(conn: sqlite3.Connection, account_id: str, cycle_id: str
         if _saved(conn, account_id, cycle_id, request) is not None:
             return current(conn, account_id, cycle_id)
         code, account_version = _open_cycle(conn, account_id, cycle_id)
-        if type(expected_account_version) is not int or expected_account_version != account_version:
+        if expected_account_version != account_version:
             raise LedgerError(f'账户版本冲突，当前版本 {account_version}')
         latest = current(conn, account_id, cycle_id)
         state = _snapshot(latest)
