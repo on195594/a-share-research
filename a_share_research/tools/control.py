@@ -10,9 +10,7 @@ class ControlError(RuntimeError):
 
 
 class Gate:
-    def __init__(self, limit=2):
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-            raise ValueError('limit must be a positive integer')
+    def __init__(self, limit: int = 2):
         self._slots = threading.BoundedSemaphore(limit)
         self._lock = threading.Lock()
         self._in_flight = 0

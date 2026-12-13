@@ -402,6 +402,22 @@ def test_calculate_multi_operand_sum_and_rendering():
         calculate(table, "混用百分比", "sum", terms[0], terms[1], more=[{"ref": "T.roe", "period": "2024-12-31"}])
 
 
+@pytest.mark.parametrize(("name", "args"), [
+    ("macro", {"series": "gdp"}),
+    ("macro", {"series": "pmi", "count": 0}),
+    ("macro", {"series": "pmi", "count": 25}),
+    ("macro", {"series": "pmi", "count": 2.0}),
+    ("announcements", {"code": "600900", "days": 551}),
+    ("announcements", {"code": "600900", "days": True}),
+    ("announcements", {"code": "600900", "query": "长" * 41}),
+])
+def test_condition_and_announcement_bounds_are_enforced_by_tool_schema(name, args):
+    """conditions.macro and sources.announcements trust the validated tool arguments."""
+    from a_share_research.research_tools import TOOL_VALIDATORS
+
+    assert not TOOL_VALIDATORS[name].is_valid(args)
+
+
 def test_evidence_tool_schemas_are_strict_non_nullable_and_ref_free():
     from jsonschema import Draft202012Validator
     from a_share_research.research_tools import TOOL_VALIDATORS, TOOLS

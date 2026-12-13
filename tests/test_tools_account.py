@@ -39,6 +39,26 @@ def test_recent_evidence_distinguishes_invalid_limit_from_storage_failure(tmp_pa
         assert unavailable['code'] == 'unavailable' and '核对证据目录' in unavailable['message']
 
 
+@pytest.mark.parametrize(('tool', 'arguments'), [
+    ('account_events', {'after_id': -1}),
+    ('account_events', {'limit': 0}),
+    ('account_events', {'limit': 1001}),
+    ('account_events', {'limit': True}),
+    ('account_events', {'after_id': 1.0}),
+    ('account_cycle_analysis_history', {'cycle_id': 'c', 'after_version': -2}),
+    ('account_cycle_analysis_history', {'cycle_id': 'c', 'limit': 1001}),
+    ('account_cycle_analysis_history', {'cycle_id': 'c', 'after_version': False}),
+])
+def test_paging_arguments_are_rejected_at_the_tool_boundary(tmp_path, mcp, tool, arguments):
+    """Ledger and cycle history paging trust their typed callers; the tool models own the bounds."""
+    path = tmp_path / 'app.db'
+    conn = db.migrate_database(path)
+    token = api_keys.create(conn, 'test')
+    conn.close()
+    with mcp(path) as client:
+        assert tool_error(client, token, tool, arguments)['code'] == 'invalid_arguments'
+
+
 def test_recent_uses_latest_upload_metadata_and_excludes_internal_evidence(tmp_path, mcp):
     path = tmp_path / 'app.db'
     directory = tmp_path / 'account-evidence'
