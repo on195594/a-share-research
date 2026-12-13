@@ -32,6 +32,22 @@
 - 按实际调用链评估定时任务状态流转（资金任务键编解码已由 P2 取代）。能证明收益才迁移，并用迁移前后调用清单与入口回归验收；不重排全仓目录。
 - **延期**：不把重写 `tests/test_layering.py` 作为交付项。只有替代方案更简单且能拦截原有违规反例时，才考虑替换现有检查。
 
+### 反熵增复审（2026-12-13，基线 `01b9d0d`）
+
+判据：一个事实只存一处，输入只在边界校验一次，一类约束只由一种机制执行。
+
+- **已做**：工具模型已约束的分页参数和研究工具参数，不再在 `ledger.events`、`cycle_store.history`、`conditions.macro`、`sources.announcements` 内部复查；`cycle_store` 版本 CAS 只比较值（`Version` 为 `StrictInt`）；`Gate` 不再校验内部常量。边界负例见 `test_tools_account.py`、`test_research_tools.py`。保留 `policy/service._request` 与 `registry._check_expected_id`：传 `None` 会跳过 `_active` 的 CAS，且属于 F 档。
+- **待决**（各自独立，先证收益）：
+  - F2：提示词增量链（`db.compact_prompt`/`call_prompt`）与 `integrity._resolve_call_prompt` 是同一格式的两份实现。可改为每次调用独立压缩存储完整提示；先在生产副本上量 `calls` 体积，属 G 档。
+  - F3：`runs.replay_of` 与 `identity.$.replay_of`、`reports.coverage` 与正文是同一事实存两份再巡检，可改为生成列，并入 F2 的同一迁移。
+  - F6：读取时兼容垫片（`stored_run_request` 的 pop、`drop_retired_result_fields`、`legacy_unclassified`、旧证据清单）按记录类型收进单一读取升级函数，沿用 P1 模式，要求冻结字节零漂移。
+  - F7：`INDEPENDENT_SECOND_CHECK_CONTRACTS` 逐版本白名单漏加会静默关闭独立二检。改为最低版本加撤销集合须所有者确认，属 D1。
+- **评估后不做**：
+  - 用 import-linter 取代 `test_layering.py`：平铺包的分层仍需同样的模块清单，子域规则是逐边特例，改写后并不更简单。
+  - 研究工具改用 Pydantic 直接校验：导出的 JSON Schema 本身就是对模型公开的单源契约，直接用 Pydantic 校验会改变 null 处理与回传给模型的错误文本。
+  - `ty` 全包检查：现有 539 条诊断，且无基线机制。
+  - 精简 ARCHITECTURE 数值细节：抽查限流、采集超时、表数与回溯天数均与代码一致，未见漂移。
+
 ### 按任务验收
 
 - 执行[项目门禁](../AGENTS.md#专项门禁涉及多类则叠加)，上述样本不替代门禁。出现无法解释的历史漂移、权限或隔离退化、必需样本缺失或旧路径仍可独立改写结论时，暂停受影响任务，不阻塞无依赖任务。
