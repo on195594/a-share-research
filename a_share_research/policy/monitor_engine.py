@@ -15,7 +15,9 @@ from a_share_research.account.positions import Cycle, Text
 from a_share_research.account.reconciliation import Event, Money, Value, money
 from a_share_research.core.market_data import CACHE_STALE, MarketDataResult, SHANGHAI_TZ
 from a_share_research.policy import models, research_cards, risk
-from a_share_research.policy.domain import BENCHMARK, PriceQuote, evaluate_holding_status, is_a_share_trading_hours, stop_price
+from a_share_research.policy.domain import (
+    BENCHMARK, PriceQuote, evaluate_holding_status, is_a_share_trading_hours, stop_phrase, stop_price,
+)
 from a_share_research.policy.framework_catalog import valuation_framework
 
 
@@ -544,7 +546,8 @@ def evaluate_stop_alert(cycles: Sequence[CycleFacts], quotes: Mapping[str, Price
                          f'仅{(price-first)/price:+.1%}{where}')
         else:
             stop, label = (second, '第二档') if level == 'stop2' else (first, '第一档')
-            lines.append(f'🚨 止损预警 {name}({code}) 现价{price:.2f} 已跌破{label}止损{stop:.3f}{where}')
+            lines.append(f'🚨 止损预警 {name}({code}) 现价{price:.2f}，{stop_phrase(label, price, stop)}，'
+                         f'止损线{stop:.3f}{where}')
     if not checked:
         return models.StopAlertResult(status='unavailable', text='止损预警：本时段所有持仓行情无效或过期，未能检查\n',
                                       state=previous_state)
@@ -752,14 +755,6 @@ _BRIEF_P3_INCOMPLETE = {
 }
 
 
-def _brief_stop_phrase(tier_label: str, price: Decimal, stop: Decimal) -> str:
-    if price == stop:
-        return f"触及{tier_label}止损"
-    below = (stop - price) / price
-    gap = f"低于止损线 {below:.1%}" if round(below * 100, 1) > 0 else "略低于止损线"
-    return f"跌破{tier_label}止损（{gap}）"
-
-
 def _brief_p3_phrase(p3: dict) -> str:
     """Render the P3 gate, which is evaluated only after a second-stop breach."""
     status = p3["status"]
@@ -799,12 +794,12 @@ def _brief_signals(snapshot: dict, today: str) -> dict[str | None, dict[str, lis
         item = holdings.get(code)
         if reason == "price_stop_1":
             price, stop_2 = item["quote"]["price"], item["stop_loss_20"]
-            text = _brief_stop_phrase("第一档", price, item["stop_loss_15"])
+            text = stop_phrase("第一档", price, item["stop_loss_15"])
             if stop_2 is not None:
                 text += f"，距第二档 {(price - stop_2) / price:.1%}"
             add(code, "action", text)
         elif reason == "price_stop_2":
-            stop_text = _brief_stop_phrase("第二档", item["quote"]["price"], item["stop_loss_20"])
+            stop_text = stop_phrase("第二档", item["quote"]["price"], item["stop_loss_20"])
             add(code, "action", f"{stop_text}；{_brief_p3_phrase(item['p3_gate'])}")
         elif reason == "daily_drop":
             add(code, "action", f"异常跌幅 {item['quote']['daily_change_pct']:+.2f}%，待查归因")

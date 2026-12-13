@@ -10,7 +10,7 @@ from pydantic import Field, StrictBool, StrictInt, field_validator, model_valida
 
 from a_share_research.account.reconciliation import Code, Money, Value
 from a_share_research.core.market_data import SHANGHAI_TZ
-from a_share_research.policy import research_cards, risk
+from a_share_research.policy import domain, research_cards, risk
 
 
 GapField = Literal[
@@ -112,7 +112,7 @@ class PriceStopEscalation(_Signal):
 
     def render_zh(self) -> str:
         level = '第一档' if self.reason_code == 'price_stop_1' else '第二档'
-        return f'现价已触及{level}止损参考价'
+        return f'现价{domain.stop_phrase(level, self.price, self.stop_price)}'
 
 
 class DailyDropEscalation(_Signal):

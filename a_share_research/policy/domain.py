@@ -57,15 +57,24 @@ def is_a_share_trading_hours(moment: datetime) -> bool:
     return dtime(9, 30) <= current <= dtime(11, 30) or dtime(13) <= current <= dtime(15)
 
 
+def stop_phrase(tier: str, price: Decimal, stop: Decimal) -> str:
+    """The one wording for a reached stop line. Tier percentages depend on the framework, so name the tier."""
+    if price == stop:
+        return f"触及{tier}止损"
+    below = (stop - price) / price
+    gap = f"低于止损线 {below:.1%}" if round(below * 100, 1) > 0 else "略低于止损线"
+    return f"跌破{tier}止损（{gap}）"
+
+
 def _stop_status(current: Decimal, first: Decimal, second: Decimal, intraday: bool) -> tuple[str, bool]:
     price = f"{'现价' if intraday else '收盘价'}{current:.2f}"
     if current <= second:
         label = "🚨 盘中" if intraday else "🔴 "
-        return f"{label}已跌破20%止损线（{second:.3f}），{price}", True
+        return f"{label}{stop_phrase('第二档', current, second)}，止损线{second:.3f}，{price}", True
     if current <= first:
         label = "🚨 盘中" if intraday else "⚠️ "
-        return f"{label}已跌破15%止损线（{first:.3f}），{price}，需提高警惕", True
-    return f"✅ 正常，{price}（止损15%:{first:.3f} 20%:{second:.3f}）", False
+        return f"{label}{stop_phrase('第一档', current, first)}，止损线{first:.3f}，{price}，需提高警惕", True
+    return f"✅ 正常，{price}（第一档止损 {first:.3f}，第二档 {second:.3f}）", False
 
 
 def evaluate_holding_status(code: str, name: str | None, stop_15: Decimal, stop_20: Decimal,
