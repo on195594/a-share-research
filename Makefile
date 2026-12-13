@@ -8,10 +8,7 @@ pytest = $(run) pytest -x -q
 ruff = nice -n 15 uvx ruff@0.11.0 check
 
 check: lint
-	nice -n 15 uvx ty@1.4.0 check --python .venv \
-	    $(addprefix a_share_research/,contract.py gate.py report.py tools/control.py db.py deploy.py backup.py evidence.py model_profile.py) \
-	    a_share_research/core/stock_codes.py a_share_research/core/json_schema.py \
-	    $(addprefix a_share_research/core/providers/,http_common.py tushare_common.py tushare_financials.py cninfo_disclosures.py)
+	nice -n 15 uvx ty@1.4.0 check --python .venv a_share_research
 	nice -n 15 uvx --from import-linter==2.17 lint-imports --no-cache --no-logo
 	$(MAKE) test TESTS=tests/test_layering.py
 
