@@ -4,6 +4,8 @@ import gzip
 import json
 from pathlib import Path
 
+import pytest
+
 from a_share_research import api_keys, db, integrity
 from a_share_research.prompts import render_prompt
 from support.policy import bind_empty_ledger
@@ -113,3 +115,22 @@ def test_integrity_reports_calls_built_on_a_damaged_block(tmp_path):
     problems, _ = integrity.check(path, tmp_path / "pdf")
     assert f"模型调用 {first}：提示无法还原（前一轮或共享块缺失）" in problems
     assert f"模型调用 {first + 1}：提示无法还原（前一轮或共享块缺失）" in problems
+
+
+def test_out_of_range_block_offset_fails_in_reader_and_integrity_alike(tmp_path):
+    """call_prompt and integrity share db.resolve_prompt; a damaged offset fails both instead of splicing."""
+    path = tmp_path / "app.db"
+    conn = db.migrate_database(path)
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "integrity"))
+    bind_empty_ledger(conn, principal, path.parent)
+    run = db.create_run(conn, "600309.SH", status="running")
+    call = db.log_call(conn, run, "compose", COMPOSE, block=BLOCK)
+    stored, ref = conn.execute("SELECT prompt, prompt_block FROM calls WHERE id=?", (call,)).fetchone()
+    conn.execute("UPDATE calls SET prompt_block=? WHERE id=?",
+                 (json.dumps(json.loads(ref) | {"at": len(stored) + 1}), call))
+    conn.commit()
+    with pytest.raises(ValueError, match="共享块偏移量无效"):
+        db.call_prompt(conn, call)
+    conn.close()
+    problems, _ = integrity.check(path, tmp_path / "pdf")
+    assert f"模型调用 {call}：提示无法还原（前一轮或共享块缺失）" in problems

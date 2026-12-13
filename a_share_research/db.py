@@ -799,6 +799,20 @@ def compact_prompt(base: str, prompt: str) -> str | None:
     return delta if expand_prompt(base, delta) == prompt else None
 
 
+def resolve_prompt(text: str, ref: str | None, block: Callable[[str], str | None], base: str | None) -> str:
+    """One call's full prompt from its stored text, shared-block reference and base round's full prompt."""
+    if ref is not None:
+        cut = json.loads(ref)
+        found = block(cut["sha256"])
+        if found is None:
+            raise ValueError(f"共享块 {cut['sha256']} 不存在")
+        form = _escaped(found) if cut["escaped"] else found
+        if type(cut["at"]) is not int or not 0 <= cut["at"] <= len(text):
+            raise ValueError("共享块偏移量无效")
+        text = text[:cut["at"]] + form + text[cut["at"]:]
+    return text if base is None else expand_prompt(base, text)
+
+
 def call_prompt(conn: sqlite3.Connection, call_id: int) -> str:
     """Rebuild the exact prompt from this run's appended rounds and shared blocks."""
     chain = []
@@ -811,19 +825,17 @@ def call_prompt(conn: sqlite3.Connection, call_id: int) -> str:
         if row is None:
             raise ValueError(f"调用 {call_id} 不存在")
         text, call_id, ref = row
-        if ref is not None:
-            ref = json.loads(ref)
-            block = conn.execute("SELECT text FROM prompt_blocks WHERE sha256 = ?", (ref["sha256"],)).fetchone()
-            if block is None:
-                raise ValueError(f"共享块 {ref['sha256']} 不存在")
-            form = _escaped(block[0]) if ref["escaped"] else block[0]
-            if type(ref["at"]) is not int or not 0 <= ref["at"] <= len(text):
-                raise ValueError("共享块偏移量无效")
-            text = text[:ref["at"]] + form + text[ref["at"]:]
-        chain.append(text)
-    prompt = chain.pop()
+        chain.append((text, ref))
+
+    def block(sha: str) -> str | None:
+        row = conn.execute("SELECT text FROM prompt_blocks WHERE sha256 = ?", (sha,)).fetchone()
+        return row and row[0]
+
+    text, ref = chain.pop()
+    prompt = resolve_prompt(text, ref, block, None)
     while chain:
-        prompt = expand_prompt(prompt, chain.pop())
+        text, ref = chain.pop()
+        prompt = resolve_prompt(text, ref, block, prompt)
     return prompt
 
 
