@@ -37,12 +37,12 @@
 判据：一个事实只存一处，输入只在边界校验一次，一类约束只由一种机制执行。
 
 - **已做**：工具模型已约束的分页参数和研究工具参数，不再在 `ledger.events`、`cycle_store.history`、`conditions.macro`、`sources.announcements` 内部复查；`cycle_store` 版本 CAS 只比较值（`Version` 为 `StrictInt`）；`Gate` 不再校验内部常量。边界负例见 `test_tools_account.py`、`test_research_tools.py`。保留 `policy/service._request` 与 `registry._check_expected_id`：传 `None` 会跳过 `_active` 的 CAS，且属于 F 档。
-- **待决**（各自独立，先证收益）：
-  - F2：提示词增量链（`db.compact_prompt`/`call_prompt`）与 `integrity._resolve_call_prompt` 是同一格式的两份实现。可改为每次调用独立压缩存储完整提示；先在生产副本上量 `calls` 体积，属 G 档。
-  - F3：`runs.replay_of` 与 `identity.$.replay_of`、`reports.coverage` 与正文是同一事实存两份再巡检，可改为生成列，并入 F2 的同一迁移。
-  - F6：读取时兼容垫片（`stored_run_request` 的 pop、`drop_retired_result_fields`、`legacy_unclassified`、旧证据清单）按记录类型收进单一读取升级函数，沿用 P1 模式，要求冻结字节零漂移。
-  - F7：`INDEPENDENT_SECOND_CHECK_CONTRACTS` 逐版本白名单漏加会静默关闭独立二检。改为最低版本加撤销集合须所有者确认，属 D1。
+- **已做（续）**：提示还原只保留 `db.resolve_prompt` 一份实现，`call_prompt` 与 `integrity` 的 O(N) 巡检共用；删除 `integrity._resolve_call_prompt`。
+- **待决**：`INDEPENDENT_SECOND_CHECK_CONTRACTS` 逐版本白名单漏加会静默关闭独立二检；改为最低版本加撤销集合须所有者确认，属 D1。
 - **评估后不做**：
+  - 提示词改为逐条压缩全文：以 `explore-call-chain.json.gz` 的 3 轮实测，全文 zlib 共 113 KB，增量链 124 KB。全文每轮都包含前序消息，长工具循环下逐条压缩近乎平方增长，增量链线性增长，因此保留增量链格式。
+  - `reports.coverage`、`runs.replay_of` 改生成列：coverage 依赖 `json_each` 子查询，SQLite 生成列不支持；replay_of 已由触发器维护，改生成列要重建 `runs` 表，收益只是删两个触发器和一条巡检。
+  - 读取时兼容垫片集中化：复核确认已分别收在各记录的唯一读取入口（`load_report_body`、`stored_run_request`、`Capture` 的 `BeforeValidator`），`legacy` 合同态是向用户展示的业务状态，不是垫片。
   - 用 import-linter 取代 `test_layering.py`：平铺包的分层仍需同样的模块清单，子域规则是逐边特例，改写后并不更简单。
   - 研究工具改用 Pydantic 直接校验：导出的 JSON Schema 本身就是对模型公开的单源契约，直接用 Pydantic 校验会改变 null 处理与回传给模型的错误文本。
   - `ty` 全包检查：现有 539 条诊断，且无基线机制。
