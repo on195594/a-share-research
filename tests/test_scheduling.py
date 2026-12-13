@@ -713,7 +713,8 @@ def test_judgment_scoring_runs_on_slow_worker_and_notifies_only_acked_changes(co
     assert worker.run_once(conn, 'slow') and not outputs
     ready = run(ctx, 'judgment_scoring', '2026-W43')
     # No acknowledged baseline: the first run reports every cohort.
-    assert ready['status'] == 'ready' and ready['text'].startswith('【判断记分周报】2026-10-22\nV0 manual 20d')
+    assert ready['status'] == 'ready' and ready['text'].startswith('【判断记分周报】2026-10-22\n')
+    assert 'manual' in ready['text'] and '值得深挖' in ready['text']
     assert 'H3 总体：一致率未定（一致/有效 0/0）' in ready['text']
     assert ready['state']['V0'] == {'manual': {'20d': 1, '60d': 0, '120d': 0}}
     assert not judgment_scoring.tick(conn, worker.render_judgment_digest)
@@ -744,4 +745,44 @@ def test_judgment_scoring_runs_on_slow_worker_and_notifies_only_acked_changes(co
     outputs.append(scoring_payload(3))
     worker.run_once(conn, 'slow')
     changed = run(ctx, 'judgment_scoring', '2026-W45')
-    assert changed['status'] == 'ready' and changed['text'].startswith('【判断记分周报】2026-11-05\nV0 manual 20d：值得深挖 n=3')
+    assert changed['status'] == 'ready' and changed['text'].startswith('【判断记分周报】2026-11-05\n')
+    assert 'manual' in changed['text'] and '值得深挖' in changed['text']
+    assert 'H3 总体' not in changed['text'] and '估值规则观察进度' not in changed['text']
+
+
+def test_judgment_digest_names_stock_examples_in_the_same_source_verdict_and_horizon():
+    from a_share_research.tools.advisor_text import render_judgment_digest
+    from a_share_research.validation import summarize
+
+    def sample(id_, code, name, source, verdict, **excess):
+        return dict(id=id_, code=code, name=name, source=source, verdict=verdict,
+                    returns={h: {'excess': value} for h, value in excess.items()})
+
+    rows = [
+        sample(1, '600001.SH', '最高样本', 'active', '值得继续研究', **{'20d': -.9, '60d': .12}),
+        sample(2, '600001.SH', '重复公司', 'active', '值得继续研究', **{'60d': -.44}),
+        sample(3, '600003.SH', '最低样本', 'active', '值得继续研究', **{'60d': -.31}),
+        sample(4, '600004.SH', '仅到期二十天', 'active', '值得继续研究', **{'20d': .9}),
+        sample(5, '600005.SH', '另一结论', 'active', '需要谨慎', **{'60d': .30}),
+        sample(6, '600006.SH', '仅一例的批次股票', 'batch', '值得继续研究', **{'20d': .06}),
+        sample(7, '600007.SH', None, 'holdings_context', '需要谨慎', **{'20d': 0.0}),
+        sample(8, '600008.SH', '同样高但代码靠后', 'active', '值得继续研究', **{'60d': .12}),
+        sample(9, '600009.SH', '已入样但未到期', 'active', '值得继续研究', latest=.8),
+    ]
+    v0 = dict(rows=rows, summary={'verdict': summarize(rows, 'verdict')})
+    a3 = dict(summary=[dict(rule='pe-percentile-5y', horizon='20d', n=2),
+                       dict(rule='valuation-v1', horizon='20d', n=3),
+                       dict(rule='valuation-v2', horizon='60d', n=1)])
+    _, text = render_judgment_digest({'V0': v0, 'A3': a3}, None, '2026-12-13')
+    assert '中证800全收益' in text and '标准盲研' in text and '历史批次深挖' in text and '知仓研究' in text
+    assert '60个交易日' in text and '20个交易日' in text and '百分点' in text
+    assert '最高样本' in text and '+12.0' in text and '最低样本' in text and '-31.0' in text
+    assert '另一结论' in text and '仅一例的批次股票' in text and '600007.SH' in text
+    for omitted in ('重复公司', '仅到期二十天', '已入样但未到期', '同样高但代码靠后', 'pe-percentile-5y'):
+        assert omitted not in text
+    assert '估值规则观察进度' in text and '近5年市盈率分位' in text
+    assert '估值区间 v1' in text and '估值区间 v2' in text
+    assert '哪套规则更好' in text
+    assert len(text) < 4096
+    v0['rows'] = list(reversed(rows))
+    assert render_judgment_digest({'V0': v0, 'A3': a3}, None, '2026-12-13')[1] == text

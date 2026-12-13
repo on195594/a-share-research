@@ -225,22 +225,66 @@ def scan_text(result, public_base, today):
     return '\n\n'.join(part for part in (text, holding_note, opportunities) if part)
 
 
-def pct(value, signed=False):
-    return '—' if value is None else (f'{value:+.1%}' if signed else f'{value:.0%}')
+def pct(value):
+    return '—' if value is None else f'{value:.0%}'
+
+
+_V0_SOURCES = {'active': '标准盲研', 'batch': '历史批次深挖', 'holdings_context': '知仓研究'}
+_A3_RULES = {'pe-percentile-5y': '近5年市盈率分位', 'valuation-v1': '估值区间 v1', 'valuation-v2': '估值区间 v2'}
+
+
+def _pp(value):
+    if value is None:
+        return '—'
+    return f'{round(value * 100, 1) or 0.0:+.1f} 个百分点'
+
+
+def _v0_comparison(groups):
+    means = {g['verdict']: round(g['mean'] * 100, 1) for g in groups if g['mean'] is not None}
+    research, caution = means.get('值得继续研究'), means.get('需要谨慎')
+    if research is None or caution is None:
+        return ''
+    if research == caution:
+        return '「值得继续研究」与「需要谨慎」组平均超额持平。'
+    direction = '高于' if research > caution else '低于'
+    return f'「值得继续研究」组平均超额{direction}「需要谨慎」组。'
+
+
+def _v0_examples(rows, source, verdict, horizon):
+    candidates = []
+    for row in rows:
+        if row['source'] != source or row.get('verdict') != verdict or not row.get('code'):
+            continue
+        excess = row['returns'].get(horizon, {}).get('excess')
+        if excess is not None:
+            candidates.append((excess, row['code'], row['id'], row.get('name')))
+    if not candidates:
+        return ''
+    best = min(candidates, key=lambda c: (-c[0], c[1], c[2]))
+    worst = min((c for c in candidates if c[1] != best[1]), default=None)
+    examples = (best,) if worst is None else (best, worst)
+    return '；'.join(f'{f"{label}（{code}）" if label else code} {_pp(excess)}'
+                    for excess, code, _, label in examples)
 
 
 def _judgment_lines(name, data, counts):
     lines = []
     if name == 'V0':
+        lines.append('研究判断回看｜超额是相对中证800全收益指数的收益差；同一股票可有多条样本。')
+        if not counts:
+            lines.append('暂无到期样本')
         for source in sorted(counts):
             horizon = next(h for h in reversed(HORIZONS) if counts[source][h])
             groups = [g for g in data['summary']['verdict']
                       if g['source'] == source and g['horizon'] == horizon]
-            parts = [f"{g['verdict']} n={g['n']} 均值{pct(g['mean'], True)} "
-                     f"跑赢{pct(g['beat'])} 左尾≤−30% {pct(g['left_tail'])}" for g in groups]
-            lines.append(f'V0 {source} {horizon}：' + '；'.join(parts))
-        if not counts:
-            lines.append('V0：暂无到期样本')
+            lines.append(f"\n【{_V0_SOURCES.get(source, source)}｜{horizon[:-1]}个交易日】")
+            if comparison := _v0_comparison(groups):
+                lines.append(comparison)
+            for g in groups:
+                lines.append(f"• {g['verdict']}（{g['n']} 条）：平均超额 {_pp(g['mean'])}；"
+                             f"{pct(g['beat'])} 跑赢，{pct(g['left_tail'])} 落后至少 30 个百分点。")
+                if examples := _v0_examples(data['rows'], source, g['verdict'], horizon):
+                    lines.append(f'  例如：{examples}')
     if name == 'V1':
         s = data['summary']
         hits = sum(g['n'] * g['hit'] for g in s['by_confidence'].values())
@@ -267,9 +311,14 @@ def _judgment_lines(name, data, counts):
         for g in data['summary']['h3']:
             lines.append(f"H3 {g['direction']}：一致率{pct(g['consistency'])}（有效 n={g['eligible']}，到期 {g['matured']}）")
     if name == 'A3':
-        parts = [rule + ' ' + '/'.join(f'{h}={horizons[h]}' for h in HORIZONS)
-                 for rule, horizons in sorted(counts.items())]
-        lines.append('A3：可记分观测 ' + ('；'.join(parts) if parts else '暂无') + '（按规则分别计数，非独立样本）')
+        if not counts:
+            lines.append('\n【估值规则观察进度】暂无到期记录')
+        else:
+            lines.append('\n【估值规则观察进度】20 / 60 / 120 个交易日到期记录')
+            for rule, horizons in sorted(counts.items()):
+                detail = ' / '.join(str(horizons[h]) for h in HORIZONS)
+                lines.append(f'• {_A3_RULES.get(rule, rule)}：{detail} 条')
+            lines.append('同一只股票可计入多条规则；这些数字还不能说明哪套规则更好。')
     return lines
 
 
