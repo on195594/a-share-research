@@ -436,3 +436,12 @@ def test_rejects_worker_sql():
 def test_rejects_runner_type_escape():
     with pytest.raises(AssertionError, match="runner.ts: as any"):
         _assert_runner_pure("runner.ts", "const value = payload as any", set())
+
+
+def test_type_check_exclusions_name_existing_modules_only():
+    """The ty exclusion list only shrinks; a deleted or renamed module must leave it too."""
+    import tomllib
+
+    excluded = tomllib.loads((PACKAGE.parent / "pyproject.toml").read_text())["tool"]["ty"]["src"]["exclude"]
+    assert excluded == sorted(set(excluded))
+    assert [path for path in excluded if not (PACKAGE.parent / path).is_file()] == []
