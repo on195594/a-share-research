@@ -26,7 +26,7 @@ RunIntent = Literal["user_question", "continuation", "event_review", "batch_scre
                     "blind_second_check", "capital_followup", "feedback", "price", "diagnostic"]
 
 
-class _Run(BaseModel, extra="forbid", strict=True):
+class _Run(BaseModel, extra="forbid", strict=True, frozen=True):
     intent: RunIntent
 
     def db_fields(self) -> dict:
