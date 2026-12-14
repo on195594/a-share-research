@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from a_share_research.gate import digest
 from a_share_research import api_keys, db, service
 from a_share_research.checking import check
 from a_share_research.research import _research_context
@@ -77,7 +78,7 @@ def test_only_feedback_publishes_methods_from_a_reviewed_draft(tmp_path, monkeyp
 
     def reviewed(session, *, replay_of):
         assert session._submit(draft)["status"] == "review"
-        session._review(dict(version=1, draft_sha256=research.digest(draft),
+        session._review(dict(version=1, draft_sha256=digest(draft),
                              material_sha256=session.material.snapshot()["sha256"], issues=[], resolutions=[], risk_resolutions=[]))
 
     monkeypatch.setattr(research.runner_process, "run_research", reviewed)
@@ -240,7 +241,7 @@ def test_research_execute_loads_repo_method_cards_by_default(tmp_path, monkeypat
         captured["cards"] = [m["card"] for m in session.material.extra.get("method_catalog", []) if "card" in m]
         draft = report()
         assert session._submit(draft)["status"] == "review"
-        session._review({"version": 1, "draft_sha256": research.digest(draft),
+        session._review({"version": 1, "draft_sha256": digest(draft),
                          "material_sha256": session.material.snapshot()["sha256"],
                          "issues": [], "resolutions": [], "risk_resolutions": []})
 

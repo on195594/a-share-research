@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from a_share_research.gate import digest
 from a_share_research.drafts import open_questions
 
 CAPTURED = json.loads((Path(__file__).parent / "data/review-open-questions-20261105.json").read_text())
@@ -61,7 +62,7 @@ def _execute(tmp_path, monkeypatch, problems):
         # Reuse the captured, already-adjudicated issues to exercise the delivery gate.
         session.draft = draft
         session.problems = deepcopy(problems)
-        session.reviewed_binding = (research.digest(draft), session.material.snapshot()["sha256"])
+        session.reviewed_binding = (digest(draft), session.material.snapshot()["sha256"])
 
     monkeypatch.setattr(research.runner_process, "run_research", reviewed)
     research.execute(conn, run)

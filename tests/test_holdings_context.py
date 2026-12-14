@@ -293,7 +293,8 @@ def test_snapshot_renders_for_research_without_account_identity_and_survives_rep
 
     run_id = db.create_run(conn, aware.code, status='failed')
     db.save_material(conn, run_id, aware.snapshot())
-    replayed = materials.replay_material(conn, run_id)
+    replayed, sha = materials.replay_material(conn, run_id)
+    assert sha == aware.snapshot()['sha256']
     assert replayed.extra['holdings_snapshot'] == held and replayed.prompt_block() == block
     code, source_id, request = research._replay_target(conn, run_id)
     assert (code, source_id, request) == (aware.code, run_id, UserQuestionRun(holdings_context=True, holdings_snapshot=held))
@@ -363,9 +364,9 @@ def test_replay_cli_records_mode_at_insert_and_releases_batch_pages(conn, monkey
 
     def read_one(connection, run):
         assert all(ref() is None for ref in refs)
-        material = read(connection, run)
+        material, sha = read(connection, run)
         refs.append(weakref.ref(material))
-        return material
+        return material, sha
 
     def check_target(connection, run_id, *, replay_of):
         assert all(ref() is None for ref in refs)

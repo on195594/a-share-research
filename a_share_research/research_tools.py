@@ -873,18 +873,20 @@ class EvidenceSession:
                             "stage": stage, "seconds": round(time.monotonic() - started, 3)})
         self._dirty = True
 
-    def flush(self) -> None:
-        """Persist accumulated evidence at a stage or service boundary."""
-        if self._dirty:
-            db.save_material(self.conn, self.run_id, self.material.snapshot())
-            self._dirty = False
+    def flush(self) -> str | None:
+        """Return a digest only when we took a fresh snapshot at this boundary."""
+        if not self._dirty:
+            return None
+        sha = db.save_material(self.conn, self.run_id, self.material.snapshot())
+        self._dirty = False
+        return sha
 
     def stop(self, reason, stage):
         stops = self.material.extra.setdefault("stop_reasons", [])
         entry = {"stage": stage, "category": "acquisition_stop", "reason": reason}
         if entry not in stops:
             stops.append(entry)
-        self._dirty = True
+            self._dirty = True
         self.flush()
 
     def call(self, name: str, args: dict, stage: str) -> tuple[dict, bool]:

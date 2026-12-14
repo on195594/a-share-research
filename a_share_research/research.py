@@ -18,7 +18,6 @@ from a_share_research.core import stock_codes
 from a_share_research.core.providers.tushare_common import TushareHTTPError
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import ResearchSession
-from a_share_research.gate import digest
 from a_share_research.reviewing import ReviewLedger
 from a_share_research.material import (Material, ResearchError, ScopeError, estimate_rows, estimate_source, gather,
                                         replay_material)
@@ -330,17 +329,8 @@ class _Attempt:
     session: ResearchSession | None = None
 
 
-@dataclass(frozen=True)
-class _Restored:
-    """What research and publication need from the stored request; the raw payload stays in _restore."""
-    replay_of: int | None
-    parent_id: int | None
-    active: model_profile.ActiveProfile
-    deadline: float
-
-
-def _restore(conn, run_id: int, run, attempt: _Attempt, replay_of: int | None) -> _Restored:
-    """Restore the typed request and build the run's material; it is kept only after replay checks pass."""
+def _restore(conn, run_id: int, run, attempt: _Attempt, replay_of: int | None) -> tuple[ResearchSession, int | None]:
+    """Open a session only after restoring the request and checking the material's input mode."""
     try:
         payload = json.loads(run["request"] or "{}")
         if payload is None:
@@ -350,11 +340,12 @@ def _restore(conn, run_id: int, run, attempt: _Attempt, replay_of: int | None) -
         request = report_body.stored_run_request(run["intent"], payload)
     except ValueError:
         raise runner_process.RunnerError("pipeline_error", "已存研究请求格式无效，请重新发起。") from None
-    question_run = isinstance(request, (report_body.UserQuestionRun, report_body.ContinuationRun, report_body.FeedbackRun))
-    parent_id = request.parent_report_id if question_run else None
-    holdings = question_run and request.holdings_context
-    if question_run and holdings != (request.holdings_snapshot is not None):
-        raise ResearchError("研究请求的输入模式与持仓快照不一致")
+    parent_id = holdings_snapshot = None
+    if isinstance(request, (report_body.UserQuestionRun, report_body.ContinuationRun, report_body.FeedbackRun)):
+        parent_id, holdings_snapshot = request.parent_report_id, request.holdings_snapshot
+        if request.holdings_context != (holdings_snapshot is not None):
+            raise ResearchError("研究请求的输入模式与持仓快照不一致")
+    holdings = holdings_snapshot is not None
     try:
         active = model_profile.load_active()
     except (OSError, ValueError) as exc:
@@ -370,7 +361,10 @@ def _restore(conn, run_id: int, run, attempt: _Attempt, replay_of: int | None) -
     db.update_run(conn, run_id, status="running", step="gather", started_at=started_at,
                   identity=json.dumps(attempt.identity))
     with runner_process.time_left(deadline):
-        loaded = replay_material(conn, replay_of) if replay_of is not None else gather(run["code"])
+        if replay_of is None:
+            loaded, source_sha = gather(run["code"]), None
+        else:
+            loaded, source_sha = replay_material(conn, replay_of)
     if replay_of is not None:
         # Checked before the run keeps the material: a blind run must never hold a position snapshot.
         source_mode = research_queries.input_mode(loaded.extra)
@@ -390,7 +384,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt, replay_of: int | None) -
         if holdings:
             # The frozen acceptance snapshot joins the hashed material; replays restore it from there.
             material.extra["holdings_context"] = True
-            material.extra["holdings_snapshot"] = request.holdings_snapshot
+            material.extra["holdings_snapshot"] = holdings_snapshot
         material.extra["question"] = _request_question(request, payload)
         material.extra["feedback"] = request.feedback if isinstance(request, report_body.FeedbackRun) else None
         independent = isinstance(request, report_body.BlindSecondCheckRun)
@@ -415,50 +409,35 @@ def _restore(conn, run_id: int, run, attempt: _Attempt, replay_of: int | None) -
                 anchor["same_period_no_events"] = _coverage_period(material) == prior["period"] and not events
         material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=method_cards_dir())
     db.update_run(conn, run_id, code=material.code, name=material.name)
-    return _Restored(replay_of=replay_of, parent_id=parent_id, active=active, deadline=deadline)
-
-
-def _research(conn, run_id: int, attempt: _Attempt, restored: _Restored) -> dict:
-    """Run the agent and its independent review over the saved material; replays stay bound to the source hash."""
-    material = attempt.material
-    source_sha = None
-    if restored.replay_of is not None:
-        source_sha = conn.execute("SELECT json_extract(material, '$.sha256') FROM runs WHERE id=?",
-                                  (restored.replay_of,)).fetchone()[0]
     db.save_material(conn, run_id, material.snapshot())
     recorded = conn.execute("SELECT count(*) FROM calls WHERE run_id=?", (run_id,)).fetchone()[0]
-    attempt.session = session = ResearchSession(
-        conn, run_id, material, ReviewLedger(), deadline=restored.deadline, replay_sha256=source_sha,
-        effective_model_call_limit=max(0, restored.active.profile.limits.model_calls - recorded),
-        active_profile=restored.active)
-    runner_process.run_research(session, replay_of=restored.replay_of)
-    return session.result()
+    session = ResearchSession(conn, run_id, material, ReviewLedger(), deadline=deadline, replay_sha256=source_sha,
+                              effective_model_call_limit=max(0, active.profile.limits.model_calls - recorded),
+                              active_profile=active)
+    return session, parent_id
 
 
-def _publish_session(session: ResearchSession, state: dict, restored: _Restored, identity: dict) -> None:
+def _publish_session(session: ResearchSession, parent_id: int | None, identity: dict) -> None:
     """Assemble the report body from the finished session and publish it with its review binding."""
-    conn, run_id, material, ledger = session.conn, session.run_id, session.material, session.ledger
-    report, problems, reviewed = state["draft"], state["problems"], state["reviewed"]
-    material_sha256 = db.save_material(conn, run_id, material.snapshot())
+    conn, run_id, material = session.conn, session.run_id, session.material
+    report, problems, binding = session.finish()
+    reviewed = binding["completed"]
     period = _coverage_period(material)
-    body = {
+    body: dict = {
         "code": material.code, "name": material.name, "period": period,
         "document": material.doc.info(),
         "pages": sorted(material.pages), "table": material.table, "market_date": material.market_date,
         "calls": conn.execute("SELECT count(*) FROM calls WHERE run_id=?", (run_id,)).fetchone()[0],
-        "review_audit": ledger.snapshot(),
-        "review_binding": {"draft_sha256": digest(report), "material_sha256": material_sha256,
-                           "completed": reviewed,
-                           "pending_issue_ids": [i["id"] for i in ledger.pending()]},
+        "review_audit": session.ledger.snapshot(), "review_binding": binding,
         "stop_reasons": material.extra.get("stop_reasons", []),
-        "question": material.extra.get("question", ""), "parent_report_id": restored.parent_id,
+        "question": material.extra.get("question", ""), "parent_report_id": parent_id,
         "sources": {k: {"document": v["document"], "pages": sorted(map(int, v["pages"]))}
                     for k, v in material.extra.get("sources", {}).items()},
         "gaps": material.extra.get("gaps", []) + (report.get("gaps", []) if isinstance(report.get("gaps"), list) else []),
         "tool_calls": len(material.extra.get("tools", [])),
         "announcement_searches": material.extra.get("announcement_searches", []),
         "methods_used": material.extra.get("methods_used", []),
-        "replay_of": restored.replay_of, "material_sha256": material_sha256,
+        "replay_of": identity["replay_of"], "material_sha256": binding["material_sha256"],
     }
     if "series" in material.extra:
         body["series"] = material.extra["series"]
@@ -476,8 +455,9 @@ def _publish_session(session: ResearchSession, state: dict, restored: _Restored,
                                        for p in unanswered]
         problems = []
     if problems:
-        body["failure"] = {"stage": "review" if reviewed or any(p.get("type") == "review_format" for p in problems) else "check",
-                           "category": "review_format" if any(p.get("type") == "review_format" for p in problems)
+        review_format = any(p.get("type") == "review_format" for p in problems)
+        body["failure"] = {"stage": "review" if reviewed or review_format else "check",
+                           "category": "review_format" if review_format
                            else "source_input" if any(p.get("type") == "source_input" for p in problems)
                            else "substantive_review" if reviewed else "citation_calculation"}
         body |= {"facts": _verified_facts(report, problems, reviewed=reviewed),
@@ -503,7 +483,7 @@ def _publish_session(session: ResearchSession, state: dict, restored: _Restored,
         if "valuation" in report:
             with runner_process.time_left(session.deadline):
                 body["valuation_calc"] = calculate_valuation(report["valuation"], material,
-                                                             replay=restored.replay_of is not None)
+                                                             replay=session.replay_sha256 is not None)
         if "stance" in report:
             body["stance_calc"] = stance_calc(report["stance"], body.get("valuation_calc"), material.market_date)
     publish(conn, run_id, material, period, not problems, None if problems else report["verdict"], body,
@@ -515,9 +495,10 @@ def execute(conn, run_id: int, *, replay_of: int | None = None) -> None:
                        (run_id,)).fetchone()
     attempt = _Attempt(identity=json.loads(run["identity"]) if run["identity"] else {})
     try:
-        restored = _restore(conn, run_id, run, attempt, replay_of)
-        state = _research(conn, run_id, attempt, restored)
-        _publish_session(attempt.session, state, restored, attempt.identity)
+        session, parent_id = _restore(conn, run_id, run, attempt, replay_of)
+        attempt.session = session
+        runner_process.run_research(session, replay_of=replay_of)
+        _publish_session(session, parent_id, attempt.identity)
     except Exception as exc:
         _record_failure(conn, run_id, attempt, exc)
 
@@ -558,7 +539,7 @@ def _record_failure(conn, run_id: int, attempt: _Attempt, exc: Exception) -> Non
 
 def _replay_target(conn, source_run: int) -> tuple[str, int, report_body.RunRequest]:
     """The company and input mode one replay needs; the page texts are released until execute reloads them."""
-    material = replay_material(conn, source_run)
+    material, _ = replay_material(conn, source_run)
     # A replay keeps the source's input mode so readers, gates and scoring classify it the same way.
     mode = {key: material.extra[key] for key in ("holdings_context", "holdings_snapshot") if key in material.extra}
     intent, request = conn.execute("SELECT intent, request FROM runs WHERE id=?", (source_run,)).fetchone()

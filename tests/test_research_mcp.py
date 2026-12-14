@@ -191,7 +191,7 @@ async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
         for _ in range(2):
             await client.send_request(stop, types.EmptyResult)
 
-    saved = replay_material(scan_db, run.run_id)
+    saved, _ = replay_material(scan_db, run.run_id)
     assert saved.table[-1] == ratio.structured_content["result"]
     assert [t["error"] for t in saved.extra["tools"]] == [False, True, False, False]
     assert not saved.extra["gaps"]
@@ -234,9 +234,12 @@ async def test_replay_repair_and_review_bound_to_frozen_material(scan_db, defect
             assert "issues[0]" in rejected.content[0].text
         accepted = await client.call_tool("review_decide", decision)
         assert not accepted.is_error and accepted.structured_content["status"] == "complete"
-    assert run.result() == {"draft": good, "reviewed": True, "problems": []}
-    assert run.material.snapshot()["sha256"] == FROZEN_HASH
-    assert replay_material(scan_db, run.run_id).snapshot()["sha256"] == FROZEN_HASH
+    final, problems, binding = run.finish()
+    assert final == good and not problems
+    assert binding == {"draft_sha256": digest(good), "material_sha256": FROZEN_HASH,
+                       "completed": True, "pending_issue_ids": []}
+    saved, sha = replay_material(scan_db, run.run_id)
+    assert run.material.snapshot()["sha256"] == saved.snapshot()["sha256"] == sha == FROZEN_HASH
 
 
 async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db):
@@ -368,6 +371,25 @@ async def test_replay_eof_detects_changed_evidence(scan_db):
             del run.material.pages[9]
 
 
+@pytest.mark.parametrize("replay", [True, False])
+async def test_delivery_rechecks_reviewed_material_after_eof(scan_db, replay):
+    run = bind(scan_db, replay=replay)
+    good = draft()
+    async with connected(run) as client:
+        submission = await client.call_tool("submit_draft", {"draft": good})
+        assert submission.structured_content["status"] == "review"
+        accepted = await client.call_tool("review_decide", {
+            "version": 1, "draft_sha256": digest(good), "material_sha256": run.material.snapshot()["sha256"],
+            "issues": [], "resolutions": [], "risk_resolutions": [],
+        })
+        assert accepted.structured_content["status"] == "complete"
+    del run.material.pages[9]
+    with pytest.raises(EvidenceError if replay else ValueError, match="冻结快照" if replay else "独立复核"):
+        run.finish()
+    saved, _ = replay_material(scan_db, run.run_id)
+    assert 9 in saved.pages
+
+
 async def test_rejects_bad_arguments_before_download_and_charges_only_real_fetches(scan_db, monkeypatch):
     from a_share_research import sources
 
@@ -475,7 +497,7 @@ async def test_source_conflict_disconnects_and_keeps_held_page(scan_db):
     assert disconnect == types.CONNECTION_CLOSED and run.failure["category"] == "source_input"
     identity = scan_db.execute("SELECT identity FROM runs WHERE id=?", (run.run_id,)).fetchone()[0]
     assert json.loads(identity)["failure"] == run.failure
-    saved = replay_material(scan_db, run.run_id)
+    saved, _ = replay_material(scan_db, run.run_id)
     assert saved.source_registry() == before
     assert len(saved.extra["tools"]) == 1 and saved.extra["tools"][0]["error"]
 
@@ -487,8 +509,8 @@ async def test_mechanical_source_conflict_returns_failed_report(scan_db):
     async with connected(run) as client:
         result = await client.call_tool("submit_draft", {"draft": draft()})
         assert not result.is_error and result.structured_content["status"] == "failed"
-    final = run.result()
-    assert not final["reviewed"] and final["problems"][0]["type"] == "source_input"
+    _, problems, binding = run.finish()
+    assert not binding["completed"] and problems[0]["type"] == "source_input"
 
 
 async def test_runner_audit_round_trip_including_failed_completion(scan_db):

@@ -317,14 +317,16 @@ def test_evidence_session_flush_batches_real_calculations_and_errors(tmp_path):
         assert session.call('calculate', bad, 'explore')[1]
         assert not session.call('calculate', bad, 'explore')[0]['charged']
         # Tool calls alone never write; the rejecting trigger would have raised.
-        assert not replay_material(conn, run_id).extra.get('tools')
+        saved, _ = replay_material(conn, run_id)
+        assert not saved.extra.get('tools')
         assert len(material.table) == len(MATERIAL.table) + 1
         # A failed write keeps the evidence pending for the next boundary.
         with pytest.raises(sqlite3.IntegrityError, match='disk full'):
             session.flush()
         conn.execute("DROP TRIGGER reject_material")
         session.flush()
-        assert replay_material(conn, run_id).extra['tools'] == session.traces
+        saved, _ = replay_material(conn, run_id)
+        assert saved.extra['tools'] == session.traces
         conn.execute(reject)
         session.flush()  # A clean session has nothing to write.
         conn.execute("DROP TRIGGER reject_material")
@@ -334,7 +336,8 @@ def test_evidence_session_flush_batches_real_calculations_and_errors(tmp_path):
         with pytest.raises(EvidenceError):
             session.call('read_disclosure', {'source': 'D0', 'page': 9}, 'explore')
         session.flush()
-        assert replay_material(conn, run_id).extra['tools'][-1]['error']
+        saved, _ = replay_material(conn, run_id)
+        assert saved.extra['tools'][-1]['error']
 
 
 def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_path):
@@ -364,9 +367,12 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
             material, draft, binding, material_block=material.prompt_block(include_methods=False),
             valuation=program_valuation(draft, material))}
         # Submitting moved to a new stage, which persisted the tool evidence.
-        assert replay_material(conn, run_id).extra['tools'] == session.evidence.traces
+        saved, sha = replay_material(conn, run_id)
+        assert sha == binding["material_sha256"]
+        assert saved.extra['tools'] == session.evidence.traces
         session.evidence.stop('tool_limit', 'explore')
-        assert replay_material(conn, run_id).extra['stop_reasons'][0]['reason'] == 'tool_limit'
+        saved, _ = replay_material(conn, run_id)
+        assert saved.extra['stop_reasons'][0]['reason'] == 'tool_limit'
 
 
 def test_calculate_multi_operand_sum_and_rendering():

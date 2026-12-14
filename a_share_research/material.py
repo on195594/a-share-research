@@ -156,15 +156,17 @@ def holdings_projection(snapshot: dict | None) -> dict | None:
     return {"status": snapshot["status"], "facts": json.dumps(view, ensure_ascii=False)}
 
 
-def replay_material(conn, source_run: int) -> Material:
+def replay_material(conn, source_run: int) -> tuple[Material, str]:
+    """Read the replay and its verified source hash from the same snapshot."""
     row = conn.execute("SELECT company_key, material, intent FROM runs WHERE id = ?", (source_run,)).fetchone()
     if row is None or row["material"] is None:
         raise ResearchError(f"任务 {source_run} 没有完整材料快照，不能重放；不会重新取数补齐")
-    material = Material.from_snapshot(json.loads(row["material"]))
+    snapshot = json.loads(row["material"])
+    material = Material.from_snapshot(snapshot)
     material.intent = row["intent"]
     if stock_codes.normalize_key(material.code) != row["company_key"] or material.doc.code != material.code:
         raise ResearchError("材料快照与任务公司不一致")
-    return material
+    return material, snapshot["sha256"]
 
 
 def _latest_rows(frame: pd.DataFrame, *, consolidated: bool) -> pd.DataFrame:

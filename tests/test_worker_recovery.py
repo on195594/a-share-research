@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from a_share_research.gate import digest
 from a_share_research.report import DiagnosticRun, PriceRun, UserQuestionRun
 from a_share_research import api_keys, capital_scoring, consensus_backfill, db, event_discovery, model_profile, price, research, scans, screening, service, worker
 from support.batches import groups
@@ -75,7 +76,7 @@ def test_internal_valuation_error_fails_instead_of_publishing_empty_prices(conn,
 
     def reviewed(session, *, replay_of):
         session.draft = report()
-        session.reviewed_binding = (research.digest(session.draft), session.material.snapshot()['sha256'])
+        session.reviewed_binding = (digest(session.draft), session.material.snapshot()['sha256'])
 
     def broken(*args, **kwargs):
         raise TypeError('not-for-output')

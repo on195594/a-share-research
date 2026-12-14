@@ -368,10 +368,6 @@ class ResearchSession:
         self._material_blocks: dict[bool, str] = {}
         self._server = self._build_server()
 
-    def flush(self):
-        if self.evidence is not None:
-            self.evidence.flush()
-
     def material_block(self, *, include_methods: bool = True):
         # Evidence tools can change tables, sources, methods and gaps; traces alone
         # are not part of the prompt. Invalidate after each tool execution.
@@ -379,11 +375,12 @@ class ResearchSession:
             self._material_blocks[include_methods] = self.material.prompt_block(include_methods=include_methods)
         return self._material_blocks[include_methods]
 
-    def _stage(self, stage):
-        self.flush()
+    def _stage(self, stage: str) -> str | None:
+        sha = self.evidence.flush() if self.evidence is not None else None
         self.stage = stage
         if not self.standalone:
             db.update_run(self.conn, self.run_id, step=stage)
+        return sha
 
     def _context(self):
         prompt = compose_prompt if self.evidence is None else explore_prompt
@@ -413,9 +410,9 @@ class ResearchSession:
                 self._stage("check")
                 return {"status": "failed", "problems": self.problems}
             return self._repair_input()
-        self._stage("review")
+        sha = self._stage("review")
         self._chains.pop("review", None)
-        binding = self.ledger.request(draft, self.material.snapshot()["sha256"])
+        binding = self.ledger.request(draft, sha or self.material.snapshot()["sha256"])
         return {"status": "review", **review_prompt(
             self.material, draft, binding, material_block=self.material_block(include_methods=False),
             valuation=program_valuation(draft, self.material))}
@@ -447,25 +444,33 @@ class ResearchSession:
         self.last_error_kind = kind
         return {"call_id": call_id}
 
-    def _verify_replay(self):
-        if self.replay_sha256 is not None and self.material.snapshot()["sha256"] != self.replay_sha256:
+    def _checked_snapshot(self) -> dict:
+        snapshot = self.material.snapshot()
+        if self.replay_sha256 is not None and snapshot["sha256"] != self.replay_sha256:
             raise EvidenceError("重放结束时材料哈希与冻结快照不一致")
+        return snapshot
 
-    def result(self) -> dict:
-        """Return the final draft for the worker's existing delivery gate, including failed reports."""
-        self.flush()
-        self._verify_replay()
+    def finish(self) -> tuple[dict, list[dict], report.ReviewBinding]:
+        """Bind delivery to the exact snapshot checked now, not to an earlier review or EOF."""
+        snapshot = self._checked_snapshot()
+        sha = snapshot["sha256"]
         if self.failure:
             raise RuntimeError(self.failure["message"])
-        reviewed = self.reviewed_binding is not None and self.reviewed_binding == (
-            digest(self.draft), self.material.snapshot()["sha256"])
         problems = self.problems
         if self.reviewed_binding is None and not problems and self.stage == "review" and "review" in self._chains:
             # Pi may reject tool arguments locally, before review_decide reaches the worker.
             problems = self.ledger.pending() + [{"where": "review", "type": "review_format", "problem": "复核未提交有效的整轮决议"}]
-        if self.draft is None or not reviewed and not problems:
-            raise ValueError("研究未提交稿件或终稿缺少绑定本次材料的独立复核")
-        return {"draft": self.draft, "problems": problems, "reviewed": reviewed}
+        missing = "研究未提交稿件或终稿缺少绑定本次材料的独立复核"
+        if self.draft is None:
+            raise ValueError(missing)
+        draft_sha = digest(self.draft)
+        reviewed = self.reviewed_binding == (draft_sha, sha)
+        if not reviewed and not problems:
+            raise ValueError(missing)
+        if not self.standalone:
+            db.save_material(self.conn, self.run_id, snapshot)
+        return self.draft, problems, {"draft_sha256": draft_sha, "material_sha256": sha, "completed": reviewed,
+                                      "pending_issue_ids": [i["id"] for i in self.ledger.pending()]}
 
     def _call(self, name, args):
         if name == "record_call":
@@ -567,7 +572,8 @@ class ResearchSession:
                 await self._server.run(read_stream, write_stream, self._server.create_initialization_options())
             if self.failure:
                 raise self._fatal_error
-            self._verify_replay()
+            if self.replay_sha256 is not None:
+                self._checked_snapshot()
         except EvidenceError as exc:
             self.failure = {"category": "source_input", "stage": self.stage, "message": str(exc)}
             if not self.standalone:
@@ -576,7 +582,8 @@ class ResearchSession:
                     (json.dumps(self.failure, ensure_ascii=False), self.run_id))
             raise
         finally:
-            self.flush()
+            if self.evidence is not None:
+                self.evidence.flush()
 
 
 def _is_only_broken_pipe(exc: BaseException) -> bool:
@@ -625,8 +632,7 @@ def main():
         uri = (db.DATA / "app.db").resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.row_factory = sqlite3.Row
-            material = replay_material(conn, args.run_id)
-            sha = conn.execute("SELECT json_extract(material, '$.sha256') FROM runs WHERE id=?", (args.run_id,)).fetchone()[0]
+            material, sha = replay_material(conn, args.run_id)
             session = ResearchSession(conn, args.run_id, material, ReviewLedger(), replay_sha256=sha, standalone=True)
             async with stdio_server() as streams:
                 await session.serve(*streams)
