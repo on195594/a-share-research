@@ -51,3 +51,18 @@ def test_missing_stance_uses_the_research_support_zone(zone, expected):
         assert '18.40%，处于测算支持区' in prompt['detail']
     else:
         assert not prompts
+
+
+def test_stop_lines_merge_only_when_the_gap_wording_matches():
+    # 6d392ab words each breach with its own gap to the line, so holdings at different gaps stay on their own
+    # lines (each is a separate decision); holdings with the same wording still share one line.
+    from decimal import Decimal
+    from a_share_research.policy.models import PriceStopEscalation, group_monitor_lines
+
+    def stop(code, price):
+        return PriceStopEscalation(code=code, reason_code='price_stop_1', price=Decimal(price), stop_price=Decimal('10'))
+
+    names = {'000963': '华东医药', '601899': '紫金矿业', '603606': '东方电缆'}
+    lines = group_monitor_lines([stop('000963', '9.88'), stop('601899', '9.66'), stop('603606', '9.88')], names)
+    assert lines == [('华东医药、东方电缆', '现价跌破第一档止损（低于止损线 1.2%）'),
+                     ('紫金矿业', '现价跌破第一档止损（低于止损线 3.4%）')]

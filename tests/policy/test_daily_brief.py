@@ -106,7 +106,7 @@ def test_stop_breach_merges_signals_into_one_action_line_and_sorts_holdings():
         "距第二档 4.0%；异常跌幅 -3.41%，待查归因\n"
     ) in brief
     assert "留意" not in brief
-    assert brief.index("fixture-000963 24.35 -3.41% ｜已破第一档") < brief.index(
+    assert brief.index("fixture-000963 24.35 -3.41% ｜跌破第一档止损（低于止损线 1.9%）") < brief.index(
         "fixture-600900 26.21 -1.43% ｜距止损 5.3%"
     )
 
