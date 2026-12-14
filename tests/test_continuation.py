@@ -3,7 +3,6 @@
 Records come from the production database and the isolated K2 validation copies (see the data file).
 """
 
-import importlib
 import re
 import json
 import sys
@@ -13,7 +12,6 @@ from pathlib import Path
 import pytest
 from markupsafe import escape
 
-import a_share_research
 from a_share_research import db, reading
 from a_share_research.research import _prior_report, _research_context, _verified_facts, prior_question
 from a_share_research.reading import since_prior
@@ -38,9 +36,7 @@ def test_cli_question_sets_run_intent(monkeypatch, question, intent):
         assert json.loads(row['request']) == ({'question': question} if question else {})
 
 
-def test_prior_report_skips_real_feedback_and_replays_and_carries_only_the_agenda(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    load(conn)
+def test_prior_report_skips_real_feedback_and_replays_and_carries_only_the_agenda(conn):
     # 茅台: report 12 is a correction and 143 a replay, so 11 (a follow-up) is the latest judgment.
     prior = _prior_report(conn, "600519.SH", 999)
     assert prior is not None and prior["report_id"] == 11
@@ -54,20 +50,14 @@ def test_prior_report_skips_real_feedback_and_replays_and_carries_only_the_agend
     assert _prior_report(conn, "603606.SH", 53) is None
     # The older automatic wording and its frozen label still load independently of the current template.
     assert BODY[39]["prior"]["question_added"] and BODY[39]["question"] != prior_question(BODY[39]["prior"])
-    conn.close()
 
 
-def test_followups_on_a_report_see_its_checkpoints_with_citations(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    load(conn)
+def test_followups_on_a_report_see_its_checkpoints_with_citations(conn):
     claims = _research_context(conn, "603606.SH", 39)[0]["claims_to_recheck"]
     assert claims["checkpoints"] == BODY[39]["checkpoints"] and all(c["cites"] for c in claims["checkpoints"])
-    conn.close()
 
 
-def test_continuation_window_preserves_scoped_search_dates_for_the_subject(tmp_path):
-    conn = db.migrate_database(tmp_path / "window.db")
-    load(conn)
+def test_continuation_window_preserves_scoped_search_dates_for_the_subject(conn):
     searches = BODY[39]["announcement_searches"]
     # Marked variant: the keyword search was truncated and a peer had a later cutoff.
     scoped = [searches[0], searches[1] | {"truncated": True}]
@@ -80,34 +70,17 @@ def test_continuation_window_preserves_scoped_search_dates_for_the_subject(tmp_p
             ("", "2026-10-27", False), ("中标", "2026-10-27", True)]
         question = prior_question(baseline)
         assert "财报期为 2026-06-30" in question and "公告检索最晚至 2026-10-27" in question
-    conn.close()
 
 
-def test_home_lists_own_research_and_counts_batch_only_companies(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "DATA", tmp_path)
-    monkeypatch.setenv("DEV_LOGIN", "1")
-    monkeypatch.setenv("PUBLIC_BASE_URL", "http://127.0.0.1:8617")
-    monkeypatch.setenv("SESSION_SECRET", "continuation-home-test-" * 2)
-    # Import a fresh web module on the temp database without leaking it to later tests.
-    monkeypatch.setattr(a_share_research, "web", None, raising=False)
-    monkeypatch.delitem(sys.modules, "a_share_research.web", raising=False)
-    db.migrate_database().close()
-    web = importlib.import_module("a_share_research.web")
-    try:
-        load(web.conn)
-        latest = reading.latest_reports(web.conn)
-        companies = [r for r in latest if r['own']]
-        batch_only = sum(1 for r in latest if not r['own'])
-        assert [(c["code"], c["id"]) for c in companies] == [("603606.SH", 39), ("600519.SH", 11)]
-        assert batch_only == 1  # 格力: a batch report plus a replay, never researched on its own
-    finally:
-        web.conn.close()
+def test_home_lists_own_research_and_counts_batch_only_companies(conn):
+    latest = reading.latest_reports(conn)
+    companies = [r for r in latest if r['own']]
+    batch_only = sum(1 for r in latest if not r['own'])
+    assert [(c["code"], c["id"]) for c in companies] == [("603606.SH", 39), ("600519.SH", 11)]
+    assert batch_only == 1  # 格力: a batch report plus a replay, never researched on its own
 
 
-
-def test_report_pages_render_for_reports_before_and_after_checkpoints(tmp_path):
-    conn = db.migrate_database(tmp_path / "render.db")
-    load(conn)
+def test_report_pages_render_for_reports_before_and_after_checkpoints(conn):
     for report_id in (37, 39):
         record = next(r["report"] for r in RECORDS if r["report"]["id"] == report_id)
         body = record["body"]
@@ -125,7 +98,6 @@ def test_report_pages_render_for_reports_before_and_after_checkpoints(tmp_path):
             for risk in body["risks"] for cite in risk["cites"] if cite.get("quote")
         )
         assert all(f'value="risks[{index}]"' in html for index in range(len(body["risks"])))
-    conn.close()
 
 
 def test_report_empty_risks_and_missing_summary_keep_unknown_explicit():
@@ -204,9 +176,7 @@ def test_table_comparison_counts_only_compared_rows_on_real_continuations():
     assert reading.table_comparison(wly["40"], new)["excluded"] == ["营业总收入"]
 
 
-def test_comparison_page_does_not_announce_valuation_moves_as_changes(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    load(conn)
+def test_comparison_page_does_not_announce_valuation_moves_as_changes(conn):
     for report_id in (9, 11, 39):
         comparison = reading.comparison(conn, conn.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone())
         assert comparison["missing"] == [], report_id  # was M.*, peer and C.* labels before
@@ -214,15 +184,11 @@ def test_comparison_page_does_not_announce_valuation_moves_as_changes(tmp_path):
         html = render("_comparison.html", comparison=comparison)
         assert "项同口径数值修订" not in html and "项变动" not in html and "<details open" not in html
         assert "估值快照" in html
-    conn.close()
 
 
-def test_continuation_answer_is_never_folded_and_company_card_links_to_it(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    load(conn)
+def test_continuation_answer_is_never_folded_and_company_card_links_to_it(conn):
     record = next(r["report"] for r in RECORDS if r["report"]["id"] == 39)
     comparison = reading.comparison(conn, conn.execute("SELECT * FROM reports WHERE id=39").fetchone())
-    conn.close()
 
     def answer_section(body):
         html = render("report.html", report=record, body=body, feedback=None, feedback_label="", replay_of=None,
@@ -262,14 +228,12 @@ def test_report_header_compares_with_the_parent_and_links_it_only_when_finished(
     assert '尚未就绪 → 本次' in line and '/reports/' not in line
 
 
-def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(tmp_path):
+def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(conn):
     from copy import deepcopy
     from a_share_research import valuation
     from a_share_research.research import _corrected_agenda, _prior_source_urls
     from support.valuation import assumptions, material as val_material
 
-    conn = db.migrate_database(tmp_path / "anchor.db")
-    load(conn)
     # Pre-v2 reports in continuation-records.json lack valuation_calc.v2, so valuation_anchor is omitted.
     assert "valuation_anchor" not in (_prior_report(conn, "603606.SH", 999) or {})
 
@@ -326,7 +290,6 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(t
     # _corrected_agenda strips valuation_anchor so correction context stays focused on ref text.
     corrected = _corrected_agenda(conn, {"prior": {"report_id": 900}})
     assert corrected is not None and "valuation_anchor" not in corrected
-    conn.close()
 
 
 @pytest.mark.parametrize(('intent', 'request_args', 'expected_prior', 'question_added'), [
@@ -410,13 +373,11 @@ def test_legacy_blind_question_is_read_back_without_entering_the_request():
     assert research._request_question(report_body.PriceRun(), legacy) == ''
 
 
-def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(tmp_path, monkeypatch):
+def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(conn, monkeypatch):
     from copy import deepcopy
     from a_share_research import research, service
     from support.reports import MATERIAL
 
-    conn = db.migrate_database(tmp_path / "independent.db")
-    load(conn)
     conn.execute(
         "INSERT INTO scans(id, status, requested_at, finished_at) VALUES (1, 'done', '2026-12-01T18:00:00+08:00', '2026-12-01T18:05:00+08:00')"
     )
@@ -451,7 +412,6 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(tm
     status, = conn.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()
     passed, = conn.execute("SELECT passed FROM reports WHERE run_id=?", (run_id,)).fetchone()
     ordinary = _research_context(conn, "600519", None)
-    conn.close()
 
     assert (status, passed) == ("done", 1)
     assert "prior" not in seen["extra"]

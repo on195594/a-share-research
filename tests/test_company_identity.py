@@ -4,20 +4,16 @@ Code-form and review-status changes below are isolated test variants of those re
 """
 
 from datetime import date
-import importlib
 import json
 from pathlib import Path
 import sqlite3
-import sys
 
 from fastapi.testclient import TestClient
 import pytest
 
-import a_share_research
 from a_share_research.report import PriceRun
 from a_share_research import db, price, reading, research_queries, service
 from a_share_research.companies import due_report
-from support.continuation import load
 
 COVERAGE_REPORTS = {
     r["id"]: r
@@ -26,31 +22,16 @@ COVERAGE_REPORTS = {
 
 
 @pytest.fixture
-def conn(tmp_path):
-    connection = db.migrate_database(tmp_path / "app.db")
-    load(connection)
-    try:
-        yield connection
-    finally:
-        connection.close()
+def conn(web):
+    return web.conn
 
 
 @pytest.fixture
-def client(conn, tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "DATA", tmp_path)
-    monkeypatch.setenv("DEV_LOGIN", "1")
-    monkeypatch.setenv("PUBLIC_BASE_URL", "http://127.0.0.1:8627")
-    monkeypatch.setenv("SESSION_SECRET", "company-identity-test-" * 2)
-    monkeypatch.setattr(a_share_research, "web", None, raising=False)
-    monkeypatch.delitem(sys.modules, "a_share_research.web", raising=False)
-    web = importlib.import_module("a_share_research.web")
-    monkeypatch.setattr(web, "conn", conn)
-    try:
-        with TestClient(web.app, base_url="http://127.0.0.1:8627", follow_redirects=False) as browser:
-            assert browser.post("/auth/dev", headers={"Origin": web.settings.base_url}).status_code == 303
-            yield browser
-    finally:
-        sys.modules.pop("a_share_research.web", None)
+def client(web):
+    url = web.settings.base_url
+    with TestClient(web.app, base_url=url, follow_redirects=False) as browser:
+        assert browser.post("/auth/dev", headers={"Origin": url}).status_code == 303
+        yield browser
 
 
 @pytest.mark.parametrize("code", ["603606", "603606.SH"])

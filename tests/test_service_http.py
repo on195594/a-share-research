@@ -4,21 +4,26 @@ import json
 import httpx
 import pytest
 
-from a_share_research import service
+from a_share_research import api_keys, service
 from support.batches import groups
+from support.delivery import saved
 from support.mcp import rpc, tool_data, tool_error
 
 
 @pytest.fixture
-def mcp(server):
-    _, browser, url, *_ = server
+def mcp(live_server):
+    _, browser, url = live_server
     with httpx.Client(base_url=url, trust_env=False) as client:
         yield client, browser.headers['Authorization'].removeprefix('Bearer ')
 
 
-def test_request_recovery_and_report_compaction_without_writes(server, mcp):
-    conn, *_, run, report, failed, queued = server
+def test_request_recovery_and_report_compaction_without_writes(live_server, mcp):
+    conn, _, _ = live_server
     client, token = mcp
+    run, report = saved(conn)
+    _, failed = saved(conn, passed=False)
+    caller = service.requester(conn, api_keys.authenticate(conn, token))
+    queued = service.submit(conn, "600519", "lost-http-response", question="现金流", requester=caller)
     counts = [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in ("runs", "calls", "reports")]
     for name, args in (("research_status", {"request_id": "lost-http-response"}),
                        ("research_report", {"report_id": report})):
@@ -61,9 +66,10 @@ def test_annual_admission_and_polling_are_authenticated_and_idempotent(reading_s
     assert conn.execute('SELECT COUNT(*) FROM batches').fetchone()[0] == 1
 
 
-def test_historical_diagnostics_remain_read_only_and_labeled(server):
+def test_historical_diagnostics_remain_read_only_and_labeled(live_server):
     from pathlib import Path
-    conn, _, url, run, report, *_ = server
+    conn, _, url = live_server
+    run, report = saved(conn)
     # Captured diagnostic row; controller metadata is an explicit compatibility variant.
     captured = json.loads((Path(__file__).parent / 'data/evolution-note-plan-20261106.json').read_text())
     original = captured['diagnostic_runs'][0] | {'intent': 'diagnostic'}
@@ -100,9 +106,8 @@ def test_report_schema_describes_public_views():
         assert view and len(set(view)) == len(view)
 
 
-def test_persistent_roles_cannot_use_owner_token_for_research(server, mcp):
-    from a_share_research import api_keys
-    conn, *_ = server
+def test_persistent_roles_cannot_use_owner_token_for_research(live_server, mcp):
+    conn, _, _ = live_server
     client, _ = mcp
     for role in ('assistant', 'owner'):
         token = api_keys.create(conn, 'role-' + role, role=role)

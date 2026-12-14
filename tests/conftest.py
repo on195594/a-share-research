@@ -41,24 +41,24 @@ def annual_clock(monkeypatch):
 
 @pytest.fixture
 def web_module(tmp_path, monkeypatch):
-    import importlib
-    import sys
-
-    import a_share_research
     from a_share_research import db
 
     monkeypatch.setattr(db, "DATA", tmp_path)
     monkeypatch.setenv("DEV_LOGIN", "1")
     monkeypatch.setenv("PUBLIC_BASE_URL", "http://127.0.0.1:8627")
     monkeypatch.setenv("SESSION_SECRET", "isolated-web-connection-" * 2)
-    monkeypatch.setattr(a_share_research, "web", None, raising=False)
-    monkeypatch.delitem(sys.modules, "a_share_research.web", raising=False)
     db.migrate_database().close()
-    module = importlib.import_module("a_share_research.web")
+
+    # Keep the routers and compiled templates; isolate the app, gate and database per test.
+    from a_share_research import web
+
+    monkeypatch.setattr(web, "settings", web.Settings.from_env())
+    monkeypatch.setattr(web, "conn", web.ThreadLocalConnectionProxy())
+    monkeypatch.setattr(web, "app", web.create_app())
     try:
-        yield module
+        yield web
     finally:
-        module.conn.close()
+        web.conn.close()
 
 
 @pytest.fixture
@@ -81,7 +81,30 @@ def mcp_app(web_module):
 
 
 @pytest.fixture
-def server(tmp_path):
+def server(web_module):
+    """Single-browser HTTP tests use the real ASGI app without starting Uvicorn."""
+    from fastapi.testclient import TestClient
+    from a_share_research import api_keys
+
+    url = web_module.settings.base_url
+    token = api_keys.create(web_module.conn, 'isolated-http-test')
+    with TestClient(web_module.app, base_url=url, follow_redirects=False,
+                    headers={'Authorization': 'Bearer ' + token}) as client:
+        yield web_module.conn, client, url
+
+
+@pytest.fixture
+def reading_server(server):
+    from support.delivery import saved
+
+    conn, client, url = server
+    _, report = saved(conn)
+    return conn, client, url, report
+
+
+@pytest.fixture
+def live_server(tmp_path):
+    """Independent HTTP clients, concurrency and transport tests need a real listener."""
     import socket
     import subprocess
     import sys
@@ -90,15 +113,10 @@ def server(tmp_path):
 
     import httpx
 
-    from a_share_research import api_keys, db, service
-    from support.delivery import saved
+    from a_share_research import api_keys, db
 
     conn = db.migrate_database(tmp_path / "app.db")
-    run, report = saved(conn)
-    _, failed = saved(conn, passed=False)
     token = api_keys.create(conn, "isolated-http-test")
-    caller = service.requester(conn, api_keys.authenticate(conn, token))
-    queued = service.submit(conn, "600519", "lost-http-response", question="现金流", requester=caller)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen()
@@ -126,7 +144,7 @@ def server(tmp_path):
             time.sleep(0.05)
         else:
             pytest.fail("isolated web did not become ready")
-        yield conn, client, url, run, report, failed, queued
+        yield conn, client, url
     finally:
         client.close()
         process.terminate()
@@ -371,34 +389,6 @@ def local_policy(tmp_path, monkeypatch):
             monkeypatch.setattr(deploy, 'describe', lambda service: dict(image=local.current, running=True))
         return local
     return setup
-
-@pytest.fixture
-def reading_server(tmp_path, monkeypatch):
-    """Exercise the HTTP app in process, without a listener or uvicorn subprocess."""
-    from fastapi.testclient import TestClient
-
-    from a_share_research import api_keys, db, service
-    from support.delivery import saved
-
-    monkeypatch.setenv('PUBLIC_BASE_URL', 'http://localhost')
-    monkeypatch.setenv('SESSION_SECRET', 'isolated-test-only-not-a-real-secret')
-    monkeypatch.setenv('DEV_LOGIN', '1')
-    monkeypatch.setattr(db, 'DATA', tmp_path)
-    conn = db.migrate_database()
-    from a_share_research import web
-
-    monkeypatch.setattr(web, 'conn', conn)
-    monkeypatch.setattr(web, 'settings', web.Settings.from_env())
-    run, report = saved(conn)
-    _, failed = saved(conn, passed=False)
-    token = api_keys.create(conn, 'isolated-http-test')
-    caller = service.requester(conn, api_keys.authenticate(conn, token))
-    queued = service.submit(conn, "600519", "lost-http-response", question="现金流", requester=caller)
-    monkeypatch.setattr(web, 'app', web.create_app())
-    with TestClient(web.app, base_url='http://localhost',
-                    headers={'Authorization': 'Bearer ' + token}) as client:
-        yield conn, client, 'http://localhost', run, report, failed, queued
-    conn.close()
 
 
 @pytest.fixture

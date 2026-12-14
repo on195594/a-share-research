@@ -47,8 +47,8 @@ def test_register_existing_session_and_restore_deep_link(server):
     assert client.get(url + '/login', follow_redirects=False).headers['location'] == '/'
 
 
-def test_logout_revokes_device_and_all_its_sessions_only(server):
-    conn, a, url, *_ = server
+def test_logout_revokes_device_and_all_its_sessions_only(live_server):
+    conn, a, url = live_server
     register(a, url)
     stolen = peer(a)
     stolen.cookies.clear()
@@ -63,8 +63,8 @@ def test_logout_revokes_device_and_all_its_sessions_only(server):
     assert b.get(url + '/policy', follow_redirects=False).status_code == 200
 
 
-def test_csrf_cross_site_and_api_are_not_bypassed(server):
-    conn, client, url, *_ = server
+def test_csrf_cross_site_and_api_are_not_bypassed(live_server):
+    conn, client, url = live_server
     client.post(url + '/auth/dev', headers={'Origin': url})
     for path in ('/auth/remember-device', '/logout'):
         assert client.post(url + path, headers={'Origin': url}).status_code == 403
@@ -95,8 +95,8 @@ def test_expiry_owner_change_and_malformed_tokens(server):
     assert client.get(url + '/policy', follow_redirects=False).headers['location'] == '/login'
 
 
-def test_concurrent_recovery_and_logout(server):
-    conn, client, url, *_ = server
+def test_concurrent_recovery_and_logout(live_server):
+    conn, client, url = live_server
     register(client, url)
     copies = [peer(client) for _ in range(8)]
     for copy in copies:
@@ -192,8 +192,8 @@ def test_lost_registration_response_does_not_leave_live_orphan(server):
     assert client.get(url + '/policy', follow_redirects=False).status_code == 200
 
 
-def test_concurrent_registration_tokens_all_revoked_on_logout(server):
-    conn, client, url, *_ = server
+def test_concurrent_registration_tokens_all_revoked_on_logout(live_server):
+    conn, client, url = live_server
     client.post(url + '/auth/dev', headers={'Origin': url})
     valid_csrf = csrf(client, url)
     copies = [peer(client) for _ in range(2)]

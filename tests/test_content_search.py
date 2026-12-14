@@ -240,10 +240,10 @@ def test_library_page_explains_a_scope():
     assert "改搜全库" not in _library_page(q="现金流", companies=[], hits=[])
 
 
-def test_search_requires_a_credential_and_returns_the_envelope(server, mcp_tools):
+def test_search_requires_a_credential_and_returns_the_envelope(reading_server, mcp_tools):
     from support.mcp import rpc, tool_data, tool_error
 
-    _, client, *_ = server
+    _, client, *_ = reading_server
     token = client.headers["Authorization"].removeprefix("Bearer ")
     search = {"name": "research_search", "arguments": {"q": "现金流"}}
     assert rpc(mcp_tools, "invalid", "tools/call", search).status_code == 401

@@ -244,7 +244,7 @@ def test_announcement_failure_pauses_card_until_same_code_recovers(scan_db, valu
 
 
 def test_card_mcp_authentication_read_only_and_404(reading_server, mcp_tools):
-    conn, client, _url, _run, report, _failed, _queued = reading_server
+    conn, client, _url, report = reading_server
     token = client.headers['Authorization'].removeprefix('Bearer ')
     before = list(conn.iterdump())
     args = {'name': 'research_card', 'arguments': {'code': '600519'}}

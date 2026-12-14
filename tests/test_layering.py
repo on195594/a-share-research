@@ -2,7 +2,7 @@
 
 import ast
 from graphlib import CycleError, TopologicalSorter
-from functools import cache
+from importlib import import_module
 from pathlib import Path
 import re
 import subprocess
@@ -81,8 +81,8 @@ MODULE_PATHS = {_module(p.relative_to(PACKAGE).as_posix()): p.relative_to(PACKAG
 @pytest.fixture(scope="module")
 def trees():
     return {
-        path.relative_to(PACKAGE).as_posix(): ast.parse(path.read_text(), filename=str(path))
-        for path in sorted(PACKAGE.rglob("*.py"))
+        path: ast.parse((PACKAGE / path).read_text(), filename=str(PACKAGE / path))
+        for path in MODULE_PATHS.values()
     }
 
 
@@ -98,18 +98,28 @@ def _imports(path, tree):
                 yield node, alias, f"{node.module}.{alias.name}"
 
 
-def _dependencies(path, tree):
-    for node, _, target in _imports(path, tree):
+@pytest.fixture(scope="module")
+def imports(trees):
+    return {path: list(_imports(path, tree)) for path, tree in trees.items()}
+
+
+def _dependencies(path, imported):
+    for node, _, target in imported:
         if target == PACKAGE.name or target.startswith(PACKAGE.name + "."):
             module = target if target in MODULE_PATHS or isinstance(node, ast.Import) else node.module
             assert module in MODULE_PATHS, f"{path}:{node.lineno}: unknown module {module}"
             yield MODULE_PATHS[module]
 
 
-def test_package_four_tier_import_direction(trees):
-    for path, tree in trees.items():
+@pytest.fixture(scope="module")
+def graph(imports):
+    return {path: set(_dependencies(path, imported)) for path, imported in imports.items()}
+
+
+def test_package_four_tier_import_direction(graph):
+    for path, targets in graph.items():
         source_tier = _tier(path)
-        for target in _dependencies(path, tree):
+        for target in targets:
             assert _tier(target) in ALLOWED_TIERS[source_tier], f"{path} ({source_tier}) -> {target} ({_tier(target)})"
 
 
@@ -120,8 +130,8 @@ def _assert_acyclic(graph):
         raise AssertionError(f"import cycle: {exc.args[1]}") from exc
 
 
-def test_package_import_graph_has_no_cycles(trees):
-    _assert_acyclic({path: set(_dependencies(path, tree)) for path, tree in trees.items()})
+def test_package_import_graph_has_no_cycles(graph):
+    _assert_acyclic(graph)
 
 
 def _assert_subdomain(path, target):
@@ -160,15 +170,15 @@ def _assert_subdomain(path, target):
         assert domain != "screening", edge
 
 
-def test_subdomain_import_direction(trees):
-    for path, tree in trees.items():
-        for target in _dependencies(path, tree):
+def test_subdomain_import_direction(graph):
+    for path, targets in graph.items():
+        for target in targets:
             _assert_subdomain(path, target)
 
 
-def _bindings(path, tree):
+def _bindings(imported):
     result = {}
-    for node, alias, target in _imports(path, tree):
+    for node, alias, target in imported:
         if isinstance(node, ast.Import) and not alias.asname:
             target = target.split(".")[0]
         result[alias.asname or alias.name.split(".")[0]] = target
@@ -185,7 +195,7 @@ def _qualified(expr, bindings):
     return ""
 
 
-def test_market_gateway_boundary(trees):
+def test_market_gateway_boundary(trees, imports):
     forbidden = {"a_share_research.screening._pro", "a_share_research.screening._trade_days"}
     importers, token_readers = set(), set()
     for path, tree in trees.items():
@@ -205,8 +215,8 @@ def test_market_gateway_boundary(trees):
                 node for fn in tree.body if isinstance(fn, ast.FunctionDef) and fn.name == function
                 for statement in fn.body for node in ast.walk(statement)
             }
-        bindings = _bindings(path, tree)
-        for node, _, target in _imports(path, tree):
+        bindings = _bindings(imports[path])
+        for node, _, target in imports[path]:
             if path != "screening.py":
                 assert target not in forbidden, (path, target)
             if target.startswith("a_share_research.core.providers"):
@@ -246,68 +256,44 @@ def test_pure_computation_allowlist(trees):
             _assert_pure(path, tree)
 
 
-def _assert_closed_models(trees):
-    """Follow local and imported bases by qualified name; catch subclasses reopening a closed base."""
-    models, reexports = {}, {}
+def _assert_closed_models(classes):
+    from pydantic import BaseModel
+    from pydantic.v1 import BaseModel as LegacyModel
 
-    def collect(node, module, scope, bindings):
-        if isinstance(node, (ast.ImportFrom, ast.Import)):
-            imported = _bindings(module, node)
-            bindings.update(imported)
-            if module == scope:
-                reexports.update({f"{module}.{name}": target for name, target in imported.items()})
-            return
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            scope = f"{scope}.{node.name}"
-            if isinstance(node, ast.ClassDef):
-                bases = [_qualified(base, bindings) for base in node.bases]
-                bindings[node.name] = scope
-                bindings = bindings.copy()
-                models[scope] = node, bases, bindings
-            else:
-                bindings = bindings.copy()
-        for child in ast.iter_child_nodes(node):
-            collect(child, module, scope, bindings)
+    for cls in classes:
+        if issubclass(cls, BaseModel):
+            extra = cls.model_config.get("extra")
+        elif issubclass(cls, LegacyModel):
+            extra = cls.__config__.extra
+        else:
+            continue
+        assert extra == "forbid", f"{cls.__module__}.{cls.__name__}: BaseModel must forbid extra fields"
 
+
+def test_pure_pydantic_models_are_closed():
+    for module, path in MODULE_PATHS.items():
+        if _tier(path) == "pure":
+            _assert_closed_models(
+                cls for cls in vars(import_module(module)).values()
+                if isinstance(cls, type) and cls.__module__ == module
+            )
+
+
+def test_paging_reads_are_reached_only_through_bounded_tool_arguments(trees):
+    # SQLite treats LIMIT -1 as unbounded; only the registry validates these page limits.
+    readers = {("ledger", "events"), ("cycle_store", "history")}
+    found = set()
     for path, tree in trees.items():
-        module = _module(path)
-        collect(tree, module, module, {})
-
-    def configured_extra(keywords, default):
-        for kw in keywords:
-            if kw.arg == "extra":
-                return "forbid" if isinstance(kw.value, ast.Constant) and kw.value.value == "forbid" else "open"
-            if kw.arg is None:
-                return "unknown"
-        return default
-
-    @cache
-    def extra(name):
-        if name in {"pydantic.BaseModel", "pydantic.main.BaseModel", "pydantic.v1.BaseModel", "pydantic.v1.main.BaseModel"}:
-            return "ignore"
-        if name not in models:
-            return extra(reexports[name]) if name in reexports else None
-        node, bases, bindings = models[name]
-        inherited = [mode for base in bases if (mode := extra(base)) is not None]
-        if not inherited:
-            return None
-        mode = inherited[-1]
-        for statement in node.body:
-            if isinstance(statement, (ast.Assign, ast.AnnAssign)):
-                targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-                if any(isinstance(target, ast.Name) and target.id == "model_config" for target in targets):
-                    config = statement.value
-                    if not isinstance(config, ast.Call) or _qualified(config.func, bindings) != "pydantic.ConfigDict":
-                        return "unknown"
-                    mode = configured_extra(config.keywords, mode)
-        return configured_extra(node.keywords, mode)
-
-    for name in sorted(models):
-        assert extra(name) in {None, "forbid"}, f"{name}: BaseModel must forbid extra fields"
-
-
-def test_pure_pydantic_models_are_closed(trees):
-    _assert_closed_models({path: tree for path, tree in trees.items() if _tier(path) == "pure"})
+        stem = Path(path).stem
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and (node.value.id, node.attr) in readers:
+                found.add(path)
+            elif isinstance(node, ast.ImportFrom) and node.module and any(
+                    (node.module.rsplit(".", 1)[-1], alias.name) in readers for alias in node.names):
+                found.add(path)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and (stem, node.id) in readers:
+                found.add(path)
+    assert found == {"tools/registry.py"}
 
 
 def _assert_no_sql(path, tree):
@@ -360,12 +346,12 @@ for name in ("pandas", "numpy", "tushare", "akshare", "a_share_research.policy",
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_only_providers_and_deploy_import_network_clients(trees):
+def test_only_providers_and_deploy_import_network_clients(imports):
     network = {"requests", "httpx", "urllib.request", "http.client", "socket"}
-    for path, tree in trees.items():
+    for path, imported in imports.items():
         if path == "deploy.py" or path.startswith("core/providers/"):
             continue
-        for node, _, target in _imports(path, tree):
+        for node, _, target in imported:
             assert not any(target == mod or target.startswith(mod + ".") for mod in network), (
                 f"{path}:{node.lineno}: network import {target}"
             )
@@ -391,7 +377,7 @@ def test_runner_uses_server_tool_names_and_preserves_types():
 def test_rejects_same_tier_cycle_or_self_loop(second):
     sources = {"stance.py": "class C:\n def lazy(self):\n  from a_share_research import valuation", "valuation.py": second}
     with pytest.raises(AssertionError, match=r"import cycle: .*valuation.py"):
-        _assert_acyclic({path: set(_dependencies(path, ast.parse(source))) for path, source in sources.items()})
+        _assert_acyclic({path: set(_dependencies(path, _imports(path, ast.parse(source)))) for path, source in sources.items()})
 
 
 def test_rejects_environment_read_in_pure_module():
@@ -406,25 +392,34 @@ def test_rejects_aliased_filesystem_loader_in_pure_module():
 
 
 def test_rejects_unclosed_model():
-    with pytest.raises(AssertionError, match=r"report\.Draft: BaseModel must forbid"):
-        _assert_closed_models({"report.py": ast.parse("from pydantic import BaseModel as Model\nclass Draft(Model): pass")})
+    from pydantic import BaseModel as Model
+
+    class Draft(Model):
+        pass
+
+    with pytest.raises(AssertionError, match=r"\.Draft: BaseModel must forbid"):
+        _assert_closed_models([Draft])
 
 
 def test_rejects_indirect_model_reopening_imported_closed_base():
-    sources = {
-        "report.py": "import pydantic as p\nclass Draft(p.BaseModel):\n model_config = p.ConfigDict(extra='forbid')",
-        "stance.py": "from a_share_research.report import Draft as Parent\nclass Child(Parent): pass\n"
-                     "class Reopened(Child, extra='allow'): pass",
-    }
-    with pytest.raises(AssertionError, match=r"stance\.Reopened: BaseModel must forbid"):
-        _assert_closed_models({path: ast.parse(source) for path, source in sources.items()})
+    from a_share_research.account.reconciliation import Value as Parent
+
+    class Child(Parent):
+        pass
+
+    class Reopened(Child, extra="allow"):
+        pass
+
+    _assert_closed_models([Child])
+    with pytest.raises(AssertionError, match=r"\.Reopened: BaseModel must forbid"):
+        _assert_closed_models([Reopened])
 
 
 def test_rejects_account_importing_policy():
     path = "account/ledger.py"
     tree = ast.parse("def lazy():\n from a_share_research.policy import domain")
     with pytest.raises(AssertionError, match=r"account/ledger.py -> policy/domain.py"):
-        for target in _dependencies(path, tree):
+        for target in _dependencies(path, _imports(path, tree)):
             _assert_subdomain(path, target)
 
 
