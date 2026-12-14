@@ -23,6 +23,28 @@ def publish(conn, sample, request_id, *, run_request=UserQuestionRun(), requeste
     return conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
 
 
+def test_stock_decision_delta_only_uses_a_linked_blind_baseline(reading_server, monkeypatch):
+    conn, client, url, *_ = reading_server
+    client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-05T16:00:00+08:00')
+    _, first, _, follow = json.loads((DATA / 'valuation-warning-reports-20261105.json').read_text())['reports'][:4]
+    original = publish(conn, first, 'first')
+    publish(conn, follow, 'unrelated')
+    def page():
+        return BeautifulSoup(client.get('/stock/002946').text, 'html.parser')
+    assert not page().select('.decision-change')
+    linked = follow | {'body': follow['body'] | {'parent_report_id': original}}
+    publish(conn, linked, 'linked')
+    saved = page()
+    change = saved.select_one('.decision-change')
+    assert change and change.a['href'] == f'/reports/{original}' and '门槛' in change.get_text()
+    assert saved.select_one('details#records:not([open]) a[href="/reports/%s"]' % original)
+    assert saved.select_one('.card-thesis') and saved.select_one('.card-section strong')
+    secret = publish(conn, first, 'aware', run_request=UserQuestionRun(holdings_context=True))
+    publish(conn, follow | {'body': follow['body'] | {'parent_report_id': secret}}, 'mixed')
+    assert not page().select('.decision-change')
+
+
 def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(reading_server, tmp_path, monkeypatch):
     conn, client, url, *_ = reading_server
     assert client.get('/candidates', follow_redirects=False).headers['location'] == '/login'

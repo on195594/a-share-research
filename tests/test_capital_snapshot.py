@@ -843,6 +843,13 @@ def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
     assert {p['sell_code'] for p in material['sell_then_buy']} == {'600981'}
     assert material['basis']['benchmark'] == '515800' and material['basis']['benchmark_annual_return'] is None
 
+    # Proceeds alone cannot buy 100 x 34; proceeds plus cash can, but hit the risk limit.
+    expensive = replace(snapshot, candidate_closes={'000982': Decimal('34')})
+    limited = capital_material._material_comparisons(expensive, parameters | {'max_position_risk_pct': 1},
+                                                     {'600981': cards['600981']}, candidates)
+    refusal, = [p for p in limited['blocked_buys'] if p['kind'] == 'sell_then_buy']
+    assert refusal['reason_code'] == 'position_risk_limit'
+
     # The model's own evaluate_legs call on the plan reads it as a cash buy, not a switch out of an unpriced fund.
     comparison = capital_material.rule(snapshot, parameters, [Leg(**leg) for leg in plan['legs']], cards=cards)['comparison']
     assert comparison['proposed']['kind'] == 'cash_buy' and comparison['sell_to_cash'] is None

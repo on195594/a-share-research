@@ -95,16 +95,24 @@
   {{ coverage_note(c.consensus) }}
   {% if c.verdict %}{{ verdict_scale(c.verdict) }}{% endif %}
   <p class="card-thesis">{% if not c.verdict %}研究判断：{% endif %}{{ c.summary or '本报告未记录一句话结论，请阅读正文与反证。' }}</p>
+  {% if c.decision_change is defined and c.decision_change %}
+  {% set change = c.decision_change %}
+  <p class="decision-change"><a href="/reports/{{ change.id }}">{{ '独立二检对照首卡' if change.independent else '对照前报' }} #{{ change.id }}</a><br>{{ change.changes|join('；') or '覆盖期、判断、立场与门槛未变' }}</p>
+  {% endif %}
   {{ cautions(c) }}
   {% if c.stance %}<section class="card-section" aria-label="报告时点研究立场">
     <p><strong>报告时点研究立场：{{ c.stance.action }}</strong></p>
-    <p class="card-note">报告日期 {{ c.created_at[:10] if c.created_at else '未记录' }} · 行情截至 {{ c.stance_market_date or '未记录' }}；这是已保存的判断，未按现价更新。</p>
-    {% if c.stance.has_prices %}<p>报告收盘价 {{ '%.2f'|format(c.stance.close) }} 元 · 期望回报门槛价 {{ '%.2f'|format(c.stance.hurdle) }} 元{% if c.stance.valid_until %}（原有效期至 {{ c.stance.valid_until }}）{% endif %}。</p>{% endif %}
+    {% if c.stance.text %}<p>{{ c.stance.text }}</p>{% endif %}
+    <p class="card-note">行情截至 {{ c.stance_market_date or '未记录' }}，未按现价更新。</p>
+    {% if c.stance.has_prices %}<p class="card-note">报告收盘价 {{ '%.2f'|format(c.stance.close) }} 元 · 期望回报门槛价 {{ '%.2f'|format(c.stance.hurdle) }} 元{% if c.stance.valid_until %}（原有效期至 {{ c.stance.valid_until }}）{% endif %}。</p>{% endif %}
 {% for ref in ('add_trigger', 'trigger') %}{% if ref in c.checks %}{% set check = c.checks[ref] %}
     <div data-disclosure-trigger="{{ ref }}"><p class="card-note">{{ '后续加仓条件' if ref == 'add_trigger' else '等待证据条件' }}：{{ check.label }} {{ check.period }} {{ check.condition }} {{ check.unit }}</p>{{ disclosure_check(check) }}</div>
     {% endif %}{% endfor %}    {{ flip_sensitivity(c.stance, 'card-note') }}
     <p class="card-note"><a href="/reports/{{ c.id }}#stance">查看立场依据与出处</a></p>
   </section>{% endif %}
+  {% if c.dims or c.risks or c.checkpoints %}
+  <details class="card-fold"{% if c.checks or c.check_failure %} open{% endif %}>
+  <summary>财务数据、风险与检查点</summary>
   {% if c.dims %}
   <section class="card-section" aria-labelledby="checkup-{{ c.code }}">
     <h2 class="card-label" id="checkup-{{ c.code }}">财务概览{% if c.period %} <span class="muted">{{ c.period }}累计 · 括号内为上年同期</span>{% endif %}</h2>
@@ -132,6 +140,8 @@
     <h2 class="card-label">下期检查点 <span class="muted">{{ c.checkpoints | length }} 个</span></h2>
     {{ listing(c.checkpoints, 'checkpoints', c.id, '', checks=c.checks) }}
   </section>
+  {% endif %}
+  </details>
   {% endif %}
   {% else %}{{ failed(c) }}{% endif %}
 </article>

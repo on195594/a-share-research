@@ -124,6 +124,8 @@ DATA_DIR="$score_dir" REPORT_RC_DAILY_BUDGET=0 uv run --env-file .env python -m 
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.backtest --out DIR --start 201601 --end 202510
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.validation --database /path/to/app.db --forecasts --frozen --html review.html --json review.json
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.validation --database /path/to/app.db --stances
+# 资金建议里未选的近价候选，非实际成交；按公司/月/阻碍组合去重，逐条结果放私有目录
+DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.validation --database /path/to/app.db --opportunities --json "$score_dir/opportunities.json"
 DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.judgment_scoring --database /path/to/app.db --hypotheses
 uv run python scripts/stability.py --db /path/to/app.db
 docker exec a-share-research-worker python -m a_share_research.consensus_backfill

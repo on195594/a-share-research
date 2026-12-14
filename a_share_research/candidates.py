@@ -73,4 +73,5 @@ def library(conn: sqlite3.Connection) -> dict:
                        ready=None if gaps or code in held else valid and not untradable and evidence.is_ready(close))
             near = valid and not untradable and stance.within_distance(close, limit, ready_set.RERUN_DISTANCE)
             (visible if code in held or near else rest).append(row)
+    visible.sort(key=lambda c: (not c['held'], not c['ready'], c['distance'] if not c['held'] else 0))
     return dict(visible=visible, rest=rest, gaps=gaps, near_pct=int(100 * ready_set.RERUN_DISTANCE))

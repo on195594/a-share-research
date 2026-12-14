@@ -14,6 +14,30 @@ REPORTS = {r["id"]: r for r in DATA["reports"]}
 CAL = DATA["trade_cal"]
 
 
+def test_opportunity_replay_uses_frozen_joint_blockers_and_never_guesses_old_confirmations():
+    # 002594, 2026-12-09 (#9). Today's independent check must not rewrite yesterday's blockers.
+    item = dict(code="002594", thresholds=[70.4085178139415, 70.33506513782018], ready=False,
+                confirmation="缺独立二检", period_cards=[{"stance_action": "等价格"}] * 2)
+    assert validation.opportunity_reason(item, 71.56, {}) == "价格未到＋缺独立二检"
+    assert validation.opportunity_reason(item, 70, {}) == "缺独立二检"
+    assert validation.opportunity_reason(item, 80, {}) is None
+    del item["confirmation"]
+    assert validation.opportunity_reason(item, 71.56, {}) == "价格未到＋确认未记录"
+    assert validation.opportunity_reason(item, 70, {}) == "未就绪原因未记录"
+    item.update(confirmation="已独立二检", stance_actions=["等价格", "回避"])
+    assert validation.opportunity_reason(item, 70, {}) == "立场不支持"
+    item.update(ready=True, stance_actions=["等价格", "等价格"])
+    assert validation.opportunity_reason(item, 70, {}) == "无逐股试算记录"
+    assert validation.opportunity_reason(item, 70, {'buy_policy_status': {'allowed': False}}) == '政策停买'
+    item['opening'] = {'framework': None}
+    assert validation.opportunity_reason(item, 70, {}) == '开仓框架未确认'
+    item['opening']['framework'] = 'A通用'
+    plans = {"blocked_buys": [dict(kind="cash_buy", code="002594", reason_code="insufficient_cash")]}
+    assert validation.opportunity_reason(item, 70, plans) == "现金方案不足一手"
+    plans["sell_then_buy"] = [dict(buy_code="002594")]
+    assert validation.opportunity_reason(item, 70, plans) == "已就绪未选"
+
+
 def _completed(report_id: int) -> datetime:
     return datetime.fromisoformat(REPORTS[report_id]["created_at"])
 

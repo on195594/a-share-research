@@ -392,6 +392,23 @@ def test_near_miss_preserves_older_veto_despite_price_and_independent_check(acco
     assert near['stance_actions'] == [SAMPLES[2]['body']['stance_calc']['action'], '回避']
 
 
+def test_model_ranks_ready_and_watch_separately_and_does_not_promote_a_veto():
+    # Dec 9 BYD and 申通, plus structural variants for the ready/veto paths.
+    closes = {'002594': '71.56', '002468': '14.83', '601899': '25', '600519': '1539.8'}
+    card = dict(stance_action='等价格')
+    def sample(code, threshold, *, ready=False, action='等价格'):
+        return dict(code=code, name=code, card=card, thresholds=[threshold, threshold], ready=ready,
+                    confirmation='已独立二检' if ready or action == '回避' else '缺独立二检',
+                    period_cards=[card, dict(stance_action=action)])
+    items = [sample('002468', 14.15699), sample('600519', 1600, action='回避'),
+             sample('002594', 70.40852), sample('601899', 26, ready=True)]
+    data = dict(candidates=items, snapshot=dict(candidate_closes=closes))
+    ranked = capital_material.for_model(data)['candidates']
+    assert [r['code'] for r in ranked] == ['601899', '002594', '002468', '600519']
+    assert ranked[1]['ready'] is False and 'card' not in ranked[1]
+    assert items[0]['code'] == '002468'  # leave the host snapshot intact
+
+
 def test_near_candidate_distinguishes_auto_check_from_work_in_progress(account):
     ctx, _ = account
     conn = ctx.connection
@@ -429,6 +446,13 @@ def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account,
     assert material['snapshot']['candidate_closes'].keys() == {'601899'}
     assert 'research_questions' not in material
     assert not conn.execute("SELECT 1 FROM runs WHERE intent='capital_followup'").fetchone()
+
+    # Failed tasks retain their original calls on retry. Only the final attempt supplied the frozen advice.
+    from a_share_research import validation
+    conn.execute('UPDATE capital_decision_tasks SET calls=?', (json.dumps([{'messages': []}, *json.loads(calls)]),))
+    samples, missing = validation.opportunity_samples(conn.execute('PRAGMA database_list').fetchone()[2])
+    assert not missing and len(samples) == 1
+    assert samples[0]['code'] == '601899.SH' and samples[0]['reason'] == '缺独立二检'
 
 
 def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_account, monkeypatch):

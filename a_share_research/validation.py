@@ -16,7 +16,9 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 
-from a_share_research import agenda, forecasts, market, report as report_body, stance as stances
+from a_share_research import agenda, forecasts, gate, market, report as report_body, stance as stances
+from a_share_research.core.stock_codes import to_tushare_stock_code
+from a_share_research.ready_set import RERUN_DISTANCE
 from a_share_research.core.market_data import compact_date, positive_finite
 from a_share_research.db import SHANGHAI
 from a_share_research.report import RunIntent
@@ -633,6 +635,92 @@ def excess_returns(pro, database: str, today: date, contract: int | None = None)
             "stance_rows": stance_rows, "stance_contracts": contract_counts(stance_rows)}
 
 
+def opportunity_reason(item: dict, close, plans: dict) -> str | None:
+    """Attribute only obstacles recorded at decision time, never a later report or return."""
+    if item["ready"]:
+        code = item["code"]
+        if plans.get('buy_policy_status', {}).get('allowed') is False:
+            return '政策停买'
+        if 'opening' in item and item['opening']['framework'] is None:
+            return '开仓框架未确认'
+        if (any(p["code"] == code for p in plans.get("cash_buys", []))
+                or any(p["buy_code"] == code for p in plans.get("sell_then_buy", []))):
+            return "已就绪未选"
+        for block in plans.get("blocked_buys", []):
+            if block.get("code") == code:
+                reason = block["reason_code"]
+                return "现金方案不足一手" if reason == "insufficient_cash" else f"试算受限：{reason}"
+        return "无逐股试算记录"
+    limits = item["thresholds"]
+    if not limits or not stances.within_distance(close, limits[0], RERUN_DISTANCE):
+        return None
+    reasons = []
+    if any(t is not None and not stances.within_distance(close, t, Decimal(0)) for t in limits):
+        reasons.append("价格未到")
+    if None in limits:
+        reasons.append("门槛缺失")
+    confirmation = item.get("confirmation")
+    if confirmation and confirmation != "已独立二检":
+        reasons.append(confirmation)
+    actions = item.get("stance_actions") or [c["stance_action"] for c in item.get("period_cards", [])]
+    if not actions and item.get("card"):
+        actions = [item["card"].get("stance_action")]
+    if any(a and a not in ("等价格", "现在分批") for a in actions):
+        reasons.append("立场不支持")
+    if reasons and not confirmation:
+        reasons.append("确认未记录")
+    return "＋".join(reasons) or "未就绪原因未记录"
+
+
+def opportunity_samples(database: str) -> tuple[list[dict], list[int]]:
+    """Latest scope, last advice each close, first sighting per company/month/blocker combination."""
+    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
+    first, missing = {}, []
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        for key, day, created, frozen, proposal, ruling, digest, message in conn.execute("""
+            WITH daily AS (
+                SELECT max(id) AS id FROM capital_recommendations
+                WHERE snapshot ->> '$.account_scope' = (
+                    SELECT snapshot ->> '$.account_scope' FROM capital_recommendations ORDER BY id DESC LIMIT 1)
+                GROUP BY close_day
+            )
+            SELECT r.id, r.close_day, r.created_at, r.snapshot, r.proposal, r.ruling, r.content_hash,
+                   coalesce(t.calls ->> '$[#-1].messages[1].content[0].text', t.calls ->> '$[#-1].messages[1].content')
+            FROM daily JOIN capital_recommendations r USING(id)
+            LEFT JOIN capital_decision_tasks t ON t.recommendation_id = r.id ORDER BY r.close_day
+        """):
+            snapshot, ruling = json.loads(frozen), json.loads(ruling)
+            if gate.digest(dict(snapshot=snapshot, proposal=json.loads(proposal), ruling=ruling)) != digest:
+                raise ValueError(f"资金建议 #{key} 冻结内容校验失败")
+            if not message or "ready_codes" not in snapshot:
+                missing.append(key)
+                continue
+            material = json.loads(message)
+            if material['close_day'] != day:
+                raise ValueError(f"资金建议 #{key} 材料收盘日不符")
+            bought = {leg["code"] for leg in ruling["legs"] if leg["side"] == "buy" and leg["executed_shares"] > 0}
+            for item in material["candidates"]:
+                code = item["code"]
+                if code in bought or code in snapshot["holdings"]:
+                    continue
+                close = snapshot["candidate_closes"].get(code)
+                if item["ready"] != (code in snapshot["ready_codes"]):
+                    raise ValueError(f"资金建议 #{key} 候选与冻结记录不符")
+                reason = opportunity_reason(item, close, material.get("comparisons", {}))
+                if reason is not None:
+                    first.setdefault((code, day[:7], reason), dict(
+                        id=key, code=to_tushare_stock_code(code), name=item["name"], close_day=day,
+                        completed=datetime.fromisoformat(created), source="未建议开仓", reason=reason,
+                        close=close, thresholds=item["thresholds"], confirmation=item.get("confirmation")))
+    return list(first.values()), missing
+
+
+def score_opportunities(pro, database: str, today: date) -> dict:
+    samples, missing = opportunity_samples(database)
+    rows = score(pro, samples, today) if samples else []
+    return dict(rows=rows, summary=summarize(rows, "reason"), missing_decisions=missing)
+
+
 def _pct(v: float | None) -> str:
     return f"{v * 100:+.1f}%" if v is not None else "—"
 
@@ -648,11 +736,14 @@ def cli_parser():
     modes.add_argument("--forecasts", action="store_true", help="V1：为检查点预测记分，而不是计算事后超额")
     modes.add_argument("--stances", action="store_true", help="V4：研究立场、加仓检查点与历史等证据兑现与等待代价")
     modes.add_argument("--agenda", action="store_true", help="V5：接续报告对旧风险与检查点的逐项状态及各状态组后续表现")
+    modes.add_argument("--opportunities", action="store_true", help="收盘未建议开仓的近价候选：冻结阻碍与后续超额")
     return parser, modes
 
 
 def scoring_args(parser):
     args = parser.parse_args()
+    if args.opportunities and args.contract is not None:
+        parser.error("--opportunities 使用冻结资金建议，不按研究契约筛选")
     if (args.html or args.frozen) and not args.forecasts:
         parser.error("--html / --frozen 仅适用于 --forecasts")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -751,6 +842,21 @@ def run(args) -> None:
             _write_scores(args.json, result)
         return
     pro, today = market.client(), datetime.now(SHANGHAI).date()
+    if args.opportunities:
+        result = score_opportunities(pro, args.database, today)
+        lines = [f"未建议开仓（非实际成交）· 按公司/月/阻碍组合取首条 · 相对 {BENCHMARK}",
+                 "组合间公司可重叠；至今窗口长短不一，不能据此判定估值偏差。",
+                 f"缺冻结材料或就绪口径的建议：{result['missing_decisions']}"]
+        for row in result["rows"]:
+            latest = row["returns"].get("latest")
+            lines.append(f"#{row['id']} {row['close_day']} {row['name']} {row['code']} {row['reason']} · "
+                         + (f"{row['entry']}→{latest['date']} 超额 {_pct(latest['excess'])}" if latest else '待观察'))
+        for g in result["summary"]:
+            lines.append(f"{g['reason']} {g['horizon']} n={g['n']} 平均超额 {_pct(g['mean'])} 跑赢 {_pct(g['beat'])}")
+        log.info("\n%s", "\n".join(lines))
+        if args.json:
+            _write_scores(args.json, result)
+        return
     if args.stances:
         stance_reports = _first_stance_per_month(_load_eligible_reports(args.database, args.contract))
         rows = score_stances(pro, score(pro, stance_reports, today), today)

@@ -41,15 +41,11 @@
   </details>
   {% endif %}
   {% if comparison %}<details><summary>查看程序数据对照</summary>{% include "_comparison.html" %}</details>{% endif %}
-  <h2 id="records">研究记录</h2>
-  {% if track %}{{ verdict_track(track) }}{% endif %}
-  {# The latest few answer "what changed lately"; older runs stay one tap away. #}
-  <ul class="list">{% for r in reports[:5] %}{{ record_row(r) }}{% endfor %}</ul>
-  {% if reports | length > 5 %}
-  <details class="block"><summary>更早 {{ reports | length - 5 }} 份</summary>
-  <ul class="list">{% for r in reports[5:] %}{{ record_row(r) }}{% endfor %}</ul>
+  <details class="block" id="records"{% if not card %} open{% endif %}>
+    <summary>研究记录 · {{ reports | length }} 份</summary>
+    {% if track %}{{ verdict_track(track) }}{% endif %}
+    <ul class="list">{% for r in reports %}{{ record_row(r) }}{% endfor %}</ul>
   </details>
-  {% endif %}
   {{ price_block(price, code, csrf, request_id) }}
   <div class="actions">{{ research_form(code[:6], csrf, request_id, "重新研究", cls="btn") }}</div>
 </div>

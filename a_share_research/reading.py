@@ -610,6 +610,43 @@ def card(report, body: report_body.Report, last_passed=None, *, checks: list[dic
             'prior_status': passed and bool(body['prior_status'])}
 
 
+def decision_change(conn, head, card, comparison) -> dict | None:
+    """Compare saved decision fields, not neighbouring reports or today's price."""
+    if not card['passed'] or head['replay_of'] or head['intent'] == 'feedback':
+        return None
+    independent = head['intent'] == 'blind_second_check'
+    if independent:
+        from a_share_research import ready_set
+        evidence = ready_set.period_evidence(conn, {'code': stock_codes.normalize_key(head['code']), 'report_id': head['id']},
+                                             date.fromisoformat(head['created_at'][:10]))
+        if evidence.status != '已独立二检':
+            return None
+        baseline = evidence.cards[1]['report_id']
+    elif comparison and comparison.get('old_ready') and comparison.get('new_ready'):
+        baseline = comparison['parent_report_id']
+    else:
+        return None
+    old = conn.execute(f"""SELECT r.id,r.verdict,r.coverage,r.period,{research_queries.report_fields_sql(('stance', 'stance_calc', 'valuation_calc'))} AS fields
+        FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.id=? AND r.company_key=? AND {research_queries.BLIND_FORMAL_REPORT}""",
+        (baseline, stock_codes.normalize_key(head['code']))).fetchone()
+    if not old:
+        return None
+    body = report_body.load_report_body(old['fields'], fields=('stance', 'stance_calc', 'valuation_calc'))
+    previous = stance_decision(body['stance'], body['stance_calc'], body['valuation_calc']) or {}
+    current = card['stance'] or {}
+    changes = []
+    for label, before, after in [('覆盖期', old['coverage'] or old['period'], card['coverage'] or head['period']),
+                                 ('判断', old['verdict'], card['verdict']),
+                                 ('立场', previous.get('action'), current.get('action')),
+                                 ('门槛', previous.get('hurdle'), current.get('hurdle'))]:
+        if before == after:
+            continue
+        if label == '门槛':
+            before, after = (f'{v:.2f} 元' if v is not None else '未记录' for v in (before, after))
+        changes.append(f"{label} {before or '未记录'} → {after or '未记录'}")
+    return dict(id=baseline, independent=independent, changes=changes)
+
+
 VALUATION = ("M.pe_ttm", "M.pb", "M.dv_ttm")
 
 
@@ -780,7 +817,7 @@ def stock_reports(conn, code: str):
     fields = _HISTORY_FIELDS + ('series',)
     return _history(conn.execute(f"""
         SELECT r.id,r.run_id,r.code,r.name,r.created_at,r.period,r.passed,r.verdict,r.coverage,
-               u.replay_of, {research_queries.INPUT_MODE} AS input_mode, u.parent_report_id,
+               u.intent, u.replay_of, {research_queries.INPUT_MODE} AS input_mode, u.parent_report_id,
                {_history_columns(fields)} FROM reports r JOIN runs u ON u.id = r.run_id
         WHERE r.company_key = ? AND u.kind = 'research' ORDER BY r.id DESC
     """, (key,)), fields)

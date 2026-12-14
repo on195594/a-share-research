@@ -685,6 +685,8 @@ def stock_page(request: Request, code: str, report: int | None = None):
                         "created_at": head["created_at"]}
                 price = reading.latest_price(conn, code)
                 comp = reading.comparison(conn, full(selected['id'])[0]) if selected is not None else None
+                if card and head is selected:
+                    card['decision_change'] = reading.decision_change(conn, head, card, comp)
     if not reports:
         return render(request, "message.html", session, 404, title="还没有研究过这家公司", text=code,
                       company_overview=overview)

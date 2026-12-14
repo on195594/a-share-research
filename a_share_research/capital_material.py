@@ -307,7 +307,10 @@ def _executable_buy_plan(snapshot: Snapshot, parameters: dict, pre_legs: list[po
                          budget_cash: Decimal, *, fund_with_benchmark: bool = False) -> tuple[int, dict | None, dict | None]:
     max_shares = _max_buy_shares(code, close, budget_cash, Decimal(str(parameters['slippage_bps'])))
     if not max_shares:
-        return 0, None, None
+        # A switch can still add cash to the proceeds; keep its actual ruling if that path reaches a lot.
+        if pre_legs:
+            return 0, None, None
+        return 0, None, dict(reason_code='insufficient_cash', detail=f'{code} 现金及可用基准仓不足最小买入单位。')
 
     def try_buy(shares: int) -> dict:
         buy = portfolio_scenario.Leg('buy', code, shares, framework)
@@ -474,6 +477,18 @@ def for_model(material: dict) -> dict:
         if 'check_path' in item:
             watch['check_path'] = item['check_path']
         candidates.append(watch)
+
+    def priority(item):
+        code = item['code']
+        if item['ready']:
+            expected = item['card'].get('expected_return')
+            return (0, -expected if expected is not None else float('inf'), code)
+        limits = item['thresholds']
+        veto = any(action not in ('等价格', '现在分批') for action in item['stance_actions'])
+        limit = min(limits) if item['confirmation'] == '已独立二检' and None not in limits else limits[0]
+        return (2 if veto or None in limits else 1, float(closes[code]) / limit, code)
+
+    candidates.sort(key=priority)
     visible = {item['code']: closes[item['code']] for item in candidates}
     return material | dict(candidates=candidates, snapshot=snapshot | dict(candidate_closes=visible))
 
