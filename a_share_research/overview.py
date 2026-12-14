@@ -322,14 +322,14 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         repeat_of, root_id = seen.get(key, (None, row['id']))
         if key and repeat_of is None:
             seen[key] = (row['close_day'], root_id)
+        simulation = json.loads(row['result']) if row['result'] is not None else None
         same_book_as = None
-        if key and repeat_of is None:
+        # The first simulated change claims its book, so an errored or unvalued first change hides nothing.
+        if key and repeat_of is None and simulation is not None:
             book = (origin, Decimal(row['cash']).normalize(),
                     tuple(sorted((code, holding['shares']) for code, holding in holdings.items())))
             same_book_as = books.setdefault(book, row['close_day'])
             same_book_as = None if same_book_as == row['close_day'] else same_book_as
-        counted = repeat_of is None and same_book_as is None
-        simulation = json.loads(row['result']) if row['result'] is not None else None
         selection = []
         base_assets = Decimal(row['total_assets']) if row['total_assets'] is not None else Decimal(0)
         if simulation is None:
@@ -338,14 +338,15 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
             counts = Counter(leg['status'] for leg in simulation['legs'])
             status = '、'.join(f'{counts[key]} 笔{label}' for key, label in (
                 ('filled', '已成交'), ('pending', '待成交'), ('unfilled', '未成交')) if counts[key])
-            if counted:
+            if repeat_of is None and same_book_as is None:
                 for horizon, mark in (simulation['checkpoints'] | {'latest': simulation['mark']}).items():
                     diff = Decimal(mark['difference'])
                     totals[origin][horizon] += diff
                     if base_assets > 0:
                         weighted_totals[origin][horizon] += diff
                         bases[origin][horizon] += base_assets
-            for leg in simulation['legs'] if counted else []:
+            # Each distinct pick keeps its stock-versus-pool record; only money totals are per book.
+            for leg in simulation['legs'] if repeat_of is None else []:
                 if 'selection' not in leg:
                     continue
                 points = leg['selection']['checkpoints']

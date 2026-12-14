@@ -275,7 +275,11 @@ def _summary(conn, card):
 
 
 def _add_threshold(card: dict, day: date) -> float | None:
-    """The single-card buy threshold an add to a held position must reach, as a new position's cards must."""
+    """The latest valid blind card's buy threshold an add must reach.
+
+    A held position already passed the paired-card opening gate, so an add reads only the current card; the
+    threshold is the same stance.card_threshold a new position's cards use.
+    """
     if card['status'] != '有效' or (card.get('stance_calc') or {}).get('action') not in ('等价格', '现在分批'):
         return None
     return stance.card_threshold(card, day)

@@ -633,7 +633,7 @@ def test_capital_scores_sum_each_unexecuted_book_once(bound_book):
     manifest = registry.register(conn, params)
     active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='book-policy', reason='test')
 
-    def save(close_day, held, cash, sells, difference):
+    def save(close_day, held, cash, sells, difference, sim_legs=()):
         legs = [*(dict(side='sell', code=code, shares=100) for code in sells),
                 dict(side='buy', code='600002', shares=100, framework='A')]
         holdings = {code: cap_rec.PricedHolding(n, n, Decimal('8'), 'A', Decimal('10')) for code, n in held.items()}
@@ -652,14 +652,21 @@ def test_capital_scores_sum_each_unexecuted_book_once(bound_book):
                                    executed_shares=leg['shares'], status='executable') for i, leg in enumerate(legs)],
                         reductions={}, cash_after=float(cash), total_stop_risk_pct=5.0),
             candidate_codes=snap.candidate_closes, close_day=close_day)
+        if difference is None:  # Valuation failed or has not run yet.
+            return
         conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
                      (saved['id'], 'a', gate.canonical(dict(result=dict(
-                         legs=[], trades=[], first_fill=close_day, finished=False, checkpoints={},
+                         legs=list(sim_legs), trades=[], first_fill=close_day, finished=False, checkpoints={},
                          mark=dict(date='2026-12-11', adopt_assets='10000.00', hold_assets='10000.00', difference=difference))))))
 
     book = {'600001': 800, '600003': 500}
+    save('2026-12-04', book, '18571.11', [], None)  # An unvalued first change does not claim the book.
     save('2026-12-07', book, '18571.11', ['600001', '600003'], '450.44')
-    save('2026-12-08', book, '18571.11', ['600001'], '278.26')  # Same book, other legs: an alternative, not new money.
+    pick = dict(index=1, side='buy', code='600002', shares=100, status='filled', peers=dict(batch_id=3, group='Q20'),
+                selection=dict(date='2026-12-09', checkpoints={},
+                               mark=dict(date='2026-12-11', stock='0.0172', pool='0.0495', top='0.0444', excess='-0.0323')))
+    # Same book, other legs: an alternative, not new money; its pick still gets a selection record.
+    save('2026-12-08', book, '18571.11', ['600001'], '278.26', [pick])
     save('2026-12-09', book, '18571.110', ['600003'], '162.47')  # The cash string differs, the book does not.
     save('2026-12-10', book | {'600001': 400}, '28455.16', ['600001'], '-147.12')  # The owner traded: counted again.
     scores = overview.capital_scores(conn, 'real')
@@ -667,7 +674,9 @@ def test_capital_scores_sum_each_unexecuted_book_once(bound_book):
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('1.5166')
     assert [(row['close_day'], row['repeat_of'], row['same_book_as']) for row in scores['rows']] == [
         ('2026-12-10', None, None), ('2026-12-09', None, '2026-12-07'), ('2026-12-08', None, '2026-12-07'),
-        ('2026-12-07', None, None)]
+        ('2026-12-07', None, None), ('2026-12-04', None, None)]
+    assert [(item['code'], item['date'], item['pct']['excess']) for item in scores['selection']] == [
+        ('600002', '2026-12-09', Decimal('-3.23'))]
 
 
 def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
