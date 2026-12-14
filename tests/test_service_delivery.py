@@ -14,6 +14,9 @@ def test_read_only_request_recovery_does_not_duplicate_or_restart(tmp_path):
     conn = db.migrate_database(tmp_path / "app.db")
     run = service.submit(conn, "600519", "lost response", question="现金流")
     before = conn.total_changes
+    for identifiers in ({}, {"request_id": "lost response", "run_id": run}):
+        with pytest.raises(service.RequestError, match="仅提供一个"):
+            service.research_status(conn, **identifiers)
     view = service.research_status(conn, request_id="lost response", compact=False)
     assert view["id"] == run and view["status"] == "queued"
     assert view["budget"]["model_calls_recorded"] == 0
@@ -36,7 +39,8 @@ def test_compact_success_keeps_citations_and_drops_page_text(tmp_path):
     before = conn.total_changes
     small = service.report_view(conn, report, compact=True)
     assert small["report"]["summary"] == SUCCESS["body"]["summary"]
-    assert "pages" not in small["evidence"]["sources"]["D0"]
+    assert set(small["evidence"]) == {"market_date", "material_sha256", "source_error", "sources"}
+    assert set(small["evidence"]["sources"]["D0"]) == {"document", "pages_available", "state"}
     assert small["evidence"]["sources"]["D0"]["pages_available"]
     assert small["continuation"]["freshness_status"] == "historical_not_live_checked"
     assert small["continuation"]["financial_period"] == SUCCESS["period"]
@@ -249,7 +253,14 @@ def test_frozen_budget_and_models_survive_a_failed_run(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_COMMIT", "c" * 40)
     identity = run_identity(12)
     db.update_run(conn, run, identity=json.dumps(identity))
+    # A recorded call with one non-public field, followed by a legacy call without identity.
+    db.log_call(conn, run, "review", "review", identity={"code_commit": identity["code_commit"], "private": True})
+    db.log_call(conn, run, "review", "review")
     full = service.report_view(conn, report_id)
+    compact = service.report_view(conn, report_id, compact=True)
+    assert full["model_calls"] == [{"code_commit": identity["code_commit"]}, None]
+    assert not {"identity", "model_calls"} & compact.keys()
+    assert compact["budget"]["model_calls_recorded"] == 2
     assert full["identity"]["profile_sha256"] == hashlib.sha256(PROFILE_PATH.read_bytes()).hexdigest()
     assert full["identity"]["code_commit"] == "c" * 40
     profile = json.loads(PROFILE_PATH.read_bytes())

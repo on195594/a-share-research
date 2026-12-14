@@ -2,12 +2,13 @@
 .ONESHELL:
 .SHELLFLAGS := -ec
 .NOTPARALLEL:
-.PHONY: check static lint audit test research policy focused release-check
+.PHONY: check static lint audit test research policy release-check
 run = nice -n 15 uv run --offline --no-sync
-pytest = $(run) pytest -x -q
+pytest = $(run) pytest -x -q -rs
 ruff = nice -n 15 uvx ruff@0.11.0 check
 
-check: static
+check: static test
+research policy: test
 
 static: lint
 	nice -n 15 uvx ty@1.4.0 check --python .venv a_share_research
@@ -21,28 +22,23 @@ audit:
 
 TESTS ?= tests/
 goals := $(or $(MAKECMDGOALS),check)
-# Only an unfiltered full run can satisfy the other Python suites.
-ifeq ($(filter test,$(goals)) $(TESTS),test tests/)
-suite := test
-else
-suite := focused
-endif
-check research policy: $(suite)
-
 suite.check := tests/test_layering.py
 suite.research := tests/test_research_mcp.py tests/test_research_tools.py tests/test_judgment_contract.py tests/test_review_evidence.py
 suite.policy := tests/policy/ tests/test_overview.py $(wildcard tests/test_policy_*.py)
-focused: override TESTS = $(foreach goal,$(goals),$(suite.$(goal)))
-$(suite): export REQUIRE_POLICY_SAMPLES := $(filter policy,$(goals))
-$(suite): node := $(if $(filter research,$(goals)),nice -n 15 node --test 'agent-runner/tests/*.test.ts')
+# A filtered TESTS run must not narrow the requested gates.
+ifneq ($(filter test,$(goals)) $(TESTS),test tests/)
+focused := $(strip $(foreach goal,$(goals),$(suite.$(goal))))
+endif
 
-test focused:
+test:
 	work=$$(mktemp -d)
 	trap 'rm -rf -- "$$work"' EXIT
 	unset TUSHARE_TOKEN REPORT_RC_DAILY_BUDGET
 	export DATA_DIR="$$work/data" EVAL_REPORT_DIR="$$work/eval"
-	$(pytest) -rs $(TESTS)
-	$(node)
+	export REQUIRE_POLICY_SAMPLES="$(filter policy,$(goals))"
+	$(if $(filter test,$(goals)),$(pytest) $(TESTS))
+	$(if $(focused),$(pytest) $(focused))
+	$(if $(filter research,$(goals)),nice -n 15 node --test 'agent-runner/tests/*.test.ts')
 
 release-check:
 	git status --short -uall

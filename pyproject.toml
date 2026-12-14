@@ -90,7 +90,6 @@ exclude = [
     "a_share_research/scans.py",
     "a_share_research/screening.py",
     "a_share_research/screening_factors.py",
-    "a_share_research/service.py",
     "a_share_research/sources.py",
     "a_share_research/stance.py",
     "a_share_research/tools/registry.py",

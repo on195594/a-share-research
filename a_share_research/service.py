@@ -213,14 +213,14 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
             raise RequestError("盲研究不能携带持仓快照")
         run_request = report_body.BlindSecondCheckRun()
     else:
-        shared = {"question": question, "holdings_snapshot": holdings_snapshot}
+        shared = {"question": question, "parent_report_id": parent_report_id, "holdings_snapshot": holdings_snapshot}
         if holdings_context is not None:
             shared["holdings_context"] = holdings_context
         if feedback is not None:
-            run_request = report_body.FeedbackRun(parent_report_id=parent_report_id, feedback=feedback, **shared)
+            run_request = report_body.FeedbackRun.model_validate(shared | {"feedback": feedback})
         else:
             model = report_body.UserQuestionRun if question else report_body.ContinuationRun
-            run_request = model(parent_report_id=parent_report_id, company_query=company_query, **shared)
+            run_request = model.model_validate(shared | {"company_query": company_query})
     key = request_key(requester, request_id) if requester is not None else request_id
     return _queue_submission(conn, code, key, name, run_request)
 
@@ -346,10 +346,12 @@ def _table_periods(body: report_body.Report) -> list[str]:
 
 def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = False) -> dict:
     # One SELECT gives a consistent task/report snapshot while a worker is saving a result.
+    identities = "" if compact else (
+        ", u.identity, (SELECT json_group_array(identity) FROM calls WHERE run_id = r.run_id) AS call_identities"
+    )
     row = conn.execute(
         "SELECT r.id, r.run_id, r.code, r.name, r.created_at, r.period, r.passed, r.body,"
-        " u.kind AS purpose, u.status, u.error, u.identity, u.material, u.request,"
-        " (SELECT json_group_array(identity) FROM calls WHERE run_id = r.run_id) AS call_identities FROM reports r"
+        f" u.kind AS purpose, u.status, u.error, u.material, u.request{identities} FROM reports r"
         " JOIN runs u ON u.id = r.run_id WHERE r.id = ?", (report_id,),
     ).fetchone()
     if row is None:
@@ -363,46 +365,45 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
     extra = data.get("extra", {})
     diagnostic = diagnostics(row["status"], stored, gaps=extra.get("gaps"),
                              announcement_searches=extra.get("announcement_searches"))
-    if "review_audit" in stored:
-        stored = stored | {"review_audit": diagnostic["review_audit"]}
-    evidence = {"table": body["table"],
-                "market_date": body.get("market_date"), "material_sha256": body.get("material_sha256"),
-                "methods_used": extra.get("methods_used", [])}
-    source_view = report_source_view(body, data)
-    evidence["sources"] = projection(source_view["sources"], raw=True)
-    evidence["source_error"] = source_view["error"]
+    if not row["passed"]:
+        content = {key: stored.get(key, default) for key, default in zip(report_body.FAILED_FIELDS, ({}, None, []))}
+    elif compact:
+        content = {key: stored[key] for key in report_body.COMPACT_FIELDS if key in stored}
+    else:
+        content = stored | {"review_audit": diagnostic["review_audit"]} if "review_audit" in stored else stored
+
     result = {"version": VERSION, "id": row["id"], "run_id": row["run_id"], "code": row["code"],
-            "name": row["name"], "created_at": row["created_at"], "status": row["status"],
-            "passed": bool(row["passed"]), "error": row["error"],
-            "question": (json.loads(row["request"] or "{}") or {}).get("question", ""),
-            **mode_view(row["request"]),
-            "report": stored if row["passed"] else {key: body.get(key, default) for key, default in
-                                                   zip(report_body.FAILED_FIELDS, ({}, None, []))},
-            "purpose": row["purpose"], "evidence": evidence, "identity": json.loads(row["identity"] or "null"),
-            "model_calls": [{key: identity[key] for key in
-                             ("requested", "actual", "pi_version", "node_version", "model_source", "extension",
-                              "request_parameters", "parameters", "stop_reason",
-                              "profile_sha256", "code_commit") if key in identity}
-                            if (identity := json.loads(value or "null")) else None
-                            for value in json.loads(row["call_identities"])],
-            "coverage": {"periods": _table_periods(body),
-                         "missing": body.get("gaps", extra.get("gaps", [])),
-                         "announcement_searches": extra.get("announcement_searches", []),
-                         "limits": "覆盖已读取的披露和财务数据；公告检索范围单独列出，历史结果不自动刷新。"}}
+              "name": row["name"], "created_at": row["created_at"], "status": row["status"],
+              "passed": bool(row["passed"]), "error": row["error"],
+              "question": (json.loads(row["request"] or "{}") or {}).get("question", ""),
+              **mode_view(row["request"]), "report": content, "purpose": row["purpose"]}
+    source_view = report_source_view(body, data)
+    sources = source_view["sources"]
+    snapshot = {"market_date": body.get("market_date"), "material_sha256": body.get("material_sha256")}
+    if compact:
+        result["evidence"] = {
+            **snapshot, "source_error": source_view["error"],
+            "sources": {key: {"document": src["document"], "pages_available": src["read_pages"], "state": src["state"]}
+                        for key, src in sources.items()},
+        }
+    else:
+        result["evidence"] = {"table": body["table"], **snapshot, "methods_used": extra.get("methods_used", []),
+                              "sources": projection(sources, raw=True), "source_error": source_view["error"]}
+        result["identity"] = json.loads(row["identity"] or "null")
+        fields = ("requested", "actual", "pi_version", "node_version", "model_source", "extension",
+                  "request_parameters", "parameters", "stop_reason", "profile_sha256", "code_commit")
+        result["model_calls"] = [
+            {key: identity[key] for key in fields if key in identity} if (identity := json.loads(value or "null")) else None
+            for value in json.loads(row["call_identities"])
+        ]
+    result["coverage"] = {"periods": _table_periods(body), "missing": body.get("gaps", extra.get("gaps", [])),
+                          "announcement_searches": extra.get("announcement_searches", []),
+                          "limits": "覆盖已读取的披露和财务数据；公告检索范围单独列出，历史结果不自动刷新。"}
     result["diagnostics"] = diagnostic
-    if not compact:
-        return result  # Keep the original full evidence wire contract.
-    result["view"] = "compact"
-    result["report"] = ({key: stored[key] for key in
-                         report_body.COMPACT_FIELDS if key in stored} if row["passed"] else result["report"])
-    result["evidence"] = {**{key: evidence[key] for key in ("market_date", "material_sha256", "source_error")},
-                          "sources": {key: {"document": source["document"],
-                                              "pages_available": source["read_pages"], "state": source["state"]}
-                                      for key, source in evidence["sources"].items()}}
-    result.pop("identity")
-    result.pop("model_calls")
-    result["budget"] = run_budget(conn, row["run_id"])
-    result["continuation"] = continuation(conn, row, body, extra)
+    if compact:
+        result["view"] = "compact"
+        result["budget"] = run_budget(conn, row["run_id"])
+        result["continuation"] = continuation(conn, row, body, extra)
     return result
 
 
@@ -456,7 +457,7 @@ def run_budget(conn, run_id: int) -> dict:
             "note": "调用上限不是金额预算；无法据调用次数推算账单。失败后不自动创建新任务。"}
 
 
-def diagnostics(status: str, body: dict, *, gaps: list | None = None,
+def diagnostics(status: str, body: report_body.ReportFields, *, gaps: list | None = None,
                 announcement_searches: list | None = None, report_available: bool = True) -> dict:
     audit = audit_view(body.get("review_audit"))
     if "problems" in body:
@@ -519,13 +520,13 @@ def run_view(conn, *, run_id: int) -> dict:
                        " WHERE u.id = ? AND u.kind IN ('research', 'diagnostic')", (run_id,)).fetchone()
     if row is None:
         raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
-    body = report_body.load_report_body(row["report_body"]) if row["report_body"] else {}
+    body: report_body.ReportFields = report_body.load_report_body(row["report_body"]) if row["report_body"] else {}
     material = (json.loads(row["material"]) or {}) if row["material"] else {}
     extra = material.get("data", {}).get("extra", {})
-    metadata = json.loads(row["identity"] or "{}") or {}
+    metadata = extra | (json.loads(row["identity"] or "{}") or {})
     for key in ("failure", "review_audit", "stop_reasons"):
-        if key not in body and key in metadata | extra:
-            body[key] = (extra | metadata)[key]
+        if key in metadata:
+            body.setdefault(key, metadata[key])
     public = {key: row[key] for key in row.keys() if key not in {"report_body", "material", "identity", "request"}}
     return {"version": VERSION, **public, **mode_view(row["request"]),
             "budget": run_budget(conn, row["id"]),
@@ -547,14 +548,14 @@ def run_summary(conn, run_id: int) -> dict:
 
 def research_status(conn, *, requester: str | None = None, request_id: str | None = None,
                     run_id: int | None = None, compact: bool = True) -> dict:
-    if (run_id is None) == (request_id is None):
-        raise RequestError("run_id 与 request_id 须提供且仅提供一个")
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
-        if request_id is not None:
+        if request_id is not None and run_id is None:
             previous = _previous_request(conn, requester, request_id, status_only=True)
             if previous is None:
                 raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
             run_id = previous["id"]
+        elif request_id is not None or run_id is None:
+            raise RequestError("run_id 与 request_id 须提供且仅提供一个")
         kind = conn.execute("SELECT kind FROM runs WHERE id=?", (run_id,)).fetchone()
         if kind is None or kind[0] not in ("research", "diagnostic", "price"):
             raise RequestError("研究任务不存在", 404)

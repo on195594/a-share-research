@@ -372,7 +372,7 @@ class Series(TypedDict):
     cumulative: NotRequired[SeriesGroup]
 
 
-class _ReportFields(TypedDict, total=False):
+class ReportFields(TypedDict, total=False):
     document: Document  # Program: primary disclosure identity.
     pages: list[int]  # Program: pages acquired from the primary disclosure.
     market_date: str  # Program: frozen market date.
@@ -402,7 +402,7 @@ class _ReportFields(TypedDict, total=False):
     problems: list[dict]  # Program: checking and independent review problems.
 
 
-class _StoredFields(_ReportFields, total=False):
+class _StoredFields(ReportFields, total=False):
     table: list[TableRow]  # Program: registered evidence rows and calculations.
     risks: list[Item]  # Model: risk and counterevidence entries.
     checkpoints: list[Item]  # Model: evidence checkpoints and forecasts.
@@ -431,7 +431,7 @@ class StoredReport(_StoredFields, _HistoricalFields, total=False):
     sources: dict[str, SavedSource]
 
 
-class Report(_ReportFields, _HistoricalFields):
+class Report(ReportFields, _HistoricalFields):
     """Read model. Keep the exact sparse payload for evidence and public responses."""
     stored: StoredReport
     table: list[TableRow]
