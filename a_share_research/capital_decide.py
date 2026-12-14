@@ -112,7 +112,8 @@ class CapitalSession:
             parsed = EvaluateLegsInput.model_validate(arguments)
             capital_recommendations.validate_legs(
                 parsed.legs, held=self.snapshot.holdings.keys(),
-                candidate_codes=self.candidate_names, ready_codes=self.snapshot.ready_codes, frameworks=self.frameworks,
+                candidate_codes=self.candidate_names, ready_codes=self.snapshot.ready_codes,
+                addable_codes=self.snapshot.addable_codes, frameworks=self.frameworks,
                 path_prefix='legs',
             )
             return _receipt(self._rule(parsed.legs))

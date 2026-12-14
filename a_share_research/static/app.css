@@ -1066,6 +1066,8 @@ details.block[open] { padding-bottom: 14px; }
 }
 .badge-verdict.flag { color: var(--caution); }
 .card-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: var(--text-sm); color: var(--muted); margin: 4px 0 0; }
+.versus-previous { margin: 8px 0 0; color: var(--muted); }
+.versus-previous p, .versus-previous ul { margin: 0; }
 .card-stale { font-size: var(--text-sm); color: var(--caution); margin: 6px 0 0; }
 .card-thesis { font-size: var(--text-body); line-height: 1.65; font-weight: 500; margin: 12px 0 0; }
 .card.full .verdict { margin-top: 16px; }

@@ -938,12 +938,11 @@ def format_daily_brief(snapshot: dict, extra: list[str], today: str) -> str:
         weight = item["portfolio_weight_pct"]
         distance = _brief_stop_distance(item)
         stop_2 = item["stop_loss_20"]
+        # A reached line reads as in the action lines above: one wording through stop_phrase.
         stop_text = (
-            "触及第二档" if price == stop_2
-            else "已破第二档" if stop_2 is not None and price < stop_2
+            stop_phrase("第二档", price, stop_2) if stop_2 is not None and price <= stop_2
             else "止损线未设" if distance is None
-            else "触及第一档" if distance == 0
-            else "已破第一档" if distance < 0
+            else stop_phrase("第一档", price, item["stop_loss_15"]) if distance <= 0
             else f"距止损 {distance:.1%}"
         )
         parts = [item["name"] or item["code"], f"{price:.2f}"]

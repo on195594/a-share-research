@@ -792,3 +792,49 @@ def batch_list(conn):
 
 def batch(conn, batch_id: int):
     return conn.execute("SELECT * FROM batches WHERE id = ?", (batch_id,)).fetchone()
+
+
+# The runner records pi's usage per model request: input excludes cache reads, and cost.total stays 0
+# when the active profile prices nothing, in which case the pages show tokens and time only.
+_USAGE_SUMS = """count(*) AS calls, coalesce(sum(seconds), 0.0) AS seconds,
+       coalesce(sum(usage ->> '$.input'), 0) AS input, coalesce(sum(usage ->> '$.output'), 0) AS output,
+       coalesce(sum(usage ->> '$.cacheRead'), 0) AS cache_read, coalesce(sum(usage ->> '$.cost.total'), 0.0) AS cost"""
+
+
+def run_usage(conn, run_id: int) -> dict:
+    """Model requests one research run made, including failed and retried ones."""
+    return dict(conn.execute(f"SELECT {_USAGE_SUMS} FROM calls WHERE run_id=?", (run_id,)).fetchone())
+
+
+def model_usage(conn, months: int = 6) -> dict:
+    """Monthly model requests by purpose, newest month first, in Shanghai calendar months."""
+    rows = conn.execute(f"""
+        WITH research AS (
+            SELECT substr(c.created_at, 1, 7) AS month,
+                   CASE WHEN r.intent IN ('batch_screen', 'discovery_screen') THEN 'screen'
+                        WHEN r.intent = 'diagnostic' THEN 'diagnostic' ELSE 'research' END AS purpose,
+                   c.run_id, c.seconds, c.usage
+            FROM calls c JOIN runs r ON r.id = c.run_id),
+        capital AS (
+            SELECT substr(t.created_at, 1, 7) AS month, 'capital' AS purpose, NULL AS run_id,
+                   call.value ->> '$.seconds' AS seconds, call.value -> '$.usage' AS usage
+            FROM capital_decision_tasks t, json_each(t.calls) AS call),
+        recent AS (SELECT DISTINCT month FROM (SELECT month FROM research UNION SELECT month FROM capital)
+                   ORDER BY month DESC LIMIT ?)
+        SELECT month, purpose, count(DISTINCT run_id) AS runs, {_USAGE_SUMS}
+        FROM (SELECT * FROM research UNION ALL SELECT * FROM capital)
+        WHERE month IN (SELECT month FROM recent)
+        GROUP BY month, purpose ORDER BY month DESC, purpose
+    """, (months,)).fetchall()
+    by_month: dict[str, dict] = {}
+    for row in rows:
+        month = by_month.setdefault(row['month'], {'month': row['month'], 'purposes': {}})
+        month['purposes'][row['purpose']] = {k: row[k] for k in row.keys() if k not in ('month', 'purpose')}
+    for month in by_month.values():
+        month['total'] = {key: sum(p[key] for p in month['purposes'].values())
+                          for key in ('calls', 'seconds', 'input', 'output', 'cache_read', 'cost')}
+    reports = dict(conn.execute("""
+        SELECT substr(created_at, 1, 7), count(*) FROM reports GROUP BY 1""").fetchall())
+    for month in by_month.values():
+        month['reports'] = reports.get(month['month'], 0)
+    return {'months': list(by_month.values()), 'priced': any(m['total']['cost'] for m in by_month.values())}

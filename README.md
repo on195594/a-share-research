@@ -107,7 +107,7 @@ MCP 侧先调 `policy_current` 读取当前 `activation.id`，作为后续请求
 # 材料重放、调用报表、只读巡检与同版本备份恢复
 uv run python -m a_share_research.research --replay 1
 uv run python -m a_share_research.research_mcp --replay 1   # 供 runner / MCP 客户端经 stdio 管道连接，终端直跑会等待 JSON-RPC 输入
-DATA_DIR=/path/to/data uv run python -m a_share_research.eval_report RUN_ID
+DATA_DIR=/path/to/data uv run python -m a_share_research.eval_report RUN_ID   # 单次运行逐步骤；网页 /usage 看月度汇总
 docker exec a-share-research-worker python -m a_share_research.integrity
 uv run python -m a_share_research.backup create /absolute/data/app.db /absolute/private/new-backup
 uv run python -m a_share_research.backup verify /absolute/private/new-backup

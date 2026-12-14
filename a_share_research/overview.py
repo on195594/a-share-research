@@ -109,6 +109,13 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     simulation = None
     if row['simulation'] is not None or row['simulation_error'] is not None:
         simulation = (json.loads(row['simulation']) if row['simulation'] is not None else {}) | dict(error=row['simulation_error'])
+    previous = capital_recommendations.previous_change(conn, account_scope, snapshot, before_id=row['id'])
+    if previous is not None:
+        current = capital_recommendations.net_trades(ruling['legs'])
+        previous['changes'] = [dict(code=code, name=names.get(code), previous=previous['net_shares'].get(code, 0),
+                                    current=current.get(code, 0))
+                               for code in sorted(previous['net_shares'].keys() | current.keys())
+                               if previous['net_shares'].get(code, 0) != current.get(code, 0)]
     ledger_updated, count = capital_recommendations.postings_since(conn, row['account_id'], snapshot)
     if count:
         trade_notice = f'快照后已入账 {count} 笔成交，本建议未计入，可按最新账本重算'
@@ -123,7 +130,7 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         cash_after=ruling['cash_after'], total_stop_risk_pct=ruling['total_stop_risk_pct'],
         policy_notice=_policy_notice(conn, snapshot),
         comparison=comparison, alternatives=alternatives, unknowns=unknowns,
-        trade_notice=trade_notice)
+        trade_notice=trade_notice, versus_previous=previous)
     return result
 
 
@@ -293,8 +300,13 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
 
 
 def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_view: dict | None = None) -> dict:
-    """Score each distinct change once: a repeat of an unexecuted change on unchanged shares is shown but not summed."""
-    rows, records, seen = [], [], {}
+    """Sum each frozen book once: later changes on the same shares and book cash are shown but not summed.
+
+    Changes the owner left unexecuted are alternatives for one sum of money; adding each day's simulated
+    difference would count the same holdings switch several times. repeat_of stays the narrower identical-change
+    link that owner trades are matched through.
+    """
+    rows, records, seen, books = [], [], {}, {}
     totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     weighted_totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     bases = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
@@ -302,7 +314,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         SELECT r.id, r.close_day, r.snapshot ->> '$.as_of' AS as_of,
                r.proposal -> '$.changes' AS changes, r.ruling -> '$.legs' AS legs,
                r.ruling -> '$.reductions' AS reductions, r.snapshot -> '$.holdings' AS holdings,
-               r.snapshot ->> '$.total_assets' AS total_assets, s.result, s.error
+               r.snapshot ->> '$.total_assets' AS total_assets, r.snapshot ->> '$.cash' AS cash, s.result, s.error
         FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
         WHERE r.account_scope=? AND r.proposal ->> '$.decision'='change'
           AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
@@ -318,6 +330,12 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         if key and repeat_of is None:
             seen[key] = (row['close_day'], root_id)
         simulation = json.loads(row['result']) if row['result'] is not None else None
+        same_book_as = None
+        # The first simulated change claims its book, so an errored or unvalued first change hides nothing.
+        if key and repeat_of is None and simulation is not None:
+            book = (origin, *capital_recommendations.book_key(dict(cash=row['cash'], holdings=holdings)))
+            same_book_as = books.setdefault(book, row['close_day'])
+            same_book_as = None if same_book_as == row['close_day'] else same_book_as
         selection = []
         base_assets = Decimal(row['total_assets']) if row['total_assets'] is not None else Decimal(0)
         if simulation is None:
@@ -326,13 +344,14 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
             counts = Counter(leg['status'] for leg in simulation['legs'])
             status = '、'.join(f'{counts[key]} 笔{label}' for key, label in (
                 ('filled', '已成交'), ('pending', '待成交'), ('unfilled', '未成交')) if counts[key])
-            if repeat_of is None:
+            if repeat_of is None and same_book_as is None:
                 for horizon, mark in (simulation['checkpoints'] | {'latest': simulation['mark']}).items():
                     diff = Decimal(mark['difference'])
                     totals[origin][horizon] += diff
                     if base_assets > 0:
                         weighted_totals[origin][horizon] += diff
                         bases[origin][horizon] += base_assets
+            # Each distinct pick keeps its stock-versus-pool record; only money totals are per book.
             for leg in simulation['legs'] if repeat_of is None else []:
                 if 'selection' not in leg:
                     continue
@@ -343,7 +362,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
                                       pct={k: Decimal(mark[k]) * 100 for k in ('stock', 'pool', 'top', 'excess')}))
         share = (Decimal(simulation['mark']['difference']) / base_assets * 100) if (simulation and base_assets > 0) else None
         rows.append(dict(close_day=row['close_day'], legs=legs, status=status, simulation=simulation, error=row['error'],
-                         origin=origin, repeat_of=repeat_of, share=share, selection=selection))
+                         origin=origin, repeat_of=repeat_of, same_book_as=same_book_as, share=share, selection=selection))
         records.append(dict(id=row['id'], root_id=root_id, close_day=row['close_day'], as_of=row['as_of'],
                             repeat_of=repeat_of, total_assets=row['total_assets'], simulation=simulation,
                             executable_legs=_executable_legs(legs, changes)))

@@ -434,6 +434,7 @@ class CapitalRecommendationItem(TypedDict):
     alternatives: list[dict]
     unknowns: list[str]
     trade_notice: str | None
+    versus_previous: dict | None
 
 
 @with_config(_OPEN)

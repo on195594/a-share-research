@@ -29,6 +29,7 @@
 {% if own %}<ul class="list small muted plan-notes">{% for item in own %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
 {% endmacro %}
 {% macro plan_cash(p) %}现金变动 <span class="num">{{ p.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元（零息基准）{% endmacro %}
+{% macro net_trade(shares) %}{% if shares > 0 %}买入 <span class="num">{{ shares }}</span> 股{% elif shares < 0 %}卖出 <span class="num">{{ -shares }}</span> 股{% else %}不动{% endif %}{% endmacro %}
 {% macro plan_basis() %}相对不动，按冻结收盘价扣费测算，非收益承诺{% endmacro %}
 {% block body_attrs %} class="page-wide"{% endblock %}
 {% block main %}
@@ -40,6 +41,17 @@
   {% endif %}
   {% if recommendation %}
     <p class="card-meta"><span class="date">{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
+    {% set prev = recommendation.versus_previous %}
+    {% if prev and prev.same_book and (prev.decision == 'change' or recommendation.decision == 'change') %}
+    <div class="versus-previous small">
+      {% if not prev.changes %}
+      <p>与 <span class="date">{{ prev.close_day }}</span> 的建议相同；账本此后未变，上次未执行。</p>
+      {% else %}
+      <p>相对 <span class="date">{{ prev.close_day }}</span> 的建议（账本此后未变，上次未执行）：</p>
+      <ul class="list">{% for item in prev.changes %}<li>{{ item.name or item.code }}：{{ net_trade(item.previous) }} → {{ net_trade(item.current) }}</li>{% endfor %}</ul>
+      {% endif %}
+    </div>
+    {% endif %}
     {% if recommendation.trade_notice %}
     <div class="notice caution">
       <p>{{ recommendation.trade_notice }}</p>

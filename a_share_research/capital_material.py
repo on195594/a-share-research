@@ -274,6 +274,17 @@ def _summary(conn, card):
         'hurdle_price': stance.hurdle_price(card)}
 
 
+def _add_threshold(card: dict, day: date) -> float | None:
+    """The latest valid blind card's buy threshold an add must reach.
+
+    A held position already passed the paired-card opening gate, so an add reads only the current card; the
+    threshold is the same stance.card_threshold a new position's cards use.
+    """
+    if card['status'] != '有效' or (card.get('stance_calc') or {}).get('action') not in ('等价格', '现在分批'):
+        return None
+    return stance.card_threshold(card, day)
+
+
 def _benchmark_sale_terms(snapshot: Snapshot, slippage: Decimal) -> tuple[int, Decimal]:
     sleeve = snapshot.holdings.get(BENCHMARK)
     if sleeve is None or sleeve.suspended:
@@ -363,8 +374,8 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
             targets[code] = (snapshot.candidate_closes[code], opening['framework'], card['expected_return'], 'reason' in c)
     for code, holding in snapshot.holdings.items():
         card = held_cards.get(code)
-        if (not holding.suspended and boards.advisable(code, untradable)
-                and card and card.get('expected_return') is not None and card.get('horizon_years')):
+        if (not holding.suspended and boards.advisable(code, untradable) and card and card['add_ready']
+                and card.get('expected_return') is not None and card.get('horizon_years')):
             targets[code] = (holding.close, holding.framework, card['expected_return'], False)
 
     ranked = sorted(targets.items(), key=lambda item: item[1][2], reverse=True)
@@ -461,6 +472,11 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
         history.closes = {code: dict(last_close=float(close), last_close_date=close_day) for code, close in closes.items()}
         held_cards = {c: research_queries.card_or_none(conn, c, history=history) for c in sorted(snapshot.holdings)}
         held = {c: _summary(conn, card) for c, card in held_cards.items()}
+        for code, summary in held.items():
+            if summary is not None:
+                threshold = _add_threshold(held_cards[code], snapshot.as_of.date())
+                summary |= dict(add_threshold=threshold, add_ready=threshold is not None and stance.within_distance(
+                    snapshot.holdings[code].close, threshold, Decimal(0)))
         holding_report_ids = [card['report_id'] for card in held_cards.values() if card is not None]
         candidates, report_ids = [], []
         for code in codes:
@@ -484,6 +500,7 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             report_ids.extend([c['report_id'] for c in evidence.cards] or [card['report_id']])
         selected = {c['code'] for c in candidates}
         snapshot = replace(snapshot, ready_codes=tuple(c['code'] for c in candidates if c['ready']),
+                           addable_codes=tuple(code for code, summary in held.items() if summary and summary['add_ready']),
                            candidate_closes={c: v for c, v in snapshot.candidate_closes.items() if c in selected},
                            evidence_refs=snapshot.evidence_refs | dict(report_ids=holding_report_ids,
                                candidate_report_ids=report_ids))
@@ -497,9 +514,12 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             drawdown_halt_amount=parameters['drawdown_halt_amount'], drawdown_halted=drawdown_halted,
             max_position_risk_pct=parameters['max_position_risk_pct'], max_portfolio_risk_pct=parameters['max_portfolio_risk_pct'],
             off_account_strategy_cash=parameters.get('off_account_strategy_cash', 0),
-            note='原冻结政策硬约束：达到停买线禁止新增买入腿；新买入腿须满足单股与组合止损风险上限、可用现金、板块与开盘框架。')
+            note='原冻结政策硬约束：达到停买线禁止新增买入腿；新买入腿须满足单股与组合止损风险上限、可用现金、板块与开盘框架；'
+                 '持仓加仓限 holding_cards 中 add_ready=true（收盘价不高于有效盲研卡买入门槛 add_threshold）。')
         position_references = dict(portfolio_risk_pct=round(current['total_stop_risk_pct'], 2),
             reference_reductions=current['reductions'], note='现有持仓仓位与止损预算超限仅作参考，不强迫卖出；但若要新增买入，须先满足政策止损风险上限且未触发停买线。')
+        previous = capital_recommendations.previous_change(
+            conn, snapshot.account_scope, capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json'))
         material = dict(close_day=close_day, snapshot=public,
                         policy_constraints=policy_constraints,
                         position_references=position_references,
@@ -508,4 +528,7 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
                         holding_cards=held, monitor=_monitor(conn, snapshot.evidence_refs['monitor_evaluation_ids']),
                         candidates=candidates,
                         comparisons=_material_comparisons(snapshot, parameters, held, candidates))
+        # Only an unexecuted change on the same book bears on today's choice; it is not a reason to repeat it.
+        if previous is not None and previous['same_book'] and previous['decision'] == 'change' and previous['net_shares']:
+            material['previous_change'] = {k: previous[k] for k in ('close_day', 'net_shares', 'valid_until')}
         return snapshot, parameters, material

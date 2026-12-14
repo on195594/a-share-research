@@ -165,3 +165,26 @@ def test_database_failure_returns_service_failure_and_original_request_can_retry
         assert success['data']['status'] == 'posted'
         assert tool_data(client, token, 'account_submit', args) == success
     conn.close()
+
+
+def test_paging_reads_are_reached_only_through_bounded_tool_arguments():
+    # 8db7c83 left the page bounds to AccountEvents and CycleAnalysisHistory alone: SQLite reads LIMIT -1 as no limit,
+    # so a new caller that skips those models (say a web route passing query-string ints) must add the bounds too.
+    import ast
+    import a_share_research
+
+    package = Path(a_share_research.__file__).parent
+    readers = {('ledger', 'events'), ('cycle_store', 'history')}
+    found = set()
+    for path in package.rglob('*.py'):
+        own = {path.stem}
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and (node.value.id, node.attr) in readers:
+                found.add(path.relative_to(package).as_posix())
+            elif isinstance(node, ast.ImportFrom) and node.module and any(
+                    node.module.endswith(module) and alias.name == name for module, name in readers for alias in node.names):
+                found.add(path.relative_to(package).as_posix())
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and any(
+                    (stem, node.id) in readers for stem in own):
+                found.add(path.relative_to(package).as_posix())
+    assert found == {'tools/registry.py'}

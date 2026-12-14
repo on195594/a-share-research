@@ -297,5 +297,6 @@
     {% endif %}
   </div>
   {% if run.intent != 'diagnostic' and not replay_of and not report.passed and not feedback_retry and not holdings_blocked and retry.note %}<p class="hint">{{ retry.note }}</p>{% endif %}
+  {% if usage and usage.calls %}<p class="small muted report-usage">本次研究：模型调用 {{ usage.calls }} 次 · 模型耗时 {{ (usage.seconds / 60)|round(1) }} 分 · 输入 {{ '{:,}'.format(usage.input) }} / 输出 {{ '{:,}'.format(usage.output) }} / 缓存读取 {{ '{:,}'.format(usage.cache_read) }} token{% if usage.cost %} · 费用 {{ '%.2f'|format(usage.cost) }}{% endif %} · <a href="/usage">月度用量</a></p>{% endif %}
 </article>
 {% endblock %}

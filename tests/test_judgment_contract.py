@@ -187,6 +187,22 @@ def test_independent_second_check_admits_known_contracts_from_the_minimum_unless
     assert not contract.supports_independent_second_check(27)
 
 
+# D1 acceptance of each contract from 26 on records its independent second-check conclusion here. Admission still
+# defaults to inherit at run time (owner, 2026-12-13); this only makes a contract bump without the review fail loudly.
+SECOND_CHECK_REVIEWS = {26: 'admitted', 27: 'admitted'}
+
+
+def test_every_contract_records_its_independent_second_check_review():
+    from a_share_research import contract
+
+    assert set(SECOND_CHECK_REVIEWS) == set(range(contract.MIN_INDEPENDENT_SECOND_CHECK_CONTRACT,
+                                                  contract.JUDGMENT_CONTRACT + 1)), (
+        '升契约须在 D1 验收中核查独立二检兼容性，并在 SECOND_CHECK_REVIEWS 记录 admitted 或 revoked')
+    revoked = {version for version, review in SECOND_CHECK_REVIEWS.items() if review == 'revoked'}
+    assert set(SECOND_CHECK_REVIEWS.values()) <= {'admitted', 'revoked'}
+    assert revoked == contract.REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS
+
+
 def test_isolated_blind_material_sql_accepts_event_question_and_rejects_contamination(tmp_path):
     from a_share_research import db, research, research_queries
 

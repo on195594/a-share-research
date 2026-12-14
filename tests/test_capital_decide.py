@@ -1245,7 +1245,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
         with pytest.raises(capital_recommendations.ProposalError, match='候选或持仓代码'):
             capital_recommendations.validate_legs(
                 capital_recommendations.Proposal.model_validate(out_of_universe).changes[0].legs,
-                held={'600990'}, candidate_codes={'601899', '600992'}, ready_codes={'601899'}, frameworks={'601899': 'C资源', '600992': None},
+                held={'600990'}, candidate_codes={'601899', '600992'}, ready_codes={'601899'}, addable_codes=set(), frameworks={'601899': 'C资源', '600992': None},
             )
 
     # Calling evaluate_legs before record_call (attempt == 0) raises ValueError.

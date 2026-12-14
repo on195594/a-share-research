@@ -10,7 +10,7 @@
 
 当前代码的 `JUDGMENT_CONTRACT = 27`。联合 SHA-256 锁定四阶段系统模板及协议、输出、补丁和事件模板、三项 MCP 提交与复核 Schema、判断常量及方法卡。修改这些输入时须审查摘要差异及 D1 契约语义。见[契约门禁](../tests/test_judgment_contract.py)。
 
-每次契约升级的 D1 验收须明确记录新版本的**独立二检兼容结论**：核查独立请求仍在首卡完成后受理，冻结材料仍绑定运行与报告且隔离前报与历史纠错，并运行 `tests/test_judgment_contract.py` 与 `tests/test_capital_decide.py -k zijin_confirmation`（分别执行）。契约 26 起默认准入（`contract.MIN_INDEPENDENT_SECOND_CHECK_CONTRACT`，上限为当前 `JUDGMENT_CONTRACT`），新版本继承准入；验收发现语义不兼容时，须在同一提交把该版本加入 `contract.REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS`。验收区分真实生产历史、隔离副本研究和构造测试。
+每次契约升级的 D1 验收须明确记录新版本的**独立二检兼容结论**：核查独立请求仍在首卡完成后受理，冻结材料仍绑定运行与报告且隔离前报与历史纠错，并运行 `tests/test_judgment_contract.py` 与 `tests/test_capital_decide.py -k zijin_confirmation`（分别执行）。契约 26 起默认准入（`contract.MIN_INDEPENDENT_SECOND_CHECK_CONTRACT`，上限为当前 `JUDGMENT_CONTRACT`），新版本继承准入；验收结论须记入 `tests/test_judgment_contract.py` 的 `SECOND_CHECK_REVIEWS`（漏记则测试失败），发现语义不兼容时，须在同一提交把该版本加入 `contract.REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS`。验收区分真实生产历史、隔离副本研究和构造测试。
 
 | 假设 | 前瞻比较口径 | 证伪条件 |
 |---|---|---|
@@ -33,7 +33,7 @@
 
 ### 同期盲研与开仓就绪
 
-单卡**有效买入门槛**（[`stance.card_threshold`](../a_share_research/stance.py)）统一按同一优先级取值：优先取程序在报告发布时冻结的等待价 `stance_calc.price`，适用于“等价格”且快照日不晚于 `stance_calc.valid_until`。无有效等待价时取冻结的 10% 期望回报门槛价 `valuation_calc.v2.support_below`。
+单卡**有效买入门槛**（[`stance.card_threshold`](../a_share_research/stance.py)）统一按同一优先级取值（资金决定的持仓加仓也以当前有效盲研卡的该门槛为界，见[资金决定回路](../ARCHITECTURE.md#资金决定回路)）：优先取程序在报告发布时冻结的等待价 `stance_calc.price`，适用于“等价格”且快照日不晚于 `stance_calc.valid_until`。无有效等待价时取冻结的 10% 期望回报门槛价 `valuation_calc.v2.support_below`。
 
 - **自动补做第二张卡**：仅当交易日收盘后 Signal A 本轮无候选、当日共享的 3 个名额仍有余量时，慢槽才考虑补卡。可交易未持仓公司须无在途研究、当前卡有效、最新覆盖期仅有一张带立场的正式盲研卡，且本期请求键未用；立场为“等价格”或“现在分批”且 `收盘价 ≤ 单卡有效买入门槛 × 1.10` 时，每期自动补做一次；契约 26 起该自动补卡（`ready:*`）按 `independent=true` 独立评估，跳过前序继承、`valuation_anchor` 与同公司纠错上下文（隔离范围单源见[研究规范](research.md#前序继承与估值锚)，未核验事件扫描照常保留）。
 - **双卡就绪门禁**：非持仓新开仓要求板块可交易、当前卡有效，且对应最新覆盖期的最新正式盲研报告；在该期取最新两张带立场的正式原发盲研卡；该期最新正式卡若无立场，直接未就绪。两卡均须为“等价格”或“现在分批”且有有效买入门槛，`收盘价 ≤ min(两卡有效买入门槛)`。
