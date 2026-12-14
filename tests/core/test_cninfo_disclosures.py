@@ -184,7 +184,10 @@ def test_pdf_stays_on_official_origin(monkeypatch):
 
 
 def test_pdf_http_error_and_interrupted_stream_are_transport_failures(monkeypatch):
-    monkeypatch.setattr(cninfo.time, "sleep", lambda _: None)
+    from a_share_research.core.providers import http_common
+
+    waits = []
+    monkeypatch.setattr(http_common.time, "sleep", waits.append)
     unavailable = [pdf_reply(b"", status=503) for _ in range(3)]
     interrupted_resp = Mock(status_code=200, headers={})
     interrupted_resp.raise_for_status = Mock()
@@ -195,12 +198,70 @@ def test_pdf_http_error_and_interrupted_stream_are_transport_failures(monkeypatc
         cninfo.download_pdf(URL)
     assert "private-detail" not in str(failure.value)
     assert all(r.is_closed for r in unavailable)
+    assert waits == list(http_common.RETRY_BACKOFFS)
 
+    waits.clear()
     monkeypatch.setattr(httpx.Client, "stream", _stream_returning([interrupted_resp] * 3))
     with pytest.raises(ProviderTransportError, match="巨潮公告附件") as failure:
         cninfo.download_pdf(URL)
     assert "private-detail" not in str(failure.value)
     assert interrupted_resp.close.call_count == 3
+    assert waits == list(http_common.RETRY_BACKOFFS)
+
+
+def test_pdf_stream_truncation_retries_from_scratch_and_closes_each_response(monkeypatch):
+    from a_share_research.core.providers import http_common
+
+    body = (DATA / "601138-buyback-announcement.pdf").read_bytes()
+    waits = []
+    monkeypatch.setattr(http_common.time, "sleep", waits.append)
+
+    def truncated_chunks(chunk_size=65536):
+        yield body[:256]
+        raise httpx.RemoteProtocolError("peer closed mid-stream")
+
+    first = Mock(status_code=200, is_success=True, headers={})
+    first.iter_bytes = Mock(side_effect=truncated_chunks)
+    first.close = Mock()
+    second = pdf_reply(body, length=str(len(body)))
+    monkeypatch.setattr(httpx.Client, "stream", _stream_returning([first, second]))
+
+    assert cninfo.download_pdf(URL, max_bytes=len(body)) == body
+    first.close.assert_called_once()
+    assert second.is_closed
+    assert waits == [http_common.RETRY_BACKOFFS[0]]
+
+
+def test_http_common_non_retryable_request_and_stream_never_retry(monkeypatch):
+    from a_share_research.core.providers import http_common
+
+    waits = []
+    # Non-retryable request returns 503 immediately without closing or sleeping.
+    r503 = Mock(status_code=503, close=Mock())
+    client = Mock()
+    client.post = Mock(return_value=r503)
+    assert http_common.request_with_retry(client, "POST", "https://example.org", retryable=False, sleep=waits.append) is r503
+    assert client.post.call_count == 1 and waits == []
+    r503.close.assert_not_called()
+
+    # Retryable request closes transient 503 before retrying and returns 200 untouched on attempt 2.
+    first_503, ok_200 = Mock(status_code=503, close=Mock()), Mock(status_code=200, close=Mock())
+    client.get = Mock(side_effect=[first_503, ok_200])
+    assert http_common.request_with_retry(client, "GET", "https://example.org", sleep=waits.append) is ok_200
+    first_503.close.assert_called_once()
+    ok_200.close.assert_not_called()
+    assert waits == [http_common.RETRY_BACKOFFS[0]]
+
+    # Non-retryable stream never retries on 503 or TransportError and closes response.
+    waits.clear()
+    s503 = pdf_reply(b"", status=503)
+    client.stream = _stream_returning([s503])
+    seen_status = []
+    http_common.stream_with_retry(client, "GET", "https://example.org",
+                                  lambda resp: seen_status.append(resp.status_code),
+                                  retryable=False, sleep=waits.append)
+    assert seen_status == [503] and s503.is_closed and waits == []
+    assert client.stream.call_count == 1
 
 
 def test_github_oauth_exchanges_code_then_looks_up_user(monkeypatch):

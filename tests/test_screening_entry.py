@@ -405,3 +405,16 @@ def test_horizon_write_closes_only_when_all_are_saved(market, tmp_path, monkeypa
             assert conn.total_changes == changes
     finally:
         conn.close()
+
+
+def test_entry_prices_and_mark_on_reject_duplicate_ts_code(market):
+    dup = copy.deepcopy(market.data)
+    dup["daily"].append(dict(dup["daily"][0]))
+    market.data = dup
+    with pytest.raises(s.ScreenError, match="重复证券代码"):
+        s.entry_prices(market, DAY, [CODE])
+
+    batch = {"entry": {"date": DAY, "prices": {CODE: {"filled": True, "open": 10.0, "adj": 1.0}}},
+             "rule": LARGE_RULE}
+    with pytest.raises(s.ScreenError, match="重复证券代码"):
+        s.mark_on(market, batch, DAY)

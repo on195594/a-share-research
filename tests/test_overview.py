@@ -682,6 +682,136 @@ def test_capital_scores_sum_each_unexecuted_book_once(bound_book):
         ('600002', '2026-12-09', Decimal('-3.23'))]
 
 
+def test_capital_scores_book_dedup_independent_of_trade_repeat_key(bound_book):
+    """Counterexample & boundaries: cash change, untraded shares change, origin switch, unvalued, same-book qty change."""
+    import re
+    from datetime import datetime
+    from decimal import Decimal
+    from a_share_research import capital_recommendations as cap_rec, gate
+    from a_share_research.account import ledger as acct_ledger
+    from a_share_research.account.reconciliation import Opening, Snapshot, project
+    from a_share_research.policy import registry
+    from support.policy import scoped_parameters as risk_policy
+    from support.templates import render as render_template
+
+    _, conn, principal, directory, sha = bound_book
+    params = risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+    manifest = registry.register(conn, params)
+    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='book-indep-policy', reason='test')
+
+    def save(close_day: str, held: dict[str, int], cash: str, legs: list[dict], difference: str | None, *,
+             origin_host: bool = False, valid_until: str = '2026-12-31', sim_legs: list[dict] | None = None,
+             executed_override: list[int] | None = None):
+        holdings = {code: cap_rec.PricedHolding(n, n, Decimal('8'), 'A', Decimal('10')) for code, n in held.items()}
+        snap = cap_rec.Snapshot(
+            as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'), account_scope='real', cash=Decimal(cash),
+            total_assets=Decimal('10000'), holdings=holdings,
+            candidate_closes={'600002': Decimal('20')}, ready_codes=('600002',), pool_high_water=Decimal('10000'),
+            pool_drawdown=Decimal('0'), identity=manifest['identity'], activation_id=active['id'],
+            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []})
+        ruling_legs = []
+        for i, leg in enumerate(legs):
+            executed = leg['shares'] if executed_override is None else executed_override[i]
+            status = 'executable' if executed > 0 else 'rejected'
+            item = dict(index=i, side=leg['side'], code=leg['code'], requested_shares=leg['shares'],
+                        executed_shares=executed, status=status)
+            if status == 'rejected':
+                item['detail'] = '无可执行量'
+            ruling_legs.append(item)
+        reductions = {'600001': {'required_shares': legs[0]['shares']}} if origin_host else {}
+        saved = cap_rec.save(
+            conn, request_id=cap_rec.task_key('real', close_day), created_by=principal.key_id, snapshot=snap,
+            proposal=dict(decision='change', holdings={code: dict(reason='调整') for code in held},
+                          changes=[dict(legs=legs, funding_source='减持回款', destination='现金', reason_vs_keep='示例',
+                                        invalidating_evidence='证伪', valid_until=valid_until)]),
+            ruling=dict(legs=ruling_legs, reductions=reductions, cash_after=float(cash), total_stop_risk_pct=5.0),
+            candidate_codes=snap.candidate_closes, close_day=close_day)
+        if difference is None:
+            return
+        conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
+                     (saved['id'], 'a', gate.canonical(dict(result=dict(
+                         legs=list(sim_legs or []), trades=[], first_fill=close_day, finished=False, checkpoints={},
+                         mark=dict(date='2026-12-12', adopt_assets='10000.00', hold_assets='10000.00', difference=difference))))))
+
+    pick = lambda fill_day, excess: dict(
+        index=1, side='buy', code='600002', shares=100, status='filled', peers=dict(batch_id=3, group='Q20'),
+        selection=dict(date=fill_day, checkpoints={},
+                       mark=dict(date='2026-12-12', stock='0.0500', pool='0.0200', top='0.0300', excess=excess)))
+
+    # 1–2. Counterexample (cash only changes: 10000 -> 12000) with identical 800-share held 600001 sell (100 then 200).
+    # Must sum 10 + 20 = 30, without marking 12-02 as repeat_of, while 12-02 still extends 12-01's owner trade window.
+    save('2026-12-01', {'600001': 800}, '10000', [dict(side='sell', code='600001', shares=100)], '10.00',
+         valid_until='2026-12-02')
+    save('2026-12-02', {'600001': 800}, '12000', [dict(side='sell', code='600001', shares=200)], '20.00',
+         valid_until='2026-12-10')
+    # 3. Same book as 12-02 (800 shares, cash 12000), different sell quantity (100): must NOT be summed again.
+    save('2026-12-03', {'600001': 800}, '12000', [dict(side='sell', code='600001', shares=100)], '50.00',
+         valid_until='2026-12-10')
+    # 4. Untraded holding 600003 changes (new book, same traded key): must be summed (+40 -> AI=70).
+    save('2026-12-04', {'600001': 800, '600003': 300}, '12000', [dict(side='sell', code='600001', shares=100)], '40.00',
+         valid_until='2026-12-10')
+    # 5. Origin switches from ai to host on identical holdings+cash+key: must be summed under host (+15).
+    save('2026-12-05', {'600001': 800, '600003': 300}, '12000', [dict(side='sell', code='600001', shares=100)], '15.00',
+         origin_host=True, valid_until='2026-12-10')
+    # 6–8. Unvalued (None) and unexecutable (0 shares) on a new book claim nothing; 12-08 claims it (+25 -> AI=95);
+    # 12-09 unvalued after 12-08 stays unvalued without falsely contradicting totals.
+    save('2026-12-06', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], None,
+         executed_override=[0], valid_until='2026-12-10')
+    save('2026-12-07', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], None,
+         valid_until='2026-12-10')
+    save('2026-12-08', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], '25.00',
+         valid_until='2026-12-10')
+    save('2026-12-09', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], None,
+         valid_until='2026-12-10')
+    # 9–10. Historical selection comparison dedup stays on traded key even when cash changes (both counted in totals: +5 + +7 = +12 -> AI=107).
+    save('2026-12-10', {'600001': 800}, '13000', [dict(side='buy', code='600002', shares=100, framework='A')], '5.00',
+         valid_until='2026-12-15', sim_legs=[pick('2026-12-11', '0.0300')])
+    save('2026-12-11', {'600001': 800}, '14000', [dict(side='buy', code='600002', shares=100, framework='A')], '7.00',
+         valid_until='2026-12-15', sim_legs=[pick('2026-12-12', '0.0900')])
+
+    # Owner sells 100 shares of 600001 on 2026-12-09: matches 12-01's root leg through 12-02's extended valid_until window.
+    state = acct_ledger.state(conn, principal, 'a')
+    trade = event('sell', code='600001', shares=100, price='10', broker_id='ext-match', occurred_at='2026-12-09T10:00:00+08:00')
+    after = project(Opening.model_validate(state['projection']), [trade])
+    snap = Snapshot(
+        positions=after.positions, cash=after.cash,
+        market_values={c: Decimal(10) * n for c, n in after.positions.items()},
+        total_assets=after.cash + sum(Decimal(10) * n for n in after.positions.values()),
+    )
+    receipt = acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
+        expected_version=state['version'], events=[trade], evidence_hashes=[sha], snapshot=snap), directory)
+    assert receipt['status'] == 'posted', receipt
+
+    scores = overview.capital_scores(conn, 'real')
+    assert scores['totals']['ai']['latest'] == Decimal('107.00')
+    assert scores['totals']['host']['latest'] == Decimal('15.00')
+    by_day = {row['close_day']: (row['repeat_of'], row['same_book_as']) for row in scores['rows']}
+    assert by_day == {
+        '2026-12-01': (None, None),
+        '2026-12-02': (None, None),
+        '2026-12-03': ('2026-12-02', None),
+        '2026-12-04': (None, None),
+        '2026-12-05': (None, None),
+        '2026-12-06': (None, None),
+        '2026-12-07': (None, None),
+        '2026-12-08': (None, None),
+        '2026-12-09': (None, None),
+        '2026-12-10': (None, None),
+        '2026-12-11': (None, None),
+    }
+    # Historical selection comparison keeps first valued pick per traded key.
+    assert [(item['code'], item['date'], item['pct']['excess']) for item in scores['selection']] == [
+        ('600002', '2026-12-11', Decimal('3.00'))]
+    # Owner trade matching stayed independent of money-book dedup: 12-09 sell matched 12-01 via extended window.
+    assert scores['owner_activity']['unmatched_trades']['count'] == 0
+    # Rendered nav table matches totals: 12-02 has no "不计入合计", 12-03 shows "重复 2026-12-02，不计入合计".
+    html = re.sub(r'\s+', ' ', render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None))
+    row_1202 = html.split('<th scope="row"><span class="date">2026-12-02</span></th>')[1].split('</tr>')[0]
+    row_1203 = html.split('<th scope="row"><span class="date">2026-12-03</span></th>')[1].split('</tr>')[0]
+    assert '不计入合计' not in row_1202
+    assert '重复' in row_1203 and '2026-12-02' in row_1203 and '不计入合计' in row_1203
+
+
 def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
     from datetime import date, datetime, timedelta
     from decimal import Decimal

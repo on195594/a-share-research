@@ -413,9 +413,9 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['snapshot']['candidate_closes'] == {'600995': '7', '600997': '10', '600998': '10'}
     assert material['holding_cards']['600991'] == {
         'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'risks': ['应收款逾期', 'second risk'],
-        'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31', 'hurdle_price': None,
-        'expected_return': None, 'conservative_return': None, 'horizon_years': None, 'gaps': ['缺客户回款排期'],
-        'add_threshold': 7.0, 'add_ready': False}
+        'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31',
+        'hurdle_price': None, 'expected_return': None, 'conservative_return': None, 'horizon_years': None,
+        'gaps': ['缺客户回款排期'], 'add_threshold': 7.0, 'add_ready': False}
     assert snapshot.addable_codes == ()
     assert material['holding_cards']['600992'] is None
     openings = {c['code']: c.pop('opening') for c in material['candidates']}
@@ -579,6 +579,14 @@ def test_executable_yuan_comparison_catches_sample4_small_buy_and_enforces_polic
     assert p1['expected_net_diff_yuan'] < p1['drift_3pp_yuan']
     assert comp1['sell_to_cash']['sold_market_value'] == 3503.0
     assert comp1['buy_vs_sell_to_cash_yuan'] > 0
+
+    # Sample 4 variant: rounding only after subtraction would change the displayed difference by one cent.
+    variant = {code: card | dict(horizon_years=1, expected_return=rate)
+               for (code, card), rate in zip(cards.items(), (0.0455, 0.1082), strict=True)}
+    comparison = capital_material.rule(
+        snapshot, parameters, [Leg('sell', '600981', 100), Leg('buy', '000982', 100, 'A')], cards=variant)['comparison']
+    assert comparison['buy_vs_sell_to_cash_yuan'] == round(
+        comparison['proposed']['expected_net_diff_yuan'] - comparison['sell_to_cash']['expected_net_diff_yuan'], 2)
     assert any('零息' in u for u in p1['unknowns'])
 
     # Under normal 6%/18% policy limits, 2 lots (2918 buy) execute cleanly with real net gain.
@@ -871,7 +879,8 @@ def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
     whole = Leg('sell', '515800', 10000)
     assert capital_material.rule(cash_only, edge_limits, [lot])['legs'][-1]['status'] == 'executable'
     assert capital_material.rule(cash_only, edge_limits, [whole, lot])['legs'][-1]['reason_code'] == 'position_risk_limit'
-    assert capital_material._cash_buy_plan(cash_only, edge_limits, lot.code, Decimal('14.59'), lot.framework)[:2] == (100, [lot])
+    plan = capital_material._cash_buy_plan(cash_only, edge_limits, lot.code, Decimal('14.59'), lot.framework)
+    assert plan.shares == 100 and plan.legs == (lot,)
 
     sleeve = holdings['515800']
     for blocked in (replace(sleeve, sellable_shares=3099), replace(sleeve, suspended=True)):
@@ -901,3 +910,153 @@ def test_material_carries_only_an_unexecuted_change_on_the_same_book(account, mo
     monkeypatch.setattr(capital_snapshot, 'freeze', lambda *a, **k: replace(freeze(*a, **k), cash=snapshot.cash + 1))
     _, _, moved = capital_material.prepare(conn)
     assert 'previous_change' not in moved
+
+
+def test_material_preserves_frozen_add_trigger_and_reference_without_changing_hard_ruling(account, monkeypatch):
+    conn, _ = account
+    trigger = {'metric': 'T.op_cash', 'period': '2026-12-31', 'op': '>=', 'value': 200}
+    probs = {'保守': 0.25, '中性': 0.5, '乐观': 0.25}
+    holding_body = dict(
+        verdict='值得继续研究', summary='现金流待下期验证',
+        stance_calc=dict(action='现在分批', add_trigger=trigger),
+        valuation_calc=dict(close=10, market_cap=100, horizon=3, r=0.1,
+                            v2=dict(rule='v2', probabilities=probs, support_below=12, annual_return=0.15, zone='测算支持区')),
+        risks=[dict(text='现金流季节性波动')], gaps=['核实四季度回款'],
+    )
+    candidate_body = dict(
+        verdict='值得继续研究', summary='开仓分批检查点',
+        stance_calc=dict(action='现在分批', add_trigger=trigger),
+        valuation_calc=dict(close=7, market_cap=70, horizon=3, r=0.1,
+                            v2=dict(rule='v2', probabilities=probs, support_below=9, annual_return=0.18, zone='测算支持区')),
+        risks=[dict(text='产能爬坡节奏')], gaps=['核实新产线开工率'],
+    )
+    run_h = db.create_run(conn, '600991', status='done', created_at=AS_OF.isoformat())
+    db.update_run(conn, run_h, finished_at=AS_OF.isoformat())
+    insert_captured_report(conn, run_h, '600991', '持仓股', '2026-09-30', True, holding_body['verdict'], holding_body)
+    report_h, = conn.execute('SELECT id FROM reports WHERE run_id=?', (run_h,)).fetchone()
+    run_c = db.create_run(conn, '600995', status='done', created_at=AS_OF.isoformat())
+    db.update_run(conn, run_c, finished_at=AS_OF.isoformat())
+    insert_captured_report(conn, run_c, '600995', '候选股', '2026-09-30', True, candidate_body['verdict'], candidate_body)
+    industries(monkeypatch, {'600995': '电气设备'})
+    monkeypatch.setattr(db, 'now', lambda: '2026-12-02T08:00:00+08:00')
+
+    snapshot, _, material = capital_material.prepare(conn)
+    held_card = material['holding_cards']['600991']
+    assert held_card['add_ready'] is True and '600991' in snapshot.addable_codes
+    ref_h = held_card['add_trigger_reference']
+    assert ref_h['trigger'] == trigger and ref_h['check']['status'] == 'pending'
+    assert ref_h['mode'] == 'holding_add' and ref_h['held_shares'] == 300 and ref_h['report_id'] == report_h
+    assert 'add_ready 仅表示收盘价达当前盲研卡价格门槛' in ref_h['note'] and '不改变现行价格资格与宿主硬裁决' in ref_h['note']
+
+    cand = next(c for c in material['candidates'] if c['code'] == '600995')
+    ref_c = cand['card']['add_trigger_reference']
+    assert ref_c['trigger'] == trigger and ref_c['check']['status'] == 'pending'
+    assert ref_c['mode'] == 'opening_buy' and ref_c['risk_budget_max_shares'] >= ref_c['first_tranche_shares'] >= 0
+    assert ref_c['first_tranche_shares'] == (ref_c['risk_budget_max_shares'] // 3) // 100 * 100
+
+    # A missed disclosure check is surfaced factually, but does not silently upgrade into a hard ban on add_ready.
+    conn.execute("""
+        INSERT INTO disclosure_checks(report_id, code, item_ref, kind, metric, period, source,
+                                      source_identity, announced, observed, outcome, reason, checked_at)
+        VALUES (?, '600991', 'add_trigger', 'add_trigger', 'T.op_cash', '2026-12-31', 'periodic',
+                'ann-1', '2026-12-01', '{"low":"150","high":"150"}', 'missed', NULL, ?)
+    """, (report_h, AS_OF.isoformat()))
+    snapshot_missed, _, material_missed = capital_material.prepare(conn)
+    missed_card = material_missed['holding_cards']['600991']
+    check = missed_card['add_trigger_reference']['check']
+    assert check['status'] == 'missed' and check['observed'] == {'low': '150', 'high': '150'}
+    assert '已披露未达标' in missed_card['add_trigger_reference']['note']
+    assert missed_card['add_ready'] is True and '600991' in snapshot_missed.addable_codes
+    add_proposal = dict(decision='change', holdings={code: dict(reason='维持') for code in snapshot_missed.holdings},
+                        changes=[dict(legs=[dict(side='buy', code='600991', shares=100)], funding_source='现金',
+                                      destination='600991', reason_vs_keep='价格达门槛且已评估检查点',
+                                      invalidating_evidence='现金流继续恶化', valid_until='2026-12-05')])
+    capital_recommendations.validate_proposal(add_proposal, snapshot_missed, snapshot_missed.candidate_closes, [], limit=2)
+
+    # Conversely, a met disclosure check never overrides a close above add_threshold into add_ready=True.
+    conn.execute("""
+        INSERT INTO disclosure_checks(report_id, code, item_ref, kind, metric, period, source,
+                                      source_identity, announced, observed, outcome, reason, checked_at)
+        VALUES (?, '600991', 'add_trigger', 'add_trigger', 'T.op_cash', '2026-12-31', 'periodic',
+                'ann-2', '2026-12-02', '{"low":"230","high":"230"}', 'met', NULL, ?)
+    """, (report_h, '2026-12-02T07:00:00+08:00'))
+    fetch = market.fetch_monitor_price_quotes
+    monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
+                        lambda codes, cache, quote_day=None: (
+                            fetch(codes, cache)[0] | ({'600991': PriceQuote(Decimal('13.00'), '2026-12-01', '15:00:00', 'fixture')}
+                                                      if '600991' in codes else {}),
+                            fetch(codes, cache)[1],
+                        ))
+    snapshot_met, _, material_met = capital_material.prepare(conn)
+    met_card = material_met['holding_cards']['600991']
+    assert met_card['add_trigger_reference']['check']['status'] == 'met'
+    assert met_card['add_ready'] is False and '600991' not in snapshot_met.addable_codes
+    with pytest.raises(capital_recommendations.ProposalError, match=r'600991 .*不可加仓'):
+        capital_recommendations.validate_proposal(add_proposal, snapshot_met, snapshot_met.candidate_closes, [], limit=2)
+
+
+def test_benchmark_breakeven_annual_return_derivation_and_inapplicable_cases():
+    parameters = scoped_parameters(max_position_risk_pct=6.0, max_portfolio_risk_pct=18.0,
+                                   drawdown_halt_amount=15000, slippage_bps=10)
+    holdings = {
+        '600981': capital_snapshot.PricedHolding(100, 100, Decimal('22.4'), 'A', Decimal('28.00')),
+        '515800': capital_snapshot.PricedHolding(10000, 10000, None, None, Decimal('1.106')),
+    }
+    snapshot = capital_snapshot.Snapshot(
+        as_of=AS_OF, account_scope='sleeve', cash=Decimal('1000'), total_assets=Decimal('14860'),
+        holdings=holdings, candidate_closes={'000982': Decimal('14.59')},
+        pool_high_water=Decimal('14860'), pool_drawdown=Decimal('0'), identity='sleeve', activation_id=1,
+        evidence_refs={})
+    cards = {
+        '600981': {'card_status': '有效', 'expected_return': 0.04, 'conservative_return': -0.02, 'horizon_years': 2.41},
+        '000982': {'card_status': '有效', 'expected_return': 0.1085, 'conservative_return': 0.01, 'horizon_years': 2.41},
+    }
+
+    # 1. Releasing 515800 to fund a stock buy yields an exact, self-consistent breakeven annual rate.
+    funded_buy = capital_material.rule(
+        snapshot, parameters, [Leg('sell', '515800', 3100), Leg('buy', '000982', 300, 'A通用')], cards=cards,
+    )['comparison']['proposed']
+    rate = funded_buy['benchmark_breakeven_annual_return']
+    assert rate is not None and rate > 0.1085  # Zero-yield cash co-funding raises the ETF breakeven hurdle.
+    released = Decimal(str(-funded_buy['benchmark_delta_yuan']))
+    implied_gain = released * ((Decimal(1) + Decimal(str(rate))) ** Decimal('2.41') - Decimal(1))
+    assert abs(float(implied_gain) - funded_buy['expected_net_diff_yuan']) < 1.5
+
+    # 2. Switch releasing 515800 gives breakeven for proposed, while sell_to_cash (no benchmark move) stays None.
+    mixed = capital_material.rule(
+        snapshot, parameters,
+        [Leg('sell', '515800', 3100), Leg('sell', '600981', 100), Leg('buy', '000982', 200, 'A通用')],
+        cards=cards,
+    )['comparison']
+    assert mixed['proposed']['benchmark_breakeven_annual_return'] is not None
+    assert mixed['sell_to_cash']['benchmark_breakeven_annual_return'] is None
+
+    # 3. Negative expected_net_diff still above -released produces a negative breakeven rate (ETF must fall).
+    low_return_cards = cards | {'000982': {'card_status': '有效', 'expected_return': -0.01, 'conservative_return': -0.05, 'horizon_years': 2.0}}
+    negative = capital_material.rule(
+        snapshot, parameters, [Leg('sell', '515800', 3100), Leg('buy', '000982', 300, 'A通用')], cards=low_return_cards,
+    )['comparison']['proposed']
+    assert negative['expected_net_diff_yuan'] < 0
+    assert negative['benchmark_breakeven_annual_return'] is not None and negative['benchmark_breakeven_annual_return'] < 0
+
+    # 4. Inapplicable cases must stay None without fabricating numbers:
+    # 4a. No benchmark change
+    no_bench = capital_material.rule(snapshot, parameters, [Leg('sell', '600981', 100)], cards=cards)['comparison']['proposed']
+    assert no_bench['benchmark_breakeven_annual_return'] is None
+    # 4b. Net benchmark purchase
+    buy_bench = capital_material.rule(
+        snapshot, parameters, [Leg('buy', '515800', 500), Leg('sell', '600981', 100)], cards=cards,
+    )['comparison']['proposed']
+    assert buy_bench['benchmark_delta_yuan'] > 0 and buy_bench['benchmark_breakeven_annual_return'] is None
+    # 4c. Benchmark-only sale (no stock horizon)
+    bench_only = capital_material.rule(snapshot, parameters, [Leg('sell', '515800', 1000)], cards=cards)['comparison']['proposed']
+    assert bench_only['benchmark_breakeven_annual_return'] is None
+    # 4d. Missing valuation (not comparable)
+    unvalued = capital_material.rule(
+        snapshot, parameters, [Leg('sell', '515800', 3100), Leg('buy', '000982', 300, 'A通用')],
+        cards={'600981': cards['600981'], '000982': None},
+    )['comparison']['proposed']
+    assert not unvalued['comparable'] and unvalued['benchmark_breakeven_annual_return'] is None
+    # 4e. Mathematical boundary: expected_net_diff <= -released has no real annual rate
+    assert capital_material._benchmark_breakeven_annual_return(Decimal('-1000'), Decimal('-1000'), Decimal('2')) is None
+    assert capital_material._benchmark_breakeven_annual_return(Decimal('-1500'), Decimal('-1000'), Decimal('2')) is None

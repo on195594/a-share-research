@@ -162,3 +162,30 @@ def test_off_account_strategy_cash_enlarges_risk_denominator_but_is_not_buyable(
                          risk_policy=policy, pool_drawdown=Decimal(0))
     assert reduced["reductions"] == {"600981": {"required_shares": 600, "executable_shares": 600}}
     assert reduced["total_stop_risk_pct"] == pytest.approx(7.0)
+
+
+def test_adjudicate_plan_matches_shared_settlement_and_dict_view(frozen):
+    from a_share_research.core import trading_costs
+    from a_share_research.policy.portfolio_scenario import adjudicate_plan
+
+    holdings = frozen["holdings"] | {"515800": Holding(5000, 5000, None, None)}
+    closes = frozen["closes"] | {"515800": Decimal("1.106")}
+    legs = [Leg("sell", "515800", 2000), Leg("sell", "600981", 200), Leg("buy", "605984", 100, "A"),
+            Leg("buy", "688984", 200, "F")]
+    plan = adjudicate_plan(holdings, closes, legs, cash=frozen["cash"], total_assets=frozen["total_assets"],
+                           risk_policy=frozen["risk_policy"], pool_drawdown=frozen["pool_drawdown"])
+    as_dict = adjudicate(holdings, closes, legs, cash=frozen["cash"], total_assets=frozen["total_assets"],
+                         risk_policy=frozen["risk_policy"], pool_drawdown=frozen["pool_drawdown"])
+    assert plan.to_dict() == as_dict
+    slippage = Decimal(str(frozen["risk_policy"]["slippage_bps"]))
+    for ruled in plan.legs:
+        if ruled.executed_shares:
+            assert ruled.settlement is not None
+            expected = trading_costs.settle(ruled.side, ruled.code, ruled.executed_shares, closes[ruled.code], slippage)
+            assert ruled.settlement == expected
+            assert ruled.cash_delta == expected.cash_delta
+            assert expected.fees + expected.slippage_yuan == expected.known_cost
+            if ruled.code == "515800":
+                assert expected.transfer_fee == Decimal(0) and expected.stamp_tax == Decimal(0)
+        else:
+            assert ruled.settlement is None

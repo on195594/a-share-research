@@ -10,7 +10,7 @@ from a_share_research import capital_recommendations, db, reading, report, resea
 from a_share_research.core import stock_codes
 from a_share_research.account import cycle_store
 from a_share_research.evidence import safe_url
-from a_share_research.policy import account_view, models, registry as policies
+from a_share_research.policy import account_view, models, registry as policies, research_cards
 
 
 def bound_scope(conn: sqlite3.Connection) -> str | None:
@@ -86,6 +86,11 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     snapshot, proposal, ruling = (json.loads(row[k]) for k in ('snapshot', 'proposal', 'ruling'))
     names = _capital_names(conn, row['account_id'], snapshot['evidence_refs'])
     legs = _ruled_legs(ruling['legs'], names)
+    for leg in legs.values():
+        if ref := leg.get('add_trigger_reference'):
+            latest = research_cards.add_trigger_check_summary(research_queries.card_checks(conn, ref['report_id']))
+            if latest['status'] != 'pending' and latest != ref['check']:
+                leg['latest_check'] = latest | {'label': research_cards.CHECK_STATUS_LABELS[latest['status']]}
     today = db.now()[:10]
     changes = []
     index = 0
@@ -143,6 +148,8 @@ def _ruled_legs(ruled: list[dict], names: dict) -> dict[int, dict]:
         item['name'] = names.get(leg['code'])
         if leg['status'] != 'executable':
             item['detail'] = leg['detail']
+        if 'add_trigger_reference' in leg:
+            item['add_trigger_reference'] = leg['add_trigger_reference']
         legs[leg['index']] = item
     return legs
 
@@ -301,13 +308,14 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
 
 
 def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_view: dict | None = None) -> dict:
-    """Sum each frozen book once: later changes on the same shares and book cash are shown but not summed.
+    """Sum each frozen book once: later changes on the same origin, shares and book cash are shown but not summed.
 
     Changes the owner left unexecuted are alternatives for one sum of money; adding each day's simulated
-    difference would count the same holdings switch several times. repeat_of stays the narrower identical-change
-    link that owner trades are matched through.
+    difference would count the same holdings switch several times. Owner trade matching (including extended
+    windows) and historical selection comparisons stay keyed on the traded-code tuple independently of book totals.
     """
-    rows, records, seen_trades, seen_valued, books = [], [], {}, {}, {}
+    rows, records = [], []
+    seen_trades, seen_selection, books = {}, set(), {}
     totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     weighted_totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     bases = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
@@ -331,31 +339,34 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         if key and trade_repeat is None:
             seen_trades[key] = (row['close_day'], root_id)
         simulation = json.loads(row['result']) if row['result'] is not None else None
-        repeat_of = seen_valued.get(key) if key else None
-        same_book_as = None
-        # The first simulated change claims its key and book, so an errored or unvalued first change hides nothing.
-        if key and repeat_of is None and simulation is not None:
-            seen_valued[key] = row['close_day']
+        selection_repeat = key in seen_selection
+        repeat_of = same_book_as = None
+        # Only a valued executable change claims money. Selection and trade links span books.
+        if key and simulation is not None:
+            seen_selection.add(key)
             book = (origin, *capital_recommendations.book_key(dict(cash=row['cash'], holdings=holdings)))
-            same_book_as = books.setdefault(book, row['close_day'])
-            same_book_as = None if same_book_as == row['close_day'] else same_book_as
+            plans = books.setdefault(book, {})
+            repeat_of = plans.get(key)
+            if plans and repeat_of is None:
+                same_book_as = next(iter(plans.values()))
+            plans.setdefault(key, row['close_day'])
         selection = []
         base_assets = Decimal(row['total_assets']) if row['total_assets'] is not None else Decimal(0)
         if simulation is None:
             status = '待计值' if any(leg['executed_shares'] for leg in legs) else '无可执行交易'
         else:
             counts = Counter(leg['status'] for leg in simulation['legs'])
-            status = '、'.join(f'{counts[key]} 笔{label}' for key, label in (
-                ('filled', '已成交'), ('pending', '待成交'), ('unfilled', '未成交')) if counts[key])
-            if repeat_of is None and same_book_as is None:
+            status = '、'.join(f'{counts[status_key]} 笔{label}' for status_key, label in (
+                ('filled', '已成交'), ('pending', '待成交'), ('unfilled', '未成交')) if counts[status_key])
+            if key and repeat_of is None and same_book_as is None:
                 for horizon, mark in (simulation['checkpoints'] | {'latest': simulation['mark']}).items():
                     diff = Decimal(mark['difference'])
                     totals[origin][horizon] += diff
                     if base_assets > 0:
                         weighted_totals[origin][horizon] += diff
                         bases[origin][horizon] += base_assets
-            # Each distinct pick keeps its stock-versus-pool record; only money totals are per book.
-            for leg in simulation['legs'] if repeat_of is None else []:
+            # Each distinct traded-code pick keeps its stock-versus-pool record; only money totals are per book.
+            for leg in simulation['legs'] if not selection_repeat else []:
                 if 'selection' not in leg:
                     continue
                 points = leg['selection']['checkpoints']

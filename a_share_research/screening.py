@@ -84,6 +84,14 @@ def evaluate_company(base, as_of, fetch):
         return base | {"status": "gap", "reason": f"取数失败：{exc}"}
 
 
+def _by_code(frame: pd.DataFrame, label: str) -> pd.DataFrame:
+    """Index a single-session TuShare table by ts_code and reject duplicate symbols."""
+    indexed = frame.set_index("ts_code")
+    if not indexed.index.is_unique:
+        raise ScreenError(f"{label} 存在重复证券代码")
+    return indexed
+
+
 def momentum(pro, as_of: str, codes: list[str], rule: dict = NEW_RULE) -> dict:
     """Adjusted return over the last `momentum_days` sessions; None when either end has no bar."""
     days = rule["momentum_days"]
@@ -91,8 +99,8 @@ def momentum(pro, as_of: str, codes: list[str], rule: dict = NEW_RULE) -> dict:
     first = market.trade_days(pro, start, as_of)[-(days + 1)]
     ends = {}
     for day in (first, as_of):
-        close = market.retrying_query(pro, "daily", trade_date=day, fields="ts_code,close").set_index("ts_code")["close"]
-        factor = market.retrying_query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
+        close = _by_code(market.retrying_query(pro, "daily", trade_date=day, fields="ts_code,close"), f"{day} daily")["close"]
+        factor = _by_code(market.retrying_query(pro, "adj_factor", trade_date=day), f"{day} adj_factor")["adj_factor"]
         ends[day] = {c: float(close[c]) * float(factor[c]) for c in codes
                      if c in close.index and c in factor.index and _positive(close[c]) and _positive(factor[c])}
     out = {}
@@ -123,7 +131,10 @@ def screen(rule: dict = NEW_RULE) -> dict:
     amount = pd.concat([market.retrying_query(pro, "daily", trade_date=d, fields="ts_code,amount") for d in days])
     avg_amount = amount.groupby("ts_code")["amount"].sum() / len(days)  # 千元; a suspended day counts as 0
 
-    frame = basic.merge(valuation, on="ts_code", how="left")
+    try:
+        frame = basic.merge(valuation, on="ts_code", how="left", validate="one_to_one")
+    except pd.errors.MergeError as exc:
+        raise ScreenError(f"{as_of} stock_basic 或 daily_basic 存在重复证券代码") from exc
     frame["industry_sw"] = frame["ts_code"].map(sw)
     frame["avg_amount"] = frame["ts_code"].map(avg_amount).fillna(0)
     # Both pools use the same market snapshot but have independent eligibility and ranks.
@@ -206,9 +217,9 @@ def opening_halts(suspensions, codes, day: str) -> tuple[set[str], set[str]]:
 
 def entry_prices(pro, day: str, codes: list[str]) -> dict:
     """Return opens and factors. Suspended and limit-up seats stay cash. Other missing publications raise."""
-    daily = market.retrying_query(pro, "daily", trade_date=day, fields="ts_code,open,close").set_index("ts_code")
-    factor = market.retrying_query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
-    limit = market.retrying_query(pro, "stk_limit", trade_date=day).set_index("ts_code")["up_limit"]
+    daily = _by_code(market.retrying_query(pro, "daily", trade_date=day, fields="ts_code,open,close"), f"{day} daily")
+    factor = _by_code(market.retrying_query(pro, "adj_factor", trade_date=day), f"{day} adj_factor")["adj_factor"]
+    limit = _by_code(market.retrying_query(pro, "stk_limit", trade_date=day), f"{day} stk_limit")["up_limit"]
     suspensions = market.retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S")
     tickers = {code: stock_codes.infer_ts_code(code) for code in codes}
     suspended, _ = opening_halts(suspensions, tickers.values(), day)
@@ -277,8 +288,8 @@ def benchmark_prices(pro, start: str, end: str, field: str, benchmarks: dict) ->
 def mark_on(pro, batch: dict, day: str, previous: dict | None = None) -> dict:
     """Close × factor on `day` for every filled seat; a suspended code keeps its last valid close."""
     codes = [c for c, p in batch["entry"]["prices"].items() if p.get("filled")]
-    daily = market.retrying_query(pro, "daily", trade_date=day, fields="ts_code,close").set_index("ts_code")["close"]
-    factor = market.retrying_query(pro, "adj_factor", trade_date=day).set_index("ts_code")["adj_factor"]
+    daily = _by_code(market.retrying_query(pro, "daily", trade_date=day, fields="ts_code,close"), f"{day} daily")["close"]
+    factor = _by_code(market.retrying_query(pro, "adj_factor", trade_date=day), f"{day} adj_factor")["adj_factor"]
     if daily.empty or factor.empty:
         raise ScreenError(f"{day} 日线或复权因子尚未发布")
     tickers = {code: stock_codes.infer_ts_code(code) for code in codes}

@@ -73,6 +73,14 @@ def test_limit_open_until_expiry_never_fills(side, opening, reason):
     assert state['result']['checkpoints'] == {}
 
 
+@pytest.mark.parametrize("missing", ["up_limit", "down_limit", "close", "adj"])
+def test_open_market_requires_complete_quote(missing):
+    from dataclasses import replace
+
+    with pytest.raises(ValueError):
+        step(rotation([(A, "buy", 100)], cash=1200), FIRST, replace(quote(10, 10), **{missing: None}))
+
+
 def test_rotation_waits_for_actual_net_sale_and_cannot_spend_later_deposit_at_open():
     state = rotation([(B, 'buy', 100), (A, 'sell', 100)])
     day1 = step(state, FIRST, quote(10, 10), b=quote(10, 10), after=12)
@@ -344,3 +352,28 @@ def test_exchange_funds_pay_neither_stamp_duty_nor_transfer_fee():
     assert cash_delta('sell', sim.BENCHMARK, sale, price) >= 3000 > cash_delta('sell', sim.BENCHMARK, sale - 100, price)
     assert trading_costs.covering_sale(sim.BENCHMARK, D('11110'), 10050, price) == 10050
     assert trading_costs.covering_sale(sim.BENCHMARK, D('20000'), 10050, price) is None
+
+
+def test_shared_lot_sizing_and_funding_helpers_preserve_decimal_boundaries():
+    from a_share_research.core import trading_costs
+
+    # Whole-lot max buy fits minimum commission, board minimums (STAR 200 vs MAIN/ETF 100) and zero/tight budgets.
+    assert trading_costs.max_buy_shares(sim.BENCHMARK, D('115.60'), D('1.106')) == 100
+    assert trading_costs.max_buy_shares(sim.BENCHMARK, D('115.59'), D('1.106')) == 0
+    assert trading_costs.max_buy_shares('688984', D('2005.01'), D('10.00')) == 0
+    assert trading_costs.max_buy_shares('688984', D('2005.02'), D('10.00')) == 200
+    assert trading_costs.max_buy_shares('600900', D('0'), D('10.00')) == 0
+
+    # Funding sale returns 0 when cash already covers the buy, fewest lots when topping up, None when insufficient.
+    buy_price = trading_costs.fill_price('buy', D('14.59'), D('10'))
+    sell_price = trading_costs.fill_price('sell', D('1.106'), D('10'))
+    assert trading_costs.funding_sale_shares('000982', 100, buy_price, D('5000'), sim.BENCHMARK, 10000, sell_price) == 0
+    assert trading_costs.funding_sale_shares('000982', 300, buy_price, D('1000'), sim.BENCHMARK, 10000, sell_price) == 3100
+    assert trading_costs.funding_sale_shares('000982', 300, buy_price, D('1000'), sim.BENCHMARK, 3000, sell_price) is None
+
+    # Settle provides exact Decimal breakdown consistent with cash_delta.
+    stock_sell = trading_costs.settle('sell', '600900', 100, D('110.60'), D('10'))
+    assert stock_sell.cash_delta == trading_costs.cash_delta('sell', '600900', 100, stock_sell.fill_price)
+    assert stock_sell.fees == stock_sell.commission + stock_sell.transfer_fee + stock_sell.stamp_tax
+    assert stock_sell.fees + stock_sell.slippage_yuan == stock_sell.known_cost
+    assert stock_sell.stamp_tax > 0 and stock_sell.transfer_fee > 0

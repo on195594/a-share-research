@@ -274,3 +274,93 @@ def test_maturity_threshold_pools_contracts_but_not_modes():
     assert pooled["matured_120d"] == 60 and pooled["evidence"] != "证据不足"
     assert pooled["holdings_context"]["matured_120d"] == 30 and pooled["holdings_context"]["evidence"] == "证据不足"
     assert zones.diagnostics([row] * 60)["evidence"] != "证据不足"
+
+
+def test_zones_only_carries_confirmed_full_day_halts_and_batches_gap_queries(monkeypatch):
+    code = report()["code"]
+    kept = {d: v for d, v in RAW.items() if d != "20261030"}
+    kept_adj = {d: v for d, v in ADJUSTED.items() if d != "20261030"}
+    rows = zones.observations([report()], CAL, kept, {})
+    # Pure layer: missing end date is unscored without full-day suspension confirmation.
+    assert zones.score_observations(rows, CAL, kept_adj, V0["benchmark"])[0]["returns"] == {}
+    carried = zones.score_observations(rows, CAL, kept_adj, V0["benchmark"], halted_on=lambda day: {code[:6]})[0]["returns"]
+    assert carried["latest"]["date"] == "20261030"
+    assert carried["latest"]["stock"] == pytest.approx(kept_adj["20261029"] / kept_adj["20261027"] - 1)
+
+    # Provider boundary: short halt (13:00-13:30) does NOT carry; confirmed full-day halt DOES carry;
+    # two companies missing the same date trigger ONE suspend_d call.
+    other = report(34)
+    suspend_calls = []
+    halts = {"rows": [{"ts_code": code, "suspend_type": "S", "suspend_timing": "13:00-13:30"}]}
+
+    def query(pro, api, **params):
+        if api == "index_daily":
+            return pd.DataFrame(V0["benchmark"].items(), columns=["trade_date", "close"])
+        if api == "daily":
+            return pd.DataFrame(kept.items(), columns=["trade_date", "close"])
+        if api == "adj_factor":
+            return pd.DataFrame(V0["adj_factor"].items(), columns=["trade_date", "adj_factor"])
+        if api == "daily_basic":
+            return pd.DataFrame(columns=["trade_date", "pe_ttm"])
+        if api == "suspend_d":
+            suspend_calls.append(params)
+            return pd.DataFrame(halts["rows"]).assign(trade_date="20261030")
+        raise AssertionError(f"unexpected api {api}")
+
+    monkeypatch.setattr(zones.market_gateway, "trade_days", lambda *args: [d for d in CAL if d <= "20261030"])
+    monkeypatch.setattr(zones.market_gateway, "retrying_query", query)
+    monkeypatch.setattr(zones.market_gateway, "client", lambda: None)
+    diagnosed = zones.compute([report(), other], date(2026, 10, 30))
+    assert suspend_calls == [{"trade_date": "20261030", "suspend_type": "S"}]
+    assert all(r["returns"] == {} for r in diagnosed["rows"])
+
+    suspend_calls.clear()
+    halts["rows"] = [{"ts_code": code, "suspend_type": "S", "suspend_timing": None}]
+    diagnosed = zones.compute([report(), other], date(2026, 10, 30))
+    assert suspend_calls == [{"trade_date": "20261030", "suspend_type": "S"}]
+    by_code_returns = {r["code"]: r["returns"] for r in diagnosed["rows"]}
+    assert "latest" in by_code_returns[code] and by_code_returns[other["code"]] == {}
+
+    # Missing entry close (20261027) is never substituted and does not query suspend_d.
+    suspend_calls.clear()
+    kept.pop("20261027")
+    diagnosed = zones.compute([report()], date(2026, 10, 30))
+    assert suspend_calls == []
+    assert diagnosed["rows"][0]["returns"] == {}
+
+
+def test_load_market_rejects_duplicate_dates_and_keeps_missing_pe(monkeypatch):
+    from a_share_research import market as market_gateway
+
+    r = report()
+    dup_bench = [*V0["benchmark"].items(), next(iter(V0["benchmark"].items()))]
+
+    def query_dup_bench(pro, api, **params):
+        if api == "index_daily":
+            return pd.DataFrame(dup_bench, columns=["trade_date", "close"])
+        return pd.DataFrame(columns=["trade_date", "close"])
+
+    monkeypatch.setattr(zones.market_gateway, "trade_days", lambda *args: [d for d in CAL if d <= "20261030"])
+    monkeypatch.setattr(zones.market_gateway, "retrying_query", query_dup_bench)
+    with pytest.raises(market_gateway.ScreenError, match="重复交易日"):
+        zones.load_market(None, [r], date(2026, 10, 30))
+
+    # Nonpositive or missing PE stays None while valid dates remain intact.
+    pe_rows = [("20261026", 15.0), ("20261027", -3.0), ("20261028", float("nan"))]
+
+    def query_valid(pro, api, **params):
+        if api == "index_daily":
+            return pd.DataFrame(V0["benchmark"].items(), columns=["trade_date", "close"])
+        if api == "daily":
+            return pd.DataFrame(V0["daily"].items(), columns=["trade_date", "close"])
+        if api == "adj_factor":
+            return pd.DataFrame(V0["adj_factor"].items(), columns=["trade_date", "adj_factor"])
+        if api == "daily_basic":
+            return pd.DataFrame(pe_rows, columns=["trade_date", "pe_ttm"])
+        if api == "suspend_d":
+            return pd.DataFrame(columns=["ts_code", "suspend_type", "suspend_timing"])
+        raise AssertionError(f"unexpected api {api}")
+
+    monkeypatch.setattr(zones.market_gateway, "retrying_query", query_valid)
+    _, by_code, _ = zones.load_market(None, [r], date(2026, 10, 30))
+    assert by_code[r["code"]]["pe"] == {"20261026": 15.0, "20261027": None, "20261028": None}

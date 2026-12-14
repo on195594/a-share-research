@@ -58,7 +58,8 @@ def group_stats(values: list[float]) -> dict:
     return stats
 
 
-def score_batch(batch: dict, trade_days: list[str], bench: dict, stocks: dict) -> dict:
+def score_batch(batch: dict, trade_days: list[str], bench: dict, stocks: dict,
+                halted_on: validation.HaltLookup | None = None) -> dict:
     entry = batch['entry']
     groups = {name: batch['groups'][name]['codes'] for name in ('TOP', 'BOTTOM')}
     identity = validation.scoring_identity(batch['h1_meta'] or {})
@@ -70,15 +71,22 @@ def score_batch(batch: dict, trade_days: list[str], bench: dict, stocks: dict) -
     if not positive_finite(baseline):
         return out | {'reason': f'入场缺少有效 {validation.BENCHMARK}，批次不能记分'}
     dates = h1_dates(entry['date'], batch['rule']['horizons_months'], trade_days, max(bench)) if bench else {}
+    entry_date = entry['date'].replace('-', '')
     for group, codes in groups.items():
         for code in codes:
             price = entry['prices'].get(code, {})
             if not price.get('filled'):
                 continue
             returns, missing = {}, []
+            stock_series = stocks.get(code, {})
+            valid_open = positive_finite(price.get('open')) and positive_finite(price.get('adj'))
             for horizon, day in dates.items():
-                result = validation.excess(stocks.get(code, {}), bench, entry['date'], day,
-                                           stock_start=price['open'] * price['adj'], benchmark_start=baseline)
+                if not valid_open:
+                    result = None
+                else:
+                    result = validation.excess(stock_series, bench, entry_date, day,
+                                               stock_start=price['open'] * price['adj'], benchmark_start=baseline,
+                                               code=code, halted_on=halted_on)
                 if result is None:
                     missing.append(horizon)
                 else:
@@ -148,7 +156,8 @@ def sample_reason(sample: dict) -> str | None:
     return None
 
 
-def score_sample(sample: dict, trade_days: list[str], bench: dict, raw: dict, adjusted: dict) -> dict:
+def score_sample(sample: dict, trade_days: list[str], bench: dict, raw: dict, adjusted: dict,
+                 halted_on: validation.HaltLookup | None = None) -> dict:
     completed = datetime.fromisoformat(sample['completed']).astimezone(SHANGHAI)
     row = {k: v for k, v in sample.items() if k not in ('prior_calc', 'followup_calc')}
     latency = (completed.date() - date.fromisoformat(sample['announced'])).days
@@ -166,7 +175,7 @@ def score_sample(sample: dict, trade_days: list[str], bench: dict, raw: dict, ad
         return row
     target = validation.horizon_dates(trade_days, d, max(bench)).get('60d')
     if target:
-        row['result'] = validation.excess(adjusted, bench, d, target)
+        row['result'] = validation.excess(adjusted, bench, d, target, code=sample['code'], halted_on=halted_on)
         if row['result'] is None:
             return row | {'reason': '60d 到期但缺少收益计算行情'}
         row['result']['date'] = target
@@ -209,8 +218,7 @@ def score(database: str, pro, today: date, contract: int | None = None) -> dict:
     if starts:
         start = min(starts)
         trade_days = market.trade_days(pro, start, end)
-        frame = market.retrying_query(pro, 'index_daily', ts_code=validation.BENCHMARK, start_date=start, end_date=end)
-        bench = dict(zip(frame['trade_date'].astype(str), frame['close'].astype(float)))
+        bench = validation._benchmark_closes(pro, start, end)
         if not bench:
             raise market.ScreenError('H00906.CSI 无可用行情，不能确定到期日')
         sample_codes = {s['code'] for s in samples if not sample_reason(s)}
@@ -224,8 +232,10 @@ def score(database: str, pro, today: date, contract: int | None = None) -> dict:
             adjusted[code] = adj_series
             if code in sample_codes:
                 raw[code] = raw_series
-    h1 = [score_batch(b, trade_days, bench, adjusted) for b in selected]
-    h3 = [score_sample(s, trade_days, bench, raw.get(s['code'], {}), adjusted.get(s['code'], {})) for s in samples]
+    halted_on = validation.halt_lookup(pro)
+    h1 = [score_batch(b, trade_days, bench, adjusted, halted_on) for b in selected]
+    h3 = [score_sample(s, trade_days, bench, raw.get(s['code'], {}), adjusted.get(s['code'], {}), halted_on)
+          for s in samples]
     return {'benchmark': validation.BENCHMARK, 'benchmark_last': max(bench, default=None), 'note': NOTE,
             'contracts': {'h1': validation.contract_counts(h1), 'h3': validation.contract_counts(h3)},
             'profile_groups': {kind: [identity | {'summary': summarize(group)} for identity, group in validation.profile_groups(rows)]

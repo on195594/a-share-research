@@ -1,7 +1,9 @@
 """Blind research card summaries, comparisons and disclosure review prompts."""
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any, Literal, NotRequired, TypedDict
 
 from a_share_research import stance, valuation
 from a_share_research.core import boards
@@ -70,20 +72,94 @@ def _opportunity(row: dict, snapshot_date: date) -> str | None:
     return None
 
 
+AddTriggerMode = Literal["opening_buy", "holding_add"]
+AddTriggerStatus = Literal["met", "missed", "undetermined", "check_failed", "pending"]
+
+
+class AddTriggerCheck(TypedDict):
+    status: AddTriggerStatus
+    source: str | None
+    announced: str | None
+    observed: dict[str, str | None] | None
+    reason: str | None
+
+
+class AddTriggerReference(TypedDict):
+    mode: AddTriggerMode
+    trigger: dict[str, Any]
+    check: AddTriggerCheck
+    note: str
+    report_id: int
+    held_shares: NotRequired[int]
+    first_tranche_shares: NotRequired[int]
+    risk_budget_max_shares: NotRequired[int]
+
+
+def format_add_trigger(trigger: Mapping[str, Any]) -> str:
+    """Format a frozen stance add_trigger without rounding its stored threshold value."""
+    # Research's T.op_cash financial table is denominated in 100 million CNY.
+    metric = "经营现金流" if trigger["metric"] == "T.op_cash" else str(trigger["metric"])
+    unit = "亿元" if trigger["metric"] == "T.op_cash" else "（单位与累计口径同财务表）"
+    op = {">=": "≥", "<=": "≤"}[str(trigger["op"])]
+    # Shortest round-trip text so the shown threshold equals the frozen value exactly.
+    value = trigger["value"]
+    shown = str(int(value)) if float(value).is_integer() else repr(float(value))
+    return f"{trigger['period']} {metric} {op} {shown} {unit}"
+
+
+def add_trigger_check_summary(
+    checks: Sequence[Mapping[str, Any]] | None,
+    check_failure: Mapping[str, Any] | None = None,
+) -> AddTriggerCheck:
+    """Project factual disclosure-check status for a card's frozen add_trigger."""
+    for check in checks or ():
+        if check.get("ref") == "add_trigger":
+            outcome = check.get("outcome")
+            status: AddTriggerStatus = outcome if outcome in ("met", "missed", "undetermined") else "undetermined"
+            observed = check.get("observed")
+            return AddTriggerCheck(
+                status=status,
+                source=check.get("source"),
+                announced=check.get("announced"),
+                observed=dict(observed) if isinstance(observed, Mapping) else None,
+                reason=check.get("reason"),
+            )
+    return AddTriggerCheck(status="check_failed" if check_failure else "pending",
+                           source=None, announced=None, observed=None, reason=None)
+
+
+CHECK_STATUS_LABELS: dict[AddTriggerStatus, str] = {
+    "met": "已披露达标，后续批次仍须更新有效研究确认",
+    "missed": "已披露未达标，政策指南建议复核是否减仓而非作为加仓依据",
+    "undetermined": "披露已见但暂无法判定",
+    "check_failed": "披露核对采集失败，状态待核实",
+    "pending": "目标期尚未核对到披露（未披露不视为未达到）",
+}
+
+
+def add_trigger_reference(trigger: Mapping[str, Any], check: AddTriggerCheck, *,
+                          report_id: int, held_shares: int | None = None) -> AddTriggerReference:
+    """Freeze decision-time evidence separately from any later disclosure."""
+    mode: AddTriggerMode = "opening_buy" if held_shares is None else "holding_add"
+    guidance = ("按政策定仓指南，检查点不阻止首批开仓，不足一手不提前下一批" if held_shares is None else
+                "add_ready 仅表示收盘价达当前盲研卡价格门槛，不得重复以首批名义追加")
+    ref: AddTriggerReference = {
+        "mode": mode, "report_id": report_id, "trigger": dict(trigger), "check": check,
+        "note": (f"冻结检查点：{format_add_trigger(trigger)}（{CHECK_STATUS_LABELS[check['status']]}）。"
+                 f"{guidance}；后续批次待披露达标且更新有效研究确认。仅供参考，不改变现行价格资格与宿主硬裁决。"),
+    }
+    if held_shares is not None:
+        ref["held_shares"] = held_shares
+    return ref
+
+
 def _checkpoint_detail(row: dict) -> str:
     trigger = row["stance_add_trigger"]
     if trigger is None:
         return ""
-    # Research's T.op_cash financial table is denominated in 100 million CNY.
-    metric = "经营现金流" if trigger["metric"] == "T.op_cash" else trigger["metric"]
-    unit = "亿元" if trigger["metric"] == "T.op_cash" else "（单位与累计口径同财务表）"
-    op = {">=": "≥", "<=": "≤"}[trigger["op"]]
-    # Shortest round-trip text so the shown threshold equals the frozen value exactly.
-    value = trigger["value"]
-    shown = str(int(value)) if float(value).is_integer() else repr(float(value))
     return (
         f"动作上限为首批（position-size tranches[0]，不足一手则为 0）；加仓检查点："
-        f"{trigger['period']} {metric} {op} {shown} {unit}（参考，不阻止首批）；"
+        f"{format_add_trigger(trigger)}（参考，不阻止首批）；"
         "目标期间披露达到阈值且更新的有效研究确认后，才按立场加后续批次；未达到则复核是否减仓；"
         "未披露不视为未达到。"
     )
@@ -244,9 +320,11 @@ def summarize(result: dict, holding_codes: list[str], snapshot_date: date,
 
 
 def _fresh(completed_at: object, snapshot_date: date) -> bool:
+    if not isinstance(completed_at, str):
+        return False
     try:
         completed = datetime.fromisoformat(completed_at)
-    except (TypeError, ValueError):
+    except ValueError:
         return False
     # Research timestamps are Shanghai dates; naive values are treated as already local.
     if completed.tzinfo is not None:

@@ -433,7 +433,13 @@ def full_table(pro, api: str, **params) -> pd.DataFrame:
 
 
 def trade_days(pro, start: str, end: str) -> list[str]:
-    return sorted(retrying_query(pro, "trade_cal", exchange="SSE", is_open="1", start_date=start, end_date=end)["cal_date"])
+    cal = retrying_query(pro, "trade_cal", exchange="SSE", is_open="1", start_date=start, end_date=end)
+    if cal.empty:
+        return []
+    dates = cal["cal_date"].astype(str)
+    if dates.duplicated().any():
+        raise ScreenError("trade_cal 存在重复交易日")
+    return sorted(dates)
 
 
 def quote_session(current: datetime) -> str:

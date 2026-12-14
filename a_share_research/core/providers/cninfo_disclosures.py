@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 import httpx
 
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.core.providers.http_common import (
-    RETRY_BACKOFFS,
-    RETRY_STATUS_CODES,
     check_status,
     make_client,
     request_with_retry,
+    stream_with_retry,
     transport_errors,
 )
 
@@ -95,35 +93,27 @@ def download_pdf(url: str, *, max_bytes: int = MAX_PDF_BYTES) -> bytes:
         raise ValueError("PDF 下载字节上限须为正数")
     too_large = f"巨潮公告附件超过 {max_bytes} 字节上限"
     timeout = httpx.Timeout(120.0, connect=10.0)
+
+    def read_bounded(response: httpx.Response) -> bytes:
+        if 300 <= response.status_code < 400:
+            raise ProviderTransportError(f"巨潮公告附件返回重定向 HTTP {response.status_code}")
+        check_status(response)
+        try:
+            length = int(response.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0  # The stream itself is bounded even when this hint is unusable.
+        if length > max_bytes:
+            raise ValueError(too_large)
+        # Allocate fresh per attempt so a mid-stream truncation restarts from byte 0.
+        payload = bytearray()
+        for chunk in response.iter_bytes(chunk_size=64 * 1024):
+            if len(payload) + len(chunk) > max_bytes:
+                raise ValueError(too_large)
+            payload.extend(chunk)
+        return bytes(payload)
+
     with transport_errors("巨潮公告附件"):
-        for attempt in range(3):
-            payload = bytearray()
-            retry = False
-            try:
-                with _CLIENT.stream("GET", url, timeout=timeout) as response:
-                    if 300 <= response.status_code < 400:
-                        raise ProviderTransportError(f"巨潮公告附件返回重定向 HTTP {response.status_code}")
-                    if response.status_code in RETRY_STATUS_CODES and attempt < 2:
-                        retry = True
-                    else:
-                        check_status(response)
-                        try:
-                            length = int(response.headers.get("Content-Length", "0"))
-                        except ValueError:
-                            length = 0  # The stream itself is bounded even when this hint is unusable.
-                        if length > max_bytes:
-                            raise ValueError(too_large)
-                        for chunk in response.iter_bytes(chunk_size=64 * 1024):
-                            if len(payload) + len(chunk) > max_bytes:
-                                raise ValueError(too_large)
-                            payload.extend(chunk)
-                if not retry:
-                    break
-            except httpx.TransportError:
-                if attempt >= 2:
-                    raise
-            # Backoff before retrying transient 5xx or transport errors.
-            time.sleep(RETRY_BACKOFFS[min(attempt, len(RETRY_BACKOFFS) - 1)])
+        payload = stream_with_retry(_CLIENT, "GET", url, read_bounded, timeout=timeout)
     if not payload.startswith(b"%PDF"):
         raise ValueError("巨潮公告附件不是 PDF")
-    return bytes(payload)
+    return payload

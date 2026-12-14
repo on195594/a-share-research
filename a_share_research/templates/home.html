@@ -19,7 +19,7 @@
   <div><dt>±3pp 漂移</dt><dd class="num">±{{ p.drift_3pp_yuan | decimal_format(',.2f') }}<small>元</small></dd></div>
   <div><dt>已知成本</dt><dd class="num">{{ p.known_cost_yuan | decimal_format(',.2f') }}<small>元</small></dd></div>
 </dl>
-<p class="small muted">同期限 <span class="num">{{ p.horizon_years | decimal_format('.2f') }}</span> 年 · 年均 <span class="num">{{ p.expected_net_annualized_yuan | decimal_format('+,.2f') }}</span> 元 · {{ plan_cash(p) }}</p>
+<p class="small muted">同期限 <span class="num">{{ p.horizon_years | decimal_format('.2f') }}</span> 年 · 年均 <span class="num">{{ p.expected_net_annualized_yuan | decimal_format('+,.2f') }}</span> 元 · {{ plan_cash(p) }}{% if p.benchmark_breakeven_annual_return is defined and p.benchmark_breakeven_annual_return is not none %} · 基准盈亏平衡年化 <span class="num">{{ (p.benchmark_breakeven_annual_return * 100) | decimal_format('+.2f') }}%</span>（515800 低于此值本方案预期跑赢维持）{% endif %}</p>
 {% elif p.comparable %}
 <p class="small muted">无可执行交易，预期差额 0.00 元。</p>
 {% else %}
@@ -69,6 +69,11 @@
       {% for leg in change.legs %}
       <h2>{{ '买入' if leg.side == 'buy' else '卖出' }} {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %} <a class="code" href="/stock/{{ leg.code }}/overview">{{ leg.code }}</a></h2>
       {% if leg.status != 'executable' %}<p class="flag">{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endif %}
+      {% if leg.add_trigger_reference is defined %}
+      {% set ref = leg.add_trigger_reference %}
+      <p class="small muted">建议时检查点参考 · {{ ref.note }}{% if ref.first_tranche_shares is defined %} 按止损预算，首批参考 {{ ref.first_tranche_shares }} 股。{% endif %}</p>
+      {% if leg.latest_check is defined %}<p class="small">后续披露 · {{ leg.latest_check.announced }} · {{ leg.latest_check.label }}</p>{% endif %}
+      {% endif %}
       {% endfor %}
       <p><strong>资金去向</strong> · {{ change.funding_source }} → {{ change.destination }}</p>
       <p><strong>相对维持的理由</strong> · {{ change.reason_vs_keep }}</p>

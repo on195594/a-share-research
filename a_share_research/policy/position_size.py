@@ -18,6 +18,12 @@ from a_share_research.policy.models import MonitorSnapshot
 TRANCHES = (("1/3", 1), ("2/3", 2), ("1", 3))
 
 
+def tranches(code: str, shares: int) -> list[dict]:
+    """Cumulative lots; a zero-sized first stage never advances the next one."""
+    return [{"stage": stage, "cumulative_shares": boards.whole_lots(code, shares * thirds // 3)}
+            for stage, thirds in TRANCHES]
+
+
 def size(snapshot: MonitorSnapshot, code: str, price: Decimal, framework: str, *, cash: Decimal | None = None) -> dict:
     if not re.fullmatch(r"[0-9]{6}", code):
         raise ValueError("代码须为六位数字")
@@ -60,10 +66,7 @@ def size(snapshot: MonitorSnapshot, code: str, price: Decimal, framework: str, *
     shares = boards.whole_lots(code, raw)
     binding = ("cash" if cash is not None and int(cash // price) < risk_shares
                else "single_stock_remaining" if single <= portfolio else "portfolio_remaining")
-    # Cumulative target per stage; 0 means that stage is below one valid lot. Stages are never
-    # shifted forward, so a "first tranche only" cap can always read tranches[0].
-    tranches = [{"stage": stage, "cumulative_shares": boards.whole_lots(code, shares * thirds // 3)}
-                for stage, thirds in TRANCHES]
+    stages = tranches(code, shares)
     research = snapshot.research
     row = next((r for group in ("holdings", "candidates") for r in research.get(group, [])
                 if r["code"] == code), {})
@@ -71,7 +74,7 @@ def size(snapshot: MonitorSnapshot, code: str, price: Decimal, framework: str, *
     checkpoint = frozen.get("add_trigger") if frozen.get("action") == "现在分批" else None
     note = "仅按风险预算给出规模上限；是否买入由研究立场与门禁决定，未核验涨跌停、滑点与可成交数量"
     if checkpoint is not None:
-        note += (f"；加仓检查点仅供参考，不阻止首批；动作上限为首批 tranches[0]：{tranches[0]['cumulative_shares']} 股，"
+        note += (f"；加仓检查点仅供参考，不阻止首批；动作上限为首批 tranches[0]：{stages[0]['cumulative_shares']} 股，"
                  "不得反复以首批名义追加；目标期间披露达标且更新的有效研究确认后才加后续批次，未达标复核是否减仓")
     return {
         "version": "position-size-v1", "code": code, "price": price, "framework": label,
@@ -80,7 +83,7 @@ def size(snapshot: MonitorSnapshot, code: str, price: Decimal, framework: str, *
         "portfolio_value": total, "existing_position_stop_risk": existing,
         "limits": limits, "binding_limit": binding if shares else "budget_below_one_lot",
         "max_shares": shares, "amount": shares * price, "weight_pct": shares * price / total * 100,
-        "stop_risk_pct": shares * per_share / total * 100, "tranches": tranches,
+        "stop_risk_pct": shares * per_share / total * 100, "tranches": stages,
         "snapshot_as_of": snapshot.as_of,
         "action_status": "not_formed", "execution_status": "not_checked",
         "note": note,

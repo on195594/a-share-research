@@ -354,14 +354,14 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
                 _check_research(parsed.research, research_blocked(conn))
             if gate.canonical(parsed.model_dump(exclude_unset=True)) != gate.canonical(proposal):
                 raise ValueError('入账内容须与已校验提案一致')
-        resolved = _resolved(snapshot, proposal, ruling)
-        content_hash = gate.digest(dict(snapshot=frozen, proposal=resolved, ruling=ruling))
-        if row is None:
             requested = [leg for change in parsed.changes for leg in change.legs]
             ruled = sorted(ruling['legs'], key=lambda leg: leg['index'])
             if [(i, leg.code, leg.side, leg.shares) for i, leg in enumerate(requested)] != [
                     (leg['index'], leg['code'], leg['side'], leg['requested_shares']) for leg in ruled]:
                 raise ValueError('裁决腿与已校验提案不一致')
+        resolved = _resolved(snapshot, proposal, ruling)
+        content_hash = gate.digest(dict(snapshot=frozen, proposal=resolved, ruling=ruling))
+        if row is None:
             row = conn.execute("""INSERT INTO capital_recommendations
                 (request_id, close_day, ledger_version, created_at, created_by, content_hash, snapshot, proposal, ruling)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",

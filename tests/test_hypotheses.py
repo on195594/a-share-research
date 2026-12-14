@@ -257,3 +257,94 @@ def test_closed_batch_stays_in_h1_sample(conn, tmp_path, monkeypatch):
     closed = json.loads(output.read_text())
     assert len(closed['rows']['h1']) == 1
     assert closed == original
+
+
+def test_h1_and_h3_only_carry_confirmed_full_day_halts_and_batch_suspend_queries(conn, tmp_path):
+    from datetime import date
+    import pandas as pd
+
+    batch = deepcopy(CAPTURE['batch'])
+    mark = batch['marks']['latest']
+    top, bottom = batches.ranking_halves(batch)
+    missing_top, missing_bottom = top[0], bottom[0]
+    days_pair = [mark['date'], '20261103']
+    bench_pair = {mark['date']: mark['benchmarks']['H00906.CSI']['value'],
+                  '20261103': mark['benchmarks']['H00906.CSI']['value'] * 1.01}
+
+    # Unit check on H1 score_batch: unconfirmed missing close makes horizon incomplete; confirmed full-day halt carries.
+    stocks = {
+        code: {d: value['close'] * value['adj'] for d in (days_pair[:1] if code == missing_top else days_pair)}
+        for code, value in mark['prices'].items()
+    }
+    unconfirmed = hypotheses.score_batch(batch, days_pair, bench_pair, stocks)
+    assert unconfirmed['horizons']['latest']['complete'] is False
+    assert unconfirmed['horizons']['latest']['difference'] is None
+    confirmed = hypotheses.score_batch(batch, days_pair, bench_pair, stocks,
+                                       halted_on=lambda day: {missing_top[:6]})
+    assert confirmed['horizons']['latest']['complete'] is True
+    assert confirmed['horizons']['latest']['difference'] is not None
+    # Pre-entry close must never carry forward even if full-day suspended on target day.
+    pre_entry_only = stocks | {missing_top: {'20261030': mark['prices'][missing_top]['close'] * mark['prices'][missing_top]['adj']}}
+    assert hypotheses.score_batch(batch, days_pair, bench_pair, pre_entry_only,
+                                  halted_on=lambda day: {missing_top[:6]})['horizons']['latest']['complete'] is False
+
+    # Unit check on H3 score_sample: missing 60d target requires confirmed full-day halt.
+    capture = json.loads((DATA / '600900-61d.json').read_text())
+    raw = {r['trade_date']: r['close'] for r in capture['stock']}
+    bench61 = {r['trade_date']: r['close'] for r in capture['benchmark']}
+    days61 = sorted(raw)
+    trimmed_adj = {d: v for d, v in raw.items() if d != days61[-1]}
+    sample = hypotheses.load_samples(conn)[0] | {
+        'prior_calc': OLD, 'followup_calc': NEW,
+        'completed': '2026-07-20T09:00:00+08:00', 'announced': '2026-07-10'}
+    missing_h3 = hypotheses.score_sample(sample, days61, bench61, raw, trimmed_adj)
+    assert missing_h3['result'] is None and '缺少收益计算行情' in missing_h3['reason']
+    halted_h3 = hypotheses.score_sample(sample, days61, bench61, raw, trimmed_adj, halted_on=lambda day: {sample['code'][:6]})
+    assert halted_h3['result'] is not None and halted_h3['result']['date'] == days61[-1]
+
+    # Integration check on hypotheses.score: two H1 stocks missing 20261103 -> ONE suspend_d query total;
+    # short halt (13:00-13:30) does NOT carry, full-day halt DOES carry.
+    suspend_calls = []
+
+    class Replay:
+        def __init__(self, halts):
+            self.halts = halts
+
+        def query(self, api, **params):
+            if api == 'trade_cal':
+                return pd.DataFrame([{'cal_date': d} for d in days_pair])
+            if api == 'index_daily':
+                return pd.DataFrame([{'trade_date': d, 'close': v} for d, v in bench_pair.items()])
+            if api == 'suspend_d':
+                suspend_calls.append(params)
+                return pd.DataFrame(self.halts).assign(trade_date='20261103')
+            value = mark['prices'][params['ts_code']]
+            kept = days_pair[:1] if params['ts_code'] in {missing_top, missing_bottom} else days_pair
+            if api == 'daily':
+                return pd.DataFrame([{'trade_date': d, 'close': value['close']} for d in kept])
+            assert api == 'adj_factor'
+            return pd.DataFrame([{'trade_date': d, 'adj_factor': value['adj']} for d in days_pair])
+
+    columns = list(batch)
+    conn.execute(f"CREATE TABLE batches ({','.join(columns)})")
+    conn.execute(f"INSERT INTO batches VALUES ({','.join('?' for _ in columns)})",
+                 [json.dumps(batch[k]) if isinstance(batch[k], (dict, list)) else batch[k] for k in columns])
+    database = tmp_path / 'h1-halts.db'
+    conn.commit()
+    with sqlite3.connect(database) as saved:
+        conn.backup(saved)
+
+    short = hypotheses.score(str(database), Replay([
+        {'ts_code': missing_top, 'suspend_type': 'S', 'suspend_timing': None},
+        {'ts_code': missing_bottom, 'suspend_type': 'S', 'suspend_timing': '13:00-13:30'},
+    ]), date(2026, 11, 3))
+    assert suspend_calls == [{'trade_date': '20261103', 'suspend_type': 'S'}]
+    assert short['rows']['h1'][0]['horizons']['latest']['complete'] is False
+
+    suspend_calls.clear()
+    full = hypotheses.score(str(database), Replay([
+        {'ts_code': missing_top, 'suspend_type': 'S', 'suspend_timing': None},
+        {'ts_code': missing_bottom, 'suspend_type': 'S', 'suspend_timing': ''},
+    ]), date(2026, 11, 3))
+    assert suspend_calls == [{'trade_date': '20261103', 'suspend_type': 'S'}]
+    assert full['rows']['h1'][0]['horizons']['latest']['complete'] is True

@@ -12,6 +12,8 @@ from datetime import date, datetime, timedelta
 from heapq import heappop, heappush
 from pathlib import Path
 
+import pandas as pd
+
 from a_share_research import market as market_gateway, report as report_body, validation, valuation
 from a_share_research.core.market_data import compact_date, positive_finite
 from a_share_research.db import SHANGHAI
@@ -24,7 +26,7 @@ HORIZONS = tuple(f"{h}d" for h in validation.HORIZONS) + ("latest",)
 METHOD = {
     "entry": "报告按完成时间排序，从 validation.entry_day 生效；同日生效取最后一份，不按月去重。",
     "observation": "每规则连续区间首日；换报告但区间不变不新增。无收盘或无法判定的日子跳过，不开启也不中断连续段。",
-    "return": "观测后的下一交易日收盘起算；起点缺价不顺延。收益复用 V0 复权价和中证800全收益。",
+    "return": "观测后的下一交易日收盘起算；起点缺价不顺延。到期缺收盘仅已确认全天停牌沿用入场后最近有效收盘，未证实缺口或短停不顶替。收益复用 V0 复权价和中证800全收益。",
     "pe": "此前 1250 个交易日（不含当日）的正 PE，至少 250 个；分位=严格小于当日 PE 的样本数/有效样本数。<30%低位，>70%高位，其余中位。",
     "v2": "valuation-v2（三情景概率加权期望回报）与 v1 用同一套观测与收益口径并行记分；只有带 v2 的报告才有 v2 观测，分歧与重叠统计仍只比较 v1 与 PE。",
     "disagreement": "两规则段首日的并集，按公司×观测日去重；当日支持区对高位，或透支区对低位才计分歧，中性和缺失不计。",
@@ -112,7 +114,7 @@ def observations(reports: list[dict], trade_days: list[str], closes: dict[str, f
 
 
 def score_observations(rows: list[dict], trade_days: list[str], adjusted: dict[str, float],
-                       benchmark: dict[str, float]) -> list[dict]:
+                       benchmark: dict[str, float], halted_on: validation.HaltLookup | None = None) -> list[dict]:
     """Score one company's observations without moving a missing entry close."""
     scored = []
     last = max(benchmark, default="")
@@ -120,7 +122,7 @@ def score_observations(rows: list[dict], trade_days: list[str], adjusted: dict[s
         returns = {}
         if row["entry"]:
             for horizon, end in validation.horizon_dates(trade_days, row["entry"], last).items():
-                if result := validation.excess(adjusted, benchmark, row["entry"], end):
+                if result := validation.excess(adjusted, benchmark, row["entry"], end, code=row["code"], halted_on=halted_on):
                     returns[horizon] = result | {"date": end}
         scored.append(row | {"returns": returns})
     return scored
@@ -230,6 +232,15 @@ def load_reports(database: str, contract: int | None = None) -> list[dict]:
     return sorted(validation.filter_contract(reports, contract), key=lambda r: (r["completed"], r["id"]))
 
 
+def _report_windows(reports: list[dict]) -> dict[tuple[str, str], list[dict]]:
+    # Holdings-aware research forms its own report windows, never superseding a blind window; a newer
+    # contract's report supersedes an older one like the live card does.
+    windows: dict[tuple[str, str], list[dict]] = {}
+    for report in reports:
+        windows.setdefault((report["code"], validation.row_mode(report)), []).append(report)
+    return windows
+
+
 def load_market(pro, reports: list[dict], today: date) -> tuple[list[str], dict, dict]:
     """All provider reads live here; year chunks stay below TuShare row limits."""
     if not reports:
@@ -244,17 +255,25 @@ def load_market(pro, reports: list[dict], today: date) -> tuple[list[str], dict,
             yield max(since, f"{year}0101"), min(end, f"{year}1231")
 
     def series(api, code, since, field):
+        frames = [
+            frame
+            for lo, hi in years(since)
+            if not (frame := market_gateway.retrying_query(
+                pro, api, ts_code=code, start_date=lo, end_date=hi, fields=f"trade_date,{field}"
+            )).empty
+        ]
+        if not frames:
+            return {}
+        combined = pd.concat(frames, ignore_index=True)
+        values = validation._date_series(combined, field, f"{api} {code}")
         out = {}
-        for lo, hi in years(since):
-            frame = market_gateway.retrying_query(pro, api, ts_code=code, start_date=lo, end_date=hi,
-                                     fields=f"trade_date,{field}")
-            for day, value in zip(frame["trade_date"].astype(str), frame[field]):
-                if not positive_finite(value):
-                    if field == "pe_ttm":
-                        out[day] = None
-                        continue
-                    raise market_gateway.ScreenError(f"{api} {code} {day} {field} 无效")
-                out[day] = float(value)
+        for day, value in values.items():
+            if not positive_finite(value):
+                if field == "pe_ttm":
+                    out[day] = None
+                    continue
+                raise market_gateway.ScreenError(f"{api} {code} {day} {field} 无效")
+            out[day] = float(value)
         return out
 
     benchmark = series("index_daily", validation.BENCHMARK, compact_date(start), "close")
@@ -266,25 +285,23 @@ def load_market(pro, reports: list[dict], today: date) -> tuple[list[str], dict,
         closes, adjusted = {}, {}
         for lo, hi in years(since):
             for day, raw, adj in validation._closing_prices(pro, code, lo, hi):
+                if day in closes:
+                    raise market_gateway.ScreenError(f"{code} daily 存在重复交易日")
                 closes[day], adjusted[day] = raw, adj
         market[code] = {"close": closes, "adjusted": adjusted,
                         "pe": series("daily_basic", code, pe_start, "pe_ttm")}
     return calendar, market, benchmark
 
 
-def diagnose(reports: list[dict], trade_days: list[str], market: dict, benchmark: dict) -> dict:
-    """Offline-capable composition: pure analysis of already loaded inputs."""
+def diagnose(reports: list[dict], trade_days: list[str], market: dict, benchmark: dict, *,
+             halted_on: validation.HaltLookup | None = None) -> dict:
+    """Offline by default: without confirmation a missing target close is not scored."""
     rows = []
-    # Holdings-aware research forms its own report windows, never superseding a blind window; a newer
-    # contract's report supersedes an older one like the live card does.
-    windows = {}
-    for report in reports:
-        windows.setdefault((report["code"], validation.row_mode(report)), []).append(report)
-    for (code, _), group in sorted(windows.items(), key=lambda item: str(item[0])):
+    for (code, _), group in sorted(_report_windows(reports).items(), key=lambda item: str(item[0])):
         data = market[code]
         labels = pe_percentile_labels(data["pe"], trade_days)
         company_rows = observations(group, trade_days, data["close"], labels)
-        rows.extend(score_observations(company_rows, trade_days, data["adjusted"], benchmark))
+        rows.extend(score_observations(company_rows, trade_days, data["adjusted"], benchmark, halted_on))
     blind, aware = validation.split_modes(reports)
     return {"benchmark": validation.BENCHMARK, "benchmark_last": max(benchmark, default=None),
             "reports": len(blind), **({"holdings_context_reports": len(aware)} if aware else {}),
@@ -293,8 +310,9 @@ def diagnose(reports: list[dict], trade_days: list[str], market: dict, benchmark
 
 
 def compute(reports: list[dict], today: date) -> dict:
-    calendar, market, benchmark = load_market(market_gateway.client() if reports else None, reports, today)
-    return diagnose(reports, calendar, market, benchmark)
+    pro = market_gateway.client() if reports else None
+    calendar, market, benchmark = load_market(pro, reports, today)
+    return diagnose(reports, calendar, market, benchmark, halted_on=validation.halt_lookup(pro))
 
 
 def main() -> None:

@@ -163,6 +163,9 @@ def test_proposal_reports_field_paths_before_writing(account):
     proposal = rotation()
     result = ruling(snapshot, proposal)
     change = proposal['changes'][0]
+    with pytest.raises(ValidationError, match='changes'):
+        ledger.save(conn, request_id='missing-changes', created_by=creator, snapshot=snapshot,
+                    proposal={}, ruling=result, candidate_codes=snapshot.candidate_closes, close_day='2026-11-27')
     del change['funding_source']
     change['legs'][0]['shares'] = True
     change['valid_until'] = '2026-02-30'
@@ -596,3 +599,113 @@ def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_s
     latest = overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']
     assert latest['versus_previous'] is None
     assert 'versus-previous' not in web.home_page(page_request('/'), 'owner').body.decode()
+
+
+def test_home_and_mcp_show_add_trigger_reference_and_benchmark_breakeven_with_legacy_compat(bound_snapshot, web, mcp_http):
+    from support.continuation import insert_captured_report
+    from a_share_research import research_queries
+    from a_share_research.policy import research_cards
+
+    conn, creator, snapshot, token, _ = bound_snapshot
+    trigger = {'metric': 'T.op_cash', 'period': '2026-12-31', 'op': '>=', 'value': 200}
+    run_h = db.create_run(conn, '600981', status='done')
+    insert_captured_report(conn, run_h, '600981', '甲公司', '2026-09-30', True, '值得继续研究',
+                           dict(summary='持仓检查点', stance_calc=dict(action='现在分批', add_trigger=trigger)))
+    report_h, = conn.execute('SELECT id FROM reports WHERE run_id=?', (run_h,)).fetchone()
+    conn.execute("""
+        INSERT INTO disclosure_checks(report_id, code, item_ref, kind, metric, period, source,
+                                      source_identity, announced, observed, outcome, reason, checked_at)
+        VALUES (?, '600981', 'add_trigger', 'add_trigger', 'T.op_cash', '2026-12-31', 'periodic',
+                'ann-h', '2026-11-26', '{"low":"120","high":"120"}', 'missed', NULL, ?)
+    """, (report_h, db.now()))
+    run_c = db.create_run(conn, '000982', status='done')
+    insert_captured_report(conn, run_c, '000982', '丙公司', '2026-09-30', True, '值得继续研究',
+                           dict(summary='开仓检查点', stance_calc=dict(action='现在分批', add_trigger=trigger)))
+    report_c, = conn.execute('SELECT id FROM reports WHERE run_id=?', (run_c,)).fetchone()
+
+    sleeve = ledger.PricedHolding(5000, 5000, None, None, Decimal('1.106'))
+    with_sleeve = replace(
+        snapshot,
+        cash=Decimal('500'),
+        total_assets=Decimal('15030'),
+        holdings=snapshot.holdings | {'515800': sleeve},
+        evidence_refs=snapshot.evidence_refs | {'report_ids': [report_h], 'candidate_report_ids': [report_c]},
+    )
+    cards = {
+        '600981': {'card_status': '有效', 'expected_return': 0.14, 'conservative_return': 0.02, 'horizon_years': 2.0},
+        '000982': {'card_status': '有效', 'expected_return': 0.16, 'conservative_return': 0.04, 'horizon_years': 2.0},
+    }
+    proposal = dict(
+        decision='change',
+        holdings={'600981': dict(reason='价格达门槛，结合检查点权衡'), '000980': dict(reason='维持'),
+                  '515800': dict(reason='卖出基准仓筹资')},
+        changes=[dict(
+            legs=[dict(side='sell', code='515800', shares=3000),
+                  dict(side='buy', code='600981', shares=100),
+                  dict(side='buy', code='000982', shares=100, framework='A通用')],
+            funding_source='账户现金与释放 515800', destination='加仓甲公司并开仓丙公司',
+            reason_vs_keep='扣费后预期收益为正', invalidating_evidence='经营现金流继续恶化', valid_until='2026-12-05',
+        )],
+    )
+    for code, rid, held in [('600981', report_h, snapshot.holdings['600981'].shares), ('000982', report_c, None)]:
+        check = research_cards.add_trigger_check_summary(research_queries.card_checks(conn, rid))
+        cards[code]['add_trigger_reference'] = research_cards.add_trigger_reference(
+            trigger, check, report_id=rid, held_shares=held)
+    legs = [Leg(**leg) for leg in proposal['changes'][0]['legs']]
+    ruled = capital_material.rule(with_sleeve, PARAMETERS | {'max_position_risk_pct': 20, 'max_portfolio_risk_pct': 30},
+                                  legs, cards=cards)
+    ledger.save(conn, request_id=ledger.task_key(with_sleeve.account_scope, '2026-11-28'),
+                created_by=creator, snapshot=with_sleeve, proposal=proposal, ruling=ruled,
+                candidate_codes=with_sleeve.candidate_closes, close_day='2026-11-28')
+
+    read = overview.capital_recommendation(conn, with_sleeve.account_scope)
+    assert tool_data(mcp_http[0], token, 'capital_recommendation')['data'] == read
+    rec = read['recommendation']
+    sell_sleeve, add_held, open_cand = rec['changes'][0]['legs']
+    assert 'add_trigger_reference' not in sell_sleeve
+    assert add_held['add_trigger_reference']['mode'] == 'holding_add'
+    assert add_held['add_trigger_reference']['check']['status'] == 'missed'
+    assert open_cand['add_trigger_reference']['mode'] == 'opening_buy'
+    assert open_cand['add_trigger_reference']['check']['status'] == 'pending'
+    breakeven = rec['comparison']['proposed']['benchmark_breakeven_annual_return']
+    assert breakeven is not None and breakeven > 0
+
+    text = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent.get_text(' ', strip=True)
+    assert '检查点参考 · 冻结检查点：2026-12-31 经营现金流 ≥ 200 亿元（已披露未达标' in text
+    assert '按政策定仓指南，检查点不阻止首批开仓' in text
+    assert f'基准盈亏平衡年化 {breakeven * 100:+.2f}%' in text and '515800 低于此值本方案预期跑赢维持' in text
+
+    # A later disclosure has a separate timestamp; never attribute it to the earlier decision.
+    conn.execute("""
+        INSERT INTO disclosure_checks(report_id, code, item_ref, kind, metric, period, source,
+                                      source_identity, announced, observed, outcome, reason, checked_at)
+        VALUES (?, '000982', 'add_trigger', 'add_trigger', 'T.op_cash', '2026-12-31', 'periodic',
+                'ann-c', '2027-03-01', '{"low":"220","high":"220"}', 'met', NULL, ?)
+    """, (report_c, '2027-03-01T10:00:00+08:00'))
+    updated = overview.capital_recommendation(conn, with_sleeve.account_scope)
+    assert tool_data(mcp_http[0], token, 'capital_recommendation')['data'] == updated
+    opening = updated['recommendation']['changes'][0]['legs'][-1]
+    assert opening['add_trigger_reference'] == open_cand['add_trigger_reference']
+    assert opening['latest_check']['status'] == 'met'
+    assert '后续披露 · 2027-03-01 · 已披露达标' in web.home_page(page_request('/'), 'owner').body.decode()
+
+    # Pre-feature receipts have neither frozen references nor the benchmark comparison.
+    legacy_ruled = ruled | {'legs': [{k: v for k, v in leg.items() if k != 'add_trigger_reference'}
+                                     for leg in ruled['legs']]}
+    legacy_proposed = {k: v for k, v in ruled['comparison']['proposed'].items() if k != 'benchmark_breakeven_annual_return'}
+    legacy_ruled['comparison'] = ruled['comparison'] | {'proposed': legacy_proposed}
+    legacy_snapshot = ledger.SNAPSHOT.dump_python(
+        replace(with_sleeve, evidence_refs={'report_ids': [99999], 'candidate_report_ids': []}), mode='json', exclude_none=True)
+    legacy_proposal = ledger._resolved(with_sleeve, proposal, legacy_ruled)
+    legacy_digest = gate.digest(dict(snapshot=legacy_snapshot, proposal=legacy_proposal, ruling=legacy_ruled))
+    legacy_id, = conn.execute("""
+        INSERT INTO capital_recommendations(request_id, close_day, created_at, created_by, content_hash, snapshot, proposal, ruling)
+        VALUES ('legacy-no-breakeven', '2026-11-29', ?, ?, ?, ?, ?, ?) RETURNING id
+    """, (db.now(), creator, legacy_digest, gate.canonical(legacy_snapshot),
+          gate.canonical(legacy_proposal), gate.canonical(legacy_ruled))).fetchone()
+    legacy_read = overview.capital_recommendation(conn, with_sleeve.account_scope, recommendation_id=legacy_id)
+    assert tool_data(mcp_http[0], token, 'capital_recommendation', {'recommendation_id': legacy_id})['data'] == legacy_read
+    assert 'benchmark_breakeven_annual_return' not in legacy_read['recommendation']['comparison']['proposed']
+    assert all('add_trigger_reference' not in leg for leg in legacy_read['recommendation']['changes'][0]['legs'])
+    legacy_html = web.home_page(page_request('/'), 'owner').body.decode()
+    assert '基准盈亏平衡年化' not in legacy_html and '检查点参考' not in legacy_html

@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+import pandas as pd
 import pytest
 
 from support.continuation import insert_captured_report
@@ -82,10 +83,109 @@ def test_excess_matches_tushare_back_adjusted_bars():
 
 def test_suspended_stock_keeps_last_close_and_missing_entry_is_unscored():
     stock = {d: DATA["daily"][d] * DATA["adj_factor"][d] for d in ("20261026", "20261027")}
-    carried = validation.excess(stock, DATA["benchmark"], "20261026", "20261030")
+    # Unconfirmed missing close must never silently carry forward the prior bar.
+    assert validation.value_on(stock, "20261030") is None
+    assert validation.excess(stock, DATA["benchmark"], "20261026", "20261030") is None
+    # Only a confirmed full-day suspension carries forward the latest valid close on or after entry.
+    carried = validation.excess(stock, DATA["benchmark"], "20261026", "20261030", code="601877", halted_on=lambda day: {"601877"})
     assert carried is not None
     assert carried["stock"] == pytest.approx(stock["20261027"] / stock["20261026"] - 1)
-    assert validation.excess(stock, DATA["benchmark"], "20261028", "20261030") is None
+    # Missing entry day is never substituted even when both entry and exit are confirmed full-day halts.
+    assert validation.excess(stock, DATA["benchmark"], "20261028", "20261030", code="601877", halted_on=lambda day: {"601877"}) is None
+    # Pre-entry closes must never carry across entry when stock_start is supplied.
+    assert validation.excess({"20261026": stock["20261026"]}, DATA["benchmark"], "20261028", "20261030",
+                             stock_start=stock["20261026"], code="601877", halted_on=lambda day: {"601877"}) is None
+    # An invalid (non-positive / NaN) close on the target day never falls back to a prior close.
+    assert validation.value_on(stock | {"20261030": 0.0}, "20261030", suspended=True) is None
+    assert validation.value_on(stock | {"20261030": float("nan")}, "20261030", suspended=True) is None
+
+
+@pytest.fixture
+def scoring_market(monkeypatch):
+    """Captured first two closes, with a gap on the benchmark's last day."""
+    frames = {
+        "index_daily": pd.DataFrame(DATA["benchmark"].items(), columns=["trade_date", "close"]),
+        "daily": pd.DataFrame([(d, DATA["daily"][d]) for d in ("20261026", "20261027")], columns=["trade_date", "close"]),
+        "adj_factor": pd.DataFrame(DATA["adj_factor"].items(), columns=["trade_date", "adj_factor"]),
+        "daily_basic": pd.DataFrame({"total_mv": [5000000.0]}),
+        "suspend_d": pd.DataFrame([dict(ts_code="601877.SH", trade_date="20261030", suspend_type="S", suspend_timing=None)]),
+    }
+    calls = []
+
+    def query(pro, api, **params):
+        if api == "suspend_d":
+            calls.append(params)
+        return frames[api]
+
+    monkeypatch.setattr(validation.market, "trade_days", lambda *args: [d for d in CAL if d <= "20261030"])
+    monkeypatch.setattr(validation.market, "retrying_query", query)
+    reports = [dict(code=code, completed=_completed(29), source="active") for code in ("601877.SH", "600900.SH")]
+    return frames, calls, reports
+
+
+@pytest.mark.parametrize(("day", "kind", "timing", "expected"), [
+    ("20261030", "S", None, True),
+    ("20261030", "S", "", True),
+    ("20261030", "S", "13:00-13:30", False),
+    ("20261030", "R", None, False),
+    ("20261029", "S", None, False),
+    (None, "S", None, False),
+    (None, None, None, False),
+])
+def test_score_only_carries_confirmed_full_day_halts(scoring_market, day, kind, timing, expected):
+    frames, calls, reports = scoring_market
+    frames["suspend_d"] = pd.DataFrame([dict(ts_code="601877.SH", trade_date=day, suspend_type=kind,
+                                             suspend_timing=timing)] if kind else [])
+    first, other = validation.score(None, reports, datetime(2026, 10, 30).date())
+    assert calls == [{"trade_date": "20261030", "suspend_type": "S"}]
+    assert other["returns"] == {}
+    if expected:
+        adjusted = {d: DATA["daily"][d] * DATA["adj_factor"][d] for d in ("20261026", "20261027")}
+        assert first["returns"]["latest"]["date"] == "20261030"
+        assert first["returns"]["latest"]["stock"] == pytest.approx(adjusted["20261027"] / adjusted["20261026"] - 1)
+    else:
+        assert first["returns"] == {}
+
+
+@pytest.mark.parametrize("bars", ["complete", "missing_entry", "empty"])
+def test_score_skips_halt_lookup_without_a_usable_gap(scoring_market, bars):
+    frames, calls, reports = scoring_market
+    daily = pd.DataFrame(DATA["daily"].items(), columns=["trade_date", "close"])
+    frames["daily"] = {"complete": daily, "missing_entry": daily[daily.trade_date != "20261026"],
+                       "empty": pd.DataFrame()}[bars]
+    rows = validation.score(None, reports, datetime(2026, 10, 30).date())
+    assert not calls
+    assert all(("latest" in row["returns"]) == (bars == "complete") for row in rows)
+
+
+@pytest.mark.parametrize("api,field", [("daily", "close"), ("adj_factor", "adj_factor"), ("index_daily", "close")])
+def test_invalid_scoring_prices_are_not_halts(scoring_market, api, field):
+    frames, _, reports = scoring_market
+    frames[api][field] = 0.0
+    with pytest.raises(validation.market.ScreenError, match="无效"):
+        validation.score(None, reports, datetime(2026, 10, 30).date())
+
+
+def test_overflowing_adjusted_price_is_invalid(scoring_market):
+    frames, _, reports = scoring_market
+    frames["daily"]["close"] = 1e308
+    frames["adj_factor"]["adj_factor"] = 1e10
+    with pytest.raises(validation.market.ScreenError, match="收盘价或复权因子无效"):
+        validation.score(None, reports, datetime(2026, 10, 30).date())
+
+
+def test_score_opportunities_applies_same_full_day_halt_gate(monkeypatch, scoring_market):
+    frames, _, _ = scoring_market
+    sample = dict(id=9, code="601877.SH", name="正泰电器", close_day="2026-10-24",
+                  completed=_completed(29), source="未建议开仓", reason="已就绪未选",
+                  close=25.0, thresholds=[24.0], confirmation="已独立二检")
+    monkeypatch.setattr(validation, "opportunity_samples", lambda db_path: ([dict(sample)], []))
+    frames["suspend_d"]["suspend_timing"] = "13:00-13:30"
+    short = validation.score_opportunities(None, "unused.db", datetime(2026, 10, 30).date())
+    assert short["rows"][0]["returns"] == {} and short["summary"] == []
+    frames["suspend_d"]["suspend_timing"] = None
+    full = validation.score_opportunities(None, "unused.db", datetime(2026, 10, 30).date())
+    assert "latest" in full["rows"][0]["returns"] and full["summary"][0]["n"] == 1
 
 
 def test_horizons_only_when_matured():
@@ -309,6 +409,41 @@ def test_price_wait_cutoff_is_independent_per_mode_and_contract(monkeypatch, sou
     assert hit["stance_outcome"] == {"status": "hit", "date": "20260807"}
 
 
+@pytest.mark.parametrize("lows", [[], [0], [float("nan")]])
+def test_expired_wait_requires_valid_lows(monkeypatch, lows):
+    import pandas as pd
+
+    bars = pd.DataFrame({"trade_date": ["20260807"] * len(lows), "low": lows})
+    monkeypatch.setattr(validation.market, "retrying_query", lambda *a, **kw: bars)
+    row = dict(code="600900.SH", source="active", stance="等价格", entry="20260807",
+               stance_calc=dict(price=27.55, valid_until="2026-08-07"), returns={"latest": {"date": "20260807"}})
+    with pytest.raises(validation.market.ScreenError, match="最低价"):
+        validation.score_stances(None, [row], datetime(2026, 8, 7).date())
+
+
+@pytest.mark.parametrize("full_halt", [True, False])
+def test_price_wait_miss_needs_coverage_through_expiry(monkeypatch, full_halt):
+    import pandas as pd
+
+    def query(pro, api, **params):
+        if api == "daily":
+            return pd.DataFrame([{"trade_date": "20260806", "low": 28}])
+        assert api == "suspend_d"
+        return pd.DataFrame([dict(ts_code="600900.SH", trade_date="20260807", suspend_type="S",
+                                  suspend_timing=None if full_halt else "13:00-13:30")])
+
+    monkeypatch.setattr(validation.market, "trade_days", lambda *args: ["20260806", "20260807"])
+    monkeypatch.setattr(validation.market, "retrying_query", query)
+    row = dict(code="600900.SH", source="active", stance="等价格", entry="20260806",
+               stance_calc=dict(price=27.55, valid_until="2026-08-07"), returns={"latest": {"date": "20260807"}})
+    if full_halt:
+        scored, = validation.score_stances(None, [row], datetime(2026, 8, 7).date())
+        assert scored["stance_outcome"] == {"status": "missed"}
+    else:
+        with pytest.raises(validation.market.ScreenError, match="最低价"):
+            validation.score_stances(None, [row], datetime(2026, 8, 7).date())
+
+
 def test_evidence_wait_reads_disclosed_table_text():
     row = next(r for r in DATA["forecast_table"] if r["id"] == "T.revenue")  # 2026-09-30 = '101.00'
     trigger = {"metric": "T.revenue", "period": "2026-09-30", "op": ">=", "value": 100}
@@ -419,3 +554,26 @@ def test_stance_dedup_ignores_earlier_same_month_unrecorded_report(tmp_path, mon
     stance_data = json.loads(stance_out.read_text())
     assert [r['id'] for r in stance_data['rows']] == [2]
     assert '等证据·pending' in stance_data['summary']
+
+
+@pytest.mark.parametrize("api", ["daily", "adj_factor", "index_daily", "daily_basic"])
+def test_scoring_market_joins_reject_duplicates(scoring_market, api):
+    frames, _, reports = scoring_market
+    frames[api] = pd.concat([frames[api], frames[api].head(1)])
+    with pytest.raises(validation.market.ScreenError, match="重复"):
+        validation.score(None, reports, datetime(2026, 10, 30).date())
+
+
+@pytest.mark.parametrize("days", [[], ["20261026", "20990101"]])
+def test_missing_factor_cannot_be_replaced_by_another_date(scoring_market, days):
+    frames, _, reports = scoring_market
+    frames["adj_factor"] = pd.DataFrame({"trade_date": days, "adj_factor": [1.0] * len(days)})
+    with pytest.raises(validation.market.ScreenError, match="收盘价或复权因子无效"):
+        validation.score(None, reports, datetime(2026, 10, 30).date())
+
+
+def test_repeated_calendar_date_cannot_shift_horizons(monkeypatch):
+    frame = pd.DataFrame({"cal_date": ["20261026", "20261026", "20261027"]})
+    monkeypatch.setattr(validation.market, "retrying_query", lambda *a, **kw: frame)
+    with pytest.raises(validation.market.ScreenError, match="重复交易日"):
+        validation.market.trade_days(None, "20261026", "20261027")

@@ -10,11 +10,14 @@ import json
 import logging
 import sqlite3
 import statistics
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing
 from datetime import date, datetime, time
 from decimal import Decimal
+from functools import cache
 from pathlib import Path
+
+import pandas as pd
 
 from a_share_research import agenda, forecasts, gate, market, report as report_body, stance as stances
 from a_share_research.core.stock_codes import to_tushare_stock_code
@@ -119,20 +122,35 @@ def first_per_month(reports: list[dict]) -> list[dict]:
     return list(first.values())
 
 
-def value_on(series: dict[str, float], day: str) -> float | None:
-    """Latest value on or before `day` (a suspended stock keeps its last close)."""
-    days = [d for d in series if d <= day]
-    return series[max(days)] if days else None
+HaltLookup = Callable[[str], set[str]]
 
 
-def excess(stock: dict[str, float], bench: dict[str, float], start: str, end: str, *,
-           stock_start: float | None = None, benchmark_start: float | None = None) -> dict | None:
-    """Simple stock and benchmark returns from the `start` close to the `end` close, and their difference."""
-    s0, s1 = stock.get(start) if stock_start is None else stock_start, value_on(stock, end)
-    b0, b1 = bench.get(start) if benchmark_start is None else benchmark_start, bench.get(end)
-    if s0 is None or s1 is None or b0 is None or b1 is None:
+def value_on(series: Mapping[str, float], day: str, *,
+             suspended: bool = False, earliest: str | None = None) -> float | None:
+    """Valid value on `day`, carrying the last valid close only on a confirmed full-day suspension."""
+    if day in series:
+        value = series[day]
+        return float(value) if positive_finite(value) else None
+    if not suspended:
         return None
-    stock_ret, bench_ret = s1 / s0 - 1, b1 / b0 - 1
+    days = [d for d in series if d < day and (earliest is None or d >= earliest) and positive_finite(series[d])]
+    return float(series[max(days)]) if days else None
+
+
+def excess(stock: Mapping[str, float], bench: Mapping[str, float], start: str, end: str, *,
+           stock_start: float | None = None, benchmark_start: float | None = None,
+           code: str = "", halted_on: HaltLookup | None = None) -> dict | None:
+    """Simple stock and benchmark returns from the `start` close to the `end` close, and their difference."""
+    s0 = stock.get(start) if stock_start is None else stock_start
+    b0 = bench.get(start) if benchmark_start is None else benchmark_start
+    b1 = bench.get(end)
+    if not all(positive_finite(v) for v in (s0, b0, b1)):
+        return None
+    suspended = end not in stock and halted_on is not None and code[:6] in halted_on(end)
+    s1 = value_on(stock, end, suspended=suspended, earliest=start)
+    if s1 is None:
+        return None
+    stock_ret, bench_ret = float(s1) / float(s0) - 1, float(b1) / float(b0) - 1
     return {"stock": stock_ret, "benchmark": bench_ret, "excess": stock_ret - bench_ret}
 
 
@@ -550,37 +568,89 @@ def agenda_lines(result: dict) -> list[str]:
     return lines
 
 
+def halt_lookup(pro) -> HaltLookup:
+    """One day-wide request per missing date, scoped to this scoring run."""
+    @cache
+    def halted_on(day: str) -> set[str]:
+        rows = market.retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S")
+        if rows.empty or "trade_date" not in rows:
+            return set()
+        return market.full_day_halts(rows.loc[rows["trade_date"].astype(str).eq(day)])
+
+    return halted_on
+
+
+def full_day_suspensions(pro, gaps: Iterable[tuple[str, str]]) -> dict[str, set[str]]:
+    """Confirm gaps across the price-wait windows without counting partial suspensions."""
+    halted_on = halt_lookup(pro)
+    confirmed: dict[str, set[str]] = {}
+    for code, day in gaps:
+        if code[:6] in halted_on(day):
+            confirmed.setdefault(code[:6], set()).add(day)
+    return confirmed
+
+
+def _date_series(frame: pd.DataFrame, field: str, label: str) -> pd.Series:
+    """Index a TuShare daily table by trade_date string and reject duplicate dates."""
+    if frame.empty:
+        return pd.Series(dtype=object, name=field)
+    indexed = frame.assign(trade_date=frame["trade_date"].astype(str)).set_index("trade_date")[field]
+    if not indexed.index.is_unique:
+        raise market.ScreenError(f"{label} 存在重复交易日")
+    return indexed
+
+
 def _closing_prices(pro, code: str, start: str, end: str) -> Iterator[tuple[str, float, float]]:
     """Yield each trading day's raw and factor-adjusted close."""
     bars = market.retrying_query(pro, "daily", ts_code=code, start_date=start, end_date=end, fields="trade_date,close")
+    if bars.empty:
+        return
+    close = _date_series(bars, "close", f"{code} daily")
     factors = market.retrying_query(pro, "adj_factor", ts_code=code, start_date=start, end_date=end)
-    factor = dict(zip(factors["trade_date"].astype(str), factors["adj_factor"]))
-    for day, close in zip(bars["trade_date"].astype(str), bars["close"]):
-        if not positive_finite(close) or not positive_finite(factor.get(day)):
+    factor = _date_series(factors, "adj_factor", f"{code} adj_factor").reindex(close.index)
+    for day, raw_val, factor_val in zip(close.index, close, factor):
+        if not positive_finite(raw_val) or not positive_finite(factor_val):
             raise market.ScreenError(f"{code} {day} 收盘价或复权因子无效")
-        raw = float(close)
-        yield day, raw, raw * float(factor[day])
+        raw = float(raw_val)
+        adjusted = raw * float(factor_val)
+        if not positive_finite(adjusted):
+            raise market.ScreenError(f"{code} {day} 收盘价或复权因子无效")
+        yield day, raw, adjusted
+
+
+def _benchmark_closes(pro, start: str, end: str) -> dict[str, float]:
+    frame = market.retrying_query(pro, "index_daily", ts_code=BENCHMARK, start_date=start, end_date=end)
+    if frame.empty:
+        return {}
+    closes = _date_series(frame, "close", BENCHMARK)
+    out = {}
+    for day, close in closes.items():
+        if not positive_finite(close):
+            raise market.ScreenError(f"{BENCHMARK} {day} 收盘点位无效")
+        out[day] = float(close)
+    return out
 
 
 def score(pro, reports: list[dict], today: date) -> list[dict]:
     end = compact_date(today)
     start = min(r["completed"] for r in reports).date() if reports else today
     trade_days = market.trade_days(pro, compact_date(start), end)
-    bench = {}
-    if trade_days:
-        frame = market.retrying_query(pro, "index_daily", ts_code=BENCHMARK, start_date=trade_days[0], end_date=end)
-        bench = dict(zip(frame["trade_date"].astype(str), frame["close"].astype(float)))
+    bench = _benchmark_closes(pro, trade_days[0], end) if trade_days else {}
     last = max(bench, default=None)  # total-return index publishes after stocks; never score beyond it
     rows = []
+    halted_on = halt_lookup(pro)
     for report in reports:
         entry = entry_day(report["completed"], trade_days)
         row = report | {"entry": entry, "returns": {}, "mv": None}
         if entry and last and entry <= last:
             stock = {day: adjusted for day, _, adjusted in _closing_prices(pro, report["code"], entry, last)}
             basic = market.retrying_query(pro, "daily_basic", ts_code=report["code"], trade_date=entry, fields="total_mv")
-            row["mv"] = float(basic["total_mv"].iloc[0]) / 1e4 if not basic.empty else None  # 亿元
+            if len(basic) > 1:
+                raise market.ScreenError(f"{report['code']} {entry} daily_basic 存在重复行")
+            mv = basic["total_mv"].iloc[0] if not basic.empty else None
+            row["mv"] = float(mv) / 1e4 if positive_finite(mv) else None  # 亿元
             for horizon, day in horizon_dates(trade_days, entry, last).items():
-                if result := excess(stock, bench, entry, day):
+                if result := excess(stock, bench, entry, day, code=report["code"], halted_on=halted_on):
                     row["returns"][horizon] = result | {"date": day}
         rows.append(row)
     assign_size_buckets(rows)
@@ -599,24 +669,37 @@ def assign_size_buckets(rows: list[dict]) -> None:
 def score_stances(pro, rows: list[dict], today: date) -> list[dict]:
     """Attach V4 wait outcomes to V0-scored rows; prices from TuShare daily lows, evidence from financials."""
     tables = {}
+    misses = []
     for cohort in scoring_cohorts(rows).values():
         last = max((result["date"] for r in cohort for result in r["returns"].values()), default=None)
         for row in cohort:
             calc = row["stance_calc"]
             if row["stance"] == "等价格" and calc and calc.get("price") is not None and row["entry"]:
-                if last is None:
+                if last is None or row["entry"] > last:
                     row["stance_outcome"] = {"status": "pending"}
                     continue
                 bars = market.retrying_query(pro, "daily", ts_code=row["code"], start_date=row["entry"], end_date=last,
-                                        fields="trade_date,low")
-                lows = dict(zip(bars["trade_date"].astype(str), bars["low"].astype(float)))
+                                             fields="trade_date,low")
+                values = _date_series(bars, "low", f"{row['code']} daily")
+                if values.empty or not all(positive_finite(low) for low in values):
+                    raise market.ScreenError(f"{row['code']} 缺少有效最低价，不能判定是否触价")
+                lows = {day: float(low) for day, low in values.items()}
                 row["stance_outcome"] = price_wait(lows, calc["price"], row["entry"], calc["valid_until"], last)
+                if row["stance_outcome"]["status"] == "missed":
+                    misses.append((row["code"], row["entry"], calc["valid_until"].replace("-", ""), lows))
             elif (row["stance"] == "等证据" and row.get("trigger")) or (row["stance"] == "现在分批" and calc and calc.get("add_trigger")):
                 trigger = calc["add_trigger"] if row["stance"] == "现在分批" else row["trigger"]
                 if not period_ended(trigger["period"], today):
                     row["stance_outcome"] = checkpoint_outcome(row, {}, today)
                     continue
                 row["stance_outcome"] = checkpoint_outcome(row, _financial_table(tables, row["code"]), today)
+    if misses:
+        # An observed touch is evidence; a negative verdict requires the entire trading window.
+        days = market.trade_days(pro, min(r[1] for r in misses), max(r[2] for r in misses))
+        gaps = {(code, d) for code, entry, end, lows in misses for d in days if entry <= d <= end and d not in lows}
+        halted = full_day_suspensions(pro, sorted(gaps))
+        if not days or any(d not in halted.get(code[:6], ()) for code, d in gaps):
+            raise market.ScreenError("等待触价窗口缺少有效最低价，不能判定未触价")
     return rows
 
 

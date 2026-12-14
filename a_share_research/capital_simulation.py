@@ -1,9 +1,9 @@
 """Daily, fee-inclusive attribution for one frozen capital recommendation."""
-from bisect import bisect_right
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
 from pydantic import TypeAdapter
 
@@ -25,9 +25,11 @@ class Quote:
     previous_adj: Decimal | None
     limit_down_locked: bool
 
-    def blocked(self, side: str) -> str | None:
+    def blocked(self, side: trading_costs.Side) -> str | None:
         if self.open is None:
             return '停牌'
+        if self.up_limit is None or self.down_limit is None or self.close is None or self.adj is None:
+            raise ValueError('非停牌行情缺少涨跌停价、收盘价或复权因子')
         if side == 'sell' and self.open <= self.down_limit:
             return '开盘跌停卖不出'
         if side == 'buy' and self.open >= self.up_limit:
@@ -102,27 +104,34 @@ def needed_codes(state: dict, day: str) -> set[str]:
 RATIO = Decimal('0.0001')
 
 
-def _selection(leg: dict, day: str, quotes: dict[str, Quote]) -> None:
+def _selection(leg: dict[str, Any], day: str, quotes: dict[str, Quote]) -> None:
     """Gross total return of a bought stock against equal-weight frozen screening seats from its fill open."""
     peers = leg['peers']
     if 'selection' not in leg:
         if leg['status'] != 'filled' or leg['date'] != day:
             return
         # Seats that could not be bought at that open stay in cash, as in the batch simulation.
-        base = {c: None if quotes[c].blocked('buy') else str(quotes[c].open * quotes[c].adj)
-                for c in dict.fromkeys([leg['code'], *peers['pool'], *peers['top']])}
+        base: dict[str, str | None] = {}
+        for c in dict.fromkeys([leg['code'], *peers['pool'], *peers['top']]):
+            q = quotes[c]
+            if q.blocked('buy') or q.open is None or q.adj is None:
+                base[c] = None
+            else:
+                base[c] = str(q.open * q.adj)
         leg['selection'] = dict(date=day, base=base, ratios={}, checkpoints={})
-    selection = leg['selection']
-    ratios = selection['ratios']
-    for code, base in selection['base'].items():
+    selection: dict[str, Any] = leg['selection']
+    base_map: dict[str, str | None] = selection['base']
+    ratios: dict[str, str] = selection['ratios']
+    for code, entry_base in base_map.items():
         q = quotes[code]
-        if base is None:
+        if entry_base is None:
             ratios[code] = '1'
-        elif q.close is not None:  # A halted seat keeps its last valuation.
-            ratios[code] = str(q.close * q.adj / Decimal(base))
+        elif q.close is not None and q.adj is not None:  # A halted seat keeps its last valuation.
+            ratios[code] = str(q.close * q.adj / Decimal(entry_base))
 
-    def mean(codes):
-        return (sum(Decimal(ratios[c]) for c in codes) / len(codes) - 1).quantize(RATIO)
+    def mean(codes: list[str]) -> Decimal:
+        total = sum((Decimal(ratios[c]) for c in codes), Decimal(0))
+        return (total / len(codes) - Decimal(1)).quantize(RATIO)
 
     stock, pool = mean([leg['code']]), mean(peers['pool'])
     selection['mark'] = dict(date=day, stock=str(stock), pool=str(pool), top=str(mean(peers['top'])),
@@ -180,10 +189,13 @@ class _Session:
         self.name, self.path, self.day = name, path, day
         self.quotes, self.slippage, self.result = quotes, slippage, result
 
-    def trade(self, code, side, shares, source, framework=None):
+    def trade(self, code: str, side: trading_costs.Side, shares: int, source: str,
+              framework: str | None = None) -> dict[str, Any]:
         q = self.quotes[code]
-        price = trading_costs.fill_price(side, q.open, self.slippage)
-        delta = trading_costs.cash_delta(side, code, shares, price)
+        if q.open is None or q.close is None:
+            raise ValueError(f'{code} 缺少开盘价或收盘价，无法模拟成交')
+        fill = trading_costs.settle(side, code, shares, q.open, self.slippage)
+        price, delta = fill.fill_price, fill.cash_delta
         self.path.cash += delta
         if side == 'sell':
             p = self.path.positions[code]
@@ -199,10 +211,14 @@ class _Session:
                 self.path.positions[code] = Position(0, Decimal(0), q.close, None, 'clear')
             p = self.path.positions[code]
             if code != BENCHMARK:
+                if framework is None:
+                    raise ValueError(f'{code} 缺少止损框架，无法计算买入止损线')
                 second = domain.get_stop_loss_pct(domain.FRAMEWORK_ALIASES[framework])[1]
                 stop = domain.stop_price(price, second)
                 combined = stop * shares
                 if p.shares:
+                    if p.stop is None:
+                        raise ValueError(f'{code} 持仓缺少第二档止损线')
                     combined += p.stop * p.shares
                 p.stop = combined / (shares + p.shares)
             p.shares += shares
@@ -212,11 +228,14 @@ class _Session:
         self.result['trades'].append(trade)
         return trade
 
-    def release_benchmark(self, need):
+    def release_benchmark(self, need: Decimal) -> None:
         """Sell the fewest benchmark lots whose net proceeds cover a cash shortfall."""
         if need <= 0 or BENCHMARK not in self.path.positions or self.quotes[BENCHMARK].blocked('sell'):
             return
-        price = trading_costs.fill_price('sell', self.quotes[BENCHMARK].open, self.slippage)
+        open_price = self.quotes[BENCHMARK].open
+        if open_price is None:
+            return
+        price = trading_costs.fill_price('sell', open_price, self.slippage)
         shares = self.path.positions[BENCHMARK].shares
         if (sale := trading_costs.covering_sale(BENCHMARK, need, shares, price)) is not None:
             self.trade(BENCHMARK, 'sell', sale, 'benchmark')
@@ -245,8 +264,8 @@ class _Session:
             if code not in self.path.positions or self.path.positions[code].shares < shares:
                 reason = '止损减仓后可卖股数不足'
         if reason is None and side == 'buy':
-            price = trading_costs.fill_price('buy', q.open, self.slippage)
-            cost = -trading_costs.cash_delta('buy', code, shares, price)
+            assert q.open is not None  # blocked() rejects a suspended open.
+            cost = -trading_costs.settle('buy', code, shares, q.open, self.slippage).cash_delta
             if code != BENCHMARK:
                 self.release_benchmark(cost - self.path.cash)
             if self.path.cash < cost:
@@ -260,16 +279,15 @@ class _Session:
         elif self.day == leg['valid_until']:
             leg['status'] = 'unfilled'
 
-    def park(self, reserved):
+    def park(self, reserved: Decimal) -> None:
         q = self.quotes[BENCHMARK]
         idle = self.path.cash - reserved
-        if idle <= 0 or q.blocked('buy'):
+        if idle <= 0 or q.blocked('buy') or q.open is None:
             return
         price = trading_costs.fill_price('buy', q.open, self.slippage)
-        lots = range(1, int(idle / (price * 100)) + 1)
-        count = bisect_right(lots, idle, key=lambda n: -trading_costs.cash_delta('buy', BENCHMARK, n * 100, price))
-        if count:
-            self.trade(BENCHMARK, 'buy', count * 100, 'benchmark')
+        shares = trading_costs.max_buy_shares(BENCHMARK, idle, price)
+        if shares:
+            self.trade(BENCHMARK, 'buy', shares, 'benchmark')
 
 
 def _reserved(legs):
@@ -295,6 +313,8 @@ def advance(state: dict, day: str, quotes: dict[str, Quote], flow_at_open: Decim
         for code, p in path.positions.items():
             q = quotes[code]
             if q.close is not None:
+                if q.adj is None or q.previous_adj is None:
+                    raise ValueError(f'{code} 缺少复权因子，无法推进模拟估值')
                 ratio = q.adj / q.previous_adj
                 p.units *= ratio
                 if p.stop is not None:
@@ -307,7 +327,7 @@ def advance(state: dict, day: str, quotes: dict[str, Quote], flow_at_open: Decim
             for leg in result['legs']:
                 auction.recommendation(leg)
         auction.release_benchmark(-path.cash)
-        auction.park(_reserved(result['legs']) if name == 'adopt' else 0)
+        auction.park(_reserved(result['legs']) if name == 'adopt' else Decimal(0))
         path.cash += flow_after_open
         for code, p in path.positions.items():
             _signal(p, quotes[code], limit_down_count)
