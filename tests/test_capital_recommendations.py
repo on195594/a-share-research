@@ -35,7 +35,7 @@ def account(tmp_path):
             as_of=datetime.fromisoformat('2026-11-27T15:00:00+08:00'), account_scope='fixture-pool',
             cash=Decimal('5000'), total_assets=Decimal('13000'),
             holdings={'600981': ledger.PricedHolding(400, 300, Decimal('18'), 'A', Decimal('20'))},
-            candidate_closes={'000982': Decimal('10.25')}, ready_codes=('000982',),
+            candidate_closes={'000982': Decimal('10.25')}, ready_codes=('000982',), addable_codes=('600981',),
             pool_high_water=Decimal('13150'), pool_drawdown=Decimal('150'),
             identity=manifest['identity'], activation_id=active['id'],
             evidence_refs={'report_ids': [11], 'monitor_evaluation_ids': [23]},
@@ -70,7 +70,7 @@ def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
     assert first['snapshot'] == dict(
         as_of='2026-11-27T15:00:00+08:00', account_scope='fixture-pool', cash='5000', total_assets='13000',
         holdings={'600981': dict(shares=400, sellable_shares=300, stop_loss_20='18', framework='A', suspended=False, close='20')},
-        candidate_closes={'000982': '10.25'}, ready_codes=['000982'], pool_high_water='13150', pool_drawdown='150',
+        candidate_closes={'000982': '10.25'}, ready_codes=['000982'], addable_codes=['600981'], pool_high_water='13150', pool_drawdown='150',
         identity=snapshot.identity, activation_id=snapshot.activation_id, evidence_refs=snapshot.evidence_refs)
     assert first['content_hash'] == gate.digest({k: first[k] for k in ('snapshot', 'proposal', 'ruling')})
     assert (first['request_id'], first['account_scope'], first['close_day'], first['ledger_version'], first['created_by']) == (

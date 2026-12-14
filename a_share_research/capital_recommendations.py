@@ -39,6 +39,7 @@ class Snapshot:
     activation_id: int
     evidence_refs: dict[str, list[int]]
     ready_codes: tuple[str, ...] = ()
+    addable_codes: tuple[str, ...] = ()  # Held codes at or below their blind card's buy threshold.
     posted_batch_id: int | None = None
 
 
@@ -199,15 +200,19 @@ def _check_research_queue(research: list[ResearchAsk], active_codes: Collection[
 
 
 def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candidate_codes: Collection[str],
-                  ready_codes: Collection[str], frameworks: Mapping[str, str | None] | None = None,
+                  ready_codes: Collection[str], addable_codes: Collection[str],
+                  frameworks: Mapping[str, str | None] | None = None,
                   path_prefix: str = 'legs', opened: set[str] | None = None) -> set[str]:
-    """Validate candidate membership, readiness and opening frameworks for each leg."""
+    """Validate candidate membership, readiness, held-position adds and opening frameworks for each leg."""
     opened_codes = set(held) if opened is None else set(opened)
     allowed = set(held) | set(candidate_codes)
     for j, leg in enumerate(legs):
         code_path = f'{path_prefix}[{j}].code'
         if leg.code not in allowed:
             raise ProposalError(f'{code_path} 须为本次材料中的候选或持仓代码')
+        if leg.side == 'buy' and leg.code in held and leg.code != domain.BENCHMARK and leg.code not in addable_codes:
+            raise ProposalError(f'{code_path} {leg.code} 收盘价高于有效盲研卡买入门槛或卡片未生效，不可加仓；'
+                                '移除该买入腿或选择 holding_cards 中 add_ready=true 的持仓')
         if leg.framework is not None and leg.framework not in domain.FRAMEWORK_ALIASES:
             raise ProposalError(f'{path_prefix}[{j}].framework 须为有效框架（A/B/C/D/E/F 或全称）')
         if leg.side == 'buy' and leg.code not in opened_codes:
@@ -274,10 +279,12 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
         if date.fromisoformat(change.valid_until) <= snapshot.as_of.date():
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
         opened = validate_legs(change.legs, held=held, candidate_codes=candidate_codes, ready_codes=snapshot.ready_codes,
-                               frameworks=frameworks, path_prefix=f'proposal.changes[{i}].legs', opened=opened)
+                               addable_codes=snapshot.addable_codes, frameworks=frameworks,
+                               path_prefix=f'proposal.changes[{i}].legs', opened=opened)
     for i, alternative in enumerate(parsed.alternatives):
         validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, ready_codes=snapshot.ready_codes,
-                      frameworks=frameworks, path_prefix=f'proposal.alternatives[{i}].legs')
+                      addable_codes=snapshot.addable_codes, frameworks=frameworks,
+                      path_prefix=f'proposal.alternatives[{i}].legs')
     return parsed
 
 

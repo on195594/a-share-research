@@ -10,7 +10,7 @@ import pytest
 
 from support.continuation import insert_captured_report
 from a_share_research.report import UserQuestionRun
-from a_share_research import api_keys, capital_material, capital_snapshot, db, gate, market
+from a_share_research import api_keys, capital_material, capital_recommendations, capital_snapshot, db, gate, market
 from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
 from a_share_research.core.market_data import MarketDataError, MarketDataResult
@@ -276,6 +276,50 @@ def test_prepare_uses_report_published_after_freeze(account, tmp_path, monkeypat
     assert material['holding_cards']['600991']['summary'] == '新报告核实回款改善'
 
 
+@pytest.mark.parametrize('close, action, threshold, ready', [
+    (7, '等价格', 7.0, True),
+    (Decimal('7.01'), '等价格', 7.0, False),  # 三花智控 2026-12-11: close 33.41 above the 33.37 threshold.
+    (7, '回避', None, False),
+])
+def test_adds_to_a_holding_need_its_blind_card_buy_threshold(account, monkeypatch, close, action, threshold, ready):
+    conn, _ = account
+    body = dict(verdict='需要谨慎', summary='检验回款', stance_calc=dict(action=action, price=7, valid_until='2026-12-31'),
+                risks=[dict(text='应收款逾期')], gaps=[])
+    run = db.create_run(conn, '600991', status='done')
+    insert_captured_report(conn, run, '600991', '持仓', '2026Q3', True, body['verdict'], body)
+    fetch = market.fetch_monitor_price_quotes
+
+    def quotes(codes, industry_cache, quote_day=None, **options):
+        found, industry = fetch(codes, industry_cache)
+        return found | ({'600991': PriceQuote(close, '2026-12-01', '15:00:00', 'fixture')} if '600991' in found else {}), industry
+
+    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', quotes)
+    monkeypatch.setattr(db, 'now', lambda: '2026-12-02T08:00:00+08:00')
+    snapshot, _, material = capital_material.prepare(conn)
+    card = material['holding_cards']['600991']
+    assert (card['add_threshold'], card['add_ready']) == (threshold, ready)
+    assert snapshot.addable_codes == (('600991',) if ready else ())
+    targets = {plan['code'] for plan in material['comparisons']['cash_buys']}
+    targets |= {code for item in material['comparisons']['blocked_buys'] for code in (item.get('code'), item.get('buy_code'))}
+    assert ('600991' in targets) is (ready and card['expected_return'] is not None)
+    add = dict(decision='change', holdings={code: dict(reason='维持') for code in snapshot.holdings},
+               changes=[dict(legs=[dict(side='buy', code='600991', shares=100)], funding_source='账内现金',
+                             destination='600991', reason_vs_keep='收盘达到买入门槛', invalidating_evidence='回款恶化',
+                             valid_until='2026-12-04')])
+    validate = lambda: capital_recommendations.validate_proposal(add, snapshot, snapshot.candidate_closes, [], limit=2)
+    if ready:
+        validate()
+    else:
+        with pytest.raises(capital_recommendations.ProposalError, match=r'legs\[0\]\.code 600991 .*不可加仓'):
+            validate()
+    # The benchmark sleeve is quasi-cash: buying it is never an add to a researched holding.
+    sleeve = replace(snapshot, holdings=snapshot.holdings | {'515800': capital_snapshot.PricedHolding(
+        100, 100, None, None, Decimal('1.1'))})
+    sleeve_add = add | dict(holdings=add['holdings'] | {'515800': dict(reason='准现金')},
+                            changes=[add['changes'][0] | dict(legs=[dict(side='buy', code='515800', shares=100)])])
+    capital_recommendations.validate_proposal(sleeve_add, sleeve, snapshot.candidate_closes, [], limit=2)
+
+
 def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields(account, monkeypatch):
     conn, _ = account
     # Freeze on a non-session day to distinguish the last close from the preparation date.
@@ -306,7 +350,9 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['holding_cards']['600991'] == {
         'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'risks': ['应收款逾期', 'second risk'],
         'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31', 'hurdle_price': None,
-        'expected_return': None, 'conservative_return': None, 'horizon_years': None, 'gaps': ['缺客户回款排期']}
+        'expected_return': None, 'conservative_return': None, 'horizon_years': None, 'gaps': ['缺客户回款排期'],
+        'add_threshold': 7.0, 'add_ready': False}
+    assert snapshot.addable_codes == ()
     assert material['holding_cards']['600992'] is None
     openings = {c['code']: c.pop('opening') for c in material['candidates']}
     assert {c: (o['framework'], o['shares'], o.get('stop_loss_20')) for c, o in openings.items()} == {
@@ -332,12 +378,14 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert material['position_references']['portfolio_risk_pct'] == round(baseline_rule['total_stop_risk_pct'], 2)
     assert material['position_references']['reference_reductions'] == baseline_rule['reductions']
     assert 'comparisons' in material and material['comparisons']['keep']['total_assets_yuan'] == float(snapshot.total_assets)
+    # Candidates carry the same card summary; the add flags belong to holdings only.
+    candidate_card = {k: v for k, v in material['holding_cards']['600991'].items() if k not in ('add_threshold', 'add_ready')}
     assert material['candidates'] == [
-        dict(code='600995', name='候选600995', ready=False, thresholds=[7], card=material['holding_cards']['600991'],
+        dict(code='600995', name='候选600995', ready=False, thresholds=[7], card=candidate_card,
              reason='收盘价 7 已不高于研究立场的等待价 7.00（有效至 2026-12-31）'),
-        dict(code='600997', name='候选600997', ready=False, thresholds=[7], card=material['holding_cards']['600991']),
+        dict(code='600997', name='候选600997', ready=False, thresholds=[7], card=candidate_card),
         dict(code='600998', name='分批候选', ready=False, thresholds=[None], reason='研究立场为现在分批（报告 7 日内）',
-             card=material['holding_cards']['600991'] | dict(stance_action='现在分批', stance_price=None, stance_valid_until=None))]
+             card=candidate_card | dict(stance_action='现在分批', stance_price=None, stance_valid_until=None))]
     assert snapshot.evidence_refs == dict(report_ids=[5, 4], monitor_evaluation_ids=[1], candidate_report_ids=[6, 7, 9])
     assert material['monitor'] == dict(as_of=AS_OF.isoformat(), over_budget=[dict(code='600991', risk_pct='3.00', limit_pct='2.0')],
         at_wait_price=[dict(code='600995', close_date='2026-12-01', close=7, stance_price=7, stance_valid_until='2026-12-31')],
@@ -451,7 +499,8 @@ def test_executable_yuan_comparison_catches_sample4_small_buy_and_enforces_polic
         pool_high_water=Decimal('50000'), pool_drawdown=Decimal('0'),
         identity='sample4', activation_id=1, evidence_refs={})
     cards = {
-        '600981': {'card_status': '有效', 'expected_return': 0.0435, 'conservative_return': -0.02, 'horizon_years': 2.41},
+        '600981': {'card_status': '有效', 'expected_return': 0.0435, 'conservative_return': -0.02, 'horizon_years': 2.41,
+                   'add_ready': False},
         '000982': {'card_status': '有效', 'expected_return': 0.1085, 'conservative_return': 0.01, 'horizon_years': 2.41},
     }
     one_lot = capital_material.rule(
@@ -706,10 +755,15 @@ def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
         holdings=holdings, candidate_closes={'000982': Decimal('14.59')},
         pool_high_water=Decimal('14860'), pool_drawdown=Decimal('0'), identity='sleeve', activation_id=1,
         evidence_refs={})
-    cards = {'600981': {'card_status': '有效', 'expected_return': 0.04, 'conservative_return': -0.02, 'horizon_years': 2.41},
+    cards = {'600981': {'card_status': '有效', 'expected_return': 0.04, 'conservative_return': -0.02, 'horizon_years': 2.41,
+                        'add_ready': False},
              '000982': {'card_status': '有效', 'expected_return': 0.1085, 'conservative_return': 0.01, 'horizon_years': 2.41}}
     candidates = [dict(code='000982', ready=True, card=cards['000982'], opening=dict(framework='A通用'))]
 
+    # A holding at its card's buy threshold becomes a host add target too; one above it never does.
+    addable = capital_material._material_comparisons(snapshot, parameters, {'600981': cards['600981'] | dict(add_ready=True)},
+                                                     candidates)
+    assert '600981' in {plan['code'] for plan in addable['cash_buys']} | {item.get('code') for item in addable['blocked_buys']}
     material = capital_material._material_comparisons(snapshot, parameters, {'600981': cards['600981']}, candidates)
     plan, = material['cash_buys']
     sale, buy = plan['legs']
