@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}模型用量{% endblock %}
+{% macro tokens(n) %}{{ '%.1f'|format(n / 1000000) }}M{% endmacro %}
+{% macro minutes(s) %}{{ (s / 60)|round|int }} 分{% endmacro %}
+{% set purposes = [('research', '研究'), ('screen', '初筛'), ('capital', '资金决定'), ('diagnostic', '诊断')] %}
+{% block main %}
+<section class="narrow">
+  <h1>模型用量</h1>
+  <p>按上海自然月汇总每次实际模型请求，含失败与重试。输入不含缓存读取。{% if not view.priced %}当前模型档未登记单价，只列调用次数、耗时和 token。{% endif %}</p>
+  {% if view.months %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="模型用量">
+  <table class="stack-table">
+    <thead><tr><th scope="col">月份</th><th scope="col">用途</th><th scope="col" class="num">任务</th><th scope="col" class="num">调用</th>
+      <th scope="col" class="num">模型耗时</th><th scope="col" class="num">输入</th><th scope="col" class="num">输出</th><th scope="col" class="num">缓存读取</th>
+      {% if view.priced %}<th scope="col" class="num">费用</th>{% endif %}</tr></thead>
+    <tbody>
+    {% for m in view.months %}
+      {% for key, label in purposes if key in m.purposes %}{% set p = m.purposes[key] %}
+      <tr><td data-label="月份">{{ m.month }}</td><td data-label="用途">{{ label }}</td>
+        <td class="num" data-label="任务">{{ p.runs if key != 'capital' else '—' }}</td><td class="num" data-label="调用">{{ p.calls }}</td>
+        <td class="num" data-label="模型耗时">{{ minutes(p.seconds) }}</td><td class="num" data-label="输入">{{ tokens(p.input) }}</td>
+        <td class="num" data-label="输出">{{ tokens(p.output) }}</td><td class="num" data-label="缓存读取">{{ tokens(p.cache_read) }}</td>
+        {% if view.priced %}<td class="num" data-label="费用">{{ '%.2f'|format(p.cost) }}</td>{% endif %}</tr>
+      {% endfor %}
+      <tr><th scope="row" data-label="月份">{{ m.month }}</th><td data-label="用途"><strong>合计</strong> <span class="small muted">· 当月报告 {{ m.reports }} 份</span></td>
+        <td class="num" data-label="任务"></td><td class="num" data-label="调用"><strong>{{ m.total.calls }}</strong></td>
+        <td class="num" data-label="模型耗时"><strong>{{ minutes(m.total.seconds) }}</strong></td><td class="num" data-label="输入"><strong>{{ tokens(m.total.input) }}</strong></td>
+        <td class="num" data-label="输出"><strong>{{ tokens(m.total.output) }}</strong></td><td class="num" data-label="缓存读取"><strong>{{ tokens(m.total.cache_read) }}</strong></td>
+        {% if view.priced %}<td class="num" data-label="费用"><strong>{{ '%.2f'|format(m.total.cost) }}</strong></td>{% endif %}</tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}<p class="muted">尚无模型调用记录。</p>{% endif %}
+  <div class="actions"><a class="link" href="/portfolio/overview">返回组合总览</a></div>
+</section>
+{% endblock %}

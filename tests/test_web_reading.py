@@ -540,3 +540,39 @@ def test_report_stance_wait_line_escapes_without_safe():
     )
     assert '（有效至 2026-12-31）' in html_until_only
     assert '门槛价' not in html_until_only
+
+
+def test_report_and_usage_pages_total_model_requests_by_month(web, owner_request):
+    from a_share_research import db
+    run_id, month = web.conn.execute("SELECT run_id, substr(created_at, 1, 7) FROM reports WHERE id=37").fetchone()
+    web.conn.execute("DELETE FROM calls WHERE run_id=?", (run_id,))
+    # pi usage shape from agent-runner/calls.ts; a failed request without usage still counts as a call.
+    usage = {'input': 120000, 'output': 8000, 'cacheRead': 300000, 'cacheWrite': 0, 'totalTokens': 428000,
+             'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0, 'total': 0}}
+    db.log_call(web.conn, run_id, 'explore', 'p', usage=usage, seconds=90.0)
+    db.log_call(web.conn, run_id, 'review', 'p', usage=usage, seconds=30.0)
+    db.log_call(web.conn, run_id, 'review', 'p', seconds=5.0, error='timeout')
+    web.conn.execute("UPDATE calls SET created_at=? WHERE run_id=?", (f'{month}-15T21:00:00+08:00', run_id))
+    key = web.conn.execute("INSERT INTO api_keys(name,token_hash,created_at) VALUES('cap','usage-test','now')").lastrowid
+    web.conn.execute("INSERT INTO capital_decision_tasks (request_id, created_by, created_at, status, calls) "
+                     "VALUES ('usage-test', ?, ?, 'done', ?)",
+                     (key, f'{month}-16T15:10:00+08:00',
+                      json.dumps([{'step': 'decide', 'seconds': 60.0, 'usage': usage | {'cost': {'total': 0.5}}}])))
+
+    page = BeautifulSoup(web.report_page(owner_request('/reports/37'), 37).body, 'html.parser')
+    line = page.select_one('.report-usage').get_text(' ', strip=True)
+    assert '模型调用 3 次' in line and '模型耗时 2.1 分' in line
+    assert '输入 240,000 / 输出 16,000 / 缓存读取 600,000 token' in line
+
+    view = web.reading.model_usage(web.conn)
+    first = next(m for m in view['months'] if m['month'] == month)
+    research = first['purposes']['research']
+    assert (research['runs'], research['calls'], research['input']) == (1, 3, 240000)
+    assert first['purposes']['capital']['calls'] == 1 and view['priced'] is True
+    if True:
+        assert first['purposes']['capital']['calls'] == 1 and view['priced'] is True
+        assert first['total']['calls'] == 4 and first['total']['cost'] == 0.5
+    html = web.model_usage(owner_request('/usage'))
+    assert html.status_code == 200
+    text = BeautifulSoup(html.body, 'html.parser').get_text(' ', strip=True)
+    assert month in text and '研究' in text and '0.2M' in text

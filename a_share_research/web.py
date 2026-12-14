@@ -272,6 +272,11 @@ def portfolio_overview(request: Request):
     return _owner_read(request, "overview.html", _overview().portfolio_overview)
 
 
+@pages.get("/usage")
+def model_usage(request: Request):
+    return _owner_read(request, "usage.html", reading.model_usage)
+
+
 @pages.get("/stock/{code}/overview")
 def company_overview(request: Request, code: str):
     return _owner_read(request, "overview.html", _overview().company_overview, code)
@@ -593,7 +598,8 @@ def report_page(request: Request, report_id: int):
                   market=[r for r in body["table"] if r["id"].startswith("M.")],
                   fin=fin, price=reading.latest_price(conn, row["code"]),
                   prior_agenda=reading.prior_agenda(conn, body) if row['passed'] else [],
-                  followups=reading.followups(conn, row['code'], report_id))
+                  followups=reading.followups(conn, row['code'], report_id),
+                  usage=reading.run_usage(conn, row["run_id"]))
 
 
 @pages.post("/reports/{report_id}/feedback")
