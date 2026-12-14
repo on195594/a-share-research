@@ -17,13 +17,13 @@
     {% for m in view.months %}
       {% for key, label in purposes if key in m.purposes %}{% set p = m.purposes[key] %}
       <tr><td data-label="月份">{{ m.month }}</td><td data-label="用途">{{ label }}</td>
-        <td class="num" data-label="任务">{{ p.runs if key != 'capital' else '—' }}</td><td class="num" data-label="调用">{{ p.calls }}</td>
+        <td class="num" data-label="任务">{{ p.runs }}</td><td class="num" data-label="调用">{{ p.calls }}</td>
         <td class="num" data-label="模型耗时">{{ minutes(p.seconds) }}</td><td class="num" data-label="输入">{{ tokens(p.input) }}</td>
         <td class="num" data-label="输出">{{ tokens(p.output) }}</td><td class="num" data-label="缓存读取">{{ tokens(p.cache_read) }}</td>
         {% if view.priced %}<td class="num" data-label="费用">{{ '%.2f'|format(p.cost) }}</td>{% endif %}</tr>
       {% endfor %}
-      <tr><th scope="row" data-label="月份">{{ m.month }}</th><td data-label="用途"><strong>合计</strong> <span class="small muted">· 当月报告 {{ m.reports }} 份</span></td>
-        <td class="num" data-label="任务"></td><td class="num" data-label="调用"><strong>{{ m.total.calls }}</strong></td>
+      <tr><th scope="row" data-label="月份">{{ m.month }}</th><td data-label="用途"><strong>合计</strong> <span class="small muted">· 当月通过报告 {{ m.reports }} 份</span></td>
+        <td class="num" data-label="任务"><strong>{{ m.total.runs }}</strong></td><td class="num" data-label="调用"><strong>{{ m.total.calls }}</strong></td>
         <td class="num" data-label="模型耗时"><strong>{{ minutes(m.total.seconds) }}</strong></td><td class="num" data-label="输入"><strong>{{ tokens(m.total.input) }}</strong></td>
         <td class="num" data-label="输出"><strong>{{ tokens(m.total.output) }}</strong></td><td class="num" data-label="缓存读取"><strong>{{ tokens(m.total.cache_read) }}</strong></td>
         {% if view.priced %}<td class="num" data-label="费用"><strong>{{ '%.2f'|format(m.total.cost) }}</strong></td>{% endif %}</tr>

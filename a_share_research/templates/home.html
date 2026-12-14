@@ -42,7 +42,7 @@
   {% if recommendation %}
     <p class="card-meta"><span class="date">{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
     {% set prev = recommendation.versus_previous %}
-    {% if prev and prev.same_book and (prev.decision == 'change' or recommendation.decision == 'change') %}
+    {% if prev %}
     <div class="versus-previous small">
       {% if not prev.changes %}
       <p>与 <span class="date">{{ prev.close_day }}</span> 的建议相同；账本此后未变，上次未执行。</p>

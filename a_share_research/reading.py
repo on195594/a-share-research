@@ -816,7 +816,7 @@ def model_usage(conn, months: int = 6) -> dict:
                    c.run_id, c.seconds, c.usage
             FROM calls c JOIN runs r ON r.id = c.run_id),
         capital AS (
-            SELECT substr(t.created_at, 1, 7) AS month, 'capital' AS purpose, NULL AS run_id,
+            SELECT substr(t.created_at, 1, 7) AS month, 'capital' AS purpose, t.id AS run_id,
                    call.value ->> '$.seconds' AS seconds, call.value -> '$.usage' AS usage
             FROM capital_decision_tasks t, json_each(t.calls) AS call),
         recent AS (SELECT DISTINCT month FROM (SELECT month FROM research UNION SELECT month FROM capital)
@@ -832,9 +832,12 @@ def model_usage(conn, months: int = 6) -> dict:
         month['purposes'][row['purpose']] = {k: row[k] for k in row.keys() if k not in ('month', 'purpose')}
     for month in by_month.values():
         month['total'] = {key: sum(p[key] for p in month['purposes'].values())
-                          for key in ('calls', 'seconds', 'input', 'output', 'cache_read', 'cost')}
+                          for key in ('runs', 'calls', 'seconds', 'input', 'output', 'cache_read', 'cost')}
     reports = dict(conn.execute("""
-        SELECT substr(created_at, 1, 7), count(*) FROM reports GROUP BY 1""").fetchall())
+        SELECT substr(r.created_at, 1, 7), count(*)
+        FROM reports r JOIN runs u ON u.id = r.run_id
+        WHERE r.passed = 1 AND u.status = 'done' AND u.replay_of IS NULL
+        GROUP BY 1""").fetchall())
     for month in by_month.values():
         month['reports'] = reports.get(month['month'], 0)
     return {'months': list(by_month.values()), 'priced': any(m['total']['cost'] for m in by_month.values())}

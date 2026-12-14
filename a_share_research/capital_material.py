@@ -529,6 +529,6 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
                         candidates=candidates,
                         comparisons=_material_comparisons(snapshot, parameters, held, candidates))
         # Only an unexecuted change on the same book bears on today's choice; it is not a reason to repeat it.
-        if previous is not None and previous['same_book'] and previous['decision'] == 'change' and previous['net_shares']:
+        if previous is not None:
             material['previous_change'] = {k: previous[k] for k in ('close_day', 'net_shares', 'valid_until')}
         return snapshot, parameters, material

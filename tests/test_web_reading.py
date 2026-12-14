@@ -568,11 +568,16 @@ def test_report_and_usage_pages_total_model_requests_by_month(web, owner_request
     first = next(m for m in view['months'] if m['month'] == month)
     research = first['purposes']['research']
     assert (research['runs'], research['calls'], research['input']) == (1, 3, 240000)
-    assert first['purposes']['capital']['calls'] == 1 and view['priced'] is True
-    if True:
-        assert first['purposes']['capital']['calls'] == 1 and view['priced'] is True
-        assert first['total']['calls'] == 4 and first['total']['cost'] == 0.5
+    assert (first['purposes']['capital']['runs'], first['purposes']['capital']['calls']) == (1, 1)
+    assert view['priced'] is True
+    assert (first['total']['runs'], first['total']['calls'], first['total']['cost']) == (2, 4, 0.5)
+    passed_reports, = web.conn.execute(
+        "SELECT count(*) FROM reports r JOIN runs u ON u.id=r.run_id "
+        "WHERE substr(r.created_at, 1, 7)=? AND r.passed=1 AND u.status='done' AND u.replay_of IS NULL",
+        (month,),
+    ).fetchone()
+    assert first['reports'] == passed_reports
     html = web.model_usage(owner_request('/usage'))
     assert html.status_code == 200
     text = BeautifulSoup(html.body, 'html.parser').get_text(' ', strip=True)
-    assert month in text and '研究' in text and '0.2M' in text
+    assert month in text and '研究' in text and '0.2M' in text and f'当月通过报告 {passed_reports} 份' in text

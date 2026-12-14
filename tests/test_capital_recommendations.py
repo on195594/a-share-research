@@ -574,8 +574,35 @@ def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_s
     assert again['same_book'] and again['changes'] == []
     page = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home_page(page_request('/'), 'owner').body.decode()))
     assert '与 2026-11-26 的建议相同；账本此后未变，上次未执行。' in page
+    # Same-close reruns still compare against the earlier close day rather than the superseded same-day record.
+    ledger.save(conn, request_id=ledger.task_key(snapshot.account_scope, '2026-11-27', version=1),
+                created_by=creator, snapshot=snapshot, proposal=proposal, ruling=ruling(snapshot, proposal),
+                candidate_codes=snapshot.candidate_closes, close_day='2026-11-27', ledger_version=1)
+    same_day = overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']['versus_previous']
+    assert same_day['close_day'] == '2026-11-26'
+
+    # Stepping back to keep shows the withdrawn trades; a change after keep (or after a fully rejected change) is not "unexecuted".
+    keep = dict(decision='keep', changes=[], keep_reason='等待下一期订单验证',
+                holdings={code: dict(reason='维持观察') for code in snapshot.holdings})
+    save_for_close(conn, creator, snapshot, '2026-11-28', keep)
+    withdrawn = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home_page(page_request('/'), 'owner').body.decode()))
+    assert '相对 2026-11-27 的建议（账本此后未变，上次未执行）： 丙公司：买入 100 股 → 不动' in withdrawn
+    assert '甲公司：卖出 100 股 → 不动' in withdrawn
+    save_for_close(conn, creator, snapshot, '2026-11-29', trimmed)
+    assert overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']['versus_previous'] is None
+    assert 'versus-previous' not in web.home_page(page_request('/'), 'owner').body.decode()
+
+    rejected = rotation()
+    rejected['holdings']['000980'] = dict(reason='订单仍按期交付')
+    rejected['changes'][0]['legs'] = [dict(side='buy', code='000982', shares=10000, framework='A通用')]
+    save_for_close(conn, creator, snapshot, '2026-11-30', rejected)
+    save_for_close(conn, creator, snapshot, '2026-12-01', keep)
+    assert overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']['versus_previous'] is None
+    assert 'versus-previous' not in web.home_page(page_request('/'), 'owner').body.decode()
+
     moved = replace(snapshot, cash=snapshot.cash + 1)
-    save_for_close(conn, creator, moved, '2026-11-28', trimmed)
+    save_for_close(conn, creator, moved, '2026-12-02', trimmed)
+    save_for_close(conn, creator, replace(moved, cash=moved.cash + 1), '2026-12-03', trimmed)
     latest = overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']
-    assert latest['versus_previous']['same_book'] is False
+    assert latest['versus_previous'] is None
     assert 'versus-previous' not in web.home_page(page_request('/'), 'owner').body.decode()

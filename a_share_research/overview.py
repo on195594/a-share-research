@@ -109,7 +109,8 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     simulation = None
     if row['simulation'] is not None or row['simulation_error'] is not None:
         simulation = (json.loads(row['simulation']) if row['simulation'] is not None else {}) | dict(error=row['simulation_error'])
-    previous = capital_recommendations.previous_change(conn, account_scope, snapshot, before_id=row['id'])
+    previous = capital_recommendations.previous_change(
+        conn, account_scope, snapshot, before_id=row['id'], before_close_day=row['close_day'])
     if previous is not None:
         current = capital_recommendations.net_trades(ruling['legs'])
         previous['changes'] = [dict(code=code, name=names.get(code), previous=previous['net_shares'].get(code, 0),
@@ -306,7 +307,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     difference would count the same holdings switch several times. repeat_of stays the narrower identical-change
     link that owner trades are matched through.
     """
-    rows, records, seen, books = [], [], {}, {}
+    rows, records, seen_trades, seen_valued, books = [], [], {}, {}, {}
     totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     weighted_totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     bases = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
@@ -326,13 +327,15 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         origin = _origin(legs, json.loads(row['reductions'] or '{}'))
         key = tuple(sorted((leg['side'], leg['code'], holdings.get(leg['code'], {}).get('shares', 0))
                            for leg in legs if leg['executed_shares']))
-        repeat_of, root_id = seen.get(key, (None, row['id']))
-        if key and repeat_of is None:
-            seen[key] = (row['close_day'], root_id)
+        trade_repeat, root_id = seen_trades.get(key, (None, row['id']))
+        if key and trade_repeat is None:
+            seen_trades[key] = (row['close_day'], root_id)
         simulation = json.loads(row['result']) if row['result'] is not None else None
+        repeat_of = seen_valued.get(key) if key else None
         same_book_as = None
-        # The first simulated change claims its book, so an errored or unvalued first change hides nothing.
+        # The first simulated change claims its key and book, so an errored or unvalued first change hides nothing.
         if key and repeat_of is None and simulation is not None:
+            seen_valued[key] = row['close_day']
             book = (origin, *capital_recommendations.book_key(dict(cash=row['cash'], holdings=holdings)))
             same_book_as = books.setdefault(book, row['close_day'])
             same_book_as = None if same_book_as == row['close_day'] else same_book_as
@@ -364,7 +367,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         rows.append(dict(close_day=row['close_day'], legs=legs, status=status, simulation=simulation, error=row['error'],
                          origin=origin, repeat_of=repeat_of, same_book_as=same_book_as, share=share, selection=selection))
         records.append(dict(id=row['id'], root_id=root_id, close_day=row['close_day'], as_of=row['as_of'],
-                            repeat_of=repeat_of, total_assets=row['total_assets'], simulation=simulation,
+                            repeat_of=trade_repeat, total_assets=row['total_assets'], simulation=simulation,
                             executable_legs=_executable_legs(legs, changes)))
     weighted_mean_pct = {}
     for origin in ('host', 'ai'):

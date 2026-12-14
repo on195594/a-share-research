@@ -660,7 +660,8 @@ def test_capital_scores_sum_each_unexecuted_book_once(bound_book):
                          mark=dict(date='2026-12-11', adopt_assets='10000.00', hold_assets='10000.00', difference=difference))))))
 
     book = {'600001': 800, '600003': 500}
-    save('2026-12-04', book, '18571.11', [], None)  # An unvalued first change does not claim the book.
+    # Even with identical traded codes, an unvalued first change claims neither the key nor the book.
+    save('2026-12-04', book, '18571.11', ['600001', '600003'], None)
     save('2026-12-07', book, '18571.11', ['600001', '600003'], '450.44')
     pick = dict(index=1, side='buy', code='600002', shares=100, status='filled', peers=dict(batch_id=3, group='Q20'),
                 selection=dict(date='2026-12-09', checkpoints={},
@@ -668,12 +669,14 @@ def test_capital_scores_sum_each_unexecuted_book_once(bound_book):
     # Same book, other legs: an alternative, not new money; its pick still gets a selection record.
     save('2026-12-08', book, '18571.11', ['600001'], '278.26', [pick])
     save('2026-12-09', book, '18571.110', ['600003'], '162.47')  # The cash string differs, the book does not.
-    save('2026-12-10', book | {'600001': 400}, '28455.16', ['600001'], '-147.12')  # The owner traded: counted again.
+    save('2026-12-10', book, '18571.11', ['600001', '600003'], '310.00')  # Exact key repeat points to 12-07, not 12-04.
+    save('2026-12-11', book | {'600001': 400}, '28455.16', ['600001'], '-147.12')  # The owner traded: counted again.
     scores = overview.capital_scores(conn, 'real')
     assert scores['totals']['ai']['latest'] == Decimal('303.32')
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('1.5166')
     assert [(row['close_day'], row['repeat_of'], row['same_book_as']) for row in scores['rows']] == [
-        ('2026-12-10', None, None), ('2026-12-09', None, '2026-12-07'), ('2026-12-08', None, '2026-12-07'),
+        ('2026-12-11', None, None), ('2026-12-10', '2026-12-07', None),
+        ('2026-12-09', None, '2026-12-07'), ('2026-12-08', None, '2026-12-07'),
         ('2026-12-07', None, None), ('2026-12-04', None, None)]
     assert [(item['code'], item['date'], item['pct']['excess']) for item in scores['selection']] == [
         ('600002', '2026-12-09', Decimal('-3.23'))]

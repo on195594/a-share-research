@@ -155,20 +155,26 @@ def net_trades(ruling_legs: Sequence[dict]) -> dict[str, int]:
     return {code: shares for code, shares in sorted(net.items()) if shares}
 
 
-def previous_change(conn: sqlite3.Connection, scope: str, snapshot: dict, *, before_id: int | None = None) -> dict | None:
-    """The recommendation before before_id (or the latest one), and whether it was made for the same book.
+def previous_change(conn: sqlite3.Connection, scope: str | None, snapshot: dict, *,
+                    before_id: int | None = None, before_close_day: str | None = None) -> dict | None:
+    """The latest prior recommendation if it was an executable change on the same frozen book.
 
     The same book means the owner posted nothing since: a change on it was left unexecuted.
     """
+    if scope is None:
+        return None
     row = conn.execute('SELECT id, close_day, snapshot, proposal, ruling FROM capital_recommendations '
-                       'WHERE account_scope=? AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT 1',
-                       (scope, before_id, before_id)).fetchone()
-    if row is None:
+                       'WHERE account_scope=? AND (? IS NULL OR id<?) AND (? IS NULL OR close_day<?) '
+                       'ORDER BY close_day DESC, id DESC LIMIT 1',
+                       (scope, before_id, before_id, before_close_day, before_close_day)).fetchone()
+    if row is None or book_key(json.loads(row['snapshot'])) != book_key(snapshot):
         return None
     proposal, ruling = json.loads(row['proposal']), json.loads(row['ruling'])
+    net_shares = net_trades(ruling['legs'])
+    if proposal['decision'] != 'change' or not net_shares:
+        return None
     return dict(recommendation_id=row['id'], close_day=row['close_day'], decision=proposal['decision'],
-                same_book=book_key(json.loads(row['snapshot'])) == book_key(snapshot),
-                net_shares=net_trades(ruling['legs']),
+                same_book=True, net_shares=net_shares,
                 valid_until=max((change['valid_until'] for change in proposal['changes']), default=None))
 
 
