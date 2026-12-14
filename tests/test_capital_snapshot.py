@@ -117,6 +117,27 @@ def test_quotes_read_the_industry_cache_beside_the_database(tmp_path, monkeypatc
     assert (industry.status, industry.value) == ('ok', {'600991': '铜'})
 
 
+def test_market_context_uses_exact_sessions_not_last_available_bar(monkeypatch):
+    # Same H00906.CSI capture as account NAV. Five sessions back from 11/23 is 11/16.
+    data = json.loads((Path(__file__).parent / 'data/account-nav-closes-202611.json').read_text())
+    bars = {date.fromisoformat(day): Decimal(str(value)) for day, value in data['index'].items()}
+    days = set(bars)
+    history = market.CloseHistory()
+    monkeypatch.setattr(history, 'index', lambda start, end: bars)
+    trend = capital_snapshot.benchmark_returns
+    assert trend(history, days) == {'5d': -1.08, '20d': None}
+    del bars[date(2026, 11, 16)]
+    assert trend(history, days) == {'5d': None, '20d': None}
+    del bars[date(2026, 11, 23)]
+    assert trend(history, days) == {'5d': None, '20d': None}
+
+    def unavailable(start, end):
+        raise MarketDataError('行情暂不可用')
+
+    monkeypatch.setattr(history, 'index', unavailable)
+    assert trend(history, days) == {'5d': None, '20d': None}
+
+
 def test_frozen_capital_and_ruling_inputs(account):
     conn, _ = account
     frozen = capital_snapshot.freeze(conn, candidate_codes=('600995',))
@@ -381,14 +402,13 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     # Candidates carry the same card summary; the add flags belong to holdings only.
     candidate_card = {k: v for k, v in material['holding_cards']['600991'].items() if k not in ('add_threshold', 'add_ready')}
     assert material['candidates'] == [
-        dict(code='600995', name='候选600995', ready=False, thresholds=[7], card=candidate_card,
+        dict(code='600995', name='候选600995', ready=False, thresholds=[7], confirmation='单卡待二检', card=candidate_card,
              reason='收盘价 7 已不高于研究立场的等待价 7.00（有效至 2026-12-31）'),
-        dict(code='600997', name='候选600997', ready=False, thresholds=[7], card=candidate_card),
-        dict(code='600998', name='分批候选', ready=False, thresholds=[None], reason='研究立场为现在分批（报告 7 日内）',
+        dict(code='600997', name='候选600997', ready=False, thresholds=[7], confirmation='单卡待二检', card=candidate_card),
+        dict(code='600998', name='分批候选', ready=False, thresholds=[None], confirmation='单卡待二检', reason='研究立场为现在分批（报告 7 日内）',
              card=candidate_card | dict(stance_action='现在分批', stance_price=None, stance_valid_until=None))]
     assert snapshot.evidence_refs == dict(report_ids=[5, 4], monitor_evaluation_ids=[1], candidate_report_ids=[6, 7, 9])
     assert material['monitor'] == dict(as_of=AS_OF.isoformat(), over_budget=[dict(code='600991', risk_pct='3.00', limit_pct='2.0')],
-        at_wait_price=[dict(code='600995', close_date='2026-12-01', close=7, stance_price=7, stance_valid_until='2026-12-31')],
         alerts=[dict(code='600991', level='red', category='holding_deterioration', reason_code='margin',
                      status='active', review_due='2026-12-04')])
     for private in ('account_id', 'structural-scope', 'other account', 'long report body',

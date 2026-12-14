@@ -19,6 +19,24 @@ class FrozenSnapshot(Snapshot):
     holding_names: dict[str, str | None]
     # Tushare stock_basic industry from the cache the quotes were read with; a code without one is unconfirmed.
     candidate_industries: dict[str, str]
+    csi800_total_return_pct: dict[str, float | None]
+
+
+def benchmark_returns(history: market.CloseHistory, days: set[date]) -> dict[str, float | None]:
+    """Trailing changes to this exact close, using the NAV calendar and total-return index."""
+    sessions = sorted(days)[-21:]
+    returns: dict[str, float | None] = {'5d': None, '20d': None}
+    if len(sessions) <= 5:
+        return returns
+    try:
+        closes = history.index(sessions[0], sessions[-1])
+    except market.MarketDataError:
+        return returns
+    for n in (5, 20):
+        window = sessions[-n - 1:]
+        if len(window) == n + 1 and all(closes.get(d, 0) > 0 for d in window):
+            returns[f'{n}d'] = round(float((closes[window[-1]] / closes[window[0]] - 1) * 100), 2)
+    return returns
 
 
 @nav.ledger_market_errors()
@@ -100,6 +118,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         candidate_industries = {code: industries[code] for code in candidates if code in industries}
         assets = book.cash + sum(h.shares * h.close for h in holdings.values())
         high = nav.pool_high_water(*book_snapshot, trading_days=days, total_assets=assets, history=history)
+        trend = benchmark_returns(history, days)
 
         with db.transaction(conn, immediate=False):
             current = registry._current(conn)
@@ -117,6 +136,6 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         return FrozenSnapshot(close_day=close_day, holding_names=holding_names, candidate_industries=candidate_industries,
                               as_of=now, account_scope=scope, cash=book.cash, posted_batch_id=posted_batch_id,
                               total_assets=assets, holdings=holdings, candidate_closes=candidates,
-                              pool_high_water=high,
+                              pool_high_water=high, csi800_total_return_pct=trend,
                               pool_drawdown=high - assets, identity=activation['identity'],
                               activation_id=activation['id'], evidence_refs=refs)

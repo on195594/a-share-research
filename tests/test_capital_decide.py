@@ -80,7 +80,7 @@ def account(tmp_path, bind_account, monkeypatch):
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         for code in ('600991', '600993'):
             run = db.create_run(conn, code, status='done')
-            insert_captured_report(conn, run, code, '候选', '2026Q3', True, '值得继续研究', dict(summary='核对回款'))
+            insert_captured_report(conn, run, code, '候选', '2026-06-30', True, '值得继续研究', dict(summary='核对回款'))
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date()})
         quote = PriceQuote(10, '2026-11-27', '15:00:00', 'fixture')
         # Real Tushare stock_basic label of 300750, a confirmed (F科技) industry.
@@ -165,21 +165,23 @@ def test_research_target_tool_schema_matches_strict_write_model():
     asks = capital_decide.proposal_schema([], 3)['properties']['research']
     assert asks['maxItems'] == 3
     ask = asks['items']
-    assert set(ask['properties']) == {'target'}
-    target = ask['properties']['target']
-    assert 'discriminator' not in target and '#/$defs/' not in json.dumps(target)
-    assert target['properties']['kind']['enum'] == ['card_gap', 'preset_question']
-    assert target['additionalProperties'] is False
-    for kind in ('card_gap', 'preset_question'):
-        ref = dict(kind=kind, code='600991', index=0)
-        jsonschema.validate(dict(target=ref), ask)
-        capital_recommendations.ResearchAsk.model_validate(dict(target=ref))
-        for invalid in (ref | dict(index=-1), ref | dict(index=True), ref | dict(index='0'),
-                        ref | dict(kind='text'), ref | dict(question='账户持仓')):
-            with pytest.raises(jsonschema.ValidationError):
-                jsonschema.validate(dict(target=invalid), ask)
-            with pytest.raises(ValueError):
-                capital_recommendations.ResearchAsk.model_validate(dict(target=invalid))
+    assert set(ask['properties']) == {'code', 'gap_index'} and not ask['additionalProperties']
+    ref = dict(code='600991', gap_index=0)
+    jsonschema.validate(ref, ask)
+    capital_recommendations.ResearchAsk.model_validate(ref)
+    for invalid in (ref | dict(gap_index=-1), ref | dict(gap_index=True), ref | dict(gap_index='0'),
+                    dict(target=dict(kind='preset_question', code='600991', index=0)), ref | dict(question='账户持仓')):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(invalid, ask)
+        with pytest.raises(ValueError):
+            capital_recommendations.ResearchAsk.model_validate(invalid)
+
+
+def publish_gap_cards(conn, code, gaps):
+    # Reattach the confirmed pair to fixture codes. The later blind card owns the public questions.
+    for sample, request in [(SAMPLES[0], UserQuestionRun()), (SAMPLES[2], BlindSecondCheckRun())]:
+        publish_sample(conn, sample | dict(code=code + '.SH', name='候选', period='2026-12-31',
+                                          body=sample['body'] | dict(gaps=gaps)), request=request)
 
 
 @pytest.mark.parametrize('limit', [1, 3])
@@ -189,8 +191,9 @@ def test_session_uses_frozen_research_limit(ready_account, monkeypatch, limit):
     limits = active.profile.limits.model_copy(update={'capital_research_requests': limit})
     frozen = active._replace(profile=active.profile.model_copy(update={'limits': limits}))
     monkeypatch.setattr(capital_decide.model_profile, 'load_active', lambda: frozen)
-    asks = [dict(target=dict(kind='preset_question', code=code, index=0))
-            for code in ('600991', '600993', '601899')]
+    asks = [dict(code=code, gap_index=0) for code in ('600991', '600993', '601899')]
+    for ask in asks:
+        publish_gap_cards(ctx.connection, ask['code'], CARD_GAPS)
     proposals = [KEEP | dict(research=asks)]
     if limit < len(asks):
         proposals.append(KEEP | dict(research=asks[:limit]))
@@ -242,7 +245,8 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
     conn = ctx.connection
     db.create_run(conn, '600991', status='running', **UserQuestionRun(holdings_context=True).db_fields())
     question = '利润是否转化为现金流？'
-    proposal = KEEP | dict(research=[dict(target=dict(kind='preset_question', code='600991', index=1))])
+    publish_gap_cards(conn, '600991', [question])
+    proposal = KEEP | dict(research=[dict(code='600991', gap_index=0)])
     first = invoke(ctx, 'capital_decision_request', {})['data']
     scheduled = invoke(ctx, 'schedule_run', dict(job='capital_decide', slot='2026-11-27'))['data']
     assert scheduled['status'] == 'ready' and scheduled['text'] == '' and scheduled['result'] == first
@@ -268,19 +272,21 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
 def test_research_error_is_returned_for_correction(account, monkeypatch, code, problem):
     ctx, _ = account
     conn = ctx.connection
+    publish_gap_cards(conn, '600991', CARD_GAPS)
     db.create_run(conn, '600991', status='running')
     db.create_run(conn, '600992', status='queued')
     invoke(ctx, 'capital_decision_request', {})
-    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(target=dict(kind='preset_question', code=code, index=0))]), KEEP])
+    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(code=code, gap_index=0)]), KEEP])
     assert capital_decide.tick(conn)
     rejected, accepted = replies
     assert rejected.is_error and not accepted.is_error
     error = rejected.structured_content['error']
-    assert 'research[0].target.code' in error and problem in error
+    assert 'research[0].code' in error and problem in error
     calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
     material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
-    assert material['active_research'] == ['600991', '600992']
-    assert [c['code'] for c in material['candidates']] == ['600991', '600993']
+    assert capital_recommendations.research_blocked(conn) == ['600991', '600992']
+    assert material['research_blocked'] == ['600991']
+    assert [c['code'] for c in material['candidates']] == ['600991']
     assert all('screen' not in c for c in material['candidates'])
 
 
@@ -295,23 +301,23 @@ def test_research_question_resolves_index_on_the_selected_blind_card(account, mo
     conn = ctx.connection
     real = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
         'reports'] if r['code'] == '601899.SH')
-    run = db.create_run(conn, '600991', status='done')
-    insert_captured_report(conn, run, '600991', '候选', real['period'], True, real['verdict'], real['body'] | dict(gaps=CARD_GAPS))
+    publish_gap_cards(conn, '600991', CARD_GAPS)
+    publish_gap_cards(conn, '600993', [])
     # A newer holdings-aware variant must never supply gap text for a blind follow-up.
     private = db.create_run(conn, '600991', status='done', **UserQuestionRun(holdings_context=True).db_fields())
     insert_captured_report(conn, private, '600991', '候选', real['period'], True, real['verdict'],
                    real['body'] | dict(gaps=['知仓私有缺口']))
     invoke(ctx, 'capital_decision_request', {})
-    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(target=dict(kind='card_gap', code=code, index=index))]),
-                                     KEEP | dict(research=[dict(target=dict(kind='card_gap', code='600991', index=1))])])
+    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(code=code, gap_index=index)]),
+                                     KEEP | dict(research=[dict(code='600991', gap_index=1)])])
     assert capital_decide.tick(conn)
     rejected, accepted = replies
     error = rejected.structured_content['error']
-    assert 'research[0].target.index' in error and not accepted.is_error
+    assert 'research[0].gap_index' in error and not accepted.is_error
     assert f'{code} 卡片 gaps' in error and f'共 {size} 项' in error
     calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
     material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
-    assert material['research_questions'] == list(capital_recommendations.RESEARCH_QUESTIONS)
+    assert 'research_questions' not in material
     assert next(c for c in material['candidates'] if c['code'] == '600991')['card']['gaps'] == CARD_GAPS
     queued, = conn.execute("SELECT * FROM runs WHERE status='queued'")
     assert service.run_input_mode(conn, queued['id']) == 'blind'
@@ -350,6 +356,59 @@ def test_submission_correction_and_final_ruling(ready_account, monkeypatch, init
         assert final['ruling']['cash_after'] == 15000
     calls, = ctx.connection.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (first['task_id'],)).fetchone()
     assert json.loads(calls)[1]['messages'][-1]['content'] == feedback
+
+
+def test_one_successful_capital_followup_per_coverage_even_after_regular_research(account):
+    ctx, _ = account
+    conn = ctx.connection
+    sample = SAMPLES[0]
+    code = sample['code'][:6]
+    question = CapitalFollowupRun(question=CARD_GAPS[0])
+    publish_sample(conn, sample, request=question)
+    publish_sample(conn, SAMPLES[2])
+    assert capital_recommendations.research_blocked(conn) == [code]
+    # Neither a private report nor a failed attempt can release or consume a blind coverage.
+    newer = sample | {'period': '2026-12-31'}
+    publish_sample(conn, newer, request=UserQuestionRun(holdings_context=True))
+    assert capital_recommendations.research_blocked(conn) == [code]
+    publish_sample(conn, newer)
+    db.create_run(conn, code, status='failed', **question.db_fields())
+    assert not capital_recommendations.research_blocked(conn)
+
+
+def test_near_miss_preserves_older_veto_despite_price_and_independent_check(account, monkeypatch):
+    ctx, _ = account
+    sample = SAMPLES[0]
+    publish_sample(ctx.connection, sample | {'body': sample['body'] | {'stance_calc': {'action': '回避'}}})
+    publish_sample(ctx.connection, SAMPLES[2], request=BlindSecondCheckRun())
+    invoke(ctx, 'capital_decision_request', {})
+    replies = scripted(monkeypatch, [KEEP])
+    assert capital_decide.tick(ctx.connection) and not replies[-1].is_error
+    calls, = ctx.connection.execute('SELECT calls FROM capital_decision_tasks').fetchone()
+    material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
+    near, = material['candidates']
+    assert near['confirmation'] == '已独立二检' and not near['ready']
+    assert min(near['thresholds']) >= float(material['snapshot']['candidate_closes'][near['code']])
+    assert near['stance_actions'] == [SAMPLES[2]['body']['stance_calc']['action'], '回避']
+
+
+def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account, monkeypatch):
+    # Two ordinary cards like 002594 on Dec 9, not an independent pair.
+    ctx, _ = ready_account
+    conn = ctx.connection
+    publish_sample(conn, SAMPLES[2])
+    invoke(ctx, 'capital_decision_request', {})
+    replies = scripted(monkeypatch, [KEEP])
+    assert capital_decide.tick(conn) and not replies[-1].is_error
+    calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
+    material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
+    near, = material['candidates']
+    assert near['code'] == '601899' and not near['ready']
+    assert near['confirmation'] == '缺独立二检' and len(near['thresholds']) == 2
+    assert not {'opening', 'period_cards', 'card'} & near.keys()
+    assert material['snapshot']['candidate_closes'].keys() == {'601899'}
+    assert 'research_questions' not in material
+    assert not conn.execute("SELECT 1 FROM runs WHERE intent='capital_followup'").fetchone()
 
 
 def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_account, monkeypatch):
@@ -1254,7 +1313,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
         session = capital_decide.CapitalSession(
             conn, dict(id=1, request_id='r', scope='real', close_day='2026-11-27', ledger_version=None, created_by=owner.key_id),
             None, {},
-            dict(candidates=[], holding_names={}, holding_cards={}, active_research=[]),
+            dict(candidates=[], holding_names={}, holding_cards={}, research_blocked=[], snapshot=dict(candidate_closes={})),
             active_profile=capital_decide.model_profile.load_active(),
         )
         with pytest.raises(ValueError, match='尚未冻结的模型调用'):

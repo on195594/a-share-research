@@ -63,11 +63,13 @@ class CapitalSession:
         self.conn, self.task_id = conn, task['id']
         self.request_id, self.created_by = task['request_id'], task['created_by']
         self.close_day, self.ledger_version = task['close_day'], task['ledger_version']
+        self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
+        material = capital_material.for_model(material)
         self.snapshot, self.parameters, self.material = snapshot, parameters, material
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
-        self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
-        self.gaps = {code: card['gaps'] for code, card in self.cards.items() if card is not None}
+        self.gaps = {code: card['gaps'] for code, card in self.cards.items() if card and card['gaps']}
+        self.material['research_blocked'] = [code for code in material['research_blocked'] if code in self.gaps]
         self.active_profile = active_profile
         limits = active_profile.profile.limits
         self.limit = limits.capital_decision_attempts
@@ -127,7 +129,7 @@ class CapitalSession:
             raise ValueError('资金提议须对应本任务尚未冻结的模型调用')
         try:
             parsed = capital_recommendations.validate_proposal(proposal, self.snapshot, self.candidate_names,
-                                                               self.material['active_research'], self.frameworks,
+                                                               self.material['research_blocked'], self.frameworks,
                                                                self.gaps, limit=self.research_limit)
             return self._freeze(proposal, parsed)
         except ValidationError as exc:
@@ -156,8 +158,8 @@ class CapitalSession:
                                                   ledger_version=self.ledger_version, parsed=parsed)
             names = self.material['holding_names'] | self.candidate_names
             for ask in parsed.research:
-                code = ask.target.code
-                question = ask.public_questions(self.gaps)[ask.target.index]
+                code = ask.code
+                question = self.gaps[code][ask.gap_index]
                 research_queries.enqueue_blind_run(
                     self.conn, code=code, request_id=f"{record['id']}:{code}",
                     requester='capital-decision', name=names[code], run_request=CapitalFollowupRun(question=question),

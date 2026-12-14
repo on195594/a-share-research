@@ -130,7 +130,8 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
         override.write_text("{broken json", encoding="utf-8")
         # Even if prepare() takes longer than run_seconds, the runner deadline starts when prepare() finishes.
         clock[0] += active.profile.limits.run_seconds + 600.0
-        return SimpleNamespace(account_scope="scope"), {}, {"close_day": "2026-12-01", "candidates": [], "active_research": []}
+        return SimpleNamespace(account_scope="scope"), {}, {
+            "close_day": "2026-12-01", "snapshot": {"candidate_closes": {}}, "candidates": [], "research_blocked": []}
 
     seen_capital = []
 

@@ -223,8 +223,6 @@ def _monitor(conn, ids):
     if row is None:
         return {'id': evaluation_id, 'archived': True}
     result = json.loads(row['result'])
-    day = date.fromisoformat(result['as_of'][:10])
-    prompts = {p['code'] for p in result['review_prompts'] if p['kind'] == 'research_opportunity'}
     account = result['account']
     risk_pct = {h['code']: h['stop_risk_pct'] for h in result['holdings']} | {None: account['total_stop_risk_pct']}
     over_budget = []
@@ -234,9 +232,6 @@ def _monitor(conn, ids):
             limit = 'max_portfolio_risk_pct' if code is None else 'max_position_risk_pct'
             over_budget.append(dict(code=code, risk_pct=risk_pct[code], limit_pct=account['risk_policy'][limit]))
     return dict(as_of=result['as_of'], over_budget=over_budget,
-        at_wait_price=[{k: c[k] for k in ('code', 'close_date', 'close', 'stance_price', 'stance_valid_until')}
-                       for c in result['research']['candidates'] if c['code'] in prompts
-                       and research_cards.at_wait_price(c, day)],
         alerts=[dict(code=h['code'], **{k: a[k] for k in ('level', 'category', 'reason_code', 'status', 'review_due')})
                 for h in result['holdings'] for a in h['alerts']])
 
@@ -460,6 +455,26 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict, held_cards: dict
                 sell_then_buy=sell_then_buy, blocked_buys=blocked_buys)
 
 
+def for_model(material: dict) -> dict:
+    """Keep audit evidence on the host. A near miss needs its blockers, not a trade plan."""
+    snapshot = material['snapshot']
+    closes = snapshot['candidate_closes']
+    candidates = []
+    for item in material['candidates']:
+        code = item['code']
+        if item['ready']:
+            candidates.append({k: v for k, v in item.items() if k != 'period_cards'})
+            continue
+        thresholds = item['thresholds']
+        if not thresholds or not stance.within_distance(closes.get(code), thresholds[0], ready_set.RERUN_DISTANCE):
+            continue
+        actions = [card['stance_action'] for card in item.get('period_cards', [item['card']])]
+        candidates.append(dict(code=code, name=item['name'], ready=False, thresholds=thresholds,
+                               confirmation=item['confirmation'], stance_actions=actions))
+    visible = {item['code']: closes[item['code']] for item in candidates}
+    return material | dict(candidates=candidates, snapshot=snapshot | dict(candidate_closes=visible))
+
+
 def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
     codes = research_queries.blind_card_codes(conn)
     snapshot = capital_snapshot.freeze(conn, candidate_codes=tuple(codes))
@@ -489,9 +504,9 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             thresholds = [c['threshold'] for c in evidence.cards]
             close = snapshot.candidate_closes.get(code)
             candidate = dict(code=code, name=card['name'], card=_summary(conn, card),
-                             ready=evidence.is_ready(close), thresholds=thresholds)
+                             ready=evidence.is_ready(close), thresholds=thresholds, confirmation=evidence.status)
             if len(evidence.cards) == 2:
-                candidate.update(confirmation=evidence.status, period_cards=evidence.cards)
+                candidate['period_cards'] = evidence.cards
             if close is not None:
                 candidate['opening'] = _opening(code, close, snapshot.candidate_industries.get(code), snapshot.total_assets, parameters)
                 if reason := research_cards._opportunity(research_cards._row(code, card), snapshot.as_of.date()):
@@ -520,11 +535,11 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             reference_reductions=current['reductions'], note='现有持仓仓位与止损预算超限仅作参考，不强迫卖出；但若要新增买入，须先满足政策止损风险上限且未触发停买线。')
         previous = capital_recommendations.previous_change(
             conn, snapshot.account_scope, capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json'))
-        material = dict(close_day=close_day, snapshot=public,
+        material = dict(close_day=close_day, snapshot=public, csi800_total_return_pct=snapshot.csi800_total_return_pct,
                         policy_constraints=policy_constraints,
                         position_references=position_references,
-                        active_research=capital_recommendations.active_research(conn),
-                        research_questions=list(capital_recommendations.RESEARCH_QUESTIONS), holding_names=snapshot.holding_names,
+                        research_blocked=capital_recommendations.research_blocked(conn),
+                        holding_names=snapshot.holding_names,
                         holding_cards=held, monitor=_monitor(conn, snapshot.evidence_refs['monitor_evaluation_ids']),
                         candidates=candidates,
                         comparisons=_material_comparisons(snapshot, parameters, held, candidates))

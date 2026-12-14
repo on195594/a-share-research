@@ -77,12 +77,6 @@ class Change(Fields):
         return value
 
 
-# Append-only: frozen PresetQuestionRef entries reference these questions by zero-based index.
-RESEARCH_QUESTIONS = ('订单与收入增长能否持续？', '利润是否转化为现金流？', '估值依赖哪些关键假设？',
-                      '资产负债表有哪些风险？', '近期披露是否改变原有论点？',
-                      '行业监管定价、外部关税管制或汇率波动是否改变盈利与估值假设？')
-
-
 class Alternative(Fields):
     legs: list[ProposedLeg] = Field(min_length=1)
     verdict: Text  # Why it was not adopted; the host recomputes its amounts.
@@ -187,29 +181,9 @@ LATEST_PER_CLOSE_DAY = (
 )
 
 
-class _QuestionRef(Fields):
-    code: Code
-    index: int = Field(ge=0)
-
-
-class CardGapRef(_QuestionRef):
-    kind: Literal['card_gap']
-
-
-class PresetQuestionRef(_QuestionRef):
-    kind: Literal['preset_question']
-
-
-ResearchAskTarget = Annotated[CardGapRef | PresetQuestionRef, Field(discriminator='kind')]
-
-
 class ResearchAsk(Fields):
-    target: ResearchAskTarget
-
-    def public_questions(self, gaps: Mapping[str, Sequence[str]]) -> Sequence[str]:
-        if isinstance(self.target, CardGapRef):
-            return gaps.get(self.target.code, ())
-        return RESEARCH_QUESTIONS
+    code: Code
+    gap_index: int = Field(ge=0)
 
 
 class Proposal(Fields):
@@ -221,20 +195,30 @@ class Proposal(Fields):
     research: list[ResearchAsk] = Field(default_factory=list)
 
 
-def active_research(conn: sqlite3.Connection) -> list[str]:
-    return [row[0] for row in conn.execute(
-        "SELECT DISTINCT company_key FROM runs u WHERE kind='research' AND status IN ('queued','running') "
-        f"AND NOT ({research_queries.HOLDINGS_AWARE}) ORDER BY company_key")]
+def research_blocked(conn: sqlite3.Connection) -> list[str]:
+    """In-flight blind work or a successful capital follow-up on the latest coverage."""
+    return [row[0] for row in conn.execute(f"""
+        WITH formal AS (
+            SELECT r.company_key, coalesce(r.coverage, r.period) AS period, u.intent
+            FROM reports r JOIN runs u ON u.id=r.run_id WHERE {research_queries.BLIND_FORMAL_REPORT}
+        )
+        SELECT company_key FROM runs u WHERE kind='research' AND status IN ('queued','running')
+            AND NOT ({research_queries.HOLDINGS_AWARE})
+        UNION
+        SELECT company_key FROM formal GROUP BY company_key
+        HAVING max(period) = max(period) FILTER (WHERE intent='capital_followup')
+        ORDER BY 1
+    """)]
 
 
 class ProposalError(ValueError):
     """A decision author can correct this field and resubmit."""
 
 
-def _check_research_queue(research: list[ResearchAsk], active_codes: Collection[str]) -> None:
+def _check_research(research: list[ResearchAsk], blocked: Collection[str]) -> None:
     for i, ask in enumerate(research):
-        if ask.target.code in active_codes:
-            raise ProposalError(f'proposal.research[{i}].target.code 已有排队或运行中的盲深研')
+        if ask.code in blocked:
+            raise ProposalError(f'proposal.research[{i}].code 已有排队或运行中的盲深研，或本期已完成资金补证')
 
 
 def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candidate_codes: Collection[str],
@@ -273,7 +257,7 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
 
 
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
-                      active_codes: Collection[str], frameworks: Mapping[str, str | None] | None = None,
+                      blocked: Collection[str], frameworks: Mapping[str, str | None] | None = None,
                       gaps: Mapping[str, Sequence[str]] | None = None, *, limit: int) -> Proposal:
     """Check the proposal against the frozen decision material.
 
@@ -287,20 +271,18 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
     held = snapshot.holdings.keys()
     requested = set()
     for i, ask in enumerate(parsed.research):
-        target = ask.target
-        path = f'proposal.research[{i}].target'
-        if target.code not in held and target.code not in candidate_codes:
+        path = f'proposal.research[{i}]'
+        if ask.code not in held and ask.code not in candidate_codes:
             raise ProposalError(f'{path}.code 须为本次材料中的候选或持仓代码')
-        if target.code in requested:
+        if ask.code in requested:
             raise ProposalError(f'{path}.code 重复请求同一家公司')
-        requested.add(target.code)
-        choices = ask.public_questions(gaps or {})
-        if target.index >= len(choices):
-            source = f'{target.code} 卡片 gaps' if isinstance(target, CardGapRef) else 'research_questions'
-            raise ProposalError(f'{path}.index 超出 {source} 范围（共 {len(choices)} 项，索引从 0 起）')
-        if not choices[target.index].strip():
-            raise ProposalError(f'{path}.index 指向空白问题，请选择有内容的一项')
-    _check_research_queue(parsed.research, active_codes)
+        requested.add(ask.code)
+        choices = (gaps or {}).get(ask.code, ())
+        if ask.gap_index >= len(choices):
+            raise ProposalError(f'{path}.gap_index 超出 {ask.code} 卡片 gaps 范围（共 {len(choices)} 项，索引从 0 起）')
+        if not choices[ask.gap_index].strip():
+            raise ProposalError(f'{path}.gap_index 指向空白问题，请选择有内容的一项')
+    _check_research(parsed.research, blocked)
     if parsed.holdings.keys() != held:
         raise ProposalError(f'proposal.holdings 缺少 {sorted(held - parsed.holdings.keys())}，'
                             f'多出 {sorted(parsed.holdings.keys() - held)}')
@@ -366,10 +348,10 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
         if row is None:
             if parsed is None:
                 limit = model_profile.load_active().profile.limits.capital_research_requests
-                parsed = validate_proposal(proposal, snapshot, candidate_codes, active_research(conn), limit=limit)
+                parsed = validate_proposal(proposal, snapshot, candidate_codes, research_blocked(conn), limit=limit)
             elif parsed.research:
                 # A blind run can be queued after the session's material was frozen.
-                _check_research_queue(parsed.research, active_research(conn))
+                _check_research(parsed.research, research_blocked(conn))
             if gate.canonical(parsed.model_dump(exclude_unset=True)) != gate.canonical(proposal):
                 raise ValueError('入账内容须与已校验提案一致')
         resolved = _resolved(snapshot, proposal, ruling)
