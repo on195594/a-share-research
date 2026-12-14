@@ -90,6 +90,28 @@ def test_company_search_pages_keep_filters_and_coverage(monkeypatch):
         assert form["category"] == sources.PERIODIC_CATEGORY
 
 
+def test_announcement_search_recovers_from_a_body_cut_off_mid_response(monkeypatch):
+    # Scan 26 (2026-12) lost 300750 to "Response ended prematurely" on the old requests path; the httpx
+    # equivalent is RemoteProtocolError, which the bounded retry must absorb rather than fail the code.
+    from a_share_research import sources
+    from a_share_research.core.providers import http_common
+
+    cut = httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+    post = Mock(side_effect=[cut, json_reply({"announcements": [ANNOUNCEMENT], "hasMore": False})])
+    monkeypatch.setattr(cninfo._CLIENT, "post", post)
+    monkeypatch.setattr(http_common.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(sources, "company", lambda code: {"orgId": ANNOUNCEMENT["orgId"]})
+    rows, coverage = sources._query_announcements(ANNOUNCEMENT["secCode"], 7, "", "", 100)
+    assert rows == [ANNOUNCEMENT] and coverage["truncated"] is False
+    assert post.call_count == 2
+
+    post = Mock(side_effect=[cut] * 3)
+    monkeypatch.setattr(cninfo._CLIENT, "post", post)
+    with pytest.raises(ProviderTransportError, match="巨潮公告目录: RemoteProtocolError"):
+        sources._query_announcements(ANNOUNCEMENT["secCode"], 7, "", "", 100)
+    assert post.call_count == 3
+
+
 def test_discovery_rejects_malformed_announcement_rows():
     from a_share_research import companies, event_discovery
 
