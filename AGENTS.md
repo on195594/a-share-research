@@ -16,7 +16,7 @@
 - 按[分层约束](ARCHITECTURE.md#能力与状态归属)开发。凭据不入库、不进参数、日志或输出，仓库外私有文件 0600（宿主 pi 存储除外）。后台记录故障，Web/MCP/worker 边界脱敏报错；遵守[幂等与凭据边界](README.md#工具契约账户对账与政策操作)。
 - **资源**：2 vCPU / 11 GiB，超 10 秒用 `nice -n 15`，超 5 分钟转后台。重计算或真实模型任务前只读核查生产队列（`deploy.idle` 含运行中的判断记分）、空闲 worker 后台任务（`consensus_backfill`/`event_discovery`/`capital_scoring`）与重进程；与生产合计最多 2 并发。
 - **本地隔离与凭据**：显式指定独立 `DATA_DIR`（严禁指向生产 `/home/lin/a-share-research-data`）。非归档研究与回放须将 `EVAL_REPORT_DIR` 设在会话目录；开发启动、行情窗口/预算、禁止裸 `cp` 生产库及离线/在线 `pi` 凭据隔离均遵循[本地运行](README.md#项目目录与本地运行)与[模型隔离规程](README.md#模型隔离热覆写与回归测试)。及时清理本次会话副本；保留 `~/.local/share/a-share-research-evaluations/` 的 `deploy-*`、`policy-samples/`、`eval-reports/` 与归档基线。
-- [本地检查](README.md#模型隔离热覆写与回归测试)按下表风险档逐级叠加：**低**做定向测试与 diff 核对；**中**再跑 make check、make test 并执行该行门禁；**高**再写规格与里程碑并整包独立审查。涉及多行取最高档。机械整理不逐包复审。协议或 runner 加 Node 测试。
+- [本地检查](README.md#模型隔离热覆写与回归测试)按下表风险档逐级叠加：**低**做定向测试与 diff 核对；**中**用 `make check test` 跑静态检查与全量回归并执行该行门禁；**高**再写规格与里程碑并整包独立审查。涉及多行取最高档。机械整理不逐包复审。协议或 runner 加 `research`（含 Node），需政策样本加 `policy`；同一条 make 命令合并执行，不重复跑已覆盖的定向用例。
 - 不改 tests/data 原件。用真实样本和注明来源的最小异常变体，放宽校验同时验证合法与伪造输入。同提交复用有效结果。交付列范围、样本、验证和[待观察项](docs/implementation-plan.md#待真实事件的观察)，新特性映射产品目标与记分。一次实现，不留过渡别名。
 - **并发隔离与安全**：保持 `origin/main` 恒可发布——需经 C/D/F/G 发版前门禁或多笔连续提交的改动优先在独立 `git worktree` 分支完成本地门禁验证后再合入推送（`deploy` 须在主工作区执行）；任何时候均禁止强推或改写已推送历史，共用工作树时同时禁止 `git stash`、`git checkout --`、`git reset --hard` 与 `git clean`。
 - **提交与委派核查**：

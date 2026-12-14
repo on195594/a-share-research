@@ -30,7 +30,8 @@ from a_share_research.report import SourceDoc
 from a_share_research.research_tools import (
     COMPUTE_TOOLS, EVIDENCE_EXPLORE_TOOLS, EVIDENCE_REPAIR_TOOLS, TOOLS, EvidenceSession,
 )
-from a_share_research.reviewing import ReviewFormatError, ReviewLedger, digest
+from a_share_research.gate import digest
+from a_share_research.reviewing import ReviewFormatError, ReviewLedger
 
 log = logging.getLogger(__name__)
 CONTEXT_URI = "research://run/context"

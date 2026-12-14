@@ -2,15 +2,16 @@
 .ONESHELL:
 .SHELLFLAGS := -ec
 .NOTPARALLEL:
-.PHONY: check lint audit test research policy release-check
+.PHONY: check static lint audit test research policy focused release-check
 run = nice -n 15 uv run --offline --no-sync
 pytest = $(run) pytest -x -q
 ruff = nice -n 15 uvx ruff@0.11.0 check
 
-check: lint
+check: static
+
+static: lint
 	nice -n 15 uvx ty@1.4.0 check --python .venv a_share_research
 	nice -n 15 uvx --from import-linter==2.17 lint-imports --no-cache --no-logo
-	$(MAKE) test TESTS=tests/test_layering.py
 
 lint:
 	$(ruff) --extend-select B,C4,RET,UP --extend-ignore B007,B023,B905,C408,RET503,RET504,UP035,UP038 a_share_research
@@ -19,16 +20,29 @@ audit:
 	$(ruff) --select BLE,B,SIM,C4,RET,UP --statistics --exit-zero a_share_research
 
 TESTS ?= tests/
-research: override TESTS = tests/test_research_mcp.py tests/test_research_tools.py tests/test_judgment_contract.py tests/test_review_evidence.py
-policy: override TESTS = tests/policy/ tests/test_overview.py $(filter-out tests/test_policy_samples.py,$(wildcard tests/test_policy_*.py))
-test research policy:
+goals := $(or $(MAKECMDGOALS),check)
+# Only an unfiltered full run can satisfy the other Python suites.
+ifeq ($(filter test,$(goals)) $(TESTS),test tests/)
+suite := test
+else
+suite := focused
+endif
+check research policy: $(suite)
+
+suite.check := tests/test_layering.py
+suite.research := tests/test_research_mcp.py tests/test_research_tools.py tests/test_judgment_contract.py tests/test_review_evidence.py
+suite.policy := tests/policy/ tests/test_overview.py $(wildcard tests/test_policy_*.py)
+focused: override TESTS = $(foreach goal,$(goals),$(suite.$(goal)))
+$(suite): export REQUIRE_POLICY_SAMPLES := $(filter policy,$(goals))
+$(suite): node := $(if $(filter research,$(goals)),nice -n 15 node --test 'agent-runner/tests/*.test.ts')
+
+test focused:
 	work=$$(mktemp -d)
 	trap 'rm -rf -- "$$work"' EXIT
 	unset TUSHARE_TOKEN REPORT_RC_DAILY_BUDGET
 	export DATA_DIR="$$work/data" EVAL_REPORT_DIR="$$work/eval"
-	if [ "$@" = policy ]; then $(pytest) -rs tests/test_policy_samples.py; fi
-	$(pytest) $(TESTS)
-	if [ "$@" = research ]; then nice -n 15 node --test 'agent-runner/tests/*.test.ts'; fi
+	$(pytest) -rs $(TESTS)
+	$(node)
 
 release-check:
 	git status --short -uall

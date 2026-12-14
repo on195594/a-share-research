@@ -19,7 +19,8 @@ from a_share_research.material import Material, replay_material
 from a_share_research.core.json_schema import strict_tool_schema
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import AcquisitionStop, ModelError, ResearchSession, repair_prompt
-from a_share_research.reviewing import ReviewLedger, digest
+from a_share_research.gate import digest
+from a_share_research.reviewing import ReviewLedger
 from support.reports import report
 from support.valuation import STORED, material as company_material, with_probabilities
 

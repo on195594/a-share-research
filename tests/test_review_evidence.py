@@ -12,7 +12,8 @@ from a_share_research.material import Material
 from a_share_research.checking import check
 from a_share_research.drafts import _verified_facts
 from a_share_research.prompts import render_prompt
-from a_share_research.reviewing import ReviewLedger, ReviewFormatError, digest
+from a_share_research.gate import digest
+from a_share_research.reviewing import ReviewLedger, ReviewFormatError
 from a_share_research import service, db, evidence
 from support.reports import MATERIAL, SALES, report
 from support.templates import ENV
@@ -359,6 +360,15 @@ def test_unknown_reviewer_fields_never_enter_stored_or_public_audit():
     assert PROTOCOL not in json.dumps(public, ensure_ascii=False)
     assert legacy["prompt"] == PROTOCOL
     assert public["review_audit"]["issues"][0]["status"] == "dismissed"
+
+
+def test_diagnostics_falls_back_to_sanitized_issues_only_when_problems_are_absent():
+    # Captured criticism plus malformed historical entries and a field outside the public allowlist.
+    finding = issue() | {"status": "unresolved"}
+    body = {"review_audit": {"issues": [None, finding | {"debug": PROTOCOL}]}}
+    public = service.diagnostics("failed", body)
+    assert public["problems"] == public["review_audit"]["issues"] == [finding]
+    assert service.diagnostics("failed", body | {"problems": []})["problems"] == []
 
 
 def test_full_api_keeps_report_sources_when_old_material_has_no_supplements(tmp_path):

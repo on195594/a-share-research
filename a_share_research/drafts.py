@@ -7,7 +7,7 @@ from a_share_research import report as report_body, valuation
 from a_share_research.checking import SECTIONS
 from a_share_research.material import Material
 from a_share_research.prompts import render_prompt
-from a_share_research.reviewing import digest
+from a_share_research.gate import digest
 
 
 def program_valuation(report: dict | None, material: Material) -> str:
@@ -101,7 +101,8 @@ def _verified_facts(report: dict | None, problems: list[dict], *, reviewed: bool
         return {}
     # A carried issue retains its original target. Reordering/replacing a draft can move that
     # disputed claim; without a new position mapping no subset is safe to endorse.
-    if any(p.get("id") and p.get("draft_sha256") != digest(report) for p in problems):
+    draft_sha256 = digest(report)
+    if any(p.get("id") and p.get("draft_sha256") != draft_sha256 for p in problems):
         return {}
     flagged = set()
     for problem in problems:

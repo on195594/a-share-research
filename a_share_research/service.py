@@ -358,11 +358,13 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
         raise RequestError("报告尚未就绪或状态不一致", 409)
     body = report_body.load_report_body(row["body"])
     stored = body["stored"]
-    if "review_audit" in stored:
-        stored = stored | {"review_audit": audit_view(stored["review_audit"])}
     material = json.loads(row["material"] or "null")
     data = material["data"] if material else {}
     extra = data.get("extra", {})
+    diagnostic = diagnostics(row["status"], stored, gaps=extra.get("gaps"),
+                             announcement_searches=extra.get("announcement_searches"))
+    if "review_audit" in stored:
+        stored = stored | {"review_audit": diagnostic["review_audit"]}
     evidence = {"table": body["table"],
                 "market_date": body.get("market_date"), "material_sha256": body.get("material_sha256"),
                 "methods_used": extra.get("methods_used", [])}
@@ -387,8 +389,7 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
                          "missing": body.get("gaps", extra.get("gaps", [])),
                          "announcement_searches": extra.get("announcement_searches", []),
                          "limits": "覆盖已读取的披露和财务数据；公告检索范围单独列出，历史结果不自动刷新。"}}
-    result["diagnostics"] = diagnostics(row["status"], stored, gaps=extra.get("gaps"),
-                                        announcement_searches=extra.get("announcement_searches"))
+    result["diagnostics"] = diagnostic
     if not compact:
         return result  # Keep the original full evidence wire contract.
     result["view"] = "compact"
@@ -457,9 +458,11 @@ def run_budget(conn, run_id: int) -> dict:
 
 def diagnostics(status: str, body: dict, *, gaps: list | None = None,
                 announcement_searches: list | None = None, report_available: bool = True) -> dict:
-    problems = body.get("problems", [i for i in body.get("review_audit", {}).get("issues", [])
-                                     if i.get("status") == "unresolved"])
-    problems = [issue_view(i) for i in problems if isinstance(i, dict)]
+    audit = audit_view(body.get("review_audit"))
+    if "problems" in body:
+        problems = [issue_view(i) for i in body["problems"] if isinstance(i, dict)]
+    else:
+        problems = [i for i in audit["issues"] if i.get("status") == "unresolved"] if audit else []
     missing = body.get("gaps", gaps or [])
     gaps_basis = "report" if "gaps" in body else "material_snapshot" if gaps is not None else "unavailable"
     next_step = "历史报告不自动刷新；追问先核查是否有新披露。"
@@ -470,7 +473,7 @@ def diagnostics(status: str, body: dict, *, gaps: list | None = None,
                      if report_available else "尚未形成报告；先查看 error 与 diagnostics.gaps，缩小到一个关键缺口；继续研究须另行确认，不自动重跑。")
     return {"status": "passed" if status == "done" else "review_failed" if status == "failed" and problems else status,
             "problems": problems,
-            "failure": body.get("failure"), "review_audit": audit_view(body.get("review_audit")),
+            "failure": body.get("failure"), "review_audit": audit,
             "review_binding": binding_view(body.get("review_binding")),
             "stop_reasons": body.get("stop_reasons", []), "gaps": missing, "gaps_basis": gaps_basis, "next_step": next_step,
             "announcement_searches": body.get("announcement_searches", announcement_searches or []),

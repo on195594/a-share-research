@@ -18,7 +18,8 @@ from a_share_research.core import stock_codes
 from a_share_research.core.providers.tushare_common import TushareHTTPError
 from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import ResearchSession
-from a_share_research.reviewing import ReviewLedger, digest
+from a_share_research.gate import digest
+from a_share_research.reviewing import ReviewLedger
 from a_share_research.material import (Material, ResearchError, ScopeError, estimate_rows, estimate_source, gather,
                                         replay_material)
 from a_share_research.drafts import _verified_facts, open_questions, published

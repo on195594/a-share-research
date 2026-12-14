@@ -20,7 +20,7 @@ from policy.helpers import holding_facts
 
 
 SOURCE = Path(os.environ.get('POLICY_SAMPLES', Path.home() / '.local/share/a-share-research-evaluations/policy-samples/policy-evaluations-20261120.json.gz'))
-if not SOURCE.exists():
+if not SOURCE.exists() and not os.environ.get('REQUIRE_POLICY_SAMPLES'):
     pytest.skip(f'private policy samples not found: {SOURCE}', allow_module_level=True)
 with gzip.open(SOURCE, 'rt', encoding='utf-8') as stream:
     SAMPLES = json.load(stream)

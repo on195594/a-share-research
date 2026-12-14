@@ -8,7 +8,8 @@ import pytest
 from a_share_research.checking import check
 from a_share_research.drafts import RepairFormatError, indexed_draft, merge_repair_patch
 from a_share_research.material import Material
-from a_share_research.reviewing import ReviewLedger, ReviewFormatError, digest
+from a_share_research.gate import digest
+from a_share_research.reviewing import ReviewLedger, ReviewFormatError
 from a_share_research.sources import Document
 
 DATA = Path(__file__).parent / "data"

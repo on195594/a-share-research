@@ -20,7 +20,7 @@ from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.core.json_schema import strict_tool_schema
 from a_share_research.material import financial_table
 from a_share_research.prompts import render_prompt
-from a_share_research.reviewing import digest
+from a_share_research.gate import digest
 
 log = logging.getLogger(__name__)
 

@@ -1,9 +1,8 @@
 """Versioned, draft-bound review decisions. Pure state transitions, never model calls."""
 from copy import deepcopy
-import hashlib
-import json
 import re
 
+from a_share_research import gate
 from a_share_research.evidence import citation_errors
 
 
@@ -11,24 +10,24 @@ class ReviewFormatError(ValueError):
     pass
 
 
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
-                                     separators=(",", ":"), allow_nan=False).encode()).hexdigest()
-
-
 def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def _strings(value, fields):
-    return {k: value[k] for k in fields if isinstance(value.get(k), str)} if isinstance(value, dict) else {}
+def _objects(value):
+    if isinstance(value, list):
+        yield from (item for item in value if isinstance(item, dict))
+
+
+def _strings(value: dict, fields):
+    return {k: value[k] for k in fields if isinstance(value.get(k), str)}
 
 
 def _cites_view(cites):
     result = []
-    for cite in cites if isinstance(cites, list) else []:
+    for cite in _objects(cites):
         clean = _strings(cite, ("ref", "period", "source", "quote", "source_code", "source_period"))
-        if isinstance(cite, dict) and type(cite.get("page")) is int:
+        if type(cite.get("page")) is int:
             clean["page"] = cite["page"]
         if clean:
             result.append(clean)
@@ -36,9 +35,9 @@ def _cites_view(cites):
 
 
 def _decision_view(value):
-    clean = _strings(value, ("id", "status", "reason"))
     if not isinstance(value, dict):
-        return clean
+        return {}
+    clean = _strings(value, ("id", "status", "reason"))
     if isinstance(value.get("targets"), list):
         clean["targets"] = [v for v in value["targets"] if isinstance(v, str)]
     if "evidence" in value:
@@ -46,11 +45,9 @@ def _decision_view(value):
     return clean
 
 
-def issue_view(value):
+def issue_view(value: dict):
     clean = _strings(value, ("id", "type", "where", "problem", "importance", "status", "draft_sha256",
                              "material_sha256", "reviewed_draft_sha256", "reviewed_material_sha256"))
-    if not isinstance(value, dict):
-        return clean
     if "evidence" in value:
         clean["evidence"] = _cites_view(value["evidence"])
     if "resolution" in value:
@@ -58,14 +55,12 @@ def issue_view(value):
     return clean
 
 
-def _round_view(value):
+def _round_view(value: dict):
     clean = _strings(value, ("draft_sha256", "material_sha256"))
-    if not isinstance(value, dict):
-        return clean
     if type(value.get("version")) is int:
         clean["version"] = value["version"]
     for key, project in (("issues", issue_view), ("resolutions", _decision_view), ("risk_resolutions", _decision_view)):
-        clean[key] = [project(v) for v in value.get(key, []) if isinstance(v, dict)] if isinstance(value.get(key), list) else []
+        clean[key] = [project(v) for v in _objects(value.get(key))]
     return clean
 
 
@@ -74,10 +69,8 @@ def audit_view(value):
     if not isinstance(value, dict):
         return None
     clean = {"version": value.get("version") if type(value.get("version")) is int else None,
-             "issues": [issue_view(i) for i in value.get("issues", []) if isinstance(i, dict)]
-                       if isinstance(value.get("issues"), list) else [],
-             "rounds": [_round_view(r) for r in value.get("rounds", []) if isinstance(r, dict)]
-                       if isinstance(value.get("rounds"), list) else []}
+             "issues": [issue_view(i) for i in _objects(value.get("issues"))],
+             "rounds": [_round_view(r) for r in _objects(value.get("rounds"))]}
     risks = value.get("protected_risks")
     clean["protected_risks"] = {key: _strings(risk, ("text",)) | {"cites": _cites_view(risk.get("cites"))}
                                 for key, risk in (risks if isinstance(risks, dict) else {}).items()
@@ -114,9 +107,9 @@ class ReviewLedger:
     def protect_risks(self, report):
         if not isinstance(report, dict):
             return
-        for risk in report.get("risks", []) if isinstance(report.get("risks"), list) else []:
-            if isinstance(risk, dict) and _text(risk.get("text")):
-                key = "risk-" + digest(risk)[:20]
+        for risk in _objects(report.get("risks")):
+            if _text(risk.get("text")):
+                key = "risk-" + gate.digest(risk)[:20]
                 self.risks.setdefault(key, deepcopy(risk))
 
     def pending(self):
@@ -126,12 +119,12 @@ class ReviewLedger:
         return {key: risk for key, risk in self.risks.items() if risk not in report.get("risks", [])}
 
     def request(self, report, material_sha256):
-        return {"version": 1, "draft_sha256": digest(report), "material_sha256": material_sha256,
+        return {"version": 1, "draft_sha256": gate.digest(report), "material_sha256": material_sha256,
                 "unresolved_issues": self.pending(), "changed_risks": self.risk_changes(report)}
 
     def accept(self, payload, report, registry, table, material_sha256):
         """Validate atomically; malformed or incomplete output leaves all pending issues intact."""
-        draft = digest(report)
+        draft = gate.digest(report)
         # JSON Schema const 1 also accepts 1.0; the protocol requires an integer.
         if (type(payload["version"]) is not int or payload["draft_sha256"] != draft
                 or payload["material_sha256"] != material_sha256):
@@ -160,17 +153,19 @@ class ReviewLedger:
 
         pending = {i["id"]: i for i in self.pending()}
         decisions(payload["resolutions"], pending)
-        updated = deepcopy(self.issues)
+        updated = self.issues.copy()
         for resolution in payload["resolutions"]:
+            original = pending[resolution["id"]]
             status = resolution["status"]
             if status == "unresolved" and not _text(resolution["reason"]):
                 raise ReviewFormatError(f"{resolution['id']}：未解决的复核问题须附理由")
             if status != "unresolved":
-                original = pending[resolution["id"]]
                 proof(resolution, targets=status == "resolved",
                       removable=original["type"] != "omission" and original["where"] != "missing")
-            updated[resolution["id"]] |= {"status": status, "resolution": _decision_view(resolution),
-                                           "reviewed_draft_sha256": draft, "reviewed_material_sha256": material_sha256}
+            updated[resolution["id"]] = original | {
+                "status": status, "resolution": _decision_view(resolution),
+                "reviewed_draft_sha256": draft, "reviewed_material_sha256": material_sha256,
+            }
 
         changes = self.risk_changes(report)
         decisions(payload["risk_resolutions"], changes)
@@ -188,7 +183,7 @@ class ReviewLedger:
                 raise ReviewFormatError(f"issues[{index}]：omission/claim 必须指向有效的已存证据"
                                         + ("：" + "；".join(errors) if errors else ""))
             clean_issue = issue_view(issue)
-            key = digest(clean_issue)
+            key = gate.digest(clean_issue)
             if key in seen:
                 raise ReviewFormatError("新增复核问题重复")
             seen.add(key)
