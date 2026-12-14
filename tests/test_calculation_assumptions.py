@@ -129,7 +129,8 @@ def test_explicit_long_horizon_and_conservative_loss_are_computed_not_just_formu
         assert Decimal(row["exact_values"]["result"]) == expected
         assert row["unit"] == "%" and "假设" in row["calculation"]["precision"]
         assert row["calculation"]["assumptions"][-1]["value"] == str(years)
-        assert float(years) in checking._candidates([{"ref": row["id"]}], m)
+        candidates = checking._candidate_entries([{"ref": row["id"]}], {row["id"]: row}, m.source_registry())
+        assert any(c.value == years and c.assumed for c in candidates)
         rows.append(row)
     assert len(rows) == 3
     if code == "601728" and years == 3:
@@ -169,6 +170,24 @@ def test_assumption_only_figure_must_be_stated_as_conditional():
     for text in (f"归母净利润为{result}亿元。", "利润保留系数为0.8。"):
         assert any("显式假设" in p for p in stress_problems(m, text, row)), text
     assert any("找不到" in p for p in stress_problems(m, "假设下降后归母净利润为123.45亿元。", row))
+
+
+def test_factual_support_wins_over_identical_assumption_only_where_available():
+    m, _ = stress()
+    # Reuse Gree's disclosed profit as a flat-profit scenario, with no factual operand.
+    amount = next(r for r in m.table if r["id"] == "T.net_profit")["values"]["2025-12-31"]
+    flat = calculate(m.table, "利润持平", "multiply",
+                     {"assumption": "情景利润基数", "value": amount, "unit": "亿元"},
+                     {"assumption": "假设持平", "value": "1", "unit": "倍"})
+    m.table.append(flat)
+    text = f"归母净利润为{amount}亿元。"
+    cites = [{"ref": flat["id"]}]
+    draft = {"summary": "需要谨慎：" + text, "financial": [{"text": text, "cites": cites}]}
+    # Summary can use the whole table, but the item initially cites only the scenario.
+    problems = [p for p in checking.check(draft, m) if p["where"] in {"summary", "financial[0]"}]
+    assert len(problems) == 1 and problems[0]["where"] == "financial[0]" and "显式假设" in problems[0]["problem"]
+    cites.append({"ref": "T.net_profit", "period": "2025-12-31"})
+    assert not [p for p in checking.check(draft, m) if p["where"] in {"summary", "financial[0]"}]
 
 
 def test_checkpoint_threshold_from_assumption_needs_no_conditional_wording():

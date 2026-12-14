@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from a_share_research import checking, db, disclosure_checks, evidence, market, research
+from a_share_research import checking, db, disclosure_checks, market, research
 from a_share_research.material import Material, dividend_status, dividend_ttm, financial_table
 from a_share_research.research_tools import calculate
 from a_share_research.sources import Document
@@ -77,9 +77,8 @@ def test_forecast_bounds_become_citable_rows(tmp_path, monkeypatch):
                                                             for r in (high, low)))
     assert Decimal(width["exact_values"]["result"]) == Decimal("0.0650")
     cites = [{"ref": r["id"], "period": "2025-12-31"} for r in (low, high)]
-    supported = checking._candidates(cites, held)
-    assert all(evidence.supported(value, decimals, supported)
-               for value, decimals in checking._checked_figures("预告2,691万元至3,341万元。", held, cites))
+    draft = {"financial": [{"text": "预告2,691万元至3,341万元。", "cites": cites}]}
+    assert not [p for p in checking.check(draft, held) if p["where"] == "financial[0]" or p.get("type") == "source_input"]
     assert low["note"] in held.prompt_block()
     # The year has no income query without an express row, and no scan judgment travels.
     assert [api for api, _ in client.calls] == ["forecast", "express"]
@@ -217,9 +216,8 @@ def test_market_ratio_rows_state_their_basis_and_stay_citable():
     for key in ("M.pb", "M.dv_ttm"):  # Quoting the market fact alone stays valid.
         cites = [{"ref": key, "period": day}]
         value = rows[key]["values"][day]
-        assert evidence.citation_errors(cites, held.source_registry(), table) == []
-        assert all(evidence.supported(v, d, checking._candidates(cites, held))
-                   for v, d in checking._checked_figures(f"当前为{value}。", held, cites))
+        draft = {"financial": [{"text": f"当前为{value}。", "cites": cites}]}
+        assert not [p for p in checking.check(draft, held) if p["where"] == "financial[0]" or p.get("type") == "source_input"]
 
 
 @pytest.mark.parametrize("ratio", ["M.pb", "M.dv_ttm"])

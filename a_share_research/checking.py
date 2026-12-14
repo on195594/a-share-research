@@ -9,11 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 from a_share_research import agenda, evidence, forecasts, stance as stances, valuation
 from a_share_research.core import stock_codes
 from a_share_research.core.json_schema import validation_message
-from a_share_research.evidence import (
-    CheckedFigure, SupportCandidate, checked_numbers as _checked_numbers,
-    normalize_currency_unit as _normalize_currency_unit,
-    supported_figure as _supported_figure,
-)
+from a_share_research.evidence import CheckedFigure, SupportCandidate, normalize_currency_unit
 from a_share_research.material import Material
 from a_share_research.report import SourceDoc, VERDICTS, citing_items
 
@@ -52,28 +48,12 @@ def _threshold_key(match: re.Match) -> tuple[Decimal, str]:
             (match["unit"] or "").replace("％", "%"))
 
 
-def _cited_rows(cites, rows):
-    """Follow the stored inputs of each cited calculation once, including shared or cyclic chains."""
-    pending = [c["ref"] for c in cites if isinstance(c.get("ref"), str)]
-    seen = set()
-    while pending:
-        ref = pending.pop()
-        if ref in seen or ref not in rows:
-            continue
-        seen.add(ref)
-        row = rows[ref]
-        calc = row.get("calculation") or {}
-        yield ref, row
-        pending.extend(i["ref"] for i in calc.get("inputs", []) if "ref" in i)
-
-
-def _scrub_text(text: str, material: Material, cites=()) -> str:
+def _scrub_text(text: str, material: Material, linked: dict[str, dict]) -> str:
     """Only the explicit threshold occurrence is a question term; equal factual amounts still need sources."""
     # Session counts are measurement windows, not financial values. Derive them from
     # the cited calculation's actual stored daily series; never whitelist the numeral.
-    rows = {r["id"]: r for r in material.table}
     windows, names = set(), set()
-    for _, row in _cited_rows(cites, rows):
+    for row in linked.values():
         calc = row.get("calculation", {})
         names.update(INDEX_NAME.findall(str(row.get("label", ""))))
         source = row.get("source", {})
@@ -86,7 +66,7 @@ def _scrub_text(text: str, material: Material, cites=()) -> str:
         if calc.get("operation") != "change_pct" or len(inputs) != 2:
             continue
         left, right = inputs
-        row = rows.get(left.get("ref"), {})
+        row = linked.get(left.get("ref"), {})
         if left.get("ref") != right.get("ref") or row.get("source", {}).get("api") != "fut_daily":
             continue
         days = sorted(row.get("values", {}))
@@ -110,72 +90,43 @@ def _scrub_text(text: str, material: Material, cites=()) -> str:
     return _without_codes(text, material)
 
 
-def _extract_figures(text: str, material: Material, cites=()) -> list[CheckedFigure]:
-    return _checked_numbers(_scrub_text(text, material, cites))
+def _row_values(row: dict, period: str | None = None) -> list[SupportCandidate]:
+    unit = normalize_currency_unit(row.get("unit"))
+    assumed = bool((row.get("calculation") or {}).get("assumptions"))
+    return [SupportCandidate(float(value), unit, assumed)
+            for field in ("values", "exact_values") for key, value in row.get(field, {}).items()
+            if not period or period == key or row["id"].startswith("C.")]
 
 
-def _checked_figures(text: str, material: Material, cites=()) -> list[tuple[float, int]]:
-    return [(f.value, f.decimals) for f in _extract_figures(text, material, cites)]
-
-
-def _assumed(row: dict) -> bool:
-    return bool((row.get("calculation") or {}).get("assumptions"))
-
-
-def _candidate_entries(cites: list[dict], material: Material, *, facts_only=False) -> list[SupportCandidate]:
-    """Values the cites can support; `facts_only` drops results and operands that rest on explicit assumptions."""
-    rows = {r["id"]: r for r in material.table}
-    registry = None
+def _candidate_entries(cites: list[dict], rows: dict[str, dict], registry: dict) -> list[SupportCandidate]:
     values: list[SupportCandidate] = []
     for cite in cites:
-        if "ref" in cite and cite["ref"] in rows:
+        if "ref" in cite:
             row = rows[cite["ref"]]
-            row_unit = _normalize_currency_unit(row.get("unit"))
+            values += _row_values(row, cite.get("period"))
             calc = row.get("calculation") or {}
-            if not (facts_only and _assumed(row)):
-                for fld in ("values", "exact_values"):
-                    cited = row.get(fld, {})
-                    values += [SupportCandidate(float(v), row_unit) for p, v in cited.items()
-                               if not cite.get("period") or cite["period"] == p or row["id"].startswith("C.")]
             inputs = calc.get("inputs", [])
             normalized = calc.get("normalized_inputs") or [{} for _ in inputs]
             for raw, norm in zip(inputs, normalized):
-                if facts_only and ("assumption" in raw or raw.get("assumptions")):
-                    continue
-                values += [SupportCandidate(float(i["value"]), _normalize_currency_unit(i.get("unit")))
+                # A factual operand remains factual even when the result depends on an assumption.
+                assumed = "assumption" in raw or bool(raw.get("assumptions"))
+                values += [SupportCandidate(float(i["value"]), normalize_currency_unit(i.get("unit")), assumed)
                            for i in (raw, norm) if "value" in i]
-            if not facts_only:
-                values += [SupportCandidate(float(i["value"]), _normalize_currency_unit(i.get("unit")))
-                           for i in calc.get("assumptions", []) if "value" in i]
-        elif "quote" in cite:
+            values += [SupportCandidate(float(i["value"]), normalize_currency_unit(i.get("unit")), assumed=True)
+                       for i in calc.get("assumptions", []) if "value" in i]
+        else:
             values += evidence.quote_candidates(cite["quote"])
-            registry = registry or material.source_registry()
             values += [SupportCandidate(float(v)) for v in evidence.rejoined_numbers(cite, registry)]
     return values
-
-
-def _candidates(cites: list[dict], material: Material, *, facts_only=False) -> list[float]:
-    return [c.value for c in _candidate_entries(cites, material, facts_only=facts_only)]
-
-
-def _table_candidates(table: list[dict], *, facts_only: bool = False) -> list[SupportCandidate]:
-    return [
-        SupportCandidate(float(v), _normalize_currency_unit(r.get("unit")))
-        for r in table if not (facts_only and _assumed(r))
-        for fld in ("values", "exact_values")
-        for v in r.get(fld, {}).values()
-    ]
 
 
 def _format_figure(fig: CheckedFigure) -> str:
     return f"-{fig.value:g}" if fig.sign == -1 and fig.value else f"{fig.value:g}"
 
 
-def _stale_valuation(cites: list[dict], material: Material, value) -> list[str]:
+def _stale_valuation(linked: dict[str, dict], current: dict | None) -> list[str]:
     """Program valuation rows (directly or through a calculation) must price this draft's scenarios."""
-    rows = {r["id"]: r for r in material.table}
-    current = valuation.pricing_inputs(value)
-    return sorted(ref for ref, row in _cited_rows(cites, rows) if (calc := row.get("calculation"))
+    return sorted(ref for ref, row in linked.items() if (calc := row.get("calculation"))
                   and calc.get("operation") == valuation.PROGRAM_OPERATION and calc.get("valuation") != current)
 
 
@@ -229,7 +180,7 @@ def _has_revaluation_evidence(cites: list[dict], material: Material, anchor: dic
                 return True
         return False
 
-    pending = [c.get("ref") for c in cites if isinstance(c.get("ref"), str)]
+    pending = [c["ref"] for c in cites if isinstance(c.get("ref"), str)]
     seen = set()
     while pending:
         ref = pending.pop()
@@ -388,7 +339,8 @@ def check(report: dict, material: Material) -> list[dict]:
         problems.append({"where": "summary", "problem": "summary 必须以结论词开头"})
     if REF_IN_TEXT.search(summary):
         problems.append({"where": "summary", "problem": "summary 中不要写出处编号"})
-    all_cites = []
+    summary_rows = {}
+    summary_candidates = []
     sections = [*SECTIONS]
     if material.extra.get("question") or report.get("answer"):
         sections.append("answer")
@@ -424,6 +376,7 @@ def check(report: dict, material: Material) -> list[dict]:
                      for p in stances.problems(stance, material.table, None if val_problems else value, material.market_date)]
     if isinstance(stance, dict):
         item_sections.append(("stance.text", [stance]))
+    pricing = valuation.pricing_inputs(value)
     for section, items in item_sections:
         whole = section.split(".")[0] if "." in section else None  # one-object fields: valuation, stance
         if items is None or (not items and section != "methods"):
@@ -442,66 +395,53 @@ def check(report: dict, material: Material) -> list[dict]:
                 problems.append({"where": where, "problem": "没有出处"})
             if section == "checkpoints" and "forecast" in item:
                 problems += [{"where": where, "problem": p} for p in forecasts.problems(item["forecast"], material.table)]
-            errors = evidence.citation_errors(cites, registry, material.table)
+            errors, linked = evidence.check_citations(cites, registry, material.table)
             problems += [{"where": where, "problem": error, "type": "citation_calculation"} for error in errors]
             if errors:
                 continue
-            if stale := _stale_valuation(cites, material, report.get("valuation")):
+            if stale := _stale_valuation(linked, pricing):
                 problems.append({"where": where, "type": "citation_calculation", "problem":
                                  f"{'、'.join(stale)} 按另一组估值情景测算，与本稿 valuation 的 basis/years/scenarios/payout_pct 不一致；"
                                  "请按最终 valuation 重新调用 valuation 工具并引用新行"})
                 continue
-            text = str(item.get("text", ""))
-            candidates = _candidate_entries(cites, material)
-            scrubbed = _scrub_text(text, material, cites)
-            figures = _checked_numbers(scrubbed)
-            for figure in figures:
-                if not _supported_figure(figure, candidates):
-                    problems.append({"where": where, "problem": f"数字 {_format_figure(figure)} 在所引出处中找不到"})
-            # A checkpoint line is the author's own forward-looking threshold, never read as a disclosed fact.
-            if section != "checkpoints":
-                problems += [{"where": where, "problem": p}
-                             for p in _unmarked_assumptions(text, material, cites, candidates,
-                                                            _candidate_entries(cites, material, facts_only=True),
-                                                            scrubbed=scrubbed, figures=figures)]
-            all_cites += cites
+            candidates = _candidate_entries(cites, linked, registry)
+            scrubbed = _scrub_text(item["text"], material, linked)
+            problems += _figure_problems(scrubbed, candidates, where, checkpoint=section == "checkpoints")
+            summary_rows.update(linked)
+            summary_candidates += candidates
     # A full rewrite is raw model output, so the key may be echoed back in any shape.
     for i, note in enumerate(report.get("repair_rebuttals") or []):
         errors = evidence.citation_errors(note.get("evidence") if isinstance(note, dict) else None,
                                           registry, material.table)
         problems += [{"where": f"repair_rebuttals[{i}]", "problem": error, "type": "citation_calculation"}
                      for error in errors]
-    candidates = _candidate_entries(all_cites, material) + _table_candidates(material.table)
-    scrubbed_summary = _scrub_text(summary, material, all_cites)
-    summary_figures = _checked_numbers(scrubbed_summary)
-    for figure in summary_figures:
-        if not _supported_figure(figure, candidates):
-            problems.append({"where": "summary", "problem": f"数字 {_format_figure(figure)} 在报告出处与表中找不到"})
-    facts = _candidate_entries(all_cites, material, facts_only=True) + _table_candidates(material.table, facts_only=True)
-    problems += [{"where": "summary", "problem": p}
-                 for p in _unmarked_assumptions(summary, material, all_cites, candidates, facts,
-                                                scrubbed=scrubbed_summary, figures=summary_figures)]
+    for row in material.table:
+        summary_candidates += _row_values(row)
+    problems += _figure_problems(_scrub_text(summary, material, summary_rows), summary_candidates, "summary")
     return problems
 
 
 ASSUMPTION_MARK = re.compile(r"假设|假定|测算|情景|压力|若|如果|倘若")
 
 
-def _unmarked_assumptions(text: str, material: Material, cites: list[dict],
-                          candidates: list[SupportCandidate], facts: list[SupportCandidate],
-                          *, scrubbed: str | None = None, figures: list[CheckedFigure] | None = None) -> list[str]:
-    """A figure only an explicit-assumption calculation supports must be stated as conditional in its sentence."""
-    if scrubbed is None:
-        scrubbed = _scrub_text(text, material, cites)
-    if figures is None:
-        figures = _checked_numbers(scrubbed)
-    out = []
-    for sentence in re.finditer(r"[^。；;！？!?\n]+[。；;！？!?\n]?", scrubbed):
+def _figure_problems(text: str, candidates: list[SupportCandidate], where: str, *, checkpoint: bool = False) -> list[dict]:
+    missing = "报告出处与表" if where == "summary" else "所引出处"
+    problems, assumed = [], []
+    for figure in evidence.checked_numbers(text):
+        support = evidence.figure_support(figure, candidates)
+        if support is None:
+            problems.append({"where": where, "problem": f"数字 {_format_figure(figure)} 在{missing}中找不到"})
+        elif support.assumed and not checkpoint:
+            assumed.append(figure)
+    # Report missing numbers first. Checkpoint thresholds need support but not conditional wording.
+    if not assumed:
+        return problems
+    for sentence in re.finditer(r"[^。；;！？!?\n]+[。；;！？!?\n]?", text):
         if ASSUMPTION_MARK.search(sentence[0]):
             continue
-        start, end = sentence.span()
-        for figure in figures:
-            if start <= figure.start < end and _supported_figure(figure, candidates) and not _supported_figure(figure, facts):
-                out.append(f"数字 {_format_figure(figure)} 只来自显式假设的测算；请在同一句写明假设或测算条件（如“假设……测算为”），"
-                           "不要写成已披露事实")
-    return out
+        for figure in assumed:
+            if sentence.start() <= figure.start < sentence.end():
+                problems.append({"where": where, "problem":
+                                 f"数字 {_format_figure(figure)} 只来自显式假设的测算；请在同一句写明假设或测算条件（如“假设……测算为”），"
+                                 "不要写成已披露事实"})
+    return problems

@@ -303,12 +303,14 @@ def _quote_error(cite, source):
             f"不连续处用……分隔且每段至少 {MIN_SEGMENT} 字，不要拼接表格单元或改写")
 
 
-def citation_errors(cites, registry, table):
+def check_citations(cites, registry, table) -> tuple[list[str], dict[str, dict]]:
+    """Return errors and the cited calculation chain; invalid citations grant no rows."""
     if not isinstance(cites, list) or not all(isinstance(c, dict) for c in cites):
-        return ["出处必须是对象数组"]
+        return ["出处必须是对象数组"], {}
     errors = []
     rows = {r["id"]: r for r in table}
-    pending = [c.get("ref") for c in cites if isinstance(c.get("ref"), str)]
+    # Follow stored inputs once per row, including shared and cyclic chains.
+    pending = [c["ref"] for c in cites if isinstance(c.get("ref"), str)]
     linked = {}
     while pending:
         ref = pending.pop()
@@ -342,6 +344,11 @@ def citation_errors(cites, registry, table):
             for field in ("code", "period"):
                 if cite.get("source_" + field) and cite["source_" + field] != source["document"][field]:
                     errors.append("所声明的原文主体或报告期与来源不符")
+    return errors, {} if errors else linked
+
+
+def citation_errors(cites, registry, table):
+    errors, _ = check_citations(cites, registry, table)
     return errors
 
 
@@ -402,6 +409,7 @@ class CheckedFigure:
 class SupportCandidate:
     value: float
     unit: str | None = None
+    assumed: bool = False
 
 
 def normalize_currency_unit(unit: str | None) -> str | None:
@@ -429,17 +437,22 @@ def _trailing_negative_cue(after: str) -> bool:
     return bool(_NEGATIVE_CUE_RE.search(after[: end.start() if end else None][:16]))
 
 
+def _number_tokens(cleaned: str):
+    for match in NUMBER.finditer(cleaned):
+        clean = _normalize_number_token(match[0])
+        decimals = len(clean.partition(".")[2])
+        raw = float(clean)
+        if decimals == 0 and (abs(raw) <= 12 or 1900 <= abs(raw) <= 2100):
+            continue  # ordinals, months, years
+        yield match, raw, decimals
+
+
 def checked_numbers(text: str) -> list[CheckedFigure]:
     cleaned = _blank_iso_dates(text)
     out = []
-    for match in NUMBER.finditer(cleaned):
+    for match, raw, decimals in _number_tokens(cleaned):
         token = match[0]
-        clean = _normalize_number_token(token)
-        decimals = len(clean.split(".")[1]) if "." in clean else 0
-        raw = float(clean)
         value = abs(raw)
-        if decimals == 0 and (value <= 12 or 1900 <= value <= 2100):
-            continue  # ordinals, months, years
         before = cleaned[:match.start()]
         if token.startswith("+"):
             sign: int | None = 1
@@ -463,18 +476,12 @@ def checked_numbers(text: str) -> list[CheckedFigure]:
 def quote_candidates(text: str) -> list[SupportCandidate]:
     cleaned = _blank_iso_dates(text)
     out = []
-    for match in NUMBER.finditer(cleaned):
+    for match, val, _ in _number_tokens(cleaned):
         token = match[0]
-        clean = _normalize_number_token(token)
-        decimals = len(clean.split(".")[1]) if "." in clean else 0
-        val = float(clean)
-        abs_val = abs(val)
-        if decimals == 0 and (abs_val <= 12 or 1900 <= abs_val <= 2100):
-            continue
         raw_before = cleaned[:match.start()]
         before, after = raw_before.rstrip(), cleaned[match.end():].lstrip()
         if _is_range_hyphen(token, raw_before):
-            val = abs_val
+            val = abs(val)
         if val >= 0 and any(before.endswith(left) and after.startswith(right)
                             for left, right in (("(", ")"), ("（", "）"))):
             if re.search(r"[,.]", token):
@@ -488,7 +495,9 @@ def quote_candidates(text: str) -> list[SupportCandidate]:
     return out
 
 
-def supported_figure(figure: CheckedFigure, candidates: list[SupportCandidate]) -> bool:
+def figure_support(figure: CheckedFigure, candidates: list[SupportCandidate]) -> SupportCandidate | None:
+    """A disclosed match takes precedence over a matching assumption, regardless of citation order."""
+    assumed = None
     tolerance = 0.5 * 10 ** -figure.decimals + 1e-9
     for cand in candidates:
         if figure.value > tolerance:
@@ -501,8 +510,10 @@ def supported_figure(figure: CheckedFigure, candidates: list[SupportCandidate]) 
         else:
             scales = SCALES
         if any(abs(abs(cand.value) * s - figure.value) <= tolerance for s in scales):
-            return True
-    return False
+            if not cand.assumed:
+                return cand
+            assumed = cand
+    return assumed
 
 
 def signed_numbers(text: str) -> list:
@@ -520,20 +531,3 @@ def signed_numbers(text: str) -> list:
         else:
             out.append(token)
     return out
-
-
-def numbers(text: str) -> list[tuple[float, int]]:
-    out = []
-    for token in NUMBER.findall(ISO_DATE.sub(" ", text)):
-        clean = _normalize_number_token(token)
-        decimals = len(clean.split(".")[1]) if "." in clean else 0
-        value = abs(float(clean))
-        if decimals == 0 and (value <= 12 or 1900 <= value <= 2100):
-            continue  # ordinals, months, years
-        out.append((value, decimals))
-    return out
-
-
-def supported(value: float, decimals: int, candidates: list[float]) -> bool:
-    tolerance = 0.5 * 10 ** -decimals + 1e-9
-    return any(abs(abs(c) * s - value) <= tolerance for c in candidates for s in SCALES)

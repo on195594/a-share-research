@@ -55,7 +55,6 @@ exclude = [
     "a_share_research/capital_simulation.py",
     "a_share_research/capital_snapshot.py",
     "a_share_research/charts.py",
-    "a_share_research/checking.py",
     "a_share_research/core/boards.py",
     "a_share_research/core/market_data.py",
     "a_share_research/core/providers/tushare_fundamentals.py",

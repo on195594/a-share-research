@@ -46,7 +46,9 @@ def test_changes_register_and_check_without_granting_unseen_numbers():
         expected = (Decimal(row['values'][days[-1]]) / Decimal(row['values'][days[-int(window)-1]]) - 1) * 100
         assert Decimal(calc['exact_values']['result']) == expected
         assert calc['calculation']['inputs'][0]['ref'] == row['id']
-        assert checking._checked_figures(f"{window}个交易日，{window}%", mat, [{'ref': calc['id']}]) == [(float(window), 0)]
+        # Only the measurement window is exempt; repeating it as a percentage needs evidence.
+        draft = report(financial=[{"text": f"{window}个交易日，{window}%", "cites": [{"ref": calc["id"]}]}])
+        assert checking.check(draft, mat) == [{"where": "financial[0]", "problem": f"数字 {window} 在所引出处中找不到"}]
         draft = report()
         draft['stance']['text'] = f"铝主力连续收盘价近{window}个交易日变化{calc['values']['result']}%，换月影响仍需考虑。"
         draft['stance']['cites'] = [{'ref': calc['id']}]
