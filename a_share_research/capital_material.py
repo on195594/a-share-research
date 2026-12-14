@@ -518,6 +518,8 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
                  '持仓加仓限 holding_cards 中 add_ready=true（收盘价不高于有效盲研卡买入门槛 add_threshold）。')
         position_references = dict(portfolio_risk_pct=round(current['total_stop_risk_pct'], 2),
             reference_reductions=current['reductions'], note='现有持仓仓位与止损预算超限仅作参考，不强迫卖出；但若要新增买入，须先满足政策止损风险上限且未触发停买线。')
+        previous = capital_recommendations.previous_change(
+            conn, snapshot.account_scope, capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json'))
         material = dict(close_day=close_day, snapshot=public,
                         policy_constraints=policy_constraints,
                         position_references=position_references,
@@ -526,4 +528,7 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
                         holding_cards=held, monitor=_monitor(conn, snapshot.evidence_refs['monitor_evaluation_ids']),
                         candidates=candidates,
                         comparisons=_material_comparisons(snapshot, parameters, held, candidates))
+        # Only an unexecuted change on the same book bears on today's choice; it is not a reason to repeat it.
+        if previous is not None and previous['same_book'] and previous['decision'] == 'change' and previous['net_shares']:
+            material['previous_change'] = {k: previous[k] for k in ('close_day', 'net_shares', 'valid_until')}
         return snapshot, parameters, material

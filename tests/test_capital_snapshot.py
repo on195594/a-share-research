@@ -807,3 +807,26 @@ def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
         untradeable = replace(snapshot, holdings=holdings | {'515800': blocked})
         requested = Leg('buy', '000982', 300, 'A通用')
         assert capital_material.cash_buy_legs(untradeable, parameters, requested) == [requested]
+
+
+def test_material_carries_only_an_unexecuted_change_on_the_same_book(account, monkeypatch):
+    conn, owner = account
+    monkeypatch.setattr(db, 'now', lambda: '2026-12-02T08:00:00+08:00')
+    snapshot, parameters, material = capital_material.prepare(conn)
+    assert 'previous_change' not in material
+    legs = [Leg('sell', '600991', 100)]
+    proposal = dict(decision='change', holdings={code: dict(reason='维持') for code in snapshot.holdings},
+                    changes=[dict(legs=[dict(side='sell', code='600991', shares=100)], funding_source='减持',
+                                  destination='现金', reason_vs_keep='降险', invalidating_evidence='回款改善',
+                                  valid_until='2026-12-03')])
+    capital_recommendations.save(conn, request_id=capital_recommendations.task_key(snapshot.account_scope, '2026-12-01'),
+                                 created_by=owner.key_id, snapshot=snapshot, proposal=proposal,
+                                 ruling=capital_material.rule(snapshot, parameters, legs),
+                                 candidate_codes=snapshot.candidate_closes, close_day='2026-12-01')
+    _, _, again = capital_material.prepare(conn)
+    assert again['previous_change'] == dict(close_day='2026-12-01', net_shares={'600991': -100}, valid_until='2026-12-03')
+    # Once the book differs the earlier change no longer describes an unexecuted choice.
+    freeze = capital_snapshot.freeze
+    monkeypatch.setattr(capital_snapshot, 'freeze', lambda *a, **k: replace(freeze(*a, **k), cash=snapshot.cash + 1))
+    _, _, moved = capital_material.prepare(conn)
+    assert 'previous_change' not in moved

@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
+import re
 import sqlite3
 
 import jsonschema
@@ -543,3 +544,38 @@ def test_card_gap_index_cannot_queue_an_empty_question(account):
     with pytest.raises(ledger.ProposalError, match=r'research\[0\]\.target\.index 指向空白问题'):
         ledger.validate_proposal(rotation() | dict(research=[dict(target=target)]), snapshot,
                                  snapshot.candidate_closes, [], gaps={'600981': ['  ']}, limit=2)
+
+
+def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_snapshot, web, mcp_http):
+    # Close days 2026-12-07 to 12-11: the book did not change while each day trimmed different holdings.
+    conn, creator, snapshot, token, _ = bound_snapshot
+    proposal = rotation()
+    proposal['holdings']['000980'] = dict(reason='订单仍按期交付')
+    first = save_for_close(conn, creator, snapshot, '2026-11-25', proposal)
+    trimmed = rotation()
+    trimmed['holdings']['000980'] = dict(reason='回款放缓')
+    trimmed['changes'][0]['legs'] = [dict(side='sell', code='600981', shares=200),
+                                     dict(side='sell', code='000980', shares=100),
+                                     dict(side='buy', code='000982', shares=100, framework='A通用')]
+    save_for_close(conn, creator, snapshot, '2026-11-26', trimmed)
+    rec = tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation']
+    assert rec['versus_previous'] == dict(
+        recommendation_id=first['id'], close_day='2026-11-25', decision='change', same_book=True,
+        net_shares={'000982': 100, '600981': -100}, valid_until='2026-12-01',
+        changes=[dict(code='000980', name='乙公司', previous=0, current=-100),
+                 dict(code='600981', name='甲公司', previous=-100, current=-200)])
+    text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home_page(page_request('/'), 'owner').body.decode()))
+    assert '相对 2026-11-25 的建议（账本此后未变，上次未执行）： 乙公司：不动 → 卖出 100 股' in text
+    assert '甲公司：卖出 100 股 → 卖出 200 股' in text
+
+    # The same trades again read as a repeat; once the owner posts, the book differs and nothing is compared.
+    save_for_close(conn, creator, snapshot, '2026-11-27', trimmed)
+    again = overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']['versus_previous']
+    assert again['same_book'] and again['changes'] == []
+    page = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home_page(page_request('/'), 'owner').body.decode()))
+    assert '与 2026-11-26 的建议相同；账本此后未变，上次未执行。' in page
+    moved = replace(snapshot, cash=snapshot.cash + 1)
+    save_for_close(conn, creator, moved, '2026-11-28', trimmed)
+    latest = overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']
+    assert latest['versus_previous']['same_book'] is False
+    assert 'versus-previous' not in web.home_page(page_request('/'), 'owner').body.decode()

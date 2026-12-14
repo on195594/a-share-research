@@ -109,6 +109,13 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     simulation = None
     if row['simulation'] is not None or row['simulation_error'] is not None:
         simulation = (json.loads(row['simulation']) if row['simulation'] is not None else {}) | dict(error=row['simulation_error'])
+    previous = capital_recommendations.previous_change(conn, account_scope, snapshot, before_id=row['id'])
+    if previous is not None:
+        current = capital_recommendations.net_trades(ruling['legs'])
+        previous['changes'] = [dict(code=code, name=names.get(code), previous=previous['net_shares'].get(code, 0),
+                                    current=current.get(code, 0))
+                               for code in sorted(previous['net_shares'].keys() | current.keys())
+                               if previous['net_shares'].get(code, 0) != current.get(code, 0)]
     ledger_updated, count = capital_recommendations.postings_since(conn, row['account_id'], snapshot)
     if count:
         trade_notice = f'快照后已入账 {count} 笔成交，本建议未计入，可按最新账本重算'
@@ -123,7 +130,7 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         cash_after=ruling['cash_after'], total_stop_risk_pct=ruling['total_stop_risk_pct'],
         policy_notice=_policy_notice(conn, snapshot),
         comparison=comparison, alternatives=alternatives, unknowns=unknowns,
-        trade_notice=trade_notice)
+        trade_notice=trade_notice, versus_previous=previous)
     return result
 
 
@@ -326,8 +333,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         same_book_as = None
         # The first simulated change claims its book, so an errored or unvalued first change hides nothing.
         if key and repeat_of is None and simulation is not None:
-            book = (origin, Decimal(row['cash']).normalize(),
-                    tuple(sorted((code, holding['shares']) for code, holding in holdings.items())))
+            book = (origin, *capital_recommendations.book_key(dict(cash=row['cash'], holdings=holdings)))
             same_book_as = books.setdefault(book, row['close_day'])
             same_book_as = None if same_book_as == row['close_day'] else same_book_as
         selection = []

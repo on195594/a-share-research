@@ -140,6 +140,38 @@ def postings_since(conn: sqlite3.Connection, account_id: str, snapshot: dict) ->
     return bool(counts), sum(counts)
 
 
+def book_key(snapshot: dict) -> tuple:
+    """The frozen book a recommendation was made for: book cash and the shares of every holding."""
+    return (Decimal(snapshot['cash']).normalize(),
+            tuple(sorted((code, holding['shares']) for code, holding in snapshot['holdings'].items())))
+
+
+def net_trades(ruling_legs: Sequence[dict]) -> dict[str, int]:
+    """Executable net shares per code, positive for a buy."""
+    net: dict[str, int] = {}
+    for leg in ruling_legs:
+        if leg['executed_shares']:
+            net[leg['code']] = net.get(leg['code'], 0) + leg['executed_shares'] * (1 if leg['side'] == 'buy' else -1)
+    return {code: shares for code, shares in sorted(net.items()) if shares}
+
+
+def previous_change(conn: sqlite3.Connection, scope: str, snapshot: dict, *, before_id: int | None = None) -> dict | None:
+    """The recommendation before before_id (or the latest one), and whether it was made for the same book.
+
+    The same book means the owner posted nothing since: a change on it was left unexecuted.
+    """
+    row = conn.execute('SELECT id, close_day, snapshot, proposal, ruling FROM capital_recommendations '
+                       'WHERE account_scope=? AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT 1',
+                       (scope, before_id, before_id)).fetchone()
+    if row is None:
+        return None
+    proposal, ruling = json.loads(row['proposal']), json.loads(row['ruling'])
+    return dict(recommendation_id=row['id'], close_day=row['close_day'], decision=proposal['decision'],
+                same_book=book_key(json.loads(row['snapshot'])) == book_key(snapshot),
+                net_shares=net_trades(ruling['legs']),
+                valid_until=max((change['valid_until'] for change in proposal['changes']), default=None))
+
+
 # The newest recommendation of any decision wins its close day, so a later keep stops an earlier change.
 LATEST_PER_CLOSE_DAY = (
     "NOT EXISTS (SELECT 1 FROM capital_recommendations newer "
