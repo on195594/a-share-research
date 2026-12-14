@@ -1,5 +1,6 @@
 """Stored report bodies and public projections. Model content is checked before publication."""
 import re
+from collections.abc import Mapping
 from datetime import date
 from typing import Annotated, Literal, NotRequired, Required, TypedDict, cast
 
@@ -477,7 +478,7 @@ _CURRENT_ADAPTER = TypeAdapter(CurrentReport)
 _STORED_ADAPTER = TypeAdapter(StoredReport)
 
 
-def validate(body: CurrentReport) -> None:
+def validate(body: Mapping[str, object]) -> None:
     """Check the original Python types before JSON encoding can coerce them."""
     _CURRENT_ADAPTER.validate_python(body, strict=True)
 

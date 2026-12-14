@@ -1,7 +1,7 @@
 """SQLite storage: runs, model calls, reports and candidate batches."""
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import hashlib
 import json
 import os
@@ -857,7 +857,7 @@ def save_material(conn, run_id: int, snapshot: dict) -> str:
 
 
 def save_report(conn, run_id: int, code: str, name: str, period: str, passed: bool,
-                verdict: str | None, body: report.CurrentReport) -> None:
+                verdict: str | None, body: Mapping[str, object]) -> None:
     report.validate(body)
     text = json.dumps(body, ensure_ascii=False, allow_nan=False)
     conn.execute(

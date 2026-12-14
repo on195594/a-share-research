@@ -270,9 +270,10 @@ def calculate_valuation(value: dict, material: Material, *, replay: bool = False
                 if response.get("reason"):
                     comparison["reason"] = response["reason"]
     try:
-        refs = {key: next((row["values"].get(material.market_date) for row in material.table
-                          if row["id"] == f"M.pe_ttm_5y_{key}"), None) for key in ("p30", "p50", "p70")}
-        reference = {k: float(v) for k, v in refs.items()} if all(v is not None for v in refs.values()) else None
+        refs = {key: pe for key in ("p30", "p50", "p70")
+                if (pe := next((row["values"].get(material.market_date) for row in material.table
+                                if row["id"] == f"M.pe_ttm_5y_{key}"), None)) is not None}
+        reference = {k: float(v) for k, v in refs.items()} if len(refs) == 3 else None
         return valuation.compute(value, material.table, material.market_date, pe_reference=reference, consensus=comparison)
     except valuation.CalculationError as exc:
         log.warning("valuation %s failed: %s", material.code, exc)
@@ -419,7 +420,9 @@ def _restore(conn, run_id: int, run, attempt: _Attempt, replay_of: int | None) -
 
 def _publish_session(session: ResearchSession, parent_id: int | None, identity: dict) -> None:
     """Assemble the report body from the finished session and publish it with its review binding."""
-    conn, run_id, material = session.conn, session.run_id, session.material
+    conn, run_id, material, deadline = session.conn, session.run_id, session.material, session.deadline
+    if deadline is None:
+        raise runner_process.RunnerError("pipeline_error", "研究会话缺少整体时限")
     report, problems, binding = session.finish()
     reviewed = binding["completed"]
     period = _coverage_period(material)
@@ -481,7 +484,7 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
             # The per-event outcome and the sources actually read, judged from the final body.
             body["events"] = [e | {"evidence": report_body.event_evidence(body, e)} for e in events]
         if "valuation" in report:
-            with runner_process.time_left(session.deadline):
+            with runner_process.time_left(deadline):
                 body["valuation_calc"] = calculate_valuation(report["valuation"], material,
                                                              replay=session.replay_sha256 is not None)
         if "stance" in report:

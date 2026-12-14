@@ -5,6 +5,7 @@ New reports choose 现在分批, 等价格 or 回避. A next-disclosure add_trig
 
 Position sizing stays with the policy layer; real orders stay solely with the account owner. See docs/judgment-validation.md.
 """
+from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal, DecimalException, localcontext
 from math import isfinite
@@ -48,7 +49,7 @@ def active_wait_price(row: dict, snapshot_date: date) -> float | None:
     return None
 
 
-def hurdle_price(card: dict) -> float | None:
+def hurdle_price(card: Mapping) -> float | None:
     """Read the frozen valuation's support price."""
     return ((card.get('valuation_calc') or {}).get('v2') or {}).get('support_below')
 
