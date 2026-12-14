@@ -10,7 +10,7 @@
 
 当前代码的 `JUDGMENT_CONTRACT = 27`。联合 SHA-256 锁定四阶段系统模板及协议、输出、补丁和事件模板、三项 MCP 提交与复核 Schema、判断常量及方法卡。修改这些输入时须审查摘要差异及 D1 契约语义。见[契约门禁](../tests/test_judgment_contract.py)。
 
-每次契约升级的 D1 验收须明确记录新版本的**独立二检兼容结论**：核查独立请求仍在首卡完成后受理，冻结材料仍绑定运行与报告且隔离前报与历史纠错，并运行 `tests/test_judgment_contract.py` 与 `tests/test_capital_decide.py -k zijin_confirmation`（分别执行）。契约 26 起默认准入（`contract.MIN_INDEPENDENT_SECOND_CHECK_CONTRACT`，上限为当前 `JUDGMENT_CONTRACT`），新版本继承准入；验收发现语义不兼容时，须在同一提交把该版本加入 `contract.REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS`。验收区分真实生产历史、隔离副本研究和构造测试。
+每次契约升级的 D1 验收须明确记录新版本的**独立二检兼容结论**：核查独立请求仍在首卡完成后受理，冻结材料仍绑定运行与报告且隔离前报与历史纠错，并运行 `tests/test_judgment_contract.py` 与 `tests/test_capital_decide.py -k zijin_confirmation`（分别执行）。契约 26 起默认准入（`contract.MIN_INDEPENDENT_SECOND_CHECK_CONTRACT`，上限为当前 `JUDGMENT_CONTRACT`），新版本继承准入；验收结论须记入 `tests/test_judgment_contract.py` 的 `SECOND_CHECK_REVIEWS`（漏记则测试失败），发现语义不兼容时，须在同一提交把该版本加入 `contract.REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS`。验收区分真实生产历史、隔离副本研究和构造测试。
 
 | 假设 | 前瞻比较口径 | 证伪条件 |
 |---|---|---|
