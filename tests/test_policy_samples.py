@@ -14,7 +14,7 @@ from a_share_research.account.reconciliation import Event
 from a_share_research.core.market_data import MarketDataResult, SHANGHAI_TZ
 from a_share_research.core.trading_costs import COMMISSION_RATE, STAMP_TAX_RATE
 from a_share_research.policy import monitor_engine as engine
-from a_share_research.policy.domain import PriceQuote, stop_phrase
+from a_share_research.policy.domain import PriceQuote
 from a_share_research.policy.models import DailyDropEscalation, L3Escalation, StopState
 from policy.helpers import holding_facts
 
@@ -26,11 +26,17 @@ with gzip.open(SOURCE, 'rt', encoding='utf-8') as stream:
     SAMPLES = json.load(stream)
 
 
+# Manually verified post-1bd3409/6d392ab wording for archived breached stop lines (never call production stop_phrase).
+# 华东医药(000963) 2026-11-20 policy.stop_alert-447: (24.824 - 24.76) / 24.824 = 0.2578...% -> 0.3%.
+ARCHIVED_BREACH_WORDING = {
+    '现价24.76 已跌破第一档止损24.824': '现价24.76，跌破第一档止损（低于止损线 0.3%），止损线24.824',
+}
+
+
 def reword_stop_lines(stdout):
-    """Archived stdout predates the tier wording of 1bd3409. Only the stop lines are rewritten; the rest stays exact."""
+    """Archived stdout predates 1bd3409/6d392ab. Rewrite only stop fragments using fixed verified text."""
     stdout = re.sub(r'（止损15%:([\d.]+) 20%:([\d.]+)）', r'（第一档止损 \1，第二档 \2）', stdout)
-    return re.sub(r'现价([\d.]+) 已跌破(第.档)止损([\d.]+)',
-                  lambda m: f'现价{m[1]}，{stop_phrase(m[2], Decimal(m[1]), Decimal(m[3]))}，止损线{m[3]}', stdout)
+    return re.sub(r'现价[\d.]+ 已跌破第.档止损[\d.]+', lambda m: ARCHIVED_BREACH_WORDING[m[0]], stdout)
 
 
 def assert_values(current, archived):
@@ -192,3 +198,24 @@ def test_policy_sample(sample):
             brief = engine.evaluate_daily_brief(current, dividends, today=date.fromisoformat(bundle['brief_today']))
             assert brief.status == expected['status']
             assert bool(brief.text) == bool(expected['stdout'])
+
+
+def test_stop_alert_447_huadong_2402_variant_catches_price_denominator():
+    # Minimal marked variant of archived policy.stop_alert-447 (华东医药 000963, stop1=24.824):
+    # substitute only quote price 24.76 -> 24.02 (from 2026-12-03 evaluation 1316, also in test_overview.py)
+    # because 24.76/24.824 rounds to 0.3% under both /stop and /price, whereas 24.02/24.824 gives 3.2% vs 3.3%.
+    sample = next(row for row in SAMPLES if row['action'] == 'policy.stop_alert' and row['id'] == 447)
+    bundle, expected = sample['input'], sample['result']
+    now = datetime.fromisoformat(bundle['now'])
+    cycles = [holding_facts(h, now.date()) for h in bundle['holdings']]
+    quotes = {k: PriceQuote.model_validate(q) if q else None for k, q in bundle['quotes'].items()}
+    quotes['000963'] = quotes['000963'].model_copy(update={'price': Decimal('24.02')})
+    result = engine.evaluate_stop_alert(cycles, quotes, now=now,
+                                        previous_state=StopState.model_validate(bundle['previous_state']))
+    assert result.status == expected['status']
+    assert result.state.model_dump(mode='json') == StopState.model_validate(expected['state']).model_dump(mode='json')
+    assert [a.model_dump() for a in result.alerts] == expected['alerts']
+    assert result.text == (
+        '🚨 止损预警 华东医药(000963) 现价24.02，跌破第一档止损（低于止损线 3.2%），止损线24.824（10:10:51，sina）\n'
+        '按 a-share 的生效政策复核止损与 L3；预警不等于自动卖出。\n'
+    )

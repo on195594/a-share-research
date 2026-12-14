@@ -426,15 +426,16 @@ def test_derived_calculators_consume_the_persisted_monitor_snapshot():
     assert sale['cash_after'] == D('59494.98')
 
 
-@pytest.mark.parametrize(('price', 'stop', 'expected'), [
-    ('7.5', '7.5', '触及第二档止损'),
-    ('7.4', '7.5', '跌破第二档止损（低于止损线 1.3%）'),
-    ('7.4999', '7.5', '跌破第二档止损（略低于止损线）'),
+@pytest.mark.parametrize(('tier', 'price', 'stop', 'expected'), [
+    ('第一档', '24.02', '24.824', '跌破第一档止损（低于止损线 3.2%）'),
+    ('第二档', '7.5', '7.5', '触及第二档止损'),
+    ('第二档', '7.4', '7.5', '跌破第二档止损（低于止损线 1.3%）'),
+    ('第二档', '7.4999', '7.5', '跌破第二档止损（略低于止损线）'),
 ])
-def test_stop_phrase_is_one_wording_for_every_channel(price, stop, expected):
+def test_stop_phrase_is_one_wording_for_every_channel(tier, price, stop, expected):
     from a_share_research.policy.domain import stop_phrase
 
-    assert stop_phrase('第二档', D(price), D(stop)) == expected
+    assert stop_phrase(tier, D(price), D(stop)) == expected
 
 
 def test_holdings_check_and_stop_alert_name_tiers_not_fixed_percentages():
@@ -447,3 +448,66 @@ def test_holdings_check_and_stop_alert_name_tiers_not_fixed_percentages():
     assert '第一档止损 8.200，第二档 7.500' in normal.text
     alert = engine.evaluate_stop_alert([f], {CODE: quote('7.5')}, now=NOW, previous_state=StopState())
     assert '现价7.50，触及第二档止损，止损线7.500' in alert.text
+
+
+@pytest.mark.parametrize(('framework', 'stop1', 'stop2', 'below1', 'pct1', 'below2', 'pct2'), [
+    ('A通用', '8.500', '8.000', '8.20', '3.5%', '7.80', '2.5%'),
+    ('E消费', '8.500', '8.000', '8.20', '3.5%', '7.80', '2.5%'),
+    ('B银行', '8.800', '8.200', '8.50', '3.4%', '8.00', '2.4%'),
+    ('D公用', '8.800', '8.200', '8.50', '3.4%', '8.00', '2.4%'),
+    ('C资源', '8.200', '7.500', '8.00', '2.4%', '7.40', '1.3%'),
+    ('F科技', '8.000', '7.200', '7.80', '2.5%', '7.00', '2.8%'),
+])
+def test_framework_stop_width_touch_and_breach_boundaries(framework, stop1, stop2, below1, pct1, below2, pct2):
+    from a_share_research.policy.domain import get_stop_loss_pct
+
+    policy = CyclePolicyBaseline(policy_identity='policy:fixture', framework=framework, framework_confident=True,
+                                 stop_loss_pct=get_stop_loss_pct(framework), main_entry_ratio=D('.3'))
+    stock = facts(policy=policy, events=[step('open', 'buy', 0, shares=100, price='10')])
+    basis = engine.cycle_risk_basis(stock)
+    assert (basis.stop_loss_15, basis.stop_loss_20) == (D(stop1), D(stop2))
+
+    above = str(D(stop1) + D('0.01'))
+    above_snap = monitor([stock], {CODE: quote(above)})
+    assert not any(e.reason_code in ('price_stop_1', 'price_stop_2') for e in above_snap.escalations)
+    assert above_snap.holdings[0].p3_gate == dict(status='not_applicable', reason_code='stop_loss_20_not_triggered')
+    above_holdings = engine.evaluate_holdings_check([stock], {CODE: quote(above)}, now=NOW)
+    assert not above_holdings.checks[0]['is_alert']
+    assert f'第一档止损 {stop1}，第二档 {stop2}' in above_holdings.text
+    assert '15%' not in above_holdings.text and '20%' not in above_holdings.text
+
+    for price, phrase in [
+        (stop1, '触及第一档止损'),
+        (str(D(stop1) - D('0.0001')), '跌破第一档止损（略低于止损线）'),
+        (below1, f'跌破第一档止损（低于止损线 {pct1}）'),
+    ]:
+        snap = monitor([stock], {CODE: quote(price)})
+        stops = [(e.reason_code, e.candidate, e.render_zh()) for e in snap.escalations if e.reason_code.startswith('price_stop_')]
+        assert stops == [('price_stop_1', 'review', f'现价{phrase}')]
+        assert snap.holdings[0].p3_gate == dict(status='not_applicable', reason_code='stop_loss_20_not_triggered')
+        holdings = engine.evaluate_holdings_check([stock], {CODE: quote(price)}, now=NOW, market_snapshot=BREADTH)
+        assert holdings.checks[0]['is_alert'] and holdings.checks[0]['p3']['status'] == 'not_applicable'
+        assert f'{phrase}，止损线{stop1}' in holdings.text
+        alert = engine.evaluate_stop_alert([stock], {CODE: quote(price)}, now=NOW, previous_state=StopState())
+        assert [(a.code, a.level) for a in alert.alerts] == [(CODE, 'stop1')]
+        assert f'{phrase}，止损线{stop1}' in alert.text
+
+    for price, phrase in [
+        (stop2, '触及第二档止损'),
+        (str(D(stop2) - D('0.0001')), '跌破第二档止损（略低于止损线）'),
+        (below2, f'跌破第二档止损（低于止损线 {pct2}）'),
+    ]:
+        trade = quote(price).model_copy(update=dict(suspended=False, limit_down_locked=False, trading_status='trading'))
+        snap = monitor([stock], {CODE: trade})
+        stops = [(e.reason_code, e.candidate, e.render_zh()) for e in snap.escalations if e.reason_code.startswith('price_stop_')]
+        assert stops == [('price_stop_2', 'trade', f'现价{phrase}')]
+        assert snap.holdings[0].p3_gate == dict(status='incomplete', action_eligible=False,
+                                                reason_code='market_snapshot_incomplete')
+        holdings = engine.evaluate_holdings_check([stock], {CODE: trade}, now=NOW, market_snapshot=BREADTH)
+        assert holdings.checks[0]['is_alert']
+        assert holdings.checks[0]['p3']['action_eligible'] is True
+        assert holdings.checks[0]['p3']['reason_code'] == 'stop_loss_20_clear'
+        assert f'{phrase}，止损线{stop2}' in holdings.text
+        alert = engine.evaluate_stop_alert([stock], {CODE: trade}, now=NOW, previous_state=StopState())
+        assert [(a.code, a.level) for a in alert.alerts] == [(CODE, 'stop2')]
+        assert f'{phrase}，止损线{stop2}' in alert.text
