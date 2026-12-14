@@ -78,7 +78,7 @@
   {% endfor %}
   </dl>
   {% endif %}
-  <details class="block"><summary>怎么读</summary><p class="small muted">每条建议独立比较采纳与维持的扣费后资产，单位为元，括号内为占冻结总资产的比例。宿主减仓指不超过超限所需股数的卖出，衡量风险政策；其余计为 AI 自主。未执行的同一改变再次出现时只计首次；单条建议本金加权均值为未重复已模拟建议的差额之和除以对应冻结总资产之和（模拟窗口重叠，不代表账户累计收益）。</p></details>
+  <details class="block"><summary>怎么读</summary><p class="small muted">每条建议独立比较采纳与维持的扣费后资产，单位为元，括号内为占冻结总资产的比例。宿主减仓指不超过超限所需股数的卖出，衡量风险政策；其余计为 AI 自主。同一持仓股数与账内现金下的多份建议是同一笔资金的替代方案，只计首份；单条建议本金加权均值为计入合计的已模拟建议差额之和除以对应冻结总资产之和（模拟窗口重叠，不代表账户累计收益）。</p></details>
   <details class="block">
   <summary>逐条建议 · {{ scores.rows|length }} 条</summary>
   <div class="table-wrap" tabindex="0" role="region" aria-label="建议增值">
@@ -89,7 +89,7 @@
     {% for row in scores.rows %}
       <tr><th scope="row"><span class="date">{{ row.close_day }}</span></th>
         <td data-label="改变">{% for leg in row.legs %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.code }} {{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }} 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
-        <td data-label="归因">{{ '宿主减仓' if row.origin == 'host' else 'AI 自主' }}{% if row.repeat_of %}<br><span class="small muted">重复 <span class="date">{{ row.repeat_of }}</span>，不计入合计</span>{% endif %}</td>
+        <td data-label="归因">{{ '宿主减仓' if row.origin == 'host' else 'AI 自主' }}{% if row.repeat_of %}<br><span class="small muted">重复 <span class="date">{{ row.repeat_of }}</span>，不计入合计</span>{% elif row.same_book_as %}<br><span class="small muted">持仓同 <span class="date">{{ row.same_book_as }}</span>，不计入合计</span>{% endif %}</td>
         <td data-label="成交">{{ row.status }}{% if row.error %}<br><span class="small">推进失败 · {{ row.error }}</span>{% endif %}</td>
         <td class="num" data-label="至今差额">{% if row.simulation %}{{ row.simulation.mark.difference|decimal_format('+,.2f') }}<br><span class="small muted">（{{ row.share|decimal_format('+.2f') }}%）</span> <span class="small muted date">{{ row.simulation.mark.date }}</span>{% else %}—{% endif %}</td>
         {% for key, label in horizons if key in scores.horizons %}

@@ -479,13 +479,13 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
     active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='scores-policy', reason='test')
 
     def save_change(close_day: str, total_assets: str, legs: list[dict], *, origin_host: bool = False,
-                    valid_until: str = '2026-11-25', sim_result: dict | None = None):
+                    valid_until: str = '2026-11-25', sim_result: dict | None = None, shares: int = 100):
         snap = cap_rec.Snapshot(
             as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'),
             account_scope='real',
             cash=Decimal('10000'),
             total_assets=Decimal(total_assets),
-            holdings={'600001': cap_rec.PricedHolding(100, 100, Decimal('8'), 'A', Decimal('10'))},
+            holdings={'600001': cap_rec.PricedHolding(shares, shares, Decimal('8'), 'A', Decimal('10'))},
             candidate_closes={'600002': Decimal('20')}, ready_codes=('600002',),
             pool_high_water=Decimal(total_assets),
             pool_drawdown=Decimal('0'),
@@ -543,11 +543,11 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
     save_change('2026-11-16', '10000', [dict(side='buy', code='600002', shares=100, framework='A')],
                 valid_until='2026-11-20',
                 sim_result=make_sim('2026-11-20', '10999.00', '10000.00', '999.00'))
-    # 4. Second distinct AI change (+500 on 30000 base -> combined AI latest = (100+500)/(10000+30000)*100 = 1.5%).
+    # 4. Second distinct AI change on a new book (+500 on 30000 base -> AI latest = (100+500)/(10000+30000)*100 = 1.5%).
     save_change('2026-11-17', '30000',
                 [dict(side='sell', code='600001', shares=100),
                  dict(side='buy', code='600002', shares=200, framework='A')],
-                valid_until='2026-11-20',
+                valid_until='2026-11-20', shares=200,
                 sim_result=make_sim('2026-11-20', '30600.00', '30100.00', '500.00'))
 
     # Ledger trades:
@@ -617,6 +617,57 @@ def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
     assert activity['execution_basis_gap'] is None
     assert activity['execution_basis_gap_reason'] == '最新模拟建议存在未全额成交腿，且窗口内存在未匹配建议成交，暂不归因为结构性口径差'
     assert overview.capital_scores(conn, 'real')['owner_activity']['execution_basis_gap'] is None
+
+
+def test_capital_scores_sum_each_unexecuted_book_once(bound_book):
+    # Recommendations 4–11 (close days 2026-12-01 to 12-11): one unexecuted book drew near-identical changes
+    # every day (trim 601899, add 002050), and their simulated differences were summed to 1,529.61 yuan.
+    from datetime import datetime
+    from decimal import Decimal
+    from a_share_research import capital_recommendations as cap_rec, gate
+    from a_share_research.policy import registry
+    from support.policy import scoped_parameters as risk_policy
+
+    _, conn, principal, _, _ = bound_book
+    params = risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+    manifest = registry.register(conn, params)
+    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='book-policy', reason='test')
+
+    def save(close_day, held, cash, sells, difference):
+        legs = [*(dict(side='sell', code=code, shares=100) for code in sells),
+                dict(side='buy', code='600002', shares=100, framework='A')]
+        holdings = {code: cap_rec.PricedHolding(n, n, Decimal('8'), 'A', Decimal('10')) for code, n in held.items()}
+        snap = cap_rec.Snapshot(
+            as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'), account_scope='real', cash=Decimal(cash),
+            total_assets=Decimal('10000'), holdings=holdings,
+            candidate_closes={'600002': Decimal('20')}, ready_codes=('600002',), pool_high_water=Decimal('10000'),
+            pool_drawdown=Decimal('0'), identity=manifest['identity'], activation_id=active['id'],
+            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []})
+        saved = cap_rec.save(
+            conn, request_id=cap_rec.task_key('real', close_day), created_by=principal.key_id, snapshot=snap,
+            proposal=dict(decision='change', holdings={code: dict(reason='换仓') for code in held},
+                          changes=[dict(legs=legs, funding_source='减持回款', destination='600002', reason_vs_keep='示例',
+                                        invalidating_evidence='证伪', valid_until='2026-12-31')]),
+            ruling=dict(legs=[dict(index=i, side=leg['side'], code=leg['code'], requested_shares=leg['shares'],
+                                   executed_shares=leg['shares'], status='executable') for i, leg in enumerate(legs)],
+                        reductions={}, cash_after=float(cash), total_stop_risk_pct=5.0),
+            candidate_codes=snap.candidate_closes, close_day=close_day)
+        conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
+                     (saved['id'], 'a', gate.canonical(dict(result=dict(
+                         legs=[], trades=[], first_fill=close_day, finished=False, checkpoints={},
+                         mark=dict(date='2026-12-11', adopt_assets='10000.00', hold_assets='10000.00', difference=difference))))))
+
+    book = {'600001': 800, '600003': 500}
+    save('2026-12-07', book, '18571.11', ['600001', '600003'], '450.44')
+    save('2026-12-08', book, '18571.11', ['600001'], '278.26')  # Same book, other legs: an alternative, not new money.
+    save('2026-12-09', book, '18571.110', ['600003'], '162.47')  # The cash string differs, the book does not.
+    save('2026-12-10', book | {'600001': 400}, '28455.16', ['600001'], '-147.12')  # The owner traded: counted again.
+    scores = overview.capital_scores(conn, 'real')
+    assert scores['totals']['ai']['latest'] == Decimal('303.32')
+    assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('1.5166')
+    assert [(row['close_day'], row['repeat_of'], row['same_book_as']) for row in scores['rows']] == [
+        ('2026-12-10', None, None), ('2026-12-09', None, '2026-12-07'), ('2026-12-08', None, '2026-12-07'),
+        ('2026-12-07', None, None)]
 
 
 def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
