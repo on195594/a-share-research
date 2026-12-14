@@ -168,8 +168,7 @@ def excluded_companies(conn) -> tuple[dict[str, str], set[str]]:
         FROM reports r JOIN runs u ON u.id = r.run_id WHERE {research_queries.BLIND_FORMAL_REPORT}
         GROUP BY r.company_key HAVING length(coverage_day) > 0
     """))
-    active = conn.execute("SELECT DISTINCT company_key FROM runs WHERE kind='research' AND status IN ('queued','running')")
-    return covered, {row[0] for row in active}
+    return covered, research_queries.active_research_codes(conn)
 
 
 def recent_blind_run_days(conn) -> dict[str, str]:
@@ -723,20 +722,21 @@ def recent_trade_days(pro, at: datetime) -> list[str]:
 
 def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
     compact = day.strftime("%Y%m%d")
-    bars = market.retrying_query(pro, "daily", trade_date=compact, fields="ts_code,trade_date,close")
-    closes = {row.ts_code: row.close for row in bars.itertuples() if row.trade_date == compact}
+    bars = market.full_table(pro, "daily", trade_date=compact, fields="ts_code,trade_date,close")
+    closes = bars.loc[bars["trade_date"].eq(compact), "close"].to_dict()
     if not closes:
         return False
     def exclusions(*, verify_evidence):
         untradable = research_queries.active_untradable_boards(conn)
         account = ledger.verified_bound_account(conn, verify_evidence=verify_evidence)
         held = set(ledger.holding_codes(conn, account))
-        _, active = excluded_companies(conn)
-        return held | active, untradable
+        return held | research_queries.active_research_codes(conn), untradable
 
     with db.transaction(conn, immediate=False):
         blocked, untradable = exclusions(verify_evidence=True)
         history = research_queries.ScanHistory(conn)
+        now = db.now()
+        due = []
         for code in codes:
             close = closes.get(stock_codes.to_tushare_stock_code(code))
             if close is None or code in blocked or not boards.advisable(code, untradable):
@@ -745,15 +745,12 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
             if card is None or card["status"] != "有效":
                 continue
             evidence = ready_set.period_evidence(conn, card, day)
-            if not evidence.auto_check_due(close):
+            if not evidence.needs_check(close) or not (request_id := evidence.auto_check_key(conn, code, now)):
                 continue
-            request_id = f"ready:{code}:{evidence.cards[0]['period']}"
-            if conn.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone():
-                continue
-            name, first_report = card["name"], card["report_id"]
-            break
-        else:
+            due.append((float(close) / evidence.cards[0]['threshold'], code, request_id, card["name"], card["report_id"]))
+        if not due:
             return False
+        _, code, request_id, name, first_report = min(due)
     with db.transaction(conn):
         # Holdings, board permissions and exclusions may change while the scan ran outside the write lock.
         # The evidence files were verified above; this recheck only reads the locked snapshot.

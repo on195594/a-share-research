@@ -45,6 +45,11 @@ RESEARCH_BLIND = f"{RESEARCH_ORIGINAL} AND NOT ({HOLDINGS_AWARE})"
 BLIND_FORMAL_REPORT = f"{RESEARCH_BLIND} AND r.passed = 1 AND u.status = 'done'"
 
 
+def active_research_codes(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("SELECT DISTINCT company_key FROM runs WHERE kind='research' AND status IN ('queued','running')")
+    return {row[0] for row in rows}
+
+
 def isolated_blind_material_sql(column: str = "u.material") -> str:
     """SQLite JSON predicate proving a blind run's material carries no prior report, context or holdings."""
     return (

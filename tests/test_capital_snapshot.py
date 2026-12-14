@@ -6,6 +6,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from support.continuation import insert_captured_report
@@ -115,6 +116,47 @@ def test_quotes_read_the_industry_cache_beside_the_database(tmp_path, monkeypatc
     monkeypatch.setattr(market, 'fetch_sina_batch_quotes', lambda codes: {})
     _, industry = market.fetch_monitor_price_quotes(['600991'], industry_cache_path(tmp_path))
     assert (industry.status, industry.value) == ('ok', {'600991': '铜'})
+
+
+def test_breadth_uses_same_day_traded_a_shares_or_reports_unknown(monkeypatch):
+    # TuShare daily 2026-12-14: one rising, one flat, one falling. Structural halt and B-share controls.
+    day = date(2026, 12, 14)
+    rows = [
+        ['002594.SZ', '20261214', 77.15, 73.36, 5928799.82126],
+        ['000901.SZ', '20261214', 11.94, 11.94, 126484.8308],
+        ['600519.SH', '20261214', 1539.8, 1542.0, 4262662.515],
+        ['900901.SH', '20261214', 1.1, 1.0, 1000.0],
+    ]
+
+    halt = dict(ts_code='601899.SH', trade_date='20261214', suspend_type='S', suspend_timing='')
+
+    class Replay:
+        def query(self, api, **params):
+            assert params['trade_date'] == '20261214'
+            if api == 'daily':
+                return pd.DataFrame(rows, columns=['ts_code', 'trade_date', 'close', 'pre_close', 'amount'])
+            if api == 'stk_limit':
+                return pd.DataFrame({'ts_code': ['002594.SZ', '000901.SZ', '600519.SH', '900901.SH', '601899.SH'],
+                                     'trade_date': '20261214', 'down_limit': [66.02, 10.75, 1387.8, 0.90, 22.28]})
+            assert api == 'suspend_d'
+            return pd.DataFrame([halt])
+
+    monkeypatch.setenv('TUSHARE_CACHE', '0')
+    monkeypatch.setattr(market, 'client', Replay)
+    assert capital_snapshot.market_breadth(day) == dict(up=1, flat=1, down=1, median_pct=0.0,
+                                                       turnover_yi=103.18, up_turnover_pct=57.46)
+    halt['trade_date'] = '20261211'
+    assert capital_snapshot.market_breadth(day) is None
+    del halt['trade_date']
+    assert capital_snapshot.market_breadth(day) is None
+    halt['trade_date'] = '20261214'
+    rows[0][1] = '20261211'
+    assert capital_snapshot.market_breadth(day) is None
+    rows[0][1] = '20261214'
+    rows[0][3] = 0
+    assert capital_snapshot.market_breadth(day) is None
+    rows.pop(0)
+    assert capital_snapshot.market_breadth(day) is None
 
 
 def test_market_context_uses_exact_sessions_not_last_available_bar(monkeypatch):
@@ -348,7 +390,8 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
                 risks=[dict(text='应收款逾期'), dict(text='second risk')], business=[dict(text='long report body')],
                 gaps=['缺客户回款排期'])
     for code in ('600991', '600995', '600997'):
-        run = db.create_run(conn, code, status='done')
+        run = db.create_run(conn, code, status='done', created_at=AS_OF.replace(hour=10).isoformat())
+        db.update_run(conn, run, finished_at=AS_OF.isoformat())
         insert_captured_report(conn, run, code, '候选' + code, '2026Q3', True, body['verdict'], body)
     run = db.create_run(conn, '600991', status='done', **UserQuestionRun(holdings_context=True).db_fields())
     insert_captured_report(conn, run, '600991', '敏感报告', '2026Q3', True, body['verdict'], body | dict(summary='other account', gaps=['账户持仓 100 股的回款排期']))
@@ -403,6 +446,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     candidate_card = {k: v for k, v in material['holding_cards']['600991'].items() if k not in ('add_threshold', 'add_ready')}
     assert material['candidates'] == [
         dict(code='600995', name='候选600995', ready=False, thresholds=[7], confirmation='单卡待二检', card=candidate_card,
+             check_path='可自动二检',
              reason='收盘价 7 已不高于研究立场的等待价 7.00（有效至 2026-12-31）'),
         dict(code='600997', name='候选600997', ready=False, thresholds=[7], confirmation='单卡待二检', card=candidate_card),
         dict(code='600998', name='分批候选', ready=False, thresholds=[None], confirmation='单卡待二检', reason='研究立场为现在分批（报告 7 日内）',

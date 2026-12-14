@@ -8,6 +8,8 @@ import sqlite3
 from a_share_research import db, market, overview, research_queries
 from a_share_research.account import ledger, nav
 from a_share_research.account.reconciliation import Projection
+from a_share_research.core.market_data import positive_finite
+from a_share_research.core.stock_codes import to_tushare_stock_code
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
 from a_share_research.policy import domain, identity, monitor_engine, registry, risk, service
 from a_share_research.industry import industry_cache_path
@@ -20,6 +22,34 @@ class FrozenSnapshot(Snapshot):
     # Tushare stock_basic industry from the cache the quotes were read with; a code without one is unconfirmed.
     candidate_industries: dict[str, str]
     csi800_total_return_pct: dict[str, float | None]
+    market_breadth: dict[str, float] | None
+
+
+def market_breadth(day: date) -> dict[str, float] | None:
+    """Use the same A-share universe and full-day halt exclusion as the stop review."""
+    stamp = day.strftime('%Y%m%d')
+    try:
+        pro = market.client()
+        limits = market.full_table(pro, 'stk_limit', trade_date=stamp, fields='ts_code,trade_date,down_limit')
+        suspensions = market.retrying_query(pro, 'suspend_d', trade_date=stamp, suspend_type='S',
+                                            fields='ts_code,trade_date,suspend_type,suspend_timing')
+        bars = market.full_table(pro, 'daily', trade_date=stamp, fields='ts_code,trade_date,close,pre_close,amount')
+        if any(not frame.empty and not frame['trade_date'].isin([stamp]).all() for frame in (limits, suspensions, bars)):
+            return None
+        codes = market._a_share_floors(limits).keys() - market.full_day_halts(suspensions)
+        if not codes:
+            return None
+        traded = bars.reindex([to_tushare_stock_code(code) for code in sorted(codes)])
+        if not all(traded[col].map(positive_finite).all() for col in ('close', 'pre_close', 'amount')):
+            return None
+    except (market.SourceError, market.ScreenError, KeyError, ValueError):
+        return None
+    changes = traded['close'] / traded['pre_close'] - 1
+    up = changes > 0
+    total = traded['amount'].sum()
+    return dict(up=int(up.sum()), flat=int((changes == 0).sum()), down=int((changes < 0).sum()),
+                median_pct=round(float(changes.median()) * 100, 2), turnover_yi=round(float(total) / 100_000, 2),
+                up_turnover_pct=round(float(traded.loc[up, 'amount'].sum() / total) * 100, 2))
 
 
 def benchmark_returns(history: market.CloseHistory, days: set[date]) -> dict[str, float | None]:
@@ -119,6 +149,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         assets = book.cash + sum(h.shares * h.close for h in holdings.values())
         high = nav.pool_high_water(*book_snapshot, trading_days=days, total_assets=assets, history=history)
         trend = benchmark_returns(history, days)
+        breadth = market_breadth(close_day)
 
         with db.transaction(conn, immediate=False):
             current = registry._current(conn)
@@ -136,6 +167,6 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         return FrozenSnapshot(close_day=close_day, holding_names=holding_names, candidate_industries=candidate_industries,
                               as_of=now, account_scope=scope, cash=book.cash, posted_batch_id=posted_batch_id,
                               total_assets=assets, holdings=holdings, candidate_closes=candidates,
-                              pool_high_water=high, csi800_total_return_pct=trend,
+                              pool_high_water=high, csi800_total_return_pct=trend, market_breadth=breadth,
                               pool_drawdown=high - assets, identity=activation['identity'],
                               activation_id=activation['id'], evidence_refs=refs)

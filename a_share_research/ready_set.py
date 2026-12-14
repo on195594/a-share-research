@@ -10,6 +10,8 @@ from a_share_research.core import stock_codes
 
 # Reserve the second run for a candidate approaching its buy price.
 RERUN_DISTANCE = Decimal('0.10')
+# Older multi-card coverages require the owner's per-company approval; never sweep the backlog.
+AUTO_PAIR_FROM = '2026-12-15'
 
 
 def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_report_id: int, older_period: str) -> bool:
@@ -36,16 +38,25 @@ def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_repo
 class PeriodEvidence:
     cards: list[dict]
     status: Literal['无卡', '单卡待二检', '缺独立二检', '首卡未覆盖重大披露', '已独立二检']
+    auto_after: str | None = None
 
     def is_ready(self, close) -> bool:
         return self.status == '已独立二检' and all(
             c['stance_action'] in ('等价格', '现在分批') and stance.within_distance(close, c['threshold'], Decimal(0))
             for c in self.cards)
 
-    def auto_check_due(self, close) -> bool:
-        # A missing confirmation on an existing pair is not permission to buy another study.
-        return (self.status == '单卡待二检' and self.cards[0]['stance_action'] in ('等价格', '现在分批')
+    def needs_check(self, close) -> bool:
+        return (self.status in ('单卡待二检', '缺独立二检', '首卡未覆盖重大披露')
+                and self.cards[0]['stance_action'] in ('等价格', '现在分批')
                 and stance.within_distance(close, self.cards[0]['threshold'], RERUN_DISTANCE))
+
+    def auto_check_key(self, conn: sqlite3.Connection, code: str, now: str) -> str | None:
+        """Return an unused automatic slot for this coverage, independent of the quote."""
+        # A tie cannot confirm the pair; wait rather than spending the only request key.
+        if self.auto_after is None or now <= self.auto_after:
+            return None
+        key = f"ready:{code}:{self.cards[0]['period']}"
+        return None if conn.execute('SELECT 1 FROM runs WHERE request_id=?', (key,)).fetchone() else key
 
 
 def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> PeriodEvidence:
@@ -100,9 +111,12 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
                 """, (newest['id'], row['id'], newest['id'])).fetchone()[0]
             confirmed = bound == 2
         if not confirmed:
-            return PeriodEvidence(result, '缺独立二检')
+            # Only the next, independent card can confirm the latest ordinary continuation.
+            eligible = all(r['requested_at'][:10] >= AUTO_PAIR_FROM and r['intent'] != 'blind_second_check' for r in rows)
+            return PeriodEvidence(result, '缺独立二检', newest['finished_at'] if eligible else None)
         if _older_missed_material_event(conn, card['code'], row['id'], row['period']):
             # Another independent check pairs with the current newer card, which must itself have read the event.
             return PeriodEvidence(result, '首卡未覆盖重大披露')
         return PeriodEvidence(result, '已独立二检')
-    return PeriodEvidence(result, '单卡待二检')
+    first = rows[0]
+    return PeriodEvidence(result, '单卡待二检', first['finished_at'] if first['intent'] != 'blind_second_check' else None)

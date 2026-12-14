@@ -392,6 +392,25 @@ def test_near_miss_preserves_older_veto_despite_price_and_independent_check(acco
     assert near['stance_actions'] == [SAMPLES[2]['body']['stance_calc']['action'], '回避']
 
 
+def test_near_candidate_distinguishes_auto_check_from_work_in_progress(account):
+    ctx, _ = account
+    conn = ctx.connection
+    publish_sample(conn, SAMPLES[0])
+
+    def check_path():
+        _, _, full = capital_material.prepare(conn)
+        watch, = capital_material.for_model(full)['candidates']
+        assert not watch['ready'] and watch['confirmation'] == '单卡待二检'
+        return watch['check_path']
+
+    assert check_path() == '可自动二检'
+    run = db.create_run(conn, '601899', status='queued', intent='continuation')
+    assert check_path() == '研究在途'
+    db.update_run(conn, run, status='failed')
+    db.create_run(conn, '601899', status='running', **BlindSecondCheckRun().db_fields())
+    assert check_path() == '研究在途'
+
+
 def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account, monkeypatch):
     # Two ordinary cards like 002594 on Dec 9, not an independent pair.
     ctx, _ = ready_account
@@ -405,6 +424,7 @@ def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account,
     near, = material['candidates']
     assert near['code'] == '601899' and not near['ready']
     assert near['confirmation'] == '缺独立二检' and len(near['thresholds']) == 2
+    assert near['check_path'] == '需逐股确认'
     assert not {'opening', 'period_cards', 'card'} & near.keys()
     assert material['snapshot']['candidate_closes'].keys() == {'601899'}
     assert 'research_questions' not in material

@@ -469,8 +469,11 @@ def for_model(material: dict) -> dict:
         if not thresholds or not stance.within_distance(closes.get(code), thresholds[0], ready_set.RERUN_DISTANCE):
             continue
         actions = [card['stance_action'] for card in item.get('period_cards', [item['card']])]
-        candidates.append(dict(code=code, name=item['name'], ready=False, thresholds=thresholds,
-                               confirmation=item['confirmation'], stance_actions=actions))
+        watch = dict(code=code, name=item['name'], ready=False, thresholds=thresholds,
+                     confirmation=item['confirmation'], stance_actions=actions)
+        if 'check_path' in item:
+            watch['check_path'] = item['check_path']
+        candidates.append(watch)
     visible = {item['code']: closes[item['code']] for item in candidates}
     return material | dict(candidates=candidates, snapshot=snapshot | dict(candidate_closes=visible))
 
@@ -494,6 +497,8 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
                     snapshot.holdings[code].close, threshold, Decimal(0)))
         holding_report_ids = [card['report_id'] for card in held_cards.values() if card is not None]
         candidates, report_ids = [], []
+        active = research_queries.active_research_codes(conn)
+        now = db.now()
         for code in codes:
             if code in held or not boards.advisable(code, parameters.get('untradable_boards')):
                 continue
@@ -505,6 +510,13 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
             close = snapshot.candidate_closes.get(code)
             candidate = dict(code=code, name=card['name'], card=_summary(conn, card),
                              ready=evidence.is_ready(close), thresholds=thresholds, confirmation=evidence.status)
+            if evidence.needs_check(close):
+                if code in active:
+                    candidate['check_path'] = '研究在途'
+                elif evidence.auto_check_key(conn, code, now):
+                    candidate['check_path'] = '可自动二检'
+                else:
+                    candidate['check_path'] = '需逐股确认'
             if len(evidence.cards) == 2:
                 candidate['period_cards'] = evidence.cards
             if close is not None:
@@ -536,6 +548,7 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict, dict]:
         previous = capital_recommendations.previous_change(
             conn, snapshot.account_scope, capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json'))
         material = dict(close_day=close_day, snapshot=public, csi800_total_return_pct=snapshot.csi800_total_return_pct,
+                        market_breadth=snapshot.market_breadth,
                         policy_constraints=policy_constraints,
                         position_references=position_references,
                         research_blocked=capital_recommendations.research_blocked(conn),

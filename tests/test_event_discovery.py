@@ -394,9 +394,11 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
     # An otherwise near card with an adverse stance stays on cooldown through that report period.
     earlier = body | {"period": "2026-06-30", "stance_calc": {"action": "回避"}}
     earlier_run = db.create_run(conn, code, status="done")
+    db.update_run(conn, earlier_run, finished_at=at.replace(hour=16).isoformat())
     insert_captured_report(conn, earlier_run, report["code"], report["name"], earlier["period"], True, report["verdict"], earlier)
     assert not tick()
     run = db.create_run(conn, code, status="done")
+    db.update_run(conn, run, finished_at=at.replace(hour=17).isoformat())
     insert_captured_report(conn, run, report["code"], report["name"], report["period"], True, report["verdict"], body)
     assert not tick(at.replace(hour=14))
     # A stale or out-of-range quote cannot trigger a run, even with the right requested trade date.
@@ -423,7 +425,7 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
 
 
 @pytest.mark.parametrize("excluded_by", ["held", "second_card"])
-def test_ready_rerun_skips_holdings_and_already_researched_periods(conn, tmp_path, excluded_by):
+def test_ready_rerun_skips_holdings_and_historical_pairs(conn, tmp_path, excluded_by):
     reports = json.loads((DATA / "valuation-warning-reports-20261105.json").read_text())["reports"]
     first = reports[0]
     code = first["code"][:6]
@@ -438,7 +440,8 @@ def test_ready_rerun_skips_holdings_and_already_researched_periods(conn, tmp_pat
                                cash=str(10000 - 100 * price))
         assert accounts.submit(book, batch)["status"] == "posted"
     for report in [first, reports[2]] if excluded_by == "second_card" else [first]:
-        run = db.create_run(conn, code, status="done")
+        run = db.create_run(conn, code, status="done", created_at=report["created_at"])
+        db.update_run(conn, run, finished_at=report["created_at"])
         insert_captured_report(conn, run, report["code"], report["name"], report["period"], True, report["verdict"], report["body"])
 
     class Replay:
@@ -449,6 +452,63 @@ def test_ready_rerun_skips_holdings_and_already_researched_periods(conn, tmp_pat
     day = datetime.fromisoformat(first["body"]["market_date"]).date()
     assert not event_discovery._queue_ready(conn, [code], day, Replay())
     assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
+
+
+@pytest.mark.parametrize("prior", ["ordinary", "legacy", "independent", "same_second"])
+def test_near_ordinary_pair_can_use_one_independent_slot_only_on_new_coverage(conn, tmp_path, monkeypatch, prior):
+    # Replay the 12/09 BYD close and two waiting prices on a prospective coverage.
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-multi"))
+    bind_empty_ledger(conn, principal, tmp_path)
+    at = datetime.fromisoformat("2026-12-15T18:00:00+08:00")
+    monkeypatch.setattr(db, "now", at.isoformat)
+    prices = [70.33506513782018, 70.4085178139415]
+    for i, price in enumerate(prices):
+        start = at.replace(day=14 if i == 0 and prior == "legacy" else 15, hour=12+i)
+        intent = "blind_second_check" if i == 0 and prior == "independent" else "continuation"
+        run = db.create_run(conn, "002594", status="done", intent=intent, created_at=start.isoformat())
+        finished = at if i == 1 and prior == 'same_second' else start.replace(minute=1)
+        db.update_run(conn, run, finished_at=finished.isoformat())
+        body = {"stance_calc": {"action": "等价格", "price": price, "valid_until": "2027-06-08"}}
+        insert_captured_report(conn, run, "002594.SZ", "比亚迪", "2026-09-30", True, "需要谨慎", body)
+
+    class Replay:
+        def query(self, api, **params):
+            return pd.DataFrame([dict(ts_code="002594.SZ", trade_date=params["trade_date"], close=71.56)])
+
+    def queue():
+        return event_discovery._queue_ready(conn, ["002594"], at.date(), Replay())
+
+    assert queue() is (prior == "ordinary")
+    if prior == "ordinary":
+        row, = conn.execute("SELECT * FROM runs WHERE request_id='ready:002594:2026-09-30'")
+        assert row["intent"] == "blind_second_check" and json.loads(row["request"]) == {}
+        db.update_run(conn, row["id"], status="failed")
+        assert not queue()
+
+
+def test_automatic_check_prioritizes_an_at_price_candidate_over_an_earlier_near_one(conn, tmp_path):
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-priority"))
+    bind_empty_ledger(conn, principal, tmp_path)
+    # Dec 14 closes; synthetic at-price threshold for 招商银行. The second page holds the better match.
+    quotes = [('002594.SZ', '比亚迪', 77.15, 70.51884068156066), ('600036.SH', '招商银行', 42.85, 42.85)]
+    for ticker, name, _, threshold in quotes:
+        run = db.create_run(conn, ticker[:6], status="done", created_at="2026-12-14T12:00:00+08:00")
+        db.update_run(conn, run, finished_at="2026-12-14T12:01:00+08:00")
+        body = {"stance_calc": {"action": "等价格", "price": threshold, "valid_until": "2027-06-08"}}
+        insert_captured_report(conn, run, ticker, name, "2026-09-30", True, "需要谨慎", body)
+
+    class Replay:
+        def query(self, api, **params):
+            page = params['offset'] // params['limit']
+            ticker, _, close, _ = quotes[page]
+            rows = [dict(ts_code=ticker, trade_date='20261214', close=close)]
+            if not page:
+                rows.extend(dict(ts_code=f'{i:06}.SH', trade_date='20261214', close=1) for i in range(4999))
+            return pd.DataFrame(rows)
+
+    day = datetime.fromisoformat('2026-12-14').date()
+    assert event_discovery._queue_ready(conn, ['002594', '600036'], day, Replay())
+    assert conn.execute("SELECT request_id FROM runs WHERE status='queued'").fetchone()[0] == 'ready:600036:2026-09-30'
 
 
 def test_ready_rerun_checks_board_permissions_and_account_evidence(conn, tmp_path):
@@ -462,6 +522,7 @@ def test_ready_rerun_checks_board_permissions_and_account_evidence(conn, tmp_pat
     current = card["current"]
     body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
     run = db.create_run(conn, code, status="done")
+    db.update_run(conn, run, finished_at=card["created_at"])
     insert_captured_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
     day = datetime.fromisoformat(current["last_close_date"]).date()
 
@@ -617,6 +678,7 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path, m
     current = card["current"]
     body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
     run = db.create_run(conn, code, status="done")
+    db.update_run(conn, run, finished_at=card["created_at"])
     insert_captured_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
     day = datetime.fromisoformat(current["last_close_date"]).date()
 
@@ -663,6 +725,7 @@ def test_queue_ready_rechecks_eligibility_committed_after_the_scan(conn, tmp_pat
     current = card["current"]
     body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
     run = db.create_run(conn, code, status="done")
+    db.update_run(conn, run, finished_at=card["created_at"])
     insert_captured_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
     day = datetime.fromisoformat(current["last_close_date"]).date()
     price = current["last_close"]
