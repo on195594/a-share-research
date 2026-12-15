@@ -60,14 +60,19 @@ def proposal_schema(held: Iterable[str], research_limit: int) -> dict:
 
 class CapitalSession:
     def __init__(self, conn, task, snapshot, parameters, material, *,
-                 active_profile: model_profile.ActiveProfile):
+                 active_profile: model_profile.ActiveProfile,
+                 previous_plan: capital_material.PriorPlanContext | None = None):
         self.conn, self.task_id = conn, task['id']
         self.request_id, self.created_by = task['request_id'], task['created_by']
         self.close_day, self.ledger_version = task['close_day'], task['ledger_version']
         self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
         model_material = capital_material.for_model(material)
         self._candidate_evidence = capital_material.candidate_evidence(material, model_material)
-        self._previous_plan = capital_material.prior_plan_context(snapshot, parameters, model_material.get('previous_change'))
+        self._previous_plan = (
+            previous_plan
+            if previous_plan is not None
+            else capital_material.prior_plan_context(snapshot, parameters, model_material.get('previous_change'))
+        )
         self.snapshot, self.parameters, self.material = snapshot, parameters, model_material
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
@@ -150,10 +155,16 @@ class CapitalSession:
             return _receipt({'error': self.problem}, error=True)
 
     def _freeze(self, proposal, parsed):
-        ruling = self._rule(leg for change in parsed.changes for leg in change.legs)
+        ruling = self._rule(
+            (leg for change in parsed.changes for leg in change.legs),
+            include_vs_previous=True,
+        )
         if parsed.alternatives:
             # Only host-computed legs and comparisons are published for each alternative.
-            alternatives = (self._rule(alternative.legs) for alternative in parsed.alternatives)
+            alternatives = (
+                self._rule(alternative.legs, include_vs_previous=True)
+                for alternative in parsed.alternatives
+            )
             ruling['alternatives'] = [{k: v for k, v in value.items() if k in ('legs', 'comparison')}
                                       for value in alternatives]
         problems = [{k: leg[k] for k in ('index', 'code', 'reason_code', 'detail')}
@@ -243,10 +254,11 @@ def tick(conn) -> bool:
             active_profile = model_profile.load_active()
         except (OSError, ValueError) as exc:
             raise ValueError(f'模型配置无效：{exc}') from exc
-        snapshot, parameters, material = capital_material.prepare(conn)
+        snapshot, parameters, material, previous_plan = capital_material.prepare_session(conn)
         if snapshot.account_scope != scope or material['close_day'] != resolved_close_day:
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
-        session = CapitalSession(conn, task, snapshot, parameters, material, active_profile=active_profile)
+        session = CapitalSession(conn, task, snapshot, parameters, material,
+                                 active_profile=active_profile, previous_plan=previous_plan)
         runner_process.run_capital(session)
         if not session.finished:
             raise ValueError(session.problem)

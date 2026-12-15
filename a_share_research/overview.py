@@ -102,10 +102,15 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         index = end
     holdings = [dict(code=code, name=names.get(code), **h) for code, h in proposal['holdings'].items()]
     # Records frozen before alternatives existed have neither key.
-    alternatives = [dict(verdict=alternative['verdict'], plan=ruled['comparison']['proposed'],
-                         legs=[leg for _, leg in sorted(_ruled_legs(ruled['legs'], names).items())])
-                    for alternative, ruled in zip(proposal.get('alternatives', []), ruling.get('alternatives', []),
-                                                  strict=True)]
+    alternatives = [
+        dict(
+            verdict=alternative['verdict'],
+            plan=ruled['comparison']['proposed'],
+            legs=[leg for _, leg in sorted(_ruled_legs(ruled['legs'], names).items())],
+        ) | ({'vs_previous': ruled['comparison']['vs_previous']} if 'vs_previous' in ruled['comparison'] else {})
+        for alternative, ruled in zip(proposal.get('alternatives', []), ruling.get('alternatives', []),
+                                      strict=True)
+    ]
     comparison = ruling.get('comparison')
     plans = [plan for plan in ([comparison['proposed'], comparison['sell_to_cash']] if comparison else [])
              + [a['plan'] for a in alternatives] if plan]

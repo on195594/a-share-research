@@ -1556,7 +1556,7 @@ def test_web_capital_decision_rerun_route_csrf_and_before_close(ready_account, w
         assert early.status_code == 409 and '无法重新生成资金决定' in early.text
 
 
-def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_prompt_omits_manual_diffing(ready_account, monkeypatch):
+def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_prompt_omits_manual_diffing(ready_account, web_module, monkeypatch):
     ctx, _ = ready_account
     conn = ctx.connection
     orig_fetch = market.fetch_monitor_price_quotes
@@ -1578,7 +1578,7 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
     assert capital_decide.tick(conn) and not replies[0].is_error
 
     # Day 2 (MONDAY = 2026-11-30): same book -> evaluate_legs on identical legs gets vs_previous == 0.0,
-    # while frozen ruling['comparison'] omits vs_previous and prompt drops manual diffing instructions.
+    # and frozen ruling['comparison']['vs_previous'] records the same comparison for auditability (and renders on home).
     quote_day_now = MONDAY.date().isoformat()
     monkeypatch.setattr(db, 'now', lambda: MONDAY.isoformat())
     invoke(ctx, 'capital_decision_request', {})
@@ -1598,12 +1598,37 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                 call_payload = dict(step='capital_decide', messages=[], tools=[], response={},
                                     error_kind=None, identity={}, usage=None, seconds=0, stop_reason='toolUse')
                 await client.call_tool('record_call', call_payload)
+
+                # All legs rejected on evaluate_legs -> comparable=False and adjudication_status='rejected' (never fake keep diff!).
+                all_rejected = await client.call_tool('evaluate_legs', {'legs': [
+                    {'side': 'buy', 'code': '601899', 'shares': 10000, 'framework': 'C'},
+                ]})
+                assert not all_rejected.is_error
+                vp_rej = all_rejected.structured_content['comparison']['vs_previous']
+                assert vp_rej['comparable'] is False
+                assert vp_rej['adjudication_status'] == 'rejected'
+                assert vp_rej['previous_recommendation_id'] == 1
+                assert vp_rej['expected_net_diff_yuan'] is None
+
+                # Adjusted legs -> adjudication_status='adjusted' with executable_adjudicated basis.
+                adjusted = await client.call_tool('evaluate_legs', {'legs': [
+                    {'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'C'},
+                    {'side': 'buy', 'code': '601899', 'shares': 10000, 'framework': 'C'},
+                ]})
+                assert not adjusted.is_error
+                vp_adj = adjusted.structured_content['comparison']['vs_previous']
+                assert vp_adj['adjudication_status'] == 'adjusted'
+                assert vp_adj['comparison_basis'] == 'executable_adjudicated'
+                assert any('未通过裁决' in note for note in vp_adj['notes'])
+
                 eval_res = await client.call_tool('evaluate_legs', {'legs': [
                     {'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'C'},
                 ]})
                 assert not eval_res.is_error
                 vp = eval_res.structured_content['comparison']['vs_previous']
                 assert vp['comparable'] is True
+                assert vp['adjudication_status'] == 'executable'
+                assert vp['previous_recommendation_id'] == 1
                 assert vp['expected_net_diff_yuan'] == 0.0
                 assert vp['conservative_net_diff_yuan'] == 0.0
                 assert vp['known_cost_diff_yuan'] == 0.0
@@ -1613,7 +1638,36 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                 assert not frozen.is_error and session.finished
             await client_io[1].aclose()
 
+    monkeypatch.setattr(capital_material, 'prior_plan_context',
+                        lambda *args, **kwargs: pytest.fail('tick must reuse prepare_session previous_plan'))
     monkeypatch.setattr(capital_decide.runner_process, 'run_capital', lambda session: anyio.run(exercise, session))
     assert capital_decide.tick(conn)
     latest_rec = capital_recommendations.get(conn, 2)
-    assert 'vs_previous' not in latest_rec['ruling']['comparison']
+    frozen_vp = latest_rec['ruling']['comparison']['vs_previous']
+    assert frozen_vp['comparable'] is True
+    assert frozen_vp['previous_recommendation_id'] == 1
+    assert frozen_vp['adjudication_status'] == 'executable'
+    assert frozen_vp['expected_net_diff_yuan'] == 0.0
+    ov = overview.capital_recommendation(conn, 'real')['recommendation']
+    assert ov['comparison']['vs_previous'] == frozen_vp
+
+    from fastapi.testclient import TestClient
+    api_keys.enable_web_proxy(conn)
+    with TestClient(web_module.app, base_url=web_module.settings.base_url) as client:
+        assert client.post('/auth/dev', headers={'Origin': web_module.settings.base_url}, follow_redirects=False).status_code == 303
+        home_html = client.get('/').text
+    assert '相对上次变动建议（#1 ·' in home_html and '2026-11-27' in home_html
+
+    # Day 3 (2026-12-01): submitting 'keep' when previous_change exists also freezes comparison.vs_previous (without origin).
+    tuesday = MONDAY + timedelta(days=1)
+    quote_day_now = tuesday.date().isoformat()
+    monkeypatch.setattr(db, 'now', lambda: tuesday.isoformat())
+    monkeypatch.setattr(market.CloseHistory, 'trading_days',
+                        lambda self, start, end: {d for d in (CLOSE.date(), MONDAY.date(), tuesday.date()) if start <= d <= end})
+    invoke(ctx, 'capital_decision_request', {})
+    keep_replies = scripted(monkeypatch, [KEEP])
+    assert capital_decide.tick(conn) and not keep_replies[0].is_error
+    keep_rec = capital_recommendations.get(conn, 3)
+    assert 'origin' not in keep_rec['ruling']
+    assert keep_rec['ruling']['comparison']['vs_previous']['adjudication_status'] == 'keep'
+    assert keep_rec['ruling']['comparison']['vs_previous']['previous_recommendation_id'] == 2

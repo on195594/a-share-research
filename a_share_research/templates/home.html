@@ -46,7 +46,7 @@
     <div class="versus-previous small">
       {% set ledger_note = '期间账本无新入账或冲销，上次尚未入账执行' if prev.ledger_status == 'no_postings' else '持仓与现金相同，但期间账本有新入账或冲销' if prev.ledger_status == 'postings_recorded' else '持仓与现金相同，但缺少完整账本水位记录，无法确认期间变动' %}
       {% if not prev.changes %}
-      <p>与 <span class="date">{{ prev.close_day }}</span> 的建议相同；{{ ledger_note }}。</p>
+      <p>与 <span class="date">{{ prev.close_day }}</span> 的建议净股数相同；{{ ledger_note }}。</p>
       {% else %}
       <p>相对 <span class="date">{{ prev.close_day }}</span> 的建议（{{ ledger_note }}）：</p>
       <ul class="list">{% for item in prev.changes %}<li>{{ item.name or item.code }}：{{ net_trade(item.previous) }} → {{ net_trade(item.current) }}</li>{% endfor %}</ul>
@@ -91,6 +91,24 @@
       <div class="plan"><p><strong>本建议</strong></p>{{ plan_figures(cmp.proposed, recommendation.unknowns) }}</div>
       {% if cmp.sell_to_cash %}<div class="plan"><p><strong>仅卖留现</strong>（同样卖出，不买入）</p>{{ plan_figures(cmp.sell_to_cash, recommendation.unknowns) }}</div>{% endif %}
       </div>
+      {% if cmp.vs_previous %}
+      {% set vp = cmp.vs_previous %}
+      <div class="plan plan-vs-previous">
+        <p><strong>相对上次变动建议（{% if vp.previous_recommendation_id is defined %}#{{ vp.previous_recommendation_id }} · {% endif %}<span class="date">{{ vp.previous_close_day }}</span>）同口径重估</strong>{% if vp.adjudication_status is defined and vp.adjudication_status == 'adjusted' %} · <span class="flag">按裁决后可执行组合比较</span>{% elif vp.adjudication_status is defined and vp.adjudication_status == 'rejected' %} · <span class="flag">本次申请已全部拒绝</span>{% endif %}</p>
+        {% if vp.comparable %}
+        <dl class="card-keys plan-keys">
+          <div><dt>扣费预期差</dt><dd class="num">{{ vp.expected_net_diff_yuan | decimal_format('+,.2f') }}<small>元</small></dd></div>
+          <div><dt>保守预期差</dt><dd class="num">{% if vp.conservative_net_diff_yuan is not none %}{{ vp.conservative_net_diff_yuan | decimal_format('+,.2f') }}<small>元</small>{% else %}未知{% endif %}</dd></div>
+          <div><dt>±3pp 漂移</dt><dd class="num">±{{ vp.drift_3pp_yuan | decimal_format(',.2f') }}<small>元</small></dd></div>
+          <div><dt>已知成本差</dt><dd class="num">{{ vp.known_cost_diff_yuan | decimal_format('+,.2f') }}<small>元</small></dd></div>
+        </dl>
+        {% if vp.horizon_years is not none %}<p class="small muted">同期限 <span class="num">{{ vp.horizon_years | decimal_format('.2f') }}</span> 年 · 本方案 <span class="num">{{ vp.current_expected_net_diff_yuan | decimal_format('+,.2f') }}</span> 元 · 上次今日重估 <span class="num">{{ vp.previous_today_expected_net_diff_yuan | decimal_format('+,.2f') }}</span> 元</p>{% endif %}
+        {% if vp.notes %}<ul class="list small muted plan-notes">{% for item in vp.notes %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+        {% else %}
+        <p class="small muted">不可同口径对比：{{ vp.reason }}</p>
+        {% endif %}
+      </div>
+      {% endif %}
     </section>
     {% endif %}
     {% if recommendation.alternatives %}
@@ -102,6 +120,9 @@
         <p><strong>{% for leg in alt.legs %}{% if not loop.first %} → {% endif %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.name or leg.code }} <span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}{% endfor %}</strong></p>
         {% for leg in alt.legs if leg.status != 'executable' %}<p class="flag">{{ leg.name or leg.code }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endfor %}
         {{ plan_figures(alt.plan, recommendation.unknowns) }}
+        {% if alt.vs_previous is defined %}
+        <p class="small muted">{% if alt.vs_previous.comparable %}相对上次 <span class="date">{{ alt.vs_previous.previous_close_day }}</span>：预期差 <span class="num">{{ alt.vs_previous.expected_net_diff_yuan | decimal_format('+,.2f') }}</span> 元（{% if alt.vs_previous.horizon_years is not none %}同期限 <span class="num">{{ alt.vs_previous.horizon_years | decimal_format('.2f') }}</span> 年{% else %}无股票期限{% endif %}）{% else %}相对上次 <span class="date">{{ alt.vs_previous.previous_close_day }}</span> 不可比：{{ alt.vs_previous.reason }}{% endif %}</p>
+        {% endif %}
         <p class="plan-verdict"><strong>未采纳</strong> · {{ alt.verdict }}</p>
       </div>
       {% endfor %}

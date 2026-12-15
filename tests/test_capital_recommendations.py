@@ -572,7 +572,7 @@ def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_s
     again = overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']['versus_previous']
     assert again['same_book'] and again['changes'] == []
     page = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home_page(page_request('/'), 'owner').body.decode()))
-    assert '与 2026-11-26 的建议相同；持仓与现金相同，但缺少完整账本水位记录，无法确认期间变动。' in page
+    assert '与 2026-11-26 的建议净股数相同；持仓与现金相同，但缺少完整账本水位记录，无法确认期间变动。' in page
     # Same-close reruns still compare against the earlier close day rather than the superseded same-day record.
     ledger.save(conn, request_id=ledger.task_key(snapshot.account_scope, '2026-11-27', version=1),
                 created_by=creator, snapshot=snapshot, proposal=proposal, ruling=ruling(snapshot, proposal),
@@ -951,8 +951,8 @@ def test_candidate_evidence_freezing_and_invariant_validation(account):
 
     # Extra far-away closes in candidate_closes are allowed while candidate_evidence covers only visible subset.
     ready_item = ledger.CandidateEvidence(
-        code='000982', name='丙公司', ready=True, thresholds=[11.0],
-        stance_actions=['等价格'], confirmation='已独立二检', trial='executable', blocker_code=None,
+        code='000982', name='丙公司', ready=True, thresholds=[11.0, 11.5],
+        stance_actions=['等价格', '等价格'], confirmation='已独立二检', trial='executable', blocker_code=None,
     )
     extra_close_snap = replace(
         snapshot,
@@ -991,10 +991,14 @@ def test_candidate_evidence_freezing_and_invariant_validation(account):
         [valid_raw | {'code': 'bad'}],
         [valid_raw, valid_raw],  # duplicate code
         [valid_raw | {'code': '600981'}],  # already held
-        [valid_raw | {'thresholds': [11.0, 12.0]}],  # stance_actions length mismatch
+        [valid_raw | {'thresholds': [11.0], 'stance_actions': ['等价格']}],  # 已独立二检 requires 2 cards
+        [valid_raw | {'ready': False, 'trial': 'not_ready', 'confirmation': '缺独立二检', 'thresholds': [11.0], 'stance_actions': ['等价格']}],
+        [valid_raw | {'ready': False, 'trial': 'not_ready', 'confirmation': '单卡待二检'}],  # 单卡待二检 requires 1 card
+        [valid_raw | {'thresholds': [11.0, 11.5, 12.0], 'stance_actions': ['等价格', '等价格', '等价格']}],
+        [valid_raw | {'thresholds': [11.0]}],  # stance_actions length mismatch
         [valid_raw | {'trial': 'blocked', 'blocker_code': None}],
-        [valid_raw | {'thresholds': [9.0]}],  # close > threshold for ready=True
-        [valid_raw | {'stance_actions': ['回避']}],  # unsupported stance for ready=True
+        [valid_raw | {'thresholds': [9.0, 11.5]}],  # close > threshold for ready=True
+        [valid_raw | {'stance_actions': ['回避', '等价格']}],  # unsupported stance for ready=True
         [valid_raw | {'confirmation': '缺独立二检'}],
         [valid_raw | {'trial': 'not_ready'}],
     ):
@@ -1071,3 +1075,95 @@ def test_executable_legs_framework_fallback_across_rejected_buy():
     legs = ledger.executable_legs(record)
     assert len(legs) == 1
     assert (legs[0].index, legs[0].change, legs[0].framework, legs[0].valid_until) == (1, 1, 'A通用', '2026-12-03')
+
+
+def test_legacy_timestamp_postings_since_excludes_same_second_future_batches_and_voids(bound_snapshot, tmp_path, monkeypatch):
+    conn, creator, snapshot, token, sha = bound_snapshot
+    assistant = api_keys.authenticate(conn, token)
+    # bound_snapshot initializes the ledger at 2026-11-27T09:00:00+08:00; legacy snapshots without posted_batch_id
+    # fall back to timestamp intervals strictly after ledger opening.
+    snap1 = replace(snapshot, posted_batch_id=None, as_of=datetime.fromisoformat('2026-11-27T15:00:00+08:00'))
+    snap2 = replace(snapshot, posted_batch_id=None, as_of=datetime.fromisoformat('2026-11-28T15:00:00+08:00'))
+    prop = rotation()
+    prop['holdings']['000980'] = dict(reason='订单仍按期交付')
+    rec1 = save_for_close(conn, creator, snap1, '2026-11-27', prop)
+    rec2 = save_for_close(conn, creator, snap2, '2026-11-28', prop)
+
+    # Batch submitted in the EXACT same second as rec2.as_of (after rec2 in real time) must stay excluded from rec2!
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-28T15:00:00+08:00')
+    same_sec_batch = account_ledger.submit(conn, assistant, 'book', dict(
+        expected_version=0, evidence_hashes=[sha],
+        events=[dict(kind='buy', occurred_at='2026-11-28T14:55:00+08:00', code='600981', shares=100, price=10),
+                dict(kind='sell', occurred_at='2026-11-28T14:56:00+08:00', code='600981', shares=100, price=10)],
+        snapshot=dict(positions={'600981': 400, '000980': 100}, cash=5000,
+                      market_values={'600981': 8000, '000980': 1000}, total_assets=14000)), tmp_path)
+    assert same_sec_batch['status'] == 'posted'
+    hist = overview.capital_recommendation(conn, snapshot.account_scope, rec2['id'])['recommendation']
+    assert hist['versus_previous']['ledger_status'] == 'unknown'
+    assert ledger.postings_since(conn, 'book', rec1['snapshot'], until_snapshot=rec2['snapshot']) == (False, 0)
+
+    # Strict middle-second batch IS included, and a void in the exact same second as snap3 is NOT treated as pre-snap3.
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-29T10:00:00+08:00')
+    mid_batch = account_ledger.submit(conn, assistant, 'book', dict(
+        expected_version=same_sec_batch['version'], evidence_hashes=[sha],
+        events=[dict(kind='buy', occurred_at='2026-11-29T09:50:00+08:00', code='600981', shares=100, price=10),
+                dict(kind='sell', occurred_at='2026-11-29T09:51:00+08:00', code='600981', shares=100, price=10)],
+        snapshot=dict(positions={'600981': 400, '000980': 100}, cash=5000,
+                      market_values={'600981': 8000, '000980': 1000}, total_assets=14000)), tmp_path)
+    assert mid_batch['status'] == 'posted'
+    snap3 = replace(snapshot, posted_batch_id=None, as_of=datetime.fromisoformat('2026-11-29T15:00:00+08:00'))
+    rec3 = save_for_close(conn, creator, snap3, '2026-11-29', prop)
+    event_id, = conn.execute('SELECT id FROM account_journal WHERE batch_id=? ORDER BY id LIMIT 1',
+                             (mid_batch['receipt_id'],)).fetchone()
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-29T15:00:00+08:00')
+    void_batch = account_ledger.submit(conn, assistant, 'book', dict(
+        expected_version=mid_batch['version'], evidence_hashes=[sha],
+        void_event_ids=[event_id],
+        snapshot=dict(positions={'600981': 300, '000980': 100}, cash=6000,
+                      market_values={'600981': 6000, '000980': 1000}, total_assets=13000)), tmp_path)
+    assert void_batch['status'] == 'posted'
+    assert ledger.postings_since(conn, 'book', rec2['snapshot'], until_snapshot=rec3['snapshot']) == (True, 2)
+    assert ledger.postings_since(conn, 'book', rec2['snapshot']) == (True, 1)
+
+
+def test_previous_change_detects_net_zero_roundtrip_and_takes_valid_until_from_executable_legs(account):
+    conn, creator, snapshot = account
+    # Proposal change 0: sell + buy 100 of 600981 (net_trades == {}), valid_until=2026-12-03.
+    # Proposal change 1: rejected buy 50000 of 000982, valid_until=2026-12-30 (must NOT pollute prior valid_until).
+    prop = dict(
+        decision='change',
+        holdings={'600981': dict(reason='T+0 验证')},
+        changes=[
+            dict(legs=[dict(side='sell', code='600981', shares=100), dict(side='buy', code='600981', shares=100)],
+                 funding_source='600981', destination='600981', reason_vs_keep='先卖后买',
+                 invalidating_evidence='跌破支撑', valid_until='2026-12-03'),
+            dict(legs=[dict(side='buy', code='000982', shares=50000, framework='A通用')],
+                 funding_source='现金', destination='000982', reason_vs_keep='超额试探',
+                 invalidating_evidence='基本面转弱', valid_until='2026-12-30'),
+        ],
+    )
+    ruled = dict(
+        legs=[
+            dict(index=0, side='sell', code='600981', requested_shares=100, executed_shares=100, status='executable',
+                 reason_code=None, detail='', cash_delta=1995.0, cash_after=11995.0, total_assets_after=19995.0,
+                 position_stop_risk_pct=3.0, total_stop_risk_pct=3.0),
+            dict(index=1, side='buy', code='600981', requested_shares=100, executed_shares=100, status='executable',
+                 reason_code=None, detail='', cash_delta=-2005.0, cash_after=9990.0, total_assets_after=19990.0,
+                 position_stop_risk_pct=4.0, total_stop_risk_pct=4.0),
+            dict(index=2, side='buy', code='000982', requested_shares=50000, executed_shares=0, status='rejected',
+                 reason_code='insufficient_cash', detail='资金不足', cash_delta=0.0, cash_after=9990.0,
+                 total_assets_after=19990.0, position_stop_risk_pct=0.0, total_stop_risk_pct=4.0),
+        ],
+        reductions={}, cash_after=9990.0, total_assets_after=19990.0, total_stop_risk_pct=4.0,
+    )
+    ledger.save(
+        conn, request_id=ledger.task_key(snapshot.account_scope, '2026-11-27'), created_by=creator,
+        snapshot=snapshot, proposal=prop, ruling=ruled,
+        candidate_codes=snapshot.candidate_closes, close_day='2026-11-27',
+    )
+    prev = ledger.previous_change(
+        conn, snapshot.account_scope, ledger.SNAPSHOT.dump_python(snapshot, mode='json'),
+        before_close_day='2026-11-30',
+    )
+    assert prev is not None and prev['net_shares'] == {}
+    assert prev['valid_until'] == '2026-12-03'

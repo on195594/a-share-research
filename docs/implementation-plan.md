@@ -12,6 +12,7 @@
 | M2 | `overview._origin` 按单腿而非同标的累计卖出量分类 | 已完成；定向 5 组测试（187 passed）、`make test`（3363 passed, 4 skipped）、`make check`（ruff/ty/layering 5 passed）、prod 备份混读 11 条历史合计零漂移并验证新增拆单写入与 `integrity` 0 异常 |
 | M3 | `validation.opportunity_samples` 从末轮调用消息还原候选证据 | 已完成；定向 4 组测试（213 passed）、`make test`（3367 passed, 4 skipped）、`make check`（ruff/ty/layering 5 passed）、prod 备份隔离核验 15 条历史样本零漂移及无 `calls` 新格式复盘与 `integrity` 0 异常 |
 | M4 | `previous_change` 传入收盘日、净股数和有效期，未提供旧方案按今日条件的重估 | 已完成；定向 6 组测试（179 passed）、`make test`（3372 passed, 4 skipped）、`make check`（ruff/ty/layering 5 passed）、prod 备份核验 `#1`–`#12`（`ledger_status='unknown'` 且 `integrity._check_capital` 0 异常）及隔离真实模型回放（`#11` 调用 3→2、费用 62.96→12.70 元，按 `expired`/`ineligible` 标出 `#10` 不可行；`#5` 同步暴露 `#4` 缺 `original_day` 估值与 `002468` `ineligible`，`keep.vs_previous.comparable=False`） |
+| M1–M4 审查整改 | Codex 审查发现的 M1–M4 10 项边界与不变量问题（`P1-1..5`、`P2-1..5`；`P1-6` 既有同键成交匹配问题不属本次范围） | 已完成；补齐政策窗口失效一致性、`integrity` `origin` 语义与 `CandidateEvidence` 门槛张数校验、同秒回退与执行腿识别、`None` 门槛槽位、统一 `as_of` 截止线、逐股公告覆盖与 `vs_previous` 单次裁决及首页展示；定向 8 组（319 passed）、`make policy`（含真实私密样本 499 passed）、`make check`（ruff/ty/layering 5 passed）、`make test`（3377 passed, 4 skipped）与 prod 备份只读核验（`integrity` 0 异常、`#1`–`#12` / `capital_scores` 11 行 / `opportunity_samples` 15 样本 0 异常）全数通过 |
 
 先交付 M1、M2，分别验证、分别可回退；再按实际收益复审 M3、M4。下文是各包规格，**待实施不等于已支持**。每包按[实施与验证原则](#实施与验证原则)在本表记录实际测试或回放结果。历史阶段和待观察项不是第二份排期。
 

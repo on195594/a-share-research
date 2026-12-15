@@ -306,6 +306,22 @@ def _check_capital(conn: sqlite3.Connection, problems: list[str]) -> None:
                 problems.append(f"资金建议 {row['id']}：维持建议不应包含裁决归因 origin")
             elif content["ruling"]["origin"] not in ("host", "ai"):
                 problems.append(f"资金建议 {row['id']}：裁决归因 origin 无效")
+            else:
+                legs = content["ruling"].get("legs")
+                reductions = content["ruling"].get("reductions") or {}
+                if not isinstance(legs, list) or not isinstance(reductions, Mapping):
+                    problems.append(f"资金建议 {row['id']}：裁决腿或参考减仓无效，无法校验 origin")
+                else:
+                    try:
+                        expected_origin = capital_recommendations.derive_origin(legs, reductions)
+                    except (KeyError, TypeError, ValueError):
+                        problems.append(f"资金建议 {row['id']}：裁决腿或参考减仓无效，无法校验 origin")
+                    else:
+                        if content["ruling"]["origin"] != expected_origin:
+                            problems.append(
+                                f"资金建议 {row['id']}：裁决归因 origin（{content['ruling']['origin']}）"
+                                f"与裁决腿推导结果（{expected_origin}）不一致"
+                            )
         if "candidate_evidence" in content["snapshot"]:
             try:
                 capital_recommendations.validate_candidate_evidence(

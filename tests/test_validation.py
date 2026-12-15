@@ -601,8 +601,8 @@ def test_frozen_opportunity_reason_and_corruption_rejects_call_fallback(tmp_path
         ('not_evaluated', None, '无逐股试算记录'),
     ):
         ev = cap_rec.CandidateEvidence(
-            code='601899', name='紫金矿业', ready=True, thresholds=[26.0], stance_actions=['等价格'],
-            confirmation='已独立二检', trial=trial, blocker_code=blocker,
+            code='601899', name='紫金矿业', ready=True, thresholds=[26.0, 26.5],
+            stance_actions=['等价格', '等价格'], confirmation='已独立二检', trial=trial, blocker_code=blocker,
         )
         assert validation.frozen_opportunity_reason(ev, 24.0) == expected
 
@@ -615,7 +615,7 @@ def test_frozen_opportunity_reason_and_corruption_rejects_call_fallback(tmp_path
         manifest = registry.register(conn, params)
         active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='opp-policy', reason='test')
         ev = cap_rec.CandidateEvidence(
-            code='002594', name='比亚迪', ready=True, thresholds=[75.0], stance_actions=['等价格'],
+            code='002594', name='比亚迪', ready=True, thresholds=[75.0, 74.5], stance_actions=['等价格', '等价格'],
             confirmation='已独立二检', trial='executable',
         )
         snap = cap_rec.Snapshot(
@@ -632,8 +632,8 @@ def test_frozen_opportunity_reason_and_corruption_rejects_call_fallback(tmp_path
         # Even if a valid-looking calls JSON exists, corrupted candidate_evidence fails loudly.
         fake_calls = json.dumps([{'messages': [{}, {'content': json.dumps({
             'close_day': '2026-12-15',
-            'candidates': [{'code': '002594', 'name': '比亚迪', 'ready': True, 'thresholds': [75.0],
-                            'confirmation': '已独立二检', 'stance_actions': ['等价格']}],
+            'candidates': [{'code': '002594', 'name': '比亚迪', 'ready': True, 'thresholds': [75.0, 74.5],
+                            'confirmation': '已独立二检', 'stance_actions': ['等价格', '等价格']}],
             'comparisons': {'cash_buys': [{'code': '002594'}]},
         })}]}])
         conn.execute("""INSERT INTO capital_decision_tasks
@@ -645,8 +645,20 @@ def test_frozen_opportunity_reason_and_corruption_rejects_call_fallback(tmp_path
         samples, missing = validation.opportunity_samples(str(db_path))
         assert missing == [] and len(samples) == 1 and samples[0]['reason'] == '已就绪未选'
 
-        # Now corrupt candidate_evidence in-place (preserving valid content_hash): must raise, never fall back!
+        # Single-card '已独立二检' even with matching content_hash -> rejected loudly, never falls back to calls!
         conn.execute("DROP TRIGGER capital_recommendations_no_update")
+        one_card_snap = dict(saved['snapshot']) | {'candidate_evidence': [dict(
+            code='002594', name='比亚迪', ready=True, thresholds=[75.0], stance_actions=['等价格'],
+            confirmation='已独立二检', trial='executable', blocker_code=None,
+        )]}
+        one_card_hash = gate.digest(dict(snapshot=one_card_snap, proposal=saved['proposal'], ruling=saved['ruling']))
+        conn.execute("UPDATE capital_recommendations SET snapshot=?, content_hash=? WHERE id=?",
+                     (gate.canonical(one_card_snap), one_card_hash, saved['id']))
+        conn.commit()
+        with pytest.raises(ValueError, match='已独立二检'):
+            validation.opportunity_samples(str(db_path))
+
+        # Now corrupt candidate_evidence in-place (preserving valid content_hash): must raise, never fall back!
         bad_snap = dict(saved['snapshot']) | {'candidate_evidence': None}
         bad_hash = gate.digest(dict(snapshot=bad_snap, proposal=saved['proposal'], ruling=saved['ruling']))
         conn.execute("UPDATE capital_recommendations SET snapshot=?, content_hash=? WHERE id=?",

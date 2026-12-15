@@ -50,6 +50,9 @@ class CandidateEvidence(Fields):
     def check_consistency(self) -> 'CandidateEvidence':
         if len(self.stance_actions) != len(self.thresholds):
             raise ValueError('stance_actions 长度须与 thresholds 一致')
+        expected_cards = 1 if self.confirmation == '单卡待二检' else 2
+        if len(self.thresholds) != expected_cards:
+            raise ValueError(f'confirmation={self.confirmation} 须对应 {expected_cards} 张卡的 thresholds 与 stance_actions')
         if self.ready:
             if self.confirmation != '已独立二检':
                 raise ValueError('ready=true 的候选 confirmation 须为 已独立二检')
@@ -198,7 +201,7 @@ def postings_since(
                 assert upper_at is not None
                 if created_at is None:
                     created_at = research_queries.aware_shanghai(row['created_at'])
-                if created_at > upper_at:
+                if created_at >= upper_at:
                     continue
         matching_batches.add(batch_id)
         if row['journal_id'] is not None:
@@ -209,7 +212,7 @@ def postings_since(
                     still_effective = int(void_batch_id) > upper_batch
                 else:
                     assert upper_at is not None
-                    still_effective = research_queries.aware_shanghai(row['void_created_at']) > upper_at
+                    still_effective = research_queries.aware_shanghai(row['void_created_at']) >= upper_at
             if still_effective:
                 effective_trades += 1
     return bool(matching_batches), effective_trades
@@ -361,9 +364,19 @@ def previous_change_record(
     if book_key(prior_snapshot) != book_key(dict(snapshot)):
         return None
     prior_proposal, prior_ruling = json.loads(row['proposal']), json.loads(row['ruling'])
-    net_shares = net_trades(prior_ruling['legs'])
-    if prior_proposal['decision'] != 'change' or not net_shares:
+    if prior_proposal['decision'] != 'change':
         return None
+    prior_record = dict(
+        id=row['id'],
+        close_day=row['close_day'],
+        snapshot=prior_snapshot,
+        proposal=prior_proposal,
+        ruling=prior_ruling,
+    )
+    exec_legs = executable_legs(prior_record)
+    if not exec_legs:
+        return None
+    net_shares = net_trades(prior_ruling['legs'])
     resolved_account = account_id
     if resolved_account is None:
         bound = conn.execute('SELECT account_id FROM account_books WHERE is_bound=1 AND account_scope=?', (scope,)).fetchone()
@@ -391,14 +404,8 @@ def previous_change_record(
         same_book=True,
         ledger_status=ledger_status,
         net_shares=net_shares,
-        valid_until=max((change['valid_until'] for change in prior_proposal['changes']), default=None),
-        record=dict(
-            id=row['id'],
-            close_day=row['close_day'],
-            snapshot=prior_snapshot,
-            proposal=prior_proposal,
-            ruling=prior_ruling,
-        ),
+        valid_until=max((leg.valid_until for leg in exec_legs), default=None),
+        record=prior_record,
     )
 
 

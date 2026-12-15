@@ -668,8 +668,8 @@ def test_capital_candidate_evidence_integrity_checks_new_and_legacy_records(back
         drawdown_halt_amount=15000, slippage_bps=10))
     active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='cand-policy', reason='test')
     ev = cap_rec.CandidateEvidence(
-        code='601899', name='紫金矿业', ready=True, thresholds=[25.0],
-        stance_actions=['等价格'], confirmation='已独立二检', trial='executable',
+        code='601899', name='紫金矿业', ready=True, thresholds=[25.0, 26.0],
+        stance_actions=['等价格', '等价格'], confirmation='已独立二检', trial='executable',
     )
     snap = cap_rec.Snapshot(
         as_of=datetime.fromisoformat('2026-11-12T15:00:00+08:00'), account_scope='cand-scope',
@@ -688,8 +688,19 @@ def test_capital_candidate_evidence_integrity_checks_new_and_legacy_records(back
     )
     assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == []
 
-    # Corrupt candidate_evidence in storage with matching content_hash -> caught by integrity check.
+    # One-card '已独立二检' even with valid content_hash -> caught by integrity check.
     conn.execute("DROP TRIGGER capital_recommendations_no_update")
+    one_card_snap = dict(saved['snapshot']) | {'candidate_evidence': [dict(
+        code='601899', name='紫金矿业', ready=True, thresholds=[25.0],
+        stance_actions=['等价格'], confirmation='已独立二检', trial='executable', blocker_code=None,
+    )]}
+    one_card_hash = gate.digest(dict(snapshot=one_card_snap, proposal=saved['proposal'], ruling=saved['ruling']))
+    conn.execute("UPDATE capital_recommendations SET snapshot=?, content_hash=? WHERE id=?",
+                 (gate.canonical(one_card_snap), one_card_hash, saved['id']))
+    one_card_problems = integrity.check(directory / 'app.db', directory / 'pdf')[0]
+    assert len(one_card_problems) == 1 and 'confirmation=已独立二检 须对应 2 张卡的 thresholds 与 stance_actions' in one_card_problems[0]
+
+    # Corrupt candidate_evidence in storage with matching content_hash -> caught by integrity check.
     bad_snap = dict(saved['snapshot']) | {'candidate_evidence': None}
     bad_hash = gate.digest(dict(snapshot=bad_snap, proposal=saved['proposal'], ruling=saved['ruling']))
     conn.execute("UPDATE capital_recommendations SET snapshot=?, content_hash=? WHERE id=?",
@@ -698,3 +709,69 @@ def test_capital_candidate_evidence_integrity_checks_new_and_legacy_records(back
     assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == [
         f"资金建议 {saved['id']}：冻结候选证据无效（candidate_evidence 须为列表）"
     ]
+
+
+def test_capital_origin_semantic_integrity_check_catches_spoofed_host_origin(backup_source):
+    from datetime import datetime
+    from decimal import Decimal
+    from a_share_research import capital_recommendations as cap_rec, gate
+    from a_share_research.policy import registry
+    from support.policy import scoped_parameters as risk_policy
+
+    directory, conn, principal, _, _ = backup_source
+    manifest = registry.register(conn, risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(
+        drawdown_halt_amount=15000, slippage_bps=10))
+    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='orig-policy', reason='test')
+    snap = cap_rec.Snapshot(
+        as_of=datetime.fromisoformat('2026-11-12T15:00:00+08:00'), account_scope='orig-scope',
+        cash=Decimal('10000'), total_assets=Decimal('20000'),
+        holdings={'600981': cap_rec.PricedHolding(shares=500, sellable_shares=500, stop_loss_20=Decimal('8'),
+                                                  framework='A通用', close=Decimal('10'))},
+        candidate_closes={}, ready_codes=(),
+        pool_high_water=Decimal('20000'), pool_drawdown=Decimal('0'),
+        identity=manifest['identity'], activation_id=active['id'],
+        evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
+    )
+    prop = dict(
+        decision='change',
+        holdings={'600981': dict(reason='减仓')},
+        changes=[dict(legs=[dict(side='sell', code='600981', shares=100), dict(side='sell', code='600981', shares=100)],
+                      funding_source='600981', destination='现金', reason_vs_keep='降险',
+                      invalidating_evidence='回款改善', valid_until='2026-11-20')],
+    )
+    ruling_in = dict(
+        legs=[
+            dict(index=0, side='sell', code='600981', requested_shares=100, executed_shares=100, status='executable',
+                 reason_code=None, detail='', cash_delta=995.0, cash_after=10995.0, total_assets_after=19995.0,
+                 position_stop_risk_pct=4.0, total_stop_risk_pct=4.0),
+            dict(index=1, side='sell', code='600981', requested_shares=100, executed_shares=100, status='executable',
+                 reason_code=None, detail='', cash_delta=995.0, cash_after=11990.0, total_assets_after=19990.0,
+                 position_stop_risk_pct=3.0, total_stop_risk_pct=3.0),
+        ],
+        reductions={'600981': dict(required_shares=100, executable_shares=500)},
+        cash_after=11990.0, total_assets_after=19990.0, total_stop_risk_pct=3.0,
+    )
+    saved = cap_rec.save(conn, request_id='orig-split', created_by=principal.key_id, snapshot=snap,
+                         proposal=prop, ruling=ruling_in, candidate_codes={}, close_day='2026-11-12')
+    assert saved['ruling']['origin'] == 'ai'
+
+    # Legacy pre-M2 record lacking 'origin' key remains valid.
+    legacy_ruling = {k: v for k, v in saved['ruling'].items() if k != 'origin'}
+    legacy_snap = dict(saved['snapshot']) | {'as_of': '2026-11-11T15:00:00+08:00'}
+    legacy_hash = gate.digest(dict(snapshot=legacy_snap, proposal=saved['proposal'], ruling=legacy_ruling))
+    conn.execute("""INSERT INTO capital_recommendations
+        (request_id, close_day, ledger_version, created_at, created_by, content_hash, snapshot, proposal, ruling)
+        VALUES ('orig-legacy', '2026-11-11', NULL, ?, ?, ?, ?, ?, ?)""",
+        (db.now(), principal.key_id, legacy_hash,
+         gate.canonical(legacy_snap), gate.canonical(saved['proposal']), gate.canonical(legacy_ruling)))
+    assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == []
+
+    # Spoof origin='host' with matching content_hash -> rejected by integrity semantic validation!
+    conn.execute("DROP TRIGGER capital_recommendations_no_update")
+    bad_ruling = dict(saved['ruling']) | {'origin': 'host'}
+    bad_hash = gate.digest(dict(snapshot=saved['snapshot'], proposal=saved['proposal'], ruling=bad_ruling))
+    conn.execute("UPDATE capital_recommendations SET ruling=?, content_hash=? WHERE id=?",
+                 (gate.canonical(bad_ruling), bad_hash, saved['id']))
+    conn.close()
+    problems = integrity.check(directory / 'app.db', directory / 'pdf')[0]
+    assert problems == [f"资金建议 {saved['id']}：裁决归因 origin（host）与裁决腿推导结果（ai）不一致"]
