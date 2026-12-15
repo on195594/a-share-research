@@ -1443,4 +1443,3 @@ def test_previous_change_mixed_valid_until_disqualified_and_funding_failure(acco
     assert reeval_fund['feasible'] is False and reeval_fund['plan'] is None
     assert any(b['reason_code'] == 'insufficient_sellable' and b['code'] == '600991' for b in reeval_fund['blockers'])
     assert mat_funding_fail['comparisons']['keep']['vs_previous']['comparable'] is False
-
