@@ -58,10 +58,9 @@ def idle(database: Path, hold_frozen: bool = True) -> None:
         busy = conn.execute("SELECT id FROM batches WHERE status NOT IN ('failed','done','closed')"
                             " AND (status != 'tracking' OR step IS NOT NULL)" + waiting).fetchall()
         scans = conn.execute("SELECT id FROM scans WHERE status IN ('queued','running')").fetchall()
-        scoring = conn.execute("SELECT id FROM scheduled_runs WHERE job='judgment_scoring' AND status='running'").fetchall()
         capital = conn.execute("SELECT id FROM capital_decision_tasks WHERE status IN ('queued','running')").fetchall()
-    if active or busy or scans or capital or scoring:
-        raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans}、资金决定 {capital} 或判断记分 {scoring} 尚未空闲")
+    if active or busy or scans or capital:
+        raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans} 或资金决定 {capital} 尚未空闲")
 
 
 KEEP_BACKUPS = 3

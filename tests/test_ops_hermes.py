@@ -16,8 +16,7 @@ def test_existing_scripts_import(monkeypatch):
 @pytest.fixture
 def installer_repo(tmp_path, monkeypatch):
     monkeypatch.setenv("A_SHARE_ADVISOR_STATE", str(tmp_path / "advisor"))
-    for job in ("stop-alert", "daily-brief", "annual-submit", "annual-status", "capital-decide",
-                "judgment-scoring"):
+    for job in ("stop-alert", "daily-brief", "annual-submit", "annual-status", "capital-decide"):
         monkeypatch.setenv("ASHARE_" + job.upper().replace("-", "_") + "_STATE", str(tmp_path / job / "state.json"))
     repo = tmp_path / "repo"
     shutil.copytree(SOURCE, repo / "ops/hermes", ignore=shutil.ignore_patterns("__pycache__"))
@@ -73,20 +72,20 @@ def test_install_lifecycle(installer_repo, tmp_path):
     assert (unrelated.stat().st_mode, unrelated.stat().st_mtime_ns) == (before.st_mode, before.st_mtime_ns)
     for source in installer.scripts():
         assert installer.fingerprint(source) == installer.fingerprint(target / source.name)
-    installed = target / "a-share-scoring.sh"
+    installed = target / "a-share-advisor-weekly.sh"
     installed.write_text(installed.read_text() + "# changed\n")
     result = run_install(repo, target, "--check")
-    assert result.returncode == 1 and "不同 a-share-scoring.sh" in result.stdout
+    assert result.returncode == 1 and "不同 a-share-advisor-weekly.sh" in result.stdout
     assert run_install(repo, target, "--apply").returncode == 0
     installed.chmod(installed.stat().st_mode ^ 0o111)
     result = run_install(repo, target, "--check")
-    assert result.returncode == 1 and "不同 a-share-scoring.sh" in result.stdout
+    assert result.returncode == 1 and "不同 a-share-advisor-weekly.sh" in result.stdout
 
 
 @pytest.mark.parametrize("change", ["modified", "staged", "untracked"])
 def test_apply_refuses_dirty_source(installer_repo, tmp_path, change):
     repo, git = installer_repo
-    source = repo / "ops/hermes" / ("extra.sh" if change == "untracked" else "a-share-scoring.sh")
+    source = repo / "ops/hermes" / ("extra.sh" if change == "untracked" else "a-share-advisor-weekly.sh")
     source.write_text("# uncommitted fixture mutation\n")
     if change == "staged":
         git("add", "ops/hermes")

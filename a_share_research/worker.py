@@ -8,10 +8,9 @@ import signal
 import time
 
 from a_share_research import (api_keys, capital_decide, consensus_backfill, db, event_discovery, fs_atomic,
-                              judgment_scoring, runner_process, screening, scans)
+                              runner_process, screening, scans)
 from a_share_research.db import claim_run
 from a_share_research.research import execute as execute_research
-from a_share_research.tools.advisor_text import render_judgment_digest
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +38,6 @@ def recover(conn, lane: str = "slow") -> None:
         else:
             screening.recover(conn)
             scans.recover(conn)
-            judgment_scoring.recover(conn)
             db.recover_runs(conn, "research")
 
 
@@ -60,8 +58,7 @@ def run_once(conn, lane: str) -> bool:
     if row is not None:
         execute_run(conn, row)
         return True
-    background = ((scans.tick, (conn,)), (judgment_scoring.tick, (conn, render_judgment_digest)),
-                  (screening.tick, (conn,)))
+    background = ((scans.tick, (conn,)), (screening.tick, (conn,)))
     for tick, args in background:
         if _stopping():
             return False

@@ -1,9 +1,8 @@
-"""Forecasts attached to checkpoints (judgment validation V1): structure checks and mechanical scoring.
+"""Forecasts attached to checkpoints: report-time structure validation and period helpers.
 
 A checkpoint may carry {"metric": "T.xxx", "period": "YYYY-MM-DD", "low": n, "high": n, "confidence": 60|75|90}:
-a closed interval for one financial-table row in the next periodic report, in that row's unit. Once the
-period is disclosed it scores against the table: interval hit, and whether the interval midpoint beats the
-naive forecast that the base period simply continues. See docs/judgment-validation.md.
+a closed interval for one financial-table row in the next periodic report, in that row's unit.
+Post-disclosure V1 scoring runs offline via scripts/judgment_scoring_offline.py. See docs/judgment-validation.md.
 """
 from decimal import Decimal
 
@@ -12,9 +11,6 @@ from a_share_research import valuation
 CONFIDENCE = (60, 75, 90)
 MIN_FORECASTS = 2
 QUARTER_ENDS = ("03-31", "06-30", "09-30", "12-31")
-# Rows whose values are point-in-time balances; every other 亿元 row is a cumulative flow within the year.
-BALANCES = {"T.cash", "T.interest_debt", "T.receivables", "T.inventory", "T.contract_liab", "T.goodwill",
-            "T.equity_parent", "T.minority_equity", "T.invested_capital", "T.rd_capitalized"}
 
 
 def next_period(period: str) -> str:
@@ -64,49 +60,3 @@ def count_problem(checkpoints) -> str | None:
     have = sum(isinstance(c, dict) and "forecast" in c for c in checkpoints)
     need = min(MIN_FORECASTS, len(checkpoints))
     return None if have >= need else f"至少 {need} 条检查点须带 forecast（当前 {have} 条）"
-
-
-def describe(forecast: dict, table: list[dict]) -> str:
-    row = next((r for r in table if r["id"] == forecast.get("metric")), {})
-    return (f"{row.get('label', forecast.get('metric'))} {forecast.get('period')}："
-            f"{forecast.get('low')}–{forecast.get('high')}{row.get('unit', '')}，把握 {forecast.get('confidence')}%")
-
-
-def baseline(metric: str, unit: str, period: str, base: str, values: dict[str, Decimal]) -> Decimal | None:
-    """Naive forecast: ratios and balances stay at the base value; cumulative flows grow at the base period's YTD rate."""
-    if base not in values:
-        return None
-    if unit != "亿元" or metric in BALANCES:
-        return values[base]
-    prior_base, prior_period = f"{int(base[:4]) - 1}{base[4:]}", f"{int(period[:4]) - 1}{period[4:]}"
-    if prior_base not in values or prior_period not in values or values[prior_base] == 0:
-        return None
-    # Same-period prior-year value scaled by the base period's growth (a Q1 forecast uses the full prior year).
-    return values[prior_period] * values[base] / values[prior_base]
-
-
-def _values(row: dict) -> dict[str, Decimal]:
-    return {p: Decimal(str(v)) for p, v in (row.get("exact_values") or row.get("values") or {}).items()}
-
-
-def score(forecast: dict, base: str, row: dict, written: dict) -> dict:
-    """Score against a later table row; 'pending' until the forecast period is disclosed.
-
-    `written` is the same row as frozen in the report's own table: the naive forecast is built from it, so a
-    later restatement of the base data cannot move the yardstick. `restated` flags that the base value changed.
-    """
-    values, frozen = _values(row), _values(written)
-    period = forecast["period"]
-    if reason := row.get("unavailable", {}).get(period):
-        return {"status": "unavailable", "reason": reason}
-    if period not in values:
-        if values and max(values) > period:
-            return {"status": "unavailable", "reason": "当前表缺少已过目标期间数值，不能当作尚未披露"}
-        return {"status": "pending"}
-    actual, low, high = values[period], Decimal(str(forecast["low"])), Decimal(str(forecast["high"]))
-    naive = baseline(forecast["metric"], written.get("unit", ""), period, base, frozen)
-    mid = (low + high) / 2
-    return {"status": "scored", "actual": float(actual), "hit": low <= actual <= high,
-            "baseline": float(naive) if naive is not None else None,
-            "beat_baseline": abs(mid - actual) < abs(naive - actual) if naive is not None else None,
-            "restated": base in frozen and base in values and frozen[base] != values[base]}

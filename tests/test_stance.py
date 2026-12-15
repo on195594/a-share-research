@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from support.continuation import read_body, insert_captured_report
-from a_share_research import checking, db, drafts, prompts, reading, research, reviewing, service, stance, validation, valuation
+from a_share_research import checking, db, drafts, prompts, reading, research, reviewing, service, stance, valuation
 from a_share_research.material import Material
 from a_share_research.sources import Document
 from support.reports import MATERIAL, report
@@ -113,13 +113,6 @@ def test_stance_calc_freezes_scoring_inputs():
     assert research.stance_calc({'action': '现在分批'}, calc, '2026-10-26') == {'action': '现在分批'}
 
 
-def test_trigger_met_against_disclosed_text_values():
-    up = {'metric': 'T.op_cash', 'period': '2026-09-30', 'op': '>=', 'value': 0}
-    assert stance.met(up, '0.00') is True and stance.met(up, '-1.57') is False
-    assert stance.met(up | {'op': '<='}, '-1.57') is True
-    assert stance.met(up, None) is None and stance.met(up, 'n/a') is None and stance.met(up, True) is None
-
-
 def test_patch_publish_and_review_target():
     merged = drafts.merge_repair_patch(report(), {'stance': deepcopy(EVIDENCE)}, [], MATERIAL)
     assert merged['stance'] == EVIDENCE and drafts.published(merged)['stance'] == EVIDENCE
@@ -165,15 +158,6 @@ def test_page_view_flags_boundary_only_inside_the_band():
     for run in BOUNDARY_RUNS:
         view = reading.stance_decision({"text": "", "cites": [], "action": run["action"]}, {}, run["valuation_calc"])
         assert view["boundary"] is (stance.on_boundary(run["valuation_calc"]) is True)
-
-
-def test_boundary_stances_are_summarized_apart():
-    rows = [{"stance": "现在分批", "boundary": True, "returns": {"latest": {"excess": 0.10}}},
-            {"stance": "现在分批", "boundary": False, "returns": {"latest": {"excess": -0.02}}},
-            {"stance": "现在分批", "boundary": None, "returns": {"latest": {"excess": 0.04}}}]
-    summary = validation.summarize_stances(rows)
-    assert summary["现在分批·边界"] == {"n": 1, "scored": 1, "mean_excess": pytest.approx(0.10)}
-    assert summary["现在分批"] == {"n": 2, "scored": 2, "mean_excess": pytest.approx(0.01)}
 
 
 # --- Stance Flip Sensitivity Tests ---

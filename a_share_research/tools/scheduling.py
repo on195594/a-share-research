@@ -5,7 +5,7 @@ import logging
 import os
 from urllib.parse import urlsplit
 
-from a_share_research import batches, db, fs_atomic, gate, judgment_scoring, scans, service
+from a_share_research import batches, db, fs_atomic, gate, scans, service
 from a_share_research.account.ledger import LedgerError
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.market import redact_error
@@ -64,12 +64,8 @@ def _annual_status(conn, slot, previous):
 _SLOT_FORMAT = {
     'stop_alert': 'YYYY-MM-DDTHH:MM（5 分钟整点）', 'daily_brief': 'YYYY-MM-DD',
     'advisor_scan': 'YYYY-MM-DD', 'capital_decide': 'YYYY-MM-DD', 'advisor_weekly': 'GGGG-Www',
-    'judgment_scoring': 'GGGG-Www',
     'annual_submit': 'YYYY-MM-DD', 'annual_status': 'YYYY-MM-DDTHH',
 }
-
-
-WEEKLY = ('advisor_weekly', 'judgment_scoring')
 
 
 def _slot_start(job, slot, now):
@@ -82,7 +78,7 @@ def _slot_start(job, slot, now):
         else:
             day = date.fromisoformat(slot)
             start = datetime.combine(day, datetime.min.time())
-            if job in WEEKLY:
+            if job == 'advisor_weekly':
                 year, week, _ = day.isocalendar()
                 canonical = f'{year:04d}-W{week:02d}'
             else:
@@ -105,8 +101,6 @@ def _expired(row, start, now):
         return False
     if job == 'advisor_weekly':
         return now >= start + timedelta(weeks=1) and 'weekly' not in json.loads(row['result'] or '{}')
-    if job == 'judgment_scoring':
-        return now >= start + timedelta(weeks=1)
     return job in ('daily_brief', 'advisor_scan', 'capital_decide', 'annual_submit') and start.date() != now.date()
 
 
@@ -233,8 +227,6 @@ def _advisor_body(job, result):
 def _complete(ctx, row, start):
     conn = ctx.connection
     job = row['job']
-    if job == judgment_scoring.JOB:
-        return  # The slow worker scores and finishes the row.
     state, result, text = {}, {}, ''
     error_code = error = evaluation_id = None
     try:

@@ -121,7 +121,7 @@ def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(rem
             data_schema = actual['outputSchema']['$defs'][ref]
             assert data_schema['properties'] and data_schema['additionalProperties'] is True
     assert 'account_evidence_recent' in catalog
-    assert catalog['research_subscriptions_replace']['annotations']['destructiveHint'] is True
+    assert catalog['research_retry']['annotations']['destructiveHint'] is True
     assert catalog['account_submit']['annotations']['destructiveHint'] is True
     assert catalog['account_evidence']['annotations']['destructiveHint'] is False
     assert catalog['account_evidence']['annotations']['idempotentHint'] is False

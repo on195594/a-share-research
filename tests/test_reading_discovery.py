@@ -4,9 +4,12 @@ import json
 import pytest
 from support.templates import ENV
 
-from a_share_research import db, reading, scans, service, validation, worker
+from a_share_research import db, reading, scans, service, worker
+from support import offline_scoring
 from support.continuation import load
 from support.valuation import BODY, RECORD
+
+offline = offline_scoring.load()
 
 
 @pytest.fixture
@@ -146,10 +149,10 @@ def test_formal_queries_require_done_but_frozen_validation_does_not(conn, tmp_pa
     # Change only the status of the captured, passed research; V0's samples must survive.
     # The capture loader encodes absent requests as JSON null; V0 expects SQL NULL.
     conn.execute("UPDATE runs SET request=NULL WHERE request='null'")
-    before = validation.load_reports(str(tmp_path / 'reading.db'))
+    before = offline.load_reports(str(tmp_path / 'reading.db'))
     assert before
     conn.execute("UPDATE runs SET status=? WHERE id=(SELECT run_id FROM reports WHERE id=39)", (status,))
-    assert validation.load_reports(str(tmp_path / 'reading.db')) == before
+    assert offline.load_reports(str(tmp_path / 'reading.db')) == before
     assert service.company_card(conn, '603606')['report_id'] == 37
     assert reading.latest_reports(conn, codes=['603606'])[0]['id'] == 39
 

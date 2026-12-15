@@ -15,10 +15,10 @@ from zoneinfo import ZoneInfo
 JOBS = (
     'stop_alert', 'daily_brief',
     'advisor_scan', 'advisor_weekly',
-    'annual_submit', 'annual_status', 'capital_decide', 'judgment_scoring',
+    'annual_submit', 'annual_status', 'capital_decide',
 )
 # The service queues these on a worker; schedule_run returns running until the result is ready.
-POLLED = ('advisor_scan', 'judgment_scoring')
+POLLED = ('advisor_scan',)
 
 
 class ToolsError(ValueError):
@@ -100,7 +100,7 @@ def current_slot(job, now=None):
         return now.replace(minute=now.minute // 5 * 5).strftime('%Y-%m-%dT%H:%M')
     if job == 'annual_status':
         return now.strftime('%Y-%m-%dT%H')
-    if job in ('advisor_weekly', 'judgment_scoring'):
+    if job == 'advisor_weekly':
         return now.strftime('%G-W%V')
     return now.date().isoformat()
 

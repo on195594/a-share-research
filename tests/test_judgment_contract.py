@@ -7,7 +7,8 @@ def test_contract_filter_and_report_counts_use_captured_records(tmp_path, monkey
     import sqlite3
     import sys
 
-    from a_share_research import validation, zones
+    from support import offline_scoring
+    offline = offline_scoring.load()
 
     captured = json.loads(Path(__file__).with_name('data').joinpath('hypotheses_v3.json').read_text())
     database = tmp_path / 'contracts.db'
@@ -25,28 +26,28 @@ def test_contract_filter_and_report_counts_use_captured_records(tmp_path, monkey
         conn.execute("ALTER TABLE reports ADD COLUMN coverage")
         conn.execute("UPDATE reports SET coverage=json_extract(body, '$.coverage')")
         conn.commit()
-        eligible = validation.load_reports(str(database))
+        eligible = offline.load_reports(str(database))
         chosen = eligible[0]['id']
         conn.execute("UPDATE reports SET body=json_set(body, '$.judgment', json(?)) WHERE id=?",
                      (json.dumps({'contract': 1}), chosen))
-    all_rows = validation.load_reports(str(database))
+    all_rows = offline.load_reports(str(database))
     assert all(r['contract'] is None for r in eligible)
-    selected = validation.load_reports(str(database), 1)
+    selected = offline.load_reports(str(database), 1)
     assert [r['id'] for r in selected] == [chosen]
-    assert all(r['contract'] is None for r in validation.load_reports(str(database), 0))
-    assert validation.load_reports(str(database), 999) == []
-    assert validation.filter_contract(all_rows, None) == all_rows
-    assert validation.contract_counts(selected + selected) == [{'contract': 1, 'label': '1', 'count': 1}]
-    assert '未记录' in validation.contract_line(eligible)
-    assert zones.load_reports(str(database), 999) == []
-    assert validation.load_forecasts(str(database), 999) == []
-    assert validation.score_agenda(validation.load_agenda(str(database), 999))["rows"] == []
+    assert all(r['contract'] is None for r in offline.load_reports(str(database), 0))
+    assert offline.load_reports(str(database), 999) == []
+    assert offline.filter_contract(all_rows, None) == all_rows
+    assert offline.contract_counts(selected + selected) == [{'contract': 1, 'label': '1', 'count': 1}]
+    assert '未记录' in offline.contract_line(eligible)
+    assert offline.load_zone_reports(str(database), 999) == []
+    assert offline.load_forecasts(str(database), 999) == []
+    assert offline.score_agenda(offline.load_agenda(str(database), 999))["rows"] == []
 
     output = tmp_path / 'forecast-contracts.json'
-    monkeypatch.setattr(sys, 'argv', ['validation', '--database', str(database), '--forecasts',
+    monkeypatch.setattr(sys, 'argv', ['judgment_scoring_offline', '--database', str(database), '--forecasts',
                                     '--contract', '999', '--json', str(output)])
     with caplog.at_level(logging.INFO):
-        validation.main()
+        offline.main()
     assert '按判断契约的入样数：无' in caplog.text
     assert json.loads(output.read_text())['contracts'] == []
 
@@ -55,26 +56,30 @@ def test_batch_contract_is_taken_from_scored_ranking():
     from copy import deepcopy
     from pathlib import Path
 
-    from a_share_research import hypotheses, model_profile, validation
+    from a_share_research import model_profile
+    from support import offline_scoring
     from support.batches import ranked_groups
 
+    offline = offline_scoring.load()
     capture = json.loads(Path(__file__).with_name('data').joinpath('hypotheses_v3.json').read_text())
     batch = deepcopy(capture['batch'])
     batch['h1_meta'] = batch.pop('selection')['ranking'] | {
         'judgment': model_profile.judgment_identity() | {'contract': 1},
     }
     batch['groups'] = ranked_groups(batch['h1_meta']['order'])
-    result = hypotheses.score_batch(batch, [], {}, {})
+    result = offline.score_h1_batch(batch, [], {}, {})
     assert result['contract'] == 1 and result['profile_sha256'] == model_profile.PROFILE_SHA256
-    assert validation.contract_counts([result]) == [{'contract': 1, 'label': '1', 'count': 1}]
+    assert offline.contract_counts([result]) == [{'contract': 1, 'label': '1', 'count': 1}]
 
 
 def test_contract_filter_runs_before_first_report_dedup(tmp_path):
     """A contract-1 rerun in the same month is that contract's first report; unfiltered dedup is unchanged."""
     from pathlib import Path
 
-    from a_share_research import agenda, db, validation, zones
+    from a_share_research import db
+    from support import offline_scoring
 
+    offline = offline_scoring.load()
     data = Path(__file__).with_name('data')
     row = json.loads(data.joinpath('valuation-warning-reports-20261105.json').read_text())['reports'][0]
     forecast = json.loads(data.joinpath('k7a-forecast-report.json').read_text())['report']
@@ -95,14 +100,14 @@ def test_contract_filter_runs_before_first_report_dedup(tmp_path):
     conn.close()
     path = str(tmp_path / 'app.db')
 
-    assert [r['id'] for r in validation.load_reports(path)] == [700]  # original unfiltered dedup kept
-    assert [r['id'] for r in validation.load_reports(path, 1)] == [701]
-    assert [r['id'] for r in validation.load_reports(path, 0)] == [700]
-    assert {(f['report'], f['first']) for f in validation.load_forecasts(path)} >= {(700, True), (701, False)}
-    assert {f['report'] for f in validation.load_forecasts(path, 1) if f['first']} == {701}
-    assert [r['id'] for r in agenda.sample(validation.load_agenda(path))['picked']] == [700]
-    assert [r['id'] for r in agenda.sample(validation.load_agenda(path, 1))['picked']] == [701]
-    assert [r['id'] for r in zones.load_reports(path, 1)] == [701]
+    assert [r['id'] for r in offline.load_reports(path)] == [700]  # original unfiltered dedup kept
+    assert [r['id'] for r in offline.load_reports(path, 1)] == [701]
+    assert [r['id'] for r in offline.load_reports(path, 0)] == [700]
+    assert {(f['report'], f['first']) for f in offline.load_forecasts(path)} >= {(700, True), (701, False)}
+    assert {f['report'] for f in offline.load_forecasts(path, 1) if f['first']} == {701}
+    assert [r['id'] for r in offline.agenda_sample(offline.load_agenda(path))['picked']] == [700]
+    assert [r['id'] for r in offline.agenda_sample(offline.load_agenda(path, 1))['picked']] == [701]
+    assert [r['id'] for r in offline.load_zone_reports(path, 1)] == [701]
 
 
 def test_current_contract_version_records_changes():

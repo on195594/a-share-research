@@ -349,12 +349,6 @@ def test_cooperative_sigterm_drains_child_and_preserves_running_run_for_single_r
 
     run_id = db.create_run(conn, MATERIAL.code, request_id="sigterm-run-1", status="queued")
     extra_queued = db.create_run(conn, MATERIAL.code, request_id="sigterm-run-2", status="queued")
-    key_id = api_keys.authenticate(conn, api_keys.create(conn, "scoring-caller")).key_id
-    conn.execute(
-        "INSERT INTO scheduled_runs(principal_key_id, job, slot, status, created_at) "
-        "VALUES (?, 'judgment_scoring', '2026-W50', 'running', ?)",
-        (key_id, db.now()),
-    )
     monkeypatch.setattr(research, "gather", lambda code: research.Material.from_snapshot(deepcopy(MATERIAL.snapshot())))
 
     drained_marker = tmp_path / "child-drained.txt"
@@ -431,18 +425,12 @@ time.sleep(30)
         worker.stop_requested = False
         runner_process.clear_shutdown()
 
-    # 4. On restart, recover('slow') requeues the interrupted run once (step='resumed') and cleans up judgment_scoring.
+    # 4. On restart, recover('slow') requeues the interrupted run once (step='resumed').
     worker.recover(conn, "slow")
     recovered_row = row(conn, run_id)
     assert recovered_row["status"] == "queued"
     assert recovered_row["step"] == "resumed"
     assert recovered_row["error"] == db.AUTO_RESUME_ERROR
-
-    scoring_row = conn.execute(
-        "SELECT status, error_code, error, finished_at FROM scheduled_runs WHERE job='judgment_scoring'"
-    ).fetchone()
-    assert (scoring_row["status"], scoring_row["error_code"]) == ("failed", "unavailable")
-    assert "判断记分中断" in scoring_row["error"] and scoring_row["finished_at"] is not None
 
 
 def test_worker_lane_lock_rejects_second_same_lane_and_allows_other_lane(conn, monkeypatch):

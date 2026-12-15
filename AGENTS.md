@@ -20,7 +20,7 @@
 ## 验证与交付
 
 - 按[分层约束](ARCHITECTURE.md#能力与状态归属)开发。凭据不入库、不进参数、日志或输出，仓库外私有文件 0600（宿主 pi 存储除外）。后台记录故障，Web/MCP/worker 边界脱敏报错；遵守[幂等与凭据边界](README.md#工具契约账户对账与政策操作)。
-- **资源**：2 vCPU / 11 GiB，超 10 秒用 `nice -n 15`，超 5 分钟转后台。重计算或真实模型任务前只读核查生产队列（`deploy.idle` 含运行中的判断记分）、空闲 worker 后台任务（`consensus_backfill`/`event_discovery`/`capital_scoring`）与重进程；与生产合计最多 2 并发。
+- **资源**：2 vCPU / 11 GiB，超 10 秒用 `nice -n 15`，超 5 分钟转后台。重计算或真实模型任务前只读核查生产队列（`deploy.idle`）、空闲 worker 后台任务（`consensus_backfill`/`event_discovery`/`capital_scoring`）与重进程；与生产合计最多 2 并发。
 - **本地隔离与凭据**：显式指定独立 `DATA_DIR`（严禁指向生产 `/home/lin/a-share-research-data`）。非归档研究与回放须将 `EVAL_REPORT_DIR` 设在会话目录；开发启动、行情窗口/预算、禁止裸 `cp` 生产库及离线/在线 `pi` 凭据隔离均遵循[本地运行](README.md#项目目录与本地运行)与[模型隔离规程](README.md#模型隔离热覆写与回归测试)。及时清理本次会话副本；保留 `~/.local/share/a-share-research-evaluations/` 的 `deploy-*`、`policy-samples/`、`eval-reports/` 与归档基线。
 - [本地检查](README.md#模型隔离热覆写与回归测试)按改动范围运行对应测试即可：常规探索与局部改动跑定向 pytest + `make check`；涉及研究协议/runner 或政策样本时，按需在隔离环境补充真实回归测试。
 - 不改 tests/data 原件。优先用真实样本和最小异常变体验证合法与非法输入。一次实现，不留过渡别名；交付说明改动范围与实际验证命令。

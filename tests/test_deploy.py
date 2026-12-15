@@ -24,11 +24,11 @@ def test_idle_guard_on_captured_records(tmp_path):
             with pytest.raises(RuntimeError, match="尚未空闲"):
                 deploy.idle(database)
         conn.execute("UPDATE runs SET status='done' WHERE id=14")
+        # Historical judgment_scoring rows in scheduled_runs stay readable and do not block deploy.idle.
         key = conn.execute("INSERT INTO api_keys(name,token_hash,created_at) VALUES('fixture','fixture','now')").lastrowid
         conn.execute("INSERT INTO scheduled_runs(principal_key_id,job,slot,status,created_at) "
                      "VALUES(?,'judgment_scoring','fixture','running','now')", (key,))
-        with pytest.raises(RuntimeError, match="判断记分"):
-            deploy.idle(database)
+        deploy.idle(database)
         conn.execute("UPDATE scheduled_runs SET status='acked'")
         deploy.idle(database)
     finally:
