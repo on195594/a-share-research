@@ -16,9 +16,7 @@ from support.financials import CAPTURES, build, frames
 
 from support.continuation import read_body
 from a_share_research import charts, reading, screening
-from a_share_research.material import financial_series
-from a_share_research.price import compute
-from a_share_research.material import financial_table
+from a_share_research.material import financial_series, financial_table
 
 ROOT = Path(__file__).resolve().parents[1]
 RECORDS = json.loads((ROOT / "tests/data/continuation-records.json").read_text())["records"]
@@ -265,24 +263,6 @@ def test_balance_legend_does_not_reuse_an_older_value():
     assert periods[-1] in balance["headline"] and "有息" not in balance["title"] + debt["label"]
     html = str(ENV.get_template("_charts.html").module.figure(balance))
     assert "该期缺失" in html and "四项债务合计 164.15" in html
-
-
-# Saved references for the captured 600900 series.
-SAVED_LEVELS = {"close": 29.69, "ma20": 28.79, "ma60": 28.5, "trigger": 29.81, "stop": 28.33}
-
-
-def test_price_ladder_shows_saved_price_references():
-    levels = SAVED_LEVELS
-    data = json.loads((ROOT / "tests/data/600900-61d.json").read_text())
-    computed = compute(data["stock"], data["benchmark"])
-    assert {key: computed[key] for key in levels} == levels
-    ladder = charts.price_ladder(levels)
-    assert {m["label"] for m in ladder["marks"]} == {
-        f"{label} {levels[key]:.2f}" for key, label in (
-            ("close", "收盘"), ("stop", "失效线"), ("trigger", "观察线"),
-            ("ma60", "MA60"), ("ma20", "MA20"),
-        )
-    }
 
 
 def test_member_returns_reuse_group_return_and_portfolio_matches():

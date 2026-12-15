@@ -4,7 +4,6 @@ from dataclasses import replace
 import pytest
 from fastapi.testclient import TestClient
 
-from a_share_research.report import PriceRun
 from a_share_research import api_keys, companies, db, service
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.tools.control import ControlError, Gate
@@ -179,12 +178,12 @@ def test_invoke_rechecks_grant_revoked_after_authentication(setup):
 
 def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx(tmp_path, monkeypatch, mcp_app):
     from contextlib import closing
+    from datetime import date
 
     path = tmp_path / 'app.db'
     with closing(db.migrate_database(path)) as conn:
         token = api_keys.create(conn, 'assistant')
         principal = api_keys.authenticate(conn, token)
-        conn.execute("INSERT INTO subscriptions(code, origin, added_at) VALUES ('600519', 'external', '2026-11-24T00:00:00+08:00')")
 
     sync_levels = []
     tool = TOOLS['research_cards']
@@ -193,73 +192,55 @@ def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx
         handler=lambda ctx, args: sync_levels.append(ctx.connection.execute('PRAGMA synchronous').fetchone()[0]) or Payload(data={}),
     ))
 
-    def revoke_during_catalog():
+    def revoke_during_window(year):
         with closing(db.migrate_database(path)) as other:
             api_keys.revoke(other, principal.key_id)
-        return {'000858': {'code': '000858', 'zwjc': '五粮液'}}
+        return date(year, 5, 6), date(year, 11, 30)
 
-    monkeypatch.setattr(companies, 'stock_list', revoke_during_catalog)
+    monkeypatch.setattr(db, 'now', lambda: '2026-06-01T10:00:00+08:00')
+    monkeypatch.setattr(service, '_annual_window', revoke_during_window)
     with TestClient(mcp_app(path), base_url=ORIGIN) as client:
         tool_data(client, token, 'test_sync')
         assert sync_levels == [2]
-        # Grant is revoked while fetching stock_list; the write transaction must still reject.
-        assert tool_error(client, token, 'research_subscriptions_replace', {'codes': ['000858']})['code'] == 'forbidden'
+        # Grant is revoked while collecting the trading calendar; the write transaction must still reject.
+        assert tool_error(client, token, 'research_batch_request', {'request_id': 'revoked-1'})['code'] == 'forbidden'
     with closing(db.migrate_database(path)) as check:
-        assert [r[0] for r in check.execute('SELECT code FROM subscriptions').fetchall()] == ['600519']
+        assert check.execute('SELECT COUNT(*) FROM batches').fetchone()[0] == 0
 
 
-def test_price_request_scopes_ids_and_price_tools_read_the_saved_reference(web, tmp_path, mcp_app):
-    import json
-    from pathlib import Path
-    from a_share_research import price
+def test_retired_tools_routes_and_historical_runs_are_rejected_cleanly(web, tmp_path, mcp_app):
+    for retired_tool in ('research_price', 'research_price_request', 'research_subscriptions', 'research_subscriptions_replace'):
+        assert retired_tool not in TOOLS
 
-    first, second = api_keys.create(web.conn, 'price-first'), api_keys.create(web.conn, 'price-second')
-    args = {'code': '600519', 'request_id': 'price-1'}
+    token = api_keys.create(web.conn, 'retired-check')
+    price_run = web.conn.execute(
+        "INSERT INTO runs(kind, intent, code, name, request_id, status, created_at, request) "
+        "VALUES ('price', 'price', '600900.SH', '长江电力', 'legacy-price-1', 'failed', ?, '{}')",
+        (db.now(),),
+    ).lastrowid
+    diag_run = web.conn.execute(
+        "INSERT INTO runs(kind, intent, code, name, request_id, status, created_at, request) "
+        "VALUES ('diagnostic', 'diagnostic', '600519.SH', '贵州茅台', 'legacy-diag-1', 'done', ?, '{}')",
+        (db.now(),),
+    ).lastrowid
+    web.conn.commit()
+
     with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
-        accepted = tool_data(tools, first, 'research_price_request', args)['data']
-        run_id = accepted['run_id']
-        assert (accepted['kind'], accepted['status'], accepted['path']) == ('price', 'queued', f'/runs/{run_id}')
-        assert tool_data(tools, first, 'research_price_request', args)['data']['run_id'] == run_id
-        assert tool_error(tools, first, 'research_price_request', args | {'code': '600900'})['code'] == 'conflict'
-        assert tool_data(tools, second, 'research_price_request', args)['data']['run_id'] != run_id
-        status = tool_data(tools, first, 'research_status', {'request_id': 'price-1'})['data']
-        assert (status['id'], status['kind'], status['price']) == (run_id, 'price', None)
-        assert status['queue_ahead'] == 0 and set(status['queue_blockers']) == {'running', 'queued'}
-        full = tool_data(tools, first, 'research_status', {'run_id': run_id, 'compact': False})['data']
-        assert full['kind'] == 'price' and 'price' in full and 'diagnostics' not in full
-        assert tool_error(tools, first, 'research_price_request', {'code': '600519', 'request_id': '  '})['code'] == 'invalid_arguments'
-        assert tool_error(tools, first, 'research_price_request', {'code': '600900', 'request_id': 'p2'})['code'] == 'not_found'
+        for run_id in (price_run, diag_run):
+            for compact in (True, False):
+                err = tool_error(tools, token, 'research_status', {'run_id': run_id, 'compact': compact})
+                assert err['code'] == 'not_found' and '该类任务已下线' in err['message']
+        retry_err = tool_error(tools, token, 'research_retry', {'run_id': price_run})
+        assert retry_err['code'] == 'not_found' and '该类任务已下线' in retry_err['message']
 
-        # Captured 长江电力 closes; only the expiry is pinned to the capture day.
-        data = json.loads((Path(__file__).parent / 'data/600900-61d.json').read_text())
-        day = data['stock'][-1]['trade_date']
-        as_of = f'{day[:4]}-{day[4:6]}-{day[6:]}'
-        body = {'code': '600900.SH', 'name': '长江电力', 'as_of': as_of, 'expires': as_of,
-                'levels': price.compute(data['stock'], data['benchmark'])}
-        done = db.create_run(web.conn, '600900.SH', **PriceRun().db_fields(), name=body['name'], status='done')
-        price.publish(web.conn, done, '600900.SH', body['name'], body)
-        assert tool_data(tools, first, 'research_status', {'run_id': done})['data']['price'] == body
-        assert tool_data(tools, first, 'research_status', {'run_id': done, 'compact': False})['data']['price'] == body
-        latest = tool_data(tools, first, 'research_price', {'code': '600900'})['data']
-        assert latest['price'] == body | {'expired': True} and latest['gaps'] == []
-        missing = tool_data(tools, first, 'research_price', {'code': '600519'})['data']
-        assert missing['price'] is None and missing['gaps']
-
-
-def test_owner_price_form_uses_the_scoped_request(web):
     origin = {'Origin': web.settings.base_url}
-    # The stock page renders one request ID into both its research and price forms.
-    research = service.submit(web.conn, '600519', 'owner-price', requester='web-owner')
     with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as browser:
         assert browser.post('/auth/dev', headers=origin).status_code == 303
-        args = {'csrf': browser.get('/').context['csrf'], 'request_id': 'owner-price', 'code': '600519'}
-        accepted = browser.post('/price', headers=origin, data=args)
-        assert accepted.status_code == 303
-        assert browser.post('/price', headers=origin, data=args).headers['location'] == accepted.headers['location']
-        assert browser.post('/price', headers=origin, data=args | {'code': 'bad'}).status_code == 400
-    assert service.research_status(web.conn, requester='web-owner', request_id='owner-price')['id'] == research
-    run_id = int(accepted.headers['location'].split('/')[-1])
-    assert tuple(web.conn.execute('SELECT kind, company_key FROM runs WHERE id=?', (run_id,)).fetchone()) == ('price', '600519')
+        for run_id in (price_run, diag_run):
+            page = browser.get(f'/runs/{run_id}')
+            assert page.status_code == 410 and '该类任务已下线' in page.text
+        assert browser.get('/subscriptions').status_code == 404
+        assert browser.post('/price', headers=origin, data={'code': '600519'}).status_code == 404
 
 
 def test_queue_retry_reports_batches_and_method_card_tools(web, tmp_path, mcp_app, monkeypatch):

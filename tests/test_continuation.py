@@ -371,7 +371,6 @@ def test_legacy_blind_question_is_read_back_without_entering_the_request():
     second = report_body.stored_run_request('blind_second_check', legacy)
     assert second == report_body.BlindSecondCheckRun() and research._request_question(second, legacy) == ''
     assert research._request_question(report_body.CapitalFollowupRun(question='补证'), {}) == '补证'
-    assert research._request_question(report_body.PriceRun(), legacy) == ''
 
 
 def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(conn, monkeypatch):

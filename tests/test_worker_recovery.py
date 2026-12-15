@@ -13,16 +13,19 @@ from unittest.mock import Mock
 import pytest
 
 from a_share_research.gate import digest
-from a_share_research.report import DiagnosticRun, PriceRun, UserQuestionRun
-from a_share_research import api_keys, capital_scoring, consensus_backfill, db, event_discovery, model_profile, price, research, scans, screening, service, worker
+from a_share_research import api_keys, capital_scoring, consensus_backfill, db, event_discovery, model_profile, research, scans, screening, service, worker
 from support.batches import groups
 from support.continuation import RECORDS
-from support.market_replay import DATA, PRICE_DATA
+from support.market_replay import DATA
 from support.reports import MATERIAL
 from support.scans import CapturedSources
 
 
-REQUESTS = {"price": PriceRun(), "research": UserQuestionRun(), "diagnostic": DiagnosticRun()}
+def _legacy_run(conn, code, kind, request_id=None, *, status="queued"):
+    return conn.execute(
+        "INSERT INTO runs(kind,intent,code,request_id,status,created_at,request) VALUES (?,?,?,?,?,?,'{}')",
+        (kind, kind, code, request_id, status, db.now()),
+    ).lastrowid
 
 
 @pytest.fixture
@@ -113,15 +116,15 @@ def test_first_restart_requeues_once_and_preserves_request_and_material(conn):
     assert row(conn, run_id) == failed
 
 
-@pytest.mark.parametrize(("request_json", "kind", "lane"), [(None, "research", "slow"), ("null", "price", "fast")])
-def test_legacy_null_requests_also_have_one_attempt(conn, request_json, kind, lane):
-    run_id = db.create_run(conn, MATERIAL.code, request_id="recovery", **REQUESTS[kind].db_fields(), status="running")
+@pytest.mark.parametrize("request_json", [None, "null"])
+def test_legacy_null_requests_also_have_one_attempt(conn, request_json):
+    run_id = db.create_run(conn, MATERIAL.code, request_id="recovery", status="running")
     db.update_run(conn, run_id, request=request_json)
-    worker.recover(conn, lane)
+    worker.recover(conn, "slow")
     assert row(conn, run_id)["request"] == request_json
     assert row(conn, run_id)["error"] == "服务重启后自动恢复"
     db.update_run(conn, run_id, status="running")
-    worker.recover(conn, lane)
+    worker.recover(conn, "slow")
     assert row(conn, run_id)["status"] == "failed"
     assert row(conn, run_id)["request"] == request_json
 
@@ -217,14 +220,6 @@ def test_resumed_run_clears_error_on_success(conn):
     assert finished["status"] == "done"
     assert finished["error"] is None
 
-    # Price done branch clears error
-    price_run = db.create_run(conn, "600519", "price-resume-1", **PriceRun().db_fields(), status="running")
-    db.update_run(conn, price_run, error=db.AUTO_RESUME_ERROR)
-    price.publish(conn, price_run, "600519", "贵州茅台", {"as_of": "2026-10-31", "expires": "2026-11-01", "summary": "2025-12-31 估值"})
-    finished_price = row(conn, price_run)
-    assert finished_price["status"] == "done"
-    assert finished_price["error"] is None
-
 
 def capital_task(conn, status):
     token = api_keys.create(conn, "worker test")
@@ -236,10 +231,11 @@ def capital_task(conn, status):
 
 @pytest.mark.parametrize("lane", worker.LANES)
 def test_recovery_only_changes_owned_work(conn, lane):
-    runs = {kind: db.create_run(conn, MATERIAL.code, kind, **REQUESTS[kind].db_fields(), status="running")
-            for kind in ("price", "research", "diagnostic")}
-    cli = [db.create_run(conn, MATERIAL.code, **REQUESTS[kind].db_fields(), status="running") for kind in ("price", "research")]
-    untouched = [*cli, *(run for kind, run in runs.items() if kind != worker.LANE_KINDS[lane])]
+    research_run = db.create_run(conn, MATERIAL.code, "research", status="running")
+    legacy = [_legacy_run(conn, MATERIAL.code, kind, kind, status="running") for kind in ("price", "diagnostic")]
+    cli = [db.create_run(conn, MATERIAL.code, status="running"),
+           _legacy_run(conn, MATERIAL.code, "price", status="running")]
+    untouched = [*cli, *legacy, *([research_run] if lane == "fast" else [])]
     before = [row(conn, run) for run in untouched]
     capital_task(conn, "running")
     scan = scans.submit(conn)
@@ -249,8 +245,6 @@ def test_recovery_only_changes_owned_work(conn, lane):
 
     worker.recover(conn, lane)
     assert [row(conn, run) for run in untouched] == before
-    resumed = row(conn, runs[worker.LANE_KINDS[lane]])
-    assert (resumed["status"], resumed["error"]) == ("queued", db.AUTO_RESUME_ERROR)
     decision = tuple(conn.execute("SELECT status,error FROM capital_decision_tasks").fetchone())
     scan_status = conn.execute("SELECT status FROM scans").fetchone()[0]
     batch_status = conn.execute("SELECT status FROM batches").fetchone()[0]
@@ -258,6 +252,8 @@ def test_recovery_only_changes_owned_work(conn, lane):
         assert decision == ("failed", "服务重启，资金决定中断")
         assert (scan_status, batch_status) == ("running", "screening")
     else:
+        resumed = row(conn, research_run)
+        assert (resumed["status"], resumed["error"]) == ("queued", db.AUTO_RESUME_ERROR)
         assert decision == ("running", None)
         assert (scan_status, batch_status) == ("failed", "failed")
 
@@ -278,48 +274,33 @@ def test_worker_checks_research_keys_before_recovery(conn, monkeypatch):
     assert row(conn, run)["status"] == "running"
 
 
-def test_concurrent_claims_are_unique_and_kind_specific(conn):
-    kinds = ("price", "research")
-    expected = {kind: db.create_run(conn, MATERIAL.code, kind, **REQUESTS[kind].db_fields()) for kind in kinds}
+def test_concurrent_claims_are_unique_and_skip_legacy_kinds(conn):
+    expected = db.create_run(conn, MATERIAL.code, "research")
+    legacy = [_legacy_run(conn, MATERIAL.code, kind, kind) for kind in ("price", "diagnostic")]
     start = Barrier(4)
 
-    def claim(kind):
+    def claim(_):
         with closing(db.migrate_database()) as other:
             start.wait(timeout=10)
-            claimed = worker.claim_run(other, kind)
+            claimed = worker.claim_run(other, "research")
             return tuple(claimed) if claimed else None
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        claims = list(pool.map(claim, kinds * 2))
-    for index, kind in enumerate(kinds):
-        assert set(claims[index::2]) == {None, (expected[kind], kind)}
-        claimed = row(conn, expected[kind])
-        assert claimed["status"] == "running" and claimed["started_at"]
+        claims = list(pool.map(claim, range(4)))
+    assert claims.count((expected, "research")) == 1 and claims.count(None) == 3
+    claimed = row(conn, expected)
+    assert claimed["status"] == "running" and claimed["started_at"]
+    assert [row(conn, run)["status"] for run in legacy] == ["queued", "queued"]
 
 
-@pytest.mark.parametrize("request_id", [None, "", " \t\n"])
-def test_submit_price_requires_request_id(conn, request_id):
-    before = conn.total_changes
-    with pytest.raises(service.RequestError, match="价格参考请求编号不能为空") as exc:
-        service.submit_price(conn, MATERIAL.code, request_id)
-    assert exc.value.status == 400 and conn.total_changes == before
-
-
-def test_fast_lane_scores_and_completes_price(conn, monkeypatch):
-    run = db.create_run(conn, "600900.SH", "price", **PriceRun().db_fields(), name="长江电力")
-    started = "2026-10-20T16:00:00+08:00"
-    db.update_run(conn, run, started_at=started)
-    levels = price.compute(PRICE_DATA["stock"], PRICE_DATA["benchmark"])
-    monkeypatch.setattr(price, "reference", lambda code, name: {
-        "as_of": "2026-10-20", "expires": "2026-10-27", "levels": levels})
+def test_fast_lane_scores_and_ignores_legacy_price_runs(conn, monkeypatch):
+    legacy = _legacy_run(conn, "600900.SH", "price", "legacy-price")
     scoring = Mock(wraps=capital_scoring.tick)
     monkeypatch.setattr(capital_scoring, "tick", scoring)
 
-    assert worker.run_once(conn, "fast")
+    assert not worker.run_once(conn, "fast")
     scoring.assert_called_once_with(conn, force=False)
-    saved = row(conn, run)
-    assert (saved["status"], saved["started_at"]) == ("done", started)
-    assert json.loads(conn.execute("SELECT body FROM prices WHERE run_id=?", (run,)).fetchone()[0])["levels"] == levels
+    assert row(conn, legacy)["status"] == "queued"
 
 
 def test_slow_lane_processes_scan_then_batch(conn, monkeypatch):

@@ -11,8 +11,7 @@ import sqlite3
 from fastapi.testclient import TestClient
 import pytest
 
-from a_share_research.report import PriceRun
-from a_share_research import db, price, reading, research_queries, service
+from a_share_research import reading, research_queries
 from a_share_research.companies import due_report
 
 COVERAGE_REPORTS = {
@@ -46,63 +45,6 @@ def test_stock_page_finds_company_history(client, code):
 @pytest.mark.parametrize("code", ["603606.SS", "abc"])
 def test_stock_page_rejects_invalid_codes(client, code):
     assert client.get(f"/stock/{code}").status_code == 404
-
-
-@pytest.mark.parametrize("report_code", ["603606.SH", "603606"])
-@pytest.mark.parametrize("code", ["603606", "603606.SH"])
-def test_submit_price_queues_a_worker_compatible_code(conn, report_code, code):
-    conn.execute("UPDATE reports SET code = ? WHERE id = 39", (report_code,))
-    run_id = service.submit_price(conn, code, "identity-price")
-    run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
-    assert (run["code"], run["name"], run["kind"], run["status"]) == (
-        "603606.SH", "东方电缆", "price", "queued",
-    )
-    assert price.SUPPORTED_CODE.fullmatch(run["code"])
-    assert service.submit_price(conn, code, "identity-price") == run_id
-
-
-def test_submit_price_prefers_the_report_exchange(conn):
-    # Deliberately mismatched but syntactically valid input; the saved report wins.
-    run_id = service.submit_price(conn, "603606.SZ", "identity-exchange")
-    assert conn.execute("SELECT code FROM runs WHERE id = ?", (run_id,)).fetchone()["code"] == "603606.SH"
-
-
-@pytest.mark.parametrize("code", ["603606.SS", "abc"])
-def test_submit_price_rejects_invalid_codes_without_writing(conn, code):
-    before = conn.total_changes
-    with pytest.raises(service.RequestError, match="需要6位数字或带合法交易所后缀的股票代码") as error:
-        service.submit_price(conn, code, "invalid-price")
-    assert error.value.status == 400
-    assert conn.total_changes == before
-
-
-def test_submit_price_requires_a_previous_report(conn):
-    before = conn.total_changes
-    with pytest.raises(service.RequestError, match="请先研究这家公司。") as error:
-        service.submit_price(conn, "600900", "missing-report-price")
-    assert error.value.status == 404
-    assert conn.total_changes == before
-
-
-@pytest.mark.parametrize("stored_code", ["600900.SH", "600900"])
-def test_latest_price_resolves_both_code_forms(conn, stored_code):
-    data = json.loads((Path(__file__).parent / "data/600900-61d.json").read_text())
-    levels = price.compute(data["stock"], data["benchmark"])
-    day = data["stock"][-1]["trade_date"]
-    as_of = f"{day[:4]}-{day[4:6]}-{day[6:]}"
-    # Expiry is deliberately set to the captured day; only cache identity is under test.
-    body = {"code": "600900.SH", "name": "长江电力", "as_of": as_of, "expires": as_of, "levels": levels}
-    run_id = db.create_run(conn, stored_code, **PriceRun().db_fields(), name=body["name"])
-    price.publish(conn, run_id, stored_code, body["name"], body)
-    bare = reading.latest_price(conn, "600900")
-    suffixed = reading.latest_price(conn, "600900.SH")
-    assert bare == suffixed
-    assert bare is not None
-    assert bare["levels"] == levels
-    assert bare["code"] == "600900.SH"
-    assert bare["as_of"] == "2026-10-20"
-    assert reading.latest_price(conn, "600900.SS") is None
-    assert reading.latest_price(conn, "603606") is None
 
 
 @pytest.fixture(params=[("603606.SH", "603606"), ("603606", "603606.SH")])

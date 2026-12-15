@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 import pytest
 from starlette.requests import Request
 
-from a_share_research.report import PriceRun
 from a_share_research import companies, db, reading, service
 from support.continuation import RECORDS
 from support.templates import render
@@ -108,14 +107,16 @@ def test_retry_keeps_followup_and_price_kind_and_is_idempotent(web):
     original = web.conn.execute('SELECT request FROM runs WHERE id=?', (followup,)).fetchone()[0]
     assert web.conn.execute('SELECT request FROM runs WHERE id=?', (retry,)).fetchone()[0] == original
     assert followup not in [r['id'] for r in reading.active_runs(web.conn)]
-    price = db.create_run(web.conn, '600519.SH', 'price-failed', **PriceRun().db_fields(), status='failed')
-    html = web.run_page(request, price).body.decode()
-    assert '重试价格参考' in html and 'action="/research"' not in html
-    new_price = service.retry_run(web.conn, price)
-    assert service.retry_run(web.conn, price) == new_price
-    assert web.conn.execute('SELECT kind FROM runs WHERE id=?', (new_price,)).fetchone()[0] == 'price'
-    with pytest.raises(service.RequestError):
-        service.retry_run(web.conn, new_price)
+    price_run = web.conn.execute(
+        "INSERT INTO runs(kind, intent, code, request_id, status, created_at, request) "
+        "VALUES ('price', 'price', '600519.SH', 'price-failed', 'failed', ?, '{}')",
+        (db.now(),),
+    ).lastrowid
+    retired = web.run_page(request, price_run)
+    assert retired.status_code == 410 and '该类任务已下线' in retired.body.decode()
+    with pytest.raises(service.RequestError, match='该类任务已下线') as error:
+        service.retry_run(web.conn, price_run)
+    assert error.value.status == 410
 
 
 def test_failed_followup_report_retries_saved_question(web):
@@ -207,15 +208,6 @@ def test_historical_report_links_newer_formal_even_when_it_failed(web):
     web.conn.execute("UPDATE runs SET status='failed' WHERE id=(SELECT run_id FROM reports WHERE id=39)")
     web.conn.execute('UPDATE reports SET passed=0 WHERE id=39')
     assert '最新正式研究（复核未通过）' in web.report_page(request, 37).body.decode()
-
-
-def test_price_progress_is_not_research_progress(web):
-    request, _ = browser_request(web)
-    run = db.create_run(web.conn, '600519.SH', 'local-price-progress', **PriceRun().db_fields(), status='running')
-    db.update_run(web.conn, run, step='price', started_at=db.now())
-    html = web.run_page(request, run).body.decode()
-    assert '正在获取行情并计算价格参考' in html
-    assert 'aria-label="研究进度"' not in html and '撰写报告' not in html
 
 
 def test_library_scope_survives_new_query_and_clears_explicitly(web):

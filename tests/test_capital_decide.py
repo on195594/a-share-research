@@ -586,8 +586,8 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, monk
     conn = ctx.connection
     code = '601899'
     close = SAMPLES[0]['body']['valuation_calc']['close']
-    conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
-                 (code, db.now(), close, CLOSE.date().isoformat()))
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)",
+                 (db.now(), json.dumps({'closes': {code: {'last_close': close, 'last_close_date': CLOSE.date().isoformat()}}})))
 
     def check(confirmed):
         library = candidates.library(conn)
@@ -647,8 +647,8 @@ def test_material_event_missed_by_older_card_blocks_pair_until_rechecks_cover_it
     conn = ctx.connection
     code = '601899'
     close = SAMPLES[0]['body']['valuation_calc']['close']
-    conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
-                 (code, db.now(), close, CLOSE.date().isoformat()))
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)",
+                 (db.now(), json.dumps({'closes': {code: {'last_close': close, 'last_close_date': CLOSE.date().isoformat()}}})))
     monkeypatch.setattr(companies, 'stock_list', lambda: {code: {'code': code, 'zwjc': SAMPLES[0]['name']}})
 
     def cite_event(report_id: int, key: str, url: str, title: str, announced: str) -> None:

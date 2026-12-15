@@ -299,8 +299,6 @@ def submission_code(code: str, request_id: str, question: str = "", *, parent_re
 def insert_research_run(conn: sqlite3.Connection, code: str, request_id: str, name: str | None, created_at: str,
                         run_request: report.RunRequest) -> int:
     """A repeated key must describe the same intent and inputs, excluding the server's snapshot."""
-    if isinstance(run_request, (report.PriceRun, report.DiagnosticRun)):
-        raise RequestError("此入口仅受理研究任务")
     fields = run_request.db_fields()
     run_id = db.create_run(conn, code, request_id, name=name, created_at=created_at, **fields)
     previous = conn.execute("SELECT kind, intent, company_key, request FROM runs WHERE id=?", (run_id,)).fetchone()
@@ -323,27 +321,6 @@ def enqueue_blind_run(conn: sqlite3.Connection, request_id: str, *, code: str, r
     code = submission_code(code, request_id)
     key = request_key(requester, request_id) if requester is not None else request_id
     return insert_research_run(conn, code, key, name, db.now(), run_request)
-
-
-def subscription_scope(conn):
-    items = {}
-    for row in conn.execute(
-        'SELECT company_key, origin, added_at, last_close, last_close_date '
-        'FROM subscriptions ORDER BY company_key, rowid'
-    ):
-        code = row['company_key']
-        if code not in items:
-            items[code] = dict(code=code, origin=row['origin'], added_at=row['added_at'],
-                               last_close=row['last_close'], last_close_date=row['last_close_date'], origins=[])
-        item = items[code]
-        if row['origin'] not in item['origins']:
-            item['origins'].append(row['origin'])
-        item['added_at'] = min(item['added_at'], row['added_at'])
-        if row['last_close'] is not None and (
-            item['last_close'] is None or (row['last_close_date'] or '') >= (item['last_close_date'] or '')
-        ):
-            item['last_close'], item['last_close_date'] = row['last_close'], row['last_close_date']
-    return items
 
 
 def blind_card_codes(conn):
@@ -441,27 +418,19 @@ def card_or_none(conn, code: str, *, scan_id: int | None = None, history=None, r
         return None
 
 
-def closing_prices(conn, closes=None, *, codes=None):
-    """Scan closes (supplied by ScanHistory, or looked up for codes), replaced by a subscription close
-    of the same or a later date."""
-    if closes is None:
-        closes = {}
-        # Only the newest scan recording each code, instead of decoding every scan.
-        for code in codes:
-            path = f'$.closes.{code}'
-            row = conn.execute('SELECT summary -> ? FROM scans WHERE summary -> ? IS NOT NULL'
-                               ' ORDER BY id DESC LIMIT 1', (path, path)).fetchone()
-            if row:
-                closes[code] = json.loads(row[0])
-    query = 'SELECT company_key, last_close, last_close_date FROM subscriptions WHERE last_close IS NOT NULL'
-    params = ()
-    if codes is not None:
-        query += ' AND company_key IN (SELECT value FROM json_each(?))'
-        params = (json.dumps(codes),)
-    for row in conn.execute(query + ' ORDER BY rowid', params):
-        previous = closes.get(row['company_key'])
-        if not previous or row['last_close_date'] >= previous['last_close_date']:
-            closes[row['company_key']] = {k: row[k] for k in ('last_close', 'last_close_date')}
+def closing_prices(conn, *, codes):
+    """Latest scan close recorded for each requested code."""
+    closes = {}
+    # Only the newest scan recording each code, instead of decoding every scan.
+    for code in codes:
+        key = stock_codes.normalize_key(code)
+        if key is None:
+            continue
+        path = f'$.closes.{key}'
+        row = conn.execute('SELECT summary -> ? FROM scans WHERE summary -> ? IS NOT NULL'
+                           ' ORDER BY id DESC LIMIT 1', (path, path)).fetchone()
+        if row:
+            closes[key] = json.loads(row[0])
     return closes
 
 
@@ -499,14 +468,14 @@ class ScanHistory:
                 self.checks.pop((item['code'], item['report_id']), None)
             for failure in reversed(summary.get('check_failures') or []):
                 self.checks[failure['code'], failure['report_id']] = {'kind': 'check_failure', **failure, 'scan_id': row['id']}
-        self.closes = closing_prices(conn, closes) if 'closes' in fields else {}
+        self.closes = closes if 'closes' in fields else {}
 
     def close(self, code):
         return dict(self.closes.get(code, {'last_close': None, 'last_close_date': None}))
 
 
 def monitor_cards(conn, holding_codes) -> dict:
-    scope = {item['code']: item['origin'] for item in subscription_scope(conn).values()}
+    scope: dict[str, str] = {}
     for code in holding_codes:
         scope.setdefault(code, 'external')
     for code in blind_card_codes(conn):

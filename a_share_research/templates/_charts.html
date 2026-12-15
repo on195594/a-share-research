@@ -208,24 +208,6 @@
 {% if verdict in tiers %}<span class="pips" aria-hidden="true">{% for t in tiers %}<i class="{{ 'on' if t == verdict }}"></i>{% endfor %}</span>{% endif %}
 {% endmacro %}
 
-{% macro price_ladder(l) %}
-<figure class="figure ladder" data-chart>
-  <figcaption><strong>价位刻度</strong><span class="readout" aria-live="polite">阴影为失效线到观察线的区间</span></figcaption>
-  <svg class="chart" width="100%" height="{{ l.height }}" role="img" aria-label="失效线、均线、收盘与观察线的相对位置，数值见下方">
-    <rect class="band" x="{{ l.band.x }}%" y="{{ l.axis - 5 }}" width="{{ l.band.w }}%" height="10" rx="2"/>
-    <line class="grid" x1="2%" x2="98%" y1="{{ l.axis }}" y2="{{ l.axis }}"/>
-    {% for i in l.marks %}
-    <g class="slot mark-{{ i.key }}" data-tip="{{ i.label }} 元">
-      <line class="leader" x1="{{ i.x }}%" x2="{{ i.x }}%" y1="{{ l.axis }}" y2="{{ i.y + 4 if i.side == 'above' else i.y - 13 }}"/>
-      {% if i.key == 'close' %}<circle class="dot s0 end" cx="{{ i.x }}%" cy="{{ l.axis }}" r="5"/>{% else %}<line class="tickmark" x1="{{ i.x }}%" x2="{{ i.x }}%" y1="{{ l.axis - 7 }}" y2="{{ l.axis + 7 }}"/>{% endif %}
-      <text class="ladder-label{{ ' strong' if i.key == 'close' }}" x="{{ i.x }}%" y="{{ i.y }}" text-anchor="{{ i.anchor }}">{{ i.label }}</text>
-      <title>{{ i.label }} 元</title>
-    </g>
-    {% endfor %}
-  </svg>
-</figure>
-{% endmacro %}
-
 {% macro verdict_track(t) %}
 <figure class="figure track" data-chart>
   <figcaption><strong>判断轨迹</strong><span class="readout" aria-live="polite">已通过复核的 {{ t.points | length }} 份报告，按生成时间排列</span></figcaption>

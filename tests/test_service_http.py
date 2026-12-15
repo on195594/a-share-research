@@ -86,12 +86,14 @@ def test_historical_diagnostics_remain_read_only_and_labeled(live_server):
         assert browser.post(url + '/auth/dev', headers={'Origin': url}, timeout=3).status_code == 200
         before = conn.total_changes
         for run_id in (root, run):
-            assert service.run_summary(conn, run_id)['kind'] == 'diagnostic'
+            with pytest.raises(service.RequestError, match='该类任务已下线') as error:
+                service.run_summary(conn, run_id)
+            assert error.value.status == 410
             page = browser.get(url + f'/runs/{run_id}', timeout=3)
-            assert page.status_code == 200 and '研究诊断' in page.text
+            assert page.status_code == 410 and '该类任务已下线' in page.text
         assert service.report_view(conn, report)['purpose'] == 'diagnostic'
         page = browser.get(url + f'/reports/{report}', timeout=3)
-        assert page.status_code == 200 and '研究诊断' in page.text
+        assert page.status_code == 200 and '历史已下线类型记录' in page.text
         assert conn.total_changes == before
 
 

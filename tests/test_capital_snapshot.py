@@ -529,14 +529,15 @@ REAL_REPORT = next(r for r in json.loads((Path(__file__).parent / 'data/valuatio
 def test_returns_roll_to_frozen_closes_and_stay_empty_without_one_or_under_review(account, monkeypatch):
     conn, _ = account
     # The real valuation is reattached to fixture codes: holdings 600991 (close 10) and 600993 (8.5, review pending),
-    # mechanical 600996 (31.5) and 600999, which has no frozen close but an older subscription close.
+    # mechanical 600996 (31.5) and 600999, which has no frozen close but an older scan close.
     for code in ('600991', '600993', '600996', '600999'):
         run = db.create_run(conn, code, status='done')
         insert_captured_report(conn, run, code, '样本' + code, REAL_REPORT['period'], True, REAL_REPORT['verdict'], REAL_REPORT['body'])
-    conn.execute("INSERT INTO subscriptions (code, added_at, last_close, last_close_date) VALUES (?,?,?,?)",
-                 ('600999', AS_OF.isoformat(), 29.25, '2026-11-04'))
     conn.execute("INSERT INTO scans (status, requested_at, finished_at, summary) VALUES ('done', ?, ?, ?)",
-                 (AS_OF.isoformat(), AS_OF.isoformat(), json.dumps(dict(failures=[dict(stage='announcements', code='600993')]))))
+                 (AS_OF.isoformat(), AS_OF.isoformat(), json.dumps(dict(
+                     failures=[dict(stage='announcements', code='600993')],
+                     closes={'600999': dict(last_close=29.25, last_close_date='2026-11-04')},
+                 ))))
     conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES (? ,?,'20261201','{}',?)",
                  ('frozen', AS_OF.isoformat(), json.dumps(tracked_groups([{'code': '600996.SH', 'name': '有价'}, {'code': '600999.SH', 'name': '缺价'}]))))
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None, **options: (

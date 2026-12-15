@@ -13,8 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research.report import PriceRun
-from a_share_research import api_keys, db, integrity, price, sources
+from a_share_research import api_keys, db, integrity, sources
 from a_share_research.account import cycle_store
 from a_share_research.evidence import material_hash
 from a_share_research.material import Material
@@ -22,7 +21,6 @@ from a_share_research.model_profile import judgment_identity
 from a_share_research.research import publish
 from support.backup import PDF, SHA, research_db
 from support.continuation import insert_captured_report, BODY, RECORDS
-from support.market_replay import PRICE_DATA as PRICES
 from support.policy import bind_empty_ledger
 from support.reports import MATERIAL
 
@@ -258,20 +256,6 @@ def test_integrity_rejects_tampered_cycle_history(bound_book, field, value, prob
                  " AND version=?", (json.dumps(snapshot), latest['version']))
     issue, = integrity.check(path, path.parent / 'pdf')[0]
     assert issue.startswith(f"账户 a 周期 legacy:1 v{latest['version']}：") and problem in issue
-
-
-def test_price_reference_and_run_status_commit_together(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    run_id = db.create_run(conn, "600900.SH", **PriceRun().db_fields(), name="长江电力", status="running")
-    body = price.compute(PRICES["stock"], PRICES["benchmark"]) | {"as_of": "2026-10-20", "expires": "2026-10-27"}
-    conn.execute("CREATE TRIGGER fail_finish BEFORE UPDATE OF status ON runs"
-                 " BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
-    with pytest.raises(sqlite3.IntegrityError, match="injected failure"):
-        price.publish(conn, run_id, "600900.SH", "长江电力", body)
-    assert conn.execute("SELECT COUNT(*) FROM prices").fetchone()[0] == 0
-    conn.execute("DROP TRIGGER fail_finish")
-    price.publish(conn, run_id, "600900.SH", "长江电力", body)
-    assert conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()[0] == "done"
 
 
 def test_exploration_progress_keeps_the_identity_hash_in_step(tmp_path):

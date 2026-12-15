@@ -393,16 +393,20 @@ def test_typed_run_intents_round_trip_without_redundant_json(tmp_path):
     feedback = {"location": "summary", "text": "请核对原文"}
     with closing(db.migrate_database(tmp_path / "app.db")) as conn:
         with pytest.raises(TypeError, match="run_request"):
-            db.create_run(conn, doc.code, run_request={"intent": "price"})
+            db.create_run(conn, doc.code, run_request={"intent": "user_question"})
+        for retired in ("price", "diagnostic"):
+            with pytest.raises(ValidationError):
+                adapter.validate_python({"intent": retired})
         for intent, payload in (
             ("user_question", {"holdings_context": True}), ("continuation", {"parent_report_id": 7}),
-            ("feedback", {"parent_report_id": 7, "feedback": feedback}), ("price", {}), ("diagnostic", {}),
+            ("feedback", {"parent_report_id": 7, "feedback": feedback}),
             ("capital_followup", {"question": "经营现金流是否改善？"}), ("event_review", {"events": [event]}),
             ("batch_screen", {}), ("blind_second_check", {}), ("discovery_screen", {"events": [event]}),
         ):
             request = adapter.validate_python(payload | {"intent": intent})
             run = db.create_run(conn, doc.code, **request.db_fields())
             row = conn.execute("SELECT * FROM runs WHERE id=?", (run,)).fetchone()
+            assert row["kind"] == "research"
             assert row["intent"] == intent and json.loads(row["request"]) == payload
             assert row["parent_report_id"] == payload.get("parent_report_id")
             assert bool(row["is_feedback"]) == (intent == "feedback")

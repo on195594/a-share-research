@@ -87,7 +87,7 @@ def notice_text(item: dict, held_codes: set[str] | None, public_base: str = "") 
     if conclusion is None:
         conclusion = ("新信息尚未核实，旧估值区间暂不能作为决策依据。" if pending else
                       ZONES.get(zone or "", "研究已更新，当前估值位置尚不明确") + "。")
-    # Subscription/L5 membership is not evidence of an account position.
+    # Scan/card membership is not evidence of an account position.
     held = None if held_codes is None else item["code"] in held_codes
     if held is None:
         action = "持仓状态未知：先核对账户与上述信息，不据此确认空仓、加仓或执行买卖。"
@@ -172,11 +172,8 @@ def render_weekly(data: dict, opportunity_costs: list[dict] | None = None) -> st
     lines = [f"【研究周报】截至 {data['as_of'][:16]}",
              "研究状态：" + "、".join(f"{states.get(k, k)} {v}家" for k, v in sorted(data["status_distribution"].items())),
              "估值分布：" + "、".join(f"{ZONES.get(k, k)} {v}家" for k, v in sorted(data["zone_distribution"].items()))]
-    for item in data["subscriptions"]:
-        lines.append(f"- {(item.get('card') or {}).get('name') or ''}({item['code']})：{card_line(item.get('card'))}")
-    extra = {s["code"] for s in data.get("scan_scope", [])} - {i["code"] for i in data["subscriptions"]}
-    if extra:
-        lines.append(f"披露扫描另覆盖 {len(extra)} 家（周报未逐家列出）")
+    if scope := data.get("scan_scope"):
+        lines.append(f"披露扫描覆盖 {len(scope)} 家（周报未逐家列出）")
     if data["events"]:
         lines.append(f"本周发现披露 {len(data['events'])} 条：" + "；".join(
             f"{e['code']} {e['title']}（{ACTIONS.get(e['action'], e['action'])}）" for e in data["events"][:10]))

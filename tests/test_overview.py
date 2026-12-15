@@ -12,7 +12,7 @@ from a_share_research.tools.registry import Context, invoke
 from support.account_analysis import request, rewrite
 from support.policy import run_monitor as save_monitor
 from support.positions import batch, event, state, submit
-from support.scans import CATALOG, priced, run_scan
+from support.scans import AT, CapturedSources, captured_events, priced, run_scan
 from support.web import page_request
 
 
@@ -21,17 +21,15 @@ def html(response, status=200):
     return unescape(response.body.decode())
 
 
-def test_owner_subscription_and_scan_routes_return_json_to_browser(web, owner_request, bound_book):
-    subscriptions = scans.replace_subscriptions(web.conn, ['603606'], catalog=CATALOG)
+def test_owner_scan_routes_return_json_to_browser(web, owner_request, bound_book):
     scan_id = scans.submit(web.conn)
-    listing = web.subscription_detail(owner_request('/subscriptions'))
     weekly = web.weekly_scan_detail(owner_request('/scans/weekly'))
     scan = web.scan_detail(owner_request(f'/scans/{scan_id}'), scan_id)
-    for response in (listing, weekly, scan):
+    for response in (weekly, scan):
         assert response.status_code == 200 and response.media_type == 'application/json'
-    assert json.loads(listing.body) == subscriptions
     scope = json.loads(weekly.body)['scan_scope']
     assert {item['code'] for item in scope if 'holding' in item['origins']} == {'600001'}
+    assert '603606' in {item['code'] for item in scope if 'card' in item['origins']}
     assert json.loads(scan.body) == scans.view(web.conn, scan_id)
 
 
@@ -205,7 +203,6 @@ def test_public_research_and_open_disclosures_survive_an_unavailable_account(web
     conn = web.conn
     priced(conn)
     code = '603606'
-    scans.replace_subscriptions(conn, [code], catalog=CATALOG)
     scan = run_scan(conn)
     conn.execute('PRAGMA query_only=ON')
     statements = []
@@ -251,8 +248,14 @@ def test_account_gaps_do_not_flag_an_unheld_company_or_its_missing_report(bound_
 
     # A captured disclosure without a research card still needs review.
     code = '000963'
-    scans.replace_subscriptions(conn, [code], catalog=CATALOG)
-    run_scan(conn)
+    scan_id = scans.submit(conn)
+    disclosure = captured_events(CapturedSources(), code)[0]
+    conn.execute(
+        "INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) "
+        "VALUES (?,?,?,?,?,?,?,?,?,'deferred')",
+        (scan_id, code, disclosure['doc_key'], disclosure['title'], disclosure['announced'],
+         disclosure['url'], disclosure['kind'], disclosure['severity'], AT),
+    )
     stock = html(web.stock_page(owner_request(f'/stock/{code}'), code), 404)
     assert f'href="/stock/{code}/overview"' in stock and '总览有待核对项' in stock
 

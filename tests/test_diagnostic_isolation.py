@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research.report import DiagnosticRun, PriceRun
 from a_share_research import db, reading, research, service, validation, worker, zones
 from a_share_research.research_tools import method_catalog, research_methods
 
@@ -68,12 +67,21 @@ def test_same_report_as_formal_research_is_visible(stored):
     assert after["method_catalog"] != before["method_catalog"]
 
 
+def _legacy_run(conn, code, kind, request_id=None, *, status="queued", request=None):
+    return conn.execute(
+        "INSERT INTO runs(kind,intent,code,request_id,status,created_at,request) VALUES (?,?,?,?,?,?,?)",
+        (kind, kind, code, request_id, status, db.now(), json.dumps({} if request is None else request)),
+    ).lastrowid
+
+
 def test_diagnostic_is_not_a_base_for_formal_followups_and_stays_readable_by_id(stored):
     conn, _ = stored
     insert(conn, CAPTURED[1], run_id=500, report_id=500, kind="diagnostic")
     with pytest.raises(service.RequestError, match="诊断结果"):
         service.submit(conn, CODE[:6], "follow-up", parent_report_id=500, question="继续")
-    assert service.run_view(conn, run_id=500)["kind"] == "diagnostic"
+    with pytest.raises(service.RequestError, match="该类任务已下线") as error:
+        service.run_view(conn, run_id=500)
+    assert error.value.status == 410
     assert service.report_view(conn, 500)["purpose"] == "diagnostic"
     assert service.report_view(conn, CAPTURED[0]["id"])["purpose"] == "research"
 
@@ -81,16 +89,17 @@ def test_diagnostic_is_not_a_base_for_formal_followups_and_stays_readable_by_id(
 def test_formal_submission_cannot_reuse_a_diagnostic_request(stored):
     conn, _ = stored
     payload = {'question': '核查缺口', 'parent_report_id': None, 'feedback': None}
-    run = db.create_run(conn, CODE[:6], "diag-1", **DiagnosticRun().db_fields(), status="done")
-    db.update_run(conn, run, request=json.dumps(payload))
+    _legacy_run(conn, CODE[:6], "diagnostic", "diag-1", status="done", request=payload)
     with pytest.raises(service.RequestError):
         service.submit(conn, CODE[:6], 'diag-1', question='核查缺口')
 
 
 def test_worker_never_selects_legacy_diagnostics(stored):
     conn, _ = stored
-    db.create_run(conn, CODE, "legacy", **DiagnosticRun().db_fields())
+    _legacy_run(conn, CODE, "diagnostic", "legacy")
+    _legacy_run(conn, CODE, "price", "legacy-price")
     assert worker.claim_run(conn, "diagnostic") is None
+    assert worker.claim_run(conn, "price") is None
     assert worker.claim_run(conn, "research") is None
     formal = service.submit(conn, CODE[:6], "formal-1", question="现金流")
     assert worker.claim_run(conn, "research")["id"] == formal
@@ -99,8 +108,7 @@ def test_worker_never_selects_legacy_diagnostics(stored):
 def test_diagnostic_is_hidden_from_home_and_formal_followups(stored):
     conn, _ = stored
     parent = CAPTURED[0]["id"]
-    diagnostic = db.create_run(conn, CODE, **DiagnosticRun().db_fields())
-    db.update_run(conn, diagnostic, request=json.dumps({"parent_report_id": parent}))
+    diagnostic = _legacy_run(conn, CODE, "diagnostic", request={"parent_report_id": parent})
     assert reading.active_runs(conn) == []
     assert reading.followups(conn, CODE, parent) == []
     db.update_run(conn, diagnostic, kind="research", intent="user_question")
@@ -108,30 +116,16 @@ def test_diagnostic_is_hidden_from_home_and_formal_followups(stored):
     assert [r["id"] for r in reading.followups(conn, CODE, parent)] == [diagnostic]
 
 
-def test_queue_count_excludes_queued_diagnostics_and_counts_running_work(stored):
-    conn, _ = stored
-    db.create_run(conn, CODE, "price-running", **PriceRun().db_fields(), status="running")
-    diagnostic = db.create_run(conn, CODE, "diag-queue", **DiagnosticRun().db_fields())
-    formal = service.submit(conn, CODE[:6], "owner-queue", question="现金流")
-    assert reading.queue_ahead(conn, formal)[0] == 0
-    assert reading.queue_ahead(conn, diagnostic)[0] == 1
-    assert worker.claim_run(conn, "research")["id"] == formal
-    db.update_run(conn, diagnostic, status="running")
-    assert reading.queue_ahead(conn, formal)[0] == 1
-
-
 @pytest.mark.parametrize("status", ["queued", "running"])
-def test_queue_count_only_includes_worker_tasks_in_the_same_lane(stored, status):
+def test_queue_count_only_includes_worker_research_tasks(stored, status):
     conn, _ = stored
     db.create_run(conn, CODE, "research-ahead", status=status)
-    db.create_run(conn, CODE, "price-ahead", **PriceRun().db_fields(), status=status)
-    db.create_run(conn, CODE, **PriceRun().db_fields(), status="running")  # Command-line run.
-    price = db.create_run(conn, CODE, "price-target", **PriceRun().db_fields())
-    research = db.create_run(conn, CODE, "research-target")
-    db.create_run(conn, CODE, "price-later", **PriceRun().db_fields())
+    db.create_run(conn, CODE, status="running")  # Command-line run (no request_id).
+    _legacy_run(conn, CODE, "price", "price-ahead", status=status)
+    _legacy_run(conn, CODE, "diagnostic", "diag-ahead", status=status)
+    formal = db.create_run(conn, CODE, "research-target")
     db.create_run(conn, CODE, "research-later")
-    assert reading.queue_ahead(conn, price)[0] == 1
-    assert reading.queue_ahead(conn, research)[0] == 1
+    assert reading.queue_ahead(conn, formal)[0] == 1
 
 
 @pytest.mark.parametrize("kind", ["research", "diagnostic"])
@@ -142,9 +136,9 @@ def test_report_labels_diagnostics_and_offers_only_valid_actions(stored, kind):
     saved = dict(reading.report(conn, 500))
     body = json.loads(saved["body"])
     html = render("report.html", report=saved, body=body, run=reading.report_run(conn, 500),
-                  rows={r["id"]: r for r in body["table"]}, fin=[], market=[], price=None,
+                  rows={r["id"]: r for r in body["table"]}, fin=[], market=[],
                   comparison=reading.comparison(conn, saved), followups=[])
-    assert ("研究诊断 · 用于核查研究方法" in html) == (kind == "diagnostic")
+    assert ("历史已下线类型记录" in html) == (kind == "diagnostic")
     assert ('name="parent_report_id"' in html) == (kind == "research")
     assert ('action="/reports/500/feedback"' in html) == (kind == "research")
 

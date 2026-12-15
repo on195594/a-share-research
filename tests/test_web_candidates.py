@@ -105,16 +105,16 @@ def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(
         assert label in row(code).text and not row(code).find_parent('details').has_attr('open')
     assert '科创板不可交易' in row('688578').text and '未就绪' in row('688578').text
 
-    # Move the newer stored subscription quote just beyond the band of the lower threshold.
+    # Move the newer stored scan quote just beyond the band of the lower threshold.
     threshold = zijin['body']['valuation_calc']['v2']['support_below']
-    conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
-                 ('601899', db.now(), round(threshold * 1.1 + 0.01, 2), '2026-11-05'))
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({
+        'closes': {'601899': dict(last_close=round(threshold * 1.1 + 0.01, 2), last_close_date='2026-11-05')}})))
     page = BeautifulSoup(client.get('/candidates').text, 'html.parser')
     assert row('601899').find_parent('details') and '未就绪' in row('601899').text
 
     # A pre-stance report still shows its frozen hurdle, but cannot confirm readiness.
-    conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
-                 ('002946', db.now(), milk['body']['valuation_calc']['close'], milk['body']['market_date']))
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({
+        'closes': {'002946': dict(last_close=milk['body']['valuation_calc']['close'], last_close_date=milk['body']['market_date'])}})))
     page = BeautifulSoup(client.get('/candidates').text, 'html.parser')
     assert not row('002946').find_parent('details') and '17.74 元' in row('002946').text and '未就绪' in row('002946').text
 
@@ -167,8 +167,8 @@ def test_candidate_library_collapses_price_deferred_untradable_and_pre_stance_ne
     publish(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'],
                                        valuation_calc=star['current']['valuation'])},
             f'{rec}:{star["code"]}', requester='capital-decision', run_request=CapitalFollowupRun())
-    conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
-                 ('688578', db.now(), star['current']['last_close'], star['current']['last_close_date']))
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({
+        'closes': {'688578': dict(last_close=star['current']['last_close'], last_close_date=star['current']['last_close_date'])}})))
 
     page = BeautifulSoup(client.get('/candidates').text, 'html.parser')
 

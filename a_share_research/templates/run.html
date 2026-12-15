@@ -2,17 +2,15 @@
 {% from "_macros.html" import holdings_summary, feedback_retry_form %}
 {% set refresh = 4 if run.status in ("queued", "running") else none %}
 {% set refresh_key = [run.status, run.step, ahead, blocker_key | default('')] | join("|") %}
-{% block title %}{{ run.name or run.code }} · {{ {'queued':'排队中','failed':'未完成'}.get(run.status, '计算价格参考' if run.kind == 'price' else '研究中') }}{% endblock %}
+{% block title %}{{ run.name or run.code }} · {{ {'queued':'排队中','failed':'未完成'}.get(run.status, '研究中') }}{% endblock %}
 {% block main %}
 <section class="narrow">
   <h1>{{ run.name or run.code }}</h1>
   <p class="code">{{ run.code }}</p>
-  {% if run.kind == 'research' and mode is defined %}<p class="muted">输入模式 · {{ '知仓研究' if mode.input_mode == 'holdings_context' else '盲研究' }}{% if mode.holdings_snapshot %} · 受理时冻结持仓快照（{{ holdings_summary(mode.holdings_snapshot) }}）{% endif %}</p>{% endif %}
-  {% if run.kind == 'diagnostic' %}<p class="notice" role="status">研究诊断 · 正式研究、扫描与候选批次空闲后执行。</p>{% endif %}
+  {% if mode is defined %}<p class="muted">输入模式 · {{ '知仓研究' if mode.input_mode == 'holdings_context' else '盲研究' }}{% if mode.holdings_snapshot %} · 受理时冻结持仓快照（{{ holdings_summary(mode.holdings_snapshot) }}）{% endif %}</p>{% endif %}
   {% if run.status == "queued" %}
     <p class="notice" role="status">排队中{% if ahead %}，同一队列前面还有 {{ ahead }} 项任务{% endif %}{% if blocker_text %}（{{ blocker_text }}）{% endif %}。页面会自动刷新。</p>
   {% elif run.status == "running" %}
-    {% if run.kind == 'price' %}<p class="notice" role="status">正在获取行情并计算价格参考，不调用研究模型。</p>{% else %}
     <ol class="steps" aria-label="研究进度">
       {% set order = ["gather", "explore", "compose", "review", "repair"] %}
       {% set current = order.index(run.step) if run.step in order else 0 %}
@@ -28,15 +26,14 @@
         <li class="{{ 'done' if loop.index0 < current else ('now' if loop.index0 == current else '') }}"
             {% if loop.index0 == current %}aria-current="step"{% endif %}>
           {{ steps[key] }}{% if loop.index0 == current %}<span class="muted">（进行中）</span>{% endif %}
-          {% if run.kind == 'research' and loop.index0 == current and key in step_descs %}
+          {% if loop.index0 == current and key in step_descs %}
           <p class="step-desc">{{ step_descs[key] }}</p>
           {% endif %}
         </li>
         {% endif %}
       {% endfor %}
     </ol>
-    {% endif %}
-    <p class="muted">已用 <span data-elapsed="{{ elapsed }}" class="num">{{ elapsed // 60 }} 分 {{ elapsed % 60 }} 秒</span>，页面每 4 秒自动同步。{% if run.kind == 'diagnostic' %}任务在后台运行，可稍后通过本页查看。{% else %}任务在后台安全运行，你可以离开页面，稍后从首页“待处理事项”进入查看。{% endif %}</p>
+    <p class="muted">已用 <span data-elapsed="{{ elapsed }}" class="num">{{ elapsed // 60 }} 分 {{ elapsed % 60 }} 秒</span>，页面每 4 秒自动同步。任务在后台安全运行，你可以离开页面，稍后从首页“待处理事项”进入查看。</p>
   {% else %}
     <p class="notice caution" role="alert">没有完成：{{ run.error }}</p>
     {% if diagnostics and diagnostics.failure %}
@@ -50,7 +47,7 @@
     {% if holdings_blocked %}<p class="hint">网页重试需要已配置的账户代理和绑定账本。也可通过 MCP 发起知仓研究。</p>{% endif %}
     <div class="actions">
       {% if holdings_blocked %}{% elif feedback_retry %}{{ feedback_retry_form(run.id, csrf) }}
-      {% elif run.kind in ('research', 'price') and not run.replay_of %}
+      {% elif not run.replay_of %}
       <form method="post" action="/runs/{{ run.id }}/retry"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn" type="submit">{{ retry.label }}</button></form>{% endif %}
       <a class="link" href="/">返回首页</a>
     </div>

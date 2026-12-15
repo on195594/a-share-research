@@ -20,7 +20,6 @@ from support.valuation import BODY, RECORD, STORED, assumptions
 from support.scans import (
     ANNOUNCEMENTS,
     AT,
-    CATALOG,
     DATA,
     DAYS,
     DISCLOSURES,
@@ -35,7 +34,25 @@ from support.scans import (
 )
 
 
-def test_consensus_prefetch_runs_without_subscriptions(scan_db, monkeypatch):
+def _hold_companies(conn, tmp_path, codes, *, price='1', occurred_at=AT):
+    from decimal import Decimal
+    from a_share_research.account import evidence
+    from support import accounts
+    from support.policy import bind_empty_ledger
+
+    principal = api_keys.authenticate(conn, api_keys.create(conn, 'scan-holding'))
+    bind_empty_ledger(conn, principal, tmp_path)
+    directory = tmp_path / 'account-evidence'
+    book = (conn, principal, directory, evidence.store(directory, b'Structural membership for scan replay'))
+    unit = Decimal(str(price))
+    trades = [accounts.buy(code=code, price=str(unit), occurred_at=occurred_at, broker_id=f'hold-{code}') for code in codes]
+    positions = {code: 100 for code in codes}
+    cash = str(Decimal('10000') - len(codes) * Decimal('100') * unit)
+    receipt = accounts.submit(book, accounts.batch(book, events=trades, positions=positions, cash=cash))
+    assert receipt['status'] == 'posted', receipt
+
+
+def test_consensus_prefetch_runs_with_empty_scope(scan_db, monkeypatch):
     from support.market_replay import DailyReports
 
     from a_share_research import market
@@ -59,7 +76,7 @@ def test_consensus_prefetch_runs_without_subscriptions(scan_db, monkeypatch):
 
 
 def test_consensus_prefetch_error_is_not_an_announcement_failure(scan_db):
-    scans.replace_subscriptions(scan_db, ['603606'], catalog=CATALOG)
+    load(scan_db, code='603606.SH')
 
     class FailedPrefetch(CapturedSources):
         def report_rc_window(self, as_of):
@@ -117,7 +134,7 @@ def test_disclosure_is_covered_only_when_newer_card_cites_it(scan_db, completed_
     conn = scan_db
     load(conn, code='603606.SH')
     complete_cards_at(conn, at=completed_at)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
+    priced(conn)
     source = CapturedSources([i for i in ANNOUNCEMENTS
                               if i['code'] == '603606' and i.get('period') == '2026-09-30'])
     if cites:
@@ -143,49 +160,17 @@ def test_disclosure_is_covered_only_when_newer_card_cites_it(scan_db, completed_
     assert any(n['reason'] == 'pending_review' for n in result['notify']) == bool(count)
 
 
-def test_subscriptions_replace_atomic_validation_ignores_frozen_seats(scan_db):
-    conn = scan_db
-    scans.replace_subscriptions(conn, ['603606', '600519'], catalog=CATALOG)
-    conn.execute("UPDATE subscriptions SET last_close=36.03,last_close_date='2026-10-26' WHERE code='603606'")
-    before = [dict(r) for r in conn.execute('SELECT * FROM subscriptions')]
-    for invalid in (['999999'], ['603606.SH'], ['６０３６０６'], [603606]):
-        with pytest.raises(service.RequestError):
-            scans.replace_subscriptions(conn, invalid, catalog=CATALOG)
-        assert [dict(r) for r in conn.execute('SELECT * FROM subscriptions')] == before
-    conn.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES ('frozen',?,'{}',?,?)",
-                 (AT, json.dumps(groups([], l5=['600900.SH', '600519.SH'])), AT))
-    scans.replace_subscriptions(conn, ['603606', '603606'], catalog=CATALOG)
-    items = {r['code']: r for r in scans.subscriptions(conn)}
-    assert set(items) == {'603606'}
-    assert items['603606']['last_close'] == 36.03
-    assert conn.execute('SELECT COUNT(*) FROM subscriptions').fetchone()[0] == 1
-    result = run_scan(conn)
-    assert result['status'] == 'done' and not result['summary']['failures']
-    assert set(result['summary']['closes']) == {'603606'}
-    item, = scans.subscriptions(conn)
-    assert item['last_close'] == result['summary']['closes']['603606']['last_close']
-    assert item['last_close_date'] == result['summary']['closes']['603606']['last_close_date']
-    assert conn.execute('SELECT COUNT(*) FROM subscriptions').fetchone()[0] == 1
-
-
-def test_closing_prices_merge_last_scan_id_with_dated_subscription(conn):
+def test_closing_prices_use_latest_scan_id(conn):
     bars = json.loads((DATA / '600900-61d.json').read_text())['stock']
-    early, middle, late = [scans.normalize_close(row, '600900', AT) for row in bars[-3:]]
+    _, middle, late = [scans.normalize_close(row, '600900', AT) for row in bars[-3:]]
     other = scans.normalize_close(CapturedSources().valuation('603606'), '603606', AT)
     # Replay the older quote last to distinguish scan id from trade date.
     for closes in ({'600900': late, '603606': other}, {'600900': middle}):
         conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)",
                      (AT, json.dumps({'closes': closes})))
-    conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
-                 ('600900.SH', AT, early['last_close'], early['last_close_date']))
     expected = {'600900': middle, '603606': other}
     assert research_queries.ScanHistory(conn).closes == expected
     assert scans._closing_prices(conn, codes=['600900']) == {'600900': middle}
-    # Same-date correction from a subscription takes precedence; supplied history skips scans.
-    conn.execute('UPDATE subscriptions SET last_close=?,last_close_date=?', (early['last_close'], middle['last_close_date']))
-    corrected = middle | {'last_close': early['last_close']}
-    assert research_queries.ScanHistory(conn).closes == (expected | {'600900': corrected})
-    assert scans._closing_prices(conn, {'600900': middle}) == {'600900': corrected}
 
 
 def test_duplicate_scan_is_idempotent_and_request_freezes_public_events(scan_db):
@@ -193,7 +178,6 @@ def test_duplicate_scan_is_idempotent_and_request_freezes_public_events(scan_db)
     load(conn, code='603606.SH')
     complete_cards_at(conn)
     priced(conn)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
     scan_id = scans.submit(conn)
     assert scans.submit(conn) == scan_id
     source = CapturedSources()
@@ -231,12 +215,8 @@ def test_duplicate_scan_is_idempotent_and_request_freezes_public_events(scan_db)
                      'SELECT scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action FROM scan_events LIMIT 1')
 
 
-@pytest.mark.parametrize('origin', ['card', 'external', 'holding'])
-def test_lazy_refresh_uses_scan_close_and_keeps_holdings_and_subscriptions(scan_db, tmp_path, origin):
-    from a_share_research.account import evidence
-    from support import accounts
-    from support.policy import bind_empty_ledger
-
+@pytest.mark.parametrize('origin', ['card', 'holding'])
+def test_lazy_refresh_uses_scan_close_and_keeps_holdings(scan_db, tmp_path, origin):
     record = next(r for r in json.loads((DATA / 'valuation-warning-reports-20261105.json').read_text())['reports']
                   if r['id'] == 4)
     body = record['body']
@@ -247,18 +227,9 @@ def test_lazy_refresh_uses_scan_close_and_keeps_holdings_and_subscriptions(scan_
     run = db.create_run(scan_db, code, status='done')
     insert_captured_report(scan_db, run, code, record['name'], record['period'], True, record['verdict'], body)
     db.update_run(scan_db, run, finished_at=record['finished_at'])
-    if origin == 'external':
-        scans.replace_subscriptions(scan_db, [code], catalog={code: record['name']})
     if origin == 'holding':
         # Test-only ledger membership in the same real company at its captured price.
-        principal = api_keys.authenticate(scan_db, api_keys.create(scan_db, 'scan'))
-        bind_empty_ledger(scan_db, principal, tmp_path)
-        directory = tmp_path / 'account-evidence'
-        book = (scan_db, principal, directory, evidence.store(directory, b'Structural membership for scan replay'))
-        trade = accounts.buy(code=code, price=str(calc['close']), occurred_at=record['finished_at'])
-        receipt = accounts.submit(book, accounts.batch(book, events=[trade], positions={code: 100},
-                                                      cash=str(10000 - 100 * calc['close'])))
-        assert receipt['status'] == 'posted'
+        _hold_companies(scan_db, tmp_path, [code], price=calc['close'], occurred_at=record['finished_at'])
 
     # Replay the captured event as deferred to exercise actual dispatch and next-scan backlog recovery.
     event = next(e for e in json.loads((DATA / 'hypotheses_v3.json').read_text())['scan_events'] if e['code'] == code)
@@ -290,9 +261,9 @@ def test_lazy_refresh_uses_scan_close_and_keeps_holdings_and_subscriptions(scan_
         assert first['summary']['queued_runs'] == [disclosure['run_id']] and disclosure['action'] == 'queued_review'
 
 
-def test_correction_identity_and_no_card_are_retained(scan_db):
+def test_correction_identity_and_no_card_are_retained(scan_db, tmp_path):
     conn = scan_db
-    scans.replace_subscriptions(conn, ['000963'], catalog=CATALOG)
+    _hold_companies(conn, tmp_path, ['000963'])
     source = CapturedSources()
     first = run_scan(conn, source)
     assert all(e['action'] == 'no_card' for e in first['events'])
@@ -311,7 +282,7 @@ def test_correction_identity_and_no_card_are_retained(scan_db):
 def test_failures_never_become_no_events_and_other_codes_continue(scan_db):
     conn = scan_db
     load(conn, code='603606.SH')
-    scans.replace_subscriptions(conn, ['603606', '600519'], catalog=CATALOG)
+    load(conn, code='600519.SH')
     source = CapturedSources()
     # A malformed captured timestamp must fail at the data boundary.
     next(i for i in source.items if i['code'] == '603606')['raw']['announcementTime'] = None
@@ -331,7 +302,7 @@ def test_failures_never_become_no_events_and_other_codes_continue(scan_db):
 
 def test_pending_state_and_failed_review_completion(conn):
     complete_cards_at(conn)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
+    priced(conn)
     first = run_scan(conn)
     run = first['summary']['queued_runs'][0]
     for status in ('queued', 'running', 'failed', 'done'):
@@ -370,7 +341,6 @@ def test_severity_order_daily_budget_backlog_and_shanghai_date(conn, deviated_fi
     scan_id = scans.submit(conn)
     base = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], ANNOUNCEMENTS[0]['code'])[0]
     for code in codes:
-        conn.execute('INSERT INTO subscriptions(code,added_at) VALUES (?,?)', (code, AT))
         conn.execute('INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) '
                      "VALUES (?,?,?,?,?,?,?,?,?,'deferred')", (scan_id, code, base['doc_key'], base['title'], base['announced'],
                        base['url'], base['kind'], 3 if code == codes[-1] else 2, AT))
@@ -417,7 +387,7 @@ def test_severity_order_daily_budget_backlog_and_shanghai_date(conn, deviated_fi
     (5, 'today'), (1, 'today'), (0, 'today'), (5, 'old-lookback'),
     (5, 'weekend'), (1, 'same-day-rescan'), (1, 'seen-before'), (5, 'two-risks'), (1, 'two-risks'),
 ])
-def test_dispatch_reserves_a_slot_for_a_new_major_risk(conn, slots, case):
+def test_dispatch_reserves_a_slot_for_a_new_major_risk(conn, tmp_path, slots, case):
     ordinary = ['000651', '000963', '002050', '600519', '600900']
     risk_code = '603606'
     records = json.loads((DATA / 'hypotheses_v3.json').read_text())['reports']
@@ -428,7 +398,7 @@ def test_dispatch_reserves_a_slot_for_a_new_major_risk(conn, slots, case):
                        json.loads(report['body']))
         db.update_run(conn, run, status='done')
     complete_cards_at(conn, [*ordinary, risk_code])
-    scans.replace_subscriptions(conn, [*ordinary, risk_code], catalog=dict.fromkeys([*ordinary, risk_code]))
+    _hold_companies(conn, tmp_path, [*ordinary, risk_code])
     # Seed an older deferred queue, as if the day's budget had been used. The
     # captured announcement is reused only as a queue row, not as company evidence.
     at = '2026-11-02T08:30:00+00:00'  # Monday in Shanghai
@@ -558,10 +528,9 @@ def test_zone_reversal_across_neutral_and_boundary_oscillation(conn, first, oppo
     ('2026-01-01T18:00:00+08:00', '2026-09-30'),
     ('2026-10-29T18:00:00+08:00', '2026-10-29'),
 ])
-def test_calendar_window_and_extreme_memory_persist_between_scans(conn, notified_at, expected_start):
+def test_calendar_window_and_extreme_memory_persist_between_scans(conn, monkeypatch, notified_at, expected_start):
     priced(conn)
     complete_cards_at(conn, at=AT)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
     first = run_scan(conn)
     summary = first['summary']
     # Mutate a past observed state; the next scan still consumes the actual captured close.
@@ -576,9 +545,10 @@ def test_calendar_window_and_extreme_memory_persist_between_scans(conn, notified
     assert source.calendar_windows == [(expected_start, AT[:10])]
     assert second['summary']['last_extreme_zones'] == {'603606': '测算支持区'}
     assert second['summary']['cards']['603606']['current']['current_zone'] == '中性区'
-    # A scan outside this code's subscription scope must not erase its memory.
-    scans.replace_subscriptions(conn, [], catalog=CATALOG)
-    third = run_scan(conn)
+    # A scan outside this code's scope must not erase its memory.
+    with monkeypatch.context() as empty:
+        empty.setattr(scans, 'scan_scope', lambda conn, holdings=None: [])
+        third = run_scan(conn)
     assert third['summary']['last_extreme_zones'] == {'603606': '测算支持区'}
 
 
@@ -612,14 +582,13 @@ def test_mcp_auth_single_active_and_weekly_tool(tmp_path, mcp_app):
     conn = db.migrate_database(path)
     client, token = _assistant_mcp(conn, path, mcp_app)
     with client:
-        for name, args in (('research_subscriptions', {}), ('research_scan_weekly', {}), ('research_scan_read', {'scan_id': 1})):
+        for name, args in (('research_scan_weekly', {}), ('research_scan_read', {'scan_id': 1})):
             assert rpc(client, 'invalid', 'tools/call', {'name': name, 'arguments': args}).status_code == 401
-        assert tool_error(client, token, 'research_subscriptions_replace', {'codes': ['bad']})['code'] == 'invalid_arguments'
-        tool_data(client, token, 'research_subscriptions_replace', {'codes': []})
         first = tool_data(client, token, 'research_scan_request', {'request_id': 'first'})['data']
         second = tool_data(client, token, 'research_scan_request', {'request_id': 'second'})['data']
         assert first['scan_id'] == second['scan_id'] and first['status'] == 'queued'
-        assert tool_data(client, token, 'research_scan_weekly', {'compact': False})['data']['subscriptions'] == []
+        weekly = tool_data(client, token, 'research_scan_weekly', {'compact': False})['data']
+        assert weekly['scan_scope'] == [] and 'subscriptions' not in weekly
         assert tool_data(client, token, 'research_scan_read', {'scan_id': first['scan_id']})['data']['status'] == 'queued'
         assert tool_error(client, token, 'research_scan_read', {'scan_id': 999})['code'] == 'not_found'
         conn.execute("UPDATE scans SET status='done', summary=? WHERE id=?",
@@ -648,11 +617,11 @@ def test_owner_and_assistant_weekly_read_holdings_and_blind_scope_excludes_them(
         assert {item['code'] for item in view['scan_scope'] if 'holding' in item['origins']} == {'600001'}
 
 
-def test_judgment_change_is_notified_once_and_weekly_counts_current_agenda(scan_db):
+def test_judgment_change_is_notified_once_and_weekly_counts_current_agenda(scan_db, tmp_path):
     conn = scan_db
     load(conn, code='603606.SH')
     complete_cards_at(conn)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
+    _hold_companies(conn, tmp_path, ['603606'])
     first = run_scan(conn)
     run_id = first['summary']['queued_runs'][0]
     body = deepcopy(BODY)
@@ -676,8 +645,9 @@ def test_judgment_change_is_notified_once_and_weekly_counts_current_agenda(scan_
     assert not weekly['backlog'] and not weekly['failures']
 
 
-def test_major_risk_bypasses_scan_cooldown_and_has_no_card_name(conn):
-    scans.replace_subscriptions(conn, ['600900'], catalog=CATALOG)
+def test_major_risk_bypasses_scan_cooldown_and_has_no_card_name(scan_db, tmp_path):
+    conn = scan_db
+    _hold_companies(conn, tmp_path, ['600900'])
     source = CapturedSources()
     raw = next(i['raw'] for i in source.items if i['code'] == '600900')
     raw['announcementTitle'] += '问询函'  # Explicit adversarial risk-title mutation.
@@ -699,7 +669,7 @@ def test_major_risk_bypasses_scan_cooldown_and_has_no_card_name(conn):
 @pytest.mark.parametrize('case', ['saved', 'not-saved', 'correction'])
 def test_major_risk_notice_replayed_after_failed_scan(conn, monkeypatch, case):
     complete_cards_at(conn)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
+    priced(conn)
     previous = run_scan(conn, CapturedSources([]))
     # A prior ordinary notice makes this scan consult the calendar when the card
     # next becomes pending. No major-risk notice has been recorded yet.
@@ -750,8 +720,6 @@ def test_major_risk_notice_replayed_after_failed_scan(conn, monkeypatch, case):
 
 
 def test_truncated_directory_does_not_silently_succeed(conn):
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
-
     class TruncatedCapture(CapturedSources):
         def announcements(self, code, days):
             rows, coverage = super().announcements(code, days)
@@ -952,7 +920,6 @@ def test_disclosures_network_boundary_and_periodic_versions(monkeypatch):
 
 
 def test_wide_scope_adds_card_companies_and_ignores_tracked_batch_members(conn):
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
     # Batch rows are minimal variants; codes are captured fixture companies.
     for status, frozen, codes in (('tracking', '2026-10-23T20:00:00+08:00', ['000963.SZ']),
                                   ('closed', '2026-09-01T20:00:00+08:00', ['600900.SH']),
@@ -960,50 +927,51 @@ def test_wide_scope_adds_card_companies_and_ignores_tracked_batch_members(conn):
         conn.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES (?,?,'{}',?,?)",
                      (status, frozen, json.dumps(groups([], l5=codes)), frozen))
     assert {s['code']: s['origin'] for s in scans.scan_scope(conn)} == {
-        '603606': 'external', '000651': 'card', '600519': 'card'}
-    assert {s['code']: s['origin'] for s in scans.subscriptions(conn)} == {'603606': 'external'}
+        '603606': 'card', '000651': 'card', '600519': 'card'}
     cards = service.company_cards(conn)
-    assert [(c['code'], c['origin']) for c in cards['cards']] == [('603606', 'external')] and not cards['missing']
+    assert {(c['code'], c['origin']) for c in cards['cards']} == {
+        ('603606', 'card'), ('000651', 'card'), ('600519', 'card')} and not cards['missing']
     result = run_scan(conn, CapturedSources([]))
     assert {s['code'] for s in result['summary']['scope']} == {'603606', '000651', '600519'}
     # 000651 has no captured close: the gap is a recorded failure, not silence.
     assert {(f['code'], f['stage']) for f in result['summary']['failures']} == {('000651', 'valuation')}
-    assert {s['origin'] for s in scans.weekly(conn)['scan_scope']} == {'external', 'card'}
+    assert {s['origin'] for s in scans.weekly(conn)['scan_scope']} == {'card'}
 
 
-def test_mechanical_batch_adds_no_subscriptions_or_scan_origins(scan_db):
+def test_mechanical_batch_adds_no_scan_origins(scan_db):
     scan_db.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES ('tracking',?,'{}',?,?)",
                     (AT, json.dumps(groups([{'code': '600519.SH'}], small=[{'code': '000651.SZ'}])), AT))
-    assert scans.subscriptions(scan_db) == scans.scan_scope(scan_db) == []
+    assert scans.scan_scope(scan_db) == []
     assert scans.weekly(scan_db)['scan_scope'] == []
 
 
-def test_bound_holding_and_public_scan_sources_merge_without_changing_subscriptions(bound_book):  # noqa: F811
+def test_bound_holding_and_card_scan_sources_merge(bound_book):  # noqa: F811
     path, conn, principal, _, _ = bound_book
     ctx = Context(conn, path, principal)
     code = '600001'  # The existing bound-ledger fixture.
     assert [(s['code'], s['origins']) for s in scans.scan_scope(conn)] == [(code, ['holding'])]
     assert scans.scan_scope(conn, include_holdings=False) == []
-    conn.execute('INSERT INTO subscriptions(code,added_at) VALUES (?,?)', (code, AT))
+    run = service.submit(conn, code, 'holding-card')
+    insert_captured_report(conn, run, f'{code}.SH', '样本持仓', RECORD['period'], True, RECORD['verdict'], BODY)
+    db.update_run(conn, run, status='done', finished_at=AT)
     conn.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES ('frozen',?,'{}',?,?)",
                  (AT, json.dumps(groups([], l5=[code + '.SH'])), AT))
     scan = run_scan(conn, CapturedSources([]))
     read = invoke(ctx, 'research_scan_read', {'scan_id': scan['id'], 'compact': False})['data']
     [item] = read['summary']['scope']
-    assert (item['code'], item['origin'], item['origins']) == (code, 'external', ['external', 'holding'])
+    assert (item['code'], item['origin'], item['origins']) == (code, 'card', ['card', 'holding'])
     weekly = invoke(ctx, 'research_scan_weekly', {'compact': False})['data']
-    assert weekly['scan_scope'] == [dict(code=code, origin='external', origins=item['origins'])]
-    assert scans.subscriptions(conn)[0]['origins'] == ['external']
+    assert weekly['scan_scope'] == [dict(code=code, origin='card', origins=item['origins'])]
 
 
-def test_unverifiable_holding_scope_keeps_scanning_public_subscriptions(bound_book):  # noqa: F811
+def test_unverifiable_holding_scope_keeps_scanning_blind_cards(bound_book):  # noqa: F811
     _, conn, _, directory, sha = bound_book
     # Remove one required evidence file from the temporary ledger fixture.
     (directory / sha).unlink()
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
+    load(conn, code='603606.SH')
     # Check the current scope before a scan can contribute any historical failures.
     weekly = scans.weekly(conn, at=AT)
-    assert weekly['scan_scope'] == [{'code': '603606', 'origin': 'external', 'origins': ['external']}]
+    assert weekly['scan_scope'] == [{'code': '603606', 'origin': 'card', 'origins': ['card']}]
     assert [item['stage'] for item in weekly['failures']] == ['holding_scope']
     assert scans.weekly(conn, at=AT, compact=True)['failures'] == weekly['failures']
     assert [item['code'] for item in scans.scan_scope(conn, include_holdings=False)] == ['603606']
@@ -1019,27 +987,32 @@ def test_unverifiable_holding_scope_keeps_scanning_public_subscriptions(bound_bo
 @pytest.mark.parametrize('scanned_before', [False, True])
 def test_code_entering_scan_history_reviews_old_filing_without_pending_notice(scan_db, scanned_before):
     conn = scan_db
-    scans.replace_subscriptions(conn, ['603606' if scanned_before else '600519'], catalog=CATALOG)
+    if scanned_before:
+        load(conn, code='603606.SH')
+        priced(conn)
+    else:
+        load(conn, code='600519.SH')
     run_scan(conn, CapturedSources([]))
-    load(conn, code='603606.SH')
+    if not scanned_before:
+        load(conn, code='603606.SH')
+        priced(conn)
     source = CapturedSources([i for i in ANNOUNCEMENTS if i['code'] == '603606' and i.get('period') == '2026-09-30'])
     result = run_scan(conn, source, '2026-10-31T18:00:00+08:00')
     origin = {s['code']: s['origin'] for s in result['summary']['scope']}['603606']
-    assert origin == ('external' if scanned_before else 'card')
+    assert origin == 'card'
     [event] = [e for e in result['events'] if e['code'] == '603606']
-    # The legacy card lacks a buy threshold; only an explicit subscription schedules it.
-    assert event['action'] == ('queued_review' if scanned_before else 'deferred')
-    assert (event['run_id'] in result['summary']['queued_runs']) == scanned_before
+    assert event['action'] == 'queued_review'
+    assert event['run_id'] in result['summary']['queued_runs']
     assert service.company_card(conn, '603606')['status'] == '待复核'
     pending = [n for n in result['notify'] if n['code'] == '603606' and n['reason'] == 'pending_review']
     assert bool(pending) == scanned_before
 
 
-def test_no_card_disclosure_closes_only_after_a_formal_report_cites_it(conn):
+def test_no_card_disclosure_closes_only_after_a_formal_report_cites_it(conn, tmp_path):
     code = '603606'
     # Replay the captured Q3 filing while the company's existing reports are unavailable.
     conn.execute("UPDATE runs SET status='failed' WHERE company_key=?", (code,))
-    scans.replace_subscriptions(conn, [code], catalog=CATALOG)
+    _hold_companies(conn, tmp_path, [code])
     source = CapturedSources([i for i in ANNOUNCEMENTS if i['code'] == code and i.get('period') == '2026-09-30'])
     event, = run_scan(conn, source)['events']
     assert event['action'] == 'no_card'
@@ -1056,14 +1029,11 @@ def test_no_card_disclosure_closes_only_after_a_formal_report_cites_it(conn):
     assert after['path'] == f"/reports/{after['review']['report_id']}"
 
 
-def test_compact_weekly_skips_card_company_scope(conn):
-    statements = []
-    conn.set_trace_callback(statements.append)
-    try:
-        scans.weekly(conn, at=AT, compact=True)
-    finally:
-        conn.set_trace_callback(None)
-    assert not any('SELECT DISTINCT r.company_key FROM reports' in sql for sql in statements)
+def test_compact_weekly_summarizes_scan_scope_without_heavy_lists(conn):
+    compact = scans.weekly(conn, at=AT, compact=True)
+    assert compact['status_distribution'] == {'有效': 3}
+    for omitted in ('scan_scope', 'coverage', 'events', 'checkpoints', 'backlog', 'open_events', 'review_failures'):
+        assert omitted not in compact
 
 
 def test_price_deferred_card_only_filing_suppresses_pending_notice_and_backlog_until_near(scan_db):

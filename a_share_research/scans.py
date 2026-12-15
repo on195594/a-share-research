@@ -12,12 +12,11 @@ import re
 from a_share_research import report as report_body
 from a_share_research import companies, db, disclosure_checks, research_queries, stance, valuation
 from a_share_research.core import stock_codes
-from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.report import RESOLVED, event_context, event_evidence as event_evidence, period_of as period_of
 from a_share_research.research_queries import (
     RequestError, VERSION, ScanHistory, aware_shanghai as instant, blind_card_codes, card_checks as card_checks,
     card_or_none, closing_prices as _closing_prices, company_card as company_card, event_reviews, events,
-    open_events as open_events, stored_checks, subscription_scope,
+    open_events as open_events, stored_checks,
 )
 
 log = logging.getLogger(__name__)
@@ -155,10 +154,6 @@ def _add_origin(items, code, origin):
         item['origins'].append(origin)
 
 
-def subscriptions(conn) -> list[dict]:
-    return list(subscription_scope(conn).values())
-
-
 def _holding_codes(conn, include_holdings):
     if not include_holdings:
         return ()
@@ -169,7 +164,8 @@ def _holding_codes(conn, include_holdings):
     return [code for code in account_view.current_holding_codes(conn, allow_unconfigured=True) if code != BENCHMARK]
 
 
-def _scan_companies(conn, items, holdings):
+def _scan_companies(conn, holdings):
+    items = {}
     for code in blind_card_codes(conn):
         _add_origin(items, code, 'card')
     for code in holdings:
@@ -180,43 +176,12 @@ def _scan_companies(conn, items, holdings):
 def scan_scope(conn, *, include_holdings: bool = True) -> list[dict]:
     """Keep every source for a code, while preserving the primary origin for older clients."""
     with db.transaction(conn, immediate=False):
-        items = _scan_companies(conn, subscription_scope(conn), _holding_codes(conn, include_holdings))
-        missing = [item for item in items if 'last_close' not in item]
-        if missing:
-            closes = _closing_prices(conn, codes=[item['code'] for item in missing])
-            for item in missing:
+        items = _scan_companies(conn, _holding_codes(conn, include_holdings))
+        if items:
+            closes = _closing_prices(conn, codes=[item['code'] for item in items])
+            for item in items:
                 item.update(closes.get(item['code'], {'last_close': None, 'last_close_date': None}))
         return items
-
-
-def replace_subscriptions(conn, codes: list[str], *, catalog: dict | None = None, authorize=None) -> list[dict]:
-    if not isinstance(codes, list) or any(not isinstance(c, str) or not stock_codes.KEY_RE.fullmatch(c) for c in codes):
-        raise RequestError('订阅代码必须为六位 A 股代码')
-    if catalog is None:
-        try:
-            catalog = companies.stock_list() if codes else {}
-        except ProviderTransportError as exc:
-            raise RequestError('暂时无法连接巨潮公司目录', 503) from exc
-    unknown = sorted(set(codes) - catalog.keys())
-    if unknown:
-        raise RequestError('未知 A 股代码：' + '、'.join(unknown))
-    wanted = set(codes)
-    with db.transaction(conn):
-        if authorize is not None:
-            authorize(conn)
-        for row in conn.execute("SELECT DISTINCT company_key FROM subscriptions WHERE origin='external'").fetchall():
-            if row['company_key'] not in wanted:
-                conn.execute('DELETE FROM subscriptions WHERE company_key=?', (row['company_key'],))
-        present = {r['company_key'] for r in conn.execute('SELECT company_key FROM subscriptions')}
-        for code in sorted(wanted - present):
-            conn.execute('INSERT INTO subscriptions(code, added_at) VALUES (?,?)', (code, db.now()))
-    return subscriptions(conn)
-
-
-def subscription_view(items: list[dict]) -> dict:
-    return {'version': VERSION, 'subscriptions': items, 'status': 'ready', 'as_of': db.now(),
-            'path': '/subscriptions', 'gaps': [{'code': s['code'], 'reason': '尚无收盘价记录'}
-                                              for s in items if s['last_close'] is None]}
 
 
 def _submit(conn) -> int:
@@ -590,8 +555,8 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
         with db.transaction(conn, immediate=False):
             observations = ScanHistory(conn)
             summary['before'] = {s['code']: card_or_none(conn, s['code'], history=observations) for s in scope}
-        for subscription in scope:
-            code = subscription['code']
+        for entry in scope:
+            code = entry['code']
             successful = last_success(history, code)
             days = min(30, max(3, (instant(at).date() - instant(successful['started_at']).date()).days + 2)) if successful else 30
             if gap := coverage(history, code, at)['gap']:
@@ -616,8 +581,6 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
             try:
                 close = normalize_close(source.valuation(code), code, at)
                 summary['closes'][code] = close
-                conn.execute('UPDATE subscriptions SET last_close=?,last_close_date=? WHERE company_key=?',
-                             (close['last_close'], close['last_close_date'], stock_codes.normalize_key(code)))
             except Exception as exc:
                 log.exception('scan %s valuation %s failed', scan_id, code)
                 summary['failures'].append({'code': code, 'stage': 'valuation', 'reason': str(exc)})
@@ -627,8 +590,8 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
         observations = ScanHistory(conn, scan_id)
         price_deferred = set()
         scan_day = instant(at).date()
-        for subscription in scope:
-            code = subscription['code']
+        for entry in scope:
+            code = entry['code']
             check_card = None
             try:
                 check_card = card_or_none(conn, code, scan_id=scan_id, history=observations)
@@ -640,7 +603,7 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
                 log.exception('scan %s disclosure checks %s failed', scan_id, code)
                 summary['check_failures'].append({'code': code, 'report_id': check_card['report_id'] if check_card else None,
                                                 'stage': 'disclosure_checks', 'reason': str(exc)})
-            if subscription['origins'] == ['card']:
+            if entry['origins'] == ['card']:
                 close = summary['closes'].get(code, {}).get('last_close')
                 threshold = stance.card_threshold(check_card, scan_day) if check_card else None
                 if not stance.within_distance(close, threshold, stance.REFRESH_DISTANCE):
@@ -757,19 +720,10 @@ def _weekly(conn, at, compact):
 
     since = instant(at) - timedelta(days=7)
     history = ScanHistory(conn)
-    subscriptions = subscription_scope(conn)
     all_events = events(conn)
     by_company = defaultdict(list)
     for event in all_events:
         by_company[stock_codes.normalize_key(event['code'])].append(event)
-    items = []
-    pending = []
-    for item in subscriptions.values():
-        code = item['code']
-        reviews = event_reviews(conn, code, company_events=by_company[code])
-        if not compact:
-            pending.extend(e for e in reviews if e['review']['state'] not in RESOLVED)
-        items.append(item | {'card': card_or_none(conn, code, history=history, reviews=reviews)})
     def with_latency(events):
         return [dict(e, **latency(e, at)) for e in events]
 
@@ -786,9 +740,6 @@ def _weekly(conn, at, compact):
             if row['status'] == 'failed':
                 failures.append({'scan_id': row['id'], 'reason': row['error']})
     done = [r for r in rows if r['status'] == 'done']
-    checkpoints = [{'code': item['code'], 'report_id': item['card']['report_id'], **checkpoint}
-                   for item in items if item['card'] for checkpoint in item['card']['checkpoints']]
-    current = [coverage(done, s['code'], at) for s in items]
     failed_reviews = [e for e in all_events if e['run_status'] == 'failed'
                       and e['judgment_completed_at'] and instant(e['judgment_completed_at']) >= since]
     try:
@@ -797,6 +748,18 @@ def _weekly(conn, at, compact):
         log.warning('weekly scan report could not verify the holding scope: %s', exc)
         failures.append({'code': None, 'stage': 'holding_scope', 'reason': '本次周报未能核实账户持仓范围'})
         holdings = []
+    scope = _scan_companies(conn, holdings)
+    items = []
+    pending = []
+    for item in scope:
+        code = item['code']
+        reviews = event_reviews(conn, code, company_events=by_company[code])
+        if not compact:
+            pending.extend(e for e in reviews if e['review']['state'] not in RESOLVED)
+        items.append(item | {'card': card_or_none(conn, code, history=history, reviews=reviews)})
+    checkpoints = [{'code': item['code'], 'report_id': item['card']['report_id'], **checkpoint}
+                   for item in items if item['card'] for checkpoint in item['card']['checkpoints']]
+    current = [coverage(done, s['code'], at) for s in items]
     result = {'version': VERSION, 'since': since.isoformat(), 'as_of': at,
             'status_distribution': dict(Counter((s['card'] or {}).get('status', '无论点卡') for s in items)),
             'zone_distribution': dict(Counter(((s['card'] or {}).get('current') or {}).get('current_zone') or '未测算' for s in items)),
@@ -813,7 +776,6 @@ def _weekly(conn, at, compact):
         return result | {'scan_id': latest['id'] if latest else None, 'status': latest['status'] if latest else 'no_scans',
                          'event_count': len(recent), 'backlog_count': len(backlog),
                          'review_failure_count': len(failed_reviews), 'path': '/scans/weekly'}
-    origins = {s['code']: dict(code=s['code'], origin=s['origin'], origins=s['origins'].copy()) for s in items}
-    return result | {'subscriptions': items, 'scan_scope': _scan_companies(conn, origins, holdings),
+    return result | {'scan_scope': scope,
             'coverage': current, 'events': recent, 'checkpoints': checkpoints,
             'backlog': with_latency(backlog), 'open_events': with_latency(pending), 'review_failures': with_latency(failed_reviews)}

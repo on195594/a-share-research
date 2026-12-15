@@ -300,12 +300,17 @@ def retry_feedback(conn, run_id: int) -> int:
     return retry_run(conn, run_id)
 
 
+RETIRED_RUN_MESSAGE = "该类任务已下线（历史价格参考与诊断任务不再支持查询或重试）"
+
+
+def _ensure_active_run_kind(kind: str, intent: str | None = None) -> None:
+    if kind != "research" or intent in ("price", "diagnostic"):
+        raise RequestError(RETIRED_RUN_MESSAGE, 410)
+
+
 def retry_view(run) -> dict:
     """What the retry button says; a batch stays linked to the failed run, so its retry stands alone."""
-    if run['kind'] == 'price':
-        label = '重试价格参考'
-    else:
-        label = '重试原研究问题' if (json.loads(run['request'] or '{}') or {}).get('question') else '重新运行这次研究'
+    label = '重试原研究问题' if (json.loads(run['request'] or '{}') or {}).get('question') else '重新运行这次研究'
     note = '重试会新建独立任务，结果不回填本批次，该候选在批次中仍显示失败、不可选；调用上限按普通研究计算。'
     return {'label': label, 'note': note if run['batch_id'] is not None else None}
 
@@ -316,15 +321,12 @@ def retry_run(conn, run_id: int) -> int:
                        (run_id,)).fetchone()
     if run is None:
         raise RequestError('任务不存在', 404)
-    if run['status'] != 'failed' or run['replay_of'] is not None or run['kind'] not in ('research', 'price'):
-        raise RequestError('仅支持重试已失败的研究或价格参考', 409)
+    _ensure_active_run_kind(run['kind'], run['intent'])
+    if run['status'] != 'failed' or run['replay_of'] is not None:
+        raise RequestError('仅支持重试已失败的研究任务', 409)
     key = f'web-retry:{run_id}'
     with db.transaction(conn):
         previous = conn.execute('SELECT id, kind, code, company_key FROM runs WHERE request_id=?', (key,)).fetchone()
-        if run['kind'] == 'price':
-            if previous and (previous['kind'] != 'price' or previous['code'] != run['code']):
-                raise RequestError('重试编号已用于不同任务', 409)
-            return submit_price(conn, run['code'], key)
         if previous is not None:
             # The retry key is owned by run_id, so an existing research retry is this task's receipt even when
             # another version serialized its request differently (e.g. independent before and after contract 25).
@@ -408,11 +410,9 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
 
 
 def company_cards(conn: sqlite3.Connection, *, holdings: bool = False, verify_evidence: bool = True) -> dict:
-    """Read subscribed cards, adding verified holdings and blind cards for the policy monitor."""
-    from a_share_research import scans
-
+    """Read blind company cards, adding verified holdings when requested for the policy monitor."""
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
-        scope = {s['code']: s['origin'] for s in scans.subscription_scope(conn).values()}
+        scope: dict[str, str] = {}
         result = {'version': VERSION}
         if holdings:
             from a_share_research.policy import account_view, registry
@@ -429,8 +429,8 @@ def company_cards(conn: sqlite3.Connection, *, holdings: bool = False, verify_ev
                     key = stock_codes.normalize_key(code)
                     if key != BENCHMARK:
                         scope.setdefault(key, 'external')
-                for code in research_queries.blind_card_codes(conn):
-                    scope.setdefault(code, 'card')
+        for code in research_queries.blind_card_codes(conn):
+            scope.setdefault(code, 'card')
         cards, missing = [], []
         history = research_queries.ScanHistory(conn) if scope else None
         for code, origin in scope.items():
@@ -515,11 +515,12 @@ def continuation(conn, row, body: report_body.Report, extra: dict) -> dict:
 
 
 def run_view(conn, *, run_id: int) -> dict:
-    row = conn.execute("SELECT u.id, u.kind, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
+    row = conn.execute("SELECT u.id, u.kind, u.intent, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
                        " u.material, u.identity, u.request, r.id AS report_id, r.body AS report_body FROM runs u LEFT JOIN reports r ON r.run_id = u.id"
-                       " WHERE u.id = ? AND u.kind IN ('research', 'diagnostic')", (run_id,)).fetchone()
+                       " WHERE u.id = ?", (run_id,)).fetchone()
     if row is None:
         raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
+    _ensure_active_run_kind(row["kind"], row["intent"])
     body: report_body.ReportFields = report_body.load_report_body(row["report_body"]) if row["report_body"] else {}
     material = (json.loads(row["material"]) or {}) if row["material"] else {}
     extra = material.get("data", {}).get("extra", {})
@@ -527,7 +528,7 @@ def run_view(conn, *, run_id: int) -> dict:
     for key in ("failure", "review_audit", "stop_reasons"):
         if key in metadata:
             body.setdefault(key, metadata[key])
-    public = {key: row[key] for key in row.keys() if key not in {"report_body", "material", "identity", "request"}}
+    public = {key: row[key] for key in row.keys() if key not in {"intent", "report_body", "material", "identity", "request"}}
     return {"version": VERSION, **public, **mode_view(row["request"]),
             "budget": run_budget(conn, row["id"]),
             "diagnostics": diagnostics(row["status"], body, gaps=extra.get("gaps"),
@@ -539,8 +540,9 @@ def run_summary(conn, run_id: int) -> dict:
     row = reading.api_run(conn, run_id)
     if row is None:
         raise RequestError("任务不存在", 404)
-    result = {"version": VERSION, **dict(row),
-              **mode_view(conn.execute("SELECT request FROM runs WHERE id=?", (run_id,)).fetchone()[0])}
+    meta = conn.execute("SELECT intent, request FROM runs WHERE id=?", (run_id,)).fetchone()
+    _ensure_active_run_kind(row["kind"], meta["intent"])
+    result = {"version": VERSION, **dict(row), **mode_view(meta["request"])}
     gaps = result["gaps"]
     result["gaps"] = ([row["error"]] if row["error"] else []) + gaps
     return result
@@ -556,19 +558,14 @@ def research_status(conn, *, requester: str | None = None, request_id: str | Non
             run_id = previous["id"]
         elif request_id is not None or run_id is None:
             raise RequestError("run_id 与 request_id 须提供且仅提供一个")
-        kind = conn.execute("SELECT kind FROM runs WHERE id=?", (run_id,)).fetchone()
-        if kind is None or kind[0] not in ("research", "diagnostic", "price"):
+        row = conn.execute("SELECT kind, intent FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is None:
             raise RequestError("研究任务不存在", 404)
-        if kind[0] != "price" and not compact:
-            view = run_view(conn, run_id=run_id)
-        else:
-            view = run_summary(conn, run_id)
-        if kind[0] == "price":
-            row = conn.execute("SELECT body FROM prices WHERE run_id=?", (run_id,)).fetchone()
-            view["price"] = json.loads(row["body"]) if row else None
+        _ensure_active_run_kind(row["kind"], row["intent"])
+        view = run_summary(conn, run_id) if compact else run_view(conn, run_id=run_id)
         if view["status"] == "queued":
             view["queue_ahead"] = reading.queue_ahead(conn, run_id)[0]
-            view["queue_blockers"] = reading.queue_blockers(conn, kind[0])
+            view["queue_blockers"] = reading.queue_blockers(conn, "research")
         return view
 
 
@@ -682,39 +679,6 @@ def annual_batch(conn, year: str, *, submit: bool = False, principal: api_keys.P
         summary["research_gaps"] = json.loads(row["research_gaps"] or "[]")
         summary.update(batches.load({"groups": row["groups"], "h1_meta": row["h1_meta"]}))
     return {"version": VERSION, "year": year, "created": created, "batch": summary}
-
-
-def _price_key(code: str) -> str:
-    try:
-        return stock_codes.normalize_key(code)
-    except ValueError as exc:
-        raise RequestError("需要6位数字或带合法交易所后缀的股票代码", 400) from exc
-
-
-def submit_price(conn, code: str, request_id: str) -> int:
-    if not request_id or not request_id.strip():
-        raise RequestError("价格参考请求编号不能为空", 400)
-    key = _price_key(code)
-    report = conn.execute("SELECT code, name FROM reports WHERE company_key=? ORDER BY id DESC LIMIT 1",
-                          (key,)).fetchone()
-    if report is None:
-        raise RequestError("请先研究这家公司。", 404)
-    run_code = report["code"] if "." in report["code"] else stock_codes.infer_ts_code(code)
-    return db.create_run(conn, run_code, request_id, name=report["name"], **report_body.PriceRun().db_fields())
-
-
-def request_price(conn, requester: str, request_id: str, code: str) -> dict:
-    """Queue a price reference under the caller's own request ID; a replay returns the accepted task."""
-    key = _price_key(code)
-    if not request_id.strip():
-        raise RequestError("价格参考请求编号不能为空", 400)
-    with db.transaction(conn):
-        previous = _previous_request(conn, requester, request_id)
-        if previous:
-            if previous["kind"] != "price" or previous["company_key"] != key:
-                raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
-            return run_link(previous["id"])
-        return run_link(submit_price(conn, code, request_key(requester, request_id)))
 
 
 def request_batch(conn, requester: str, request_id: str, *, principal: api_keys.Principal | None = None) -> int:

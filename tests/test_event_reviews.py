@@ -16,7 +16,7 @@ from a_share_research.report import EventReviewRun
 from a_share_research.material import Material
 from support.valuation import BODY, RECORD
 from support.continuation import insert_captured_report, load
-from support.scans import AT, CATALOG, CapturedSources, captured_events, citing, complete_cards_at, run_scan
+from support.scans import AT, CapturedSources, captured_events, citing, complete_cards_at, priced, run_scan
 
 DATA = Path(__file__).parent / 'data'
 GOVERNANCE = json.loads((DATA / 'governance-announcements.json').read_text())['items']
@@ -190,7 +190,7 @@ def test_dispositions_require_matching_unique_sources_and_quotes_on_frozen_event
 
 def test_event_found_during_active_research_waits_then_is_frozen_once(conn):  # noqa: F811
     complete_cards_at(conn)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
+    priced(conn)
     active = service.submit(conn, '603606', 'manual-in-flight')
     first = run_scan(conn)
     assert first['summary']['queued_runs'] == []
@@ -215,7 +215,7 @@ def test_event_found_during_active_research_waits_then_is_frozen_once(conn):  # 
 
 def test_retry_keeps_frozen_events_and_moves_their_run(conn):  # noqa: F811
     complete_cards_at(conn)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
+    priced(conn)
     first = run_scan(conn)
     run_id, = first['summary']['queued_runs']
     request = json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (run_id,)).fetchone()[0])
@@ -243,7 +243,7 @@ def test_weekly_keeps_open_events_failures_and_coverage_gap_after_recovery(scan_
     conn = scan_db
     load(conn, code='603606.SH')
     complete_cards_at(conn)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
+    priced(conn)
     first = run_scan(conn, at=AT)
     # Timestamp-shift variant: the captured close only validates from 10-26, so the successful
     # scan is moved back to model a 40-day outage after it.
@@ -294,7 +294,7 @@ def test_continuation_lists_events_in_catalog_with_financial_checks(conn):  # no
 
 def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):  # noqa: F811
     complete_cards_at(conn)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
+    priced(conn)
     source = CapturedSources([i for i in CapturedSources().items if i['code'] == '603606' and i.get('period') == '2026-09-30'])
     run_id, = run_scan(conn, source)['summary']['queued_runs']
     insert_captured_report(conn, run_id, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], deepcopy(BODY))

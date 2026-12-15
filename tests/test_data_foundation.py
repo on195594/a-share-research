@@ -160,11 +160,9 @@ def test_integrity_reports_dangling_and_cross_company_relations(tmp_path):
 
 def test_scan_api_rows_keep_their_published_fields(tmp_path):
     conn = db.migrate_database(tmp_path / "app.db")
-    conn.execute("INSERT INTO subscriptions(code, origin, added_at) VALUES ('603606', 'external', 'x')")
     scan = scans.submit(conn)
     conn.execute("INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at, action)"
                  " VALUES (?, '603606', 'k', 't', 'a', 'u', 'periodic', 1, 'x', 'deferred')", (scan,))
-    assert "company_key" not in scans.subscriptions(conn)[0]
     assert "company_key" not in scans.events(conn)[0]
 
 
@@ -216,20 +214,11 @@ def test_scan_events_normalize_both_code_forms(conn, scan_event):
     assert scans.events(conn, code='603606.SH') == bare
 
 
-def test_subscriptions_and_closing_prices_normalize_suffixed_code(conn):
+def test_closing_prices_normalize_suffixed_code(conn):
     day, close = next(iter(next(row for row in VALUATION_BODY['table'] if row['id'] == 'M.close')['values'].items()))
-    conn.execute('INSERT INTO subscriptions(code,added_at,last_close,last_close_date) VALUES (?,?,?,?)',
-                 (RECORD['code'], RECORD['created_at'], close, day))
-    conn.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES ('frozen',?,'{}',?,?)",
-                 (RECORD['created_at'], json.dumps({'L5': {'codes': [RECORD['code']], 'seats': 5}}), RECORD['created_at']))
-    assert scans._closing_prices(conn, codes=['603606']) == {'603606': {'last_close': float(close), 'last_close_date': day}}
-    expected = [{'code': '603606', 'origin': 'external', 'added_at': RECORD['created_at'],
-                 'last_close': float(close), 'last_close_date': day, 'origins': ['external']}]
-    assert scans.subscriptions(conn) == expected
-    assert scans.replace_subscriptions(conn, ['603606'], catalog={'603606': RECORD['name']}) == expected
-    assert conn.execute('SELECT COUNT(*) FROM subscriptions').fetchone()[0] == 1
-    assert scans.replace_subscriptions(conn, [], catalog={}) == []
-    assert conn.execute('SELECT COUNT(*) FROM subscriptions').fetchone()[0] == 0
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)",
+                 (RECORD['created_at'], json.dumps({'closes': {'603606': {'last_close': float(close), 'last_close_date': day}}})))
+    assert scans._closing_prices(conn, codes=[RECORD['code']]) == {'603606': {'last_close': float(close), 'last_close_date': day}}
 
 
 @pytest.mark.parametrize('code', ['603606.SH', '60360', '603606 ', '６０３６０６'])

@@ -23,7 +23,6 @@
   --chart-1-dim: #90B0CA;
   --chart-2: #008B84;
   --chart-grid: #DFE6EE;
-  --chart-band: #E2EDF7;
   --column: 780px;
   --shell-width: 1160px;
   /* Typography: display title + 3 body steps + 1 compact step for dense tables, metadata labels and units.
@@ -843,10 +842,6 @@ details.block[open] { padding-bottom: 14px; }
 .chart .slot { cursor: default; }
 .chart .slot.active .hit, .chart .slot:hover .hit { fill: var(--ink); fill-opacity: 0.05; }
 .chart a.slot { cursor: pointer; }
-.chart .band { fill: var(--chart-band); }
-.chart .leader, .chart .tickmark { stroke: var(--muted); stroke-width: 1; }
-.chart .tickmark { stroke: var(--ink); stroke-width: 2; }
-.chart .ladder-label { font-size: 12px; fill: var(--ink); }
 .chart .span { fill: var(--chart-1-dim); }
 .chart .before { fill: none; stroke: var(--chart-1); stroke-width: 1.5; }
 .chart .track { stroke: var(--chart-grid); stroke-width: 1; }
@@ -866,7 +861,7 @@ details.block[open] { padding-bottom: 14px; }
 .key.dotkey { border-radius: 50%; }
 .key.outline-key { background: var(--surface); border: 1.5px solid var(--chart-1); }
 .key.dim-key { background: var(--chart-1-dim); }
-.ladder, .track { border-top: 0; padding-top: 4px; }
+.track { border-top: 0; padding-top: 4px; }
 .peer-figure { border-top: 0; padding: 4px 0 8px; margin-bottom: 6px; }
 .meter { display: block; margin: 3px 0 2px; }
 .meter .track { fill: var(--chart-grid); }
@@ -1396,7 +1391,6 @@ html[data-theme="dark"] {
   --chart-1-dim: #365672;
   --chart-2: #38B5AC;
   --chart-grid: #253445;
-  --chart-band: #1B2E42;
 }
 html[data-theme="dark"] .matrix td.h0, html[data-theme="dark"] .heat-key .h0 { background: #16212E; color: var(--ink); }
 html[data-theme="dark"] .matrix td.h1, html[data-theme="dark"] .heat-key .h1 { background: #1E3247; color: var(--ink); }
@@ -1426,7 +1420,6 @@ html[data-theme="dark"] .matrix td.h4, html[data-theme="dark"] .heat-key .h4 { b
     --chart-1-dim: #365672;
     --chart-2: #38B5AC;
     --chart-grid: #253445;
-    --chart-band: #1B2E42;
   }
   html:not([data-theme="light"]) .matrix td.h0, html:not([data-theme="light"]) .heat-key .h0 { background: #16212E; color: var(--ink); }
   html:not([data-theme="light"]) .matrix td.h1, html:not([data-theme="light"]) .heat-key .h1 { background: #1E3247; color: var(--ink); }

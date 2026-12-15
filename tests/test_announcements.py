@@ -12,9 +12,6 @@ import pytest
 from a_share_research import db, sources
 from a_share_research.sources import announcement_document
 from support.backup import PDF, SHA
-from support.templates import ENV
-
-REPORT_DATES = json.loads((Path(__file__).parent / "data/report-date-observations.json").read_text())["reports"]
 
 
 @pytest.mark.parametrize("item", json.loads(
@@ -66,28 +63,6 @@ def test_announcement_page_cap_reaches_the_query_and_the_gap_text(monkeypatch, t
     assert material.extra["gaps"] == (
         [f"{item['code']} 公告检索超过60条，仅返回部分目录；请缩小关键词或时间范围。"] if truncated else [])
     assert material.extra["announcement_searches"][-1] == {"code": item["code"], **result["coverage"]}
-
-
-# --- Report Date Observations ---
-
-def test_maotai_discloses_distinct_snapshot_dates_without_calling_price_expired():
-    report = REPORT_DATES[0]
-    notice = str(ENV.get_template("_macros.html").module.snapshot_date_notice(
-        report["market_date"], report["price"],
-    ))
-    assert 'role="status"' in notice
-    assert 'href="#price"' in notice
-    assert "估值快照依据 2026-10-23 收盘" in notice
-    assert "依据 2026-10-20 收盘，有效至 2026-10-27" in notice
-    assert "过期" not in notice
-
-
-def test_industrial_fulian_same_date_has_no_mismatch_notice():
-    report = REPORT_DATES[1]
-    notice = str(ENV.get_template("_macros.html").module.snapshot_date_notice(
-        report["market_date"], report["price"],
-    ))
-    assert not notice.strip()
 
 
 RISK_TITLES = json.loads((Path(__file__).parent / "data/risk-announcements.json").read_text())["items"]

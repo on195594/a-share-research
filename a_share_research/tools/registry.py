@@ -6,7 +6,7 @@ import binascii
 import re
 from contextlib import nullcontext
 from datetime import date, datetime
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cache, partial
 from pathlib import Path
 from typing import Annotated, Callable, Literal, NotRequired, TypedDict, is_typeddict
@@ -49,10 +49,6 @@ class MethodQuery(Arguments):
 
 class MethodCard(Arguments):
     card: str = Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
-
-
-class PriceRequest(Company):
-    request_id: str = Field(min_length=1, max_length=128)
 
 
 class RunRetry(Arguments):
@@ -114,10 +110,6 @@ class ScanView(Arguments):
 
 class ScanRead(ScanView):
     scan_id: int = Field(gt=0)
-
-
-class SubscriptionCodes(Arguments):
-    codes: list[str]
 
 
 class ScheduleRun(Arguments):
@@ -460,7 +452,6 @@ class ResearchStatusData(TypedDict):
     gaps: NotRequired[list[str]]
     budget: NotRequired[dict]
     diagnostics: NotRequired[dict]
-    price: NotRequired[dict | None]
     input_mode: NotRequired[str]
     queue_ahead: NotRequired[int]
     queue_blockers: NotRequired[dict[str, int]]
@@ -547,15 +538,6 @@ class ResearchQueueData(TypedDict):
 
 
 @with_config(_OPEN)
-class ResearchPriceData(TypedDict):
-    code: str
-    price: dict | None
-    path: str
-    queried_at: str
-    gaps: list[str]
-
-
-@with_config(_OPEN)
 class ScanReadData(TypedDict):
     version: str
     id: int
@@ -591,7 +573,6 @@ class ScanWeeklyData(TypedDict):
     backlog_count: NotRequired[int]
     review_failure_count: NotRequired[int]
     path: NotRequired[str]
-    subscriptions: NotRequired[list[dict]]
     scan_scope: NotRequired[list[dict]]
     coverage: NotRequired[list[dict]]
     events: NotRequired[list[dict]]
@@ -599,16 +580,6 @@ class ScanWeeklyData(TypedDict):
     backlog: NotRequired[list[dict]]
     open_events: NotRequired[list[dict]]
     review_failures: NotRequired[list[dict]]
-
-
-@with_config(_OPEN)
-class SubscriptionsData(TypedDict):
-    version: str
-    subscriptions: list[dict]
-    status: str
-    as_of: str
-    path: str
-    gaps: list[dict]
 
 
 @with_config(_OPEN)
@@ -708,14 +679,6 @@ def _queue_run(submit, ctx: Context, args: BaseModel) -> Payload:
     receipt = submit(ctx.connection, service.requester(ctx.connection, ctx.principal), **args.model_dump())
     summary = service.run_summary(ctx.connection, receipt['run_id'])
     return Payload(data=summary | receipt | {'request_id': args.request_id})
-
-
-def _price(ctx: Context, args: Company) -> Payload:
-    price = reading.latest_price(ctx.connection, args.code)
-    if price is not None:
-        del price['ladder']  # Page layout for the chart, derived from `levels`.
-    return Payload(data=dict(code=args.code, price=price, path=f'/stock/{args.code}#price', queried_at=db.now(),
-                             gaps=[] if price else ['尚无价格参考，可用 research_price_request 发起']))
 
 
 def _retry(ctx: Context, args: RunRetry) -> Payload:
@@ -1007,26 +970,14 @@ _TOOLS = (
     _tool('research_method', '按卡片编号读取一张已审核方法卡全文与来源', MethodCard, ResearchMethodData, _research_method),
     _tool('research_queue', '读取排队、运行中与近期未重试的失败任务，以及未闭环的报告纠错核查',
           Arguments, ResearchQueueData, _research_queue),
-    _tool('research_retry', '按原输入重试已失败的研究、纠错核查或价格参考；同一失败任务重复调用返回同一新任务',
+    _tool('research_retry', '按原输入重试已失败的研究或纠错核查；同一失败任务重复调用返回同一新任务',
           RunRetry, Payload, _retry, access='write', destructive=True),
-    _tool('research_price_request', '为已研究过的公司提交价格参考任务，返回任务编号与进度页；按 research_status 查询',
-          PriceRequest, Payload, partial(_queue_run, service.request_price), access='write'),
-    _tool('research_price', '读取指定公司最新价格参考的价位、依据收盘日、有效期与是否过期',
-          Company, ResearchPriceData, _price),
     _tool('research_scan_request', '按原凭据与请求编号提交或找回扫描，采集由 worker 执行',
           ScanRequest, Payload, _request_scan, access='write'),
     _tool('research_scan_read', '读取扫描状态、事件数和缺口，compact=false 展开事件及通知',
           ScanRead, ScanReadData, lambda c, a: Payload(data=scans.view(c.connection, a.scan_id, compact=a.compact))),
     _tool('research_scan_weekly', '读取近七日扫描分布和覆盖缺口，compact=false 展开周报',
           ScanView, ScanWeeklyData, lambda c, a: Payload(data=scans.weekly(c.connection, compact=a.compact))),
-    _tool('research_subscriptions', '读取显式订阅及最近收盘时点', Arguments, SubscriptionsData,
-          lambda c, a: Payload(data=scans.subscription_view(scans.subscriptions(c.connection)))),
-    _tool('research_subscriptions_replace', '按公司代码完整替换外部订阅，提交空列表清空外部订阅',
-          SubscriptionCodes, Payload, lambda c, a: Payload(data=scans.subscription_view(
-              scans.replace_subscriptions(c.connection, a.codes,
-                                          authorize=lambda conn: authorize_tool(replace(c, connection=conn),
-                                                                                TOOLS['research_subscriptions_replace'])))),
-          access='write', collects=True, destructive=True),
     _tool('research_batch_annual_request', '上海当年 4 月 30 日后的第三个交易日至 11 月底受理年度初筛，已有未失败批次时返回原编号和状态',
           AnnualBatch, Payload, lambda c, a: _annual_batch(c, a.year, submit=True), access='write', collects=True),
     _tool('research_batch_list', '按编号倒序列出初筛批次、状态、基准日与冻结名单',

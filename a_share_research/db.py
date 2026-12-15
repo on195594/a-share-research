@@ -703,11 +703,10 @@ def create_run(conn: sqlite3.Connection, code: str, request_id: str | None = Non
     """Insert a queued run; a repeated request_id returns the existing run.
 
     `request` lands in the same insert, so a run is never visible without the input mode it carries."""
-    kind = intent if intent in ("price", "diagnostic") else "research"
     row = conn.execute(
         "INSERT INTO runs (request_id, kind, code, name, status, created_at, intent, request)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING RETURNING id",
-        (request_id, kind, code, name, status, created_at or now(), intent,
+        " VALUES (?, 'research', ?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING RETURNING id",
+        (request_id, code, name, status, created_at or now(), intent,
          json.dumps(payload if payload is not None else {}, ensure_ascii=False, sort_keys=True)),
     ).fetchone()
     if row is None:
@@ -735,8 +734,8 @@ def recover_runs(conn: sqlite3.Connection, kind: str) -> None:
             update_run(conn, run_id, status="queued", step="resumed", finished_at=None, error=AUTO_RESUME_ERROR)
 
 
-def claim_run(conn: sqlite3.Connection, kind: str) -> sqlite3.Row | None:
-    if kind not in ("price", "research"):
+def claim_run(conn: sqlite3.Connection, kind: str = "research") -> sqlite3.Row | None:
+    if kind != "research":
         return None
     return conn.execute("""
         UPDATE runs SET status='running', started_at=COALESCE(started_at, ?)

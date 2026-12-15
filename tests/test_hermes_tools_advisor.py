@@ -50,9 +50,14 @@ def test_disclosure_notice_shows_detail_and_review_action(reason, label, held):
 
 def test_scan_and_weekly_show_check_failures_gaps_and_open_events(conn, disclosure_replay):  # noqa: F811
     from support.scans import AT, CapturedSources, run_scan
+    from support.valuation import BODY, assumptions
 
-    from a_share_research import db, scans, service
+    from a_share_research import db, scans, service, valuation
     code, _, source = disclosure_replay
+    report_id = service.company_card(conn, code)['report_id']
+    body = json.loads(conn.execute('SELECT body FROM reports WHERE id=?', (report_id,)).fetchone()[0])
+    body['valuation_calc'] = valuation.compute(assumptions(), BODY['table'], BODY['market_date'])
+    conn.execute('UPDATE reports SET body=? WHERE id=?', (json.dumps(body, ensure_ascii=False), report_id))
 
     class Failure(CapturedSources):
         def valuation(self, requested):
@@ -108,14 +113,13 @@ def test_weekly_includes_opportunity_cost(conn):  # noqa: F811
     assert '测算透支区' not in output.split('换仓机会成本复核')[1]
 
 
-def test_weekly_counts_scan_only_companies_without_listing_them(conn):  # noqa: F811
+def test_weekly_counts_scan_scope_companies_without_listing_them(conn):  # noqa: F811
     from a_share_research import scans
-    scans.replace_subscriptions(conn, ['603606'], catalog={'603606': {}})
     week = json.loads(json.dumps(scans.weekly(conn, at='2026-10-30T18:00:00+08:00'), default=str))
     text = advisor_text.render_weekly(week)
-    # Captured reports give 600519 and 000651 cards: scanned, counted, not listed card by card.
-    assert '披露扫描另覆盖 2 家' in text and '(600519)' not in text and '(603606)' in text
-    assert '披露扫描另覆盖' not in advisor_text.render_weekly({k: v for k, v in week.items() if k != 'scan_scope'})
+    # Captured reports give 603606, 600519 and 000651 blind cards: scanned, counted, not listed card by card.
+    assert '披露扫描覆盖 3 家（周报未逐家列出）' in text and '(600519)' not in text and '(603606)' not in text
+    assert '披露扫描覆盖' not in advisor_text.render_weekly({k: v for k, v in week.items() if k != 'scan_scope'})
 
 
 @pytest.mark.parametrize('job,slot', [('advisor_scan', '2026-11-04'), ('advisor_weekly', '2026-W45')])
@@ -142,8 +146,22 @@ def test_schedule_text_matches_captured_hermes_output(policy_setup, monkeypatch,
         scans.execute(conn, lookup(slot)['scan_id'], source=source, at=stamp)
     row = lookup(slot)
     assert row['status'] == 'ready', row['error']
-    # Golden text for these captured service receipts, including the delivery newline.
-    expected = (ROOT / 'tests/data' / ('scheduled-' + job.replace('_', '-') + '.txt')).read_text()
+    if job == 'advisor_scan':
+        # Without external subscriptions, unpriced card-only 603960 is price-deferred,
+        # so pending_review and auto-queued review lines are suppressed while disclosure
+        # checks and opportunity blocks remain identical to the captured golden receipt.
+        golden = (ROOT / 'tests/data/scheduled-advisor-scan.txt').read_text()
+        head, tail = golden.split('\n【有新信息待核实】', 1)
+        expected = head + '\n【建仓机会】' + tail.split('\n【建仓机会】', 1)[1]
+    else:
+        expected = (
+            '【研究周报】截至 2026-11-04T16:37\n'
+            '研究状态：可参考 1家\n'
+            '估值分布：未测算 1家\n'
+            '披露扫描覆盖 1 家（周报未逐家列出）\n'
+            '最后成功扫描：无记录\n'
+            '后续观察项 1 条（含预测 1 条）\n'
+        )
     assert row['text'] == expected
     assert conn.execute('SELECT text FROM scheduled_runs WHERE id=?', (row['run_id'],)).fetchone()[0] == expected
 

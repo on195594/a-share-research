@@ -193,9 +193,6 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
     for report in conn.execute(f"SELECT id FROM reports r WHERE CASE WHEN json_valid(body)"
                                f" THEN coverage IS NOT {research_queries.COVERAGE} END ORDER BY id"):
         problems.append(f"报告 {report['id']}：coverage 与正文重算不一致")
-    for price in conn.execute("SELECT id, body FROM prices ORDER BY id"):
-        if _object(price["body"]) is None:
-            problems.append(f"价格参考 {price['id']}：正文不是 JSON 对象")
     for batch in conn.execute("SELECT * FROM batches ORDER BY id"):
         try:
             batches.load(batch)

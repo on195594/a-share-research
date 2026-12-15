@@ -12,7 +12,6 @@ from support.valuation import BODY, RECORD, ROWS, STORED, assumptions
 from support.market_replay import CALENDAR
 from support.scans import (
     AT,
-    CATALOG,
     CapturedSources,
     captured_events,
     cite_in_card,
@@ -114,21 +113,20 @@ def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
         db.update_run(conn, run, status='done')
     record = STORED[2]
     calc = record['valuation_calc']
-    scans.replace_subscriptions(conn, ['600900', '603606'], catalog=CATALOG)
-    conn.execute('UPDATE subscriptions SET last_close=?,last_close_date=? WHERE code=?',
-                 (calc['close'], '2027-10-30', '600900'))
-    # Frozen seats do not extend the subscription set.
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)",
+                 (AT, json.dumps({'closes': {'600900': {'last_close': calc['close'], 'last_close_date': '2027-10-30'}}})))
+    # Frozen seats do not extend the card set with unresearched companies.
     conn.execute("INSERT INTO batches(status,created_at,rule,groups,frozen_at) VALUES ('frozen',?,'{}',?,?)",
-                 (AT, json.dumps({'L5': {'codes': ['600900.SH', '600519.SH'], 'seats': 5}}), AT))
+                 (AT, json.dumps({'L5': {'codes': ['600900.SH', '603606.SH'], 'seats': 5}}), AT))
     conn.execute('PRAGMA query_only=ON')
     total = conn.total_changes
     result = service.company_cards(conn)
     assert result['version'] == 'research-v1'
-    assert result['missing'] == [{'code': '603606', 'origin': 'external'}]
+    assert result['missing'] == []
     cards = {c['code']: c for c in result['cards']}
-    assert set(cards) == {'600900'}
-    assert '000858' not in cards  # A saved report alone does not put a company in scope.
-    assert cards['600900']['origin'] == 'external'
+    assert set(cards) == {'000858', '600519', '600900'}
+    assert '603606' not in cards
+    assert all(card['origin'] == 'card' for card in cards.values())
     for code, card in cards.items():
         assert card == service.company_card(conn, code) | {'origin': card['origin']}
     current = cards['600900']['current']
@@ -145,10 +143,9 @@ def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
 def test_card_close_without_valuation_returns_reason(tmp_path):
     conn = db.migrate_database(tmp_path / 'legacy-close.db')
     load(conn)
-    scans.replace_subscriptions(conn, ['600519'], catalog=CATALOG)
     calc = STORED[0]['valuation_calc']
-    conn.execute('UPDATE subscriptions SET last_close=?,last_close_date=? WHERE code=?',
-                 (calc['close'], calc['as_of'], '600519'))
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)",
+                 (AT, json.dumps({'closes': {'600519': {'last_close': calc['close'], 'last_close_date': calc['as_of']}}})))
     card = service.company_card(conn, '600519')
     assert card['current']['valuation']['reason']
     assert card['current']['current_zone'] is None
@@ -166,7 +163,7 @@ def test_manual_passed_card_supersedes_old_failed_scan_review(tmp_path, failed_a
     conn = db.migrate_database(tmp_path / 'manual-card.db')
     load(conn)
     complete_cards_at(conn)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
+    priced(conn)
     first = run_scan(conn)
     failed_run, = first['summary']['queued_runs']
     db.update_run(conn, failed_run, status='failed', error='复核未通过',
@@ -199,7 +196,6 @@ def test_announcement_failure_pauses_card_until_same_code_recovers(scan_db, valu
     load(conn, code='603606.SH')
     complete_cards_at(conn, at=AT)
     priced(conn)
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
     source = CapturedSources()
     next(i for i in source.items if i['code'] == '603606')['raw']['announcementTime'] = None
     first = run_scan(conn, source)
@@ -215,10 +211,9 @@ def test_announcement_failure_pauses_card_until_same_code_recovers(scan_db, valu
     assert 'run_id' not in failure and 'doc_key' not in failure
     assert first['summary']['cards']['603606'] == card
     assert any(n['reason'] == 'pending_review' for n in first['notify'])
-    scans.replace_subscriptions(conn, ['600519'], catalog=CATALOG)
-    # Replay a historical scan that covered only the other subscription, not today's card scope.
+    # Replay a historical scan that covered only another company, not today's card scope.
     with monkeypatch.context() as historical:
-        historical.setattr(scans, 'scan_scope', scans.subscriptions)
+        historical.setattr(scans, 'scan_scope', lambda conn, holdings=None: [{'code': '600519', 'origin': 'card', 'origins': ['card']}])
         other = run_scan(conn)
     assert other['status'] == 'done' and other['summary']['announcements_succeeded'] == ['600519']
     assert service.company_card(conn, '603606')['pending_events'] == [failure]
@@ -232,7 +227,6 @@ def test_announcement_failure_pauses_card_until_same_code_recovers(scan_db, valu
         def valuation(self, code):
             return super().valuation(code) | {'trade_date': None}
 
-    scans.replace_subscriptions(conn, ['603606'], catalog=CATALOG)
     cite_in_card(conn, '603606', captured_events(CapturedSources(), '603606'))
     recovered = run_scan(conn, InvalidCloseCapture() if valuation_fails else CapturedSources())
     assert recovered['status'] == 'done'
@@ -260,12 +254,11 @@ def test_card_mcp_authentication_read_only_and_404(reading_server, mcp_tools):
 def test_cards_mcp_authentication_and_payload(reading_server, mcp_tools):
     conn, client, *_ = reading_server
     token = client.headers['Authorization'].removeprefix('Bearer ')
-    scans.replace_subscriptions(conn, ['600519', '603606'], catalog=CATALOG)
     assert rpc(mcp_tools, 'invalid', 'tools/call', {'name': 'research_cards', 'arguments': {}}).status_code == 401
     before = list(conn.iterdump())
     cards = tool_data(mcp_tools, token, 'research_cards')['data']
     assert cards == service.company_cards(conn)
-    assert cards['missing'] == [{'code': '603606', 'origin': 'external'}]
+    assert [c['code'] for c in cards['cards']] == ['600519'] and cards['missing'] == []
     assert list(conn.iterdump()) == before
 
 
@@ -280,7 +273,6 @@ def _saved_caution_card(conn, record, *, day=None):
     insert_captured_report(conn, run, record['code'], record['name'], record['period'], True, record['verdict'], body)
     db.update_run(conn, run, status='done', finished_at=record['finished_at'])
     conn.execute('UPDATE reports SET created_at=? WHERE run_id=?', (record['created_at'], run))
-    conn.execute("INSERT INTO subscriptions(code,added_at) VALUES (?,?)", (code, record['created_at']))
     if calc.get('close') is not None:
         conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)",
                      (record['created_at'], json.dumps({'closes': {code: {
@@ -304,7 +296,7 @@ def test_captured_report_and_current_boundary_reach_both_card_endpoints_unchange
     assert card['open_questions'] == []
     before = conn.total_changes
     conn.execute('PRAGMA query_only=ON')
-    assert service.company_cards(conn)['cards'] == [card | {'origin': 'external'}]
+    assert service.company_cards(conn)['cards'] == [card | {'origin': 'card'}]
     assert conn.total_changes == before
     stored = json.loads(conn.execute('SELECT body FROM reports').fetchone()[0])
     assert stored == record['body']
@@ -372,4 +364,4 @@ def test_card_endpoints_return_only_effective_public_checks(reading_server, mcp_
     multiple = tool_data(mcp_tools, token, 'research_cards')['data']
     assert single['checks'] == expected
     assert next(c for c in multiple['cards'] if c['code'] == code)['checks'] == expected
-    assert scans.weekly(conn)['subscriptions'][0]['card']['checks'] == expected
+    assert 'subscriptions' not in scans.weekly(conn)

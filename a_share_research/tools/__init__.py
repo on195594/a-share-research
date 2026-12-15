@@ -36,7 +36,7 @@ class ToolError(Exception):
 def domain_error(exc: RequestError | LedgerError | PolicyError) -> ToolError:
     """Translate a domain failure into its public tool error code."""
     code = {400: 'invalid_arguments', 403: 'forbidden', 404: 'not_found', 409: 'conflict',
-            422: 'invalid_arguments', 503: 'unavailable', 504: 'timeout'}.get(exc.status, 'service_failure')
+            410: 'not_found', 422: 'invalid_arguments', 503: 'unavailable', 504: 'timeout'}.get(exc.status, 'service_failure')
     if exc.status == 409 and getattr(exc, 'code', None) == 'policy_activation_changed':
         code = 'policy_activation_changed'
     return ToolError(code, str(exc), exc.status)

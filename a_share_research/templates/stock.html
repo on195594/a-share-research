@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import research_form, price_block, research_context %}
+{% from "_macros.html" import research_form, research_context %}
 {% from "_charts.html" import verdict_track, verdict_pips, vitals as vitals_panel %}
 {% from "_card.html" import full_card %}
 {% from "_overview.html" import stock_overview_link %}
@@ -19,7 +19,6 @@
   {% if card %}<li><a href="#card-{{ card.code }}">判断与风险</a></li>{% endif %}
   {% if vitals %}<li><a href="#vitals">财务走势</a></li>{% endif %}
   <li><a href="#records">研究记录 <small class="num">{{ reports | length }}</small></a></li>
-  <li><a href="#price">价格参考</a></li>
 </ul></nav>
 {% if not card %}<h1>{{ reports[0].name }} <span class="code">{{ code }}</span></h1>
 <p class="notice" role="status">暂无盲研究论点卡：本公司目前只有知仓研究，可从下方研究记录打开。</p>{% endif %}
@@ -46,7 +45,6 @@
     {% if track %}{{ verdict_track(track) }}{% endif %}
     <ul class="list">{% for r in reports %}{{ record_row(r) }}{% endfor %}</ul>
   </details>
-  {{ price_block(price, code, csrf, request_id) }}
   <div class="actions">{{ research_form(code[:6], csrf, request_id, "重新研究", cls="btn") }}</div>
 </div>
 {% endblock %}

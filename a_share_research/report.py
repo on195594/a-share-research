@@ -24,7 +24,7 @@ class PublicDisclosureEvent(BaseModel):
 
 
 RunIntent = Literal["user_question", "continuation", "event_review", "batch_screen", "discovery_screen",
-                    "blind_second_check", "capital_followup", "feedback", "price", "diagnostic"]
+                    "blind_second_check", "capital_followup", "feedback"]
 
 
 class _Run(BaseModel, extra="forbid", strict=True, frozen=True):
@@ -101,17 +101,9 @@ class FeedbackRun(_QuestionWithHoldings):
     feedback: dict
 
 
-class PriceRun(_Run):
-    intent: Literal["price"] = "price"
-
-
-class DiagnosticRun(_Run):
-    intent: Literal["diagnostic"] = "diagnostic"
-
-
 RunRequest = Annotated[
     UserQuestionRun | ContinuationRun | EventReviewRun | BatchScreenRun | DiscoveryScreenRun
-    | BlindSecondCheckRun | CapitalFollowupRun | FeedbackRun | PriceRun | DiagnosticRun,
+    | BlindSecondCheckRun | CapitalFollowupRun | FeedbackRun,
     Field(discriminator="intent"),
 ]
 _RUN_ADAPTER = TypeAdapter(RunRequest)
@@ -124,9 +116,6 @@ def stored_run_request(intent: RunIntent, payload: dict) -> RunRequest:
         fields.pop("question", None)  # Old server-rendered questions are outside the blind write contract.
     if intent == "blind_second_check":
         fields.pop("company_query", None)
-    elif intent == "diagnostic":
-        for key in ("question", "source", "parent_report_id", "feedback"):
-            fields.pop(key, None)  # Retired K7 receipts; stored bytes stay unchanged.
     return _RUN_ADAPTER.validate_python(fields | {"intent": intent})
 
 

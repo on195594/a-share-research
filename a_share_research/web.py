@@ -35,8 +35,7 @@ from a_share_research.tools.remote_mcp import mcp_router
 from a_share_research.evidence import report_source_view, citation_link
 
 HERE = Path(__file__).parent
-STEPS = {"gather": "取资料", "explore": "补读披露与计算", "compose": "撰写报告", "review": "独立复核", "repair": "按复核意见修改",
-         "price": "计算价格参考"}
+STEPS = {"gather": "取资料", "explore": "补读披露与计算", "compose": "撰写报告", "review": "独立复核", "repair": "按复核意见修改"}
 @dataclass(frozen=True)
 class Settings:
     base_url: str
@@ -496,30 +495,23 @@ def run_page(request: Request, run_id: int):
     run = reading.run(conn, run_id)
     if run is None:
         return not_found(request, session)
-    if run["kind"] == "price" and run["status"] == "done":
-        return RedirectResponse(f"/stock/{run['code']}#price", status_code=303)
+    if run["kind"] != "research" or run["intent"] in ("price", "diagnostic"):
+        return message(request, session, "该类任务已下线", service.RETIRED_RUN_MESSAGE, 410)
     report = reading.report_for_run(conn, run_id)
     if report and run["status"] in ("done", "failed"):
         return RedirectResponse(f"/reports/{report['id']}", status_code=303)
     ahead, blocker_key, blocker_text = 0, "", ""
     if run["status"] == "queued":
         ahead = reading.queue_ahead(conn, run_id)[0]
-        blocker = reading.queue_blockers(conn, run["kind"])
-        if run["kind"] == "price":
-            running, queued = blocker["running"], blocker["queued"]
-            blocker_key = f"cap:{running}:{queued}"
-            if total := running + queued:
-                blocker_text = f"前面有 {total} 项资金决定正在执行或排队"
-        elif blocker:
-            blocker_key = ",".join(f"{key}:{count}" for key, count in blocker.items())
-            state = "正在执行或排队" if run["kind"] == "diagnostic" else "正在执行"
-            blocker_text = "、".join(f"当前有{label}{state}" for key, label in (
-                ("research", "正式研究"), ("scan", "披露扫描"), ("batch", "候选初筛")
-            ) if blocker.get(key))
+        blocker = reading.queue_blockers(conn, "research")
+        blocker_key = ",".join(f"{key}:{count}" for key, count in blocker.items())
+        blocker_text = "、".join(f"当前有{label}正在执行" for key, label in (
+            ("scan", "披露扫描"), ("batch", "候选初筛")
+        ) if blocker.get(key))
     return render(request, "run.html", session, run=run, ahead=ahead, elapsed=_elapsed(run),
                   blocker_text=blocker_text, blocker_key=blocker_key,
                   diagnostics=service.run_view(conn, run_id=run_id)["diagnostics"]
-                  if run["kind"] in ("research", "diagnostic") and run["status"] == "failed" else None,
+                  if run["status"] == "failed" else None,
                   feedback_retry=service.feedback_retry_payload(run) is not None,
                   retry=service.retry_view(run),
                   mode=service.mode_view(run["request"]), holdings_actions=_holdings_actions(request),
@@ -596,7 +588,7 @@ def report_page(request: Request, report_id: int):
                   holdings_actions=_holdings_actions(request),
                   rows=rows, request_id=uuid.uuid4().hex,
                   market=[r for r in body["table"] if r["id"].startswith("M.")],
-                  fin=fin, price=reading.latest_price(conn, row["code"]),
+                  fin=fin,
                   prior_agenda=reading.prior_agenda(conn, body) if row['passed'] else [],
                   followups=reading.followups(conn, row['code'], report_id),
                   usage=reading.run_usage(conn, row["run_id"]))
@@ -616,12 +608,6 @@ def submit_feedback(request: Request, report_id: int, location: str = Form(""), 
     except service.RequestError as exc:
         return message(request, session, "无法提交核查请求", str(exc), exc.status)
     return RedirectResponse(result["path"], status_code=303)
-
-
-@pages.get('/subscriptions')
-def subscription_detail(request: Request):
-    from a_share_research import scans
-    return _owner_read(request, None, scans.subscriptions)
 
 
 @pages.get('/scans/weekly')
@@ -683,7 +669,6 @@ def stock_page(request: Request, code: str, report: int | None = None):
                         "check_failure": scan_history.checks.get((code, head["id"])),
                         "coverage": head["coverage"],
                         "created_at": head["created_at"]}
-                price = reading.latest_price(conn, code)
                 comp = reading.comparison(conn, full(selected['id'])[0]) if selected is not None else None
                 if card and head is selected:
                     card['decision_change'] = reading.decision_change(conn, head, card, comp)
@@ -696,22 +681,8 @@ def stock_page(request: Request, code: str, report: int | None = None):
                   company_overview=overview,
                   due=company_data.due_report(datetime.now(db.SHANGHAI).date()),
                   vitals=latest[1], vitals_report=latest[0],
-                  price=price, comparison=comp,
+                  comparison=comp,
                   track=charts.verdict_track([r for r in reports if r["input_mode"] == "blind"]))
-
-
-@pages.post("/price")
-def start_price(request: Request, code: str = Form(""), request_id: str = Form(""), csrf: str = Form("")):
-    conn = _page_conn(request)
-    session = current_session(request)
-    if error := owner_form_error(request, session, csrf, "请返回首页重新提交。"):
-        return error
-    try:
-        # The page shares one request ID between its price and research forms.
-        receipt = service.request_price(conn, "web-owner", f"price:{request_id}", code)
-    except service.RequestError as exc:
-        return message(request, session, "无法生成价格参考", str(exc), exc.status)
-    return RedirectResponse(receipt["path"], status_code=303)
 
 
 @pages.get("/methods/{slug}")

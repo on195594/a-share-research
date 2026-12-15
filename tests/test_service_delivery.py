@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from a_share_research.report import BlindSecondCheckRun, DiagnosticRun, PriceRun, UserQuestionRun
+from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
 from a_share_research import db, reading, service
 from a_share_research.model_profile import PROFILE, PROFILE_PATH, judgment_identity, run_identity
 from support.continuation import load
@@ -101,8 +101,13 @@ def row(conn, report_id):
     ("old-price", "price"), ("old-diagnostic", "diagnostic"),
 ])
 def test_caller_can_use_a_request_id_already_owned_by_a_system_run(records, request_id, kind):
-    request = {"price": PriceRun(), "research": UserQuestionRun(), "diagnostic": DiagnosticRun()}[kind]
-    system_run = db.create_run(records, row(records, 11)["code"], request_id, **request.db_fields())
+    if kind == "research":
+        system_run = db.create_run(records, row(records, 11)["code"], request_id, **UserQuestionRun().db_fields())
+    else:
+        system_run = records.execute(
+            "INSERT INTO runs(kind, intent, code, request_id, status, created_at, request) VALUES (?, ?, ?, ?, 'queued', ?, '{}')",
+            (kind, kind, row(records, 11)["code"], request_id, db.now()),
+        ).lastrowid
     with pytest.raises(service.RequestError) as error:
         service.research_status(records, requester="web-owner", request_id=request_id)
     assert error.value.status == 404
@@ -340,7 +345,10 @@ def test_retry_run_rejects_a_retry_key_owned_by_another_task(tmp_path, owner):
     db.update_run(conn, original, status="failed")
     key = f"web-retry:{original}"
     if owner == "price":
-        db.create_run(conn, "600519", key, **PriceRun().db_fields())
+        conn.execute(
+            "INSERT INTO runs(kind, intent, code, request_id, status, created_at, request) VALUES ('price', 'price', '600519', ?, 'queued', ?, '{}')",
+            (key, db.now()),
+        )
     else:
         service.submit(conn, "000858", key)
     with pytest.raises(service.RequestError, match="重试编号已用于不同任务") as error:

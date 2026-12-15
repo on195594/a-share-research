@@ -1267,7 +1267,7 @@ def prepare_session(
         history = research_queries.ScanHistory(conn)
         close_day = snapshot.close_day.isoformat()
         closes = snapshot.candidate_closes | {code: h.close for code, h in snapshot.holdings.items()}
-        # Only frozen closes: an older scan or subscription close would present stale returns as current.
+        # Only frozen closes: an older scan close would present stale returns as current.
         history.closes = {code: dict(last_close=float(close), last_close_date=close_day) for code, close in closes.items()}
         held_cards = {c: research_queries.card_or_none(conn, c, history=history) for c in sorted(snapshot.holdings)}
         held = {c: _summary(conn, card, held_shares=snapshot.holdings[c].shares) for c, card in held_cards.items()}

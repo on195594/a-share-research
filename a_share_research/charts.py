@@ -563,59 +563,9 @@ def peer_bars(peer: dict) -> dict | None:
     return paired_bars(rows, (peer["subject_name"], peer["name"]), mode="peer")
 
 
-def price_ladder(levels: dict) -> dict:
-    """Positions of the saved price levels on one axis, with labels assigned to non-colliding lanes."""
-    # Close first: it takes the lane next to the axis and the others move around it.
-    marks = [("close", "收盘", levels["close"], "above"), ("stop", "失效线", levels["stop"], "above"),
-             ("trigger", "观察线", levels["trigger"], "above"),
-             ("ma60", "MA60", levels["ma60"], "below"), ("ma20", "MA20", levels["ma20"], "below")]
-    values = [m[2] for m in marks]
-    lo, hi = min(values), max(values)
-    pad = (hi - lo) * 0.08 or 1.0
-    lo, hi = lo - pad, hi + pad
-    at = lambda v: round(4 + (v - lo) / (hi - lo) * 92, 3)  # noqa: E731
-    items = [{"key": k, "label": f"{name} {value:.2f}", "x": at(value), "side": side} for k, name, value, side in marks]
-    for i in items:
-        i["anchor"] = "start" if i["x"] < 12 else "end" if i["x"] > 88 else "middle"
-    assign_lanes(items)
-    above = 1 + max((i["lane"] for i in items if i["side"] == "above"), default=0)
-    below = 1 + max((i["lane"] for i in items if i["side"] == "below"), default=0)
-    axis = 18 * above + 10
-    for i in items:
-        i["y"] = axis - 12 - 18 * i["lane"] if i["side"] == "above" else axis + 22 + 18 * i["lane"]
-    return {"marks": items, "axis": axis, "height": axis + 18 * below + 12,
-            "band": {"x": at(levels["stop"]), "w": round(at(levels["trigger"]) - at(levels["stop"]), 3)}}
-
-
 def text_width(text: str) -> float:
     """Rough pixel width of a 12px label: CJK glyphs are square, Latin and digits about half."""
     return sum(12 if ord(ch) > 0x2E80 else 6.8 for ch in text)
-
-
-def assign_lanes(items: list[dict], reference: float = 300.0, depth: int = 3) -> None:
-    """Place labels in list order (priority first) on their preferred side of the axis, else the
-    other side, in the lane nearest the axis where the label overlaps nothing and its leader line
-    passes through no label nearer the axis; with no such lane, the nearest lane without overlap."""
-    placed: list[tuple[str, int, float, float]] = []
-
-    def fits(side, lane, left, right, center, leader):
-        if any(s == side and n == lane and a < right and left < b for s, n, a, b in placed):
-            return False
-        return not leader or not any(s == side and n < lane and a <= center <= b for s, n, a, b in placed)
-
-    for item in items:
-        width = text_width(item["label"]) + 12
-        center = item["x"] / 100 * reference
-        left = {"start": center - 6, "end": center - width + 6}.get(item.get("anchor"), center - width / 2)
-        right = left + width
-        other = "below" if item["side"] == "above" else "above"
-        choice = next(((side, lane) for side in (item["side"], other) for lane in range(depth)
-                       if fits(side, lane, left, right, center, True)), None)
-        if choice is None:
-            choice = item["side"], next(n for n in range(len(items) + 1)
-                                        if fits(item["side"], n, left, right, center, False))
-        item["side"], item["lane"] = choice
-        placed.append((choice[0], choice[1], left, right))
 
 
 def verdict_track(reports: list) -> dict | None:

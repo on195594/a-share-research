@@ -682,7 +682,7 @@ def active_runs(conn) -> list:
     """Queued and running tasks, plus recent failures nobody has retried or asked again."""
     since = (datetime.now(db.SHANGHAI) - timedelta(days=RECENT_FAILURE_DAYS)).isoformat(timespec="seconds")
     return conn.execute("""
-        SELECT id, code, name, status, step FROM runs u WHERE kind IN ('research', 'price') AND
+        SELECT id, code, name, status, step FROM runs u WHERE kind = 'research' AND
           (status IN ('queued', 'running') OR (status = 'failed' AND replay_of IS NULL AND created_at >= ? AND batch_id IS NULL
            AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.run_id = u.id)
            AND NOT EXISTS (SELECT 1 FROM runs newer WHERE newer.request_id = 'web-retry:' || u.id
@@ -692,22 +692,8 @@ def active_runs(conn) -> list:
     """, (since,)).fetchall()
 
 
-def latest_price(conn, code: str) -> dict | None:
-    key = _company_key(code)
-    if key is None:
-        return None
-    row = conn.execute("SELECT body FROM prices WHERE company_key = ? ORDER BY id DESC LIMIT 1", (key,)).fetchone()
-    if row is None:
-        return None
-    body = json.loads(row["body"])  # a price reference from `prices`, not a research report body
-    # Levels are only shown while valid; afterwards the reference is history, not an action line.
-    body["expired"] = datetime.now(db.SHANGHAI).date().isoformat() > body["expires"]
-    body["ladder"] = charts.price_ladder(body["levels"])
-    return body
-
-
 def run(conn, run_id: int):
-    return conn.execute("SELECT id, kind, code, name, status, step, error, started_at, finished_at, request, "
+    return conn.execute("SELECT id, kind, intent, code, name, status, step, error, started_at, finished_at, request, "
                         "request_id, replay_of, batch_id FROM runs WHERE id = ?", (run_id,)).fetchone()
 
 
@@ -717,33 +703,19 @@ def report_for_run(conn, run_id: int):
 
 def queue_ahead(conn, run_id: int):
     return conn.execute("""
-        SELECT COUNT(*) FROM runs me JOIN runs u ON (
-            (me.kind = 'price' AND u.kind = 'price') OR
-            (me.kind IN ('research', 'diagnostic') AND u.kind IN ('research', 'diagnostic'))
-        )
+        SELECT COUNT(*) FROM runs me JOIN runs u ON me.kind = 'research' AND u.kind = 'research'
         WHERE me.id = ? AND u.id != me.id AND u.request_id IS NOT NULL AND (
-            u.status = 'running' OR
-            (u.status = 'queued' AND (u.kind = 'diagnostic', u.id) < (me.kind = 'diagnostic', me.id))
+            u.status = 'running' OR (u.status = 'queued' AND u.id < me.id)
         )
     """, (run_id,)).fetchone()
 
 
-def queue_blockers(conn, kind: str) -> dict[str, int]:
-    if kind == "price":
-        return dict(conn.execute("""
-            SELECT COUNT(*) FILTER (WHERE status = 'running') AS running,
-                   COUNT(*) FILTER (WHERE status = 'queued') AS queued
-            FROM capital_decision_tasks WHERE status IN ('queued', 'running')
-        """).fetchone())
-    if kind not in ("research", "diagnostic"):
+def queue_blockers(conn, kind: str = "research") -> dict[str, int]:
+    if kind != "research":
         return {}
-    diagnostic = kind == "diagnostic"
-    queue = "'queued'" if diagnostic else "NULL"
-    research = """, (SELECT COUNT(*) FROM runs WHERE kind='research' AND request_id IS NOT NULL
-                     AND status IN ('queued','running')) AS research""" if diagnostic else ""
-    return dict(conn.execute(f"""
-        SELECT (SELECT COUNT(*) FROM scans WHERE status IN ('running', {queue})) AS scan,
-               (SELECT COUNT(*) FROM batches WHERE status IN ('screening', {queue})) AS batch {research}
+    return dict(conn.execute("""
+        SELECT (SELECT COUNT(*) FROM scans WHERE status = 'running') AS scan,
+               (SELECT COUNT(*) FROM batches WHERE status = 'screening') AS batch
     """).fetchone())
 
 
@@ -848,8 +820,7 @@ def model_usage(conn, months: int = 6) -> dict:
     rows = conn.execute(f"""
         WITH research AS (
             SELECT substr(c.created_at, 1, 7) AS month,
-                   CASE WHEN r.intent IN ('batch_screen', 'discovery_screen') THEN 'screen'
-                        WHEN r.intent = 'diagnostic' THEN 'diagnostic' ELSE 'research' END AS purpose,
+                   CASE WHEN r.intent IN ('batch_screen', 'discovery_screen') THEN 'screen' ELSE 'research' END AS purpose,
                    c.run_id, c.seconds, c.usage
             FROM calls c JOIN runs r ON r.id = c.run_id),
         capital AS (

@@ -120,7 +120,6 @@ def replay_disclosure(conn):
     run = service.submit(conn, code, 'disclosure-replay')
     insert_captured_report(conn, run, code, code, '2025-12-31', True, RECORD['verdict'], body)
     db.update_run(conn, run, status='done', finished_at='2026-01-01T18:00:00+08:00')
-    conn.execute('INSERT INTO subscriptions(code,added_at) VALUES (?,?)', (code, AT))
     # Announcement identity/company variant of the captured directory, used only
     # to put a forecast event in the pending queue. Disclosure facts stay untouched.
     original = next(i for i in ANNOUNCEMENTS if scans.classify(i['raw']['announcementTitle']) == ('forecast', 2))
