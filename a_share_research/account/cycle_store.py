@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from datetime import date, datetime
 
 from a_share_research import db, gate
-from a_share_research.account import LedgerError, account_key, evidence
+from a_share_research.account import LedgerError, account_key, evidence, page_limit
 from a_share_research.account.cycle_models import (
     AlertOpen, AlertUpdate, CycleAlert, CycleAnalysisState, CycleAnalysisUpdateRequest,
     CyclePolicyBaseline, L3Condition, L3Update, Thesis, ThesisRewrite, TierUpdate,
@@ -42,6 +42,7 @@ def current_all(conn: sqlite3.Connection, account_id: str) -> dict[str, dict]:
 
 def history(conn: sqlite3.Connection, account_id: str, cycle_id: str, *, after_version: int = -1,
             limit: int = 100) -> dict:
+    limit = page_limit(limit)
     rows = conn.execute('SELECT * FROM account_analysis_history WHERE account_id=? AND cycle_id=? AND version>? '
                         'ORDER BY version LIMIT ?', (account_key(account_id), cycle_id, after_version, limit)).fetchall()
     return {'revisions': [_revision(row) for row in rows],

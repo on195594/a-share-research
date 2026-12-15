@@ -31,10 +31,11 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 
 ## 能力与状态归属
 
-四层职责依次为纯计算、基础设施、业务、入口。新模块默认 domain，pure/infra/entry 在[分层测试](tests/test_layering.py)显式归类。依赖单向、同层无环，纯计算闭合，非运维入口不写 SQL。
-- `make check` 用 [Import Linter](.importlinter) 禁止账本经任何路径调用政策评估引擎和服务；查询层可读取政策身份。研究历史、卡片与盲研代码查询直接调用 `research_queries`，不经 `scans` 转发。专项测试另查延迟导入、子域、认知隔离和网络边界。
-- account/ 负责凭证、流水与周期修订；policy/ 负责[规则](a_share_research/policy/RULES.md)、采集和回执。账户不得依赖政策；政策可使用账户值类型和周期事实，政策服务与 `account_view` 可读取账本。盲研核心不依赖两者，政策有状态服务不依赖初筛、扫描与资金决定。
-- [研究流程](docs/research.md)由 research.py 主持，agent-runner/ 在内存分配作者与独立复核角色；[初筛与记分](docs/judgment-validation.md)分离候选发现与事后评价。tools/ 注册工具与权限，service.py 受理，db.py 管理事务。
+核心模块保持依赖无环、域边界隔离及网络/行情网关单点收口（设计约束），其中静态边界由[分层与边界测试](tests/test_layering.py)检查：
+- `test_package_import_graph_has_no_cycles` 检查包内导入无环；`test_core_domain_isolation` 检查直接域隔离以及 `account/` 经任意传递导入不可达 `policy/monitor_engine.py` 与 `policy/service.py`（其余包括 `RESEARCH_CORE | RESEARCH_MODELS` 盲研核心不依赖 `account` 与 `policy`、`ready_set.py`/`candidates.py`/`event_discovery.py` 不依赖 `policy`、以及 `policy` 不反向依赖初筛/扫描/Web/Worker）。
+- `test_network_and_market_gateway_boundaries` 与 `test_runner_uses_server_tool_names_and_preserves_types` 分别通过指定网络客户端导入检查、`TUSHARE_TOKEN`/`pro_api(` 字符串扫描及 TypeScript 正则检查，守卫网关边界、凭据读取位置及常见类型逃逸与硬编码工具名（网关单点收口仍以代码审查与集成测试共同约束）。
+- `account/` 负责凭证、流水与周期修订（`account/ledger.py` 与 `account/cycle_store.py` 直接校验 `MAX_PAGE_LIMIT = 1000` 分页上限）；`policy/` 负责[规则](a_share_research/policy/RULES.md)、采集和回执。研究历史、卡片与盲研代码查询直接调用 `research_queries`。
+- [研究流程](docs/research.md)由 `research.py` 主持，`agent-runner/` 在内存分配作者与独立复核角色；[初筛与记分](docs/judgment-validation.md)分离候选发现与事后评价。`tools/` 注册工具与权限，`service.py` 受理，`db.py` 管理事务。
 
 ## 进程、双入口与调度边界
 

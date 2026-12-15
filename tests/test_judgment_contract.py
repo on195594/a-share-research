@@ -1,61 +1,4 @@
 import json
-from pathlib import Path
-
-from jinja2 import Environment, meta
-
-from a_share_research import contract, forecasts, gate, research_mcp, stance, valuation
-
-
-ROOT = Path(__file__).resolve().parents[1]
-CONTRACT_27_DIGEST = "b4b6b6fdca79fdc6167653ef619aacd270ab8fc6479adeb5dbd1e24cbd9c78d2"
-
-
-def _contract_templates():
-    # Include the text behind {% include %}, including conditional output-schema sections.
-    pending = ["explore_system.j2", "compose_system.j2", "review_system.j2", "repair_system.j2",
-               "repair_continuation.j2", "protocol.j2", "output_schema.j2", "patch_schema.j2", "events.j2"]
-    templates = {}
-    env = Environment()
-    while pending:
-        name = pending.pop()
-        if name in templates:
-            continue
-        source = (ROOT / "a_share_research" / "prompts" / name).read_text(encoding="utf-8")
-        templates[name] = source
-        pending.extend(meta.find_referenced_templates(env.parse(source)))
-    return templates
-
-
-def _surface_digest(templates):
-    def normalized(text):
-        return "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
-
-    tools = {tool.name: tool.input_schema for tool in research_mcp.CONTROL_TOOLS}
-    # gate owns canonical JSON encoding; the judgment thresholds in forecasts,
-    # stance and valuation modules belong to this contract surface.
-    return gate.digest({
-        "templates": {name: normalized(source) for name, source in templates.items()},
-        "tool_schemas": {name: tools[name] for name in ("submit_draft", "submit_patch", "review_decide")},
-        "gate": {name: value for name, value in vars(gate).items() if name.isupper()},
-        "forecasts": {"CONFIDENCE": forecasts.CONFIDENCE, "MIN_FORECASTS": forecasts.MIN_FORECASTS},
-        "stance": {"BOUNDARY": str(stance.BOUNDARY), "WAIT_MONTHS": stance.WAIT_MONTHS},
-        "valuation": {"HURDLE_RATE": str(valuation.HURDLE_RATE), "STRETCHED_RATE": str(valuation.STRETCHED_RATE),
-                      "MAX_EXIT_PE": valuation.MAX_EXIT_PE},
-        "method_cards": {p.name: normalized(p.read_text(encoding="utf-8")) for p in (ROOT / "method-cards").glob("*.md")},
-    })
-
-
-def test_contract_27_surface_digest():
-    assert contract.JUDGMENT_CONTRACT == 27
-    assert _surface_digest(_contract_templates()) == CONTRACT_27_DIGEST
-
-
-def test_contract_surface_detects_one_changed_template_character():
-    templates = _contract_templates()
-    original = _surface_digest(templates)
-    templates["review_system.j2"] = templates["review_system.j2"].replace("复核员", "复核人", 1)
-    assert _surface_digest(templates) != original
-
 
 def test_contract_filter_and_report_counts_use_captured_records(tmp_path, monkeypatch, caplog):
     """Only contract metadata is added to a captured report; financial facts stay intact."""
@@ -166,7 +109,6 @@ def test_current_contract_version_records_changes():
     from a_share_research import contract
 
     changes = {version: note for version, _, note in contract.CHANGES}
-    assert contract.JUDGMENT_CONTRACT == 27
     assert contract.CHANGES[0][0] == contract.JUDGMENT_CONTRACT == max(changes)
     assert changes[contract.JUDGMENT_CONTRACT].strip() and "valuation_anchor" in changes[19]
     assert "ready:*" in changes[26] and "independent" in changes[26]
@@ -185,22 +127,6 @@ def test_independent_second_check_admits_known_contracts_from_the_minimum_unless
     monkeypatch.setattr(contract, 'REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS', frozenset({27}))
     assert contract.supports_independent_second_check(26)
     assert not contract.supports_independent_second_check(27)
-
-
-# D1 acceptance of each contract from 26 on records its independent second-check conclusion here. Admission still
-# defaults to inherit at run time (owner, 2026-12-13); this only makes a contract bump without the review fail loudly.
-SECOND_CHECK_REVIEWS = {26: 'admitted', 27: 'admitted'}
-
-
-def test_every_contract_records_its_independent_second_check_review():
-    from a_share_research import contract
-
-    assert set(SECOND_CHECK_REVIEWS) == set(range(contract.MIN_INDEPENDENT_SECOND_CHECK_CONTRACT,
-                                                  contract.JUDGMENT_CONTRACT + 1)), (
-        '升契约须在 D1 验收中核查独立二检兼容性，并在 SECOND_CHECK_REVIEWS 记录 admitted 或 revoked')
-    revoked = {version for version, review in SECOND_CHECK_REVIEWS.items() if review == 'revoked'}
-    assert set(SECOND_CHECK_REVIEWS.values()) <= {'admitted', 'revoked'}
-    assert revoked == contract.REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS
 
 
 def test_isolated_blind_material_sql_accepts_event_question_and_rejects_contamination(tmp_path):

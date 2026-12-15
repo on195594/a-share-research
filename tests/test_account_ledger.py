@@ -237,3 +237,10 @@ def test_valid_explicit_basis_is_kept_on_event(book):
     assert submit(book,batch(book,events=[buy(report_id=rid)]))['status']=='posted'
     import json
     assert json.loads(conn.execute('SELECT event FROM account_journal').fetchone()[0])['report_id']==rid
+
+
+@pytest.mark.parametrize('limit', [-1, 0, 1001, True])
+def test_events_rejects_invalid_page_limit(book, limit):
+    with pytest.raises(ledger.LedgerError) as exc:
+        ledger.events(book[0], book[1], 'a', limit=limit)
+    assert exc.value.status == 422

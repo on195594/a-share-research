@@ -44,9 +44,9 @@ uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 - **在线模型验证**：OAuth（如 `openai-codex`）必须直接使用宿主 `PI_AGENT_DIR`（由 `pi` 运行时自动持文件锁），**禁止克隆 `auth.json` 至丢弃式目录**（单次有效的 refresh token 在临时目录刷新并被清理后会令宿主原凭据失效）；使用独立静态 `*_API_KEY` 时可用空 `0700` 临时目录，仅软链宿主 `install`。不混用两种配方，验证后仅清理本次副本。
 - **模型热覆写**：运维先将候选 JSON 私下放到 worker 可读位置（非生效路径），执行 `docker compose exec -T worker python -m a_share_research.runner_process --apply /data/candidate.json`（同构隔离环境用同一模块入口；仅预览时用 `python -m a_share_research.model_profile --file /data/candidate.json`）。程序合并[默认档](a_share_research/model_profile.json)、执行离线 `pi` 预检、在数据库写锁内拒绝在途研究与资金决定任务，以 `0600` 备份原文件至同目录 `models-backup-*.json`，再原子替换 `models.json`（若候选与默认档一致则移除覆写文件恢复默认），下次任务生效；回切旧配置用备份走同一入口。所有者亦可在 Web `/connections`（导航“设置”）修改角色，Web 与 CLI 共用同一在途任务写锁、`0600` 备份与原子替换，但 Web 容器未挂载宿主 `pi`，不做离线凭据预检。
 - **本地检查**：先 `uv sync --frozen`。GNU Make 串行执行；首次用 uvx 获取固定版本开发工具。可选 `uvx pre-commit@4.7.0 run --all-files`，要启用提交钩子再执行同版本的 install（只跑 Ruff，不替代专项验收）。
-- `make check` 阻断应用 Ruff 规则、ty、Import Linter 和分层测试的失败。ty 检查整个包，`pyproject.toml` 的 `[tool.ty.src] exclude` 列出尚有诊断的模块，只减不增：修好一个删一条。`make audit` 只统计扩展规则债务，不要求清零。
+- `make check` 运行 Ruff 规则、ty 类型检查与精简后的分层边界测试。ty 检查整个包，`pyproject.toml` 的 `[tool.ty.src] exclude` 只减不增：修好一个删一条。`make audit` 只统计扩展规则债务，不要求清零。
 - `make test TESTS=tests/test_service_delivery.py` 定向回归，省略 TESTS 跑全量。测试自动创建并清理独立数据和报告目录；`make research` 跑研究协议与 Node，`make policy` 跑政策回归及真实样本（可设 `POLICY_SAMPLES`，缺失时失败）。先按 [Agent 规则](AGENTS.md)核查资源。
-- 中高风险用 `make check test`，按需在同一命令追加 `research`、`policy`。全量 pytest 已含分层与专项 Python 测试，只运行一次；Node 和政策样本要求仍生效。指定 `TESTS` 定向运行时不替代其他目标的检查。
+- 跨模块或高影响改动跑 `make check test`，按需在同一命令追加 `research`、`policy`。指定 `TESTS` 定向运行用于快速试错，正式发布前补跑相关检查。
 
 ## Web、MCP 接入与宿主客户端
 
@@ -155,9 +155,9 @@ uv run python -m a_share_research.deploy "$release_code" \
 
 切换时先排空停服并复查，备份 SQLite 与原件至生产 `DATA_DIR/backup-pre-<code>-<timestamp>.db` 与 `.bundle`；镜像变化时给旧镜像打 `rollback-<code>` 标签。用目标镜像执行 `db migrate`、启动三容器，验收 8620/8621 的 `/ready`、双槽与生效政策状态（发版不改写 `policy_activations`，风险参数变更经 `/policy` 或 `policy.registry` 显式激活）。轮替保留最近 3 份备份与两级回退镜像。若构建期间主线前进，重新核对区间并构建，不得用回退开关绕过预检。
 
-### v31 至 v32 离线切库
+### v31 至 v32 离线切库（历史归档）
 
-已完成，脚本见 `ab4e4e8:scripts/cutover_v32.py`。v32 发布前检查和备份工具都拒绝 v31，不能直接用新版 --rollback 恢复旧库。三容器全停时 --recover-offline 仅恢复同提交，--rollback 仅历史提交，--after-cutover 仅旧版全停且离线切库后前进到 HEAD。
+已完成切库且 v31 已退役，历史脚本见 `ab4e4e8:scripts/cutover_v32.py`。当前生产库与发布器以 v32 为基线，不再维护经当前发布器切回或从 v31 离线切库的入口；三容器全停时 `--recover-offline` 仅恢复同提交，`--rollback` 仅回退兼容的既有生产提交。
 
 ### 故障恢复与跨版本回退
 
@@ -169,13 +169,13 @@ uv run python -m a_share_research.deploy "$release_code" \
 | 已跟踪 Compose 配置错误 | 仍在线 · Schema 未递增 | 推送 `git revert` 恢复配置，按固定入口加 `--allow-config` 构建发布新 `HEAD` | `HEAD == origin/main` |
 | 已跟踪 Compose 配置错误导致停服 | `failed_offline` 全停服 · Schema 未递增 | 先推送 `git revert`，再用 `--rollback --allow-config` 重发上一已验证生产提交恢复在线，最后按固定入口发布新 `HEAD` | 全停服禁止直接推进新 `HEAD`；`--recover-offline` 不得跨提交 |
 | 同提交 `.env` 配置错误导致停服 | `failed_offline` 全停服且三容器均属 `HEAD` | 恢复事前 `0600` `.env` 私有备份，执行 `deploy <head_short> <evidence_dir> --recover-offline --allow-config` | 仍执行目标镜像 `agent-runner` 模型预检 |
-| 跨 Schema 版本回退（含 v32 切库，须先核实上节的发布与备份版本校验） | 已完成新版迁移 · Schema 已递增 | 获所有者当次授权确认回退窗口后，在 v31 镜像或旧提交代码下恢复兼容备份，再按下方 4 步重发旧镜像 | 严禁对恢复副本执行新版 `HEAD` 的 `db migrate`、`backup verify/restore` |
+| 跨 Schema 版本回退（后续 v32+ 迁移升级后） | 已完成新版迁移 · Schema 已递增 | 获所有者当次授权确认回退窗口后，在目标旧镜像或对应旧提交工作树下恢复兼容备份，再按下方 4 步重发旧镜像 | 严禁对恢复副本执行新版 `HEAD` 的 `db migrate`、`backup verify/restore` |
 
 **跨数据库版本回退步骤**
 
 若需超过自动轮替窗口长期留存，事前将已核验的完整 `.bundle` 另存 `DATA_DIR` 外。旧镜像使用不同于 `a-share-research-web` 的仓库名留存，或用 `docker save` 归档；轮替会删除 `a-share-research-web` 仓库中过期镜像的所有标签。
 
-1. **用目标旧版本镜像/代码恢复升级前备份包至全新私有目录**：v32 的 `backup verify`/`restore` 会拒绝 `user_version < 32` 的备份包，因此跨越 v32 回退至 v31 时须改用目标旧镜像（如 `a-share-research-web:<old_short>`）或检出的旧提交工作树，从生产 `DATA_DIR`（或外部归档）选取升级前 `backup-pre-*.bundle` 执行 `backup restore <backup-pre-*.bundle> /absolute/private/new-recovery`。
+1. **用目标旧版本镜像/代码恢复升级前备份包至全新私有目录**：新版 `backup verify`/`restore` 拒绝跨版本旧库备份包时，须改用目标旧镜像（如 `a-share-research-web:<old_short>`）或检出的旧提交工作树，从生产 `DATA_DIR`（或外部归档）选取升级前 `backup-pre-*.bundle` 执行 `backup restore <backup-pre-*.bundle> /absolute/private/new-recovery`。
 2. **用目标旧镜像切回 WAL 并巡检**：确认旧镜像 ID 与成功发布回执一致，且 `a-share-research-web:<old_short>` 标签可用（必要时从归档加载并补打该标签），在隔离容器内完成旧版本迁移与原件完整性核查：
    ```bash
    docker run --rm --network none --user 1000:1000 -v /absolute/private/new-recovery:/data -e DATA_DIR=/data a-share-research-web:<old_short> python -m a_share_research.db migrate --database /data/app.db
@@ -195,7 +195,7 @@ uv run python -m a_share_research.deploy "$release_code" \
 
    - 按需复制 `models.json`。发布器从既有 Web 容器的 `/data` 挂载源确定生产目录。确认恢复目录、生产目录及留存原目录的位置在同一文件系统，令 `PROD_DATA` 为原挂载源、`OLD_DATA` 为尚不存在的同级路径。先执行 `mv -T "$PROD_DATA" "$OLD_DATA"`；成功后执行 `mv -T /absolute/private/new-recovery "$PROD_DATA"`。若第二步失败，立即用 `mv -T "$OLD_DATA" "$PROD_DATA"` 复位，核实原目录后中止本次切换。若更改 Compose 挂载路径，须先对齐容器挂载并加 `--allow-config`。
 
-4. **重发目标旧镜像并验收**：执行 `uv run python -m a_share_research.deploy <old_short> "$HOME/.local/share/a-share-research-evaluations/deploy-<old_short>-$(date +%Y%m%d-%H%M%S)" --rollback`，验收 8620/8621 `/ready` 与政策状态。
+4. **重发目标旧镜像并验收**：若目标旧库与当前发布器版本兼容，执行 `uv run python -m a_share_research.deploy <old_short> "$HOME/.local/share/a-share-research-evaluations/deploy-<old_short>-$(date +%Y%m%d-%H%M%S)" --rollback`；若当前发布器已不兼容目标旧库，改用检出的目标旧提交工作树执行同一 `--rollback` 发布命令，并验收 8620/8621 `/ready` 与政策状态。
 
 ### 凭据签发与发布后只读验收
 

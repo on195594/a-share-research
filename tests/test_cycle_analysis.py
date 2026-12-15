@@ -60,3 +60,12 @@ def test_baseline_rejects_absent_cycle_or_stale_account_version(policy_book, cyc
         cycle_store.initialize_baseline(conn, 'a', cycle, first['snapshot']['policy_baseline'], [sha],
                                        expected_account_version=version, actor_key_id=principal.key_id)
     assert cycle_store.current_all(conn, 'a') == {'legacy:1':first}
+
+
+@pytest.mark.parametrize('limit', [-1, 0, 1001, True])
+def test_history_rejects_invalid_page_limit(policy_book, limit):
+    conn, _, _, _ = policy_book
+    seed_baseline(policy_book)
+    with pytest.raises(ledger.LedgerError) as exc:
+        cycle_store.history(conn, 'a', 'legacy:1', limit=limit)
+    assert exc.value.status == 422

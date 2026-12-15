@@ -14,7 +14,7 @@ from pydantic import Field, StrictInt, model_serializer, model_validator
 
 from a_share_research import api_keys, db, gate, research_queries
 from a_share_research.core import stock_codes
-from a_share_research.account import LedgerError, account_key, audit, evidence, positions, position_store
+from a_share_research.account import LedgerError, account_key, audit, evidence, page_limit, positions, position_store
 from a_share_research.account.evidence import authorize
 from a_share_research.account.reconciliation import Event, Money, Opening, Snapshot, Value, ValuationTime, identity, money, project, reconcile
 
@@ -211,6 +211,7 @@ def receipt(conn, principal, account_id, receipt_id):
 def events(conn, principal, account_id: str, *, after_id: int = 0, limit: int = 100) -> dict:
     """Page immutable events with their current void status so corrections can name original IDs."""
     authorize(conn, principal)
+    limit = page_limit(limit)
     rows = conn.execute('SELECT j.id,j.batch_id,j.business_id,j.event,v.event_id AS voided'
                         ' FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id'
                         ' WHERE j.account_id=? AND j.id>? ORDER BY j.id LIMIT ?',

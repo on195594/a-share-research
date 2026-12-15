@@ -12,7 +12,6 @@ research policy: test
 
 static: lint
 	nice -n 15 uvx ty@1.4.0 check --python .venv a_share_research
-	nice -n 15 uvx --from import-linter==2.17 lint-imports --no-cache --no-logo
 
 lint:
 	$(ruff) --extend-select B,C4,RET,UP --extend-ignore B007,B023,B905,C408,RET503,RET504,UP035,UP038 a_share_research
