@@ -18,11 +18,11 @@ from a_share_research import report
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-SCHEMA_VERSION = 33
+SCHEMA_VERSION = 34
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "prompt_blocks", "reports",
-    "prices", "batches", "scans", "scan_requests",
-    "scan_events", "disclosure_checks", "subscriptions", "scheduled_runs",
+    "batches", "scans", "scan_requests",
+    "scan_events", "disclosure_checks", "scheduled_runs",
     "sessions", "remembered_devices", "device_sessions", "api_keys",
     "oauth_clients", "oauth_codes", "oauth_tokens", "account_books",
     "account_batches", "account_journal", "account_voids", "account_observations",
@@ -552,7 +552,13 @@ def _migrate_v33(conn: sqlite3.Connection) -> None:
                  " ON capital_recommendations(account_scope, close_day, id)")
 
 
-POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_migrate_v33,)
+def _migrate_v34(conn: sqlite3.Connection) -> None:
+    """Drop retired prices and subscriptions tables; historical price runs remain in runs."""
+    conn.execute("DROP TABLE IF EXISTS prices")
+    conn.execute("DROP TABLE IF EXISTS subscriptions")
+
+
+POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_migrate_v33, _migrate_v34)
 
 
 def now() -> str:

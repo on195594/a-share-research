@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from a_share_research import batches, db, screening, service
 from a_share_research.batches import NEW_RULE, small_rule
+from support import offline_scoring
 from support.batches import LARGE_RULE as RULE, groups as tracked_groups, ranked_groups
 from a_share_research.screening_factors import (
     cycle_peak, liquidity_mask, market_cap_mask, market_filters, pick, rank_candidates,
@@ -176,7 +177,7 @@ def test_returns_use_frozen_groups_and_never_derive_extra_groups_from_h1_metadat
     batch = {"entry": PRICES["entry"], "marks": {"latest": PRICES["mark"]}, "rule": RULE,
              "groups": groups | ranked_groups(codes), "h1_meta": {"order": codes}}
     half = len(codes) // 2
-    assert batches.ranking_halves(batch) == (codes[:half], codes[-half:])
+    assert offline_scoring.load().ranking_halves(batch) == (codes[:half], codes[-half:])
     out = screening.returns(batch)["values"]
     assert out["TOP"] == pytest.approx(screening.group_return(PRICES["entry"], PRICES["mark"], codes[:half], half, 0.002))
     assert out["BOTTOM"] == pytest.approx(screening.group_return(PRICES["entry"], PRICES["mark"], codes[-half:], half, 0.002))

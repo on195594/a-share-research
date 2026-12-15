@@ -763,6 +763,14 @@ def h3_direction(prior, followup, close, day: str) -> dict:
     }
 
 
+def ranking_halves(batch: dict) -> tuple[list[str], list[str]] | None:
+    """H1 compares the two groups materialized when the ranking was frozen."""
+    groups = batch["groups"]
+    top = groups.get("TOP", {}).get("codes")
+    bottom = groups.get("BOTTOM", {}).get("codes")
+    return (top, bottom) if top and bottom else None
+
+
 def h1_dates(entry: str, months: list[int], trade_days: list[str], last: str) -> dict:
     entry = entry.replace("-", "")
     out = {}
@@ -959,7 +967,7 @@ def score_hypotheses(database: str, pro, today: date, contract: int | None = Non
         )
         selected = [
             b | scoring_identity(b["h1_meta"] or {}) for b in map(batches.load, rows)
-            if b["entry"] and batches.ranking_halves(b)
+            if b["entry"] and ranking_halves(b)
         ]
         selected = filter_contract(selected, contract)
         samples = filter_contract(load_h3_samples(conn), contract)
@@ -974,7 +982,7 @@ def score_hypotheses(database: str, pro, today: date, contract: int | None = Non
             raise market.ScreenError("H00906.CSI 无可用行情，不能确定到期日")
         sample_codes = {s["code"] for s in samples if not h3_sample_reason(s)}
         codes = {
-            c for b in selected for group in batches.ranking_halves(b) for c in group
+            c for b in selected for group in ranking_halves(b) for c in group
             if b["entry"]["prices"].get(c, {}).get("filled")
         } | sample_codes
         bench_end = max(bench)

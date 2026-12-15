@@ -103,7 +103,7 @@ def test_h1_real_open_to_close_and_bottom_minus_top():
     batch = CAPTURE['batch']
     result = offline.score_h1_batch(batch, *market(batch))
     groups = result['horizons']['latest']
-    top, bottom = batches.ranking_halves(batch)
+    top, bottom = offline.ranking_halves(batch)
     mark = batch['marks']['latest']
     def mean(codes):
         return sum(mark['prices'][code]['close'] * mark['prices'][code]['adj'] /
@@ -119,7 +119,7 @@ def test_h1_real_open_to_close_and_bottom_minus_top():
 
 def test_h1_unfilled_counted_not_treated_as_zero_return():
     batch = deepcopy(CAPTURE['batch'])
-    code = batches.ranking_halves(batch)[0][0]
+    code = offline.ranking_halves(batch)[0][0]
     batch['entry']['prices'][code]['filled'] = False  # execution eligibility, prices unchanged
     result = offline.score_h1_batch(batch, *market(batch))
     assert result['unfilled'] == {'TOP': 1, 'BOTTOM': 0}
@@ -268,7 +268,7 @@ def test_h1_and_h3_only_carry_confirmed_full_day_halts_and_batch_suspend_queries
 
     batch = deepcopy(CAPTURE['batch'])
     mark = batch['marks']['latest']
-    top, bottom = batches.ranking_halves(batch)
+    top, bottom = offline.ranking_halves(batch)
     missing_top, missing_bottom = top[0], bottom[0]
     days_pair = [mark['date'], '20261103']
     bench_pair = {mark['date']: mark['benchmarks']['H00906.CSI']['value'],

@@ -62,14 +62,6 @@ def group_return(entry: dict, mark: dict, codes: list[str], seats: int, cost: fl
     return (total / seats) * (1 - cost) - 1
 
 
-def ranking_halves(batch: dict) -> tuple[list[str], list[str]] | None:
-    """H1 compares the two groups materialized when the ranking was frozen."""
-    groups = batch["groups"]
-    top = groups.get("TOP", {}).get("codes")
-    bottom = groups.get("BOTTOM", {}).get("codes")
-    return (top, bottom) if top and bottom else None
-
-
 def returns(batch: dict) -> dict | None:
     entry, mark, rule = batch.get("entry"), (batch.get("marks") or {}).get("latest"), batch["rule"]
     if not entry or not mark:

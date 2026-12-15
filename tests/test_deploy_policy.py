@@ -118,25 +118,56 @@ def test_host_flock_serializes_releases(tmp_path, monkeypatch):
         pass
 
 
-def test_pre_migration_release_steps_accept_the_previous_schema(local_policy, tmp_path):
+@pytest.mark.parametrize('previous_version', [32, 33])
+def test_pre_migration_release_steps_accept_the_previous_schema(local_policy, tmp_path, previous_version):
     """Releases run the new code's idle, policy and backup checks before migrating the live database."""
     local = local_policy()
     expected = deploy.verify_active_policy(local.database)
     with closing(sqlite3.connect(local.database)) as conn:
-        conn.executescript(
+        retired_tables = (
+            "CREATE TABLE prices ("
+            " id INTEGER PRIMARY KEY,"
+            " run_id INTEGER NOT NULL UNIQUE REFERENCES runs(id),"
+            " code TEXT NOT NULL,"
+            " name TEXT,"
+            " as_of TEXT NOT NULL,"
+            " expires TEXT NOT NULL,"
+            " body TEXT NOT NULL,"
+            " created_at TEXT NOT NULL,"
+            " company_key TEXT GENERATED ALWAYS AS (CASE WHEN length(code) IN (6, 9) AND substr(code, 1, 6) NOT GLOB '*[^0-9]*' AND (length(code) = 6 OR substr(code, 7) IN ('.SH', '.SZ', '.BJ')) THEN substr(code, 1, 6) END) VIRTUAL NOT NULL"
+            ");"
+            "CREATE INDEX prices_by_code ON prices(code, id);"
+            "CREATE INDEX prices_by_company_id ON prices(company_key, id);"
+            "CREATE TABLE subscriptions ("
+            " code TEXT PRIMARY KEY,"
+            " origin TEXT NOT NULL DEFAULT 'external',"
+            " added_at TEXT NOT NULL,"
+            " last_close REAL,"
+            " last_close_date TEXT,"
+            " company_key TEXT GENERATED ALWAYS AS (CASE WHEN length(code) IN (6, 9) AND substr(code, 1, 6) NOT GLOB '*[^0-9]*' AND (length(code) = 6 OR substr(code, 7) IN ('.SH', '.SZ', '.BJ')) THEN substr(code, 1, 6) END) VIRTUAL NOT NULL"
+            ");"
+            "INSERT INTO runs(request_id,kind,code,status,created_at,intent,request)"
+            " VALUES ('legacy-price','price','603606.SH','done','2026-11-13T15:00:00+08:00','price','{}');"
+            "INSERT INTO prices(run_id,code,name,as_of,expires,body,created_at)"
+            " VALUES (last_insert_rowid(),'603606.SH','东方电缆','2026-11-13','2026-11-20','{}','2026-11-13T15:00:00+08:00');"
+            "INSERT INTO subscriptions(code,added_at) VALUES ('603606.SH','2026-11-13T15:00:00+08:00');"
+        )
+        v32_revert = (
             "DROP INDEX capital_decision_tasks_by_scope_day; DROP INDEX capital_recommendations_by_scope_day;"
             "ALTER TABLE capital_decision_tasks DROP COLUMN scope;"
             "ALTER TABLE capital_decision_tasks DROP COLUMN close_day;"
             "ALTER TABLE capital_decision_tasks DROP COLUMN ledger_version;"
             "ALTER TABLE capital_recommendations DROP COLUMN close_day;"
             "ALTER TABLE capital_recommendations DROP COLUMN ledger_version;"
-            "PRAGMA user_version = 32;")
+        ) if previous_version == 32 else ""
+        conn.executescript(retired_tables + v32_revert + f"PRAGMA user_version = {previous_version};")
 
     deploy.idle(local.database)
     assert deploy.verify_active_policy(local.database) == expected
-    target = tmp_path / 'backup-pre-v32.db'
+    target = tmp_path / f'backup-pre-v{previous_version}.db'
     deploy.create_release_backup(local.database, target)
     with closing(db.migrate_database(local.database)) as conn:
         assert db.check_ready(conn) == db.SCHEMA_VERSION
+        assert conn.execute("SELECT count(*) FROM runs WHERE kind='price'").fetchone()[0] == 1
     with closing(sqlite3.connect(target)) as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 32
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == previous_version

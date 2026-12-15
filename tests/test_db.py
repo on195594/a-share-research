@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from a_share_research import db, model_profile, research_queries
+from a_share_research import db, integrity, model_profile, research_queries
 from support.continuation import RECORDS, load
 from support.reports import MATERIAL
 
@@ -106,7 +106,7 @@ def test_baseline_inventory_and_idempotence(tmp_path):
     path = tmp_path / 'app.db'
     with closing(db.migrate_database(path)) as conn:
         assert db.check_ready(conn) == db.SCHEMA_VERSION
-        assert len(db.REQUIRED_TABLES) == 33
+        assert len(db.REQUIRED_TABLES) == 31
         load(conn)
         before = list(conn.iterdump())
     with closing(db.migrate_database(path)) as conn:
@@ -183,8 +183,8 @@ def test_v33_backfills_all_key_shapes_and_is_reentrant(tmp_path):
         legacy.commit()
 
     with closing(db.migrate_database(path)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 33
-        assert db.check_ready(conn) == 33
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+        assert db.check_ready(conn) == db.SCHEMA_VERSION
 
         for table, scope_col in (("capital_decision_tasks", "scope"), ("capital_recommendations", "account_scope")):
             rows = [
@@ -215,7 +215,7 @@ def test_v33_backfills_all_key_shapes_and_is_reentrant(tmp_path):
             (5, "pool", "2026-11-28", None),
         ]
 
-        # Schema objects match a fresh empty DB migrated directly to v33 (including append-only trigger SQL).
+        # Schema objects match a fresh empty DB migrated directly to current schema (including append-only trigger SQL).
         with closing(db.migrate_database(Path(":memory:"))) as fresh:
             objects = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
             assert [tuple(r) for r in conn.execute(objects)] == [tuple(r) for r in fresh.execute(objects)]
@@ -233,7 +233,7 @@ def test_v33_backfills_all_key_shapes_and_is_reentrant(tmp_path):
 
         conn.execute("PRAGMA user_version = 32")
         db.migrate(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 33
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         assert conn.total_changes == changes_before
         assert list(conn.iterdump()) == before
 
@@ -267,6 +267,58 @@ def test_v33_rejects_unparseable_legacy_request_id(tmp_path, table):
         db.migrate_database(path)
     with closing(sqlite3.connect(path)) as after:
         assert after.execute("PRAGMA user_version").fetchone()[0] == 32
+
+
+def test_v34_drops_prices_and_subscriptions_preserving_price_runs(tmp_path):
+    path = tmp_path / "v33.db"
+    with closing(sqlite3.connect(path)) as legacy:
+        legacy.executescript(db.BASELINE_SCHEMA_V32)
+        db._migrate_v33(legacy)
+        legacy.execute("PRAGMA user_version = 33")
+        run_id = legacy.execute(
+            "INSERT INTO runs(request_id,kind,code,name,status,created_at,intent,request)"
+            " VALUES ('legacy-price-1','price','603606.SH','东方电缆','done','2026-11-13T15:00:00+08:00','price','{}')"
+        ).lastrowid
+        legacy.execute(
+            "INSERT INTO prices(run_id,code,name,as_of,expires,body,created_at)"
+            " VALUES (?,'603606.SH','东方电缆','2026-11-13','2026-11-20','{}','2026-11-13T15:00:00+08:00')",
+            (run_id,),
+        )
+        legacy.execute(
+            "INSERT INTO subscriptions(code,added_at) VALUES ('603606.SH','2026-11-13T15:00:00+08:00')"
+        )
+        legacy.commit()
+
+    with closing(db.migrate_database(path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 34
+        assert db.check_ready(conn) == 34
+
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        assert {"prices", "subscriptions", "prices_by_code", "prices_by_company_id"}.isdisjoint(names)
+
+        preserved = conn.execute("SELECT id, kind, intent, code, status FROM runs WHERE id=?", (run_id,)).fetchone()
+        assert tuple(preserved) == (run_id, "price", "price", "603606.SH", "done")
+
+        # Schema objects match a fresh empty DB migrated directly to v34.
+        with closing(db.migrate_database(Path(":memory:"))) as fresh:
+            objects = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+            assert [tuple(r) for r in conn.execute(objects)] == [tuple(r) for r in fresh.execute(objects)]
+
+        # Re-entrancy: both migrate() and direct invocation of v34 migration are no-ops.
+        before = list(conn.iterdump())
+        changes_before = conn.total_changes
+        db.POST_BASELINE_MIGRATIONS[1](conn)
+        assert conn.total_changes == changes_before
+        assert list(conn.iterdump()) == before
+
+        conn.execute("PRAGMA user_version = 33")
+        db.migrate(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 34
+        assert conn.total_changes == changes_before
+        assert list(conn.iterdump()) == before
+
+    problems, _ = integrity.check(path, tmp_path / "pdf")
+    assert problems == []
 
 
 def test_account_books_scope_accepts_masked_broker_id_and_rejects_malformed_variants(book):

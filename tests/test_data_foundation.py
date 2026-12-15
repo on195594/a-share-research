@@ -16,7 +16,7 @@ from support.reports import MATERIAL
 from support.valuation import BODY as VALUATION_BODY, RECORD
 
 
-COMPANY_TABLES = ("runs", "reports", "prices", "scan_events", "subscriptions", "disclosure_checks")
+COMPANY_TABLES = ("runs", "reports", "scan_events", "disclosure_checks")
 
 
 def test_rebuilt_tables_keep_payload_last_and_ids_are_never_reused(conn):
@@ -42,8 +42,6 @@ def insert_company(conn, table, code):
     """Only code/identity varies; payloads come from captured company evidence."""
     if table == 'runs':
         db.create_run(conn, code)
-    elif table == 'subscriptions':
-        conn.execute('INSERT INTO subscriptions(code,added_at) VALUES (?,?)', (code, RECORD['created_at']))
     elif table == 'disclosure_checks':
         from a_share_research import disclosure_checks
         capture = json.loads((Path(__file__).with_name('data') / 'disclosure-checks.json').read_text())
@@ -67,24 +65,16 @@ def insert_company(conn, table, code):
             (scan, code, document['sha256'], document['title'], document['announced'], document['url'],
              document['retrieved_at']))
     else:
+        assert table == 'reports'
         run = db.create_run(conn, RECORD['code'])
-        if table == 'reports':
-            insert_captured_report(conn, run, code, RECORD['name'], RECORD['period'], RECORD['passed'],
-                           RECORD['verdict'], VALUATION_BODY)
-        else:
-            # Price payload is opaque to storage; use captured close evidence, not invented prices.
-            close = next(row for row in VALUATION_BODY['table'] if row['id'] == 'M.close')
-            conn.execute('INSERT INTO prices(run_id,code,name,as_of,expires,body,created_at) VALUES (?,?,?,?,?,?,?)',
-                         (run, code, RECORD['name'], RECORD['created_at'], RECORD['created_at'],
-                          json.dumps(close), RECORD['created_at']))
+        insert_captured_report(conn, run, code, RECORD['name'], RECORD['period'], RECORD['passed'],
+                       RECORD['verdict'], VALUATION_BODY)
 
 
 @pytest.mark.parametrize('table,code,key', [
     ('runs', '603606.SH', '603606'),
     ('reports', '603606', '603606'),
-    ('prices', '000333.SZ', '000333'),
     ('scan_events', '920001.BJ', '920001'),
-    ('subscriptions', '603606.SH', '603606'),
     ('disclosure_checks', '603606', '603606'),
 ])
 def test_storage_uses_canonical_company_key(tmp_path, table, code, key):
