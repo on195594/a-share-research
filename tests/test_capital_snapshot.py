@@ -1286,16 +1286,29 @@ def test_previous_change_same_plan_horizon_folding_and_evidence_changes(account,
     monkeypatch.setattr(db, 'now', lambda: day_today.isoformat())
     monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
     adjudicate_calls: list[list[tuple[str, str, int]]] = []
+    prev_eval_adjudicates: list[int] = []
     orig_adjudicate = capital_material._adjudicate
+    orig_eval_prev = capital_material._evaluate_previous_change
 
     def spy_adjudicate(snap, params, legs):
         adjudicate_calls.append([(l.side, l.code, l.shares) for l in legs])
         return orig_adjudicate(snap, params, legs)
 
+    def spy_eval_prev(*args, **kwargs):
+        before = len(adjudicate_calls)
+        try:
+            return orig_eval_prev(*args, **kwargs)
+        finally:
+            prev_eval_adjudicates.append(len(adjudicate_calls) - before)
+
     monkeypatch.setattr(capital_material, '_adjudicate', spy_adjudicate)
+    monkeypatch.setattr(capital_material, '_evaluate_previous_change', spy_eval_prev)
     snap_today, params_today, mat_today, prior_ctx = capital_material.prepare_session(conn)
+    assert adjudicate_calls.count([]) == 1
     assert sum(1 for item in adjudicate_calls if item == [('sell', '600991', 100), ('buy', '600996', 100)]) == 1
+    assert prev_eval_adjudicates == [1]
     assert prior_ctx is not None and prior_ctx.feasible is True
+    monkeypatch.setattr(capital_material, '_evaluate_previous_change', orig_eval_prev)
     monkeypatch.setattr(capital_material, '_adjudicate', orig_adjudicate)
 
     prev_blk = mat_today['previous_change']
@@ -1311,7 +1324,7 @@ def test_previous_change_same_plan_horizon_folding_and_evidence_changes(account,
 
     # Identical legs via rule(..., previous=prior_ctx) must give vs_previous == 0.0 across all diff fields!
     cards_all = dict(mat_today['holding_cards']) | {c['code']: c['card'] for c in mat_today['candidates']}
-    same_rule = capital_material.rule(snap_today, params_today, legs_prev, cards=cards_all, previous=prior_ctx, include_vs_previous=True)
+    same_rule = capital_material.rule(snap_today, params_today, legs_prev, cards=cards_all, previous=prior_ctx)
     vp_zero = same_rule['comparison']['vs_previous']
     assert vp_zero['comparable'] is True
     assert vp_zero['expected_net_diff_yuan'] == 0.0
@@ -1376,7 +1389,7 @@ def test_previous_change_same_plan_horizon_folding_and_evidence_changes(account,
     # Missing today's valid valuation -> vs_previous must return comparable=False instead of fabricating a diff.
     broken_cards = cards_all | {'600996': dict(card_status='待复核', note='触发公告核查', expected_return=None, horizon_years=None)}
     incomparable = capital_material.rule(snap_today, params_today, [Leg(**l) for l in alt_15y['legs']],
-                                         cards=broken_cards, previous=prior_ctx, include_vs_previous=True)
+                                         cards=broken_cards, previous=prior_ctx)
     assert incomparable['comparison']['vs_previous']['comparable'] is False
     assert '600996' in incomparable['comparison']['vs_previous']['reason']
 
@@ -1439,6 +1452,8 @@ def test_previous_change_mixed_valid_until_disqualified_and_funding_failure(acco
     assert reeval_mixed['feasible'] is False and reeval_mixed['plan'] is None
     assert any(b['reason_code'] == 'expired' and b['code'] == '600991' for b in reeval_mixed['blockers'])
     assert mat_mixed['comparisons']['keep']['vs_previous']['comparable'] is False
+    assert all('vs_previous' not in row for key in ('sell_to_cash', 'cash_buys', 'sell_then_buy')
+               for row in mat_mixed['comparisons'][key])
 
     # 2. Valid expiry on all legs on close 2026-12-01, then on 2026-12-02 candidate 600996 rises above 13.0 -> disqualified ('ineligible').
     valid_prop = dict(mixed_prop, changes=[
@@ -1479,6 +1494,8 @@ def test_previous_change_mixed_valid_until_disqualified_and_funding_failure(acco
     assert reeval_fund['feasible'] is False and reeval_fund['plan'] is None
     assert any(b['reason_code'] == 'insufficient_sellable' and b['code'] == '600991' for b in reeval_fund['blockers'])
     assert mat_funding_fail['comparisons']['keep']['vs_previous']['comparable'] is False
+    assert all('vs_previous' not in row for key in ('sell_to_cash', 'cash_buys', 'sell_then_buy')
+               for row in mat_funding_fail['comparisons'][key])
 
 
 def test_none_threshold_slot_scan_coverage_cutoff_and_single_adjudication(account, monkeypatch):

@@ -1057,6 +1057,10 @@ def test_postings_since_interval_isolates_future_voids_and_previous_change_ledge
     hist_after_void = overview.capital_recommendation(conn, snapshot.account_scope, rec2['id'])['recommendation']
     assert hist_after_void['versus_previous']['ledger_status'] == 'no_postings'
     assert ledger.postings_since(conn, 'book', rec2['snapshot'], until_snapshot=rec3['snapshot']) == (True, 2)
+    assert ledger.postings_since(
+        conn, 'book', rec2['snapshot'],
+        until_snapshot={'posted_batch_id': rec3['snapshot'].get('posted_batch_id'), 'as_of': rec3['snapshot']['as_of']},
+    ) == (True, 2)
     assert ledger.postings_since(conn, 'book', rec2['snapshot']) == (True, 1)
 
 
@@ -1123,6 +1127,10 @@ def test_legacy_timestamp_postings_since_excludes_same_second_future_batches_and
                       market_values={'600981': 6000, '000980': 1000}, total_assets=13000)), tmp_path)
     assert void_batch['status'] == 'posted'
     assert ledger.postings_since(conn, 'book', rec2['snapshot'], until_snapshot=rec3['snapshot']) == (True, 2)
+    assert ledger.postings_since(
+        conn, 'book', rec2['snapshot'],
+        until_snapshot={'posted_batch_id': rec3['snapshot'].get('posted_batch_id'), 'as_of': rec3['snapshot']['as_of']},
+    ) == (True, 2)
     assert ledger.postings_since(conn, 'book', rec2['snapshot']) == (True, 1)
 
 
@@ -1161,9 +1169,9 @@ def test_previous_change_detects_net_zero_roundtrip_and_takes_valid_until_from_e
         snapshot=snapshot, proposal=prop, ruling=ruled,
         candidate_codes=snapshot.candidate_closes, close_day='2026-11-27',
     )
-    prev = ledger.previous_change(
-        conn, snapshot.account_scope, ledger.SNAPSHOT.dump_python(snapshot, mode='json'),
-        before_close_day='2026-11-30',
-    )
-    assert prev is not None and prev['net_shares'] == {}
+    found = ledger.previous_change_record(conn, snapshot.account_scope, snapshot, before_close_day='2026-11-30')
+    assert found is not None and len(found['legs']) == 2
+    prev = ledger.previous_change(conn, snapshot.account_scope, snapshot, before_close_day='2026-11-30')
+    assert prev is not None and 'record' not in prev and 'legs' not in prev
+    assert prev['net_shares'] == {}
     assert prev['valid_until'] == '2026-12-03'

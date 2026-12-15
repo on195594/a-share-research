@@ -68,11 +68,7 @@ class CapitalSession:
         self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
         model_material = capital_material.for_model(material)
         self._candidate_evidence = capital_material.candidate_evidence(material, model_material)
-        self._previous_plan = (
-            previous_plan
-            if previous_plan is not None
-            else capital_material.prior_plan_context(snapshot, parameters, model_material.get('previous_change'))
-        )
+        self._previous_plan = previous_plan
         self.snapshot, self.parameters, self.material = snapshot, parameters, model_material
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
@@ -106,15 +102,14 @@ class CapitalSession:
         self.last_error_kind = call['error_kind']
         return _receipt({'attempt': self.attempt})
 
-    def _rule(self, proposals, *, include_vs_previous: bool = False):
+    def _rule(self, proposals):
         legs = [Leg(**leg.model_dump()) for leg in proposals]
         return capital_material.rule(
             self.snapshot,
             self.parameters,
             legs,
             cards=self.cards,
-            previous=self._previous_plan if include_vs_previous else None,
-            include_vs_previous=include_vs_previous,
+            previous=self._previous_plan,
         )
 
     def _evaluate_legs(self, arguments):
@@ -133,7 +128,7 @@ class CapitalSession:
                 addable_codes=self.snapshot.addable_codes, frameworks=self.frameworks,
                 path_prefix='legs',
             )
-            return _receipt(self._rule(parsed.legs, include_vs_previous=True))
+            return _receipt(self._rule(parsed.legs))
         except ValidationError as exc:
             return _receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
         except capital_recommendations.ProposalError as exc:
@@ -155,16 +150,10 @@ class CapitalSession:
             return _receipt({'error': self.problem}, error=True)
 
     def _freeze(self, proposal, parsed):
-        ruling = self._rule(
-            (leg for change in parsed.changes for leg in change.legs),
-            include_vs_previous=True,
-        )
+        ruling = self._rule(leg for change in parsed.changes for leg in change.legs)
         if parsed.alternatives:
             # Only host-computed legs and comparisons are published for each alternative.
-            alternatives = (
-                self._rule(alternative.legs, include_vs_previous=True)
-                for alternative in parsed.alternatives
-            )
+            alternatives = (self._rule(alternative.legs) for alternative in parsed.alternatives)
             ruling['alternatives'] = [{k: v for k, v in value.items() if k in ('legs', 'comparison')}
                                       for value in alternatives]
         problems = [{k: leg[k] for k in ('index', 'code', 'reason_code', 'detail')}

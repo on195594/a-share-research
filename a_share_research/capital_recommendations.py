@@ -155,24 +155,26 @@ def latest_task(conn: sqlite3.Connection, scope: str | None,
     """, (scope, close_day)).fetchone()
 
 
+def _posted_watermark(snapshot: Snapshot | Mapping[str, Any]) -> tuple[int | None, datetime | None]:
+    if isinstance(snapshot, Snapshot):
+        batch = snapshot.posted_batch_id
+        return batch, research_queries.aware_shanghai(snapshot.as_of.isoformat()) if batch is None else None
+    batch = snapshot.get('posted_batch_id')
+    return batch, research_queries.aware_shanghai(snapshot['as_of']) if batch is None else None
+
+
 def postings_since(
     conn: sqlite3.Connection,
     account_id: str | None,
-    snapshot: Mapping[str, Any],
+    snapshot: Snapshot | Mapping[str, Any],
     *,
-    until_snapshot: Mapping[str, Any] | None = None,
+    until_snapshot: Snapshot | Mapping[str, Any] | None = None,
 ) -> tuple[bool, int]:
     """New economic postings and still-effective trades within the requested snapshot watermark interval."""
     if account_id is None:
         return False, 0
-    lower_batch = snapshot.get('posted_batch_id')
-    lower_at = research_queries.aware_shanghai(snapshot['as_of']) if lower_batch is None else None
-    upper_batch = until_snapshot.get('posted_batch_id') if until_snapshot is not None else None
-    upper_at = (
-        research_queries.aware_shanghai(until_snapshot['as_of'])
-        if until_snapshot is not None and upper_batch is None
-        else None
-    )
+    lower_batch, lower_at = _posted_watermark(snapshot)
+    upper_batch, upper_at = _posted_watermark(until_snapshot) if until_snapshot is not None else (None, None)
     rows = conn.execute("""
         SELECT b.id AS batch_id, b.created_at, j.id AS journal_id,
                v.batch_id AS void_batch_id, vb.created_at AS void_created_at
@@ -183,27 +185,22 @@ def postings_since(
         WHERE b.account_id=? AND b.status='posted'
             AND (b.receipt ->> '$.added' > 0 OR b.receipt ->> '$.voided' > 0)
             AND (? IS NULL OR b.id > ?)
-    """, (account_id, lower_batch, lower_batch))
+            AND (? IS NULL OR b.id <= ?)
+    """, (account_id, lower_batch, lower_batch, upper_batch, upper_batch))
     matching_batches: set[int] = set()
     effective_trades = 0
     for row in rows:
-        batch_id = int(row['batch_id'])
         created_at = None
         if lower_at is not None:
             created_at = research_queries.aware_shanghai(row['created_at'])
             if created_at <= lower_at:
                 continue
-        if until_snapshot is not None:
-            if upper_batch is not None:
-                if batch_id > upper_batch:
-                    continue
-            else:
-                assert upper_at is not None
-                if created_at is None:
-                    created_at = research_queries.aware_shanghai(row['created_at'])
-                if created_at >= upper_at:
-                    continue
-        matching_batches.add(batch_id)
+        if upper_at is not None:
+            if created_at is None:
+                created_at = research_queries.aware_shanghai(row['created_at'])
+            if created_at >= upper_at:
+                continue
+        matching_batches.add(int(row['batch_id']))
         if row['journal_id'] is not None:
             void_batch_id = row['void_batch_id']
             still_effective = void_batch_id is None
@@ -218,8 +215,11 @@ def postings_since(
     return bool(matching_batches), effective_trades
 
 
-def book_key(snapshot: dict) -> tuple:
+def book_key(snapshot: Snapshot | Mapping[str, Any]) -> tuple:
     """The frozen book a recommendation was made for: book cash and the shares of every holding."""
+    if isinstance(snapshot, Snapshot):
+        return (snapshot.cash.normalize(),
+                tuple(sorted((code, holding.shares) for code, holding in snapshot.holdings.items())))
     return (Decimal(snapshot['cash']).normalize(),
             tuple(sorted((code, holding['shares']) for code, holding in snapshot['holdings'].items())))
 
@@ -343,7 +343,7 @@ def executable_legs(record: Mapping[str, Any]) -> list[ExecutableLeg]:
 def previous_change_record(
     conn: sqlite3.Connection,
     scope: str | None,
-    snapshot: Mapping[str, Any],
+    snapshot: Snapshot | Mapping[str, Any],
     *,
     before_close_day: str,
     before_id: int | None = None,
@@ -361,7 +361,7 @@ def previous_change_record(
     if row is None:
         return None
     prior_snapshot = json.loads(row['snapshot'])
-    if book_key(prior_snapshot) != book_key(dict(snapshot)):
+    if book_key(prior_snapshot) != book_key(snapshot):
         return None
     prior_proposal, prior_ruling = json.loads(row['proposal']), json.loads(row['ruling'])
     if prior_proposal['decision'] != 'change':
@@ -373,7 +373,7 @@ def previous_change_record(
         proposal=prior_proposal,
         ruling=prior_ruling,
     )
-    exec_legs = executable_legs(prior_record)
+    exec_legs = tuple(executable_legs(prior_record))
     if not exec_legs:
         return None
     net_shares = net_trades(prior_ruling['legs'])
@@ -386,7 +386,7 @@ def previous_change_record(
         ledger_status = 'unknown'
     else:
         prior_batch = prior_snapshot.get('posted_batch_id')
-        current_batch = snapshot.get('posted_batch_id')
+        current_batch = snapshot.posted_batch_id if isinstance(snapshot, Snapshot) else snapshot.get('posted_batch_id')
         if prior_batch is not None and current_batch is not None and current_batch < prior_batch:
             ledger_status = 'unknown'
         else:
@@ -405,6 +405,7 @@ def previous_change_record(
         ledger_status=ledger_status,
         net_shares=net_shares,
         valid_until=max((leg.valid_until for leg in exec_legs), default=None),
+        legs=exec_legs,
         record=prior_record,
     )
 
@@ -412,7 +413,7 @@ def previous_change_record(
 def previous_change(
     conn: sqlite3.Connection,
     scope: str | None,
-    snapshot: Mapping[str, Any],
+    snapshot: Snapshot | Mapping[str, Any],
     *,
     before_close_day: str,
     before_id: int | None = None,
@@ -424,7 +425,7 @@ def previous_change(
     )
     if found is None:
         return None
-    return {k: v for k, v in found.items() if k != 'record'}
+    return {k: v for k, v in found.items() if k not in ('record', 'legs')}
 
 
 # The newest recommendation of any decision wins its close day, so a later keep stops an earlier change.

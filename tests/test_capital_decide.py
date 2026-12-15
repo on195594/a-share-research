@@ -1638,8 +1638,7 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                 assert not frozen.is_error and session.finished
             await client_io[1].aclose()
 
-    monkeypatch.setattr(capital_material, 'prior_plan_context',
-                        lambda *args, **kwargs: pytest.fail('tick must reuse prepare_session previous_plan'))
+    assert not hasattr(capital_material, 'prior_plan_context')
     monkeypatch.setattr(capital_decide.runner_process, 'run_capital', lambda session: anyio.run(exercise, session))
     assert capital_decide.tick(conn)
     latest_rec = capital_recommendations.get(conn, 2)
