@@ -238,21 +238,26 @@ def real_table():
     return json.loads((DATA / "k7a-forecast-report.json").read_text())["report"]["body"]["table"]
 
 
+def _exact_values(row):
+    raw = row.get("exact_values") or row.get("values") or {}
+    return {k: Decimal(v) for k, v in raw.items() if v is not None}
+
+
 def test_periodic_exact_table_and_unavailable_variant():
     table = real_table()
     original = deepcopy(table)
     period = forecasts.base_period(table)
     observation = checks.periodic_observation(table, period, identity="captured-report:103", announced="2026-11-05")
     for row in table:
-        if row["id"].startswith("T.") and period in forecasts._values(row):
-            actual = forecasts._values(row)[period]
+        if row["id"].startswith("T.") and period in _exact_values(row):
+            actual = _exact_values(row)[period]
             assert observation["values"][row["id"]] == {"low": actual, "high": actual}
     item = checks.items(body(53))[0] | {"period": period}
     assert checks.judge(item, observation) is not None
     assert table == original
     # Unavailable and rounded-display variants of a real captured table row.
     row = next(r for r in table if r["id"] == "T.revenue")
-    exact = forecasts._values(row)[period]
+    exact = _exact_values(row)[period]
     row["exact_values"] = {period: str(exact)}
     row["values"][period] = str(round(exact))
     assert checks.periodic_observation(table, period, identity="x", announced="2026-11-05")["values"]["T.revenue"]["low"] == exact

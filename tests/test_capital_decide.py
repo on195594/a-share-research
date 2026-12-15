@@ -429,7 +429,6 @@ def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account,
     assert not conn.execute("SELECT 1 FROM runs WHERE intent='capital_followup'").fetchone()
 
     # Failed tasks retain their original calls on retry. Only the final attempt supplied the frozen advice.
-    from a_share_research import validation
     rec = capital_recommendations.get(conn, 1)
     assert rec['snapshot']['candidate_evidence'] == [dict(
         code='601899', name='紫金矿业', ready=False,
@@ -438,21 +437,19 @@ def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account,
     )]
     assert not {'card', 'opening', 'period_cards'} & rec['snapshot']['candidate_evidence'][0].keys()
     db_path = conn.execute('PRAGMA database_list').fetchone()[2]
-    before_samples, before_missing = validation.opportunity_samples(db_path)
+    before_samples, before_missing = capital_scoring.opportunity_samples(db_path)
     assert not before_missing and len(before_samples) == 1
     assert before_samples[0]['code'] == '601899.SH' and before_samples[0]['reason'] == '缺独立二检'
     # Prepending stale/reordered call messages, wiping calls, or removing the task row cannot alter replay.
     conn.execute('UPDATE capital_decision_tasks SET calls=?', (json.dumps([{'messages': []}, *json.loads(calls)]),))
-    assert validation.opportunity_samples(db_path) == (before_samples, [])
+    assert capital_scoring.opportunity_samples(db_path) == (before_samples, [])
     conn.execute("UPDATE capital_decision_tasks SET calls='[]'")
-    assert validation.opportunity_samples(db_path) == (before_samples, [])
+    assert capital_scoring.opportunity_samples(db_path) == (before_samples, [])
     conn.execute('DELETE FROM capital_decision_tasks')
-    assert validation.opportunity_samples(db_path) == (before_samples, [])
+    assert capital_scoring.opportunity_samples(db_path) == (before_samples, [])
 
 
 def test_failed_retry_and_empty_candidate_evidence_isolation(ready_account, monkeypatch):
-    from a_share_research import validation
-
     ctx, _ = ready_account
     conn = ctx.connection
     db_path = conn.execute('PRAGMA database_list').fetchone()[2]
@@ -491,7 +488,7 @@ def test_failed_retry_and_empty_candidate_evidence_isolation(ready_account, monk
     frozen = capital_recommendations.get(conn, 1)
     assert frozen['snapshot']['candidate_evidence'] == []
     # New format empty list means zero visible candidates at decision time (NOT missing), ignoring attempt 1's calls!
-    assert validation.opportunity_samples(db_path) == ([], [])
+    assert capital_scoring.opportunity_samples(db_path) == ([], [])
 
     # When 002946 is confirmed ready and actually bought on another close, executed buy is excluded from opportunities.
     quote_day_now = MONDAY.date().isoformat()
@@ -514,7 +511,7 @@ def test_failed_retry_and_empty_candidate_evidence_isolation(ready_account, monk
         confirmation='已独立二检',
         trial='executable', blocker_code=None,
     )]
-    assert validation.opportunity_samples(db_path) == ([], [])
+    assert capital_scoring.opportunity_samples(db_path) == ([], [])
 
 
 def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_account, monkeypatch):
@@ -1651,3 +1648,112 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
     assert 'origin' not in keep_rec['ruling']
     assert keep_rec['ruling']['comparison']['vs_previous']['adjudication_status'] == 'keep'
     assert keep_rec['ruling']['comparison']['vs_previous']['previous_recommendation_id'] == 2
+
+
+def test_opportunity_replay_uses_frozen_joint_blockers_and_never_guesses_old_confirmations():
+    # 002594, 2026-12-09 (#9). Today's independent check must not rewrite yesterday's blockers.
+    item = dict(code="002594", thresholds=[70.4085178139415, 70.33506513782018], ready=False,
+                confirmation="缺独立二检", period_cards=[{"stance_action": "等价格"}] * 2)
+    assert capital_scoring.opportunity_reason(item, 71.56, {}) == "价格未到＋缺独立二检"
+    assert capital_scoring.opportunity_reason(item, 70, {}) == "缺独立二检"
+    assert capital_scoring.opportunity_reason(item, 80, {}) is None
+    del item["confirmation"]
+    assert capital_scoring.opportunity_reason(item, 71.56, {}) == "价格未到＋确认未记录"
+    assert capital_scoring.opportunity_reason(item, 70, {}) == "未就绪原因未记录"
+    item.update(confirmation="已独立二检", stance_actions=["等价格", "回避"])
+    assert capital_scoring.opportunity_reason(item, 70, {}) == "立场不支持"
+    item.update(ready=True, stance_actions=["等价格", "等价格"])
+    assert capital_scoring.opportunity_reason(item, 70, {}) == "无逐股试算记录"
+    assert capital_scoring.opportunity_reason(item, 70, {'buy_policy_status': {'allowed': False}}) == '政策停买'
+    item['opening'] = {'framework': None}
+    assert capital_scoring.opportunity_reason(item, 70, {}) == '开仓框架未确认'
+    item['opening']['framework'] = 'A通用'
+    plans = {"blocked_buys": [dict(kind="cash_buy", code="002594", reason_code="insufficient_cash")]}
+    assert capital_scoring.opportunity_reason(item, 70, plans) == "现金方案不足一手"
+    plans["sell_then_buy"] = [dict(buy_code="002594")]
+    assert capital_scoring.opportunity_reason(item, 70, plans) == "已就绪未选"
+
+
+def test_frozen_opportunity_reason_and_corruption_rejects_call_fallback(tmp_path):
+    from a_share_research import gate
+
+    # All ready trial reasons + watch reasons match frozen structured evidence.
+    watch = capital_recommendations.CandidateEvidence(
+        code='002594', name='比亚迪', ready=False, thresholds=[70.40, 70.33],
+        stance_actions=['等价格', '等价格'], confirmation='缺独立二检', trial='not_ready',
+    )
+    assert capital_scoring.frozen_opportunity_reason(watch, 71.56) == '价格未到＋缺独立二检'
+    assert capital_scoring.frozen_opportunity_reason(watch, 80.0) is None
+    for trial, blocker, expected in (
+        ('executable', None, '已就绪未选'),
+        ('policy_halted', 'drawdown_halt', '政策停买'),
+        ('framework_unconfirmed', None, '开仓框架未确认'),
+        ('blocked', 'insufficient_cash', '现金方案不足一手'),
+        ('blocked', 'single_position_risk', '试算受限：single_position_risk'),
+        ('not_evaluated', None, '无逐股试算记录'),
+    ):
+        ev = capital_recommendations.CandidateEvidence(
+            code='601899', name='紫金矿业', ready=True, thresholds=[26.0, 26.5],
+            stance_actions=['等价格', '等价格'], confirmation='已独立二检', trial=trial, blocker_code=blocker,
+        )
+        assert capital_scoring.frozen_opportunity_reason(ev, 24.0) == expected
+
+    # Corrupted snapshot.candidate_evidence must raise ValueError and NEVER fall back to calls.
+    db_path = tmp_path / 'opp.db'
+    with db.migrate_database(db_path) as conn:
+        owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner', role='owner'))
+        params = scoped_parameters(max_position_risk_pct=9, max_portfolio_risk_pct=20) | dict(
+            drawdown_halt_amount=15000, slippage_bps=10)
+        manifest = registry.register(conn, params)
+        active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='opp-policy', reason='test')
+        ev = capital_recommendations.CandidateEvidence(
+            code='002594', name='比亚迪', ready=True, thresholds=[75.0, 74.5], stance_actions=['等价格', '等价格'],
+            confirmation='已独立二检', trial='executable',
+        )
+        snap = capital_recommendations.Snapshot(
+            as_of=datetime.fromisoformat('2026-12-15T15:00:00+08:00'), account_scope='real',
+            cash=Decimal('10000'), total_assets=Decimal('10000'), holdings={},
+            candidate_closes={'002594': Decimal('71.56')}, ready_codes=('002594',), addable_codes=(),
+            pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'), identity=manifest['identity'], activation_id=active['id'],
+            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []}, candidate_evidence=(ev,),
+        )
+        keep = dict(decision='keep', holdings={}, changes=[], keep_reason='等待')
+        saved = capital_recommendations.save(conn, request_id='opp-valid', created_by=owner.key_id, snapshot=snap,
+                                             proposal=keep, ruling=capital_material.rule(snap, params, []),
+                                             candidate_codes=snap.candidate_closes, close_day='2026-12-15')
+        # Even if a valid-looking calls JSON exists, corrupted candidate_evidence fails loudly.
+        fake_calls = json.dumps([{'messages': [{}, {'content': json.dumps({
+            'close_day': '2026-12-15',
+            'candidates': [{'code': '002594', 'name': '比亚迪', 'ready': True, 'thresholds': [75.0, 74.5],
+                            'confirmation': '已独立二检', 'stance_actions': ['等价格', '等价格']}],
+            'comparisons': {'cash_buys': [{'code': '002594'}]},
+        })}]}])
+        conn.execute("""INSERT INTO capital_decision_tasks
+            (request_id, scope, close_day, created_by, created_at, status, recommendation_id, calls)
+            VALUES ('opp-valid', 'real', '2026-12-15', ?, ?, 'done', ?, ?)""",
+            (owner.key_id, db.now(), saved['id'], fake_calls))
+
+        # First verify healthy replay with calls present/absent.
+        samples, missing = capital_scoring.opportunity_samples(str(db_path))
+        assert missing == [] and len(samples) == 1 and samples[0]['reason'] == '已就绪未选'
+
+        # Single-card '已独立二检' even with matching content_hash -> rejected loudly, never falls back to calls!
+        conn.execute("DROP TRIGGER capital_recommendations_no_update")
+        one_card_snap = dict(saved['snapshot']) | {'candidate_evidence': [dict(
+            code='002594', name='比亚迪', ready=True, thresholds=[75.0], stance_actions=['等价格'],
+            confirmation='已独立二检', trial='executable', blocker_code=None,
+        )]}
+        one_card_hash = gate.digest(dict(snapshot=one_card_snap, proposal=saved['proposal'], ruling=saved['ruling']))
+        conn.execute("UPDATE capital_recommendations SET snapshot=?, content_hash=? WHERE id=?",
+                     (gate.canonical(one_card_snap), one_card_hash, saved['id']))
+        conn.commit()
+        with pytest.raises(ValueError, match='已独立二检'):
+            capital_scoring.opportunity_samples(str(db_path))
+
+        # Now corrupt candidate_evidence in-place (preserving valid content_hash): must raise, never fall back!
+        bad_snap = dict(saved['snapshot']) | {'candidate_evidence': None}
+        bad_hash = gate.digest(dict(snapshot=bad_snap, proposal=saved['proposal'], ruling=saved['ruling']))
+        conn.execute("UPDATE capital_recommendations SET snapshot=?, content_hash=? WHERE id=?",
+                     (gate.canonical(bad_snap), bad_hash, saved['id']))
+    with pytest.raises(ValueError, match='冻结候选证据无效'):
+        capital_scoring.opportunity_samples(str(db_path))

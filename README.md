@@ -119,19 +119,18 @@ uv run python -m a_share_research.backup restore /absolute/private/new-backup /a
 # 仅限同 schema 版本恢复切回 WAL；跨版本回退严禁跑新版 migrate，须按下节用目标旧镜像容器执行
 uv run python -m a_share_research.db migrate --database /absolute/private/new-recovery/app.db
 
-# 独立目录在线初筛、历史回测、前瞻判断记分（--forecasts/--stances/--hypotheses/--agenda/--frozen）、稳定性与区间诊断
+# 独立目录在线初筛、离线判断记分（默认 V0，及 --forecasts/--stances/--hypotheses/--agenda/--zones/--opportunities/--frozen）、稳定性分析
 # 借 --env-file .env 读取 TUSHARE_TOKEN 时须显式覆盖独立 DATA_DIR，按“单股运行与行情窗口”避开盘中及 Hermes 定时窗口，非专测设 REPORT_RC_DAILY_BUDGET=0
 score_dir=$(mktemp -d)
 DATA_DIR="$score_dir" REPORT_RC_DAILY_BUDGET=0 uv run --env-file .env python -m a_share_research.screening
-DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.backtest --out DIR --start 201601 --end 202510
-DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.validation --database /path/to/app.db --forecasts --frozen --html review.html --json review.json
-DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.validation --database /path/to/app.db --stances
+DATA_DIR="$score_dir" uv run --env-file .env python scripts/judgment_scoring_offline.py --database /path/to/app.db --forecasts --frozen --html review.html --json review.json
+DATA_DIR="$score_dir" uv run --env-file .env python scripts/judgment_scoring_offline.py --database /path/to/app.db --stances
 # 资金建议里未选的近价候选，非实际成交；按公司/月/阻碍组合去重，逐条结果放私有目录
-DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.validation --database /path/to/app.db --opportunities --json "$score_dir/opportunities.json"
-DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.judgment_scoring --database /path/to/app.db --hypotheses
+DATA_DIR="$score_dir" uv run --env-file .env python scripts/judgment_scoring_offline.py --database /path/to/app.db --opportunities --json "$score_dir/opportunities.json"
+DATA_DIR="$score_dir" uv run --env-file .env python scripts/judgment_scoring_offline.py --database /path/to/app.db --hypotheses
+DATA_DIR="$score_dir" uv run --env-file .env python scripts/judgment_scoring_offline.py --database /path/to/app.db --zones
 uv run python scripts/stability.py --db /path/to/app.db
 docker exec a-share-research-worker python -m a_share_research.consensus_backfill
-DATA_DIR="$score_dir" uv run --env-file .env python -m a_share_research.zones --database /path/to/app.db
 ```
 
 ## 部署、政策校验与回退
@@ -205,7 +204,7 @@ uv run python -m a_share_research.deploy "$release_code" \
 
 ## Hermes 定时任务与同步
 
-服务端发版并核对 CLI/PAT 后，同步安装 `ops/hermes/` 定时脚本（执行 `--apply` 前须确保 `ops/hermes/` 已全部提交、无被忽略的 `.py`/`.sh` 文件且全部 8 项定时任务锁空闲；新增采集任务避开 09–15 点 5 分钟整点以留足 25 秒采集余量）：
+服务端发版并核对 CLI/PAT 后，同步安装 `ops/hermes/` 定时脚本（执行 `--apply` 前须确保 `ops/hermes/` 已全部提交、无被忽略的 `.py`/`.sh` 文件且全部 7 项定时任务锁空闲；新增采集任务避开 09–15 点 5 分钟整点以留足 25 秒采集余量）：
 
 ```bash
 python3 ops/hermes/install.py --apply
@@ -223,4 +222,3 @@ python3 ops/hermes/install.py --check
 | `advisor_weekly` | `7845e96f4184` · `a-share-advisor-weekly.sh` | 周日 18:07 · `GGGG-Www` | 汇总研究状态、披露缺口与换仓复核，按本任务已确认记录对换仓复核去重 |
 | `annual_submit` | `3d8b860808e4` · `a-share-annual-submit.sh` | 每日 20:00 · `YYYY-MM-DD` | 在年度窗口内静默建批或复用当年有效批次 |
 | `annual_status` | `112633a18054` · `a-share-annual-status.sh` | 每日 20:30 · `YYYY-MM-DDTHH` | 初筛失败、盲研提交缺口或超 48 小时未完成时推送一次 |
-| `judgment_scoring` | `2c0e2f798501` · `a-share-scoring.sh` | 周日 19:07 · `GGGG-Www` | 慢槽串行算 V0/V1/H1/H3/A3，成熟样本数变化时推送摘要 |

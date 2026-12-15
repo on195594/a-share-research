@@ -1,7 +1,8 @@
-"""Research stance: a structured, later-scored answer to "act now or wait for what" (judgment validation V4).
+"""Research stance: structured validation, buy thresholds, and boundary metrics for frozen reports.
 
 New reports choose 现在分批, 等价格 or 回避. A next-disclosure add_trigger is optional for
-现在分批 and never blocks the first tranche. Legacy 等证据 remains readable and scoreable.
+现在分批 and never blocks the first tranche. Post-maturity V4 scoring runs offline via
+scripts/judgment_scoring_offline.py.
 
 Position sizing stays with the policy layer; real orders stay solely with the account owner. See docs/judgment-validation.md.
 """
@@ -190,12 +191,3 @@ def problems(stance, table: list[dict], value, market_date: str) -> list[str]:
         if problem:
             out.append(problem)
     return out
-
-
-def met(trigger: dict, actual) -> bool | None:
-    """Whether a disclosed table value (stored as text) satisfies an evidence trigger; None if absent."""
-    threshold = _number(trigger["value"])
-    actual = valuation.finite_number(actual)
-    if actual is None or threshold is None:
-        return None
-    return actual >= threshold if trigger["op"] == ">=" else actual <= threshold

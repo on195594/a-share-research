@@ -6,8 +6,11 @@ from pathlib import Path
 import pytest
 
 from a_share_research.report import DiagnosticRun, PriceRun
-from a_share_research import db, reading, research, service, validation, worker, zones
+from a_share_research import db, reading, research, service, worker
 from a_share_research.research_tools import method_catalog, research_methods
+from support import offline_scoring
+
+offline = offline_scoring.load()
 
 CAPTURED = json.loads((Path(__file__).parent / "data/research-methods.json").read_text())["reports"]
 CODE = CAPTURED[0]["code"]
@@ -34,10 +37,10 @@ def stored(tmp_path):
 def consumers(conn, path):
     """What every formal reader sees; each entry must ignore a diagnostic report."""
     return {
-        "load_reports": [r["id"] for r in validation.load_reports(str(path))],
-        "load_forecasts": [r["report"] for r in validation.load_forecasts(str(path))],
-        "load_agenda": [r["id"] for r in validation.load_agenda(str(path))],
-        "zones": [r["id"] for r in zones.load_reports(str(path))],
+        "load_reports": [r["id"] for r in offline.load_reports(str(path))],
+        "load_forecasts": [r["report"] for r in offline.load_forecasts(str(path))],
+        "load_agenda": [r["id"] for r in offline.load_agenda(str(path))],
+        "zones": [r["id"] for r in offline.load_zone_reports(str(path))],
         "latest": [r["id"] for r in reading.latest_reports(conn)],
         "stock_reports": [r["id"] for r in reading.stock_reports(conn, CODE)],
         "prior": (lambda r: r and r["report_id"])(research._prior_report(conn, CODE, 10_000)),
@@ -155,10 +158,10 @@ FORECAST = json.loads((Path(__file__).parent / "data/k7a-forecast-report.json").
 
 def scored_readers(conn, path, code):
     return {
-        "load_reports": {r["id"] for r in validation.load_reports(str(path))},
-        "load_forecasts": {r["report"] for r in validation.load_forecasts(str(path))},
-        "load_agenda": {r["id"] for r in validation.load_agenda(str(path))},
-        "zones": {r["id"] for r in zones.load_reports(str(path))},
+        "load_reports": {r["id"] for r in offline.load_reports(str(path))},
+        "load_forecasts": {r["report"] for r in offline.load_forecasts(str(path))},
+        "load_agenda": {r["id"] for r in offline.load_agenda(str(path))},
+        "zones": {r["id"] for r in offline.load_zone_reports(str(path))},
         "prior": (lambda r: r and r["report_id"])(research._prior_report(conn, code, 10_000)),
     }
 

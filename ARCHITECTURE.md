@@ -12,7 +12,7 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 | 研究证据允许考虑什么 | `stance` 给单卡门槛，`ready_set` 判断开仓证据，`capital_material` 形成加仓资格 | 开仓与加仓不混用；排序、观察和披露检查点不代替资格 |
 | 为什么改变或维持，能否执行 | 模型权衡风险、收益与反证；宿主统一试算，`adjudicate_plan` 裁决，`trading_costs` 结算 | 不把确定性的资格、费用和同口径比较交给提示词或页面重算 |
 | 改变了多少敞口，贡献计给谁 | 资金建议领域根据可执行量和冻结的减仓参考判断 | 持仓方向看净变动，归因看整份建议，执行与费用保留原腿；不从理由文本猜方向 |
-| 结果怎样 | 模拟比较采纳与维持；账本证明真实成交；验证模块按冻结口径评价研究 | 不以模拟替代实盘，不把复盘结论回灌盲研 |
+| 结果怎样 | 模拟比较采纳与维持；账本证明真实成交；离线脚本按冻结口径评价研究 | 不以模拟替代实盘，不把复盘结论回灌盲研 |
 
 一份建议沿用 `capital_recommendations`：`snapshot` 记录当时可知的事实，`proposal` 记录选择与理由，`ruling` 记录宿主裁决。保留事后无法还原的依据和当时判定；可从冻结记录确定推导的量不再同步维护。新增业务读取不得依赖模型消息的排列或自然语言；必要的历史格式解析集中在读取边界，不能用当前数据补写过去。
 
@@ -43,7 +43,7 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 
 1. **三进程拓扑**：
    - **`web`（容器 `a-share-research-web`，8620，宿主映射 8620 与 cron 回环 8621）**：同端口提供 HTML、OAuth 2.1 与 Streamable HTTP `/mcp`（校验 `PUBLIC_BASE_URL` Host/Origin，按工具读写属性开独立 `ro`/`rw` 连接，写入与采集经 `Gate` 共享 2 个并发槽位）。
-   - **慢槽 `worker`（容器 `a-share-research-worker`，`--lane slow`）**：挂载宿主 `/home/lin/.pi`，串行执行单股深研、披露扫描、每周判断记分、年度批次、空闲 `report_rc` 卖方预测补取、年度池盈利拐点发现及收盘后近门槛候选补盲研，隔离 PDF 重解析与快槽任务。PDF 缓存未命中时全机单并发提取。
+   - **慢槽 `worker`（容器 `a-share-research-worker`，`--lane slow`）**：挂载宿主 `/home/lin/.pi`，串行执行单股深研、披露扫描、年度批次、空闲 `report_rc` 卖方预测补取、年度池盈利拐点发现及收盘后近门槛候选补盲研，隔离 PDF 重解析与快槽任务。PDF 缓存未命中时全机单并发提取。
    - **快槽 `worker-fast`（容器 `a-share-research-worker-fast`，`--lane fast`）**：挂载同一宿主 `pi` 目录，推进收盘资金决定、双路径模拟记分与短期价格参考；后台轮询对相同输入的记分失败冷却 15 分钟，处理完资金决定任务会强制检查记分。追补期间新任务排队等候。
 2. **鉴权与审计主体**：GitHub 所有者网页会话 8 小时有效（支持 30 天设备记忆，`login_token` 另可签发 ≤15 分钟 `readonly.` 验收会话）；外部 MCP 仅接受 `assistant` 角色凭据（OAuth 2.1 + PKCE S256 或独立 PAT，按 `key_id`/`grant_id` 审计、撤销与定时去重，令牌仅存哈希）。网页账户写入经进程内 `web-owner-proxy` 审计；政策激活经本机 CLI 记 `local:deploy`，网页参数微调按 CAS 登记激活记 `web:owner`。
 3. **短事务凭证校验与周期监控**。凭证目录仅限服务 uid 写入，入账前在写锁外经 `precheck_all` 计算 SHA-256 并记录文件描述符身份，写事务内由 `verify_checked` 复核。买入按经济流水建周期、记股数与成本。普通股票缺开仓框架时，监控返回 `DataGap(field="framework")`，调用 `account_cycle_analysis_initialize` 为该周期登记基线，后续修订自动继承。监控直接重放账本周期与分红，行情采集在写事务外进行，采集等待上限为 25 秒。`policy_monitor` 与 `policy_holdings_check` 成功后各自写入评估回执。
@@ -68,5 +68,5 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 ## 数据层与迁移治理
 
 - [报告正文](a_share_research/report.py)的类型定义与读取升级属于纯模型层。基础设施层的 `db.save_report` 在编码前校验 `CurrentReport`。读取完整正文或按字段投影时统一使用 `load_report_body`，返回含规范化字段的 `Report`。`stored` 保留原始字段的有无，供公开响应、复核和记分使用。精简报告直接取字段白名单和来源页码，不聚合逐次调用身份；完整和精简报告共用来源冲突检查及失败字段限制。草稿、问题和风险的哈希复用 `gate.digest`；材料哈希保留影响提示的输入顺序，不做键排序。历史升级只在内存中执行。
-- **标识、布局与选样常量**：带股票代码的表以六位数字 `company_key` 关联公司（含 `code` 表按需设生成列，`account_journal` 与 `account_analysis_history` 等为普通 `TEXT` 列；查询前调 [`stock_codes.normalize_key`](a_share_research/core/stock_codes.py)）；重构核心表（`runs`、`reports`、`calls`）将大字段（`request`/`identity`/`material`/`body`/`response`/`prompt`）置表尾以避免元数据扫描读取溢出页（`prices` 与 `account_analysis_history` 除外）；核心活跃表 `runs`、`reports`、`api_keys`、`policy_activations`、`policy_evaluations`、`capital_recommendations` 的主键使用 `AUTOINCREMENT`。通用查询复用 `research_queries.RESEARCH_ORIGINAL`（排除反馈与 `replay_of` 重放）、`research_queries.FORMAL_REPORT` / `BLIND_FORMAL_REPORT` 与独立盲研材料隔离谓词 `research_queries.isolated_blind_material_sql()`，冻结判断的选样与记分判据见[判断验证规范](docs/judgment-validation.md#判断记分与稳定性)，选样实现见 [`validation.py`](a_share_research/validation.py)。
+- **标识、布局与选样常量**：带股票代码的表以六位数字 `company_key` 关联公司（含 `code` 表按需设生成列，`account_journal` 与 `account_analysis_history` 等为普通 `TEXT` 列；查询前调 [`stock_codes.normalize_key`](a_share_research/core/stock_codes.py)）；重构核心表（`runs`、`reports`、`calls`）将大字段（`request`/`identity`/`material`/`body`/`response`/`prompt`）置表尾以避免元数据扫描读取溢出页（`prices` 与 `account_analysis_history` 除外）；核心活跃表 `runs`、`reports`、`api_keys`、`policy_activations`、`policy_evaluations`、`capital_recommendations` 的主键使用 `AUTOINCREMENT`。通用查询复用 `research_queries.RESEARCH_ORIGINAL`（排除反馈与 `replay_of` 重放）、`research_queries.FORMAL_REPORT` / `BLIND_FORMAL_REPORT` 与独立盲研材料隔离谓词 `research_queries.isolated_blind_material_sql()`，冻结判断的选样与记分判据见[判断验证规范](docs/judgment-validation.md#判断记分与稳定性)，离线选样与记分实现见 [`judgment_scoring_offline.py`](scripts/judgment_scoring_offline.py)（收盘未选机会选样位于 [`capital_scoring.py`](a_share_research/capital_scoring.py)）。
 - **声明式基线与恢复校准**。`db.SCHEMA_VERSION = 33`。空库在同一写事务内执行冻结的 `BASELINE_SCHEMA_V32` 建立 33 张业务表，再按序执行 `POST_BASELINE_MIGRATIONS`（从 v33 起）。现网已由 v31 完成离线切库（历史一次性脚本归档于提交 `ab4e4e8:scripts/cutover_v32.py`）。跨版本回退须使用兼容备份在目标旧镜像内执行 `migrate` 切回 WAL，按现库 `sqlite_sequence` 抬齐全部活跃自增表高水位并核实账本报告引用后切换 `DATA_DIR`（完整操作规程单源见 [README 故障恢复与跨版本回退](README.md#故障恢复与跨版本回退)）。全库 `PRAGMA integrity_check`、外键及原件巡检由 [`integrity.py`](a_share_research/integrity.py) 承担，回退镜像兼容在发版前用生产副本预演验证。

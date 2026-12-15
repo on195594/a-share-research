@@ -28,7 +28,6 @@ SCRIPTS = {
     'advisor_scan': ['a-share-advisor.sh'],
     'advisor_weekly': ['a-share-advisor-weekly.sh'],
     'capital_decide': ['a-share-capital-decide.sh'],
-    'judgment_scoring': ['a-share-scoring.sh'],
 }
 
 
@@ -65,7 +64,7 @@ def test_entry_points_preserve_body_after_failed_ack(client, tmp_path, job, ack_
 
 @pytest.mark.parametrize('job,slot', [
     ('stop_alert', '2027-01-01T00:00'), ('daily_brief', '2027-01-01'), ('advisor_scan', '2027-01-01'),
-    ('advisor_weekly', '2026-W53'), ('judgment_scoring', '2026-W53'),
+    ('advisor_weekly', '2026-W53'),
 ])
 def test_slot_uses_shanghai_and_iso_week(monkeypatch, job, slot):
     class Clock(datetime):
@@ -412,8 +411,7 @@ def test_annual_cron_delivers_server_receipt(ashare_cli, tmp_path, monkeypatch, 
     assert all(path.suffix == '.lock' for path in home.rglob('*') if path.is_file())
 
 
-@pytest.mark.parametrize('request_', [dict(job='advisor_scan', slot='2026-11-20'),
-                                      dict(job='judgment_scoring', slot='2026-W47')])
+@pytest.mark.parametrize('request_', [dict(job='advisor_scan', slot='2026-11-20')])
 def test_polls_same_request_and_delivers_only_terminal_receipt(monkeypatch, request_):
     now = 0
     request = request_

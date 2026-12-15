@@ -778,12 +778,6 @@ def expire_scheduled_run(conn, row):
 
 
 def retry_failed_schedule(conn, row):
-    from a_share_research import judgment_scoring
-
-    if row['job'] == judgment_scoring.JOB and not row['result']:
-        # The worker's failure reaches the caller once; asking again reruns the week.
-        return conn.execute('UPDATE scheduled_runs SET result=? WHERE id=? RETURNING *',
-                            (gate.canonical({'reported': True}), row['id'])).fetchone()
     return conn.execute("""UPDATE scheduled_runs SET status='running',attempts=attempts+1,
                            activation_id=NULL,evaluation_id=NULL,finished_at=NULL,error_code=NULL,error=NULL,
                            state=NULL,result=CASE WHEN job='advisor_weekly' THEN result END,text=NULL

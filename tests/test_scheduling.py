@@ -155,7 +155,7 @@ def test_invalid_or_future_slots_write_nothing(context, job, slot):
 
 @pytest.mark.parametrize(('job', 'slot'), [('stop_alert', DAY + 'T10:20'),
                                           ('daily_brief', '2026-10-21'), ('advisor_scan', '2026-10-21'),
-                                          ('capital_decide', '2026-10-21'), ('judgment_scoring', '2026-W42')])
+                                          ('capital_decide', '2026-10-21')])
 def test_expired_before_collection(context, job, slot):
     ctx, _ = context
     stale = run(ctx, job, slot)
@@ -682,107 +682,29 @@ def test_http_concurrent_duplicate_returns_busy_without_starving_gate(policy_set
         assert first_result['structuredContent']['data']['status'] == 'ready'
 
 
-def scoring_payload(matured):
-    """Structural scorer outputs: only the fields signature() and digest() read."""
-    v0 = {'rows': [{'source': 'manual', 'returns': {'20d': {}}}] * matured,
-          'summary': {'verdict': [{'source': 'manual', 'horizon': '20d', 'verdict': '值得深挖', 'n': matured,
-                                   'mean': .01, 'beat': .5, 'left_tail': 0.0}]}}
-    hypotheses = {'summary': {'h1': [], 'h3': [], 'h3_overall': {'consistent': 0, 'eligible': 0, 'consistency': None}}}
-    return {'V0': v0, 'V1': {'summary': {'scored': 0, 'compared': 0, 'by_confidence': {}, 'beat_baseline': None}},
-            'H1': hypotheses, 'H3': hypotheses, 'A3': {'summary': []}}
+def test_historical_judgment_scoring_rows_remain_valid_and_ackable(context):
+    from a_share_research import integrity
 
-
-def test_judgment_scoring_runs_on_slow_worker_and_notifies_only_acked_changes(context, monkeypatch):
-    from a_share_research import judgment_scoring, worker
-    ctx, clock = context
+    ctx, _ = context
     conn = ctx.connection
-    outputs = []
-
-    def compute(database, today):
-        assert database == str(ctx.database.resolve())
-        outcome = outputs.pop(0)
-        if isinstance(outcome, Exception):
-            raise judgment_scoring.ScoringError('A3', outcome)
-        return outcome
-
-    monkeypatch.setattr(judgment_scoring, 'compute', compute)
-    first = run(ctx, 'judgment_scoring', '2026-W43')
-    # The web request only queues the week; nothing scores until the slow lane picks it up.
-    assert first['status'] == 'running' and run(ctx, 'judgment_scoring', '2026-W43')['status'] == 'running'
-    outputs.append(scoring_payload(1))
-    assert worker.run_once(conn, 'slow') and not outputs
-    ready = run(ctx, 'judgment_scoring', '2026-W43')
-    # No acknowledged baseline: the first run reports every cohort.
-    assert ready['status'] == 'ready' and ready['text'].startswith('【判断记分周报】2026-10-22\n')
-    assert 'manual' in ready['text'] and '值得深挖' in ready['text']
-    assert 'H3 总体：一致率未定（一致/有效 0/0）' in ready['text']
-    assert ready['state']['V0'] == {'manual': {'20d': 1, '60d': 0, '120d': 0}}
-    assert not judgment_scoring.tick(conn, worker.render_judgment_digest)
-    ack(ctx, ready)
-
-    clock[0] = '2026-10-29T19:07:00+08:00'
-    run(ctx, 'judgment_scoring', '2026-W44')
-    outputs.append(scoring_payload(1))
-    worker.run_once(conn, 'slow')
-    silent = run(ctx, 'judgment_scoring', '2026-W44')
-    assert silent['status'] == 'ready' and silent['text'] == ''
-    ack(ctx, silent)
-
-    clock[0] = '2026-11-05T19:07:00+08:00'
-    run(ctx, 'judgment_scoring', '2026-W45')
-    outputs.append(RuntimeError('行情缺口'))
-    worker.run_once(conn, 'slow')
-    failed = run(ctx, 'judgment_scoring', '2026-W45')
-    assert failed['status'] == 'failed' and failed['state'] is None and failed['error_code'] == 'service_failure'
-    assert failed['error'] == 'A3 RuntimeError'
-    # Asking again reruns the slot as a new attempt; a stale result of the earlier attempt cannot land.
-    stale = conn.execute("SELECT * FROM scheduled_runs WHERE id=?", (failed['run_id'],)).fetchone()
-    retry = invoke(ctx, 'schedule_run', dict(job='judgment_scoring', slot='2026-W45'))['data']
-    assert retry['status'] == 'running' and retry['attempts'] == 2
-    outputs.append(scoring_payload(3))
-    judgment_scoring.execute(conn, stale, worker.render_judgment_digest)
-    assert run(ctx, 'judgment_scoring', '2026-W45')['status'] == 'running'
-    outputs.append(scoring_payload(3))
-    worker.run_once(conn, 'slow')
-    changed = run(ctx, 'judgment_scoring', '2026-W45')
-    assert changed['status'] == 'ready' and changed['text'].startswith('【判断记分周报】2026-11-05\n')
-    assert 'manual' in changed['text'] and '值得深挖' in changed['text']
-    assert 'H3 总体' not in changed['text'] and '估值规则观察进度' not in changed['text']
-
-
-def test_judgment_digest_names_stock_examples_in_the_same_source_verdict_and_horizon():
-    from a_share_research.tools.advisor_text import render_judgment_digest
-    from a_share_research.validation import summarize
-
-    def sample(id_, code, name, source, verdict, **excess):
-        return dict(id=id_, code=code, name=name, source=source, verdict=verdict,
-                    returns={h: {'excess': value} for h, value in excess.items()})
-
     rows = [
-        sample(1, '600001.SH', '最高样本', 'active', '值得继续研究', **{'20d': -.9, '60d': .12}),
-        sample(2, '600001.SH', '重复公司', 'active', '值得继续研究', **{'60d': -.44}),
-        sample(3, '600003.SH', '最低样本', 'active', '值得继续研究', **{'60d': -.31}),
-        sample(4, '600004.SH', '仅到期二十天', 'active', '值得继续研究', **{'20d': .9}),
-        sample(5, '600005.SH', '另一结论', 'active', '需要谨慎', **{'60d': .30}),
-        sample(6, '600006.SH', '仅一例的批次股票', 'batch', '值得继续研究', **{'20d': .06}),
-        sample(7, '600007.SH', None, 'holdings_context', '需要谨慎', **{'20d': 0.0}),
-        sample(8, '600008.SH', '同样高但代码靠后', 'active', '值得继续研究', **{'60d': .12}),
-        sample(9, '600009.SH', '已入样但未到期', 'active', '值得继续研究', latest=.8),
+        ('2026-W43', 'acked', '{"V0":{}}', None, '【判断记分周报】2026-10-22\n'),
+        ('2026-W44', 'ready', '{"V0":{}}', '{}', ''),
+        ('2026-W45', 'failed', None, '{"reported":true}', None),
     ]
-    v0 = dict(rows=rows, summary={'verdict': summarize(rows, 'verdict')})
-    a3 = dict(summary=[dict(rule='pe-percentile-5y', horizon='20d', n=2),
-                       dict(rule='valuation-v1', horizon='20d', n=3),
-                       dict(rule='valuation-v2', horizon='60d', n=1)])
-    _, text = render_judgment_digest({'V0': v0, 'A3': a3}, None, '2026-12-13')
-    assert '中证800全收益' in text and '标准盲研' in text and '历史批次深挖' in text and '知仓研究' in text
-    assert '60个交易日' in text and '20个交易日' in text and '百分点' in text
-    assert '最高样本' in text and '+12.0' in text and '最低样本' in text and '-31.0' in text
-    assert '另一结论' in text and '仅一例的批次股票' in text and '600007.SH' in text
-    for omitted in ('重复公司', '仅到期二十天', '已入样但未到期', '同样高但代码靠后', 'pe-percentile-5y'):
-        assert omitted not in text
-    assert '估值规则观察进度' in text and '近5年市盈率分位' in text
-    assert '估值区间 v1' in text and '估值区间 v2' in text
-    assert '哪套规则更好' in text
-    assert len(text) < 4096
-    v0['rows'] = list(reversed(rows))
-    assert render_judgment_digest({'V0': v0, 'A3': a3}, None, '2026-12-13')[1] == text
+    ids = []
+    for slot, status, state, result, text in rows:
+        run_id = conn.execute(
+            """INSERT INTO scheduled_runs
+               (principal_key_id, job, slot, status, created_at, finished_at, acked_at, state, result, text)
+               VALUES (?, 'judgment_scoring', ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (ctx.principal.key_id, slot, status, '2026-10-22T19:07:00+08:00',
+             '2026-10-22T19:08:00+08:00', '2026-10-22T19:09:00+08:00' if status == 'acked' else None,
+             state, result, text),
+        ).lastrowid
+        ids.append(run_id)
+    conn.commit()
+    acked = ack(ctx, {'run_id': ids[1]})
+    assert acked['job'] == 'judgment_scoring' and acked['status'] == 'acked'
+    problems, _ = integrity.check(ctx.database, ctx.database.parent / 'pdf')
+    assert problems == []

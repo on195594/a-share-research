@@ -351,7 +351,6 @@ def test_tick_propagates_unexpected_error_to_worker_slow_lane(conn, monkeypatch)
     _seed_batch(conn, [{"code": "000001.SZ", "name": "样本", "status": "ok", "total_mv_yi": 100.0, "growth": 0.05}])
     monkeypatch.setattr(consensus_backfill, "tick", lambda: False)
     monkeypatch.setattr(worker.screening, "tick", lambda connection: False)
-    monkeypatch.setattr(worker.judgment_scoring, "tick", lambda connection, render_digest: False)
     monkeypatch.setattr(event_discovery, "DISCLOSURE_PRIORITY_HOUR", -1)
     monkeypatch.setattr(event_discovery, "recent_trade_days", lambda pro, at: (_ for _ in ()).throw(RuntimeError("boom")))
     with pytest.raises(RuntimeError, match="boom"):

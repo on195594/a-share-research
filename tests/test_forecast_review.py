@@ -9,7 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import db, validation
+from a_share_research import db
+from support import offline_scoring
+
+offline = offline_scoring.load()
 
 CAPTURE = json.loads(Path(__file__).with_name('data').joinpath('k7a-forecast-report.json').read_text())['report']
 
@@ -24,14 +27,14 @@ def database(path):
 
 
 def frozen(path):
-    return validation.frozen_forecasts(validation.load_forecasts(database(path)), date(2026, 11, 12))
+    return offline.frozen_forecasts(offline.load_forecasts(database(path)), date(2026, 11, 12))
 
 
 def test_captured_forecasts_keep_width_units_and_pending_outcomes(tmp_path):
     path = tmp_path / 'capture.db'
     items = frozen(path)
     before = path.read_bytes()
-    review = validation.forecast_review(items)
+    review = offline.forecast_review(items)
     assert path.read_bytes() == before
     # Frozen complete blind output from HEAD e0e45dc on report 103, excluding the rendering clock.
     historical = {k: v for k, v in review.items() if k != 'generated_at'}
@@ -51,18 +54,18 @@ def test_captured_forecasts_keep_width_units_and_pending_outcomes(tmp_path):
     assert (group['reports'], group['companies'], group['periods'], group['total']) == (1, 1, 1, 2)
     assert group['beat_baseline'] is None and group['compared'] == 0
     # An ended period without lookup must not be declared still pending or unavailable.
-    ended = validation.frozen_forecasts(items, date(2027, 1, 1))
-    assert validation.forecast_review(ended)['summary']['unchecked'] == 2
+    ended = offline.frozen_forecasts(items, date(2027, 1, 1))
+    assert offline.forecast_review(ended)['summary']['unchecked'] == 2
 
 
 def test_model_metadata_does_not_create_new_sample_slots(tmp_path):
     items = frozen(tmp_path / 'capture.db')
     original = copy.deepcopy(items)
     # Metadata-only variants of the captured forecasts exercise changed model routes.
-    roles = validation.model_roles({'judgment': {'author': {'provider': 'openai-codex', 'model': 'gpt-6.1-sol', 'reasoning': 'high'},
+    roles = offline.model_roles({'judgment': {'author': {'provider': 'openai-codex', 'model': 'gpt-6.1-sol', 'reasoning': 'high'},
                                                 'reviewer': {'provider': 'google', 'model': 'gemini-3.8-flash'}}})
     changed = [dict(i, report=104, created='2026-11-06T09:13:05+08:00', models=roles, profile_sha256="b" * 64) for i in items]
-    review = validation.forecast_review(validation.mark_first(items + changed))
+    review = offline.forecast_review(offline.mark_first(items + changed))
     assert len(review['model_groups']) == 1  # A rerun under another model does not earn a new score.
     assert review['summary']['total'] == 2 and review['summary']['updates'] == 2
     assert review['model_groups'][0]['profile_sha256'] == '未记录'
@@ -71,9 +74,9 @@ def test_model_metadata_does_not_create_new_sample_slots(tmp_path):
     assert len(review['items']) == 4
     assert items == original  # No diagnostics or altered score written back to frozen source records.
     # A later contract selection still precedes first-sample marking, preserving the existing contract semantics.
-    selected = validation.mark_first(validation.filter_contract([dict(i, contract=1) for i in items] +
+    selected = offline.mark_first(offline.filter_contract([dict(i, contract=1) for i in items] +
                                                                  [dict(i, contract=2) for i in changed], 2))
-    group, = validation.forecast_review(selected)['model_groups']
+    group, = offline.forecast_review(selected)['model_groups']
     assert group['contract'] == 2 and group['author'].startswith('openai-codex')
     assert group['reviewer'].endswith('未记录')  # Never infer missing reasoning from current settings.
 
@@ -82,28 +85,27 @@ def test_width_zero_missing_and_negative_denominators_are_explicit(tmp_path):
     item = frozen(tmp_path / 'capture.db')[0]
     # Minimal boundary variants, deliberately not production forecasts or financial observations.
     missing = dict(item, written=dict(item['written'], exact_values={}, values={}))
-    assert validation.forecast_diagnostics(missing)['width_to_baseline'] is None
+    assert offline.forecast_diagnostics(missing)['width_to_baseline'] is None
     written = dict(item['written'], unit='%', exact_values={item['base']: '0'})
     zero = dict(item, written=written, result={'status': 'scored', 'actual': 0})
-    result = validation.forecast_diagnostics(zero)
+    result = offline.forecast_diagnostics(zero)
     assert result['width_to_baseline'] is None and result['width_to_actual'] is None
     assert result['midpoint_absolute_error'] == 230
     negative = dict(zero, written=dict(written, exact_values={item['base']: '-100'}),
                     forecast=dict(item['forecast'], low=-110, high=-90), result={'status': 'scored', 'actual': -100})
-    d = validation.forecast_diagnostics(negative)
+    d = offline.forecast_diagnostics(negative)
     assert d['width_to_baseline'] == .2 and d['width_to_actual'] == .2
     assert d['midpoint_absolute_error'] == d['baseline_absolute_error'] == 0
     assert d['unit'] == '%' and d['difference_unit'] == '百分点'
 
 
 def test_scored_diagnostics_use_real_disclosed_quarter_without_changing_score():
-    from a_share_research import forecasts
     rows = {r['id']: r for r in json.loads(Path(__file__).with_name('data').joinpath('validation_v0.json').read_text())['forecast_table']}
     # Same retrospective deterministic test as test_validation; not prospective model success evidence.
     f = {'metric': 'T.revenue', 'period': '2026-09-30', 'low': 95, 'high': 105, 'confidence': 75}
-    score = forecasts.score(f, '2026-06-30', rows['T.revenue'], rows['T.revenue'])
+    score = offline.score_forecast(f, '2026-06-30', rows['T.revenue'], rows['T.revenue'])
     original = copy.deepcopy(score)
-    d = validation.forecast_diagnostics({'forecast': f, 'base': '2026-06-30', 'written': rows['T.revenue'], 'result': score})
+    d = offline.forecast_diagnostics({'forecast': f, 'base': '2026-06-30', 'written': rows['T.revenue'], 'result': score})
     assert d['width'] == 10
     assert d['midpoint_absolute_error'] == pytest.approx(abs(100 - score['actual']))
     assert d['baseline_absolute_error'] == pytest.approx(abs(score['baseline'] - score['actual']))
@@ -113,9 +115,9 @@ def test_scored_diagnostics_use_real_disclosed_quarter_without_changing_score():
 def test_html_snapshot_is_escaped_readable_and_has_no_automatic_actions(tmp_path):
     items = frozen(tmp_path / 'capture.db')
     items[0]['name'] = '<script>alert(1)</script>'  # Explicit malicious-text variant.
-    review = validation.forecast_review(items)
+    review = offline.forecast_review(items)
     path = tmp_path / 'review.html'
-    validation.write_forecast_html(review, str(path))
+    offline.write_forecast_html(review, str(path))
     html = path.read_text()
     assert '&lt;script&gt;' in html and '<script>' not in html
     assert '未查询兑现' in html
@@ -128,12 +130,12 @@ def test_cli_frozen_has_no_provider_calls_and_emits_additive_json(tmp_path, monk
     before = Path(path).read_bytes()
     def unexpected(*args, **kwargs):
         raise AssertionError('frozen review must not query financial or model providers')
-    monkeypatch.setattr(validation, 'score_forecasts', unexpected)
-    monkeypatch.setattr(validation.market, 'client', unexpected)
+    monkeypatch.setattr(offline, 'score_forecasts', unexpected)
+    monkeypatch.setattr(offline.market, 'client', unexpected)
     output, page = tmp_path / 'review.json', tmp_path / 'review.html'
     monkeypatch.setattr(sys, 'argv', ['validation', '--database', path, '--forecasts', '--frozen',
                                     '--json', str(output), '--html', str(page)])
-    validation.main()
+    offline.main()
     result = json.loads(output.read_text())
     assert result['summary']['scored'] == 0
     assert result['model_groups'][0]['total'] == 2
@@ -165,8 +167,8 @@ def test_cli_all_compared_baselines_distorted(tmp_path, monkeypatch, caplog):
     output, page = tmp_path / "review.json", tmp_path / "review.html"
     monkeypatch.setattr(sys, "argv", ["validation", "--database", path, "--forecasts",
                                      "--json", str(output), "--html", str(page)])
-    with caplog.at_level("INFO", logger=validation.__name__):
-        validation.main()
+    with caplog.at_level("INFO", logger=offline.__name__):
+        offline.main()
 
     summary = json.loads(output.read_text())["summary"]
     assert summary["scored"] == summary["compared"] == summary["distorted_compared"] == 1
@@ -183,7 +185,7 @@ def test_percentage_differences_render_as_points_in_html(tmp_path):
                 result={'status': 'scored', 'actual': 24, 'baseline': 20, 'hit': True,
                         'beat_baseline': True, 'base_restated': False})
     page = tmp_path / 'points.html'
-    validation.write_forecast_html(validation.forecast_review([item]), str(page))
+    offline.write_forecast_html(offline.forecast_review([item]), str(page))
     assert '10.0 百分点' in page.read_text()
 
 
@@ -195,7 +197,7 @@ def test_width_groups_never_mix_confidence_metric_or_unit(tmp_path):
             for c, m, u in [(60, 'T.profit', '亿元'), (75, 'T.profit', '亿元'),
                             (90, 'T.profit', '亿元'), (75, 'T.cash', '亿元'), (75, 'T.profit', '%')]]
     rows.append(dict(rows[0], first=False))
-    group, = validation.forecast_review(rows)['model_groups']
+    group, = offline.forecast_review(rows)['model_groups']
     assert 'median_width_to_baseline' not in group and 'width_compared' not in group
     assert len(group['width_groups']) == 5
     for stratum in group['width_groups']:
@@ -221,9 +223,9 @@ def test_distorted_baseline_shadowed_models_and_confidence_coverage(tmp_path):
                               exact_values={prior_base: '100', prior_period: '120', base: '110'}),
                  forecast=dict(item['forecast'], metric='T.op_cash', low=125, high=145, confidence=60))
     shadowed = dict(clean, report=204, first=False, contract=2,
-                    models=validation.model_roles({'judgment': {'author': {'provider': 'openai-codex', 'model': 'gpt-6.1-sol', 'reasoning': 'high'},
+                    models=offline.model_roles({'judgment': {'author': {'provider': 'openai-codex', 'model': 'gpt-6.1-sol', 'reasoning': 'high'},
                                                                 'reviewer': {'provider': 'openai-codex', 'model': 'gpt-6.1-sol', 'reasoning': 'high'}}}))
-    review = validation.forecast_review([sign_flip, neg_prior, clean, shadowed])
+    review = offline.forecast_review([sign_flip, neg_prior, clean, shadowed])
     assert review['items'][0]['diagnostics']['baseline_note'] == '基期与上年同期异号，比例外推失真'
     assert review['items'][1]['diagnostics']['baseline_note'] == '上年同期基期为负，比例外推失真'
     assert review['items'][2]['diagnostics']['baseline_note'] is None
@@ -246,7 +248,7 @@ def test_distorted_baseline_shadowed_models_and_confidence_coverage(tmp_path):
                                                 'baseline': -1400.0, 'beat_baseline': True, 'restated': False})
     scored_clean = dict(clean, result={'status': 'scored', 'actual': 140.0, 'hit': True,
                                        'baseline': 132.0, 'beat_baseline': False, 'restated': False})
-    scored_review = validation.forecast_review([scored_distorted, scored_clean])
+    scored_review = offline.forecast_review([scored_distorted, scored_clean])
     assert scored_review['summary']['compared'] == 2
     assert scored_review['summary']['beat_baseline'] == pytest.approx(0.5)
     assert scored_review['summary']['distorted_compared'] == 1
@@ -254,7 +256,7 @@ def test_distorted_baseline_shadowed_models_and_confidence_coverage(tmp_path):
     assert scored_review['summary']['clean_beat_baseline'] == pytest.approx(0.0)
 
     html_path = tmp_path / 'diag.html'
-    validation.write_forecast_html(review, str(html_path))
+    offline.write_forecast_html(review, str(html_path))
     assert '外推失真基线' in html_path.read_text()
 
     # When a newer contract has both a new-company first forecast and a shadowed update under the same
@@ -262,11 +264,11 @@ def test_distorted_baseline_shadowed_models_and_confidence_coverage(tmp_path):
     c1_first = dict(clean, contract=1)
     c2_update = dict(c1_first, report=205, contract=2, created='2026-11-13T12:00:00+08:00')
     c2_new = dict(c2_update, report=206, code='000001.SZ')
-    mixed = validation.forecast_review(validation.mark_first([c1_first, c2_update, c2_new]))
+    mixed = offline.forecast_review(offline.mark_first([c1_first, c2_update, c2_new]))
     assert mixed['shadowed_model_groups'] == []
     assert [(x['contract'], x['total']) for x in mixed['contract_independent_first']] == [(2, 2)]
     mixed_html = tmp_path / 'mixed.html'
-    validation.write_forecast_html(mixed, str(mixed_html))
+    offline.write_forecast_html(mixed, str(mixed_html))
     assert '按契约独立去重' in mixed_html.read_text()
 
 
@@ -297,8 +299,8 @@ def test_corrections_are_dropped_before_first_forecast_marking(tmp_path, request
 
     path = stored('correction', FEEDBACK)
     for contract in (None, 0):
-        items = validation.load_forecasts(path, contract)
+        items = offline.load_forecasts(path, contract)
         assert [(i['report'], i['first']) for i in items] == [(CAPTURE['id'], True)] * 2
     # Mutual check: the same earlier run without feedback is ordinary research and takes the first slot.
-    plain = validation.load_forecasts(stored('plain', FEEDBACK | {'feedback': None}))
+    plain = offline.load_forecasts(stored('plain', FEEDBACK | {'feedback': None}))
     assert sorted((i['report'], i['first']) for i in plain) == [(90, True)] * 2 + [(CAPTURE['id'], False)] * 2

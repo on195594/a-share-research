@@ -12,12 +12,14 @@ import sys
 import pytest
 
 from a_share_research.report import UserQuestionRun
-from a_share_research import (agenda, api_keys, db, material as materials, overview, reading, research,
-                              service, validation, zones)
+from a_share_research import api_keys, db, material as materials, overview, reading, research, service
 from a_share_research.account import ledger
 from a_share_research.research_tools import research_methods
 from a_share_research.tools import Context
 from a_share_research.tools.registry import invoke
+from support import offline_scoring
+
+offline = offline_scoring.load()
 
 DATA = Path(__file__).with_name('data')
 SNAPSHOT = {'code': '603606', 'frozen_at': '2026-11-26T10:00:00+08:00', 'status': 'unheld',
@@ -466,15 +468,15 @@ def test_blind_and_holdings_first_samples_do_not_displace_each_other(tmp_path, m
     conn.close()
     path = str(tmp_path / 'app.db')
 
-    assert {(r['id'], r['source']) for r in validation.load_reports(path, 12)} == {
+    assert {(r['id'], r['source']) for r in offline.load_reports(path, 12)} == {
         (700, 'holdings_context'), (701, 'active')}
-    firsts = {(f['report'], validation.row_mode(f)) for f in validation.load_forecasts(path, 12) if f['first']}
+    firsts = {(f['report'], offline.row_mode(f)) for f in offline.load_forecasts(path, 12) if f['first']}
     assert {700, 701} == {report for report, _ in firsts} and (700, 'holdings_context') in firsts
-    review = validation.forecast_review([dict(f, result={'status': 'pending'}) for f in validation.load_forecasts(path)])
-    assert {validation.row_mode(group) for group in review['model_groups']} == {'blind', 'holdings_context'}
-    assert {r['id'] for r in agenda.sample(validation.load_agenda(path, 12))['picked']} == {700, 701}
-    assert {validation.row_mode(r) for r in zones.load_reports(path, 12)} == {'blind', 'holdings_context'}
-    assert zones.load_reports(path, 11) == []
+    review = offline.forecast_review([dict(f, result={'status': 'pending'}) for f in offline.load_forecasts(path)])
+    assert {offline.row_mode(group) for group in review['model_groups']} == {'blind', 'holdings_context'}
+    assert {r['id'] for r in offline.agenda_sample(offline.load_agenda(path, 12))['picked']} == {700, 701}
+    assert {offline.row_mode(r) for r in offline.load_zone_reports(path, 12)} == {'blind', 'holdings_context'}
+    assert offline.load_zone_reports(path, 11) == []
     output = tmp_path / 'scores.json'
 
     def cli(main, *args):
@@ -483,8 +485,8 @@ def test_blind_and_holdings_first_samples_do_not_displace_each_other(tmp_path, m
         main()
         return json.loads(output.read_text())
 
-    result = cli(validation.main, '--forecasts', '--frozen')
-    assert {(g['contract'], validation.row_mode(g), g['reports']) for g in result['model_groups']} == {
+    result = cli(offline.main, '--forecasts', '--frozen')
+    assert {(g['contract'], offline.row_mode(g), g['reports']) for g in result['model_groups']} == {
         (12, 'blind', 1), (12, 'holdings_context', 1)}
     assert result['summary'] == result['holdings_context']['summary']
     assert result['summary']['total'] == 2
@@ -492,18 +494,18 @@ def test_blind_and_holdings_first_samples_do_not_displace_each_other(tmp_path, m
     # The captured benchmark ends before these reports. Use its through-date for the offline calendar.
     capture = json.loads((DATA / 'validation_v0.json').read_text())
     calendar = [day for day in capture['trade_cal'] if day <= max(capture['benchmark'])]
-    monkeypatch.setattr(validation.market, 'client', lambda: object())
-    monkeypatch.setattr(validation.market, 'trade_days', lambda pro, lo, hi: [d for d in calendar if lo <= d <= hi])
-    assert {r['id'] for r in cli(validation.main)['rows']} == {700, 701}
-    stances = cli(validation.main, '--stances')
+    monkeypatch.setattr(offline.market, 'client', lambda: object())
+    monkeypatch.setattr(offline.market, 'trade_days', lambda pro, lo, hi: [d for d in calendar if lo <= d <= hi])
+    assert {r['id'] for r in cli(offline.main)['rows']} == {700, 701}
+    stances = cli(offline.main, '--stances')
     assert stances['summary'] == stances['holdings_context']['summary']
     assert sum(g['n'] for g in stances['summary'].values()) == 1
-    agenda_scores = cli(validation.main, '--agenda')
+    agenda_scores = cli(offline.main, '--agenda')
     assert agenda_scores['groups'] == agenda_scores['holdings_context']['groups']
     assert sum(g['pending_entry'] for g in agenda_scores['groups'].values()) == 1
-    monkeypatch.setattr(zones, 'load_market', lambda *args: (calendar, {row['code']: {
+    monkeypatch.setattr(offline, 'load_zone_market', lambda *args: (calendar, {row['code']: {
         'pe': {}, 'close': {}, 'adjusted': {}}}, {}))
-    zone_scores = cli(zones.main)
+    zone_scores = cli(offline.main, '--zones')
     assert zone_scores['reports'] == zone_scores['holdings_context_reports'] == 1
 
 
@@ -513,7 +515,7 @@ def test_size_cut_points_pool_contracts_but_not_input_modes():
     blind = [{'contract': 12, 'source': 'active', 'mv': v} for v in values]
     aware = blind[0] | {'source': 'holdings_context'}
     earlier = blind[0] | {'contract': 11}
-    validation.assign_size_buckets([*blind, aware, earlier])
+    offline.assign_size_buckets([*blind, aware, earlier])
     assert [r['size'] for r in [earlier, *blind]] == ['小', '小', '中', '中', '大']
 
 

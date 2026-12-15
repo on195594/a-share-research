@@ -1,12 +1,11 @@
-"""K5 agenda ledger and V5 grouping: real reports from production and the 贵州茅台 2025 annual report."""
+"""K5 agenda ledger: real reports from production and the 贵州茅台 2025 annual report."""
 import json
 from copy import deepcopy
-from datetime import datetime
 
 import pytest
 from markupsafe import escape
 
-from a_share_research import agenda, db, reading, service, validation
+from a_share_research import db, reading, service
 from a_share_research.checking import check
 from a_share_research.material import Material
 from a_share_research.prompts import output_schema
@@ -211,69 +210,3 @@ def test_the_report_page_shows_old_wording_status_and_sources_and_older_reports_
     assert 'href="#prior-status"' in html and 'value="prior_status[0]"' in html
     assert 'id="prior-status"' not in page(BODY[39], [])
     conn.close()
-
-
-def scored_row(report_id, code, period, items, completed="2027-04-01T10:00:00+08:00", prior_period="2026-09-30"):
-    return {"id": report_id, "code": code, "name": code, "source": "active", "period": period,
-            "prior_period": prior_period, "prior_status": items, "completed": datetime.fromisoformat(completed)}
-
-
-def test_groups_never_read_an_unknown_as_nothing_having_happened():
-    decided = {"ref": "risks[0]", "status": "仍存在"}
-    assert agenda.group([decided, {"ref": "checkpoints[0]", "status": "已触发"}]) == "存在已发生或已触发"
-    assert agenda.group([decided, {"ref": "checkpoints[0]", "status": "未触发"}]) == "全部判定且无此类事项"
-    assert agenda.group([decided, {"ref": "risks[1]", "status": "无法判断"}]) == "未判明"
-    assert agenda.group([{"ref": "checkpoints[0]", "status": "未到期"}]) == "未判明"
-    assert agenda.group([]) == "未判明"
-
-
-def test_sample_filters_before_deduplicating():
-    item = [{"ref": "risks[0]", "status": "已发生"}]
-    split = agenda.sample([
-        scored_row(1, "A", "2026-12-31", None, "2027-04-01T10:00:00+08:00"),  # earliest, but unrecorded
-        scored_row(2, "A", "2026-09-30", item, "2027-04-02T10:00:00+08:00"),  # same period as its prior
-        scored_row(3, "A", "2026-12-31", item, "2027-04-03T10:00:00+08:00"),
-        scored_row(4, "A", "2026-12-31", item, "2027-04-04T10:00:00+08:00"),  # a rerun of 3
-    ])
-    assert [r["id"] for r in split["picked"]] == [3]
-    assert [r["id"] for r in split["unrecorded"]] == [1] and [r["id"] for r in split["reruns"]] == [2]
-
-
-def test_tally_keeps_undecided_out_of_the_shares_and_names_each_reports_unknowns():
-    result = agenda.tally([scored_row(1, "A", "2026-12-31", [
-        {"ref": "risks[0]", "status": "已发生"}, {"ref": "risks[1]", "status": "仍存在"},
-        {"ref": "risks[2]", "status": "无法判断"}, {"ref": "checkpoints[0]", "status": "未到期"},
-        {"ref": "checkpoints[1]", "status": "已触发"}, {"ref": "checkpoints[2]", "status": "未触发"}])])
-    assert result["occurred"] == 0.5 and result["triggered"] == 0.5
-    assert result["per_report"][0]["unknown"] == pytest.approx(1 / 6)
-    assert agenda.tally([])["occurred"] is None
-
-
-def test_agenda_cli_reads_real_history_without_market_data(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    load(conn)
-    conn.close()
-    loaded = validation.load_agenda(str(tmp_path / "app.db"))
-    assert 39 in {r["id"] for r in loaded} and 37 not in {r["id"] for r in loaded}
-    result = validation.score_agenda(loaded)  # no recorded status yet, so no provider is touched
-    assert result["rows"] == [] and result["unrecorded"] == len(loaded)
-    assert "入样 0 份" in validation.agenda_lines(result)[0]
-
-
-def test_agenda_lines_formats_pooled_returns_without_profile_sha256():
-    result = {
-        "rows": [{"id": 1, "code": "600519", "source": "active", "contract": 24,
-                  "profile_sha256": "abc", "input_mode": "blind"}],
-        "unrecorded": 0, "reruns": 0,
-        "tally": {"counts": {"risks": {"已缓解": 1}, "checkpoints": {"未触发": 1}},
-                  "occurred": 0.0, "triggered": 0.0,
-                  "per_report": [{"id": 1, "code": "600519", "items": 2, "unknown": 0.0}]},
-        "profile_groups": [{"contract": 24, "profile_sha256": "abc", "input_mode": "blind",
-                            "tally": {"occurred": 0.0, "triggered": 0.0}}],
-        "groups": {"全部判定且无此类事项": {"reports": 1, "scored": 1, "pending_entry": 0, "no_market_data": 0}},
-        "returns": validation.summarize(
-            [{"source": "active", "group": "全部判定且无此类事项", "input_mode": "blind",
-              "returns": {"20d": {"excess": 0.025}}}], "group"),
-    }
-    lines = validation.agenda_lines(result)
-    assert any("active·全部判定且无此类事项 20d：n=1" in line for line in lines)
