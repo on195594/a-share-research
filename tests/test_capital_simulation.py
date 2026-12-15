@@ -377,3 +377,14 @@ def test_shared_lot_sizing_and_funding_helpers_preserve_decimal_boundaries():
     assert stock_sell.fees == stock_sell.commission + stock_sell.transfer_fee + stock_sell.stamp_tax
     assert stock_sell.fees + stock_sell.slippage_yuan == stock_sell.known_cost
     assert stock_sell.stamp_tax > 0 and stock_sell.transfer_fee > 0
+
+
+def test_split_legs_retain_per_leg_settlement_and_minimum_commission():
+    split_state = rotation([(A, 'sell', 100), (A, 'sell', 100)])
+    single_state = rotation([(A, 'sell', 200)])
+    split_out = step(split_state, FIRST, quote(10, 10), bps=10)
+    single_out = step(single_state, FIRST, quote(10, 10), bps=10)
+    assert [leg['shares'] for leg in split_out['result']['legs']] == [100, 100]
+    assert [D(leg['cash_delta']) for leg in split_out['result']['legs']] == [D('993.49'), D('993.49')]
+    assert [D(leg['cash_delta']) for leg in single_out['result']['legs']] == [D('1991.98')]
+    assert D(split_out['result']['mark']['adopt_assets']) < D(single_out['result']['mark']['adopt_assets'])

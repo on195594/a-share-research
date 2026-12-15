@@ -841,6 +841,82 @@ def test_capital_scores_book_dedup_independent_of_trade_repeat_key(bound_book):
     assert '重复' in row_1203 and '2026-12-02' in row_1203 and '不计入合计' in row_1203
 
 
+def test_capital_scores_split_vs_single_sell_share_ai_book_but_keep_distinct_trade_keys(bound_book):
+    from datetime import datetime
+    from decimal import Decimal
+    from a_share_research import capital_recommendations as cap_rec, gate
+    from a_share_research.account import ledger as acct_ledger
+    from a_share_research.account.reconciliation import Opening, Snapshot, project
+    from a_share_research.policy import registry
+    from support.policy import scoped_parameters as risk_policy
+
+    _, conn, principal, directory, sha = bound_book
+    params = risk_policy(max_position_risk_pct=9, max_portfolio_risk_pct=20) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+    manifest = registry.register(conn, params)
+    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='split-key-policy', reason='test')
+
+    def save_day(close_day: str, leg_shares: list[int], difference: str, valid_until: str):
+        snap = cap_rec.Snapshot(
+            as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'),
+            account_scope='real', cash=Decimal('5000'), total_assets=Decimal('10000'),
+            holdings={'600001': cap_rec.PricedHolding(500, 500, Decimal('8'), 'A', Decimal('10'))},
+            candidate_closes={}, ready_codes=(), pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'),
+            identity=manifest['identity'], activation_id=active['id'],
+            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
+        )
+        legs = [dict(side='sell', code='600001', shares=s) for s in leg_shares]
+        ruling_legs = [
+            dict(index=i, side='sell', code='600001', requested_shares=s, executed_shares=s, status='executable')
+            for i, s in enumerate(leg_shares)
+        ]
+        saved = cap_rec.save(
+            conn, request_id=cap_rec.task_key('real', close_day), created_by=principal.key_id, snapshot=snap,
+            proposal=dict(decision='change', holdings={'600001': dict(reason='减仓')},
+                          changes=[dict(legs=legs, funding_source='减持', destination='现金',
+                                        reason_vs_keep='示例', invalidating_evidence='无', valid_until=valid_until)]),
+            ruling=dict(legs=ruling_legs, reductions={'600001': {'required_shares': 100}},
+                        cash_after=7000.0, total_stop_risk_pct=5.0),
+            candidate_codes=snap.candidate_closes, close_day=close_day,
+        )
+        conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
+                     (saved['id'], 'a', gate.canonical(dict(result=dict(
+                         legs=[], trades=[], first_fill=close_day, finished=False, checkpoints={},
+                         mark=dict(date=close_day, adopt_assets='10000.00', hold_assets='10000.00', difference=difference))))))
+
+    # Pre-position ledger to hold 500 shares before the recommendations are frozen.
+    init_state = acct_ledger.state(conn, principal, 'a')
+    prep_buy = event('buy', code='600001', shares=400, price='10', broker_id='prep-400', occurred_at='2026-11-30T10:00:00+08:00')
+    prep_after = project(Opening.model_validate(init_state['projection']), [prep_buy])
+    prep_snap = Snapshot(positions=prep_after.positions, cash=prep_after.cash,
+                         market_values={c: Decimal(10) * n for c, n in prep_after.positions.items()},
+                         total_assets=prep_after.cash + sum(Decimal(10) * n for n in prep_after.positions.values()))
+    assert acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
+        expected_version=init_state['version'], events=[prep_buy], evidence_hashes=[sha], snapshot=prep_snap),
+        directory)['status'] == 'posted'
+
+    # Day 1: split 100+100 (valid until 12-02, expired on 12-03). Day 2: single 200 on same book (valid until 12-05).
+    save_day('2026-12-01', [100, 100], '12.00', '2026-12-02')
+    save_day('2026-12-02', [200], '25.00', '2026-12-05')
+
+    # Owner sells 200 on 2026-12-03: matches day 2's single-leg window, NOT day 1's expired split-leg window.
+    state = acct_ledger.state(conn, principal, 'a')
+    trade = event('sell', code='600001', shares=200, price='10', broker_id='single-only', occurred_at='2026-12-03T10:00:00+08:00')
+    after = project(Opening.model_validate(state['projection']), [trade])
+    snap = Snapshot(positions=after.positions, cash=after.cash,
+                    market_values={c: Decimal(10) * n for c, n in after.positions.items()},
+                    total_assets=after.cash + sum(Decimal(10) * n for n in after.positions.values()))
+    assert acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
+        expected_version=state['version'], events=[trade], evidence_hashes=[sha], snapshot=snap), directory)['status'] == 'posted'
+
+    scores = overview.capital_scores(conn, 'real')
+    assert scores['totals']['ai']['latest'] == Decimal('12.00')
+    by_day = {r['close_day']: (r['origin'], r['repeat_of'], r['same_book_as']) for r in scores['rows']}
+    assert by_day == {'2026-12-01': ('ai', None, None), '2026-12-02': ('ai', None, '2026-12-01')}
+    # Because trade repeat keys preserve leg multiplicity, day 2 did NOT extend day 1's split legs (2 legs expired unmatched).
+    assert scores['owner_activity']['unmatched_trades']['count'] == 0
+    assert scores['owner_activity']['unexecuted_legs_count'] == 2
+
+
 def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
     from datetime import date, datetime, timedelta
     from decimal import Decimal

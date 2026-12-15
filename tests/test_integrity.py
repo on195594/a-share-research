@@ -523,6 +523,44 @@ def test_decision_links_and_task_calls_are_listed(backup_source):
         '定时任务 1：result 不是 JSON 对象']
 
 
+@pytest.mark.parametrize('decision, bad_origin, expected_fragment', [
+    ('keep', 'host', '维持建议不应包含裁决归因 origin'),
+    ('change', 'bad', '裁决归因 origin 无效'),
+    ('change', None, '裁决归因 origin 无效'),
+])
+def test_capital_ruling_origin_integrity_rejects_keep_or_invalid_values(backup_source, decision, bad_origin, expected_fragment):
+    from datetime import datetime
+    from decimal import Decimal
+    from a_share_research import capital_recommendations as cap_rec, gate
+    from a_share_research.policy import registry
+    from support.policy import scoped_parameters as risk_policy
+
+    directory, conn, principal, _, _ = backup_source
+    manifest = registry.register(conn, risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10))
+    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='origin-policy', reason='test')
+    snapshot = cap_rec.Snapshot(
+        as_of=datetime.fromisoformat('2026-11-12T15:00:00+08:00'), account_scope='origin-scope',
+        cash=Decimal('10000'), total_assets=Decimal('10000'), holdings={},
+        candidate_closes={}, ready_codes=(), pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'),
+        identity=manifest['identity'], activation_id=active['id'],
+        evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []})
+    base_prop = (dict(decision='keep', holdings={}, changes=[], keep_reason='等待')
+                 if decision == 'keep' else dict(decision='change', holdings={}, changes=[dict(
+                     legs=[dict(side='sell', code='600001', shares=100)],
+                     funding_source='a', destination='b', reason_vs_keep='c',
+                     invalidating_evidence='d', valid_until='2026-12-01')]))
+    frozen_snap = cap_rec.SNAPSHOT.dump_python(snapshot, mode='json', exclude={'posted_batch_id'})
+    ruling = dict(legs=[], reductions={}, cash_after=10000.0, total_stop_risk_pct=0.0, origin=bad_origin)
+    content_hash = gate.digest(dict(snapshot=frozen_snap, proposal=base_prop, ruling=ruling))
+    rec_id, = conn.execute("""
+        INSERT INTO capital_recommendations(request_id, close_day, created_at, created_by, content_hash, snapshot, proposal, ruling)
+        VALUES ('bad-origin', '2026-11-12', ?, ?, ?, ?, ?, ?) RETURNING id
+    """, (db.now(), principal.key_id, content_hash, gate.canonical(frozen_snap),
+          gate.canonical(base_prop), gate.canonical(ruling))).fetchone()
+    conn.close()
+    assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == [f'资金建议 {rec_id}：{expected_fragment}']
+
+
 def test_evidence_directory_and_incomplete_backup_fail_closed(backup_source, tmp_path, monkeypatch, capsys):
     # Unreferenced evidence with no directory is fine: see test_database_without_the_body_hash_column_is_checked_read_only.
     directory, _, _, _ = decision_store(backup_source)

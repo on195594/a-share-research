@@ -68,7 +68,8 @@ def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
     first = ledger.save(conn, **args, parsed=parsed)
     assert first['proposal'] == proposal | dict(holdings={
         '600981': dict(reason='降低单股止损风险', proposed_action='reduce', action='reduce')})
-    assert first['ruling'] == result
+    assert first['ruling'] == result | {'origin': 'ai'}
+    assert 'origin' not in result  # save() does not mutate caller's ruling dict
     assert first['snapshot'] == dict(
         as_of='2026-11-27T15:00:00+08:00', account_scope='fixture-pool', cash='5000', total_assets='13000',
         holdings={'600981': dict(shares=400, sellable_shares=300, stop_loss_20='18', framework='A', suspended=False, close='20')},
@@ -152,8 +153,11 @@ def test_latest_keep_is_scoped_and_uses_append_order(account):
         ledger.save(conn, request_id=request_id, created_by=creator, snapshot=frozen, proposal=proposal,
                     ruling=ruling(frozen, proposal), candidate_codes=frozen.candidate_closes,
                     close_day='2026-11-27', ledger_version=version)
+    first = conn.execute("SELECT id FROM capital_recommendations WHERE request_id='first'").fetchone()
+    assert 'origin' in ledger.get(conn, first[0])['ruling']
     latest = _latest(conn, 'fixture-pool')
     assert latest['request_id'] == 'second'
+    assert 'origin' not in latest['ruling']
     assert latest['proposal']['holdings']['600981'] == dict(action='keep', proposed_action='keep', reason='缺下一期订单数据')
     assert _latest(conn, 'other-pool')['request_id'] == 'third'
 
@@ -709,3 +713,230 @@ def test_home_and_mcp_show_add_trigger_reference_and_benchmark_breakeven_with_le
     assert all('add_trigger_reference' not in leg for leg in legacy_read['recommendation']['changes'][0]['legs'])
     legacy_html = web.home_page(page_request('/'), 'owner').body.decode()
     assert '基准盈亏平衡年化' not in legacy_html and '检查点参考' not in legacy_html
+
+
+def test_split_sell_attribution_follows_cumulative_executed_shares(tmp_path):
+    from a_share_research import capital_material
+    from a_share_research.policy import portfolio_scenario as ps
+
+    with closing(db.migrate_database(tmp_path / 'm2_exp.db')) as conn:
+        owner = api_keys.authenticate(conn, api_keys.create(conn, 'fixture', role='owner'))
+        params = policy(max_position_risk_pct=9, max_portfolio_risk_pct=20) | dict(
+            drawdown_halt_amount=15000, slippage_bps=10, off_account_strategy_cash=0)
+        manifest = registry.register(conn, params)
+        active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='m2-policy', reason='m2 exp')
+
+        def run_case(day: str, raw_legs: list[dict]) -> tuple[ps.Adjudication, dict]:
+            snapshot = ledger.Snapshot(
+                as_of=datetime.fromisoformat(f'{day}T15:00:00+08:00'), account_scope='m2-exp',
+                cash=Decimal('5000'), total_assets=Decimal('10000'),
+                holdings={'600001': ledger.PricedHolding(500, 500, Decimal('8'), 'A', Decimal('10'))},
+                candidate_closes={}, ready_codes=(), addable_codes=(),
+                pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'),
+                identity=manifest['identity'], activation_id=active['id'],
+                evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
+            )
+            proposal = dict(
+                decision='change',
+                holdings={'600001': dict(reason='控制单股止损风险')},
+                changes=[dict(legs=raw_legs, funding_source='减持持仓', destination='现金',
+                              reason_vs_keep='满足超限约束', invalidating_evidence='无', valid_until='2026-12-31')],
+            )
+            parsed = ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes, [], limit=2)
+            adj = ps.adjudicate_plan(
+                snapshot.holdings, {'600001': Decimal('10')},
+                [Leg(**leg) for leg in raw_legs],
+                cash=snapshot.cash, total_assets=snapshot.total_assets,
+                risk_policy=params, pool_drawdown=snapshot.pool_drawdown,
+            )
+            ruled = capital_material.rule(snapshot, params, [Leg(**leg) for leg in raw_legs])
+            saved = ledger.save(
+                conn, request_id=ledger.task_key('m2-exp', day), created_by=owner.key_id,
+                snapshot=snapshot, proposal=proposal, ruling=ruled,
+                candidate_codes=snapshot.candidate_closes, close_day=day, parsed=parsed,
+            )
+            conn.execute('INSERT INTO capital_simulations(recommendation_id, state) VALUES (?, ?)',
+                         (saved['id'], gate.canonical(dict(result=dict(
+                             legs=[], trades=[], first_fill=day, finished=False, checkpoints={},
+                             mark=dict(date=day, adopt_assets='10000.00', hold_assets='10000.00', difference='10.00'))))))
+            return adj, saved
+
+        adj_200, saved_200 = run_case('2026-12-01', [dict(side='sell', code='600001', shares=200)])
+        adj_split, saved_split = run_case('2026-12-02', [
+            dict(side='sell', code='600001', shares=100),
+            dict(side='sell', code='600001', shares=100),
+        ])
+        adj_100, saved_100 = run_case('2026-12-03', [dict(side='sell', code='600001', shares=100)])
+
+        assert adj_200.reductions['600001']['required_shares'] == 100
+        assert [leg.settlement.fees for leg in adj_200.legs] == [Decimal('6.02')]
+        assert [leg.settlement.fees for leg in adj_split.legs] == [Decimal('5.51'), Decimal('5.51')]
+        assert [leg.settlement.fees for leg in adj_100.legs] == [Decimal('5.51')]
+        assert saved_200['ruling']['origin'] == 'ai'
+        assert saved_split['ruling']['origin'] == 'ai'
+        assert saved_100['ruling']['origin'] == 'host'
+
+        rows = {r['close_day']: r for r in overview.capital_scores(conn, 'm2-exp')['rows']}
+        assert rows['2026-12-01']['origin'] == 'ai'
+        assert rows['2026-12-02']['origin'] == 'ai'
+        assert rows['2026-12-03']['origin'] == 'host'
+
+
+def test_attribution_edge_cases_and_legacy_compatibility(tmp_path):
+    from a_share_research import capital_material
+
+    with closing(db.migrate_database(tmp_path / 'm2_edges.db')) as conn:
+        owner = api_keys.authenticate(conn, api_keys.create(conn, 'fixture', role='owner'))
+        params = policy(max_position_risk_pct=9, max_portfolio_risk_pct=25) | dict(
+            drawdown_halt_amount=15000, slippage_bps=10, off_account_strategy_cash=0)
+        manifest = registry.register(conn, params)
+        active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='m2-edge-policy', reason='m2')
+
+        def make_snapshot(scope: str, day: str, holdings: dict, *, addable: tuple[str, ...] = ()) -> ledger.Snapshot:
+            return ledger.Snapshot(
+                as_of=datetime.fromisoformat(f'{day}T15:00:00+08:00'), account_scope=scope,
+                cash=Decimal('5000'), total_assets=Decimal('15000'),
+                holdings=holdings, candidate_closes={'000982': Decimal('10')},
+                ready_codes=('000982',), addable_codes=addable,
+                pool_high_water=Decimal('15000'), pool_drawdown=Decimal('0'),
+                identity=manifest['identity'], activation_id=active['id'],
+                evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
+            )
+
+        def freeze(scope: str, day: str, holdings: dict, changes: list[dict], *, addable: tuple[str, ...] = ()) -> dict:
+            snap = make_snapshot(scope, day, holdings, addable=addable)
+            proposal = dict(
+                decision='change',
+                holdings={code: dict(reason='调整') for code in holdings},
+                changes=changes,
+            )
+            legs = [Leg(**leg) for ch in changes for leg in ch['legs']]
+            ruled = capital_material.rule(snap, params, legs)
+            return ledger.save(
+                conn, request_id=ledger.task_key(scope, day), created_by=owner.key_id,
+                snapshot=snap, proposal=proposal, ruling=ruled,
+                candidate_codes=snap.candidate_closes, close_day=day,
+            )
+
+        base_holding = {'600001': ledger.PricedHolding(500, 500, Decimal('7'), 'A', Decimal('10'))}
+        mk_change = lambda legs: dict(
+            legs=legs, funding_source='减持', destination='现金',
+            reason_vs_keep='示例', invalidating_evidence='无', valid_until='2026-12-31',
+        )
+
+        # 1. Cross-changes split exceeds required_shares -> ai, net_trades=-200, action='reduce'.
+        cross = freeze('cross', '2026-12-01', base_holding, [
+            mk_change([dict(side='sell', code='600001', shares=100)]),
+            mk_change([dict(side='sell', code='600001', shares=100)]),
+        ])
+        assert cross['ruling']['reductions']['600001']['required_shares'] == 100
+        assert cross['ruling']['origin'] == 'ai'
+        assert ledger.net_trades(cross['ruling']['legs']) == {'600001': -200}
+        assert cross['proposal']['holdings']['600001']['action'] == 'reduce'
+
+        # 2. Mixed buy+sell on the same stock (net sell 200 <= required_shares 200) must NOT net out to 'host'.
+        mixed = freeze('mixed', '2026-12-01',
+                       {'600001': ledger.PricedHolding(600, 600, Decimal('7'), 'A', Decimal('10'))},
+                       [mk_change([dict(side='sell', code='600001', shares=300),
+                                   dict(side='buy', code='600001', shares=100)])],
+                       addable=('600001',))
+        assert mixed['ruling']['reductions']['600001']['required_shares'] == 200
+        assert all(leg['status'] == 'executable' for leg in mixed['ruling']['legs'])
+        assert ledger.net_trades(mixed['ruling']['legs']) == {'600001': -200}
+        assert mixed['proposal']['holdings']['600001']['action'] == 'reduce'
+        assert mixed['ruling']['origin'] == 'ai'
+        assert mixed['ruling']['origin'] == ledger.derive_origin(
+            list(reversed(mixed['ruling']['legs'])), mixed['ruling']['reductions'])
+
+        # 3. Partial rejection leaves only a qualifying host sell -> still 'host'.
+        partial = freeze('partial', '2026-12-01',
+                         {'600001': ledger.PricedHolding(500, 200, Decimal('7'), 'A', Decimal('10'))},
+                         [mk_change([dict(side='sell', code='600001', shares=100),
+                                     dict(side='sell', code='600001', shares=400),
+                                     dict(side='buy', code='000982', shares=10000, framework='A')])])
+        assert [leg['executed_shares'] for leg in partial['ruling']['legs']] == [100, 0, 0]
+        assert partial['ruling']['origin'] == 'host'
+
+        # 4. All-rejected change -> origin='ai', action='keep', proposed_action='exit', contributes no totals.
+        all_rej = freeze('all-rejected', '2026-12-01',
+                         {'600001': ledger.PricedHolding(500, 100, Decimal('7'), 'A', Decimal('10'))},
+                         [mk_change([dict(side='sell', code='600001', shares=500)])])
+        assert all_rej['ruling']['origin'] == 'ai'
+        assert all_rej['proposal']['holdings']['600001']['proposed_action'] == 'exit'
+        assert all_rej['proposal']['holdings']['600001']['action'] == 'keep'
+        scores_rej = overview.capital_scores(conn, 'all-rejected')
+        assert [(r['origin'], r['status']) for r in scores_rej['rows']] == [('ai', '无可执行交易')]
+        assert scores_rej['totals'] == {} and scores_rej['weighted_mean_pct'] == {}
+
+        # 5. Multi-stock: both within limit -> 'host'; one within & one over / unreduced / None -> 'ai'.
+        two = {
+            '600001': ledger.PricedHolding(500, 500, Decimal('7'), 'A', Decimal('10')),
+            '600002': ledger.PricedHolding(500, 500, Decimal('7'), 'A', Decimal('10')),
+        }
+        both_ok = freeze('multi-ok', '2026-12-01', two, [mk_change([
+            dict(side='sell', code='600001', shares=100),
+            dict(side='sell', code='600002', shares=100),
+        ])])
+        assert both_ok['ruling']['origin'] == 'host'
+        one_over = freeze('multi-over', '2026-12-01', two, [mk_change([
+            dict(side='sell', code='600001', shares=100),
+            dict(side='sell', code='600002', shares=200),
+        ])])
+        assert one_over['ruling']['origin'] == 'ai'
+        assert ledger.derive_origin(one_over['ruling']['legs'], {'600001': {'required_shares': 100},
+                                                                  '600002': {'required_shares': None}}) == 'ai'
+
+        # 6. Reject external ruling['origin'] on both change and keep.
+        snap_ext = make_snapshot('ext', '2026-12-01', base_holding)
+        change_prop = dict(decision='change', holdings={'600001': dict(reason='调整')},
+                           changes=[mk_change([dict(side='sell', code='600001', shares=100)])])
+        change_rule = capital_material.rule(snap_ext, params, [Leg('sell', '600001', 100)])
+        keep_prop = dict(decision='keep', holdings={'600001': dict(reason='等待')}, changes=[], keep_reason='等待')
+        keep_rule = capital_material.rule(snap_ext, params, [])
+        for bad_origin in ('host', 'ai', None):
+            for req_suffix, prop, ruled in (('chg', change_prop, change_rule), ('keep', keep_prop, keep_rule)):
+                with pytest.raises(ValueError, match='ruling.origin'):
+                    ledger.save(conn, request_id=f'ext-{req_suffix}-{bad_origin}', created_by=owner.key_id,
+                                snapshot=snap_ext, proposal=prop, ruling=ruled | {'origin': bad_origin},
+                                candidate_codes=snap_ext.candidate_closes, close_day='2026-12-01')
+        assert conn.execute("SELECT count(*) FROM capital_recommendations WHERE account_scope='ext'").fetchone()[0] == 0
+
+        # 7. Legacy pre-M2 split-sell without ruling.origin + idempotent retry + mixed DB read.
+        legacy_snap = make_snapshot('legacy-mix', '2026-12-01', base_holding)
+        legacy_legs = [dict(side='sell', code='600001', shares=100), dict(side='sell', code='600001', shares=100)]
+        legacy_prop = dict(decision='change', holdings={'600001': dict(reason='减仓')}, changes=[mk_change(legacy_legs)])
+        legacy_ruling = capital_material.rule(legacy_snap, params, [Leg(**leg) for leg in legacy_legs])
+        assert 'origin' not in legacy_ruling
+        frozen_snap = ledger.SNAPSHOT.dump_python(legacy_snap, mode='json', exclude={'posted_batch_id'})
+        frozen_prop = ledger._resolved(legacy_snap, legacy_prop, legacy_ruling)
+        legacy_hash = gate.digest(dict(snapshot=frozen_snap, proposal=frozen_prop, ruling=legacy_ruling))
+        legacy_req = ledger.task_key('legacy-mix', '2026-12-01')
+        conn.execute("""INSERT INTO capital_recommendations
+            (request_id, close_day, ledger_version, created_at, created_by, content_hash, snapshot, proposal, ruling)
+            VALUES (?, '2026-12-01', NULL, ?, ?, ?, ?, ?, ?)""",
+            (legacy_req, db.now(), owner.key_id, legacy_hash, gate.canonical(frozen_snap),
+             gate.canonical(frozen_prop), gate.canonical(legacy_ruling)))
+        # Idempotent retry against legacy record succeeds without adding origin or changing hash.
+        retried = ledger.save(conn, request_id=legacy_req, created_by=owner.key_id, snapshot=legacy_snap,
+                              proposal=legacy_prop, ruling=legacy_ruling,
+                              candidate_codes=legacy_snap.candidate_closes, close_day='2026-12-01')
+        assert retried['content_hash'] == legacy_hash and 'origin' not in retried['ruling']
+        with pytest.raises(ValueError, match='request_id'):
+            ledger.save(conn, request_id=legacy_req, created_by=owner.key_id, snapshot=legacy_snap,
+                        proposal=legacy_prop | {'holdings': {'600001': {'reason': '修改'}}},
+                        ruling=legacy_ruling, candidate_codes=legacy_snap.candidate_closes, close_day='2026-12-01')
+        # Save a new post-M2 split-sell on the same mixed scope.
+        new_split = freeze('legacy-mix', '2026-12-02', base_holding, [mk_change(legacy_legs)])
+        assert new_split['ruling']['origin'] == 'ai'
+        mix_rows = {r['close_day']: r['origin'] for r in overview.capital_scores(conn, 'legacy-mix')['rows']}
+        assert mix_rows == {'2026-12-01': 'host', '2026-12-02': 'ai'}
+
+        # 8. Corrupted frozen origin is rejected cleanly rather than falling back.
+        for bad in ('invalid', None):
+            with pytest.raises(ValueError, match='归因无效'):
+                ledger.recommendation_origin({'origin': bad, 'legs': [], 'reductions': {}})
+        conn.execute("DROP TRIGGER capital_recommendations_no_update")
+        conn.execute("UPDATE capital_recommendations SET ruling=json_set(ruling, '$.origin', NULL) WHERE id=?",
+                     (new_split['id'],))
+        with pytest.raises(ValueError, match='归因无效'):
+            overview.capital_scores(conn, 'legacy-mix')

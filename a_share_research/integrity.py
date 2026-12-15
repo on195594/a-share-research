@@ -301,6 +301,11 @@ def _check_capital(conn: sqlite3.Connection, problems: list[str]) -> None:
             problems.append(f"资金建议 {row['id']}：引用的政策身份不存在")
         if type(activation) is not int or activation not in activations:
             problems.append(f"资金建议 {row['id']}：引用的政策激活不存在")
+        if "origin" in content["ruling"]:
+            if content["proposal"].get("decision") == "keep":
+                problems.append(f"资金建议 {row['id']}：维持建议不应包含裁决归因 origin")
+            elif content["ruling"]["origin"] not in ("host", "ai"):
+                problems.append(f"资金建议 {row['id']}：裁决归因 origin 无效")
     for row in conn.execute("SELECT id, status, recommendation_id, calls FROM capital_decision_tasks ORDER BY id"):
         try:
             calls = json.loads(row["calls"])

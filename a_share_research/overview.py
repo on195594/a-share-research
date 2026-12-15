@@ -156,16 +156,6 @@ def _ruled_legs(ruled: list[dict], names: dict) -> dict[int, dict]:
     return legs
 
 
-def _origin(legs, reductions) -> str:
-    # A sale within the host's own over-budget reduction measures the v0 risk policy, not AI judgment.
-    executed = [leg for leg in legs if leg['executed_shares']]
-    if executed and all(leg['side'] == 'sell' and leg['code'] in reductions
-                        and reductions[leg['code']].get('required_shares') is not None
-                        and leg['executed_shares'] <= reductions[leg['code']]['required_shares'] for leg in executed):
-        return 'host'
-    return 'ai'
-
-
 _KNOWN_BASIS_DIFFERENCES = (
     '闲置现金模拟自动停放 515800，实盘未买入部分',
     '第二档价格自动模拟止损',
@@ -324,6 +314,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     for row in conn.execute(f"""
         SELECT r.id, r.close_day, r.snapshot ->> '$.as_of' AS as_of,
                r.proposal -> '$.changes' AS changes, r.ruling -> '$.legs' AS legs,
+               r.ruling -> '$.origin' AS origin_json,
                r.ruling -> '$.reductions' AS reductions, r.snapshot -> '$.holdings' AS holdings,
                r.snapshot ->> '$.total_assets' AS total_assets, r.snapshot ->> '$.cash' AS cash, s.result, s.error
         FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
@@ -334,7 +325,12 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         legs = json.loads(row['legs'])
         changes = json.loads(row['changes'])
         holdings = json.loads(row['holdings'])
-        origin = _origin(legs, json.loads(row['reductions'] or '{}'))
+        ruling_for_origin = (
+            {'origin': json.loads(row['origin_json'])}
+            if row['origin_json'] is not None
+            else {'legs': legs, 'reductions': json.loads(row['reductions'] or '{}')}
+        )
+        origin = capital_recommendations.recommendation_origin(ruling_for_origin)
         key = tuple(sorted((leg['side'], leg['code'], holdings.get(leg['code'], {}).get('shares', 0))
                            for leg in legs if leg['executed_shares']))
         trade_repeat, root_id = seen_trades.get(key, (None, row['id']))

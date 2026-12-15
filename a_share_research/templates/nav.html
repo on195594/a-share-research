@@ -78,7 +78,7 @@
   {% endfor %}
   </dl>
   {% endif %}
-  <details class="block"><summary>怎么读</summary><p class="small muted">每条建议独立比较采纳与维持的扣费后资产，单位为元，括号内为占冻结总资产的比例。宿主减仓指不超过超限所需股数的卖出，衡量风险政策；其余计为 AI 自主。同一持仓股数与账内现金下的多份建议是同一笔资金的替代方案，只计首份；单条建议本金加权均值为计入合计的已模拟建议差额之和除以对应冻结总资产之和（模拟窗口重叠，不代表账户累计收益）。</p></details>
+  <details class="block"><summary>怎么读</summary><p class="small muted">每条建议独立比较采纳与维持的扣费后资产，单位为元，括号内为占冻结总资产的比例。宿主减仓指有可执行交易、全部为卖出且每只股票累计卖出不超过超限所需股数的建议，衡量风险政策；其余变动建议计为 AI 自主（历史旧记录沿用写入时的逐腿口径）。同一持仓股数与账内现金下的多份建议是同一笔资金的替代方案，只计首份；单条建议本金加权均值为计入合计的已模拟建议差额之和除以对应冻结总资产之和（模拟窗口重叠，不代表账户累计收益）。</p></details>
   <details class="block">
   <summary>逐条建议 · {{ scores.rows|length }} 条</summary>
   <div class="table-wrap" tabindex="0" role="region" aria-label="建议增值">

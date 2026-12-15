@@ -7,7 +7,7 @@ from decimal import Decimal
 import json
 import re
 import sqlite3
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter, field_validator
 
@@ -140,13 +140,63 @@ def book_key(snapshot: dict) -> tuple:
             tuple(sorted((code, holding['shares']) for code, holding in snapshot['holdings'].items())))
 
 
-def net_trades(ruling_legs: Sequence[dict]) -> dict[str, int]:
+Origin = Literal['host', 'ai']
+
+
+def executed_by_side(ruling_legs: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], int]:
+    """Sum positive executed shares per (code, side) across main proposal ruled legs."""
+    totals: dict[tuple[str, str], int] = {}
+    for leg in ruling_legs:
+        shares = leg['executed_shares']
+        if shares > 0:
+            key = (leg['code'], leg['side'])
+            totals[key] = totals.get(key, 0) + shares
+    return totals
+
+
+def net_trades(ruling_legs: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     """Executable net shares per code, positive for a buy."""
     net: dict[str, int] = {}
-    for leg in ruling_legs:
-        if leg['executed_shares']:
-            net[leg['code']] = net.get(leg['code'], 0) + leg['executed_shares'] * (1 if leg['side'] == 'buy' else -1)
+    for (code, side), shares in executed_by_side(ruling_legs).items():
+        net[code] = net.get(code, 0) + (shares if side == 'buy' else -shares)
     return {code: shares for code, shares in sorted(net.items()) if shares}
+
+
+def derive_origin(ruling_legs: Sequence[Mapping[str, Any]], reductions: Mapping[str, Mapping[str, Any]]) -> Origin:
+    """Attribute a decision to 'host' only when all executable legs are sells within per-code reductions."""
+    totals = executed_by_side(ruling_legs)
+    if not totals:
+        return 'ai'
+    for (code, side), shares in totals.items():
+        if side != 'sell':
+            return 'ai'
+        required = (reductions.get(code) or {}).get('required_shares')
+        if required is None or shares > required:
+            return 'ai'
+    return 'host'
+
+
+def _legacy_origin(ruling_legs: Sequence[Mapping[str, Any]], reductions: Mapping[str, Mapping[str, Any]]) -> Origin:
+    # Pre-M2 compatibility: historical records lacking frozen origin retain per-leg checks so totals do not drift.
+    executed = [leg for leg in ruling_legs if leg['executed_shares']]
+    if executed and all(
+        leg['side'] == 'sell' and leg['code'] in reductions
+        and (reductions[leg['code']] or {}).get('required_shares') is not None
+        and leg['executed_shares'] <= reductions[leg['code']]['required_shares']
+        for leg in executed
+    ):
+        return 'host'
+    return 'ai'
+
+
+def recommendation_origin(ruling: Mapping[str, Any]) -> Origin:
+    """Read frozen recommendation origin, falling back to legacy per-leg attribution only when absent."""
+    if 'origin' in ruling:
+        origin = ruling['origin']
+        if origin == 'host' or origin == 'ai':
+            return origin
+        raise ValueError(f'资金建议裁决归因无效：{origin!r}')
+    return _legacy_origin(ruling['legs'], ruling.get('reductions') or {})
 
 
 def previous_change(conn: sqlite3.Connection, scope: str | None, snapshot: dict, *,
@@ -308,20 +358,26 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
     return parsed
 
 
-def _holding_actions(snapshot: Snapshot, legs: list[dict], quantity: str) -> dict[str, str]:
-    net = dict.fromkeys(snapshot.holdings, 0)
-    for leg in legs:
-        if leg['code'] in net:
-            net[leg['code']] += leg[quantity] if leg['side'] == 'buy' else -leg[quantity]
-    return {code: ('keep' if delta == 0 else 'add' if delta > 0 else
-                   'exit' if -delta >= snapshot.holdings[code].shares else 'reduce')
-            for code, delta in net.items()}
+def _actions_from_net(snapshot: Snapshot, net: Mapping[str, int]) -> dict[str, str]:
+    return {
+        code: ('keep' if delta == 0 else 'add' if delta > 0 else
+               'exit' if -delta >= holding.shares else 'reduce')
+        for code, holding in snapshot.holdings.items()
+        for delta in (net.get(code, 0),)
+    }
 
 
 def _resolved(snapshot: Snapshot, proposal: dict, ruling: dict) -> dict:
-    requested = [leg for change in proposal['changes'] for leg in change['legs']]
-    proposed = _holding_actions(snapshot, requested, 'shares')
-    executable = _holding_actions(snapshot, ruling['legs'], 'executed_shares')
+    requested_net: dict[str, int] = {}
+    for change in proposal['changes']:
+        for leg in change['legs']:
+            code = leg['code']
+            if code in snapshot.holdings:
+                requested_net[code] = requested_net.get(code, 0) + (
+                    leg['shares'] if leg['side'] == 'buy' else -leg['shares']
+                )
+    proposed = _actions_from_net(snapshot, requested_net)
+    executable = _actions_from_net(snapshot, net_trades(ruling['legs']))
     return proposal | {'holdings': {
         code: holding | dict(proposed_action=proposed[code], action=executable[code])
         for code, holding in proposal['holdings'].items()}}
@@ -340,7 +396,9 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
          snapshot: Snapshot, proposal: dict, ruling: dict, candidate_codes: Collection[str],
          close_day: str, ledger_version: int | None = None,
          parsed: Proposal | None = None) -> dict:
-    """Freeze the requested and executable directions only after adjudication."""
+    """Freeze the requested and executable directions and economic origin after adjudication."""
+    if 'origin' in ruling:
+        raise ValueError('ruling.origin 由宿主派生，不得外部传入')
     frozen = SNAPSHOT.dump_python(snapshot, mode='json',
                                   exclude={'posted_batch_id'} if snapshot.posted_batch_id is None else set())
     with nullcontext() if conn.in_transaction else db.transaction(conn):
@@ -359,14 +417,22 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
             if [(i, leg.code, leg.side, leg.shares) for i, leg in enumerate(requested)] != [
                     (leg['index'], leg['code'], leg['side'], leg['requested_shares']) for leg in ruled]:
                 raise ValueError('裁决腿与已校验提案不一致')
-        resolved = _resolved(snapshot, proposal, ruling)
-        content_hash = gate.digest(dict(snapshot=frozen, proposal=resolved, ruling=ruling))
+            include_origin = parsed.decision == 'change'
+        else:
+            stored_ruling = json.loads(row['ruling'])
+            include_origin = ('origin' in stored_ruling) and proposal.get('decision') == 'change'
+        frozen_ruling = (
+            ruling | {'origin': derive_origin(ruling['legs'], ruling.get('reductions') or {})}
+            if include_origin else ruling
+        )
+        resolved = _resolved(snapshot, proposal, frozen_ruling)
+        content_hash = gate.digest(dict(snapshot=frozen, proposal=resolved, ruling=frozen_ruling))
         if row is None:
             row = conn.execute("""INSERT INTO capital_recommendations
                 (request_id, close_day, ledger_version, created_at, created_by, content_hash, snapshot, proposal, ruling)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
                 (request_id, close_day, ledger_version, db.now(), created_by, content_hash,
-                 gate.canonical(frozen), gate.canonical(resolved), gate.canonical(ruling))).fetchone()
+                 gate.canonical(frozen), gate.canonical(resolved), gate.canonical(frozen_ruling))).fetchone()
         elif (row['content_hash'] != content_hash
               or row['close_day'] != close_day
               or row['ledger_version'] != ledger_version):
