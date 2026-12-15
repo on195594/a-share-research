@@ -9,9 +9,9 @@ import re
 import sqlite3
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, TypeAdapter, field_validator
+from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
 
-from a_share_research import db, gate, model_profile, research_queries
+from a_share_research import db, gate, model_profile, research_queries, stance, valuation
 from a_share_research.core.trading_costs import Side
 from a_share_research.account.reconciliation import Code
 from a_share_research.account.positions import PositiveId as Quantity
@@ -23,6 +23,48 @@ from a_share_research.policy.portfolio_scenario import Holding
 @dataclass(frozen=True)
 class PricedHolding(Holding):
     close: Decimal
+
+
+Text = Annotated[str, Field(pattern=r'\S')]
+ConfirmationStatus = Literal['单卡待二检', '缺独立二检', '首卡未覆盖重大披露', '已独立二检']
+StanceAction = Literal['现在分批', '等价格', '回避', '等证据']
+CandidateTrial = Literal['not_ready', 'policy_halted', 'framework_unconfirmed', 'executable', 'blocked', 'not_evaluated']
+FiniteThreshold = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+class Fields(BaseModel, strict=True, extra='forbid'):
+    pass
+
+
+class CandidateEvidence(Fields):
+    code: Code
+    name: Text
+    ready: bool
+    thresholds: list[FiniteThreshold | None] = Field(min_length=1)
+    stance_actions: list[StanceAction] = Field(min_length=1)
+    confirmation: ConfirmationStatus
+    trial: CandidateTrial
+    blocker_code: Text | None = None
+
+    @model_validator(mode='after')
+    def check_consistency(self) -> 'CandidateEvidence':
+        if len(self.stance_actions) != len(self.thresholds):
+            raise ValueError('stance_actions 长度须与 thresholds 一致')
+        if self.ready:
+            if self.confirmation != '已独立二检':
+                raise ValueError('ready=true 的候选 confirmation 须为 已独立二检')
+            if any(t is None for t in self.thresholds):
+                raise ValueError('ready=true 的候选 thresholds 不得含空值')
+            if self.trial == 'not_ready':
+                raise ValueError('ready=true 的候选 trial 不得为 not_ready')
+        elif self.trial != 'not_ready':
+            raise ValueError('ready=false 的候选 trial 须为 not_ready')
+        if self.trial == 'blocked':
+            if self.blocker_code is None:
+                raise ValueError('trial=blocked 须提供 blocker_code')
+        elif self.trial != 'policy_halted' and self.blocker_code is not None:
+            raise ValueError(f'trial={self.trial} 不得携带 blocker_code')
+        return self
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -41,14 +83,10 @@ class Snapshot:
     ready_codes: tuple[str, ...] = ()
     addable_codes: tuple[str, ...] = ()  # Held codes at or below their blind card's buy threshold.
     posted_batch_id: int | None = None
+    candidate_evidence: tuple[CandidateEvidence, ...] | None = None
 
 
 SNAPSHOT = TypeAdapter(Snapshot)
-Text = Annotated[str, Field(pattern=r'\S')]
-
-
-class Fields(BaseModel, strict=True, extra='forbid'):
-    pass
 
 
 class HoldingDecision(Fields):
@@ -392,6 +430,62 @@ def get(conn: sqlite3.Connection, recommendation_id: int) -> dict | None:
     return _record(row) if row is not None else None
 
 
+def validate_candidate_evidence(
+    raw: Any,
+    *,
+    holdings: Any,
+    candidate_closes: Any,
+    ready_codes: Any,
+    ruling_legs: Any,
+) -> list[CandidateEvidence]:
+    """Validate structured candidate evidence against the frozen holdings, closes, readiness, and ruling legs."""
+    if not isinstance(raw, list | tuple):
+        raise ValueError('candidate_evidence 须为列表')
+    if not isinstance(holdings, Mapping) or not isinstance(candidate_closes, Mapping):
+        raise ValueError('快照持仓或候选收盘价无效')
+    if not isinstance(ready_codes, list | tuple) or not all(isinstance(c, str) for c in ready_codes):
+        raise ValueError('ready_codes 须为字符串列表')
+    if not isinstance(ruling_legs, list | tuple):
+        raise ValueError('ruling.legs 须为列表')
+
+    items: list[CandidateEvidence] = []
+    by_code: dict[str, CandidateEvidence] = {}
+    for entry in raw:
+        item = entry if isinstance(entry, CandidateEvidence) else CandidateEvidence.model_validate(entry)
+        if item.code in by_code:
+            raise ValueError(f'candidate_evidence 包含重复代码 {item.code}')
+        if item.code in holdings:
+            raise ValueError(f'candidate_evidence 不得包含已持仓代码 {item.code}')
+        close = valuation.finite_number(candidate_closes.get(item.code))
+        if close is None or close <= 0:
+            raise ValueError(f'candidate_evidence {item.code} 缺少有效快照收盘价')
+        if item.ready:
+            if any(action not in ('等价格', '现在分批') for action in item.stance_actions):
+                raise ValueError(f'ready=true 候选 {item.code} 立场不支持开仓')
+            if any(not stance.within_distance(close, limit, Decimal(0)) for limit in item.thresholds):
+                raise ValueError(f'ready=true 候选 {item.code} 收盘价高于冻结门槛')
+        items.append(item)
+        by_code[item.code] = item
+
+    ready_from_evidence = {item.code for item in items if item.ready}
+    if ready_from_evidence != set(ready_codes):
+        raise ValueError('candidate_evidence 就绪集合与 snapshot.ready_codes 不一致')
+
+    for leg in ruling_legs:
+        if not isinstance(leg, Mapping):
+            raise ValueError('ruling.legs 元素须为对象')
+        code = leg.get('code')
+        executed = leg.get('executed_shares')
+        if (leg.get('side') == 'buy' and type(executed) is int and executed > 0
+                and code not in holdings and code != domain.BENCHMARK):
+            ev = by_code.get(code) if isinstance(code, str) else None
+            if ev is None or not ev.ready:
+                raise ValueError(f'主裁决可执行新开仓买入 {code} 未对应就绪候选证据')
+            if ev.trial in ('policy_halted', 'framework_unconfirmed'):
+                raise ValueError(f'主裁决可执行新开仓买入 {code} 与候选试算状态 {ev.trial} 矛盾')
+    return items
+
+
 def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
          snapshot: Snapshot, proposal: dict, ruling: dict, candidate_codes: Collection[str],
          close_day: str, ledger_version: int | None = None,
@@ -399,8 +493,12 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
     """Freeze the requested and executable directions and economic origin after adjudication."""
     if 'origin' in ruling:
         raise ValueError('ruling.origin 由宿主派生，不得外部传入')
-    frozen = SNAPSHOT.dump_python(snapshot, mode='json',
-                                  exclude={'posted_batch_id'} if snapshot.posted_batch_id is None else set())
+    exclude: set[str] = set()
+    if snapshot.posted_batch_id is None:
+        exclude.add('posted_batch_id')
+    if snapshot.candidate_evidence is None:
+        exclude.add('candidate_evidence')
+    frozen = SNAPSHOT.dump_python(snapshot, mode='json', exclude=exclude)
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()
         if row is None:
@@ -417,6 +515,14 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
             if [(i, leg.code, leg.side, leg.shares) for i, leg in enumerate(requested)] != [
                     (leg['index'], leg['code'], leg['side'], leg['requested_shares']) for leg in ruled]:
                 raise ValueError('裁决腿与已校验提案不一致')
+            if snapshot.candidate_evidence is not None:
+                validate_candidate_evidence(
+                    frozen['candidate_evidence'],
+                    holdings=frozen['holdings'],
+                    candidate_closes=frozen['candidate_closes'],
+                    ready_codes=frozen['ready_codes'],
+                    ruling_legs=ruling['legs'],
+                )
             include_origin = parsed.decision == 'change'
         else:
             stored_ruling = json.loads(row['ruling'])

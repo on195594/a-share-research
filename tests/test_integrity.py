@@ -549,7 +549,7 @@ def test_capital_ruling_origin_integrity_rejects_keep_or_invalid_values(backup_s
                      legs=[dict(side='sell', code='600001', shares=100)],
                      funding_source='a', destination='b', reason_vs_keep='c',
                      invalidating_evidence='d', valid_until='2026-12-01')]))
-    frozen_snap = cap_rec.SNAPSHOT.dump_python(snapshot, mode='json', exclude={'posted_batch_id'})
+    frozen_snap = cap_rec.SNAPSHOT.dump_python(snapshot, mode='json', exclude_none=True)
     ruling = dict(legs=[], reductions={}, cash_after=10000.0, total_stop_risk_pct=0.0, origin=bad_origin)
     content_hash = gate.digest(dict(snapshot=frozen_snap, proposal=base_prop, ruling=ruling))
     rec_id, = conn.execute("""
@@ -654,3 +654,47 @@ def test_linear_calls_verification_matches_db_call_prompt_and_verified_files_cat
     assert integrity.check(db_clean, pdf_dir, verified_files=valid_meta)[0] == []
     tampered_meta = {f"pdf/{pdf_path.name}": {"sha256": pdf_path.stem, "size": 999}}
     assert any("大小与已核验清单不符" in p for p in integrity.check(db_clean, pdf_dir, verified_files=tampered_meta)[0])
+
+
+def test_capital_candidate_evidence_integrity_checks_new_and_legacy_records(backup_source):
+    from datetime import datetime
+    from decimal import Decimal
+    from a_share_research import capital_recommendations as cap_rec, gate
+    from a_share_research.policy import registry
+    from support.policy import scoped_parameters as risk_policy
+
+    directory, conn, principal, _, _ = backup_source
+    manifest = registry.register(conn, risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(
+        drawdown_halt_amount=15000, slippage_bps=10))
+    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='cand-policy', reason='test')
+    ev = cap_rec.CandidateEvidence(
+        code='601899', name='紫金矿业', ready=True, thresholds=[25.0],
+        stance_actions=['等价格'], confirmation='已独立二检', trial='executable',
+    )
+    snap = cap_rec.Snapshot(
+        as_of=datetime.fromisoformat('2026-11-12T15:00:00+08:00'), account_scope='cand-scope',
+        cash=Decimal('10000'), total_assets=Decimal('10000'), holdings={},
+        candidate_closes={'601899': Decimal('24.0')}, ready_codes=('601899',),
+        pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'),
+        identity=manifest['identity'], activation_id=active['id'],
+        evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
+        candidate_evidence=(ev,),
+    )
+    saved = cap_rec.save(
+        conn, request_id='cand-ok', created_by=principal.key_id, snapshot=snap,
+        proposal=dict(decision='keep', holdings={}, changes=[], keep_reason='等待'),
+        ruling=dict(legs=[], reductions={}, cash_after=10000.0, total_stop_risk_pct=0.0),
+        candidate_codes=snap.candidate_closes, close_day='2026-11-12',
+    )
+    assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == []
+
+    # Corrupt candidate_evidence in storage with matching content_hash -> caught by integrity check.
+    conn.execute("DROP TRIGGER capital_recommendations_no_update")
+    bad_snap = dict(saved['snapshot']) | {'candidate_evidence': None}
+    bad_hash = gate.digest(dict(snapshot=bad_snap, proposal=saved['proposal'], ruling=saved['ruling']))
+    conn.execute("UPDATE capital_recommendations SET snapshot=?, content_hash=? WHERE id=?",
+                 (gate.canonical(bad_snap), bad_hash, saved['id']))
+    conn.close()
+    assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == [
+        f"资金建议 {saved['id']}：冻结候选证据无效（candidate_evidence 须为列表）"
+    ]

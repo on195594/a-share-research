@@ -19,7 +19,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from a_share_research import batches, db, gate, research_queries
+from a_share_research import batches, capital_recommendations, db, gate, research_queries
 from a_share_research.report import load_report_body
 from a_share_research.account import audit, evidence, position_store
 from a_share_research.account.cycle_models import CycleAnalysisState
@@ -306,6 +306,17 @@ def _check_capital(conn: sqlite3.Connection, problems: list[str]) -> None:
                 problems.append(f"资金建议 {row['id']}：维持建议不应包含裁决归因 origin")
             elif content["ruling"]["origin"] not in ("host", "ai"):
                 problems.append(f"资金建议 {row['id']}：裁决归因 origin 无效")
+        if "candidate_evidence" in content["snapshot"]:
+            try:
+                capital_recommendations.validate_candidate_evidence(
+                    content["snapshot"]["candidate_evidence"],
+                    holdings=content["snapshot"].get("holdings"),
+                    candidate_closes=content["snapshot"].get("candidate_closes"),
+                    ready_codes=content["snapshot"].get("ready_codes"),
+                    ruling_legs=content["ruling"].get("legs"),
+                )
+            except (TypeError, ValueError) as exc:
+                problems.append(f"资金建议 {row['id']}：冻结候选证据无效（{exc}）")
     for row in conn.execute("SELECT id, status, recommendation_id, calls FROM capital_decision_tasks ORDER BY id"):
         try:
             calls = json.loads(row["calls"])

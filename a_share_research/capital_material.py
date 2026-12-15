@@ -567,6 +567,63 @@ def for_model(material: dict[str, Any]) -> dict[str, Any]:
     return material | dict(candidates=candidates, snapshot=snapshot | dict(candidate_closes=visible))
 
 
+def candidate_evidence(
+    full_material: Mapping[str, Any],
+    model_material: Mapping[str, Any],
+) -> tuple[capital_recommendations.CandidateEvidence, ...]:
+    """Extract minimal structured evidence for the model-visible candidate subset."""
+    full_by_code = {c['code']: c for c in full_material.get('candidates', ())}
+    plans = model_material.get('comparisons') or {}
+    policy_status = plans.get('buy_policy_status') or {}
+    executable_codes = (
+        {p['code'] for p in plans.get('cash_buys', ())}
+        | {p['buy_code'] for p in plans.get('sell_then_buy', ())}
+    )
+    blocked_reasons: dict[str, str] = {}
+    for block in plans.get('blocked_buys', ()):
+        code = block.get('code')
+        if isinstance(code, str) and code not in blocked_reasons:
+            blocked_reasons[code] = block['reason_code']
+
+    evidence: list[capital_recommendations.CandidateEvidence] = []
+    for item in model_material.get('candidates', ()):
+        code = item['code']
+        full_item = full_by_code.get(code, item)
+        if 'stance_actions' in item:
+            actions = list(item['stance_actions'])
+        elif 'period_cards' in full_item:
+            actions = [c['stance_action'] for c in full_item['period_cards']]
+        elif 'stance_actions' in full_item:
+            actions = list(full_item['stance_actions'])
+        else:
+            actions = [full_item['card']['stance_action']]
+
+        if not item['ready']:
+            trial, blocker_code = 'not_ready', None
+        elif policy_status.get('allowed') is False:
+            trial, blocker_code = 'policy_halted', policy_status.get('reason_code')
+        elif 'opening' in item and item['opening']['framework'] is None:
+            trial, blocker_code = 'framework_unconfirmed', None
+        elif code in executable_codes:
+            trial, blocker_code = 'executable', None
+        elif code in blocked_reasons:
+            trial, blocker_code = 'blocked', blocked_reasons[code]
+        else:
+            trial, blocker_code = 'not_evaluated', None
+
+        evidence.append(capital_recommendations.CandidateEvidence.model_validate(dict(
+            code=code,
+            name=item['name'],
+            ready=item['ready'],
+            thresholds=list(item['thresholds']),
+            stance_actions=actions,
+            confirmation=item['confirmation'],
+            trial=trial,
+            blocker_code=blocker_code,
+        )))
+    return tuple(evidence)
+
+
 def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict[str, Any], dict[str, Any]]:
     codes = research_queries.blind_card_codes(conn)
     snapshot = capital_snapshot.freeze(conn, candidate_codes=tuple(codes))

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from a_share_research import agenda, forecasts, gate, market, report as report_body, stance as stances
+from a_share_research import agenda, capital_recommendations, forecasts, gate, market, report as report_body, stance as stances
 from a_share_research.core.stock_codes import to_tushare_stock_code
 from a_share_research.ready_set import RERUN_DISTANCE
 from a_share_research.core.market_data import compact_date, positive_finite
@@ -718,6 +718,23 @@ def excess_returns(pro, database: str, today: date, contract: int | None = None)
             "stance_rows": stance_rows, "stance_contracts": contract_counts(stance_rows)}
 
 
+def _watch_opportunity_reason(close, thresholds, confirmation: str | None, actions) -> str | None:
+    if not thresholds or not stances.within_distance(close, thresholds[0], RERUN_DISTANCE):
+        return None
+    reasons = []
+    if any(t is not None and not stances.within_distance(close, t, Decimal(0)) for t in thresholds):
+        reasons.append("价格未到")
+    if None in thresholds:
+        reasons.append("门槛缺失")
+    if confirmation and confirmation != "已独立二检":
+        reasons.append(confirmation)
+    if any(a and a not in ("等价格", "现在分批") for a in actions):
+        reasons.append("立场不支持")
+    if reasons and not confirmation:
+        reasons.append("确认未记录")
+    return "＋".join(reasons) or "未就绪原因未记录"
+
+
 def opportunity_reason(item: dict, close, plans: dict) -> str | None:
     """Attribute only obstacles recorded at decision time, never a later report or return."""
     if item["ready"]:
@@ -734,25 +751,53 @@ def opportunity_reason(item: dict, close, plans: dict) -> str | None:
                 reason = block["reason_code"]
                 return "现金方案不足一手" if reason == "insufficient_cash" else f"试算受限：{reason}"
         return "无逐股试算记录"
-    limits = item["thresholds"]
-    if not limits or not stances.within_distance(close, limits[0], RERUN_DISTANCE):
-        return None
-    reasons = []
-    if any(t is not None and not stances.within_distance(close, t, Decimal(0)) for t in limits):
-        reasons.append("价格未到")
-    if None in limits:
-        reasons.append("门槛缺失")
-    confirmation = item.get("confirmation")
-    if confirmation and confirmation != "已独立二检":
-        reasons.append(confirmation)
     actions = item.get("stance_actions") or [c["stance_action"] for c in item.get("period_cards", [])]
     if not actions and item.get("card"):
         actions = [item["card"].get("stance_action")]
-    if any(a and a not in ("等价格", "现在分批") for a in actions):
-        reasons.append("立场不支持")
-    if reasons and not confirmation:
-        reasons.append("确认未记录")
-    return "＋".join(reasons) or "未就绪原因未记录"
+    return _watch_opportunity_reason(close, item["thresholds"], item.get("confirmation"), actions)
+
+
+def frozen_opportunity_reason(item: capital_recommendations.CandidateEvidence, close) -> str | None:
+    """Attribute obstacles directly from validated structured candidate evidence."""
+    if item.ready:
+        if item.trial == 'policy_halted':
+            return '政策停买'
+        if item.trial == 'framework_unconfirmed':
+            return '开仓框架未确认'
+        if item.trial == 'executable':
+            return '已就绪未选'
+        if item.trial == 'blocked':
+            return '现金方案不足一手' if item.blocker_code == 'insufficient_cash' else f'试算受限：{item.blocker_code}'
+        return '无逐股试算记录'
+    return _watch_opportunity_reason(close, item.thresholds, item.confirmation, item.stance_actions)
+
+
+def _legacy_opportunity_records(
+    key: int, day: str, completed: datetime, snapshot: dict, bought: set[str], message: str | None,
+) -> list[tuple[tuple[str, str, str], dict]] | None:
+    # Pre-M3 compatibility: legacy decisions without frozen candidate_evidence read the final call message.
+    if not message or "ready_codes" not in snapshot:
+        return None
+    material = json.loads(message)
+    if material['close_day'] != day:
+        raise ValueError(f"资金建议 #{key} 材料收盘日不符")
+    records: list[tuple[tuple[str, str, str], dict]] = []
+    for item in material["candidates"]:
+        code = item["code"]
+        if code in bought or code in snapshot["holdings"]:
+            continue
+        close = snapshot["candidate_closes"].get(code)
+        if item["ready"] != (code in snapshot["ready_codes"]):
+            raise ValueError(f"资金建议 #{key} 候选与冻结记录不符")
+        reason = opportunity_reason(item, close, material.get("comparisons", {}))
+        if reason is not None:
+            records.append((
+                (code, day[:7], reason),
+                dict(id=key, code=to_tushare_stock_code(code), name=item["name"], close_day=day,
+                     completed=completed, source="未建议开仓", reason=reason,
+                     close=close, thresholds=item["thresholds"], confirmation=item.get("confirmation")),
+            ))
+    return records
 
 
 def opportunity_samples(database: str) -> tuple[list[dict], list[int]]:
@@ -768,33 +813,45 @@ def opportunity_samples(database: str) -> tuple[list[dict], list[int]]:
                 GROUP BY close_day
             )
             SELECT r.id, r.close_day, r.created_at, r.snapshot, r.proposal, r.ruling, r.content_hash,
-                   coalesce(t.calls ->> '$[#-1].messages[1].content[0].text', t.calls ->> '$[#-1].messages[1].content')
+                   CASE WHEN r.snapshot -> '$.candidate_evidence' IS NULL
+                        THEN coalesce(t.calls ->> '$[#-1].messages[1].content[0].text', t.calls ->> '$[#-1].messages[1].content')
+                   END
             FROM daily JOIN capital_recommendations r USING(id)
             LEFT JOIN capital_decision_tasks t ON t.recommendation_id = r.id ORDER BY r.close_day
         """):
             snapshot, ruling = json.loads(frozen), json.loads(ruling)
             if gate.digest(dict(snapshot=snapshot, proposal=json.loads(proposal), ruling=ruling)) != digest:
                 raise ValueError(f"资金建议 #{key} 冻结内容校验失败")
-            if not message or "ready_codes" not in snapshot:
-                missing.append(key)
-                continue
-            material = json.loads(message)
-            if material['close_day'] != day:
-                raise ValueError(f"资金建议 #{key} 材料收盘日不符")
             bought = {leg["code"] for leg in ruling["legs"] if leg["side"] == "buy" and leg["executed_shares"] > 0}
-            for item in material["candidates"]:
-                code = item["code"]
-                if code in bought or code in snapshot["holdings"]:
-                    continue
-                close = snapshot["candidate_closes"].get(code)
-                if item["ready"] != (code in snapshot["ready_codes"]):
-                    raise ValueError(f"资金建议 #{key} 候选与冻结记录不符")
-                reason = opportunity_reason(item, close, material.get("comparisons", {}))
-                if reason is not None:
-                    first.setdefault((code, day[:7], reason), dict(
-                        id=key, code=to_tushare_stock_code(code), name=item["name"], close_day=day,
-                        completed=datetime.fromisoformat(created), source="未建议开仓", reason=reason,
-                        close=close, thresholds=item["thresholds"], confirmation=item.get("confirmation")))
+            completed = datetime.fromisoformat(created)
+            if "candidate_evidence" in snapshot:
+                try:
+                    evidence = capital_recommendations.validate_candidate_evidence(
+                        snapshot["candidate_evidence"],
+                        holdings=snapshot.get("holdings"),
+                        candidate_closes=snapshot.get("candidate_closes"),
+                        ready_codes=snapshot.get("ready_codes"),
+                        ruling_legs=ruling.get("legs"),
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"资金建议 #{key} 冻结候选证据无效：{exc}") from exc
+                for item in evidence:
+                    if item.code in bought:
+                        continue
+                    close = snapshot["candidate_closes"][item.code]
+                    reason = frozen_opportunity_reason(item, close)
+                    if reason is not None:
+                        first.setdefault((item.code, day[:7], reason), dict(
+                            id=key, code=to_tushare_stock_code(item.code), name=item.name, close_day=day,
+                            completed=completed, source="未建议开仓", reason=reason,
+                            close=close, thresholds=list(item.thresholds), confirmation=item.confirmation))
+                continue
+            records = _legacy_opportunity_records(key, day, completed, snapshot, bought, message)
+            if records is None:
+                missing.append(key)
+            else:
+                for dedup_key, sample in records:
+                    first.setdefault(dedup_key, sample)
     return list(first.values()), missing
 
 

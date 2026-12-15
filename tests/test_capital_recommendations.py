@@ -907,7 +907,7 @@ def test_attribution_edge_cases_and_legacy_compatibility(tmp_path):
         legacy_prop = dict(decision='change', holdings={'600001': dict(reason='减仓')}, changes=[mk_change(legacy_legs)])
         legacy_ruling = capital_material.rule(legacy_snap, params, [Leg(**leg) for leg in legacy_legs])
         assert 'origin' not in legacy_ruling
-        frozen_snap = ledger.SNAPSHOT.dump_python(legacy_snap, mode='json', exclude={'posted_batch_id'})
+        frozen_snap = ledger.SNAPSHOT.dump_python(legacy_snap, mode='json', exclude_none=True)
         frozen_prop = ledger._resolved(legacy_snap, legacy_prop, legacy_ruling)
         legacy_hash = gate.digest(dict(snapshot=frozen_snap, proposal=frozen_prop, ruling=legacy_ruling))
         legacy_req = ledger.task_key('legacy-mix', '2026-12-01')
@@ -940,3 +940,67 @@ def test_attribution_edge_cases_and_legacy_compatibility(tmp_path):
                      (new_split['id'],))
         with pytest.raises(ValueError, match='归因无效'):
             overview.capital_scores(conn, 'legacy-mix')
+
+
+def test_candidate_evidence_freezing_and_invariant_validation(account):
+    conn, creator, snapshot = account
+    keep = dict(decision='keep', holdings={'600981': dict(reason='等待')}, changes=[], keep_reason='等待订单')
+    keep_ruling = ruling(snapshot, keep)
+
+    # Extra far-away closes in candidate_closes are allowed while candidate_evidence covers only visible subset.
+    ready_item = ledger.CandidateEvidence(
+        code='000982', name='丙公司', ready=True, thresholds=[11.0],
+        stance_actions=['等价格'], confirmation='已独立二检', trial='executable', blocker_code=None,
+    )
+    extra_close_snap = replace(
+        snapshot,
+        candidate_closes={'000982': Decimal('10.25'), '600999': Decimal('50.00')},
+        ready_codes=('000982',),
+        candidate_evidence=(ready_item,),
+    )
+    saved = ledger.save(conn, request_id='cand-ev-valid', created_by=creator, snapshot=extra_close_snap,
+                        proposal=keep, ruling=keep_ruling, candidate_codes=extra_close_snap.candidate_closes,
+                        close_day='2026-11-27')
+    assert saved['snapshot']['candidate_evidence'] == [ready_item.model_dump()]
+
+    # Explicit empty tuple serializes [] (distinct from None which omits the key).
+    empty_snap = replace(snapshot, ready_codes=(), candidate_evidence=())
+    saved_empty = ledger.save(conn, request_id='cand-ev-empty', created_by=creator, snapshot=empty_snap,
+                              proposal=keep, ruling=keep_ruling, candidate_codes=empty_snap.candidate_closes,
+                              close_day='2026-11-28')
+    assert saved_empty['snapshot']['candidate_evidence'] == []
+
+    # Invalid structured candidate evidence payloads rejected on validate / save.
+    with pytest.raises(ValueError, match='ready_codes'):
+        ledger.save(conn, request_id='cand-ev-mismatch', created_by=creator,
+                    snapshot=replace(snapshot, ready_codes=('000982',), candidate_evidence=()),
+                    proposal=keep, ruling=keep_ruling, candidate_codes=snapshot.candidate_closes,
+                    close_day='2026-11-29')
+    base_frozen = dict(
+        holdings=saved['snapshot']['holdings'],
+        candidate_closes={'000982': '10.25'},
+        ready_codes=['000982'],
+        ruling_legs=[],
+    )
+    valid_raw = ready_item.model_dump()
+    for invalid_raw in (
+        None,
+        {},
+        [valid_raw | {'code': 'bad'}],
+        [valid_raw, valid_raw],  # duplicate code
+        [valid_raw | {'code': '600981'}],  # already held
+        [valid_raw | {'thresholds': [11.0, 12.0]}],  # stance_actions length mismatch
+        [valid_raw | {'trial': 'blocked', 'blocker_code': None}],
+        [valid_raw | {'thresholds': [9.0]}],  # close > threshold for ready=True
+        [valid_raw | {'stance_actions': ['回避']}],  # unsupported stance for ready=True
+        [valid_raw | {'confirmation': '缺独立二检'}],
+        [valid_raw | {'trial': 'not_ready'}],
+    ):
+        with pytest.raises(ValueError):
+            ledger.validate_candidate_evidence(invalid_raw, **base_frozen)
+
+    # Executable opening buy leg contradicting policy_halted / framework_unconfirmed fails validation.
+    halted = valid_raw | {'trial': 'policy_halted', 'blocker_code': 'drawdown_halt'}
+    buy_leg = [dict(index=0, side='buy', code='000982', requested_shares=100, executed_shares=100, status='executable')]
+    with pytest.raises(ValueError, match='矛盾'):
+        ledger.validate_candidate_evidence([halted], **(base_frozen | {'ruling_legs': buy_leg}))

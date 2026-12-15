@@ -449,10 +449,91 @@ def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account,
 
     # Failed tasks retain their original calls on retry. Only the final attempt supplied the frozen advice.
     from a_share_research import validation
+    rec = capital_recommendations.get(conn, 1)
+    assert rec['snapshot']['candidate_evidence'] == [dict(
+        code='601899', name='紫金矿业', ready=False,
+        thresholds=near['thresholds'], stance_actions=near['stance_actions'],
+        confirmation='缺独立二检', trial='not_ready', blocker_code=None,
+    )]
+    assert not {'card', 'opening', 'period_cards'} & rec['snapshot']['candidate_evidence'][0].keys()
+    db_path = conn.execute('PRAGMA database_list').fetchone()[2]
+    before_samples, before_missing = validation.opportunity_samples(db_path)
+    assert not before_missing and len(before_samples) == 1
+    assert before_samples[0]['code'] == '601899.SH' and before_samples[0]['reason'] == '缺独立二检'
+    # Prepending stale/reordered call messages, wiping calls, or removing the task row cannot alter replay.
     conn.execute('UPDATE capital_decision_tasks SET calls=?', (json.dumps([{'messages': []}, *json.loads(calls)]),))
-    samples, missing = validation.opportunity_samples(conn.execute('PRAGMA database_list').fetchone()[2])
-    assert not missing and len(samples) == 1
-    assert samples[0]['code'] == '601899.SH' and samples[0]['reason'] == '缺独立二检'
+    assert validation.opportunity_samples(db_path) == (before_samples, [])
+    conn.execute("UPDATE capital_decision_tasks SET calls='[]'")
+    assert validation.opportunity_samples(db_path) == (before_samples, [])
+    conn.execute('DELETE FROM capital_decision_tasks')
+    assert validation.opportunity_samples(db_path) == (before_samples, [])
+
+
+def test_failed_retry_and_empty_candidate_evidence_isolation(ready_account, monkeypatch):
+    from a_share_research import validation
+
+    ctx, _ = ready_account
+    conn = ctx.connection
+    db_path = conn.execute('PRAGMA database_list').fetchone()[2]
+    orig_fetch = market.fetch_monitor_price_quotes
+    price_override: dict[str, float] = {}
+    quote_day_now = CLOSE.date().isoformat()
+
+    def dynamic_prices(codes, industry_cache, quote_day=None):
+        quotes, industries = orig_fetch(codes, industry_cache, quote_day)
+        for c, q in list(quotes.items()):
+            px = price_override.get(c, q.price)
+            quotes[c] = replace(q, price=px, quote_date=quote_day_now)
+        return quotes, industries
+
+    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', dynamic_prices)
+    monkeypatch.setattr(
+        market.CloseHistory,
+        'trading_days',
+        lambda self, start, end: {d for d in (CLOSE.date(), MONDAY.date()) if start <= d <= end},
+    )
+
+    # Attempt 1 sees 601899 as a near-miss watch candidate, but fails before freezing.
+    publish_sample(conn, SAMPLES[2])
+    task_info = invoke(ctx, 'capital_decision_request', {})['data']
+    scripted(monkeypatch, [buy(10000)])
+    assert capital_decide.tick(conn)
+    assert conn.execute('SELECT status FROM capital_decision_tasks WHERE id=?', (task_info['task_id'],)).fetchone()[0] == 'failed'
+    stale_calls, = conn.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (task_info['task_id'],)).fetchone()
+    assert len(json.loads(stale_calls)) == 1
+
+    # Before retry, 601899 rises well past the 10% watch band -> retry sees 0 visible candidates and freezes [].
+    price_override['601899'] = 200.0
+    assert invoke(ctx, 'capital_decision_request', {})['data']['task_id'] == task_info['task_id']
+    replies = scripted(monkeypatch, [KEEP])
+    assert capital_decide.tick(conn) and not replies[0].is_error
+    frozen = capital_recommendations.get(conn, 1)
+    assert frozen['snapshot']['candidate_evidence'] == []
+    # New format empty list means zero visible candidates at decision time (NOT missing), ignoring attempt 1's calls!
+    assert validation.opportunity_samples(db_path) == ([], [])
+
+    # When 002946 is confirmed ready and actually bought on another close, executed buy is excluded from opportunities.
+    quote_day_now = MONDAY.date().isoformat()
+    monkeypatch.setattr(db, 'now', lambda: MONDAY.isoformat())
+    publish_sample(conn, SAMPLES[1])
+    publish_sample(conn, SAMPLES[3], request=BlindSecondCheckRun())
+    price_override['002946'] = 16.0
+    invoke(ctx, 'capital_decision_request', {})
+    buy_milk = dict(decision='change', holdings={}, changes=[dict(
+        legs=[dict(side='buy', code='002946', shares=100, framework='E')],
+        funding_source='账户现金', destination='买入新乳业', reason_vs_keep='独立二检且价格达门槛',
+        invalidating_evidence='毛利率下滑', valid_until='2026-12-10')])
+    replies = scripted(monkeypatch, [buy_milk])
+    assert capital_decide.tick(conn) and not replies[0].is_error
+    bought_rec = capital_recommendations.get(conn, 2)
+    assert bought_rec['snapshot']['candidate_evidence'] == [dict(
+        code='002946', name='新乳业', ready=True,
+        thresholds=[SAMPLES[3]['body']['stance_calc']['price'], SAMPLES[1]['body']['valuation_calc']['v2']['support_below']],
+        stance_actions=[SAMPLES[3]['body']['stance_calc']['action'], SAMPLES[1]['body']['stance_calc']['action']],
+        confirmation='已独立二检',
+        trial='executable', blocker_code=None,
+    )]
+    assert validation.opportunity_samples(db_path) == ([], [])
 
 
 def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_account, monkeypatch):

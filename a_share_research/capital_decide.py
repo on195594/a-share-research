@@ -2,6 +2,7 @@
 import logging
 import time
 from collections.abc import Iterable
+from dataclasses import replace
 
 import anyio
 from jsonschema import Draft202012Validator
@@ -64,8 +65,9 @@ class CapitalSession:
         self.request_id, self.created_by = task['request_id'], task['created_by']
         self.close_day, self.ledger_version = task['close_day'], task['ledger_version']
         self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
-        material = capital_material.for_model(material)
-        self.snapshot, self.parameters, self.material = snapshot, parameters, material
+        model_material = capital_material.for_model(material)
+        self._candidate_evidence = capital_material.candidate_evidence(material, model_material)
+        self.snapshot, self.parameters, self.material = snapshot, parameters, model_material
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
         self.gaps = {code: card['gaps'] for code, card in self.cards.items() if card and card['gaps']}
@@ -151,9 +153,10 @@ class CapitalSession:
         if problems and self.attempt < self.limit:
             self.problem = '；'.join(p['detail'] for p in problems)
             return _receipt({'legs': problems}, error=True)
+        snapshot = replace(self.snapshot, candidate_evidence=self._candidate_evidence)
         with db.transaction(self.conn):
             record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
-                                                  snapshot=self.snapshot, proposal=proposal, ruling=ruling,
+                                                  snapshot=snapshot, proposal=proposal, ruling=ruling,
                                                   candidate_codes=self.candidate_names, close_day=self.close_day,
                                                   ledger_version=self.ledger_version, parsed=parsed)
             names = self.material['holding_names'] | self.candidate_names
