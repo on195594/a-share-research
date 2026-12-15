@@ -8,7 +8,7 @@
 
 | 包 | 基线缺口 | 状态及验收依据 |
 |---|---|---|
-| M1 | `overview.current_attention` 核对账本水位，`capital_snapshot.freeze` 选回执时核对政策身份与激活编号，未比对回执的账户水位 | 待实施；已隔离复现 |
+| M1 | `overview.current_attention` 核对账本水位，`capital_snapshot.freeze` 选回执时核对政策身份与激活编号，未比对回执的账户水位 | 已完成；`make test`（3356 passed, 4 skipped）、`make check`（ruff/ty/layering 5 passed）、`make policy`（含真实样本 497 passed）、prod 备份只读核验 3 条监控与 `registry.inspect` 0 异常 |
 | M2 | `overview._origin` 按单腿而非同标的累计卖出量分类 | 待实施；已隔离复现 |
 | M3 | `validation.opportunity_samples` 从末轮调用消息还原候选证据 | 待实施；须验证脱离调用消息仍能复盘 |
 | M4 | `previous_change` 传入收盘日、净股数和有效期，未提供旧方案按今日条件的重估 | 待实施；依赖 M2 |

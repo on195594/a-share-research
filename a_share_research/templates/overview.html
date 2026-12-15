@@ -10,9 +10,9 @@
 {% set policy = view.policy %}
 {% set account = view.account %}
 {# Level 1: what the account is worth and how much of it is at risk, as the latest evaluation valued it. #}
-{% set figures = policy.figures if policy and policy.figures is defined else none %}
+{% set figures = policy.figures if policy and policy.current and policy.figures is defined else none %}
 {{ stat_cards(figures) }}
-{% if policy %}<div class="small muted">{{ policy_link(policy, account) }}</div>{% endif %}
+{% if policy %}<div class="small muted">{{ policy_link(policy) }}</div>{% endif %}
 <nav class="actions portfolio-actions" aria-label="账户操作"><a class="btn secondary" href="/account/ledger/new">记一笔成交</a>
   <a class="btn secondary" href="/account/evidence">上传凭证</a>
   <a class="btn secondary" href="/account/nav">账户收益</a>
@@ -50,7 +50,7 @@
 <h2 id="portfolio-holdings">持仓 {{ view.holdings|length }} 家</h2>
 <ul class="holdings" id="holdings">
 {% for company in view.holdings %}
-{{ holding_row(company, stale=alerts is none) }}
+{{ holding_row(company) }}
 {% endfor %}
 </ul>
 </section>

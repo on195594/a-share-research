@@ -11,7 +11,7 @@ import pytest
 
 from support.continuation import insert_captured_report
 from a_share_research.report import UserQuestionRun
-from a_share_research import api_keys, capital_material, capital_recommendations, capital_snapshot, db, gate, market
+from a_share_research import api_keys, capital_material, capital_recommendations, capital_snapshot, db, gate, market, overview
 from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
 from a_share_research.core.market_data import MarketDataError, MarketDataResult
@@ -287,6 +287,10 @@ def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatc
     before = ['600991', '600992', '600993', '600994']
     assert batches == [before, before + ['600995']]
     assert (frozen.holdings['600995'].shares, frozen.cash, frozen.total_assets) == (100, 15673, 21923)
+    assert overview.portfolio_alerts(conn) is None
+    assert frozen.evidence_refs['monitor_evaluation_ids'] == []
+    assert capital_material._monitor(conn, frozen.evidence_refs['monitor_evaluation_ids']) is None
+    assert overview.monitor_detail(conn, 1)['id'] == 1
 
 
 @pytest.mark.parametrize('switches', [1, 2])
@@ -1060,3 +1064,84 @@ def test_benchmark_breakeven_annual_return_derivation_and_inapplicable_cases():
     # 4e. Mathematical boundary: expected_net_diff <= -released has no real annual rate
     assert capital_material._benchmark_breakeven_annual_return(Decimal('-1000'), Decimal('-1000'), Decimal('2')) is None
     assert capital_material._benchmark_breakeven_annual_return(Decimal('-1500'), Decimal('-1000'), Decimal('2')) is None
+
+
+def test_current_monitor_applicability_across_freeze_overview_and_holdings(account, tmp_path, monkeypatch):
+    from a_share_research.account import cycle_store
+    from support.account_analysis import open_alert, request as analysis_request
+
+    conn, owner = account
+    directory = tmp_path / 'account-evidence'
+    sha = conn.execute('SELECT opening_evidence FROM account_books').fetchone()[0]
+    if not (directory / sha).exists():
+        evidence.store(directory, b'fictional cash opening and trades')
+
+    # Initially receipt 1 matches watermarks and active policy.
+    frozen0 = capital_snapshot.freeze(conn)
+    assert frozen0.evidence_refs['monitor_evaluation_ids'] == [1]
+    assert overview.portfolio_alerts(conn)['path'] == '/policy/evaluations/1'
+    assert overview.portfolio_overview(conn)['policy']['current'] is True
+
+    # Dividend check watermark advance ONLY must NOT invalidate monitor.
+    cycle_id, = conn.execute(
+        "SELECT c.value ->> '$.cycle_id' FROM account_position_books b, json_each(b.projection, '$.cycles') c "
+        "WHERE b.account_id='fixture' AND c.value ->> '$.code'='600991' AND c.value ->> '$.exit_date' IS NULL"
+    ).fetchone()
+    cycle_store.advance_dividend_watermark(conn, 'fixture', cycle_id, '2026-12-01',
+                                           expected_version=None, actor_key_id=owner.key_id)
+    assert capital_snapshot.freeze(conn).evidence_refs['monitor_evaluation_ids'] == [1]
+    assert overview.portfolio_alerts(conn)['path'] == '/policy/evaluations/1'
+    assert overview.portfolio_overview(conn)['policy']['current'] is True
+
+    # 1. Re-activating the SAME policy (same identity, new activation_id) invalidates monitor everywhere without fallback.
+    active = registry._current(conn)
+    act2 = registry.activate(conn, active['identity'], expected_id=active['id'],
+                             request_id='reactivate-same', reason='same-policy-reactivation')
+    frozen1 = capital_snapshot.freeze(conn)
+    assert frozen1.evidence_refs['monitor_evaluation_ids'] == []
+    _, _, material1 = capital_material.prepare(conn)
+    assert material1['monitor'] is None
+    assert material1['position_references']['portfolio_risk_pct'] > 0
+    assert '600991' in material1['position_references']['reference_reductions']
+    assert overview.portfolio_alerts(conn) is None
+    assert overview.portfolio_overview(conn)['attention'] is None
+    assert overview.portfolio_overview(conn)['policy']['current'] is False
+    assert overview.holdings_snapshot(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
+    assert overview.monitor_detail(conn, 1)['id'] == 1
+
+    # Save fresh monitor #2 under activation 2 via real cycle_facts capture.
+    monkeypatch.setattr(market, 'quote_session', lambda now: AS_OF.date().isoformat())
+
+    def save_fresh_monitor(req_id: str, activation_id: int) -> dict:
+        return policy_service.evaluate_monitor(conn, owner, tmp_path / 'app.db', req_id, activation_id)
+
+    mon2 = save_fresh_monitor('mon-2', act2['id'])
+    assert capital_snapshot.freeze(conn).evidence_refs['monitor_evaluation_ids'] == [mon2['id']]
+    assert overview.holdings_snapshot(conn, '600991', frozen_at=AS_OF.isoformat())['monitor']['evaluation_id'] == mon2['id']
+
+    # 2. Holding thesis revision invalidates monitor #2 (and never falls back to #1).
+    current_rev = cycle_store.current(conn, 'fixture', cycle_id)
+    cycle_store.update(conn, 'fixture', cycle_id,
+                       analysis_request((conn, owner, directory, sha), [open_alert()], version=current_rev['version']),
+                       actor_key_id=owner.key_id)
+    assert capital_snapshot.freeze(conn).evidence_refs['monitor_evaluation_ids'] == []
+    assert overview.portfolio_alerts(conn) is None
+    assert overview.holdings_snapshot(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
+
+    # Save fresh monitor #3, then 3. Observation watermark change invalidates it.
+    mon3 = save_fresh_monitor('mon-3', act2['id'])
+    assert capital_snapshot.freeze(conn).evidence_refs['monitor_evaluation_ids'] == [mon3['id']]
+    ledger.observe(conn, owner, 'fixture',
+                   ledger.Observation(observed_at='2026-12-01T17:30:00+08:00', total_assets='21925'),
+                   directory, sha)
+    assert capital_snapshot.freeze(conn).evidence_refs['monitor_evaluation_ids'] == []
+    assert overview.portfolio_alerts(conn) is None
+    assert overview.company_overview(conn, '600991')['policy']['current'] is False
+    assert overview.holdings_snapshot(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
+
+    # 4. Corrupt latest monitor receipt must raise PolicyError in freeze rather than silently passing or falling back.
+    mon4 = save_fresh_monitor('mon-4', act2['id'])
+    conn.execute('DROP TRIGGER policy_evaluations_no_update')
+    conn.execute("UPDATE policy_evaluations SET input='{\"tampered\":true}' WHERE id=?", (mon4['id'],))
+    with pytest.raises(registry.PolicyError, match='损坏'):
+        capital_snapshot.freeze(conn)

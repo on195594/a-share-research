@@ -98,7 +98,8 @@ def test_core_domain_isolation(graph):
             if path in {"ready_set.py", "candidates.py", "event_discovery.py"}:
                 assert domain != "policy", edge
             if source_domain == "policy":
-                assert not domain.startswith(("screening", "scans")) and domain not in {"tools", "web", "worker"}, edge
+                assert not domain.startswith(("screening", "scans", "capital")) and domain not in {"overview", "tools", "web", "worker"}, edge
+    assert "overview.py" not in graph["capital_snapshot.py"]
 
 
 def test_network_and_market_gateway_boundaries(trees, imports):

@@ -5,13 +5,13 @@ from decimal import Decimal
 from pathlib import Path
 import sqlite3
 
-from a_share_research import db, market, overview, research_queries
+from a_share_research import db, market, research_queries
 from a_share_research.account import ledger, nav
 from a_share_research.account.reconciliation import Projection
 from a_share_research.core.market_data import positive_finite
 from a_share_research.core.stock_codes import to_tushare_stock_code
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
-from a_share_research.policy import domain, identity, monitor_engine, registry, risk, service
+from a_share_research.policy import account_view, domain, identity, monitor_engine, registry, risk, service
 from a_share_research.industry import industry_cache_path
 
 
@@ -159,10 +159,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
                 raise ValueError('冻结资金快照期间账户账本、持仓或生效政策发生变化，已中止')
             reports = [row[0] for code in sorted(holdings)
                        for row in conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,))]
-            monitor = overview._saved_monitor(conn)
-            if monitor is not None and (monitor['identity'], monitor['activation_id']) != (
-                    activation['identity'], activation['id']):
-                monitor = None
+            monitor = account_view.current_monitor(conn, watermarks=watermarks, activation=activation)
         refs = dict(report_ids=reports, monitor_evaluation_ids=[monitor['id']] if monitor is not None else [])
         return FrozenSnapshot(close_day=close_day, holding_names=holding_names, candidate_industries=candidate_industries,
                               as_of=now, account_scope=scope, cash=book.cash, posted_batch_id=posted_batch_id,

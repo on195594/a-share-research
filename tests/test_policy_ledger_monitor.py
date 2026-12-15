@@ -229,3 +229,76 @@ def test_last_close_falls_back_to_full_history_only_for_an_empty_window(monkeypa
     failed = Bars(MarketDataResult(None, 'failed', 'tushare.daily', NOW.isoformat(), error_code='TIMEOUT'))
     monkeypatch.setattr(market, 'market_data_provider', lambda: failed)
     assert market.last_close('600001', NOW) is None and len(failed.windows) == 1
+
+
+def test_monitor_applicability_and_derived_negative_cases(ledger_monitor, monkeypatch):
+    import json
+    from a_share_research.policy import account_view
+
+    book, _, active, _ = ledger_monitor
+    path, conn, principal, _, _ = book
+    now = NOW.replace(hour=16)
+
+    def collect(capture, action, database):
+        capture.now, capture.quote_day = now, now.date()
+        capture.quotes = {'600001': domain.PriceQuote(price=10, quote_date=now.date().isoformat(),
+                                                     quote_time='15:00:00', source='sina')}
+        if action == 'daily_brief':
+            capture.histories = {'600001': monitor_engine.DividendHistory(rows=[], status='ok',
+                                                                         source='tushare.dividend', fetched_at=now)}
+        return capture
+
+    monkeypatch.setattr(service, '_collect', collect)
+    mon1 = service.evaluate_monitor(conn, principal, path, 'mon-1', active['id'])
+    brief = service.evaluate_daily_brief(conn, principal, path, 'brief-1', active['id'])
+    hcheck = service.evaluate_holdings_check(conn, principal, path, 'hc-1', active['id'])
+    sized = service.position_size(conn, principal, path, 'size-1', active['id'],
+                                  monitor_evaluation_id=mon1['id'], proposal=dict(code='600002', price=10, framework='A'))
+
+    # Dividend check progress alone preserves current_monitor and current_attention.
+    assert account_view.current_monitor(conn)['id'] == mon1['id']
+    assert overview.current_attention(conn, mon1) is not None
+
+    # 1. Non-monitor parent_id (daily_brief, holdings_check, derived_position_size) is rejected by _derived.
+    for idx, non_monitor in enumerate((brief, hcheck, sized)):
+        with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
+            service.position_size(conn, principal, path, f'bad-parent-{idx}', active['id'],
+                                  monitor_evaluation_id=non_monitor['id'],
+                                  proposal=dict(code='600002', price=10, framework='A'))
+        with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
+            service.portfolio_scenario(conn, principal, path, f'bad-scen-{idx}', active['id'],
+                                       monitor_evaluation_id=non_monitor['id'],
+                                       proposal=dict(sales={'600001': 50}, fees='5'))
+
+    # 2. Observation invalidates mon1; even after saving a fresh mon2, explicit parent_id=mon1 is still rejected!
+    observe(book)
+    assert account_view.current_monitor(conn) is None
+    assert overview.current_attention(conn, mon1) is None
+    mon2 = service.evaluate_monitor(conn, principal, path, 'mon-2', active['id'])
+    assert account_view.current_monitor(conn)['id'] == mon2['id']
+    with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
+        service.position_size(conn, principal, path, 'stale-parent-after-obs', active['id'],
+                              monitor_evaluation_id=mon1['id'], proposal=dict(code='600002', price=10, framework='A'))
+
+    # 3. Same-policy re-activation invalidates mon2 for current_monitor, current_attention, and _derived.
+    act2 = registry.activate(conn, active['identity'], expected_id=active['id'],
+                             request_id='reactivate', reason='same-identity')
+    assert account_view.current_monitor(conn) is None
+    assert overview.current_attention(conn, mon2) is None
+    with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
+        service.portfolio_scenario(conn, principal, path, 'stale-after-reactivate', act2['id'],
+                                   monitor_evaluation_id=mon2['id'], proposal=dict(sales={'600001': 50}, fees='5'))
+
+    # 4. Parent risk_policy != manifest['parameters'] (internally consistent so read_snapshot passes) is rejected by _derived.
+    mon3 = service.evaluate_monitor(conn, principal, path, 'mon-3', act2['id'])
+    tampered_input = dict(mon3['input'])
+    tampered_input['risk_policy'] = dict(tampered_input['risk_policy']) | {'confirmation_ref': 'tampered-ref'}
+    tampered_result = dict(mon3['result'])
+    tampered_result['account'] = dict(tampered_result['account'])
+    tampered_result['account']['risk_policy'] = dict(tampered_result['account']['risk_policy']) | {'confirmation_ref': 'tampered-ref'}
+    conn.execute('DROP TRIGGER policy_evaluations_no_update')
+    conn.execute('UPDATE policy_evaluations SET input=?, result=? WHERE id=?',
+                 (json.dumps(tampered_input), json.dumps(tampered_result), mon3['id']))
+    with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
+        service.position_size(conn, principal, path, 'mismatch-params', act2['id'],
+                              monitor_evaluation_id=mon3['id'], proposal=dict(code='600002', price=10, framework='A'))

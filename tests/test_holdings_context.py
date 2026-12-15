@@ -515,3 +515,60 @@ def test_size_cut_points_pool_contracts_but_not_input_modes():
     earlier = blind[0] | {'contract': 11}
     validation.assign_size_buckets([*blind, aware, earlier])
     assert [r['size'] for r in [earlier, *blind]] == ['小', '小', '中', '中', '大']
+
+
+def test_holdings_snapshot_excludes_stale_monitor_and_keeps_contract_27(ledger_monitor, monkeypatch):
+    from datetime import timedelta
+    from a_share_research import contract
+    from a_share_research.account import cycle_store
+    from a_share_research.policy import domain, monitor_engine, registry, service as policy_service
+    from support.account_analysis import open_alert, request
+    from support.policy import NOW, observe
+
+    assert contract.JUDGMENT_CONTRACT == 27
+    (path, conn, principal, _, _), _, active, _ = ledger_monitor
+    now = NOW.replace(hour=16)
+
+    def collect(capture, action, database):
+        capture.now, capture.quote_day = now, now.date()
+        capture.quotes = {'600001': domain.PriceQuote(price=10, quote_date=now.date().isoformat(),
+                                                     quote_time='15:00:00', source='sina')}
+        if action == 'daily_brief':
+            capture.histories = {'600001': monitor_engine.DividendHistory(rows=[], status='ok',
+                                                                         source='tushare.dividend', fetched_at=now)}
+        return capture
+
+    monkeypatch.setattr(policy_service, '_collect', collect)
+    mon1 = policy_service.evaluate_monitor(conn, principal, path, 'mon-1', active['id'])
+    snap1 = overview.holdings_snapshot(conn, '600001', frozen_at=db.now())
+    assert snap1['monitor'] == {'evaluation_id': mon1['id'], 'as_of': mon1['result']['as_of'],
+                                'stop_risk_pct': mon1['result']['holdings'][0]['stop_risk_pct']}
+
+    # Dividend check progress alone does not invalidate the monitor in holdings_snapshot.
+    policy_service.evaluate_daily_brief(conn, principal, path, 'brief-1', active['id'])
+    snap_after_div = overview.holdings_snapshot(conn, '600001', frozen_at=db.now())
+    assert snap_after_div['monitor']['evaluation_id'] == mon1['id']
+
+    # Observation invalidates the monitor.
+    observe(ledger_monitor[0])
+    snap_after_obs = overview.holdings_snapshot(conn, '600001', frozen_at=db.now())
+    assert snap_after_obs['monitor'] is None
+    assert '本次持仓周期暂无可引用的监控评估' in snap_after_obs['gaps']
+
+    # Refresh monitor, then thesis revision invalidates it.
+    now += timedelta(days=1)
+    mon2 = policy_service.evaluate_monitor(conn, principal, path, 'mon-2', active['id'])
+    assert overview.holdings_snapshot(conn, '600001', frozen_at=db.now())['monitor']['evaluation_id'] == mon2['id']
+    cycle_store.update(conn, 'a', 'legacy:1', request(ledger_monitor[0][1:], [open_alert()], version=1),
+                       actor_key_id=principal.key_id)
+    snap_after_thesis = overview.holdings_snapshot(conn, '600001', frozen_at=db.now())
+    assert snap_after_thesis['monitor'] is None
+    assert '本次持仓周期暂无可引用的监控评估' in snap_after_thesis['gaps']
+
+    # Refresh monitor, then same-policy reactivation invalidates it.
+    mon3 = policy_service.evaluate_monitor(conn, principal, path, 'mon-3', active['id'])
+    assert overview.holdings_snapshot(conn, '600001', frozen_at=db.now())['monitor']['evaluation_id'] == mon3['id']
+    registry.activate(conn, active['identity'], expected_id=active['id'], request_id='reactivate', reason='test')
+    snap_after_act = overview.holdings_snapshot(conn, '600001', frozen_at=db.now())
+    assert snap_after_act['monitor'] is None
+    assert '本次持仓周期暂无可引用的监控评估' in snap_after_act['gaps']

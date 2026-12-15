@@ -12,6 +12,8 @@ from a_share_research.account import cycle_store
 from a_share_research.evidence import safe_url
 from a_share_research.policy import account_view, models, registry as policies, research_cards
 
+_UNSET = object()
+
 
 def bound_scope(conn: sqlite3.Connection) -> str | None:
     row = conn.execute("SELECT account_scope FROM account_books WHERE is_bound=1").fetchone()
@@ -419,18 +421,9 @@ def _positions(conn, source, code: str | None = None):
 
 
 def _saved_monitor(conn, evaluation_id=None):
-    # A historical deep link keeps the same account and capture constraints as the latest summary.
-    query = """
-        SELECT e.* FROM policy_evaluations e JOIN account_books b
-          ON e.capture_context ->> '$.source.account_id' = b.account_id
-         AND e.capture_context ->> '$.source.account_scope' = b.account_scope
-        WHERE b.is_bound=1 AND e.capture_context ->> '$.request.action'='policy.monitor'
-    """
     if evaluation_id is None:
-        row = conn.execute(query + ' ORDER BY e.created_at DESC, e.id DESC LIMIT 1').fetchone()
-    else:
-        row = conn.execute(query + ' AND e.id=?', (evaluation_id,)).fetchone()
-    return policies._evaluation(row) if row else None
+        return account_view.latest_saved_monitor(conn)
+    return account_view.saved_monitor(conn, evaluation_id)
 
 
 def monitor_detail(conn, evaluation_id):
@@ -480,17 +473,21 @@ def _receipt_refs(conn, account_id):
     }
 
 
-def _policy(saved, holding=None):
+def _policy(saved, holding=None, *, current=False, stale_reason=None):
     if saved is None:
         return None
     result = saved['result']
     reference = {k: saved[k] for k in ('id', 'identity', 'activation_id', 'created_at')}
     reference.update(as_of=result['as_of'], account_version=saved['capture_context']['source']['account_version'],
-                     path=f"/policy/evaluations/{saved['id']}", policy_path='/policy')
+                     path=f"/policy/evaluations/{saved['id']}", policy_path='/policy',
+                     current=current, stale_reason=None if current else stale_reason)
     def issues(code):
         return {key: [item for item in result[key] if item['code'] == code] for key in ('escalations', 'data_gaps')}
 
     if holding is None:
+        if not current:
+            return reference | {'action_status': None, 'review_status': None, 'data_status': None,
+                                'status_text': None, 'escalations': [], 'data_gaps': [], 'figures': None}
         return reference | {k: result[k] for k in ('action_status', 'review_status', 'data_status')} | {
             'status_text': models.monitor_status(saved.snapshot),
             **issues(None),
@@ -498,6 +495,9 @@ def _policy(saved, holding=None):
     captured = next((h for h in result['holdings'] if h['cycle_id'] == holding['cycle_id']), None)
     if captured is None:
         return None
+    if not current:
+        return reference | {'stop_risk_pct': None, 'weight_pct': None, 'gain_pct': None,
+                            'escalations': [], 'data_gaps': []}
     value, shares, cost = captured['market_value'], captured['shares'], captured['cost_price']
     return reference | {'stop_risk_pct': captured['stop_risk_pct'],
                         'weight_pct': captured['portfolio_weight_pct'],
@@ -540,7 +540,7 @@ def _announcements(events, reviews, path):
     return announcements
 
 
-def _company(conn, code, held, position, saved, history):
+def _company(conn, code, held, position, saved, history, *, monitor_current=False, stale_reason=None):
     from a_share_research.policy.domain import BENCHMARK
     benchmark = code == BENCHMARK  # quasi-cash fund: no research report or position thesis to expect
     events = scans.events(conn, code=code)
@@ -575,7 +575,7 @@ def _company(conn, code, held, position, saved, history):
     if failure := history.announcements.get(code):
         gaps.append(failure['reason'])
 
-    policy = _policy(saved, position) if position else None
+    policy = _policy(saved, position, current=monitor_current, stale_reason=stale_reason) if position else None
     if position and not position['theses'] and not benchmark:
         gaps.append('本次持仓周期缺少在仓论点')
     if held and policy is None and not benchmark:
@@ -601,13 +601,15 @@ def _overview(conn, code=None, *, history=None):
         else:
             account_gaps.extend(current['policy_gaps'])
         source = current['source'] if current else None
-        account, positions, saved = None, {}, None
+        account, positions, saved, activation = None, {}, None, None
+        monitor_current, stale_reason = False, None
         if source:
             account_id = source['account_id']
             opening = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account_id,)).fetchone()
             account = dict(path='/policy#policy-source', opened_at=opening['opened_at'],
                            **_account_context(conn, source), **_receipt_refs(conn, account_id))
             positions = _positions(conn, source, code)
+            activation = account_view.active_activation(conn)
             try:
                 saved = _saved_monitor(conn)
             except policies.PolicyError as exc:
@@ -615,37 +617,51 @@ def _overview(conn, code=None, *, history=None):
             else:
                 if saved is None:
                     account_gaps.append('暂无绑定账户的已保存监控评估')
+                else:
+                    monitor_current = account_view.is_current_monitor(saved, watermarks=source, activation=activation)
+                    stale_reason = account_view.monitor_stale_reason(saved, watermarks=source, activation=activation)
         if history is None and (code is not None or (current and current['codes'])):
             history = research_queries.ScanHistory(conn)
         if code is not None:
             held = code in current['codes'] if current else None
-            result = _company(conn, code, held, positions.get(code), saved, history)
+            result = _company(conn, code, held, positions.get(code), saved, history,
+                              monitor_current=monitor_current, stale_reason=stale_reason)
             return result | {'account': account, 'account_gaps': account_gaps}
-        holdings = [_company(conn, key, True, positions.get(key), saved, history)
+        holdings = [_company(conn, key, True, positions.get(key), saved, history,
+                             monitor_current=monitor_current, stale_reason=stale_reason)
                     for key in current['codes']] if current else None
         if holdings:
             # Largest position first; holdings the evaluation could not weigh go last, by code.
             holdings.sort(key=lambda c: (
-                -Decimal(str(weight)) if (weight := (c['policy'] or {}).get('weight_pct')) is not None else 1, c['code']))
-        return dict(account=account, policy=_policy(saved), attention=current_attention(conn, saved), gaps=account_gaps,
-                    holdings=holdings)
+                -Decimal(str(weight)) if (c['policy'] or {}).get('current') and (weight := c['policy'].get('weight_pct')) is not None else 1,
+                c['code']))
+        return dict(account=account,
+                    policy=_policy(saved, current=monitor_current, stale_reason=stale_reason),
+                    attention=current_attention(conn, saved, watermarks=source, activation=activation),
+                    gaps=account_gaps, holdings=holdings)
 
 
 def portfolio_alerts(conn):
-    """The latest evaluation's alerts for the home page; None when none still describe the ledger."""
+    """The latest evaluation's alerts for the home page; None when none still describe the ledger and active policy."""
     try:
-        saved = _saved_monitor(conn)
+        saved = account_view.current_monitor(conn)
     except policies.PolicyError:
         return None
-    if (alerts := current_attention(conn, saved)) is None:
+    if saved is None:
         return None
-    return alerts | {'path': f"/policy/evaluations/{saved['id']}", 'as_of': saved['result']['as_of'],
-                     'figures': account_figures(saved['result']['account'])}
+    return attention(saved) | {'path': f"/policy/evaluations/{saved['id']}", 'as_of': saved['result']['as_of'],
+                               'figures': account_figures(saved['result']['account'])}
 
 
-def current_attention(conn, saved):
-    """Alerts of an evaluation that still matches the ledger; an older one no longer describes current holdings."""
-    if saved is not None and account_view.account_watermarks(conn) == saved['capture_context']['source']:
+def current_attention(conn, saved, *, watermarks=_UNSET, activation=_UNSET):
+    """Alerts of an evaluation that still matches the ledger and active policy."""
+    if saved is None:
+        return None
+    if watermarks is _UNSET:
+        watermarks = account_view.account_watermarks(conn)
+    if activation is _UNSET:
+        activation = account_view.active_activation(conn)
+    if account_view.is_current_monitor(saved, watermarks=watermarks, activation=activation):
         return attention(saved)
     return None
 
@@ -753,7 +769,8 @@ def holdings_snapshot(conn: sqlite3.Connection, code: str, *, frozen_at: str) ->
         held_days = None
     gaps = [] if position['theses'] else ['本次持仓周期缺少在仓论点']
     try:
-        monitor = _policy(_saved_monitor(conn), position)
+        current_saved = account_view.current_monitor(conn, watermarks=source)
+        monitor = _policy(current_saved, position, current=True)
     except policies.PolicyError as exc:
         monitor, gaps = None, gaps + [str(exc)]
     if monitor is None:

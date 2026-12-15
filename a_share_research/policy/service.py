@@ -22,7 +22,7 @@ from a_share_research.account import cycle_store, ledger, position_store
 from a_share_research.account.cycle_models import CycleBaselineInitRequest, CyclePolicyBaseline
 from a_share_research.account.positions import Cycle, PositiveId
 from a_share_research.account.reconciliation import Code, Event, Money, Value, money
-from a_share_research.policy import domain, models, monitor_engine as engine, registry, risk
+from a_share_research.policy import account_view, domain, models, monitor_engine as engine, registry, risk
 from a_share_research.policy.account_view import account_watermarks as watermarks
 from a_share_research.policy.portfolio_scenario import compare
 from a_share_research.policy.position_size import size
@@ -349,11 +349,10 @@ def _derived(conn, principal, request_id, expected_id, parent_id, proposal):
     with db.transaction(conn):
         if saved := _existing(conn, principal, request_id, request):
             return saved
-        _, manifest = _active(conn, expected_id)
+        activation, manifest = _active(conn, expected_id)
         parent = registry.evaluation(conn, principal, parent_id)
         source = parent['capture_context']['source']
-        if (parent['mode'] != 'service_monitor_capture' or parent['identity'] != manifest['identity']
-                or parent['activation_id'] != expected_id or source != watermarks(conn)
+        if (not account_view.is_current_monitor(parent, watermarks=watermarks(conn), activation=activation)
                 or parent['input'].get('risk_policy') != manifest['parameters']):
             raise registry.PolicyError('请先取得当前账本与生效政策的监控回执')
         snapshot = parent.snapshot

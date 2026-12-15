@@ -413,7 +413,7 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
               'review': [dict(who='紫金矿业', text='L3 持仓论点待核实')],
               'watch': [dict(who='东方电缆', text='观察中')]}
     policy = {'path': '/policy/evaluations/1433', 'as_of': '2026-12-07T10:29:12+08:00', 'account_version': 5,
-              'escalations': [], 'data_gaps': []}
+              'current': True, 'stale_reason': None, 'escalations': [], 'data_gaps': []}
     held = {'policy': None, 'research': None, 'held': True, 'position': None, 'gaps': [], 'announcements': [],
             'evidence_path': '/stock/x/overview'}
     view = {'holdings': [held | {'code': '002050', 'name': '三花智控', 'policy': policy | {'stop_risk_pct': None}},
@@ -427,11 +427,13 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     # A ledger newer than the evaluation: current holdings no longer match it, so its alerts and stale metrics are hidden.
     ledger = {'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
               'latest_receipt': None, 'last_receipt': None}
+    stale_policy = policy | {'current': False, 'stale_reason': '评估基于账户版本 5，账本已更新到版本 6'}
     stale_company = held | {
         'code': '000963', 'name': '华东医药', 'position': {'shares': 500, 'buy_date': '2026-10-15'},
-        'policy': policy | {'weight_pct': 25.0, 'gain_pct': 12.3, 'stop_risk_pct': 4.56, 'escalations': [stop_signal]},
+        'policy': stale_policy | {'weight_pct': 25.0, 'gain_pct': 12.3, 'stop_risk_pct': 4.56, 'escalations': [stop_signal]},
     }
-    stale_view = view | {'account': ledger, 'attention': None, 'holdings': [view['holdings'][0], stale_company]}
+    stale_view = view | {'account': ledger, 'policy': stale_policy, 'attention': None,
+                         'holdings': [view['holdings'][0], stale_company]}
     newer = render_template('overview.html', view=stale_view, session=None)
     assert '500 股' in newer and '账本已更新到版本 6' in newer
     for leak in ('华东医药 · ', '现价跌破第一档止损（低于止损线 3.2%）', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%'):
@@ -440,14 +442,41 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     assert '账本已更新到版本 6' in stale_detail and '暂无待补证据与公告记录' in stale_detail
     for leak in ('现价跌破第一档止损（低于止损线 3.2%）', '4.56%', '<h3>待补证据与公告</h3>'):
         assert leak not in stale_detail
+    # Same account version, stale because policy activation changed: still hides figures, metrics, alerts, and link flags.
+    policy_switched = policy | {
+        'current': False,
+        'stale_reason': '评估基于政策启用编号 1，当前已切换至编号 2',
+        'figures': {'total_assets': 98424.53, 'cash': 12665.53, 'cash_pct': 12.868,
+                    'stop_risk_pct': 14.0898, 'stop_risk_limit_pct': 18, 'priced_at': None},
+    }
+    switched_company = stale_company | {'policy': policy_switched | {'weight_pct': 25.0, 'gain_pct': 12.3,
+                                                                      'stop_risk_pct': 4.56, 'escalations': [stop_signal]}}
+    switched_view = view | {'account': ledger | {'version': 5}, 'policy': policy_switched,
+                            'attention': None, 'holdings': [switched_company]}
+    switched_html = render_template('overview.html', view=switched_view, session=None)
+    assert '评估基于政策启用编号 1，当前已切换至编号 2' in switched_html
+    for leak in ('98,425', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%'):
+        assert leak not in switched_html
+    switched_detail = render_template('overview.html', view=switched_company | {'account': ledger | {'version': 5}, 'account_gaps': []}, session=None)
+    assert '评估基于政策启用编号 1，当前已切换至编号 2' in switched_detail
+    for leak in ('现价跌破第一档止损（低于止损线 3.2%）', '4.56%', '<h3>待补证据与公告</h3>'):
+        assert leak not in switched_detail
+    switched_link = TEMPLATE_ENV.from_string(
+        "{% from '_overview.html' import stock_overview_link %}{{ stock_overview_link(company) }}"
+    ).render(company=switched_company | {'account': ledger | {'version': 5}})
+    assert '总览有待核对项' not in switched_link
     current_detail = render_template(
-        'overview.html', view=stale_company | {'account': ledger | {'version': 5}, 'account_gaps': []}, session=None,
+        'overview.html',
+        view=stale_company | {'account': ledger | {'version': 5},
+                              'policy': stale_company['policy'] | {'current': True, 'stale_reason': None},
+                              'account_gaps': []},
+        session=None,
     )
     assert '4.56%' in current_detail and '<h3>待补证据与公告</h3>' in current_detail and '现价跌破第一档止损（低于止损线 3.2%）' in current_detail
     stale_link = TEMPLATE_ENV.from_string(
         "{% from '_overview.html' import stock_overview_link %}{{ stock_overview_link(company) }}"
     ).render(company=held | {'code': '000963', 'account': ledger,
-                             'policy': policy | {'escalations': [stop_signal]}})
+                             'policy': stale_policy | {'escalations': [stop_signal]}})
     assert '总览有待核对项' not in stale_link
     # A trade the ledger refused is the owner's to fix, so it leads the list rather than sitting in the footer.
     refused = {'id': 9, 'status': 'missing_material', 'created_at': '2026-12-03T14:27:32+08:00', 'path': '/account/receipts/9'}
@@ -980,3 +1009,66 @@ def test_monitor_attention_and_detail_surface_concentration_and_prior_close():
         detail = render_template('monitor_detail.html', view=view, session=None)
         assert ('休市或开盘前按最近已完成交易日收盘价计价' in detail) is prior_close
         assert '行业集中 电气设备' in detail
+
+
+def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, web, owner_request, monkeypatch):
+    from a_share_research.policy import domain, identity as policy_identity, registry, service as policy_service
+    from support.policy import NOW, observe, scoped_parameters
+
+    path, conn, principal, directory, sha = bound_book
+    now = NOW.replace(hour=16)
+
+    def collect(capture, action, database):
+        capture.now, capture.quote_day = now, now.date()
+        capture.quotes = {'600001': domain.PriceQuote(price=10, quote_date=now.date().isoformat(),
+                                                     quote_time='15:00:00', source='sina')}
+        return capture
+
+    monkeypatch.setattr(policy_service, '_collect', collect)
+    # Before any policy is activated, read-only overview/alerts/holdings_snapshot return empty refs without 500.
+    portfolio_empty = overview.portfolio_overview(conn)
+    assert portfolio_empty['policy'] is None and portfolio_empty['attention'] is None
+    assert '暂无绑定账户的已保存监控评估' in portfolio_empty['gaps']
+    assert overview.portfolio_alerts(conn) is None
+    assert overview.company_overview(conn, '600001')['policy'] is None
+    assert overview.holdings_snapshot(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
+    assert web.portfolio_overview(owner_request('/portfolio/overview')).status_code == 200
+
+    manifest = registry.register(conn, scoped_parameters())
+    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='init-policy', reason='test')
+    configured = ((path, conn, principal, directory, sha), manifest, active, [])
+    receipt = save_monitor(configured, request_id='mon-1')
+    assert overview.portfolio_alerts(conn)['path'] == f"/policy/evaluations/{receipt['id']}"
+    assert overview.portfolio_overview(conn)['policy']['current'] is True
+
+    # Same policy re-activated (same identity, new activation_id) -> stale across all overview surfaces.
+    reactivated = registry.activate(conn, manifest['identity'], expected_id=active['id'], request_id='re-act', reason='refresh')
+    assert overview.portfolio_alerts(conn) is None
+    portfolio_stale = overview.portfolio_overview(conn)
+    assert portfolio_stale['attention'] is None
+    assert portfolio_stale['policy']['current'] is False
+    assert portfolio_stale['policy']['figures'] is None
+    assert '政策启用编号' in portfolio_stale['policy']['stale_reason']
+    company_stale = overview.company_overview(conn, '600001')
+    assert company_stale['policy']['current'] is False and company_stale['policy']['stop_risk_pct'] is None
+    assert overview.holdings_snapshot(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
+    assert overview.monitor_detail(conn, receipt['id'])['id'] == receipt['id']
+    assert '政策启用编号' in html(web.portfolio_overview(owner_request('/portfolio/overview')))
+    assert '政策启用编号' in html(web.company_overview(owner_request('/stock/600001/overview'), '600001'))
+
+    # Fresh monitor under new activation becomes current, then observation invalidates it.
+    configured2 = ((path, conn, principal, directory, sha), manifest, reactivated, [])
+    receipt2 = save_monitor(configured2, request_id='mon-2')
+    assert overview.portfolio_alerts(conn)['path'] == f"/policy/evaluations/{receipt2['id']}"
+    observe((path, conn, principal, directory, sha))
+    assert overview.portfolio_alerts(conn) is None
+    assert overview.portfolio_overview(conn)['policy']['current'] is False
+
+    # No active policy (even with saved monitor rows present) degrades gracefully without raising 500.
+    monkeypatch.setattr(policy_identity, 'installed', lambda manifest: False)
+    no_policy = overview.portfolio_overview(conn)
+    assert no_policy['policy']['current'] is False and '尚未启用有效政策' in no_policy['policy']['stale_reason']
+    assert no_policy['attention'] is None
+    assert overview.portfolio_alerts(conn) is None
+    assert overview.holdings_snapshot(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
+    assert web.portfolio_overview(owner_request('/portfolio/overview')).status_code == 200
