@@ -1,8 +1,9 @@
 # a-share-research
 
-所有者通过 Web 提交 A 股公司与研究问题、阅读带一手原文引证的研究报告、查看收盘资金决定，并凭券商原件核对账户与单位净值；外部 Agent、CLI 与 Hermes（本机定时与消息投递宿主）经 Streamable HTTP MCP 访问同一服务。真实交易与投资政策由所有者决定。
+本系统帮助单一所有者决定收盘后资金去向，分别检验[账户表现与建议增值](DESIGN.md#产品目标与成功标准)。所有者通过 Web 提交研究问题、核对原文证据、查看资金决定，凭券商原件对账；外部 Agent、CLI 与 Hermes（本机定时与消息投递宿主）经 Streamable HTTP MCP 访问同一服务。真实交易与投资政策切换仅由所有者执行。
 
-[产品与界面设计](DESIGN.md) · [系统架构](ARCHITECTURE.md) · [Agent 规则](AGENTS.md) · [研究规范](docs/research.md) · [初筛与判断验证](docs/judgment-validation.md) · [实施计划](docs/implementation-plan.md)
+- 使用与复盘：[收盘后决策](DESIGN.md#收盘后决策) · [研究规范](docs/research.md) · [初筛与判断验证](docs/judgment-validation.md) · [资金记分口径](docs/judgment-validation.md#资金建议记分与成交匹配)
+- 开发与审查：[Agent 规则](AGENTS.md) · [系统架构与判断归属](ARCHITECTURE.md#投资决策的判断归属) · [实施计划与交付状态](docs/implementation-plan.md#交付状态)。计划不是运行手册，线上版本按[发布回执和容器提交](#故障恢复与跨版本回退)核实。
 
 ## 项目目录与本地运行
 
@@ -83,7 +84,8 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 - 带 request_id 的写入仅在同一未轮换、未 strip-token 的凭据下复用。无此参数时按业务键：研究重试按 run_id，订阅按 codes 覆盖；资金决定按范围和收盘日，完成后仅在冻结批次之后有新增或冲销流水时追加账本版本，同秒入账也可识别。仅版本变更、重复提交不重算；旧快照沿用时间边界，不倒填。上传原件按哈希复用文件但新增记录。
 - 资金决定：收盘对照基准走势与 A 股涨跌分布、成交额，缺值标未知，不以早一日代替；补证仅限展示的盲研卡缺口，同覆盖期已有通过的资金补证不再重复。临近未就绪不等于可买，符合[自动二检条件](docs/judgment-validation.md#同期盲研与开仓就绪)的候选共享发现名额，旧覆盖期多卡仍须逐股确认。
 - 唯一账本：account_evidence 上传 ≤20 MiB 原件，account_state 核对版本、股数和现金。凭完整证据用 account_submit 提交预期版本、流水和期末快照，更正作废后重提。确认 posted，结果未明查 account_receipt，仅有截图用 account_observe。
-- 普通股新仓用 account_cycle_analysis_initialize 绑定周期框架与止损基线，515800 豁免。后续修订见[政策规则](a_share_research/policy/RULES.md)。account_nav 按修正 Dietz 对照 H00906.CSI 全收益，account_research_coverage 核对成交时可用报告。
+- 普通股新仓用 account_cycle_analysis_initialize 绑定周期框架与止损基线，515800 豁免。后续修订见[政策规则](a_share_research/policy/RULES.md)。
+- 复盘分开查：`capital_recommendation` 看建议与裁决，`capital_scores` 看模拟增值和账本匹配，`account_nav` 看实际扣费净值（修正 Dietz，对照 H00906.CSI 全收益）。`account_research_coverage` 区分成交明确采用的报告和当时可查的报告。
 
 ### 政策登记、监控与测算
 
