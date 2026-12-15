@@ -82,7 +82,7 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 以[工具注册表](a_share_research/tools/registry.py)和 tools/list 为准；运行时还可返回政策切换、并发和服务错误。公司总览未绑账本也能读研究，缺口见 account_gaps。研究请求默认盲研，holdings_context=true 才知仓。
 - 带 request_id 的写入仅在同一未轮换、未 strip-token 的凭据下复用。无此参数时按业务键：研究重试按 run_id，订阅按 codes 覆盖；资金决定按范围和收盘日，完成后仅在冻结批次之后有新增或冲销流水时追加账本版本，同秒入账也可识别。仅版本变更、重复提交不重算；旧快照沿用时间边界，不倒填。上传原件按哈希复用文件但新增记录。
-- 资金决定：收盘对照基准走势与 A 股涨跌分布、成交额，缺值标未知，不以早一日代替；补证仅限展示的盲研卡缺口，同覆盖期已有通过的资金补证不再重复。临近未就绪不等于可买，符合[自动二检条件](docs/judgment-validation.md#同期盲研与开仓就绪)的候选共享发现名额，旧覆盖期多卡仍须逐股确认。
+- 资金决定：收盘对照基准走势与 A 股涨跌分布、成交额，缺值标未知，不以早一日代替；资金建议不自动发起研究，有需要时另用 `research_request`。临近未就绪不等于可买，符合[自动二检条件](docs/judgment-validation.md#同期盲研与开仓就绪)的候选共享发现名额，旧覆盖期多卡仍须逐股确认。
 - 唯一账本：account_evidence 上传 ≤20 MiB 原件，account_state 核对版本、股数和现金。凭完整证据用 account_submit 提交预期版本、流水和期末快照，更正作废后重提。确认 posted，结果未明查 account_receipt，仅有截图用 account_observe。
 - 普通股新仓用 account_cycle_analysis_initialize 绑定周期框架与止损基线，515800 豁免。后续修订见[政策规则](a_share_research/policy/RULES.md)。
 - 复盘分开查：`capital_recommendation` 看建议与裁决，`capital_scores` 看模拟增值和账本匹配，`account_nav` 看实际扣费净值（修正 Dietz，对照 H00906.CSI 全收益）。`account_research_coverage` 区分成交明确采用的报告和当时可查的报告。

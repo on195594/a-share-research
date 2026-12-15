@@ -11,7 +11,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
 
-from a_share_research import db, gate, model_profile, research_queries, stance, valuation
+from a_share_research import db, gate, research_queries, stance, valuation
 from a_share_research.core.trading_costs import Side
 from a_share_research.account.reconciliation import Code
 from a_share_research.account.positions import PositiveId as Quantity
@@ -437,44 +437,16 @@ LATEST_PER_CLOSE_DAY = (
 )
 
 
-class ResearchAsk(Fields):
-    code: Code
-    gap_index: int = Field(ge=0)
-
-
 class Proposal(Fields):
     decision: Literal['keep', 'change']
     holdings: dict[Code, HoldingDecision]
     changes: list[Change]
     keep_reason: Text | None = None
     alternatives: list[Alternative] = Field(default_factory=list, max_length=MAX_ALTERNATIVES)
-    research: list[ResearchAsk] = Field(default_factory=list)
-
-
-def research_blocked(conn: sqlite3.Connection) -> list[str]:
-    """In-flight blind work or a successful capital follow-up on the latest coverage."""
-    return [row[0] for row in conn.execute(f"""
-        WITH formal AS (
-            SELECT r.company_key, coalesce(r.coverage, r.period) AS period, u.intent
-            FROM reports r JOIN runs u ON u.id=r.run_id WHERE {research_queries.BLIND_FORMAL_REPORT}
-        )
-        SELECT company_key FROM runs u WHERE kind='research' AND status IN ('queued','running')
-            AND NOT ({research_queries.HOLDINGS_AWARE})
-        UNION
-        SELECT company_key FROM formal GROUP BY company_key
-        HAVING max(period) = max(period) FILTER (WHERE intent='capital_followup')
-        ORDER BY 1
-    """)]
 
 
 class ProposalError(ValueError):
     """A decision author can correct this field and resubmit."""
-
-
-def _check_research(research: list[ResearchAsk], blocked: Collection[str]) -> None:
-    for i, ask in enumerate(research):
-        if ask.code in blocked:
-            raise ProposalError(f'proposal.research[{i}].code 已有排队或运行中的盲深研，或本期已完成资金补证')
 
 
 def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candidate_codes: Collection[str],
@@ -499,7 +471,7 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
                 expected = frameworks[leg.code]
                 if expected is None:
                     raise ProposalError(f'{code_path} {leg.code} 的行业未确认，材料 opening '
-                                        '未给出框架，暂不新开仓；可在 research 中提出补证问题')
+                                        '未给出框架，暂不新开仓')
                 if leg.framework is None:
                     raise ProposalError(f'{path} 是新开仓必填字段，须为 {expected}')
                 if domain.FRAMEWORK_ALIASES.get(leg.framework) != expected:
@@ -513,32 +485,10 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
 
 
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
-                      blocked: Collection[str], frameworks: Mapping[str, str | None] | None = None,
-                      gaps: Mapping[str, Sequence[str]] | None = None, *, limit: int) -> Proposal:
-    """Check the proposal against the frozen decision material.
-
-    frameworks maps a candidate to the framework its material opening used; a new position must use it,
-    and a candidate whose industry left it None cannot be opened. gaps maps a company to the gaps of
-    its blind card in the material.
-    """
+                      *, frameworks: Mapping[str, str | None] | None = None) -> Proposal:
+    """Validate the selected holdings and legs against the frozen material and opening frameworks."""
     parsed = Proposal.model_validate(proposal)
-    if len(parsed.research) > limit:
-        raise ProposalError(f'proposal.research 至多可请求 {limit} 家公司')
     held = snapshot.holdings.keys()
-    requested = set()
-    for i, ask in enumerate(parsed.research):
-        path = f'proposal.research[{i}]'
-        if ask.code not in held and ask.code not in candidate_codes:
-            raise ProposalError(f'{path}.code 须为本次材料中的候选或持仓代码')
-        if ask.code in requested:
-            raise ProposalError(f'{path}.code 重复请求同一家公司')
-        requested.add(ask.code)
-        choices = (gaps or {}).get(ask.code, ())
-        if ask.gap_index >= len(choices):
-            raise ProposalError(f'{path}.gap_index 超出 {ask.code} 卡片 gaps 范围（共 {len(choices)} 项，索引从 0 起）')
-        if not choices[ask.gap_index].strip():
-            raise ProposalError(f'{path}.gap_index 指向空白问题，请选择有内容的一项')
-    _check_research(parsed.research, blocked)
     if parsed.holdings.keys() != held:
         raise ProposalError(f'proposal.holdings 缺少 {sorted(held - parsed.holdings.keys())}，'
                             f'多出 {sorted(parsed.holdings.keys() - held)}')
@@ -671,11 +621,7 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()
         if row is None:
             if parsed is None:
-                limit = model_profile.load_active().profile.limits.capital_research_requests
-                parsed = validate_proposal(proposal, snapshot, candidate_codes, research_blocked(conn), limit=limit)
-            elif parsed.research:
-                # A blind run can be queued after the session's material was frozen.
-                _check_research(parsed.research, research_blocked(conn))
+                parsed = validate_proposal(proposal, snapshot, candidate_codes)
             if gate.canonical(parsed.model_dump(exclude_unset=True)) != gate.canonical(proposal):
                 raise ValueError('入账内容须与已校验提案一致')
             requested = [leg for change in parsed.changes for leg in change.legs]

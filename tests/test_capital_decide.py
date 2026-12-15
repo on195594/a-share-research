@@ -119,7 +119,7 @@ def scripted(monkeypatch, proposals):
                 declared = {t.name: t.input_schema for t in (await client.list_tools()).tools}
                 assert declared.keys() == {'submit_proposal', 'evaluate_legs', 'record_call'}
                 held = sorted(session.snapshot.holdings)
-                assert declared['submit_proposal'] == capital_decide.proposal_schema(held, session.research_limit)
+                assert declared['submit_proposal'] == capital_decide.proposal_schema(held)
                 assert declared['submit_proposal']['properties']['holdings']['required'] == held
                 assert declared['evaluate_legs'] == capital_decide.EVALUATE_LEGS_SCHEMA
                 assert '$defs' not in declared['evaluate_legs']
@@ -153,7 +153,7 @@ def test_evaluate_legs_schema_inlines_the_leg_without_changing_its_constraints()
 
 
 def test_proposal_schema_uses_omission_for_optional_leg_framework():
-    schema = capital_decide.proposal_schema(['600981'], 2)
+    schema = capital_decide.proposal_schema(['600981'])
     decision = schema['properties']['holdings']['properties']['600981']
     assert set(decision['properties']) == {'reason'} and not decision['additionalProperties']
     leg = schema['properties']['changes']['items']['properties']['legs']['items']
@@ -161,20 +161,11 @@ def test_proposal_schema_uses_omission_for_optional_leg_framework():
     assert leg['properties']['framework'] == {'type': 'string', 'pattern': r'\S', 'title': 'Framework'}
 
 
-def test_research_target_tool_schema_matches_strict_write_model():
-    asks = capital_decide.proposal_schema([], 3)['properties']['research']
-    assert asks['maxItems'] == 3
-    ask = asks['items']
-    assert set(ask['properties']) == {'code', 'gap_index'} and not ask['additionalProperties']
-    ref = dict(code='600991', gap_index=0)
-    jsonschema.validate(ref, ask)
-    capital_recommendations.ResearchAsk.model_validate(ref)
-    for invalid in (ref | dict(gap_index=-1), ref | dict(gap_index=True), ref | dict(gap_index='0'),
-                    dict(target=dict(kind='preset_question', code='600991', index=0)), ref | dict(question='账户持仓')):
-        with pytest.raises(jsonschema.ValidationError):
-            jsonschema.validate(invalid, ask)
-        with pytest.raises(ValueError):
-            capital_recommendations.ResearchAsk.model_validate(invalid)
+def test_proposal_schema_rejects_retired_research_requests():
+    schema = capital_decide.proposal_schema([])
+    jsonschema.validate(KEEP, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(KEEP | dict(research=[dict(code='600991', gap_index=0)]), schema)
 
 
 def publish_gap_cards(conn, code, gaps):
@@ -182,31 +173,6 @@ def publish_gap_cards(conn, code, gaps):
     for sample, request in [(SAMPLES[0], UserQuestionRun()), (SAMPLES[2], BlindSecondCheckRun())]:
         publish_sample(conn, sample | dict(code=code + '.SH', name='候选', period='2026-12-31',
                                           body=sample['body'] | dict(gaps=gaps)), request=request)
-
-
-@pytest.mark.parametrize('limit', [1, 3])
-def test_session_uses_frozen_research_limit(ready_account, monkeypatch, limit):
-    ctx, _ = ready_account
-    active = capital_decide.model_profile.load_active()
-    limits = active.profile.limits.model_copy(update={'capital_research_requests': limit})
-    frozen = active._replace(profile=active.profile.model_copy(update={'limits': limits}))
-    monkeypatch.setattr(capital_decide.model_profile, 'load_active', lambda: frozen)
-    asks = [dict(code=code, gap_index=0) for code in ('600991', '600993', '601899')]
-    for ask in asks:
-        publish_gap_cards(ctx.connection, ask['code'], CARD_GAPS)
-    proposals = [KEEP | dict(research=asks)]
-    if limit < len(asks):
-        proposals.append(KEEP | dict(research=asks[:limit]))
-    invoke(ctx, 'capital_decision_request', {})
-    replies = scripted(monkeypatch, proposals)
-    assert capital_decide.tick(ctx.connection) and not replies[-1].is_error
-    if limit < len(asks):
-        assert replies[0].is_error and f'至多可请求 {limit} 家' in replies[0].structured_content['error']
-    calls, = ctx.connection.execute('SELECT calls FROM capital_decision_tasks').fetchone()
-    first = json.loads(calls)[0]
-    assert first['tools'][0]['parameters']['properties']['research']['maxItems'] == limit
-    assert f'至多 {limit} 家' in first['messages'][0]['content']
-    assert ctx.connection.execute("SELECT COUNT(*) FROM runs WHERE intent='capital_followup'").fetchone()[0] == limit
 
 
 def test_scope_ending_in_version_does_not_share_another_accounts_rerun(account):
@@ -243,51 +209,22 @@ def test_tick_reads_task_columns_directly(account, monkeypatch):
 def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeypatch):
     ctx, owner = account
     conn = ctx.connection
-    db.create_run(conn, '600991', status='running', **UserQuestionRun(holdings_context=True).db_fields())
-    question = '利润是否转化为现金流？'
-    publish_gap_cards(conn, '600991', [question])
-    proposal = KEEP | dict(research=[dict(code='600991', gap_index=0)])
+    publish_gap_cards(conn, '600991', CARD_GAPS)
+    before = conn.execute('SELECT count(*) FROM runs').fetchone()[0]
     first = invoke(ctx, 'capital_decision_request', {})['data']
     scheduled = invoke(ctx, 'schedule_run', dict(job='capital_decide', slot='2026-11-27'))['data']
     assert scheduled['status'] == 'ready' and scheduled['text'] == '' and scheduled['result'] == first
-    replies = scripted(monkeypatch, [proposal])
+    replies = scripted(monkeypatch, [KEEP])
     assert capital_decide.tick(ctx.connection) and not replies[0].is_error
     monkeypatch.setattr(db, 'now', lambda: (CLOSE + timedelta(days=1)).isoformat())
     replay = invoke(replace(ctx, principal=owner), 'capital_decision_request', {})['data']
     assert replay == first | dict(status='done', recommendation_id=1)
     assert_idle_fast_path(ctx.connection, monkeypatch)
     record = capital_recommendations.get(ctx.connection, replay['recommendation_id'])
-    assert record['proposal'] == proposal and record['ruling']['legs'] == []
+    assert record is not None and record['proposal'] == KEEP and record['ruling']['legs'] == []
     assert record['request_id'] == 'capital:real:2026-11-27'
     assert ctx.connection.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 1
-    run, = conn.execute("SELECT * FROM runs WHERE status='queued'")
-    assert (run['kind'], run['code'], run['name']) == ('research', '600991', '候选')
-    assert service.run_input_mode(conn, run['id']) == 'blind'
-    assert run['intent'] == 'capital_followup' and json.loads(run['request']) == dict(question=question)
-    assert research_queries.enqueue_blind_run(conn, f"{record['id']}:600991", code='600991', requester='capital-decision',
-                                              name='候选', run_request=CapitalFollowupRun(question=question)) == run['id']
-
-
-@pytest.mark.parametrize('code,problem', [('600999', '候选或持仓'), ('600991', '排队或运行中')])
-def test_research_error_is_returned_for_correction(account, monkeypatch, code, problem):
-    ctx, _ = account
-    conn = ctx.connection
-    publish_gap_cards(conn, '600991', CARD_GAPS)
-    db.create_run(conn, '600991', status='running')
-    db.create_run(conn, '600992', status='queued')
-    invoke(ctx, 'capital_decision_request', {})
-    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(code=code, gap_index=0)]), KEEP])
-    assert capital_decide.tick(conn)
-    rejected, accepted = replies
-    assert rejected.is_error and not accepted.is_error
-    error = rejected.structured_content['error']
-    assert 'research[0].code' in error and problem in error
-    calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
-    material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
-    assert capital_recommendations.research_blocked(conn) == ['600991', '600992']
-    assert material['research_blocked'] == ['600991']
-    assert [c['code'] for c in material['candidates']] == ['600991']
-    assert all('screen' not in c for c in material['candidates'])
+    assert conn.execute('SELECT count(*) FROM runs').fetchone()[0] == before
 
 
 # Real gaps of production blind report #216 (603606 东方电缆, 2026 Q3), placed on the real 601899 sample.
@@ -295,33 +232,31 @@ CARD_GAPS = ['缺三季末主要客户的合同到期日、逾期账龄及期后
              '缺应付票据逐月到期额、可提取授信和客户回款排期，无法判断集中到期时的资金余量。']
 
 
-@pytest.mark.parametrize('code,index,size', [('600991', 2, 2), ('600993', 1, 0)])
-def test_research_question_resolves_index_on_the_selected_blind_card(account, monkeypatch, code, index, size):
+def test_capital_reads_blind_gaps_but_cannot_dispatch_research(account, monkeypatch):
     ctx, _ = account
     conn = ctx.connection
-    real = next(r for r in json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())[
-        'reports'] if r['code'] == '601899.SH')
     publish_gap_cards(conn, '600991', CARD_GAPS)
-    publish_gap_cards(conn, '600993', [])
-    # A newer holdings-aware variant must never supply gap text for a blind follow-up.
     private = db.create_run(conn, '600991', status='done', **UserQuestionRun(holdings_context=True).db_fields())
-    insert_captured_report(conn, private, '600991', '候选', real['period'], True, real['verdict'],
-                   real['body'] | dict(gaps=['知仓私有缺口']))
+    sample = SAMPLES[0]
+    insert_captured_report(conn, private, '600991', '候选', '2026-12-31', True, sample['verdict'],
+                           sample['body'] | dict(gaps=['知仓私有缺口']))
+    count = conn.execute('SELECT count(*) FROM runs').fetchone()[0]
     invoke(ctx, 'capital_decision_request', {})
-    replies = scripted(monkeypatch, [KEEP | dict(research=[dict(code=code, gap_index=index)]),
-                                     KEEP | dict(research=[dict(code='600991', gap_index=1)])])
+    legacy = KEEP | dict(research=[dict(code='600991', gap_index=0)])
+    replies = scripted(monkeypatch, [legacy, KEEP])
     assert capital_decide.tick(conn)
+    assert conn.execute('SELECT count(*) FROM runs').fetchone()[0] == count
     rejected, accepted = replies
-    error = rejected.structured_content['error']
-    assert 'research[0].gap_index' in error and not accepted.is_error
-    assert f'{code} 卡片 gaps' in error and f'共 {size} 项' in error
-    calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
-    material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
-    assert 'research_questions' not in material
+    assert rejected.is_error and 'research' in rejected.structured_content['error']
+    assert not accepted.is_error
+    row = conn.execute('SELECT calls, recommendation_id FROM capital_decision_tasks').fetchone()
+    first = json.loads(row['calls'])[0]
+    assert 'research' not in first['tools'][0]['parameters']['properties']
+    material = json.loads(first['messages'][1]['content'])
+    assert not {'research_questions', 'research_blocked'} & material.keys()
     assert next(c for c in material['candidates'] if c['code'] == '600991')['card']['gaps'] == CARD_GAPS
-    queued, = conn.execute("SELECT * FROM runs WHERE status='queued'")
-    assert service.run_input_mode(conn, queued['id']) == 'blind'
-    assert json.loads(queued['request'])['question'] == CARD_GAPS[1]
+    record = capital_recommendations.get(conn, row['recommendation_id'])
+    assert record is not None and record['proposal'] == KEEP
 
 
 @pytest.mark.parametrize('initial,corrected,problem,last_status', [
@@ -330,7 +265,7 @@ def test_research_question_resolves_index_on_the_selected_blind_card(account, mo
     (buy(101), buy(100), 'rounded_to_lot', 'executable'),
     (dict(buy(100), changes=[dict(buy(100)['changes'][0], legs=[dict(side='buy', code='601899', shares=100, framework='A')])]),
      buy(100), 'framework 须为 C资源', 'executable'),
-    (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research.0.question', 'executable'),
+    (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research', 'executable'),
     (buy(100, valid_until='2026-11-27'), buy(100), 'valid_until', 'executable'),
     (buy('bad'), buy(100), 'changes.0.legs.0.shares', 'executable'),
 ])
@@ -349,6 +284,7 @@ def test_submission_correction_and_final_ruling(ready_account, monkeypatch, init
         assert problem in feedback['error']
     final = capital_recommendations.get(ctx.connection, replies[-1].structured_content['recommendation_id'])
     assert final['proposal'] == corrected
+    assert not ctx.connection.execute("SELECT 1 FROM runs WHERE intent='capital_followup'").fetchone()
     leg, = final['ruling']['legs']
     assert leg['status'] == last_status
     if last_status == 'rejected':
@@ -358,22 +294,17 @@ def test_submission_correction_and_final_ruling(ready_account, monkeypatch, init
     assert json.loads(calls)[1]['messages'][-1]['content'] == feedback
 
 
-def test_one_successful_capital_followup_per_coverage_even_after_regular_research(account):
+def test_legacy_followup_remains_readable_but_cannot_be_dispatched(account):
     ctx, _ = account
     conn = ctx.connection
-    sample = SAMPLES[0]
-    code = sample['code'][:6]
-    question = CapitalFollowupRun(question=CARD_GAPS[0])
-    publish_sample(conn, sample, request=question)
-    publish_sample(conn, SAMPLES[2])
-    assert capital_recommendations.research_blocked(conn) == [code]
-    # Neither a private report nor a failed attempt can release or consume a blind coverage.
-    newer = sample | {'period': '2026-12-31'}
-    publish_sample(conn, newer, request=UserQuestionRun(holdings_context=True))
-    assert capital_recommendations.research_blocked(conn) == [code]
-    publish_sample(conn, newer)
-    db.create_run(conn, code, status='failed', **question.db_fields())
-    assert not capital_recommendations.research_blocked(conn)
+    old = CapitalFollowupRun(question=CARD_GAPS[0])
+    run_id = publish_sample(conn, SAMPLES[0], request=old)
+    assert service.run_input_mode(conn, run_id) == 'blind'
+    code = SAMPLES[0]['code'][:6]
+    report_id, = conn.execute('SELECT id FROM reports WHERE run_id=?', (run_id,)).fetchone()
+    assert service.company_card(conn, code)['report_id'] == report_id
+    with pytest.raises(research_queries.RequestError, match='盲研分派'):
+        research_queries.enqueue_blind_run(conn, 'retired', code=code, run_request=old)
 
 
 def test_near_miss_preserves_older_veto_despite_price_and_independent_check(account, monkeypatch):
@@ -1438,7 +1369,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
         session = capital_decide.CapitalSession(
             conn, dict(id=1, request_id='r', scope='real', close_day='2026-11-27', ledger_version=None, created_by=owner.key_id),
             None, {},
-            dict(candidates=[], holding_names={}, holding_cards={}, research_blocked=[], snapshot=dict(candidate_closes={})),
+            dict(candidates=[], holding_names={}, holding_cards={}, snapshot=dict(candidate_closes={})),
             active_profile=capital_decide.model_profile.load_active(),
         )
         with pytest.raises(ValueError, match='尚未冻结的模型调用'):

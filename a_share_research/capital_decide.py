@@ -13,10 +13,9 @@ from pydantic import Field, ValidationError
 
 from a_share_research import (
     capital_material, capital_recommendations, capital_scoring, db, gate, market, model_profile,
-    research_queries, runner_process,
+    runner_process,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
-from a_share_research.report import CapitalFollowupRun
 from a_share_research.policy.portfolio_scenario import Leg
 from a_share_research.prompts import render_capital_system_prompt, render_prompt
 from a_share_research.research_mcp import _receipt, record_call_tool
@@ -41,7 +40,7 @@ EVALUATE_LEGS = types.Tool(
 )
 
 
-def proposal_schema(held: Iterable[str], research_limit: int) -> dict:
+def proposal_schema(held: Iterable[str]) -> dict:
     """The Proposal schema with holdings closed to the frozen held codes, each required.
 
     Strict tool schemas reject open-keyed maps; fixed keys also keep the decoder from dropping a holding or adding
@@ -50,7 +49,6 @@ def proposal_schema(held: Iterable[str], research_limit: int) -> dict:
     drops a null only where the schema does not allow it, so frozen proposals keep omitting unused fields.
     """
     schema = strict_tool_schema(capital_recommendations.Proposal, omit_optional_nulls=True)
-    schema['properties']['research']['maxItems'] = research_limit
     holdings = schema['properties']['holdings']
     decision, = holdings.pop('patternProperties').values()
     codes = sorted(held)
@@ -70,14 +68,11 @@ class CapitalSession:
         self._candidate_evidence = capital_material.candidate_evidence(material, model_material)
         self._previous_plan = previous_plan
         self.snapshot, self.parameters, self.material = snapshot, parameters, model_material
-        self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
+        self.candidate_codes = {c['code'] for c in material['candidates']}
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
-        self.gaps = {code: card['gaps'] for code, card in self.cards.items() if card and card['gaps']}
-        self.material['research_blocked'] = [code for code in material['research_blocked'] if code in self.gaps]
         self.active_profile = active_profile
         limits = active_profile.profile.limits
         self.limit = limits.capital_decision_attempts
-        self.research_limit = limits.capital_research_requests
         self.deadline = time.monotonic() + limits.run_seconds
         self.attempt = 0
         self.evaluations = 0
@@ -124,7 +119,7 @@ class CapitalSession:
             parsed = EvaluateLegsInput.model_validate(arguments)
             capital_recommendations.validate_legs(
                 parsed.legs, held=self.snapshot.holdings.keys(),
-                candidate_codes=self.candidate_names, ready_codes=self.snapshot.ready_codes,
+                candidate_codes=self.candidate_codes, ready_codes=self.snapshot.ready_codes,
                 addable_codes=self.snapshot.addable_codes, frameworks=self.frameworks,
                 path_prefix='legs',
             )
@@ -138,9 +133,9 @@ class CapitalSession:
         if self.finished or not self.attempt:
             raise ValueError('资金提议须对应本任务尚未冻结的模型调用')
         try:
-            parsed = capital_recommendations.validate_proposal(proposal, self.snapshot, self.candidate_names,
-                                                               self.material['research_blocked'], self.frameworks,
-                                                               self.gaps, limit=self.research_limit)
+            parsed = capital_recommendations.validate_proposal(
+                proposal, self.snapshot, self.candidate_codes, frameworks=self.frameworks,
+            )
             return self._freeze(proposal, parsed)
         except ValidationError as exc:
             self.problem = validation_message(exc.errors(include_input=False))
@@ -165,16 +160,8 @@ class CapitalSession:
         with db.transaction(self.conn):
             record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
                                                   snapshot=snapshot, proposal=proposal, ruling=ruling,
-                                                  candidate_codes=self.candidate_names, close_day=self.close_day,
+                                                  candidate_codes=self.candidate_codes, close_day=self.close_day,
                                                   ledger_version=self.ledger_version, parsed=parsed)
-            names = self.material['holding_names'] | self.candidate_names
-            for ask in parsed.research:
-                code = ask.code
-                question = self.gaps[code][ask.gap_index]
-                research_queries.enqueue_blind_run(
-                    self.conn, code=code, request_id=f"{record['id']}:{code}",
-                    requester='capital-decision', name=names[code], run_request=CapitalFollowupRun(question=question),
-                )
             self.conn.execute("UPDATE capital_decision_tasks SET status='done',recommendation_id=? WHERE id=?",
                               (record['id'], self.task_id))
         self.finished = True
@@ -182,7 +169,7 @@ class CapitalSession:
 
     async def serve(self, read_stream, write_stream):
         resource = types.Resource(uri=CONTEXT_URI, name='task_context', mime_type='application/json')
-        schema = proposal_schema(self.snapshot.holdings, self.research_limit)
+        schema = proposal_schema(self.snapshot.holdings)
         tools = [EVALUATE_LEGS, types.Tool(name='submit_proposal', input_schema=schema), AUDIT]
 
         async def list_resources(ctx, params):

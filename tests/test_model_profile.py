@@ -131,7 +131,7 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
         # Even if prepare_session() takes longer than run_seconds, the runner deadline starts when prepare_session() finishes.
         clock[0] += active.profile.limits.run_seconds + 600.0
         return SimpleNamespace(account_scope="scope"), {}, {
-            "close_day": "2026-12-01", "snapshot": {"candidate_closes": {}}, "candidates": [], "research_blocked": [],
+            "close_day": "2026-12-01", "snapshot": {"candidate_closes": {}}, "candidates": [],
         }, None
 
     seen_capital = []

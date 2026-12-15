@@ -44,6 +44,8 @@ class BuyPlan:
     blocked: dict[str, Any] | None
 
 
+_CASH_NOTE = '现金变动按零息（0%）作基准，活期实际收益未知'
+_EXECUTION_NOTE = '按冻结收盘价与政策滑点估算，次日开盘价偏离、冲击成本与停牌/涨跌停风险未知；预期收益来自情景测算，非收益承诺'
 COMPARISON_ASSUMPTIONS = [
     '预期收益按冻结收盘价下研究卡情景概率加权年化（expected_return）在同期限复利折算，非收益承诺。',
     f'卖出留现与换仓余钱按现金零息（0%）作基准；基准仓 {BENCHMARK} 是可随时卖出筹资的准现金，'
@@ -238,11 +240,11 @@ def _evaluate_ruling(snapshot: Snapshot, adjudication: portfolio_scenario.Adjudi
         unknowns.append(f'{missing}，无法量化该方案相对不动的预期收益')
 
     if cash_delta != 0:
-        unknowns.append('现金变动按零息（0%）作基准，活期实际收益未知')
+        unknowns.append(_CASH_NOTE)
     if benchmark_mv:
         unknowns.append(f"基准仓 {BENCHMARK} {'买入' if benchmark_mv > 0 else '释放'} {abs(benchmark_mv):.2f} 元"
                         '与现金同按 0% 计，未估计 ETF 期望收益，其实际涨跌为未计机会成本')
-    unknowns.append('按冻结收盘价与政策滑点估算，次日开盘价偏离、冲击成本与停牌/涨跌停风险未知；预期收益来自情景测算，非收益承诺')
+    unknowns.append(_EXECUTION_NOTE)
 
     base['benchmark_delta_yuan'] = _rounded(benchmark_mv)
     if not net_mv:  # benchmark only: no stock horizon, so no benchmark breakeven rate is derived
@@ -528,7 +530,6 @@ def _summary(conn: sqlite3.Connection, card: dict[str, Any] | None, *,
         'horizon_years': None if paused or horizon is None else round(horizon, 2),
     } | ({'note': row['note']} if paused else {}) | {
         'summary': card['summary'], 'risks': list(card['risks']),
-        # The blind researcher's own open evidence, offered as public follow-up questions.
         'gaps': report.load_report_body(raw, fields=('gaps',))['gaps'] if raw else [],
         'hurdle_price': stance.hurdle_price(card)}
     if row['stance_add_trigger'] is not None:
@@ -687,7 +688,7 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
     blocked_buys: list[dict[str, Any]] = []
     if drawdown_halted:
         halt_detail = (f'资金池回落 {snapshot.pool_drawdown:.2f} 元，已达 {drawdown_limit:g} 元停买线，'
-                       '当前政策禁止新增买入腿；候选仅作观察或补证参考，不可建议可执行买入。')
+                       '当前政策禁止新增买入腿；候选仅作观察参考，不可建议可执行买入。')
         buy_policy_status = dict(allowed=False, reason_code='drawdown_halt', detail=halt_detail)
         blocked_buys = [
             dict(kind='buy', code=code, expected_return=round(spec.expected_return, 4), reason_code='drawdown_halt', detail=halt_detail)
@@ -749,6 +750,20 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
                 sell_then_buy=sell_then_buy, blocked_buys=blocked_buys)
 
 
+def _model_switch(plan: dict[str, Any], holdings: Mapping[str, Any]) -> dict[str, Any]:
+    # Keep every size. Opening legs carry a framework; incomparable plans need their full explanation.
+    if plan['buy_code'] not in holdings or not plan['comparable'] or plan['benchmark_delta_yuan']:
+        return plan
+    # Shared assumptions already appear in comparisons.basis; evaluate_legs retains the breakdown.
+    summary = {key: value for key, value in plan.items() if key not in {
+        'kind', 'legs', 'fees_yuan', 'slippage_yuan', 'annual_pre_cost_diff_yuan', 'annual_net_diff_first_year_yuan',
+        'expected_pre_cost_diff_yuan', 'expected_net_annualized_yuan', 'benchmark_delta_yuan',
+        'benchmark_breakeven_annual_return',
+    }}
+    summary['unknowns'] = [note for note in plan['unknowns'] if note not in (_CASH_NOTE, _EXECUTION_NOTE)]
+    return summary
+
+
 def for_model(material: dict[str, Any]) -> dict[str, Any]:
     """Keep audit evidence on the host. A near miss needs its blockers, not a trade plan."""
     snapshot = material['snapshot']
@@ -781,7 +796,12 @@ def for_model(material: dict[str, Any]) -> dict[str, Any]:
 
     candidates.sort(key=priority)
     visible = {item['code']: closes[item['code']] for item in candidates}
-    return material | dict(candidates=candidates, snapshot=snapshot | dict(candidate_closes=visible))
+    projected = material | dict(candidates=candidates, snapshot=snapshot | dict(candidate_closes=visible))
+    if (plans := material.get('comparisons')) and plans.get('sell_then_buy'):
+        projected['comparisons'] = plans | dict(sell_then_buy=[
+            _model_switch(plan, snapshot['holdings']) for plan in plans['sell_then_buy']
+        ])
+    return projected
 
 
 def candidate_evidence(
@@ -1361,7 +1381,6 @@ def prepare_session(
                         market_breadth=snapshot.market_breadth,
                         policy_constraints=policy_constraints,
                         position_references=position_references,
-                        research_blocked=capital_recommendations.research_blocked(conn),
                         holding_names=snapshot.holding_names,
                         holding_cards=held, monitor=_monitor(conn, snapshot.evidence_refs['monitor_evaluation_ids']),
                         candidates=candidates,

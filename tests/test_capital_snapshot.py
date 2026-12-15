@@ -374,7 +374,7 @@ def test_adds_to_a_holding_need_its_blind_card_buy_threshold(account, monkeypatc
                changes=[dict(legs=[dict(side='buy', code='600991', shares=100)], funding_source='账内现金',
                              destination='600991', reason_vs_keep='收盘达到买入门槛', invalidating_evidence='回款恶化',
                              valid_until='2026-12-04')])
-    validate = lambda: capital_recommendations.validate_proposal(add, snapshot, snapshot.candidate_closes, [], limit=2)
+    validate = lambda: capital_recommendations.validate_proposal(add, snapshot, snapshot.candidate_closes)
     if ready:
         validate()
     else:
@@ -385,7 +385,7 @@ def test_adds_to_a_holding_need_its_blind_card_buy_threshold(account, monkeypatc
         100, 100, None, None, Decimal('1.1'))})
     sleeve_add = add | dict(holdings=add['holdings'] | {'515800': dict(reason='准现金')},
                             changes=[add['changes'][0] | dict(legs=[dict(side='buy', code='515800', shares=100)])])
-    capital_recommendations.validate_proposal(sleeve_add, sleeve, snapshot.candidate_closes, [], limit=2)
+    capital_recommendations.validate_proposal(sleeve_add, sleeve, snapshot.candidate_closes)
 
 
 def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields(account, monkeypatch):
@@ -1022,7 +1022,7 @@ def test_material_preserves_frozen_add_trigger_and_reference_without_changing_ha
                         changes=[dict(legs=[dict(side='buy', code='600991', shares=100)], funding_source='现金',
                                       destination='600991', reason_vs_keep='价格达门槛且已评估检查点',
                                       invalidating_evidence='现金流继续恶化', valid_until='2026-12-05')])
-    capital_recommendations.validate_proposal(add_proposal, snapshot_missed, snapshot_missed.candidate_closes, [], limit=2)
+    capital_recommendations.validate_proposal(add_proposal, snapshot_missed, snapshot_missed.candidate_closes)
 
     # Conversely, a met disclosure check never overrides a close above add_threshold into add_ready=True.
     conn.execute("""
@@ -1043,7 +1043,7 @@ def test_material_preserves_frozen_add_trigger_and_reference_without_changing_ha
     assert met_card['add_trigger_reference']['check']['status'] == 'met'
     assert met_card['add_ready'] is False and '600991' not in snapshot_met.addable_codes
     with pytest.raises(capital_recommendations.ProposalError, match=r'600991 .*不可加仓'):
-        capital_recommendations.validate_proposal(add_proposal, snapshot_met, snapshot_met.candidate_closes, [], limit=2)
+        capital_recommendations.validate_proposal(add_proposal, snapshot_met, snapshot_met.candidate_closes)
 
 
 def test_benchmark_breakeven_annual_return_derivation_and_inapplicable_cases():
@@ -1228,6 +1228,40 @@ def _publish_blind_fixture(conn, code: str, *, close: float, support: float, hor
         sha = db.save_material(conn, run_id, dict(version=1, data=data, sha256=material_hash(data)))
         insert_captured_report(conn, run_id, code, f'样本{code}', '2026-09-30', True,
                                body['verdict'], body | dict(material_sha256=sha))
+
+
+def test_model_compacts_held_switches_without_losing_sizes_or_caveats(account, monkeypatch):
+    conn, _ = account
+    for code, close, support, horizon in [('600991', 10, 9, 3), ('600993', 8.5, 10, 1.5), ('600996', 12, 13, 3)]:
+        _publish_blind_fixture(conn, code, close=close, support=support, horizon=horizon,
+                               created_at=AS_OF - timedelta(days=1), paired=code == '600996')
+    industries(monkeypatch, {'600996': '食品'})
+    _, _, full = capital_material.prepare(conn)
+    rows = full['comparisons']['sell_then_buy']
+    held, = (p for p in rows if p['buy_code'] == '600993')
+    held['vs_previous'] = dict(comparable=False, reason='缺少上次估值')
+    before = gate.canonical(full)
+    model = capital_material.for_model(full)
+    shown = model['comparisons']['sell_then_buy']
+    assert gate.canonical(full) == before
+    assert [p['buy_code'] for p in shown] == [p['buy_code'] for p in rows]
+    assert any(p['buy_code'] == '600996' for p in shown)
+    for original, view in zip(rows, shown, strict=True):
+        if original['buy_code'] == '600996':
+            assert view == original  # New positions still carry the opening framework and legs.
+            continue
+        assert 'legs' not in view and len(gate.canonical(view)) < len(gate.canonical(original))
+        for key in ('sell_code', 'sell_shares', 'buy_shares', 'funded_by', 'cash_after_yuan', 'cash_delta_yuan',
+                    'known_cost_yuan', 'comparable', 'horizon_years', 'expected_net_diff_yuan',
+                    'conservative_net_diff_yuan', 'drift_3pp_yuan', 'vs_previous'):
+            assert view[key] == original[key]
+        assert any('期限不同' in note for note in view['unknowns'])
+    assert capital_material.candidate_evidence(full, model) == capital_material.candidate_evidence(full, full)
+
+    # Neither missing valuations nor an empty matrix should be reinterpreted by the projection.
+    for switches in ([], [held | dict(comparable=False, expected_net_diff_yuan=None, unknowns=['缺少估值'])]):
+        comparisons = full['comparisons'] | dict(sell_then_buy=switches)
+        assert capital_material.for_model(full | dict(comparisons=comparisons))['comparisons'] == comparisons
 
 
 def test_previous_change_same_plan_horizon_folding_and_evidence_changes(account, monkeypatch):

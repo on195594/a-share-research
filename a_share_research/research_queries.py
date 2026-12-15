@@ -312,8 +312,7 @@ def insert_research_run(conn: sqlite3.Connection, code: str, request_id: str, na
     return run_id
 
 
-BlindRun = (report.BatchScreenRun | report.DiscoveryScreenRun | report.BlindSecondCheckRun
-            | report.EventReviewRun | report.CapitalFollowupRun)
+BlindRun = report.BatchScreenRun | report.DiscoveryScreenRun | report.BlindSecondCheckRun | report.EventReviewRun
 
 
 def enqueue_blind_run(conn: sqlite3.Connection, request_id: str, *, code: str, run_request: BlindRun,
@@ -321,8 +320,7 @@ def enqueue_blind_run(conn: sqlite3.Connection, request_id: str, *, code: str, r
     """Queue public research once, without account access or inheritance from a prior report."""
     if not isinstance(run_request, BlindRun):
         raise RequestError("此入口仅受理盲研分派任务")
-    question = run_request.question if isinstance(run_request, report.CapitalFollowupRun) else ""
-    code = submission_code(code, request_id, question)
+    code = submission_code(code, request_id)
     key = request_key(requester, request_id) if requester is not None else request_id
     return insert_research_run(conn, code, key, name, db.now(), run_request)
 

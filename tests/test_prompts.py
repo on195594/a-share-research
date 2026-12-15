@@ -159,10 +159,10 @@ def test_four_stage_prefix_bytes_match_across_companies(scan_db):
 
 def test_capital_prompt_uses_frozen_profile_limits():
     active = model_profile.load_active()
-    limits = active.profile.limits.model_copy(update={"capital_decision_attempts": 7, "capital_research_requests": 3})
+    limits = active.profile.limits.model_copy(update={"capital_decision_attempts": 7})
     frozen = active._replace(profile=active.profile.model_copy(update={"limits": limits}))
     system = render_capital_system_prompt(frozen)
-    assert "至多 3 家" in system and "计入 7 轮" in system
+    assert "计入 7 轮" in system
     assert "至多 4 个" in system and "200 字以内" in system
 
 
