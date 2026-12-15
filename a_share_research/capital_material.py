@@ -18,6 +18,15 @@ PlanKind = Literal['keep', 'cash_buy', 'sell_to_cash', 'sell_then_buy']
 
 
 @dataclass(frozen=True)
+class PriorPlanContext:
+    close_day: str
+    feasible: bool
+    blockers: tuple[dict[str, Any], ...]
+    adjudication: portfolio_scenario.Adjudication | None
+    kind: PlanKind | None
+
+
+@dataclass(frozen=True)
 class TargetSpec:
     close: Decimal
     framework: str
@@ -93,6 +102,48 @@ def _adjudicate(snapshot: Snapshot, parameters: dict[str, Any],
     return portfolio_scenario.adjudicate_plan(
         snapshot.holdings, closes, legs, cash=snapshot.cash, total_assets=snapshot.total_assets,
         risk_policy=parameters, pool_drawdown=snapshot.pool_drawdown)
+
+
+def _plan_kind(adjudication: portfolio_scenario.Adjudication) -> PlanKind:
+    executed_sells = [leg for leg in adjudication.legs if leg.side == 'sell' and leg.executed_shares > 0]
+    executed_buys = [leg for leg in adjudication.legs if leg.side == 'buy' and leg.executed_shares > 0]
+    if executed_buys and all(leg.code == BENCHMARK for leg in executed_sells):
+        return 'cash_buy'  # releasing the benchmark sleeve is funding at the cash basis, not a switch
+    if executed_sells and executed_buys:
+        return 'sell_then_buy'
+    if executed_sells:
+        return 'sell_to_cash'
+    return 'keep'
+
+
+def _net_stock_mv(adjudication: portfolio_scenario.Adjudication) -> dict[str, Decimal]:
+    net: dict[str, Decimal] = {}
+    for leg in adjudication.legs:
+        if not leg.executed_shares or leg.settlement is None or leg.code == BENCHMARK:
+            continue
+        delta = leg.settlement.market_value if leg.side == 'buy' else -leg.settlement.market_value
+        net[leg.code] = net.get(leg.code, Decimal(0)) + delta
+    return {code: mv for code, mv in sorted(net.items()) if mv}
+
+
+def _drift_3pp(
+    net_mv: Mapping[str, Decimal],
+    valid_cards: Mapping[str, Mapping[str, Any]],
+    horizon: Decimal,
+) -> Decimal:
+    buy_adverse = sum(
+        (_compound_gain(mv, Decimal(str(valid_cards[c]['expected_return'])), horizon)
+         - _compound_gain(mv, Decimal(str(valid_cards[c]['expected_return'])) - valuation.RETURN_DRIFT, horizon)
+         for c, mv in net_mv.items() if mv > 0),
+        Decimal(0),
+    )
+    sell_adverse = sum(
+        (_compound_gain(-mv, Decimal(str(valid_cards[c]['expected_return'])) + valuation.RETURN_DRIFT, horizon)
+         - _compound_gain(-mv, Decimal(str(valid_cards[c]['expected_return'])), horizon)
+         for c, mv in net_mv.items() if mv < 0),
+        Decimal(0),
+    )
+    return max(buy_adverse, sell_adverse)
 
 
 def _evaluate_ruling(snapshot: Snapshot, adjudication: portfolio_scenario.Adjudication,
@@ -187,15 +238,7 @@ def _evaluate_ruling(snapshot: Snapshot, adjudication: portfolio_scenario.Adjudi
     if all(valid_cards[c].get('conservative_return') is not None for c in net_mv):
         conservative_net_diff = _rounded(compound_total('conservative_return') - known_cost)
 
-    buy_adverse = sum(
-        (_compound_gain(mv, Decimal(str(valid_cards[c]['expected_return'])), horizon)
-         - _compound_gain(mv, Decimal(str(valid_cards[c]['expected_return'])) - valuation.RETURN_DRIFT, horizon)
-         for c, mv in net_mv.items() if mv > 0), Decimal(0))
-    sell_adverse = sum(
-        (_compound_gain(-mv, Decimal(str(valid_cards[c]['expected_return'])) + valuation.RETURN_DRIFT, horizon)
-         - _compound_gain(-mv, Decimal(str(valid_cards[c]['expected_return'])), horizon)
-         for c, mv in net_mv.items() if mv < 0), Decimal(0))
-    drift_3pp_yuan = max(buy_adverse, sell_adverse)
+    drift_3pp_yuan = _drift_3pp(net_mv, valid_cards, horizon)
     breakeven = _benchmark_breakeven_annual_return(expected_net_diff, benchmark_mv, horizon)
 
     return base | dict(
@@ -213,20 +256,103 @@ def _keep_plan(snapshot: Snapshot) -> dict[str, float]:
                 expected_net_diff_yuan=0.0, conservative_net_diff_yuan=0.0, known_cost_yuan=0.0)
 
 
+def _compare_against_previous(
+    snapshot: Snapshot,
+    current_adj: portfolio_scenario.Adjudication,
+    current_kind: PlanKind,
+    cards: Mapping[str, dict[str, Any] | None],
+    prior_context: PriorPlanContext | None,
+) -> dict[str, Any] | None:
+    """Compare current plan against today's re-evaluation of the prior change on a shared horizon."""
+    if prior_context is None:
+        return None
+    if not prior_context.feasible or prior_context.adjudication is None or prior_context.kind is None:
+        return dict(
+            previous_close_day=prior_context.close_day,
+            comparable=False,
+            horizon_years=None,
+            expected_net_diff_yuan=None,
+            conservative_net_diff_yuan=None,
+            known_cost_diff_yuan=None,
+            drift_3pp_yuan=None,
+            reason='旧方案按今日条件不再可行，不作同口径差额比较',
+            blockers=list(prior_context.blockers),
+        )
+    cur_mv = _net_stock_mv(current_adj)
+    prev_mv = _net_stock_mv(prior_context.adjudication)
+    all_stocks = sorted(cur_mv.keys() | prev_mv.keys())
+    valid_cards: dict[str, dict[str, Any]] = {}
+    missing_reasons: list[str] = []
+    for code in all_stocks:
+        card = cards.get(code)
+        if card is None or card.get('expected_return') is None or card.get('horizon_years') is None or card['horizon_years'] <= 0:
+            reason = f"待复核（{card['note']}）" if card and card.get('card_status') == '待复核' and card.get('note') else '缺少有效研究估值'
+            missing_reasons.append(f'{code} {reason}')
+        else:
+            valid_cards[code] = card
+    if missing_reasons:
+        return dict(
+            previous_close_day=prior_context.close_day,
+            comparable=False,
+            horizon_years=None,
+            expected_net_diff_yuan=None,
+            conservative_net_diff_yuan=None,
+            known_cost_diff_yuan=None,
+            drift_3pp_yuan=None,
+            reason='；'.join(missing_reasons),
+        )
+    shared_horizon = min(Decimal(str(valid_cards[c]['horizon_years'])) for c in all_stocks) if all_stocks else None
+    cur_eval = _evaluate_ruling(snapshot, current_adj, cards, horizon_override=shared_horizon, kind=current_kind)
+    prev_eval = _evaluate_ruling(snapshot, prior_context.adjudication, cards, horizon_override=shared_horizon, kind=prior_context.kind)
+    if not cur_eval['comparable'] or not prev_eval['comparable']:
+        reasons = [msg for msg in (*cur_eval.get('unknowns', ()), *prev_eval.get('unknowns', ())) if '无法量化' in msg]
+        return dict(
+            previous_close_day=prior_context.close_day,
+            comparable=False,
+            horizon_years=None,
+            expected_net_diff_yuan=None,
+            conservative_net_diff_yuan=None,
+            known_cost_diff_yuan=None,
+            drift_3pp_yuan=None,
+            reason='；'.join(dict.fromkeys(reasons)) or '缺少有效研究估值，无法同口径比较',
+        )
+    expected_net_diff = float(Decimal(str(cur_eval['expected_net_diff_yuan'])) - Decimal(str(prev_eval['expected_net_diff_yuan'])))
+    conservative_net_diff = (
+        float(Decimal(str(cur_eval['conservative_net_diff_yuan'])) - Decimal(str(prev_eval['conservative_net_diff_yuan'])))
+        if cur_eval['conservative_net_diff_yuan'] is not None and prev_eval['conservative_net_diff_yuan'] is not None
+        else None
+    )
+    known_cost_diff = float(Decimal(str(cur_eval['known_cost_yuan'])) - Decimal(str(prev_eval['known_cost_yuan'])))
+    delta_mv = {c: cur_mv.get(c, Decimal(0)) - prev_mv.get(c, Decimal(0)) for c in all_stocks}
+    drift_3pp_yuan = _rounded(_drift_3pp(delta_mv, valid_cards, shared_horizon)) if shared_horizon is not None else 0.0
+    notes: list[str] = []
+    cur_horizons = [Decimal(str(valid_cards[c]['horizon_years'])) for c in cur_mv]
+    prev_horizons = [Decimal(str(valid_cards[c]['horizon_years'])) for c in prev_mv]
+    if cur_horizons and prev_horizons and shared_horizon is not None:
+        h_cur, h_prev = min(cur_horizons), min(prev_horizons)
+        if abs(h_cur - h_prev) > Decimal('0.05'):
+            notes.append(f'本次方案原期限 {h_cur:.2f} 年与旧方案 {h_prev:.2f} 年不同，同口径对照统一按较短期限 {shared_horizon:.2f} 年折算')
+    return dict(
+        previous_close_day=prior_context.close_day,
+        comparable=True,
+        horizon_years=None if shared_horizon is None else _rounded(shared_horizon),
+        expected_net_diff_yuan=expected_net_diff,
+        conservative_net_diff_yuan=conservative_net_diff,
+        known_cost_diff_yuan=known_cost_diff,
+        drift_3pp_yuan=drift_3pp_yuan,
+        current_expected_net_diff_yuan=cur_eval['expected_net_diff_yuan'],
+        previous_today_expected_net_diff_yuan=prev_eval['expected_net_diff_yuan'],
+        notes=notes,
+    )
+
+
 def compare_plan(snapshot: Snapshot, parameters: dict[str, Any],
                  adjudication: portfolio_scenario.Adjudication,
-                 cards: Mapping[str, dict[str, Any] | None]) -> dict[str, Any]:
+                 cards: Mapping[str, dict[str, Any] | None], *,
+                 previous: PriorPlanContext | None = None,
+                 include_vs_previous: bool = False) -> dict[str, Any]:
     executed_sells = [leg for leg in adjudication.legs if leg.side == 'sell' and leg.executed_shares > 0]
-    executed_buys = [leg for leg in adjudication.legs if leg.side == 'buy' and leg.executed_shares > 0]
-    kind: PlanKind
-    if executed_buys and all(leg.code == BENCHMARK for leg in executed_sells):
-        kind = 'cash_buy'  # releasing the benchmark sleeve is funding at the cash basis, not a switch
-    elif executed_sells and executed_buys:
-        kind = 'sell_then_buy'
-    elif executed_sells:
-        kind = 'sell_to_cash'
-    else:
-        kind = 'keep'
+    kind = _plan_kind(adjudication)
     proposed = _evaluate_ruling(snapshot, adjudication, cards, kind=kind)
     sell_to_cash = None
     buy_vs_sell_to_cash_yuan: float | None = None
@@ -242,8 +368,13 @@ def compare_plan(snapshot: Snapshot, parameters: dict[str, Any],
             # The comparison must reconcile to the two displayed, cent-rounded amounts.
             buy_vs_sell_to_cash_yuan = float(Decimal(str(proposed['expected_net_diff_yuan']))
                                              - Decimal(str(sell_to_cash['expected_net_diff_yuan'])))
-    return dict(basis=_basis(parameters), keep=_keep_plan(snapshot), sell_to_cash=sell_to_cash,
-                proposed=proposed, buy_vs_sell_to_cash_yuan=buy_vs_sell_to_cash_yuan)
+    result: dict[str, Any] = dict(
+        basis=_basis(parameters), keep=_keep_plan(snapshot), sell_to_cash=sell_to_cash,
+        proposed=proposed, buy_vs_sell_to_cash_yuan=buy_vs_sell_to_cash_yuan,
+    )
+    if include_vs_previous and previous is not None:
+        result['vs_previous'] = _compare_against_previous(snapshot, adjudication, kind, cards, previous)
+    return result
 
 
 def _basis(parameters: Mapping[str, Any]) -> dict[str, Any]:
@@ -252,11 +383,16 @@ def _basis(parameters: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def rule(snapshot: Snapshot, parameters: dict[str, Any], legs: Sequence[portfolio_scenario.Leg], *,
-         cards: Mapping[str, dict[str, Any] | None] | None = None) -> dict[str, Any]:
+         cards: Mapping[str, dict[str, Any] | None] | None = None,
+         previous: PriorPlanContext | None = None,
+         include_vs_previous: bool = False) -> dict[str, Any]:
     adjudication = _adjudicate(snapshot, parameters, legs)
     result = adjudication.to_dict()
     if cards is not None and legs:
-        result['comparison'] = compare_plan(snapshot, parameters, adjudication, cards)
+        result['comparison'] = compare_plan(
+            snapshot, parameters, adjudication, cards,
+            previous=previous, include_vs_previous=include_vs_previous,
+        )
         for leg in result['legs']:
             if leg['side'] == 'buy' and leg['executed_shares'] and leg['code'] != BENCHMARK:
                 card = cards.get(leg['code'])
@@ -430,7 +566,8 @@ def _cash_buy_plan(snapshot: Snapshot, parameters: dict[str, Any], code: str, cl
 
 def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
                           held_cards: Mapping[str, dict[str, Any] | None],
-                          candidates: Sequence[dict[str, Any]]) -> dict[str, Any]:
+                          candidates: Sequence[dict[str, Any]], *,
+                          previous: PriorPlanContext | None = None) -> dict[str, Any]:
     cards: dict[str, dict[str, Any] | None] = dict(held_cards) | {c['code']: c['card'] for c in candidates}
     untradable = parameters.get('untradable_boards')
     drawdown_limit = Decimal(str(parameters['drawdown_halt_amount']))
@@ -477,7 +614,10 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
         adjudication = _adjudicate(snapshot, parameters, legs)
         sellable_holdings.append((code, sell_shares, adjudication.legs[0].cash_delta))
         entry = dict(code=code, shares=sell_shares, legs=[dict(side='sell', code=code, shares=sell_shares)])
-        sell_to_cash.append(entry | _evaluate_ruling(snapshot, adjudication, cards, kind='sell_to_cash'))
+        row = entry | _evaluate_ruling(snapshot, adjudication, cards, kind='sell_to_cash')
+        if previous is not None:
+            row['vs_previous'] = _compare_against_previous(snapshot, adjudication, 'sell_to_cash', cards, previous)
+        sell_to_cash.append(row)
 
     cash_buys: list[dict[str, Any]] = []
     sell_then_buy: list[dict[str, Any]] = []
@@ -499,7 +639,10 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
                 entry = dict(code=code, shares=plan.shares, funded_by='cash_and_benchmark' if len(plan.legs) > 1 else 'cash',
                              legs=[dict(side=leg.side, code=leg.code, shares=leg.shares)
                                    | ({'framework': leg.framework} if leg.side == 'buy' else {}) for leg in plan.legs])
-                cash_buys.append(entry | _evaluate_ruling(snapshot, plan.adjudication, cards, kind='cash_buy'))
+                row = entry | _evaluate_ruling(snapshot, plan.adjudication, cards, kind='cash_buy')
+                if previous is not None:
+                    row['vs_previous'] = _compare_against_previous(snapshot, plan.adjudication, 'cash_buy', cards, previous)
+                cash_buys.append(row)
             elif plan.blocked is not None:
                 blocked_buys.append(dict(kind='cash_buy', code=code, **plan.blocked))
         for h_code, sell_shares, proceeds in sellable_holdings:
@@ -521,13 +664,21 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
                                  funded_by=funded_by,
                                  legs=[dict(side='sell', code=h_code, shares=sell_shares),
                                        dict(side='buy', code=t_code, shares=plan.shares, framework=spec.framework)])
-                    sell_then_buy.append(entry | _evaluate_ruling(snapshot, plan.adjudication, cards, kind='sell_then_buy'))
+                    row = entry | _evaluate_ruling(snapshot, plan.adjudication, cards, kind='sell_then_buy')
+                    if previous is not None:
+                        row['vs_previous'] = _compare_against_previous(snapshot, plan.adjudication, 'sell_then_buy', cards, previous)
+                    sell_then_buy.append(row)
                 if not best_shares and blocked is not None:
                     blocked_buys.append(dict(kind='sell_then_buy', sell_code=h_code, buy_code=t_code, **blocked))
         for plans in (cash_buys, sell_then_buy):
             plans.sort(key=lambda item: (item['expected_net_diff_yuan'] is not None, item['expected_net_diff_yuan'] or 0.0), reverse=True)
 
-    return dict(basis=_basis(parameters) | dict(assumptions=COMPARISON_ASSUMPTIONS), keep=_keep_plan(snapshot),
+    keep_plan: dict[str, Any] = _keep_plan(snapshot)
+    if previous is not None:
+        keep_plan['vs_previous'] = _compare_against_previous(
+            snapshot, _adjudicate(snapshot, parameters, []), 'keep', cards, previous,
+        )
+    return dict(basis=_basis(parameters) | dict(assumptions=COMPARISON_ASSUMPTIONS), keep=keep_plan,
                 buy_policy_status=buy_policy_status, cash_buys=cash_buys, sell_to_cash=sell_to_cash,
                 sell_then_buy=sell_then_buy, blocked_buys=blocked_buys)
 
@@ -624,6 +775,339 @@ def candidate_evidence(
     return tuple(evidence)
 
 
+def _prior_report_rows(conn: sqlite3.Connection, ids: Sequence[int] | None) -> list[sqlite3.Row] | None:
+    if ids is None:
+        return None
+    unique_ids = list(dict.fromkeys(int(item) for item in ids))
+    if not unique_ids:
+        return []
+    placeholders = ','.join('?' for _ in unique_ids)
+    rows = conn.execute(
+        "SELECT id, company_key, created_at, json_extract(body, '$.stance_calc', '$.valuation_calc') AS body "
+        f'FROM reports WHERE id IN ({placeholders}) ORDER BY created_at DESC, id DESC',
+        unique_ids,
+    ).fetchall()
+    if len(rows) != len(unique_ids):
+        return None
+    return rows
+
+
+def _thresholds_from_report_rows(rows: Sequence[sqlite3.Row], day: date, *, held: bool) -> list[float]:
+    thresholds: list[float] = []
+    for row in rows:
+        body = report.load_report_body(row['body'], fields=('stance_calc', 'valuation_calc'))
+        if body['stance_calc'] is None:
+            continue
+        if held and (body['stance_calc'] or {}).get('action') not in ('等价格', '现在分批'):
+            continue
+        value = stance.card_threshold(dict(body), day)
+        if value is not None:
+            thresholds.append(float(value))
+    return thresholds
+
+
+def _prior_evidence_changes(
+    conn: sqlite3.Connection,
+    snapshot: Snapshot,
+    prior_snapshot: Mapping[str, Any],
+    prior_legs: Sequence[capital_recommendations.ExecutableLeg],
+    *,
+    held: Mapping[str, dict[str, Any] | None],
+    candidates: Sequence[dict[str, Any]],
+    current_report_ids_by_code: Mapping[str, Sequence[int]],
+) -> list[dict[str, Any]]:
+    prior_codes = sorted({leg.code for leg in prior_legs if leg.code != BENCHMARK})
+    if not prior_codes:
+        return []
+    prior_holdings = prior_snapshot.get('holdings') or {}
+    prior_closes = prior_snapshot.get('candidate_closes') or {}
+    prior_refs = prior_snapshot.get('evidence_refs') or {}
+    prior_evidence_by_code = {
+        item['code']: item for item in (prior_snapshot.get('candidate_evidence') or ())
+        if isinstance(item, Mapping) and 'code' in item
+    }
+    prior_as_of = research_queries.aware_shanghai(prior_snapshot['as_of'])
+    current_as_of = research_queries.aware_shanghai(snapshot.as_of.isoformat())
+    cand_by_code = {item['code']: item for item in candidates}
+
+    holding_rows = _prior_report_rows(conn, prior_refs.get('report_ids'))
+    candidate_rows = _prior_report_rows(conn, prior_refs.get('candidate_report_ids'))
+    has_completed_scan = any(
+        prior_as_of < research_queries.aware_shanghai(scan_row['finished_at']) <= current_as_of
+        for scan_row in conn.execute("SELECT finished_at FROM scans WHERE status='done' AND finished_at IS NOT NULL")
+    )
+
+    changes: list[dict[str, Any]] = []
+    for code in prior_codes:
+        was_held = code in prior_holdings
+        now_held = code in snapshot.holdings
+        prev_close = (
+            Decimal(str(prior_holdings[code]['close']))
+            if was_held else (Decimal(str(prior_closes[code])) if code in prior_closes else None)
+        )
+        cur_close = snapshot.holdings[code].close if now_held else snapshot.candidate_closes.get(code)
+        close_changed = (prev_close != cur_close) if (prev_close is not None and cur_close is not None) else None
+        close_change_pct = (
+            float(round((cur_close / prev_close - 1) * 100, 2))
+            if (prev_close is not None and cur_close is not None and prev_close > 0)
+            else None
+        )
+
+        bucket_rows = holding_rows if was_held else candidate_rows
+        if bucket_rows is None:
+            previous_report_ids: list[int] | None = None
+            report_changed: bool | None = None
+            code_rows: list[sqlite3.Row] = []
+        else:
+            code_rows = [row for row in bucket_rows if row['company_key'] == code]
+            previous_report_ids = sorted(int(row['id']) for row in code_rows)
+            current_ids = sorted(int(r_id) for r_id in current_report_ids_by_code.get(code, ()))
+            report_changed = previous_report_ids != current_ids
+
+        if was_held:
+            qualification_before = (code in prior_snapshot['addable_codes']) if 'addable_codes' in prior_snapshot else None
+            qualification_now: bool | None = code in snapshot.addable_codes
+            if bucket_rows is None:
+                previous_thresholds: list[float] | None = None
+            else:
+                previous_thresholds = _thresholds_from_report_rows(code_rows, prior_as_of.date(), held=True)
+            held_summary = held.get(code)
+            current_thresholds: list[float] | None = (
+                [float(held_summary['add_threshold'])]
+                if held_summary is not None and held_summary.get('add_threshold') is not None
+                else ([] if held_summary is not None else None)
+            )
+        else:
+            qualification_before = (code in prior_snapshot['ready_codes']) if 'ready_codes' in prior_snapshot else None
+            qualification_now = code in snapshot.ready_codes if not now_held else None
+            if code in prior_evidence_by_code:
+                previous_thresholds = [float(t) for t in prior_evidence_by_code[code]['thresholds']]
+            elif bucket_rows is None:
+                previous_thresholds = None
+            else:
+                previous_thresholds = _thresholds_from_report_rows(code_rows, prior_as_of.date(), held=False)
+            current_thresholds = [float(t) for t in cand_by_code[code]['thresholds']] if code in cand_by_code else None
+
+        threshold_changed: bool | None
+        if previous_thresholds is None or current_thresholds is None:
+            threshold_changed = None
+        else:
+            threshold_changed = (
+                [round(x, 4) for x in previous_thresholds] != [round(x, 4) for x in current_thresholds]
+            )
+
+        new_events = [
+            dict(kind=row['kind'], title=row['title'], announced=row['announced'])
+            for row in conn.execute(
+                'SELECT kind, title, announced, detected_at FROM scan_events WHERE company_key=? ORDER BY id',
+                (code,),
+            )
+            if prior_as_of < research_queries.aware_shanghai(row['detected_at']) <= current_as_of
+        ]
+        new_checks = [
+            dict(kind=row['kind'], outcome=row['outcome'], announced=row['announced'])
+            for row in conn.execute(
+                'SELECT kind, outcome, announced, checked_at FROM disclosure_checks WHERE company_key=? ORDER BY id',
+                (code,),
+            )
+            if prior_as_of < research_queries.aware_shanghai(row['checked_at']) <= current_as_of
+        ]
+        disclosure_status: Literal['changed', 'no_recorded_events', 'unknown']
+        if new_events or new_checks:
+            disclosure_status = 'changed'
+        elif has_completed_scan:
+            disclosure_status = 'no_recorded_events'
+        else:
+            disclosure_status = 'unknown'
+
+        changes.append(dict(
+            code=code,
+            role='holding' if was_held else 'candidate',
+            previous_close=None if prev_close is None else float(prev_close),
+            current_close=None if cur_close is None else float(cur_close),
+            close_changed=close_changed,
+            close_change_pct=close_change_pct,
+            previous_report_ids=previous_report_ids,
+            current_report_ids=sorted(int(r_id) for r_id in current_report_ids_by_code.get(code, ())),
+            report_changed=report_changed,
+            previous_thresholds=previous_thresholds,
+            current_thresholds=current_thresholds,
+            threshold_changed=threshold_changed,
+            qualification_before=qualification_before,
+            qualification_now=qualification_now,
+            disclosure_status=disclosure_status,
+            new_scan_events=new_events,
+            new_disclosure_checks=new_checks,
+        ))
+    return changes
+
+
+def _evaluate_previous_change(
+    conn: sqlite3.Connection,
+    snapshot: Snapshot,
+    parameters: dict[str, Any],
+    found: Mapping[str, Any],
+    *,
+    held: Mapping[str, dict[str, Any] | None],
+    candidates: Sequence[dict[str, Any]],
+    cards: Mapping[str, dict[str, Any] | None],
+    frameworks: Mapping[str, str | None],
+    current_report_ids_by_code: Mapping[str, Sequence[int]],
+) -> tuple[dict[str, Any], PriorPlanContext]:
+    prior_record = found['record']
+    prior_legs = capital_recommendations.executable_legs(prior_record)
+    candidate_codes = {c['code'] for c in candidates}
+    today_str = snapshot.as_of.date().isoformat()
+    blockers: list[dict[str, Any]] = []
+    for leg in prior_legs:
+        if leg.valid_until <= today_str:
+            blockers.append(dict(
+                code=leg.code,
+                side=leg.side,
+                shares=leg.shares,
+                reason_code='expired',
+                detail=f'{leg.code} 原交易腿有效期 {leg.valid_until} 已不晚于今日 {today_str}',
+            ))
+
+    opened = set(snapshot.holdings.keys())
+    ineligible = False
+    for leg in prior_legs:
+        proposed_leg = capital_recommendations.ProposedLeg(
+            side=leg.side, code=leg.code, shares=leg.shares, framework=leg.framework,
+        )
+        try:
+            opened = capital_recommendations.validate_legs(
+                [proposed_leg],
+                held=snapshot.holdings.keys(),
+                candidate_codes=candidate_codes,
+                ready_codes=snapshot.ready_codes,
+                addable_codes=snapshot.addable_codes,
+                frameworks=frameworks,
+                path_prefix='previous_legs',
+                opened=opened,
+            )
+        except capital_recommendations.ProposalError as exc:
+            ineligible = True
+            blockers.append(dict(
+                code=leg.code,
+                side=leg.side,
+                shares=leg.shares,
+                reason_code='ineligible',
+                detail=str(exc),
+            ))
+
+    prior_adj: portfolio_scenario.Adjudication | None = None
+    prior_ruling: dict[str, Any] | None = None
+    if not ineligible:
+        policy_legs = [portfolio_scenario.Leg(leg.side, leg.code, leg.shares, leg.framework) for leg in prior_legs]
+        prior_adj = _adjudicate(snapshot, parameters, policy_legs)
+        prior_ruling = rule(snapshot, parameters, policy_legs, cards=cards)
+        for leg_dict in prior_ruling['legs']:
+            if leg_dict['status'] != 'executable' or leg_dict['executed_shares'] != leg_dict['requested_shares']:
+                blockers.append(dict(
+                    code=leg_dict['code'],
+                    side=leg_dict['side'],
+                    shares=leg_dict['requested_shares'],
+                    reason_code=leg_dict.get('reason_code') or 'adjusted',
+                    detail=leg_dict.get('detail') or f"{leg_dict['code']} 原股数 {leg_dict['requested_shares']} 今日无法全额执行",
+                ))
+
+    feasible = not blockers
+    today_plan = (
+        prior_ruling['comparison']['proposed']
+        if (feasible and prior_ruling is not None and 'comparison' in prior_ruling)
+        else None
+    )
+    context = PriorPlanContext(
+        close_day=found['close_day'],
+        feasible=feasible,
+        blockers=tuple(blockers),
+        adjudication=prior_adj if feasible else None,
+        kind=_plan_kind(prior_adj) if (feasible and prior_adj is not None) else None,
+    )
+
+    prior_cmp = (prior_record['ruling'].get('comparison') or {}).get('proposed')
+    if prior_cmp is None:
+        original_day: dict[str, Any] = dict(
+            comparable=False,
+            horizon_years=None,
+            expected_net_diff_yuan=None,
+            conservative_net_diff_yuan=None,
+            known_cost_yuan=None,
+            drift_3pp_yuan=None,
+            note='旧建议未冻结当年方案对照估值，仅单列可还原交易腿，不作跨期数值相减',
+        )
+    else:
+        original_day = dict(
+            comparable=bool(prior_cmp.get('comparable')),
+            horizon_years=prior_cmp.get('horizon_years'),
+            expected_net_diff_yuan=prior_cmp.get('expected_net_diff_yuan'),
+            conservative_net_diff_yuan=prior_cmp.get('conservative_net_diff_yuan'),
+            known_cost_yuan=prior_cmp.get('known_cost_yuan'),
+            drift_3pp_yuan=prior_cmp.get('drift_3pp_yuan'),
+            note='原建议生成日快照口径，仅作历史背景参考，不得与今日估值直接相减',
+        )
+
+    evidence_changes = _prior_evidence_changes(
+        conn, snapshot, prior_record['snapshot'], prior_legs,
+        held=held, candidates=candidates, current_report_ids_by_code=current_report_ids_by_code,
+    )
+    legs_payload = [
+        dict(
+            index=leg.index,
+            change=leg.change,
+            side=leg.side,
+            code=leg.code,
+            shares=leg.shares,
+            valid_until=leg.valid_until,
+        ) | ({'framework': leg.framework} if leg.side == 'buy' and leg.framework is not None else {})
+        for leg in prior_legs
+    ]
+    payload = dict(
+        recommendation_id=found['recommendation_id'],
+        close_day=found['close_day'],
+        ledger_status=found['ledger_status'],
+        net_shares=found['net_shares'],
+        valid_until=found['valid_until'],
+        legs=legs_payload,
+        original_day=original_day,
+        today_reevaluation=dict(feasible=feasible, blockers=blockers, plan=today_plan),
+        evidence_changes=evidence_changes,
+    )
+    return valuation.json_numbers(payload), context
+
+
+def prior_plan_context(
+    snapshot: Snapshot | None,
+    parameters: dict[str, Any],
+    previous_change: Mapping[str, Any] | None,
+) -> PriorPlanContext | None:
+    """Build executable adjudication context from an already-validated material previous_change block."""
+    if snapshot is None or previous_change is None:
+        return None
+    reeval = previous_change.get('today_reevaluation') or {}
+    if not reeval.get('feasible'):
+        return PriorPlanContext(
+            close_day=previous_change['close_day'],
+            feasible=False,
+            blockers=tuple(reeval.get('blockers') or ()),
+            adjudication=None,
+            kind=None,
+        )
+    policy_legs = [
+        portfolio_scenario.Leg(leg['side'], leg['code'], leg['shares'], leg.get('framework'))
+        for leg in previous_change['legs']
+    ]
+    adj = _adjudicate(snapshot, parameters, policy_legs)
+    return PriorPlanContext(
+        close_day=previous_change['close_day'],
+        feasible=True,
+        blockers=(),
+        adjudication=adj,
+        kind=_plan_kind(adj),
+    )
+
+
 def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict[str, Any], dict[str, Any]]:
     codes = research_queries.blind_card_codes(conn)
     snapshot = capital_snapshot.freeze(conn, candidate_codes=tuple(codes))
@@ -649,6 +1133,10 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict[str, Any], dict[st
                 summary |= dict(add_threshold=threshold, add_ready=threshold is not None and stance.within_distance(
                     snapshot.holdings[code].close, threshold, Decimal(0)))
         holding_report_ids = [card['report_id'] for card in held_cards.values() if card is not None]
+        current_report_ids_by_code: dict[str, list[int]] = {
+            c: [card['report_id']] if card is not None else []
+            for c, card in held_cards.items()
+        }
         candidates: list[dict[str, Any]] = []
         report_ids: list[int] = []
         active = research_queries.active_research_codes(conn)
@@ -685,7 +1173,9 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict[str, Any], dict[st
                 if reason := research_cards._opportunity(research_cards._row(code, card), snapshot.as_of.date()):
                     candidate['reason'] = reason
             candidates.append(candidate)
-            report_ids.extend([c['report_id'] for c in evidence.cards] or [card['report_id']])
+            cand_ids = [c['report_id'] for c in evidence.cards] or [card['report_id']]
+            current_report_ids_by_code[code] = cand_ids
+            report_ids.extend(cand_ids)
         selected = {c['code'] for c in candidates}
         snapshot = replace(snapshot, ready_codes=tuple(c['code'] for c in candidates if c['ready']),
                            addable_codes=tuple(code for code, summary in held.items() if summary and summary['add_ready']),
@@ -707,8 +1197,30 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict[str, Any], dict[st
                  'add_trigger_reference 是首批与后续披露参考，不改变硬裁决。')
         position_references = dict(portfolio_risk_pct=round(current['total_stop_risk_pct'], 2),
             reference_reductions=current['reductions'], note='现有持仓仓位与止损预算超限仅作参考，不强迫卖出；但若要新增买入，须先满足政策止损风险上限且未触发停买线。')
-        previous = capital_recommendations.previous_change(
-            conn, snapshot.account_scope, capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json'))
+        bound_row = conn.execute(
+            'SELECT account_id FROM account_books WHERE is_bound=1 AND account_scope=?',
+            (snapshot.account_scope,),
+        ).fetchone()
+        account_id = bound_row[0] if bound_row is not None else None
+        found_previous = capital_recommendations.previous_change_record(
+            conn, snapshot.account_scope,
+            capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json'),
+            before_close_day=close_day, account_id=account_id,
+        )
+        previous_change_payload: dict[str, Any] | None = None
+        prior_context: PriorPlanContext | None = None
+        if found_previous is not None:
+            for prev_leg in capital_recommendations.executable_legs(found_previous['record']):
+                if prev_leg.code != BENCHMARK and prev_leg.code not in current_report_ids_by_code:
+                    extra_card = research_queries.card_or_none(conn, prev_leg.code, history=history)
+                    current_report_ids_by_code[prev_leg.code] = [extra_card['report_id']] if extra_card is not None else []
+            all_cards = dict(held) | {c['code']: c['card'] for c in candidates}
+            frameworks = {c['code']: c['opening']['framework'] for c in candidates if 'opening' in c}
+            previous_change_payload, prior_context = _evaluate_previous_change(
+                conn, snapshot, parameters, found_previous,
+                held=held, candidates=candidates, cards=all_cards,
+                frameworks=frameworks, current_report_ids_by_code=current_report_ids_by_code,
+            )
         material: dict[str, Any] = dict(close_day=close_day, snapshot=public, csi800_total_return_pct=snapshot.csi800_total_return_pct,
                         market_breadth=snapshot.market_breadth,
                         policy_constraints=policy_constraints,
@@ -717,8 +1229,7 @@ def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict[str, Any], dict[st
                         holding_names=snapshot.holding_names,
                         holding_cards=held, monitor=_monitor(conn, snapshot.evidence_refs['monitor_evaluation_ids']),
                         candidates=candidates,
-                        comparisons=_material_comparisons(snapshot, parameters, held, candidates))
-        # Only an unexecuted change on the same book bears on today's choice; it is not a reason to repeat it.
-        if previous is not None:
-            material['previous_change'] = {k: previous[k] for k in ('close_day', 'net_shares', 'valid_until')}
+                        comparisons=_material_comparisons(snapshot, parameters, held, candidates, previous=prior_context))
+        if previous_change_payload is not None:
+            material['previous_change'] = previous_change_payload
         return snapshot, parameters, material

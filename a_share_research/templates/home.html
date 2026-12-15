@@ -44,10 +44,11 @@
     {% set prev = recommendation.versus_previous %}
     {% if prev %}
     <div class="versus-previous small">
+      {% set ledger_note = '期间账本无新入账或冲销，上次尚未入账执行' if prev.ledger_status == 'no_postings' else '持仓与现金相同，但期间账本有新入账或冲销' if prev.ledger_status == 'postings_recorded' else '持仓与现金相同，但缺少完整账本水位记录，无法确认期间变动' %}
       {% if not prev.changes %}
-      <p>与 <span class="date">{{ prev.close_day }}</span> 的建议相同；账本此后未变，上次未执行。</p>
+      <p>与 <span class="date">{{ prev.close_day }}</span> 的建议相同；{{ ledger_note }}。</p>
       {% else %}
-      <p>相对 <span class="date">{{ prev.close_day }}</span> 的建议（账本此后未变，上次未执行）：</p>
+      <p>相对 <span class="date">{{ prev.close_day }}</span> 的建议（{{ ledger_note }}）：</p>
       <ul class="list">{% for item in prev.changes %}<li>{{ item.name or item.code }}：{{ net_trade(item.previous) }} → {{ net_trade(item.current) }}</li>{% endfor %}</ul>
       {% endif %}
     </div>

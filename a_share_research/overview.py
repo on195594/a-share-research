@@ -117,7 +117,9 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
     if row['simulation'] is not None or row['simulation_error'] is not None:
         simulation = (json.loads(row['simulation']) if row['simulation'] is not None else {}) | dict(error=row['simulation_error'])
     previous = capital_recommendations.previous_change(
-        conn, account_scope, snapshot, before_id=row['id'], before_close_day=row['close_day'])
+        conn, account_scope, snapshot,
+        before_id=row['id'], before_close_day=row['close_day'], account_id=row['account_id'],
+    )
     if previous is not None:
         current = capital_recommendations.net_trades(ruling['legs'])
         previous['changes'] = [dict(code=code, name=names.get(code), previous=previous['net_shares'].get(code, 0),

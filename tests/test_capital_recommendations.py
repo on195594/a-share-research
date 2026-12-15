@@ -558,11 +558,13 @@ def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_s
     rec = tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation']
     assert rec['versus_previous'] == dict(
         recommendation_id=first['id'], close_day='2026-11-25', decision='change', same_book=True,
+        ledger_status='unknown',
         net_shares={'000982': 100, '600981': -100}, valid_until='2026-12-01',
         changes=[dict(code='000980', name='乙公司', previous=0, current=-100),
                  dict(code='600981', name='甲公司', previous=-100, current=-200)])
     text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home_page(page_request('/'), 'owner').body.decode()))
-    assert '相对 2026-11-25 的建议（账本此后未变，上次未执行）： 乙公司：不动 → 卖出 100 股' in text
+    assert '相对 2026-11-25 的建议（持仓与现金相同，但缺少完整账本水位记录，无法确认期间变动）： 乙公司：不动 → 卖出 100 股' in text
+    assert '上次未执行' not in text and '尚未执行' not in text
     assert '甲公司：卖出 100 股 → 卖出 200 股' in text
 
     # The same trades again read as a repeat; once the owner posts, the book differs and nothing is compared.
@@ -570,7 +572,7 @@ def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_s
     again = overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']['versus_previous']
     assert again['same_book'] and again['changes'] == []
     page = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home_page(page_request('/'), 'owner').body.decode()))
-    assert '与 2026-11-26 的建议相同；账本此后未变，上次未执行。' in page
+    assert '与 2026-11-26 的建议相同；持仓与现金相同，但缺少完整账本水位记录，无法确认期间变动。' in page
     # Same-close reruns still compare against the earlier close day rather than the superseded same-day record.
     ledger.save(conn, request_id=ledger.task_key(snapshot.account_scope, '2026-11-27', version=1),
                 created_by=creator, snapshot=snapshot, proposal=proposal, ruling=ruling(snapshot, proposal),
@@ -583,7 +585,7 @@ def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_s
                 holdings={code: dict(reason='维持观察') for code in snapshot.holdings})
     save_for_close(conn, creator, snapshot, '2026-11-28', keep)
     withdrawn = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home_page(page_request('/'), 'owner').body.decode()))
-    assert '相对 2026-11-27 的建议（账本此后未变，上次未执行）： 丙公司：买入 100 股 → 不动' in withdrawn
+    assert '相对 2026-11-27 的建议（持仓与现金相同，但缺少完整账本水位记录，无法确认期间变动）： 丙公司：买入 100 股 → 不动' in withdrawn
     assert '甲公司：卖出 100 股 → 不动' in withdrawn
     save_for_close(conn, creator, snapshot, '2026-11-29', trimmed)
     assert overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']['versus_previous'] is None
@@ -1004,3 +1006,68 @@ def test_candidate_evidence_freezing_and_invariant_validation(account):
     buy_leg = [dict(index=0, side='buy', code='000982', requested_shares=100, executed_shares=100, status='executable')]
     with pytest.raises(ValueError, match='矛盾'):
         ledger.validate_candidate_evidence([halted], **(base_frozen | {'ruling_legs': buy_leg}))
+
+
+def test_postings_since_interval_isolates_future_voids_and_previous_change_ledger_status(bound_snapshot, web, tmp_path):
+    conn, creator, snapshot, token, sha = bound_snapshot
+    assistant = api_keys.authenticate(conn, token)
+    snap_wm1 = replace(snapshot, posted_batch_id=0)
+
+    proposal = rotation()
+    proposal['holdings']['000980'] = dict(reason='订单仍按期交付')
+    rec1 = save_for_close(conn, creator, snap_wm1, '2026-11-25', proposal)
+    rec2 = save_for_close(conn, creator, replace(snap_wm1, as_of=datetime.fromisoformat('2026-11-26T15:00:00+08:00')),
+                          '2026-11-26', proposal)
+    hist_before = overview.capital_recommendation(conn, snapshot.account_scope, rec2['id'])['recommendation']
+    assert hist_before['versus_previous']['ledger_status'] == 'no_postings'
+    assert '期间账本无新入账或冲销，上次尚未入账执行' in web.home_page(page_request('/'), 'owner').body.decode()
+
+    # Deposit batch posted AFTER rec2, then later voided -> historical page rec2 must stay 'no_postings',
+    # while bounded postings_since retains effective trades as of the upper watermark without leaking future voids.
+    trade_batch = account_ledger.submit(conn, assistant, 'book', dict(
+        expected_version=0, evidence_hashes=[sha],
+        events=[dict(kind='buy', occurred_at='2026-11-27T10:00:00+08:00', code='600981', shares=100, price=10),
+                dict(kind='sell', occurred_at='2026-11-27T11:00:00+08:00', code='600981', shares=100, price=10)],
+        snapshot=dict(positions={'600981': 400, '000980': 100}, cash=5000,
+                      market_values={'600981': 8000, '000980': 1000}, total_assets=14000)), tmp_path)
+    assert trade_batch['status'] == 'posted'
+    snap_wm2 = replace(snap_wm1, posted_batch_id=trade_batch['receipt_id'],
+                       as_of=datetime.fromisoformat('2026-11-27T15:00:00+08:00'))
+    rec3 = save_for_close(conn, creator, snap_wm2, '2026-11-27', proposal)
+    rec3_view = overview.capital_recommendation(conn, snapshot.account_scope, rec3['id'])['recommendation']
+    assert rec3_view['versus_previous']['ledger_status'] == 'postings_recorded'
+    latest_html = web.home_page(page_request('/'), 'owner').body.decode()
+    assert '持仓与现金相同，但期间账本有新入账或冲销' in latest_html
+    assert '上次未执行' not in latest_html and '尚未入账执行' not in latest_html
+
+    # Voiding one trade from batch 2 in batch 3 must not leak back into rec2 or the [rec2, rec3] interval!
+    event_id, = conn.execute('SELECT id FROM account_journal WHERE batch_id=? ORDER BY id LIMIT 1',
+                             (trade_batch['receipt_id'],)).fetchone()
+    void_batch = account_ledger.submit(conn, assistant, 'book', dict(
+        expected_version=trade_batch['version'], evidence_hashes=[sha],
+        void_event_ids=[event_id],
+        snapshot=dict(positions={'600981': 300, '000980': 100}, cash=6000,
+                      market_values={'600981': 6000, '000980': 1000}, total_assets=13000)), tmp_path)
+    assert void_batch['status'] == 'posted'
+
+    hist_after_void = overview.capital_recommendation(conn, snapshot.account_scope, rec2['id'])['recommendation']
+    assert hist_after_void['versus_previous']['ledger_status'] == 'no_postings'
+    assert ledger.postings_since(conn, 'book', rec2['snapshot'], until_snapshot=rec3['snapshot']) == (True, 2)
+    assert ledger.postings_since(conn, 'book', rec2['snapshot']) == (True, 1)
+
+
+def test_executable_legs_framework_fallback_across_rejected_buy():
+    record = dict(
+        snapshot=dict(holdings={'600981': dict(framework='A通用')}),
+        proposal=dict(changes=[
+            dict(valid_until='2026-12-01', legs=[dict(side='buy', code='000982', shares=50000, framework='A通用')]),
+            dict(valid_until='2026-12-03', legs=[dict(side='buy', code='000982', shares=100, framework=None)]),
+        ]),
+        ruling=dict(legs=[
+            dict(index=0, side='buy', code='000982', executed_shares=0, cash_delta=0),
+            dict(index=1, side='buy', code='000982', executed_shares=100, cash_delta=-1025),
+        ]),
+    )
+    legs = ledger.executable_legs(record)
+    assert len(legs) == 1
+    assert (legs[0].index, legs[0].change, legs[0].framework, legs[0].valid_until) == (1, 1, 'A通用', '2026-12-03')

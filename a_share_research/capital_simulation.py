@@ -7,6 +7,7 @@ from typing import Any
 
 from pydantic import TypeAdapter
 
+from a_share_research import capital_recommendations
 from a_share_research.core import boards, trading_costs
 from a_share_research.core.market_data import months_after
 from a_share_research.policy import domain
@@ -69,21 +70,12 @@ def start(record: dict, close_day: str) -> dict:
                              None if c == BENCHMARK else Decimal(h['stop_loss_20']), 'clear')
                  for c, h in snapshot['holdings'].items()}
     path = Portfolio(Decimal(snapshot['cash']), Decimal(0), positions)
-    proposals = [(i, change['valid_until'], leg) for i, change in enumerate(record['proposal']['changes'])
-                 for leg in change['legs']]
-    frameworks = {c: h['framework'] for c, h in snapshot['holdings'].items()}
-    legs = []
-    for ruling in record['ruling']['legs']:  # Host order is sales first, then purchases.
-        if not ruling['executed_shares']:
-            continue
-        index, code, side = ruling['index'], ruling['code'], ruling['side']
-        change, until, proposal = proposals[index]
-        if side == 'buy' and code not in frameworks and code != BENCHMARK:
-            frameworks[code] = proposal['framework']
-        legs.append(dict(index=index, change=change, code=code, side=side, shares=ruling['executed_shares'],
-                         framework=frameworks[code] if side == 'buy' and code != BENCHMARK else None,
-                         committed_cash=str(-Decimal(str(ruling['cash_delta']))) if side == 'buy' else '0',
-                         valid_until=until, status='pending', reason=None))
+    legs = [
+        dict(index=leg.index, change=leg.change, code=leg.code, side=leg.side, shares=leg.shares,
+             framework=leg.framework, committed_cash=str(-leg.cash_delta) if leg.side == 'buy' else '0',
+             valid_until=leg.valid_until, status='pending', reason=None)
+        for leg in capital_recommendations.executable_legs(record)
+    ]
     assets = Decimal(snapshot['total_assets']).quantize(CENT)
     return dict(paths={name: _PATH.dump_python(path, mode='json') for name in ('adopt', 'hold')},
                 result=dict(legs=legs, trades=[], first_fill=None, finished=False,

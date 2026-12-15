@@ -36,7 +36,7 @@ class EvaluateLegsInput(capital_recommendations.Fields):
 EVALUATE_LEGS_SCHEMA = strict_tool_schema(EvaluateLegsInput)
 EVALUATE_LEGS = types.Tool(
     name='evaluate_legs',
-    description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较；不冻结建议，但每次模型往返计入总调用轮数。',
+    description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较（存在 previous_change 时附带同期限 vs_previous 对照）；不冻结建议，但每次模型往返计入总调用轮数。',
     input_schema=EVALUATE_LEGS_SCHEMA,
 )
 
@@ -67,6 +67,7 @@ class CapitalSession:
         self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
         model_material = capital_material.for_model(material)
         self._candidate_evidence = capital_material.candidate_evidence(material, model_material)
+        self._previous_plan = capital_material.prior_plan_context(snapshot, parameters, model_material.get('previous_change'))
         self.snapshot, self.parameters, self.material = snapshot, parameters, model_material
         self.candidate_names = {c['code']: c['name'] for c in material['candidates']}
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
@@ -100,9 +101,16 @@ class CapitalSession:
         self.last_error_kind = call['error_kind']
         return _receipt({'attempt': self.attempt})
 
-    def _rule(self, proposals):
+    def _rule(self, proposals, *, include_vs_previous: bool = False):
         legs = [Leg(**leg.model_dump()) for leg in proposals]
-        return capital_material.rule(self.snapshot, self.parameters, legs, cards=self.cards)
+        return capital_material.rule(
+            self.snapshot,
+            self.parameters,
+            legs,
+            cards=self.cards,
+            previous=self._previous_plan if include_vs_previous else None,
+            include_vs_previous=include_vs_previous,
+        )
 
     def _evaluate_legs(self, arguments):
         if self.finished or not self.attempt:
@@ -120,7 +128,7 @@ class CapitalSession:
                 addable_codes=self.snapshot.addable_codes, frameworks=self.frameworks,
                 path_prefix='legs',
             )
-            return _receipt(self._rule(parsed.legs))
+            return _receipt(self._rule(parsed.legs, include_vs_previous=True))
         except ValidationError as exc:
             return _receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
         except capital_recommendations.ProposalError as exc:

@@ -1554,3 +1554,66 @@ def test_web_capital_decision_rerun_route_csrf_and_before_close(ready_account, w
         monkeypatch.setattr(db, 'now', lambda: CLOSE.replace(hour=14).isoformat())
         early = client.post('/capital/decision', headers=origin, data={'csrf': csrf}, follow_redirects=False)
         assert early.status_code == 409 and '无法重新生成资金决定' in early.text
+
+
+def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_prompt_omits_manual_diffing(ready_account, monkeypatch):
+    ctx, _ = ready_account
+    conn = ctx.connection
+    orig_fetch = market.fetch_monitor_price_quotes
+    quote_day_now = CLOSE.date().isoformat()
+
+    def dynamic_prices(codes, industry_cache, quote_day=None):
+        quotes, industries = orig_fetch(codes, industry_cache, quote_day)
+        for c, q in list(quotes.items()):
+            quotes[c] = replace(q, quote_date=quote_day_now)
+        return quotes, industries
+
+    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', dynamic_prices)
+    monkeypatch.setattr(market.CloseHistory, 'trading_days',
+                        lambda self, start, end: {d for d in (CLOSE.date(), MONDAY.date()) if start <= d <= end})
+
+    # Day 1 (CLOSE = 2026-11-27): execute buy(100) for 601899.
+    invoke(ctx, 'capital_decision_request', {})
+    replies = scripted(monkeypatch, [buy(100)])
+    assert capital_decide.tick(conn) and not replies[0].is_error
+
+    # Day 2 (MONDAY = 2026-11-30): same book -> evaluate_legs on identical legs gets vs_previous == 0.0,
+    # while frozen ruling['comparison'] omits vs_previous and prompt drops manual diffing instructions.
+    quote_day_now = MONDAY.date().isoformat()
+    monkeypatch.setattr(db, 'now', lambda: MONDAY.isoformat())
+    invoke(ctx, 'capital_decision_request', {})
+
+    async def exercise(session):
+        async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
+            group.start_soon(session.serve, *server_io)
+            async with ClientSession(*client_io) as client:
+                await client.initialize()
+                context_payload = json.loads((await client.read_resource('capital://task/context')).contents[0].text)
+                system_prompt = context_payload['system_prompt']
+                assert 'ledger_status' in system_prompt and 'today_reevaluation' in system_prompt
+                assert '所有者尚未执行' not in system_prompt and '净股数' not in system_prompt
+                assert session.material['previous_change']['ledger_status'] == 'no_postings'
+                assert session.material['previous_change']['today_reevaluation']['feasible'] is True
+
+                call_payload = dict(step='capital_decide', messages=[], tools=[], response={},
+                                    error_kind=None, identity={}, usage=None, seconds=0, stop_reason='toolUse')
+                await client.call_tool('record_call', call_payload)
+                eval_res = await client.call_tool('evaluate_legs', {'legs': [
+                    {'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'C'},
+                ]})
+                assert not eval_res.is_error
+                vp = eval_res.structured_content['comparison']['vs_previous']
+                assert vp['comparable'] is True
+                assert vp['expected_net_diff_yuan'] == 0.0
+                assert vp['conservative_net_diff_yuan'] == 0.0
+                assert vp['known_cost_diff_yuan'] == 0.0
+                assert vp['drift_3pp_yuan'] == 0.0
+
+                frozen = await client.call_tool('submit_proposal', buy(100))
+                assert not frozen.is_error and session.finished
+            await client_io[1].aclose()
+
+    monkeypatch.setattr(capital_decide.runner_process, 'run_capital', lambda session: anyio.run(exercise, session))
+    assert capital_decide.tick(conn)
+    latest_rec = capital_recommendations.get(conn, 2)
+    assert 'vs_previous' not in latest_rec['ruling']['comparison']

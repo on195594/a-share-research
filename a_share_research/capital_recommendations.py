@@ -152,24 +152,67 @@ def latest_task(conn: sqlite3.Connection, scope: str | None,
     """, (scope, close_day)).fetchone()
 
 
-def postings_since(conn: sqlite3.Connection, account_id: str, snapshot: dict) -> tuple[bool, int]:
-    """New economic postings and still-effective trades. Old snapshots have only a clock boundary."""
-    last = snapshot.get('posted_batch_id')
+def postings_since(
+    conn: sqlite3.Connection,
+    account_id: str | None,
+    snapshot: Mapping[str, Any],
+    *,
+    until_snapshot: Mapping[str, Any] | None = None,
+) -> tuple[bool, int]:
+    """New economic postings and still-effective trades within the requested snapshot watermark interval."""
+    if account_id is None:
+        return False, 0
+    lower_batch = snapshot.get('posted_batch_id')
+    lower_at = research_queries.aware_shanghai(snapshot['as_of']) if lower_batch is None else None
+    upper_batch = until_snapshot.get('posted_batch_id') if until_snapshot is not None else None
+    upper_at = (
+        research_queries.aware_shanghai(until_snapshot['as_of'])
+        if until_snapshot is not None and upper_batch is None
+        else None
+    )
     rows = conn.execute("""
-        SELECT b.created_at, count(j.id)
-        FROM account_batches b LEFT JOIN account_journal j ON j.batch_id=b.id
-            AND j.event ->> '$.kind' IN ('buy','sell')
-            AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id=j.id)
-        WHERE b.account_id=? AND b.status='posted' AND b.id > ?
+        SELECT b.id AS batch_id, b.created_at, j.id AS journal_id,
+               v.batch_id AS void_batch_id, vb.created_at AS void_created_at
+        FROM account_batches b
+        LEFT JOIN account_journal j ON j.batch_id=b.id AND j.event ->> '$.kind' IN ('buy','sell')
+        LEFT JOIN account_voids v ON v.event_id=j.id
+        LEFT JOIN account_batches vb ON vb.id=v.batch_id
+        WHERE b.account_id=? AND b.status='posted'
             AND (b.receipt ->> '$.added' > 0 OR b.receipt ->> '$.voided' > 0)
-        GROUP BY b.id
-    """, (account_id, last or 0))
-    # Old batches mix second and microsecond precision, even within one second.
-    if last is None:
-        frozen_at = research_queries.aware_shanghai(snapshot['as_of'])
-        rows = ((stamp, count) for stamp, count in rows if research_queries.aware_shanghai(stamp) > frozen_at)
-    counts = [count for _, count in rows]
-    return bool(counts), sum(counts)
+            AND (? IS NULL OR b.id > ?)
+    """, (account_id, lower_batch, lower_batch))
+    matching_batches: set[int] = set()
+    effective_trades = 0
+    for row in rows:
+        batch_id = int(row['batch_id'])
+        created_at = None
+        if lower_at is not None:
+            created_at = research_queries.aware_shanghai(row['created_at'])
+            if created_at <= lower_at:
+                continue
+        if until_snapshot is not None:
+            if upper_batch is not None:
+                if batch_id > upper_batch:
+                    continue
+            else:
+                assert upper_at is not None
+                if created_at is None:
+                    created_at = research_queries.aware_shanghai(row['created_at'])
+                if created_at > upper_at:
+                    continue
+        matching_batches.add(batch_id)
+        if row['journal_id'] is not None:
+            void_batch_id = row['void_batch_id']
+            still_effective = void_batch_id is None
+            if not still_effective and until_snapshot is not None:
+                if upper_batch is not None:
+                    still_effective = int(void_batch_id) > upper_batch
+                else:
+                    assert upper_at is not None
+                    still_effective = research_queries.aware_shanghai(row['void_created_at']) > upper_at
+            if still_effective:
+                effective_trades += 1
+    return bool(matching_batches), effective_trades
 
 
 def book_key(snapshot: dict) -> tuple:
@@ -237,27 +280,144 @@ def recommendation_origin(ruling: Mapping[str, Any]) -> Origin:
     return _legacy_origin(ruling['legs'], ruling.get('reductions') or {})
 
 
-def previous_change(conn: sqlite3.Connection, scope: str | None, snapshot: dict, *,
-                    before_id: int | None = None, before_close_day: str | None = None) -> dict | None:
-    """The latest prior recommendation if it was an executable change on the same frozen book.
+LedgerStatus = Literal['no_postings', 'postings_recorded', 'unknown']
 
-    The same book means the owner posted nothing since: a change on it was left unexecuted.
-    """
+
+@dataclass(frozen=True)
+class ExecutableLeg:
+    index: int
+    change: int
+    code: str
+    side: Side
+    shares: int
+    framework: str | None
+    valid_until: str
+    cash_delta: Decimal
+
+
+def executable_legs(record: Mapping[str, Any]) -> list[ExecutableLeg]:
+    """Reconstruct executable ruling legs joined with proposal changes and opening frameworks."""
+    snapshot = record['snapshot']
+    proposals = [
+        (change_idx, change['valid_until'], leg)
+        for change_idx, change in enumerate(record['proposal']['changes'])
+        for leg in change['legs']
+    ]
+    frameworks: dict[str, str | None] = {
+        code: holding['framework'] for code, holding in snapshot['holdings'].items()
+    }
+    first_buy_framework: dict[str, str] = {}
+    for _, _, proposal_leg in proposals:
+        code = proposal_leg['code']
+        fw = proposal_leg.get('framework')
+        if proposal_leg['side'] == 'buy' and code != domain.BENCHMARK and fw is not None:
+            first_buy_framework.setdefault(code, fw)
+    legs: list[ExecutableLeg] = []
+    for ruled in record['ruling']['legs']:  # Host order places sales before purchases.
+        shares = int(ruled['executed_shares'])
+        if not shares:
+            continue
+        index, code, side = int(ruled['index']), ruled['code'], ruled['side']
+        change_idx, valid_until, proposal_leg = proposals[index]
+        framework: str | None = None
+        if side == 'buy' and code != domain.BENCHMARK:
+            if frameworks.get(code) is None:
+                frameworks[code] = proposal_leg.get('framework') or first_buy_framework.get(code)
+            framework = frameworks[code]
+        legs.append(ExecutableLeg(
+            index=index,
+            change=change_idx,
+            code=code,
+            side=side,
+            shares=shares,
+            framework=framework,
+            valid_until=valid_until,
+            cash_delta=Decimal(str(ruled['cash_delta'])),
+        ))
+    return legs
+
+
+def previous_change_record(
+    conn: sqlite3.Connection,
+    scope: str | None,
+    snapshot: Mapping[str, Any],
+    *,
+    before_close_day: str,
+    before_id: int | None = None,
+    account_id: str | None = None,
+) -> dict[str, Any] | None:
+    """The immediately preceding recommendation before ``before_close_day`` if it was an executable change on the same book."""
     if scope is None:
         return None
-    row = conn.execute('SELECT id, close_day, snapshot, proposal, ruling FROM capital_recommendations '
-                       'WHERE account_scope=? AND (? IS NULL OR id<?) AND (? IS NULL OR close_day<?) '
-                       'ORDER BY close_day DESC, id DESC LIMIT 1',
-                       (scope, before_id, before_id, before_close_day, before_close_day)).fetchone()
-    if row is None or book_key(json.loads(row['snapshot'])) != book_key(snapshot):
+    row = conn.execute(
+        'SELECT id, close_day, snapshot, proposal, ruling FROM capital_recommendations '
+        'WHERE account_scope=? AND (? IS NULL OR id<?) AND close_day<? '
+        'ORDER BY close_day DESC, id DESC LIMIT 1',
+        (scope, before_id, before_id, before_close_day),
+    ).fetchone()
+    if row is None:
         return None
-    proposal, ruling = json.loads(row['proposal']), json.loads(row['ruling'])
-    net_shares = net_trades(ruling['legs'])
-    if proposal['decision'] != 'change' or not net_shares:
+    prior_snapshot = json.loads(row['snapshot'])
+    if book_key(prior_snapshot) != book_key(dict(snapshot)):
         return None
-    return dict(recommendation_id=row['id'], close_day=row['close_day'], decision=proposal['decision'],
-                same_book=True, net_shares=net_shares,
-                valid_until=max((change['valid_until'] for change in proposal['changes']), default=None))
+    prior_proposal, prior_ruling = json.loads(row['proposal']), json.loads(row['ruling'])
+    net_shares = net_trades(prior_ruling['legs'])
+    if prior_proposal['decision'] != 'change' or not net_shares:
+        return None
+    resolved_account = account_id
+    if resolved_account is None:
+        bound = conn.execute('SELECT account_id FROM account_books WHERE is_bound=1 AND account_scope=?', (scope,)).fetchone()
+        resolved_account = bound[0] if bound is not None else None
+    ledger_status: LedgerStatus
+    if resolved_account is None:
+        ledger_status = 'unknown'
+    else:
+        prior_batch = prior_snapshot.get('posted_batch_id')
+        current_batch = snapshot.get('posted_batch_id')
+        if prior_batch is not None and current_batch is not None and current_batch < prior_batch:
+            ledger_status = 'unknown'
+        else:
+            has_postings, _ = postings_since(conn, resolved_account, prior_snapshot, until_snapshot=snapshot)
+            if has_postings:
+                ledger_status = 'postings_recorded'
+            elif prior_batch is not None and current_batch is not None:
+                ledger_status = 'no_postings'
+            else:
+                ledger_status = 'unknown'
+    return dict(
+        recommendation_id=row['id'],
+        close_day=row['close_day'],
+        decision=prior_proposal['decision'],
+        same_book=True,
+        ledger_status=ledger_status,
+        net_shares=net_shares,
+        valid_until=max((change['valid_until'] for change in prior_proposal['changes']), default=None),
+        record=dict(
+            id=row['id'],
+            close_day=row['close_day'],
+            snapshot=prior_snapshot,
+            proposal=prior_proposal,
+            ruling=prior_ruling,
+        ),
+    )
+
+
+def previous_change(
+    conn: sqlite3.Connection,
+    scope: str | None,
+    snapshot: Mapping[str, Any],
+    *,
+    before_close_day: str,
+    before_id: int | None = None,
+    account_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Public summary of the immediately preceding executable change on the same frozen book."""
+    found = previous_change_record(
+        conn, scope, snapshot, before_close_day=before_close_day, before_id=before_id, account_id=account_id,
+    )
+    if found is None:
+        return None
+    return {k: v for k, v in found.items() if k != 'record'}
 
 
 # The newest recommendation of any decision wins its close day, so a later keep stops an earlier change.
