@@ -16,7 +16,7 @@ description: 通过统一 A 股服务读取研究报告与论点卡、处理账�
 ## 任务路由
 
 - **研究与跟踪**：
-  - 优先用 `research_search`、`research_cards`、`research_card`、`research_report`（需原文证据时传 `compact=false`）查阅已有正式成果，核对报告状态与覆盖期间；公司简称先用 `research_company_lookup` 定位六位代码，历史报告用 `research_reports`，分析方法卡用 `research_methods` / `research_method`。
+  - 优先用 `research_search`、`research_card`、`research_report`（需原文证据时传 `compact=false`）查阅已有正式成果，核对报告状态与覆盖期间；公司简称先用 `research_company_lookup` 定位六位代码，历史报告用 `research_reports`，分析方法卡用 `research_methods` / `research_method`。
   - 提交新研究（`research_request`，支持 `holdings_context=true` 发起隔离于盲研的知仓研究）或段落纠错（`research_feedback`）时生成新 `request_id`，返回 `run_id` 与进度页链接（Web 域名拼回执 `path`）；后续用 `research_status` 查询进度，队列与失败重试用 `research_queue` / `research_retry`。
   - 披露扫描与年度初筛先查摘要状态，需明细时在 `research_scan_read`、`research_scan_weekly`、`research_batch`、`research_batch_annual_status` 中传 `compact=false`；批次列表与年度受理由 `research_batch_list`、`research_batch_annual_request`、`research_batch_request` 处理。
 - **资金决定、总览与政策监控**：

@@ -94,7 +94,7 @@ def test_errors_release_gate_and_capacity_slots(database, monkeypatch, mcp_app):
     monkeypatch.setattr(registry, 'invoke', fail)
     with TestClient(app, base_url=ORIGIN) as client:
         for _ in range(4):
-            assert tool_error(client, token, 'research_cards')['code'] == 'unavailable'
+            assert tool_error(client, token, 'research_queue')['code'] == 'unavailable'
             assert client.get('/ready').json()['in_flight'] == 0
             assert list_tools(client, token)
         assert rpc(client, 'invalid', 'tools/list').status_code == 401
@@ -130,15 +130,15 @@ def test_full_gate_admits_reads_and_discovery_but_rejects_writes_and_collectors(
             arguments = {'content_base64': 'Yw=='}
             assert rpc(client, 'invalid', 'tools/call', {'name': evidence.name, 'arguments': arguments}).status_code == 401
             assert list_tools(client, token)
-            tool_data(client, token, 'research_cards')
-            collecting = replace(registry.TOOLS['research_cards'], collects=True)
+            tool_data(client, token, 'research_queue')
+            collecting = replace(registry.TOOLS['research_queue'], collects=True)
             monkeypatch.setitem(registry.TOOLS, collecting.name, collecting)
             for name in (evidence.name, collecting.name):
                 assert tool_error(client, token, name)['code'] == 'busy'
         finally:
             release.set()
         assert all(not write.result()['result'].get('isError') for write in writes)
-        assert 'cards' in tool_data(client, token, collecting.name)['data']
+        assert 'active' in tool_data(client, token, collecting.name)['data']
 
 
 def test_unhandled_tool_failure_also_releases_gate(database, monkeypatch, caplog, mcp_app):
@@ -148,7 +148,7 @@ def test_unhandled_tool_failure_also_releases_gate(database, monkeypatch, caplog
         raise RuntimeError('Injected structural unexpected failure')
     monkeypatch.setattr(registry, 'invoke', fail)
     with TestClient(app, base_url=ORIGIN) as client:
-        error = tool_error(client, token, 'research_cards')
+        error = tool_error(client, token, 'research_queue')
         assert error['code'] == 'service_failure' and 'structural' not in error['message']
         assert any(r.name == remote_mcp.__name__ and r.exc_info for r in caplog.records)
         assert app.state.gate.status()['in_flight'] == 0

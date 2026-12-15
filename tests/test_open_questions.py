@@ -84,13 +84,13 @@ def test_open_questions_publish_the_report_with_named_gaps(tmp_path, monkeypatch
     assert [q["id"] for q in body["open_questions"]] == [p["id"] for p in problems]
     assert body["gaps"][-len(problems):] == [f"复核认为尚未完成：{p['problem']}" for p in problems]
     assert [q["type"] for q in body["open_questions"]] == ["question"] * len(problems)
-    from a_share_research import db, service
+    from a_share_research import db, research_queries, service
     conn = db.migrate_database(tmp_path / "isolated.db")
     conn.execute('PRAGMA query_only=ON')
     before = conn.total_changes
     card = service.company_card(conn, body["code"][:6])
     assert card["status"] == "有效" and card["open_questions"] == body["open_questions"]
-    assert service.company_cards(conn)["cards"][0]["open_questions"] == body["open_questions"]
+    assert research_queries.card_or_none(conn, body["code"][:6])["open_questions"] == body["open_questions"]
     assert service.report_view(conn, card["report_id"], compact=True)["report"]["open_questions"] == body["open_questions"]
     assert conn.total_changes == before
     conn.close()

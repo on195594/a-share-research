@@ -385,14 +385,6 @@ class ResearchSearchData(TypedDict):
 
 
 @with_config(_OPEN)
-class ResearchCardsData(TypedDict):
-    version: str
-    cards: list[dict]
-    missing: list[dict]
-    holdings_available: NotRequired[bool]
-
-
-@with_config(_OPEN)
 class CapitalScoresData(TypedDict):
     rows: list[dict]
     totals: dict[str, dict]
@@ -942,8 +934,6 @@ _TOOLS = (
                                                  _evidence_directory(c),a.evidence_hash)), access='write'),
     _tool('research_search', '按公司或内容检索已有报告，返回匹配段落摘要和链接', ResearchSearch, ResearchSearchData,
           lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump()))),
-    _tool('research_cards', '读取论点卡', Arguments, ResearchCardsData,
-          lambda c, a: Payload(data=service.company_cards(c.connection))),
     _tool('capital_decision_request', '为绑定资金范围的最近收盘日发起资金决定；重复发起返回同一任务和状态，快照后账本有新入账时追加按最新账本重算的新任务',
           Arguments, Payload,
           lambda c, a: Payload(data=service.request_capital_decision(c.connection, c.principal)),

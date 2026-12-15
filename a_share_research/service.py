@@ -1,7 +1,6 @@
 """Shared research submission and public evidence views; no model or account actions."""
 
 import json
-import logging
 import re
 import sqlite3
 from contextlib import nullcontext
@@ -407,39 +406,6 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
         result["budget"] = run_budget(conn, row["run_id"])
         result["continuation"] = continuation(conn, row, body, extra)
     return result
-
-
-def company_cards(conn: sqlite3.Connection, *, holdings: bool = False, verify_evidence: bool = True) -> dict:
-    """Read blind company cards, adding verified holdings when requested for the policy monitor."""
-    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
-        scope: dict[str, str] = {}
-        result = {'version': VERSION}
-        if holdings:
-            from a_share_research.policy import account_view, registry
-            from a_share_research.policy.domain import BENCHMARK
-
-            try:
-                holding_codes = account_view.current_holding_codes(conn, verify_evidence=verify_evidence)
-            except (registry.PolicyError, sqlite3.Error, OSError) as exc:
-                logging.getLogger(__name__).warning('Could not verify holdings for policy research cards: %s', exc)
-                result['holdings_available'] = False
-            else:
-                result['holdings_available'] = True
-                for code in holding_codes:
-                    key = stock_codes.normalize_key(code)
-                    if key != BENCHMARK:
-                        scope.setdefault(key, 'external')
-        for code in research_queries.blind_card_codes(conn):
-            scope.setdefault(code, 'card')
-        cards, missing = [], []
-        history = research_queries.ScanHistory(conn) if scope else None
-        for code, origin in scope.items():
-            card = research_queries.card_or_none(conn, code, history=history)
-            if card is None:
-                missing.append({'code': code, 'origin': origin})
-            else:
-                cards.append(card | {'origin': origin})
-        return result | {'cards': cards, 'missing': missing}
 
 
 def run_budget(conn, run_id: int) -> dict:

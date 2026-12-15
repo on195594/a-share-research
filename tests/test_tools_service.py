@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 from fastapi.testclient import TestClient
 
-from a_share_research import api_keys, companies, db, service
+from a_share_research import api_keys, companies, db, reading, service
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.tools.control import ControlError, Gate
 from a_share_research.tools.registry import Arguments, Context, Payload, TOOLS, ToolError, invoke
@@ -139,7 +139,7 @@ def test_service_connection_enforces_declared_access(setup, monkeypatch):
         run_id = service.submit(ctx.connection, '600519', 'lost-http-response', question=args.question)
         return Payload(data={'run_id': run_id})
 
-    tool = replace(TOOLS['research_cards'], name='test_submit', arguments=Submission, result=Payload, handler=submit)
+    tool = replace(TOOLS['research_queue'], name='test_submit', arguments=Submission, result=Payload, handler=submit)
     monkeypatch.setitem(TOOLS, tool.name, tool)
     token = tokens['assistant']
     args = {'question': '现金流'}
@@ -158,8 +158,8 @@ def test_upstream_failure_is_retryable(setup, monkeypatch, error):
     def unavailable(conn):
         raise error
 
-    monkeypatch.setattr(service, 'company_cards', unavailable)
-    failure = tool_error(client, tokens['assistant'], 'research_cards')
+    monkeypatch.setattr(reading, 'pending_reviews', unavailable)
+    failure = tool_error(client, tokens['assistant'], 'research_queue')
     assert failure['code'] == 'unavailable' and '重试' in failure['message']
 
 
@@ -170,7 +170,7 @@ def test_invoke_rechecks_grant_revoked_after_authentication(setup):
         principal = api_keys.authenticate(conn, tokens['assistant'])
         api_keys.revoke(conn, principal.key_id)
         with pytest.raises(ToolError, match='撤销') as error:
-            invoke(Context(conn, path, principal), 'research_cards', {})
+            invoke(Context(conn, path, principal), 'research_queue', {})
         assert error.value.status == 403
     finally:
         conn.close()
@@ -186,7 +186,7 @@ def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx
         principal = api_keys.authenticate(conn, token)
 
     sync_levels = []
-    tool = TOOLS['research_cards']
+    tool = TOOLS['research_queue']
     monkeypatch.setitem(TOOLS, 'test_sync', replace(
         tool, name='test_sync', access='write', result=Payload,
         handler=lambda ctx, args: sync_levels.append(ctx.connection.execute('PRAGMA synchronous').fetchone()[0]) or Payload(data={}),
@@ -209,7 +209,7 @@ def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx
 
 
 def test_retired_tools_routes_and_historical_runs_are_rejected_cleanly(web, tmp_path, mcp_app):
-    for retired_tool in ('research_price', 'research_price_request', 'research_subscriptions', 'research_subscriptions_replace'):
+    for retired_tool in ('research_cards', 'research_price', 'research_price_request', 'research_subscriptions', 'research_subscriptions_replace'):
         assert retired_tool not in TOOLS
 
     token = api_keys.create(web.conn, 'retired-check')

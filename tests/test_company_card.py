@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import db, scans, service, stance, valuation
+from a_share_research import db, research_queries, scans, service, stance, valuation
 from support.continuation import insert_captured_report, load
 from support.mcp import rpc, tool_data, tool_error
 from support.valuation import BODY, RECORD, ROWS, STORED, assumptions
@@ -103,9 +103,10 @@ def test_card_completion_uses_run_finished_at(tmp_path):
     conn.close()
 
 
-def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
+def test_blind_card_codes_and_rolled_valuation_read_only(tmp_path):
     conn = db.migrate_database(tmp_path / 'cards.db')
-    assert service.company_cards(conn) == {'version': 'research-v1', 'cards': [], 'missing': []}
+    assert research_queries.blind_card_codes(conn) == []
+    assert research_queries.card_or_none(conn, '600900') is None
     for record in STORED:
         code = record['code'][:6]
         run = service.submit(conn, code, 'batch-b-' + code)
@@ -120,15 +121,12 @@ def test_cards_scope_origins_missing_and_rolled_valuation_read_only(tmp_path):
                  (AT, json.dumps({'L5': {'codes': ['600900.SH', '603606.SH'], 'seats': 5}}), AT))
     conn.execute('PRAGMA query_only=ON')
     total = conn.total_changes
-    result = service.company_cards(conn)
-    assert result['version'] == 'research-v1'
-    assert result['missing'] == []
-    cards = {c['code']: c for c in result['cards']}
-    assert set(cards) == {'000858', '600519', '600900'}
-    assert '603606' not in cards
-    assert all(card['origin'] == 'card' for card in cards.values())
+    codes = research_queries.blind_card_codes(conn)
+    assert set(codes) == {'000858', '600519', '600900'}
+    assert '603606' not in codes and research_queries.card_or_none(conn, '603606') is None
+    cards = {code: research_queries.card_or_none(conn, code) for code in codes}
     for code, card in cards.items():
-        assert card == service.company_card(conn, code) | {'origin': card['origin']}
+        assert card == service.company_card(conn, code)
     current = cards['600900']['current']
     rolled = valuation.at(calc, calc['close'], '2027-10-30')
     assert current['valuation'] == rolled | {'boundary': stance.on_boundary(rolled),
@@ -251,17 +249,6 @@ def test_card_mcp_authentication_read_only_and_404(reading_server, mcp_tools):
     assert list(conn.iterdump()) == before
 
 
-def test_cards_mcp_authentication_and_payload(reading_server, mcp_tools):
-    conn, client, *_ = reading_server
-    token = client.headers['Authorization'].removeprefix('Bearer ')
-    assert rpc(mcp_tools, 'invalid', 'tools/call', {'name': 'research_cards', 'arguments': {}}).status_code == 401
-    before = list(conn.iterdump())
-    cards = tool_data(mcp_tools, token, 'research_cards')['data']
-    assert cards == service.company_cards(conn)
-    assert [c['code'] for c in cards['cards']] == ['600519'] and cards['missing'] == []
-    assert list(conn.iterdump()) == before
-
-
 CAUTION_CAPTURED = json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())['reports']
 
 
@@ -281,7 +268,7 @@ def _saved_caution_card(conn, record, *, day=None):
 
 
 @pytest.mark.parametrize('record', CAUTION_CAPTURED, ids=lambda r: str(r['id']))
-def test_captured_report_and_current_boundary_reach_both_card_endpoints_unchanged(tmp_path, record):
+def test_captured_report_and_current_boundary_reach_card_unchanged(tmp_path, record):
     conn = db.migrate_database(tmp_path / 'isolated.db')
     card = _saved_caution_card(conn, record)
     calc = record['body']['valuation_calc']
@@ -296,7 +283,7 @@ def test_captured_report_and_current_boundary_reach_both_card_endpoints_unchange
     assert card['open_questions'] == []
     before = conn.total_changes
     conn.execute('PRAGMA query_only=ON')
-    assert service.company_cards(conn)['cards'] == [card | {'origin': 'card'}]
+    assert research_queries.card_or_none(conn, record['code'][:6]) == card
     assert conn.total_changes == before
     stored = json.loads(conn.execute('SELECT body FROM reports').fetchone()[0])
     assert stored == record['body']
@@ -334,7 +321,7 @@ def test_unpriced_or_missing_frozen_basis_is_unknown_not_false(tmp_path, calc):
     conn.close()
 
 
-def test_card_endpoints_return_only_effective_public_checks(reading_server, mcp_tools):
+def test_card_endpoint_returns_only_effective_public_checks(reading_server, mcp_tools):
     from support.scans import replay_disclosure as disclosure_replay
 
     from a_share_research import disclosure_checks
@@ -361,7 +348,6 @@ def test_card_endpoints_return_only_effective_public_checks(reading_server, mcp_
     expected = [{k: c[k] for k in fields} for c in disclosure_checks.latest(stored)]
     assert len(expected) == 2 and all(c['announced'] == '2026-01-24' for c in expected)
     single = tool_data(mcp_tools, token, 'research_card', {'code': code})['data']
-    multiple = tool_data(mcp_tools, token, 'research_cards')['data']
     assert single['checks'] == expected
-    assert next(c for c in multiple['cards'] if c['code'] == code)['checks'] == expected
+    assert research_queries.card_or_none(conn, code)['checks'] == expected
     assert 'subscriptions' not in scans.weekly(conn)

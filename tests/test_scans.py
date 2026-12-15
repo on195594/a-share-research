@@ -928,9 +928,7 @@ def test_wide_scope_adds_card_companies_and_ignores_tracked_batch_members(conn):
                      (status, frozen, json.dumps(groups([], l5=codes)), frozen))
     assert {s['code']: s['origin'] for s in scans.scan_scope(conn)} == {
         '603606': 'card', '000651': 'card', '600519': 'card'}
-    cards = service.company_cards(conn)
-    assert {(c['code'], c['origin']) for c in cards['cards']} == {
-        ('603606', 'card'), ('000651', 'card'), ('600519', 'card')} and not cards['missing']
+    assert set(research_queries.blind_card_codes(conn)) == {'603606', '000651', '600519'}
     result = run_scan(conn, CapturedSources([]))
     assert {s['code'] for s in result['summary']['scope']} == {'603606', '000651', '600519'}
     # 000651 has no captured close: the gap is a recorded failure, not silence.
@@ -975,7 +973,6 @@ def test_unverifiable_holding_scope_keeps_scanning_blind_cards(bound_book):  # n
     assert [item['stage'] for item in weekly['failures']] == ['holding_scope']
     assert scans.weekly(conn, at=AT, compact=True)['failures'] == weekly['failures']
     assert [item['code'] for item in scans.scan_scope(conn, include_holdings=False)] == ['603606']
-    assert service.company_cards(conn, holdings=True)['holdings_available'] is False
 
     result = run_scan(conn)
     assert result['status'] == 'done'

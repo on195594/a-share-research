@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from a_share_research import api_keys, db, oauth_store, service
+from a_share_research import api_keys, db, oauth_store, reading
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.account import evidence, ledger
 from a_share_research.account.reconciliation import Opening
@@ -61,7 +61,7 @@ def assert_unauthorized(response):
 def test_public_auth_rechecks_each_credential_and_its_audience(remote, database):
     client, tokens = remote
     path, _ = database
-    params = {'name': 'research_cards', 'arguments': {}}
+    params = {'name': 'research_queue', 'arguments': {}}
     with closing(db.migrate_database(path)) as conn:
         oauth_store.register_client(conn, 'browser', 'Browser', ['https://client.example/callback'])
         grant = oauth_store.create_grant(conn, 'browser')
@@ -85,7 +85,7 @@ def test_public_auth_rechecks_each_credential_and_its_audience(remote, database)
         assert api_keys.web_proxy_principal(conn) == proxy
 
         for token in [tokens['assistant'], 'access']:
-            assert not call(client, token, 'research_cards').get('isError')
+            assert not call(client, token, 'research_queue').get('isError')
         scan_args = {'request_id': 'scan-with-token-rotation'}
         scan = call(client, 'access', 'research_scan_request', scan_args)['structuredContent']['data']
         conn.execute("UPDATE scans SET status='done' WHERE id=?", (scan['scan_id'],))
@@ -131,8 +131,10 @@ def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(rem
     }}).model_dump(mode='json')['data']
     assert 'path' not in guide_list and 'content' not in guide_list and guide_list['extra_note'] == 'kept'
     with pytest.raises(ValidationError):
-        # Synthetic malformed variant: version must be str ('research-v1'), not int.
-        TOOLS['research_cards'].result.model_validate({'data': {'version': 1, 'cards': [], 'missing': []}})
+        # Synthetic malformed variant: queried_at must be str, not int.
+        TOOLS['research_queue'].result.model_validate({
+            'data': {'active': [], 'pending_reviews': [], 'pending_more': False, 'queried_at': 1},
+        })
 
 
 def test_legacy_initialize_and_call_share_the_registry_result(remote, database):
@@ -195,7 +197,7 @@ def test_gate_preserves_reads_and_replays_original_write_when_capacity_returns(r
     args = dict(report_id=39, request_id='check-claim', location='summary', text='请核对原文依据。')
     with gate.slot():
         assert 'tools' in rpc(client, token, 'tools/list').json()['result']
-        assert not call(client, token, 'research_cards').get('isError')
+        assert not call(client, token, 'research_queue').get('isError')
         busy = call(client, token, 'research_feedback', args)
         assert busy['isError'] and '重试' in busy['content'][0]['text']
     receipt = call(client, token, 'research_feedback', args)['structuredContent']['data']
@@ -210,20 +212,20 @@ def test_chunked_json_over_limit_is_rejected_and_rest_transport_is_retired(remot
     response = client.post('/mcp', headers=headers, content=iter([b'{}', b' ' * 255]))
     assert response.status_code == 413 and response.json()['error']['code'] == -32700
     assert client.get('/tools', headers=headers).status_code == 404
-    assert client.post('/tools/research_cards', headers=headers | {'Origin': ORIGIN}, content=b'{}').status_code == 404
+    assert client.post('/tools/research_queue', headers=headers | {'Origin': ORIGIN}, content=b'{}').status_code == 404
 
 
 def test_each_tool_call_logs_caller_tool_code_and_field_path(remote, caplog):
     client, tokens = remote
     token = tokens['assistant']
     caplog.set_level(logging.INFO, logger='a_share_research.tools.remote_mcp.calls')
-    assert not call(client, token, 'research_cards').get('isError')
+    assert not call(client, token, 'research_queue').get('isError')
     call(client, token, 'research_report', {'report_id': 'wrong-type'})
     rpc(client, token, 'tools/call', {'name': 'missing', 'arguments': {}})
     lines = [json.loads(r.getMessage().removeprefix('mcp_call ')) for r in caplog.records
              if r.name == 'a_share_research.tools.remote_mcp.calls']
     assert [(line['tool'], line['code']) for line in lines] == [
-        ('research_cards', 'ok'), ('research_report', 'invalid_arguments'), ('missing', 'unknown_tool')]
+        ('research_queue', 'ok'), ('research_report', 'invalid_arguments'), ('missing', 'unknown_tool')]
     assert len({line['key_id'] for line in lines}) == 1 and lines[0]['bytes'] > 0
     assert 'report_id' in lines[1]['detail'] and token not in caplog.text
 
@@ -231,7 +233,7 @@ def test_each_tool_call_logs_caller_tool_code_and_field_path(remote, caplog):
 def test_tool_errors_keep_field_paths_and_hide_upstream_exceptions(remote, monkeypatch):
     client, tokens = remote
     token = tokens['assistant']
-    for name in ['missing', 'research.cards']:
+    for name in ['missing', 'research.queue']:
         error = rpc(client, token, 'tools/call', {'name': name, 'arguments': {}}).json()['error']
         assert error['code'] == -32602
     malformed = rpc(client, token, 'tools/call', {'name': 'research_report', 'arguments': ['wrong-shape']}).json()['error']
@@ -246,8 +248,8 @@ def test_tool_errors_keep_field_paths_and_hide_upstream_exceptions(remote, monke
     def upstream_unavailable(conn):
         raise ProviderTransportError('private upstream URL')
 
-    monkeypatch.setattr(service, 'company_cards', upstream_unavailable)
-    failure = call(client, token, 'research_cards')
+    monkeypatch.setattr(reading, 'pending_reviews', upstream_unavailable)
+    failure = call(client, token, 'research_queue')
     assert failure['isError'] and '重试' in failure['content'][0]['text']
     assert 'private upstream URL' not in json.dumps(failure)
 
@@ -346,14 +348,14 @@ def test_revoked_oauth_client_loses_access_immediately(remote, database, oauth_a
 def test_preauthenticated_mcp_read_tool_uses_physical_read_only_connection(remote, database, monkeypatch):
     client, tokens = remote
     path, _ = database
-    tool = TOOLS['research_cards']
+    tool = TOOLS['research_queue']
 
     def attempt_write(ctx, args):
         db.create_run(ctx.connection, '600519')
         return {'data': {}}
 
     monkeypatch.setitem(TOOLS, tool.name, replace(tool, handler=attempt_write))
-    result = call(client, tokens['assistant'], 'research_cards')
+    result = call(client, tokens['assistant'], 'research_queue')
     assert result['isError'] is True
     with closing(db.migrate_database(path)) as conn:
         assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == 0

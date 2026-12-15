@@ -370,14 +370,14 @@ def test_benchmark_holding_is_exempt_from_missing_evaluation_gap_and_missing_car
         ),
     ), directory)
     assert bought['status'] == 'posted', bought
-    save_monitor(configured)
+    receipt = save_monitor(configured)
 
     sleeve_company = overview.company_overview(conn, '515800')
     assert sleeve_company['held'] is True and sleeve_company['gaps'] == []
     portfolio = overview.portfolio_overview(conn)
     sleeve_row = next(h for h in portfolio['holdings'] if h['code'] == '515800')
     assert sleeve_row['gaps'] == []
-    assert service.company_cards(conn, holdings=True)['missing'] == [{'code': '600001', 'origin': 'external'}]
+    assert receipt['result']['research']['missing'] == ['600001']
 
 
 def test_overview_uses_ledger_projection_while_policy_capture_verifies_evidence(ledger_monitor):
