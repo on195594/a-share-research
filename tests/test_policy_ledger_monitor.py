@@ -302,3 +302,73 @@ def test_monitor_applicability_and_derived_negative_cases(ledger_monitor, monkey
     with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
         service.position_size(conn, principal, path, 'mismatch-params', act2['id'],
                               monitor_evaluation_id=mon3['id'], proposal=dict(code='600002', price=10, framework='A'))
+
+
+def test_expired_policy_invalidates_monitor_across_reads_derived_and_freeze(ledger_monitor, monkeypatch):
+    from datetime import date, datetime
+    from decimal import Decimal
+    from a_share_research import capital_snapshot
+    from a_share_research.core.providers.sina_quotes import PriceQuote
+    from a_share_research.policy import account_view
+
+    book, _, active, _ = ledger_monitor
+    path, conn, principal, _, _ = book
+    now = NOW.replace(hour=16)
+    clock = [now.isoformat()]
+    monkeypatch.setattr(db, 'now', lambda: clock[0])
+
+    expiring_params = scoped_parameters(
+        effective_from=(now - timedelta(days=1)).isoformat(),
+        effective_to=(now + timedelta(hours=1)).isoformat(),
+        confirmed_at=(now - timedelta(hours=2)).isoformat(),
+        drawdown_halt_amount=15000,
+        slippage_bps=10,
+    )
+    expiring_params['field_sources'] |= dict(drawdown_halt_amount='policy_file', slippage_bps='policy_file')
+    manifest = registry.register(conn, expiring_params)
+    active2 = registry.activate(conn, manifest['identity'], expected_id=active['id'],
+                                request_id='expiring-policy', reason='expiry-test')
+
+    def collect(capture, action, database):
+        capture.now = datetime.fromisoformat(clock[0])
+        capture.quote_day = capture.now.date()
+        capture.quotes = {'600001': domain.PriceQuote(price=10, quote_date=capture.now.date().isoformat(),
+                                                     quote_time='15:00:00', source='sina')}
+        return capture
+
+    monkeypatch.setattr(service, '_collect', collect)
+    mon = service.evaluate_monitor(conn, principal, path, 'mon-exp', active2['id'])
+    assert account_view.active_activation(conn)['id'] == active2['id']
+    assert account_view.current_monitor(conn)['id'] == mon['id']
+    assert overview.current_attention(conn, mon) is not None
+    assert overview.portfolio_alerts(conn) is not None
+    assert overview.company_overview(conn, '600001')['policy']['current'] is True
+    assert overview.holdings_snapshot(conn, '600001', frozen_at=clock[0])['monitor']['evaluation_id'] == mon['id']
+
+    # Advance clock past effective_to without modifying ledger or policy activations.
+    clock[0] = (now + timedelta(hours=2)).isoformat()
+    assert account_view.active_activation(conn) is None
+    assert account_view.current_monitor(conn) is None
+    assert overview.current_attention(conn, mon) is None
+    assert overview.portfolio_alerts(conn) is None
+    assert overview.company_overview(conn, '600001')['policy']['current'] is False
+    assert overview.holdings_snapshot(conn, '600001', frozen_at=clock[0])['monitor'] is None
+    with pytest.raises(registry.PolicyError, match='不在生效期'):
+        service.position_size(conn, principal, path, 'derived-expired', active2['id'],
+                              monitor_evaluation_id=mon['id'], proposal=dict(code='600002', price=10, framework='A'))
+
+    # Reset in-window, then cross effective_to during quote collection -> freeze re-verification rejects.
+    clock[0] = now.isoformat()
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 11)})
+    monkeypatch.setattr(capital_snapshot, 'benchmark_returns', lambda history, days: {})
+    monkeypatch.setattr(capital_snapshot, 'market_breadth', lambda close_day: {})
+    monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 11): Decimal('10')})
+
+    def expire_during_quotes(codes, industry_cache, quote_day=None):
+        clock[0] = (now + timedelta(hours=2)).isoformat()
+        quotes = {c: PriceQuote(10.0, '2026-11-11', '15:00:00', 'fixture') for c in codes}
+        return quotes, None
+
+    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', expire_during_quotes)
+    with pytest.raises(registry.PolicyError, match='不在生效期'):
+        capital_snapshot.freeze(conn)

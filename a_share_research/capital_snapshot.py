@@ -152,17 +152,19 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         breadth = market_breadth(close_day)
 
         with db.transaction(conn, immediate=False):
-            current = registry._current(conn)
-            if current is None or current['id'] != activation['id'] or service.watermarks(conn) != watermarks:
+            current, _ = service._active(conn)
+            refreshed_as_of = datetime.fromisoformat(db.now())
+            if (current['id'] != activation['id'] or service.watermarks(conn) != watermarks
+                    or refreshed_as_of.date() != now.date()):
                 if attempt == 0:
                     continue
-                raise ValueError('冻结资金快照期间账户账本、持仓或生效政策发生变化，已中止')
+                raise ValueError('冻结资金快照期间账户账本、持仓、自然日或生效政策发生变化，已中止')
             reports = [row[0] for code in sorted(holdings)
                        for row in conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,))]
-            monitor = account_view.current_monitor(conn, watermarks=watermarks, activation=activation)
+            monitor = account_view.current_monitor(conn, watermarks=watermarks, activation=current)
         refs = dict(report_ids=reports, monitor_evaluation_ids=[monitor['id']] if monitor is not None else [])
         return FrozenSnapshot(close_day=close_day, holding_names=holding_names, candidate_industries=candidate_industries,
-                              as_of=now, account_scope=scope, cash=book.cash, posted_batch_id=posted_batch_id,
+                              as_of=refreshed_as_of, account_scope=scope, cash=book.cash, posted_batch_id=posted_batch_id,
                               total_assets=assets, holdings=holdings, candidate_closes=candidates,
                               pool_high_water=high, csi800_total_return_pct=trend, market_breadth=breadth,
                               pool_drawdown=high - assets, identity=activation['identity'],

@@ -1,12 +1,13 @@
 """Verified economic holdings and the revisions used by policy evaluation."""
 from collections.abc import Mapping
+from datetime import datetime
 import json
 import sqlite3
 from typing import Any
 
 from a_share_research import db
 from a_share_research.account import ledger
-from a_share_research.policy import registry
+from a_share_research.policy import registry, risk
 from a_share_research.policy.domain import BENCHMARK
 
 
@@ -89,10 +90,32 @@ def current(conn: sqlite3.Connection, principal) -> dict:
         return verified_current(conn)
 
 
-def active_activation(conn: sqlite3.Connection) -> dict[str, Any] | None:
-    """Return the active, installed policy activation pointer, or None when no policy is active."""
+def effective_policy(
+    conn: sqlite3.Connection,
+    *,
+    expected_id: int | None = None,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve the active, installed policy activation whose confirmation and effective window hold."""
+    activation, manifest = registry.active_policy(conn)
+    if expected_id is not None and activation['id'] != expected_id:
+        previous = conn.execute('SELECT 1 FROM policy_activations WHERE id=? AND id<?',
+                                (expected_id, activation['id'])).fetchone()
+        raise registry.PolicyError('生效政策已变化，请读取当前指针',
+                                   code='policy_activation_changed' if previous else None)
+    parameters = manifest['parameters']
+    risk.validate_parameters(parameters)
+    check_time = datetime.fromisoformat(db.now()) if now is None else now
+    if (parameters['source'] == 'not_applied_account_scope_required'
+            or risk.policy_window_status(parameters, check_time) is not None):
+        raise registry.PolicyError('当前政策参数未确认或不在生效期内')
+    return activation, manifest
+
+
+def active_activation(conn: sqlite3.Connection, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Return the active, installed, in-window policy activation pointer, or None when unavailable/expired."""
     try:
-        activation, _ = registry.active_policy(conn)
+        activation, _ = effective_policy(conn, now=now)
     except registry.PolicyError:
         return None
     return activation

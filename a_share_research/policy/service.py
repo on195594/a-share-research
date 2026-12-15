@@ -22,7 +22,7 @@ from a_share_research.account import cycle_store, ledger, position_store
 from a_share_research.account.cycle_models import CycleBaselineInitRequest, CyclePolicyBaseline
 from a_share_research.account.positions import Cycle, PositiveId
 from a_share_research.account.reconciliation import Code, Event, Money, Value, money
-from a_share_research.policy import account_view, domain, models, monitor_engine as engine, registry, risk
+from a_share_research.policy import account_view, domain, models, monitor_engine as engine, registry
 from a_share_research.policy.account_view import account_watermarks as watermarks
 from a_share_research.policy.portfolio_scenario import compare
 from a_share_research.policy.position_size import size
@@ -33,18 +33,7 @@ CAPTURE_TIMEOUT = 25
 
 
 def _active(conn, expected_id=None):
-    activation, manifest = registry.active_policy(conn)
-    if expected_id is not None and activation['id'] != expected_id:
-        previous = conn.execute('SELECT 1 FROM policy_activations WHERE id=? AND id<?',
-                                (expected_id, activation['id'])).fetchone()
-        raise registry.PolicyError('生效政策已变化，请读取当前指针',
-                                   code='policy_activation_changed' if previous else None)
-    parameters = manifest['parameters']
-    risk.validate_parameters(parameters)
-    if (parameters['source'] == 'not_applied_account_scope_required'
-            or risk.policy_window_status(parameters, datetime.now(db.SHANGHAI)) is not None):
-        raise registry.PolicyError('当前政策参数未确认或不在生效期内')
-    return activation, manifest
+    return account_view.effective_policy(conn, expected_id=expected_id)
 
 
 def initialize_cycle_baseline(conn, principal, account_id: str, cycle_id: str,
