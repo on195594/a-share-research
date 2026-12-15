@@ -96,15 +96,18 @@ class HoldingDecision(Fields):
     reason: Text  # Rationale or a named evidence gap.
 
 
-class ProposedLeg(Fields):
+class RequestedLeg(Fields):
     side: Side
     code: Code
     shares: Quantity
+
+
+class ProposedLeg(RequestedLeg):
     framework: Text | None = None
 
 
-class Change(Fields):
-    legs: list[ProposedLeg] = Field(min_length=1)
+class Change[T: RequestedLeg](Fields):
+    legs: list[T] = Field(min_length=1)
     funding_source: Text
     destination: Text
     reason_vs_keep: Text
@@ -118,8 +121,8 @@ class Change(Fields):
         return value
 
 
-class Alternative(Fields):
-    legs: list[ProposedLeg] = Field(min_length=1)
+class Alternative[T: RequestedLeg](Fields):
+    legs: list[T] = Field(min_length=1)
     verdict: Text  # Why it was not adopted; the host recomputes its amounts.
 
 
@@ -437,12 +440,12 @@ LATEST_PER_CLOSE_DAY = (
 )
 
 
-class Proposal(Fields):
+class Proposal[T: RequestedLeg = ProposedLeg](Fields):
     decision: Literal['keep', 'change']
     holdings: dict[Code, HoldingDecision]
-    changes: list[Change]
+    changes: list[Change[T]]
     keep_reason: Text | None = None
-    alternatives: list[Alternative] = Field(default_factory=list, max_length=MAX_ALTERNATIVES)
+    alternatives: list[Alternative[T]] = Field(default_factory=list, max_length=MAX_ALTERNATIVES)
 
 
 class ProposalError(ValueError):
@@ -452,9 +455,8 @@ class ProposalError(ValueError):
 def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candidate_codes: Collection[str],
                   ready_codes: Collection[str], addable_codes: Collection[str],
                   frameworks: Mapping[str, str | None] | None = None,
-                  path_prefix: str = 'legs', opened: set[str] | None = None) -> set[str]:
+                  path_prefix: str = 'legs') -> None:
     """Validate candidate membership, readiness, held-position adds and opening frameworks for each leg."""
-    opened_codes = set(held) if opened is None else set(opened)
     allowed = set(held) | set(candidate_codes)
     for j, leg in enumerate(legs):
         code_path = f'{path_prefix}[{j}].code'
@@ -465,23 +467,18 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
                                 '移除该买入腿或选择 holding_cards 中 add_ready=true 的持仓')
         if leg.framework is not None and leg.framework not in domain.FRAMEWORK_ALIASES:
             raise ProposalError(f'{path_prefix}[{j}].framework 须为有效框架（A/B/C/D/E/F 或全称）')
-        if leg.side == 'buy' and leg.code not in opened_codes:
+        if leg.side == 'buy' and leg.code not in held:
             path = f'{path_prefix}[{j}].framework'
-            if frameworks is not None and leg.code in frameworks:
-                expected = frameworks[leg.code]
+            if frameworks is not None:
+                expected = frameworks.get(leg.code)
                 if expected is None:
-                    raise ProposalError(f'{code_path} {leg.code} 的行业未确认，材料 opening '
-                                        '未给出框架，暂不新开仓')
-                if leg.framework is None:
-                    raise ProposalError(f'{path} 是新开仓必填字段，须为 {expected}')
-                if domain.FRAMEWORK_ALIASES.get(leg.framework) != expected:
+                    raise ProposalError(f'{code_path} {leg.code} 的行业未确认，材料 opening 未给出框架，暂不新开仓')
+                if domain.FRAMEWORK_ALIASES.get(leg.framework or '') != expected:
                     raise ProposalError(f'{path} 须为 {expected}，即材料中该候选 opening 按行业给出的框架')
             elif leg.framework is None:
                 raise ProposalError(f'{path} 是新开仓必填字段')
             if leg.code not in ready_codes:
                 raise ProposalError(f'{code_path} {leg.code} 尚未就绪，移除该买入腿或选择材料中 ready=true 的候选')
-            opened_codes.add(leg.code)
-    return opened_codes
 
 
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
@@ -500,13 +497,12 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
         if len(parsed.keep_reason) > KEEP_REASON_CHARS:
             raise ProposalError(f'proposal.keep_reason 共 {len(parsed.keep_reason)} 字，须不超过 {KEEP_REASON_CHARS} 字：'
                                 '只写维持的判断与依据，比较过的方案列入 proposal.alternatives，金额由宿主重算展示')
-    opened = set(held)
     for i, change in enumerate(parsed.changes):
         if date.fromisoformat(change.valid_until) <= snapshot.as_of.date():
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
-        opened = validate_legs(change.legs, held=held, candidate_codes=candidate_codes, ready_codes=snapshot.ready_codes,
-                               addable_codes=snapshot.addable_codes, frameworks=frameworks,
-                               path_prefix=f'proposal.changes[{i}].legs', opened=opened)
+        validate_legs(change.legs, held=held, candidate_codes=candidate_codes, ready_codes=snapshot.ready_codes,
+                      addable_codes=snapshot.addable_codes, frameworks=frameworks,
+                      path_prefix=f'proposal.changes[{i}].legs')
     for i, alternative in enumerate(parsed.alternatives):
         validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, ready_codes=snapshot.ready_codes,
                       addable_codes=snapshot.addable_codes, frameworks=frameworks,

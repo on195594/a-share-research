@@ -232,6 +232,12 @@ def test_new_positions_keep_the_material_framework(account):
     swapped = rotation()
     swapped['changes'][0]['legs'][1]['framework'] = 'C'
     ledger.validate_proposal(swapped, snapshot, snapshot.candidate_closes, frameworks={'000982': 'C资源'})
+    # A previous request for the same stock is not proof of execution, even across changes.
+    swapped['changes'].append(rotation()['changes'][0])
+    with pytest.raises(ledger.ProposalError, match=r'changes\[1\]\.legs\[1\]\.framework 须为 C资源'):
+        ledger.validate_proposal(swapped, snapshot, snapshot.candidate_closes, frameworks={'000982': 'C资源'})
+    with pytest.raises(ledger.ProposalError, match='行业未确认'):
+        ledger.validate_proposal(rotation(), snapshot, snapshot.candidate_closes, frameworks={})
     # An unconfirmed industry gives no framework, so no framework opens the position.
     for framework in ('A通用', 'C'):
         unconfirmed = rotation()

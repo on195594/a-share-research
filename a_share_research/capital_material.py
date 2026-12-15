@@ -1139,14 +1139,13 @@ def _evaluate_previous_change(
                 detail=f'{leg.code} 原交易腿有效期 {leg.valid_until} 已不晚于今日 {today_str}',
             ))
 
-    opened = set(snapshot.holdings.keys())
     ineligible = False
     for leg in prior_legs:
         proposed_leg = capital_recommendations.ProposedLeg(
             side=leg.side, code=leg.code, shares=leg.shares, framework=leg.framework,
         )
         try:
-            opened = capital_recommendations.validate_legs(
+            capital_recommendations.validate_legs(
                 [proposed_leg],
                 held=snapshot.holdings.keys(),
                 candidate_codes=candidate_codes,
@@ -1154,7 +1153,6 @@ def _evaluate_previous_change(
                 addable_codes=snapshot.addable_codes,
                 frameworks=frameworks,
                 path_prefix='previous_legs',
-                opened=opened,
             )
         except capital_recommendations.ProposalError as exc:
             ineligible = True

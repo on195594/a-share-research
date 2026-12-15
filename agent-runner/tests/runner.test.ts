@@ -1052,6 +1052,10 @@ for (const kind of ["research", "capital"] as const) {
           const tools = pi.ai.getCurrentTools(requests[0].messages);
           assert.deepEqual(strictOf(tools), { evaluate_legs: true, submit_proposal: true });
           const wireTools = convertResponsesTools(tools, { supportsStrictMode: true });
+          for (const tool of wireTools) {
+            assert.ok(tool.type === "function");
+            assert.doesNotMatch(JSON.stringify(tool.parameters), /"framework"/);
+          }
           const submitWire = wireTools.find(tool => tool.name === "submit_proposal");
           assert.ok(submitWire?.type === "function");
           const { holdings } = (submitWire.parameters as {

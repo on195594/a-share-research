@@ -28,8 +28,11 @@ AUDIT = record_call_tool([STAGE])
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
 
 
+ProposalInput = capital_recommendations.Proposal[capital_recommendations.RequestedLeg]
+
+
 class EvaluateLegsInput(capital_recommendations.Fields):
-    legs: list[capital_recommendations.ProposedLeg] = Field(min_length=1)
+    legs: list[capital_recommendations.RequestedLeg] = Field(min_length=1)
 
 
 EVALUATE_LEGS_SCHEMA = strict_tool_schema(EvaluateLegsInput)
@@ -48,7 +51,7 @@ def proposal_schema(held: Iterable[str]) -> dict:
     Optional fields are declared without their null branch: strict decoding fills every optional field, and pi
     drops a null only where the schema does not allow it, so frozen proposals keep omitting unused fields.
     """
-    schema = strict_tool_schema(capital_recommendations.Proposal, omit_optional_nulls=True)
+    schema = strict_tool_schema(ProposalInput, omit_optional_nulls=True)
     holdings = schema['properties']['holdings']
     decision, = holdings.pop('patternProperties').values()
     codes = sorted(held)
@@ -97,6 +100,12 @@ class CapitalSession:
         self.last_error_kind = call['error_kind']
         return _receipt({'attempt': self.attempt})
 
+    def _bind_leg(self, leg: dict) -> dict:
+        # A rejected earlier buy does not open a position. Bind every opening attempt independently.
+        if leg['side'] == 'buy' and leg['code'] not in self.snapshot.holdings:
+            return leg | {'framework': self.frameworks.get(leg['code'])}
+        return leg
+
     def _rule(self, proposals):
         legs = [Leg(**leg.model_dump()) for leg in proposals]
         return capital_material.rule(
@@ -116,14 +125,15 @@ class CapitalSession:
             return _receipt({'error': f'本次资金决定试算次数已达上限（{MAX_EVALUATIONS} 次），请直接用 submit_proposal 提交最终建议'}, error=True)
         self.evaluations += 1
         try:
-            parsed = EvaluateLegsInput.model_validate(arguments)
+            requested = EvaluateLegsInput.model_validate(arguments)
+            legs = [capital_recommendations.ProposedLeg(**self._bind_leg(leg.model_dump())) for leg in requested.legs]
             capital_recommendations.validate_legs(
-                parsed.legs, held=self.snapshot.holdings.keys(),
+                legs, held=self.snapshot.holdings.keys(),
                 candidate_codes=self.candidate_codes, ready_codes=self.snapshot.ready_codes,
                 addable_codes=self.snapshot.addable_codes, frameworks=self.frameworks,
                 path_prefix='legs',
             )
-            return _receipt(self._rule(parsed.legs))
+            return _receipt(self._rule(legs))
         except ValidationError as exc:
             return _receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
         except capital_recommendations.ProposalError as exc:
@@ -133,6 +143,9 @@ class CapitalSession:
         if self.finished or not self.attempt:
             raise ValueError('资金提议须对应本任务尚未冻结的模型调用')
         try:
+            proposal = ProposalInput.model_validate(proposal).model_dump(exclude_unset=True)
+            for group in proposal['changes'] + proposal.get('alternatives', []):
+                group['legs'] = [self._bind_leg(leg) for leg in group['legs']]
             parsed = capital_recommendations.validate_proposal(
                 proposal, self.snapshot, self.candidate_codes, frameworks=self.frameworks,
             )

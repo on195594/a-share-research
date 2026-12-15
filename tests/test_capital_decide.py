@@ -16,7 +16,7 @@ from support.continuation import insert_captured_report
 from a_share_research.report import BlindSecondCheckRun, CapitalFollowupRun, UserQuestionRun
 from a_share_research import (
     api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
-    db, deploy, market, overview, ready_set, research_queries, service, stance,
+    capital_simulation, db, deploy, market, overview, ready_set, research_queries, service, stance,
 )
 from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Opening
@@ -56,7 +56,7 @@ def publish_confirmed_zijin(conn):
 
 def buy(shares, valid_until='2026-12-07'):
     return dict(decision='change', holdings={}, changes=[dict(
-        legs=[dict(side='buy', code='601899', shares=shares, framework='C')],
+        legs=[dict(side='buy', code='601899', shares=shares)],
         funding_source='账户现金', destination='买入候选公司', reason_vs_keep='订单回款改善',
         invalidating_evidence='下季应收款增幅超过营收', valid_until=valid_until)])
 
@@ -147,18 +147,20 @@ def scripted(monkeypatch, proposals):
 
 def test_evaluate_legs_schema_inlines_the_leg_without_changing_its_constraints():
     expected = capital_decide.EvaluateLegsInput.model_json_schema()
-    leg = expected.pop('$defs')['ProposedLeg']
+    leg = expected.pop('$defs')['RequestedLeg']
     expected['properties']['legs']['items'] = leg
     assert capital_decide.EVALUATE_LEGS_SCHEMA == expected
 
 
-def test_proposal_schema_uses_omission_for_optional_leg_framework():
+def test_model_legs_exclude_host_framework():
     schema = capital_decide.proposal_schema(['600981'])
     decision = schema['properties']['holdings']['properties']['600981']
     assert set(decision['properties']) == {'reason'} and not decision['additionalProperties']
-    leg = schema['properties']['changes']['items']['properties']['legs']['items']
-    assert 'framework' not in leg['required']
-    assert leg['properties']['framework'] == {'type': 'string', 'pattern': r'\S', 'title': 'Framework'}
+    trial = capital_decide.EVALUATE_LEGS_SCHEMA['properties']['legs']['items']
+    assert set(trial['properties']) == set(trial['required']) == {'side', 'code', 'shares'}
+    assert not trial['additionalProperties']
+    for name in ('changes', 'alternatives'):
+        assert schema['properties'][name]['items']['properties']['legs']['items'] == trial
 
 
 def test_proposal_schema_rejects_retired_research_requests():
@@ -264,7 +266,9 @@ def test_capital_reads_blind_gaps_but_cannot_dispatch_research(account, monkeypa
     (buy(700), buy(600), 'insufficient_cash', 'rejected'),
     (buy(101), buy(100), 'rounded_to_lot', 'executable'),
     (dict(buy(100), changes=[dict(buy(100)['changes'][0], legs=[dict(side='buy', code='601899', shares=100, framework='A')])]),
-     buy(100), 'framework 须为 C资源', 'executable'),
+     buy(100), 'changes.0.legs.0.framework', 'executable'),
+    (KEEP | dict(alternatives=[dict(legs=[dict(side='buy', code='601899', shares=100, framework='C')], verdict='等待')]),
+     buy(100), 'alternatives.0.legs.0.framework', 'executable'),
     (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research', 'executable'),
     (buy(100, valid_until='2026-11-27'), buy(100), 'valid_until', 'executable'),
     (buy('bad'), buy(100), 'changes.0.legs.0.shares', 'executable'),
@@ -283,7 +287,10 @@ def test_submission_correction_and_final_ruling(ready_account, monkeypatch, init
     else:
         assert problem in feedback['error']
     final = capital_recommendations.get(ctx.connection, replies[-1].structured_content['recommendation_id'])
-    assert final['proposal'] == corrected
+    assert final is not None
+    change, = corrected['changes']
+    bound = change['legs'][0] | dict(framework='C资源')
+    assert final['proposal'] == corrected | dict(changes=[change | dict(legs=[bound])])
     assert not ctx.connection.execute("SELECT 1 FROM runs WHERE intent='capital_followup'").fetchone()
     leg, = final['ruling']['legs']
     assert leg['status'] == last_status
@@ -292,6 +299,49 @@ def test_submission_correction_and_final_ruling(ready_account, monkeypatch, init
         assert final['ruling']['cash_after'] == 15000
     calls, = ctx.connection.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (first['task_id'],)).fetchone()
     assert json.loads(calls)[1]['messages'][-1]['content'] == feedback
+
+
+def test_split_opening_uses_material_framework_even_after_rejection(ready_account, monkeypatch):
+    ctx, _ = ready_account
+    conn = ctx.connection
+    # 15,000 cash, 6% budget. At 15, 300 shares pass under A but exceed the C stop budget.
+    fetch = market.fetch_monitor_price_quotes
+
+    def prices(codes, industry_cache, quote_day=None):
+        quotes, industries = fetch(codes, industry_cache, quote_day=quote_day)
+        quote = quotes['601899']
+        assert quote is not None
+        quotes['601899'] = replace(quote, price=15)
+        return quotes, industries
+
+    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', prices)
+    invoke(ctx, 'capital_decision_request', {})
+    proposal = buy(400)
+    proposal['changes'] += buy(300)['changes'] + buy(100)['changes']
+    legs = [change['legs'][0] for change in proposal['changes']]
+    proposal['alternatives'] = [dict(legs=legs, verdict='核对同一组拆单')]
+    trial = {}
+
+    def exercise(session):
+        for attempt in range(session.limit):
+            session._record(dict(step='capital_decide', messages=[], tools=[], response=proposal,
+                                 error_kind=None, identity={}, usage=None, seconds=0, stop_reason='toolUse'))
+            if not attempt:
+                trial.update(session._evaluate_legs({'legs': legs}).structured_content)
+            reply = session._submit(proposal)
+            assert reply.is_error == (attempt < session.limit - 1)
+
+    monkeypatch.setattr(capital_decide.runner_process, 'run_capital', exercise)
+    assert capital_decide.tick(conn)
+    assert [leg['reason_code'] for leg in trial['legs']] == ['position_risk_limit', 'position_risk_limit', None]
+    record = capital_recommendations.get(conn, 1)
+    assert record is not None
+    assert record['ruling']['legs'] == trial['legs'] == record['ruling']['alternatives'][0]['legs']
+    assert all('framework' not in leg for leg in legs)
+    for group in record['proposal']['changes'] + record['proposal']['alternatives']:
+        assert all(leg['framework'] == 'C资源' for leg in group['legs'])
+    pending, = capital_simulation.start(record, record['close_day'])['result']['legs']
+    assert (pending['index'], pending['shares'], pending['framework']) == (2, 100, 'C资源')
 
 
 def test_legacy_followup_remains_readable_but_cannot_be_dispatched(account):
@@ -451,7 +501,7 @@ def test_failed_retry_and_empty_candidate_evidence_isolation(ready_account, monk
     price_override['002946'] = 16.0
     invoke(ctx, 'capital_decision_request', {})
     buy_milk = dict(decision='change', holdings={}, changes=[dict(
-        legs=[dict(side='buy', code='002946', shares=100, framework='E')],
+        legs=[dict(side='buy', code='002946', shares=100)],
         funding_source='账户现金', destination='买入新乳业', reason_vs_keep='独立二检且价格达门槛',
         invalidating_evidence='毛利率下滑', valid_until='2026-12-10')])
     replies = scripted(monkeypatch, [buy_milk])
@@ -493,7 +543,7 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
 
     invalid = buy(100)
     leg, = invalid['changes'][0]['legs']
-    leg.update(code='002946', framework='E')
+    leg.update(code='002946')
     alternative = KEEP | dict(alternatives=[dict(legs=[leg], verdict='门槛分歧')])
     invoke(ctx, 'capital_decision_request', {})
     replies = scripted(monkeypatch, [invalid, alternative, buy(100)])
@@ -1039,7 +1089,7 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
             holdings={'600990': dict(reason='换仓至更高预期收益标的')},
             changes=[dict(
                 legs=[dict(side='sell', code='600990', shares=1000),
-                      dict(side='buy', code='601899', shares=1000, framework='C')],
+                      dict(side='buy', code='601899', shares=1000)],
                 funding_source='卖出600990回款', destination='买入601899',
                 reason_vs_keep='候选预期回报高', invalidating_evidence='下季订单同比转负', valid_until='2026-12-07',
             )],
@@ -1120,7 +1170,7 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
             holdings={'600990': dict(reason='换仓至更高预期收益标的')},
             changes=[dict(
                 legs=[dict(side='sell', code='600990', shares=500),
-                      dict(side='buy', code='601899', shares=1000, framework='C')],
+                      dict(side='buy', code='601899', shares=1000)],
                 funding_source='卖出600990回款', destination='买入601899',
                 reason_vs_keep='扣费后同期限预期收益高于不动与仅卖留现',
                 invalidating_evidence='下季订单同比转负', valid_until='2026-12-07',
@@ -1283,7 +1333,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                     # 1. Partial trim + opening buy evaluation succeeds without incrementing attempt or finishing session.
                     partial = await client.call_tool('evaluate_legs', {'legs': [
                         {'side': 'sell', 'code': '600990', 'shares': 200},
-                        {'side': 'buy', 'code': '601899', 'shares': 300, 'framework': 'C'},
+                        {'side': 'buy', 'code': '601899', 'shares': 300},
                     ]})
                     assert not partial.is_error and not session.finished and session.attempt == 1
                     assert [leg['status'] for leg in partial.structured_content['legs']] == ['executable', 'executable']
@@ -1291,18 +1341,18 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
 
                     # 2. Infeasible legs still produce a ruling receipt (not is_error) with rejection details.
                     too_big = await client.call_tool('evaluate_legs', {'legs': [
-                        {'side': 'buy', 'code': '601899', 'shares': 90000, 'framework': 'C'},
+                        {'side': 'buy', 'code': '601899', 'shares': 90000},
                     ]})
                     assert not too_big.is_error and too_big.structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
 
                     # 3. Invalid inputs return structured error receipts without incrementing attempt.
                     for bad_args, snippet in [
                         ({'legs': []}, 'legs'),
-                        ({'legs': [{'side': 'buy', 'code': '600999', 'shares': 100, 'framework': 'A'}]}, '候选或持仓代码'),
-                        ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100}]}, '新开仓必填'),
-                        ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'A'}]}, 'C资源'),
-                        ({'legs': [{'side': 'buy', 'code': '002946', 'shares': 100, 'framework': 'E'}]}, 'ready=true'),
-                        ({'legs': [{'side': 'buy', 'code': '600992', 'shares': 100, 'framework': 'A'}]}, '行业未确认'),
+                        ({'legs': [{'side': 'buy', 'code': '600999', 'shares': 100}]}, '候选或持仓代码'),
+                        ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': None}]}, 'legs.0.framework'),
+                        ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'A'}]}, 'legs.0.framework'),
+                        ({'legs': [{'side': 'buy', 'code': '002946', 'shares': 100}]}, 'ready=true'),
+                        ({'legs': [{'side': 'buy', 'code': '600992', 'shares': 100}]}, '行业未确认'),
                         ({'legs': [{'side': 'hold', 'code': '600990', 'shares': 100}]}, 'legs.0.side'),
                         ({'legs': [{'side': 'sell', 'code': '600990', 'shares': -100}]}, 'legs.0.shares'),
                     ]:
@@ -1323,7 +1373,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                         decision='change',
                         holdings={'600990': dict(reason='试算超额买入')},
                         changes=[dict(
-                            legs=[dict(side='buy', code='601899', shares=90000, framework='C')],
+                            legs=[dict(side='buy', code='601899', shares=90000)],
                             funding_source='账户现金', destination='601899',
                             reason_vs_keep='对比', invalidating_evidence='订单下降', valid_until='2026-12-07',
                         )],
@@ -1532,7 +1582,7 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
 
                 # All legs rejected on evaluate_legs -> comparable=False and adjudication_status='rejected' (never fake keep diff!).
                 all_rejected = await client.call_tool('evaluate_legs', {'legs': [
-                    {'side': 'buy', 'code': '601899', 'shares': 10000, 'framework': 'C'},
+                    {'side': 'buy', 'code': '601899', 'shares': 10000},
                 ]})
                 assert not all_rejected.is_error
                 vp_rej = all_rejected.structured_content['comparison']['vs_previous']
@@ -1543,8 +1593,8 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
 
                 # Adjusted legs -> adjudication_status='adjusted' with executable_adjudicated basis.
                 adjusted = await client.call_tool('evaluate_legs', {'legs': [
-                    {'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'C'},
-                    {'side': 'buy', 'code': '601899', 'shares': 10000, 'framework': 'C'},
+                    {'side': 'buy', 'code': '601899', 'shares': 100},
+                    {'side': 'buy', 'code': '601899', 'shares': 10000},
                 ]})
                 assert not adjusted.is_error
                 vp_adj = adjusted.structured_content['comparison']['vs_previous']
@@ -1553,7 +1603,7 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                 assert any('未通过裁决' in note for note in vp_adj['notes'])
 
                 eval_res = await client.call_tool('evaluate_legs', {'legs': [
-                    {'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'C'},
+                    {'side': 'buy', 'code': '601899', 'shares': 100},
                 ]})
                 assert not eval_res.is_error
                 vp = eval_res.structured_content['comparison']['vs_previous']
