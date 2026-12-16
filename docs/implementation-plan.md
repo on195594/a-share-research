@@ -49,6 +49,8 @@
 
 | 包 | 基线缺口 | 状态及验收依据 |
 |---|---|---|
+| 公告标题分级 | `scans.py` 用风险词、例行词排除与否定后顾正则猜标题语义，漏判留置、责令改正、SDN、减持预披露、诉讼进展 | 每次扫描一次模型调用，11 个固定标签由代码校验并映射级别，失败记扫描失败由下次回看补；预告/定期报告仍代码精确匹配。7367 条标题语料对比（归档 `announcement-labels-v5-20261216`），v5 两遍翻转 4 条；node 29、`make test` 3225 passed；`3bfe5f7` 12-16 上线 |
+| MCP 认证换 SDK | `oauth.py`/`remote_mcp.py` 自写授权、令牌兑换与 Bearer 校验 | mcp SDK `server/auth` provider 读现有表，已签发令牌免重新授权；隔离实例全流程与旧令牌兼容验证，`make test` 3320 passed；`ac57ce9` 12-16 上线，Claude.ai 首次刷新 200 |
 | I2c（v35 迁移） | `prompt_blocks`、`calls` 历史提示列与 `runs_replay_of_*` 触发器已无读写方 | 追加 `_migrate_v35`（`SCHEMA_VERSION = 35`，30 张业务表）：删 `prompt_blocks` 与两触发器，重建 `calls` 只留 8 列元数据，旧库升级提交后 `VACUUM` 一次；`replay_of` 列保留；研究启动时清理 30 天前的 `DATA_DIR/sessions/*.jsonl`。生产副本预演 migrate 30.7s、integrity 无问题；`4822d01` 12-16 上线（生产库 499M→308M），回退 v34 须还原发布前备份 |
 | 开仓框架 | [宿主逐笔绑定](#开仓止损框架由宿主逐笔绑定) | 已上线（随 `4d3e896`）。`make check test research policy` 全量：Ruff、ty、Python 3401 项（含政策样本）、Pi 40 项通过。隔离反例首笔 400 股被拒后，300 股超限仍拒绝、100 股合规可执行，试算、主案、备选及模拟一致；只读对照 13 份历史建议哈希、27 条可执行腿及模拟初始状态无变化。 |
 | 资金与研究解耦 | [资金决定不再自动派发研究](#资金决定不再自动派发研究) | `make check test research`：Ruff、ty、Python 3399 项、Pi Runner 40 项通过；历史读取与隔离回放通过；已上线（随 `6f007ae`） |
