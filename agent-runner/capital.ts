@@ -96,10 +96,14 @@ export async function runCapital(client: McpClient, pi: Pi, models: Models, prof
         throw fatal;
       }
       callsLeft--;
+      const messages = structuredClone(context.messages);
+      const tools = pi.ai.getCurrentTools(messages);
       return auditedStream({
         pi, stream, role, context, options, timeoutMs, abort: () => agent.abort(),
-      }, async call => {
-        const receipt = await client.callTool("record_call", { step: "capital_decide", ...call });
+      }, async (meta, response) => {
+        const receipt = await client.callTool("record_call", {
+          step: "capital_decide", messages, tools, response, ...meta,
+        });
         if (receipt.isError) throw new RunnerError(1, "record_call failed");
       }, fail);
     },

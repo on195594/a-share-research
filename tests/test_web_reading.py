@@ -511,9 +511,9 @@ def test_report_and_usage_pages_total_model_requests_by_month(web, owner_request
     # pi usage shape from agent-runner/calls.ts; a failed request without usage still counts as a call.
     usage = {'input': 120000, 'output': 8000, 'cacheRead': 300000, 'cacheWrite': 0, 'totalTokens': 428000,
              'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0, 'total': 0}}
-    db.log_call(web.conn, run_id, 'explore', 'p', usage=usage, seconds=90.0)
-    db.log_call(web.conn, run_id, 'review', 'p', usage=usage, seconds=30.0)
-    db.log_call(web.conn, run_id, 'review', 'p', seconds=5.0, error='timeout')
+    db.log_call(web.conn, run_id, 'explore', usage=usage, seconds=90.0)
+    db.log_call(web.conn, run_id, 'review', usage=usage, seconds=30.0)
+    db.log_call(web.conn, run_id, 'review', seconds=5.0, error='timeout')
     web.conn.execute("UPDATE calls SET created_at=? WHERE run_id=?", (f'{month}-15T21:00:00+08:00', run_id))
     key = web.conn.execute("INSERT INTO api_keys(name,token_hash,created_at) VALUES('cap','usage-test','now')").lastrowid
     web.conn.execute("INSERT INTO capital_decision_tasks (request_id, created_by, created_at, status, calls) "

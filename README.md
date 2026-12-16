@@ -104,7 +104,7 @@ MCP 侧先调 `policy_current` 读取当前 `activation.id`，作为后续请求
 
 ## 巡检、备份、初筛与记分命令
 
-`integrity` 只读巡检核查 SQLite 完整性、外键、报告正文结构与覆盖期、批次、账本、政策、资金建议（内容哈希、归因与候选证据）以及报告引用的 PDF 与账户凭证原件，不校验研究材料快照、提示块链或 `runs.replay_of`，也不回写历史记录。
+`integrity` 只读核查库完整性、外键、报告、批次、账本、政策、资金建议及引用的 PDF/凭证原件，不校材料快照或 `runs.replay_of`；`calls` 只记元数据，完整轨迹写 `DATA_DIR/sessions/*.jsonl`，不进备份。
 
 ```bash
 # 本地示例沿用独立 DATA_DIR/EVAL_REPORT_DIR；先准备隔离数据副本。

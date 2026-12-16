@@ -58,11 +58,11 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 ## 研究与模型调用
 
 - **冻结身份与父子管道 stdio MCP**：[`runner_process.py`](a_share_research/runner_process.py) 在 Python 父进程内承载内存级 MCP 服务端，通过匿名管道连接 `node agent-runner/main.ts` 子进程。父进程在内存冻结生效配置，默认将仓库 [`model_profile.json`](a_share_research/model_profile.json) 路径传给 runner，仅在 `DATA_DIR/models.json` 覆写改变有效配置字节时传临时文件。`research.execute` 在启动 runner 前保存材料记录与运行身份，含判断契约、角色配置、`profile_sha256` 与调用上限（校验 `research://run/context`）；`capital_decide.tick` 先将任务置为 `running`、冻结内存生效配置档并准备快照材料，校验 `(资金范围, 收盘日)` 未漂移后启动 runner（校验 `capital://task/context`），提案提交成功时在同一事务落库冻结建议快照。
-- **服务端提示缓存与容错**：研究 `*_system.j2` 保持零动态变量，与工具声明组成静态 `SystemMessage` 并按 `{ system, tools }` 生成 `sessionId` 跨公司共享缓存；`stage_tools`、`compute_tools` 由 `research://run/context` 下发，提交工具的 JSON Schema 由 `core/json_schema.py` 从 Pydantic 模型导出。公司材料置于 `author.j2` / `review.j2` 用户消息首部。`agent-runner` 只开一个作者 `Agent` 会话：机械退稿与复核退稿都作为 `submit_draft` / `revise_draft` 的工具结果回到同一会话；独立复核每次另起全新 `review` 会话。预算只有总模型调用次数与总时长两条上限（`AbortSignal` 实现），接近上限时注入一次收口提醒；`calls` 按 `author` / `review` 落库。
+- **服务端提示缓存与容错**：研究 `*_system.j2` 保持零动态变量，与工具声明组成静态 `SystemMessage` 并按 `{ system, tools }` 生成 `sessionId` 跨公司共享缓存；`stage_tools`、`compute_tools` 由 `research://run/context` 下发，提交工具的 JSON Schema 由 `core/json_schema.py` 从 Pydantic 模型导出。公司材料置于 `author.j2` / `review.j2` 用户消息首部。`agent-runner` 只开一个作者 `Agent` 会话：机械退稿与复核退稿都作为 `submit_draft` / `revise_draft` 的工具结果回到同一会话；独立复核每次另起全新 `review` 会话。预算只有总模型调用次数与总时长两条上限（`AbortSignal` 实现），接近上限时注入一次收口提醒；`calls` 按 `author` / `review` 只记元数据，完整轨迹写 `DATA_DIR/sessions/*.jsonl`，不进备份。
 
 ## 状态与定时运行边界
 
-- **证据与只读巡检**：证据保留未舍入 `exact_values`，PDF 按哈希存储并绑定提取器版本缓存页文，静态构建产物（代码、提示词模板、方法卡与政策指南）统一按镜像 `GIT_COMMIT`（`code_commit`）溯源；冻结、哈希与可回放仅用于账本、政策与资金建议。`integrity.py` 在线只读核查 SQLite 完整性、外键、报告正文结构与覆盖期、批次、账本、政策、资金建议（内容哈希、归因与候选证据）以及报告引用的 `pdf/` 与 `account-evidence/` 原件，不再校验研究材料快照、提示块链或 `runs.replay_of`。
+- **证据与只读巡检**：证据保留未舍入 `exact_values`，PDF 按哈希存页文缓存，静态构建产物按镜像 `GIT_COMMIT`（`code_commit`）溯源；冻结、哈希与可回放仅用于账本、政策与资金建议。`integrity.py` 在线只读核查 SQLite 完整性、外键、报告正文与覆盖期、批次、账本、政策、资金建议及引用的 `pdf/` 与 `account-evidence/` 原件，不校验研究材料快照、`sessions/` 或 `runs.replay_of`。
 - **定时服务端账本（`scheduled_runs`）**：按 `(principal_key_id, job, slot)` 唯一记录评估结果、正文与 `acked` 确认状态，止损档位、建仓机会与年度初筛异常按已确认记录去重，宿主脚本保持无状态薄封装。
 
 ## 数据层与迁移治理

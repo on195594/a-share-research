@@ -1,12 +1,18 @@
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import { chmodSync, closeSync, constants, mkdirSync, openSync } from "node:fs";
+import { join } from "node:path";
+import type { Agent, AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
 import type {
   AssistantMessage, SimpleStreamOptions, TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { RunnerError, sha256 } from "./profile.ts";
 import type { Pi, ResolvedRole } from "./runtime.ts";
 
-type ErrorKind = "timeout" | "provider_error" | "pi_runtime" | "incomplete:length" | "incomplete"
+export type ErrorKind = "timeout" | "provider_error" | "pi_runtime" | "incomplete:length" | "incomplete"
   | "empty_output" | "invalid_output";
+
+const ERROR_KINDS = new Set<string>([
+  "timeout", "provider_error", "pi_runtime", "incomplete:length", "incomplete", "empty_output", "invalid_output",
+]);
 
 function failure(message: AssistantMessage, role: ResolvedRole): ErrorKind | null {
   const stop = message.stopReason;
@@ -60,8 +66,8 @@ async function attempt({ pi, stream, role, context, options }: Invocation, numbe
     error_kind = options.signal?.aborted ? "timeout" : "pi_runtime";
   }
   const stop_reason = response?.stopReason ?? null;
-  const call = {
-    response: error_kind ? null : response, error_kind, stop_reason, usage: response?.usage ?? null,
+  const meta = {
+    error_kind, stop_reason, usage: response?.usage ?? null,
     seconds: (performance.now() - started) / 1000,
     identity: {
       requested: { provider, model },
@@ -71,28 +77,30 @@ async function attempt({ pi, stream, role, context, options }: Invocation, numbe
       parameters: { ...parameters, timeout, attempt: number }, stop_reason,
     },
   };
-  return { call, message: response };
+  return { meta, accepted: error_kind ? null : response, raw: response };
 }
 
-type Call = Awaited<ReturnType<typeof attempt>>["call"];
+export type CallMeta = Awaited<ReturnType<typeof attempt>>["meta"];
+type AttemptOutcome = Awaited<ReturnType<typeof attempt>>;
 const ended = new Error("attempt ended without a message");
 
 // Transient provider failures restart the request inside this call's timeout, at most twice and only while the
 // budget pays for it; aborts and other errors never retry. Every attempt reaches `record` before the next starts.
-async function complete(request: Invocation, record: (call: Call) => Promise<void>, budget?: RetryBudget) {
+async function complete(request: Invocation, record: (meta: CallMeta, response: AssistantMessage | null) => Promise<void>,
+                        budget?: RetryBudget) {
   const { pi, options, timeoutMs, abort } = request;
   const maxRetries = Math.min(2, budget?.available() ?? 0);
   const policy = { enabled: maxRetries > 0, maxRetries, baseDelayMs: 1000, maxAgentDelayMs: 15_000 };
   let attempts = 0;
-  let last: Call | undefined;
+  let last: AttemptOutcome | undefined;
   const timer = setTimeout(abort, timeoutMs);
   timer.unref();
   try {
     await pi.ai.retryAssistantCall(async () => {
-      const { call, message } = await attempt(request, ++attempts, timeoutMs / 1000);
-      last = call;
-      await record(call);
-      return message ?? Promise.reject(ended);
+      const outcome = await attempt(request, ++attempts, timeoutMs / 1000);
+      last = outcome;
+      await record(outcome.meta, outcome.accepted);
+      return outcome.raw ?? Promise.reject(ended);
     }, policy, options.signal, { onRetryAttemptStart: () => budget?.consume() });
   } catch (error) {
     if (error !== ended) throw error;
@@ -102,42 +110,102 @@ async function complete(request: Invocation, record: (call: Call) => Promise<voi
   return last!;
 }
 
-type AuditPayload = Call & {
-  messages: TranscriptContext["messages"];
-  tools: ReturnType<Pi["ai"]["getCurrentTools"]>;
-};
-
 // The runner is headless: an attempt may fail mid-stream and be retried, so the agent only sees the final message,
-// and only after the worker acknowledges every attempt against this exact transcript.
-export function auditedStream(request: Invocation, record: (payload: AuditPayload) => Promise<void>,
-                             fail: (error: unknown) => void, budget?: RetryBudget,
-                             onTerminalError?: (kind: ErrorKind) => Promise<void>) {
-  const { pi, context, role, options } = request;
-  const messages = structuredClone(context.messages);
-  const tools = pi.ai.getCurrentTools(messages);
+// and only after the worker acknowledges every attempt.
+export function auditedStream(request: Invocation,
+                              record: (meta: CallMeta, response: AssistantMessage | null) => Promise<void>,
+                              fail: (error: unknown) => void, budget?: RetryBudget,
+                              onTerminalError?: (kind: ErrorKind) => Promise<void>) {
+  const { pi, role, options } = request;
   const output = pi.ai.createAssistantMessageEventStream();
   async function deliver() {
-    const call = await complete(request, each => record({ ...each, messages, tools }), budget);
-    const kind: ErrorKind | null = options.signal?.aborted ? "timeout" : call.error_kind;
-    if (!call.response || kind) {
+    const { meta, accepted } = await complete(request, record, budget);
+    const kind: ErrorKind | null = options.signal?.aborted ? "timeout" : meta.error_kind;
+    if (!accepted || kind) {
       const resolved = kind ?? "invalid_output";
-      if (resolved === "incomplete:length" || resolved !== call.error_kind) await onTerminalError?.(resolved);
+      if (resolved === "incomplete:length" || resolved !== meta.error_kind) await onTerminalError?.(resolved);
       throw new RunnerError(3, resolved);
     }
-    output.push({ type: "start", partial: call.response });
-    output.push({ type: "done", reason: call.response.stopReason as "stop" | "toolUse" | "length", message: call.response });
+    output.push({ type: "start", partial: accepted });
+    output.push({ type: "done", reason: accepted.stopReason as "stop" | "toolUse" | "length", message: accepted });
   }
   void deliver().catch(error => {
     fail(error);
+    const kind = error instanceof RunnerError && ERROR_KINDS.has(error.message) ? error.message : undefined;
+    const reason = kind === "timeout" ? "aborted" as const : "error" as const;
     const message: AssistantMessage = {
       role: "assistant", content: [], api: role.model.api, provider: role.model.provider, model: role.model.id,
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-      stopReason: "error", timestamp: Date.now(),
+      stopReason: reason, ...(kind ? { errorMessage: kind } : {}), timestamp: Date.now(),
     };
-    output.push({ type: "error", reason: "error", error: message });
+    output.push({ type: "error", reason, error: message });
   });
   return output;
+}
+
+export interface SessionRecorderOptions {
+  sessionDir: string;
+  filename: string;
+  step: "author" | "review";
+  role: ResolvedRole;
+  runId: number;
+  profileSha256: string;
+  reviewRound?: number;
+}
+
+export interface SessionRecorder {
+  filePath: string;
+  recordAttempt: (meta: CallMeta) => void;
+  unsubscribe: () => void;
+}
+
+// Persist one Agent's full transcript via pi's SessionManager without AgentSession/compaction,
+// enforcing 0700/0600 permissions and redacting raw provider errorMessage to our ErrorKind enum.
+export function attachSessionRecorder(pi: Pi, agent: Agent, options: SessionRecorderOptions): SessionRecorder {
+  const { sessionDir, filename, step, role, runId, profileSha256, reviewRound } = options;
+  mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+  chmodSync(sessionDir, 0o700);
+  const filePath = join(sessionDir, filename);
+  try {
+    closeSync(openSync(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  chmodSync(filePath, 0o600);
+  const sm = pi.SessionManager.open(filePath, sessionDir);
+  if (sm.getEntryCount() > 0) sm.resetLeaf();
+  sm.appendModelChange(role.config.provider, role.config.model);
+  sm.appendThinkingLevelChange(role.config.reasoning);
+  sm.appendCustomEntry("run_meta", {
+    run_id: runId, step, ...(reviewRound !== undefined ? { review_round: reviewRound } : {}),
+    profile_sha256: profileSha256, cache_session_id: agent.sessionId ?? null,
+  });
+
+  let lastErrorKind: ErrorKind | null = null;
+  const sanitize = (message: AgentMessage): AgentMessage => {
+    if (message.role !== "assistant" || message.errorMessage === undefined) return message;
+    const kind = ERROR_KINDS.has(message.errorMessage)
+      ? message.errorMessage
+      : (lastErrorKind ?? failure(message, role) ?? "provider_error");
+    return { ...message, errorMessage: kind };
+  };
+
+  // The leading SystemMessage is seeded directly into agent.state.messages and never emits message_end.
+  for (const message of agent.state.messages) {
+    sm.appendMessage(sanitize(message));
+  }
+  const unsubscribe = agent.subscribe(event => {
+    if (event.type === "message_end") sm.appendMessage(sanitize(event.message));
+  });
+  return {
+    filePath,
+    recordAttempt(meta: CallMeta) {
+      lastErrorKind = meta.error_kind;
+      sm.appendCustomEntry("model_attempt", { step, ...meta });
+    },
+    unsubscribe,
+  };
 }
 
 export function sessionId(systemPrompt: string, tools: unknown[]) {

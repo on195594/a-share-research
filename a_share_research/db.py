@@ -2,7 +2,6 @@
 
 import argparse
 from collections.abc import Callable, Mapping
-import hashlib
 import json
 import os
 import re
@@ -753,95 +752,15 @@ def claim_run(conn: sqlite3.Connection, kind: str = "research") -> sqlite3.Row |
     """, (now(), kind)).fetchone()
 
 
-def log_call(conn, run_id: int, step: str, prompt: str, *, response=None, usage=None,
-             seconds=None, error=None, identity=None, base: tuple[int, str] | None = None,
-             block: str | None = None) -> int:
-    """Record a call; with base=(call id, its full prompt) a tool-loop round stores only its appended messages,
-    and a block (the research material) found in what remains is stored once in prompt_blocks."""
-    stored, base_id = prompt, None
-    if base is not None and (delta := compact_prompt(base[1], prompt)) is not None:
-        stored, base_id = delta, base[0]
-    stored, block_ref = _cut_block(conn, stored, block)
+def log_call(conn, run_id: int, step: str, *, usage=None, seconds=None, error=None, identity=None) -> int:
+    """Record one model call's usage and audit metadata; full transcripts live under DATA_DIR/sessions/."""
     cur = conn.execute(
         "INSERT INTO calls (run_id, step, prompt, response, usage, seconds, error, created_at, identity,"
-        " prompt_base, prompt_block) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (run_id, step, stored, response, json.dumps(usage) if usage is not None else None, seconds, error, now(),
-         json.dumps(identity) if identity is not None else None, base_id, block_ref),
+        " prompt_base, prompt_block) VALUES (?, ?, '', NULL, ?, ?, ?, ?, ?, NULL, NULL)",
+        (run_id, step, json.dumps(usage) if usage is not None else None, seconds, error, now(),
+         json.dumps(identity) if identity is not None else None),
     )
     return cur.lastrowid
-
-
-def _escaped(text: str) -> str:
-    return json.dumps(text, ensure_ascii=False)[1:-1]
-
-
-def _cut_block(conn: sqlite3.Connection, stored: str, block: str | None) -> tuple[str, str | None]:
-    if not block:
-        return stored, None
-    for escaped, form in ((False, block), (True, _escaped(block))):
-        if (at := stored.find(form)) >= 0:
-            sha = hashlib.sha256(block.encode()).hexdigest()
-            conn.execute("INSERT OR IGNORE INTO prompt_blocks (sha256, text) VALUES (?, ?)", (sha, block))
-            return stored[:at] + stored[at + len(form):], json.dumps({"sha256": sha, "at": at, "escaped": escaped})
-    return stored, None
-
-
-def expand_prompt(base: str, delta: str) -> str:
-    old, extra = json.loads(base), json.loads(delta)
-    return json.dumps({"messages": old["messages"] + extra["append"], "tools": extra["tools"]}, ensure_ascii=False)
-
-
-def compact_prompt(base: str, prompt: str) -> str | None:
-    """What a tool-loop payload appends to the previous round's, or None unless expanding it gives prompt exactly."""
-    try:
-        old, new = json.loads(base), json.loads(prompt)
-    except ValueError:
-        return None
-    if not (isinstance(old, dict) and isinstance(new, dict) and old.keys() == new.keys() == {"messages", "tools"}):
-        return None
-    # A changed earlier message or a different serialization fails the exact round trip.
-    delta = json.dumps({"append": new["messages"][len(old["messages"]):], "tools": new["tools"]}, ensure_ascii=False)
-    return delta if expand_prompt(base, delta) == prompt else None
-
-
-def resolve_prompt(text: str, ref: str | None, block: Callable[[str], str | None], base: str | None) -> str:
-    """One call's full prompt from its stored text, shared-block reference and base round's full prompt."""
-    if ref is not None:
-        cut = json.loads(ref)
-        found = block(cut["sha256"])
-        if found is None:
-            raise ValueError(f"共享块 {cut['sha256']} 不存在")
-        form = _escaped(found) if cut["escaped"] else found
-        if type(cut["at"]) is not int or not 0 <= cut["at"] <= len(text):
-            raise ValueError("共享块偏移量无效")
-        text = text[:cut["at"]] + form + text[cut["at"]:]
-    return text if base is None else expand_prompt(base, text)
-
-
-def call_prompt(conn: sqlite3.Connection, call_id: int) -> str:
-    """Rebuild the exact prompt from this run's appended rounds and shared blocks."""
-    chain = []
-    seen = set()
-    while call_id is not None:
-        if call_id in seen:
-            raise ValueError(f"调用 {call_id} 的提示链成环")
-        seen.add(call_id)
-        row = conn.execute("SELECT prompt, prompt_base, prompt_block FROM calls WHERE id=?", (call_id,)).fetchone()
-        if row is None:
-            raise ValueError(f"调用 {call_id} 不存在")
-        text, call_id, ref = row
-        chain.append((text, ref))
-
-    def block(sha: str) -> str | None:
-        row = conn.execute("SELECT text FROM prompt_blocks WHERE sha256 = ?", (sha,)).fetchone()
-        return row and row[0]
-
-    text, ref = chain.pop()
-    prompt = resolve_prompt(text, ref, block, None)
-    while chain:
-        text, ref = chain.pop()
-        prompt = resolve_prompt(text, ref, block, prompt)
-    return prompt
 
 
 def save_material(conn, run_id: int, snapshot: dict) -> None:

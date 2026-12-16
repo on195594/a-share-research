@@ -18,13 +18,18 @@ from a_share_research import (
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.policy.portfolio_scenario import Leg
 from a_share_research.prompts import render_capital_system_prompt, render_prompt
-from a_share_research.research_mcp import _receipt, record_call_tool
+from a_share_research.research_mcp import RECORD_CALL_META_FIELDS, _receipt, _tool
 
 log = logging.getLogger(__name__)
 STAGE = 'capital_decide'
 CONTEXT_URI = 'capital://task/context'
 MAX_EVALUATIONS = 12
-AUDIT = record_call_tool([STAGE])
+AUDIT = _tool('record_call', 'runner-only：记录一次实际模型请求；仅供 runner 使用。', {
+    'step': {'enum': [STAGE]},
+    'messages': {'type': 'array'}, 'tools': {'type': 'array'},
+    'response': {'type': ['object', 'string', 'null']},
+    **RECORD_CALL_META_FIELDS,
+})
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
 
 

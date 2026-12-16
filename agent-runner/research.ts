@@ -2,7 +2,8 @@ import type { AgentTool, AgentToolResult, StreamFn } from "@earendil-works/pi-ag
 import type { JsonObject, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as Schema from "@earendil-works/pi-schema";
-import { auditedStream, sessionId } from "./calls.ts";
+import { attachSessionRecorder, auditedStream, sessionId } from "./calls.ts";
+import type { SessionRecorder } from "./calls.ts";
 import { RunnerError, safeInt } from "./profile.ts";
 import type { Profile } from "./profile.ts";
 import type { Models, Pi, ResolvedRole } from "./runtime.ts";
@@ -53,7 +54,7 @@ function terminalResult(payload: JsonObject): AgentToolResult {
 }
 
 export async function runResearch(client: McpClient, pi: Pi, models: Models, profile: Profile, stream: StreamFn,
-                                  runId: number, shutdownSignal?: AbortSignal): Promise<RunOutcome> {
+                                  runId: number, sessionDir: string, shutdownSignal?: AbortSignal): Promise<RunOutcome> {
   const resource = await client.readResource("research://run/context");
   const contents = resource.contents[0];
   if (!contents || !("text" in contents)) throw new RunnerError(1, "Missing research context");
@@ -85,6 +86,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
   runAbort.addEventListener("abort", forwardAbort);
 
   let callsLeft = Math.min(start.effective_model_call_limit, limits.model_calls);
+  let reviewRound = 0;
   let canReturnDraft = false;
   let remindedWrapUp = false;
 
@@ -130,6 +132,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
 
     function streamCall(step: "author" | "review", role: ResolvedRole,
                         agent: InstanceType<Pi["core"]["Agent"]>,
+                        recorder: SessionRecorder,
                         context: TranscriptContext, options: SimpleStreamOptions = {},
                         fail: (error: unknown) => void) {
       if (shutdownSignal?.aborted) {
@@ -148,8 +151,9 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       const signal = options.signal ? AbortSignal.any([options.signal, runAbort]) : runAbort;
       return auditedStream({
         pi, stream, role, context, options: { ...options, signal }, timeoutMs, abort: () => agent.abort(),
-      }, async call => {
-        const receipt = await client.callTool("record_call", { step, ...call });
+      }, async meta => {
+        recorder.recordAttempt(meta);
+        const receipt = await client.callTool("record_call", { step, ...meta });
         if (receipt.isError) throw new RunnerError(1, "record_call failed");
       }, fail, {
         available: () => runAbort.aborted ? 0 : Math.max(0, callsLeft),
@@ -192,6 +196,8 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         }
       })];
 
+      const round = ++reviewRound;
+      let reviewRecorder!: SessionRecorder;
       const reviewAgent = new pi.core.Agent({
         initialState: {
           systemPrompt, model: reviewRole.model, thinkingLevel: reviewRole.config.reasoning, tools: reviewTools,
@@ -219,8 +225,12 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           return { action: "continue" };
         },
         streamFn(_model, context, options) {
-          return streamCall("review", reviewRole, reviewAgent, context, options, failReview);
+          return streamCall("review", reviewRole, reviewAgent, reviewRecorder, context, options, failReview);
         },
+      });
+      reviewRecorder = attachSessionRecorder(pi, reviewAgent, {
+        sessionDir, filename: `run-${runId}-review-${round}.jsonl`,
+        step: "review", role: reviewRole, runId, profileSha256: profile.sha256, reviewRound: round,
       });
 
       const previousAgent = activeAgent;
@@ -228,6 +238,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       try {
         await reviewAgent.prompt(prompt);
       } finally {
+        reviewRecorder.unsubscribe();
         activeAgent = previousAgent;
       }
       if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
@@ -301,6 +312,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         }
       }));
 
+    let authorRecorder!: SessionRecorder;
     const authorAgent = new pi.core.Agent({
       initialState: {
         systemPrompt: start.system_prompt, model: authorRole.model, thinkingLevel: authorRole.config.reasoning,
@@ -340,13 +352,21 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         return { action: "continue" };
       },
       streamFn(_model, context, options) {
-        return streamCall("author", authorRole, authorAgent, context, options, failAuthor);
+        return streamCall("author", authorRole, authorAgent, authorRecorder, context, options, failAuthor);
       },
+    });
+    authorRecorder = attachSessionRecorder(pi, authorAgent, {
+      sessionDir, filename: `run-${runId}-author.jsonl`,
+      step: "author", role: authorRole, runId, profileSha256: profile.sha256,
     });
 
     activeAgent = authorAgent;
-    if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
-    await authorAgent.prompt(start.prompt);
+    try {
+      if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
+      await authorAgent.prompt(start.prompt);
+    } finally {
+      authorRecorder.unsubscribe();
+    }
     if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
     if (fatal) throw fatal;
     if (outcome) return outcome;

@@ -41,9 +41,9 @@ def test_report_compares_real_calls_by_company(tmp_path, monkeypatch, capsys):
 def test_eval_report_measures_final_seconds_for_author_step(tmp_path):
     conn = db.migrate_database(tmp_path / "app.db")
     run_id = db.create_run(conn, "600519.SH", status="done")
-    db.log_call(conn, run_id, "author", "p1", response="r1", seconds=12.5, usage={"input": 100, "output": 10})
-    db.log_call(conn, run_id, "author", "p2", response="r2", seconds=34.25, usage={"input": 200, "output": 20})
-    db.log_call(conn, run_id, "review", "p3", response="r3", seconds=8.0, usage={"input": 150, "output": 5})
+    db.log_call(conn, run_id, "author", seconds=12.5, usage={"input": 100, "output": 10})
+    db.log_call(conn, run_id, "author", seconds=34.25, usage={"input": 200, "output": 20})
+    db.log_call(conn, run_id, "review", seconds=8.0, usage={"input": 150, "output": 5})
     conn.commit()
     summary = eval_report.summarize(conn, run_id)
     conn.close()

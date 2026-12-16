@@ -69,8 +69,12 @@ export async function loadPi() {
   const [codingAgent, core, ai, mcp, schema] = packages as [typeof CodingAgent, typeof Core, typeof Ai, typeof Mcp, typeof Schema];
   const loader = () => piSymbol<LoadExtensions>(codingAgent, base, "extensions/loader.js", "loadExtensions");
   const FileModelsStore = await piSymbol<new (path: string) => ModelsStore>(codingAgent, base, "models-store.js", "FileModelsStore");
+  const SessionManager = await piSymbol<typeof CodingAgent.SessionManager>(codingAgent, base, "session-manager.js", "SessionManager");
   if (process.env.PI_EXTENSION) await loader();
-  return { codingAgent, core, ai, mcp, schema, version: codingAgent.VERSION, FileModelsStore, loadExtensions: loader, base, agentDir };
+  return {
+    codingAgent, core, ai, mcp, schema, version: codingAgent.VERSION,
+    FileModelsStore, SessionManager, loadExtensions: loader, base, agentDir,
+  };
 }
 export type Pi = Awaited<ReturnType<typeof loadPi>>;
 

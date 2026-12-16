@@ -14,7 +14,7 @@ from pathlib import Path
 
 import anyio
 
-from a_share_research import model_profile
+from a_share_research import db, model_profile
 from a_share_research.model_profile import ActiveProfile, ModelProfile, PROFILE_PATH
 from a_share_research.research_mcp import ResearchSession, serve_stdio
 
@@ -268,10 +268,17 @@ def _serve_process(args: list[str], session, deadline: float, *, profile: ModelP
         raise WorkerShutdown("worker 收到 SIGTERM，子进程已排空退出")
 
 
+def _sessions_dir() -> Path:
+    sessions = (db.DATA / "sessions").resolve()
+    sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
+    sessions.chmod(0o700)
+    return sessions
+
+
 def run_research(session: ResearchSession) -> None:
     active = session.active_profile
-    _serve_process(["run", "--run-id", str(session.run_id)], session, session.deadline,
-                   profile=active.profile, profile_bytes=active.raw)
+    _serve_process(["run", "--run-id", str(session.run_id), "--session-dir", str(_sessions_dir())],
+                   session, session.deadline, profile=active.profile, profile_bytes=active.raw)
 
 
 def run_capital(session) -> None:

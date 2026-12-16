@@ -160,7 +160,7 @@ def test_integrity_ignores_legacy_research_material_prompt_blocks_and_replay_dri
                  " identity = ?, replay_of = NULL WHERE id = ?",
                  (json.dumps({"material_sha256": "0" * 64, "replay_of": 99}), run_id))
     conn.execute("INSERT INTO prompt_blocks(sha256, text) VALUES (?, ?)", ("a" * 64, "mismatched"))
-    call_id = db.log_call(conn, run_id, "explore", "{}", response="ok", seconds=0.1)
+    call_id = db.log_call(conn, run_id, "explore", seconds=0.1)
     conn.execute("UPDATE calls SET prompt_base = ? WHERE id = ?", (call_id, call_id))
     insert_captured_report(conn, run_id, MATERIAL.code, MATERIAL.name, "2025-12-31", False, None,
                            {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period,
@@ -549,8 +549,8 @@ def test_snapshot_tracks_nested_edits_without_sha256(change):
 
 def test_calls_count_and_verified_files_pdf_size_check(tmp_path):
     conn, run_id = research_db(tmp_path)
-    for i in range(3):
-        db.log_call(conn, run_id, "explore", "{}", response=f"ok-{i}", seconds=0.1)
+    for _ in range(3):
+        db.log_call(conn, run_id, "explore", seconds=0.1)
     conn.close()
     problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
     assert problems == [] and counts["calls"] == 3

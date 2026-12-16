@@ -240,7 +240,7 @@ def test_explicit_feedback_retry_and_read_only_recovery_coexist(records):
 
 def test_run_budget_records_observed_calls_without_claiming_cost(records):
     run = row(records, 39)["run_id"]
-    db.log_call(records, run, "review", "local diagnostic fixture")
+    db.log_call(records, run, "review")
     before = records.total_changes
     observed = service.run_budget(records, run)
     assert observed["scope"] == "run" and observed["run_id"] == run
@@ -259,8 +259,8 @@ def test_frozen_budget_and_models_survive_a_failed_run(tmp_path, monkeypatch):
     identity = run_identity(12)
     db.update_run(conn, run, identity=json.dumps(identity))
     # A recorded call with one non-public field, followed by a legacy call without identity.
-    db.log_call(conn, run, "review", "review", identity={"code_commit": identity["code_commit"], "private": True})
-    db.log_call(conn, run, "review", "review")
+    db.log_call(conn, run, "review", identity={"code_commit": identity["code_commit"], "private": True})
+    db.log_call(conn, run, "review")
     full = service.report_view(conn, report_id)
     compact = service.report_view(conn, report_id, compact=True)
     assert full["model_calls"] == [{"code_commit": identity["code_commit"]}, None]

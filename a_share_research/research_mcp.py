@@ -48,13 +48,18 @@ def _tool(name, description, fields):
     return types.Tool(name=name, description=description, input_schema=_object_schema(fields))
 
 
+RECORD_CALL_META_FIELDS = {
+    "usage": {"type": ["object", "null"]},
+    "seconds": {"type": "number", "minimum": 0}, "error_kind": {"enum": [None, *ERROR_KINDS]},
+    "identity": {"type": "object"}, "stop_reason": {"type": ["string", "null"]},
+}
+
+
 def record_call_tool(stages):
-    return _tool("record_call", "runner-only：记录一次实际模型请求；仅供 runner 使用。", {
+    return _tool("record_call", "runner-only：记录一次实际模型请求用量元数据；仅供 runner 使用。", {
         "step": {"enum": list(stages)},
-        "messages": {"type": "array"}, "tools": {"type": "array"},
-        "response": {"type": ["object", "string", "null"]}, "usage": {"type": ["object", "null"]},
-        "seconds": {"type": "number", "minimum": 0}, "error_kind": {"enum": [None, *ERROR_KINDS]},
-        "identity": {"type": "object"}, "stop_reason": {"type": ["string", "null"]}})
+        **RECORD_CALL_META_FIELDS,
+    })
 
 
 class Input(BaseModel, extra="forbid", strict=True):
@@ -335,7 +340,7 @@ class ResearchSession:
         self.problems: list[dict] = []
         self.failure: dict | None = None
         self.last_error_kind: str | None = None
-        self._chains: dict[str, tuple[int, str]] = {}
+        self._review_calls = 0
         self._material_blocks: dict[bool, str] = {}
         self._server = self._build_server()
 
@@ -398,7 +403,7 @@ class ResearchSession:
                     "pending_issues": public_issues(self.ledger.pending()), "program_valuation": summary}
         self.problems = []
         self._stage("review")
-        self._chains.pop("review", None)
+        self._review_calls = 0
         request = self.ledger.request(candidate)
         return {"status": "review", **review_prompt(
             self.material, candidate, request, material_block=self.material_block(include_methods=False),
@@ -435,20 +440,14 @@ class ResearchSession:
 
     def _record_call(self, args):
         step = args["step"]
-        lane = "review" if step == "review" else "author"
-        prompt = json.dumps({"messages": args["messages"], "tools": args["tools"]}, ensure_ascii=False)
         identity = args["identity"] | {"stop_reason": args["stop_reason"]}
-        response, kind = args["response"], args["error_kind"]
-        if kind:
-            response = None
-        elif isinstance(response, dict):
-            response = json.dumps(response, ensure_ascii=False)
+        kind = args["error_kind"]
         with db.transaction(self.conn):
-            call_id = db.log_call(self.conn, self.run_id, step, prompt,
-                                  response=response, usage=args["usage"], seconds=args["seconds"],
-                                  error=f"模型阶段未完成（{kind}）" if kind else None, identity=identity,
-                                  base=self._chains.get(lane), block=self.material_block(include_methods=step != "review"))
-        self._chains[lane] = (call_id, prompt)
+            call_id = db.log_call(self.conn, self.run_id, step,
+                                  usage=args["usage"], seconds=args["seconds"],
+                                  error=f"模型阶段未完成（{kind}）" if kind else None, identity=identity)
+        if step == "review":
+            self._review_calls += 1
         self.last_error_kind = kind
         return {"call_id": call_id}
 
@@ -457,7 +456,7 @@ class ResearchSession:
         if self.failure:
             raise RuntimeError(self.failure["message"])
         problems = self.problems
-        if self.reviewed_seq is None and not problems and self.stage == "review" and "review" in self._chains:
+        if self.reviewed_seq is None and not problems and self.stage == "review" and self._review_calls > 0:
             # Pi may reject tool arguments locally, before review_decide reaches the worker.
             problems = self.ledger.pending() + [{"where": "review", "type": "review_format", "problem": "复核未提交有效的整轮决议"}]
         missing = "研究未提交稿件或终稿缺少独立复核"

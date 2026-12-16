@@ -455,3 +455,21 @@ def test_prestop_staged_originals_merges_delta_and_passes_untrusted_verify(backu
     assert f'account-evidence/{delta_sha}' in manifest['files']
     assert f'pdf/{pdf.name}' in manifest['files']
     assert backup.verify(bundle)['ok'] is True
+
+
+def test_sessions_directory_is_excluded_from_backup_and_ignored_by_integrity(backup_source, tmp_path):
+    from a_share_research import integrity
+
+    directory = backup_source[0]
+    sessions = directory / 'sessions'
+    sessions.mkdir(mode=0o700)
+    transcript = sessions / 'run-1-author.jsonl'
+    transcript.write_text('{"type":"session","version":3,"id":"abc"}\n', encoding='utf-8')
+    transcript.chmod(0o600)
+
+    bundle, manifest = create(backup_source, tmp_path)
+    assert not (bundle / 'sessions').exists()
+    assert not any(key.startswith('sessions/') for key in manifest['files'])
+    assert backup.verify(bundle)['ok'] is True
+    problems, _ = integrity.check(directory / 'app.db', directory / 'pdf')
+    assert problems == []

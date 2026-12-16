@@ -589,73 +589,82 @@ async def test_mechanical_source_conflict_returns_failed_report(scan_db):
 async def test_runner_audit_round_trip_including_failed_completion(scan_db):
     run = bind(scan_db)
     async with connected(run) as client:
-        block = run.material.prompt_block()
-        messages = [{"role": "user", "content": block}]
-        tools = [(await client.list_tools()).tools[0].model_dump(by_alias=True, exclude_none=True)]
         identity = {"requested": {"provider": "openai-codex", "model": "gpt-6.2-sol"},
                     "actual": {"provider": "openai-codex", "model": "gpt-6.2-sol"}}
-        payload = {"step": "author", "messages": messages, "tools": tools, "response": "继续核对",
-                   "identity": identity, "usage": {"input": 500, "output": 5}, "seconds": 0.125,
-                   "stop_reason": "stop", "error_kind": None}
+        payload = {"step": "author", "identity": identity, "usage": {"input": 500, "output": 5},
+                   "seconds": 0.125, "stop_reason": "stop", "error_kind": None}
         logged = await client.call_tool("record_call", payload)
         first = logged.structured_content["call_id"]
-        next_messages = messages + [{"role": "assistant", "content": [{"type": "text", "text": "继续核对"}]}]
         failed = await client.call_tool("record_call", payload | {
-            "messages": next_messages, "response": {"errorMessage": "private provider detail"},
             "error_kind": "provider_error", "stop_reason": "error",
         })
         second = failed.structured_content["call_id"]
 
-    for call_id, sent in ((first, messages), (second, next_messages)):
-        prompt = json.dumps({"messages": sent, "tools": tools}, ensure_ascii=False)
-        assert db.call_prompt(scan_db, call_id) == prompt
+    for call_id in (first, second):
         row = scan_db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
         assert row["run_id"] == run.run_id and row["step"] == "author" and row["seconds"] == 0.125
+        assert (row["prompt"], row["response"], row["prompt_base"], row["prompt_block"]) == ("", None, None, None)
         assert json.loads(row["usage"]) == payload["usage"]
         audit = json.loads(row["identity"])
         assert audit["actual"] == identity["actual"] and "prompt_sha256" not in audit
         if call_id == first:
-            assert row["response"] == "继续核对" and row["prompt_block"] and audit["stop_reason"] == "stop"
+            assert row["error"] is None and audit["stop_reason"] == "stop"
         else:
-            assert row["prompt_base"] == first and row["response"] is None and audit["stop_reason"] == "error"
-            assert row["error"] and "private provider detail" not in row["error"]
+            assert audit["stop_reason"] == "error"
+            assert row["error"] and "provider_error" in row["error"]
+    assert scan_db.execute("SELECT count(*) FROM prompt_blocks").fetchone()[0] == 0
+
+
+async def test_record_call_rejects_legacy_transcript_fields(scan_db):
+    from a_share_research.research_mcp import VALIDATORS
+
+    legacy = {
+        "step": "author", "messages": [], "tools": [], "response": None,
+        "identity": {}, "usage": None, "seconds": 0.1,
+        "stop_reason": "stop", "error_kind": None,
+    }
+    assert not VALIDATORS["record_call"].is_valid(legacy)
+    run = bind(scan_db)
+    with pytest.raises(RuntimeError, match="研究服务执行失败"):
+        async with connected(run) as client:
+            with pytest.raises(MCPError):
+                await client.call_tool("record_call", legacy)
+    assert run.failure["category"] == "pipeline_error"
+    assert scan_db.execute("SELECT count(*) FROM calls WHERE run_id=?", (run.run_id,)).fetchone()[0] == 0
 
 
 async def test_terminal_model_error_preserves_the_last_provider_attempt(scan_db):
     run = bind(scan_db)
     async with connected(run) as client:
-        context = json.loads((await client.read_resource("research://run/context")).contents[0].text)
+        await client.read_resource("research://run/context")
         call = await client.call_tool("record_call", {
-            "step": "author", "messages": [{"role": "user", "content": context["prompt"]}], "tools": [],
-            "response": None, "identity": {}, "usage": None, "seconds": 0.125,
+            "step": "author", "identity": {}, "usage": None, "seconds": 0.125,
             "stop_reason": "error", "error_kind": "provider_error",
         })
         assert not call.is_error and run.last_error_kind == "provider_error"
         rows = scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,)).fetchall()
         assert len(rows) == 1 and "provider_error" in rows[0]["error"]
+        assert rows[0]["prompt"] == "" and rows[0]["response"] is None
         request = types.Request[ModelError, str](method="research/model_error", params=ModelError(kind="timeout"))
         await client.send_request(request, types.EmptyResult)
         assert run.last_error_kind == "timeout"
         assert scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,)).fetchall() == rows
 
 
-async def test_same_session_author_compacts_call_chain_and_review_dedups_material_block(scan_db, tmp_path):
+async def test_same_session_author_and_review_log_metadata_and_pass_integrity(scan_db, tmp_path):
     from a_share_research import integrity
 
     run = bind(scan_db)
     run.material.extra["methods_used"] = [{"card": "cyclical-earnings-normalization", "title": "周期利润正常化"}]
     async with connected(run) as client:
-        ctx = json.loads((await client.read_resource("research://run/context")).contents[0].text)
+        await client.read_resource("research://run/context")
         block = run.material.prompt_block()
         review_block = run.material.prompt_block(include_methods=False)
         assert block != review_block and "methods_used" not in review_block
-        author_tools = [(await client.list_tools()).tools[0].model_dump(by_alias=True, exclude_none=True)]
-        m1 = [{"role": "user", "content": ctx["prompt"]}]
         identity = {"requested": {"provider": "openai-codex", "model": "gpt-6.2-sol"},
                     "actual": {"provider": "openai-codex", "model": "gpt-6.2-sol"}}
         c1 = (await client.call_tool("record_call", {
-            "step": "author", "messages": m1, "tools": author_tools, "response": "初稿完成",
-            "identity": identity, "usage": {"input": 100, "output": 10}, "seconds": 0.1,
+            "step": "author", "identity": identity, "usage": {"input": 100, "output": 10}, "seconds": 0.1,
             "stop_reason": "toolUse", "error_kind": None,
         })).structured_content["call_id"]
 
@@ -663,21 +672,15 @@ async def test_same_session_author_compacts_call_chain_and_review_dedups_materia
         mech_reject = (await client.call_tool("submit_draft", {"draft": bad})).structured_content
         assert mech_reject["status"] == "rejected" and mech_reject["stage"] == "check"
 
-        m2 = m1 + [
-            {"role": "assistant", "content": [{"type": "text", "text": "初稿完成"}]},
-            {"role": "toolResult", "content": [{"type": "text", "text": json.dumps(mech_reject, ensure_ascii=False)}]},
-        ]
         c2 = (await client.call_tool("record_call", {
-            "step": "author", "messages": m2, "tools": author_tools, "response": "修正机械问题并提交",
-            "identity": identity, "usage": {"input": 20, "cacheRead": 90, "output": 8}, "seconds": 0.1,
-            "stop_reason": "toolUse", "error_kind": None,
+            "step": "author", "identity": identity, "usage": {"input": 20, "cacheRead": 90, "output": 8},
+            "seconds": 0.1, "stop_reason": "toolUse", "error_kind": None,
         })).structured_content["call_id"]
 
         rev_receipt = (await client.call_tool("submit_draft", {"draft": draft()})).structured_content
         assert rev_receipt["status"] == "review" and f"# 资料\n{review_block}" in rev_receipt["prompt"]
         c3 = (await client.call_tool("record_call", {
-            "step": "review", "messages": [{"role": "user", "content": rev_receipt["prompt"]}], "tools": [],
-            "response": "复核完成", "identity": identity, "usage": {"input": 80, "output": 5}, "seconds": 0.1,
+            "step": "review", "identity": identity, "usage": {"input": 80, "output": 5}, "seconds": 0.1,
             "stop_reason": "toolUse", "error_kind": None,
         })).structured_content["call_id"]
 
@@ -689,25 +692,53 @@ async def test_same_session_author_compacts_call_chain_and_review_dedups_materia
         })).structured_content
         assert rev_reject["status"] == "rejected" and rev_reject["stage"] == "review"
 
-        m4 = m2 + [
-            {"role": "assistant", "content": [{"type": "text", "text": "修正机械问题并提交"}]},
-            {"role": "toolResult", "content": [{"type": "text", "text": json.dumps(rev_reject, ensure_ascii=False)}]},
-        ]
         c4 = (await client.call_tool("record_call", {
-            "step": "author", "messages": m4, "tools": author_tools, "response": "按复核意见再修改",
-            "identity": identity, "usage": {"input": 25, "cacheRead": 100, "output": 8}, "seconds": 0.1,
-            "stop_reason": "toolUse", "error_kind": None,
+            "step": "author", "identity": identity, "usage": {"input": 25, "cacheRead": 100, "output": 8},
+            "seconds": 0.1, "stop_reason": "toolUse", "error_kind": None,
         })).structured_content["call_id"]
 
-    rows = {r["id"]: r for r in scan_db.execute("SELECT id, step, prompt_base, prompt_block FROM calls WHERE run_id=?", (run.run_id,))}
-    assert rows[c2]["prompt_base"] == c1
-    assert rows[c3]["prompt_base"] is None and rows[c3]["prompt_block"] is not None
-    assert json.loads(rows[c3]["prompt_block"])["sha256"] != json.loads(rows[c1]["prompt_block"])["sha256"]
-    assert rows[c4]["prompt_base"] == c2
-    assert db.call_prompt(scan_db, c2) == json.dumps({"messages": m2, "tools": author_tools}, ensure_ascii=False)
-    assert db.call_prompt(scan_db, c3) == json.dumps({"messages": [{"role": "user", "content": rev_receipt["prompt"]}], "tools": []}, ensure_ascii=False)
-    assert db.call_prompt(scan_db, c4) == json.dumps({"messages": m4, "tools": author_tools}, ensure_ascii=False)
+    rows = {r["id"]: r for r in scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,))}
+    assert set(rows) == {c1, c2, c3, c4}
+    for row in rows.values():
+        assert (row["prompt"], row["response"], row["prompt_base"], row["prompt_block"]) == ("", None, None, None)
+    assert [rows[cid]["step"] for cid in (c1, c2, c3, c4)] == ["author", "author", "review", "author"]
+    assert scan_db.execute("SELECT count(*) FROM prompt_blocks").fetchone()[0] == 0
     scan_db.commit()
     db_file = scan_db.execute("PRAGMA database_list").fetchone()[2]
     problems, counts = integrity.check(Path(db_file), tmp_path / "pdf")
     assert counts["calls"] == 4 and [p for p in problems if not p.startswith("PDF ")] == []
+
+
+async def test_finish_review_format_tracks_current_round_review_calls(scan_db):
+    meta = {"step": "review", "identity": {}, "usage": {"input": 10, "output": 2},
+            "seconds": 0.1, "stop_reason": "stop", "error_kind": None}
+
+    # EOF in review stage before any review call raises missing-review ValueError.
+    no_call = bind(scan_db)
+    async with connected(no_call) as client:
+        assert (await client.call_tool("submit_draft", {"draft": draft()})).structured_content["status"] == "review"
+    with pytest.raises(ValueError, match="缺少独立复核"):
+        no_call.finish()
+
+    # EOF after a review call without review_decide yields review_format failure.
+    with_call = bind(scan_db)
+    async with connected(with_call) as client:
+        assert (await client.call_tool("submit_draft", {"draft": draft()})).structured_content["status"] == "review"
+        assert not (await client.call_tool("record_call", meta)).is_error
+    _, problems, reviewed = with_call.finish()
+    assert not reviewed and problems[-1]["type"] == "review_format"
+
+    # A round-1 review call must not carry over after a round-2 submit_draft resets the counter.
+    reset_round = bind(scan_db)
+    async with connected(reset_round) as client:
+        assert (await client.call_tool("submit_draft", {"draft": draft()})).structured_content["status"] == "review"
+        assert not (await client.call_tool("record_call", meta)).is_error
+        rejected = (await client.call_tool("review_decide", {
+            "version": 1, "issues": [{"type": "question", "where": "missing", "problem": "下一期现金流待观察？",
+                        "importance": "影响现金转化判断。", "evidence": []}],
+            "resolutions": [], "risk_resolutions": [],
+        })).structured_content
+        assert rejected["status"] == "rejected"
+        assert (await client.call_tool("submit_draft", {"draft": draft()})).structured_content["status"] == "review"
+    with pytest.raises(ValueError, match="缺少独立复核"):
+        reset_round.finish()

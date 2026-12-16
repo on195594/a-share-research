@@ -59,13 +59,15 @@ async function main() {
   const [mode, ...argv] = process.argv.slice(2);
   const { values } = parseArgs({ args: argv, options: {
     profile: { type: "string" }, "run-id": { type: "string" }, "task-id": { type: "string" },
+    "session-dir": { type: "string" },
   } });
   const positiveId = (value?: string) => /^\d+$/.test(value ?? "") && Number.isSafeInteger(Number(value)) && Number(value) > 0;
   if (!values.profile || (mode !== "run" && mode !== "capital" && mode !== "check")
-      || (mode === "run" && !positiveId(values["run-id"]))
+      || (mode === "run" && (!positiveId(values["run-id"]) || !values["session-dir"]))
+      || (mode !== "run" && values["session-dir"] !== undefined)
       || (mode === "capital" && !positiveId(values["task-id"]))
       || (mode === "check" && (values["run-id"] ?? values["task-id"]) !== undefined)) {
-    throw new RunnerError(2, "Expected run --run-id N, capital --task-id N or check, with --profile PATH");
+    throw new RunnerError(2, "Expected run --run-id N --session-dir PATH, capital --task-id N or check, with --profile PATH");
   }
   const pi = await loadPi();
   const profile = await readProfile(values.profile, pi.schema);
@@ -83,7 +85,7 @@ async function main() {
         const stream = runtime.streamSimple.bind(runtime);
         try {
           if (mode === "run") {
-            await runResearch(client, pi, models, profile, stream, Number(values["run-id"]), shutdown.signal);
+            await runResearch(client, pi, models, profile, stream, Number(values["run-id"]), values["session-dir"]!, shutdown.signal);
           } else {
             await runCapital(client, pi, models, profile, stream, Number(values["task-id"]), shutdown.signal);
           }

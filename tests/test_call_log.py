@@ -1,102 +1,77 @@
-"""Tool-loop rounds store only appended messages; captured production-shape prompts rebuild exactly."""
+"""calls table stores usage/audit metadata only; full transcripts live in DATA_DIR/sessions/."""
 
-import gzip
 import json
-from pathlib import Path
+from types import SimpleNamespace
 
-import pytest
-
-from a_share_research import api_keys, db, integrity
-from a_share_research.prompts import render_prompt
+from a_share_research import api_keys, db, integrity, model_profile, runner_process
 from support.policy import bind_empty_ledger
 
-CHAIN = json.loads(gzip.decompress((Path(__file__).parent / "data" / "explore-call-chain.json.gz").read_bytes()))
-PROMPTS = [call["prompt"] for call in CHAIN["calls"]]
+
+def test_log_call_writes_metadata_only(tmp_path):
+    conn = db.migrate_database(tmp_path / "app.db")
+    run = db.create_run(conn, "600309.SH", status="running")
+    usage = {"input": 1200, "output": 340, "cacheRead": 5000, "totalTokens": 6540}
+    identity = {"requested": {"provider": "openai", "model": "gpt-4o"}, "stop_reason": "toolUse"}
+
+    c1 = db.log_call(conn, run, "author", usage=usage, seconds=12.5, identity=identity)
+    c2 = db.log_call(conn, run, "review", seconds=1.25, error="模型阶段未完成（provider_error）",
+                     identity={"stop_reason": "error"})
+    rows = conn.execute("SELECT * FROM calls WHERE run_id = ? ORDER BY id", (run,)).fetchall()
+    assert [r["id"] for r in rows] == [c1, c2]
+    for r in rows:
+        assert r["prompt"] == ""
+        assert r["response"] is None
+        assert r["prompt_base"] is None
+        assert r["prompt_block"] is None
+    assert rows[0]["step"] == "author" and rows[0]["seconds"] == 12.5 and rows[0]["error"] is None
+    assert json.loads(rows[0]["usage"]) == usage
+    assert json.loads(rows[0]["identity"]) == identity
+    assert rows[1]["step"] == "review" and rows[1]["seconds"] == 1.25 and rows[1]["usage"] is None
+    assert "provider_error" in rows[1]["error"]
+    assert conn.execute("SELECT count(*) FROM prompt_blocks").fetchone()[0] == 0
+    conn.close()
 
 
-def test_captured_rounds_compact_and_expand_exactly():
-    for base, prompt in zip(PROMPTS, PROMPTS[1:]):
-        delta = db.compact_prompt(base, prompt)
-        assert delta is not None and len(delta) < len(prompt) / 2
-        assert db.expand_prompt(base, delta) == prompt
-
-
-def test_changed_history_or_plain_prompt_is_stored_in_full():
-    edited = json.loads(PROMPTS[1])
-    edited["messages"][0]["content"] = edited["messages"][0]["content"].replace("投资研究员", "研究员", 1)
-    assert db.compact_prompt(PROMPTS[0], json.dumps(edited, ensure_ascii=False)) is None
-    escaped = json.dumps(json.loads(PROMPTS[1]))  # same messages, not the bytes that were sent
-    assert db.compact_prompt(PROMPTS[0], escaped) is None
-    assert db.compact_prompt(PROMPTS[0], "你是独立复核员。") is None
-    assert db.compact_prompt("你是独立复核员。", PROMPTS[0]) is None
-
-
-def chained(path, *, base=True):
+def test_integrity_checks_metadata_calls_and_catches_broken_legacy_fk(tmp_path):
+    path = tmp_path / "app.db"
     conn = db.migrate_database(path)
     principal = api_keys.authenticate(conn, api_keys.create(conn, "integrity"))
     bind_empty_ledger(conn, principal, path.parent)
     run = db.create_run(conn, "600309.SH", status="running")
-    previous = None
-    for prompt in PROMPTS:
-        call = db.log_call(conn, run, "explore", prompt, base=previous if base else None)
-        previous = (call, prompt)
-    return conn
-
-
-def test_logged_chain_rebuilds_every_round(tmp_path):
-    conn = chained(tmp_path / "app.db")
-    rows = conn.execute("SELECT id, prompt, prompt_base FROM calls ORDER BY id").fetchall()
-    assert [r["prompt_base"] for r in rows] == [None, rows[0]["id"], rows[1]["id"]]
-    assert rows[0]["prompt"] == PROMPTS[0]
-    assert [db.call_prompt(conn, r["id"]) for r in rows] == PROMPTS
-    assert sum(len(r["prompt"]) for r in rows) < sum(map(len, PROMPTS)) / 2
+    first = db.log_call(conn, run, "author", usage={"input": 10, "output": 5}, seconds=0.5)
+    second = db.log_call(conn, run, "review", usage={"input": 20, "output": 8}, seconds=0.7)
+    conn.commit()
     conn.close()
 
-
-def test_integrity_reports_a_broken_chain_foreign_key(tmp_path):
-    path = tmp_path / "app.db"
-    chained(path).close()
     problems, counts = integrity.check(path, tmp_path / "pdf")
-    assert problems == [] and counts["calls"] == 3
+    assert problems == [] and counts["calls"] == 2
+
+    # Legacy rows referencing a deleted prompt_base still fail SQLite FK checks.
     conn = db.migrate_database(path)
+    conn.execute("UPDATE calls SET prompt_base = ? WHERE id = ?", (first, second))
     conn.execute("PRAGMA foreign_keys=OFF")
-    first = conn.execute("SELECT min(id) FROM calls").fetchone()[0]
     conn.execute("DELETE FROM calls WHERE id = ?", (first,))
+    conn.commit()
     conn.close()
     problems, _ = integrity.check(path, tmp_path / "pdf")
-    assert problems == [f"calls 第 {first + 1} 行：引用的 calls 记录不存在"]
+    assert problems == [f"calls 第 {second} 行：引用的 calls 记录不存在"]
 
 
-BLOCK = json.loads(PROMPTS[0])["messages"][0]["content"].split("\n# 起始材料\n", 1)[1].split("\n# 补证与引用", 1)[0].rstrip("\n")
-# What compose sends for the same material: the plain-text stage shares the block with exploration.
-COMPOSE = f"你是 A 股财报研究员，为普通投资者写一份研究报告。\n\n{render_prompt('rules.j2')}\n\n{render_prompt('schema.j2')}\n\n# 资料\n{BLOCK}"
+def test_runner_process_prepares_0700_sessions_dir_and_passes_flag(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DATA", tmp_path)
+    sessions = tmp_path / "sessions"
+    sessions.mkdir(mode=0o755)
+    sessions.chmod(0o755)
+    captured = {}
 
+    def fake_serve(args, session, deadline, *, profile, profile_bytes):
+        captured["args"] = args
 
-def test_material_block_is_cut_once_from_plain_and_tool_loop_prompts(tmp_path):
-    assert len(BLOCK) > 30000 and db._escaped(BLOCK) in PROMPTS[0]
-    conn = db.migrate_database(tmp_path / "app.db")
-    run = db.create_run(conn, "600309.SH", status="running")
-    ids = [db.log_call(conn, run, "explore", PROMPTS[0], block=BLOCK),
-           db.log_call(conn, run, "compose", COMPOSE, block=BLOCK),
-           db.log_call(conn, run, "review", "你是独立复核员。", block=BLOCK)]
-    rows = conn.execute("SELECT prompt, prompt_block FROM calls ORDER BY id").fetchall()
-    assert [json.loads(r["prompt_block"])["escaped"] if r["prompt_block"] else None for r in rows] == [True, False, None]
-    assert conn.execute("SELECT count(*) FROM prompt_blocks").fetchone()[0] == 1
-    assert len(rows[1]["prompt"]) < len(COMPOSE) - len(BLOCK) + 1
-    assert [db.call_prompt(conn, i) for i in ids] == [PROMPTS[0], COMPOSE, "你是独立复核员。"]
-    conn.close()
+    monkeypatch.setattr(runner_process, "_serve_process", fake_serve)
+    active = model_profile.load_active()
+    session = SimpleNamespace(run_id=42, active_profile=active, deadline=100.0)
+    runner_process.run_research(session)
 
-
-def test_out_of_range_block_offset_fails_in_reader(tmp_path):
-    """call_prompt rejects a damaged offset instead of splicing."""
-    path = tmp_path / "app.db"
-    conn = db.migrate_database(path)
-    run = db.create_run(conn, "600309.SH", status="running")
-    call = db.log_call(conn, run, "compose", COMPOSE, block=BLOCK)
-    stored, ref = conn.execute("SELECT prompt, prompt_block FROM calls WHERE id=?", (call,)).fetchone()
-    conn.execute("UPDATE calls SET prompt_block=? WHERE id=?",
-                 (json.dumps(json.loads(ref) | {"at": len(stored) + 1}), call))
-    conn.commit()
-    with pytest.raises(ValueError, match="共享块偏移量无效"):
-        db.call_prompt(conn, call)
-    conn.close()
+    assert sessions.is_dir()
+    assert sessions.stat().st_mode & 0o777 == 0o700
+    assert captured["args"] == ["run", "--run-id", "42", "--session-dir", str(sessions.resolve())]

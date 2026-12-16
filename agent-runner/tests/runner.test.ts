@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -14,6 +14,7 @@ import type { AssistantMessage, JsonObject, Message } from "@earendil-works/pi-a
 import type * as Responses from "@earendil-works/pi-ai/api/openai-responses-shared";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
+import { attachSessionRecorder } from "../calls.ts";
 import { runCapital } from "../capital.ts";
 import { withWorker } from "../main.ts";
 import { readProfile, sha256 } from "../profile.ts";
@@ -120,9 +121,12 @@ async function overPipe<T>(respond: (request: RpcRequest) => Promise<object | un
   return value;
 }
 
+let sessionSeq = 0;
+
 function worker(turns: Turn[], reply: (name: string) => object | Promise<object>, options: WorkerOptions = {}) {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
   const modelErrors: JsonObject[] = [];
+  const sessionDir = join(dir, `sessions-${++sessionSeq}`);
   async function respond({ id, method, params }: RpcRequest) {
     if (id === undefined) return;
     let result;
@@ -159,7 +163,7 @@ function worker(turns: Turn[], reply: (name: string) => object | Promise<object>
     return { jsonrpc: "2.0" as const, id, result };
   }
   const research = (client: McpClient) => runResearch(client, pi, models, options.profile ?? profile,
-    fakeStream(turns, requests), 1);
+    fakeStream(turns, requests), 1, sessionDir);
   async function inMemory() {
     const pair = mcpTesting.createInMemoryTransportPair();
     let closed = false;
@@ -182,7 +186,7 @@ function worker(turns: Turn[], reply: (name: string) => object | Promise<object>
       await queue;
     }
   }
-  return { events, requests, audits, modelErrors, run: options.memory ? inMemory : () => overPipe(respond, research, events) };
+  return { events, requests, audits, modelErrors, sessionDir, run: options.memory ? inMemory : () => overPipe(respond, research, events) };
 }
 
 test("the profile schema accepts the shipped profile and rejects unsafe or undeclared values", async () => {
@@ -448,8 +452,10 @@ test("each provider attempt is charged to the call budget and audited before a t
   assert.equal(transient.requests.length, 3);
   assert.deepEqual(transient.requests[1].messages, transient.requests[0].messages);
   assert.deepEqual(attempts(transient), [["author", "provider_error", 1], ["author", null, 2], ["review", null, 1]]);
+  const researchMetaKeys = ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"];
   assert.deepEqual(transient.audits.map(a => a.usage), [usage, usage, usage]);
-  assert.deepEqual(transient.audits.map(a => a.response === null), [true, false, false]);
+  assert.deepEqual(transient.audits.map(a => a.stop_reason), ["error", "toolUse", "toolUse"]);
+  for (const audit of transient.audits) assert.deepEqual(Object.keys(audit).sort(), researchMetaKeys);
   // The retry spent the call the required review needed.
   const spent = worker(turns(), reply, { budget: 2, memory: true });
   await assert.rejects(spent.run, { code: 4, message: "budget_exhausted" });
@@ -498,7 +504,8 @@ test("pi native truncation recovery retries truncated tool batches within budget
   await assert.rejects(textOnly.run, incomplete);
   assert.equal(textOnly.requests.length, 1);
   assert.deepEqual(textOnly.modelErrors, [{ kind: incomplete.message }]);
-  assert.equal(textOnly.audits[0].response, null);
+  assert.equal(textOnly.audits[0].error_kind, "incomplete:length");
+  assert.equal("response" in textOnly.audits[0], false);
 
   // Truncated tool call on the last available call stops via budget_exhausted with zero extra requests.
   const lastCallCut = worker([{ truncated: ["submit_draft"] }], () => done, { budget: 1, memory: true });
@@ -509,8 +516,9 @@ test("pi native truncation recovery retries truncated tool batches within budget
   const wrongModel = worker([{ truncated: ["submit_draft"], model: "unexpected-model" }], () => done, { memory: true });
   await assert.rejects(wrongModel.run, { code: 3, message: "invalid_output" });
   assert.equal(wrongModel.requests.length, 1);
-  assert.deepEqual([wrongModel.audits[0].stop_reason, wrongModel.audits[0].error_kind, wrongModel.audits[0].response],
-    ["length", "invalid_output", null]);
+  assert.deepEqual([wrongModel.audits[0].stop_reason, wrongModel.audits[0].error_kind],
+    ["length", "invalid_output"]);
+  assert.equal("response" in wrongModel.audits[0], false);
 });
 
 test("abort during retry backoff reports a terminal timeout after auditing the provider error", async () => {
@@ -554,7 +562,8 @@ test("audit rejection and provider errors end the process path before any tool s
   await assert.rejects(provider.run, { code: 3, message: "provider_error" });
   assert.deepEqual(provider.events, audit.events);
   assert.equal(provider.audits[0].error_kind, "provider_error");
-  assert.equal(provider.audits[0].response, null);
+  assert.deepEqual(Object.keys(provider.audits[0]).sort(),
+    ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
   assert.doesNotMatch(JSON.stringify(provider.audits), /private vendor detail/);
 });
 
@@ -692,6 +701,7 @@ test("capital uses pi native truncation recovery within attempts and rejects tex
   const w = capitalWorker([cut, cut, ["submit_proposal"]], { context: { ...task, max_attempts: 3 } });
   await w.run();
   assert.deepEqual(w.audits.map(a => [a.stop_reason, a.error_kind]), [["length", null], ["length", null], ["toolUse", null]]);
+  assert.ok(Array.isArray(w.audits[0].messages) && Array.isArray(w.audits[0].tools) && w.audits[0].response !== null);
   assertTruncationRetry(w.requests[1], cut.truncated);
   assertTruncationRetry(w.requests[2], cut.truncated);
   assert.deepEqual(w.events, [capitalContext, "record_call", "audit settled", "record_call", "audit settled",
@@ -724,7 +734,7 @@ test("PI_RUNTIME accepts a release root and loads all sibling packages", async (
 
   const loaded = await loadPi();
   assert.equal(loaded.base, join(modules, "@earendil-works/pi-coding-agent"));
-  for (const name of ["codingAgent", "core", "ai", "mcp", "schema"] as const) {
+  for (const name of ["codingAgent", "core", "ai", "mcp", "schema", "SessionManager"] as const) {
     assert.equal(loaded[name], pi[name]);
   }
 });
@@ -799,7 +809,8 @@ test("model resolution ignores agentDir/extensions and audits the explicitly loa
         : params.name === "submit_draft" ? review : done;
       return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: false } };
     }
-  }, client => runResearch(client, pi, resolved, extProfile, fakeStream([["submit_draft"], ["review_decide"]], requests), 1), events);
+  }, client => runResearch(client, pi, resolved, extProfile, fakeStream([["submit_draft"], ["review_decide"]], requests),
+    1, join(extDir, "sessions")), events);
   const reviewAudit = audits.find(a => a.step === "review") as { identity: { model_source: string; extension: { path: string } } };
   assert.equal(reviewAudit.identity.model_source, "extension");
   assert.deepEqual(reviewAudit.identity.extension, { path: extension });
@@ -855,13 +866,29 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
   assert.match(capitalLimit.stderr, /attempt limit/i);
 
   const researchBad = await runCliWithMcp(
-    ["run", "--run-id", "1", "--profile", brokenReviewerPath],
+    ["run", "--run-id", "1", "--session-dir", join(cliDir, "sessions"), "--profile", brokenReviewerPath],
     { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
     capitalResponder,
   );
   assert.equal(researchBad.code, 2);
   assert.match(researchBad.stderr, /reviewer/);
   assert.match(researchBad.stderr, /broken-provider\/no-such-reviewer/);
+
+  const missingSessionDir = await runCliWithMcp(
+    ["run", "--run-id", "1", "--profile", profilePath],
+    { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
+    capitalResponder,
+  );
+  assert.equal(missingSessionDir.code, 2);
+  assert.match(missingSessionDir.stderr, /--session-dir/);
+
+  const capitalSessionDir = await runCliWithMcp(
+    ["capital", "--task-id", "1", "--session-dir", join(cliDir, "sessions"), "--profile", profilePath],
+    { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
+    capitalResponder,
+  );
+  assert.equal(capitalSessionDir.code, 2);
+  assert.match(capitalSessionDir.stderr, /--session-dir/);
 
   const missingCreds = await runCliWithMcp(
     ["capital", "--task-id", "1", "--profile", brokenReviewerPath],
@@ -875,7 +902,7 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
 
   // Removed --replay flag is rejected at CLI parse time.
   const removedReplay = await runCliWithMcp(
-    ["run", "--run-id", "1", "--replay", "7", "--profile", profilePath],
+    ["run", "--run-id", "1", "--session-dir", join(cliDir, "sessions"), "--replay", "7", "--profile", profilePath],
     { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
     capitalResponder,
   );
@@ -1005,9 +1032,20 @@ for (const kind of ["research", "capital"] as const) {
           assert.ok(noPrior.isError);
           const noPriorData = noPrior.structuredContent as { error: string };
           assert.match(noPriorData.error, /submit_draft/);
+          const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };
+          assert.deepEqual(Object.keys(recordSchema.properties).sort(),
+            ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
+          const recorded = await client.callTool("record_call", {
+            step: "author", usage, seconds: 0.42, error_kind: null,
+            identity: { requested: { provider: "openai", model: "gpt-4o" } }, stop_reason: "toolUse",
+          });
+          assert.ok(!recorded.isError);
           await client.request("research/model_error", { kind: "incomplete:length" });
         } else {
           assert.deepEqual(names.sort(), ["evaluate_legs", "record_call", "submit_proposal"]);
+          const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };
+          assert.deepEqual(Object.keys(recordSchema.properties).sort(),
+            ["error_kind", "identity", "messages", "response", "seconds", "step", "stop_reason", "tools", "usage"]);
           const capitalProfile = await readProfile("a_share_research/model_profile.json", pi.schema);
           const capitalModels = await resolveModels(pi, runtime, capitalProfile, { roles: ["author"] });
           const requests: Request[] = [];
@@ -1054,7 +1092,8 @@ test("SIGTERM aborts in-flight streaming immediately and drains settleCredential
       .map(name => ({ name, description: name, inputSchema: { type: "object", properties: {} } })) } };
     if (method === "tools/call") return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "{}" }], structuredContent: { call_id: 1 }, isError: false } };
     return { jsonrpc: "2.0", id, result: {} };
-  }, client => runResearch(client, pi, models, profile, fakeStream([{ waitForAbort: true }], rRequests), 1, researchAbort.signal), rEvents);
+  }, client => runResearch(client, pi, models, profile, fakeStream([{ waitForAbort: true }], rRequests),
+    1, join(dir, "sessions-sigterm-mem"), researchAbort.signal), rEvents);
   while (rRequests.length === 0) await setImmediate();
   researchAbort.abort();
   await assert.rejects(researchRun, { code: 143, message: "SIGTERM" });
@@ -1121,7 +1160,10 @@ ModelRuntime.prototype.streamSimple = function(model, _context, options) {
     profile_sha256: profile.sha256, system_prompt: "author", prompt: "analyze", ...researchTools,
   };
 
-  const child = spawn(process.execPath, ["--import", pathToFileURL(preloadPath).href, "agent-runner/main.ts", "run", "--run-id", "1", "--profile", profilePath], {
+  const child = spawn(process.execPath, [
+    "--import", pathToFileURL(preloadPath).href, "agent-runner/main.ts", "run", "--run-id", "1",
+    "--session-dir", join(sigDir, "sessions"), "--profile", profilePath,
+  ], {
     stdio: ["pipe", "pipe", "pipe"],
     env: {
       PATH: process.env.PATH,
@@ -1168,4 +1210,110 @@ ModelRuntime.prototype.streamSimple = function(model, _context, options) {
   assert.ok(elapsedMs < 5_000, `Expected fast SIGTERM drain, took ${elapsedMs}ms`);
   const trace = (await readFile(traceFile, "utf8")).trim().split("\n");
   assert.deepEqual(trace, ["streamAborted", "settleCredentialWrites", "cleanupSessionResources"]);
+});
+
+test("research run writes 0600 author and review SessionManager JSONL while keeping cache sessionId", async () => {
+  let reviews = 0;
+  const w = worker([
+    { error: "Connection closed." },
+    ["macro"],
+    ["submit_draft"],
+    ["review_decide"],
+    ["revise_draft"],
+    ["review_decide"],
+  ], name => {
+    if (name === "macro") return { series: "US10Y", value: 4.1 };
+    if (name === "submit_draft" || name === "revise_draft") return review;
+    return ++reviews === 1 ? reviewRejected : done;
+  }, { budget: 10, memory: true });
+
+  assert.deepEqual(await w.run(), { status: "complete" });
+  assert.equal((await stat(w.sessionDir)).mode & 0o777, 0o700);
+
+  const authorPath = join(w.sessionDir, "run-1-author.jsonl");
+  const review1Path = join(w.sessionDir, "run-1-review-1.jsonl");
+  const review2Path = join(w.sessionDir, "run-1-review-2.jsonl");
+  for (const path of [authorPath, review1Path, review2Path]) {
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+  }
+
+  const authorSm = pi.SessionManager.open(authorPath, w.sessionDir);
+  const authorHeader = authorSm.getHeader();
+  assert.equal(authorHeader?.version, 3);
+  const authorCacheId = auditedSessionId(w.audits[0]);
+  assert.notEqual(authorHeader?.id, authorCacheId);
+  const authorMeta = authorSm.getEntries().find(e => e.type === "custom" && e.customType === "run_meta");
+  assert.ok(authorMeta?.type === "custom");
+  assert.equal((authorMeta.data as { cache_session_id: string }).cache_session_id, authorCacheId);
+  const authorAttempts = authorSm.getEntries().filter(e => e.type === "custom" && e.customType === "model_attempt");
+  assert.deepEqual(authorAttempts.map(e => e.type === "custom" ? (e.data as { error_kind: string | null }).error_kind : null),
+    ["provider_error", null, null, null]);
+  const authorMessages = authorSm.buildSessionContext().messages;
+  assert.equal(authorMessages[0]?.role, "system");
+  assert.ok(authorMessages.some(m => m.role === "user"));
+  assert.ok(authorMessages.some(m => m.role === "assistant"));
+  assert.ok(authorMessages.some(m => m.role === "toolResult"));
+
+  for (const [round, path] of [[1, review1Path], [2, review2Path]] as const) {
+    const sm = pi.SessionManager.open(path, w.sessionDir);
+    assert.equal(sm.getHeader()?.version, 3);
+    const meta = sm.getEntries().find(e => e.type === "custom" && e.customType === "run_meta");
+    assert.ok(meta?.type === "custom");
+    assert.equal((meta.data as { review_round: number }).review_round, round);
+    const messages = sm.buildSessionContext().messages;
+    assert.equal(messages[0]?.role, "system");
+    assert.ok(messages.some(m => m.role === "user"));
+    assert.ok(messages.some(m => m.role === "assistant"));
+    assert.ok(messages.some(m => m.role === "toolResult"));
+  }
+});
+
+test("failed provider calls never leak raw errorMessage into SessionManager JSONL", async () => {
+  const secret = "Bearer sk-secret-provider-token-999";
+  const w = worker([{ error: secret }], () => done, { memory: true });
+  await assert.rejects(w.run, { code: 3, message: "provider_error" });
+
+  const authorPath = join(w.sessionDir, "run-1-author.jsonl");
+  assert.equal((await stat(authorPath)).mode & 0o777, 0o600);
+  const raw = await readFile(authorPath, "utf8");
+  assert.doesNotMatch(raw, /sk-secret-provider-token-999|Bearer/);
+  const sm = pi.SessionManager.open(authorPath, w.sessionDir);
+  const attempts = sm.getEntries().filter(e => e.type === "custom" && e.customType === "model_attempt");
+  assert.equal(attempts.length, 1);
+  assert.ok(attempts[0].type === "custom");
+  assert.equal((attempts[0].data as { error_kind: string }).error_kind, "provider_error");
+  const assistants = sm.buildSessionContext().messages.filter(m => m.role === "assistant");
+  assert.equal(assistants.length, 1);
+  assert.equal(assistants[0].errorMessage, "provider_error");
+
+  // Direct recorder safeguard: even if an Agent emits a raw errorMessage on message_end, sanitize rewrites it.
+  const directDir = join(dir, "sessions-direct-redact");
+  const rawSecret = "Authorization: Bearer raw-direct-secret-42";
+  const agent = new pi.core.Agent({
+    initialState: { systemPrompt: "sys", model: models.author!.model, thinkingLevel: "medium", tools: [] },
+    streamFn: (model) => {
+      const stream = pi.ai.createAssistantMessageEventStream();
+      const message: AssistantMessage = {
+        ...pi.ai.fauxAssistantMessage([], { stopReason: "error", errorMessage: rawSecret }),
+        api: model.api, provider: model.provider, model: model.id, usage,
+      };
+      stream.push({ type: "error", reason: "error", error: message });
+      return stream;
+    },
+  });
+  const recorder = attachSessionRecorder(pi, agent, {
+    sessionDir: directDir, filename: "run-9-author.jsonl", step: "author",
+    role: models.author!, runId: 9, profileSha256: profile.sha256,
+  });
+  try {
+    await agent.prompt("check");
+  } finally {
+    recorder.unsubscribe();
+  }
+  const directRaw = await readFile(recorder.filePath, "utf8");
+  assert.doesNotMatch(directRaw, /raw-direct-secret-42|Authorization/);
+  const directSm = pi.SessionManager.open(recorder.filePath, directDir);
+  const directAssistant = directSm.buildSessionContext().messages.find(m => m.role === "assistant");
+  assert.ok(directAssistant && directAssistant.role === "assistant");
+  assert.equal(directAssistant.errorMessage, "provider_error");
 });
