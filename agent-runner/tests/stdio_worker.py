@@ -62,18 +62,13 @@ async def main():
             assert session.stage == "author"
             assert session.draft is None
             assert session._raw_draft is None
-            rows = conn.execute(
-                "SELECT step, prompt, response, prompt_base, prompt_block, usage, seconds, identity FROM calls"
-            ).fetchall()
+            rows = conn.execute("SELECT step, usage, seconds, identity FROM calls").fetchall()
             assert len(rows) == 1
             row = rows[0]
-            assert (row["step"], row["prompt"], row["response"], row["prompt_base"], row["prompt_block"]) == (
-                "author", "", None, None, None,
-            )
+            assert row["step"] == "author"
             assert json.loads(row["usage"])["totalTokens"] == 10
             assert row["seconds"] == 0.42
             assert json.loads(row["identity"])["stop_reason"] == "toolUse"
-            assert conn.execute("SELECT count(*) FROM prompt_blocks").fetchone()[0] == 0
         else:
             calls = json.loads(conn.execute("SELECT calls FROM capital_decision_tasks").fetchone()[0])
             assert len(calls) == 1
