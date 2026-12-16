@@ -28,7 +28,7 @@ def test_cli_question_sets_run_intent(monkeypatch, question, intent):
     from a_share_research import research
 
     monkeypatch.setattr(sys, 'argv', ['research', '603606', '--question', question])
-    monkeypatch.setattr(research, 'execute', lambda conn, run_id, *, replay_of: None)
+    monkeypatch.setattr(research, 'execute', lambda conn, run_id: None)
     monkeypatch.setattr(research.eval_report, 'report_runs', lambda ids: None)
     research.main()
     with closing(db.open()) as conn:
@@ -321,7 +321,7 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
     material.extra['catalog'] = {'D0': material.doc.info()}
     monkeypatch.setattr(research, 'gather', lambda code: material)
 
-    def reviewed(session, *, replay_of):
+    def reviewed(session):
         draft = report(answer=report()['risks'])
         if prior := session.material.extra.get('prior'):
             draft['prior_status'] = [{'ref': ref, 'text': '缺少后续披露。', 'status': '无法判断', 'cites': []}
@@ -393,7 +393,7 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
     snapshot = material.snapshot()
     seen = {}
 
-    def reviewed(session, *, replay_of):
+    def reviewed(session):
         extra = session.material.extra
         seen["extra"] = deepcopy(extra)
         seen["prompt"] = session.material.prompt_block()
@@ -405,7 +405,8 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
                              material_sha256=session.material.snapshot()["sha256"],
                              issues=[], resolutions=[], risk_resolutions=[]))
 
-    monkeypatch.setattr(research, "gather", lambda code: research.Material.from_snapshot(deepcopy(snapshot)))
+    from support.reports import load_material
+    monkeypatch.setattr(research, "gather", lambda code: load_material(deepcopy(snapshot)))
     monkeypatch.setattr(research.runner_process, "run_research", reviewed)
     research.execute(conn, run_id)
     body = json.loads(conn.execute("SELECT body FROM reports WHERE run_id=?", (run_id,)).fetchone()[0])

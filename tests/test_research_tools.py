@@ -19,7 +19,7 @@ from a_share_research.checking import check
 from a_share_research.research import _research_context, _verified_facts
 from a_share_research.research_tools import calculate
 from a_share_research.sources import Document
-from support.reports import MATERIAL, report
+from support.reports import MATERIAL, load_material, report
 from support.financials import FINANCIAL_DATA as DATA
 
 
@@ -149,7 +149,7 @@ def test_real_pdf_ratio_does_not_promote_the_requested_metric_name():
     assert row["label"] == "比值（百分比）"
     assert row["calculation"]["requested_label"] == "三季度营业利润率"
     material.table.append(row)
-    assert Material.from_snapshot(json.loads(json.dumps(material.snapshot()))).table == material.table
+    assert load_material(json.loads(json.dumps(material.snapshot()))).table == material.table
     env = Environment(loader=FileSystemLoader(Path(__file__).parents[1] / "a_share_research/templates"), autoescape=True)
     template = env.from_string('{% from "_macros.html" import cites %}{{ cites(item, rows) }}')
     html = template.render(item={"cites": [{"ref": row["id"]}]}, rows={row["id"]: row})
@@ -157,14 +157,14 @@ def test_real_pdf_ratio_does_not_promote_the_requested_metric_name():
     assert "归母净利润" in html and "营业收入" in html
 
 
-def test_multisource_and_calculation_replay_keeps_real_evidence():
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+def test_multisource_and_calculation_snapshot_keeps_real_evidence():
+    material = deepcopy(MATERIAL)
     material.extra = {"sources": {"D1": {"document": {"title": MATERIAL.doc.title}, "pages": MATERIAL.pages,
                                        "raw_pages": MATERIAL.raw_pages}}}
     calc = calculate(material.table, "经营现金流差额", "difference",
                      {"ref": "T.op_cash", "period": "2025-12-31"}, {"ref": "T.op_cash", "period": "2024-12-31"})
     material.table.append(calc)
-    restored = Material.from_snapshot(json.loads(json.dumps(material.snapshot())))
+    restored = load_material(json.loads(json.dumps(material.snapshot())))
     assert restored.snapshot()["sha256"] == material.snapshot()["sha256"]
     result = report()
     result["business"][0]["cites"][0]["source"] = "D1"
@@ -296,13 +296,15 @@ def test_review_targets_are_canonical_and_empty_facts_are_not_endorsed():
 
 def test_evidence_session_flush_batches_real_calculations_and_errors(tmp_path):
     from contextlib import closing
-    from a_share_research.material import replay_material
     from a_share_research.research_tools import EvidenceSession
     from a_share_research.evidence import EvidenceError
 
+    def read_saved(conn, run_id):
+        return load_material(json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run_id,)).fetchone()[0]))
+
     reject = ("CREATE TEMP TRIGGER reject_material BEFORE UPDATE OF material ON runs "
               "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         run_id = db.create_run(conn, material.code)
         db.save_material(conn, run_id, material.snapshot())
@@ -311,13 +313,15 @@ def test_evidence_session_flush_batches_real_calculations_and_errors(tmp_path):
         args = {'label': '经营现金流差额', 'operation': 'difference',
                 'left': {'ref': 'T.op_cash', 'period': '2025-12-31'},
                 'right': {'ref': 'T.op_cash', 'period': '2024-12-31'}}
-        session.call('calculate', args, 'explore')
-        session.call('calculate', args, 'explore')  # Toolkit cache still reuses C.1.
+        session.call('calculate', args, 'author')
+        session.call('calculate', args, 'author')  # Toolkit cache still reuses C.1.
         bad = args | {'left': {'ref': 'T.missing'}}
-        assert session.call('calculate', bad, 'explore')[1]
-        assert not session.call('calculate', bad, 'explore')[0]['charged']
+        assert session.call('calculate', bad, 'author')[1]
+        trace_count = len(session.traces)
+        assert session.call('calculate', bad, 'author')[1]
+        assert len(session.traces) == trace_count  # Identical failure is served from cache without adding a trace.
         # Tool calls alone never write; the rejecting trigger would have raised.
-        saved, _ = replay_material(conn, run_id)
+        saved = read_saved(conn, run_id)
         assert not saved.extra.get('tools')
         assert len(material.table) == len(MATERIAL.table) + 1
         # A failed write keeps the evidence pending for the next boundary.
@@ -325,7 +329,7 @@ def test_evidence_session_flush_batches_real_calculations_and_errors(tmp_path):
             session.flush()
         conn.execute("DROP TRIGGER reject_material")
         session.flush()
-        saved, _ = replay_material(conn, run_id)
+        saved = read_saved(conn, run_id)
         assert saved.extra['tools'] == session.traces
         conn.execute(reject)
         session.flush()  # A clean session has nothing to write.
@@ -334,9 +338,9 @@ def test_evidence_session_flush_batches_real_calculations_and_errors(tmp_path):
         # A deliberately misbound real document must retain the failed trace.
         material.extra['catalog']['D0']['period'] = '2024-12-31'
         with pytest.raises(EvidenceError):
-            session.call('read_disclosure', {'source': 'D0', 'page': 9}, 'explore')
+            session.call('read_disclosure', {'source': 'D0', 'page': 9}, 'author')
         session.flush()
-        saved, _ = replay_material(conn, run_id)
+        saved = read_saved(conn, run_id)
         assert saved.extra['tools'][-1]['error']
 
 
@@ -345,15 +349,17 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
     from a_share_research import research_mcp
     from a_share_research.drafts import program_valuation
     from a_share_research.reviewing import ReviewLedger
-    from a_share_research.material import replay_material
 
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         run_id = db.create_run(conn, material.code)
         session = research_mcp.ResearchSession(conn, run_id, material, ReviewLedger())
         initial = session._context()
+        limits = session.active_profile.profile.limits
         prompt_fields = ('system_prompt', 'prompt')
-        assert {k: initial[k] for k in prompt_fields} == research_mcp.explore_prompt(material, material_block=material.prompt_block())
+        assert {k: initial[k] for k in prompt_fields} == research_mcp.author_prompt(
+            material, material_block=material.prompt_block(),
+            model_calls=limits.model_calls, run_seconds=limits.run_seconds)
         session._call('calculate', {'label': '经营现金流差额', 'operation': 'difference',
                                    'left': {'ref': 'T.op_cash', 'period': '2025-12-31'},
                                    'right': {'ref': 'T.op_cash', 'period': '2024-12-31'}})
@@ -367,12 +373,10 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
             material, draft, binding, material_block=material.prompt_block(include_methods=False),
             valuation=program_valuation(draft, material))}
         # Submitting moved to a new stage, which persisted the tool evidence.
-        saved, sha = replay_material(conn, run_id)
-        assert sha == binding["material_sha256"]
+        saved_snap = json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run_id,)).fetchone()[0])
+        saved = load_material(saved_snap)
+        assert saved_snap["sha256"] == binding["material_sha256"]
         assert saved.extra['tools'] == session.evidence.traces
-        session.evidence.stop('tool_limit', 'explore')
-        saved, _ = replay_material(conn, run_id)
-        assert saved.extra['stop_reasons'][0]['reason'] == 'tool_limit'
 
 
 def test_calculate_multi_operand_sum_and_rendering():

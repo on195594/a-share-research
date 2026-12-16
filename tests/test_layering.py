@@ -123,16 +123,16 @@ def test_network_and_market_gateway_boundaries(trees, imports):
 
 
 def test_runner_uses_server_tool_names_and_preserves_types():
-    from a_share_research.research_tools import EVIDENCE_EXPLORE_TOOLS
+    from a_share_research.research_tools import EVIDENCE_TOOLS
 
     paths = sorted((PACKAGE.parent / "agent-runner").glob("*.ts"))
-    assert paths and EVIDENCE_EXPLORE_TOOLS
+    assert paths and EVIDENCE_TOOLS
     for path in paths:
         source = path.read_text()
         escapes = re.search(r":\s*any\b|\bas\s+any\b|@ts-(?:ignore|expect-error)\b", source)
         assert not escapes, f"{path.name}: {escapes.group()}"
         for match in re.finditer(r"""(["'`])(\w+)\1""", source):
-            assert match[2] not in EVIDENCE_EXPLORE_TOOLS, f"{path.name}: hardcoded tool {match[2]}"
+            assert match[2] not in EVIDENCE_TOOLS, f"{path.name}: hardcoded tool {match[2]}"
 
 
 def test_type_check_exclusions_name_existing_modules_only():

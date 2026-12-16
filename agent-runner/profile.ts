@@ -2,17 +2,10 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type * as Schema from "@earendil-works/pi-schema";
 
-export type Stage = "explore" | "compose" | "repair" | "review" | "capital_decide";
+export type Stage = "author" | "review" | "capital_decide";
 export type Role = "author" | "reviewer";
-const steps = ["explore", "compose", "repair", "review", "capital_decide"] as const;
-const countLimits = [
-  "model_calls", "run_seconds", "model_call_seconds",
-  "acquisition_seconds", "acquisition_rounds", "fetch_calls", "explore_tool_calls",
-  "repair_extra_tool_calls", "draft_call_reserve", "no_progress_rounds", "review_rounds",
-  "capital_decision_attempts",
-] as const;
-const optionalLimits = ["review_format_corrections", "full_rewrites_per_invalid_patch"] as const;
-const allLimits = [...countLimits, ...optionalLimits] as const;
+const steps = ["author", "review", "capital_decide"] as const;
+const allLimits = ["model_calls", "run_seconds", "model_call_seconds", "capital_decision_attempts"] as const;
 
 export const safeInt = (s: typeof Schema, minimum = Number.MIN_SAFE_INTEGER) =>
   s.int({ minimum, maximum: Number.MAX_SAFE_INTEGER });
@@ -27,7 +20,7 @@ function profileSchema(s: typeof Schema) {
   return s.obj({
     roles: s.obj({ author: role, reviewer: role }),
     role_for: s.obj(fields(steps, s.oneOf(["author", "reviewer"]))),
-    limits: s.obj({ ...fields(countLimits, safeInt(s, 1)), ...fields(optionalLimits, safeInt(s, 0)) }),
+    limits: s.obj(fields(allLimits, safeInt(s, 1))),
     rationale: s.obj(fields(allLimits, s.str({ minLength: 1 }))),
   });
 }

@@ -217,25 +217,25 @@ def test_missing_contract_and_feedback_exemption():
     assert '"valuation"' not in prompts.output_schema(mat)
 
 
-def test_patch_publish_and_review_target():
-    before = report()
-    merged = drafts.merge_repair_patch(before, {'valuation': assumptions()}, [], MATERIAL)
-    assert merged['valuation'] == assumptions() and before == report()
-    assert drafts.published(merged)['valuation'] == assumptions()
-    assert reviewing.target_exists('valuation', merged)
+def test_publish_and_review_target():
+    draft = report(valuation=assumptions())
+    assert drafts.published(draft)['valuation'] == assumptions()
+    assert reviewing.target_exists('valuation', draft)
     assert not reviewing.target_exists('valuation', {'summary': '旧报告'})
 
 
-def test_not_priced_error_and_replay_degrade_without_fetching(caplog):
+def test_not_priced_and_error_degrade_without_fetching(caplog, monkeypatch):
     value = report()['valuation']
     result = valuation.compute(value, BODY['table'], BODY['market_date'])
     assert result == {'rule': 'valuation-v1', 'not_priced': True, 'as_of': '2026-10-26', 'close': 36.03}
     assert research.calculate_valuation(value, material()) == result  # not_priced needs no report_rc call
-    replay = research.calculate_valuation(assumptions(), material(), replay=True)
-    assert replay['consensus']['status'] == 'unavailable' and 'error' not in replay
+    monkeypatch.setattr(research.sources, 'report_rc_window',
+                        lambda *a, **k: (_ for _ in ()).throw(research.sources.ReportRCUnavailable('offline')))
+    degraded = research.calculate_valuation(assumptions(), material())
+    assert degraded['consensus']['status'] == 'unavailable' and 'error' not in degraded
     mat = material()
     mat.table = [r for r in mat.table if r['id'] != 'M.total_mv']
-    error = research.calculate_valuation(assumptions(), mat, replay=True)
+    error = research.calculate_valuation(assumptions(), mat)
     assert error['rule'] == 'valuation-v1' and 'M.total_mv' in error['error']
     assert 'valuation 603606.SH failed' in caplog.text
 
@@ -251,7 +251,7 @@ def test_busy_report_cache_does_not_block_valuation(monkeypatch):
     monkeypatch.setattr(research.market, 'report_rc_status', busy)
     result = research.calculate_valuation(assumptions(), material())
     assert result['consensus']['status'] == 'unavailable' and '繁忙' in result['consensus']['reason']
-    assert result['v2'] == research.calculate_valuation(assumptions(), material(), replay=True)['v2']
+    assert result['v2'] == valuation.compute(assumptions(), material().table, material().market_date)['v2']
 
     def broken():
         raise RuntimeError('internal')

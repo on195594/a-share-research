@@ -57,8 +57,8 @@ def _execute(tmp_path, monkeypatch, problems):
     conn = db.migrate_database(tmp_path / "isolated.db")
     run = db.create_run(conn, MATERIAL.code)
     draft = report()
-    monkeypatch.setattr(research, "gather", lambda code: research.Material.from_snapshot(deepcopy(MATERIAL.snapshot())))
-    def reviewed(session, *, replay_of):
+    monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
+    def reviewed(session):
         # Reuse the captured, already-adjudicated issues to exercise the delivery gate.
         session.draft = draft
         session.problems = deepcopy(problems)

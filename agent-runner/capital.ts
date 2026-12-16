@@ -33,7 +33,6 @@ export async function runCapital(client: McpClient, pi: Pi, models: Models, prof
   const deadline = performance.now() + task.remaining_ms;
   // Each attempt is exactly one provider request, so the worker's attempt limit counts requests.
   let callsLeft = task.max_attempts;
-  let truncationRecovered = false;
   let sealed = false;
   let fatal: RunnerError | undefined;
 
@@ -99,10 +98,6 @@ export async function runCapital(client: McpClient, pi: Pi, models: Models, prof
       callsLeft--;
       return auditedStream({
         pi, stream, role, context, options, timeoutMs, abort: () => agent.abort(),
-        recovery: {
-          canRecover: () => !truncationRecovered && callsLeft > 0,
-          consume: () => { truncationRecovered = true; },
-        },
       }, async call => {
         const receipt = await client.callTool("record_call", { step: "capital_decide", ...call });
         if (receipt.isError) throw new RunnerError(1, "record_call failed");

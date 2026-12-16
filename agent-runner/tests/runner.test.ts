@@ -27,15 +27,10 @@ const dir = await mkdtemp(join(tmpdir(), "agent-runner-"));
 after(() => rm(dir, { recursive: true, force: true }));
 const profilePath = join(dir, "profile.json");
 const config = { provider: "openai", model: "gpt-4o", reasoning: "medium", max_tokens: 4000 };
-const limits = { model_calls: 30, run_seconds: 60, model_call_seconds: 10,
-  acquisition_seconds: 45, acquisition_rounds: 24, fetch_calls: 48, explore_tool_calls: 120,
-  repair_extra_tool_calls: 48, draft_call_reserve: 4, no_progress_rounds: 2, review_rounds: 3,
-  review_format_corrections: 1, full_rewrites_per_invalid_patch: 1,
-  capital_decision_attempts: 4 };
+const limits = { model_calls: 30, run_seconds: 600, model_call_seconds: 10, capital_decision_attempts: 4 };
 await writeFile(profilePath, JSON.stringify({
   roles: { author: config, reviewer: { ...config, model: "gpt-4o-mini" } },
-  role_for: { explore: "author", compose: "author", repair: "author", review: "reviewer",
-    capital_decide: "author" },
+  role_for: { author: "author", review: "reviewer", capital_decide: "author" },
   limits, rationale: Object.fromEntries(Object.keys(limits).map(key => [key, "test limit"])),
 }));
 const profile = await readProfile(profilePath, pi.schema);
@@ -44,22 +39,33 @@ const models = await resolveModels(pi, runtime, profile);
 after(() => runtime.settleCredentialWrites());
 const usage = { input: 7, output: 3, totalTokens: 10, cacheRead: 0, cacheWrite: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-const controls = ["submit_draft", "submit_patch", "review_decide", "record_call"];
+const controls = ["check_draft", "submit_draft", "review_decide", "record_call"];
 const evidence = ["calculate", "macro", "peers"];
 const researchTools = {
   stage_tools: {
-    explore: { evidence, submit: "submit_draft" },
-    compose: { evidence: [], submit: "submit_draft" },
+    author: { evidence, check: "check_draft", submit: "submit_draft" },
     review: { evidence: [], submit: "review_decide" },
-    repair: { evidence: ["calculate", "macro"], submit: "submit_patch", fallback_submit: "submit_draft" },
   },
-  compute_tools: ["calculate"],
 };
 const review = { status: "review",
   system_prompt: "reviewer instructions", prompt: "review material program value" };
-const repair = { status: "repair",
-  system_prompt: "repair instructions", prompt: "resolve this issue answer[0] refreshed material program value" };
+const checkRejected = {
+  status: "rejected", stage: "check",
+  problems: [{ where: "summary", problem: "数字找不到", type: "citation_calculation" }],
+  pending_issues: [], program_valuation: null,
+};
+const reviewRejected = {
+  status: "rejected", stage: "review",
+  problems: [{ id: "R1", where: "answer[0]", problem: "resolve this issue", type: "question" }],
+  program_valuation: { rule: "valuation-v2", hurdle_price: 120 },
+};
+const checkOk = { ok: true, problems: [], program_valuation: { rule: "valuation-v2", hurdle_price: 120 } };
+const checkProblems = {
+  ok: false, problems: [{ where: "risks[0]", problem: "引文缺失", type: "citation_calculation" }],
+  program_valuation: null,
+};
 const done = { status: "complete", problems: [] };
+const fatalFailed = { status: "failed", problems: [{ where: "sources", type: "source_input", problem: "hash conflict" }] };
 const rejected = { error: "field rejected" };
 
 interface Request { model: string; messages: Message[]; tools: string[] }
@@ -93,15 +99,15 @@ function fakeStream(turns: Turn[], requests: Request[]): StreamFn {
 }
 
 type WorkerOptions = {
-  replay?: boolean; auditError?: boolean; budget?: number; remainingMs?: number; memory?: boolean; context?: JsonObject;
+  auditError?: boolean; budget?: number; remainingMs?: number; memory?: boolean; context?: JsonObject;
   profile?: Profile; toolNames?: string[];
 };
 
 type RpcRequest = { id?: number; method: string; params?: any };
 const discovery = { supportedVersions: ["2026-07-28"], capabilities: { tools: {}, resources: {} } };
 
-async function overPipe(respond: (request: RpcRequest) => Promise<object | undefined>,
-                        work: (client: McpClient) => Promise<void>, events: string[]) {
+async function overPipe<T>(respond: (request: RpcRequest) => Promise<object | undefined>,
+                           work: (client: McpClient) => Promise<T>, events: string[]): Promise<T> {
   const input = new PassThrough(), output = new PassThrough();
   const server = (async () => {
     for await (const line of createInterface({ input: output })) {
@@ -110,14 +116,16 @@ async function overPipe(respond: (request: RpcRequest) => Promise<object | undef
     }
     events.push("closed");
   })();
+  let value!: T;
   try {
-    await withWorker(pi, input, output, work, 60_000);
+    await withWorker(pi, input, output, async client => { value = await work(client); }, 60_000);
   } finally {
     await server;
   }
+  return value;
 }
 
-function worker(turns: Turn[], reply: (name: string) => object, options: WorkerOptions = {}) {
+function worker(turns: Turn[], reply: (name: string) => object | Promise<object>, options: WorkerOptions = {}) {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
   const modelErrors: JsonObject[] = [];
   async function respond({ id, method, params }: RpcRequest) {
@@ -128,15 +136,12 @@ function worker(turns: Turn[], reply: (name: string) => object, options: WorkerO
     } else if (method === "resources/read") {
       assert.equal(params.uri, "research://run/context");
       result = { contents: [{ uri: params.uri, text: JSON.stringify({ run_id: 1, question: "initial question",
-        system_prompt: "author instructions", prompt: "initial question initial material", output_schema: "test report fields",
-        remaining_ms: options.remainingMs ?? 60_000, effective_model_call_limit: options.budget ?? 30, mode: options.replay ? "replay" : "run",
+        system_prompt: "author instructions", prompt: "initial question initial material",
+        remaining_ms: options.remainingMs ?? 600_000, effective_model_call_limit: options.budget ?? 30,
         profile_sha256: (options.profile ?? profile).sha256, ...researchTools, ...options.context }) }] };
     } else if (method === "tools/list") {
-      result = { tools: (options.toolNames ?? [...controls, ...(options.replay ? [] : evidence)]).map(name =>
+      result = { tools: (options.toolNames ?? [...controls, ...evidence]).map(name =>
         ({ name, description: name, inputSchema: { type: "object", properties: {} } })) };
-    } else if (method === "research/acquisition_stop") {
-      events.push(params.reason);
-      result = {};
     } else if (method === "research/model_error") {
       modelErrors.push({ kind: params.kind });
       events.push(method);
@@ -152,7 +157,7 @@ function worker(turns: Turn[], reply: (name: string) => object, options: WorkerO
         events.push("audit settled");
         data = options.auditError ? rejected : { call_id: audits.length };
       } else {
-        data = reply(name);
+        data = await reply(name);
       }
       result = { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: "error" in data };
     }
@@ -162,20 +167,21 @@ function worker(turns: Turn[], reply: (name: string) => object, options: WorkerO
     fakeStream(turns, requests), 1);
   async function inMemory() {
     const pair = mcpTesting.createInMemoryTransportPair();
+    let closed = false;
     let queue = Promise.resolve();
     pair.server.onMessage(message => {
       queue = queue.then(async () => {
         const response = await respond(message as Parameters<typeof respond>[0]);
-        if (response) await pair.server.send(response);
+        if (response && !closed) await pair.server.send(response);
       });
     });
-    pair.server.onClose(() => events.push("closed"));
+    pair.server.onClose(() => { closed = true; events.push("closed"); });
     await pair.server.start();
     const client = new pi.mcp.McpClient({ name: "a-share-agent-runner", version: "0.1.0", protocol: "2026-07-28",
       requestTimeoutMs: 60_000 });
     await client.connect(pair.client);
     try {
-      await research(client);
+      return await research(client);
     } finally {
       await client.close();
       await queue;
@@ -187,6 +193,9 @@ function worker(turns: Turn[], reply: (name: string) => object, options: WorkerO
 test("the profile schema accepts the shipped profile and rejects unsafe or undeclared values", async () => {
   const shipped = await readProfile("a_share_research/model_profile.json", pi.schema);
   assert.ok(shipped.rationale.model_calls);
+  assert.deepEqual(Object.keys(shipped.limits).sort(),
+    ["capital_decision_attempts", "model_call_seconds", "model_calls", "run_seconds"]);
+  assert.deepEqual(Object.keys(shipped.role_for).sort(), ["author", "capital_decide", "review"]);
   const base = JSON.parse(await readFile(profilePath, "utf8"));
   const variant = join(dir, "variant.json");
   const read = async (edit: (p: any) => void) => {
@@ -199,193 +208,233 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
       await rm(variant);
     }
   };
-  assert.equal((await read(p => { p.limits.review_format_corrections = 0; })).limits.review_format_corrections, 0);
   for (const edit of [
     (p: any) => { p.limits.model_calls = Number.MAX_SAFE_INTEGER + 1; },
-    (p: any) => { p.limits.fetch_calls = 0; },
+    (p: any) => { p.limits.model_calls = 0; },
+    (p: any) => { p.limits.fetch_calls = 10; },
     (p: any) => { p.roles.author.max_tokens = 1.5; },
     (p: any) => { p.roles.reviewer.reasoning = "extreme"; },
     (p: any) => { p.role_for.review = "owner"; },
+    (p: any) => { p.role_for.explore = "author"; },
     (p: any) => { p.rationale = { ...p.rationale, model_calls: "" }; },
     (p: any) => { delete p.rationale; },
-    (p: any) => { delete p.rationale.fetch_calls; },
+    (p: any) => { delete p.rationale.model_calls; },
     (p: any) => { p.rationale.unknown_limit = "undeclared"; },
     (p: any) => { p.extra = true; },
   ]) await assert.rejects(read(edit), { code: 2, message: /^Invalid profile \// });
 });
 
-test("whole evidence rounds change the tools declared to the model and executed by the worker", async () => {
-  let reads = 0;
-  const w = worker([["macro", "calculate"], ["macro", "calculate"], ["macro", "calculate"],
-    ["macro", "submit_draft"], ["review_decide"]], name => {
-    if (name === "submit_draft") return review;
-    if (name === "review_decide") return done;
-    return { result: "evidence", charged: true, evidence_delta: ++reads === 2 ? 1 : 0 };
-  });
-  await w.run();
-  const full = [...evidence, "submit_draft"].sort();
-  assert.deepEqual(w.requests.map(r => r.tools), [full, full, full, ["submit_draft"], ["review_decide"]]);
-  const [system, user] = w.requests[0].messages;
-  const declarations = ["submit_draft", ...evidence].map(name => ({
-    name, description: name, parameters: { type: "object" as const, properties: {} },
-    constrainedSampling: { type: "json_schema" as const, strict: "prefer" as const },
-  }));
-  assert.deepEqual(system, pi.ai.createInitialSystemMessage("author instructions", declarations));
-  assert.deepEqual(pi.ai.getCurrentTools(w.requests[0].messages), declarations);
-  assert.deepEqual(user, { role: "user", content: [{ type: "text", text: "initial question initial material" }],
-    timestamp: user.timestamp });
-  // Later rounds extend the same prefix; the exhausted evidence tools leave through one declared delta.
-  for (const [i, request] of w.requests.slice(1, 4).entries()) {
-    assert.deepEqual(request.messages.slice(0, w.requests[i].messages.length), w.requests[i].messages);
-  }
-  const deltas = w.requests[3].messages.filter(m => m.role === "system").slice(1);
-  assert.deepEqual(deltas.map(m => [m.content, m.toolsAdded, m.toolsRemoved?.map(t => t.name).sort()]),
-    [["", undefined, evidence.slice().sort()]]);
-  assert.equal(reads, 6);
-  assert.equal(w.events.filter(e => e === "no_new_evidence").length, 1);
-  for (const [i, audit] of w.audits.entries()) {
-    assert.deepEqual(audit.messages, JSON.parse(JSON.stringify(w.requests[i].messages)));
-    assert.deepEqual((audit.tools as JsonObject[]).map(t => t.name).sort(), w.requests[i].tools);
-    assert.deepEqual(audit.usage, usage);
-  }
-});
-
-test("nested review seals mixed batches; repair and the next review start with fresh material", async () => {
-  let decisions = 0;
+test("single author session handles check_draft, mechanical rejection, isolated review rejection, and final approval", async () => {
+  let submits = 0;
+  let reviews = 0;
+  let checks = 0;
   const w = worker([
-    ["peers"], ["calculate", "submit_draft", "macro"], ["review_decide"], ["review_decide", "review_decide"],
-    ["submit_patch"], ["submit_draft", "calculate"], ["review_decide"],
+    ["peers", "check_draft"],          // author turn 1: evidence + zero-side-effect check_draft (problems)
+    ["submit_draft", "macro"],         // author turn 2: mechanical rejection (trailing macro blocked)
+    ["check_draft", "submit_draft"],   // author turn 3: check ok -> submit -> review #1
+    ["review_decide"],                 // reviewer #1: rejects
+    ["calculate", "submit_draft"],     // author turn 4: revises in same session -> submit -> review #2
+    ["review_decide"],                 // reviewer #2 turn 1: format error (self-corrects)
+    ["review_decide"],                 // reviewer #2 turn 2: approves
   ], name => {
-    if (name === "submit_draft") return review;
-    if (name === "submit_patch") return rejected;
-    if (name === "review_decide") return [rejected, repair, done][decisions++];
-    return { result: "author-only tool output", evidence_delta: 1, charged: true };
-  });
-  await w.run();
-  const full = [...evidence, "submit_draft"].sort();
-  assert.deepEqual(w.requests.map(r => r.tools), [full, full, ["review_decide"], ["review_decide"],
-    ["calculate", "macro", "submit_patch"], ["calculate", "macro", "submit_draft"], ["review_decide"]]);
-  assert.deepEqual(w.audits.map(a => a.step), ["explore", "explore", "review", "review", "repair", "repair", "review"]);
-  for (const request of w.requests) {
-    for (const tool of pi.ai.getCurrentTools(request.messages)) {
-      assert.deepEqual(tool.constrainedSampling, { type: "json_schema", strict: "prefer" }, tool.name);
-    }
-  }
+    if (name === "check_draft") return checks++ === 0 ? checkProblems : checkOk;
+    if (name === "submit_draft") return submits++ === 0 ? checkRejected : review;
+    if (name === "review_decide") return [reviewRejected, rejected, done][reviews++];
+    return { result: "author-only tool output" };
+  }, { memory: true });
+
+  const outcome = await w.run();
+  assert.deepEqual(outcome, { status: "complete" });
+
+  const fullAuthor = [...evidence, "check_draft", "submit_draft"].sort();
+  assert.deepEqual(w.requests.map(r => r.tools), [
+    fullAuthor, fullAuthor, fullAuthor, ["review_decide"], fullAuthor, ["review_decide"], ["review_decide"],
+  ]);
+  assert.deepEqual(w.audits.map(a => a.step), ["author", "author", "author", "review", "author", "review", "review"]);
   assert.deepEqual(w.requests.map(r => r.model), w.audits.map(a => a.step === "review" ? "gpt-4o-mini" : "gpt-4o"));
-  for (const [i, input] of [[2, review], [4, repair], [6, review]] as const) {
-    const messages = w.requests[i].messages;
+
+  // Author turns stay in one continuous session with an unbroken prefix and zero tool stripping.
+  assert.deepEqual(w.requests[1].messages.slice(0, w.requests[0].messages.length), w.requests[0].messages);
+  assert.deepEqual(w.requests[2].messages.slice(0, w.requests[1].messages.length), w.requests[1].messages);
+  assert.deepEqual(w.requests[4].messages.slice(0, w.requests[2].messages.length), w.requests[2].messages);
+
+  // Author turn 3 saw the mechanical rejection AND blocked trailing macro; turn 4 saw the reviewer rejection directly.
+  assert.match(JSON.stringify(w.requests[2].messages.at(-2)), /数字找不到/);
+  assert.match(JSON.stringify(w.requests[2].messages.at(-1)), /该次提交已处理/);
+  assert.match(JSON.stringify(w.requests[4].messages.at(-1)), /resolve this issue/);
+
+  // Both review rounds run in fresh isolated sessions on the reviewer role with zero author history.
+  for (const idx of [3, 5]) {
+    const messages = w.requests[idx].messages;
     assert.deepEqual(messages.map(m => m.role), ["system", "user"]);
-    assert.equal(messages[0].role === "system" && messages[0].content, input.system_prompt);
-    assert.deepEqual(messages[0].role === "system" && messages[0].toolsAdded?.map(t => t.name).sort(), w.requests[i].tools);
-    assert.deepEqual(messages[1].content, [{ type: "text", text: input.prompt }]);
+    assert.equal(messages[0].role === "system" && messages[0].content, review.system_prompt);
+    assert.deepEqual(messages[1].content, [{ type: "text", text: review.prompt }]);
     assert.doesNotMatch(JSON.stringify(messages), /author-only tool output|initial material|author instructions/);
   }
-  // A correction is steered into the next turn, after the loadout change it causes is declared.
-  const correction = (i: number) => w.requests[i].messages.slice(w.requests[i - 1].messages.length + 1);
-  assert.deepEqual(correction(3).map(m => [m.role, m.content]),
-    [["toolResult", w.requests[3].messages.at(-2)!.content], ["user", "请用 review_decide 提交完整、有效的本轮决议。"]]);
-  const rewrite = correction(5);
-  assert.deepEqual(rewrite.map(m => m.role), ["toolResult", "system", "user"]);
-  assert.deepEqual(rewrite[1].role === "system" && [rewrite[1].toolsAdded?.map(t => t.name), rewrite[1].toolsRemoved?.map(t => t.name)],
-    [["submit_draft"], ["submit_patch"]]);
-  assert.equal(rewrite[2].content, "补丁无效，请用 submit_draft 提交一份完整修订稿。\ntest report fields");
-  const repairInput = JSON.stringify(w.requests[4].messages);
-  for (const text of ["resolve this issue", "answer[0]", "refreshed material", "program value"]) assert.ok(repairInput.includes(text));
-  assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)),
-    ["peers", "calculate", "submit_draft", "review_decide", "review_decide", "submit_patch", "submit_draft", "review_decide", "closed"]);
-  assert.deepEqual(w.events.slice(-4), ["record_call", "audit settled", "review_decide", "closed"]);
-});
-
-test("a batch admits one submission attempt and no evidence fetch past its limit", async () => {
-  const limited = join(dir, "fetch-limit.json");
-  const copy = JSON.parse(await readFile(profilePath, "utf8"));
-  copy.limits.fetch_calls = 1;
-  await writeFile(limited, JSON.stringify(copy));
-  const oneFetch = await readProfile(limited, pi.schema);
-  await rm(limited);
-  let drafts = 0;
-  const w = worker([["macro", "peers", "calculate", "submit_draft", "submit_draft"], ["submit_draft"], ["review_decide"]],
-    name => {
-      if (name === "submit_draft") return drafts++ ? review : rejected;
-      if (name === "review_decide") return done;
-      return { result: "evidence", charged: true, evidence_delta: 1 };
-    }, { profile: oneFetch, memory: true });
-  await w.run();
-  assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)),
-    ["macro", "fetch_limit", "calculate", "submit_draft", "submit_draft", "review_decide", "closed"]);
-  const results = w.requests[1].messages.filter(m => m.role === "toolResult");
-  assert.deepEqual(results.map(m => [m.toolName, m.isError, m.content]), [
-    ["macro", false, [{ type: "text", text: JSON.stringify({ result: "evidence", charged: true, evidence_delta: 1 }) }]],
-    ["peers", true, [{ type: "text", text: "本项取证已到上限，请用已有资料完成提交。" }]],
-    ["calculate", false, [{ type: "text", text: JSON.stringify({ result: "evidence", charged: true, evidence_delta: 1 }) }]],
-    ["submit_draft", true, [{ type: "text", text: JSON.stringify(rejected) }]],
-    ["submit_draft", true, [{ type: "text", text: "该次提交已处理，本批后续调用已关闭。" }]],
+  // Reviewer turn 2 (index 6) self-corrected within the second reviewer session.
+  const reviewCorrection = w.requests[6].messages.slice(w.requests[5].messages.length + 1);
+  assert.deepEqual(reviewCorrection.map(m => [m.role, m.content]), [
+    ["toolResult", w.requests[6].messages.at(-2)!.content],
+    ["user", "请用 review_decide 提交完整、有效的本轮决议。"],
   ]);
-  assert.deepEqual(w.requests.map(r => r.tools), [[...evidence, "submit_draft"].sort(), ["calculate", "submit_draft"],
-    ["review_decide"]]);
+
+  assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)), [
+    "peers", "check_draft", "submit_draft", "check_draft", "submit_draft",
+    "review_decide", "calculate", "submit_draft", "review_decide", "review_decide", "closed",
+  ]);
 });
 
-test("worker-advertised tool names drive evidence budgets, review, and the hidden rewrite fallback", async () => {
-  const toolNames = ["fetch_fact", "compute_fact", "send_first", "send_patch", "send_full", "decide", "record_call"];
+test("source_input failure terminates immediately without waking review", async () => {
+  const w = worker([["submit_draft", "macro"]], () => fatalFailed, { memory: true });
+  const outcome = await w.run();
+  assert.deepEqual(outcome, { status: "failed" });
+  assert.equal(w.requests.length, 1);
+  assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)), ["submit_draft", "closed"]);
+});
+
+test("budget exhaustion ends with budget_exhausted and never fires another model request", async () => {
+  // 1. Review rejection leaves 0 calls left -> returns budget_exhausted cleanly without a 3rd model call.
+  const afterReview = worker([["submit_draft"], ["review_decide"]], name =>
+    name === "submit_draft" ? review : reviewRejected, { budget: 2, memory: true });
+  assert.deepEqual(await afterReview.run(), { status: "budget_exhausted" });
+  assert.equal(afterReview.requests.length, 2);
+  assert.deepEqual(afterReview.audits.map(a => a.step), ["author", "review"]);
+
+  // 2. Mechanical rejection leaves 0 calls left -> returns budget_exhausted cleanly without a 2nd model call.
+  const afterCheck = worker([["submit_draft"]], () => checkRejected, { budget: 1, memory: true });
+  assert.deepEqual(await afterCheck.run(), { status: "budget_exhausted" });
+  assert.equal(afterCheck.requests.length, 1);
+
+  // 3. Exhausting calls on evidence tools after a prior rejection ends cleanly in finishTurn with zero extra calls.
+  const afterEvidence = worker([["submit_draft"], ["macro"]], name =>
+    name === "submit_draft" ? checkRejected : { result: "ok" }, { budget: 2, memory: true });
+  assert.deepEqual(await afterEvidence.run(), { status: "budget_exhausted" });
+  assert.equal(afterEvidence.requests.length, 2);
+
+  // 4. Exhausting calls with no submitted draft raises RunnerError(4, "budget_exhausted") with zero extra calls.
+  const noDraft = worker([["peers"], ["macro"]], () => ({ result: "ok" }), { budget: 2, memory: true });
+  await assert.rejects(noDraft.run, { code: 4, message: "budget_exhausted" });
+  assert.equal(noDraft.requests.length, 2);
+
+  // 5. Draft passing mechanical check with no budget for required review raises RunnerError(4, "budget_exhausted").
+  const noReviewBudget = worker([["submit_draft"]], () => review, { budget: 1, memory: true });
+  await assert.rejects(noReviewBudget.run, { code: 4, message: "budget_exhausted" });
+  assert.equal(noReviewBudget.requests.length, 1);
+});
+
+test("timeout abort stops immediately and does not enter the next turn", async () => {
+  // 1. Mid-stream run deadline aborts the active model and records final usage.
+  const midStream = worker([{ waitForAbort: true }], () => done, { remainingMs: 80 });
+  await assert.rejects(midStream.run, { code: 3, message: "timeout" });
+  assert.equal(midStream.audits[0].stop_reason, "aborted");
+  assert.equal(midStream.requests.length, 1);
+  assert.deepEqual(midStream.audits[0].usage, usage);
+  assert.deepEqual(midStream.events, ["record_call", "audit settled", "closed"]);
+
+  // 2. Deadline firing during a slow evidence tool never enters turn 2 (even when another turn exists).
+  const duringTool = worker([["peers"], ["submit_draft"]], async () => {
+    await new Promise(resolve => setTimeout(resolve, 120));
+    return { result: "slow" };
+  }, { remainingMs: 40, memory: true });
+  await assert.rejects(duringTool.run, { code: 4, message: "budget_exhausted" });
+  assert.equal(duringTool.requests.length, 1);
+
+  // 3. Deadline firing during a slow evidence tool after an earlier rejection returns budget_exhausted with no turn 3.
+  let slowCall = 0;
+  const afterRejectSlow = worker([["submit_draft"], ["peers"], ["submit_draft"]], async name => {
+    if (name === "submit_draft") return checkRejected;
+    slowCall++;
+    await new Promise(resolve => setTimeout(resolve, 120));
+    return { result: "slow" };
+  }, { remainingMs: 60, memory: true });
+  assert.deepEqual(await afterRejectSlow.run(), { status: "budget_exhausted" });
+  assert.equal(slowCall, 1);
+  assert.equal(afterRejectSlow.requests.length, 2);
+});
+
+test("wrap-up reminder injects plain text at <=4 calls or <=180s without stripping tools", async () => {
+  const fullAuthor = [...evidence, "check_draft", "submit_draft"].sort();
+
+  // Plenty of budget (budget=10, remainingMs=600_000): no wrap-up reminder injected.
+  const ample = worker([["peers"], ["submit_draft"], ["review_decide"]], name =>
+    name === "submit_draft" ? review : name === "review_decide" ? done : { result: "ok" },
+    { budget: 10, remainingMs: 600_000, memory: true });
+  assert.deepEqual(await ample.run(), { status: "complete" });
+  assert.doesNotMatch(JSON.stringify(ample.requests[1].messages), /预算提醒/);
+  assert.deepEqual(ample.requests[1].tools, fullAuthor);
+
+  // Low calls (budget=5 -> after turn 1, callsLeft=4 <= 4): reminder injected, all tools retained.
+  const lowCalls = worker([["peers"], ["submit_draft"], ["review_decide"]], name =>
+    name === "submit_draft" ? review : name === "review_decide" ? done : { result: "ok" },
+    { budget: 5, remainingMs: 600_000, memory: true });
+  assert.deepEqual(await lowCalls.run(), { status: "complete" });
+  const reminderMsg = lowCalls.requests[1].messages.at(-1)!;
+  assert.equal(reminderMsg.role, "user");
+  assert.match(String(reminderMsg.content), /预算提醒：剩余模型调用 4 次/);
+  assert.deepEqual(lowCalls.requests[1].tools, fullAuthor);
+
+  // Low remaining time (remainingMs=120_000 <= 180_000, high callsLeft): reminder injected, all tools retained.
+  const lowTime = worker([["peers"], ["submit_draft"], ["review_decide"]], name =>
+    name === "submit_draft" ? review : name === "review_decide" ? done : { result: "ok" },
+    { budget: 20, remainingMs: 120_000, memory: true });
+  assert.deepEqual(await lowTime.run(), { status: "complete" });
+  assert.match(String(lowTime.requests[1].messages.at(-1)!.content), /预算提醒：剩余模型调用 19 次/);
+  assert.deepEqual(lowTime.requests[1].tools, fullAuthor);
+});
+
+test("reviewer self-corrects multiple format errors within total budget and stops cleanly when exhausted", async () => {
+  let decisions = 0;
+  const recovered = worker([["submit_draft"], ["review_decide"], ["review_decide"], ["review_decide"]], name =>
+    name === "submit_draft" ? review : [rejected, rejected, done][decisions++], { budget: 6, memory: true });
+  assert.deepEqual(await recovered.run(), { status: "complete" });
+  assert.deepEqual(recovered.audits.map(a => a.step), ["author", "review", "review", "review"]);
+
+  const exhausted = worker([["submit_draft"], ["review_decide"], ["review_decide"]], name =>
+    name === "submit_draft" ? review : rejected, { budget: 3, memory: true });
+  assert.deepEqual(await exhausted.run(), { status: "budget_exhausted" });
+  assert.equal(exhausted.requests.length, 3);
+  assert.deepEqual(exhausted.audits.map(a => a.step), ["author", "review", "review"]);
+});
+
+test("worker-advertised tool names drive author and review tools and malformed context is rejected", async () => {
+  const toolNames = ["fetch_fact", "compute_fact", "preflight", "send_draft", "decide", "record_call"];
   const stage_tools = {
-    explore: { evidence: ["fetch_fact", "compute_fact"], submit: "send_first" },
-    compose: { evidence: [], submit: "send_first" },
+    author: { evidence: ["fetch_fact", "compute_fact"], check: "preflight", submit: "send_draft" },
     review: { evidence: [], submit: "decide" },
-    repair: { evidence: [], submit: "send_patch", fallback_submit: "send_full" },
   };
-  const w = worker([["fetch_fact"], ["compute_fact", "send_first"], ["send_patch"], ["send_full"], ["decide"]],
-    name => {
-      if (name === "send_first") return repair;
-      if (name === "send_patch") return rejected;
-      if (name === "send_full") return review;
-      if (name === "decide") return done;
-      return { charged: true, evidence_delta: 1 };
-    }, { toolNames, context: { stage_tools, compute_tools: ["compute_fact"] },
-      profile: { ...profile, limits: { ...profile.limits, fetch_calls: 1 } } });
-  await w.run();
+  const w = worker([["fetch_fact", "preflight"], ["compute_fact", "send_draft"], ["decide"]], name => {
+    if (name === "preflight") return checkOk;
+    if (name === "send_draft") return review;
+    if (name === "decide") return done;
+    return { result: "ok" };
+  }, { toolNames, context: { stage_tools }, memory: true });
+  assert.deepEqual(await w.run(), { status: "complete" });
   assert.deepEqual(w.requests.map(r => r.tools), [
-    ["compute_fact", "fetch_fact", "send_first"], ["compute_fact", "send_first"],
-    ["send_patch"], ["send_full"], ["decide"],
+    ["compute_fact", "fetch_fact", "preflight", "send_draft"],
+    ["compute_fact", "fetch_fact", "preflight", "send_draft"],
+    ["decide"],
   ]);
-  assert.match(JSON.stringify(w.requests[3].messages.at(-1)), /请用 send_full 提交一份完整修订稿/);
-});
 
-test("repair retries the patch when the worker supplies no fallback", async () => {
-  const stage_tools = { ...researchTools.stage_tools, repair: { evidence: [], submit: "submit_patch" } };
-  let patches = 0;
-  const w = worker([["submit_draft"], ["submit_patch"], ["submit_patch"], ["review_decide"]], name => {
-    if (name === "submit_draft") return repair;
-    if (name === "submit_patch") return patches++ ? review : rejected;
-    return done;
-  }, { context: { stage_tools } });
-  await w.run();
-  assert.deepEqual(w.requests.slice(1).map(r => r.tools), [["submit_patch"], ["submit_patch"], ["review_decide"]]);
-});
-
-test("malformed stage and compute tools reject the research context before the first call", async () => {
   const invalid: JsonObject[] = [
-    { stage_tools: { ...researchTools.stage_tools, repair: { evidence: [], submit: "send_patch", fallback_submit: 42 } } },
-    { compute_tools: [42] },
+    { stage_tools: { ...researchTools.stage_tools, author: { evidence: [], check: 42, submit: "submit_draft" } } },
+    { system_prompt: "" },
+    { run_id: 2 },
+    { profile_sha256: "unexpected" },
   ];
   for (const context of invalid) {
-    const w = worker([], () => done, { context });
-    await assert.rejects(w.run, { code: 2 });
-    assert.equal(w.requests.length, 0);
+    const bad = worker([], () => done, { context, memory: true });
+    await assert.rejects(bad.run, { code: 2 });
+    assert.equal(bad.requests.length, 0);
   }
-});
-
-test("replay submits the frozen draft and stops after the configured review correction", async () => {
-  const w = worker([["submit_draft"], ["review_decide"], ["review_decide"]], name => name === "submit_draft" ? review : rejected, { replay: true });
-  await w.run();
-  assert.deepEqual(w.audits.map(a => a.step), ["compose", "review", "review"]);
-  assert.deepEqual(w.requests.map(r => r.tools), [["submit_draft"], ["review_decide"], ["review_decide"]]);
+  const badReceipt = worker([["submit_draft"]], () => ({ ...review, system_prompt: undefined }), { memory: true });
+  await assert.rejects(badReceipt.run, { code: 1 });
+  assert.deepEqual(badReceipt.events, ["record_call", "audit settled", "submit_draft", "closed"]);
 });
 
 test("the in-memory MCP transport carries the same worker protocol as the stdio pipe", async () => {
   const runs = [];
   for (const memory of [false, true]) {
-    const w = worker([["submit_draft"], ["review_decide"]], name => name === "submit_draft" ? review : done,
-      { replay: true, memory });
+    const w = worker([["submit_draft"], ["review_decide"]], name => name === "submit_draft" ? review : done, { memory });
     await w.run();
     runs.push({ events: w.events, steps: w.audits.map(a => a.step), tools: w.requests.map(r => r.tools) });
   }
@@ -399,25 +448,25 @@ test("each provider attempt is charged to the call budget and audited before a t
   const reply = (name: string) => name === "submit_draft" ? review : done;
   const attempts = (w: ReturnType<typeof worker>) =>
     w.audits.map(a => [a.step, a.error_kind, ((a.identity as JsonObject).parameters as JsonObject).attempt]);
-  const transient = worker(turns(), reply, { budget: 3, replay: true, memory: true });
+  const transient = worker(turns(), reply, { budget: 3, memory: true });
   await transient.run();
   assert.equal(transient.requests.length, 3);
   assert.deepEqual(transient.requests[1].messages, transient.requests[0].messages);
-  assert.deepEqual(attempts(transient), [["compose", "provider_error", 1], ["compose", null, 2], ["review", null, 1]]);
+  assert.deepEqual(attempts(transient), [["author", "provider_error", 1], ["author", null, 2], ["review", null, 1]]);
   assert.deepEqual(transient.audits.map(a => a.usage), [usage, usage, usage]);
   assert.deepEqual(transient.audits.map(a => a.response === null), [true, false, false]);
   // The retry spent the call the required review needed.
-  const spent = worker(turns(), reply, { budget: 2, replay: true, memory: true });
-  await assert.rejects(spent.run, { code: 4 });
+  const spent = worker(turns(), reply, { budget: 2, memory: true });
+  await assert.rejects(spent.run, { code: 4, message: "budget_exhausted" });
   assert.equal(spent.requests.length, 2);
   const unpaid = worker(turns(), reply, { budget: 1, memory: true });
   await assert.rejects(unpaid.run, { code: 3, message: "provider_error" });
   assert.equal(unpaid.requests.length, 1);
-  assert.deepEqual(attempts(unpaid), [["explore", "provider_error", 1]]);
+  assert.deepEqual(attempts(unpaid), [["author", "provider_error", 1]]);
   const fatal = worker([{ error: "private vendor detail" }, ["submit_draft"]], () => done, { memory: true });
   await assert.rejects(fatal.run, { code: 3, message: "provider_error" });
   assert.equal(fatal.requests.length, 1);
-  assert.deepEqual(attempts(fatal), [["explore", "provider_error", 1]]);
+  assert.deepEqual(attempts(fatal), [["author", "provider_error", 1]]);
 });
 
 function assertTruncationRetry(request: Request, names: string[]) {
@@ -433,82 +482,40 @@ function assertTruncationRetry(request: Request, names: string[]) {
 
 const incomplete = { code: 3, message: "incomplete:length" };
 
-test("truncated evidence tools produce native errors without consuming an acquisition or stale round", async () => {
-  const w = worker([["macro"], { truncated: ["macro", "submit_draft"] }, ["macro"], ["submit_draft"]], name =>
-    name === "macro" ? { result: "cached evidence", charged: false, evidence_delta: 0 } : done,
-    { profile: { ...profile, limits: { ...profile.limits, acquisition_rounds: 2 } }, memory: true });
-  await w.run();
-  assert.deepEqual(w.audits.map(a => [a.stop_reason, a.error_kind]),
-    [["toolUse", null], ["length", null], ["toolUse", null], ["toolUse", null]]);
-  assert.deepEqual((w.audits[1].response as JsonObject).content,
-    w.requests[2].messages.findLast(m => m.role === "assistant")!.content);
-  assert.deepEqual(w.requests[2].tools, w.requests[0].tools);
-  assertTruncationRetry(w.requests[2], ["macro", "submit_draft"]);
-  assert.deepEqual(w.requests[3].tools, ["submit_draft"]);
-  assert.deepEqual(w.events.filter(e => !["record_call", "audit settled"].includes(e)),
-    ["macro", "macro", "no_new_evidence", "submit_draft", "closed"]);
+test("pi native truncation recovery retries truncated tool batches within budget and rejects text-only or wrong-model cuts", async () => {
+  // Multiple truncated tool calls recover natively in the same session without a hardcoded 1-retry cap.
+  const w = worker([
+    { truncated: ["macro", "submit_draft"] }, { truncated: ["submit_draft"] }, ["submit_draft"],
+    { truncated: ["review_decide"] }, ["review_decide"],
+  ], name => name === "submit_draft" ? review : done, { budget: 10, memory: true });
+  assert.deepEqual(await w.run(), { status: "complete" });
+  assert.deepEqual(w.audits.map(a => [a.step, a.stop_reason, a.error_kind]), [
+    ["author", "length", null], ["author", "length", null], ["author", "toolUse", null],
+    ["review", "length", null], ["review", "toolUse", null],
+  ]);
+  assertTruncationRetry(w.requests[1], ["macro", "submit_draft"]);
+  assertTruncationRetry(w.requests[2], ["submit_draft"]);
+  assertTruncationRetry(w.requests[4], ["review_decide"]);
   assert.deepEqual(w.modelErrors, []);
-});
 
-test("each research ask can recover one truncated submission, including a patch and successive reviewer asks", async () => {
-  const turns = ["submit_draft", "review_decide", "submit_patch", "review_decide"]
-    .flatMap((name): Turn[] => [{ truncated: [name] }, [name]]);
-  const receipts = [review, repair, review, done];
-  const w = worker(turns, () => receipts.shift()!, { memory: true });
-  await w.run();
-  for (const [i, submit] of ["submit_draft", "review_decide", "submit_patch", "review_decide"].entries()) {
-    const first = w.requests[2 * i], retry = w.requests[2 * i + 1];
-    assert.deepEqual(first.messages.map(m => m.role), ["system", "user"]);
-    assertTruncationRetry(retry, [submit]);
-    assert.deepEqual(retry.tools, first.tools);
-  }
-  assert.deepEqual(w.events.filter(e => !["record_call", "audit settled"].includes(e)),
-    ["submit_draft", "review_decide", "submit_patch", "review_decide", "closed"]);
-});
+  // Text-only truncation (no tool calls) remains terminal incomplete:length.
+  const textOnly = worker([{ truncated: "unfinished text" }], () => done, { budget: 2, memory: true });
+  await assert.rejects(textOnly.run, incomplete);
+  assert.equal(textOnly.requests.length, 1);
+  assert.deepEqual(textOnly.modelErrors, [{ kind: incomplete.message }]);
+  assert.equal(textOnly.audits[0].response, null);
 
-test("a truncated review decision counts toward the review format correction limit", async () => {
-  const w = worker([["submit_draft"], { truncated: ["review_decide"] }, ["review_decide"]],
-    name => name === "submit_draft" ? review : rejected, { replay: true, memory: true });
-  await w.run();
-  assert.deepEqual(w.audits.map(a => [a.step, a.stop_reason]),
-    [["compose", "toolUse"], ["review", "length"], ["review", "toolUse"]]);
-  assertTruncationRetry(w.requests[2], ["review_decide"]);
-  assert.deepEqual(w.events.filter(e => !["record_call", "audit settled"].includes(e)), ["submit_draft", "review_decide", "closed"]);
-});
+  // Truncated tool call on the last available call stops via budget_exhausted with zero extra requests.
+  const lastCallCut = worker([{ truncated: ["submit_draft"] }], () => done, { budget: 1, memory: true });
+  await assert.rejects(lastCallCut.run, { code: 4, message: "budget_exhausted" });
+  assert.equal(lastCallCut.requests.length, 1);
 
-test("research reports terminal length for a second truncation, text alone, or an exhausted call budget", async () => {
-  const cut = { truncated: ["submit_draft"] };
-  for (const [turns, budget] of [
-    [[cut, cut], 3], [[{ truncated: "unfinished text" }], 2], [[cut], 1],
-  ] as [Turn[], number][]) {
-    const w = worker(turns, () => done, { budget, replay: true, memory: true });
-    await assert.rejects(w.run, incomplete);
-    assert.equal(w.requests.length, turns.length);
-    assert.deepEqual(w.audits.map(a => [a.stop_reason, a.error_kind]),
-      turns.map((_, i) => ["length", i === turns.length - 1 ? incomplete.message : null]));
-    assert.deepEqual(w.modelErrors, [{ kind: incomplete.message }]);
-    assert.equal(w.audits.at(-1)!.response, null);
-    assert.deepEqual(w.events.filter(e => !["record_call", "audit settled"].includes(e)), ["research/model_error", "closed"]);
-  }
-});
-
-test("a truncated response from the wrong model is rejected before recovery", async () => {
-  const w = worker([{ truncated: ["submit_draft"], model: "unexpected-model" }], () => done, { memory: true });
-  await assert.rejects(w.run, { code: 3, message: "invalid_output" });
-  assert.equal(w.requests.length, 1);
-  const [audit] = w.audits;
-  assert.deepEqual([audit.stop_reason, audit.error_kind, audit.response], ["length", "invalid_output", null]);
-});
-
-test("evidence retries spend only calls above the draft reserve", async () => {
-  for (const [budget, attemptCount] of [[5, 1], [6, 2]]) {
-    const w = worker([{ error: "Connection closed." }, { error: "Connection closed." }], () => done,
-      { budget, memory: true });
-    await assert.rejects(w.run, { code: 3, message: "provider_error" });
-    assert.equal(w.requests.length, attemptCount);
-    assert.ok(w.requests[0].tools.includes("macro"));
-    assert.deepEqual(w.audits.map(audit => audit.error_kind), Array(attemptCount).fill("provider_error"));
-  }
+  // Truncated response from an unexpected model is rejected before recovery.
+  const wrongModel = worker([{ truncated: ["submit_draft"], model: "unexpected-model" }], () => done, { memory: true });
+  await assert.rejects(wrongModel.run, { code: 3, message: "invalid_output" });
+  assert.equal(wrongModel.requests.length, 1);
+  assert.deepEqual([wrongModel.audits[0].stop_reason, wrongModel.audits[0].error_kind, wrongModel.audits[0].response],
+    ["length", "invalid_output", null]);
 });
 
 test("abort during retry backoff reports a terminal timeout after auditing the provider error", async () => {
@@ -529,16 +536,18 @@ test("research session identity follows the initial system instructions and tool
   for (const [budget, system_prompt, prompt] of [
     [30, "author instructions", "first user question"],
     [30, "author instructions", "second user question"],
+    [4, "author instructions", "first user question"],
     [30, "different author instructions", "first user question"],
-    [limits.draft_call_reserve, "author instructions", "first user question"],
   ] as const) {
-    const w = worker([["submit_draft"]], () => done, { budget, context: { system_prompt, prompt }, memory: true });
+    const w = worker([["submit_draft"], ["review_decide"]], name => name === "submit_draft" ? review : done,
+      { budget, context: { system_prompt, prompt }, memory: true });
     await w.run();
     ids.push(auditedSessionId(w.audits[0]));
   }
   assert.match(ids[0], /^[a-f0-9]{32}$/);
   assert.equal(ids[0], ids[1]);
-  assert.notEqual(ids[0], ids[2]);
+  // Without tool stripping, low budget keeps the exact same tool set and cache key.
+  assert.equal(ids[0], ids[2]);
   assert.notEqual(ids[0], ids[3]);
 });
 
@@ -552,49 +561,6 @@ test("audit rejection and provider errors end the process path before any tool s
   assert.equal(provider.audits[0].error_kind, "provider_error");
   assert.equal(provider.audits[0].response, null);
   assert.doesNotMatch(JSON.stringify(provider.audits), /private vendor detail/);
-});
-
-test("the run deadline aborts the active model and records its final usage", async () => {
-  const w = worker([{ waitForAbort: true }], () => done, { remainingMs: 80 });
-  await assert.rejects(w.run, { code: 3, message: "timeout" });
-  assert.equal(w.audits[0].stop_reason, "aborted");
-  assert.equal(w.requests.length, 1);
-  assert.deepEqual(w.audits[0].usage, usage);
-  assert.deepEqual(w.events, ["record_call", "audit settled", "closed"]);
-});
-
-test("the effective budget reserves submission and distinguishes an unreviewed draft from a failed check", async () => {
-  const insufficient = worker([["submit_draft"]], () => review, { budget: 1 });
-  await assert.rejects(insufficient.run, { code: 4 });
-  assert.deepEqual(insufficient.requests.map(r => r.tools), [["submit_draft"]]);
-  const mechanical = worker([["submit_draft"]], () => repair, { budget: 1 });
-  await mechanical.run();
-  assert.deepEqual(mechanical.requests.map(r => r.tools), [["submit_draft"]]);
-});
-
-test("review_rounds counts independent reviews, not drafts the mechanical check sent back", async () => {
-  // Runs 154, 163, 231 and 275 ended after one review when a check failure used up a round.
-  const patches = [review, repair, review, review];
-  const w = worker([["submit_draft"], ["submit_patch"], ["review_decide"], ["submit_patch"], ["submit_patch"],
-    ["review_decide"], ["submit_patch"], ["review_decide"]], name => {
-    if (name === "submit_draft") return repair;
-    if (name === "submit_patch") return patches.shift()!;
-    return repair;
-  });
-  await w.run();
-  assert.deepEqual(w.audits.map(a => a.step),
-    ["explore", "repair", "review", "repair", "repair", "review", "repair", "review"]);
-});
-
-test("research verifies run and profile identity and requires non-empty worker instructions", async () => {
-  for (const context of [{ system_prompt: "" }, { run_id: 2 }, { profile_sha256: "unexpected" }] as JsonObject[]) {
-    const w = worker([], () => done, { context, memory: true });
-    await assert.rejects(w.run, { code: 2 });
-    assert.equal(w.requests.length, 0);
-  }
-  const receipt = worker([["submit_draft"]], () => ({ ...review, system_prompt: undefined }), { memory: true });
-  await assert.rejects(receipt.run, { code: 1 });
-  assert.deepEqual(receipt.events, ["record_call", "audit settled", "submit_draft", "closed"]);
 });
 
 const capitalContext = "capital://task/context";
@@ -641,7 +607,7 @@ function capitalWorker(turns: Turn[], {
       }
       result = { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: "error" in data };
     }
-    return { jsonrpc: "2.0", id, result };
+    return { jsonrpc: "2.0" as const, id, result };
   }
   const work = (client: McpClient) => runCapital(client, pi, models, profile, fakeStream(turns, requests), 1);
   return { events, requests, audits, run: () => overPipe(respond, work, events) };
@@ -664,7 +630,6 @@ test("capital corrections keep the frozen materials and expose evaluate_legs and
 });
 
 test("capital supports multi-turn evaluate_legs, error recovery, and seals on accepted submit_proposal", async () => {
-  // Multi-turn evaluate_legs -> error recovery -> evaluate_legs + submit_proposal -> sealed blocks trailing calls.
   const w = capitalWorker(
     [["evaluate_legs"], ["evaluate_legs"], ["submit_proposal", "evaluate_legs"], ["evaluate_legs", "submit_proposal"]],
     {
@@ -693,7 +658,6 @@ test("capital supports multi-turn evaluate_legs, error recovery, and seals on ac
     ["evaluate_legs", false],
   ]);
 
-  // Once submit_proposal succeeds, sealed terminates the turn and prevents any trailing tool calls.
   const sealed = capitalWorker([["submit_proposal", "evaluate_legs", "submit_proposal"]]);
   await sealed.run();
   assert.equal(sealed.requests.length, 1);
@@ -703,7 +667,6 @@ test("capital supports multi-turn evaluate_legs, error recovery, and seals on ac
     "closed",
   ]);
 
-  // Penultimate attempt calling only evaluate_legs steers the final attempt to call submit_proposal directly.
   const finalSteer = capitalWorker([
     ["evaluate_legs"],
     ["evaluate_legs"],
@@ -718,9 +681,9 @@ test("capital supports multi-turn evaluate_legs, error recovery, and seals on ac
 });
 
 test("capital stops with a protocol error on audit rejection or an invalid task", async () => {
-  const rejected = capitalWorker([["submit_proposal"]], { auditError: true });
-  await assert.rejects(rejected.run, { code: 1, message: "record_call failed" });
-  assert.deepEqual(rejected.events, [capitalContext, "record_call", "audit settled", "closed"]);
+  const rejectedAudit = capitalWorker([["submit_proposal"]], { auditError: true });
+  await assert.rejects(rejectedAudit.run, { code: 1, message: "record_call failed" });
+  assert.deepEqual(rejectedAudit.events, [capitalContext, "record_call", "audit settled", "closed"]);
 
   for (const invalid of [{ system_prompt: "" }, { task_id: 2 }, { profile_sha256: "unexpected" }]) {
     const w = capitalWorker([], { context: { ...task, ...invalid } });
@@ -729,25 +692,26 @@ test("capital stops with a protocol error on audit rejection or an invalid task"
   }
 });
 
-test("capital retries one truncated batch while an attempt remains and executes only its completed submission", async () => {
+test("capital uses pi native truncation recovery within attempts and rejects text-only cuts", async () => {
   const cut = { truncated: ["evaluate_legs", "submit_proposal"] };
-  const w = capitalWorker([cut, ["submit_proposal"]], { context: { ...task, max_attempts: 2 } });
+  const w = capitalWorker([cut, cut, ["submit_proposal"]], { context: { ...task, max_attempts: 3 } });
   await w.run();
-  assert.deepEqual(w.audits.map(a => [a.stop_reason, a.error_kind]), [["length", null], ["toolUse", null]]);
+  assert.deepEqual(w.audits.map(a => [a.stop_reason, a.error_kind]), [["length", null], ["length", null], ["toolUse", null]]);
   assertTruncationRetry(w.requests[1], cut.truncated);
-  assert.deepEqual(w.events, [capitalContext, "record_call", "audit settled", "record_call", "audit settled", "submit_proposal", "closed"]);
+  assertTruncationRetry(w.requests[2], cut.truncated);
+  assert.deepEqual(w.events, [capitalContext, "record_call", "audit settled", "record_call", "audit settled",
+    "record_call", "audit settled", "submit_proposal", "closed"]);
 
-  for (const [turns, max_attempts] of [
-    [[cut, cut], 3], [[{ truncated: "unfinished text" }], 2], [[cut], 1],
-  ] as [Turn[], number][]) {
-    const terminal = capitalWorker(turns, { context: { ...task, max_attempts } });
-    await assert.rejects(terminal.run, incomplete);
-    assert.equal(terminal.requests.length, turns.length);
-    assert.equal(terminal.audits.at(-1)!.response, null);
-    assert.deepEqual(terminal.audits.map(a => [a.stop_reason, a.error_kind]),
-      turns.map((_, i) => ["length", i === turns.length - 1 ? incomplete.message : null]));
-    assert.deepEqual(terminal.events.filter(e => !["record_call", "audit settled"].includes(e)), [capitalContext, "closed"]);
-  }
+  // Text-only truncation fails with incomplete:length.
+  const textCut = capitalWorker([{ truncated: "unfinished text" }], { context: { ...task, max_attempts: 2 } });
+  await assert.rejects(textCut.run, incomplete);
+  assert.equal(textCut.requests.length, 1);
+  assert.equal(textCut.audits[0].response, null);
+
+  // Truncated tool batch on the last attempt stops without firing another model request.
+  const exhausted = capitalWorker([cut], { context: { ...task, max_attempts: 1 } });
+  await exhausted.run();
+  assert.equal(exhausted.requests.length, 1);
 });
 
 test("PI_RUNTIME accepts a release root and loads all sibling packages", async (t) => {
@@ -822,14 +786,13 @@ test("model resolution ignores agentDir/extensions and audits the explicitly loa
   assert.equal(resolved.reviewer!.model_source, "extension");
   assert.deepEqual(resolved.reviewer!.extension, { path: extension });
 
-  // Audit records emitted during review carry the resolved extension source and path.
   const audits: JsonObject[] = [];
   const requests: Request[] = [];
   const events: string[] = [];
   const tools = [...controls, ...evidence];
   const runContext = {
-    run_id: 1, mode: "run", effective_model_call_limit: 10, remaining_ms: 60_000,
-    profile_sha256: extProfile.sha256, system_prompt: "author", prompt: "research", output_schema: "{}", ...researchTools,
+    run_id: 1, effective_model_call_limit: 10, remaining_ms: 600_000,
+    profile_sha256: extProfile.sha256, system_prompt: "author", prompt: "research", ...researchTools,
   };
   await overPipe(async ({ id, method, params }) => {
     if (id === undefined) return;
@@ -888,7 +851,6 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
     assert.fail(`Unexpected capital request ${method}`);
   };
 
-  // A task over the attempt limit reaches the capital runner after author resolution, before any model call.
   const capitalLimit = await runCliWithMcp(
     ["capital", "--task-id", "1", "--profile", brokenReviewerPath],
     { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
@@ -897,7 +859,6 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
   assert.equal(capitalLimit.code, 4, capitalLimit.stderr);
   assert.match(capitalLimit.stderr, /attempt limit/i);
 
-  // Research mode DOES use reviewer -> exits 2 naming role, model and reason.
   const researchBad = await runCliWithMcp(
     ["run", "--run-id", "1", "--profile", brokenReviewerPath],
     { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
@@ -907,7 +868,6 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
   assert.match(researchBad.stderr, /reviewer/);
   assert.match(researchBad.stderr, /broken-provider\/no-such-reviewer/);
 
-  // Missing credentials on the role used by capital -> exits 2 naming role, model and reason.
   const missingCreds = await runCliWithMcp(
     ["capital", "--task-id", "1", "--profile", brokenReviewerPath],
     { PI_AGENT_DIR: cliDir },
@@ -917,6 +877,14 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
   assert.match(missingCreds.stderr, /author/);
   assert.match(missingCreds.stderr, /openai\/gpt-4o/);
   assert.match(missingCreds.stderr, /No configured credentials/);
+
+  // Removed --replay flag is rejected at CLI parse time.
+  const removedReplay = await runCliWithMcp(
+    ["run", "--run-id", "1", "--replay", "7", "--profile", profilePath],
+    { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
+    capitalResponder,
+  );
+  assert.equal(removedReplay.code, 2);
 });
 
 async function runCheck(profileArg: string, env: Record<string, string | undefined>) {
@@ -949,7 +917,6 @@ test("check resolves both roles with credentials and reports pi version and prof
   assert.equal(missingCreds.stdout, "");
   assert.match(missingCreds.stderr, /No configured credentials for author \(openai\/gpt-4o\)/);
 
-  // Unlike capital, check also resolves the reviewer a research run needs.
   const brokenPath = join(checkDir, "broken-reviewer.json");
   const broken = JSON.parse(await readFile(profilePath, "utf8"));
   broken.roles.reviewer = { ...config, provider: "broken-provider", model: "no-such-reviewer" };
@@ -961,7 +928,6 @@ test("check resolves both roles with credentials and reports pi version and prof
 });
 
 test("check names the pi version and missing symbol when an internal build module moves", async (t) => {
-  // A release whose coding-agent package keeps its public entry but lacks the dist/core files the runner falls back to.
   const release = await mkdtemp(join(tmpdir(), "pi-moved-"));
   t.after(() => rm(release, { recursive: true, force: true }));
   const scope = join(release, "node_modules/@earendil-works");
@@ -978,7 +944,6 @@ test("check names the pi version and missing symbol when an internal build modul
   assert.equal(store.code, 2);
   assert.match(store.stderr, new RegExp(`Incompatible pi ${pi.version.replaceAll(".", "\\.")}: FileModelsStore .*dist/core/models-store\\.js \\(ERR_MODULE_NOT_FOUND\\)`));
 
-  // The loader is required only when PI_EXTENSION is configured, and then checked before any model resolves.
   await writeFile(join(dist, "core/models-store.js"), `export * from ${real("core/models-store.js")};`);
   assert.equal((await runCheck(profilePath, env)).code, 0);
   const loader = await runCheck(profilePath, { ...env, PI_EXTENSION: join(release, "provider.mjs") });
@@ -1017,15 +982,13 @@ for (const kind of ["research", "capital"] as const) {
             return [tool.name, tool.strict];
           }));
         if (kind === "research") {
-          const { explore, compose, review, repair } = context.stage_tools;
-          assert.deepEqual(context.compute_tools, ["calculate", "valuation"]);
-          assert.deepEqual(explore.evidence, names.filter(name => !controls.includes(name)).sort());
-          assert.deepEqual([compose.evidence, review.evidence], [[], []]);
-          assert.deepEqual([compose.submit, review.submit, repair.submit, repair.fallback_submit],
-            [explore.submit, "review_decide", "submit_patch", explore.submit]);
-          // pi 1.8.0 has no strict form for the submissions' object unions; valuation's free-form object would
-          // be closed to {} and is rejected by Codex.
-          const plain = ["submit_draft", "review_decide", "submit_patch", "valuation"];
+          const { author, review: reviewStage } = context.stage_tools;
+          assert.deepEqual(Object.keys(context.stage_tools).sort(), ["author", "review"]);
+          assert.deepEqual(author.evidence, names.filter(name => !controls.includes(name)).sort());
+          assert.equal(author.check, "check_draft");
+          assert.equal(author.submit, "submit_draft");
+          assert.deepEqual(reviewStage, { evidence: [], submit: "review_decide" });
+          const plain = ["check_draft", "submit_draft", "review_decide", "valuation"];
           const strict = strictOf(declared.filter(tool => tool.name !== "record_call").map(tool => ({
             name: tool.name, description: tool.description ?? "", parameters: tool.inputSchema,
             ...researchSampling(tool.inputSchema),
@@ -1040,7 +1003,19 @@ for (const kind of ["research", "capital"] as const) {
           const [content] = result.content;
           assert.ok(content.type === "text");
           assert.equal(JSON.parse(content.text).result.values.result, "-309.42");
-          await client.request("research/acquisition_stop", { reason: "round_limit" });
+          // check_draft is zero-side-effect even when called with a mechanically invalid draft.
+          const preflight = await client.callTool("check_draft", {
+            draft: {
+              verdict: "需要谨慎", summary: "营收 99999 亿元", gaps: [],
+              risks: [{ text: "风险", cites: [{ ref: "T.op_cash" }] }],
+              business: [{ text: "业务", cites: [{ ref: "T.op_cash" }] }],
+              financial: [{ text: "财务", cites: [{ ref: "T.op_cash" }] }],
+            },
+          });
+          assert.ok(!preflight.isError);
+          const preflightData = preflight.structuredContent as { ok: boolean; problems: unknown[] };
+          assert.equal(preflightData.ok, false);
+          assert.ok(preflightData.problems.length > 0);
           await client.request("research/model_error", { kind: "incomplete:length" });
         } else {
           assert.deepEqual(names.sort(), ["evaluate_legs", "record_call", "submit_proposal"]);
@@ -1075,13 +1050,12 @@ for (const kind of ["research", "capital"] as const) {
 }
 
 test("SIGTERM aborts in-flight streaming immediately and drains settleCredentialWrites and cleanupSessionResources", async (t) => {
-  // 1. Direct AbortSignal wiring for both runResearch and runCapital aborts active streams immediately.
   const researchAbort = new AbortController();
   const rRequests: Request[] = [];
   const rEvents: string[] = [];
   const rContext = {
-    run_id: 1, mode: "run", effective_model_call_limit: 10, remaining_ms: 60_000,
-    profile_sha256: profile.sha256, system_prompt: "author", prompt: "research", output_schema: "{}", ...researchTools,
+    run_id: 1, effective_model_call_limit: 10, remaining_ms: 600_000,
+    profile_sha256: profile.sha256, system_prompt: "author", prompt: "research", ...researchTools,
   };
   const researchRun = overPipe(async ({ id, method, params }) => {
     if (id === undefined) return;
@@ -1115,7 +1089,6 @@ test("SIGTERM aborts in-flight streaming immediately and drains settleCredential
   capitalAbort.abort();
   await assert.rejects(capitalRun, { code: 143, message: "SIGTERM" });
 
-  // 2. End-to-end subprocess SIGTERM test against real PI_RUNTIME verifying main.ts drains settleCredentialWrites() & cleanupSessionResources().
   const sigDir = await mkdtemp(join(tmpdir(), "pi-sigterm-"));
   t.after(() => rm(sigDir, { recursive: true, force: true }));
   const traceFile = join(sigDir, "drain-trace.log");
@@ -1155,8 +1128,8 @@ ModelRuntime.prototype.streamSimple = function(model, _context, options) {
 `);
 
   const sigRunContext = {
-    run_id: 1, mode: "run", effective_model_call_limit: 10, remaining_ms: 60_000,
-    profile_sha256: profile.sha256, system_prompt: "author", prompt: "analyze", output_schema: "{}", ...researchTools,
+    run_id: 1, effective_model_call_limit: 10, remaining_ms: 600_000,
+    profile_sha256: profile.sha256, system_prompt: "author", prompt: "analyze", ...researchTools,
   };
 
   const child = spawn(process.execPath, ["--import", pathToFileURL(preloadPath).href, "agent-runner/main.ts", "run", "--run-id", "1", "--profile", profilePath], {
@@ -1186,7 +1159,6 @@ ModelRuntime.prototype.streamSimple = function(model, _context, options) {
     if (!child.stdin.destroyed) child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
   });
 
-  // Wait until the child enters streamSimple, then send SIGTERM.
   const waitDeadline = Date.now() + 10_000;
   while (Date.now() < waitDeadline) {
     assert.equal(child.exitCode, null, `Child exited prematurely with ${child.exitCode}: ${stderr}`);
@@ -1207,129 +1179,4 @@ ModelRuntime.prototype.streamSimple = function(model, _context, options) {
   assert.ok(elapsedMs < 5_000, `Expected fast SIGTERM drain, took ${elapsedMs}ms`);
   const trace = (await readFile(traceFile, "utf8")).trim().split("\n");
   assert.deepEqual(trace, ["streamAborted", "settleCredentialWrites", "cleanupSessionResources"]);
-});
-
-test("warm repair keeps the author prefix and tool delta across mechanical and post-review repairs", async () => {
-  const warmRepair = {
-    status: "repair", system_prompt: "cold repair instructions", prompt: "cold huge material",
-    continuation_prompt: "fix issue answer[0] compact delta",
-  };
-  let decisions = 0;
-  const w = worker([
-    ["peers"], ["submit_draft"], ["submit_patch"], ["review_decide"], ["submit_patch"], ["review_decide"],
-  ], name => {
-    if (name === "peers") return { charged: true, evidence_delta: 1 };
-    if (name === "submit_draft") return warmRepair;
-    if (name === "submit_patch") return review;
-    return decisions++ === 0 ? warmRepair : done;
-  }, { memory: true });
-  await w.run();
-  assert.deepEqual(w.audits.map(a => a.step), ["explore", "explore", "repair", "review", "repair", "review"]);
-  // Warm repair extends the explore prefix with compact toolResult {"status":"repair"} and a tool delta.
-  assert.deepEqual(w.requests[2].messages.slice(0, w.requests[1].messages.length), w.requests[1].messages);
-  assert.deepEqual(w.requests[4].messages.slice(0, w.requests[2].messages.length), w.requests[2].messages);
-  assert.deepEqual(w.requests[2].tools, ["calculate", "macro", "submit_patch"]);
-  assert.deepEqual(w.requests[4].tools, ["calculate", "macro", "submit_patch"]);
-  const serializedWarm = JSON.stringify(w.requests[2].messages) + JSON.stringify(w.requests[4].messages);
-  assert.doesNotMatch(serializedWarm, /cold huge material/);
-  assert.match(serializedWarm, /fix issue answer\[0\] compact delta/);
-  // Isolated reviews remain fresh standalone sessions on the reviewer role with zero author history.
-  for (const idx of [3, 5]) {
-    assert.deepEqual(w.requests[idx].messages.map(m => m.role), ["system", "user"]);
-    assert.equal(w.requests[idx].model, "gpt-4o-mini");
-    assert.doesNotMatch(JSON.stringify(w.requests[idx].messages), /initial material|author instructions|fix issue answer/);
-  }
-});
-
-test("distinct repair role bypasses warm continuation and launches a cold repair agent", async () => {
-  const splitProfile: Profile = {
-    ...profile,
-    roles: { ...profile.roles, reviewer: { ...config, model: "gpt-4o-mini" } },
-    role_for: { ...profile.role_for, repair: "reviewer" },
-  };
-  const warmRepair = {
-    status: "repair", system_prompt: "cold repair instructions", prompt: "cold repair material",
-    continuation_prompt: "should be ignored when role_for.repair differs",
-  };
-  let patches = 0;
-  const w = worker([["submit_draft"], ["submit_patch"], ["review_decide"]], name => {
-    if (name === "submit_draft") return warmRepair;
-    if (name === "submit_patch") return patches++ ? warmRepair : review;
-    return done;
-  }, { profile: splitProfile, memory: true });
-  await w.run();
-  assert.deepEqual(w.audits.map(a => a.step), ["explore", "repair", "review"]);
-  assert.equal(w.requests[1].model, "gpt-4o-mini");
-  assert.deepEqual(w.requests[1].messages.map(m => m.role), ["system", "user"]);
-  assert.match(JSON.stringify(w.requests[1].messages), /cold repair material/);
-  assert.doesNotMatch(JSON.stringify(w.requests[1].messages), /should be ignored/);
-});
-
-test("invalid submit_patch during warm repair falls back to submit_draft tool delta", async () => {
-  const warmRepair = {
-    status: "repair", system_prompt: "cold repair instructions", prompt: "cold huge material",
-    continuation_prompt: "fix issue answer[0] compact delta",
-  };
-  let reviews = 0;
-  const w = worker([
-    ["submit_draft"], ["submit_patch"], ["submit_draft"], ["review_decide"],
-  ], name => {
-    if (name === "submit_draft") return reviews++ === 0 ? warmRepair : review;
-    if (name === "submit_patch") return rejected;
-    return done;
-  }, { memory: true });
-  await w.run();
-  assert.deepEqual(w.audits.map(a => a.step), ["explore", "repair", "repair", "review"]);
-  assert.deepEqual(w.requests[1].tools, ["calculate", "macro", "submit_patch"]);
-  assert.deepEqual(w.requests[2].tools, ["calculate", "macro", "submit_draft"]);
-  assert.match(JSON.stringify(w.requests[2].messages.at(-1)), /补丁无效，请用 submit_draft 提交一份完整修订稿/);
-});
-
-test("warm repair resets control to submit_patch and rewrite quota after a prior submit_draft fallback", async () => {
-  const warmRepair = {
-    status: "repair", system_prompt: "cold repair instructions", prompt: "cold huge material",
-    continuation_prompt: "fix issue answer[0] compact delta",
-  };
-  let reviews = 0;
-  let decisions = 0;
-  const w = worker([
-    ["submit_draft"],
-    ["submit_patch"], ["submit_draft"], ["review_decide"],
-    ["submit_patch"], ["submit_draft"], ["review_decide"],
-  ], name => {
-    if (name === "submit_draft") return reviews++ === 0 ? warmRepair : review;
-    if (name === "submit_patch") return rejected;
-    return decisions++ === 0 ? warmRepair : done;
-  }, { memory: true });
-  await w.run();
-  assert.deepEqual(w.audits.map(a => a.step), ["explore", "repair", "repair", "review", "repair", "repair", "review"]);
-  assert.deepEqual(w.requests[4].tools, ["calculate", "macro", "submit_patch"]);
-  assert.deepEqual(w.requests[5].tools, ["calculate", "macro", "submit_draft"]);
-});
-
-test("warm repair exits without cold fallback when review_rounds or draft_call_reserve is exhausted", async () => {
-  const warmRepair = {
-    status: "repair", system_prompt: "cold repair instructions", prompt: "cold huge material",
-    continuation_prompt: "fix issue answer[0] compact delta",
-  };
-  const roundLimited: Profile = {
-    ...profile,
-    limits: { ...profile.limits, review_rounds: 1 },
-  };
-  const byReviews = worker([
-    ["submit_draft"], ["submit_patch"], ["review_decide"],
-  ], name => {
-    if (name === "submit_draft") return warmRepair;
-    if (name === "submit_patch") return review;
-    return warmRepair;
-  }, { profile: roundLimited, memory: true });
-  await byReviews.run();
-  assert.deepEqual(byReviews.audits.map(a => a.step), ["explore", "repair", "review"]);
-
-  // budget: 5 with draft_call_reserve: 4 spends 2 calls (peers + submit_draft), leaving 3 < 4.
-  const byReserve = worker([
-    ["peers"], ["submit_draft"],
-  ], name => (name === "peers" ? { charged: true, evidence_delta: 1 } : warmRepair), { budget: 5, memory: true });
-  await byReserve.run();
-  assert.deepEqual(byReserve.audits.map(a => a.step), ["explore", "explore"]);
 });

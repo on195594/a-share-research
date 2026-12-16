@@ -268,12 +268,10 @@ def _serve_process(args: list[str], session, deadline: float, *, profile: ModelP
         raise WorkerShutdown("worker 收到 SIGTERM，子进程已排空退出")
 
 
-def run_research(session: ResearchSession, *, replay_of: int | None = None) -> None:
-    args = ["run", "--run-id", str(session.run_id)]
-    if replay_of is not None:
-        args.extend(["--replay", str(replay_of)])
+def run_research(session: ResearchSession) -> None:
     active = session.active_profile
-    _serve_process(args, session, session.deadline, profile=active.profile, profile_bytes=active.raw)
+    _serve_process(["run", "--run-id", str(session.run_id)], session, session.deadline,
+                   profile=active.profile, profile_bytes=active.raw)
 
 
 def run_capital(session) -> None:

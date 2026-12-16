@@ -113,10 +113,10 @@ def test_stance_calc_freezes_scoring_inputs():
     assert research.stance_calc({'action': '现在分批'}, calc, '2026-10-26') == {'action': '现在分批'}
 
 
-def test_patch_publish_and_review_target():
-    merged = drafts.merge_repair_patch(report(), {'stance': deepcopy(EVIDENCE)}, [], MATERIAL)
-    assert merged['stance'] == EVIDENCE and drafts.published(merged)['stance'] == EVIDENCE
-    assert reviewing.target_exists('stance', merged)
+def test_publish_and_review_target():
+    draft = report(stance=deepcopy(EVIDENCE))
+    assert drafts.published(draft)['stance'] == EVIDENCE
+    assert reviewing.target_exists('stance', draft)
 
 
 def test_add_checkpoint_only_belongs_to_now_and_is_optional():

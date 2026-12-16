@@ -331,3 +331,22 @@ def test_code_commit_replaces_application_sha256_in_unprofiled_mixed_check(tmp_p
     exp = stability.experiment([(database, 301), (database, 302)])
     assert exp['summary']['mixed_config'] is True
     assert exp['profiles'][0]['mixed_config'] is True
+
+
+def test_stability_reads_model_from_author_and_legacy_explore_steps(tmp_path):
+    stability = _load()
+    database = tmp_path / 'steps.db'
+    conn = db.migrate_database(database)
+    _insert(conn, 1, '601600.SH', passed=1, action='现在分批', hurdle=8.5, model='legacy-explore-model')
+    _insert(conn, 2, '601600.SH', passed=1, action='等价格', hurdle=7.5, model='new-author-model')
+    conn.execute("UPDATE calls SET step='author' WHERE run_id=2")
+    conn.commit()
+    conn.close()
+
+    with stability.connect(database) as ro:
+        result = stability.observed(ro, '2026-11-01', None)
+    by_report = {r['report']: r['model'] for r in result['groups'][0]['reports']}
+    assert by_report == {1: 'legacy-explore-model', 2: 'new-author-model'}
+
+    exp = stability.experiment([(database, 1), (database, 2)])
+    assert {c['explore_model'] for c in exp['summary']['configs']} == {'legacy-explore-model', 'new-author-model'}

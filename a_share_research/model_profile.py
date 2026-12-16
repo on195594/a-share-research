@@ -20,7 +20,7 @@ from a_share_research.contract import JUDGMENT_CONTRACT
 
 PROFILE_PATH = Path(__file__).with_name("model_profile.json")
 Role = Literal["author", "reviewer"]
-Stage = Literal["explore", "compose", "repair", "review", "capital_decide"]
+Stage = Literal["author", "review", "capital_decide"]
 Reasoning = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 Text = Annotated[str, Field(min_length=1)]
 
@@ -55,16 +55,6 @@ class Limits(ProfileFields):
     model_calls: PositiveInt
     run_seconds: PositiveInt
     model_call_seconds: PositiveInt
-    acquisition_seconds: PositiveInt
-    acquisition_rounds: PositiveInt
-    fetch_calls: PositiveInt
-    explore_tool_calls: PositiveInt
-    repair_extra_tool_calls: PositiveInt
-    draft_call_reserve: PositiveInt
-    no_progress_rounds: PositiveInt
-    review_rounds: PositiveInt
-    review_format_corrections: int = Field(ge=0)
-    full_rewrites_per_invalid_patch: int = Field(ge=0)
     capital_decision_attempts: PositiveInt
 
 
@@ -132,7 +122,7 @@ def judgment_identity(frozen: dict | None = None, *, profile: ModelProfile | Non
         active = load_active()
         profile, profile_sha256 = active.profile, active.sha256
     return {"contract": JUDGMENT_CONTRACT, "profile_sha256": profile_sha256,
-            "author": profile.roles[profile.role_for["explore"]].model_dump(),
+            "author": profile.roles[profile.role_for["author"]].model_dump(),
             "reviewer": profile.roles[profile.role_for["review"]].model_dump()}
 
 

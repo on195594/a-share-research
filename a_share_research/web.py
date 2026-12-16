@@ -35,7 +35,8 @@ from a_share_research.tools.remote_mcp import mcp_router
 from a_share_research.evidence import report_source_view, citation_link
 
 HERE = Path(__file__).parent
-STEPS = {"gather": "取资料", "explore": "补读披露与计算", "compose": "撰写报告", "review": "独立复核", "repair": "按复核意见修改"}
+STEPS = {"gather": "取资料", "author": "取证与撰写", "review": "独立复核",
+         "explore": "补读披露与计算", "compose": "撰写报告", "repair": "按复核意见修改"}
 @dataclass(frozen=True)
 class Settings:
     base_url: str

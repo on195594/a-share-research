@@ -5,14 +5,12 @@ Reports are the captured continuation records; a holdings-aware report is a mark
 """
 from contextlib import closing
 import json
-import sqlite3
 from pathlib import Path
 import sys
 
 import pytest
 
-from a_share_research.report import UserQuestionRun
-from a_share_research import api_keys, db, material as materials, overview, reading, research, service
+from a_share_research import api_keys, db, overview, reading, research, service
 from a_share_research.account import ledger
 from a_share_research.research_tools import research_methods
 from a_share_research.tools import Context
@@ -270,8 +268,8 @@ def test_weight_needs_a_stored_close_and_a_verified_total():
     assert overview._weight(position, close, asset | {'portfolio_value': '0'})['reason'] == '已核实总资产不为正'
 
 
-def test_snapshot_renders_for_research_without_account_identity_and_survives_replay(conn):
-    from support.reports import MATERIAL
+def test_snapshot_renders_for_research_without_account_identity_and_hashes_snapshot(conn):
+    from support.reports import MATERIAL, load_material
     from copy import deepcopy
 
     blind = deepcopy(MATERIAL)
@@ -295,25 +293,19 @@ def test_snapshot_renders_for_research_without_account_identity_and_survives_rep
 
     run_id = db.create_run(conn, aware.code, status='failed')
     db.save_material(conn, run_id, aware.snapshot())
-    replayed, sha = materials.replay_material(conn, run_id)
-    assert sha == aware.snapshot()['sha256']
-    assert replayed.extra['holdings_snapshot'] == held and replayed.prompt_block() == block
-    code, source_id, request = research._replay_target(conn, run_id)
-    assert (code, source_id, request) == (aware.code, run_id, UserQuestionRun(holdings_context=True, holdings_snapshot=held))
-    blind_target = db.create_run(conn, code, status='running')
-    research.execute(conn, blind_target, replay_of=run_id)
-    failure = conn.execute('SELECT status,error,material FROM runs WHERE id=?', (blind_target,)).fetchone()
-    assert failure['status'] == 'failed' and '输入模式' in failure['error'] and failure['material'] is None
+    saved = json.loads(conn.execute('SELECT material FROM runs WHERE id=?', (run_id,)).fetchone()[0])
+    restored = load_material(saved)
+    assert saved['sha256'] == aware.snapshot()['sha256']
+    assert restored.extra['holdings_snapshot'] == held and restored.prompt_block() == block
 
 
 def test_eval_cli_initializes_fresh_database(tmp_path, monkeypatch):
     class EvaluationStarted(Exception):
         pass
 
-    def first_run(conn, run_id, *, replay_of):
+    def first_run(conn, run_id):
         run = conn.execute("SELECT code, status FROM runs WHERE id=?", (run_id,)).fetchone()
         assert tuple(run) == (research.EVAL_SET[0], "running")
-        assert replay_of is None
         raise EvaluationStarted
 
     data = tmp_path / "eval"
@@ -324,65 +316,6 @@ def test_eval_cli_initializes_fresh_database(tmp_path, monkeypatch):
         research.main()
     with closing(db.open()) as conn:
         assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
-
-
-@pytest.mark.parametrize("has_old_database", [False, True])
-def test_replay_cli_refuses_missing_or_old_database(tmp_path, monkeypatch, has_old_database):
-    data = tmp_path / "replay"
-    path = data / "app.db"
-    monkeypatch.setattr(db, "DATA", data)
-    monkeypatch.setattr(sys, "argv", ["research", "--replay", "1"])
-    if has_old_database:
-        data.mkdir()
-        with closing(sqlite3.connect(path)) as old:
-            old.execute("PRAGMA user_version=31")
-        before = path.read_bytes()
-    with pytest.raises(RuntimeError, match="cutover_v32" if has_old_database else "请先执行显式迁移"):
-        research.main()
-    if has_old_database:
-        assert path.read_bytes() == before
-    else:
-        assert not data.exists()
-
-
-def test_replay_cli_records_mode_at_insert_and_releases_batch_pages(conn, monkeypatch):
-    import weakref
-    from copy import deepcopy
-    from support.reports import MATERIAL
-
-    sources = []
-    for aware in (True, False):
-        material = deepcopy(MATERIAL)
-        if aware:
-            material.extra.update(holdings_context=True, holdings_snapshot=SNAPSHOT)
-        source = db.create_run(conn, material.code, status='failed')
-        db.save_material(conn, source, material.snapshot())
-        sources.append(source)
-    conn.execute('CREATE TEMP TABLE accepted(request TEXT)')
-    conn.execute('CREATE TEMP TRIGGER record_insert AFTER INSERT ON runs '
-                 'BEGIN INSERT INTO accepted VALUES (NEW.request); END')
-    refs = []
-    read = research.replay_material
-
-    def read_one(connection, run):
-        assert all(ref() is None for ref in refs)
-        material, sha = read(connection, run)
-        refs.append(weakref.ref(material))
-        return material, sha
-
-    def check_target(connection, run_id, *, replay_of):
-        assert all(ref() is None for ref in refs)
-        assert service.run_input_mode(connection, run_id) == ('holdings_context' if replay_of == sources[0] else 'blind')
-
-    monkeypatch.setattr(research, 'replay_material', read_one)
-    monkeypatch.setattr(research, 'execute', check_target)
-    monkeypatch.setattr(db, 'open', lambda path: conn)
-    monkeypatch.setattr(research.eval_report, 'report_runs', lambda ids: None)
-    monkeypatch.setattr(sys, 'argv', ['research', '--replay', *map(str, sources)])
-    research.main()
-    aware, blind = [row[0] for row in conn.execute('SELECT request FROM accepted ORDER BY rowid')]
-    assert json.loads(aware) == {'holdings_context': True, 'holdings_snapshot': SNAPSHOT}
-    assert json.loads(blind) == {}
 
 
 # ---------- isolation of blind research ----------

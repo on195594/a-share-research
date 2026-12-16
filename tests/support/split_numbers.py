@@ -1,8 +1,8 @@
 """Captured filing pages and citation mutations shared by both number-check paths."""
+from copy import deepcopy
 import json
 from pathlib import Path
 
-from a_share_research.material import Material
 from support.reports import MATERIAL
 
 DATA = json.loads((Path(__file__).parents[1] / 'data/split-number-pages.json').read_text())
@@ -11,7 +11,7 @@ CITE = next(c for c in RUN['cites'] if c.get('source') == 'D2' and c.get('page')
 
 
 def material():
-    result = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    result = deepcopy(MATERIAL)
     result.extra.setdefault('sources', {})['D2'] = {
         'pages': {171: RUN['layout']}, 'raw_pages': {171: RUN['raw']}}
     result.extra['sources']['D3'] = {

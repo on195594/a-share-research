@@ -21,13 +21,23 @@ from a_share_research.material import Material
 from a_share_research.report import UserQuestionRun
 from a_share_research.research_mcp import ResearchSession
 from a_share_research.reviewing import ReviewLedger
+from a_share_research.sources import Document
+
+
+def _load_fixture(path: Path) -> Material:
+    data = json.loads(gzip.decompress(path.read_bytes()))["data"]
+    return Material(
+        code=data["code"], name=data["name"], doc=Document(**data["doc"]),
+        pages={int(n): text for n, text in data["pages"].items()},
+        raw_pages={int(n): text for n, text in data["raw_pages"].items()},
+        table=data["table"], market_date=data["market_date"], extra=data.get("extra", {}),
+    )
 
 
 async def main():
     with closing(db.migrate_database(db.DATA / "app.db")) as conn:
         if sys.argv[1] == "research":
-            path = Path("tests/data/600519-frozen-run-7.json.gz")
-            material = Material.from_snapshot(json.loads(gzip.decompress(path.read_bytes())))
+            material = _load_fixture(Path("tests/data/600519-frozen-run-7.json.gz"))
             run = db.create_run(conn, material.code, status="running", **UserQuestionRun().db_fields())
             session = ResearchSession(conn, run, material, ReviewLedger(),
                                       effective_model_call_limit=2, deadline=time.monotonic() + 60)
@@ -49,7 +59,8 @@ async def main():
 
         if isinstance(session, ResearchSession):
             assert session.last_error_kind == "incomplete:length"
-            assert session.material.extra["stop_reasons"][-1]["reason"] == "round_limit"
+            assert session.stage == "author"
+            assert session.draft is None
         else:
             assert conn.execute("SELECT json_array_length(calls) FROM capital_decision_tasks").fetchone()[0] == 1
 

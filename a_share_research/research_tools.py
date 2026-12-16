@@ -20,7 +20,6 @@ from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.core.json_schema import strict_tool_schema
 from a_share_research.material import financial_table
 from a_share_research.prompts import render_prompt
-from a_share_research.gate import digest
 
 log = logging.getLogger(__name__)
 
@@ -93,11 +92,9 @@ class _CalculateArgs(_StrictArgs):
 
 
 def _tool(name: str, description: str, schema_model: type[BaseModel],
-          *, explore_only: bool = False, compute: bool = False) -> dict:
+          *, compute: bool = False) -> dict:
     entry = {"name": name, "description": description,
              "parameters": strict_tool_schema(schema_model, omit_optional_nulls=True)}
-    if explore_only:
-        entry["explore_only"] = True
     if compute:
         entry["compute"] = True
     return entry
@@ -108,12 +105,12 @@ TOOLS = [
     _tool("macro", "查询最近已公布的宏观序列（缺失不填零）：pmi 制造业PMI，money M1/M2，financing 社融增量，lpr 贷款利率，shibor 拆借利率，cpi/ppi 价格同比环比，us_treasury 美国两年期与十年期国债收益率，usdcnh 美元兑离岸人民币（FXCM，无在岸中间价）。count 默认12，最多24期；月度键为YYYY-MM，日度键为YYYY-MM-DD；us_treasury 与 usdcnh 取每月最后一个观测日，count 按月计；值与来源注册为可引用 X.* 行，也可交给 calculate。月度数据是当前可得版本，不代表当月已知。", _MacroArgs),
     _tool("commodities", "查期货可用品种主力连续代码、名称及报价单位；exchange 可用 SHFE（如铝）、DCE（如LPG）、CZCE、INE（如原油）、GFEX（如碳酸锂）。按目录代码调用 commodity，不凭记忆猜代码。", _CommoditiesArgs),
     _tool("commodity", "查询 commodities 目录中的主力连续合约，返回可引用 X.* 价格序列、逐日主力合约映射及经 calculate 计算的近20/60/120个交易日变化 C.*。价格是未复权连续收盘，换月跳空会影响变化率，不是现货价格或投资收益率。", _CommodityArgs),
-    _tool("research_methods", "按问题关键词检索方法线索，可跨公司；用空格分隔关键词。包括已通过核查的历史纠错方法（附原报告出处）和有公开来源的分析方法卡（附标题与来源链接）。返回最多五条。它们是待重新验证的方法线索，不能作为当前公司事实或投资政策。", _ResearchMethodsArgs, explore_only=True),
+    _tool("research_methods", "按问题关键词检索方法线索，可跨公司；用空格分隔关键词。包括已通过核查的历史纠错方法（附原报告出处）和有公开来源的分析方法卡（附标题与来源链接）。返回最多五条。它们是待重新验证的方法线索，不能作为当前公司事实或投资政策。", _ResearchMethodsArgs),
     _tool("announcements", "检索公司官方临时公告，包括业绩预告/快报、中标、重大事项等；query 为标题关键词，留空看近期目录。默认近180天，最多550天；返回截断范围。period 为空时不要用公告日代替财务期间。随后用 read_disclosure 读取原文。", _AnnouncementsArgs),
-    _tool("peers", "按申万2021行业（与候选初筛相同的分类）列出与该公司同属一个行业的上市公司代码与名称。level 默认 l3（最细），可用 l2/l1 放宽。行业相同不等于业务可比：自主决定是否比较、比谁，正文说明可比性与业务差异；随后用 financials 或 disclosures 取数。", _PeersArgs, explore_only=True),
+    _tool("peers", "按申万2021行业（与候选初筛相同的分类）列出与该公司同属一个行业的上市公司代码与名称。level 默认 l3（最细），可用 l2/l1 放宽。行业相同不等于业务可比：自主决定是否比较、比谁，正文说明可比性与业务差异；随后用 financials 或 disclosures 取数。", _PeersArgs),
     _tool("disclosures", "列出本公司或同业的官方定期报告，最新在前。code 为六位代码。", _DisclosuresArgs),
     _tool("read_disclosure", "从已列出的文档读取原文。query 支持空格分隔多关键词同页匹配，返回匹配页号及最多 count 页原文（结合 page 可跳过目录或向后翻页）；不传 query 则从 page 起连续读 count 页（最多5页）。unit_hints 按页给出本页单位声明 declared，以及从连续已读前序页承接到页首的 carried（来源页 from_page）；续表计算前须先连续读到写明单位的表头页。", _ReadDisclosureArgs),
-    _tool("financials", "查询本公司或同业的可比财务指标及行情。返回可用于计算和引用的行，缺失不填零。", _DisclosuresArgs, explore_only=True),
+    _tool("financials", "查询本公司或同业的可比财务指标及行情。返回可用于计算和引用的行，缺失不填零。", _DisclosuresArgs),
     _tool("valuation", "按拟定三情景估值（与报告 valuation 同格式，rationale 可暂缺）生成可引用 C.n：期望回报门槛价、期望年化回报，保守/中性/乐观各自的年化和累计回报（后者不是概率加权结果，也不是最坏情景），以及现价隐含第三年利润（表内最高年利润为正时另给两者之比）。与报告页 valuation-v2 同源。正文引用时最终 valuation 的 basis/years/scenarios/payout_pct 须与测算输入一致，改动后重算。期限固定并返回实际年数；其他持有期用 calculate annual_return。相同定价输入重复调用返回已有行。", _ValuationArgs, compute=True),
     _tool("calculate", "精确计算并生成可引用的 C.n 行。事实输入用表格/前序计算 {ref, period}，或已读披露原数 {source, page, quote, value, unit, period(可选), label(可选)}；原数含正负号、小数位必须匹配引文，会计括号表示负数。假设参数单独用 {assumption: 非空说明, value: 数字, unit: 单位}，不得混入事实出处；假设及其链式结果均标为假设测算，不是披露事实。multiply 用于数量乘无量纲系数（单位倍），如利润乘0.8检验下降20%；ratio 可除以倍数，其余比值要求同单位或可换算货币单位；sum 可另传 more 数组（1–10 项）一次加总 3–12 项。annual_return 的 left 为退出价值加持有期间累计现金分红，right 为买入价值，另传 holding_years（正数，不超过50年），计算总回报的复合年化百分比；分红不再投资，不是IRR。growth_pct 只用于同指标相邻年度同月日同比；跨期、环比或异源变动用 change_pct。label 只记录目的，不证明财务含义。", _CalculateArgs, compute=True),
 ]
@@ -599,9 +596,7 @@ def price_changes(table, row):
 
 
 class ToolInputError(ValueError):
-    def __init__(self, message, *, charged=False):
-        self.charged = charged
-        super().__init__(message)
+    pass
 
 
 class ResearchTools:
@@ -741,16 +736,16 @@ class ResearchTools:
         doc = deepcopy(self.documents.get(source) or sources.Document(**catalog[source]))
         existing = self.material.source_registry().get(source, {})
         expected = existing.get("document", {})
-        fetched = not doc.pages
-        if fetched:
+        if not doc.pages:
             sources.fetch(doc)
         if field := evidence.identity_conflict(expected, doc.info(),
                                                ("code", "period", "url", "sha256", "title", "announced")):
             raise evidence.EvidenceError(f"来源 {source} 的 {field} 与已存证据冲突，未合并新页")
         if expected.get("retrieved_at"):
             doc.retrieved_at = expected["retrieved_at"]
+        self.documents[source] = doc
         if page > len(doc.pages):
-            raise ToolInputError(f"文档只有 {len(doc.pages)} 页", charged=fetched)
+            raise ToolInputError(f"文档只有 {len(doc.pages)} 页")
         terms = [re.sub(r"\s+", "", t) for t in query.split() if t]
         hits = [i + 1 for i, text in enumerate(doc.pages)
                 if terms and (squashed := re.sub(r"\s+", "", text)) and all(t in squashed for t in terms)]
@@ -837,8 +832,7 @@ class ResearchTools:
 ToolValidator = validators.extend(Draft202012Validator, type_checker=Draft202012Validator.TYPE_CHECKER.redefine(
     "integer", lambda checker, value: type(value) is int))
 TOOL_VALIDATORS = {tool["name"]: ToolValidator(tool["parameters"]) for tool in TOOLS}
-EVIDENCE_EXPLORE_TOOLS = TOOL_VALIDATORS.keys()
-EVIDENCE_REPAIR_TOOLS = {tool["name"] for tool in TOOLS if not tool.get("explore_only")}
+EVIDENCE_TOOLS = TOOL_VALIDATORS.keys()
 COMPUTE_TOOLS = {tool["name"] for tool in TOOLS if tool.get("compute")}
 
 
@@ -853,20 +847,15 @@ class EvidenceSession:
         self.traces = material.extra.setdefault("tools", [])
         self.toolkit = ResearchTools(material, conn)
         self.failures = {}
-        self._evidence_key: str | None = None
         self._dirty = False
 
-    def evidence_key(self):
-        # Keep calculation rows/cache untouched; ignore only purpose names and generated IDs
-        # when deciding whether another calculation added evidence.
-        table = set()
-        for row in self.material.table:
-            if row["id"].startswith("C."):
-                row = row | {"id": "C", "calculation": {k: v for k, v in row["calculation"].items()
-                                                        if k != "requested_label"}}
-            table.add(digest(row))
-        return digest({"sources": self.material.source_registry(), "table": sorted(table),
-                       "methods": self.material.extra.get("methods_used", [])})
+    def _state_key(self):
+        return (
+            tuple(row["id"] for row in self.material.table),
+            len(self.material.pages),
+            tuple(sorted((k, len(v["pages"])) for k, v in self.material.extra.get("sources", {}).items())),
+            len(self.material.extra.get("catalog", {})),
+        )
 
     def _record(self, name, args, stage, result, failed, started):
         self.traces.append({"tool": name, "arguments": args, "result": result, "error": failed,
@@ -881,39 +870,26 @@ class EvidenceSession:
         self._dirty = False
         return sha
 
-    def stop(self, reason, stage):
-        stops = self.material.extra.setdefault("stop_reasons", [])
-        entry = {"stage": stage, "category": "acquisition_stop", "reason": reason}
-        if entry not in stops:
-            stops.append(entry)
-            self._dirty = True
-        self.flush()
-
     def call(self, name: str, args: dict, stage: str) -> tuple[dict, bool]:
         started = time.monotonic()
-        before = self._evidence_key or self.evidence_key()
-        # Even a same-value calculation adds an ID that can unlock a failed reference.
-        key = (json.dumps([name, args], sort_keys=True, ensure_ascii=False), before,
-               tuple(row["id"] for row in self.material.table))
+        key = (json.dumps([name, args], sort_keys=True, ensure_ascii=False), self._state_key())
         if key in self.failures:
-            return {"result": self.failures[key], "evidence_delta": 0, "charged": False}, True
+            return {"result": self.failures[key]}, True
         failed = False
         try:
             result = self.toolkit.run(name, args)
         except evidence.EvidenceError as exc:
-            self._evidence_key = None
             self._record(name, args, stage, {"error": str(exc)}, True, started)
             raise
         except (ToolInputError, conditions.CommodityError, sources.SourceError,
                 ProviderTransportError, valuations.CalculationError) as exc:
             result, failed = {"error": market.redact_error(exc)}, True
-            if isinstance(exc, conditions.CommodityError) or isinstance(exc, ToolInputError) and not exc.charged:
-                return {"result": result, "evidence_delta": 0, "charged": False}, True
             self.failures[key] = result
+            if isinstance(exc, (conditions.CommodityError, ToolInputError)):
+                return {"result": result}, True
             if isinstance(exc, (sources.SourceError, ProviderTransportError)) and name not in COMPUTE_TOOLS:
                 gap = f"{name}：{result['error']}"
                 if gap not in self.material.extra["gaps"]:
                     self.material.extra["gaps"].append(gap)
-        self._evidence_key = self.evidence_key()
         self._record(name, args, stage, result, failed, started)
-        return {"result": result, "evidence_delta": int(self._evidence_key != before), "charged": True}, failed
+        return {"result": result}, failed

@@ -21,7 +21,7 @@ def summarize(conn: sqlite3.Connection, run_id: int) -> dict | None:
     run = conn.execute("""
         SELECT id AS run_id, company_key AS code, status,
                unixepoch(finished_at) - unixepoch(started_at) AS run_seconds,
-               (SELECT seconds FROM calls WHERE run_id = runs.id AND step = 'explore'
+               (SELECT seconds FROM calls WHERE run_id = runs.id AND step IN ('author', 'explore')
                 ORDER BY id DESC LIMIT 1) AS final_seconds
         FROM runs WHERE id = ?
     """, (run_id,)).fetchone()

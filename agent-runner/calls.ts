@@ -8,23 +8,14 @@ import type { Pi, ResolvedRole } from "./runtime.ts";
 type ErrorKind = "timeout" | "provider_error" | "pi_runtime" | "incomplete:length" | "incomplete"
   | "empty_output" | "invalid_output";
 
-interface TruncationRecovery {
-  canRecover: () => boolean;
-  consume: () => void;
-}
-
-function failure(message: AssistantMessage, role: ResolvedRole, recovery?: TruncationRecovery): ErrorKind | null {
+function failure(message: AssistantMessage, role: ResolvedRole): ErrorKind | null {
   const stop = message.stopReason;
   if (stop === "aborted") return "timeout";
   if (stop === "error") return "provider_error";
   if (stop !== "stop" && stop !== "toolUse" && stop !== "length") return "incomplete";
   if (message.provider !== role.config.provider || message.model !== role.config.model) return "invalid_output";
   const hasTools = message.content.some(block => block.type === "toolCall");
-  if (stop === "length") {
-    if (!hasTools || !recovery?.canRecover()) return "incomplete:length";
-    recovery.consume();
-    return null;
-  }
+  if (stop === "length") return hasTools ? null : "incomplete:length";
   const hasText = message.content.some(block => block.type === "text" && block.text.trim());
   if (!hasTools && !hasText) return "empty_output";
   if (hasTools !== (stop === "toolUse")) return "invalid_output";
@@ -39,7 +30,6 @@ interface Invocation {
   options: SimpleStreamOptions;
   timeoutMs: number;
   abort: () => void;
-  recovery?: TruncationRecovery;
 }
 
 // Each retry is another provider request: the caller grants how many it can pay for and is charged before each one.
@@ -49,7 +39,7 @@ interface RetryBudget {
 }
 
 // Only the reviewed fields cross the audit boundary. Provider error text may contain credentials.
-async function attempt({ pi, stream, role, context, options, recovery }: Invocation, number: number, timeout: number) {
+async function attempt({ pi, stream, role, context, options }: Invocation, number: number, timeout: number) {
   const { provider, model, reasoning, max_tokens } = role.config;
   const sessionId = options.sessionId!;
   const parameters = { maxTokens: max_tokens, reasoning, transport: "auto" as const, maxRetries: 0, sessionId };
@@ -65,7 +55,7 @@ async function attempt({ pi, stream, role, context, options, recovery }: Invocat
       if (event.type === "done" || event.type === "error") break;
     }
     response = await events.result();
-    error_kind = options.signal?.aborted ? "timeout" : failure(response, role, recovery);
+    error_kind = options.signal?.aborted ? "timeout" : failure(response, role);
   } catch {
     error_kind = options.signal?.aborted ? "timeout" : "pi_runtime";
   }
@@ -96,6 +86,7 @@ async function complete(request: Invocation, record: (call: Call) => Promise<voi
   let attempts = 0;
   let last: Call | undefined;
   const timer = setTimeout(abort, timeoutMs);
+  timer.unref();
   try {
     await pi.ai.retryAssistantCall(async () => {
       const { call, message } = await attempt(request, ++attempts, timeoutMs / 1000);

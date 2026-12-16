@@ -11,6 +11,7 @@ from a_share_research import checking, valuation
 from a_share_research.material import Material
 from a_share_research.research_tools import calculate
 from a_share_research.sources import Document
+from support.reports import load_material
 
 DATA = json.loads((Path(__file__).parent / "data/research-calculations-20261105.json").read_text())
 
@@ -46,7 +47,7 @@ def test_real_gree_twenty_percent_stress_and_chain_preserve_assumptions():
                         {"assumption": "除以1.25，利润保留80%", "value": "1.25", "unit": "倍"})
     assert divided["exact_values"] == row["exact_values"] and divided["unit"] == "亿元"
     m.table.append(second)
-    restored = Material.from_snapshot(json.loads(json.dumps(m.snapshot())))
+    restored = load_material(json.loads(json.dumps(m.snapshot())))
     assert restored.table[-1]["calculation"]["assumptions"] == second["calculation"]["assumptions"]
     second["calculation"]["assumptions"][0]["value"] = "0"
     assert row["calculation"]["assumptions"][0]["value"] == "0.8"
@@ -234,7 +235,7 @@ def test_split_calculation_survives_storage_citations_and_chaining():
     operands = [CITE | {'value': value, 'unit': '元'} for value in ('2682208991.65', '2740768580.00')]
     row = calculate(m.table, '资产组差额', 'difference', *operands, material=m)
     m.table.append(row)
-    restored = Material.from_snapshot(json.loads(json.dumps(m.snapshot())))
+    restored = load_material(json.loads(json.dumps(m.snapshot())))
     stored = restored.table[-1]
     for actual, expected in zip(stored['calculation']['inputs'], operands):
         assert all(actual[key] == expected[key] for key in ('source', 'page', 'quote', 'value'))

@@ -57,27 +57,13 @@ def test_worker_rejects_invalid_blind_request_before_gathering(conn, monkeypatch
     assert json.loads(failed['identity'])['failure']['category'] == 'pipeline_error'
 
 
-@pytest.mark.parametrize('extra', [{'prior': {'report_id': 1}}, {'context': [{'report_id': 1}]},
-                                  {'holdings_snapshot': {'status': 'held'}}])
-def test_second_check_replay_rejects_contaminated_material_before_saving(conn, monkeypatch, extra):
-    material = deepcopy(MATERIAL)
-    material.extra.update({'context': []} | extra)
-    source = db.create_run(conn, material.code, intent='blind_second_check', status='failed')
-    db.save_material(conn, source, material.snapshot())
-    target = db.create_run(conn, material.code, intent='blind_second_check')
-    monkeypatch.setattr(research.runner_process, 'run_research', lambda *a, **kw: pytest.fail('must not run'))
-    research.execute(conn, target, replay_of=source)
-    failed = row(conn, target)
-    assert failed['status'] == 'failed' and failed['material'] is None
-
-
 def test_internal_valuation_error_fails_instead_of_publishing_empty_prices(conn, monkeypatch):
     from support.reports import report
 
     run_id = db.create_run(conn, MATERIAL.code)
     monkeypatch.setattr(research, 'gather', lambda code: deepcopy(MATERIAL))
 
-    def reviewed(session, *, replay_of):
+    def reviewed(session):
         session.draft = report()
         session.reviewed_binding = (digest(session.draft), session.material.snapshot()['sha256'])
 
@@ -349,7 +335,7 @@ def test_cooperative_sigterm_drains_child_and_preserves_running_run_for_single_r
 
     run_id = db.create_run(conn, MATERIAL.code, request_id="sigterm-run-1", status="queued")
     extra_queued = db.create_run(conn, MATERIAL.code, request_id="sigterm-run-2", status="queued")
-    monkeypatch.setattr(research, "gather", lambda code: research.Material.from_snapshot(deepcopy(MATERIAL.snapshot())))
+    monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
 
     drained_marker = tmp_path / "child-drained.txt"
     child_script = f"""

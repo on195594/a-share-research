@@ -7,6 +7,7 @@ import pytest
 
 from a_share_research.material import DASHED_PAGE_NUMBER, Material, _page_offset, mdna_pages
 from a_share_research.sources import Document
+from support.reports import load_material
 
 
 REPORTS = json.loads((Path(__file__).parent / "data/annual-report-sections.json").read_text())
@@ -78,7 +79,7 @@ def test_material_without_preloaded_pages_lists_the_report_for_reading():
                         market_date="20261106", extra={"catalog": {"D0": doc.info()}, "sources": {}, "gaps": []})
     assert material.source_registry()["D0"]["state"] == "listed"
     assert '"D0"' in material.prompt_block()
-    assert Material.from_snapshot(json.loads(json.dumps(material.snapshot()))).pages == {}
+    assert load_material(json.loads(json.dumps(material.snapshot()))).pages == {}
     # Mutation: one held page turns D0 into read, quotable evidence.
     material.pages[15] = REPORTS["002468"]["pages"][14]
     assert material.source_registry()["D0"]["state"] == "read"

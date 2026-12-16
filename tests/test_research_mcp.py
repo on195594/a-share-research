@@ -4,6 +4,7 @@ import asyncio
 import gzip
 import json
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -12,16 +13,15 @@ from mcp import ClientSession, types
 from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
 
-from a_share_research import db, research_mcp
+from a_share_research import db, research_mcp, valuation
+from a_share_research.core.json_schema import strict_tool_schema
 from a_share_research.drafts import program_valuation
 from a_share_research.evidence import EvidenceError
-from a_share_research.material import Material, replay_material
-from a_share_research.core.json_schema import strict_tool_schema
-from a_share_research.prompts import render_prompt
-from a_share_research.research_mcp import AcquisitionStop, ModelError, ResearchSession, repair_prompt
 from a_share_research.gate import digest
+from a_share_research.prompts import render_prompt
+from a_share_research.research_mcp import ModelError, ResearchSession
 from a_share_research.reviewing import ReviewLedger
-from support.reports import report
+from support.reports import load_material, report
 from support.valuation import STORED, material as company_material, with_probabilities
 
 PROTOCOL = render_prompt("protocol.j2")
@@ -31,12 +31,11 @@ pytestmark = pytest.mark.anyio
 # From prepare-4881924-20261117-180142/original/app.db. The v1 snapshot contains
 # the annual report pages and TuShare rows only, without requests or account data.
 SNAPSHOT = Path(__file__).parent / "data/600519-frozen-run-7.json.gz"
-FROZEN_HASH = "eb89b09535970a12e43268794245a7290ed6cc765546fd7043cd2111e7856aa9"
 EVIDENCE_TOOLS = {
     "industry_trend", "macro", "commodities", "commodity", "research_methods", "announcements",
     "peers", "disclosures", "read_disclosure", "financials", "valuation", "calculate",
 }
-CONTROL_TOOLS = {"submit_draft", "submit_patch", "review_decide", "record_call"}
+CONTROL_TOOLS = {"check_draft", "submit_draft", "review_decide", "record_call"}
 
 
 @pytest.fixture
@@ -44,13 +43,17 @@ def anyio_backend():
     return "asyncio"
 
 
-def bind(conn, *, replay=False):
+def bind(conn):
     snapshot = json.loads(gzip.decompress(SNAPSHOT.read_bytes()))
-    material = Material.from_snapshot(snapshot)
+    material = load_material(snapshot)
     run_id = db.create_run(conn, material.code, status="running")
     db.save_material(conn, run_id, snapshot)
-    return ResearchSession(conn, run_id, material, ReviewLedger(),
-                           replay_sha256=snapshot["sha256"] if replay else None)
+    return ResearchSession(conn, run_id, material, ReviewLedger())
+
+
+def saved_material(conn, run_id):
+    raw = conn.execute("SELECT material FROM runs WHERE id=?", (run_id,)).fetchone()[0]
+    return load_material(json.loads(raw))
 
 
 @asynccontextmanager
@@ -88,12 +91,10 @@ def test_control_schemas_validate_and_keep_optional_fields_non_nullable():
             assert '"null"' not in json.dumps(tool.input_schema)
 
 
-@pytest.mark.parametrize("tool,field,model", [
-    ("submit_draft", "draft", research_mcp.DraftInput), ("submit_patch", "patch", research_mcp.PatchInput),
-])
-def test_source_dispositions_in_strict_draft_and_patch_schemas(tool, field, model):
-    schema = research_mcp.VALIDATORS[tool].schema["properties"][field]
-    assert schema == strict_tool_schema(model, omit_optional_nulls=True)
+@pytest.mark.parametrize("tool", ["check_draft", "submit_draft"])
+def test_source_dispositions_in_strict_draft_schemas(tool):
+    schema = research_mcp.VALIDATORS[tool].schema["properties"]["draft"]
+    assert schema == strict_tool_schema(research_mcp.DraftInput, omit_optional_nulls=True)
     validator = Draft202012Validator(schema["properties"]["sources"])
     doc = {"id": "D0", "url": json.loads(gzip.decompress(SNAPSHOT.read_bytes()))["data"]["doc"]["url"]}
     for source in (doc, *(doc | {"disposition": d} for d in ("included", "immaterial", "unable"))):
@@ -102,19 +103,17 @@ def test_source_dispositions_in_strict_draft_and_patch_schemas(tool, field, mode
         assert not validator.is_valid([doc | invalid])
 
 
-def test_unpriced_draft_and_prior_status_patch_accept_uncited_open_items():
+@pytest.mark.parametrize("tool", ["check_draft", "submit_draft"])
+def test_unpriced_draft_and_prior_status_accept_uncited_open_items(tool):
     good = draft()
     prior = [{"ref": "risks[0]", "status": "无法判断", "text": "尚缺财务公司存款变动的拆解。"},
              {"ref": "checkpoints[0]", "status": "未到期", "text": "等待下一期经营现金流披露。", "cites": []}]
-    research_mcp.VALIDATORS["submit_draft"].validate({
+    research_mcp.VALIDATORS[tool].validate({
         "draft": good | {"valuation": report()["valuation"], "prior_status": prior},
     })
-    research_mcp.VALIDATORS["submit_patch"].validate({
-        "patch": {"ops": [{"op": "add", "where": "prior_status", "value": item} for item in prior]},
-    })
 
 
-async def test_explore_system_and_tool_declarations_match_across_captured_companies(scan_db):
+async def test_author_system_and_tool_declarations_match_across_captured_companies(scan_db):
     moutai = bind(scan_db)
     other = company_material()
     assert other.code != moutai.material.code
@@ -124,9 +123,9 @@ async def test_explore_system_and_tool_declarations_match_across_captured_compan
         async with connected(run) as client:
             resource = await client.read_resource("research://run/context")
             ctx = json.loads(resource.contents[0].text)
-            stage = ctx["stage_tools"]["explore"]
+            stage = ctx["stage_tools"]["author"]
             tools = [t.model_dump_json(by_alias=True, exclude_none=True) for t in (await client.list_tools()).tools
-                     if t.name in [stage["submit"], *stage["evidence"]]]
+                     if t.name in [stage["check"], stage["submit"], *stage["evidence"]]]
             prefixes.append((ctx["system_prompt"], tools))
     assert prefixes[0] == prefixes[1]
 
@@ -139,7 +138,6 @@ async def test_out_of_range_calculation_is_correctable(scan_db, years):
     async with connected(run) as client:
         bad = await client.call_tool("calculate", args)
         assert bad.is_error and "数值范围" in bad.structured_content["result"]["error"]
-        assert bad.structured_content["evidence_delta"] == 0
         fixed = await client.call_tool("calculate", args | {"holding_years": 1})
         assert fixed.structured_content["result"]["values"] == {"result": "100.00"}
     assert not run.failure and not run.material.extra["gaps"]
@@ -158,13 +156,10 @@ async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
         assert [str(resource.uri) for resource in resources] == ["research://run/context"]
         context = json.loads((await client.read_resource(resources[0].uri)).contents[0].text)
         assert context["run_id"] == run.run_id and context["material_block"] == run.material.prompt_block()
-        assert context["compute_tools"] == ["calculate", "valuation"]
+        assert "compute_tools" not in context
         assert context["stage_tools"] == {
-            "explore": {"evidence": sorted(EVIDENCE_TOOLS), "submit": "submit_draft"},
-            "compose": {"evidence": [], "submit": "submit_draft"},
+            "author": {"evidence": sorted(EVIDENCE_TOOLS), "check": "check_draft", "submit": "submit_draft"},
             "review": {"evidence": [], "submit": "review_decide"},
-            "repair": {"evidence": sorted(EVIDENCE_TOOLS - {"peers", "financials", "research_methods"}),
-                       "submit": "submit_patch", "fallback_submit": "submit_draft"},
         }
         listing = {tool.name: tool for tool in (await client.list_tools()).tools}
         assert listing.keys() == EVIDENCE_TOOLS | CONTROL_TOOLS
@@ -172,83 +167,196 @@ async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
         assert PROTOCOL not in listing["review_decide"].description
         malformed = await client.call_tool("read_disclosure", {"source": "D0", "page": "9"})
         assert malformed.is_error and "$.page" in malformed.structured_content["result"]["error"]
-        assert malformed.structured_content["evidence_delta"] == 0 and not malformed.structured_content["charged"]
         first = await client.call_tool("calculate", args)
         assert not first.is_error
         assert first.structured_content["result"]["values"] == {"result": "-309.42"}
-        assert first.structured_content["evidence_delta"] == 1 and first.structured_content["charged"]
-        for charge in (True, False):
+        for _ in range(2):
             failure = await client.call_tool("calculate", dependent)
             assert failure.is_error and "C.2" in failure.content[0].text
-            assert failure.structured_content["evidence_delta"] == 0 and failure.structured_content["charged"] is charge
         same_value = await client.call_tool("calculate", args | {"label": "现金流差额"})
         assert same_value.structured_content["result"]["id"] == "C.2"
-        assert same_value.structured_content["evidence_delta"] == 0 and same_value.structured_content["charged"]
         ratio = await client.call_tool("calculate", dependent)
-        assert not ratio.is_error and ratio.structured_content["evidence_delta"] == 1
+        assert not ratio.is_error
         assert ratio.structured_content["result"]["values"] == {"result": "-17.98"}
-        stop = types.Request[AcquisitionStop, str](method="research/acquisition_stop", params=AcquisitionStop(reason="tool_limit"))
-        for _ in range(2):
-            await client.send_request(stop, types.EmptyResult)
 
-    saved, _ = replay_material(scan_db, run.run_id)
+    saved = saved_material(scan_db, run.run_id)
     assert saved.table[-1] == ratio.structured_content["result"]
     assert [t["error"] for t in saved.extra["tools"]] == [False, True, False, False]
     assert not saved.extra["gaps"]
-    assert saved.extra["stop_reasons"] == [{"stage": "explore", "category": "acquisition_stop", "reason": "tool_limit"}]
     assert "failure" not in saved.extra and run.failure is None
 
 
-@pytest.mark.parametrize("defect", ["draft_hash", "issue_location"])
-async def test_replay_repair_and_review_bound_to_frozen_material(scan_db, defect):
-    run = bind(scan_db, replay=True)
+async def test_check_draft_is_zero_side_effect_and_submit_rechecks_unconditionally(scan_db):
+    run = bind(scan_db)
     good = draft()
-    prices = program_valuation(good, run.material)
-    assert "hurdle_price" in prices
+    bad = good | {"summary": good["summary"].replace("1720.54", "9120.54")}
+    expected_val = valuation.program_summary(good["valuation"], run.material.table, run.material.market_date)
+    before_sha = run.material.snapshot()["sha256"]
+    assert expected_val and "hurdle_price" in expected_val
+
     async with connected(run) as client:
-        assert {t.name for t in (await client.list_tools()).tools} == CONTROL_TOOLS
-        with pytest.raises(MCPError, match="不可用"):
-            await client.call_tool("disclosures", {"code": "600519"})
-        # A mistyped figure passes the input schema but still requires an evidence-based repair.
+        checked_bad = await client.call_tool("check_draft", {"draft": bad})
+        assert not checked_bad.is_error
+        body = checked_bad.structured_content
+        assert body["ok"] is False and body["program_valuation"] == expected_val
+        assert any(p["where"] == "summary" and "9120.54" in p["problem"] for p in body["problems"])
+        assert run.draft is None and run.problems == [] and run.reviewed_binding is None
+        assert run.stage == "author" and not run.ledger.rounds
+
+        checked_good = await client.call_tool("check_draft", {"draft": good})
+        assert not checked_good.is_error
+        assert checked_good.structured_content == {"ok": True, "problems": [], "program_valuation": expected_val}
+        assert run.draft is None and run.problems == [] and run.stage == "author"
+
+        unpriced = await client.call_tool("check_draft", {"draft": good | {"valuation": report()["valuation"]}})
+        assert not unpriced.is_error and unpriced.structured_content["program_valuation"] is None
+
+        # Even after check_draft succeeded on good, submit_draft unconditionally re-runs checking as a hard gate.
+        submitted_bad = await client.call_tool("submit_draft", {"draft": bad})
+        assert not submitted_bad.is_error
+        rejected = submitted_bad.structured_content
+        assert rejected["status"] == "rejected" and rejected["stage"] == "check"
+        assert rejected["pending_issues"] == [] and rejected["program_valuation"] == expected_val
+        assert any(p["where"] == "summary" and "9120.54" in p["problem"] for p in rejected["problems"])
+        assert run.stage == "author" and not run.ledger.rounds
+        assert run.material.snapshot()["sha256"] == before_sha
+
+
+@pytest.mark.parametrize("defect", ["draft_hash", "issue_location"])
+async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db, defect):
+    run = bind(scan_db)
+    good = draft()
+    mat_sha = run.material.snapshot()["sha256"]
+    prices_text = program_valuation(good, run.material)
+    prices_summary = valuation.program_summary(good["valuation"], run.material.table, run.material.market_date)
+    assert "hurdle_price" in prices_text and prices_summary
+
+    decision = {"version": 1, "draft_sha256": digest(good), "material_sha256": mat_sha,
+                "issues": [], "resolutions": [], "risk_resolutions": []}
+    question = {"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
+                "importance": "关系到现金转化判断。", "evidence": []}
+
+    async with connected(run) as client:
+        # 1) Mechanical problem returns rejected in author stage without waking review.
         bad = good | {"summary": good["summary"].replace("1720.54", "9120.54")}
         submission = await client.call_tool("submit_draft", {"draft": bad})
-        assert submission.structured_content == {"status": "repair", **repair_prompt(
-            bad, run.problems, acquire=False, material_block=run.material.prompt_block(), valuation=prices)}
+        assert not submission.is_error and submission.structured_content["status"] == "rejected"
+        assert submission.structured_content["stage"] == "check"
         assert any(p["where"] == "summary" and "9120.54" in p["problem"] for p in run.problems)
+        assert run.stage == "author" and not run.ledger.rounds
 
-        patch = await client.call_tool("submit_patch", {"patch": {"summary": good["summary"]}})
-        review = patch.structured_content
+        # 2) Valid draft enters isolated review.
+        submitted = await client.call_tool("submit_draft", {"draft": good})
+        review = submitted.structured_content
         assert review.keys() == {"status", "system_prompt", "prompt"} and review["status"] == "review"
-        assert PROTOCOL in review["system_prompt"] and prices in review["prompt"]
-        assert digest(good) in review["prompt"] and FROZEN_HASH in review["prompt"]
-        decision = {"version": 1, "draft_sha256": digest(good), "material_sha256": FROZEN_HASH,
-                    "issues": [], "resolutions": [], "risk_resolutions": []}
+        assert PROTOCOL in review["system_prompt"] and prices_text in review["prompt"]
+        assert digest(good) in review["prompt"] and mat_sha in review["prompt"]
+        assert run.stage == "review"
+
+        # 3) Malformed review_decide responses are rejected without mutating the ledger.
+        for broken in ({}, {"version": 1}, {"issues": []}, decision | {"version": 1.0},
+                       decision | {"resolutions": [{"id": "issue-1", "status": "done", "reason": "理由"}]},
+                       decision | {"issues": [question | {"id": "issue-1"}]}):
+            invalid = await client.call_tool("review_decide", broken)
+            assert invalid.is_error and not run.ledger.rounds and run.draft == good and run.stage == "review"
+
         if defect == "draft_hash":
             invalid = decision | {"draft_sha256": "0" * 64}
         else:
             invalid = decision | {"issues": [{"type": "question", "where": "risks[0] / risks[1]",
                                                "problem": "现金流是否持续下降？", "importance": "影响结论", "evidence": []}]}
-        rejected = await client.call_tool("review_decide", invalid)
-        assert rejected.is_error and not run.ledger.rounds
+        rejected_rev = await client.call_tool("review_decide", invalid)
+        assert rejected_rev.is_error and not run.ledger.rounds
         if defect == "issue_location":
-            assert "issues[0]" in rejected.content[0].text
-        accepted = await client.call_tool("review_decide", decision)
+            assert "issues[0]" in rejected_rev.content[0].text
+
+        # 4) Review rejects with a question; session returns to author and protects original risks.
+        reviewed = await client.call_tool("review_decide", decision | {"issues": [question]})
+        assert not reviewed.is_error
+        assert reviewed.structured_content == {
+            "status": "rejected", "stage": "review", "problems": run.problems, "program_valuation": prices_summary,
+        }
+        assert run.stage == "author"
+        assert scan_db.execute("SELECT step FROM runs WHERE id=?", (run.run_id,)).fetchone()[0] == "author"
+
+        # 5) Malformed rebuttals (schema and semantic) are rejected by both check_draft and submit_draft.
+        issue_id = run.ledger.pending()[0]["id"]
+        risk = good["risks"][0]
+        revised = risk | {"text": risk["text"] + "是否持续仍需下一期披露。"}
+        rebuttal = {"id": issue_id, "reason": "原稿已列出观察现金流恢复的检查点。", "evidence": risk["cites"]}
+        binding = run.ledger.snapshot()
+        for tool in ("check_draft", "submit_draft"):
+            for bad_rebuttals, path in [
+                (rebuttal, "$.rebuttals"),
+                ([rebuttal | {"status": "resolved"}], "$.rebuttals[0]"),
+                ([rebuttal | {"evidence": []}], "$.rebuttals[0].evidence"),
+                ([rebuttal | {"evidence": [risk["text"]]}], "$.rebuttals[0].evidence[0]"),
+            ]:
+                err = await client.call_tool(tool, {"draft": good, "rebuttals": bad_rebuttals})
+                assert err.is_error and path in err.structured_content["error"]
+                assert run.draft == good and run.stage == "author" and run.ledger.snapshot() == binding
+
+        for mutation in ("unknown", "duplicate", "empty_reason"):
+            note = deepcopy(rebuttal)
+            notes = [note]
+            if mutation == "unknown":
+                note["id"] = "unknown"
+            elif mutation == "duplicate":
+                notes = [note, deepcopy(note)]
+            else:
+                note["reason"] = "   "
+            pre = await client.call_tool("check_draft", {"draft": good, "rebuttals": notes})
+            assert not pre.is_error and pre.structured_content["ok"] is False
+            assert any(p["type"] == "rebuttal" for p in pre.structured_content["problems"])
+            sub = await client.call_tool("submit_draft", {"draft": good, "rebuttals": notes})
+            assert not sub.is_error and sub.structured_content["status"] == "rejected"
+            assert sub.structured_content["stage"] == "check"
+            assert any(p["type"] == "rebuttal" for p in sub.structured_content["problems"])
+            assert run.stage == "author"
+
+        # 6) Valid resubmission with modified risk and rebuttal goes back to review.
+        updated_draft = deepcopy(good)
+        updated_draft["risks"] = [revised]
+        resubmitted = await client.call_tool("submit_draft", {"draft": updated_draft, "rebuttals": [rebuttal]})
+        assert not resubmitted.is_error and resubmitted.structured_content["status"] == "review"
+        assert run.draft["repair_rebuttals"] == [rebuttal]
+        risk_id, = run.ledger.risk_changes(run.draft)
+        round2 = await client.call_tool("review_decide", decision | {
+            "draft_sha256": digest(run.draft),
+            "resolutions": [{"id": issue_id, "status": "unresolved", "reason": question["problem"]}],
+            "risk_resolutions": [{"id": risk_id, "status": "retained", "targets": ["risks[0]"],
+                                  "evidence": risk["cites"], "reason": revised["text"]}],
+        })
+        assert not round2.is_error and round2.structured_content["status"] == "rejected"
+        assert [p["id"] for p in run.ledger.pending()] == [issue_id]
+
+        # 7) Next submission without rebuttals drops previous repair_rebuttals; review dismisses and completes.
+        resubmitted2 = await client.call_tool("submit_draft", {"draft": updated_draft})
+        assert not resubmitted2.is_error and resubmitted2.structured_content["status"] == "review"
+        assert "repair_rebuttals" not in run.draft
+        accepted = await client.call_tool("review_decide", decision | {
+            "draft_sha256": digest(run.draft),
+            "resolutions": [rebuttal | {"status": "dismissed"}],
+            "risk_resolutions": [{"id": risk_id, "status": "retained", "targets": ["risks[0]"],
+                                  "evidence": risk["cites"], "reason": revised["text"]}],
+        })
         assert not accepted.is_error and accepted.structured_content["status"] == "complete"
-    final, problems, binding = run.finish()
-    assert final == good and not problems
-    assert binding == {"draft_sha256": digest(good), "material_sha256": FROZEN_HASH,
-                       "completed": True, "pending_issue_ids": []}
-    saved, sha = replay_material(scan_db, run.run_id)
-    assert run.material.snapshot()["sha256"] == saved.snapshot()["sha256"] == sha == FROZEN_HASH
+
+    final, problems, final_binding = run.finish()
+    assert final == updated_draft and not problems
+    assert final_binding == {"draft_sha256": digest(updated_draft), "material_sha256": mat_sha,
+                             "completed": True, "pending_issue_ids": []}
+    assert saved_material(scan_db, run.run_id).snapshot()["sha256"] == mat_sha
 
 
-async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db):
-    run = bind(scan_db, replay=True)
+@pytest.mark.parametrize("tool", ["check_draft", "submit_draft"])
+async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db, tool):
+    run = bind(scan_db)
     good = draft()
     business = good["business"][0]
     cite = business["cites"][0]
-    valuation = good["valuation"]
-    scenarios = valuation["scenarios"]
+    val = good["valuation"]
+    scenarios = val["scenarios"]
     low_probability = scenarios | {"保守": scenarios["保守"] | {"probability": 3}}
     unpriced = report()["valuation"]
     async with connected(run) as client:
@@ -258,122 +366,24 @@ async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db)
              ("$.draft.business[0].cites[0]", "source、page、quote", "ref", "不可混用")),
             ({"business": [business | {"cites": [cite | {"page": "9"}]}]},
              ("$.draft.business[0].cites[0].page", "integer", "source、page、quote")),
-            ({"valuation": valuation | {"scenarios": low_probability}},
+            ({"valuation": val | {"scenarios": low_probability}},
              ("$.draft.valuation.scenarios['保守'].probability", "minimum of 5")),
-            ({"valuation": {k: v for k, v in valuation.items() if k != "payout_pct"}},
+            ({"valuation": {k: v for k, v in val.items() if k != "payout_pct"}},
              ("$.draft.valuation", "'payout_pct' is a required property", "三情景", "not_priced")),
             ({"valuation": {"not_priced": unpriced["not_priced"]}},
              ("$.draft.valuation", "'next_evidence' is a required property", "not_priced")),
-            ({"valuation": valuation | unpriced}, ("$.draft.valuation", "三情景", "not_priced", "不可混用")),
+            ({"valuation": val | unpriced}, ("$.draft.valuation", "三情景", "not_priced", "不可混用")),
         ]:
-            reply = await client.call_tool("submit_draft", {"draft": good | change})
+            reply = await client.call_tool(tool, {"draft": good | change})
             assert reply.is_error
             message = reply.structured_content["error"]
             assert all(fragment in message for fragment in expected), message
-            assert repr(valuation["rationale"]) not in message
-            assert run.draft is None and run.stage == "compose"
+            assert repr(val["rationale"]) not in message
+            assert run.draft is None and run.stage == "author"
 
 
-async def test_invalid_operations_and_wrong_section_entries_are_rejected_atomically(scan_db):
-    run = bind(scan_db, replay=True)
-    good = draft()
-    original = good | {"summary": good["summary"].replace("1720.54", "9120.54")}
-    async with connected(run) as client:
-        submitted = await client.call_tool("submit_draft", {"draft": original})
-        assert submitted.structured_content["status"] == "repair"
-        risk = good["risks"][0]
-        added_risk_path = f"$.risks[{len(good['risks'])}]"
-        for op, expected in [
-            ({"op": "add", "where": "risks"}, ("$.patch.ops[0]", "'value' is a required property", "delete 仅含")),
-            ({"op": "add", "where": "risks", "value": {"text": risk["text"]}},
-             ("$.patch.ops[0].value", "text 与 cites", "ref、status、text")),
-            ({"op": "add", "where": "risks", "value": good["checkpoints"][0]}, (added_risk_path, "forecast")),
-            ({"op": "add", "where": "risks", "value": risk | {"ref": "risks[0]", "status": "无法判断"}},
-             (added_risk_path, "ref", "status")),
-        ]:
-            reply = await client.call_tool("submit_patch", {"patch": {
-                "summary": good["summary"], "ops": [op],
-            }})
-            assert reply.is_error
-            message = reply.structured_content["error"]
-            assert all(fragment in message for fragment in expected), message
-            assert run.draft == original and run.stage == "repair"
-
-
-async def test_null_patch_and_forged_issue_id_cannot_change_the_bound_draft(scan_db):
-    run = bind(scan_db, replay=True)
-    good = draft()
-    decision = {"version": 1, "draft_sha256": digest(good), "material_sha256": FROZEN_HASH,
-                "issues": [], "resolutions": [], "risk_resolutions": []}
-    question = {"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
-                "importance": "关系到现金转化判断。", "evidence": []}
-    async with connected(run) as client:
-        submitted = await client.call_tool("submit_draft", {"draft": good})
-        assert not submitted.is_error and submitted.structured_content["status"] == "review"
-        for broken in ({}, {"version": 1}, {"issues": []}, decision | {"version": 1.0},
-                       decision | {"resolutions": [{"id": "issue-1", "status": "done", "reason": "理由"}]}):
-            invalid = await client.call_tool("review_decide", broken)
-            assert invalid.is_error and not run.ledger.rounds and run.draft == good and run.stage == "review"
-        forged = await client.call_tool("review_decide", decision | {"issues": [question | {"id": "issue-1"}]})
-        assert forged.is_error and "$.issues[0]" in forged.structured_content["error"]
-        assert not run.ledger.rounds
-        reviewed = await client.call_tool("review_decide", decision | {"issues": [question]})
-        assert not reviewed.is_error and reviewed.structured_content["status"] == "repair"
-        for field in ("valuation", "stance"):
-            rejected = await client.call_tool("submit_patch", {"patch": {field: None}})
-            assert rejected.is_error and f"$.patch.{field}" in rejected.structured_content["error"]
-            if field == "valuation":
-                assert "不可为 null" in rejected.structured_content["error"]
-            assert run.draft == good and run.stage == "repair"
-
-        issue_id = run.ledger.pending()[0]["id"]
-        risk = good["risks"][0]
-        revised = risk | {"text": risk["text"] + "是否持续仍需下一期披露。"}
-        rebuttal = {"id": issue_id, "reason": "原稿已列出观察现金流恢复的检查点。", "evidence": risk["cites"]}
-        binding = run.ledger.snapshot()
-        for patch, path in [
-            ([], "$.patch"), ({"ops": [], "risks": good["risks"]}, "$.patch"), ({"ops": [None]}, "$.patch.ops[0]"),
-            ({"ops": [{"op": "replace", "where": "risks[0]", "value": None}]}, "$.patch.ops[0].value"),
-            ({"verdict": None}, "$.patch.verdict"), ({"summary": []}, "$.patch.summary"),
-            ({"gaps": [risk]}, "$.patch.gaps[0]"), ({"rebuttals": rebuttal}, "$.patch.rebuttals"),
-            ({"rebuttals": [rebuttal | {"status": "resolved"}]}, "$.patch.rebuttals[0]"),
-            ({"rebuttals": [rebuttal | {"evidence": []}]}, "$.patch.rebuttals[0].evidence"),
-            ({"rebuttals": [rebuttal | {"evidence": [risk["text"]]}]}, "$.patch.rebuttals[0].evidence[0]"),
-        ]:
-            rejected = await client.call_tool("submit_patch", {"patch": patch})
-            assert rejected.is_error and path in rejected.structured_content["error"]
-            assert run.draft == good and run.stage == "repair" and run.ledger.snapshot() == binding
-        # Keep the original citations and distinguish the observed decline from its persistence.
-        patched = await client.call_tool("submit_patch", {"patch": {
-            "ops": [{"op": "delete", "where": "risks[0]"}, {"op": "add", "where": "risks", "value": revised},
-                    {"op": "replace", "where": "checkpoints[0]", "value": good["checkpoints"][0]}],
-            "rebuttals": [rebuttal],
-        }})
-        assert not patched.is_error and patched.structured_content["status"] == "review"
-        assert run.draft["repair_rebuttals"] == [rebuttal]
-        risk_id, = run.ledger.risk_changes(run.draft)
-        reviewed = await client.call_tool("review_decide", decision | {
-            "draft_sha256": digest(run.draft),
-            "resolutions": [{"id": issue_id, "status": "unresolved", "reason": question["problem"]}],
-            "risk_resolutions": [{"id": risk_id, "status": "retained", "targets": ["risks[0]"],
-                                  "evidence": risk["cites"], "reason": revised["text"]}],
-        })
-        assert not reviewed.is_error and reviewed.structured_content["status"] == "repair"
-        assert [p["id"] for p in run.ledger.pending()] == [issue_id]
-
-
-async def test_replay_eof_detects_changed_evidence(scan_db):
-    run = bind(scan_db, replay=True)
-    with pytest.raises(EvidenceError):
-        async with connected(run) as client:
-            await client.list_tools()
-            # Simulate an erroneous host-side change after the freeze.
-            del run.material.pages[9]
-
-
-@pytest.mark.parametrize("replay", [True, False])
-async def test_delivery_rechecks_reviewed_material_after_eof(scan_db, replay):
-    run = bind(scan_db, replay=replay)
+async def test_delivery_rechecks_reviewed_material_after_eof(scan_db):
+    run = bind(scan_db)
     good = draft()
     async with connected(run) as client:
         submission = await client.call_tool("submit_draft", {"draft": good})
@@ -384,13 +394,12 @@ async def test_delivery_rechecks_reviewed_material_after_eof(scan_db, replay):
         })
         assert accepted.structured_content["status"] == "complete"
     del run.material.pages[9]
-    with pytest.raises(EvidenceError if replay else ValueError, match="冻结快照" if replay else "独立复核"):
+    with pytest.raises(ValueError, match="独立复核"):
         run.finish()
-    saved, _ = replay_material(scan_db, run.run_id)
-    assert 9 in saved.pages
+    assert 9 in saved_material(scan_db, run.run_id).pages
 
 
-async def test_rejects_bad_arguments_before_download_and_charges_only_real_fetches(scan_db, monkeypatch):
+async def test_rejects_bad_arguments_before_download_and_caches_fetches(scan_db, monkeypatch):
     from a_share_research import sources
 
     run = bind(scan_db)
@@ -409,20 +418,20 @@ async def test_rejects_bad_arguments_before_download_and_charges_only_real_fetch
     async with connected(run) as client:
         for args in ({"page": 0}, {"page": 1.0}, {"count": 1.0}, {"query": "字" * 121}, {"source": "D99"}):
             rejected = await client.call_tool("read_disclosure", {"source": "D0"} | args)
-            assert rejected.is_error and not rejected.structured_content["charged"]
+            assert rejected.is_error
         for tool, args in [("announcements", {"code": "600519", "days": 1.0}),
                            ("industry_trend", {"code": "123456"}), ("macro", {"series": "pmi", "count": 1.0})]:
             rejected = await client.call_tool(tool, args)
-            assert rejected.is_error and not rejected.structured_content["charged"]
+            assert rejected.is_error
         assert not calls
-        for charged in (True, False):
+        for _ in range(2):
             rejected = await client.call_tool("read_disclosure", {"source": "D0", "page": len(pages) + 1})
-            assert rejected.is_error and rejected.structured_content["charged"] is charged
+            assert rejected.is_error
         assert len(calls) == 1 and run.material.source_registry() == before
         good = await client.call_tool("read_disclosure", {"source": "D0", "page": 1, "count": 1, "query": "字" * 120})
         assert not good.is_error
         cached = await client.call_tool("read_disclosure", {"source": "D0", "page": len(pages) + 2})
-        assert cached.is_error and not cached.structured_content["charged"]
+        assert cached.is_error and len(calls) == 1
         assert not run.material.extra["gaps"]
 
 
@@ -497,7 +506,7 @@ async def test_source_conflict_disconnects_and_keeps_held_page(scan_db):
     assert disconnect == types.CONNECTION_CLOSED and run.failure["category"] == "source_input"
     identity = scan_db.execute("SELECT identity FROM runs WHERE id=?", (run.run_id,)).fetchone()[0]
     assert json.loads(identity)["failure"] == run.failure
-    saved, _ = replay_material(scan_db, run.run_id)
+    saved = saved_material(scan_db, run.run_id)
     assert saved.source_registry() == before
     assert len(saved.extra["tools"]) == 1 and saved.extra["tools"][0]["error"]
 
@@ -507,6 +516,10 @@ async def test_mechanical_source_conflict_returns_failed_report(scan_db):
     # A misbound catalog entry is discovered by the mechanical check itself.
     run.material.extra["catalog"]["D0"]["period"] = "2024-12-31"
     async with connected(run) as client:
+        checked = await client.call_tool("check_draft", {"draft": draft()})
+        assert not checked.is_error and checked.structured_content["ok"] is False
+        assert checked.structured_content["problems"][0]["type"] == "source_input"
+        assert run.stage == "author"
         result = await client.call_tool("submit_draft", {"draft": draft()})
         assert not result.is_error and result.structured_content["status"] == "failed"
     _, problems, binding = run.finish()
@@ -521,7 +534,7 @@ async def test_runner_audit_round_trip_including_failed_completion(scan_db):
         tools = [(await client.list_tools()).tools[0].model_dump(by_alias=True, exclude_none=True)]
         identity = {"requested": {"provider": "openai-codex", "model": "gpt-6.2-sol"},
                     "actual": {"provider": "openai-codex", "model": "gpt-6.2-sol"}}
-        payload = {"step": "explore", "messages": messages, "tools": tools, "response": "继续核对",
+        payload = {"step": "author", "messages": messages, "tools": tools, "response": "继续核对",
                    "identity": identity, "usage": {"input": 500, "output": 5}, "seconds": 0.125,
                    "stop_reason": "stop", "error_kind": None}
         logged = await client.call_tool("record_call", payload)
@@ -537,7 +550,7 @@ async def test_runner_audit_round_trip_including_failed_completion(scan_db):
         prompt = json.dumps({"messages": sent, "tools": tools}, ensure_ascii=False)
         assert db.call_prompt(scan_db, call_id) == prompt
         row = scan_db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
-        assert row["run_id"] == run.run_id and row["step"] == "explore" and row["seconds"] == 0.125
+        assert row["run_id"] == run.run_id and row["step"] == "author" and row["seconds"] == 0.125
         assert json.loads(row["usage"]) == payload["usage"]
         audit = json.loads(row["identity"])
         assert audit["actual"] == identity["actual"] and "prompt_sha256" not in audit
@@ -553,7 +566,7 @@ async def test_terminal_model_error_preserves_the_last_provider_attempt(scan_db)
     async with connected(run) as client:
         context = json.loads((await client.read_resource("research://run/context")).contents[0].text)
         call = await client.call_tool("record_call", {
-            "step": "explore", "messages": [{"role": "user", "content": context["prompt"]}], "tools": [],
+            "step": "author", "messages": [{"role": "user", "content": context["prompt"]}], "tools": [],
             "response": None, "identity": {}, "usage": None, "seconds": 0.125,
             "stop_reason": "error", "error_kind": "provider_error",
         })
@@ -566,7 +579,7 @@ async def test_terminal_model_error_preserves_the_last_provider_attempt(scan_db)
         assert scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,)).fetchall() == rows
 
 
-async def test_warm_author_repair_compacts_call_chain_and_review_dedups_material_block(scan_db, tmp_path):
+async def test_same_session_author_compacts_call_chain_and_review_dedups_material_block(scan_db, tmp_path):
     from a_share_research import integrity
 
     run = bind(scan_db)
@@ -581,26 +594,26 @@ async def test_warm_author_repair_compacts_call_chain_and_review_dedups_material
         identity = {"requested": {"provider": "openai-codex", "model": "gpt-6.2-sol"},
                     "actual": {"provider": "openai-codex", "model": "gpt-6.2-sol"}}
         c1 = (await client.call_tool("record_call", {
-            "step": "explore", "messages": m1, "tools": author_tools, "response": "初稿完成",
+            "step": "author", "messages": m1, "tools": author_tools, "response": "初稿完成",
             "identity": identity, "usage": {"input": 100, "output": 10}, "seconds": 0.1,
             "stop_reason": "toolUse", "error_kind": None,
         })).structured_content["call_id"]
 
         bad = draft() | {"summary": draft()["summary"].replace("1720.54", "9120.54")}
-        repair_receipt = (await client.call_tool("submit_draft", {"draft": bad})).structured_content
-        assert repair_receipt["status"] == "repair" and block not in repair_receipt["continuation_prompt"]
+        mech_reject = (await client.call_tool("submit_draft", {"draft": bad})).structured_content
+        assert mech_reject["status"] == "rejected" and mech_reject["stage"] == "check"
 
         m2 = m1 + [
             {"role": "assistant", "content": [{"type": "text", "text": "初稿完成"}]},
-            {"role": "user", "content": repair_receipt["continuation_prompt"]},
+            {"role": "toolResult", "content": [{"type": "text", "text": json.dumps(mech_reject, ensure_ascii=False)}]},
         ]
         c2 = (await client.call_tool("record_call", {
-            "step": "repair", "messages": m2, "tools": author_tools, "response": "补丁完成",
+            "step": "author", "messages": m2, "tools": author_tools, "response": "修正机械问题并提交",
             "identity": identity, "usage": {"input": 20, "cacheRead": 90, "output": 8}, "seconds": 0.1,
             "stop_reason": "toolUse", "error_kind": None,
         })).structured_content["call_id"]
 
-        rev_receipt = (await client.call_tool("submit_patch", {"patch": {"summary": draft()["summary"]}})).structured_content
+        rev_receipt = (await client.call_tool("submit_draft", {"draft": draft()})).structured_content
         assert rev_receipt["status"] == "review" and f"# 资料\n{review_block}" in rev_receipt["prompt"]
         c3 = (await client.call_tool("record_call", {
             "step": "review", "messages": [{"role": "user", "content": rev_receipt["prompt"]}], "tools": [],
@@ -614,14 +627,14 @@ async def test_warm_author_repair_compacts_call_chain_and_review_dedups_material
                         "importance": "关系到现金转化判断。", "evidence": []}],
             "resolutions": [], "risk_resolutions": [],
         })).structured_content
-        assert rev_reject["status"] == "repair" and block not in rev_reject["continuation_prompt"]
+        assert rev_reject["status"] == "rejected" and rev_reject["stage"] == "review"
 
         m4 = m2 + [
-            {"role": "assistant", "content": [{"type": "text", "text": "补丁完成"}]},
-            {"role": "user", "content": rev_reject["continuation_prompt"]},
+            {"role": "assistant", "content": [{"type": "text", "text": "修正机械问题并提交"}]},
+            {"role": "toolResult", "content": [{"type": "text", "text": json.dumps(rev_reject, ensure_ascii=False)}]},
         ]
         c4 = (await client.call_tool("record_call", {
-            "step": "repair", "messages": m4, "tools": author_tools, "response": "二次补丁完成",
+            "step": "author", "messages": m4, "tools": author_tools, "response": "按复核意见再修改",
             "identity": identity, "usage": {"input": 25, "cacheRead": 100, "output": 8}, "seconds": 0.1,
             "stop_reason": "toolUse", "error_kind": None,
         })).structured_content["call_id"]

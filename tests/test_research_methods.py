@@ -76,7 +76,7 @@ def test_only_feedback_publishes_methods_from_a_reviewed_draft(tmp_path, monkeyp
     draft = report(methods=[method], answer=report()["business"])
     monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
 
-    def reviewed(session, *, replay_of):
+    def reviewed(session):
         assert session._submit(draft)["status"] == "review"
         session._review(dict(version=1, draft_sha256=digest(draft),
                              material_sha256=session.material.snapshot()["sha256"], issues=[], resolutions=[], risk_resolutions=[]))
@@ -237,7 +237,7 @@ def test_research_execute_loads_repo_method_cards_by_default(tmp_path, monkeypat
     monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
     captured = {}
 
-    def fake_run_research(session, *, replay_of):
+    def fake_run_research(session):
         captured["cards"] = [m["card"] for m in session.material.extra.get("method_catalog", []) if "card" in m]
         draft = report()
         assert session._submit(draft)["status"] == "review"

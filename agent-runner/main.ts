@@ -58,15 +58,14 @@ async function check(pi: Pi, profile: Profile) {
 async function main() {
   const [mode, ...argv] = process.argv.slice(2);
   const { values } = parseArgs({ args: argv, options: {
-    profile: { type: "string" }, "run-id": { type: "string" }, "task-id": { type: "string" }, replay: { type: "string" },
+    profile: { type: "string" }, "run-id": { type: "string" }, "task-id": { type: "string" },
   } });
   const positiveId = (value?: string) => /^\d+$/.test(value ?? "") && Number.isSafeInteger(Number(value)) && Number(value) > 0;
   if (!values.profile || (mode !== "run" && mode !== "capital" && mode !== "check")
       || (mode === "run" && !positiveId(values["run-id"]))
       || (mode === "capital" && !positiveId(values["task-id"]))
-      || (mode === "check" && (values["run-id"] ?? values["task-id"] ?? values.replay) !== undefined)
-      || (values.replay !== undefined && (mode !== "run" || !positiveId(values.replay)))) {
-    throw new RunnerError(2, "Expected run --run-id N [--replay N], capital --task-id N or check, with --profile PATH");
+      || (mode === "check" && (values["run-id"] ?? values["task-id"]) !== undefined)) {
+    throw new RunnerError(2, "Expected run --run-id N, capital --task-id N or check, with --profile PATH");
   }
   const pi = await loadPi();
   const profile = await readProfile(values.profile, pi.schema);
@@ -78,9 +77,7 @@ async function main() {
     await withWorker(pi, process.stdin, process.stdout, async client => {
       const runtime = await createRuntime(pi);
       try {
-        const stages: Stage[] = mode === "capital"
-          ? ["capital_decide"]
-          : [values.replay !== undefined ? "compose" : "explore", "repair", "review"];
+        const stages: Stage[] = mode === "capital" ? ["capital_decide"] : ["author", "review"];
         const roles = [...new Set(stages.map(stage => profile.role_for[stage]))];
         const models = await resolveModels(pi, runtime, profile, { roles, checkAuth: true });
         const stream = runtime.streamSimple.bind(runtime);

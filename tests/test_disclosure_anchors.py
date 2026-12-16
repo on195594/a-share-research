@@ -17,6 +17,7 @@ from a_share_research.material import Material, dividend_status, dividend_ttm, f
 from a_share_research.research_tools import calculate
 from a_share_research.sources import Document
 from support.financials import FINANCIAL_DATA, frames
+from support.reports import load_material
 
 BASIS = json.loads((Path(__file__).parent / "data" / "market-ratio-basis.json").read_text())
 CAPITAL = json.loads((Path(__file__).parent / "data" / "capital-return-capture.json").read_text())["companies"]
@@ -83,7 +84,7 @@ def test_forecast_bounds_become_citable_rows(tmp_path, monkeypatch):
     # The year has no income query without an express row, and no scan judgment travels.
     assert [api for api, _ in client.calls] == ["forecast", "express"]
     assert not {"deviated", "missed", "inside"} & set(json.dumps(held.snapshot()).split('"'))
-    assert Material.from_snapshot(json.loads(json.dumps(held.snapshot()))).table == held.table
+    assert load_material(json.loads(json.dumps(held.snapshot()))).table == held.table
 
 
 @pytest.mark.parametrize("variant,note", [(None, "口径：与营业总收入一致"), ("mismatch", "口径不符"),

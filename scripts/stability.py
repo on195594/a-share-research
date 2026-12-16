@@ -99,7 +99,7 @@ def hurdle_of(body: report_body.Report):
 
 
 def _explore_model(conn, run_id: int) -> str | None:
-    row = conn.execute("SELECT identity FROM calls WHERE run_id = ? AND step = 'explore' ORDER BY id DESC LIMIT 1",
+    row = conn.execute("SELECT identity FROM calls WHERE run_id = ? AND step IN ('author', 'explore') ORDER BY id DESC LIMIT 1",
                        (run_id,)).fetchone()
     return ((_object(row['identity']) or {}).get('actual') or {}).get('model') if row else None
 
@@ -111,7 +111,7 @@ def observed(conn, since: str, code: str | None) -> dict:
         "json_extract(u.identity, '$.contract') AS contract, "
         f"{research_queries.INPUT_MODE} AS input_mode "
         "FROM reports r JOIN runs u ON u.id = r.run_id "
-        "LEFT JOIN calls c ON c.id = (SELECT max(id) FROM calls WHERE run_id = r.run_id AND step = 'explore') "
+        "LEFT JOIN calls c ON c.id = (SELECT max(id) FROM calls WHERE run_id = r.run_id AND step IN ('author', 'explore')) "
         "WHERE r.passed = 1 AND u.replay_of IS NULL AND r.created_at >= ? AND (? IS NULL OR r.code LIKE ? || '%') "
         "ORDER BY substr(r.code, 1, 6), r.id", (since, code, company_key(code) or code)).fetchall()
     groups: dict[tuple, list[dict]] = {}

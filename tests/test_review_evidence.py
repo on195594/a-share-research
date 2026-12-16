@@ -8,14 +8,14 @@ import pytest
 
 from a_share_research.evidence import (EvidenceError, source_registry, projection, quote_match,
                                       citation_link, citation_errors, report_source_view)
-from a_share_research.material import Material
+from a_share_research.material import ResearchError
 from a_share_research.checking import check
 from a_share_research.drafts import _verified_facts
 from a_share_research.prompts import render_prompt
 from a_share_research.gate import digest
 from a_share_research.reviewing import ReviewLedger, ReviewFormatError
 from a_share_research import service, db, evidence
-from support.reports import MATERIAL, SALES, report
+from support.reports import MATERIAL, SALES, load_material, report
 from support.templates import ENV
 from support.continuation import load
 
@@ -56,7 +56,7 @@ def test_d0_and_supplementary_quotes_use_same_identity_and_official_link_contrac
 
 
 def test_catalog_identity_never_grants_unread_quote_and_projection_does_not_mutate_snapshot():
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra = {"catalog": {"D1": BODY["sources"]["D1"]["document"]}}
     before = material.snapshot()
     registry = material.source_registry()
@@ -261,6 +261,25 @@ def test_interrupted_repair_keeps_unresolved_opinion_and_safe_stage_in_api_and_p
     assert "按复核意见修改" in html and "中断前仍未解决" in html and "不会自动重试" in html
 
 
+@pytest.mark.parametrize("step,expected_desc", [
+    ("gather", "正在获取披露原文与财务数据"),
+    ("author", "正在检索披露原文、同业对比、执行程序计算并撰写或修正报告"),
+    ("review", "正在启动独立复核员"),
+    ("explore", "正在检索披露原文、同业对比并执行程序计算"),
+    ("compose", "正在组织事实、反证与结构化预测"),
+    ("repair", "正在根据复核员的意见进行补充取证与修正"),
+])
+def test_run_progress_bar_uses_three_steps_and_maps_historical_steps(web, step, expected_desc):
+    html = ENV.get_template("run.html").render(
+        run={"status": "running", "code": BODY["code"], "name": "东方电缆", "step": step},
+        steps=web.STEPS, elapsed=65, ahead=0, diagnostics=None, feedback_retry=False, csrf="",
+        request_id="local", retry={"label": "重新运行", "note": None},
+    )
+    assert "取资料" in html and "取证与撰写" in html and "独立复核" in html
+    assert "撰写报告" not in html
+    assert expected_desc in html
+
+
 def test_interrupted_task_metadata_does_not_rehash_or_modify_evidence(tmp_path):
     ledger = pending_ledger()
     conn = db.migrate_database(tmp_path / "isolated.db")
@@ -275,7 +294,7 @@ def test_interrupted_task_metadata_does_not_rehash_or_modify_evidence(tmp_path):
     assert view["diagnostics"]["problems"] == ledger.pending()
     saved = json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run,)).fetchone()[0])
     assert saved == json.loads(json.dumps(material))
-    assert Material.from_snapshot(saved).snapshot()["sha256"] == material["sha256"]
+    assert load_material(saved).snapshot()["sha256"] == material["sha256"]
     assert conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
     conn.close()
 
@@ -430,14 +449,18 @@ def test_omission_needs_a_new_target_regardless_of_its_original_location(where):
         assert accept(candidate, payload(candidate, draft, resolutions=[valid])) == []
 
 
-def test_own_failure_reason_reaches_the_run_instead_of_a_generic_notice(tmp_path):
-    from a_share_research.research import execute
+def test_own_failure_reason_reaches_the_run_instead_of_a_generic_notice(tmp_path, monkeypatch):
+    from a_share_research import research
     conn = db.migrate_database(tmp_path / "isolated.db")
-    source = db.create_run(conn, BODY["code"], status="failed")  # No material snapshot was ever saved.
     run = db.create_run(conn, BODY["code"])
-    execute(conn, run, replay_of=source)
+
+    def gather(code):
+        raise ResearchError("未找到该公司的最新定期报告")
+
+    monkeypatch.setattr(research, "gather", gather)
+    research.execute(conn, run)
     row = conn.execute("SELECT error, identity FROM runs WHERE id=?", (run,)).fetchone()
-    assert row["error"] == f"任务 {source} 没有完整材料快照，不能重放；不会重新取数补齐"
+    assert row["error"] == "未找到该公司的最新定期报告"
     assert json.loads(row["identity"])["failure"]["category"] == "source_input"
     assert conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
     conn.close()
@@ -547,3 +570,60 @@ def test_checked_tushare_client_keeps_sdk_decoding(monkeypatch):
     monkeypatch.setattr(httpx.Client, "post", lambda *a, **k: _tushare_response(200, rate_limited))
     with pytest.raises(Exception, match="每分钟最多访问"):
         pro.fina_indicator(ts_code="601600.SH")
+
+
+def test_unmentioned_item_mutation_invalidates_the_bound_review():
+    draft = deepcopy(BODY)
+    draft["risks"][2] = deepcopy(BODY["risks"][0])
+    response = payload(ReviewLedger(), draft)
+    ledger = ReviewLedger()
+    assert ledger.accept(response, draft, {}, BODY["table"], digest(BODY)) == []
+    tampered = deepcopy(draft)
+    tampered["business"][0] = deepcopy(BODY["business"][1])
+    assert digest(tampered) != digest(draft)
+    with pytest.raises(ReviewFormatError, match="绑定无效"):
+        ledger.accept(response, tampered, {}, BODY["table"], digest(BODY))
+
+
+def test_risk_replacement_or_delete_plus_add_cannot_bypass_old_risk_decisions():
+    ledger = ReviewLedger()
+    ledger.accept(payload(ledger, BODY, issues=[issue()]), BODY, {}, BODY["table"], digest(BODY))
+    ledger.protect_risks(BODY)
+    before = ledger.snapshot()
+    replaced = deepcopy(BODY)
+    replaced["risks"][0] = deepcopy(BODY["risks"][1])
+    deleted_and_added = deepcopy(BODY)
+    deleted_and_added["risks"] = [*BODY["risks"][1:], deepcopy(BODY["risks"][1])]
+    for draft in (replaced, deleted_and_added):
+        changes = ledger.risk_changes(draft)
+        assert list(changes.values()) == [BODY["risks"][0]]
+        keep = {"id": ledger.pending()[0]["id"], "status": "unresolved", "reason": issue()["problem"]}
+        with pytest.raises(ReviewFormatError, match="复核决定 ID"):
+            ledger.accept(payload(ledger, draft, resolutions=[keep]), draft, {}, BODY["table"], digest(BODY))
+        assert ledger.snapshot() == before
+        # A purported independent decision still needs valid evidence and a new target.
+        risk_id = next(iter(changes))
+        decision = {"id": risk_id, "status": "retained", "reason": BODY["risks"][0]["text"],
+                    "targets": ["risks[999]"], "evidence": issue()["evidence"]}
+        with pytest.raises(ReviewFormatError, match="新版条目去向"):
+            ledger.accept(payload(ledger, draft, resolutions=[keep], risk_resolutions=[decision]),
+                          draft, {}, BODY["table"], digest(BODY))
+        assert ledger.snapshot() == before
+
+
+def test_rebuttal_carries_reason_and_id_but_only_independent_review_can_dismiss():
+    ledger = ReviewLedger()
+    ledger.accept(payload(ledger, BODY, issues=[issue()]), BODY, {}, BODY["table"], digest(BODY))
+    before = ledger.snapshot()
+    note = {"id": ledger.pending()[0]["id"], "reason": issue()["problem"], "evidence": issue()["evidence"]}
+    draft = BODY | {"repair_rebuttals": [note]}
+    assert ledger.snapshot() == before
+    assert ledger.request(draft, digest(BODY))["unresolved_issues"] == ledger.pending()
+    with pytest.raises(ReviewFormatError, match="复核决定 ID"):
+        ledger.accept(payload(ledger, draft), draft, {}, BODY["table"], digest(BODY))
+    keep = {"id": note["id"], "status": "unresolved", "reason": note["reason"]}
+    pending = ledger.accept(payload(ledger, draft, resolutions=[keep]), draft, {}, BODY["table"], digest(BODY))
+    assert pending[0]["id"] == note["id"]
+    # Exercise the protocol's evidence-backed dismissal, without endorsing this captured criticism.
+    response = payload(ledger, draft, resolutions=[note | {"status": "dismissed"}])
+    assert ledger.accept(response, draft, {}, BODY["table"], digest(BODY)) == []

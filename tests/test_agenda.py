@@ -7,9 +7,8 @@ from markupsafe import escape
 
 from a_share_research import db, reading, service
 from a_share_research.checking import check
-from a_share_research.material import Material
 from a_share_research.prompts import output_schema
-from a_share_research.drafts import _verified_facts, merge_repair_patch, open_questions, published
+from a_share_research.drafts import _verified_facts, open_questions, published
 from a_share_research.research import _research_context
 from a_share_research.reviewing import target_exists
 from support.continuation import read_body, BODY, load
@@ -22,7 +21,7 @@ CASH_ROW = {"ref": "T.op_cash", "period": "2025-12-31"}
 
 
 def material(prior=PRIOR):
-    copy = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    copy = deepcopy(MATERIAL)
     if prior is not None:
         copy.extra["prior"] = prior
     return copy
@@ -99,23 +98,13 @@ def test_prompt_states_the_schema_only_for_continuations():
     assert "prior_status" not in output_schema(material(prior=None))
 
 
-def test_repair_replaces_adds_and_rechecks_the_ledger():
-    draft = report(prior_status=statuses()[:2])
-    fixed = merge_repair_patch(draft, {"ops": [
-        {"op": "add", "where": "prior_status", "value": statuses()[2]},
-        {"op": "replace", "where": "prior_status[1]", "value": {**statuses()[1], "text": "缺下一期定期报告。"}},
-    ]}, [], material())
-    assert not where(check(fixed, material()))
-    assert fixed["prior_status"][1]["text"] == "缺下一期定期报告。" and len(draft["prior_status"]) == 2
-    lost_ref = merge_repair_patch(draft, {"ops": [{"op": "replace", "where": "prior_status[0]", "value": {
-        "text": "经营现金流降至615.22亿元。", "cites": [CASH_ROW]}}]}, [], material())
+def test_malformed_or_empty_status_entries_are_caught_by_check():
+    lost_ref = report(prior_status=[
+        {"text": "经营现金流降至615.22亿元。", "cites": [CASH_ROW]},
+        *statuses()[1:],
+    ])
     assert where(check(lost_ref, material()))
-
-
-def test_deleting_every_status_is_reported_rather_than_dropping_the_field():
-    draft = report(prior_status=statuses()[:1])
-    merged = merge_repair_patch(draft, {"ops": [{"op": "delete", "where": "prior_status[0]"}]}, [], material())
-    assert merged["prior_status"] == [] and where(check(merged, material()))
+    assert where(check(report(prior_status=[]), material()))
 
 
 def test_published_keeps_the_ledger_and_review_can_target_it():

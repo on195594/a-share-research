@@ -1,5 +1,6 @@
 """Exact financial history checked against captured TuShare single-quarter statements."""
 
+from copy import deepcopy
 import json
 from decimal import Decimal
 from pathlib import Path
@@ -12,7 +13,7 @@ from a_share_research.material import Material, financial_series, financial_tabl
 from a_share_research.reading import since_prior
 from a_share_research.research_tools import calculate
 from support.financials import CAPTURES, FINANCIAL_DATA, build, frames
-from support.reports import MATERIAL
+from support.reports import MATERIAL, load_material
 from support.templates import ENV
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -142,15 +143,15 @@ def test_preceding_cumulative_periods_support_the_existing_calculator_and_backfi
 
 
 def test_series_survives_snapshot_but_stays_outside_model_evidence_and_renders_latest_first():
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra["gaps"] = []
     prompt = material.prompt_block()
     captured = json.loads((ROOT / "tests/data/600519-three-statements.json").read_text())
     series = financial_series(frames(captured), material.code, "2026-10-26")
     material.extra["series"] = series
-    restored = Material.from_snapshot(json.loads(json.dumps(material.snapshot())))
+    restored = load_material(json.loads(json.dumps(material.snapshot())))
     assert restored.extra["series"] == series and restored.prompt_block() == prompt
-    assert "series" not in Material.from_snapshot(MATERIAL.snapshot()).extra
+    assert "series" not in load_material(MATERIAL.snapshot()).extra
     template = ENV.get_template("_series.html")
     html = template.render(body={"series": build()})
     assert '44.42' in html and '同比 -37.68%' in html
@@ -315,7 +316,7 @@ def test_region_table_keeps_raw_rows_and_cleans_unannounced_currency_and_duplica
     block = mat.prompt_block()
     assert '## 主营构成（按地区，TuShare fina_mainbz 原表' in block
     assert '国外销售（收入 133.23 亿元，成本 91.69 亿元，毛利 41.55 亿元，CNY）' in block
-    assert Material.from_snapshot(mat.snapshot()).prompt_block() == block
+    assert load_material(mat.snapshot()).prompt_block() == block
 
     # Cleaning rules on real 601899 capture with explicit minimal mutations:
     fin, regions = exposure('601899')
@@ -358,4 +359,4 @@ def test_ownership_line_is_shown_only_when_recorded():
     block = mat.prompt_block()
     assert '实际控制人：福建省上杭县财政局，企业性质：地方国企' in block and '实际控制人' not in plain
     assert block.replace(block.splitlines()[1] + '\n', '', 1) == plain
-    assert Material.from_snapshot(mat.snapshot()).prompt_block() == block
+    assert load_material(mat.snapshot()).prompt_block() == block

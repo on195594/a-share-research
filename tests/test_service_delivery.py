@@ -269,7 +269,7 @@ def test_frozen_budget_and_models_survive_a_failed_run(tmp_path, monkeypatch):
     assert full["identity"]["profile_sha256"] == hashlib.sha256(PROFILE_PATH.read_bytes()).hexdigest()
     assert full["identity"]["code_commit"] == "c" * 40
     profile = json.loads(PROFILE_PATH.read_bytes())
-    for stage, role in (("explore", "author"), ("review", "reviewer")):
+    for stage, role in (("author", "author"), ("review", "reviewer")):
         assert full["identity"][role] == profile["roles"][profile["role_for"][stage]]
     # A report published from an earlier run must keep that run's original profile.
     archived = identity | {"profile_sha256": "b" * 64}

@@ -36,3 +36,17 @@ def test_report_compares_real_calls_by_company(tmp_path, monkeypatch, capsys):
     assert other["steps"]["repair"]["calls"] == 5
     assert "8 (+1)" in text and "7 (+1)/176.094 (-17.691)" in text
     assert "104332 (+3022)" in text and "7932 (-1021)" in text and "219904 (+29184)" in text
+
+
+def test_eval_report_measures_final_seconds_for_author_step(tmp_path):
+    conn = db.migrate_database(tmp_path / "app.db")
+    run_id = db.create_run(conn, "600519.SH", status="done")
+    db.log_call(conn, run_id, "author", "p1", response="r1", seconds=12.5, usage={"input": 100, "output": 10})
+    db.log_call(conn, run_id, "author", "p2", response="r2", seconds=34.25, usage={"input": 200, "output": 20})
+    db.log_call(conn, run_id, "review", "p3", response="r3", seconds=8.0, usage={"input": 150, "output": 5})
+    conn.commit()
+    summary = eval_report.summarize(conn, run_id)
+    conn.close()
+    assert summary["final_seconds"] == pytest.approx(34.25, abs=0.001)
+    assert summary["steps"]["author"] == {"calls": 2, "seconds": pytest.approx(46.75, abs=0.001)}
+    assert summary["steps"]["review"] == {"calls": 1, "seconds": pytest.approx(8.0, abs=0.001)}

@@ -91,11 +91,11 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
 
     def gather(code):
         override.write_text("{broken json", encoding="utf-8")
-        return research.Material.from_snapshot(deepcopy(MATERIAL.snapshot()))
+        return deepcopy(MATERIAL)
 
     monkeypatch.setattr(research, "gather", gather)
 
-    def reviewed(session, *, replay_of):
+    def reviewed(session):
         assert session.profile_sha256 == active.sha256
         assert session.active_profile == active
         session.draft = draft
@@ -251,7 +251,7 @@ def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(
     conn = db.migrate_database(tmp_path / "runner-errors.db")
     try:
         override = _override_file()
-        monkeypatch.setattr(research, "gather", lambda code: research.Material.from_snapshot(deepcopy(MATERIAL.snapshot())))
+        monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
         # 1. Bad model name on research run -> task error names role, model and reason.
         override.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump() | {
             "provider": "openai", "model": "no-such-model-xyz"}}), encoding="utf-8")

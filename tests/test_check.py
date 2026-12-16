@@ -1,5 +1,6 @@
 """Mechanical report checks, on excerpts and figures from 贵州茅台2025年年度报告 and TuShare."""
 
+from copy import deepcopy
 import json
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import pytest
 from a_share_research.material import Material, ResearchError
 from a_share_research.checking import check
 from a_share_research.sources import Document
-from support.reports import MATERIAL, SALES, SALES_ROW, report
+from support.reports import MATERIAL, SALES, SALES_ROW, load_material, report
 
 
 def test_number_missing_from_cited_source_is_flagged():
@@ -27,7 +28,7 @@ def test_immaterial_requires_read_pages_but_unable_can_cover_an_unread_source():
 
     raw = next(item['raw'] for item in CapturedSources().items if item['code'] == '600519')
     doc = announcement_document(raw, '600519').info()
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra.update(catalog={'D1': doc}, events=[{'source': 'D1', 'url': doc['url']}])
     entry = {'id': 'D1', 'url': doc['url']}
     assert check(report(sources=[entry | {'disposition': 'immaterial'}]), material) == [
@@ -45,7 +46,7 @@ def test_years_and_months_are_not_checked_as_figures():
 
 def test_cited_calculation_supports_its_verified_inputs_and_input_periods():
     from a_share_research.research_tools import calculate
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     calc = calculate(material.table, "现金流差额", "difference",
                      {"ref": "T.op_cash", "period": "2025-12-31"},
                      {"ref": "T.op_cash", "period": "2024-12-31"})
@@ -62,14 +63,14 @@ def test_reference_ids_in_text_are_flagged():
 
 def test_snapshot_preserves_prompt_and_checks():
     snapshot = json.loads(json.dumps(MATERIAL.snapshot(), ensure_ascii=False))
-    restored = Material.from_snapshot(snapshot)
+    restored = load_material(snapshot)
     assert restored.prompt_block() == MATERIAL.prompt_block()
     assert restored.raw_pages == MATERIAL.raw_pages
-    # Check unit conversion and wrapped quotes on both original and replayed material.
+    # Check unit conversion and wrapped quotes on both original and restored material.
     assert check(report(), restored) == check(report(), MATERIAL) == []
     snapshot["data"]["table"].pop()
     with pytest.raises(ResearchError, match="哈希"):
-        Material.from_snapshot(snapshot)
+        load_material(snapshot)
 
 
 @pytest.mark.parametrize("include_supplements", [False, True])
@@ -94,7 +95,7 @@ def test_material_prompt_preserves_captured_base_disclosure_identity(include_sup
             assert material.source_registry()[key]["document"] == value["document"]
             assert json.dumps(value["document"], ensure_ascii=False) in prompt
     assert material.snapshot() == before
-    restored = Material.from_snapshot(json.loads(json.dumps(before)))
+    restored = load_material(json.loads(json.dumps(before)))
     assert restored.prompt_block() == prompt and restored.snapshot()["sha256"] == before["sha256"]
 
 
@@ -121,7 +122,7 @@ def test_checkpoint_thresholds_must_come_from_cited_figures():
 
 
 def test_feedback_reports_do_not_require_checkpoints():
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra = {"feedback": {"location": "risks[0]", "text": "核查现金流口径"}}
     result = report(answer=[{"text": "经营现金流从924.64亿元降至615.22亿元。", "cites": [{"ref": "T.op_cash"}]}],
                     methods=[])
@@ -130,7 +131,7 @@ def test_feedback_reports_do_not_require_checkpoints():
 
 
 def test_question_thresholds_and_report_ids_are_terms_not_claims():
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra["question"] = "相对报告37，经营现金流是否仍高于600亿元？"
     ok = report(answer=[{"text": "相对报告37，经营现金流615.22亿元，仍高于600亿元。", "cites": [{"ref": "T.op_cash"}]}])
     assert check(ok, material) == []
@@ -143,7 +144,7 @@ def test_question_thresholds_and_report_ids_are_terms_not_claims():
 
 
 def test_facts_supplied_in_the_question_still_need_sources():
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra["question"] = "经营现金流由924.64亿元降至600.50亿元的原因是什么？"
     bad = report(answer=[{"text": "经营现金流降至600.50亿元。", "cites": [{"ref": "T.op_cash"}]}])
     assert [p["where"] for p in check(bad, material)] == ["answer[0]"]
@@ -153,7 +154,7 @@ def test_facts_supplied_in_the_question_still_need_sources():
 @pytest.mark.parametrize("text", ["经营现金流600亿元。", "经营现金流600亿元，未高于600亿元。"])
 def test_repeating_a_question_threshold_does_not_exempt_the_same_factual_amount(section, text):
     # Boundary mutation of the real Moutai amounts: 600 is not the recorded 615.22.
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra["question"] = "相对报告37，经营现金流是否仍高于600亿元？"
     draft = report(answer=[{"text": "经营现金流615.22亿元。", "cites": [{"ref": "T.op_cash"}]}])
     draft[section] = (draft["verdict"] + "：" + text if section == "summary"
@@ -165,14 +166,14 @@ def test_repeating_a_question_threshold_does_not_exempt_the_same_factual_amount(
 
 @pytest.mark.parametrize("threshold", ["600万元", "600%", "-600亿元", "600.1亿元"])
 def test_threshold_exemption_keeps_unit_sign_and_exact_value(threshold):
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra["question"] = "经营现金流是否高于600亿元？"
     draft = report(answer=[{"text": f"经营现金流低于{threshold}。", "cites": [{"ref": "T.op_cash"}]}])
     assert [p["where"] for p in check(draft, material)] == ["answer[0]"]
 
 
 def test_explicit_150_threshold_and_report_37_remain_readable_without_invented_sources():
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra["question"] = "相对报告37，经营现金流是否高于150亿元？"
     draft = report(answer=[{"text": "相对报告37，经营现金流615.22亿元，高于150.00亿元。",
                             "cites": [{"ref": "T.op_cash"}]}])
@@ -181,7 +182,7 @@ def test_explicit_150_threshold_and_report_37_remain_readable_without_invented_s
 
 @pytest.mark.parametrize("prefix", ["大于", "小于", "不大于", "不小于", "高于", "低于", "不高于", "不低于"])
 def test_chinese_comparative_threshold_prefixes_are_exempt(prefix):
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra["question"] = f"相对报告37，经营现金流是否{prefix}150亿元？"
     draft = report(answer=[{"text": f"相对报告37，经营现金流615.22亿元，{prefix}150.00亿元。",
                             "cites": [{"ref": "T.op_cash"}]}])
@@ -189,7 +190,7 @@ def test_chinese_comparative_threshold_prefixes_are_exempt(prefix):
 
 
 def test_unrecognized_threshold_units_are_not_silently_treated_as_unitless():
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra["question"] = "经营现金流是否高于600美元？"
     draft = report(answer=[{"text": "经营现金流低于600港元。", "cites": [{"ref": "T.op_cash"}]}])
     assert [p["where"] for p in check(draft, material)] == ["answer[0]"]
@@ -209,7 +210,7 @@ def test_page_references_and_product_codes_are_identifiers_not_figures():
 
 def test_trailing_comparative_repeats_a_question_threshold():
     # Captured run 62: the question set "高于150亿元"; the checkpoint wrote "保持在150亿元以上".
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.extra["question"] = "在手订单是否仍高于150亿元？"
     draft = report(answer=[{"text": "经营现金流615.22亿元，订单能否保持在150亿元以上仍待核查。",
                             "cites": [{"ref": "T.op_cash"}]}])
@@ -224,7 +225,7 @@ SPLIT = json.loads((Path(__file__).parent / "data" / "split-table-amounts.json")
 
 
 def split_material() -> Material:
-    material = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    material = deepcopy(MATERIAL)
     material.pages[SPLIT["page"]] = SPLIT["layout"]
     material.raw_pages[SPLIT["page"]] = SPLIT["raw"]
     return material
@@ -516,7 +517,7 @@ def test_sign_and_non_compound_currency_unit_consistency():
     from copy import deepcopy
     from a_share_research.research_tools import calculate
 
-    mat = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    mat = deepcopy(MATERIAL)
     calc = calculate(mat.table, "现金流差额", "difference",
                      {"ref": "T.op_cash", "period": "2025-12-31"},
                      {"ref": "T.op_cash", "period": "2024-12-31"})
@@ -570,7 +571,7 @@ def test_sign_and_non_compound_currency_unit_consistency():
 def test_sign_follows_candidate_across_currency_units_and_written_directions():
     from copy import deepcopy
 
-    mat = Material.from_snapshot(json.loads(json.dumps(MATERIAL.snapshot())))
+    mat = deepcopy(MATERIAL)
     # Values mirror real samples: 600309-style Q1 loss -0.24亿元 (tests/data/since-prior-600309.json),
     # 603606 H1 operating cash outflow -1.57亿元 (tests/data/continuation-records.json).
     mat.table.append({"id": "T.np_q1", "label": "归母净利润", "unit": "亿元",
@@ -601,3 +602,34 @@ def test_sign_follows_candidate_across_currency_units_and_written_directions():
     ):
         problems = check(report(financial=[{"text": bad_text, "cites": cites}]), deepcopy(mat))
         assert [p["where"] for p in problems] == ["financial[0]"], (bad_text, problems)
+
+
+@pytest.mark.parametrize("mutation", ["row", "period", "unread", "quote"])
+def test_check_rejects_fabricated_rebuttal_citations_using_body_citation_rules(mutation):
+    data = Path(__file__).parent / "data"
+    records = json.loads((data / "continuation-records.json").read_text())["records"]
+    body = next(r["report"]["body"] for r in records if r["report"]["id"] == 37)
+    review = json.loads((data / "603606-review.json").read_text())
+    item = body["risks"][0]
+    material = Material(body["code"], body["name"], Document(**body["document"]), {}, {},
+                        body["table"], body["market_date"])
+    cite = next(c for r in review["report"]["risks"] for c in r["cites"]
+                if c.get("source") == "D1" and "quote" in c)
+    material.extra["sources"] = {"D1": {"document": body["sources"]["D1"]["document"],
+                                        "pages": {cite["page"]: cite["quote"]}}}
+    table_cite = {"ref": "T.inventory", "period": "2025-12-31"}
+    note = {"id": "issue-1", "reason": review["problems"][0]["problem"], "evidence": [table_cite, cite]}
+    good = body | {"repair_rebuttals": [note]}
+    assert not any(p["where"].startswith("repair_rebuttals") for p in check(good, material))
+    bad_cite = {
+        "row": table_cite | {"ref": "T.missing"},
+        "period": table_cite | {"period": body["market_date"]},
+        "unread": cite | {"source": "D9"},
+        "quote": cite | {"quote": item["text"]},
+    }[mutation]
+    bad = body | {"repair_rebuttals": [note | {"evidence": [bad_cite]}]}
+    problems = [p for p in check(bad, material) if p["where"] == "repair_rebuttals[0]"]
+    body_check = body | {"risks": [{"text": item["text"], "cites": [bad_cite]}]}
+    body_errors = [p["problem"] for p in check(body_check, material) if p["where"] == "risks[0]"]
+    assert problems and all(p["type"] == "citation_calculation" for p in problems)
+    assert [p["problem"] for p in problems] == body_errors

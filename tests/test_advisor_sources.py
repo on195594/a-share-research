@@ -268,7 +268,6 @@ def test_research_passes_market_date_and_company_and_replay_never_fetches(daily_
     assert calls == [(mat.market_date, {"code": mat.code})]
     assert result["consensus"]["status"] == "partial"
     assert result["consensus"]["coverage"]["covered_days"] == 8
-    research.calculate_valuation(assumptions(), mat, replay=True)
     assert len(calls) == 1 and budget_calls() == 8
 
 

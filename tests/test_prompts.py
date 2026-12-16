@@ -15,22 +15,14 @@ from support.reports import MATERIAL, report
 from support.valuation import DATA, assumptions, material
 
 
-# The session computes these inputs once per receipt and passes them to every stage prompt.
-def explore_prompt(mat):
-    return research_mcp.explore_prompt(mat, material_block=mat.prompt_block())
-
-
-def compose_prompt(mat):
-    return research_mcp.compose_prompt(mat, material_block=mat.prompt_block())
+# The session computes these inputs once per receipt and passes them to each stage prompt.
+def author_prompt(mat, *, model_calls=36, run_seconds=1800):
+    return research_mcp.author_prompt(mat, material_block=mat.prompt_block(),
+                                      model_calls=model_calls, run_seconds=run_seconds)
 
 
 def review_prompt(mat, draft, binding):
     return research_mcp.review_prompt(mat, draft, binding, material_block=mat.prompt_block(include_methods=False),
-                                      valuation=drafts.program_valuation(draft, mat))
-
-
-def repair_prompt(mat, draft, problems, *, acquire):
-    return research_mcp.repair_prompt(draft, problems, acquire=acquire, material_block=mat.prompt_block(),
                                       valuation=drafts.program_valuation(draft, mat))
 
 
@@ -44,26 +36,20 @@ def test_render_prompts_from_captured_material():
                 if row["code"] == mat.code[:6]],
     )
     binding = ReviewLedger().request(draft, mat.snapshot()["sha256"])
-    problems = json.loads((DATA / "603606-review.json").read_text())["problems"]
     block = mat.prompt_block()
     review_block = mat.prompt_block(include_methods=False)
-    explore = explore_prompt(mat)
-    compose = compose_prompt(mat)
-    for stage in (explore, compose):
-        # Stage instructions stay in the cacheable system prompt; this run's material only enters the user prompt.
-        assert stage.keys() == {"system_prompt", "prompt"} and stage["system_prompt"]
-        assert stage["prompt"].endswith(block) and block not in stage["system_prompt"]
+    author = author_prompt(mat)
+    # Stage instructions stay in the cacheable system prompt; this run's material only enters the user prompt.
+    assert author.keys() == {"system_prompt", "prompt"} and author["system_prompt"]
+    assert author["prompt"].endswith(block) and block not in author["system_prompt"]
+    assert "check_draft" in author["system_prompt"] and "submit_draft" in author["system_prompt"]
+    assert "本次研究总预算：最多 36 次模型调用、总时长 30 分钟" in author["prompt"]
     reviewed = review_prompt(mat, draft, binding)
     assert reviewed.keys() == {"system_prompt", "prompt"} and reviewed["system_prompt"]
     assert reviewed["prompt"].startswith(f"# 资料\n{review_block}\n\n# 当前复核绑定") and review_block not in reviewed["system_prompt"]
-    repaired = repair_prompt(mat, draft, problems, acquire=True)
-    assert repaired.keys() == {"system_prompt", "prompt", "continuation_prompt"} and repaired["system_prompt"]
-    assert repaired["prompt"].startswith(f"# 资料\n{block}\n\n# 补证与引用") and block not in repaired["system_prompt"]
-    assert block not in repaired["continuation_prompt"] and "# 问题\n" in repaired["continuation_prompt"]
     # The captured catalog has a filing after the starting annual report; only the user prompt names it.
-    assert explore["prompt"].startswith("起始年报之后已有更新定期报告 ") and "起始年报之后" not in explore["system_prompt"]
-    for stage in (explore, compose):
-        assert output_schema(mat) in stage["prompt"] and output_schema(mat) not in stage["system_prompt"]
+    assert author["prompt"].startswith("起始年报之后已有更新定期报告 ") and "起始年报之后" not in author["system_prompt"]
+    assert output_schema(mat) in author["prompt"] and output_schema(mat) not in author["system_prompt"]
 
 
 def test_research_system_prompts_are_invariant_to_run_inputs():
@@ -74,12 +60,11 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
     events = [row["raw"] for row in json.loads((DATA / "periodic-announcements.json").read_text())["items"]
               if row["code"] == mat.code[:6]]
     cards = method_cards(DATA / "method-cards")
-    problems = json.loads((DATA / "603606-review.json").read_text())["problems"]
 
-    def stages(case):
+    def stages(case, *, model_calls=36, run_seconds=1800):
         binding = ReviewLedger().request(draft, case.snapshot()["sha256"])
-        return (explore_prompt(case), compose_prompt(case), review_prompt(case, draft, binding),
-                repair_prompt(case, draft, problems, acquire=True))
+        return (author_prompt(case, model_calls=model_calls, run_seconds=run_seconds),
+                review_prompt(case, draft, binding))
 
     baseline = stages(mat)
     for field, value in (("question", draft["question"]), ("feedback", feedback), ("prior", draft["prior"]),
@@ -95,6 +80,11 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
         else:
             assert output_schema(case) != output_schema(mat), field
 
+    # Budget overrides alter only the user prompt, never the cacheable system prompt.
+    smaller_budget = stages(mat, model_calls=12, run_seconds=900)
+    assert smaller_budget[0]["system_prompt"] == baseline[0]["system_prompt"]
+    assert "最多 12 次模型调用、总时长 15 分钟" in smaller_budget[0]["prompt"]
+
     # Use the same captured table with the latest year removed to exercise the dynamic valuation years.
     earlier = deepcopy(mat)
     latest_year = str(valuation.years(mat.table)[0] - 1)
@@ -104,25 +94,14 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
     assert [p["system_prompt"] for p in stages(earlier)] == [p["system_prompt"] for p in baseline]
     assert output_schema(earlier) != output_schema(mat)
 
-    replay = repair_prompt(mat, draft, problems, acquire=False)
-    assert replay["system_prompt"] == baseline[3]["system_prompt"]
-    assert replay["prompt"].startswith(f"# 资料\n{mat.prompt_block()}\n\n# 问题\n")
-    assert baseline[3]["prompt"].startswith(f"# 资料\n{mat.prompt_block()}\n\n# 补证与引用\n")
-    assert baseline[3]["prompt"].split("\n\n# 问题", 1)[1] == replay["prompt"].split("\n\n# 问题", 1)[1]
-    assert replay["continuation_prompt"].split("\n\n# 问题", 1)[1] == replay["prompt"].split("\n\n# 问题", 1)[1]
-    assert mat.prompt_block() not in replay["continuation_prompt"]
-
     mat.extra["methods_used"] = cards
     assert '"methods_used": [' in mat.prompt_block() and '"methods_used"' not in mat.prompt_block(include_methods=False)
 
 
-def test_four_stage_prefix_bytes_match_across_companies(scan_db):
-    problems = json.loads((DATA / "603606-review.json").read_text())["problems"]
-
-    async def start(mat, *, replay=False):
+def test_two_stage_prefix_bytes_match_across_companies(scan_db):
+    async def start(mat):
         run_id = db.create_run(scan_db, mat.code, status="running")
-        session = research_mcp.ResearchSession(scan_db, run_id, mat, ReviewLedger(),
-                                               replay_sha256=mat.snapshot()["sha256"] if replay else None)
+        session = research_mcp.ResearchSession(scan_db, run_id, mat, ReviewLedger())
         async with Client(session._server) as client:
             resource = await client.read_resource(research_mcp.CONTEXT_URI)
             context = json.loads(resource.contents[0].text)
@@ -130,25 +109,22 @@ def test_four_stage_prefix_bytes_match_across_companies(scan_db):
         return context, catalog
 
     async def prefixes(mat, draft):
-        live, live_catalog = await start(mat)
-        replay, replay_catalog = await start(mat, replay=True)
+        context, catalog = await start(mat)
         binding = ReviewLedger().request(draft, mat.snapshot()["sha256"])
-        stages = {"explore": live, "compose": replay, "review": review_prompt(mat, draft, binding),
-                  "repair": repair_prompt(mat, draft, problems, acquire=True)}
-        assert stages.keys() == live["stage_tools"].keys() == replay["stage_tools"].keys()
+        stages = {"author": context, "review": review_prompt(mat, draft, binding)}
+        assert stages.keys() == context["stage_tools"].keys()
         result = {}
         for name, rendered in stages.items():
-            context, catalog = (replay, replay_catalog) if name == "compose" else (live, live_catalog)
             assert mat.code in rendered["prompt"] and mat.name in rendered["prompt"]
             spec = context["stage_tools"][name]
             names = {spec["submit"], *spec["evidence"]}
-            if "fallback_submit" in spec:
-                names.add(spec["fallback_submit"])
+            if "check" in spec:
+                names.add(spec["check"])
             declared = [t for t in catalog if t.name in names]
             assert {t.name for t in declared} == names
             tools = [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in declared]
             # Preserve declaration, property and array order as seen by the runner.
-            result[name] = json.dumps([rendered["system_prompt"], spec, context["compute_tools"], tools],
+            result[name] = json.dumps([rendered["system_prompt"], spec, tools],
                                       ensure_ascii=False, separators=(",", ":")).encode()
         return result
 
@@ -204,7 +180,7 @@ def test_material_block_boundaries():
     assert "基线报告未读过的原始出处" not in anchored_pure
     assert "样本" not in anchored_pure
 
-    # Replaying a frozen anchor under a custom question uses the persisted run intent.
+    # A custom question uses the persisted run intent.
     anchored_mat.intent = "user_question"
     anchored_custom = output_schema(anchored_mat)
     assert "本次非纯续研，也可引用基线报告未读过的原始出处" in anchored_custom
@@ -243,19 +219,17 @@ def test_review_prompt_shows_recorded_announcement_searches_only():
     assert "样本" not in prompt + prompts["system_prompt"] and "公告目录检索" not in prompts["system_prompt"]
     assert mat.extra["announcement_searches"] == [*searches, truncated]  # Rendering does not mutate material.
 
-    # Other stages keep their inputs; the record only enters review.
-    problems = json.loads((DATA / "603606-review.json").read_text())["problems"]
-    for other in (explore_prompt(mat), compose_prompt(mat), repair_prompt(mat, draft, problems, acquire=True)):
-        assert "公告目录检索记录" not in other["system_prompt"] + other["prompt"]
+    # Author stage keeps its inputs; the record only enters review.
+    author = author_prompt(mat)
+    assert "公告目录检索记录" not in author["system_prompt"] + author["prompt"]
 
 
 def test_program_valuation_and_event_question():
     mat = material()
     assert drafts.program_valuation(None, mat) == ""
-    report = {"valuation": assumptions()}
-    text = drafts.program_valuation(report, mat)
-    summary = valuation.program_summary(report["valuation"], mat.table, mat.market_date)
+    report_body = {"valuation": assumptions()}
+    text = drafts.program_valuation(report_body, mat)
+    summary = valuation.program_summary(report_body["valuation"], mat.table, mat.market_date)
     assert json.dumps(summary, ensure_ascii=False) in text
     assert "hurdle_price" in text and "C.n" in text
     assert "events" in research.EVENT_QUESTION and "影响" in research.EVENT_QUESTION
-

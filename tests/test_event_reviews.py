@@ -160,7 +160,6 @@ def test_explicit_disposition_tracks_all_published_citation_locations(conn, loca
 
 def test_dispositions_require_matching_unique_sources_and_quotes_on_frozen_events():
     from a_share_research.checking import check
-    from a_share_research.drafts import merge_repair_patch
     from support.reports import MATERIAL, SALES, report
 
     material = deepcopy(MATERIAL)
@@ -175,7 +174,7 @@ def test_dispositions_require_matching_unique_sources_and_quotes_on_frozen_event
     material.extra['events'] = [{'source': k, 'url': d['url']} for k, d in material.extra['catalog'].items()]
     d0 = {'id': 'D0', 'url': annual['url'], 'disposition': 'included'}
     d1 = {'id': 'D1', 'url': announcement['url'], 'disposition': 'unable'}
-    fixed = merge_repair_patch(draft, {'sources': [d0, d1]}, [], material)
+    fixed = report(sources=[d0, d1])
     assert check(fixed, material) == [] and 'sources' not in draft
     for entries in ([], [d0], [d0, d1, d1], [d0, d1 | {'id': 'D2'}],
                     [d0, d1 | {'url': d0['url']}], [d0, d1 | {'disposition': None}],
@@ -334,7 +333,7 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
     snapshot = material.snapshot()
     seen = {}
 
-    def reviewed(session, *, replay_of):
+    def reviewed(session):
         material = session.material
         seen['question'], seen['events'] = material.extra['question'], material.extra['events']
         seen['prompt'] = material.prompt_block()
@@ -345,7 +344,7 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
                 assert doc.url == listed['url']
                 doc.pages = doc.raw_pages = [event['title']]
             monkeypatch.setattr(sources, 'fetch', fetch)
-            read, failed = session.evidence.call('read_disclosure', {'source': listed['source'], 'count': 1}, 'explore')
+            read, failed = session.evidence.call('read_disclosure', {'source': listed['source'], 'count': 1}, 'author')
             assert not failed and read['result']['pages'] == {1: event['title']}
         entry = {'id': listed['source'], 'url': listed['url'], 'disposition': disposition}
         draft = report(answer=report()['risks'], sources=[entry])
@@ -365,7 +364,8 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
         session._review(dict(version=1, draft_sha256=digest(draft), material_sha256=material.snapshot()['sha256'],
                              issues=[], resolutions=[], risk_resolutions=[]))
 
-    monkeypatch.setattr(research, 'gather', lambda code: research.Material.from_snapshot(deepcopy(snapshot)))
+    from support.reports import load_material
+    monkeypatch.setattr(research, 'gather', lambda code: load_material(deepcopy(snapshot)))
     monkeypatch.setattr(research.runner_process, 'run_research', reviewed)
     research.execute(connection, run)
     body = json.loads(connection.execute('SELECT body FROM reports WHERE run_id=?', (run,)).fetchone()[0])

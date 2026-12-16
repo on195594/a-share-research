@@ -1,7 +1,6 @@
-"""Draft presentation, atomic repairs and projections for reviewed delivery."""
+"""Draft presentation and projections for reviewed delivery."""
 import json
 import re
-from copy import deepcopy
 
 from a_share_research import report as report_body, valuation
 from a_share_research.checking import SECTIONS
@@ -18,81 +17,10 @@ def program_valuation(report: dict | None, material: Material) -> str:
     return render_prompt("program_valuation.j2", summary=json.dumps(summary, ensure_ascii=False))
 
 
-REPAIR_SECTIONS = (*SECTIONS, "answer", "checkpoints", "methods", "prior_status")
-
-
 def published(report: dict) -> dict:
     """Fields of a passed report that are saved; optional judgment fields only when the contract produced them."""
     return {k: report[k] for k in report_body.PUBLISHED_REQUIRED_FIELDS} | {
         k: report[k] for k in report_body.PUBLISHED_FIELDS if k not in report_body.PUBLISHED_REQUIRED_FIELDS and k in report}
-
-
-class RepairFormatError(ValueError):
-    pass
-
-
-def merge_repair_patch(report: dict, patch: dict, problems: list[dict], material: Material) -> dict:
-    """Apply an atomic patch against original positions without mutating either input."""
-    replacements, additions = {}, {}
-    for i, op in enumerate(patch.get("ops", [])):
-        label = f"ops[{i}]："
-        kind, where = op["op"], op["where"]
-        match = re.fullmatch(r"([a-z_]+)\[(0|[1-9]\d*)\]", where)
-        section = where if kind == "add" else match[1] if match else None
-        if section not in REPAIR_SECTIONS:
-            raise RepairFormatError(label + f"章节或位置不存在：{where}；replace/delete 用章节[序号]，add 用章节名；章节仅 {', '.join(REPAIR_SECTIONS)}")
-        items = report.get(section, [])
-        if kind == "add" and items is None:
-            items = []
-        if not isinstance(items, list):
-            raise RepairFormatError(label + f"原报告 {section} 不是条目数组，不能按序号操作")
-        if kind == "add":
-            additions.setdefault(section, []).append(op["value"])
-            continue
-        index = int(match[2])
-        if index >= len(items):
-            raise RepairFormatError(label + f"{where} 越界；原报告 {section} 共 {len(items)} 条，序号从 0 开始；新增用 add")
-        target = (section, index)
-        if target in replacements:
-            raise RepairFormatError(label + f"{where} 重复操作（包括既删又改）；同一原条目只允许一次 replace 或 delete")
-        replacements[target] = None if kind == "delete" else op["value"]
-    if "rebuttals" in patch:
-        pending_ids = {p["id"] for p in problems if p.get("id")}
-        seen = set()
-        for i, note in enumerate(patch["rebuttals"]):
-            if note["id"] not in pending_ids or note["id"] in seen or not note["reason"].strip():
-                raise RepairFormatError(f"rebuttals[{i}] 须含唯一的未解决问题 id、非空 reason、非空出处对象数组 evidence；不能自行指定解决状态")
-            seen.add(note["id"])
-    merged = deepcopy(report)
-    merged.pop("repair_rebuttals", None)
-    required = {*SECTIONS}
-    if material.extra.get("question"):
-        required.add("answer")
-    if material.extra.get("feedback"):
-        required.add("methods")
-        if merged.get("methods") is None:
-            merged["methods"] = []
-    else:
-        required.add("checkpoints")
-    if material.extra.get("prior"):
-        required.add("prior_status")
-    for section in {s for s, _ in replacements} | additions.keys():
-        merged[section] = [deepcopy(replacements.get((section, i), item))
-                           for i, item in enumerate(report.get(section) or [])
-                           if (section, i) not in replacements or replacements[section, i] is not None]
-        merged[section].extend(deepcopy(additions.get(section, [])))
-        if not merged[section] and section not in required:
-            merged.pop(section)
-    merged.update({k: deepcopy(patch[k]) for k in ("verdict", "summary", "gaps", "valuation", "stance", "sources") if k in patch})
-    if patch.get("rebuttals"):
-        merged["repair_rebuttals"] = deepcopy(patch["rebuttals"])
-    return merged
-
-
-def indexed_draft(report: dict) -> dict:
-    return {key: {f"{key}[{i}]": item for i, item in enumerate(value)}
-            if key in REPAIR_SECTIONS and isinstance(value, list) else value
-            for key, value in report.items() if key != "repair_rebuttals"}
 
 
 def _verified_facts(report: dict | None, problems: list[dict], *, reviewed: bool = False) -> dict:
