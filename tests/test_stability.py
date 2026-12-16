@@ -104,28 +104,33 @@ SAMPLES = {s['report_id']: s for s in json.loads(
 REQUEST = {'question': '', 'feedback': None, 'parent_report_id': None}
 
 
-def _material(sample: dict, *, prior: int | None = 37, market_date: str | None = None) -> dict:
+def _trial(conn, run_id: int, sample: dict, *, status='done', passed=1, verdict=None, body=None, app='a' * 64,
+           prior: int | None = 37, market_date: str | None = None) -> None:
     from support.valuation import BODY
-    data = {'code': sample['code'], 'market_date': market_date or sample['valuation_calc']['as_of'], 'table': [],
-            'extra': {'question': '上次研究的风险与检查点现在怎样？', **({'prior': {'report_id': prior}} if prior else {})}}
-    if sample['code'][:6] == BODY['document']['code'][:6]:
-        data |= {'doc': BODY['document'], 'table': BODY['table']}
-    return {'version': 2, 'sha256': 'variant', 'data': data}
 
-
-def _trial(conn, run_id: int, sample: dict, *, status='done', passed=1, verdict=None, body=None, app='a' * 64, **material) -> None:
     identity = {'application_sha256': app} | ({'failure': {'category': 'model_error'}} if status == 'failed' else {})
     conn.execute('INSERT INTO runs (id, code, kind, status, intent, request, created_at, identity, material) '
-                 "VALUES (?, ?, 'research', ?, 'user_question', ?, '2026-11-05T16:00:00+08:00', ?, ?)",
-                 (run_id, sample['code'], status, json.dumps(REQUEST), json.dumps(identity),
-                  json.dumps(_material(sample, **material), ensure_ascii=False)))
+                 "VALUES (?, ?, 'research', ?, 'user_question', ?, '2026-11-05T16:00:00+08:00', ?, NULL)",
+                 (run_id, sample['code'], status, json.dumps(REQUEST), json.dumps(identity)))
     if status != 'done':
         return
-    body = body or {'period': '2026-09-30', 'stance': {'action': sample['action'], 'text': '', 'cites': []},
-                    'valuation_calc': sample['valuation_calc'], 'prior': {'report_id': material.get('prior', 37), 'period': '2026-06-30'}}
+    base: dict = {
+        'market_date': market_date or sample['valuation_calc']['as_of'],
+        'question': '上次研究的风险与检查点现在怎样？',
+        'table': [],
+    }
+    if sample['code'][:6] == BODY['document']['code'][:6]:
+        base |= {'document': BODY['document'], 'table': BODY['table']}
+    default_body = {
+        'period': '2026-09-30',
+        'stance': {'action': sample['action'], 'text': '', 'cites': []},
+        'valuation_calc': sample['valuation_calc'],
+        **({'prior': {'report_id': prior, 'period': '2026-06-30'}} if prior else {}),
+    }
+    stored = base | (body if body is not None else default_body)
     conn.execute("INSERT INTO reports (id, run_id, code, period, passed, verdict, created_at, body) "
                  "VALUES (?, ?, ?, '2026-09-30', ?, ?, '2026-11-05T17:00:00+08:00', ?)",
-                 (run_id, run_id, sample['code'], passed, verdict, json.dumps(body, ensure_ascii=False)))
+                 (run_id, run_id, sample['code'], passed, verdict, json.dumps(stored, ensure_ascii=False)))
 
 
 def test_experiment_counts_only_listed_runs_with_every_outcome(tmp_path):
@@ -244,10 +249,9 @@ def test_stability_uses_visible_snapshot_and_forecast_express_anchors():
     stability = _load()
     capture = json.loads((Path(__file__).parent / 'data' / 'disclosure-checks.json').read_text())['tushare']
     snapshot = {'status': 'unheld', 'frozen_at': '2026-11-19', 'account': {'version': 1}}
-    request = {'holdings_context': True, 'holdings_snapshot': snapshot}
-
     def controls(snap, table):
-        return stability._controls(request, {'extra': {'holdings_snapshot': snap}, 'table': table}, {}, {})
+        req = {'holdings_context': True, **({'holdings_snapshot': snap} if snap is not None else {})}
+        return stability._controls(req, {'table': table}, {})
 
     original = controls(snapshot, [])
     assert original == controls(snapshot | {'frozen_at': '2026-11-20', 'account': {'version': 2}}, [])

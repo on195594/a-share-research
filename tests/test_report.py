@@ -171,3 +171,54 @@ def test_unversioned_excerpt_is_readable_but_cannot_be_published(tmp_path):
 def test_document_projection_must_start_from_an_object():
     with pytest.raises(ValidationError):
         report.load_report_body('[{}, {}]', only=('document', 'sources'))
+
+
+def test_current_report_allows_omitting_material_replay_and_review_binding(tmp_path):
+    from a_share_research import db
+
+    current = {
+        'schema_version': 2,
+        'code': '600519.SH',
+        'name': '贵州茅台',
+        'period': '2025-12-31',
+        'judgment': model_profile.judgment_identity(),
+        'verdict': '值得继续研究',
+        'summary': '经营现金流与利润匹配。',
+        'risks': [],
+        'business': [],
+        'financial': [],
+        'gaps': [],
+        'announcement_searches': [],
+        'methods_used': [],
+    }
+    for omitted in ('material_sha256', 'replay_of', 'review_binding'):
+        assert omitted not in current
+    report.validate(current)
+
+    conn = db.migrate_database(tmp_path / 'current.db')
+    try:
+        run_id = db.create_run(conn, current['code'])
+        db.save_report(conn, run_id, current['code'], current['name'], current['period'],
+                       True, current['verdict'], current)
+        raw = conn.execute('SELECT body FROM reports WHERE run_id = ?', (run_id,)).fetchone()[0]
+    finally:
+        conn.close()
+    loaded = report.load_report_body(raw)
+    assert loaded['stored'] == current
+    assert 'material_sha256' not in loaded and 'replay_of' not in loaded and 'review_binding' not in loaded
+
+    historical = current | {
+        'schema_version': 1,
+        'material_sha256': 'a' * 64,
+        'replay_of': 42,
+        'review_binding': {
+            'draft_sha256': 'b' * 64,
+            'material_sha256': 'a' * 64,
+            'completed': True,
+            'pending_issue_ids': [],
+        },
+    }
+    loaded_hist = report.load_report_body(json.dumps(historical, ensure_ascii=False))
+    assert loaded_hist['stored']['material_sha256'] == 'a' * 64
+    assert loaded_hist['stored']['replay_of'] == 42
+    assert loaded_hist['stored']['review_binding']['completed'] is True

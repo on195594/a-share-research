@@ -22,7 +22,7 @@ audit:
 TESTS ?= tests/
 goals := $(or $(MAKECMDGOALS),check)
 suite.check := tests/test_layering.py
-suite.research := tests/test_research_mcp.py tests/test_research_tools.py tests/test_judgment_contract.py tests/test_review_evidence.py
+suite.research := tests/test_research_mcp.py tests/test_research_tools.py tests/test_review_evidence.py
 suite.policy := tests/policy/ tests/test_overview.py $(wildcard tests/test_policy_*.py)
 # A filtered TESTS run must not narrow the requested gates.
 ifneq ($(filter test,$(goals)) $(TESTS),test tests/)

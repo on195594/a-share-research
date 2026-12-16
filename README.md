@@ -21,7 +21,7 @@ uv run python -m a_share_research.db migrate
 uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 ```
 
-- **单股运行与行情窗口**：按需运行 `uv run python -m a_share_research.worker --lane slow`（或 `fast`）、`uv run python -m a_share_research.research 600519 --question '最新财报改变了什么？'`；无参数运行固定评估集（宿主机 CLI 默认加载仓内 `method-cards/`，可用 `METHOD_CARDS_DIR` 覆写）。非归档单股与回放的 `EVAL_REPORT_DIR` 须留在会话目录。优先 `--replay`；实时行情或以 SQLite 只读在线备份复制行情缓存时避开盘中与[定时窗口](#hermes-定时任务与同步)，不专测 `report_rc`（TuShare 卖方盈利预测接口）的在线验证设 `REPORT_RC_DAILY_BUDGET=0`。`TUSHARE_CACHE=0` 仅关闭响应缓存，不关闭日预算与冷却。不得裸 `cp` 运行中的生产数据库。
+- **单股运行与行情窗口**：按需运行 `uv run python -m a_share_research.worker --lane slow`（或 `fast`）、`uv run python -m a_share_research.research 600519 --question '最新财报改变了什么？'`；无参数运行固定评估集（宿主机 CLI 默认加载仓内 `method-cards/`，可用 `METHOD_CARDS_DIR` 覆写）。非归档单股研究的 `EVAL_REPORT_DIR` 须留在会话目录。实时行情或以 SQLite 只读在线备份复制行情缓存时避开盘中与[定时窗口](#hermes-定时任务与同步)，不专测 `report_rc`（TuShare 卖方盈利预测接口）的在线验证设 `REPORT_RC_DAILY_BUDGET=0`。`TUSHARE_CACHE=0` 仅关闭响应缓存，不关闭日预算与冷却。不得裸 `cp` 运行中的生产数据库。
 
 ### 模型隔离、热覆写与回归测试
 
@@ -102,15 +102,13 @@ uv run python -m a_share_research.policy.registry current &&
 
 MCP 侧先调 `policy_current` 读取当前 `activation.id`，作为后续请求的 `expected_activation_id`（指南用 `policy_guide` 读取，历史评估查 `policy_evaluation`），再以新 `request_id` 调用 `policy_monitor` 或 `policy_holdings_check` 隔离采集评估；`policy_position_size` 与 `policy_portfolio_scenario` 基于指定 `monitor_evaluation_id` 试算定仓与静态卖出情景。
 
-## 重放、备份、初筛与记分命令
+## 巡检、备份、初筛与记分命令
 
-`integrity` 只读巡检会校验报告正文结构。字段异常按报告编号和字段定位，不回写历史报告。
+`integrity` 只读巡检核查 SQLite 完整性、外键、报告正文结构与覆盖期、批次、账本、政策、资金建议（内容哈希、归因与候选证据）以及报告引用的 PDF 与账户凭证原件，不校验研究材料快照、提示块链或 `runs.replay_of`，也不回写历史记录。
 
 ```bash
-# 本地示例沿用独立 DATA_DIR/EVAL_REPORT_DIR；先准备隔离材料副本。
-# 材料重放、调用报表、只读巡检与同版本备份恢复
-uv run python -m a_share_research.research --replay 1
-uv run python -m a_share_research.research_mcp --replay 1   # 供 runner / MCP 客户端经 stdio 管道连接，终端直跑会等待 JSON-RPC 输入
+# 本地示例沿用独立 DATA_DIR/EVAL_REPORT_DIR；先准备隔离数据副本。
+# 调用报表、只读巡检与同版本备份恢复
 DATA_DIR=/path/to/data uv run python -m a_share_research.eval_report RUN_ID   # 单次运行逐步骤；网页 /usage 看月度汇总
 docker exec a-share-research-worker python -m a_share_research.integrity
 uv run python -m a_share_research.backup create /absolute/data/app.db /absolute/private/new-backup

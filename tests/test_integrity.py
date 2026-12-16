@@ -110,24 +110,18 @@ def test_report_and_run_status_commit_together(tmp_path):
 
 def test_integrity_check_lists_each_injected_corruption_and_writes_nothing(tmp_path):
     conn, run_id = research_db(tmp_path)
-    material_sha = MATERIAL.snapshot()["sha256"]
     publish(conn, run_id, MATERIAL, "2025-12-31", True, "值得继续研究",
-            {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period, "material_sha256": material_sha},
+            {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period},
             judgment=judgment_identity())
     pdf_dir = tmp_path / "pdf"
     stored(pdf_dir)
     conn.close()
     assert integrity.check(tmp_path / "app.db", pdf_dir) == (
-        [], {"runs_with_material": 1, "calls": 0, "reports": 1, "pdfs": 1,
+        [], {"calls": 0, "reports": 1, "pdfs": 1,
              "account_evidence": 1, "dangling_parent_reports": [], "orphan_batch_runs": []})
 
     conn = sqlite3.connect(tmp_path / "app.db", isolation_level=None)
     conn.execute("UPDATE reports SET body = '[]'")
-    conn.execute("UPDATE runs SET material = replace(material, '销售费用变动', '销售费用变化')")
-    second = db.create_run(conn, MATERIAL.code)
-    snapshot = MATERIAL.snapshot()
-    conn.execute("UPDATE runs SET material = ?, identity = ? WHERE id = ?",
-                 (json.dumps(snapshot, ensure_ascii=False), json.dumps({"material_sha256": "0" * 64}), second))
     conn.close()
     pdf = pdf_dir / f"{SHA}.pdf"
     pdf.write_bytes(pdf.read_bytes()[:-1])
@@ -135,56 +129,17 @@ def test_integrity_check_lists_each_injected_corruption_and_writes_nothing(tmp_p
 
     problems, counts = integrity.check(tmp_path / "app.db", pdf_dir)
     assert problems == [
-        f"任务 {run_id}：材料快照内容与其哈希不符",
-        f"任务 {second}：运行身份记录的材料哈希与快照不符",
         "报告 1：正文不是 JSON 对象",
         "PDF 原件引用无法解析：reports.body: expected JSON object",
         f"PDF {SHA}.pdf：内容与文件名哈希不符",
     ]
-    assert counts["runs_with_material"] == 2
+    assert counts["reports"] == 1
     assert (tmp_path / "app.db").read_bytes() == before
 
 
-def test_legacy_diagnostic_metadata_survives_snapshot_reading_and_integrity(tmp_path):
-    from copy import deepcopy
-    from a_share_research.material import Material, ResearchError
-
+def test_report_without_material_snapshot_passes_while_non_str_material_sha256_fails(tmp_path):
     conn, run_id = research_db(tmp_path)
-    snapshot = deepcopy(MATERIAL.snapshot())
-    # Compatibility variant of captured evidence, not a captured production diagnostic snapshot.
-    snapshot['version'] = 2
-    snapshot['data'].setdefault('extra', {}).update({
-        'experimental_method': {'text': '历史方法元数据'},
-        'evolution_start_sha256': snapshot['sha256'], 'method_catalog': []})
-    snapshot['sha256'] = material_hash(snapshot['data'])
-    conn.execute("UPDATE runs SET kind='diagnostic',identity=? WHERE id=?",
-                 (json.dumps({'evolution': {'phase': 'rejected'}}), run_id))
-    db.save_material(conn, run_id, snapshot)
-    restored = Material.from_snapshot(json.loads(json.dumps(snapshot)))
-    assert restored.extra == snapshot['data']['extra']
-    assert restored.snapshot()['sha256'] == snapshot['sha256']
-    conn.close()
-    assert integrity.check(tmp_path / 'app.db', tmp_path / 'pdf')[0] == []
-    # Tampering with an opaque legacy key still invalidates the complete snapshot hash.
-    snapshot['data']['extra']['experimental_method']['text'] += '篡改'
-    with pytest.raises(ResearchError, match='材料快照哈希不匹配'):
-        Material.from_snapshot(snapshot)
-    with db.migrate_database(tmp_path / 'app.db') as conn:
-        conn.execute('UPDATE runs SET material=? WHERE id=?', (json.dumps(snapshot), run_id))
-    assert integrity.check(tmp_path / 'app.db', tmp_path / 'pdf')[0] == [f'任务 {run_id}：材料快照内容与其哈希不符']
-
-
-def test_report_pointing_at_another_material_snapshot_is_listed(tmp_path):
-    conn, run_id = research_db(tmp_path)
-    publish(conn, run_id, MATERIAL, "2025-12-31", False, None, {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period, "material_sha256": "f" * 64},
-            judgment=judgment_identity())
-    conn.close()
-    problems, _ = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
-    assert problems == [f"报告 1：引用的材料快照与任务 {run_id} 记录不符"]
-
-
-def test_legacy_report_without_material_sha256_passes_while_non_str_fails(tmp_path):
-    conn, run_id = research_db(tmp_path)
+    conn.execute("UPDATE runs SET material = NULL, identity = NULL WHERE id = ?", (run_id,))
     publish(conn, run_id, MATERIAL, "2025-12-31", False, None,
             {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period},
             judgment=judgment_identity())
@@ -195,7 +150,33 @@ def test_legacy_report_without_material_sha256_passes_while_non_str_fails(tmp_pa
     with sqlite3.connect(tmp_path / "app.db", isolation_level=None) as conn:
         conn.execute("UPDATE reports SET body = json_set(body, '$.material_sha256', 123) WHERE id = 1")
     problems, _ = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
-    assert problems == [f"报告 1：引用的材料快照与任务 {run_id} 记录不符"]
+    assert problems == ["报告 1：正文字段 material_sha256 格式无效"]
+
+
+def test_integrity_ignores_legacy_research_material_prompt_blocks_and_replay_drift(tmp_path):
+    """Historical research freeze/replay artifacts never fail integrity while real-money/structure checks remain."""
+    conn, run_id = research_db(tmp_path)
+    # 1) Legacy run with tampered runs.material, mismatched identity/body material_sha256,
+    #    mismatched runs.replay_of, damaged prompt_blocks, and a self-cycle call prompt_base.
+    conn.execute("UPDATE runs SET material = replace(material, '销售费用变动', '销售费用变化'),"
+                 " identity = ?, replay_of = NULL WHERE id = ?",
+                 (json.dumps({"material_sha256": "0" * 64, "replay_of": 99}), run_id))
+    conn.execute("INSERT INTO prompt_blocks(sha256, text) VALUES (?, ?)", ("a" * 64, "mismatched"))
+    call_id = db.log_call(conn, run_id, "explore", "{}", response="ok", seconds=0.1)
+    conn.execute("UPDATE calls SET prompt_base = ? WHERE id = ?", (call_id, call_id))
+    publish(conn, run_id, MATERIAL, "2025-12-31", False, None,
+            {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period,
+             "material_sha256": "f" * 64},
+            judgment=judgment_identity())
+    # 2) New run with runs.material = NULL and no material_sha256.
+    new_run = db.create_run(conn, MATERIAL.code, status="running")
+    publish(conn, new_run, MATERIAL, "2025-12-31", False, None,
+            {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period},
+            judgment=judgment_identity())
+    conn.close()
+    problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
+    assert problems == []
+    assert counts["calls"] == 1 and counts["reports"] == 2 and "runs_with_material" not in counts
 
 
 def test_pre_cutover_database_is_rejected_read_only(tmp_path):
@@ -258,36 +239,22 @@ def test_integrity_rejects_tampered_cycle_history(bound_book, field, value, prob
     assert issue.startswith(f"账户 a 周期 legacy:1 v{latest['version']}：") and problem in issue
 
 
-def test_exploration_progress_keeps_the_identity_hash_in_step(tmp_path):
-    # A worker killed mid-exploration leaves the last progress snapshot; that is not corruption.
-    conn, run_id = research_db(tmp_path)
-    progressed = MATERIAL.snapshot()
-    progressed["data"]["market_date"] = "2026-10-21"
-    progressed["sha256"] = material_hash(progressed["data"])
-    db.save_material(conn, run_id, progressed)
-    conn.close()
-    assert integrity.check(tmp_path / "app.db", tmp_path / "pdf")[0] == []
-
-
 def test_wrongly_typed_json_is_listed_and_the_check_carries_on(tmp_path):
     conn, run_id = research_db(tmp_path)
-    snapshot = MATERIAL.snapshot()
-    body = {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period,
-            "material_sha256": snapshot["sha256"]}
+    body = {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period}
     publish(conn, run_id, MATERIAL, MATERIAL.doc.period, True, "值得继续研究", body,
             judgment=judgment_identity())
     second = db.create_run(conn, MATERIAL.code, status="running")
-    db.save_material(conn, second, snapshot)
     publish(conn, second, MATERIAL, MATERIAL.doc.period, True, "值得继续研究", body,
             judgment=judgment_identity())
     conn.execute("UPDATE reports SET body = 'null' WHERE id = 1")
-    conn.execute("UPDATE runs SET identity = '[]' WHERE id = ?", (run_id,))
     conn.close()
     stored(tmp_path / "pdf")
     problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
-    assert problems == [f"任务 {run_id}：运行身份无法解析",
-                        "报告 1：正文不是 JSON 对象",
-                        "PDF 原件引用无法解析：reports.body: expected JSON object"]
+    assert problems == [
+        "报告 1：正文不是 JSON 对象",
+        "PDF 原件引用无法解析：reports.body: expected JSON object",
+    ]
     assert counts["reports"] == 2 and counts["pdfs"] == 1
 
 
@@ -318,26 +285,18 @@ def test_material_save_deduplicates_full_snapshot_but_repairs_identity_and_keeps
     conn.close()
 
 
-@pytest.mark.parametrize("column", ["replay_of", "coverage"])
-def test_derived_column_mismatch_is_reported_read_only(tmp_path, column):
+def test_derived_coverage_mismatch_is_reported_read_only(tmp_path):
     conn, run = research_db(tmp_path)
     record = next(record for record in RECORDS if record["report"]["id"] == 143)
     report = record["report"]
     assert report["code"] == MATERIAL.code
-    digest = MATERIAL.snapshot()["sha256"]
-    db.update_run(conn, run, identity=json.dumps(record["run"]["identity"] | {"material_sha256": digest}))
     insert_captured_report(conn, run, report["code"], report["name"], report["period"], report["passed"],
-                   report["verdict"], report["body"] | {"material_sha256": digest})
+                           report["verdict"], report["body"])
     assert integrity.check(tmp_path / "app.db", tmp_path / "pdf")[0] == []
-    if column == "replay_of":
-        conn.execute("UPDATE runs SET replay_of = NULL WHERE id = ?", (run,))
-        expected = f"任务 {run}：replay_of 与运行身份 JSON 不一致"
-    else:
-        conn.execute("UPDATE reports SET coverage = NULL")
-        expected = "报告 1：coverage 与正文重算不一致"
+    conn.execute("UPDATE reports SET coverage = NULL")
     conn.close()
     before = (tmp_path / "app.db").read_bytes()
-    assert integrity.check(tmp_path / "app.db", tmp_path / "pdf")[0] == [expected]
+    assert integrity.check(tmp_path / "app.db", tmp_path / "pdf")[0] == ["报告 1：coverage 与正文重算不一致"]
     assert (tmp_path / "app.db").read_bytes() == before
 
 
@@ -458,7 +417,7 @@ def test_decision_tables_batches_and_account_evidence_are_checked_read_only(back
     directory, sha, rec, batch = decision_store(backup_source)
     database, evidence_dir = directory / 'app.db', directory / 'account-evidence'
     assert integrity.check(database, directory / 'pdf') == (
-        [], {'runs_with_material': 1, 'calls': 0, 'reports': 0, 'pdfs': 0,
+        [], {'calls': 0, 'reports': 0, 'pdfs': 0,
              'account_evidence': 1, 'dangling_parent_reports': [], 'orphan_batch_runs': []})
     statement, expected = TAMPER[damage]
     original = evidence_dir / sha
@@ -602,29 +561,13 @@ def test_snapshot_hash_tracks_nested_edits_and_order(change):
     assert material.snapshot() == after
 
 
-def test_linear_calls_verification_matches_db_call_prompt_and_verified_files_catches_tampering(tmp_path):
+def test_calls_count_and_verified_files_pdf_size_check(tmp_path):
     conn, run_id = research_db(tmp_path)
-    system = "系统前缀提示块" * 20
-    p0 = json.dumps({"messages": [{"role": "user", "content": system}], "tools": ["read_disclosure"]}, ensure_ascii=False)
-    c0 = db.log_call(conn, run_id, "explore", p0, response="ok-0", seconds=0.1, block=system)
-    p1 = json.dumps({"messages": [{"role": "user", "content": system}, {"role": "assistant", "content": "a1"}],
-                     "tools": ["read_disclosure"]}, ensure_ascii=False)
-    c1 = db.log_call(conn, run_id, "explore", p1, response="ok-1", seconds=0.1, base=(c0, p0))
-    p2 = json.dumps({"messages": [{"role": "user", "content": system}, {"role": "assistant", "content": "a1"},
-                                  {"role": "assistant", "content": "a2"}], "tools": ["read_disclosure"]}, ensure_ascii=False)
-    c2 = db.log_call(conn, run_id, "compose", p2, response="ok-2", seconds=0.1, base=(c1, p1))
-    assert [db.call_prompt(conn, cid) for cid in (c0, c1, c2)] == [p0, p1, p2]
-
+    for i in range(3):
+        db.log_call(conn, run_id, "explore", "{}", response=f"ok-{i}", seconds=0.1)
+    conn.close()
     problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
     assert problems == [] and counts["calls"] == 3
-
-    # Corrupt chain (cycle) must still be caught cleanly by the linear checker.
-    other = db.create_run(conn, MATERIAL.code, status="done")
-    bad = db.log_call(conn, other, "explore", p0, response="bad", seconds=0.1)
-    conn.execute("UPDATE calls SET prompt_base = ? WHERE id = ?", (bad, bad))
-    broken, _ = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
-    assert any(f"模型调用 {bad}" in p for p in broken)
-    conn.close()
 
     # verified_files matches full check on valid PDF, and detects size tampering immediately.
     pdf_dir = tmp_path / "pdf"

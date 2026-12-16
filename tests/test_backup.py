@@ -142,20 +142,23 @@ def test_source_symlink_evidence_is_not_followed(backup_source, tmp_path):
 
 
 def attach_storage_pdf(source):
-    """Real 工业富联 PDF bytes with a storage-only record, never linked to the 茅台 research."""
-    from a_share_research.evidence import material_hash
+    """Real 工业富联 PDF bytes with a storage-only report record, never linked to the 茅台 research."""
+    from a_share_research import model_profile
     directory, conn, *_ = source
     pdf_dir = directory / 'pdf'
     pdf_dir.mkdir(mode=0o700, exist_ok=True)
     path = pdf_dir / (SHA + '.pdf')
     path.write_bytes(PDF.read_bytes())
     path.chmod(0o600)
-    data = dict(code='601138.SH', name='工业富联',
-        doc=dict(code='601138.SH', title='真实回购公告PDF；结构存储边界用例，不是研究结论', sha256=SHA),
-        storage_fixture='structural-only; no research assertions')
-    snapshot = dict(version=1, data=data, sha256=material_hash(data))
-    run = db.create_run(conn, '601138.SH', status='queued')
-    db.update_run(conn, run, material=json.dumps(snapshot), identity=json.dumps({'material_sha256': snapshot['sha256']}))
+    run = db.create_run(conn, '601138.SH', status='done')
+    db.save_report(conn, run, '601138.SH', '工业富联', '2026-09-30', True, None, {
+        'schema_version': 2,
+        'code': '601138.SH',
+        'name': '工业富联',
+        'period': '2026-09-30',
+        'judgment': model_profile.judgment_identity(),
+        'document': {'code': '601138.SH', 'title': '真实回购公告PDF；结构存储边界用例，不是研究结论', 'sha256': SHA},
+    })
     return path
 
 
@@ -227,15 +230,41 @@ def test_restore_copy_failure_cleans_only_its_new_destination(backup_source, tmp
 
 
 def test_verify_checks_domain_integrity_even_when_database_file_hash_is_recomputed(backup_source, tmp_path):
+    from datetime import datetime
+    from decimal import Decimal
+    from a_share_research import capital_recommendations as cap_rec
+    from a_share_research.policy import registry
+    from support.policy import scoped_parameters as risk_policy
+
     source = backup_source
-    bundle, manifest = create(source, tmp_path)
+    _, src_conn, principal, _, _ = source
+    manifest = registry.register(src_conn, risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18)
+                                 | dict(drawdown_halt_amount=15000, slippage_bps=10))
+    active = registry.activate(src_conn, manifest['identity'], expected_id=0, request_id='backup-domain-policy',
+                               reason='backup domain integrity test')
+    snapshot = cap_rec.Snapshot(
+        as_of=datetime.fromisoformat('2026-11-12T15:00:00+08:00'), account_scope='backup-domain-scope',
+        cash=Decimal('10000'), total_assets=Decimal('10000'), holdings={},
+        candidate_closes={'601899': Decimal('18.20')}, ready_codes=('601899',),
+        pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'),
+        identity=manifest['identity'], activation_id=active['id'],
+        evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []})
+    cap_rec.save(src_conn, request_id=cap_rec.task_key('backup-domain-scope', '2026-11-12'),
+                 created_by=principal.key_id, snapshot=snapshot,
+                 proposal=dict(decision='keep', holdings={}, changes=[], keep_reason='现金等待'),
+                 ruling=dict(legs=[], reductions={}, cash_after=10000.0, total_stop_risk_pct=0.0),
+                 candidate_codes=snapshot.candidate_closes, close_day='2026-11-12')
+
+    bundle, manifest_doc = create(source, tmp_path)
     database = bundle / 'app.db'
     with sqlite3.connect(database) as conn:
-        conn.execute("UPDATE runs SET material=json_set(material,'$.data.name','Corrupted structural name') WHERE id=?",
-                     (source[4],))
+        conn.executescript(
+            "DROP TRIGGER capital_recommendations_no_update;"
+            "UPDATE capital_recommendations SET ruling = replace(ruling, '10000.0', '10001.0')"
+        )
     content = database.read_bytes()
-    manifest['files']['app.db'] = dict(sha256=hashlib.sha256(content).hexdigest(), size=len(content))
-    (bundle / 'manifest.json').write_text(json.dumps(manifest))
+    manifest_doc['files']['app.db'] = dict(sha256=hashlib.sha256(content).hexdigest(), size=len(content))
+    (bundle / 'manifest.json').write_text(json.dumps(manifest_doc))
     with pytest.raises(backup.BackupError, match='完整性'):
         backup.verify(bundle)
 
@@ -347,7 +376,7 @@ def test_legacy_missing_pdf_hash_and_uncollected_material_are_skipped(ref_conn):
 
 
 def test_explicit_pdf_hash_variants_cover_all_actual_document_paths(ref_conn):
-    # Hashes here are structural variants of the captured excerpt, not evidence of downloaded PDFs.
+    # Only reports.body PDF hashes are required; runs.material snapshots are ignored.
     snapshot=deepcopy(MATERIAL.snapshot())
     snapshot['data']['doc']['sha256']='a'*64
     snapshot['data']['extra']={'sources':{'D1':{'document':dict(MATERIAL.doc.info(),sha256='b'*64),'pages':{'9':'excerpt'}}}}
@@ -355,7 +384,7 @@ def test_explicit_pdf_hash_variants_cover_all_actual_document_paths(ref_conn):
     _put_ref(ref_conn,'reports','body',report(document=dict(MATERIAL.doc.info(),sha256='e'*64),
         sources={'D2':{'document':dict(MATERIAL.doc.info(),sha256='f'*64),'pages':[9]}},
         sha256='0'*64))
-    assert backup.required(ref_conn)=={'account_evidence':[],'pdf':[c*64 for c in 'abef']}
+    assert backup.required(ref_conn)=={'account_evidence':[],'pdf':[c*64 for c in 'ef']}
 
 
 @pytest.mark.parametrize('value',['not a hash','../outside','A'*64,None,123])
@@ -370,7 +399,6 @@ def test_nonempty_illegal_pdf_hash_fails_closed(ref_conn,value):
     ('account_position_books','evidence_hashes','{broken'),
     ('account_analysis_history','evidence_hashes','{}'),
     ('account_evidence_uploads','sha256','not a hash'),
-    ('runs','material','{broken'),
     ('reports','body','null'),
     ('reports','body','{"unused":NaN}'),
     ('reports','body','{"sources":{"D1":[]}}'),

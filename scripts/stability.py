@@ -11,10 +11,10 @@ Active experiment (--runs): exactly the listed runs form one repeated trial, wha
 database holds. Every listed run gets an outcome (priced, not_priced, no_stance, unpassed, failed,
 unfinished, excluded, missing), so failures count against a configuration instead of vanishing.
 Runs from different frozen profiles, contracts or input modes can be listed together; each combination has its
-own summary and compares one company per financial period. Controls are read back from each run's request,
-material snapshot and report and reported per group, never assumed:
+own summary and compares one company per financial period. Controls are read back from each run's request
+and report and reported per group, never assumed:
 
-- market: the material's market date and the report's close. Run every repeat on one trading day
+- market: the report's market date and close. Run every repeat on one trading day
   after the close, so the price and that day's data are identical.
 - material: the start document (url and sha256), the gathered T.* financial rows and any
   X.forecast / X.express anchors. No new periodic report or estimate may land between repeats.
@@ -195,20 +195,18 @@ def _financials(table) -> str | None:
     return _digest(sorted(rows, key=lambda r: str(r[0]))) if rows else None
 
 
-def _controls(request: dict | None, data: dict, body: dict, calc: dict) -> dict:
+def _controls(request: dict | None, body: dict, calc: dict) -> dict:
     """Each control's value for one run; None when this run never recorded it (not a mismatch)."""
-    extra = data.get('extra') if isinstance(data.get('extra'), dict) else {}
-    doc = data.get('doc') or body.get('document') or {}
-    known = bool(data) or bool(body)
+    doc = body.get('document') or {}
     if request and request.get('parent_report_id') is not None:
         prior = f"parent {request['parent_report_id']}"
-    elif known:
-        agenda = extra.get('prior') if data else body.get('prior')
+    elif body:
+        agenda = body.get('prior')
         prior = f"prior {agenda['report_id']}" if isinstance(agenda, dict) and agenda.get('report_id') else '无前序'
     else:
         prior = None
-    answered = extra.get('question') if 'question' in extra else body.get('question')
-    snapshot = extra.get('holdings_snapshot')
+    answered = body.get('question')
+    snapshot = request.get('holdings_snapshot') if request else None
     if request is None:
         holdings = None
     elif snapshot:
@@ -218,10 +216,10 @@ def _controls(request: dict | None, data: dict, body: dict, calc: dict) -> dict:
     if request is not None:
         request = {k: v for k, v in request.items() if k != 'holdings_snapshot'}
     return {
-        'market.date': data.get('market_date') or body.get('market_date'),
+        'market.date': body.get('market_date'),
         'market.close': _price(calc.get('close')),
         'material.document': f"{doc.get('url')}#{doc.get('sha256')}" if doc.get('url') and doc.get('sha256') else None,
-        'material.financials': _financials(data.get('table') or body.get('table')),
+        'material.financials': _financials(body.get('table')),
         'question.request': json.dumps(request, ensure_ascii=False, sort_keys=True) if request is not None else None,
         'question.answered': answered,
         'holdings.snapshot': holdings,
@@ -238,8 +236,6 @@ def trial(conn, run_id: int) -> dict:
     request = _object(run['request'] or '{}') if 'request' in columns else None
     identity = _object(run['identity']) if 'identity' in columns else None
     identity = identity or {}
-    snapshot = _object(run['material']) if 'material' in columns else None
-    data = (snapshot or {}).get('data') if isinstance((snapshot or {}).get('data'), dict) else {}
     report = conn.execute('SELECT id, passed, verdict, body FROM reports WHERE run_id = ?', (run_id,)).fetchone()
     body = report_body.load_report_body(report['body']) if report else {}
     calc = body['valuation_calc'] if report and body['valuation_calc'] else {}
@@ -255,7 +251,7 @@ def trial(conn, run_id: int) -> dict:
                               author=identity.get('author', judgment.get('author')),
                               reviewer=identity.get('reviewer', judgment.get('reviewer')),
                               explore_model=_explore_model(conn, run_id)),
-                  controls=_controls(request, data, body, calc))
+                  controls=_controls(request, body, calc))
     action = body['stance']['action'] if report and body['stance'] else None
     if replay is not None or body.get('replay_of') is not None or kind not in ('research', 'diagnostic'):
         return record | dict(outcome='excluded', reason=f'重放或非全流程研究（kind={kind}, replay_of={replay}）')

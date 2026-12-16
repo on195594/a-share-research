@@ -63,7 +63,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
     """The two newest formal blind runs with a stance on the newest coverage, newest first."""
     if card is None:
         return PeriodEvidence([], '无卡')
-    inputs = ('stance_calc', 'valuation_calc', 'market_date', 'material_sha256')
+    inputs = ('stance_calc', 'valuation_calc', 'market_date')
     rows = conn.execute(f"""
         WITH formal AS (
             SELECT r.id, r.created_at, coalesce(r.coverage,r.period) AS period
@@ -72,6 +72,10 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
         )
         SELECT f.id, f.period, u.id AS run_id, u.created_at AS requested_at, u.finished_at,
                u.intent, json_extract(u.identity, '$.contract') AS contract,
+               (COALESCE(json_extract(u.request, '$.holdings_context'), 0) = 0
+                AND json_extract(u.request, '$.holdings_snapshot') IS NULL
+                AND json_extract(r.body, '$.prior') IS NULL
+                AND json_extract(r.body, '$.parent_report_id') IS NULL) AS isolated,
                {research_queries.report_fields_sql(inputs)} AS inputs
         FROM formal f JOIN reports r ON r.id=f.id JOIN runs u ON u.id=r.run_id
         WHERE f.period=(SELECT max(period) FROM formal)
@@ -90,26 +94,18 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
             continue
         fields = stance.stance_summary(body, {})
         result.append(dict(report_id=row['id'], run_id=row['run_id'], contract=row['contract'], period=row['period'],
-                           market_date=body.get('market_date'), material_sha256=body.get('material_sha256'),
+                           market_date=body.get('market_date'),
                            stance_action=fields['stance_action'], threshold=stance.buy_threshold(fields, stance.hurdle_price(body), day)))
         if len(result) == 1:
             continue
         newest = rows[0]
         # Run timestamps are canonical Shanghai ISO seconds. A tie cannot prove the required order.
         confirmed = (newest['intent'] == 'blind_second_check'
-                     and contract.supports_independent_second_check(newest['contract'])
+                     and type(newest['contract']) is int
+                     and newest['contract'] >= contract.MIN_INDEPENDENT_SECOND_CHECK_CONTRACT
                      and row['finished_at'] is not None
-                     and newest['requested_at'] > row['finished_at'])
-        if confirmed:
-            # Each report binds to its own frozen input, not to the other run's material or market day.
-            bound = conn.execute(f"""
-                SELECT count(*) FROM reports r JOIN runs u ON u.id=r.run_id
-                WHERE r.id IN (?, ?) AND length(json_extract(r.body,'$.material_sha256'))=64
-                  AND json_extract(r.body,'$.material_sha256')=json_extract(u.identity,'$.material_sha256')
-                  AND json_extract(r.body,'$.material_sha256')=json_extract(u.material,'$.sha256')
-                  AND (r.id != ? OR {research_queries.isolated_blind_material_sql('u.material')})
-                """, (newest['id'], row['id'], newest['id'])).fetchone()[0]
-            confirmed = bound == 2
+                     and newest['requested_at'] > row['finished_at']
+                     and bool(newest['isolated']))
         if not confirmed:
             # Only the next, independent card can confirm the latest ordinary continuation.
             eligible = all(r['requested_at'][:10] >= AUTO_PAIR_FROM and r['intent'] != 'blind_second_check' for r in rows)
