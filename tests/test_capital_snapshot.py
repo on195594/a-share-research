@@ -1198,7 +1198,10 @@ def test_model_compacts_held_switches_without_losing_sizes_or_caveats(account, m
                     'conservative_net_diff_yuan', 'drift_3pp_yuan', 'vs_previous'):
             assert view[key] == original[key]
         assert any('期限不同' in note for note in view['unknowns'])
-    assert capital_material.candidate_evidence(full, model) == capital_material.candidate_evidence(full, full)
+    visible = [c['code'] for c in model['candidates']]
+    evidence = capital_material.candidate_evidence(full, visible)
+    assert [item.code for item in evidence] == visible
+    assert next(item.trial for item in evidence if item.code == '600996') == 'executable'
 
     # Neither missing valuations nor an empty matrix should be reinterpreted by the projection.
     for switches in ([], [held | dict(comparable=False, expected_net_diff_yuan=None, unknowns=['缺少估值'])]):
@@ -1533,7 +1536,8 @@ def test_none_threshold_slot_scan_coverage_cutoff_and_single_adjudication(accoun
     monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
 
     snap_prev, params_prev, mat_prev, _ = capital_material.prepare_session(conn)
-    ev_prev = capital_material.candidate_evidence(mat_prev, capital_material.for_model(mat_prev))
+    visible = capital_material.for_model(mat_prev)['candidates']
+    ev_prev = capital_material.candidate_evidence(mat_prev, (c['code'] for c in visible))
     snap_prev = replace(snap_prev, candidate_evidence=ev_prev)
     legs_prev = [Leg('sell', '600991', 100), Leg('buy', '600996', 100, 'E消费')]
     proposal_prev = dict(

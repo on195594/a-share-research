@@ -796,11 +796,11 @@ def for_model(material: dict[str, Any]) -> dict[str, Any]:
 
 def candidate_evidence(
     full_material: Mapping[str, Any],
-    model_material: Mapping[str, Any],
+    visible_codes: Iterable[str],
 ) -> tuple[capital_recommendations.CandidateEvidence, ...]:
-    """Extract minimal structured evidence for the model-visible candidate subset."""
+    """Freeze host facts in the order the model saw the candidates."""
     full_by_code = {c['code']: c for c in full_material.get('candidates', ())}
-    plans = model_material.get('comparisons') or {}
+    plans = full_material.get('comparisons') or {}
     policy_status = plans.get('buy_policy_status') or {}
     executable_codes = (
         {p['code'] for p in plans.get('cash_buys', ())}
@@ -813,9 +813,9 @@ def candidate_evidence(
             blocked_reasons[code] = block['reason_code']
 
     evidence: list[capital_recommendations.CandidateEvidence] = []
-    for item in model_material.get('candidates', ()):
-        code = item['code']
-        actions = [card['stance_action'] for card in full_by_code[code]['period_cards']]
+    for code in visible_codes:
+        item = full_by_code[code]
+        actions = [card['stance_action'] for card in item['period_cards']]
 
         if not item['ready']:
             trial, blocker_code = 'not_ready', None
@@ -1183,27 +1183,17 @@ def _evaluate_previous_change(
         )
 
     prior_cmp = (prior_record['ruling'].get('comparison') or {}).get('proposed')
-    if prior_cmp is None:
-        original_day: dict[str, Any] = dict(
-            comparable=False,
-            horizon_years=None,
-            expected_net_diff_yuan=None,
-            conservative_net_diff_yuan=None,
-            known_cost_yuan=None,
-            drift_3pp_yuan=None,
-            note='旧建议未冻结当年方案对照估值，仅单列可还原交易腿，不作跨期数值相减',
-        )
-    else:
-        original_day = dict(
-            comparable=bool(prior_cmp.get('comparable')),
-            horizon_years=prior_cmp.get('horizon_years'),
-            expected_net_diff_yuan=prior_cmp.get('expected_net_diff_yuan'),
-            conservative_net_diff_yuan=prior_cmp.get('conservative_net_diff_yuan'),
-            known_cost_yuan=prior_cmp.get('known_cost_yuan'),
-            drift_3pp_yuan=prior_cmp.get('drift_3pp_yuan'),
-            note='原建议生成日快照口径，仅作历史背景参考，不得与今日估值直接相减',
-        )
-
+    historical = prior_cmp if prior_cmp is not None else {}
+    original_day = dict(
+        comparable=bool(historical.get('comparable')),
+        horizon_years=historical.get('horizon_years'),
+        expected_net_diff_yuan=historical.get('expected_net_diff_yuan'),
+        conservative_net_diff_yuan=historical.get('conservative_net_diff_yuan'),
+        known_cost_yuan=historical.get('known_cost_yuan'),
+        drift_3pp_yuan=historical.get('drift_3pp_yuan'),
+        note=('旧建议未冻结当年方案对照估值，仅单列可还原交易腿，不作跨期数值相减' if prior_cmp is None
+              else '原建议生成日快照口径，仅作历史背景参考，不得与今日估值直接相减'),
+    )
     evidence_changes = _prior_evidence_changes(
         conn, snapshot, prior_record['snapshot'], prior_legs,
         held=held, candidates=candidates, current_report_ids_by_code=current_report_ids_by_code,

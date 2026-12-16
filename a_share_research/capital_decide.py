@@ -73,7 +73,8 @@ class CapitalSession:
         self.close_day, self.ledger_version = task['close_day'], task['ledger_version']
         self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
         model_material = capital_material.for_model(material)
-        self._candidate_evidence = capital_material.candidate_evidence(material, model_material)
+        self._candidate_evidence = capital_material.candidate_evidence(
+            material, (c['code'] for c in model_material['candidates']))
         self._previous_plan = previous_plan
         self.snapshot, self.parameters, self.material = snapshot, parameters, model_material
         self.candidate_codes = {c['code'] for c in material['candidates']}
