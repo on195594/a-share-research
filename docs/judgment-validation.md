@@ -4,7 +4,7 @@
 
 ## 版本标签与优势假设
 
-[`contract.JUDGMENT_CONTRACT`](../a_share_research/contract.py)（当前 `27`）是报告上的普通版本标签，判断语义有实质变化时递增，与 `code_commit`、`profile_sha256` 共同供离线记分分组（不再维护变更矩阵或撤销表）；冻结、哈希与可回放仅要求用于账本、政策与资金建议。历史报告沿用原标签与原始字段（不以旧 `surface_sha256` 补填 `profile_sha256`，续研 `prior_status` 按原文是否记录选样）。盲研与[知仓研究](research.md#知仓研究)严格分列，主口径跨版本合并统计。
+[`contract.JUDGMENT_CONTRACT`](../a_share_research/contract.py)（当前 `28`）是报告上的普通版本标签，判断语义有实质变化时递增，与 `code_commit`、`profile_sha256` 共同供离线记分分组（不再维护变更矩阵或撤销表）；冻结、哈希与可回放仅要求用于账本、政策与资金建议。历史报告沿用原标签与原始字段（不以旧 `surface_sha256` 补填 `profile_sha256`，续研 `prior_status` 按原文是否记录选样）。盲研与[知仓研究](research.md#知仓研究)严格分列，主口径跨版本合并统计。
 
 | 假设 | 前瞻比较口径 | 证伪条件 |
 |---|---|---|

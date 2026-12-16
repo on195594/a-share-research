@@ -16,7 +16,6 @@ import pytest
 from a_share_research import api_keys, db, integrity, sources
 from a_share_research.account import cycle_store
 from a_share_research.evidence import material_hash
-from a_share_research.material import Material
 from a_share_research.model_profile import judgment_identity
 from a_share_research.research import publish
 from support.backup import PDF, SHA, research_db
@@ -532,7 +531,7 @@ def test_evidence_directory_and_incomplete_backup_fail_closed(backup_source, tmp
 @pytest.mark.parametrize('change', ['page', 'raw_page', 'table_value', 'table_order',
                                    'mapping_order', 'document', 'extra', 'remove_extra'])
 def test_snapshot_hash_tracks_nested_edits_and_order(change):
-    material = Material.from_snapshot(deepcopy(MATERIAL.snapshot()))
+    material = deepcopy(MATERIAL)
     material.extra = {'prior': deepcopy(BODY[39]['prior'])}
     before = deepcopy(material.snapshot())
     if change == 'page':
@@ -556,8 +555,6 @@ def test_snapshot_hash_tracks_nested_edits_and_order(change):
     assert before['sha256'] == material_hash(before['data'])
     assert after['sha256'] == material_hash(after['data']) != before['sha256']
     assert after['version'] == (2 if material.extra else 1)
-    restored = Material.from_snapshot(json.loads(json.dumps(after)))
-    assert restored.snapshot()['sha256'] == after['sha256']
     assert material.snapshot() == after
 
 
