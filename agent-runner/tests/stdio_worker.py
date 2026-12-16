@@ -61,6 +61,7 @@ async def main():
             assert session.last_error_kind == "incomplete:length"
             assert session.stage == "author"
             assert session.draft is None
+            assert session._raw_draft is None
         else:
             assert conn.execute("SELECT json_array_length(calls) FROM capital_decision_tasks").fetchone()[0] == 1
 

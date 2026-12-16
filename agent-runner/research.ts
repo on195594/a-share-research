@@ -15,7 +15,7 @@ function runContextSchema(s: typeof Schema, runId: number, profileSha256: string
   const name = s.str({ minLength: 1 });
   return s.obj({
     stage_tools: s.obj({
-      author: s.obj({ evidence: s.arr(name), check: name, submit: name }),
+      author: s.obj({ evidence: s.arr(name), submit: name, revise: name }),
       review: s.obj({ evidence: s.arr(name), submit: name }),
     }),
     run_id: s.lit(runId), effective_model_call_limit: safeInt(s),
@@ -106,6 +106,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
     const byName = new Map((await client.listTools()).map(tool => [tool.name, tool]));
     const { author, review } = start.stage_tools;
     const evidenceSet = new Set(author.evidence);
+    const submitSet = new Set([author.submit, author.revise]);
 
     function makeTool(name: string, label: string,
                       execute: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<AgentToolResult>): AgentTool {
@@ -250,11 +251,11 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       authorAgent.abort();
     };
 
-    const authorTools = [...author.evidence, author.check, author.submit].map(name =>
+    const authorTools = [...author.evidence, author.submit, author.revise].map(name =>
       makeTool(name, "author", async (args, signal) => {
         try {
           const { reply, data, result } = await callWorker(name, args, signal);
-          if (evidenceSet.has(name) || name === author.check || reply.isError) return result;
+          if (evidenceSet.has(name) || reply.isError) return result;
           if (!data) throw new RunnerError(1, "Missing worker control receipt");
           if (data.status === "failed") {
             canReturnDraft = true;
@@ -311,7 +312,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         if (sealed || triedSubmission) {
           return { block: true, reason: "该次提交已处理，本批后续调用已关闭。", terminate: sealed };
         }
-        if (toolCall.name === author.submit) triedSubmission = true;
+        if (submitSet.has(toolCall.name)) triedSubmission = true;
         return undefined;
       },
       prepareNextTurnWithContext() {

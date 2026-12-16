@@ -292,14 +292,13 @@ def test_output_schema_does_not_contain_relative():
     assert '"relative"' not in output_schema(feedback)
 
 
-@pytest.mark.parametrize("tool", ["check_draft", "submit_draft"])
-def test_draft_submission_tools_reject_relative_call(tool):
+def test_draft_submission_tools_reject_relative_call():
     from a_share_research.research_mcp import VALIDATORS
     from jsonschema import ValidationError
 
     draft = report(gaps=[], relative={"call": "跑赢", "confidence": 55})
     with pytest.raises(ValidationError, match="relative") as rejected:
-        VALIDATORS[tool].validate({"draft": draft})
+        VALIDATORS["submit_draft"].validate({"draft": draft})
     assert rejected.value.json_path == "$.draft"
 
 

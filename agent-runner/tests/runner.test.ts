@@ -39,11 +39,11 @@ const models = await resolveModels(pi, runtime, profile);
 after(() => runtime.settleCredentialWrites());
 const usage = { input: 7, output: 3, totalTokens: 10, cacheRead: 0, cacheWrite: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-const controls = ["check_draft", "submit_draft", "review_decide", "record_call"];
+const controls = ["submit_draft", "revise_draft", "review_decide", "record_call"];
 const evidence = ["calculate", "macro", "peers"];
 const researchTools = {
   stage_tools: {
-    author: { evidence, check: "check_draft", submit: "submit_draft" },
+    author: { evidence, submit: "submit_draft", revise: "revise_draft" },
     review: { evidence: [], submit: "review_decide" },
   },
 };
@@ -58,11 +58,6 @@ const reviewRejected = {
   status: "rejected", stage: "review",
   problems: [{ id: "R1", where: "answer[0]", problem: "resolve this issue", type: "question" }],
   program_valuation: { rule: "valuation-v2", hurdle_price: 120 },
-};
-const checkOk = { ok: true, problems: [], program_valuation: { rule: "valuation-v2", hurdle_price: 120 } };
-const checkProblems = {
-  ok: false, problems: [{ where: "risks[0]", problem: "引文缺失", type: "citation_calculation" }],
-  program_valuation: null,
 };
 const done = { status: "complete", problems: [] };
 const fatalFailed = { status: "failed", problems: [{ where: "sources", type: "source_input", problem: "hash conflict" }] };
@@ -224,21 +219,20 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
   ]) await assert.rejects(read(edit), { code: 2, message: /^Invalid profile \// });
 });
 
-test("single author session handles check_draft, mechanical rejection, isolated review rejection, and final approval", async () => {
-  let submits = 0;
+test("single author session handles submit_draft, revise_draft, mechanical rejection, isolated review rejection, and final approval", async () => {
   let reviews = 0;
-  let checks = 0;
+  let revisions = 0;
   const w = worker([
-    ["peers", "check_draft"],          // author turn 1: evidence + zero-side-effect check_draft (problems)
+    ["peers", "revise_draft"],         // author turn 1: evidence + revise_draft with no prior draft (tool error)
     ["submit_draft", "macro"],         // author turn 2: mechanical rejection (trailing macro blocked)
-    ["check_draft", "submit_draft"],   // author turn 3: check ok -> submit -> review #1
+    ["revise_draft", "macro"],         // author turn 3: patch -> review #1 (trailing macro blocked by triedSubmission)
     ["review_decide"],                 // reviewer #1: rejects
-    ["calculate", "submit_draft"],     // author turn 4: revises in same session -> submit -> review #2
+    ["calculate", "revise_draft"],     // author turn 4: patches in same session -> review #2
     ["review_decide"],                 // reviewer #2 turn 1: format error (self-corrects)
     ["review_decide"],                 // reviewer #2 turn 2: approves
   ], name => {
-    if (name === "check_draft") return checks++ === 0 ? checkProblems : checkOk;
-    if (name === "submit_draft") return submits++ === 0 ? checkRejected : review;
+    if (name === "submit_draft") return checkRejected;
+    if (name === "revise_draft") return revisions++ === 0 ? rejected : review;
     if (name === "review_decide") return [reviewRejected, rejected, done][reviews++];
     return { result: "author-only tool output" };
   }, { memory: true });
@@ -246,7 +240,7 @@ test("single author session handles check_draft, mechanical rejection, isolated 
   const outcome = await w.run();
   assert.deepEqual(outcome, { status: "complete" });
 
-  const fullAuthor = [...evidence, "check_draft", "submit_draft"].sort();
+  const fullAuthor = [...evidence, "revise_draft", "submit_draft"].sort();
   assert.deepEqual(w.requests.map(r => r.tools), [
     fullAuthor, fullAuthor, fullAuthor, ["review_decide"], fullAuthor, ["review_decide"], ["review_decide"],
   ]);
@@ -258,10 +252,11 @@ test("single author session handles check_draft, mechanical rejection, isolated 
   assert.deepEqual(w.requests[2].messages.slice(0, w.requests[1].messages.length), w.requests[1].messages);
   assert.deepEqual(w.requests[4].messages.slice(0, w.requests[2].messages.length), w.requests[2].messages);
 
-  // Author turn 3 saw the mechanical rejection AND blocked trailing macro; turn 4 saw the reviewer rejection directly.
+  // Author turn 3 saw the mechanical rejection AND blocked trailing macro; turn 4 saw reviewer rejection AND blocked trailing macro after revise_draft.
   assert.match(JSON.stringify(w.requests[2].messages.at(-2)), /数字找不到/);
   assert.match(JSON.stringify(w.requests[2].messages.at(-1)), /该次提交已处理/);
-  assert.match(JSON.stringify(w.requests[4].messages.at(-1)), /resolve this issue/);
+  assert.match(JSON.stringify(w.requests[4].messages.at(-2)), /resolve this issue/);
+  assert.match(JSON.stringify(w.requests[4].messages.at(-1)), /该次提交已处理/);
 
   // Both review rounds run in fresh isolated sessions on the reviewer role with zero author history.
   for (const idx of [3, 5]) {
@@ -279,8 +274,8 @@ test("single author session handles check_draft, mechanical rejection, isolated 
   ]);
 
   assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)), [
-    "peers", "check_draft", "submit_draft", "check_draft", "submit_draft",
-    "review_decide", "calculate", "submit_draft", "review_decide", "review_decide", "closed",
+    "peers", "revise_draft", "submit_draft", "revise_draft",
+    "review_decide", "calculate", "revise_draft", "review_decide", "review_decide", "closed",
   ]);
 });
 
@@ -353,7 +348,7 @@ test("timeout abort stops immediately and does not enter the next turn", async (
 });
 
 test("wrap-up reminder injects plain text at <=4 calls or <=180s without stripping tools", async () => {
-  const fullAuthor = [...evidence, "check_draft", "submit_draft"].sort();
+  const fullAuthor = [...evidence, "revise_draft", "submit_draft"].sort();
 
   // Plenty of budget (budget=10, remainingMs=600_000): no wrap-up reminder injected.
   const ample = worker([["peers"], ["submit_draft"], ["review_decide"]], name =>
@@ -397,26 +392,26 @@ test("reviewer self-corrects multiple format errors within total budget and stop
 });
 
 test("worker-advertised tool names drive author and review tools and malformed context is rejected", async () => {
-  const toolNames = ["fetch_fact", "compute_fact", "preflight", "send_draft", "decide", "record_call"];
+  const toolNames = ["fetch_fact", "compute_fact", "patch_draft", "send_draft", "decide", "record_call"];
   const stage_tools = {
-    author: { evidence: ["fetch_fact", "compute_fact"], check: "preflight", submit: "send_draft" },
+    author: { evidence: ["fetch_fact", "compute_fact"], submit: "send_draft", revise: "patch_draft" },
     review: { evidence: [], submit: "decide" },
   };
-  const w = worker([["fetch_fact", "preflight"], ["compute_fact", "send_draft"], ["decide"]], name => {
-    if (name === "preflight") return checkOk;
-    if (name === "send_draft") return review;
+  const w = worker([["fetch_fact", "send_draft"], ["compute_fact", "patch_draft"], ["decide"]], name => {
+    if (name === "send_draft") return checkRejected;
+    if (name === "patch_draft") return review;
     if (name === "decide") return done;
     return { result: "ok" };
   }, { toolNames, context: { stage_tools }, memory: true });
   assert.deepEqual(await w.run(), { status: "complete" });
   assert.deepEqual(w.requests.map(r => r.tools), [
-    ["compute_fact", "fetch_fact", "preflight", "send_draft"],
-    ["compute_fact", "fetch_fact", "preflight", "send_draft"],
+    ["compute_fact", "fetch_fact", "patch_draft", "send_draft"],
+    ["compute_fact", "fetch_fact", "patch_draft", "send_draft"],
     ["decide"],
   ]);
 
   const invalid: JsonObject[] = [
-    { stage_tools: { ...researchTools.stage_tools, author: { evidence: [], check: 42, submit: "submit_draft" } } },
+    { stage_tools: { ...researchTools.stage_tools, author: { evidence: [], submit: "submit_draft", revise: 42 } } },
     { system_prompt: "" },
     { run_id: 2 },
     { profile_sha256: "unexpected" },
@@ -985,10 +980,10 @@ for (const kind of ["research", "capital"] as const) {
           const { author, review: reviewStage } = context.stage_tools;
           assert.deepEqual(Object.keys(context.stage_tools).sort(), ["author", "review"]);
           assert.deepEqual(author.evidence, names.filter(name => !controls.includes(name)).sort());
-          assert.equal(author.check, "check_draft");
           assert.equal(author.submit, "submit_draft");
+          assert.equal(author.revise, "revise_draft");
           assert.deepEqual(reviewStage, { evidence: [], submit: "review_decide" });
-          const plain = ["check_draft", "submit_draft", "review_decide", "valuation"];
+          const plain = ["submit_draft", "revise_draft", "review_decide", "valuation"];
           const strict = strictOf(declared.filter(tool => tool.name !== "record_call").map(tool => ({
             name: tool.name, description: tool.description ?? "", parameters: tool.inputSchema,
             ...researchSampling(tool.inputSchema),
@@ -1003,19 +998,13 @@ for (const kind of ["research", "capital"] as const) {
           const [content] = result.content;
           assert.ok(content.type === "text");
           assert.equal(JSON.parse(content.text).result.values.result, "-309.42");
-          // check_draft is zero-side-effect even when called with a mechanically invalid draft.
-          const preflight = await client.callTool("check_draft", {
-            draft: {
-              verdict: "需要谨慎", summary: "营收 99999 亿元", gaps: [],
-              risks: [{ text: "风险", cites: [{ ref: "T.op_cash" }] }],
-              business: [{ text: "业务", cites: [{ ref: "T.op_cash" }] }],
-              financial: [{ text: "财务", cites: [{ ref: "T.op_cash" }] }],
-            },
+          // revise_draft before any submit_draft returns a self-correctable error without mutating session state.
+          const noPrior = await client.callTool("revise_draft", {
+            edits: [{ op: "replace", path: "/summary", value: "新摘要" }],
           });
-          assert.ok(!preflight.isError);
-          const preflightData = preflight.structuredContent as { ok: boolean; problems: unknown[] };
-          assert.equal(preflightData.ok, false);
-          assert.ok(preflightData.problems.length > 0);
+          assert.ok(noPrior.isError);
+          const noPriorData = noPrior.structuredContent as { error: string };
+          assert.match(noPriorData.error, /submit_draft/);
           await client.request("research/model_error", { kind: "incomplete:length" });
         } else {
           assert.deepEqual(names.sort(), ["evaluate_legs", "record_call", "submit_proposal"]);

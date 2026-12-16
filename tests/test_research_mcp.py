@@ -35,7 +35,7 @@ EVIDENCE_TOOLS = {
     "industry_trend", "macro", "commodities", "commodity", "research_methods", "announcements",
     "peers", "disclosures", "read_disclosure", "financials", "valuation", "calculate",
 }
-CONTROL_TOOLS = {"check_draft", "submit_draft", "review_decide", "record_call"}
+CONTROL_TOOLS = {"revise_draft", "submit_draft", "review_decide", "record_call"}
 
 
 @pytest.fixture
@@ -91,9 +91,8 @@ def test_control_schemas_validate_and_keep_optional_fields_non_nullable():
             assert '"null"' not in json.dumps(tool.input_schema)
 
 
-@pytest.mark.parametrize("tool", ["check_draft", "submit_draft"])
-def test_source_dispositions_in_strict_draft_schemas(tool):
-    schema = research_mcp.VALIDATORS[tool].schema["properties"]["draft"]
+def test_source_dispositions_in_strict_draft_schemas():
+    schema = research_mcp.VALIDATORS["submit_draft"].schema["properties"]["draft"]
     assert schema == strict_tool_schema(research_mcp.DraftInput, omit_optional_nulls=True)
     validator = Draft202012Validator(schema["properties"]["sources"])
     doc = {"id": "D0", "url": json.loads(gzip.decompress(SNAPSHOT.read_bytes()))["data"]["doc"]["url"]}
@@ -103,12 +102,11 @@ def test_source_dispositions_in_strict_draft_schemas(tool):
         assert not validator.is_valid([doc | invalid])
 
 
-@pytest.mark.parametrize("tool", ["check_draft", "submit_draft"])
-def test_unpriced_draft_and_prior_status_accept_uncited_open_items(tool):
+def test_unpriced_draft_and_prior_status_accept_uncited_open_items():
     good = draft()
     prior = [{"ref": "risks[0]", "status": "无法判断", "text": "尚缺财务公司存款变动的拆解。"},
              {"ref": "checkpoints[0]", "status": "未到期", "text": "等待下一期经营现金流披露。", "cites": []}]
-    research_mcp.VALIDATORS[tool].validate({
+    research_mcp.VALIDATORS["submit_draft"].validate({
         "draft": good | {"valuation": report()["valuation"], "prior_status": prior},
     })
 
@@ -125,7 +123,7 @@ async def test_author_system_and_tool_declarations_match_across_captured_compani
             ctx = json.loads(resource.contents[0].text)
             stage = ctx["stage_tools"]["author"]
             tools = [t.model_dump_json(by_alias=True, exclude_none=True) for t in (await client.list_tools()).tools
-                     if t.name in [stage["check"], stage["submit"], *stage["evidence"]]]
+                     if t.name in [stage["submit"], stage["revise"], *stage["evidence"]]]
             prefixes.append((ctx["system_prompt"], tools))
     assert prefixes[0] == prefixes[1]
 
@@ -158,7 +156,7 @@ async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
         assert context["run_id"] == run.run_id and context["material_block"] == run.material.prompt_block()
         assert "compute_tools" not in context
         assert context["stage_tools"] == {
-            "author": {"evidence": sorted(EVIDENCE_TOOLS), "check": "check_draft", "submit": "submit_draft"},
+            "author": {"evidence": sorted(EVIDENCE_TOOLS), "submit": "submit_draft", "revise": "revise_draft"},
             "review": {"evidence": [], "submit": "review_decide"},
         }
         listing = {tool.name: tool for tool in (await client.list_tools()).tools}
@@ -186,32 +184,25 @@ async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
     assert "failure" not in saved.extra and run.failure is None
 
 
-async def test_check_draft_is_zero_side_effect_and_submit_rechecks_unconditionally(scan_db):
+async def test_revise_draft_errors_preserve_raw_draft_and_fix_mechanical_rejection(scan_db):
     run = bind(scan_db)
     good = draft()
-    bad = good | {"summary": good["summary"].replace("1720.54", "9120.54")}
+    bad = deepcopy(good)
+    bad["summary"] = good["summary"].replace("1720.54", "9120.54")
     expected_val = valuation.program_summary(good["valuation"], run.material.table, run.material.market_date)
     before_sha = run.material.snapshot()["sha256"]
     assert expected_val and "hurdle_price" in expected_val
 
     async with connected(run) as client:
-        checked_bad = await client.call_tool("check_draft", {"draft": bad})
-        assert not checked_bad.is_error
-        body = checked_bad.structured_content
-        assert body["ok"] is False and body["program_valuation"] == expected_val
-        assert any(p["where"] == "summary" and "9120.54" in p["problem"] for p in body["problems"])
-        assert run.draft is None and run.problems == [] and run.reviewed_binding is None
+        # 1) Calling revise_draft before any submit_draft returns a self-correctable error without mutating state.
+        no_prior = await client.call_tool("revise_draft", {
+            "edits": [{"op": "replace", "path": "/summary", "value": good["summary"]}],
+        })
+        assert no_prior.is_error and "submit_draft" in no_prior.structured_content["error"]
+        assert run.draft is None and run._raw_draft is None and run.problems == []
         assert run.stage == "author" and not run.ledger.rounds
 
-        checked_good = await client.call_tool("check_draft", {"draft": good})
-        assert not checked_good.is_error
-        assert checked_good.structured_content == {"ok": True, "problems": [], "program_valuation": expected_val}
-        assert run.draft is None and run.problems == [] and run.stage == "author"
-
-        unpriced = await client.call_tool("check_draft", {"draft": good | {"valuation": report()["valuation"]}})
-        assert not unpriced.is_error and unpriced.structured_content["program_valuation"] is None
-
-        # Even after check_draft succeeded on good, submit_draft unconditionally re-runs checking as a hard gate.
+        # 2) Mechanical rejection saves the raw draft so revise_draft can patch it.
         submitted_bad = await client.call_tool("submit_draft", {"draft": bad})
         assert not submitted_bad.is_error
         rejected = submitted_bad.structured_content
@@ -219,6 +210,63 @@ async def test_check_draft_is_zero_side_effect_and_submit_rechecks_unconditional
         assert rejected["pending_issues"] == [] and rejected["program_valuation"] == expected_val
         assert any(p["where"] == "summary" and "9120.54" in p["problem"] for p in rejected["problems"])
         assert run.stage == "author" and not run.ledger.rounds
+        saved_problems = list(run.problems)
+        saved_draft = deepcopy(run.draft)
+        assert run._raw_draft == bad
+
+        # 3) Disallowed op, invalid path, and post-patch schema errors all report the failing edits index
+        #    and leave the saved draft and problems untouched.
+        for edits, fragments in [
+            ([{"op": "replace", "path": "/summary", "value": good["summary"]},
+              {"op": "move", "from": "/summary", "path": "/verdict"}],
+             ("edits[1]",)),
+            ([{"op": "replace", "path": "/summary", "value": good["summary"]},
+              {"op": "test", "path": "/verdict", "value": good["verdict"]}],
+             ("edits[1]", "op")),
+            ([{"op": "replace", "path": "/summary", "value": good["summary"]},
+              {"op": "replace", "path": "/risks/9/text", "value": "越界"}],
+             ("edits[1]", "/risks/9/text")),
+            ([{"op": "replace", "path": "/missing_parent/x", "value": 1}],
+             ("edits[0]", "/missing_parent/x")),
+            ([{"op": "remove", "path": "/nonexistent"}],
+             ("edits[0]", "/nonexistent")),
+            ([{"op": "replace", "path": "summary", "value": good["summary"]}],
+             ("edits[0]", "summary")),
+            ([{"op": "add", "path": "/summary"}],
+             ("edits[0]",)),
+            ([{"op": "remove", "path": "/gaps"}],
+             ("$.draft", "'gaps'")),
+            ([{"op": "replace", "path": "/summary", "value": good["summary"]},
+              {"op": "replace", "path": "/verdict", "value": ""}],
+             ("$.draft.verdict",)),
+            ([{"op": "remove", "path": "/verdict"}],
+             ("$.draft", "'verdict'")),
+            ([{"op": "add", "path": "/risks/-",
+               "value": {"text": "新增风险", "cites": [{"source": "D0", "page": "9", "quote": "摘录"}]}}],
+             ("$.draft.risks[1].cites[0].page", "integer")),
+            ([{"op": "remove", "path": "/valuation/payout_pct"}],
+             ("$.draft.valuation", "'payout_pct'")),
+        ]:
+            err = await client.call_tool("revise_draft", {"edits": edits})
+            assert err.is_error, edits
+            msg = err.structured_content["error"]
+            assert all(fragment in msg for fragment in fragments), (edits, msg)
+            assert repr(good["valuation"]["rationale"]) not in msg
+            assert run.draft == saved_draft and run._raw_draft == bad
+            assert run.problems == saved_problems and run.stage == "author" and not run.ledger.rounds
+
+        # 4) Patching the bad summary and appending/removing via JSON Pointer fixes the mechanical error and enters review.
+        fixed = await client.call_tool("revise_draft", {
+            "edits": [
+                {"op": "replace", "path": "/summary", "value": good["summary"]},
+                {"op": "add", "path": "/gaps/-", "value": "临时缺口"},
+                {"op": "remove", "path": "/gaps/0"},
+            ],
+        })
+        assert not fixed.is_error
+        assert fixed.structured_content["status"] == "review"
+        assert run.stage == "review" and run.draft == good and run._raw_draft == good
+        assert digest(good) in fixed.structured_content["prompt"]
         assert run.material.snapshot()["sha256"] == before_sha
 
 
@@ -245,8 +293,10 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
         assert any(p["where"] == "summary" and "9120.54" in p["problem"] for p in run.problems)
         assert run.stage == "author" and not run.ledger.rounds
 
-        # 2) Valid draft enters isolated review.
-        submitted = await client.call_tool("submit_draft", {"draft": good})
+        # 2) Patching the bad summary via revise_draft enters isolated review.
+        submitted = await client.call_tool("revise_draft", {
+            "edits": [{"op": "replace", "path": "/summary", "value": good["summary"]}],
+        })
         review = submitted.structured_content
         assert review.keys() == {"status", "system_prompt", "prompt"} and review["status"] == "review"
         assert PROTOCOL in review["system_prompt"] and prices_text in review["prompt"]
@@ -279,22 +329,23 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
         assert run.stage == "author"
         assert scan_db.execute("SELECT step FROM runs WHERE id=?", (run.run_id,)).fetchone()[0] == "author"
 
-        # 5) Malformed rebuttals (schema and semantic) are rejected by both check_draft and submit_draft.
+        # 5) Malformed rebuttals (schema and semantic) are rejected by both submit_draft and revise_draft.
         issue_id = run.ledger.pending()[0]["id"]
         risk = good["risks"][0]
         revised = risk | {"text": risk["text"] + "是否持续仍需下一期披露。"}
         rebuttal = {"id": issue_id, "reason": "原稿已列出观察现金流恢复的检查点。", "evidence": risk["cites"]}
         binding = run.ledger.snapshot()
-        for tool in ("check_draft", "submit_draft"):
+        for tool, base_args in (("submit_draft", {"draft": good}), ("revise_draft", {"edits": []})):
             for bad_rebuttals, path in [
                 (rebuttal, "$.rebuttals"),
                 ([rebuttal | {"status": "resolved"}], "$.rebuttals[0]"),
                 ([rebuttal | {"evidence": []}], "$.rebuttals[0].evidence"),
                 ([rebuttal | {"evidence": [risk["text"]]}], "$.rebuttals[0].evidence[0]"),
             ]:
-                err = await client.call_tool(tool, {"draft": good, "rebuttals": bad_rebuttals})
+                err = await client.call_tool(tool, base_args | {"rebuttals": bad_rebuttals})
                 assert err.is_error and path in err.structured_content["error"]
-                assert run.draft == good and run.stage == "author" and run.ledger.snapshot() == binding
+                assert run.draft == good and run._raw_draft == good and run.stage == "author"
+                assert run.ledger.snapshot() == binding
 
         for mutation in ("unknown", "duplicate", "empty_reason"):
             note = deepcopy(rebuttal)
@@ -305,21 +356,23 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
                 notes = [note, deepcopy(note)]
             else:
                 note["reason"] = "   "
-            pre = await client.call_tool("check_draft", {"draft": good, "rebuttals": notes})
-            assert not pre.is_error and pre.structured_content["ok"] is False
-            assert any(p["type"] == "rebuttal" for p in pre.structured_content["problems"])
-            sub = await client.call_tool("submit_draft", {"draft": good, "rebuttals": notes})
-            assert not sub.is_error and sub.structured_content["status"] == "rejected"
-            assert sub.structured_content["stage"] == "check"
-            assert any(p["type"] == "rebuttal" for p in sub.structured_content["problems"])
-            assert run.stage == "author"
+            for tool, base_args in (("submit_draft", {"draft": good}), ("revise_draft", {"edits": []})):
+                sub = await client.call_tool(tool, base_args | {"rebuttals": notes})
+                assert not sub.is_error and sub.structured_content["status"] == "rejected"
+                assert sub.structured_content["stage"] == "check"
+                assert any(p["type"] == "rebuttal" for p in sub.structured_content["problems"])
+                assert run.stage == "author"
 
-        # 6) Valid resubmission with modified risk and rebuttal goes back to review.
+        # 6) Valid revise_draft patch with modified risk and rebuttal goes back to review; raw draft excludes repair_rebuttals.
         updated_draft = deepcopy(good)
         updated_draft["risks"] = [revised]
-        resubmitted = await client.call_tool("submit_draft", {"draft": updated_draft, "rebuttals": [rebuttal]})
+        resubmitted = await client.call_tool("revise_draft", {
+            "edits": [{"op": "replace", "path": "/risks/0/text", "value": revised["text"]}],
+            "rebuttals": [rebuttal],
+        })
         assert not resubmitted.is_error and resubmitted.structured_content["status"] == "review"
         assert run.draft["repair_rebuttals"] == [rebuttal]
+        assert "repair_rebuttals" not in run._raw_draft and run._raw_draft == updated_draft
         risk_id, = run.ledger.risk_changes(run.draft)
         round2 = await client.call_tool("review_decide", decision | {
             "draft_sha256": digest(run.draft),
@@ -330,8 +383,8 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
         assert not round2.is_error and round2.structured_content["status"] == "rejected"
         assert [p["id"] for p in run.ledger.pending()] == [issue_id]
 
-        # 7) Next submission without rebuttals drops previous repair_rebuttals; review dismisses and completes.
-        resubmitted2 = await client.call_tool("submit_draft", {"draft": updated_draft})
+        # 7) Next revise_draft without rebuttals drops previous repair_rebuttals; review dismisses and completes.
+        resubmitted2 = await client.call_tool("revise_draft", {"edits": []})
         assert not resubmitted2.is_error and resubmitted2.structured_content["status"] == "review"
         assert "repair_rebuttals" not in run.draft
         accepted = await client.call_tool("review_decide", decision | {
@@ -349,8 +402,7 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
     assert saved_material(scan_db, run.run_id).snapshot()["sha256"] == mat_sha
 
 
-@pytest.mark.parametrize("tool", ["check_draft", "submit_draft"])
-async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db, tool):
+async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db):
     run = bind(scan_db)
     good = draft()
     business = good["business"][0]
@@ -374,12 +426,12 @@ async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db,
              ("$.draft.valuation", "'next_evidence' is a required property", "not_priced")),
             ({"valuation": val | unpriced}, ("$.draft.valuation", "三情景", "not_priced", "不可混用")),
         ]:
-            reply = await client.call_tool(tool, {"draft": good | change})
+            reply = await client.call_tool("submit_draft", {"draft": good | change})
             assert reply.is_error
             message = reply.structured_content["error"]
             assert all(fragment in message for fragment in expected), message
             assert repr(val["rationale"]) not in message
-            assert run.draft is None and run.stage == "author"
+            assert run.draft is None and run._raw_draft is None and run.stage == "author"
 
 
 async def test_delivery_rechecks_reviewed_material_after_eof(scan_db):
@@ -516,10 +568,6 @@ async def test_mechanical_source_conflict_returns_failed_report(scan_db):
     # A misbound catalog entry is discovered by the mechanical check itself.
     run.material.extra["catalog"]["D0"]["period"] = "2024-12-31"
     async with connected(run) as client:
-        checked = await client.call_tool("check_draft", {"draft": draft()})
-        assert not checked.is_error and checked.structured_content["ok"] is False
-        assert checked.structured_content["problems"][0]["type"] == "source_input"
-        assert run.stage == "author"
         result = await client.call_tool("submit_draft", {"draft": draft()})
         assert not result.is_error and result.structured_content["status"] == "failed"
     _, problems, binding = run.finish()

@@ -5,9 +5,11 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable
-from typing import Annotated, BinaryIO, Literal, NoReturn
+from copy import deepcopy
+from typing import Annotated, Any, BinaryIO, Literal, NoReturn
 
 import anyio
+import jsonpatch
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError, best_match
 from mcp import types
@@ -172,6 +174,17 @@ class DraftSubmission(Input):
     rebuttals: list[Rebuttal] | None = None
 
 
+class PatchEdit(Input):
+    op: Literal["add", "remove", "replace"]
+    path: Text
+    value: Any = Field(default=None, json_schema_extra=lambda s: s.pop("default", None))
+
+
+class DraftRevision(Input):
+    edits: list[PatchEdit]
+    rebuttals: list[Rebuttal] | None = None
+
+
 class ReviewIssue(Input):
     type: Literal["omission", "claim", "question"]
     where: Text
@@ -206,6 +219,7 @@ class ReviewDecisionInput(Input):
 
 
 SUBMISSION_SCHEMA = strict_tool_schema(DraftSubmission, omit_optional_nulls=True)
+REVISION_SCHEMA = strict_tool_schema(DraftRevision, omit_optional_nulls=True)
 DRAFT_SCHEMA = SUBMISSION_SCHEMA["properties"]["draft"]
 REVIEW_SCHEMA = strict_tool_schema(ReviewDecisionInput, omit_optional_nulls=True)
 CLAIM_ITEM_SCHEMA = DRAFT_SCHEMA["properties"]["risks"]["items"]
@@ -214,17 +228,17 @@ VALUATION_SCHEMA = DRAFT_SCHEMA["properties"]["valuation"]
 STANCE_SCHEMA = DRAFT_SCHEMA["properties"]["stance"]
 
 CONTROL_TOOLS = [
-    types.Tool(name="check_draft",
-               description="零副作用机械预检：按与 submit_draft 相同的规则校验完整 draft 及可选 rebuttals，返回 problems 与 program_valuation；不改变会话状态，不触发独立复核。",
-               input_schema=SUBMISSION_SCHEMA),
     types.Tool(name="submit_draft",
                description="提交完整研究稿及可选 rebuttals，由程序无条件执行机械核查并绑定本次材料；通过后触发独立复核。",
                input_schema=SUBMISSION_SCHEMA),
+    types.Tool(name="revise_draft",
+               description="按 RFC 6902 JSON Patch 修改上一份提交稿（只用于修改上一份提交稿；edits 仅支持 add/remove/replace，path 是 JSON Pointer，例如 /risks/2/cites/0，数组末尾追加用 /-）；应用补丁后走与 submit_draft 相同的结构校验、机械核查与独立复核，可选附 rebuttals。",
+               input_schema=REVISION_SCHEMA),
     types.Tool(name="review_decide", description="提交绑定本轮草稿与材料的完整复核决议。", input_schema=REVIEW_SCHEMA),
     record_call_tool(("author", "review")),
 ]
 STAGE_TOOLS = {
-    "author": {"evidence": sorted(EVIDENCE_TOOLS), "check": "check_draft", "submit": "submit_draft"},
+    "author": {"evidence": sorted(EVIDENCE_TOOLS), "submit": "submit_draft", "revise": "revise_draft"},
     "review": {"evidence": [], "submit": "review_decide"},
 }
 VALIDATORS = {tool.name: Draft202012Validator(tool.input_schema) for tool in CONTROL_TOOLS}
@@ -318,6 +332,7 @@ class ResearchSession:
         self.evidence = EvidenceSession(conn, run_id, material)
         self.stage = "author"
         self.draft: dict | None = None
+        self._raw_draft: dict | None = None
         self.problems: list[dict] = []
         self.reviewed_binding: tuple[str, str] | None = None
         self.failure: dict | None = None
@@ -370,12 +385,10 @@ class ResearchSession:
         problems = rebuttal_problems + check(candidate, self.material)
         return candidate, problems, _valuation_summary(candidate, self.material)
 
-    def _check_draft(self, args: dict) -> dict:
-        _, problems, summary = self._check_submission(args["draft"], args.get("rebuttals"))
-        return {"ok": not problems, "problems": problems, "program_valuation": summary}
-
     def _submit(self, draft: dict, rebuttals: list[dict] | None = None) -> dict:
+        raw = deepcopy(draft)
         candidate, problems, summary = self._check_submission(draft, rebuttals)
+        self._raw_draft = raw
         self.draft = candidate
         self.reviewed_binding = None
         if problems:
@@ -392,6 +405,23 @@ class ResearchSession:
         return {"status": "review", **review_prompt(
             self.material, candidate, binding, material_block=self.material_block(include_methods=False),
             valuation=program_valuation(candidate, self.material))}
+
+    def _revise(self, args: dict) -> types.CallToolResult:
+        if self._raw_draft is None:
+            return _receipt({"error": "还没有可修改的上一份提交稿，请先调用 submit_draft 提交完整稿件。"}, error=True)
+        edits = args["edits"]
+        candidate = deepcopy(self._raw_draft)
+        for i, edit in enumerate(edits):
+            try:
+                candidate = jsonpatch.JsonPatch([edit]).apply(candidate, in_place=True)
+            except (jsonpatch.JsonPatchException, jsonpatch.JsonPointerException) as exc:
+                # The library message can quote the whole draft; keep only the failing pointer.
+                detail = str(exc).split(" not found in ", 1)[0]
+                return _receipt({"error": f"edits[{i}] ({edit['op']} {edit['path']}): {detail}"}, error=True)
+        submission = {"draft": candidate} | ({"rebuttals": args["rebuttals"]} if "rebuttals" in args else {})
+        if message := _schema_error(VALIDATORS["submit_draft"], submission):
+            return _receipt({"error": f"补丁应用后草稿结构无效：{message}"}, error=True)
+        return _receipt(self._submit(candidate, args.get("rebuttals")))
 
     def _review(self, args: dict) -> dict:
         if self.stage != "review" or self.draft is None or self.reviewed_binding is not None:
@@ -451,8 +481,8 @@ class ResearchSession:
             return _receipt(self._record_call(args))
         if name == "review_decide":
             return _receipt(self._review(args))
-        if name == "check_draft":
-            return _receipt(self._check_draft(args))
+        if name == "revise_draft":
+            return self._revise(args)
         if name == "submit_draft":
             return _receipt(self._submit(args["draft"], args.get("rebuttals")))
         try:

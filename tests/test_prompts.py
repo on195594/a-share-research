@@ -42,7 +42,8 @@ def test_render_prompts_from_captured_material():
     # Stage instructions stay in the cacheable system prompt; this run's material only enters the user prompt.
     assert author.keys() == {"system_prompt", "prompt"} and author["system_prompt"]
     assert author["prompt"].endswith(block) and block not in author["system_prompt"]
-    assert "check_draft" in author["system_prompt"] and "submit_draft" in author["system_prompt"]
+    assert "revise_draft" in author["system_prompt"] and "submit_draft" in author["system_prompt"]
+    assert "check_draft" not in author["system_prompt"]
     assert "本次研究总预算：最多 36 次模型调用、总时长 30 分钟" in author["prompt"]
     reviewed = review_prompt(mat, draft, binding)
     assert reviewed.keys() == {"system_prompt", "prompt"} and reviewed["system_prompt"]
@@ -118,8 +119,8 @@ def test_two_stage_prefix_bytes_match_across_companies(scan_db):
             assert mat.code in rendered["prompt"] and mat.name in rendered["prompt"]
             spec = context["stage_tools"][name]
             names = {spec["submit"], *spec["evidence"]}
-            if "check" in spec:
-                names.add(spec["check"])
+            if "revise" in spec:
+                names.add(spec["revise"])
             declared = [t for t in catalog if t.name in names]
             assert {t.name for t in declared} == names
             tools = [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in declared]
