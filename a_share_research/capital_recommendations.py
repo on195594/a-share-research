@@ -642,14 +642,13 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
             if include_origin else ruling
         )
         resolved = _resolved(snapshot, proposal, frozen_ruling)
-        content_hash = gate.digest(dict(snapshot=frozen, proposal=resolved, ruling=frozen_ruling))
+        documents = gate.canonical(frozen), gate.canonical(resolved), gate.canonical(frozen_ruling)
         if row is None:
             row = conn.execute("""INSERT INTO capital_recommendations
-                (request_id, close_day, ledger_version, created_at, created_by, content_hash, snapshot, proposal, ruling)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
-                (request_id, close_day, ledger_version, db.now(), created_by, content_hash,
-                 gate.canonical(frozen), gate.canonical(resolved), gate.canonical(frozen_ruling))).fetchone()
-        elif (row['content_hash'] != content_hash
+                (request_id, close_day, ledger_version, created_at, created_by, snapshot, proposal, ruling)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
+                (request_id, close_day, ledger_version, db.now(), created_by, *documents)).fetchone()
+        elif ((row['snapshot'], row['proposal'], row['ruling']) != documents
               or row['close_day'] != close_day
               or row['ledger_version'] != ledger_version):
             raise ValueError('request_id 已用于不同内容的资金变动建议')

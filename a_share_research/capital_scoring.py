@@ -284,23 +284,21 @@ def opportunity_samples(database: str) -> tuple[list[dict], list[int]]:
     uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
     first, missing = {}, []
     with closing(sqlite3.connect(uri, uri=True)) as conn:
-        for key, day, created, frozen, proposal, ruling, digest, message in conn.execute("""
+        for key, day, created, frozen, ruling, message in conn.execute("""
             WITH daily AS (
                 SELECT max(id) AS id FROM capital_recommendations
                 WHERE snapshot ->> '$.account_scope' = (
                     SELECT snapshot ->> '$.account_scope' FROM capital_recommendations ORDER BY id DESC LIMIT 1)
                 GROUP BY close_day
             )
-            SELECT r.id, r.close_day, r.created_at, r.snapshot, r.proposal, r.ruling, r.content_hash,
+            SELECT r.id, r.close_day, r.created_at, r.snapshot, r.ruling,
                    CASE WHEN r.snapshot -> '$.candidate_evidence' IS NULL
                         THEN coalesce(t.calls ->> '$[#-1].messages[1].content[0].text', t.calls ->> '$[#-1].messages[1].content')
                    END
             FROM daily JOIN capital_recommendations r USING(id)
             LEFT JOIN capital_decision_tasks t ON t.recommendation_id = r.id ORDER BY r.close_day
         """):
-            snapshot, ruling = json.loads(frozen), json.loads(ruling)
-            if gate.digest(dict(snapshot=snapshot, proposal=json.loads(proposal), ruling=ruling)) != digest:
-                raise ValueError(f"资金建议 #{key} 冻结内容校验失败")
+            snapshot, ruling = gate.loads_strict(frozen), gate.loads_strict(ruling)
             bought = {leg["code"] for leg in ruling["legs"] if leg["side"] == "buy" and leg["executed_shares"] > 0}
             completed = datetime.fromisoformat(created)
             if "candidate_evidence" in snapshot:

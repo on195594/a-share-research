@@ -349,8 +349,8 @@ def _derived(conn, principal, request_id, expected_id, parent_id, proposal):
                 or parent['input'].get('risk_policy') != manifest['parameters']):
             raise registry.PolicyError('请先取得当前账本与生效政策的监控回执')
         snapshot = parent.snapshot
-        reference = dict(id=parent_id, input_hash=gate.digest(parent['input']), result_hash=gate.digest(parent['result']))
-        bundle = dict(risk_policy=manifest['parameters'], monitor_evaluation=reference, proposal=request['proposal'])
+        bundle = dict(risk_policy=manifest['parameters'], monitor_evaluation=dict(id=parent_id),
+                      proposal=request['proposal'])
         try:
             if position:
                 result = PositionResult(status='ready', sizing=size(snapshot, **proposal.model_dump()))

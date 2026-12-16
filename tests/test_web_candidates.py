@@ -74,8 +74,8 @@ def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(
     star = json.loads((DATA.parent / 'policy/fixtures/monitor/research-card-stance.json').read_text())['card']
     snap = dict(identity=policy['identity'], activation_id=activation['id'], account_scope='real')
     rec = conn.execute("""INSERT INTO capital_recommendations
-        (request_id,created_at,created_by,content_hash,snapshot,proposal,ruling) VALUES (?,?,?,?,?,?,'{}')""",
-        ('request', db.now(), owner.key_id, 'fixture', json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
+        (request_id,created_at,created_by,snapshot,proposal,ruling) VALUES (?,?,?,?,?,'{}')""",
+        ('request', db.now(), owner.key_id, json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
     publish(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'])},
             f'{rec}:{star["code"]}', requester='capital-decision', intent='capital_followup')
     price = zijin['body']['valuation_calc']['close']
@@ -163,8 +163,8 @@ def test_candidate_library_collapses_price_deferred_untradable_and_pre_stance_ne
     star = json.loads((DATA.parent / 'policy/fixtures/monitor/research-card-stance.json').read_text())['card']
     snap = dict(identity=policy['identity'], activation_id=activation['id'], account_scope='real')
     rec = conn.execute("""INSERT INTO capital_recommendations
-        (request_id,created_at,created_by,content_hash,snapshot,proposal,ruling) VALUES (?,?,?,?,?,?,'{}')""",
-        ('request-star', db.now(), owner.key_id, 'fixture', json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
+        (request_id,created_at,created_by,snapshot,proposal,ruling) VALUES (?,?,?,?,?,'{}')""",
+        ('request-star', db.now(), owner.key_id, json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
     publish(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'],
                                        valuation_calc=star['current']['valuation'])},
             f'{rec}:{star["code"]}', requester='capital-decision', intent='capital_followup')

@@ -49,6 +49,7 @@
 
 | 包 | 基线缺口 | 状态及验收依据 |
 |---|---|---|
+| P1-2 A / v36 | `315bda4` 未就绪候选仍加工完整卡片与开仓试算；冻结原文之外另存哈希 | 仅就绪候选完整加工，复用裁决风险与已有排序；移除建议内容、派生回执父输入及结果哈希。v35 发布备份隔离预演：14 份建议原文、297 份评估、16 条机会样本及 5 条缺失记录不变，重复迁移、巡检通过。#14 复算模型输入、主案、三个备选一致，单轮研究缺口查询 54 → 6。 |
 | 收盘行情与可交易性 P0 | `1065467`：12-04 实录 603213 全天停牌，复核识别 `03`，普通报价丢弃状态，隔离资金快照仍可卖 100 股 | [行情网关](../ARCHITECTURE.md#行情网关与-tushare-provider)统一解码，沿用 Pi 原生试算与提交工具。`test_same_close_drives_stop_review_and_capital_ruling` 覆盖真实停牌、仅新浪停牌、来源冲突、盘中停牌后复牌、状态未知及冻结读回；原样本保留 14.75 估值、可卖 0 股。缺报价按 `test_missing_quote_requires_evidence_to_carry_a_prior_close` 验证。`make check test research policy`：Ruff、ty、Python 3231 项（含政策样本）、Pi 29 项通过。 |
 | 公告标题分级 | `scans.py` 用风险词、例行词排除与否定后顾正则猜标题语义，漏判留置、责令改正、SDN、减持预披露、诉讼进展 | 每次扫描一次模型调用，11 个固定标签由代码校验并映射级别，失败记扫描失败由下次回看补；预告/定期报告仍代码精确匹配。7367 条标题语料对比（归档 `announcement-labels-v5-20261216`），v5 两遍翻转 4 条；node 29、`make test` 3225 passed；`3bfe5f7` 12-16 上线 |
 | MCP 认证换 SDK | `oauth.py`/`remote_mcp.py` 自写授权、令牌兑换与 Bearer 校验 | mcp SDK `server/auth` provider 读现有表，已签发令牌免重新授权；隔离实例全流程与旧令牌兼容验证，`make test` 3320 passed；`ac57ce9` 12-16 上线，Claude.ai 首次刷新 200 |
@@ -87,14 +88,14 @@
 
 1. 在 `capital_recommendations.py` 从主提案**全部变动**的裁决腿按代码、方向汇总正的 `executed_shares`。复用这份汇总派生 `net_trades` 和可执行持仓方向，申请方向仍取申请量。原腿的顺序、索引、整手调整、税费、有效期、筹资及止损不变，不把汇总后的腿送回结算。
 2. 沿用整份建议二分类：有可执行腿、全部为卖出、每只股票都有非空 `required_shares` 且累计卖出不超该量，才是 `host`；否则有可执行交易的改变归 `ai`。混合买卖不得净额抵消后冒充宿主减仓。纯维持、全拒绝不贡献增值。不拆分收益，不把参考减仓改成强制卖出。
-3. `decision='change'` 的新建议（含全拒绝变动，沿用当前 `ai` 标签且不计增值）由宿主在 `save` 落库前强制覆写/拒绝外部传入并派生写 `ruling.origin`（`keep` 维持建议省略该字段），随原内容哈希冻结，模型不得填写。`overview.capital_scores` 优先读冻结分类，不再运行 `_origin`。旧记录缺字段时仅由资金记录读取入口保留原逐腿分类；不能因读历史改变已公布合计。对已存在的 `request_id` 按原冻结格式校验重试，不重写旧哈希。
+3. `decision='change'` 的新建议（含全拒绝变动，沿用当前 `ai` 标签且不计增值）由宿主在 `save` 落库前强制覆写/拒绝外部传入并派生写 `ruling.origin`（`keep` 维持建议省略该字段），随裁决原文冻结，模型不得填写。`overview.capital_scores` 优先读冻结分类，不再运行 `_origin`。旧记录缺字段时仅由资金记录读取入口保留原逐腿分类；不能因读历史改变已公布合计。对已存在的 `request_id` 按原冻结格式校验重试，不重写旧哈希。
 4. 区分三个用途：展示变化用净股数；本金去重仍用 `(origin, book_key)`；实际成交匹配保留原方向、标的、持股及有效期语义（同一建议拆腿 vs 单腿时 `overview.py` 成交重复匹配键保持区分）。**不把三者合成一个万能决策 ID。** 本包不调匹配窗口、不重算历史模拟。
 
 **验收**：通过真实 `validate_legs → adjudicate_plan → save → capital_scores` 验证上表两案均归 `ai`；卖 100 股归 `host`。覆盖跨 `changes` 拆单、腿顺序、部分拒绝、全拒绝变动（标为 `ai` 且不计增值）、买卖并存、多标的中一只超额。原逐笔费用与模拟成交不变；保留 `tests/test_overview.py::test_capital_scores_book_dedup_independent_of_trade_repeat_key` 的合计、匹配和冻结池断言；新旧记录读取可在同一次发布前于隔离库一次性验证。同步[资金建议记分与成交匹配](judgment-validation.md#资金建议记分与成交匹配)和收益页口径。
 
 ### M3：未选机会从决策记录复盘（P1；与 M2 分开交付）
 
-- **写入**：区分宿主必填快照表 `snapshot.candidate_closes`（保存 `capital_material.prepare` 选入候选收盘价）与 `capital_material.for_model` 裁出的模型实际可见子集。以最终成功会话实际可见的候选和宿主预计算为准，在 `CapitalSession._freeze` 将最小结构化候选证据作为 `snapshot` 的新增可选字段冻结，包含维持建议。按模型可见候选保存当时名称、门槛与对应立场、确认状态、试算结论或阻碍码，并按模型可见候选核对收盘价（对照 `snapshot.candidate_closes`）、就绪状态（`ready_codes`）和主裁决腿；在 `capital_recommendations.save` 中参照 `posted_batch_id`，仅当该新增证据字段为 `None` 时通过 `SNAPSHOT.dump_python(..., exclude=...)` 显式排除键名，以区分“旧记录缺键”与“新记录空集合”，保证旧记录原序列化与哈希不变。拒绝缺字段、重复代码及与快照矛盾的新记录，不复制提示词或整份卡片。
+- **写入**：区分宿主必填快照表 `snapshot.candidate_closes`（保存 `capital_material.prepare_session` 选入候选收盘价）与 `capital_material.for_model` 裁出的模型实际可见子集。以最终成功会话实际可见的候选和宿主预计算为准，在 `CapitalSession._freeze` 将最小结构化候选证据作为 `snapshot` 的新增可选字段冻结，包含维持建议。按模型可见候选保存当时名称、门槛与对应立场、确认状态、试算结论或阻碍码，并按模型可见候选核对收盘价（对照 `snapshot.candidate_closes`）、就绪状态（`ready_codes`）和主裁决腿；在 `capital_recommendations.save` 中参照 `posted_batch_id`，仅当该新增证据字段为 `None` 时通过 `SNAPSHOT.dump_python(..., exclude=...)` 显式排除键名，以区分“旧记录缺键”与“新记录空集合”，保证旧记录原序列化不变。拒绝缺字段、重复代码及与快照矛盾的新记录，不复制提示词或整份卡片。
 - **读取**：`validation.opportunity_samples` 直接读校验过的冻结证据。新格式空集合表示当时无候选；旧格式无此字段才按原末轮调用读取，缺材料仍列缺失。新字段损坏必须报错，不能退回消息或查最新研究。移除新记录对 `calls[*].messages[1]` 的依赖，旧格式解析只留一个入口。
 - **验收**：扩展 `tests/test_capital_decide.py::test_near_miss_is_not_an_opening_or_a_new_research_assignment`。仅在隔离副本移除或重排调用消息，验证新记录的候选、阻碍、入场日完全一致；失败重试不得串入首次材料。旧样本逐条对照 `validation --opportunities`，保持同日末份、公司/月/阻碍去重和 20/60/120 日口径。同步[判断验证](judgment-validation.md#收盘未选机会复盘)和 `integrity.py` 的新记录校验。
 

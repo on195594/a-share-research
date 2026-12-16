@@ -23,6 +23,7 @@ from a_share_research import batches, capital_recommendations, db, gate, researc
 from a_share_research.report import load_report_body
 from a_share_research.account import audit, evidence, position_store
 from a_share_research.account.cycle_models import CycleAnalysisState
+from a_share_research.account.reconciliation import money
 from a_share_research.policy import registry
 
 
@@ -127,7 +128,7 @@ def check(
 def _object(text: str | None) -> dict | None:
     """The JSON object stored in a column, or None when it is unreadable or not an object."""
     try:
-        value = json.loads(text) if text is not None else {}
+        value = gate.loads_strict(text) if text is not None else {}
     except ValueError:
         return None
     return value if isinstance(value, dict) else None
@@ -217,19 +218,20 @@ def _check_capital(conn: sqlite3.Connection, problems: list[str]) -> None:
     """v26–v29 decision tables. Generated columns are never read: they raise on malformed JSON."""
     identities = {row[0] for row in conn.execute("SELECT identity FROM policy_versions")}
     activations = {row[0] for row in conn.execute("SELECT id FROM policy_activations")}
-    for row in conn.execute("SELECT id, content_hash, snapshot, proposal, ruling"
+    for row in conn.execute("SELECT id, snapshot, proposal, ruling"
                             " FROM capital_recommendations ORDER BY id"):
         content = {field: _object(row[field]) for field in ("snapshot", "proposal", "ruling")}
         broken = [field for field, value in content.items() if value is None]
         if broken:
             problems.append(f"资金建议 {row['id']}：{'、'.join(broken)} 不是 JSON 对象")
             continue
-        try:
-            matches = gate.digest(content) == row["content_hash"]
-        except ValueError:  # NaN/Infinity were never written by the canonical encoder
-            matches = False
-        if not matches:
-            problems.append(f"资金建议 {row['id']}：内容与写入时的哈希不符")
+        if content["proposal"].get("decision") == "keep":
+            try:
+                unchanged = money(content["snapshot"]["cash"]) == money(content["ruling"]["cash_after"])
+            except (KeyError, ValueError):
+                unchanged = False
+            if not unchanged:
+                problems.append(f"资金建议 {row['id']}：维持建议的裁决现金与快照不一致")
         identity, activation = content["snapshot"].get("identity"), content["snapshot"].get("activation_id")
         if not isinstance(identity, str) or identity not in identities:
             problems.append(f"资金建议 {row['id']}：引用的政策身份不存在")

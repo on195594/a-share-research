@@ -440,6 +440,36 @@ def test_v35_drops_prompt_storage_and_replay_triggers_and_vacuums_once(tmp_path)
     assert problems == [] and counts["calls"] == 3
 
 
+def test_v36_preserves_frozen_documents_and_parent_links_without_digests(tmp_path):
+    path = tmp_path / 'legacy.db'
+    with closing(sqlite3.connect(path)) as old:
+        old.executescript(db.BASELINE_SCHEMA_V32)
+        db._migrate_v33(old)
+        db._migrate_v34(old)
+        db._migrate_v35(old)
+        old.execute('PRAGMA user_version = 35')
+        old.execute("INSERT INTO policy_versions VALUES ('policy:1','v0','now',1,'{}')")
+        old.execute("INSERT INTO policy_activations(id,policy,activated_at,activated_by,identity) "
+                    "VALUES (1,'v0','now','owner','policy:1')")
+        docs = ('{"account_scope":"real","identity":"policy:1","activation_id":1}', '{"decision":"keep"}', '{"legs":[]}')
+        old.execute("INSERT INTO capital_recommendations(request_id,created_at,created_by,content_hash,snapshot,proposal,ruling) "
+                    "VALUES ('request','now',1,'old',?,?,?)", docs)
+        child = dict(monitor_evaluation=dict(id=1, input_hash='i', result_hash='r'), proposal=dict(shares=100))
+        old.executemany("INSERT INTO policy_evaluations(identity,created_at,created_by,request_id,input,result) "
+                        "VALUES ('policy:1','now',1,?,?,'{}')", [('parent', '{}'), ('derived', json.dumps(child))])
+        old.commit()
+    with closing(db.migrate_database(path)) as conn:
+        assert 'content_hash' not in {r[1] for r in conn.execute('PRAGMA table_info(capital_recommendations)')}
+        assert tuple(conn.execute('SELECT snapshot,proposal,ruling FROM capital_recommendations').fetchone()) == docs
+        assert json.loads(conn.execute('SELECT input FROM policy_evaluations WHERE id=2').fetchone()[0]) == (
+            child | dict(monitor_evaluation=dict(id=1)))
+        for sql in ("UPDATE policy_evaluations SET result='{}' WHERE id=2",
+                    "INSERT OR REPLACE INTO policy_evaluations SELECT * FROM policy_evaluations WHERE id=1"):
+            with pytest.raises(sqlite3.IntegrityError, match='append-only'):
+                conn.execute(sql)
+        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
+
+
 def test_v35_rejects_broken_calls_run_id_foreign_key_and_rolls_back(tmp_path):
     path = tmp_path / "broken_v34.db"
     _seed_v34_database(path)

@@ -395,7 +395,7 @@ def test_near_candidate_distinguishes_auto_check_from_work_in_progress(account):
     publish_sample(conn, SAMPLES[0])
 
     def check_path():
-        _, _, full = capital_material.prepare(conn)
+        _, _, full, _ = capital_material.prepare_session(conn)
         watch, = capital_material.for_model(full)['candidates']
         assert not watch['ready'] and watch['confirmation'] == '单卡待二检'
         return watch['check_path']
@@ -521,7 +521,7 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
     publish_sample(conn, milk_repeat, request=UserQuestionRun(holdings_context=True))
 
     def candidate(code):
-        snapshot, _, material = capital_material.prepare(conn)
+        snapshot, _, material, _ = capital_material.prepare_session(conn)
         item = next(c for c in material['candidates'] if c['code'] == code)
         assert (code in snapshot.ready_codes) == item['ready']
         return item
@@ -590,7 +590,7 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, vari
         library = candidates.library(conn)
         assert not library['gaps'], library['gaps']
         row, = (x for x in library['visible'] if x['code'] == code)
-        snapshot, _, material = capital_material.prepare(conn)
+        snapshot, _, material, _ = capital_material.prepare_session(conn)
         item, = (x for x in material['candidates'] if x['code'] == code)
         assert row['pair'] == item['period_cards']
         assert row['ready'] is item['ready'] is confirmed
@@ -682,7 +682,7 @@ def test_material_event_missed_by_older_card_blocks_pair_until_rechecks_cover_it
     def check_state() -> tuple[str, bool, list[dict]]:
         library = candidates.library(conn)
         row, = (x for x in library['visible'] if x['code'] == code)
-        snapshot, _, material = capital_material.prepare(conn)
+        snapshot, _, material, _ = capital_material.prepare_session(conn)
         item, = (x for x in material['candidates'] if x['code'] == code)
         assert row['confirmation'] == item['confirmation']
         assert row['ready'] is item['ready'] is (code in snapshot.ready_codes)
@@ -1217,7 +1217,7 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
         assert alt['comparison']['proposed'] | dict(horizon_years=None) == comp['sell_to_cash'] | dict(horizon_years=None)
 
 
-def test_material_comparisons_caps_selected_targets_and_prioritizes_support_or_wait_price():
+def test_material_comparisons_caps_targets_and_supplements_by_ready_return():
     from a_share_research.capital_recommendations import PricedHolding, Snapshot
 
     snapshot = Snapshot(
@@ -1238,49 +1238,18 @@ def test_material_comparisons_caps_selected_targets_and_prioritizes_support_or_w
     )
     params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
                                drawdown_halt_amount=15000, slippage_bps=10)
-    # 5 high-return cards and 5 cards with opportunity reasons:
-    # 600108/600109 have fresh stance only (lower priority), while 600105/600106/600107 are in support/wait price.
-    candidates = [
-        dict(
-            code=f'60010{i}', name=f'候选{i}',
-            opening=dict(framework='A通用'),
-            card=dict(card_status='有效', expected_return=0.25 - i * 0.01, conservative_return=0.10, horizon_years=2.0),
-        )
-        for i in range(5)
-    ] + [
-        dict(
-            code='600108', name='仅立场地', opening=dict(framework='A通用'),
-            reason='研究立场为现在分批（报告 7 日内）',
-            card=dict(card_status='有效', expected_return=0.09, conservative_return=0.04, horizon_years=2.0,
-                      stance_action='现在分批', stance_price=None, stance_valid_until=None),
-        ),
-        dict(
-            code='600109', name='仅立场二', opening=dict(framework='A通用'),
-            reason='研究立场为现在分批（报告 7 日内）',
-            card=dict(card_status='有效', expected_return=0.08, conservative_return=0.04, horizon_years=2.0,
-                      stance_action='现在分批', stance_price=None, stance_valid_until=None),
-        ),
-        dict(
-            code='600105', name='支持区一', opening=dict(framework='A通用'),
-            reason='按情景概率加权的期望年化 12.00%，处于测算支持区（≥10%）',
-            card=dict(card_status='有效', expected_return=0.12, conservative_return=0.05, horizon_years=2.0,
-                      hurdle_price=10.5),
-        ),
-        dict(
-            code='600106', name='等待价一', opening=dict(framework='A通用'),
-            reason='收盘价 10 已不高于研究立场的等待价 10.20（有效至 2026-12-07）',
-            card=dict(card_status='有效', expected_return=0.07, conservative_return=0.03, horizon_years=2.0,
-                      stance_action='等价格', stance_price=10.2, stance_valid_until='2026-12-07'),
-        ),
-        dict(
-            code='600107', name='支持区二', opening=dict(framework='A通用'),
-            reason='按情景概率加权的期望年化 11.00%，处于测算支持区（≥10%）',
-            card=dict(card_status='有效', expected_return=0.11, conservative_return=0.05, horizon_years=2.0,
-                      hurdle_price=10.2),
-        ),
-    ]
-    for candidate in candidates:
-        candidate['ready'] = True
+    # Top five by return. Supplement with up to three ready opportunities in the same order.
+    # A fresh stance alone is not ready: both buy thresholds must actually be reached.
+    candidates = []
+    for i, rate in enumerate((.25, .24, .23, .22, .21, .12, .07, .11, .09, .08)):
+        ready = i != 8
+        candidate = dict(code=f'60010{i}', opening=dict(framework='A通用'), ready=ready,
+                         thresholds=[11, 11 if ready else 9], card=dict(
+                             card_status='有效', expected_return=rate, conservative_return=.04,
+                             horizon_years=2., hurdle_price=11))
+        if i in (5, 6, 7, 8):
+            candidate['reason'] = '达等待价' if ready else '仅最新卡达标'
+        candidates.append(candidate)
     comp = capital_material._material_comparisons(snapshot, params, {}, candidates)
     buy_codes = {item['code'] for item in comp['cash_buys']} | {item['code'] for item in comp['blocked_buys']}
     assert len(buy_codes) == 8
@@ -1758,23 +1727,21 @@ def test_frozen_opportunity_reason_and_corruption_rejects_call_fallback(tmp_path
         samples, missing = capital_scoring.opportunity_samples(str(db_path))
         assert missing == [] and len(samples) == 1 and samples[0]['reason'] == '已就绪未选'
 
-        # Single-card '已独立二检' even with matching content_hash -> rejected loudly, never falls back to calls!
+        # Single-card '已独立二检' -> rejected loudly, never falls back to calls!
         conn.execute("DROP TRIGGER capital_recommendations_no_update")
         one_card_snap = dict(saved['snapshot']) | {'candidate_evidence': [dict(
             code='002594', name='比亚迪', ready=True, thresholds=[75.0], stance_actions=['等价格'],
             confirmation='已独立二检', trial='executable', blocker_code=None,
         )]}
-        one_card_hash = gate.digest(dict(snapshot=one_card_snap, proposal=saved['proposal'], ruling=saved['ruling']))
-        conn.execute("UPDATE capital_recommendations SET snapshot=?, content_hash=? WHERE id=?",
-                     (gate.canonical(one_card_snap), one_card_hash, saved['id']))
+        conn.execute("UPDATE capital_recommendations SET snapshot=? WHERE id=?",
+                     (gate.canonical(one_card_snap), saved['id']))
         conn.commit()
         with pytest.raises(ValueError, match='已独立二检'):
             capital_scoring.opportunity_samples(str(db_path))
 
-        # Now corrupt candidate_evidence in-place (preserving valid content_hash): must raise, never fall back!
+        # Now corrupt candidate_evidence in-place: must raise, never fall back!
         bad_snap = dict(saved['snapshot']) | {'candidate_evidence': None}
-        bad_hash = gate.digest(dict(snapshot=bad_snap, proposal=saved['proposal'], ruling=saved['ruling']))
-        conn.execute("UPDATE capital_recommendations SET snapshot=?, content_hash=? WHERE id=?",
-                     (gate.canonical(bad_snap), bad_hash, saved['id']))
+        conn.execute("UPDATE capital_recommendations SET snapshot=? WHERE id=?",
+                     (gate.canonical(bad_snap), saved['id']))
     with pytest.raises(ValueError, match='冻结候选证据无效'):
         capital_scoring.opportunity_samples(str(db_path))

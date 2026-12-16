@@ -386,7 +386,7 @@ TAMPER = {
     # One byte of the frozen ruling: 10000.0 -> 10001.0.
     'ruling': ("DROP TRIGGER capital_recommendations_no_update;"
                "UPDATE capital_recommendations SET ruling = replace(ruling, '10000.0', '10001.0')",
-               '资金建议 {rec}：内容与写入时的哈希不符'),
+               '资金建议 {rec}：维持建议的裁决现金与快照不一致'),
     'batch_groups': ("UPDATE batches SET groups = substr(groups, 2)", '批次 {batch}：快照 JSON 或跟踪组无效'),
     # SQLite evaluates the generated columns on write, so SQL can only store state of the wrong JSON shape.
     'simulation_state': ("UPDATE capital_simulations SET state = '[' || state || ']'",
@@ -445,7 +445,7 @@ def test_decision_links_and_task_calls_are_listed(backup_source):
                            " '$.activation_id', json('{}'))")
     assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == [
         'capital_decision_tasks 第 3 行：引用的 capital_recommendations 记录不存在',
-        f'资金建议 {rec}：内容与写入时的哈希不符', f'资金建议 {rec}：引用的政策身份不存在',
+        f'资金建议 {rec}：引用的政策身份不存在',
         f'资金建议 {rec}：引用的政策激活不存在',
         '资金决定任务 1：calls 不是 JSON 数组', '资金决定任务 2：已完成但未关联资金建议',
         '定时任务 1：result 不是 JSON 对象']
@@ -479,11 +479,10 @@ def test_capital_ruling_origin_integrity_rejects_keep_or_invalid_values(backup_s
                      invalidating_evidence='d', valid_until='2026-12-01')]))
     frozen_snap = cap_rec.SNAPSHOT.dump_python(snapshot, mode='json', exclude_none=True)
     ruling = dict(legs=[], reductions={}, cash_after=10000.0, total_stop_risk_pct=0.0, origin=bad_origin)
-    content_hash = gate.digest(dict(snapshot=frozen_snap, proposal=base_prop, ruling=ruling))
     rec_id, = conn.execute("""
-        INSERT INTO capital_recommendations(request_id, close_day, created_at, created_by, content_hash, snapshot, proposal, ruling)
-        VALUES ('bad-origin', '2026-11-12', ?, ?, ?, ?, ?, ?) RETURNING id
-    """, (db.now(), principal.key_id, content_hash, gate.canonical(frozen_snap),
+        INSERT INTO capital_recommendations(request_id, close_day, created_at, created_by, snapshot, proposal, ruling)
+        VALUES ('bad-origin', '2026-11-12', ?, ?, ?, ?, ?) RETURNING id
+    """, (db.now(), principal.key_id, gate.canonical(frozen_snap),
           gate.canonical(base_prop), gate.canonical(ruling))).fetchone()
     conn.close()
     assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == [f'资金建议 {rec_id}：{expected_fragment}']
@@ -598,23 +597,21 @@ def test_capital_candidate_evidence_integrity_checks_new_and_legacy_records(back
     )
     assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == []
 
-    # One-card '已独立二检' even with valid content_hash -> caught by integrity check.
+    # One-card '已独立二检' -> caught by integrity check.
     conn.execute("DROP TRIGGER capital_recommendations_no_update")
     one_card_snap = dict(saved['snapshot']) | {'candidate_evidence': [dict(
         code='601899', name='紫金矿业', ready=True, thresholds=[25.0],
         stance_actions=['等价格'], confirmation='已独立二检', trial='executable', blocker_code=None,
     )]}
-    one_card_hash = gate.digest(dict(snapshot=one_card_snap, proposal=saved['proposal'], ruling=saved['ruling']))
-    conn.execute("UPDATE capital_recommendations SET snapshot=?, content_hash=? WHERE id=?",
-                 (gate.canonical(one_card_snap), one_card_hash, saved['id']))
+    conn.execute("UPDATE capital_recommendations SET snapshot=? WHERE id=?",
+                 (gate.canonical(one_card_snap), saved['id']))
     one_card_problems = integrity.check(directory / 'app.db', directory / 'pdf')[0]
     assert len(one_card_problems) == 1 and 'confirmation=已独立二检 须对应 2 张卡的 thresholds 与 stance_actions' in one_card_problems[0]
 
-    # Corrupt candidate_evidence in storage with matching content_hash -> caught by integrity check.
+    # Corrupt candidate_evidence in storage -> caught by integrity check.
     bad_snap = dict(saved['snapshot']) | {'candidate_evidence': None}
-    bad_hash = gate.digest(dict(snapshot=bad_snap, proposal=saved['proposal'], ruling=saved['ruling']))
-    conn.execute("UPDATE capital_recommendations SET snapshot=?, content_hash=? WHERE id=?",
-                 (gate.canonical(bad_snap), bad_hash, saved['id']))
+    conn.execute("UPDATE capital_recommendations SET snapshot=? WHERE id=?",
+                 (gate.canonical(bad_snap), saved['id']))
     conn.close()
     assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == [
         f"资金建议 {saved['id']}：冻结候选证据无效（candidate_evidence 须为列表）"
@@ -668,20 +665,18 @@ def test_capital_origin_semantic_integrity_check_catches_spoofed_host_origin(bac
     # Legacy pre-M2 record lacking 'origin' key remains valid.
     legacy_ruling = {k: v for k, v in saved['ruling'].items() if k != 'origin'}
     legacy_snap = dict(saved['snapshot']) | {'as_of': '2026-11-11T15:00:00+08:00'}
-    legacy_hash = gate.digest(dict(snapshot=legacy_snap, proposal=saved['proposal'], ruling=legacy_ruling))
     conn.execute("""INSERT INTO capital_recommendations
-        (request_id, close_day, ledger_version, created_at, created_by, content_hash, snapshot, proposal, ruling)
-        VALUES ('orig-legacy', '2026-11-11', NULL, ?, ?, ?, ?, ?, ?)""",
-        (db.now(), principal.key_id, legacy_hash,
+        (request_id, close_day, ledger_version, created_at, created_by, snapshot, proposal, ruling)
+        VALUES ('orig-legacy', '2026-11-11', NULL, ?, ?, ?, ?, ?)""",
+        (db.now(), principal.key_id,
          gate.canonical(legacy_snap), gate.canonical(saved['proposal']), gate.canonical(legacy_ruling)))
     assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == []
 
-    # Spoof origin='host' with matching content_hash -> rejected by integrity semantic validation!
+    # Spoof origin='host' -> rejected by integrity semantic validation!
     conn.execute("DROP TRIGGER capital_recommendations_no_update")
     bad_ruling = dict(saved['ruling']) | {'origin': 'host'}
-    bad_hash = gate.digest(dict(snapshot=saved['snapshot'], proposal=saved['proposal'], ruling=bad_ruling))
-    conn.execute("UPDATE capital_recommendations SET ruling=?, content_hash=? WHERE id=?",
-                 (gate.canonical(bad_ruling), bad_hash, saved['id']))
+    conn.execute("UPDATE capital_recommendations SET ruling=? WHERE id=?",
+                 (gate.canonical(bad_ruling), saved['id']))
     conn.close()
     problems = integrity.check(directory / 'app.db', directory / 'pdf')[0]
     assert problems == [f"资金建议 {saved['id']}：裁决归因 origin（host）与裁决腿推导结果（ai）不一致"]

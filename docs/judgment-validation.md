@@ -4,7 +4,7 @@
 
 ## 版本标签与优势假设
 
-[`contract.JUDGMENT_CONTRACT`](../a_share_research/contract.py)（当前 `28`）是报告上的普通版本标签，判断语义有实质变化时递增，与 `code_commit`、`profile_sha256` 共同供离线记分分组（不再维护变更矩阵或撤销表）；冻结、哈希与可回放仅要求用于账本、政策与资金建议。历史报告沿用原标签与原始字段（不以旧 `surface_sha256` 补填 `profile_sha256`，续研 `prior_status` 按原文是否记录选样）。盲研与[知仓研究](research.md#知仓研究)严格分列，主口径跨版本合并统计。
+[`contract.JUDGMENT_CONTRACT`](../a_share_research/contract.py)（当前 `28`）是报告上的普通版本标签，判断语义有实质变化时递增，与 `code_commit`、`profile_sha256` 共同供离线记分分组（不再维护变更矩阵或撤销表）；账本、政策与资金建议保留冻结事实及回放，按[资金决定回路](../ARCHITECTURE.md#资金决定回路)核对原文和关联关系。历史报告沿用原标签与原始字段（不以旧 `surface_sha256` 补填 `profile_sha256`，续研 `prior_status` 按原文是否记录选样）。盲研与[知仓研究](research.md#知仓研究)严格分列，主口径跨版本合并统计。
 
 | 假设 | 前瞻比较口径 | 证伪条件 |
 |---|---|---|
@@ -48,7 +48,7 @@
 本节规定当前记分口径。模拟假设见[资金决定回路](../ARCHITECTURE.md#资金决定回路)，实现见[建议账本](../a_share_research/capital_recommendations.py)、[双路径模拟](../a_share_research/capital_simulation.py)与[汇总和成交匹配](../a_share_research/overview.py)。研究判断、建议增值、实际净值分别比较，不相加。
 
 - **选样与到期**：同一资金范围、同一交易所收盘日只用最后一份决定，最后改为维持则当日不计改变。采纳路径首笔建议交易模拟成交后，满 3、6（主）、12 个月的首个交易日冻结“采纳资产 − 维持资产”。维持、全拒绝或始终未成交均无到期检查点。“至今”是最新模拟估值，不是到期成绩，缺检查点不填零。
-- **当前归因**：新写入的 `decision='change'` 建议（含全拒绝变动）在 [`capital_recommendations.save`](../a_share_research/capital_recommendations.py) 落库前先从主提案全部裁决腿按标的、方向汇总正的 `executed_shares`，再据此派生并随内容哈希冻结 `ruling.origin`（拒绝外部传入；`keep` 维持建议省略该字段）。仅当存在可执行腿、全部可执行腿为卖出（混合买卖不得净额抵消），且每只卖出标的均有对应的非空 `required_shares`、累计卖出股数不超过该参考量时归 `host`（宿主减仓）；其余归 `ai`（AI 自主；全拒绝变动仍标 `ai` 且无到期与至今差额、不计入合计）。`overview.capital_scores` 通过唯一读取入口 [`capital_recommendations.recommendation_origin`](../a_share_research/capital_recommendations.py) 优先读取冻结 `ruling.origin`；历史旧记录缺少该字段时，仅在该读取入口保留原逐腿口径，避免重分已公布历史。
+- **当前归因**：新写入的 `decision='change'` 建议（含全拒绝变动）在 [`capital_recommendations.save`](../a_share_research/capital_recommendations.py) 落库前先从主提案全部裁决腿按标的、方向汇总正的 `executed_shares`，再据此派生并在裁决原文中冻结 `ruling.origin`（拒绝外部传入；`keep` 维持建议省略该字段）。仅当存在可执行腿、全部可执行腿为卖出（混合买卖不得净额抵消），且每只卖出标的均有对应的非空 `required_shares`、累计卖出股数不超过该参考量时归 `host`（宿主减仓）；其余归 `ai`（AI 自主；全拒绝变动仍标 `ai` 且无到期与至今差额、不计入合计）。`overview.capital_scores` 通过唯一读取入口 [`capital_recommendations.recommendation_origin`](../a_share_research/capital_recommendations.py) 优先读取冻结 `ruling.origin`；历史旧记录缺少该字段时，仅在该读取入口保留原逐腿口径，避免重分已公布历史。
 - **资金去重**：按 `(origin, book_key(完整持仓股数, 账内现金))` 归组。只计首份已模拟的可执行改变；同组内交易方向、标的与该标的原持股也相同的后续建议标“重复某日”，其余标“持仓同某日”，均不再计入合计。现金、未交易标的持股或归因任一变化均另组。各期限本金加权均值为该期限计入的差额之和除以对应冻结账内总资产之和。窗口可重叠，不作账户累计收益或年化收益。
 - **实盘匹配**：按可执行腿的方向、标的、剩余股数与有效期核对账本成交。重复建议按方向、标的与原持股关联，可延长匹配窗口；不复用资金去重键（成交重复键保留每条可执行腿的出现次数，因此同标的拆腿与单腿可分组不同）。匹配不证明采纳动机，未匹配也不等于主动放弃。历史买入腿的个股等权池对照独立按交易方向、标的与原持股关联，只用已冻结名单，新建议不生成该对照。
 
@@ -67,7 +67,7 @@
 
 ### 收盘未选机会复盘
 
-`scripts/judgment_scoring_offline.py --opportunities` 只读最新资金建议所属账户范围（未选机会选样位于 [`capital_scoring.py`](../a_share_research/capital_scoring.py)），同收盘日取最后一份，核验冻结快照、提案和裁决哈希。取当时已就绪或在最新门槛上方 10% 以内的非持仓候选，剔除宿主已裁决可执行买入的公司；不等于所有者实际未买。新写入的建议（含 `keep` 维持建议）在 `snapshot.candidate_evidence` 冻结模型实际可见候选的最小结构化证据（名称、门槛、对应立场、独立二检确认状态、试算结论及阻碍码），随原内容哈希冻结，并对照 `candidate_closes`、`ready_codes`、`holdings` 与 `ruling.legs` 校验（空列表 `[]` 表示当时无可见候选，不依赖 `capital_decision_tasks.calls`）；该字段损坏时直接报错，不退回消息或重查最新研究。旧记录缺少 `candidate_evidence` 键时，仅由单一兼容解析入口读取末轮调用消息（缺就绪口径或调用材料仍列缺失），不读失败重试前材料；旧材料未记录确认则明确标注。全局停买、开仓框架未确认、无逐股试算记录分列。现金方案不足一手不代表无法换仓；有可执行方案时才归为已就绪未选。事后上涨不证明当时估值错误。
+`scripts/judgment_scoring_offline.py --opportunities` 只读最新资金建议所属账户范围（未选机会选样位于 [`capital_scoring.py`](../a_share_research/capital_scoring.py)），同收盘日取最后一份，从冻结快照和裁决读取候选与成交资格，核验候选证据与持仓、收盘价、就绪集合和裁决腿的一致性。取当时已就绪或在最新门槛上方 10% 以内的非持仓候选，剔除宿主已裁决可执行买入的公司；不等于所有者实际未买。新写入的建议（含 `keep` 维持建议）在 `snapshot.candidate_evidence` 冻结模型实际可见候选的最小结构化证据（名称、门槛、对应立场、独立二检确认状态、试算结论及阻碍码），随原内容哈希冻结，并对照 `candidate_closes`、`ready_codes`、`holdings` 与 `ruling.legs` 校验（空列表 `[]` 表示当时无可见候选，不依赖 `capital_decision_tasks.calls`）；该字段损坏时直接报错，不退回消息或重查最新研究。旧记录缺少 `candidate_evidence` 键时，仅由单一兼容解析入口读取末轮调用消息（缺就绪口径或调用材料仍列缺失），不读失败重试前材料；旧材料未记录确认则明确标注。全局停买、开仓框架未确认、无逐股试算记录分列。现金方案不足一手不代表无法换仓；有可执行方案时才归为已就绪未选。事后上涨不证明当时估值错误。
 
 按公司、收盘自然月、阻碍组合取首条，组间可能是同一家公司，不合并为独立样本。沿用 V0，从建议生成后首个完整交易日收盘计算复权收益及相对中证 800 全收益的 20/60/120 日和至今超额；未成熟不填零、至今窗口长短不同。仅供诊断，不改采纳对维持记分，不输入模型。
 

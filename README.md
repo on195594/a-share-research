@@ -154,7 +154,7 @@ uv run python -m a_share_research.deploy "$release_code" \
 
 ### v31 至 v32 离线切库（历史归档）
 
-v31 已退役（脚本见 `ab4e4e8:scripts/cutover_v32.py`）。生产以 v32 为基线（当前 v35）；全停时 `--recover-offline` 仅恢复同提交，`--rollback` 仅回退兼容提交。
+v31 已退役（脚本见 `ab4e4e8:scripts/cutover_v32.py`）。生产以 v32 为基线（当前 v36）；全停时 `--recover-offline` 仅恢复同提交，`--rollback` 仅回退兼容提交。
 
 ### 故障恢复与跨版本回退
 
@@ -166,7 +166,7 @@ v31 已退役（脚本见 `ab4e4e8:scripts/cutover_v32.py`）。生产以 v32 �
 | 已跟踪 Compose 配置错误 | 仍在线 · Schema 未递增 | 推送 `git revert` 恢复配置，按固定入口加 `--allow-config` 构建发布新 `HEAD` | `HEAD == origin/main` |
 | 已跟踪 Compose 配置错误导致停服 | `failed_offline` 全停服 · Schema 未递增 | 先推送 `git revert`，再用 `--rollback --allow-config` 重发上一已验证生产提交恢复在线，最后按固定入口发布新 `HEAD` | 全停服禁止直接推进新 `HEAD`；`--recover-offline` 不得跨提交 |
 | 同提交 `.env` 配置错误导致停服 | `failed_offline` 全停服且三容器均属 `HEAD` | 恢复事前 `0600` `.env` 私有备份，执行 `deploy <head_short> <evidence_dir> --recover-offline --allow-config` | 仍执行目标镜像 `agent-runner` 模型预检 |
-| 跨 Schema 回退（如 v35 回退至 v34） | 已完成新版迁移 · Schema 已递增 | 获所有者授权后按下方 4 步还原发布前兼容备份并重发旧镜像（v35 起已删 `prompt_blocks`、`calls` 提示列与 replay 触发器，回退至 v34 须还原发布前备份） | 严禁对恢复副本执行新版 `db migrate` 或 `backup verify/restore` |
+| 跨 Schema 回退（如 v36 回退至 v35） | 已完成新版迁移 · Schema 已递增 | 获所有者授权后按下方 4 步还原发布前兼容备份并重发旧镜像（v36 已删资金建议内容哈希和派生评估的父回执哈希，v35 已删历史提示列和 replay 触发器） | 严禁对恢复副本执行新版 `db migrate` 或 `backup verify/restore` |
 
 **跨数据库版本回退步骤**
 

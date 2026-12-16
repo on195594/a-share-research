@@ -75,7 +75,7 @@ def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
         holdings={'600981': dict(shares=400, sellable_shares=300, stop_loss_20='18', framework='A', suspended=False, close='20')},
         candidate_closes={'000982': '10.25'}, ready_codes=['000982'], addable_codes=['600981'], pool_high_water='13150', pool_drawdown='150',
         identity=snapshot.identity, activation_id=snapshot.activation_id, evidence_refs=snapshot.evidence_refs)
-    assert first['content_hash'] == gate.digest({k: first[k] for k in ('snapshot', 'proposal', 'ruling')})
+    assert 'content_hash' not in first
     assert (first['request_id'], first['account_scope'], first['close_day'], first['ledger_version'], first['created_by']) == (
         'rotation', 'fixture-pool', '2026-11-27', None, creator)
     monkeypatch.setattr(model_profile, 'load_active', lambda: pytest.fail('frozen retries must not read the profile'))
@@ -90,8 +90,8 @@ def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
 
     for sql in ("UPDATE capital_recommendations SET ruling='{}'", 'DELETE FROM capital_recommendations',
                 """INSERT OR REPLACE INTO capital_recommendations
-                   (request_id,created_at,created_by,content_hash,snapshot,proposal,ruling)
-                   SELECT request_id,created_at,created_by,content_hash,snapshot,proposal,'{}' FROM capital_recommendations"""):
+                   (request_id,created_at,created_by,snapshot,proposal,ruling)
+                   SELECT request_id,created_at,created_by,snapshot,proposal,'{}' FROM capital_recommendations"""):
         with pytest.raises(sqlite3.IntegrityError, match='append-only'):
             conn.execute(sql)
     assert ledger.get(conn, first['id']) == first
@@ -111,14 +111,12 @@ def test_frozen_old_proposal_is_read_without_revalidation(account, ask):
     proposal['holdings']['600981']['action'] = 'exit'  # Historical, even if inconsistent with the legs.
     frozen = dict(snapshot=ledger.SNAPSHOT.dump_python(snapshot, mode='json', exclude_none=True), proposal=proposal,
                   ruling=ruling(snapshot, proposal))
-    digest = gate.digest(frozen)
     fields = [gate.canonical(frozen[key]) for key in ('snapshot', 'proposal', 'ruling')]
     record_id, = conn.execute("""INSERT INTO capital_recommendations
-        (request_id, created_at, created_by, content_hash, snapshot, proposal, ruling)
-        VALUES ('historical', ?, ?, ?, ?, ?, ?) RETURNING id""", (db.now(), creator, digest, *fields)).fetchone()
+        (request_id, created_at, created_by, snapshot, proposal, ruling)
+        VALUES ('historical', ?, ?, ?, ?, ?) RETURNING id""", (db.now(), creator, *fields)).fetchone()
     read = ledger.get(conn, record_id)
-    assert read['proposal'] == proposal and read['content_hash'] == digest
-    assert gate.digest({k: read[k] for k in frozen}) == digest
+    assert {k: read[k] for k in frozen} == frozen
     with pytest.raises(ValidationError, match='research'):
         ledger.Proposal.model_validate(proposal)
 
@@ -707,11 +705,10 @@ def test_home_and_mcp_show_add_trigger_reference_and_benchmark_breakeven_with_le
     legacy_snapshot = ledger.SNAPSHOT.dump_python(
         replace(with_sleeve, evidence_refs={'report_ids': [99999], 'candidate_report_ids': []}), mode='json', exclude_none=True)
     legacy_proposal = ledger._resolved(with_sleeve, proposal, legacy_ruled)
-    legacy_digest = gate.digest(dict(snapshot=legacy_snapshot, proposal=legacy_proposal, ruling=legacy_ruled))
     legacy_id, = conn.execute("""
-        INSERT INTO capital_recommendations(request_id, close_day, created_at, created_by, content_hash, snapshot, proposal, ruling)
-        VALUES ('legacy-no-breakeven', '2026-11-29', ?, ?, ?, ?, ?, ?) RETURNING id
-    """, (db.now(), creator, legacy_digest, gate.canonical(legacy_snapshot),
+        INSERT INTO capital_recommendations(request_id, close_day, created_at, created_by, snapshot, proposal, ruling)
+        VALUES ('legacy-no-breakeven', '2026-11-29', ?, ?, ?, ?, ?) RETURNING id
+    """, (db.now(), creator, gate.canonical(legacy_snapshot),
           gate.canonical(legacy_proposal), gate.canonical(legacy_ruled))).fetchone()
     legacy_read = overview.capital_recommendation(conn, with_sleeve.account_scope, recommendation_id=legacy_id)
     assert tool_data(mcp_http[0], token, 'capital_recommendation', {'recommendation_id': legacy_id})['data'] == legacy_read
@@ -916,18 +913,17 @@ def test_attribution_edge_cases_and_legacy_compatibility(tmp_path):
         assert 'origin' not in legacy_ruling
         frozen_snap = ledger.SNAPSHOT.dump_python(legacy_snap, mode='json', exclude_none=True)
         frozen_prop = ledger._resolved(legacy_snap, legacy_prop, legacy_ruling)
-        legacy_hash = gate.digest(dict(snapshot=frozen_snap, proposal=frozen_prop, ruling=legacy_ruling))
         legacy_req = ledger.task_key('legacy-mix', '2026-12-01')
         conn.execute("""INSERT INTO capital_recommendations
-            (request_id, close_day, ledger_version, created_at, created_by, content_hash, snapshot, proposal, ruling)
-            VALUES (?, '2026-12-01', NULL, ?, ?, ?, ?, ?, ?)""",
-            (legacy_req, db.now(), owner.key_id, legacy_hash, gate.canonical(frozen_snap),
+            (request_id, close_day, ledger_version, created_at, created_by, snapshot, proposal, ruling)
+            VALUES (?, '2026-12-01', NULL, ?, ?, ?, ?, ?)""",
+            (legacy_req, db.now(), owner.key_id, gate.canonical(frozen_snap),
              gate.canonical(frozen_prop), gate.canonical(legacy_ruling)))
-        # Idempotent retry against legacy record succeeds without adding origin or changing hash.
+        # Idempotent retry against legacy record succeeds without adding origin or rewriting the record.
         retried = ledger.save(conn, request_id=legacy_req, created_by=owner.key_id, snapshot=legacy_snap,
                               proposal=legacy_prop, ruling=legacy_ruling,
                               candidate_codes=legacy_snap.candidate_closes, close_day='2026-12-01')
-        assert retried['content_hash'] == legacy_hash and 'origin' not in retried['ruling']
+        assert retried['ruling'] == legacy_ruling and 'origin' not in retried['ruling']
         assert retried['proposal']['research'] == legacy_prop['research']
         assert not conn.execute("SELECT 1 FROM runs WHERE intent='capital_followup'").fetchone()
         with pytest.raises(ValueError, match='request_id'):

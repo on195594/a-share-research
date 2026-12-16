@@ -342,8 +342,7 @@ def _checked_evaluation(conn, row, *, parent=None):
                     or parent['activation_id'] != receipt['activation_id']
                     or parent['capture_context']['source'] != context['source']
                     or parent['input']['risk_policy'] != bundle['risk_policy']
-                    or reference != dict(id=parent['id'], input_hash=gate.digest(parent['input']),
-                                         result_hash=gate.digest(parent['result']))
+                    or reference != dict(id=parent['id'])
                     or context['request']['monitor_evaluation_id'] != parent_id
                     or context['request']['proposal'] != bundle['proposal']):
                 raise ValueError('父评估或提案不匹配')

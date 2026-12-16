@@ -34,8 +34,7 @@ def test_saved_reference_no_network_and_idempotence(policy_setup, parent, monkey
     path, conn, principals, manifest, active, _, _ = setup
     saved = run(setup, parent)
     assert saved['mode'] == 'derived_position_size'
-    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'], input_hash=gate.digest(parent['input']),
-                                                       result_hash=gate.digest(parent['result']))
+    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'])
     assert 'snapshot' not in saved['input']
     assert saved['input']['proposal'] == service.PositionProposal.model_validate(PROPOSAL).model_dump(mode='json')
     assert 'input_hash' not in saved and 'result_hash' not in saved
@@ -105,12 +104,12 @@ def test_concurrent_writer_cannot_change_source_during_sizing(policy_setup, pare
     assert conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()[0] == 2
 
 
-def test_missing_derived_parent_hash_is_a_readable_integrity_failure(policy_setup, parent):
+def test_missing_derived_parent_id_is_a_readable_integrity_failure(policy_setup, parent):
     setup = policy_setup
     _, conn, principals, _, _, _, _ = setup
     saved = run(setup, parent)
     broken = deepcopy(saved['input'])
-    del broken['monitor_evaluation']['result_hash']
+    del broken['monitor_evaluation']['id']
     conn.execute('DROP TRIGGER policy_evaluations_no_update')
     conn.execute('UPDATE policy_evaluations SET input=? WHERE id=?',
                  (gate.canonical(broken), saved['id']))

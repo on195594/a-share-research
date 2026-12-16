@@ -192,7 +192,7 @@ def _drift_3pp(
     return max(buy_adverse, sell_adverse)
 
 
-def _evaluate_ruling(snapshot: Snapshot, adjudication: portfolio_scenario.Adjudication,
+def _evaluate_ruling(adjudication: portfolio_scenario.Adjudication,
                      cards: Mapping[str, dict[str, Any] | None], *,
                      horizon_override: Decimal | None = None, kind: PlanKind) -> dict[str, Any]:
     sold_mv: dict[str, Decimal] = {}
@@ -407,7 +407,7 @@ def compare_plan(snapshot: Snapshot, parameters: dict[str, Any],
                  previous: PriorPlanContext | None = None) -> dict[str, Any]:
     executed_sells = [leg for leg in adjudication.legs if leg.side == 'sell' and leg.executed_shares > 0]
     kind = _plan_kind(adjudication)
-    proposed = _evaluate_ruling(snapshot, adjudication, cards, kind=kind)
+    proposed = _evaluate_ruling(adjudication, cards, kind=kind)
     sell_to_cash = None
     buy_vs_sell_to_cash_yuan: float | None = None
     if kind == 'sell_then_buy':
@@ -416,7 +416,7 @@ def compare_plan(snapshot: Snapshot, parameters: dict[str, Any],
                      for leg in executed_sells if leg.code != BENCHMARK]
         sell_adjudication = _adjudicate(snapshot, parameters, sell_legs)
         horizon = proposed['horizon_years']
-        sell_to_cash = _evaluate_ruling(snapshot, sell_adjudication, cards, kind='sell_to_cash',
+        sell_to_cash = _evaluate_ruling(sell_adjudication, cards, kind='sell_to_cash',
                                         horizon_override=Decimal(str(horizon)) if horizon is not None else None)
         if proposed['comparable'] and sell_to_cash['comparable']:
             # The comparison must reconcile to the two displayed, cent-rounded amounts.
@@ -484,9 +484,11 @@ def _monitor(conn: sqlite3.Connection, ids: Sequence[int]) -> dict[str, Any] | N
 
 
 def _opening(code: str, close: Decimal, industry: str | None, total_assets: Decimal,
-             parameters: Mapping[str, Any]) -> dict[str, Any]:
-    # The ruling's own arithmetic for the smallest buy, so a candidate's risk is read, not re-derived.
+             parameters: Mapping[str, Any], *, ready: bool) -> dict[str, Any]:
     framework, confirmed = domain.infer_framework(industry)
+    if not ready:
+        # Preserve the reason a proposed opening is refused, without pricing an ineligible order.
+        return dict(framework=framework if confirmed else None)
     shares = boards.minimum(code)
     settlement = trading_costs.settle('buy', code, shares, close, Decimal(str(parameters['slippage_bps'])))
     opening: dict[str, Any] = dict(framework=framework if confirmed else None, shares=shares,
@@ -629,10 +631,8 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
                           candidates: Sequence[dict[str, Any]], *,
                           previous: PriorPlanContext | None = None,
                           keep_adjudication: portfolio_scenario.Adjudication | None = None) -> dict[str, Any]:
-    cards: dict[str, dict[str, Any] | None] = dict(held_cards) | {c['code']: c['card'] for c in candidates}
+    cards: dict[str, dict[str, Any] | None] = dict(held_cards) | {c['code']: c['card'] for c in candidates if c['ready']}
     untradable = parameters.get('untradable_boards')
-    drawdown_limit = Decimal(str(parameters['drawdown_halt_amount']))
-    drawdown_halted = snapshot.pool_drawdown >= drawdown_limit
     targets: dict[str, TargetSpec] = {}
     for c in candidates:
         code = c['code']
@@ -649,20 +649,9 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
             targets[code] = TargetSpec(holding.close, holding.framework, card['expected_return'], False)
 
     ranked = sorted(targets.items(), key=lambda item: item[1].expected_return, reverse=True)
-    selected_targets = dict(ranked[:5])
-
-    def extra_priority(item: tuple[str, TargetSpec]) -> tuple[bool, bool, float]:
-        code, spec = item
-        card = cards[code]
-        assert card is not None
-        reached = ((card.get('expected_return') or 0) >= float(valuation.HURDLE_RATE)
-                   or (card.get('hurdle_price') is not None and float(spec.close) <= card['hurdle_price'])
-                   or (card.get('stance_action') == '等价格' and card.get('stance_price') is not None
-                       and float(spec.close) <= card['stance_price'] and (card.get('stance_valid_until') or '') >= snapshot.as_of.date().isoformat()))
-        return card.get('card_status') == '有效', reached, spec.expected_return
-
-    extras = sorted((item for item in ranked[5:] if item[1].has_reason), key=extra_priority, reverse=True)
-    selected_targets.update(extras[:8 - len(selected_targets)])
+    # Qualification already checked the active thresholds. Keep the return order for extra opportunities.
+    extras = [item for item in ranked[5:] if item[1].has_reason]
+    selected_targets = dict(ranked[:5] + extras[:3])
 
     compare_alt = previous is not None and previous.feasible
     prev_eval_cache: dict[Decimal | None, tuple[float, float | None]] = {}
@@ -678,7 +667,7 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
         adjudication = _adjudicate(snapshot, parameters, legs)
         sellable_holdings.append((code, sell_shares, adjudication.legs[0].cash_delta))
         entry = dict(code=code, shares=sell_shares, legs=[dict(side='sell', code=code, shares=sell_shares)])
-        row = entry | _evaluate_ruling(snapshot, adjudication, cards, kind='sell_to_cash')
+        row = entry | _evaluate_ruling(adjudication, cards, kind='sell_to_cash')
         if compare_alt and previous is not None:
             row['vs_previous'] = _compare_against_previous(adjudication, cards, previous, prev_eval_cache=prev_eval_cache)
         sell_to_cash.append(row)
@@ -686,7 +675,8 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
     cash_buys: list[dict[str, Any]] = []
     sell_then_buy: list[dict[str, Any]] = []
     blocked_buys: list[dict[str, Any]] = []
-    if drawdown_halted:
+    if risk.drawdown_halted(snapshot.pool_drawdown, parameters):
+        drawdown_limit = Decimal(str(parameters['drawdown_halt_amount']))
         halt_detail = (f'资金池回落 {snapshot.pool_drawdown:.2f} 元，已达 {drawdown_limit:g} 元停买线，'
                        '当前政策禁止新增买入腿；候选仅作观察参考，不可建议可执行买入。')
         buy_policy_status = dict(allowed=False, reason_code='drawdown_halt', detail=halt_detail)
@@ -703,7 +693,7 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
                 entry = dict(code=code, shares=plan.shares, funded_by='cash_and_benchmark' if len(plan.legs) > 1 else 'cash',
                              legs=[dict(side=leg.side, code=leg.code, shares=leg.shares)
                                    | ({'framework': leg.framework} if leg.side == 'buy' else {}) for leg in plan.legs])
-                row = entry | _evaluate_ruling(snapshot, plan.adjudication, cards, kind='cash_buy')
+                row = entry | _evaluate_ruling(plan.adjudication, cards, kind='cash_buy')
                 if compare_alt and previous is not None:
                     row['vs_previous'] = _compare_against_previous(
                         plan.adjudication, cards, previous, prev_eval_cache=prev_eval_cache,
@@ -730,7 +720,7 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
                                  funded_by=funded_by,
                                  legs=[dict(side='sell', code=h_code, shares=sell_shares),
                                        dict(side='buy', code=t_code, shares=plan.shares, framework=spec.framework)])
-                    row = entry | _evaluate_ruling(snapshot, plan.adjudication, cards, kind='sell_then_buy')
+                    row = entry | _evaluate_ruling(plan.adjudication, cards, kind='sell_then_buy')
                     if compare_alt and previous is not None:
                         row['vs_previous'] = _compare_against_previous(
                             plan.adjudication, cards, previous, prev_eval_cache=prev_eval_cache,
@@ -777,7 +767,7 @@ def for_model(material: dict[str, Any]) -> dict[str, Any]:
         thresholds = item['thresholds']
         if not thresholds or not stance.within_distance(closes.get(code), thresholds[0], ready_set.RERUN_DISTANCE):
             continue
-        actions = [card['stance_action'] for card in item.get('period_cards', [item['card']])]
+        actions = [card['stance_action'] for card in item['period_cards']]
         watch = dict(code=code, name=item['name'], ready=False, thresholds=thresholds,
                      confirmation=item['confirmation'], stance_actions=actions)
         if 'check_path' in item:
@@ -825,15 +815,7 @@ def candidate_evidence(
     evidence: list[capital_recommendations.CandidateEvidence] = []
     for item in model_material.get('candidates', ()):
         code = item['code']
-        full_item = full_by_code.get(code, item)
-        if 'stance_actions' in item:
-            actions = list(item['stance_actions'])
-        elif 'period_cards' in full_item:
-            actions = [c['stance_action'] for c in full_item['period_cards']]
-        elif 'stance_actions' in full_item:
-            actions = list(full_item['stance_actions'])
-        else:
-            actions = [full_item['card']['stance_action']]
+        actions = [card['stance_action'] for card in full_by_code[code]['period_cards']]
 
         if not item['ready']:
             trial, blocker_code = 'not_ready', None
@@ -1181,7 +1163,7 @@ def _evaluate_previous_change(
     feasible = not blockers
     if feasible and prior_adj is not None:
         today_plan: dict[str, Any] | None = valuation.json_numbers(
-            _evaluate_ruling(snapshot, prior_adj, cards, kind=_plan_kind(prior_adj))
+            _evaluate_ruling(prior_adj, cards, kind=_plan_kind(prior_adj))
         )
         context = PriorPlanContext(
             recommendation_id=int(found['recommendation_id']),
@@ -1271,12 +1253,7 @@ def prepare_session(
         history.closes = {code: dict(last_close=float(close), last_close_date=close_day) for code, close in closes.items()}
         held_cards = {c: research_queries.card_or_none(conn, c, history=history) for c in sorted(snapshot.holdings)}
         held = {c: _summary(conn, card, held_shares=snapshot.holdings[c].shares) for c, card in held_cards.items()}
-        existing_portfolio_risk = sum(
-            (Decimal(0) if code == BENCHMARK or h.stop_loss_20 is None
-             else h.shares * risk.stop_risk_per_share(h.close, h.stop_loss_20)
-             for code, h in snapshot.holdings.items()),
-            Decimal(0),
-        )
+        current_adj = _adjudicate(snapshot, parameters, [])
         for code, summary in held.items():
             card = held_cards[code]
             if summary is not None and card is not None:
@@ -1301,10 +1278,9 @@ def prepare_session(
             evidence = ready_set.period_evidence(conn, card, snapshot.as_of.date())
             thresholds = [c['threshold'] for c in evidence.cards]
             close = snapshot.candidate_closes.get(code)
-            card_summary = _summary(conn, card)
-            assert card_summary is not None
-            candidate: dict[str, Any] = dict(code=code, name=card['name'], card=card_summary,
-                                             ready=evidence.is_ready(close), thresholds=thresholds, confirmation=evidence.status)
+            ready = evidence.is_ready(close)
+            candidate: dict[str, Any] = dict(code=code, name=card['name'], ready=ready, thresholds=thresholds,
+                                             confirmation=evidence.status, period_cards=evidence.cards)
             if evidence.needs_check(close):
                 if code in active:
                     candidate['check_path'] = '研究在途'
@@ -1312,14 +1288,18 @@ def prepare_session(
                     candidate['check_path'] = '可自动二检'
                 else:
                     candidate['check_path'] = '需逐股确认'
-            if len(evidence.cards) == 2:
-                candidate['period_cards'] = evidence.cards
             if close is not None:
-                opening = _opening(code, close, snapshot.candidate_industries.get(code), snapshot.total_assets, parameters)
-                candidate['opening'] = opening
+                candidate['opening'] = _opening(code, close, snapshot.candidate_industries.get(code),
+                                                snapshot.total_assets, parameters, ready=ready)
+            if ready:
+                assert close is not None
+                card_summary = _summary(conn, card)
+                assert card_summary is not None
+                candidate['card'] = card_summary
+                opening = candidate['opening']
                 if (ref := card_summary.get('add_trigger_reference')) and opening['framework'] is not None:
                     first, maximum = _opening_tranche_reference(
-                        snapshot, parameters, code, close, opening['framework'], existing_portfolio_risk)
+                        snapshot, parameters, code, close, opening['framework'], current_adj.total_stop_risk)
                     ref.update(first_tranche_shares=first, risk_budget_max_shares=maximum)
                 if reason := research_cards._opportunity(research_cards._row(code, card), snapshot.as_of.date()):
                     candidate['reason'] = reason
@@ -1336,17 +1316,7 @@ def prepare_session(
         public = capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json', include={
             'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes',
             'pool_high_water', 'pool_drawdown'})
-        drawdown_limit = Decimal(str(parameters['drawdown_halt_amount']))
-        drawdown_halted = snapshot.pool_drawdown >= drawdown_limit
-        current_adj = _adjudicate(snapshot, parameters, [])
         current = _rule_adjudication(snapshot, parameters, current_adj)
-        policy_constraints = dict(untradable_boards=parameters.get('untradable_boards', []), slippage_bps=parameters['slippage_bps'],
-            drawdown_halt_amount=parameters['drawdown_halt_amount'], drawdown_halted=drawdown_halted,
-            max_position_risk_pct=parameters['max_position_risk_pct'], max_portfolio_risk_pct=parameters['max_portfolio_risk_pct'],
-            off_account_strategy_cash=parameters.get('off_account_strategy_cash', 0),
-            note='原冻结政策硬约束：达到停买线禁止新增买入腿；新买入腿须满足单股与组合止损风险上限、可用现金、板块与开盘框架；'
-                 '持仓加仓限 holding_cards 中 add_ready=true（收盘价不高于有效盲研卡买入门槛 add_threshold）。'
-                 'add_trigger_reference 是首批与后续披露参考，不改变硬裁决。')
         position_references = dict(portfolio_risk_pct=round(current['total_stop_risk_pct'], 2),
             reference_reductions=current['reductions'], note='现有持仓仓位与止损预算超限仅作参考，不强迫卖出；但若要新增买入，须先满足政策止损风险上限且未触发停买线。')
         bound_row = conn.execute(
@@ -1364,7 +1334,7 @@ def prepare_session(
                 if prev_leg.code != BENCHMARK and prev_leg.code not in current_report_ids_by_code:
                     extra_card = research_queries.card_or_none(conn, prev_leg.code, history=history)
                     current_report_ids_by_code[prev_leg.code] = [extra_card['report_id']] if extra_card is not None else []
-            all_cards = dict(held) | {c['code']: c['card'] for c in candidates}
+            all_cards = dict(held) | {c['code']: c['card'] for c in candidates if c['ready']}
             frameworks = {c['code']: c['opening']['framework'] for c in candidates if 'opening' in c}
             previous_change_payload, prior_context = _evaluate_previous_change(
                 conn, snapshot, parameters, found_previous,
@@ -1375,6 +1345,13 @@ def prepare_session(
         comparisons = _material_comparisons(
             snapshot, parameters, held, candidates, previous=prior_context, keep_adjudication=current_adj,
         )
+        policy_constraints = dict(untradable_boards=parameters.get('untradable_boards', []), slippage_bps=parameters['slippage_bps'],
+            drawdown_halt_amount=parameters['drawdown_halt_amount'], drawdown_halted=not comparisons['buy_policy_status']['allowed'],
+            max_position_risk_pct=parameters['max_position_risk_pct'], max_portfolio_risk_pct=parameters['max_portfolio_risk_pct'],
+            off_account_strategy_cash=parameters.get('off_account_strategy_cash', 0),
+            note='原冻结政策硬约束：达到停买线禁止新增买入腿；新买入腿须满足单股与组合止损风险上限、可用现金、板块与开盘框架；'
+                 '持仓加仓限 holding_cards 中 add_ready=true（收盘价不高于有效盲研卡买入门槛 add_threshold）。'
+                 'add_trigger_reference 是首批与后续披露参考，不改变硬裁决。')
         material: dict[str, Any] = dict(close_day=close_day, snapshot=public, csi800_total_return_pct=snapshot.csi800_total_return_pct,
                         market_breadth=snapshot.market_breadth,
                         policy_constraints=policy_constraints,
@@ -1386,8 +1363,3 @@ def prepare_session(
         if previous_change_payload is not None:
             material['previous_change'] = previous_change_payload
         return snapshot, parameters, material, prior_context
-
-
-def prepare(conn: sqlite3.Connection) -> tuple[Snapshot, dict[str, Any], dict[str, Any]]:
-    snapshot, parameters, material, _ = prepare_session(conn)
-    return snapshot, parameters, material

@@ -11,7 +11,6 @@ from a_share_research.policy import registry, service
 from a_share_research.policy.portfolio_scenario import compare
 from policy.helpers import stock
 from support.mcp import ORIGIN, tool_data, tool_error
-from a_share_research import gate
 
 PROPOSAL = dict(sales={'600000': 100}, fees=5.0)
 
@@ -35,7 +34,7 @@ def account_rows(conn):
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'account_%'")}
 
 
-def test_unavailable_reference_hashes_idempotence_no_capture_or_account_write(policy_setup, parent, monkeypatch):
+def test_unavailable_parent_reference_idempotence_no_capture_or_account_write(policy_setup, parent, monkeypatch):
     setup = policy_setup
     monkeypatch.setattr(service, '_bounded_collect', lambda *a, **k: pytest.fail('scenario cannot capture inputs'))
     monkeypatch.setattr(service, '_collect', lambda *a, **k: pytest.fail('scenario cannot capture inputs'))
@@ -44,8 +43,7 @@ def test_unavailable_reference_hashes_idempotence_no_capture_or_account_write(po
     original = deepcopy(parent)
     saved = run(setup, parent)
     assert saved['mode'] == 'derived_portfolio_scenario'
-    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'], input_hash=gate.digest(parent['input']),
-                                                       result_hash=gate.digest(parent['result']))
+    assert saved['input']['monitor_evaluation'] == dict(id=parent['id'])
     assert 'snapshot' not in saved['input']
     assert saved['input']['proposal'] == service.ScenarioProposal.model_validate(PROPOSAL).model_dump(mode='json')
     assert 'input_hash' not in saved and 'result_hash' not in saved

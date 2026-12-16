@@ -17,7 +17,7 @@ from a_share_research import report
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-SCHEMA_VERSION = 35
+SCHEMA_VERSION = 36
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports",
     "batches", "scans", "scan_requests",
@@ -586,8 +586,31 @@ def _migrate_v35(conn: sqlite3.Connection) -> None:
         raise RuntimeError(f"v35 迁移 calls 外键校验失败：{len(violations)} 条异常")
 
 
+def _migrate_v36(conn: sqlite3.Connection) -> None:
+    """Keep append-only decisions and parent IDs, not duplicate digests of their JSON."""
+    if not any(row[1] == "content_hash" for row in conn.execute("PRAGMA table_info(capital_recommendations)")):
+        return
+    conn.execute("ALTER TABLE capital_recommendations DROP COLUMN content_hash")
+    conn.execute("DROP TRIGGER policy_evaluations_no_update")
+    conn.execute("""
+        UPDATE policy_evaluations SET input = json_remove(input,
+            '$.monitor_evaluation.input_hash', '$.monitor_evaluation.result_hash')
+        WHERE json_type(input, '$.monitor_evaluation.input_hash') IS NOT NULL
+           OR json_type(input, '$.monitor_evaluation.result_hash') IS NOT NULL
+    """)
+    conn.execute("CREATE TRIGGER policy_evaluations_no_update BEFORE UPDATE ON policy_evaluations\n"
+                 "BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END")
+    # A derived receipt now references the parent row directly. REPLACE must not be able to swap it.
+    conn.execute("""
+        CREATE TRIGGER policy_evaluations_no_replace BEFORE INSERT ON policy_evaluations
+        WHEN EXISTS (SELECT 1 FROM policy_evaluations
+                     WHERE id=NEW.id OR (created_by=NEW.created_by AND request_id=NEW.request_id))
+        BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END
+    """)
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
-    _migrate_v33, _migrate_v34, _migrate_v35,
+    _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36,
 )
 
 

@@ -63,6 +63,7 @@ class Adjudication:
     reductions: dict[str, ReductionReference]
     cash_after: Decimal
     total_assets_after: Decimal
+    total_stop_risk: Decimal  # Exact cash risk for sizing, not a rounded percentage.
     total_stop_risk_pct: Decimal
 
     def to_dict(self) -> dict[str, Any]:
@@ -213,9 +214,10 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
             settlement=settlement,
         ))
     denominator = risk_denominator(total_assets, risk_policy)
+    total_risk = sum(risks.values(), Decimal(0))
     return Adjudication(
         legs=tuple(results), reductions=reductions, cash_after=cash, total_assets_after=total_assets,
-        total_stop_risk_pct=sum(risks.values(), Decimal(0)) * 100 / denominator,
+        total_stop_risk=total_risk, total_stop_risk_pct=total_risk * 100 / denominator,
     )
 
 
