@@ -268,10 +268,18 @@ def _serve_process(args: list[str], session, deadline: float, *, profile: ModelP
         raise WorkerShutdown("worker 收到 SIGTERM，子进程已排空退出")
 
 
+SESSION_RETENTION_SECONDS = 30 * 86400
+
+
 def _sessions_dir() -> Path:
+    """Transcripts are diagnostic only: each research start prunes those untouched for 30 days."""
     sessions = (db.DATA / "sessions").resolve()
     sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
     sessions.chmod(0o700)
+    cutoff = time.time() - SESSION_RETENTION_SECONDS
+    for transcript in sessions.glob("run-*.jsonl"):
+        if transcript.stat().st_mtime < cutoff:
+            transcript.unlink(missing_ok=True)
     return sessions
 
 

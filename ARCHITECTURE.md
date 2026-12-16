@@ -58,7 +58,7 @@ Web 承载网页与 `/mcp` 双入口，与快慢双 worker 共用单一 SQLite W
 ## 研究与模型调用
 
 - **冻结身份与父子管道 stdio MCP**：[`runner_process.py`](a_share_research/runner_process.py) 在 Python 父进程内承载内存级 MCP 服务端，通过匿名管道连接 `node agent-runner/main.ts` 子进程。父进程在内存冻结生效配置，默认将仓库 [`model_profile.json`](a_share_research/model_profile.json) 路径传给 runner，仅在 `DATA_DIR/models.json` 覆写改变有效配置字节时传临时文件。`research.execute` 在启动 runner 前保存材料记录与运行身份，含判断契约、角色配置、`profile_sha256` 与调用上限（校验 `research://run/context`）；`capital_decide.tick` 先将任务置为 `running`、冻结内存生效配置档并准备快照材料，校验 `(资金范围, 收盘日)` 未漂移后启动 runner（校验 `capital://task/context`），提案提交成功时在同一事务落库冻结建议快照。
-- **服务端提示缓存与容错**：研究 `*_system.j2` 保持零动态变量，与工具声明组成静态 `SystemMessage` 并按 `{ system, tools }` 生成 `sessionId` 跨公司共享缓存；`stage_tools`、`compute_tools` 由 `research://run/context` 下发，提交工具的 JSON Schema 由 `core/json_schema.py` 从 Pydantic 模型导出。公司材料置于 `author.j2` / `review.j2` 用户消息首部。`agent-runner` 只开一个作者 `Agent` 会话：机械退稿与复核退稿都作为 `submit_draft` / `revise_draft` 的工具结果回到同一会话；独立复核每次另起全新 `review` 会话。预算只有总模型调用次数与总时长两条上限（`AbortSignal` 实现），接近上限时注入一次收口提醒；`calls` 按 `author` / `review` 只记元数据，完整轨迹写 `DATA_DIR/sessions/*.jsonl`，不进备份。
+- **服务端提示缓存与容错**：研究 `*_system.j2` 保持零动态变量，与工具声明组成静态 `SystemMessage` 并按 `{ system, tools }` 生成 `sessionId` 跨公司共享缓存；`stage_tools`、`compute_tools` 由 `research://run/context` 下发，提交工具的 JSON Schema 由 `core/json_schema.py` 从 Pydantic 模型导出。公司材料置于 `author.j2` / `review.j2` 用户消息首部。`agent-runner` 只开一个作者 `Agent` 会话：机械退稿与复核退稿都作为 `submit_draft` / `revise_draft` 的工具结果回到同一会话；独立复核每次另起全新 `review` 会话。预算只有总模型调用次数与总时长两条上限（`AbortSignal` 实现），接近上限时注入一次收口提醒；`calls` 按 `author` / `review` 只记元数据，完整轨迹写 `DATA_DIR/sessions/*.jsonl`，不进备份，研究启动时清理 30 天前的文件。
 
 ## 状态与定时运行边界
 

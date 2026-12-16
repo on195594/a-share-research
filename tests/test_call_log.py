@@ -71,3 +71,22 @@ def test_runner_process_prepares_0700_sessions_dir_and_passes_flag(tmp_path, mon
     assert sessions.is_dir()
     assert sessions.stat().st_mode & 0o777 == 0o700
     assert captured["args"] == ["run", "--run-id", "42", "--session-dir", str(sessions.resolve())]
+
+
+def test_sessions_dir_prunes_transcripts_older_than_retention(tmp_path, monkeypatch):
+    import os
+    import time
+
+    monkeypatch.setattr(db, "DATA", tmp_path)
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    old, fresh, other = sessions / "run-1-author.jsonl", sessions / "run-2-review-1.jsonl", sessions / "notes.txt"
+    for path in (old, fresh, other):
+        path.write_text("{}\n")
+    stale = time.time() - runner_process.SESSION_RETENTION_SECONDS - 60
+    os.utime(old, (stale, stale))
+    os.utime(other, (stale, stale))
+
+    assert runner_process._sessions_dir() == sessions.resolve()
+    assert not old.exists() and fresh.exists() and other.exists()
+    assert sessions.stat().st_mode & 0o777 == 0o700
