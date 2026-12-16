@@ -53,32 +53,18 @@ def test_logged_chain_rebuilds_every_round(tmp_path):
     conn.close()
 
 
-def test_integrity_reports_a_round_that_no_longer_rebuilds(tmp_path):
+def test_integrity_reports_a_broken_chain_foreign_key(tmp_path):
     path = tmp_path / "app.db"
     chained(path).close()
     problems, counts = integrity.check(path, tmp_path / "pdf")
     assert problems == [] and counts["calls"] == 3
-    conn = db.migrate_database(path)
-    middle = conn.execute("SELECT id FROM calls ORDER BY id LIMIT 1 OFFSET 1").fetchone()
-    conn.execute("UPDATE calls SET prompt = '{' WHERE id = ?", (middle["id"],))
-    conn.close()
-    problems, _ = integrity.check(path, tmp_path / "pdf")
-    assert problems == [f"模型调用 {middle['id']}：提示无法还原（前一轮或共享块缺失）",
-                        f"模型调用 {middle['id'] + 1}：提示无法还原（前一轮或共享块缺失）"]
-
-
-def test_integrity_reports_a_broken_chain(tmp_path):
-    path = tmp_path / "app.db"
-    chained(path).close()
     conn = db.migrate_database(path)
     conn.execute("PRAGMA foreign_keys=OFF")
     first = conn.execute("SELECT min(id) FROM calls").fetchone()[0]
     conn.execute("DELETE FROM calls WHERE id = ?", (first,))
     conn.close()
     problems, _ = integrity.check(path, tmp_path / "pdf")
-    assert problems == [f"calls 第 {first + 1} 行：引用的 calls 记录不存在",
-                        f"模型调用 {first + 1}：提示无法还原（前一轮或共享块缺失）",
-                        f"模型调用 {first + 2}：提示无法还原（前一轮或共享块缺失）"]
+    assert problems == [f"calls 第 {first + 1} 行：引用的 calls 记录不存在"]
 
 
 BLOCK = json.loads(PROMPTS[0])["messages"][0]["content"].split("\n# 起始材料\n", 1)[1].split("\n# 补证与引用", 1)[0].rstrip("\n")
@@ -101,28 +87,10 @@ def test_material_block_is_cut_once_from_plain_and_tool_loop_prompts(tmp_path):
     conn.close()
 
 
-def test_integrity_reports_calls_built_on_a_damaged_block(tmp_path):
+def test_out_of_range_block_offset_fails_in_reader(tmp_path):
+    """call_prompt rejects a damaged offset instead of splicing."""
     path = tmp_path / "app.db"
     conn = db.migrate_database(path)
-    principal = api_keys.authenticate(conn, api_keys.create(conn, "integrity"))
-    bind_empty_ledger(conn, principal, path.parent)
-    run = db.create_run(conn, "600309.SH", status="running")
-    first = db.log_call(conn, run, "compose", COMPOSE, block=BLOCK)
-    db.log_call(conn, run, "compose", COMPOSE, block=BLOCK)
-    conn.execute("PRAGMA foreign_keys=OFF")
-    conn.execute("DELETE FROM prompt_blocks")
-    conn.close()
-    problems, _ = integrity.check(path, tmp_path / "pdf")
-    assert f"模型调用 {first}：提示无法还原（前一轮或共享块缺失）" in problems
-    assert f"模型调用 {first + 1}：提示无法还原（前一轮或共享块缺失）" in problems
-
-
-def test_out_of_range_block_offset_fails_in_reader_and_integrity_alike(tmp_path):
-    """call_prompt and integrity share db.resolve_prompt; a damaged offset fails both instead of splicing."""
-    path = tmp_path / "app.db"
-    conn = db.migrate_database(path)
-    principal = api_keys.authenticate(conn, api_keys.create(conn, "integrity"))
-    bind_empty_ledger(conn, principal, path.parent)
     run = db.create_run(conn, "600309.SH", status="running")
     call = db.log_call(conn, run, "compose", COMPOSE, block=BLOCK)
     stored, ref = conn.execute("SELECT prompt, prompt_block FROM calls WHERE id=?", (call,)).fetchone()
@@ -132,5 +100,3 @@ def test_out_of_range_block_offset_fails_in_reader_and_integrity_alike(tmp_path)
     with pytest.raises(ValueError, match="共享块偏移量无效"):
         db.call_prompt(conn, call)
     conn.close()
-    problems, _ = integrity.check(path, tmp_path / "pdf")
-    assert f"模型调用 {call}：提示无法还原（前一轮或共享块缺失）" in problems

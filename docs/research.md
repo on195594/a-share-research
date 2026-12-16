@@ -7,7 +7,7 @@
 ### 分析自主权与运行时边界
 
 - **充分的分析自主权**：研究员自主决定取证顺序、阅读深度、同业范围、行业与宏观传导推演及派生计算，自由提出可证伪假设、挑战管理层叙事、质疑历史判断或有据反驳复核意见。预置因子、结论档位与方法卡作为可检验的起点，结构化 JSON 输出承载完整论证深度。
-- **版本演进与运行保护**：方法迭代保留适用条件与验证证据；已冻结预测、样本与记分规则保持原貌，新方法通过新契约版本或对照样本评估。[运行上限](../a_share_research/model_profile.json)仅作安全护栏，当核心问题已获一手证据回答、继续检索缺乏新增信息或遇运行异常时正常收口。
+- **版本演进与运行保护**：方法迭代保留适用条件与验证证据；历史预测、样本与记分规则保持原貌，判断语义有实质变化时递增版本标签 `JUDGMENT_CONTRACT` 供离线记分分组评估。[运行上限](../a_share_research/model_profile.json)仅作安全护栏，当核心问题已获一手证据回答、继续检索缺乏新增信息或遇运行异常时正常收口。
 - **三条运行时硬边界**：
   1. **事实可溯源**：基础事实与数字全部溯源至当轮已取得的官方披露、财务行情表或宏观序列；推断、预测与情景参数明确标示性质、依据与前提。
   2. **计算经工具核验**：一切派生数值经受控工具（`calculate` / `valuation`）计算，完整留存输入、单位、期间与算式。
@@ -21,7 +21,7 @@
 
 ### 知仓研究
 
-服务端按 `RunRequest` 的 `intent` 判别十类入队请求，并冻结 `runs.intent`。Worker 通过 `stored_run_request()` 按该列恢复请求，不由可选字段猜测意图。旧批次、发现及公告复核可沿用已冻结的问题；发现任务有触发条件时以该条件生成的问题为准。独立二检不继承问题、前报或纠错。公司档案在研究完成后仅对明确关联的正式盲研或已验证独立配对展示覆盖期、判断、立场和门槛变化，不按时间猜上一份，不回灌作者。普通续研不是独立二检；新覆盖期多张普通卡不再阻断[自动二检](judgment-validation.md#同期盲研与开仓就绪)。重放在保存材料前核对模式及二检隔离条件，不从当前研究库补入上下文。独立二检、年度补位、事件发现与公告复核只接收各自模型声明的公开字段。研究默认采用盲研模式。经 MCP `research_request(holdings_context=true)` 可显式发起知仓研究（未绑定账本时照常受理并将快照冻结为“未能核实”；Web 端不支持新建知仓研究，仅在启用 `web-owner-proxy` 且绑定有效账本时开放已有知仓报告的纠错与失败重试）；关联纠错（`FeedbackRequest` / `research_feedback`）不接受 `holdings_context` 参数，由服务端自动继承父报告的盲研/知仓模式（见 [`service.py`](../a_share_research/service.py)）：
+服务端按 `RunRequest` 的 `intent` 判别十类入队请求，并冻结 `runs.intent`。Worker 通过 `stored_run_request()` 按该列恢复请求，不由可选字段猜测意图。旧批次、发现及公告复核可沿用已冻结的问题；发现任务有触发条件时以该条件生成的问题为准。独立二检不继承问题、前报或纠错，准入只核对版本标签下界（`>= 26`）、时序与结构隔离条件（`runs.request` 不含知仓、`reports.body` 无 `prior` 与 `parent_report_id`），不依赖 `runs.material`。公司档案在研究完成后仅对明确关联的正式盲研或已验证独立配对展示覆盖期、判断、立场和门槛变化，不按时间猜上一份，不回灌作者。普通续研不是独立二检；新覆盖期多张普通卡不再阻断[自动二检](judgment-validation.md#同期盲研与开仓就绪)。独立二检、年度补位、事件发现与公告复核只接收各自模型声明的公开字段。研究默认采用盲研模式。经 MCP `research_request(holdings_context=true)` 可显式发起知仓研究（未绑定账本时照常受理并将快照冻结为“未能核实”；Web 端不支持新建知仓研究，仅在启用 `web-owner-proxy` 且绑定有效账本时开放已有知仓报告的纠错与失败重试）；关联纠错（`FeedbackRequest` / `research_feedback`）不接受 `holdings_context` 参数，由服务端自动继承父报告的盲研/知仓模式（见 [`service.py`](../a_share_research/service.py)）：
 - **冻结快照**：受理时在同一事务内从已存账本冻结目标公司持仓状态（在仓 / 未持有 / 未能核实，仓位权重仅用已存收盘价与已核实总资产），重试与重放沿用原快照。冻结原件可含账户编号与总资产绝对额；模型投影和对外快照摘要不返回这两项。
 - **反证定位与严格隔离**：在仓论点仅作寻找反证的起点，成本价、买入日与仓位权重独立于企业价值、目标价或等待价判断。盲研的前序议程、纠错上下文、方法库、扫描池、默认论点卡与开仓就绪只读取盲研报告；知仓前序与纠错仅读取知仓记录（知仓可引用盲父报告的公开事实）。
 
@@ -49,7 +49,7 @@
 
 - **阶段编排与直接立论**：普通单股研究由 `author` 在 `explore` 自主取证、计算并提交初稿；`--replay` 则用冻结材料从 `compose` 提交初稿。重放从同一份快照取得材料与校验过的来源哈希，MCP 会话结束和报告交付时分别核对；交付时核对复核绑定与保存材料共用同一份终稿快照。两者都先经机械核验，退稿可直接进入 `repair`，通过后进入独立 `review`。修补稿再走相同核验与复核流程，`review_rounds` 只计实际独立复核次数。成文与修补以核心判断开篇，依次给出支撑证据、财务估值影响与待核事项；纯假设支撑的数字在同句写明条件标记，保留核心反证与数据缺口。
 - **机械检查与独立复核**：各阶段共享来源身份与已读页。Runner 从 `research://run/context` 读取 `stage_tools` 与 `compute_tools`，用 MCP 导出的工具 Schema 组装该阶段的工具表。同阶段跨公司使用相同的静态系统提示和单个工具定义；实际工具集合随剩余额度、停止条件与修补回退而变，重放不开放在线取证。[`checking.py`](../a_share_research/checking.py)（配合 [`evidence.py`](../a_share_research/evidence.py)）逐处校验引文页窗、逐字摘录、表行期间与正文数字出处（单位、正负号与计算输入在调用 `calculate` 时由 [`research_tools.py`](../a_share_research/research_tools.py) 核验）。正文条目只用本条出处，摘要可用通过核验的出处和全表。若同一数字同时有事实与假设支持，按事实处理；测算中的事实输入不因结果依赖假设而变成假设。通过机械检查后由独立复核员核验事实支持度、因果自洽、公告检索覆盖及重大遗漏；修补阶段可在共享额度内补证、提交索引补丁或在 `rebuttals` 中附 `evidence` 出处据理反驳，由独立复核员逐项裁决（`resolved` / `dismissed` / `unresolved`）。
-- 契约 27 的新报告在 `db.save_report` 按 `CurrentReport` 校验正文、立场、估值结果和证据行。历史报告由 `load_report_body` 读取，未记录的立场、估值结果与前序引用返回 `None`，保留原有 `relative` 与 `producer`。事件公告核对读取稿件的 `SourceDoc.disposition`，结案条件见[公告复核](#论点卡披露扫描与买卖复核)。
+- 新报告（版本标签 27）在 `db.save_report` 按 `CurrentReport` 校验正文、立场、估值结果和证据行，不再要求 `material_sha256`、`replay_of` 与 `review_binding`。历史报告由 `load_report_body` 按 `StoredReport` 原样读取，未记录的立场、估值结果与前序引用返回 `None`，保留原有 `relative` 与 `producer`。读取方优先读 `reports.body`，缺键时回退历史 `runs.material`；通过核查且无材料页文的报告引文按 `cite.page` 生成 `#page=N` 锚点。事件公告核对读取稿件的 `SourceDoc.disposition`，结案条件见[公告复核](#论点卡披露扫描与买卖复核)。
 - **交付门禁（契约 20 起）**：末稿通过机械检查且完成复核时，未解 `omission` 及位于 `answer[i]`、`prior_status[i]`、`gaps[i]`、`valuation`、`missing` 的未解 `question` 作为具名缺口（`open_questions`）随报告透明交付；未解 `claim` 与其余位置 `question` 阻断发布，失败记录保留阶段诊断与已核实事实（见 [`drafts.py`](../a_share_research/drafts.py)）。诊断优先展示已存 `problems`（含空列表），缺字段时才从按公开字段过滤后的复核记录提取未决项。
 
 ## 接续研究、议程账本与归因
@@ -58,7 +58,7 @@
 
 ### 前序继承与估值锚
 
-默认单股续研自动继承同模式最新正式报告的风险、检查点、覆盖期与检索范围以核查增量披露，结论独立按新证据形成。当覆盖期不变、无待核扫描事件且预测年份一致时，注入 `prior.valuation_anchor`（契约 19）：无新依据时维持已定价状态与 `basis` 一致、中性第三年利润与退出倍数在 ±8% 内、`v2` 10% 期望回报门槛价在 ±5% 内；一旦在 `valuation.rationale`（或改判尚难定价时在 `valuation.not_priced`）引用上次研究日后的新披露（自定义补证亦可引用基线未读原始出处），即可依据新证据完整重估（见 [`checking.py`](../a_share_research/checking.py)）。例外：同期开仓独立盲研二检（自动补卡 `ready:*` 或手动 `research_request(independent=true)`，契约 26）跳过前序继承（无前报议程、覆盖期与 `valuation_anchor`）及同公司纠错上下文（`context=[]`），仅基于鲜活取材、方法库与未核验披露事件扫描独立评估。
+默认单股续研自动继承同模式最新正式报告的风险、检查点、覆盖期与检索范围以核查增量披露，结论独立按新证据形成。当覆盖期不变、无待核扫描事件且预测年份一致时，注入 `prior.valuation_anchor`（契约 19）：无新依据时维持已定价状态与 `basis` 一致、中性第三年利润与退出倍数在 ±8% 内、`v2` 10% 期望回报门槛价在 ±5% 内；一旦在 `valuation.rationale`（或改判尚难定价时在 `valuation.not_priced`）引用上次研究日后的新披露（自定义补证亦可引用基线未读原始出处），即可依据新证据完整重估（见 [`checking.py`](../a_share_research/checking.py)）。例外：同期开仓独立盲研二检（自动补卡 `ready:*` 或手动 `research_request(independent=true)`，版本标签 `>= 26`）跳过前序继承（无前报议程、覆盖期与 `valuation_anchor`）及同公司纠错上下文，仅基于鲜活取材、方法库与未核验披露事件扫描独立评估。
 
 ### 议程状态账本与季度归因
 
@@ -75,4 +75,4 @@
 
 ## 方法库与评估集
 
-[`method-cards/`](../method-cards/) 提供经 [共享 Wiki](https://github.com/on195594/wiki/tree/main/concepts/company-analysis) 提炼的分析视角与边界清单（非公司事实出处）；单股研究启动时冻结数据库内已生效的盲研纠错方法，并默认并入仓内 `method-cards/` 的稳定卡（可用 `METHOD_CARDS_DIR` 覆写，覆写内容可在冻结材料的 `method_catalog` 中溯源）。方法卡日常微调免升契约，按[分级验证](../AGENTS.md#分级验证与发布)处理；仅当明确改变估值或判断契约语义时再升版本。[`research.py`](../a_share_research/research.py) 维护含范围外反例的固定评估集，[评估产物](../a_share_research/eval_report.py)逐股记录状态、阶段调用、耗时与 token 变化；评估通过率按纳入范围另算，范围外反例单独验收。
+[`method-cards/`](../method-cards/) 提供经 [共享 Wiki](https://github.com/on195594/wiki/tree/main/concepts/company-analysis) 提炼的分析视角与边界清单（非公司事实出处）；单股研究启动时冻结数据库内已生效的盲研纠错方法，并默认并入仓内 `method-cards/` 的稳定卡（可用 `METHOD_CARDS_DIR` 覆写，覆写内容可在冻结材料的 `method_catalog` 中溯源）。方法卡日常微调按[分级验证](../AGENTS.md#分级验证与发布)处理；仅当判断语义有实质变化时递增 `JUDGMENT_CONTRACT` 标签供离线记分分组。[`research.py`](../a_share_research/research.py) 维护含范围外反例的固定评估集，[评估产物](../a_share_research/eval_report.py)逐股记录状态、阶段调用、耗时与 token 变化；评估通过率按纳入范围另算，范围外反例单独验收。

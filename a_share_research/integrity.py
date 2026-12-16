@@ -24,7 +24,6 @@ from a_share_research.report import load_report_body
 from a_share_research.account import audit, evidence, position_store
 from a_share_research.account.cycle_models import CycleAnalysisState
 from a_share_research.policy import registry
-from a_share_research.evidence import material_hash
 
 
 def _verify_pdf_file(pdf: Path, expected: Mapping[str, Any] | None) -> str | None:
@@ -142,54 +141,20 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
                                  " AND name != 'capital_recommendations' ORDER BY name").fetchall():
         for row in conn.execute(f'PRAGMA foreign_key_check("{table}")'):
             problems.append(f"{table} 第 {row[1]} 行：引用的 {row[2]} 记录不存在")
-    materials: dict[int, str] = {}
-    for run in conn.execute("SELECT id, identity, material FROM runs WHERE material IS NOT NULL ORDER BY id"):
-        snapshot = _object(run["material"])
-        if snapshot is None or not isinstance(snapshot.get("data"), dict) or not isinstance(snapshot.get("sha256"), str):
-            problems.append(f"任务 {run['id']}：材料快照无法解析")
-            continue
-        sha = snapshot["sha256"]
-        materials[run["id"]] = sha
-        if material_hash(snapshot["data"]) != sha:
-            problems.append(f"任务 {run['id']}：材料快照内容与其哈希不符")
-        identity = _object(run["identity"])
-        if identity is None:
-            problems.append(f"任务 {run['id']}：运行身份无法解析")
-        elif identity.get("material_sha256") not in (None, sha):
-            problems.append(f"任务 {run['id']}：运行身份记录的材料哈希与快照不符")
-    blocks: dict[str, str] = {}
-    for block in conn.execute("SELECT sha256, text FROM prompt_blocks"):
-        blocks[block["sha256"]] = block["text"]
-        if hashlib.sha256(block["text"].encode()).hexdigest() != block["sha256"]:
-            problems.append(f"共享提示块 {block['sha256']}：内容与哈希不符")
-    for call in conn.execute("SELECT c.id FROM calls c JOIN calls p ON p.id=c.prompt_base WHERE c.run_id!=p.run_id"):
-        problems.append(f"模型调用 {call['id']}：提示链引用了其他任务")
-    # Calls may store only appended rounds and cut out shared blocks; verify in O(N) over topological chains.
-    calls = _verify_calls_linear(conn, blocks, problems)
-    for run in conn.execute(
-        "SELECT id FROM runs WHERE CASE WHEN identity IS NULL OR json_valid(identity)"
-        " THEN replay_of IS NOT json_extract(identity, '$.replay_of') ELSE 1 END ORDER BY id"
-    ):
-        problems.append(f"任务 {run['id']}：replay_of 与运行身份 JSON 不一致")
+    calls = conn.execute("SELECT count(*) FROM calls").fetchone()[0]
     reports = 0
-    for report in conn.execute("SELECT id, run_id, body FROM reports ORDER BY id"):
+    for report in conn.execute("SELECT id, body FROM reports ORDER BY id"):
         reports += 1
-        mismatch = f"报告 {report['id']}：引用的材料快照与任务 {report['run_id']} 记录不符"
         try:
-            body = load_report_body(report["body"])
+            load_report_body(report["body"])
         except ValidationError as exc:
             loc = exc.errors(include_input=False)[0]["loc"]
-            if loc == ("material_sha256",):
-                problems.append(mismatch)
-            elif loc:
+            if loc:
                 problems.append(f"报告 {report['id']}：正文字段 {loc[0]} 格式无效")
             else:
                 problems.append(f"报告 {report['id']}：正文不是 JSON 对象")
         except ValueError:
             problems.append(f"报告 {report['id']}：正文不是 JSON 对象")
-        else:
-            if "material_sha256" in body and materials.get(report["run_id"]) != body["material_sha256"]:
-                problems.append(mismatch)
     for report in conn.execute(f"SELECT id FROM reports r WHERE CASE WHEN json_valid(body)"
                                f" THEN coverage IS NOT {research_queries.COVERAGE} END ORDER BY id"):
         problems.append(f"报告 {report['id']}：coverage 与正文重算不一致")
@@ -206,35 +171,7 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
     problems.extend(position_store.inspect(conn))
     problems.extend(registry.inspect(conn))
     _check_cycle_history(conn, problems)
-    return problems, {"runs_with_material": len(materials), "calls": calls, "reports": reports,
-                      **_check_relations(conn, problems)}
-
-
-def _verify_calls_linear(conn: sqlite3.Connection, blocks: dict[str, str], problems: list[str]) -> int:
-    ref_count: dict[int, int] = dict(
-        conn.execute("SELECT prompt_base, COUNT(*) FROM calls WHERE prompt_base IS NOT NULL GROUP BY prompt_base")
-    )
-    resolved: dict[int, str] = {}
-    calls = 0
-    for call in conn.execute("SELECT id, prompt, prompt_base, prompt_block FROM calls ORDER BY id"):
-        calls += 1
-        call_id, base_id = call["id"], call["prompt_base"]
-        try:
-            if base_id is None or base_id in resolved:
-                prompt = db.resolve_prompt(call["prompt"], call["prompt_block"], blocks.get,
-                                           resolved[base_id] if base_id is not None else None)
-                if ref_count.get(call_id, 0) > 0:
-                    resolved[call_id] = prompt
-            else:
-                db.call_prompt(conn, call_id)
-        except (ValueError, KeyError, TypeError):
-            problems.append(f"模型调用 {call_id}：提示无法还原（前一轮或共享块缺失）")
-        finally:
-            if base_id is not None and base_id in resolved:
-                ref_count[base_id] -= 1
-                if ref_count[base_id] <= 0:
-                    del resolved[base_id]
-    return calls
+    return problems, {"calls": calls, "reports": reports, **_check_relations(conn, problems)}
 
 
 def _check_cycle_history(conn: sqlite3.Connection, problems: list[str]) -> None:

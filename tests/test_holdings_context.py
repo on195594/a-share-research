@@ -519,15 +519,13 @@ def test_size_cut_points_pool_contracts_but_not_input_modes():
     assert [r['size'] for r in [earlier, *blind]] == ['小', '小', '中', '中', '大']
 
 
-def test_holdings_snapshot_excludes_stale_monitor_and_keeps_contract_27(ledger_monitor, monkeypatch):
+def test_holdings_snapshot_excludes_stale_monitor(ledger_monitor, monkeypatch):
     from datetime import timedelta
-    from a_share_research import contract
     from a_share_research.account import cycle_store
     from a_share_research.policy import domain, monitor_engine, registry, service as policy_service
     from support.account_analysis import open_alert, request
     from support.policy import NOW, observe
 
-    assert contract.JUDGMENT_CONTRACT == 27
     (path, conn, principal, _, _), _, active, _ = ledger_monitor
     now = NOW.replace(hour=16)
 

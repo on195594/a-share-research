@@ -381,6 +381,7 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
     source_view = report_source_view(body, data)
     sources = source_view["sources"]
     snapshot = {"market_date": body.get("market_date"), "material_sha256": body.get("material_sha256")}
+    methods_used = stored["methods_used"] if "methods_used" in stored else extra.get("methods_used", [])
     if compact:
         result["evidence"] = {
             **snapshot, "source_error": source_view["error"],
@@ -388,7 +389,7 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
                         for key, src in sources.items()},
         }
     else:
-        result["evidence"] = {"table": body["table"], **snapshot, "methods_used": extra.get("methods_used", []),
+        result["evidence"] = {"table": body["table"], **snapshot, "methods_used": methods_used,
                               "sources": projection(sources, raw=True), "source_error": source_view["error"]}
         result["identity"] = json.loads(row["identity"] or "null")
         fields = ("requested", "actual", "pi_version", "node_version", "model_source", "extension",
@@ -397,8 +398,10 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
             {key: identity[key] for key in fields if key in identity} if (identity := json.loads(value or "null")) else None
             for value in json.loads(row["call_identities"])
         ]
-    result["coverage"] = {"periods": _table_periods(body), "missing": body.get("gaps", extra.get("gaps", [])),
-                          "announcement_searches": extra.get("announcement_searches", []),
+    missing = stored["gaps"] if "gaps" in stored else extra.get("gaps", [])
+    searches = stored["announcement_searches"] if "announcement_searches" in stored else extra.get("announcement_searches", [])
+    result["coverage"] = {"periods": _table_periods(body), "missing": missing,
+                          "announcement_searches": searches,
                           "limits": "覆盖已读取的披露和财务数据；公告检索范围单独列出，历史结果不自动刷新。"}
     result["diagnostics"] = diagnostic
     if compact:
@@ -456,8 +459,11 @@ def continuation(conn, row, body: report_body.Report, extra: dict) -> dict:
     if not row["passed"] or baseline_status != "ready":
         changes.pop("diff", None)
         changes.setdefault("reason", "至少一份报告未通过核查，不形成已核查报告差值。")
-    documents = [source["document"] for source in extra.get("sources", {}).values()]
+    stored = body["stored"]
+    saved_sources = stored["sources"] if "sources" in stored else extra.get("sources", {})
+    documents = [source["document"] for key, source in saved_sources.items() if key != "D0" and source.get("document")]
     documents.append(body.get("document"))
+    searches = stored["announcement_searches"] if "announcement_searches" in stored else extra.get("announcement_searches", [])
     return {"parent_report_id": compared["parent_report_id"],
             "baseline_status": baseline_status,
             "baseline": {"generated_at": parent.get("created_at"),
@@ -475,7 +481,7 @@ def continuation(conn, row, body: report_body.Report, extra: dict) -> dict:
             "market_date": body.get("market_date"),
             "disclosures": [{key: doc.get(key) for key in ("title", "period", "announced", "url")}
                             for doc in documents if doc],
-            "announcement_searches": extra.get("announcement_searches", []),
+            "announcement_searches": searches,
             "freshness_status": "historical_not_live_checked",
             "limits": "仅对比已存表格变化；观察条件须重新取证。"}
 
@@ -487,7 +493,9 @@ def run_view(conn, *, run_id: int) -> dict:
     if row is None:
         raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
     _ensure_active_run_kind(row["kind"], row["intent"])
-    body: report_body.ReportFields = report_body.load_report_body(row["report_body"]) if row["report_body"] else {}
+    body: report_body.ReportFields = (
+        report_body.load_report_body(row["report_body"])["stored"].copy() if row["report_body"] else {}
+    )
     material = (json.loads(row["material"]) or {}) if row["material"] else {}
     extra = material.get("data", {}).get("extra", {})
     metadata = extra | (json.loads(row["identity"] or "{}") or {})

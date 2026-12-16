@@ -99,8 +99,8 @@ def test_historical_diagnostics_remain_read_only_and_labeled(live_server):
 
 def test_report_schema_describes_public_views():
     from a_share_research import report
-    from a_share_research.contract import CHANGES, JUDGMENT_CONTRACT
-    assert report.SCHEMA_VERSION == 2 and CHANGES[0][0] == JUDGMENT_CONTRACT >= 19
+    from a_share_research.contract import JUDGMENT_CONTRACT, MIN_INDEPENDENT_SECOND_CHECK_CONTRACT
+    assert report.SCHEMA_VERSION == 2 and JUDGMENT_CONTRACT >= MIN_INDEPENDENT_SECOND_CHECK_CONTRACT == 26
     properties = set(report._CURRENT_ADAPTER.json_schema()['properties'])
     assert {'summary', 'risks', 'checkpoints'} <= properties and set(report.FAILED_FIELDS) <= properties
     assert set(report.CARD_FIELDS) <= set(report.COMPACT_FIELDS)

@@ -16,7 +16,8 @@ from support.continuation import insert_captured_report
 from a_share_research.report import BlindSecondCheckRun, CapitalFollowupRun, UserQuestionRun
 from a_share_research import (
     api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
-    capital_simulation, db, deploy, market, overview, ready_set, research_queries, service, stance,
+    capital_simulation, db, deploy, market, overview, reading, ready_set, report as report_body, research_queries,
+    service, stance,
 )
 from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Opening
@@ -573,11 +574,11 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
 
 @pytest.mark.parametrize('variant, confirmed', [
     ('ordinary', False), ('contract25', False), ('unknown_contract', False), ('boolean_contract', False),
-    ('admitted_successor', True), ('revoked_successor', False), ('overlap', False), ('tie', False),
-    ('unbound_first', False), ('unbound_second', False), ('inherited', False), ('feedback_context', False),
-    ('later_ordinary', False),
+    ('admitted_successor', True), ('overlap', False), ('tie', False),
+    ('with_prior', False), ('with_parent', False), ('holdings_request', False),
+    ('no_material_snapshot', True), ('later_ordinary', False),
 ])
-def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, monkeypatch, variant, confirmed):
+def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, variant, confirmed):
     """Exercise constructed independence evidence, not the historical Zijin runs' provenance."""
     (ctx, _) = ready_account
     conn = ctx.connection
@@ -587,6 +588,7 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, monk
                  (db.now(), json.dumps({'closes': {code: {'last_close': close, 'last_close_date': CLOSE.date().isoformat()}}})))
 
     def check(confirmed):
+        expected_status = '已独立二检' if confirmed else '缺独立二检'
         library = candidates.library(conn)
         assert not library['gaps'], library['gaps']
         row, = (x for x in library['visible'] if x['code'] == code)
@@ -595,40 +597,61 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, monk
         assert row['pair'] == item['period_cards']
         assert row['ready'] is item['ready'] is confirmed
         assert (code in snapshot.ready_codes) is confirmed
-        assert row['confirmation'] == item['confirmation'] == ('已独立二检' if confirmed else '缺独立二检')
+        assert row['confirmation'] == item['confirmation'] == expected_status
         assert len(item['thresholds']) == 2 and min(item['thresholds']) >= close
+        # Event discovery and company profile both read the same ready_set confirmation.
+        latest_card = research_queries.card_or_none(conn, code)
+        assert latest_card is not None
+        period_ev = ready_set.period_evidence(conn, latest_card, CLOSE.date())
+        assert period_ev.status == expected_status
+        assert period_ev.needs_check(close) is (not confirmed)
+        assert period_ev.cards == row['pair']
+        stock_reports = reading.stock_reports(conn, code)
+        head = next(r for r in stock_reports if r['input_mode'] == 'blind' and not r['replay_of'] and not r['feedback_text'])
+        head_record = reading.report(conn, head['id'])
+        head_card = reading.card(head, report_body.load_report_body(head_record['body']), None) | {
+            'coverage': head['coverage'], 'created_at': head['created_at'],
+        }
+        change = reading.decision_change(conn, head, head_card, None)
+        if head['intent'] == 'blind_second_check':
+            assert (change is not None) is confirmed
+            if confirmed:
+                assert change['independent'] is True and change['id'] == row['pair'][1]['report_id']
+        else:
+            assert change is None
         return row['pair']
 
     second, first = check(True)
-    assert second['material_sha256'] != first['material_sha256']
+    assert 'material_sha256' not in second and 'material_sha256' not in first
     assert second['contract'] == 26
     run = second['run_id']
     if variant == 'ordinary':
         db.update_run(conn, run, intent='user_question')
     elif variant == 'boolean_contract':
         conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', json('true')) WHERE id=?", (run,))
-    elif variant in ('contract25', 'unknown_contract', 'admitted_successor', 'revoked_successor'):
-        successor = contract.JUDGMENT_CONTRACT + 1
-        version = {'contract25': 25, 'unknown_contract': None}.get(variant, successor)
-        if version == successor:
-            monkeypatch.setattr(contract, 'JUDGMENT_CONTRACT', successor)
-            assert check(True) == [second, first]  # a version bump alone must keep the historical C26 pair
-        if variant == 'revoked_successor':
-            monkeypatch.setattr(contract, 'REVOKED_INDEPENDENT_SECOND_CHECK_CONTRACTS', frozenset({successor}))
-            assert check(True) == [second, first]  # revoking the successor must keep the C26 pair
+    elif variant in ('contract25', 'unknown_contract', 'admitted_successor'):
+        version = {'contract25': 25, 'unknown_contract': None, 'admitted_successor': contract.JUDGMENT_CONTRACT + 1}[variant]
         conn.execute("UPDATE runs SET identity=json_set(identity, '$.contract', ?) WHERE id=?",
                      (version, run))
     elif variant in ('overlap', 'tie'):
         finish = datetime.fromisoformat(SAMPLES[0]['finished_at'])
         db.update_run(conn, run, created_at=(finish - timedelta(seconds=variant == 'overlap')).isoformat())
-    elif variant in ('unbound_first', 'unbound_second'):
-        db.update_run(conn, first['run_id'] if variant == 'unbound_first' else run, material=None)
-    elif variant in ('inherited', 'feedback_context'):
-        # Matching hashes and an admitted contract cannot replace isolation of prior and feedback.
-        prior = {'report_id': first['report_id']}
-        data = dict(extra=({'prior': prior, 'context': []} if variant == 'inherited' else {'context': [prior]}))
-        sha = db.save_material(conn, run, dict(version=2, data=data, sha256=material_hash(data)))
-        conn.execute("UPDATE reports SET body=json_set(body,'$.material_sha256',?) WHERE run_id=?", (sha, run))
+    elif variant == 'with_prior':
+        conn.execute("UPDATE reports SET body=json_set(body, '$.prior', json(?)) WHERE run_id=?",
+                     (json.dumps({'report_id': first['report_id'], 'period': SAMPLES[0]['period']}), run))
+    elif variant == 'with_parent':
+        conn.execute("UPDATE reports SET body=json_set(body, '$.parent_report_id', ?) WHERE run_id=?",
+                     (first['report_id'], run))
+    elif variant == 'holdings_request':
+        conn.execute("UPDATE runs SET request=json_set(request, '$.holdings_snapshot', json(?)) WHERE id=?",
+                     (json.dumps({'status': 'unheld'}), run))
+    elif variant == 'no_material_snapshot':
+        for run_id in (first['run_id'], run):
+            conn.execute(
+                "UPDATE runs SET material=NULL, identity=json_remove(identity, '$.material_sha256') WHERE id=?",
+                (run_id,),
+            )
+            conn.execute("UPDATE reports SET body=json_remove(body, '$.material_sha256') WHERE run_id=?", (run_id,))
     else:
         assert variant == 'later_ordinary'
         later = publish_sample(conn, SAMPLES[2])

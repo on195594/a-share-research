@@ -378,3 +378,126 @@ def test_independent_submit_rejects_prior_feedback_or_holdings_inputs(tmp_path, 
     assert error.value.status == 400
     assert conn.execute("SELECT count(*) FROM runs WHERE request_id='ready:600519:guard'").fetchone()[0] == 0
     conn.close()
+
+
+def test_report_view_continuation_and_run_view_read_body_without_material_and_fallback_when_absent(tmp_path):
+    from support.continuation import insert_captured_report
+    from support.reports import MATERIAL
+
+    conn = db.migrate_database(tmp_path / "body-first.db")
+    primary_doc = MATERIAL.doc.info()
+    primary_pages = sorted(MATERIAL.pages)
+    supp_doc = {
+        "code": SUCCESS["code"], "title": "关于回购股份进展公告", "period": SUCCESS["period"],
+        "announced": "2026-10-15", "url": "https://static.cninfo.com.cn/finalpage/2026-10-15/1220000001.PDF",
+        "sha256": "1" * 64,
+    }
+    methods = [{"id": "m-cashflow", "title": "现金流核对"}]
+    searches = [{"query": "回购", "days": 365, "count": 1}]
+    gaps = ["未披露分产品产能利用率"]
+
+    # 1) New report with u.material = NULL and no material_sha256 / review_binding.
+    body = {k: v for k, v in SUCCESS["body"].items() if k not in {"material_sha256", "replay_of", "review_binding"}}
+    body |= {
+        "document": primary_doc,
+        "pages": primary_pages,
+        "methods_used": methods,
+        "announcement_searches": searches,
+        "gaps": gaps,
+        "sources": {
+            "D0": {"document": primary_doc, "pages": primary_pages},
+            "D1": {"document": supp_doc, "pages": [1, 2]},
+        },
+    }
+    run_id = service.submit(conn, SUCCESS["code"], "no-material-run")
+    insert_captured_report(conn, run_id, SUCCESS["code"], SUCCESS["name"], SUCCESS["period"], True,
+                           SUCCESS["verdict"], body)
+    db.update_run(conn, run_id, status="done", finished_at=db.now(), material=None)
+    report_id = conn.execute("SELECT id FROM reports WHERE run_id = ?", (run_id,)).fetchone()[0]
+
+    full = service.report_view(conn, report_id, compact=False)
+    assert full["evidence"]["material_sha256"] is None
+    assert full["evidence"]["methods_used"] == methods
+    assert set(full["evidence"]["sources"]) == {"D0", "D1"}
+    assert full["evidence"]["sources"]["D0"]["read_pages"] == primary_pages
+    assert full["evidence"]["sources"]["D1"]["read_pages"] == [1, 2]
+    assert full["coverage"]["missing"] == gaps
+    assert full["coverage"]["announcement_searches"] == searches
+    assert full["diagnostics"]["review_binding"] is None
+    assert full["diagnostics"]["gaps"] == gaps and full["diagnostics"]["gaps_basis"] == "report"
+    assert full["diagnostics"]["announcement_searches"] == searches
+
+    compact = service.report_view(conn, report_id, compact=True)
+    assert compact["evidence"]["material_sha256"] is None
+    assert set(compact["evidence"]["sources"]) == {"D0", "D1"}
+    assert compact["coverage"]["missing"] == gaps
+    assert compact["coverage"]["announcement_searches"] == searches
+    assert compact["diagnostics"]["review_binding"] is None
+    assert compact["continuation"]["announcement_searches"] == searches
+    titles = [d["title"] for d in compact["continuation"]["disclosures"]]
+    assert titles == [supp_doc["title"], primary_doc["title"]]
+
+    run_status = service.run_view(conn, run_id=run_id)
+    assert run_status["diagnostics"]["gaps"] == gaps
+    assert run_status["diagnostics"]["gaps_basis"] == "report"
+    assert run_status["diagnostics"]["announcement_searches"] == searches
+    assert run_status["diagnostics"]["review_binding"] is None
+
+    # 2) Historical report lacking those keys in body still falls back to u.material.data.extra.
+    legacy_body = {
+        k: v for k, v in SUCCESS["body"].items()
+        if k not in {"methods_used", "announcement_searches", "gaps", "sources", "material_sha256", "review_binding"}
+    } | {"document": primary_doc, "pages": primary_pages}
+    legacy_run = service.submit(conn, SUCCESS["code"], "legacy-fallback-run")
+    insert_captured_report(conn, legacy_run, SUCCESS["code"], SUCCESS["name"], SUCCESS["period"], True,
+                           SUCCESS["verdict"], legacy_body)
+    legacy_material = {
+        "version": 2,
+        "sha256": "2" * 64,
+        "data": {
+            "doc": primary_doc,
+            "pages": {},
+            "extra": {
+                "methods_used": methods,
+                "announcement_searches": searches,
+                "gaps": gaps,
+                "sources": {"D1": {"document": supp_doc, "pages": {}}},
+            },
+        },
+    }
+    db.update_run(conn, legacy_run, status="done", finished_at=db.now(),
+                  material=json.dumps(legacy_material, ensure_ascii=False))
+    legacy_report = conn.execute("SELECT id FROM reports WHERE run_id = ?", (legacy_run,)).fetchone()[0]
+
+    legacy_full = service.report_view(conn, legacy_report, compact=False)
+    assert legacy_full["evidence"]["methods_used"] == methods
+    assert legacy_full["coverage"]["missing"] == gaps
+    assert legacy_full["coverage"]["announcement_searches"] == searches
+    legacy_compact = service.report_view(conn, legacy_report, compact=True)
+    assert legacy_compact["continuation"]["announcement_searches"] == searches
+    assert [d["title"] for d in legacy_compact["continuation"]["disclosures"]] == [
+        supp_doc["title"], primary_doc["title"],
+    ]
+    legacy_run_status = service.run_view(conn, run_id=legacy_run)
+    assert legacy_run_status["diagnostics"]["gaps"] == gaps
+    assert legacy_run_status["diagnostics"]["gaps_basis"] == "material_snapshot"
+    assert legacy_run_status["diagnostics"]["announcement_searches"] == searches
+
+    # 3) Explicit empty fields in reports.body take precedence over non-empty historical u.material.
+    explicit_empty_body = legacy_body | {
+        "methods_used": [], "announcement_searches": [], "gaps": [], "sources": {},
+    }
+    empty_run = service.submit(conn, SUCCESS["code"], "body-precedence-run")
+    insert_captured_report(conn, empty_run, SUCCESS["code"], SUCCESS["name"], SUCCESS["period"], True,
+                           SUCCESS["verdict"], explicit_empty_body)
+    db.update_run(conn, empty_run, status="done", finished_at=db.now(),
+                  material=json.dumps(legacy_material, ensure_ascii=False))
+    empty_report = conn.execute("SELECT id FROM reports WHERE run_id = ?", (empty_run,)).fetchone()[0]
+    empty_full = service.report_view(conn, empty_report, compact=False)
+    assert empty_full["evidence"]["methods_used"] == []
+    assert empty_full["coverage"]["missing"] == []
+    assert empty_full["coverage"]["announcement_searches"] == []
+    empty_compact = service.report_view(conn, empty_report, compact=True)
+    assert empty_compact["continuation"]["announcement_searches"] == []
+    assert [d["title"] for d in empty_compact["continuation"]["disclosures"]] == [primary_doc["title"]]
+    conn.close()

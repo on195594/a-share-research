@@ -368,7 +368,7 @@ class ReportFields(TypedDict, total=False):
     market_date: str  # Program: frozen market date.
     calls: int  # Program: model call count.
     review_audit: dict  # Program: independently checked review ledger.
-    review_binding: ReviewBinding  # Program: review-to-evidence digest binding.
+    review_binding: ReviewBinding  # Optional legacy review-to-evidence digest binding; omitted on new reports.
     stop_reasons: list[StopReason]  # Program: acquisition stop records.
     question: str  # Program: frozen user research question.
     gaps: list  # Model and program: unresolved evidence gaps; item types are checking's job, so a
@@ -376,8 +376,8 @@ class ReportFields(TypedDict, total=False):
     tool_calls: int  # Program: evidence tool call count.
     announcement_searches: list[dict]  # Program: announcement search coverage.
     methods_used: list[dict]  # Program: retrieved research methods.
-    replay_of: int | None  # Program: replay source task, when present.
-    material_sha256: str  # Program: frozen material digest.
+    replay_of: int | None  # Optional legacy replay source task; omitted on new reports.
+    material_sha256: str  # Optional legacy material digest; omitted on new reports.
     verdict: str  # Model: checked conclusion.
     summary: str  # Model: checked summary.
     business: list[Item]  # Model: business analysis entries.

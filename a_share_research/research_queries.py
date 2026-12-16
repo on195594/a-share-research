@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 from pydantic import ValidationError
 
-from a_share_research import db, gate, report
+from a_share_research import db, report
 from a_share_research.core import stock_codes
 from a_share_research.report import CITED_SECTIONS, RESOLVED, REVIEW_LABELS, event_evidence, load_report_body
 
@@ -50,17 +50,6 @@ def active_research_codes(conn: sqlite3.Connection) -> set[str]:
     return {row[0] for row in rows}
 
 
-def isolated_blind_material_sql(column: str = "u.material") -> str:
-    """SQLite JSON predicate proving a blind run's material carries no prior report, context or holdings."""
-    return (
-        f"(json_type({column},'$.data.extra.context')='array'"
-        f" AND json_array_length({column},'$.data.extra.context')=0"
-        f" AND json_extract({column},'$.data.extra.prior') IS NULL"
-        f" AND NOT COALESCE(json_extract({column},'$.data.extra.holdings_context'),0)"
-        f" AND json_extract({column},'$.data.extra.holdings_snapshot') IS NULL)"
-    )
-
-
 def input_mode(request: dict | None) -> str:
     """Scoring and display label of a saved request; the key is omitted (blind) unless set."""
     return "holdings_context" if (request or {}).get("holdings_context") is True else "blind"
@@ -74,7 +63,7 @@ COVERAGE = ("MAX(r.period, COALESCE((SELECT MAX(v.key) FROM json_each(r.body, '$
 
 
 def referenced_pdfs(conn: sqlite3.Connection) -> list[str]:
-    """Original document hashes in frozen report bodies and run material, including extra sources."""
+    """Original document hashes in report bodies, including extra sources."""
     hashes = set()
 
     def obj(value, column):
@@ -94,13 +83,6 @@ def referenced_pdfs(conn: sqlite3.Connection) -> list[str]:
                 raise ValueError(f'{column}: invalid SHA256 reference')
             hashes.add(sha)
 
-    for (raw,) in conn.execute('SELECT material FROM runs WHERE material IS NOT NULL'):
-        column = 'runs.material'
-        snapshot = obj(gate.loads_strict(raw), column)
-        data = obj(snapshot.get('data'), column)
-        if 'doc' not in data:
-            raise ValueError(f'{column}: material missing document')
-        documents(data['doc'], obj(data.get('extra', {}), column).get('sources'), column)
     for (raw,) in conn.execute('SELECT body FROM reports'):
         column = 'reports.body'
         try:
