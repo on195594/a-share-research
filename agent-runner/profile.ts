@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type * as Schema from "@earendil-works/pi-schema";
 
-export type Stage = "author" | "review" | "capital_decide";
+export type Stage = "author" | "review" | "capital_decide" | "announcement_label";
 export type Role = "author" | "reviewer";
-const steps = ["author", "review", "capital_decide"] as const;
+const steps = ["author", "review", "capital_decide", "announcement_label"] as const;
 const allLimits = ["model_calls", "run_seconds", "model_call_seconds", "capital_decision_attempts"] as const;
 
 export const safeInt = (s: typeof Schema, minimum = Number.MIN_SAFE_INTEGER) =>

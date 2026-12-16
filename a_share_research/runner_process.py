@@ -295,6 +295,12 @@ def run_capital(session) -> None:
                    profile=active.profile, profile_bytes=active.raw)
 
 
+def run_labels(session) -> None:
+    active = session.active_profile
+    _serve_process(["label", "--scan-id", str(session.scan_id)], session, session.deadline,
+                   profile=active.profile, profile_bytes=active.raw)
+
+
 def apply_override(candidate: Path) -> ActiveProfile:
     return model_profile.apply_override(candidate, verify_runner=check_profile)
 

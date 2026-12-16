@@ -20,7 +20,7 @@ from a_share_research.contract import JUDGMENT_CONTRACT
 
 PROFILE_PATH = Path(__file__).with_name("model_profile.json")
 Role = Literal["author", "reviewer"]
-Stage = Literal["author", "review", "capital_decide"]
+Stage = Literal["author", "review", "capital_decide", "announcement_label"]
 Reasoning = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 Text = Annotated[str, Field(min_length=1)]
 

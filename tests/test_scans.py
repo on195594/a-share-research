@@ -11,7 +11,7 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
-from a_share_research import api_keys, companies, db, disclosure_checks, overview, research_queries, scans, service, stance, valuation
+from a_share_research import announcement_labels, api_keys, companies, db, disclosure_checks, overview, research_queries, scans, service, stance, valuation
 from a_share_research.tools import Context
 from a_share_research.tools.registry import invoke
 from support.batches import groups
@@ -24,6 +24,7 @@ from support.scans import (
     DAYS,
     DISCLOSURES,
     CapturedSources,
+    NO_RISK,
     captured_events,
     cite_in_card,
     citing,
@@ -89,39 +90,41 @@ def test_consensus_prefetch_error_is_not_an_announcement_failure(scan_db):
     assert research_queries.ScanHistory(scan_db, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get('603606') is None
 
 
-def test_classify_captured_titles_and_adversarial_mutations():
+def test_disclosure_forms_route_after_severe_labels():
     for item in ANNOUNCEMENTS:
         title = item['raw']['announcementTitle']
         expected = ('periodic', 2) if item.get('period') else ('forecast', 2) if '快报' in title else None
-        assert scans.classify(title) == expected
+        assert scans.classify(title, 'none') == expected
     title = next(i['raw']['announcementTitle'] for i in ANNOUNCEMENTS if i.get('period'))
-    for excluded in ('摘要', '英文', 'English', '取消'):
-        assert scans.classify(title + excluded) is None
-    assert scans.classify(title + '更正公告') == ('periodic', 2)
-    for risk in ('监管函', '退市风险', '终止上市', '无法表示意见', '否定意见', '重大诉讼', '债务逾期'):
-        assert scans.classify(title + risk) == ('major_risk', 3)
-    assert scans.classify(title + '延期回复问询函') == ('major_risk', 2)
+    for excluded in ('摘要', '英文', 'English', '取消', '说明会'):
+        assert scans.classify(title + excluded, 'none') is None
+    assert scans.classify(title + '更正公告', 'none') == ('periodic', 2)
+    # Fictional variants: a severe label or an inquiry reply outranks the form name; other risks do not.
+    assert scans.classify(title + '问询函的回复', 'inquiry_reply') == ('major_risk', 2)
+    assert scans.classify('关于2025年度业绩预告暨计提资产减值准备的公告', 'impairment') == ('forecast', 2)
+    assert scans.classify('关于业绩预告事项收到立案告知书的公告', 'regulatory_action') == ('major_risk', 3)
+    assert scans.classify('关于控股股东减持股份计划公告', 'selldown_plan') == ('major_risk', 2)
+    for forecast in ('业绩预亏', '业绩预减', '业绩预盈', '业绩预增', '业绩修正'):
+        assert scans.classify(f'2025年年度{forecast}公告', 'none') == ('forecast', 2)
 
 
-@pytest.mark.parametrize(('title', 'expected'), [
-    ('关于股票交易异常波动的风险提示公告', None),
-    ('关于会计师事务所出具标准无保留意见审计报告的专项说明', None),
-    ('关于会计师事务所出具保留意见审计报告的专项说明', ('major_risk', 3)),
-    ('关于会计师事务所出具非标准无保留意见审计报告的专项说明', ('major_risk', 3)),
-    ('关于收到上海证券交易所监管工作函的公告', ('major_risk', 3)),
-    ('2025年半年度业绩预亏公告', ('forecast', 2)),
-    ('2025年年度业绩预减公告', ('forecast', 2)),
-    ('2025年年度业绩预盈公告', ('forecast', 2)),
-    ('2025年年度业绩预增公告', ('forecast', 2)),
-    ('关于业绩预告事项收到中国证监会立案告知书的公告', ('major_risk', 3)),
-    ('关于业绩预告信息披露违法收到行政处罚决定书的公告', ('major_risk', 3)),
-    ('关于对上海证券交易所问询函的回复公告', ('major_risk', 2)),
-    ('关于对深圳证券交易所关注函的回复公告', ('major_risk', 2)),
-    ('关于收到深圳证券交易所关注函的公告', ('major_risk', 3)),
-])
-def test_disclosure_title_style_mutations(title, expected):
-    # Adversarial title variants, not claims of additional captured disclosures.
-    assert scans.classify(title) == expected
+def test_label_failure_leaves_codes_for_the_next_lookback(conn):
+    class FailedLabels(CapturedSources):
+        def label_titles(self, scan_id, titles, calls):
+            calls.append({'step': 'announcement_label', 'error_kind': 'provider_error'})
+            raise announcement_labels.LabelError('缺少标题编号 [2] 的标注')
+
+    result = run_scan(conn, FailedLabels())
+    summary = result['summary']
+    assert result['status'] == 'done' and result['events'] == [] and summary['announcements_succeeded'] == []
+    failed = [f for f in summary['failures'] if f['stage'] == 'announcements']
+    assert failed and {f['code'] for f in failed} == {s['code'] for s in summary['scope']}
+    assert {f['reason'] for f in failed} == {'公告标题标注失败：缺少标题编号 [2] 的标注'}
+    assert summary['label_calls'] == [{'step': 'announcement_label', 'error_kind': 'provider_error'}]
+    # One deduplicated batch per scan; the same model labels drive every company's events.
+    source = CapturedSources()
+    assert run_scan(conn, source)['summary']['announcements_succeeded']
+    assert len(source.labelled) == 1 and source.labelled[0] == sorted(set(source.labelled[0]))
 
 
 @pytest.mark.parametrize(('completed_at', 'cites', 'action', 'status', 'count'), [
@@ -339,7 +342,7 @@ def test_severity_order_daily_budget_backlog_and_shanghai_date(conn, deviated_fi
     codes = sorted({r['report']['code'][:6] for r in records})
     complete_cards_at(conn, codes)
     scan_id = scans.submit(conn)
-    base = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], ANNOUNCEMENTS[0]['code'])[0]
+    base = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], ANNOUNCEMENTS[0]['code'], NO_RISK)[0]
     for code in codes:
         conn.execute('INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) '
                      "VALUES (?,?,?,?,?,?,?,?,?,'deferred')", (scan_id, code, base['doc_key'], base['title'], base['announced'],
@@ -408,7 +411,7 @@ def test_dispatch_reserves_a_slot_for_a_new_major_risk(conn, tmp_path, slots, ca
     prior = scans.submit(conn)
     summary = {'closes': prior_close if case in ('weekend', 'same-day-rescan', 'seen-before') else {}}
     conn.execute("UPDATE scans SET status='done',started_at=?,summary=? WHERE id=?", (prior_at, json.dumps(summary), prior))
-    base = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], '600900')[0]
+    base = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], '600900', NO_RISK)[0]
 
     def seed(code, key, event, run=None, *, scan=prior, detected_at=prior_at):
         conn.execute('INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action,run_id) '
@@ -456,7 +459,7 @@ def test_notify_rules_cooldown_holidays_and_major_risk_exemption(conn):
     card = service.company_card(conn, '603606')
     before = card | {'current': {'current_zone': '中性区'}}
     after = card | {'status': '待复核', 'current': {'current_zone': '测算支持区'}}
-    event = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], '600900')[0]
+    event = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], '600900', NO_RISK)[0]
     event = event | {'id': 1, 'kind': 'major_risk', 'severity': 3}  # Severity mutation, not a captured risk assertion.
     reasons = scans.notification_reasons(before, after, [event], [{'id': 1, 'status': 'failed', 'error': '复核失败'}])
     assert {n['reason'] for n in reasons} == {'major_risk', 'pending_review', 'current_zone_changed', 'review_failed'}
@@ -731,7 +734,7 @@ def test_truncated_directory_does_not_silently_succeed(conn):
 
 
 def test_new_events_order_by_announcement_and_backlog_age():
-    rows = [scans.normalize_announcements([i['raw']], i['code'])[0] for i in ANNOUNCEMENTS if i.get('period')]
+    rows = [scans.normalize_announcements([i['raw']], i['code'], NO_RISK)[0] for i in ANNOUNCEMENTS if i.get('period')]
     rows = [r | {'scan_id': 2, 'detected_at': AT} for r in rows]
     expected = sorted({r['code'] for r in rows}, key=lambda c: min(r['announced'] for r in rows if r['code'] == c))
     assert scans.review_order(rows, 2) == expected

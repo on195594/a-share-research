@@ -10,7 +10,7 @@ import math
 import re
 
 from a_share_research import report as report_body
-from a_share_research import companies, db, disclosure_checks, research_queries, stance, valuation
+from a_share_research import announcement_labels, companies, db, disclosure_checks, research_queries, stance, valuation
 from a_share_research.core import stock_codes
 from a_share_research.report import RESOLVED, event_context, event_evidence as event_evidence, period_of as period_of
 from a_share_research.research_queries import (
@@ -20,45 +20,17 @@ from a_share_research.research_queries import (
 )
 
 log = logging.getLogger(__name__)
-# Generic 风险提示 titles (trading-volatility or redemption notices) are routine and stay out of scope.
-RISK = re.compile(r'立案|行政处罚|监管工作函|监管函|问询函|关注函|退市风险|终止上市|非标准|(?<!无)保留意见|无法表示意见|否定意见|重大诉讼|债务逾期')
-# Current governance red lines; a title hit only triggers investigation, never a finding of violation.
-GOVERNANCE = re.compile(r'资金占用|占用(?:上市)?公司资金|违规担保')
-# Policies, periodic fund-flow tables and no-occupation undertakings are routine filings.
-GOVERNANCE_ROUTINE = re.compile(r'制度|办法|规则|汇总表|专项说明|承诺函|不存在|其他关联资金往来')
-# Forced loss of a holder's stake: freezes, judicial sales, margin calls and pledge defaults.
-DISTRESS = re.compile(r'冻结|司法(?:拍卖|变卖|处置|执行)|强制(?:变卖|执行)|平仓|被动(?:减持|出售)|违约处置|质押[^，、]{0,6}违约')
-DISTRESS_ROUTINE = re.compile(r'结果|届满|完毕|终止|已完成|制度|核查意见')
-# Releases and completed transfers close an earlier distress event; stripped before matching so a
-# new freeze named in the same title (解冻暨新增冻结, 解除冻结及轮候冻结生效) still counts.
-RELEASED = re.compile(r'(?:被?冻结[^，。暨及]{0,6}?)?解冻|解除[^，。暨被]{0,8}?冻结(?:[和及、](?:解除)?(?:司法)?再?轮候冻结(?!生效))?'
-                      r'|(?:拍卖|变卖)[^、，暨及和]{0,6}?(?:完成过户|过户完成)')
-# Sell-down plans pre-disclosed by major holders, directors or executives.
-SELLDOWN = re.compile(r'拟减持|减持(?:公司)?(?:股份|股票)?计划')
-SELLDOWN_ROUTINE = re.compile(r'结果|届满|期满|完毕|完成|终止|未减持|不减持|未实施|进展|过半|触及|回购|员工持股|战略配售|资管计划')
-# Exchange rules require these notices only once provisions reach 10% of audited net profit.
-IMPAIRMENT = re.compile(r'计提[^，。；]{0,16}减值|商誉[^，。；]{0,6}减值[^，。；]{0,6}风险')
-IMPAIRMENT_ROUTINE = re.compile(r'制度|办法|规则|测试报告|评估报告|核查意见|说明|议案|收回')
-# Administered prices, trade remedies, sanctions and realized hedging losses; derivative progress
-# notices are due only once losses cross the exchange disclosure threshold.
-EXTERNAL = re.compile(r'集中带量采购|(?:药品|耗材|采购联盟)集中采购|集采|(?<![相有])关税|反倾销|反补贴|出口管制|实体清单|制裁|电价'
-                      r'|(?:套期保值|衍生品)[^，。；]{0,10}(?:进展|亏损|损失)')
-EXTERNAL_ROUTINE = re.compile(r'制度|草案|合规政策|退税|发电量|补助|(?<!反)补贴')
-SIGNALS = ((GOVERNANCE, GOVERNANCE_ROUTINE, 3), (DISTRESS, DISTRESS_ROUTINE, 3), (SELLDOWN, SELLDOWN_ROUTINE, 2),
-           (IMPAIRMENT, IMPAIRMENT_ROUTINE, 2), (EXTERNAL, EXTERNAL_ROUTINE, 2))
 FORECAST = re.compile('业绩预告|业绩快报|业绩修正|业绩预亏|业绩预减|业绩预盈|业绩预增')
 PERIODIC = re.compile('年度报告|季度报告|年报|半年报|季报')
 EXTREMES = {'测算支持区', '测算透支区'}
 
 
-def classify(title: str) -> tuple[str, int] | None:
-    if RISK.search(title):
-        return 'major_risk', 2 if any(word in title for word in ('问询函', '关注函')) and '回复' in title else 3
-    open_title = RELEASED.sub('', title)
-    severity = max((s for signal, routine, s in SIGNALS if signal.search(open_title) and not routine.search(title)),
-                   default=None)
-    if severity == 3:
-        return 'major_risk', 3
+def classify(title: str, label: str) -> tuple[str, int] | None:
+    """Combine the model's title label with exact disclosure-form names that route to frozen-forecast checks."""
+    severity = announcement_labels.SEVERITY[label]
+    # A reply about a periodic report (年报问询函的回复) is about the inquiry, not a new disclosure.
+    if severity == 3 or label == 'inquiry_reply':
+        return 'major_risk', severity
     # A forecast or report that also names an impairment keeps its disclosure check against frozen forecasts.
     if FORECAST.search(title):
         return 'forecast', 2
@@ -283,6 +255,9 @@ class MarketSources:
         from a_share_research import sources
         return sources._query_announcements(code, days, '', '', 100)
 
+    def label_titles(self, scan_id, titles, calls):
+        return announcement_labels.label(scan_id, titles, calls)
+
     def valuation(self, code):
         from a_share_research import sources
         return sources.valuation(code)
@@ -319,11 +294,16 @@ class MarketSources:
         return sources.report_rc_window(as_of, include_rows=False)
 
 
-def normalize_announcements(rows: list[dict], code: str) -> list[dict]:
+def announcement_title(raw: dict) -> str:
+    return re.sub(r'<[^>]+>', '', raw.get('announcementTitle', ''))
+
+
+def normalize_announcements(rows: list[dict], code: str, labels: dict[str, str]) -> list[dict]:
     from a_share_research import sources
     result = []
     for raw in rows:
-        classification = classify(re.sub(r'<[^>]+>', '', raw.get('announcementTitle', '')))
+        title = announcement_title(raw)
+        classification = classify(title, labels[title])
         doc = sources.announcement_document(raw, code)
         if doc is None:
             if raw.get('secCode') != code:
@@ -520,7 +500,7 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
     if not claimed:
         return
     summary = {'checks': {}, 'checks_succeeded': [], 'check_failures': [], 'coverage_gaps': [], 'failures': [], 'closes': {}, 'cards': {}, 'notify': [], 'queued_runs': [], 'names': {},
-               'announcements_succeeded': []}
+               'announcements_succeeded': [], 'label_calls': []}
     try:
         prefetch = source.report_rc_window((instant(at).date() - timedelta(days=1)).isoformat())
         summary['consensus_prefetch'] = {
@@ -555,6 +535,7 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
         with db.transaction(conn, immediate=False):
             observations = ScanHistory(conn)
             summary['before'] = {s['code']: card_or_none(conn, s['code'], history=observations) for s in scope}
+        fetched = {}
         for entry in scope:
             code = entry['code']
             successful = last_success(history, code)
@@ -565,9 +546,32 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
                 rows, listing = source.announcements(code, days)
                 if listing.get('truncated'):
                     raise companies.SourceError('公告目录分页截断，不能确认扫描完整')
-                found = normalize_announcements(rows, code)
+                fetched[code] = rows
                 if rows:
                     summary['names'][code] = rows[0].get('secName')
+            except Exception as exc:
+                log.exception('scan %s announcements %s failed', scan_id, code)
+                summary['failures'].append({'code': code, 'stage': 'announcements', 'reason': str(exc)})
+            try:
+                close = normalize_close(source.valuation(code), code, at)
+                summary['closes'][code] = close
+            except Exception as exc:
+                log.exception('scan %s valuation %s failed', scan_id, code)
+                summary['failures'].append({'code': code, 'stage': 'valuation', 'reason': str(exc)})
+        titles = sorted({announcement_title(raw) for rows in fetched.values() for raw in rows})
+        labels = {}
+        if titles:
+            try:
+                labels = dict(zip(titles, source.label_titles(scan_id, titles, summary['label_calls']), strict=True))
+            except Exception as exc:
+                # The codes stay unsucceeded, so the next scan's lookback covers these days again.
+                log.exception('scan %s announcement labels failed', scan_id)
+                reason = f'公告标题标注失败：{exc}'
+                summary['failures'].extend({'code': code, 'stage': 'announcements', 'reason': reason} for code in fetched)
+                fetched = {}
+        for code, rows in fetched.items():
+            try:
+                found = normalize_announcements(rows, code, labels)
                 with db.transaction(conn):
                     for event in found:
                         conn.execute('INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) '
@@ -578,12 +582,6 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
             except Exception as exc:
                 log.exception('scan %s announcements %s failed', scan_id, code)
                 summary['failures'].append({'code': code, 'stage': 'announcements', 'reason': str(exc)})
-            try:
-                close = normalize_close(source.valuation(code), code, at)
-                summary['closes'][code] = close
-            except Exception as exc:
-                log.exception('scan %s valuation %s failed', scan_id, code)
-                summary['failures'].append({'code': code, 'stage': 'valuation', 'reason': str(exc)})
         # Project every card with the close collected in this scan.
         conn.execute('UPDATE scans SET summary=? WHERE id=?', (json.dumps(summary, ensure_ascii=False), scan_id))
         # Scan rows stay unchanged until the next summary write, so one snapshot serves the loop.

@@ -1,6 +1,7 @@
 """Captured reports, disclosures and announcement scan replays."""
 
 import json
+from collections import defaultdict
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
@@ -16,13 +17,28 @@ CATALOG = {item['code']: item['raw'] for item in ANNOUNCEMENTS}
 DAYS = [date.fromisoformat(d).isoformat() for d in json.loads((DATA / 'backtest-dates.json').read_text())['days']]
 AT = '2026-10-30T18:00:00+08:00'
 DISCLOSURES = json.loads((DATA / 'disclosure-checks.json').read_text())
+# Captured titles carry no model label; risk replays name theirs explicitly.
+NO_RISK = defaultdict(lambda: 'none')
+
+
+class MarkedLabels(dict):
+    """Fake model labels: the test-only '问询函' title mutation reads as a received inquiry, all else as routine."""
+
+    def __missing__(self, title):
+        return 'regulatory_action' if '问询函' in title else 'none'
 
 
 class CapturedSources:
-    def __init__(self, items=ANNOUNCEMENTS):
+    def __init__(self, items=ANNOUNCEMENTS, labels=MarkedLabels()):
         self.items = deepcopy(items)
+        self.labels = labels
         self.windows = []
         self.calendar_windows = []
+        self.labelled = []
+
+    def label_titles(self, scan_id, titles, calls):
+        self.labelled.append(titles)
+        return [self.labels[t] for t in titles]
 
     def announcements(self, code, days):
         self.windows.append((code, days))
@@ -86,7 +102,7 @@ def citing(body, events):
 
 
 def captured_events(source, code):
-    return scans.normalize_announcements([i['raw'] for i in source.items if i['code'] == code], code)
+    return scans.normalize_announcements([i['raw'] for i in source.items if i['code'] == code], code, source.labels)
 
 
 def cite_in_card(conn, code, events):
@@ -122,7 +138,7 @@ def replay_disclosure(conn):
     db.update_run(conn, run, status='done', finished_at='2026-01-01T18:00:00+08:00')
     # Announcement identity/company variant of the captured directory, used only
     # to put a forecast event in the pending queue. Disclosure facts stay untouched.
-    original = next(i for i in ANNOUNCEMENTS if scans.classify(i['raw']['announcementTitle']) == ('forecast', 2))
+    original = next(i for i in ANNOUNCEMENTS if scans.FORECAST.search(i['raw']['announcementTitle']))
     announcement = deepcopy(original)
     announcement['code'] = code
     announcement['raw']['secCode'] = code

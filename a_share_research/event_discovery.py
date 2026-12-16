@@ -778,7 +778,7 @@ def _trigger_events(best: dict, *, announcements=None, as_of: date | None = None
         log.warning("event_discovery cninfo lookup %s %s failed: %s", best["code"], best["announced"], market.redact_error(exc))
         return []
     matches = [doc for doc in docs if doc.url and doc.announced == best["announced"]
-               and (classified := scans.classify(doc.title)) is not None and classified[0] == "forecast"
+               and scans.FORECAST.search(doc.title)
                and material.estimate_source(doc.title) == best["source"] and scans.period_of(doc.title) == best["period"]]
     if not matches:
         return []

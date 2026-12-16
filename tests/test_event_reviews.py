@@ -22,21 +22,10 @@ GOVERNANCE = json.loads((DATA / 'governance-announcements.json').read_text())['i
 REVIEWS = {c['event']['id']: c for c in json.loads((DATA / 'scan-event-reviews.json').read_text())['cases']}
 
 
-@pytest.mark.parametrize('item', GOVERNANCE, ids=lambda i: i['code'])
-def test_governance_titles_only_trigger_investigation(item):
-    found = scans.classify(item['raw']['announcementTitle'])
-    assert (found and found[0]) == item['expected']
-    if found:
-        assert found == ('major_risk', 3)
-    # The scanner stores a trigger only; the event context carries no violation finding.
-    events = scans.normalize_announcements([item['raw']], item['code'])
-    assert bool(events) == bool(item['expected'])
-
-
 def test_earnings_call_notice_is_not_a_periodic_report():
     # Production scan_events id 11 queued an empty-question run for this title.
-    assert scans.classify(REVIEWS[11]['event']['title']) is None
-    assert scans.classify('上海艾力斯医药科技股份有限公司2026年第三季度报告') == ('periodic', 2)
+    assert scans.classify(REVIEWS[11]['event']['title'], 'none') is None
+    assert scans.classify('上海艾力斯医药科技股份有限公司2026年第三季度报告', 'none') == ('periodic', 2)
 
 
 @pytest.mark.parametrize('event_id', sorted(REVIEWS))

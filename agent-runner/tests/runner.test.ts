@@ -16,6 +16,7 @@ import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
 import { attachSessionRecorder } from "../calls.ts";
 import { runCapital } from "../capital.ts";
+import { runLabel } from "../label.ts";
 import { withWorker } from "../main.ts";
 import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";
@@ -31,7 +32,7 @@ const config = { provider: "openai", model: "gpt-4o", reasoning: "medium", max_t
 const limits = { model_calls: 30, run_seconds: 600, model_call_seconds: 10, capital_decision_attempts: 4 };
 await writeFile(profilePath, JSON.stringify({
   roles: { author: config, reviewer: { ...config, model: "gpt-4o-mini" } },
-  role_for: { author: "author", review: "reviewer", capital_decide: "author" },
+  role_for: { author: "author", review: "reviewer", capital_decide: "author", announcement_label: "author" },
   limits, rationale: Object.fromEntries(Object.keys(limits).map(key => [key, "test limit"])),
 }));
 const profile = await readProfile(profilePath, pi.schema);
@@ -194,7 +195,7 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
   assert.ok(shipped.rationale.model_calls);
   assert.deepEqual(Object.keys(shipped.limits).sort(),
     ["capital_decision_attempts", "model_call_seconds", "model_calls", "run_seconds"]);
-  assert.deepEqual(Object.keys(shipped.role_for).sort(), ["author", "capital_decide", "review"]);
+  assert.deepEqual(Object.keys(shipped.role_for).sort(), ["announcement_label", "author", "capital_decide", "review"]);
   const base = JSON.parse(await readFile(profilePath, "utf8"));
   const variant = join(dir, "variant.json");
   const read = async (edit: (p: any) => void) => {
@@ -696,6 +697,54 @@ test("capital stops with a protocol error on audit rejection or an invalid task"
   }
 });
 
+const labelContext = "announcements://batch/context";
+const batch = { scan_id: 1, system_prompt: "label instructions", prompt: "titles", profile_sha256: profile.sha256,
+  remaining_ms: 60_000 };
+
+function labelWorker(turns: Turn[], { context = batch as JsonObject, reject = false } = {}) {
+  const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
+  async function respond({ id, method, params }: RpcRequest) {
+    if (id === undefined) return;
+    let result;
+    if (method === "server/discover") {
+      result = discovery;
+    } else if (method === "resources/read") {
+      events.push(params.uri);
+      result = { contents: [{ uri: params.uri, text: JSON.stringify(context) }] };
+    } else if (method === "tools/list") {
+      result = { tools: ["record_call", "submit_labels"].map(name => ({ name, description: name,
+        inputSchema: { type: "object", properties: {}, additionalProperties: false } })) };
+    } else {
+      events.push(params.name);
+      if (params.name === "record_call") audits.push(params.arguments);
+      const data = params.name === "submit_labels" && reject ? rejected : { status: "accepted" };
+      result = { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: "error" in data };
+    }
+    return { jsonrpc: "2.0" as const, id, result };
+  }
+  const work = (client: McpClient) => runLabel(client, pi, models, profile, fakeStream(turns, requests), 1);
+  return { events, requests, audits, run: () => overPipe(respond, work, events) };
+}
+
+test("label mode makes exactly one audited call and leaves validation and rejection to the worker", async () => {
+  const w = labelWorker([["submit_labels"]]);
+  await w.run();
+  assert.deepEqual(w.events, [labelContext, "record_call", "submit_labels", "closed"]);
+  assert.deepEqual(w.requests.map(r => r.tools), [["submit_labels"]]);
+  assert.deepEqual(w.audits.map(a => a.step), ["announcement_label"]);
+  for (const ending of [labelWorker([["submit_labels"]], { reject: true }), labelWorker([{ text: "no tool call" }])]) {
+    await ending.run();
+    assert.equal(ending.requests.length, 1);
+  }
+  const provider = labelWorker([{ error: "private vendor detail" }]);
+  await assert.rejects(provider.run, { code: 3, message: "provider_error" });
+  for (const invalid of [{ scan_id: 2 }, { profile_sha256: "unexpected" }, { extra: true }]) {
+    const bad = labelWorker([], { context: { ...batch, ...invalid } });
+    await assert.rejects(bad.run, { code: 1, message: "Invalid announcement batch or frozen profile mismatch" });
+    assert.deepEqual(bad.events, [labelContext, "closed"]);
+  }
+});
+
 test("capital uses pi native truncation recovery within attempts and rejects text-only cuts", async () => {
   const cut = { truncated: ["evaluate_legs", "submit_proposal"] };
   const w = capitalWorker([cut, cut, ["submit_proposal"]], { context: { ...task, max_attempts: 3 } });
@@ -907,6 +956,11 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
     capitalResponder,
   );
   assert.equal(removedReplay.code, 2);
+
+  const labelWithTask = await runCliWithMcp(["label", "--task-id", "1", "--profile", profilePath],
+    { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" }, capitalResponder);
+  assert.equal(labelWithTask.code, 2);
+  assert.match(labelWithTask.stderr, /label --scan-id N/);
 });
 
 async function runCheck(profileArg: string, env: Record<string, string | undefined>) {

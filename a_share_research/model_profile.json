@@ -6,7 +6,8 @@
   "role_for": {
     "author": "author",
     "review": "reviewer",
-    "capital_decide": "author"
+    "capital_decide": "author",
+    "announcement_label": "author"
   },
   "limits": {
     "model_calls": 30,

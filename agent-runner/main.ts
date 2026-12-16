@@ -8,6 +8,7 @@ import { readProfile, RunnerError } from "./profile.ts";
 import type { Profile, Stage } from "./profile.ts";
 import { runResearch } from "./research.ts";
 import { runCapital } from "./capital.ts";
+import { runLabel } from "./label.ts";
 
 export async function withWorker(pi: Pi, input: Readable, output: Writable, work: (client: McpClient) => Promise<void>,
                                  requestTimeoutMs: number) {
@@ -58,16 +59,17 @@ async function check(pi: Pi, profile: Profile) {
 async function main() {
   const [mode, ...argv] = process.argv.slice(2);
   const { values } = parseArgs({ args: argv, options: {
-    profile: { type: "string" }, "run-id": { type: "string" }, "task-id": { type: "string" },
+    profile: { type: "string" }, "run-id": { type: "string" }, "task-id": { type: "string" }, "scan-id": { type: "string" },
     "session-dir": { type: "string" },
   } });
   const positiveId = (value?: string) => /^\d+$/.test(value ?? "") && Number.isSafeInteger(Number(value)) && Number(value) > 0;
-  if (!values.profile || (mode !== "run" && mode !== "capital" && mode !== "check")
-      || (mode === "run" && (!positiveId(values["run-id"]) || !values["session-dir"]))
-      || (mode !== "run" && values["session-dir"] !== undefined)
-      || (mode === "capital" && !positiveId(values["task-id"]))
-      || (mode === "check" && (values["run-id"] ?? values["task-id"]) !== undefined)) {
-    throw new RunnerError(2, "Expected run --run-id N --session-dir PATH, capital --task-id N or check, with --profile PATH");
+  const ids = { run: "run-id", capital: "task-id", label: "scan-id", check: undefined } as const;
+  if (!values.profile || !Object.hasOwn(ids, mode)
+      || (mode === "run" ? !values["session-dir"] : values["session-dir"] !== undefined)
+      || Object.values(ids).some(name => name && (name === ids[mode as keyof typeof ids]
+        ? !positiveId(values[name]) : values[name] !== undefined))) {
+    throw new RunnerError(2, "Expected run --run-id N --session-dir PATH, capital --task-id N, label --scan-id N or check, "
+      + "with --profile PATH");
   }
   const pi = await loadPi();
   const profile = await readProfile(values.profile, pi.schema);
@@ -79,21 +81,24 @@ async function main() {
     await withWorker(pi, process.stdin, process.stdout, async client => {
       const runtime = await createRuntime(pi);
       try {
-        const stages: Stage[] = mode === "capital" ? ["capital_decide"] : ["author", "review"];
+        const stages: Stage[] = mode === "capital" ? ["capital_decide"] : mode === "label" ? ["announcement_label"]
+          : ["author", "review"];
         const roles = [...new Set(stages.map(stage => profile.role_for[stage]))];
         const models = await resolveModels(pi, runtime, profile, { roles, checkAuth: true });
         const stream = runtime.streamSimple.bind(runtime);
         try {
           if (mode === "run") {
             await runResearch(client, pi, models, profile, stream, Number(values["run-id"]), values["session-dir"]!, shutdown.signal);
-          } else {
+          } else if (mode === "capital") {
             await runCapital(client, pi, models, profile, stream, Number(values["task-id"]), shutdown.signal);
+          } else {
+            await runLabel(client, pi, models, profile, stream, Number(values["scan-id"]), shutdown.signal);
           }
         } catch (error) {
           if (shutdown.signal.aborted) throw new RunnerError(143, "SIGTERM");
           if (error instanceof RunnerError) throw error;
           console.error(error);
-          throw new RunnerError(1, mode === "run" ? "Research MCP protocol failed" : "Capital MCP protocol failed");
+          throw new RunnerError(1, `${({ run: "Research", capital: "Capital" } as Record<string, string>)[mode] ?? "Announcement label"} MCP protocol failed`);
         }
       } finally {
         try {
