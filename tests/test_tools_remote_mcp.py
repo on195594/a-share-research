@@ -55,7 +55,8 @@ def call(client, token, name, arguments=None, *, version=MODERN):
 
 def assert_unauthorized(response):
     assert response.status_code == 401
-    assert response.headers['www-authenticate'] == f'Bearer resource_metadata="{ORIGIN}/.well-known/oauth-protected-resource/mcp"'
+    assert response.headers['www-authenticate'] == ('Bearer error="invalid_token", error_description="Authentication required", '
+                                                    f'resource_metadata="{ORIGIN}/.well-known/oauth-protected-resource/mcp"')
 
 
 def test_public_auth_rechecks_each_credential_and_its_audience(remote, database):
@@ -295,8 +296,8 @@ def test_public_resource_with_explicit_default_port_accepts_canonical_host(datab
                            headers={'Host': host, 'Origin': 'https://' + host})
             assert response.status_code == 200
             assert 'https://stock.example 加回执' in response.json()['result']['instructions']
-        assert rpc(client, None, 'tools/list').headers['www-authenticate'] == (
-            'Bearer resource_metadata="https://stock.example/.well-known/oauth-protected-resource/mcp"')
+        assert rpc(client, None, 'tools/list').headers['www-authenticate'].endswith(
+            'resource_metadata="https://stock.example/.well-known/oauth-protected-resource/mcp"')
         assert rpc(client, tokens['assistant'], 'tools/list', headers={'Host': 'stock.example:444'}).status_code == 421
 
 

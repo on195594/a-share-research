@@ -1,4 +1,4 @@
-"""Browser session, GitHub sign-in and MCP OAuth routes for the owner Web app."""
+"""Browser session, GitHub sign-in and MCP OAuth consent for the owner Web app."""
 
 import hashlib
 import hmac
@@ -9,10 +9,9 @@ import time
 from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from mcp.server.auth.provider import construct_redirect_uri
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import QueryParams
-from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from a_share_research import api_keys, db, oauth, oauth_store
 from a_share_research.login_token import READONLY_PREFIX, SESSION_COOKIE
@@ -71,11 +70,8 @@ class AuthRouter(APIRouter):
         self.add_api_route("/auth/dev", self.dev_login, methods=["POST"])
         self.add_api_route("/auth/remember-device", self.remember_device, methods=["POST"])
         self.add_api_route("/logout", self.logout, methods=["POST"])
-        self.add_api_route("/.well-known/oauth-protected-resource/mcp", self.protected_resource, methods=["GET"])
-        self.add_api_route("/.well-known/oauth-authorization-server", self.authorization_server, methods=["GET"])
-        self.add_api_route("/oauth/authorize", self.authorize, methods=["GET"])
-        self.add_api_route("/oauth/authorize", self.consent, methods=["POST"])
-        self.add_api_route("/oauth/token", self.oauth_token, methods=["POST"])
+        self.add_api_route(oauth.CONSENT_PATH, self.consent_page, methods=["GET"])
+        self.add_api_route(oauth.CONSENT_PATH, self.consent, methods=["POST"])
         self.add_api_route("/connections/clients", self.register_client, methods=["POST"])
         self.add_api_route("/connections/clients/revoke", self.disconnect_client, methods=["POST"])
         self.add_api_route("/connections/grants/{grant_id}/revoke", self.disconnect_grant, methods=["POST"])
@@ -107,10 +103,7 @@ class AuthRouter(APIRouter):
             self.set_cookie(response, SESSION_COOKIE, token, age, request)
         response.headers.update(SECURITY_HEADERS)
         response.headers["content-security-policy"] = _csp(form_action_extra=getattr(request.state, "consent_origin", None))
-        if path == "/oauth/token":
-            response.headers["cache-control"] = "no-store"
-            response.headers["pragma"] = "no-cache"
-        elif not path.startswith("/static/"):
+        if not path.startswith("/static/"):
             response.headers["cache-control"] = "no-store, no-transform"
         elif request.query_params.get("v") == self.asset_version:
             response.headers["cache-control"] = "public, max-age=31536000, immutable"
@@ -167,7 +160,7 @@ class AuthRouter(APIRouter):
         settings = self.page_settings(request)
         ticket = request.cookies.get(PENDING_COOKIE)
         if state and ticket:
-            return oauth.read_consent(ticket, "login:" + state, settings.session_secret)
+            return oauth.verify_ticket(ticket, "consent", settings.session_secret, binding="login:" + state)
         return None
 
     def after_login(self, request: Request | None, state: str) -> RedirectResponse:
@@ -175,10 +168,10 @@ class AuthRouter(APIRouter):
         if request and (query := self.pending_query(request, state)):
             try:
                 auth = self.registered_authorization(query, request)
-            except oauth.OAuthError as exc:
+            except ValueError as exc:
                 logging.getLogger(__name__).info("Discarding pending authorization: %s", exc)
             else:
-                target = "/oauth/authorize?" + auth.query()
+                target = auth.consent_url(self.page_settings(request).session_secret)
         response = RedirectResponse(target, status_code=303)
         for cookie in (LEDGER_RETURN_COOKIE, PENDING_COOKIE):
             if request and cookie in request.cookies:
@@ -282,17 +275,6 @@ class AuthRouter(APIRouter):
             response.delete_cookie(cookie, path="/")
         return response
 
-    def protected_resource(self, request: Request):
-        settings = self.page_settings(request)
-        return {"resource": settings.base_url + "/mcp", "authorization_servers": [settings.base_url]}
-
-    def authorization_server(self, request: Request):
-        settings = self.page_settings(request)
-        return {"issuer": settings.base_url, "authorization_endpoint": settings.base_url + "/oauth/authorize",
-                "token_endpoint": settings.base_url + "/oauth/token", "grant_types_supported": ["authorization_code", "refresh_token"],
-                "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": ["none"]}
-
     def owner_form_error(self, request: Request, session: str | None, csrf: str, expired: str = "请刷新页面后重试。"):
         if not session:
             return login_required()
@@ -300,47 +282,40 @@ class AuthRouter(APIRouter):
             return self.message(request, session, "页面已过期", expired, 403)
         return None
 
-    def authorize(self, request: Request):
+    def consent_page(self, request: Request):
         conn = self.page_conn(request)
         settings = self.page_settings(request)
         session = self.current_session(request)
-        params = request.query_params
-        client = oauth_store.get_client(conn, params.get("client_id", ""))
-        uri = params.get("redirect_uri", "")
-        if (len(params.getlist("client_id")) != 1 or len(params.getlist("redirect_uri")) != 1
-                or not client or uri not in client["redirect_uris"]):
-            return self.message(request, session, "无法授权", "客户端或回调地址未登记，或客户端已撤销。", 400)
+        # The SDK authorization endpoint validated and signed this request before redirecting here.
+        query = oauth.verify_ticket(request.query_params.get("request", ""), "authorize", settings.session_secret)
         try:
-            origin = oauth.redirect_origin(uri)
+            if query is None:
+                raise ValueError("授权请求已失效，请从客户端重新连接。")
+            auth = self.registered_authorization(query, request)
+            origin = oauth.redirect_origin(auth.redirect_uri)
         except ValueError as exc:
             return self.message(request, session, "无法授权", str(exc), 400)
-        try:
-            if len(params) != len(params.multi_items()):
-                raise oauth.OAuthError("invalid_request", "授权参数重复。")
-            auth = oauth.Authorization.parse(params, settings.base_url + "/mcp")
-        except oauth.OAuthError as exc:
-            state = params.get("state") if len(params.getlist("state")) == 1 else None
-            return RedirectResponse(oauth.callback(uri, state, error=exc.error), status_code=302)
 
         if not session:
             state = self.new_state(request)
-            ticket = oauth.consent_form(auth, "login:" + state, settings.session_secret)
+            ticket = oauth.sign_ticket("consent", settings.session_secret, oauth.CONSENT_SECONDS,
+                                       binding="login:" + state, payload=query)
             if len(ticket) > 3800:  # Leave room for cookie attributes in the browser's 4 KiB limit.
                 return self.message(request, None, "无法保存待授权请求", "请先登录，再从客户端重新连接。", 400)
             response = RedirectResponse("/login?" + urlencode({"resume": state}), status_code=303)
             self.set_cookie(response, PENDING_COOKIE, ticket, oauth.CONSENT_SECONDS, request)
             return response
         request.state.consent_origin = origin
-        return self.render(request, "oauth_consent.html", session, client=client, redirect_uri=uri,
-                           consent_id=oauth.consent_form(auth, session, settings.session_secret))
+        consent_id = oauth.sign_ticket("consent", settings.session_secret, oauth.CONSENT_SECONDS, binding=session,
+                                       payload=query)
+        return self.render(request, "oauth_consent.html", session, client=oauth_store.get_client(conn, auth.client_id),
+                           redirect_uri=auth.redirect_uri, consent_id=consent_id)
 
     def registered_authorization(self, query: str, request: Request | None = None) -> oauth.Authorization:
-        conn = self.page_conn(request)
-        settings = self.page_settings(request)
-        auth = oauth.Authorization.parse(QueryParams(query), settings.base_url + "/mcp")
-        client = oauth_store.get_client(conn, auth.client_id)
+        auth = oauth.Authorization.parse(query)
+        client = oauth_store.get_client(self.page_conn(request), auth.client_id)
         if not client or auth.redirect_uri not in client["redirect_uris"]:
-            raise oauth.OAuthError("invalid_request", "客户端或回调地址已失效，请从客户端重新连接。")
+            raise ValueError("客户端或回调地址已失效，请从客户端重新连接。")
         return auth
 
     def consent(self, request: Request, csrf: str = Form(""), consent_id: str = Form(""), decision: str = Form("")):
@@ -349,39 +324,19 @@ class AuthRouter(APIRouter):
         session = self.current_session(request)
         if error := self.owner_form_error(request, session, csrf):
             return error
-        query = oauth.read_consent(consent_id, session, settings.session_secret)
+        query = oauth.verify_ticket(consent_id, "consent", settings.session_secret, binding=session)
         if not query or decision not in ("approve", "deny"):
             return self.message(request, session, "无法授权", "同意页已失效，请从客户端重新连接。", 400)
         try:
             auth = self.registered_authorization(query, request)
             if decision == "deny":
-                target = oauth.callback(auth.redirect_uri, auth.state, error="access_denied")
+                target = construct_redirect_uri(auth.redirect_uri, error="access_denied", state=auth.state)
             else:
                 code = oauth.approve(conn, auth, consent_id, settings.session_secret)
-                target = oauth.callback(auth.redirect_uri, auth.state, code=code)
-        except oauth.OAuthError as exc:
+                target = construct_redirect_uri(auth.redirect_uri, code=code, state=auth.state)
+        except ValueError as exc:
             return self.message(request, session, "无法授权", str(exc), 400)
         return RedirectResponse(target, status_code=302)
-
-    async def oauth_token(self, request: Request):
-        conn = self.page_conn(request)
-        settings = self.page_settings(request)
-        try:
-            if "authorization" in request.headers:
-                raise oauth.OAuthError("invalid_client", "public clients use token_endpoint_auth_method none")
-            if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/x-www-form-urlencoded":
-                raise oauth.OAuthError("invalid_request", "use application/x-www-form-urlencoded")
-            try:
-                form = await request.form()
-            except StarletteHTTPException as exc:
-                raise oauth.OAuthError("invalid_request", "invalid form body") from exc
-            if len(form) != len(form.multi_items()):
-                raise oauth.OAuthError("invalid_request", "duplicate token request parameter")
-            if form.get("client_secret") or form.get("client_assertion"):
-                raise oauth.OAuthError("invalid_client", "public clients use token_endpoint_auth_method none")
-            return await run_in_threadpool(oauth.exchange, conn, form, settings.base_url + "/mcp")
-        except oauth.OAuthError as exc:
-            return JSONResponse({"error": exc.error, "error_description": str(exc)}, status_code=400)
 
     def register_client(self, request: Request, csrf: str = Form(""), name: str = Form(""), redirect_uris: str = Form("")):
         conn = self.page_conn(request)

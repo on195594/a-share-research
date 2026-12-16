@@ -12,10 +12,15 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter
 from mcp import types
 from mcp.server import Server
+from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
+from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.routes import build_resource_metadata_url
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.shared.exceptions import MCPError
-from pydantic import ValidationError
+from pydantic import AnyHttpUrl, ValidationError
+from starlette.authentication import AuthenticationError
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -81,26 +86,56 @@ def _result(value: dict, *, error: bool = False) -> types.CallToolResult:
                                 structured_content=None if error else value, is_error=error)
 
 
-class _BearerEndpoint:
-    def __init__(self, manager, resource, origin, hosts, connection, gate):
-        self.manager = manager
+class McpAccessToken(AccessToken):
+    principal: api_keys.Principal
+
+
+class TokenVerifier:
+    """Accept assistant PATs and OAuth access tokens; the bearer backend checks the resource binding."""
+
+    def __init__(self, resource, connection, gate):
         self.resource = resource
-        self.challenge = {'WWW-Authenticate': f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource/mcp"'}
-        self.hosts = hosts
-        self.origins = {f'{urlsplit(origin).scheme}://{host}' for host in hosts}
         self.connection = connection
         self.gate = gate
 
-    def authenticate(self, token: str) -> api_keys.Principal | None:
+    def lookup(self, token: str) -> McpAccessToken | None:
         with self.connection('ro') as conn:
             principal = api_keys.authenticate(conn, token)
             if principal is not None:
-                return principal if principal.role != 'owner' else None
-            grant_id = oauth_store.token_grant(conn, token, resource=self.resource)
-            if grant_id is not None:
-                # The v25 grant constraint fixes the OAuth role to assistant.
-                return api_keys.Principal(grant_id, 'assistant')
-            return None
+                return None if principal.role == 'owner' else McpAccessToken(
+                    token=token, client_id=f'key:{principal.key_id}', scopes=[], resource=self.resource,
+                    principal=principal)
+            row = oauth_store.live_token(conn, token, 'access')
+            if row is None:
+                return None
+            # The v25 grant constraint fixes the OAuth role to assistant.
+            return McpAccessToken(token=token, client_id=row['client_id'], scopes=[],
+                                  expires_at=int(row['expires_at']), resource=row['resource'],
+                                  principal=api_keys.Principal(row['grant_id'], 'assistant'))
+
+    async def verify_token(self, token: str) -> McpAccessToken | None:
+        try:
+            with self.gate.acquire(limited=False):
+                return await run_in_threadpool(self.lookup, token)
+        except sqlite3.Error:
+            logger.exception('MCP credential database unavailable')
+            raise AuthenticationError('auth_unavailable') from None
+
+
+def _auth_unavailable(conn, exc) -> JSONResponse:
+    return JSONResponse({'error': {'code': 'auth_unavailable', 'message': '认证服务暂不可用，请稍后用原请求重试'}},
+                        status_code=503)
+
+
+def _principal(request: Request) -> api_keys.Principal:
+    return request.user.access_token.principal
+
+
+class _HostCheck:
+    def __init__(self, app, origin, hosts):
+        self.app = app
+        self.hosts = hosts
+        self.origins = {f'{urlsplit(origin).scheme}://{host}' for host in hosts}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope, receive)
@@ -110,20 +145,15 @@ class _BearerEndpoint:
                 or (origins and (len(origins) != 1 or origins[0].lower() not in self.origins))):
             response = JSONResponse({'error': 'Host 或 Origin 与 MCP 公网地址不符'}, status_code=421)
             return await response(scope, receive, send)
-        scheme, _, token = request.headers.get('authorization', '').partition(' ')
-        principal = None
-        try:
-            with self.gate.acquire(limited=False):
-                if scheme.lower() == 'bearer' and token:
-                    principal = await run_in_threadpool(self.authenticate, token)
-        except sqlite3.Error:
-            logger.exception('MCP credential database unavailable')
-            response = JSONResponse({'error': {'code': 'auth_unavailable', 'message': '认证服务暂不可用，请稍后用原请求重试'}},
-                                    status_code=503)
-            return await response(scope, receive, send)
-        if principal is None:
-            response = JSONResponse({'error': '需要有效的 Bearer 凭据'}, status_code=401, headers=self.challenge)
-            return await response(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+class _Transport:
+    def __init__(self, manager):
+        self.manager = manager
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope, receive)
         if request.method != 'POST':
             # The legacy SDK GET handler would open a standalone SSE stream.
             response = JSONResponse({'error': '请使用 POST /mcp'}, status_code=405, headers={'Allow': 'POST'})
@@ -149,7 +179,6 @@ class _BearerEndpoint:
             body = None
             return message
 
-        request.state.mcp_principal = principal
         await self.manager.handle_request(scope, replay, send)
 
 
@@ -171,7 +200,7 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
         from a_share_research.tools.registry import ToolError, visible_tools
 
         try:
-            with context(request.state.mcp_principal):
+            with context(_principal(request)):
                 return types.ListToolsResult(tools=[_describe(tool) for tool in visible_tools()])
         except ToolError as exc:
             raise MCPError(types.INTERNAL_ERROR, str(exc)) from None
@@ -188,7 +217,7 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
     def audit(request: Request, name: str, started: float, code: str, result: types.CallToolResult | None = None,
               detail: str = '') -> None:
         call_log.info('mcp_call %s', json.dumps(dict(
-            key_id=request.state.mcp_principal.key_id, tool=name, code=code,
+            key_id=_principal(request).key_id, tool=name, code=code,
             ms=round((time.monotonic() - started) * 1000),
             bytes=len(result.content[0].text.encode()) if result else 0, detail=detail[:200]), ensure_ascii=False))
 
@@ -197,7 +226,7 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
 
         started = time.monotonic()
         try:
-            with context(request.state.mcp_principal, name) as ctx:
+            with context(_principal(request), name) as ctx:
                 result = _result(invoke(ctx, name, arguments))
             audit(request, name, started, 'ok', result)
             return result
@@ -255,5 +284,8 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
     server.middleware.append(protocol_request)
     manager = StreamableHTTPSessionManager(
         server, stateless=True, json_response=True, max_request_body_size=MAX_BODY_SIZE)
-    endpoint = _BearerEndpoint(manager, resource, origin, hosts, connection, gate)
-    return APIRouter(routes=[Route('/mcp', endpoint)], lifespan=lambda app: manager.run())
+    authenticated = AuthenticationMiddleware(
+        RequireAuthMiddleware(_Transport(manager), [], build_resource_metadata_url(AnyHttpUrl(resource))),
+        backend=BearerAuthBackend(TokenVerifier(resource, connection, gate), resource_server_url=AnyHttpUrl(resource)),
+        on_error=_auth_unavailable)
+    return APIRouter(routes=[Route('/mcp', _HostCheck(authenticated, origin, hosts))], lifespan=lambda app: manager.run())

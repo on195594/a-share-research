@@ -29,12 +29,15 @@ def test_code_bound_to_grant_client_redirect_resource_and_challenge(grant):
             oauth_store.save_code(conn, "code", grant_id=grant_id, expires_at=expiry, **(BINDING | mismatch))
     oauth_store.save_code(conn, "code", grant_id=grant_id, expires_at=expiry, **BINDING)
     assert conn.execute("SELECT code_hash FROM oauth_codes").fetchone()[0] == hashlib.sha256(b"code").hexdigest()
-    for field in BINDING:
-        assert oauth_store.consume_code(conn, "code", **(BINDING | {field: "mismatch"})) is None
-    assert oauth_store.consume_code(conn, "code", **BINDING) == grant_id
-    assert oauth_store.consume_code(conn, "code", **BINDING) is None
+    assert oauth_store.live_code(conn, "code", "other") is None
+    assert dict(oauth_store.live_code(conn, "code", "browser")) == dict(
+        expires_at=expiry, **{key: BINDING[key] for key in ("code_challenge", "redirect_uri", "resource")})
+    assert oauth_store.consume_code(conn, "code") == grant_id
+    assert oauth_store.consume_code(conn, "code") is None
+    assert oauth_store.live_code(conn, "code", "browser") is None
     oauth_store.save_code(conn, "expired", grant_id=grant_id, expires_at=0, **BINDING)
-    assert oauth_store.consume_code(conn, "expired", **BINDING) is None
+    assert oauth_store.live_code(conn, "expired", "browser") is None
+    assert oauth_store.consume_code(conn, "expired") is None
 
 
 @pytest.mark.parametrize("revoke", ["client", "grant"])
@@ -48,17 +51,18 @@ def test_credentials_expire_and_revocation_covers_existing_and_new_credentials(g
     for kind in ("access", "refresh"):
         oauth_store.save_token(conn, kind, grant_id=grant_id, kind=kind, resource=RESOURCE, expires_at=expiry)
         assert api_keys.authenticate(conn, kind) is None
-    assert oauth_store.token_grant(conn, "access", resource=RESOURCE) == grant_id
+    assert dict(oauth_store.live_token(conn, "access", "access")) == dict(
+        grant_id=grant_id, client_id="browser", expires_at=expiry, resource=RESOURCE)
     assert set(row[0] for row in conn.execute("SELECT token_hash FROM oauth_tokens")) == {
         hashlib.sha256(value).hexdigest() for value in (b"access", b"refresh")}
-    assert oauth_store.token_grant(conn, "refresh", resource=RESOURCE) is None
-    assert oauth_store.token_grant(conn, "access", resource=RESOURCE + "/other") is None
+    assert oauth_store.live_token(conn, "refresh", "access") is None
     oauth_store.save_token(conn, "expired", grant_id=grant_id, kind="access", resource=RESOURCE, expires_at=0)
-    assert oauth_store.token_grant(conn, "expired", resource=RESOURCE) is None
+    assert oauth_store.live_token(conn, "expired", "access") is None
     oauth_store.save_token(conn, "rotated", grant_id=grant_id, kind="refresh", resource=RESOURCE, expires_at=expiry)
-    assert oauth_store.consume_refresh(conn, "rotated", client_id="browser", resource=RESOURCE) == grant_id
-    assert oauth_store.consume_refresh(conn, "rotated", client_id="browser", resource=RESOURCE) is None
-    assert oauth_store.token_grant(conn, "rotated", resource=RESOURCE) is None
+    assert oauth_store.consume_refresh(conn, "access") is None
+    assert oauth_store.consume_refresh(conn, "rotated") == grant_id
+    assert oauth_store.consume_refresh(conn, "rotated") is None
+    assert oauth_store.live_token(conn, "rotated", "refresh") is None
     if revoke == "client":
         assert oauth_store.revoke_client(conn, "browser")
         assert oauth_store.get_client(conn, "browser") is None
@@ -66,11 +70,13 @@ def test_credentials_expire_and_revocation_covers_existing_and_new_credentials(g
             oauth_store.create_grant(conn, "browser")
     else:
         api_keys.revoke(conn, grant_id)
-    assert oauth_store.token_grant(conn, "access", resource=RESOURCE) is None
-    assert oauth_store.consume_refresh(conn, "refresh", client_id="browser", resource=RESOURCE) is None
+    assert oauth_store.live_token(conn, "access", "access") is None
+    assert oauth_store.live_token(conn, "refresh", "refresh") is None
+    assert oauth_store.consume_refresh(conn, "refresh") is None
     assert not api_keys.is_active(conn, grant_id)
     assert grant_id not in {row["id"] for row in oauth_store.mcp_grants(conn)}
-    assert oauth_store.consume_code(conn, "unused", **BINDING) is None
+    assert oauth_store.live_code(conn, "unused", "browser") is None
+    assert oauth_store.consume_code(conn, "unused") is None
     with pytest.raises(ValueError, match="授权无效"):
         oauth_store.save_token(conn, "new", grant_id=grant_id, kind="access", resource=RESOURCE, expires_at=expiry)
 

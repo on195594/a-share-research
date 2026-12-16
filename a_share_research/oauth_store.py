@@ -143,16 +143,21 @@ def save_code(conn: sqlite3.Connection, code: str, *, grant_id: int, client_id: 
         raise ValueError("OAuth 授权无效或回调地址未登记")
 
 
-def consume_code(conn: sqlite3.Connection, code: str, *, client_id: str, redirect_uri: str, resource: str,
-                 code_challenge: str) -> int | None:
-    """Consume once, using the S256 challenge derived by the caller from the submitted verifier."""
+def live_code(conn: sqlite3.Connection, code: str, client_id: str) -> sqlite3.Row | None:
+    """An unused, unexpired code of this client; the token endpoint checks redirect and PKCE before consuming it."""
+    return conn.execute(f"""
+        SELECT expires_at,code_challenge,redirect_uri,resource FROM oauth_codes
+        WHERE code_hash=? AND used_at IS NULL AND expires_at>? AND client_id=?
+        AND grant_id IN (SELECT id FROM ({_ACTIVE_GRANTS}) WHERE client_id=?)""",
+        (token_hash(code), time.time(), client_id, client_id)).fetchone()
+
+
+def consume_code(conn: sqlite3.Connection, code: str) -> int | None:
     now = time.time()
     row = conn.execute(f"""
         UPDATE oauth_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL AND expires_at>?
-        AND client_id=? AND redirect_uri=? AND resource=? AND code_challenge=?
-        AND grant_id IN (SELECT id FROM ({_ACTIVE_GRANTS}) WHERE client_id=?)
-        RETURNING grant_id""",
-        (now, token_hash(code), now, client_id, redirect_uri, resource, code_challenge, client_id)).fetchone()
+        AND grant_id IN (SELECT id FROM ({_ACTIVE_GRANTS}) WHERE client_id=oauth_codes.client_id)
+        RETURNING grant_id""", (now, token_hash(code), now)).fetchone()
     return row[0] if row else None
 
 
@@ -166,17 +171,17 @@ def save_token(conn: sqlite3.Connection, token: str, *, grant_id: int, kind: Tok
         raise ValueError("OAuth 授权无效")
 
 
-def token_grant(conn: sqlite3.Connection, token: str, *, resource: str) -> int | None:
-    row = conn.execute(f"""
-        SELECT t.grant_id FROM oauth_tokens t JOIN ({_ACTIVE_GRANTS}) g ON g.id=t.grant_id
-        WHERE t.token_hash=? AND t.kind='access' AND t.resource=? AND t.revoked_at IS NULL AND t.expires_at>?""",
-        (token_hash(token), resource, time.time())).fetchone()
-    return row[0] if row else None
+def live_token(conn: sqlite3.Connection, token: str, kind: TokenKind) -> sqlite3.Row | None:
+    return conn.execute(f"""
+        SELECT t.grant_id, g.client_id, t.expires_at, t.resource FROM oauth_tokens t JOIN ({_ACTIVE_GRANTS}) g ON g.id=t.grant_id
+        WHERE t.token_hash=? AND t.kind=? AND t.revoked_at IS NULL AND t.expires_at>?""",
+        (token_hash(token), kind, time.time())).fetchone()
 
 
-def consume_refresh(conn: sqlite3.Connection, token: str, *, client_id: str, resource: str) -> int | None:
+def consume_refresh(conn: sqlite3.Connection, token: str) -> int | None:
     row = conn.execute(f"""
-        UPDATE oauth_tokens SET revoked_at=? WHERE token_hash=? AND kind='refresh' AND resource=?
-        AND revoked_at IS NULL AND expires_at>? AND grant_id IN (SELECT id FROM ({_ACTIVE_GRANTS}) WHERE client_id=?)
-        RETURNING grant_id""", (db.now(), token_hash(token), resource, time.time(), client_id)).fetchone()
+        UPDATE oauth_tokens SET revoked_at=? WHERE token_hash=? AND kind='refresh'
+        AND revoked_at IS NULL AND expires_at>? AND grant_id IN (SELECT id FROM ({_ACTIVE_GRANTS}))
+        RETURNING grant_id""", (db.now(), token_hash(token), time.time())).fetchone()
     return row[0] if row else None
+

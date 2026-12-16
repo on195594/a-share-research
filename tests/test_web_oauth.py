@@ -16,6 +16,7 @@ from support.web import legacy_web_proxy
 # RFC 7636 Appendix B verifier for the existing store fixture's S256 challenge.
 VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 AUTHORIZE = "/oauth/authorize"
+CONSENT = "/oauth/consent"
 TOKEN = "/oauth/token"
 CALLBACK = REDIRECT + "?flow=mcp"
 CLIENT_ORIGIN = "https://client.example"
@@ -43,8 +44,16 @@ def hidden(response, name):
     return html.unescape(match[1])
 
 
+def authorize(browser, params):
+    """Follow the SDK authorization endpoint to the owner consent page."""
+    response = browser.get(AUTHORIZE, params=params)
+    assert response.status_code == 302, response.text
+    assert urlsplit(response.headers["location"]).path == CONSENT
+    return browser.get(response.headers["location"])
+
+
 def decide(browser, page, decision):
-    return browser.post(AUTHORIZE, data={
+    return browser.post(CONSENT, data={
         "decision": decision, "csrf": hidden(page, "csrf"), "consent_id": hidden(page, "consent_id"),
     })
 
@@ -62,7 +71,7 @@ def callback_query(response, params):
 
 
 def code_request(browser, params):
-    consent = browser.get(AUTHORIZE, params=params)
+    consent = authorize(browser, params)
     code, = callback_query(decide(browser, consent, "approve"), params)["code"]
     return {"grant_type": "authorization_code", "code": code, "client_id": params["client_id"],
             "redirect_uri": params["redirect_uri"], "code_verifier": VERIFIER, "resource": params["resource"]}
@@ -70,7 +79,7 @@ def code_request(browser, params):
 
 def token_request(browser, data, *, error=None):
     response = browser.post(TOKEN, data=data, headers={"Origin": CLIENT_ORIGIN})
-    assert response.status_code == (400 if error else 200), response.text
+    assert response.status_code == {None: 200, "invalid_client": 401}.get(error, 400), response.text
     assert "no-store" in response.headers["cache-control"]
     body = response.json()
     if error:
@@ -96,19 +105,21 @@ def test_discovery_and_token_endpoint_do_not_restore_a_device(web, browser):
     assert issuer["authorization_endpoint"] == base + AUTHORIZE and issuer["token_endpoint"] == base + TOKEN
     assert issuer["code_challenge_methods_supported"] == ["S256"]
     assert issuer["token_endpoint_auth_methods_supported"] == ["none"]
+    assert "registration_endpoint" not in issuer and "revocation_endpoint" not in issuer
+    assert browser.post("/register", json={"redirect_uris": [CALLBACK]}).status_code == 404
     assert set(issuer["grant_types_supported"]) == {"authorization_code", "refresh_token"}
     assert issuer["response_types_supported"] == ["code"]
     cross_origin = {"Origin": CLIENT_ORIGIN}
     assert browser.post("/.well-known/oauth-authorization-server", headers=cross_origin).status_code == 405
     assert browser.post("/auth/dev", headers=cross_origin).status_code == 403
-    token_request(browser, {"client_id": "browser", "grant_type": "unavailable"}, error="unsupported_grant_type")
+    token_request(browser, {"client_id": "unregistered", "grant_type": "refresh_token"}, error="invalid_client")
     assert web.conn.execute("SELECT 1 FROM sessions WHERE expires_at>0").fetchone() is None
     assert browser.get("/connections").status_code == 200
     assert web.conn.execute("SELECT 1 FROM sessions WHERE expires_at>0").fetchone()
 
 
 def test_login_resumes_consent_and_keeps_states_and_callback_csp_separate(web, browser, params):
-    first = browser.get(AUTHORIZE, params=params)
+    first = authorize(browser, params)
     assert first.status_code == 303 and urlsplit(first.headers["location"]).path == "/login"
     login = browser.get(first.headers["location"])
     resume = hidden(login, "resume")
@@ -131,11 +142,13 @@ def test_login_resumes_consent_and_keeps_states_and_callback_csp_separate(web, b
     assert CLIENT_ORIGIN not in browser.get("/connections").headers["content-security-policy"]
 
     data = {"decision": "approve", "consent_id": hidden(consent, "consent_id")}
-    assert browser.post(AUTHORIZE, data=data).status_code == 403
-    assert browser.post(AUTHORIZE, data={**data, "csrf": hidden(consent, "csrf")},
+    assert browser.post(CONSENT, data=data).status_code == 403
+    assert browser.post(CONSENT, data={**data, "csrf": hidden(consent, "csrf")},
                         headers={"Origin": CLIENT_ORIGIN}).status_code == 403
-    assert browser.post(AUTHORIZE, data={**data, "csrf": hidden(consent, "csrf"),
-                                         "consent_id": data["consent_id"] + "x"}).status_code == 400
+    assert browser.post(CONSENT, data={**data, "csrf": hidden(consent, "csrf"),
+                                       "consent_id": data["consent_id"] + "x"}).status_code == 400
+    forged = browser.get(CONSENT, params={"request": "0." + params["client_id"]})
+    assert forged.status_code == 400 and "consent_id" not in forged.text
     denied = callback_query(decide(browser, consent, "deny"), params)
     assert denied["error"] == ["access_denied"] and "code" not in denied
     assert web.conn.execute("SELECT 1 FROM oauth_codes").fetchone() is None
@@ -179,7 +192,7 @@ def test_github_callback_exchanges_bound_code_and_only_signs_in_owner(web, monke
 
 
 def test_home_login_ignores_abandoned_consent(web, browser, params):
-    first = browser.get(AUTHORIZE, params=params)
+    first = authorize(browser, params)
     abandoned = hidden(browser.get(first.headers["location"]), "resume")
     home_login = browser.get(browser.get("/").headers["location"])
     assert 'href="/auth/github"' in home_login.text and 'name="resume"' not in home_login.text
@@ -193,7 +206,7 @@ def test_home_login_ignores_abandoned_consent(web, browser, params):
 
 @pytest.mark.parametrize("change", ["revoke_client", "remove_callback"])
 def test_login_discards_invalidated_authorization(web, browser, params, change):
-    first = browser.get(AUTHORIZE, params=params)
+    first = authorize(browser, params)
     resume = hidden(browser.get(first.headers["location"]), "resume")
     if change == "revoke_client":
         oauth_store.revoke_client(web.conn, params["client_id"])
@@ -204,7 +217,7 @@ def test_login_discards_invalidated_authorization(web, browser, params, change):
 
 
 def test_logout_clears_pending_authorization_and_login_state(web, browser, params):
-    pending = browser.get(AUTHORIZE, params=params)
+    pending = authorize(browser, params)
     browser.post("/auth/dev")
     csrf = hidden(browser.get("/connections"), "csrf")
     # Cookies from an unfinished login can outlive the tab that started it.
@@ -220,9 +233,9 @@ def test_authorization_validates_client_callback_and_request_before_consent(brow
     for change in ({"client_id": "unregistered"}, {"redirect_uri": CALLBACK + "2"}):
         response = browser.get(AUTHORIZE, params=params | change)
         assert response.status_code == 400 and "location" not in response.headers
-        assert "text/html" in response.headers["content-type"]
+        assert response.json()["error"] == "invalid_request"
     for change in ({"response_type": "token"}, {"code_challenge_method": "plain"},
-                   {"code_challenge": ""}, {"resource": params["resource"] + "/other"}):
+                   {"code_challenge": ""}, {"resource": params["resource"] + "/other"}, {"resource": None}):
         response = browser.get(AUTHORIZE, params=params | change)
         if response.is_redirect:
             query = callback_query(response, params)
@@ -236,22 +249,22 @@ def test_pkce_exchange_binds_inputs_and_refresh_rotates_with_same_grant(web, bro
     scope = "mcp offline_access"
     exchange = code_request(browser, params | {"scope": scope})
     browser.cookies.clear()
-    for mismatch in ({"code_verifier": VERIFIER[::-1]}, {"redirect_uri": REDIRECT}, {"client_id": "other"}):
+    for mismatch in ({"code_verifier": VERIFIER[::-1]}, {"client_id": "other"}):
         token_request(browser, exchange | mismatch, error="invalid_grant")
-    wrong_resource = browser.post(TOKEN, data=exchange | {"resource": params["resource"] + "/other"})
-    assert wrong_resource.status_code == 400
-    assert wrong_resource.json()["error"] in ("invalid_target", "invalid_grant")
+    token_request(browser, exchange | {"redirect_uri": REDIRECT}, error="invalid_request")
     tokens = token_request(browser, exchange | {"scope": scope, "client_secret": "", "client_assertion": ""})
     assert "scope" not in tokens
     token_request(browser, exchange, error="invalid_grant")
 
     resource = params["resource"]
-    grant_id = oauth_store.token_grant(web.conn, tokens["access_token"], resource=resource)
-    assert grant_id is not None
+    issued = oauth_store.live_token(web.conn, tokens["access_token"], "access")
+    assert issued["resource"] == resource
+    grant_id = issued["grant_id"]
     refresh = {"grant_type": "refresh_token", "client_id": "browser", "refresh_token": tokens["refresh_token"],
-               "resource": resource, "scope": scope}
+               "resource": resource}
     token_request(browser, refresh | {"client_id": "other"}, error="invalid_grant")
-    token_request(browser, refresh | {"resource": resource + "/other"}, error="invalid_target")
+    # No scopes are granted, so a refresh cannot widen them.
+    token_request(browser, refresh | {"scope": scope}, error="invalid_scope")
     implicit_resource = {key: value for key, value in refresh.items() if key != "resource"}
     with ThreadPoolExecutor(max_workers=2) as pool:
         requests = [pool.submit(browser.post, TOKEN, data=implicit_resource) for _ in range(2)]
@@ -261,26 +274,24 @@ def test_pkce_exchange_binds_inputs_and_refresh_rotates_with_same_grant(web, bro
     rotated = accepted.json()
     assert "scope" not in rotated
     assert rotated["refresh_token"] != tokens["refresh_token"] and rotated["access_token"] != tokens["access_token"]
-    assert oauth_store.token_grant(web.conn, rotated["access_token"], resource=resource) == grant_id
-    assert oauth_store.token_grant(web.conn, rotated["refresh_token"], resource=resource) is None
+    assert oauth_store.live_token(web.conn, rotated["access_token"], "access")["grant_id"] == grant_id
+    assert oauth_store.live_token(web.conn, rotated["refresh_token"], "access") is None
     token_request(browser, refresh, error="invalid_grant")
 
 
-def test_public_token_endpoint_rejects_client_authentication(browser):
-    for header in ("Basic dGVzdA==", " malformed", ""):
-        response = browser.post(TOKEN, headers={"Authorization": header})
-        assert response.status_code == 400 and response.json()["error"] == "invalid_client"
+def test_token_endpoint_requires_a_registered_public_client(browser, params):
+    for data in ({}, {"client_id": "unregistered"}):
+        response = browser.post(TOKEN, data=data | {"grant_type": "refresh_token", "refresh_token": "x"})
+        assert response.status_code == 401 and response.json()["error"] == "invalid_client"
         assert "no-store" in response.headers["cache-control"]
-        assert "www-authenticate" not in response.headers
-    for field in ("client_secret", "client_assertion"):
-        token_request(browser, {field: "supplied"}, error="invalid_client")
+    token_request(browser, {"client_id": "browser", "grant_type": "client_credentials"}, error="invalid_request")
 
 
 def test_retry_of_one_consent_reuses_only_its_code_and_grant(web, browser, params):
     browser.post("/auth/dev")
-    consent = browser.get(AUTHORIZE, params=params)
+    consent = authorize(browser, params)
     other = params | {"client_id": "other", "redirect_uri": "https://other.example/callback", "state": "second-tab"}
-    other_consent = browser.get(AUTHORIZE, params=other)
+    other_consent = authorize(browser, other)
     code = callback_query(decide(browser, consent, "approve"), params)["code"]
     assert callback_query(decide(browser, consent, "approve"), params)["code"] == code
     assert callback_query(decide(browser, other_consent, "approve"), other)["code"] != code
@@ -306,7 +317,7 @@ def test_owner_registration_and_revocation_stop_existing_credentials(web, browse
     tokens = token_request(browser, code_request(browser, params))
     pending = code_request(browser, params)
     resource = params["resource"]
-    grant_id = oauth_store.token_grant(web.conn, tokens["access_token"], resource=resource)
+    grant_id = oauth_store.live_token(web.conn, tokens["access_token"], "access")["grant_id"]
     grant_ids = [row[0] for row in web.conn.execute("SELECT id FROM api_keys WHERE client=?", (client_id,))]
     assert grant_id in grant_ids
     if revoke == "client":
@@ -316,6 +327,7 @@ def test_owner_registration_and_revocation_stop_existing_credentials(web, browse
         assert client_id not in browser.get("/connections").text
         response = browser.get(AUTHORIZE, params=params)
         assert response.status_code == 400 and "location" not in response.headers
+        pending_error = refresh_error = "invalid_client"
     else:
         for key_id in grant_ids:
             action = f"/connections/grants/{key_id}/revoke"
@@ -324,10 +336,11 @@ def test_owner_registration_and_revocation_stop_existing_credentials(web, browse
             assert browser.post(action, data={"csrf": csrf}).status_code == 303
             assert action not in browser.get("/connections").text
         assert web.conn.execute("SELECT revoked_at FROM api_keys WHERE id=?", (grant_id,)).fetchone()[0]
-    assert oauth_store.token_grant(web.conn, tokens["access_token"], resource=resource) is None
-    token_request(browser, pending, error="invalid_grant")
+        pending_error = refresh_error = "invalid_grant"
+    assert oauth_store.live_token(web.conn, tokens["access_token"], "access") is None
+    token_request(browser, pending, error=pending_error)
     token_request(browser, {"grant_type": "refresh_token", "client_id": client_id, "resource": resource,
-                            "refresh_token": tokens["refresh_token"]}, error="invalid_grant")
+                            "refresh_token": tokens["refresh_token"]}, error=refresh_error)
 
 
 def test_management_revokes_client_with_slash_in_id(web, browser):
@@ -384,21 +397,23 @@ def test_signed_tickets_reject_tampering_expiry_and_cross_purpose_replay(web, mo
     assert oauth.verify_ticket(state_ticket, "consent", secret) is None
 
     auth = oauth.Authorization("browser", CALLBACK, web.settings.base_url + "/mcp", "a" * 43, "s")
-    consent_ticket = oauth.consent_form(auth, "sess-1", secret)
-    assert oauth.read_consent(consent_ticket, "sess-1", secret) == auth.query()
+    consent_ticket = oauth.sign_ticket("consent", secret, oauth.CONSENT_SECONDS, binding="sess-1", payload=auth.query())
+    assert oauth.verify_ticket(consent_ticket, "consent", secret, binding="sess-1") == auth.query()
+    assert oauth.Authorization.parse(auth.query()) == auth
     # Cross-binding and cross-purpose replays must fail.
-    assert oauth.read_consent(consent_ticket, "sess-2", secret) is None
+    assert oauth.verify_ticket(consent_ticket, "consent", secret, binding="sess-2") is None
+    assert oauth.verify_ticket(consent_ticket, "authorize", secret) is None
     assert oauth.verify_ticket(consent_ticket, "oauth_state", secret, binding="sess-1") is None
     assert oauth.verify_ticket(consent_ticket, "oauth_state", secret) is None
 
     # Tampering, malformed tokens, and expiry are rejected.
     mac, body = consent_ticket.split(".", 1)
     tampered = ("0" if mac[0] != "0" else "1") + mac[1:] + "." + body
-    assert oauth.read_consent(tampered, "sess-1", secret) is None
+    assert oauth.verify_ticket(tampered, "consent", secret, binding="sess-1") is None
     for malformed in ("", "no-dot", "deadbeef.only-one", "deadbeef.notdigit.nonce.payload"):
         assert oauth.verify_ticket(malformed, "consent", secret, binding="sess-1") is None
     now[0] += oauth.CONSENT_SECONDS + 1
-    assert oauth.read_consent(consent_ticket, "sess-1", secret) is None
+    assert oauth.verify_ticket(consent_ticket, "consent", secret, binding="sess-1") is None
     assert oauth.verify_ticket(state_ticket, "oauth_state", secret) is None
 
     # AuthRouter.state_ok validates binding, HMAC, expiry, and non-ASCII resilience.

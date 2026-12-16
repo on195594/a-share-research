@@ -25,7 +25,7 @@ from fastapi.templating import Jinja2Templates
 
 from a_share_research import report as report_body
 from a_share_research import charts, db, batches, companies as company_data, service, reading
-from a_share_research import api_keys, oauth_store, skill_bundle, template_filters
+from a_share_research import api_keys, oauth, oauth_store, skill_bundle, template_filters
 from a_share_research.core import stock_codes
 from a_share_research import web_account, web_auth
 from a_share_research.web_auth import LEDGER_RETURN_COOKIE, login_required
@@ -844,8 +844,9 @@ def create_app(database: Path | None = None, *, gate: Gate | None = None,
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     app.include_router(auth)
     app.include_router(pages)
-    resource = (settings_override or settings).base_url + "/mcp"
-    app.include_router(mcp_router(resource, connection, context, gate))
+    current = settings_override or settings
+    app.router.routes.extend(oauth.routes(oauth.Provider(connection, current.base_url, current.session_secret)))
+    app.include_router(mcp_router(current.base_url + "/mcp", connection, context, gate))
     return app
 
 
