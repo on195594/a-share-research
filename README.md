@@ -104,7 +104,7 @@ MCP 侧先调 `policy_current` 读取当前 `activation.id`，作为后续请求
 
 ## 巡检、备份、初筛与记分命令
 
-`integrity` 只读核查库完整性、外键、报告、批次、账本、政策、资金建议及引用的 PDF/凭证原件，不校材料快照或 `runs.replay_of`；`calls` 只记元数据，完整轨迹写 `DATA_DIR/sessions/*.jsonl`，不进备份。
+`integrity` 只读核查库完整性、外键、报告、批次、账本、政策、资金建议及原件，不校材料快照或 `runs.replay_of`；`calls` 仅存 8 列元数据（无 `prompt_blocks`），完整轨迹在 `DATA_DIR/sessions/*.jsonl`，不进备份。
 
 ```bash
 # 本地示例沿用独立 DATA_DIR/EVAL_REPORT_DIR；先准备隔离数据副本。
@@ -154,7 +154,7 @@ uv run python -m a_share_research.deploy "$release_code" \
 
 ### v31 至 v32 离线切库（历史归档）
 
-已完成切库且 v31 已退役，历史脚本见 `ab4e4e8:scripts/cutover_v32.py`。当前生产库与发布器以 v32 为基线，不再维护经当前发布器切回或从 v31 离线切库的入口；三容器全停时 `--recover-offline` 仅恢复同提交，`--rollback` 仅回退兼容的既有生产提交。
+v31 已退役（脚本见 `ab4e4e8:scripts/cutover_v32.py`）。生产以 v32 为基线（当前 v35）；全停时 `--recover-offline` 仅恢复同提交，`--rollback` 仅回退兼容提交。
 
 ### 故障恢复与跨版本回退
 
@@ -166,13 +166,13 @@ uv run python -m a_share_research.deploy "$release_code" \
 | 已跟踪 Compose 配置错误 | 仍在线 · Schema 未递增 | 推送 `git revert` 恢复配置，按固定入口加 `--allow-config` 构建发布新 `HEAD` | `HEAD == origin/main` |
 | 已跟踪 Compose 配置错误导致停服 | `failed_offline` 全停服 · Schema 未递增 | 先推送 `git revert`，再用 `--rollback --allow-config` 重发上一已验证生产提交恢复在线，最后按固定入口发布新 `HEAD` | 全停服禁止直接推进新 `HEAD`；`--recover-offline` 不得跨提交 |
 | 同提交 `.env` 配置错误导致停服 | `failed_offline` 全停服且三容器均属 `HEAD` | 恢复事前 `0600` `.env` 私有备份，执行 `deploy <head_short> <evidence_dir> --recover-offline --allow-config` | 仍执行目标镜像 `agent-runner` 模型预检 |
-| 跨 Schema 版本回退（后续 v32+ 迁移升级后） | 已完成新版迁移 · Schema 已递增 | 获所有者当次授权确认回退窗口后，在目标旧镜像或对应旧提交工作树下恢复兼容备份，再按下方 4 步重发旧镜像 | 严禁对恢复副本执行新版 `HEAD` 的 `db migrate`、`backup verify/restore` |
+| 跨 Schema 回退（如 v35 回退至 v34） | 已完成新版迁移 · Schema 已递增 | 获所有者授权后按下方 4 步还原发布前兼容备份并重发旧镜像（v35 起已删 `prompt_blocks`、`calls` 提示列与 replay 触发器，回退至 v34 须还原发布前备份） | 严禁对恢复副本执行新版 `db migrate` 或 `backup verify/restore` |
 
 **跨数据库版本回退步骤**
 
 若需超过自动轮替窗口长期留存，事前将已核验的完整 `.bundle` 另存 `DATA_DIR` 外。旧镜像使用不同于 `a-share-research-web` 的仓库名留存，或用 `docker save` 归档；轮替会删除 `a-share-research-web` 仓库中过期镜像的所有标签。
 
-1. **用目标旧版本镜像/代码恢复升级前备份包至全新私有目录**：新版 `backup verify`/`restore` 拒绝跨版本旧库备份包时，须改用目标旧镜像（如 `a-share-research-web:<old_short>`）或检出的旧提交工作树，从生产 `DATA_DIR`（或外部归档）选取升级前 `backup-pre-*.bundle` 执行 `backup restore <backup-pre-*.bundle> /absolute/private/new-recovery`。
+1. **用目标旧镜像恢复升级前备份至新私有目录**：新版 `backup` 拒绝旧版本备份包时，改用目标旧镜像（`a-share-research-web:<old_short>`）或旧提交工作树，对发布前 `backup-pre-*.bundle` 执行 `backup restore <bundle> /absolute/private/new-recovery`。
 2. **用目标旧镜像切回 WAL 并巡检**：确认旧镜像 ID 与成功发布回执一致，且 `a-share-research-web:<old_short>` 标签可用（必要时从归档加载并补打该标签），在隔离容器内完成旧版本迁移与原件完整性核查：
    ```bash
    docker run --rm --network none --user 1000:1000 -v /absolute/private/new-recovery:/data -e DATA_DIR=/data a-share-research-web:<old_short> python -m a_share_research.db migrate --database /data/app.db

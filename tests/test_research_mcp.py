@@ -603,7 +603,7 @@ async def test_runner_audit_round_trip_including_failed_completion(scan_db):
     for call_id in (first, second):
         row = scan_db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
         assert row["run_id"] == run.run_id and row["step"] == "author" and row["seconds"] == 0.125
-        assert (row["prompt"], row["response"], row["prompt_base"], row["prompt_block"]) == ("", None, None, None)
+        assert tuple(row.keys()) == ("id", "run_id", "step", "usage", "seconds", "error", "created_at", "identity")
         assert json.loads(row["usage"]) == payload["usage"]
         audit = json.loads(row["identity"])
         assert audit["actual"] == identity["actual"] and "prompt_sha256" not in audit
@@ -612,7 +612,7 @@ async def test_runner_audit_round_trip_including_failed_completion(scan_db):
         else:
             assert audit["stop_reason"] == "error"
             assert row["error"] and "provider_error" in row["error"]
-    assert scan_db.execute("SELECT count(*) FROM prompt_blocks").fetchone()[0] == 0
+    assert "prompt_blocks" not in {row[0] for row in scan_db.execute("SELECT name FROM sqlite_master")}
 
 
 async def test_record_call_rejects_legacy_transcript_fields(scan_db):
@@ -644,7 +644,7 @@ async def test_terminal_model_error_preserves_the_last_provider_attempt(scan_db)
         assert not call.is_error and run.last_error_kind == "provider_error"
         rows = scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,)).fetchall()
         assert len(rows) == 1 and "provider_error" in rows[0]["error"]
-        assert rows[0]["prompt"] == "" and rows[0]["response"] is None
+        assert tuple(rows[0].keys()) == ("id", "run_id", "step", "usage", "seconds", "error", "created_at", "identity")
         request = types.Request[ModelError, str](method="research/model_error", params=ModelError(kind="timeout"))
         await client.send_request(request, types.EmptyResult)
         assert run.last_error_kind == "timeout"
@@ -700,9 +700,9 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
     rows = {r["id"]: r for r in scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,))}
     assert set(rows) == {c1, c2, c3, c4}
     for row in rows.values():
-        assert (row["prompt"], row["response"], row["prompt_base"], row["prompt_block"]) == ("", None, None, None)
+        assert tuple(row.keys()) == ("id", "run_id", "step", "usage", "seconds", "error", "created_at", "identity")
     assert [rows[cid]["step"] for cid in (c1, c2, c3, c4)] == ["author", "author", "review", "author"]
-    assert scan_db.execute("SELECT count(*) FROM prompt_blocks").fetchone()[0] == 0
+    assert "prompt_blocks" not in {row[0] for row in scan_db.execute("SELECT name FROM sqlite_master")}
     scan_db.commit()
     db_file = scan_db.execute("PRAGMA database_list").fetchone()[2]
     problems, counts = integrity.check(Path(db_file), tmp_path / "pdf")

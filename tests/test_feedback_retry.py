@@ -68,9 +68,9 @@ def test_retry_rejects_ordinary_completed_replay_and_incomplete_records(web):
     web.conn.execute('DELETE FROM reports WHERE id=11')
     html = web.run_page(request, 17).body.decode()
     assert 'action="/runs/17/retry"' in html and '/retry-feedback' not in html
-    web.conn.execute("UPDATE runs SET status='failed',identity=? WHERE id=18", (json.dumps({'replay_of': 18}),))
+    web.conn.execute("UPDATE runs SET status='failed',replay_of=18,identity=? WHERE id=18", (json.dumps({'replay_of': 18}),))
     with pytest.raises(service.RequestError): service.retry_feedback(web.conn, 18)
-    web.conn.execute("UPDATE runs SET identity=NULL,request=json_remove(request, '$.feedback') WHERE id=18")
+    web.conn.execute("UPDATE runs SET replay_of=NULL,identity=NULL,request=json_remove(request, '$.feedback') WHERE id=18")
     with pytest.raises(service.RequestError): service.retry_feedback(web.conn, 18)
 
 

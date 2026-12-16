@@ -28,7 +28,7 @@ def _insert(conn, run_id: int, code: str, *, passed: int = 1, created_at: str = 
         (run_id, code, 'done' if passed else 'failed', created_at),
     )
     conn.execute(
-        "INSERT INTO calls (id, run_id, step, created_at, identity, prompt) VALUES (?, ?, 'explore', ?, ?, '')",
+        "INSERT INTO calls (id, run_id, step, created_at, identity) VALUES (?, ?, 'explore', ?, ?)",
         (run_id, run_id, created_at, json.dumps({'actual': {'model': model}})),
     )
     body: dict = {

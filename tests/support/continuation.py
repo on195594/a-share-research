@@ -14,11 +14,15 @@ def load(conn, *, code: str | None = None) -> None:
         run, rep = record["run"], record["report"]
         if code is not None and rep["code"] != code:
             continue
-        conn.execute("INSERT INTO runs(id,request_id,kind,code,status,created_at,intent,identity,request) VALUES (?,?,?,?,?,?,?,?,?)",
-                     (run["id"], run["request_id"], run["kind"], rep["code"], run["status"], rep["created_at"],
-                      {18: "feedback", 32: "batch_screen"}.get(
-                          run["id"], "user_question" if (run["request"] or {}).get("question") else "continuation"),
-                      json.dumps(run["identity"]) if run["identity"] else None, json.dumps(run["request"], ensure_ascii=False)))
+        conn.execute(
+            "INSERT INTO runs(id,request_id,kind,code,status,created_at,intent,replay_of,identity,request)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (run["id"], run["request_id"], run["kind"], rep["code"], run["status"], rep["created_at"],
+             {18: "feedback", 32: "batch_screen"}.get(
+                 run["id"], "user_question" if (run["request"] or {}).get("question") else "continuation"),
+             (run["identity"] or {}).get("replay_of"),
+             json.dumps(run["identity"]) if run["identity"] else None, json.dumps(run["request"], ensure_ascii=False)),
+        )
         conn.execute("INSERT INTO reports(id,run_id,code,name,period,passed,verdict,body,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                      (rep["id"], run["id"], rep["code"], rep["name"], rep["period"], rep["passed"], rep["verdict"],
                       json.dumps(rep["body"], ensure_ascii=False), rep["created_at"]))

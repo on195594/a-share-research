@@ -18,27 +18,25 @@ def test_log_call_writes_metadata_only(tmp_path):
                      identity={"stop_reason": "error"})
     rows = conn.execute("SELECT * FROM calls WHERE run_id = ? ORDER BY id", (run,)).fetchall()
     assert [r["id"] for r in rows] == [c1, c2]
-    for r in rows:
-        assert r["prompt"] == ""
-        assert r["response"] is None
-        assert r["prompt_base"] is None
-        assert r["prompt_block"] is None
+    assert [row[1] for row in conn.execute("PRAGMA table_info(calls)")] == [
+        "id", "run_id", "step", "usage", "seconds", "error", "created_at", "identity",
+    ]
     assert rows[0]["step"] == "author" and rows[0]["seconds"] == 12.5 and rows[0]["error"] is None
     assert json.loads(rows[0]["usage"]) == usage
     assert json.loads(rows[0]["identity"]) == identity
     assert rows[1]["step"] == "review" and rows[1]["seconds"] == 1.25 and rows[1]["usage"] is None
     assert "provider_error" in rows[1]["error"]
-    assert conn.execute("SELECT count(*) FROM prompt_blocks").fetchone()[0] == 0
+    assert "prompt_blocks" not in {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
     conn.close()
 
 
-def test_integrity_checks_metadata_calls_and_catches_broken_legacy_fk(tmp_path):
+def test_integrity_checks_metadata_calls_and_catches_broken_run_fk(tmp_path):
     path = tmp_path / "app.db"
     conn = db.migrate_database(path)
     principal = api_keys.authenticate(conn, api_keys.create(conn, "integrity"))
     bind_empty_ledger(conn, principal, path.parent)
     run = db.create_run(conn, "600309.SH", status="running")
-    first = db.log_call(conn, run, "author", usage={"input": 10, "output": 5}, seconds=0.5)
+    db.log_call(conn, run, "author", usage={"input": 10, "output": 5}, seconds=0.5)
     second = db.log_call(conn, run, "review", usage={"input": 20, "output": 8}, seconds=0.7)
     conn.commit()
     conn.close()
@@ -46,15 +44,13 @@ def test_integrity_checks_metadata_calls_and_catches_broken_legacy_fk(tmp_path):
     problems, counts = integrity.check(path, tmp_path / "pdf")
     assert problems == [] and counts["calls"] == 2
 
-    # Legacy rows referencing a deleted prompt_base still fail SQLite FK checks.
     conn = db.migrate_database(path)
-    conn.execute("UPDATE calls SET prompt_base = ? WHERE id = ?", (first, second))
     conn.execute("PRAGMA foreign_keys=OFF")
-    conn.execute("DELETE FROM calls WHERE id = ?", (first,))
+    conn.execute("UPDATE calls SET run_id = 999999 WHERE id = ?", (second,))
     conn.commit()
     conn.close()
     problems, _ = integrity.check(path, tmp_path / "pdf")
-    assert problems == [f"calls 第 {second} 行：引用的 calls 记录不存在"]
+    assert problems == [f"calls 第 {second} 行：引用的 runs 记录不存在"]
 
 
 def test_runner_process_prepares_0700_sessions_dir_and_passes_flag(tmp_path, monkeypatch):

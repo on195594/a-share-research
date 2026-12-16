@@ -42,7 +42,7 @@ def test_identical_requests_deduplicate_before_limit_and_completion(conn):
     rows, more = reading.pending_reviews(conn, limit=1)
     assert [r['id'] for r in rows] == [1001] and not more
     # Request replay must not supersede the live item.
-    conn.execute('UPDATE runs SET identity=? WHERE id=1001', (json.dumps({'replay_of': 18}),))
+    conn.execute('UPDATE runs SET replay_of=18, identity=? WHERE id=1001', (json.dumps({'replay_of': 18}),))
     assert reading.pending_reviews(conn, limit=1)[0][0]['id'] == 1000
     conn.execute('DELETE FROM runs WHERE id IN (1000,1001)')
     assert reading.pending_reviews(conn) == ([], False)

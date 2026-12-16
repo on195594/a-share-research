@@ -20,11 +20,15 @@ def assert_derived(conn):
     assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
     for index, table, column in (("calls_by_run", "calls", "run_id"),
                                  ("runs_by_status", "runs", "status"),
+                                 ("runs_by_replay_of", "runs", "replay_of"),
                                  ("sessions_by_expires", "sessions", "expires_at")):
         assert index in {row["name"] for row in conn.execute(f"PRAGMA index_list({table})")}
         assert [row["name"] for row in conn.execute(f"PRAGMA index_info({index})")] == [column]
-    assert {"prompt_base", "prompt_block"} <= {row[1] for row in conn.execute("PRAGMA table_info(calls)")}
-    assert conn.execute("SELECT count(*) FROM runs WHERE replay_of IS NOT json_extract(identity, '$.replay_of')").fetchone()[0] == 0
+    assert [row[1] for row in conn.execute("PRAGMA table_info(calls)")] == [
+        "id", "run_id", "step", "usage", "seconds", "error", "created_at", "identity",
+    ]
+    names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+    assert {"prompt_blocks", "runs_replay_of_ai", "runs_replay_of_au"}.isdisjoint(names)
     assert conn.execute(f"SELECT count(*) FROM reports r WHERE coverage IS NOT {research_queries.COVERAGE}").fetchone()[0] == 0
 
 
@@ -106,7 +110,7 @@ def test_baseline_inventory_and_idempotence(tmp_path):
     path = tmp_path / 'app.db'
     with closing(db.migrate_database(path)) as conn:
         assert db.check_ready(conn) == db.SCHEMA_VERSION
-        assert len(db.REQUIRED_TABLES) == 31
+        assert len(db.REQUIRED_TABLES) == 30
         load(conn)
         before = list(conn.iterdump())
     with closing(db.migrate_database(path)) as conn:
@@ -290,8 +294,8 @@ def test_v34_drops_prices_and_subscriptions_preserving_price_runs(tmp_path):
         legacy.commit()
 
     with closing(db.migrate_database(path)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 34
-        assert db.check_ready(conn) == 34
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+        assert db.check_ready(conn) == db.SCHEMA_VERSION
 
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
         assert {"prices", "subscriptions", "prices_by_code", "prices_by_company_id"}.isdisjoint(names)
@@ -299,7 +303,7 @@ def test_v34_drops_prices_and_subscriptions_preserving_price_runs(tmp_path):
         preserved = conn.execute("SELECT id, kind, intent, code, status FROM runs WHERE id=?", (run_id,)).fetchone()
         assert tuple(preserved) == (run_id, "price", "price", "603606.SH", "done")
 
-        # Schema objects match a fresh empty DB migrated directly to v34.
+        # Schema objects match a fresh empty DB migrated directly to current schema.
         with closing(db.migrate_database(Path(":memory:"))) as fresh:
             objects = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
             assert [tuple(r) for r in conn.execute(objects)] == [tuple(r) for r in fresh.execute(objects)]
@@ -313,12 +317,141 @@ def test_v34_drops_prices_and_subscriptions_preserving_price_runs(tmp_path):
 
         conn.execute("PRAGMA user_version = 33")
         db.migrate(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 34
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         assert conn.total_changes == changes_before
         assert list(conn.iterdump()) == before
 
     problems, _ = integrity.check(path, tmp_path / "pdf")
     assert problems == []
+
+
+def _seed_v34_database(path: Path) -> tuple[list[tuple], list[tuple]]:
+    with closing(sqlite3.connect(path)) as legacy:
+        legacy.execute("PRAGMA journal_mode=WAL")
+        legacy.executescript(db.BASELINE_SCHEMA_V32)
+        db._migrate_v33(legacy)
+        db._migrate_v34(legacy)
+        legacy.execute("PRAGMA user_version = 34")
+        normal_run = legacy.execute(
+            "INSERT INTO runs(id,request_id,kind,code,name,status,created_at,intent,identity,request)"
+            " VALUES (1,'normal-1','research','603606.SH','东方电缆','done','2026-11-13T15:00:00+08:00',"
+            " 'user_question','{\"replay_of\":null}','{}')"
+        ).lastrowid
+        replay_run = legacy.execute(
+            "INSERT INTO runs(id,request_id,kind,code,name,status,created_at,intent,identity,request)"
+            " VALUES (7,'replay-7','research','603606.SH','东方电缆','done','2026-11-14T15:00:00+08:00',"
+            " 'continuation','{\"replay_of\":1}','{}')"
+        ).lastrowid
+        assert legacy.execute("SELECT replay_of FROM runs WHERE id=?", (replay_run,)).fetchone()[0] == 1
+
+        block_sha = "a" * 64
+        legacy.execute("INSERT INTO prompt_blocks(sha256,text) VALUES (?,?)", (block_sha, "B" * 300_000))
+        calls_rows = [
+            (10, normal_run, "explore", '{"input":100,"output":20}', 12.5, None,
+             "2026-11-13T15:01:00+08:00", '{"actual":{"model":"m1"}}'),
+            (25, normal_run, "review", '{"input":50,"output":10}', 3.25, "timeout",
+             "2026-11-13T15:02:00+08:00", '{"stop_reason":"error"}'),
+            (40, replay_run, "author", None, 0.5, None,
+             "2026-11-14T15:01:00+08:00", None),
+        ]
+        legacy.execute(
+            "INSERT INTO calls(id,run_id,step,usage,seconds,error,created_at,identity,prompt_base,prompt_block,response,prompt)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (*calls_rows[0], None, block_sha, "R" * 100_000, "P" * 200_000),
+        )
+        legacy.execute(
+            "INSERT INTO calls(id,run_id,step,usage,seconds,error,created_at,identity,prompt_base,prompt_block,response,prompt)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (*calls_rows[1], 10, block_sha, "R" * 100_000, "P" * 200_000),
+        )
+        legacy.execute(
+            "INSERT INTO calls(id,run_id,step,usage,seconds,error,created_at,identity,prompt_base,prompt_block,response,prompt)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (*calls_rows[2], 25, None, None, "P" * 100_000),
+        )
+        legacy.commit()
+        legacy.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    return [(normal_run, None), (replay_run, 1)], calls_rows
+
+
+def test_v35_drops_prompt_storage_and_replay_triggers_and_vacuums_once(tmp_path):
+    path = tmp_path / "v34.db"
+    expected_runs, expected_calls = _seed_v34_database(path)
+    before_size = path.stat().st_size
+    assert before_size > 500_000
+
+    # Exercise the CLI entry point used by both manual ops and deploy.py.
+    result = subprocess.run(
+        [sys.executable, "-m", "a_share_research.db", "migrate", "--database", str(path)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["schema_version"] == db.SCHEMA_VERSION
+    assert path.stat().st_size < before_size // 2
+
+    with closing(db.open(path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+        assert db.check_ready(conn) == db.SCHEMA_VERSION
+        assert [tuple(r) for r in conn.execute("PRAGMA integrity_check")] == [("ok",)]
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("PRAGMA freelist_count").fetchone()[0] == 0
+
+        assert [row[1] for row in conn.execute("PRAGMA table_info(calls)")] == [
+            "id", "run_id", "step", "usage", "seconds", "error", "created_at", "identity",
+        ]
+        actual_calls = [tuple(row) for row in conn.execute("SELECT * FROM calls ORDER BY id")]
+        assert actual_calls == expected_calls
+
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        assert {"prompt_blocks", "runs_replay_of_ai", "runs_replay_of_au"}.isdisjoint(names)
+        assert {"calls_by_run", "runs_by_replay_of"} <= names
+
+        actual_runs = [tuple(row) for row in conn.execute("SELECT id, replay_of FROM runs ORDER BY id")]
+        assert actual_runs == expected_runs
+
+        # Schema objects match a fresh empty DB migrated directly to current schema.
+        with closing(db.migrate_database(Path(":memory:"))) as fresh:
+            objects = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+            assert [tuple(r) for r in conn.execute(objects)] == [tuple(r) for r in fresh.execute(objects)]
+
+        # Re-entrancy: migrating an already-v35 DB is a no-op and does not re-run VACUUM.
+        before = list(conn.iterdump())
+        changes_before = conn.total_changes
+        traced: list[str] = []
+        conn.set_trace_callback(traced.append)
+        try:
+            db.migrate(conn)
+        finally:
+            conn.set_trace_callback(None)
+        assert conn.total_changes == changes_before
+        assert list(conn.iterdump()) == before
+        assert not any("VACUUM" in sql.upper() for sql in traced)
+
+        # Direct re-invocation of _migrate_v35 is also a no-op.
+        db._migrate_v35(conn)
+        assert conn.total_changes == changes_before
+        assert list(conn.iterdump()) == before
+
+    with closing(db.migrate_database(path)) as reopened:
+        assert reopened.total_changes == 0
+        assert list(reopened.iterdump()) == before
+
+    problems, counts = integrity.check(path, tmp_path / "pdf")
+    assert problems == [] and counts["calls"] == 3
+
+
+def test_v35_rejects_broken_calls_run_id_foreign_key_and_rolls_back(tmp_path):
+    path = tmp_path / "broken_v34.db"
+    _seed_v34_database(path)
+    with closing(sqlite3.connect(path)) as legacy:
+        legacy.execute("PRAGMA foreign_keys=OFF")
+        legacy.execute("UPDATE calls SET run_id = 9999 WHERE id = 10")
+        legacy.commit()
+    with pytest.raises(RuntimeError, match="v35 迁移 calls 外键校验失败"):
+        db.migrate_database(path)
+    with closing(sqlite3.connect(path)) as after:
+        assert after.execute("PRAGMA user_version").fetchone()[0] == 34
+        assert "prompt_blocks" in {row[0] for row in after.execute("SELECT name FROM sqlite_master")}
 
 
 def test_account_books_scope_accepts_masked_broker_id_and_rejects_malformed_variants(book):
@@ -355,18 +488,18 @@ def test_in_memory_connections_each_start_with_a_fresh_schema(tmp_path, monkeypa
     assert not (tmp_path / ":memory:").exists()
 
 
-def test_identity_updates_and_material_writes_keep_replay_in_step(tmp_path):
+def test_identity_updates_and_material_writes_preserve_historical_replay_of(tmp_path):
     conn = db.migrate_database(tmp_path / "app.db")
     load(conn)
     replay = next(record for record in RECORDS if record["report"]["id"] == 143)["run"]
     normal = RECORDS[0]["run"]
-    for identity in (replay["identity"], normal["identity"], None, replay["identity"]):
+    for identity in (normal["identity"], None, replay["identity"]):
         db.update_run(conn, replay["id"], identity=json.dumps(identity) if identity is not None else None)
         row = conn.execute("SELECT identity, replay_of FROM runs WHERE id = ?", (replay["id"],)).fetchone()
-        assert row["replay_of"] == (identity or {}).get("replay_of")
+        assert row["replay_of"] == 7
     assert db.save_material(conn, replay["id"], MATERIAL.snapshot()) is None
     row = conn.execute("SELECT identity, replay_of, material FROM runs WHERE id = ?", (replay["id"],)).fetchone()
-    assert row["replay_of"] == json.loads(row["identity"])["replay_of"] == 7
+    assert row["replay_of"] == 7
     assert json.loads(row["identity"]) == replay["identity"]
     assert json.loads(row["material"]) == json.loads(json.dumps(MATERIAL.snapshot()))
     conn.close()

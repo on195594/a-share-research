@@ -151,17 +151,14 @@ def test_report_without_material_snapshot_passes_while_non_str_material_sha256_f
     assert problems == ["报告 1：正文字段 material_sha256 格式无效"]
 
 
-def test_integrity_ignores_legacy_research_material_prompt_blocks_and_replay_drift(tmp_path):
+def test_integrity_ignores_legacy_research_material_and_replay_drift(tmp_path):
     """Historical research freeze/replay artifacts never fail integrity while real-money/structure checks remain."""
     conn, run_id = research_db(tmp_path)
-    # 1) Legacy run with tampered runs.material, mismatched identity/body material_sha256,
-    #    mismatched runs.replay_of, damaged prompt_blocks, and a self-cycle call prompt_base.
+    # 1) Legacy run with tampered runs.material, mismatched identity/body material_sha256, and mismatched runs.replay_of.
     conn.execute("UPDATE runs SET material = replace(material, '销售费用变动', '销售费用变化'),"
                  " identity = ?, replay_of = NULL WHERE id = ?",
                  (json.dumps({"material_sha256": "0" * 64, "replay_of": 99}), run_id))
-    conn.execute("INSERT INTO prompt_blocks(sha256, text) VALUES (?, ?)", ("a" * 64, "mismatched"))
-    call_id = db.log_call(conn, run_id, "explore", seconds=0.1)
-    conn.execute("UPDATE calls SET prompt_base = ? WHERE id = ?", (call_id, call_id))
+    db.log_call(conn, run_id, "explore", seconds=0.1)
     insert_captured_report(conn, run_id, MATERIAL.code, MATERIAL.name, "2025-12-31", False, None,
                            {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period,
                             "material_sha256": "f" * 64})

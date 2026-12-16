@@ -17,9 +17,9 @@ from a_share_research import report
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-SCHEMA_VERSION = 34
+SCHEMA_VERSION = 35
 REQUIRED_TABLES = frozenset({
-    "runs", "calls", "prompt_blocks", "reports",
+    "runs", "calls", "reports",
     "batches", "scans", "scan_requests",
     "scan_events", "disclosure_checks", "scheduled_runs",
     "sessions", "remembered_devices", "device_sessions", "api_keys",
@@ -557,7 +557,38 @@ def _migrate_v34(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS subscriptions")
 
 
-POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_migrate_v33, _migrate_v34)
+def _migrate_v35(conn: sqlite3.Connection) -> None:
+    """Drop legacy prompt storage and replay triggers; rebuild calls with metadata columns only."""
+    conn.execute("DROP TABLE IF EXISTS prompt_blocks")
+    conn.execute("DROP TRIGGER IF EXISTS runs_replay_of_ai")
+    conn.execute("DROP TRIGGER IF EXISTS runs_replay_of_au")
+    if not any(row[1] == "prompt_base" for row in conn.execute("PRAGMA table_info(calls)")):
+        return  # Already rebuilt; migrations stay re-entrant.
+    # prompt_base is a self-referencing foreign key, so the columns cannot be dropped in place.
+    conn.execute("""
+        CREATE TABLE calls_new (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER NOT NULL REFERENCES runs(id),
+            step TEXT NOT NULL,
+            usage TEXT,
+            seconds REAL,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            identity TEXT
+        )
+    """)
+    conn.execute("INSERT INTO calls_new (id, run_id, step, usage, seconds, error, created_at, identity)"
+                 " SELECT id, run_id, step, usage, seconds, error, created_at, identity FROM calls")
+    conn.execute("DROP TABLE calls")
+    conn.execute("ALTER TABLE calls_new RENAME TO calls")
+    conn.execute("CREATE INDEX calls_by_run ON calls(run_id)")
+    if violations := conn.execute("PRAGMA foreign_key_check(calls)").fetchall():
+        raise RuntimeError(f"v35 迁移 calls 外键校验失败：{len(violations)} 条异常")
+
+
+POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
+    _migrate_v33, _migrate_v34, _migrate_v35,
+)
 
 
 def now() -> str:
@@ -637,7 +668,9 @@ def check_ready(conn: sqlite3.Connection) -> int:
         "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
     if tables != REQUIRED_TABLES:
         raise RuntimeError(f"数据库基线表不匹配：缺少 {sorted(REQUIRED_TABLES - tables)}，多出 {sorted(tables - REQUIRED_TABLES)}")
-    for query in ("SELECT intent FROM runs", "SELECT groups,h1_meta FROM batches",
+    for query in ("SELECT intent FROM runs",
+                  "SELECT id,run_id,step,usage,seconds,error,created_at,identity FROM calls",
+                  "SELECT groups,h1_meta FROM batches",
                   "SELECT is_bound,account_scope FROM account_books",
                   "SELECT account_id,cycle_id,version,snapshot FROM account_analysis_history",
                   "SELECT capture_context FROM policy_evaluations",
@@ -651,7 +684,7 @@ def check_ready(conn: sqlite3.Connection) -> int:
 def migrate(conn: sqlite3.Connection) -> None:
     """Install the baseline and any subsequent revisions atomically under one writer lock."""
     with transaction(conn):
-        version = _schema_version(conn)
+        start_version = version = _schema_version(conn)
         if version == 0:
             # executescript commits an existing transaction. Split only at complete SQL
             # statements so trigger bodies stay intact and concurrent creators serialize.
@@ -668,6 +701,9 @@ def migrate(conn: sqlite3.Connection) -> None:
                 upgrade(conn)
                 conn.execute(f"PRAGMA user_version = {target}")
         check_ready(conn)
+    if 0 < start_version < 35:
+        # Reclaim the dropped prompt storage once; VACUUM cannot run inside the migration transaction.
+        conn.execute("VACUUM")
 
 
 def migrate_database(path: Path | None = None) -> sqlite3.Connection:
@@ -755,8 +791,8 @@ def claim_run(conn: sqlite3.Connection, kind: str = "research") -> sqlite3.Row |
 def log_call(conn, run_id: int, step: str, *, usage=None, seconds=None, error=None, identity=None) -> int:
     """Record one model call's usage and audit metadata; full transcripts live under DATA_DIR/sessions/."""
     cur = conn.execute(
-        "INSERT INTO calls (run_id, step, prompt, response, usage, seconds, error, created_at, identity,"
-        " prompt_base, prompt_block) VALUES (?, ?, '', NULL, ?, ?, ?, ?, ?, NULL, NULL)",
+        "INSERT INTO calls (run_id, step, usage, seconds, error, created_at, identity)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
         (run_id, step, json.dumps(usage) if usage is not None else None, seconds, error, now(),
          json.dumps(identity) if identity is not None else None),
     )

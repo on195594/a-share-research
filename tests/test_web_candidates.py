@@ -6,7 +6,7 @@ from bs4 import BeautifulSoup
 
 from support.continuation import insert_captured_report
 from a_share_research import api_keys, db, research_queries, service
-from a_share_research.report import BatchScreenRun, BlindSecondCheckRun, CapitalFollowupRun, DiscoveryScreenRun, UserQuestionRun
+from a_share_research.report import BatchScreenRun, BlindSecondCheckRun, DiscoveryScreenRun, UserQuestionRun
 from a_share_research.policy import registry
 from support import accounts
 from support.policy import bind_empty_ledger, scoped_parameters
@@ -14,10 +14,11 @@ from support.policy import bind_empty_ledger, scoped_parameters
 DATA = Path(__file__).parent / 'data'
 
 
-def publish(conn, sample, request_id, *, run_request=UserQuestionRun(), requester=None):
+def publish(conn, sample, request_id, *, run_request=UserQuestionRun(), intent: str | None = None, requester=None):
     code = sample['code'][:6]
     key = research_queries.request_key(requester, request_id) if requester else request_id
-    run = db.create_run(conn, code, key, **run_request.db_fields())
+    fields = {'intent': intent, 'payload': {}} if intent is not None else run_request.db_fields()
+    run = db.create_run(conn, code, key, **fields)
     insert_captured_report(conn, run, code, sample['name'], sample['period'], True, sample['verdict'], sample['body'])
     db.update_run(conn, run, status='done', finished_at=db.now())
     return conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
@@ -76,7 +77,7 @@ def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(
         (request_id,created_at,created_by,content_hash,snapshot,proposal,ruling) VALUES (?,?,?,?,?,?,'{}')""",
         ('request', db.now(), owner.key_id, 'fixture', json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
     publish(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'])},
-            f'{rec}:{star["code"]}', requester='capital-decision', run_request=CapitalFollowupRun())
+            f'{rec}:{star["code"]}', requester='capital-decision', intent='capital_followup')
     price = zijin['body']['valuation_calc']['close']
     scan = dict(closes={'601899': dict(last_close=price, last_close_date=zijin['body']['market_date'])})
     conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps(scan)))
@@ -166,7 +167,7 @@ def test_candidate_library_collapses_price_deferred_untradable_and_pre_stance_ne
         ('request-star', db.now(), owner.key_id, 'fixture', json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
     publish(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'],
                                        valuation_calc=star['current']['valuation'])},
-            f'{rec}:{star["code"]}', requester='capital-decision', run_request=CapitalFollowupRun())
+            f'{rec}:{star["code"]}', requester='capital-decision', intent='capital_followup')
     conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({
         'closes': {'688578': dict(last_close=star['current']['last_close'], last_close_date=star['current']['last_close_date'])}})))
 
