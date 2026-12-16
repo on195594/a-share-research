@@ -844,21 +844,10 @@ def call_prompt(conn: sqlite3.Connection, call_id: int) -> str:
     return prompt
 
 
-def save_material(conn, run_id: int, snapshot: dict) -> str:
-    """Persist snapshots when their SHA changes; skip serialization and writes on a match."""
-    sha = snapshot["sha256"]
-    # Avoid serializing and binding the full snapshot on unchanged tool rounds.
-    row = conn.execute("SELECT json_extract(identity, '$.material_sha256') FROM runs WHERE id = ?",
-                       (run_id,)).fetchone()
-    if row is None or row[0] == sha:
-        return sha
-    text = json.dumps(snapshot, ensure_ascii=False)
-    conn.execute(
-        "UPDATE runs SET material = ?, identity = json_set(coalesce(identity, '{}'), '$.material_sha256', ?)"
-        " WHERE id = ? AND coalesce(json_extract(identity, '$.material_sha256'), '') != ?",
-        (text, sha, run_id, sha),
-    )
-    return sha
+def save_material(conn, run_id: int, snapshot: dict) -> None:
+    """Persist the latest material snapshot on the run row."""
+    conn.execute("UPDATE runs SET material = ? WHERE id = ?",
+                 (json.dumps(snapshot, ensure_ascii=False), run_id))
 
 
 def save_report(conn, run_id: int, code: str, name: str, period: str, passed: bool,

@@ -13,7 +13,6 @@ import pytest
 from markupsafe import escape
 
 from a_share_research import db, reading
-from a_share_research.gate import digest
 from a_share_research.research import _prior_report, _research_context, _verified_facts, prior_question
 from a_share_research.reading import since_prior
 from support.reports import report
@@ -327,8 +326,7 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
             draft['prior_status'] = [{'ref': ref, 'text': '缺少后续披露。', 'status': '无法判断', 'cites': []}
                                      for ref in agenda.expected_refs(prior)]
         assert session._submit(draft)['status'] == 'review'
-        session._review(dict(version=1, draft_sha256=digest(draft),
-                             material_sha256=session.material.snapshot()['sha256'], issues=[], resolutions=[], risk_resolutions=[]))
+        session._review(dict(version=1, issues=[], resolutions=[], risk_resolutions=[]))
 
     monkeypatch.setattr(research.runner_process, 'run_research', reviewed)
     research.execute(conn, run)
@@ -401,9 +399,7 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
         draft = report(answer=report()["risks"], sources=[{"id": event["source"], "url": event["url"], "disposition": "unable"}])
         receipt = session._submit(draft)
         assert receipt["status"] == "review", receipt
-        session._review(dict(version=1, draft_sha256=digest(draft),
-                             material_sha256=session.material.snapshot()["sha256"],
-                             issues=[], resolutions=[], risk_resolutions=[]))
+        session._review(dict(version=1, issues=[], resolutions=[], risk_resolutions=[]))
 
     from support.reports import load_material
     monkeypatch.setattr(research, "gather", lambda code: load_material(deepcopy(snapshot)))
@@ -415,6 +411,7 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
     ordinary = _research_context(conn, "600519", None)
 
     assert (status, passed) == ("done", 1)
+    assert "material_sha256" not in body and "review_binding" not in body
     assert "prior" not in seen["extra"]
     assert "prior_source_urls" not in seen["extra"]
     assert "prior" not in body

@@ -20,8 +20,7 @@ def research_db(tmp_path: Path, *, bind=True) -> tuple[sqlite3.Connection, int]:
         bind_empty_ledger(conn, owner, tmp_path)
     run_id = db.create_run(conn, MATERIAL.code, status="running")
     snapshot = MATERIAL.snapshot()
-    db.update_run(conn, run_id, material=json.dumps(snapshot, ensure_ascii=False),
-                  identity=json.dumps({"material_sha256": snapshot["sha256"]}))
+    db.update_run(conn, run_id, material=json.dumps(snapshot, ensure_ascii=False))
     return conn, run_id
 
 

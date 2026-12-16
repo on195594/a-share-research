@@ -164,8 +164,9 @@ def test_multisource_and_calculation_snapshot_keeps_real_evidence():
     calc = calculate(material.table, "经营现金流差额", "difference",
                      {"ref": "T.op_cash", "period": "2025-12-31"}, {"ref": "T.op_cash", "period": "2024-12-31"})
     material.table.append(calc)
-    restored = load_material(json.loads(json.dumps(material.snapshot())))
-    assert restored.snapshot()["sha256"] == material.snapshot()["sha256"]
+    serialized = json.loads(json.dumps(material.snapshot()))
+    restored = load_material(serialized)
+    assert json.loads(json.dumps(restored.snapshot())) == serialized and "sha256" not in serialized
     result = report()
     result["business"][0]["cites"][0]["source"] = "D1"
     result["financial"] = [{"text": "经营现金流减少309.42亿元。", "cites": [{"ref": calc["id"], "period": "result"}]}]
@@ -368,14 +369,14 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
         assert 'methods_used' not in material.prompt_block(include_methods=False)
         draft = report()
         receipt = session._call('submit_draft', {'draft': draft}).structured_content
-        binding = session.ledger.request(draft, material.snapshot()['sha256'])
+        request = session.ledger.request(draft)
         assert receipt == {'status': 'review', **research_mcp.review_prompt(
-            material, draft, binding, material_block=material.prompt_block(include_methods=False),
+            material, draft, request, material_block=material.prompt_block(include_methods=False),
             valuation=program_valuation(draft, material))}
         # Submitting moved to a new stage, which persisted the tool evidence.
         saved_snap = json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run_id,)).fetchone()[0])
         saved = load_material(saved_snap)
-        assert saved_snap["sha256"] == binding["material_sha256"]
+        assert "sha256" not in saved_snap and saved.snapshot() == material.snapshot()
         assert saved.extra['tools'] == session.evidence.traces
 
 

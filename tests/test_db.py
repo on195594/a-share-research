@@ -364,10 +364,11 @@ def test_identity_updates_and_material_writes_keep_replay_in_step(tmp_path):
         db.update_run(conn, replay["id"], identity=json.dumps(identity) if identity is not None else None)
         row = conn.execute("SELECT identity, replay_of FROM runs WHERE id = ?", (replay["id"],)).fetchone()
         assert row["replay_of"] == (identity or {}).get("replay_of")
-    db.save_material(conn, replay["id"], MATERIAL.snapshot())
-    row = conn.execute("SELECT identity, replay_of FROM runs WHERE id = ?", (replay["id"],)).fetchone()
+    assert db.save_material(conn, replay["id"], MATERIAL.snapshot()) is None
+    row = conn.execute("SELECT identity, replay_of, material FROM runs WHERE id = ?", (replay["id"],)).fetchone()
     assert row["replay_of"] == json.loads(row["identity"])["replay_of"] == 7
-    assert json.loads(row["identity"])["material_sha256"] == MATERIAL.snapshot()["sha256"]
+    assert json.loads(row["identity"]) == replay["identity"]
+    assert json.loads(row["material"]) == json.loads(json.dumps(MATERIAL.snapshot()))
     conn.close()
 
 
@@ -378,8 +379,9 @@ def test_save_report_writes_coverage_with_the_backfill_expression(tmp_path, repo
     changes = conn.total_changes
     run = db.create_run(conn, report["code"])
     assert conn.total_changes - changes == 1  # No derived UPDATE for a queued run without identity.
+    body = {k: v for k, v in report["body"].items() if k not in ("material_sha256", "review_binding")}
     db.save_report(conn, run, report["code"], report["name"], report["period"], report["passed"],
-                   report["verdict"], report["body"] | {"schema_version": 2, "judgment": model_profile.judgment_identity()})
+                   report["verdict"], body | {"schema_version": 2, "judgment": model_profile.judgment_identity()})
     assert_derived(conn)
     assert conn.execute("SELECT coverage FROM reports").fetchone()[0] == "2026-06-30"
     conn.close()

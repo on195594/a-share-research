@@ -23,13 +23,12 @@ from a_share_research.checking import check
 from a_share_research.core.json_schema import strict_tool_schema
 from a_share_research.drafts import program_valuation
 from a_share_research.evidence import EvidenceError
-from a_share_research.gate import digest
 from a_share_research.material import Material
 from a_share_research.model_profile import ActiveProfile, load_active
 from a_share_research.prompts import render_prompt, schema_facts
 from a_share_research.report import SourceDoc
 from a_share_research.research_tools import EVIDENCE_TOOLS, TOOLS, EvidenceSession
-from a_share_research.reviewing import ReviewFormatError, ReviewLedger
+from a_share_research.reviewing import ReviewFormatError, ReviewLedger, public_issues
 
 log = logging.getLogger(__name__)
 CONTEXT_URI = "research://run/context"
@@ -211,8 +210,6 @@ class RiskResolution(Input):
 
 class ReviewDecisionInput(Input):
     version: Literal[1]
-    draft_sha256: Text
-    material_sha256: Text
     issues: list[ReviewIssue]
     resolutions: list[Resolution]
     risk_resolutions: list[RiskResolution]
@@ -229,12 +226,12 @@ STANCE_SCHEMA = DRAFT_SCHEMA["properties"]["stance"]
 
 CONTROL_TOOLS = [
     types.Tool(name="submit_draft",
-               description="提交完整研究稿及可选 rebuttals，由程序无条件执行机械核查并绑定本次材料；通过后触发独立复核。",
+               description="提交完整研究稿及可选 rebuttals，由程序无条件执行机械核查；通过后触发独立复核。",
                input_schema=SUBMISSION_SCHEMA),
     types.Tool(name="revise_draft",
                description="按 RFC 6902 JSON Patch 修改上一份提交稿（只用于修改上一份提交稿；edits 仅支持 add/remove/replace，path 是 JSON Pointer，例如 /risks/2/cites/0，数组末尾追加用 /-）；应用补丁后走与 submit_draft 相同的结构校验、机械核查与独立复核，可选附 rebuttals。",
                input_schema=REVISION_SCHEMA),
-    types.Tool(name="review_decide", description="提交绑定本轮草稿与材料的完整复核决议。", input_schema=REVIEW_SCHEMA),
+    types.Tool(name="review_decide", description="提交本轮完整复核决议。", input_schema=REVIEW_SCHEMA),
     record_call_tool(("author", "review")),
 ]
 STAGE_TOOLS = {
@@ -304,9 +301,9 @@ def author_prompt(material: Material, *, material_block: str,
                     material_block=material_block, **schema_facts(material))
 
 
-def review_prompt(material: Material, report: dict, binding: dict, *,
+def review_prompt(material: Material, report: dict, review_request: dict, *,
                   material_block: str, valuation: str) -> dict[str, str]:
-    return _prompts("review", binding=json.dumps(binding, ensure_ascii=False),
+    return _prompts("review", review_request=json.dumps(review_request, ensure_ascii=False),
                     report=json.dumps(report, ensure_ascii=False, indent=1),
                     program_valuation=valuation, material_block=material_block,
                     # Only the reviewer judges absence claims; the author already saw each tool result.
@@ -333,8 +330,9 @@ class ResearchSession:
         self.stage = "author"
         self.draft: dict | None = None
         self._raw_draft: dict | None = None
+        self.draft_seq = 0
+        self.reviewed_seq: int | None = None
         self.problems: list[dict] = []
-        self.reviewed_binding: tuple[str, str] | None = None
         self.failure: dict | None = None
         self.last_error_kind: str | None = None
         self._chains: dict[str, tuple[int, str]] = {}
@@ -348,11 +346,10 @@ class ResearchSession:
             self._material_blocks[include_methods] = self.material.prompt_block(include_methods=include_methods)
         return self._material_blocks[include_methods]
 
-    def _stage(self, stage: str) -> str | None:
-        sha = self.evidence.flush()
+    def _stage(self, stage: str) -> None:
+        self.evidence.flush()
         self.stage = stage
         db.update_run(self.conn, self.run_id, step=stage)
-        return sha
 
     def _context(self):
         block = self.material_block()
@@ -390,20 +387,21 @@ class ResearchSession:
         candidate, problems, summary = self._check_submission(draft, rebuttals)
         self._raw_draft = raw
         self.draft = candidate
-        self.reviewed_binding = None
+        self.draft_seq += 1
+        self.reviewed_seq = None
         if problems:
             self.problems = problems + self.ledger.pending()
             if any(p.get("type") == "source_input" for p in self.problems):
                 self._stage("check")
-                return {"status": "failed", "problems": self.problems}
-            return {"status": "rejected", "stage": "check", "problems": self.problems,
-                    "pending_issues": self.ledger.pending(), "program_valuation": summary}
+                return {"status": "failed", "problems": public_issues(self.problems)}
+            return {"status": "rejected", "stage": "check", "problems": public_issues(self.problems),
+                    "pending_issues": public_issues(self.ledger.pending()), "program_valuation": summary}
         self.problems = []
-        sha = self._stage("review")
+        self._stage("review")
         self._chains.pop("review", None)
-        binding = self.ledger.request(candidate, sha or self.material.snapshot()["sha256"])
+        request = self.ledger.request(candidate)
         return {"status": "review", **review_prompt(
-            self.material, candidate, binding, material_block=self.material_block(include_methods=False),
+            self.material, candidate, request, material_block=self.material_block(include_methods=False),
             valuation=program_valuation(candidate, self.material))}
 
     def _revise(self, args: dict) -> types.CallToolResult:
@@ -424,15 +422,14 @@ class ResearchSession:
         return _receipt(self._submit(candidate, args.get("rebuttals")))
 
     def _review(self, args: dict) -> dict:
-        if self.stage != "review" or self.draft is None or self.reviewed_binding is not None:
+        if self.stage != "review" or self.draft is None or self.reviewed_seq is not None:
             raise ReviewFormatError("请先提交一份通过机械核查、等待复核的报告")
-        sha = self.material.snapshot()["sha256"]
-        self.problems = self.ledger.accept(args, self.draft, self.material.source_registry(), self.material.table, sha)
-        self.reviewed_binding = (args["draft_sha256"], sha)
+        self.problems = self.ledger.accept(args, self.draft, self.material.source_registry(), self.material.table)
+        self.reviewed_seq = self.draft_seq
         if self.problems:
             self.ledger.protect_risks(self.draft)
             self._stage("author")
-            return {"status": "rejected", "stage": "review", "problems": self.problems,
+            return {"status": "rejected", "stage": "review", "problems": public_issues(self.problems),
                     "program_valuation": _valuation_summary(self.draft, self.material)}
         return {"status": "complete", "problems": []}
 
@@ -455,26 +452,22 @@ class ResearchSession:
         self.last_error_kind = kind
         return {"call_id": call_id}
 
-    def finish(self) -> tuple[dict, list[dict], report.ReviewBinding]:
-        """Bind delivery to the exact snapshot checked now, not to an earlier review or EOF."""
-        snapshot = self.material.snapshot()
-        sha = snapshot["sha256"]
+    def finish(self) -> tuple[dict, list[dict], bool]:
+        """Require the final draft to match the latest accepted review sequence."""
         if self.failure:
             raise RuntimeError(self.failure["message"])
         problems = self.problems
-        if self.reviewed_binding is None and not problems and self.stage == "review" and "review" in self._chains:
+        if self.reviewed_seq is None and not problems and self.stage == "review" and "review" in self._chains:
             # Pi may reject tool arguments locally, before review_decide reaches the worker.
             problems = self.ledger.pending() + [{"where": "review", "type": "review_format", "problem": "复核未提交有效的整轮决议"}]
-        missing = "研究未提交稿件或终稿缺少绑定本次材料的独立复核"
+        missing = "研究未提交稿件或终稿缺少独立复核"
         if self.draft is None:
             raise ValueError(missing)
-        draft_sha = digest(self.draft)
-        reviewed = self.reviewed_binding == (draft_sha, sha)
+        reviewed = self.draft_seq > 0 and self.reviewed_seq == self.draft_seq
         if not reviewed and not problems:
             raise ValueError(missing)
-        db.save_material(self.conn, self.run_id, snapshot)
-        return self.draft, problems, {"draft_sha256": draft_sha, "material_sha256": sha, "completed": reviewed,
-                                      "pending_issue_ids": [i["id"] for i in self.ledger.pending()]}
+        db.save_material(self.conn, self.run_id, self.material.snapshot())
+        return self.draft, problems, reviewed
 
     def _call(self, name, args):
         if name == "record_call":
@@ -519,7 +512,7 @@ class ResearchSession:
                     return _receipt({"error": message}, error=True)
                 return self._call(name, args)
             except ReviewFormatError as exc:
-                if self.stage == "review" and self.reviewed_binding is None:
+                if self.stage == "review" and self.reviewed_seq is None:
                     self.problems = self.ledger.pending() + [{"where": "review", "type": "review_format", "problem": str(exc)}]
                 return _receipt({"error": str(exc)}, error=True)
             except EvidenceError as exc:

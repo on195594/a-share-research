@@ -10,7 +10,6 @@ from pathlib import Path
 from pydantic import ValidationError
 import pytest
 
-from a_share_research.gate import digest
 from a_share_research import db, prompts, research, research_queries, scans, service, sources
 from a_share_research.report import EventReviewRun
 from a_share_research.material import Material
@@ -361,8 +360,7 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
             draft['business'] = draft['methods']
         receipt = session._submit(draft)
         assert receipt['status'] == 'review', receipt
-        session._review(dict(version=1, draft_sha256=digest(draft), material_sha256=material.snapshot()['sha256'],
-                             issues=[], resolutions=[], risk_resolutions=[]))
+        session._review(dict(version=1, issues=[], resolutions=[], risk_resolutions=[]))
 
     from support.reports import load_material
     monkeypatch.setattr(research, 'gather', lambda code: load_material(deepcopy(snapshot)))

@@ -353,7 +353,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     deadline = time.monotonic() + active.profile.limits.run_seconds
     attempt.identity = model_profile.run_identity(
         active.profile.limits.model_calls, profile=active.profile, profile_sha256=active.sha256) | {
-        "replay_of": None, "material_sha256": None}
+        "replay_of": None}
     started_at = run["started_at"] or db.now()
     db.update_run(conn, run_id, status="running", step="gather", started_at=started_at,
                   identity=json.dumps(attempt.identity))
@@ -364,7 +364,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     if stock_codes.normalize_key(material.code) != run["company_key"] or material.doc.code != material.code:
         raise ResearchError("材料与目标公司不一致")
     if holdings:
-        # The frozen acceptance snapshot joins the hashed material.
+        # The frozen acceptance snapshot joins the run's material.
         material.extra["holdings_context"] = True
         material.extra["holdings_snapshot"] = holdings_snapshot
     material.extra["question"] = _request_question(request, payload)
@@ -400,19 +400,18 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
 
 
 def _publish_session(session: ResearchSession, parent_id: int | None, identity: dict) -> None:
-    """Assemble the report body from the finished session and publish it with its review binding."""
+    """Assemble the report body from the finished session and publish it."""
     conn, run_id, material, deadline = session.conn, session.run_id, session.material, session.deadline
     if deadline is None:
         raise runner_process.RunnerError("pipeline_error", "研究会话缺少整体时限")
-    report, problems, binding = session.finish()
-    reviewed = binding["completed"]
+    report, problems, reviewed = session.finish()
     period = _coverage_period(material)
     body: dict = {
         "code": material.code, "name": material.name, "period": period,
         "document": material.doc.info(),
         "pages": sorted(material.pages), "table": material.table, "market_date": material.market_date,
         "calls": conn.execute("SELECT count(*) FROM calls WHERE run_id=?", (run_id,)).fetchone()[0],
-        "review_audit": session.ledger.snapshot(), "review_binding": binding,
+        "review_audit": session.ledger.snapshot(),
         "question": material.extra.get("question", ""), "parent_report_id": parent_id,
         "sources": {k: {"document": v["document"], "pages": sorted(map(int, v["pages"]))}
                     for k, v in material.extra.get("sources", {}).items()},
@@ -420,7 +419,7 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
         "tool_calls": len(material.extra.get("tools", [])),
         "announcement_searches": material.extra.get("announcement_searches", []),
         "methods_used": material.extra.get("methods_used", []),
-        "replay_of": identity["replay_of"], "material_sha256": binding["material_sha256"],
+        "replay_of": identity["replay_of"],
     }
     if "series" in material.extra:
         body["series"] = material.extra["series"]

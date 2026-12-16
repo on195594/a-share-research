@@ -21,7 +21,6 @@ from a_share_research import (
 )
 from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Opening
-from a_share_research.evidence import material_hash
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import registry
 from support.batches import groups
@@ -44,9 +43,8 @@ def publish_sample(conn, report, *, request=UserQuestionRun()):
     # Structural provenance for captured judgments: not an assertion about the historical author's input.
     data = dict(market_date=report['body']['market_date'], capture=report['id'], extra={'context': []})
     db.update_run(conn, run, created_at=report['created_at'], finished_at=report['finished_at'], identity='{"contract":26}')
-    sha = db.save_material(conn, run, dict(version=1, data=data, sha256=material_hash(data)))
-    insert_captured_report(conn, run, code, report['name'], report['period'], True, report['verdict'],
-                   report['body'] | dict(material_sha256=sha))
+    db.save_material(conn, run, dict(version=1, data=data))
+    insert_captured_report(conn, run, code, report['name'], report['period'], True, report['verdict'], report['body'])
     return run
 
 
@@ -752,9 +750,9 @@ def test_material_event_missed_by_older_card_blocks_pair_until_rechecks_cover_it
         data = dict(market_date=day, capture=label, extra={'context': []})
         db.update_run(conn, run, status='done', created_at=f'{day}T11:00:00+08:00',
                       finished_at=f'{day}T11:25:00+08:00', identity='{"contract":26}')
-        sha = db.save_material(conn, run, dict(version=1, data=data, sha256=material_hash(data)))
+        db.save_material(conn, run, dict(version=1, data=data))
         insert_captured_report(conn, run, code, SAMPLES[2]['name'], SAMPLES[2]['period'], True, SAMPLES[2]['verdict'],
-                       SAMPLES[2]['body'] | dict(material_sha256=sha))
+                               SAMPLES[2]['body'])
         report = conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
         conn.execute('UPDATE reports SET created_at=? WHERE id=?', (f'{day}T11:25:00+08:00', report))
         for key, url, title, announced in events:

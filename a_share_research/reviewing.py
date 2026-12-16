@@ -1,4 +1,4 @@
-"""Versioned, draft-bound review decisions. Pure state transitions, never model calls."""
+"""Versioned review decisions. Pure state transitions, never model calls."""
 from copy import deepcopy
 import re
 
@@ -78,6 +78,11 @@ def audit_view(value):
     return clean
 
 
+def public_issues(items):
+    """Strip host-internal draft digests before exposing unresolved issues to models."""
+    return [{k: v for k, v in item.items() if k != "draft_sha256"} for item in items]
+
+
 def binding_view(value):
     if not isinstance(value, dict):
         return None
@@ -118,17 +123,16 @@ class ReviewLedger:
     def risk_changes(self, report):
         return {key: risk for key, risk in self.risks.items() if risk not in report.get("risks", [])}
 
-    def request(self, report, material_sha256):
-        return {"version": 1, "draft_sha256": gate.digest(report), "material_sha256": material_sha256,
-                "unresolved_issues": self.pending(), "changed_risks": self.risk_changes(report)}
+    def request(self, report):
+        return {"version": 1, "unresolved_issues": public_issues(self.pending()),
+                "changed_risks": self.risk_changes(report)}
 
-    def accept(self, payload, report, registry, table, material_sha256):
+    def accept(self, payload, report, registry, table):
         """Validate atomically; malformed or incomplete output leaves all pending issues intact."""
         draft = gate.digest(report)
         # JSON Schema const 1 also accepts 1.0; the protocol requires an integer.
-        if (type(payload["version"]) is not int or payload["draft_sha256"] != draft
-                or payload["material_sha256"] != material_sha256):
-            raise ReviewFormatError("复核格式或草稿/材料绑定无效，未接受解决声明")
+        if type(payload.get("version")) is not int or payload["version"] != 1:
+            raise ReviewFormatError("复核格式无效，未接受解决声明")
 
         def proof(item, *, targets=False, removable=False):
             label = f"{item['id']}："
@@ -164,7 +168,6 @@ class ReviewLedger:
                       removable=original["type"] != "omission" and original["where"] != "missing")
             updated[resolution["id"]] = original | {
                 "status": status, "resolution": _decision_view(resolution),
-                "reviewed_draft_sha256": draft, "reviewed_material_sha256": material_sha256,
             }
 
         changes = self.risk_changes(report)
@@ -182,16 +185,15 @@ class ReviewLedger:
             if (errors := citation_errors(cites, registry, table)) or issue["type"] != "question" and not cites:
                 raise ReviewFormatError(f"issues[{index}]：omission/claim 必须指向有效的已存证据"
                                         + ("：" + "；".join(errors) if errors else ""))
-            clean_issue = issue_view(issue)
+            clean_issue = _strings(issue, ("type", "where", "problem", "importance")) | {"evidence": _cites_view(cites)}
             key = gate.digest(clean_issue)
             if key in seen:
                 raise ReviewFormatError("新增复核问题重复")
             seen.add(key)
             issue_id = f"issue-{len(self.rounds) + 1}-{draft[:12]}-{index + 1}"
-            updated[issue_id] = clean_issue | {"id": issue_id, "status": "unresolved",
-                                                  "draft_sha256": draft, "material_sha256": material_sha256}
+            updated[issue_id] = clean_issue | {"id": issue_id, "status": "unresolved", "draft_sha256": draft}
         self.issues = updated
-        self.rounds.append(_round_view(payload))
+        self.rounds.append(_round_view({k: payload[k] for k in ("version", "issues", "resolutions", "risk_resolutions")}))
         return self.pending()
 
     def snapshot(self):

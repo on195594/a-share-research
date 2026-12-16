@@ -21,8 +21,8 @@ def author_prompt(mat, *, model_calls=36, run_seconds=1800):
                                       model_calls=model_calls, run_seconds=run_seconds)
 
 
-def review_prompt(mat, draft, binding):
-    return research_mcp.review_prompt(mat, draft, binding, material_block=mat.prompt_block(include_methods=False),
+def review_prompt(mat, draft, review_request):
+    return research_mcp.review_prompt(mat, draft, review_request, material_block=mat.prompt_block(include_methods=False),
                                       valuation=drafts.program_valuation(draft, mat))
 
 
@@ -35,7 +35,7 @@ def test_render_prompts_from_captured_material():
         events=[row["raw"] for row in json.loads((DATA / "periodic-announcements.json").read_text())["items"]
                 if row["code"] == mat.code[:6]],
     )
-    binding = ReviewLedger().request(draft, mat.snapshot()["sha256"])
+    review_request = ReviewLedger().request(draft)
     block = mat.prompt_block()
     review_block = mat.prompt_block(include_methods=False)
     author = author_prompt(mat)
@@ -45,9 +45,11 @@ def test_render_prompts_from_captured_material():
     assert "revise_draft" in author["system_prompt"] and "submit_draft" in author["system_prompt"]
     assert "check_draft" not in author["system_prompt"]
     assert "本次研究总预算：最多 36 次模型调用、总时长 30 分钟" in author["prompt"]
-    reviewed = review_prompt(mat, draft, binding)
+    reviewed = review_prompt(mat, draft, review_request)
     assert reviewed.keys() == {"system_prompt", "prompt"} and reviewed["system_prompt"]
-    assert reviewed["prompt"].startswith(f"# 资料\n{review_block}\n\n# 当前复核绑定") and review_block not in reviewed["system_prompt"]
+    assert reviewed["prompt"].startswith(f"# 资料\n{review_block}\n\n# 必须逐项决定的旧问题与风险") and review_block not in reviewed["system_prompt"]
+    review_head = reviewed["system_prompt"] + reviewed["prompt"].split("# 待复核的报告", 1)[0]
+    assert "draft_sha256" not in review_head and "material_sha256" not in review_head
     # The captured catalog has a filing after the starting annual report; only the user prompt names it.
     assert author["prompt"].startswith("起始年报之后已有更新定期报告 ") and "起始年报之后" not in author["system_prompt"]
     assert output_schema(mat) in author["prompt"] and output_schema(mat) not in author["system_prompt"]
@@ -63,9 +65,9 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
     cards = method_cards(DATA / "method-cards")
 
     def stages(case, *, model_calls=36, run_seconds=1800):
-        binding = ReviewLedger().request(draft, case.snapshot()["sha256"])
+        review_request = ReviewLedger().request(draft)
         return (author_prompt(case, model_calls=model_calls, run_seconds=run_seconds),
-                review_prompt(case, draft, binding))
+                review_prompt(case, draft, review_request))
 
     baseline = stages(mat)
     for field, value in (("question", draft["question"]), ("feedback", feedback), ("prior", draft["prior"]),
@@ -111,8 +113,8 @@ def test_two_stage_prefix_bytes_match_across_companies(scan_db):
 
     async def prefixes(mat, draft):
         context, catalog = await start(mat)
-        binding = ReviewLedger().request(draft, mat.snapshot()["sha256"])
-        stages = {"author": context, "review": review_prompt(mat, draft, binding)}
+        review_request = ReviewLedger().request(draft)
+        stages = {"author": context, "review": review_prompt(mat, draft, review_request)}
         assert stages.keys() == context["stage_tools"].keys()
         result = {}
         for name, rendered in stages.items():
@@ -193,24 +195,24 @@ def test_review_prompt_shows_recorded_announcement_searches_only():
     draft = BODY[39]
     mat.extra.update(catalog={key: item["document"] for key, item in draft["sources"].items()},
                      question=draft["question"], gaps=[])
-    binding = ReviewLedger().request(draft, mat.snapshot()["sha256"])
+    review_request = ReviewLedger().request(draft)
     heading = "\n\n# 本次公告目录检索记录（程序记录的查询范围，不是事实来源，不可引证）\n"
 
     # Missing or empty coverage: material block leads so multi-round review keeps prefix cache.
     for extra in ({}, {"announcement_searches": []}):
         case = deepcopy(mat)
         case.extra.update(extra)
-        prompt = review_prompt(case, draft, binding)["prompt"]
-        assert "公告目录检索" not in prompt and prompt.startswith(f"# 资料\n{case.prompt_block(include_methods=False)}\n\n# 当前复核绑定")
+        prompt = review_prompt(case, draft, review_request)["prompt"]
+        assert "公告目录检索" not in prompt and prompt.startswith(f"# 资料\n{case.prompt_block(include_methods=False)}\n\n# 必须逐项决定的旧问题与风险")
 
     # Captured 603606 directory searches, plus one explicitly truncated variant.
     searches = deepcopy(draft["announcement_searches"])
     truncated = searches[1] | {"query": "更正", "truncated": True, "scanned": 150}  # Marked minimal variant.
     mat.extra["announcement_searches"] = [*searches, truncated]
-    prompts = review_prompt(mat, draft, binding)
+    prompts = review_prompt(mat, draft, review_request)
     prompt = prompts["prompt"]
     after_block = prompt.split(f"# 资料\n{mat.prompt_block(include_methods=False)}", 1)[1]
-    section = after_block.split("\n\n# 当前复核绑定", 1)[0]
+    section = after_block.split("\n\n# 必须逐项决定的旧问题与风险", 1)[0]
     lines = section.removeprefix(heading).split("\n")
     assert section.startswith(heading) and lines[:3] == [
         "- 603606：2026-04-30 至 2026-10-27，全部标题，扫描目录 7 条，未截断",

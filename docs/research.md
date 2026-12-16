@@ -49,7 +49,7 @@
 
 - **单会话成文**：普通单股研究由 `author` 在一个会话内自主取证、计算并成文。`submit_draft` 提交完整草稿并执行机械核验硬门，`revise_draft` 以 RFC 6902 JSON Patch 修改上一份提交稿后走同一校验与硬门；未通过的问题直接退回原会话，`source_input` 冲突直接失败。通过后进入独立 `review`，复核退稿同样回到作者会话补证、用 `revise_draft` 局部改稿或 `submit_draft` 整稿重提（可在 `rebuttals` 中附出处反驳）；`review_rounds` 只计实际独立复核次数。成文以核心判断开篇，依次给出支撑证据、财务估值影响与待核事项；纯假设支撑的数字在同句写明条件标记，保留核心反证与数据缺口。
 - **机械检查与独立复核**：各阶段共享来源身份与已读页。Runner 从 `research://run/context` 读取 `stage_tools` 与 `compute_tools`，用 MCP 导出的工具 Schema 组装工具表，作者全程持有同一工具集合。[`checking.py`](../a_share_research/checking.py)（配合 [`evidence.py`](../a_share_research/evidence.py)）逐处校验引文页窗、逐字摘录、表行期间与正文数字出处（单位、正负号与计算输入在调用 `calculate` 时由 [`research_tools.py`](../a_share_research/research_tools.py) 核验）。正文条目只用本条出处，摘要可用通过核验的出处和全表。若同一数字同时有事实与假设支持，按事实处理；测算中的事实输入不因结果依赖假设而变成假设。通过机械检查后由独立复核员核验事实支持度、因果自洽、公告检索覆盖及重大遗漏；作者在 `rebuttals` 中的反驳由独立复核员逐项裁决（`resolved` / `dismissed` / `unresolved`）。
-- 新报告（版本标签 28）在 `db.save_report` 按 `CurrentReport` 校验正文、立场、估值结果和证据行，不再要求 `material_sha256`、`replay_of` 与 `review_binding`。历史报告由 `load_report_body` 按 `StoredReport` 原样读取，未记录的立场、估值结果与前序引用返回 `None`，保留原有 `relative` 与 `producer`。读取方优先读 `reports.body`，缺键时回退历史 `runs.material`；无材料页文时引文只链接原文 PDF，不标定匹配页。事件公告核对读取稿件的 `SourceDoc.disposition`，结案条件见[公告复核](#论点卡披露扫描与买卖复核)。
+- 复核按宿主内存草稿序号绑定（新提交即失效；复核阶段无取证工具，材料不变），`runs.material` 仅作无哈希记录。新报告（版本 28）按 `CurrentReport` 校验，不写 `material_sha256` 与 `review_binding`；历史报告经 `load_report_body` 按 `StoredReport` 兼容读取，读取方优先读 `reports.body`，缺页文时引文只链 PDF。事件处置读 `SourceDoc.disposition`，见[公告复核](#论点卡披露扫描与买卖复核)。
 - **交付门禁（契约 20 起）**：末稿通过机械检查且完成复核时，未解 `omission` 及位于 `answer[i]`、`prior_status[i]`、`gaps[i]`、`valuation`、`missing` 的未解 `question` 作为具名缺口（`open_questions`）随报告透明交付；未解 `claim` 与其余位置 `question` 阻断发布，失败记录保留阶段诊断与已核实事实（见 [`drafts.py`](../a_share_research/drafts.py)）。诊断优先展示已存 `problems`（含空列表），缺字段时才从按公开字段过滤后的复核记录提取未决项。
 
 ## 接续研究、议程账本与归因
@@ -75,4 +75,4 @@
 
 ## 方法库与评估集
 
-[`method-cards/`](../method-cards/) 提供经 [共享 Wiki](https://github.com/on195594/wiki/tree/main/concepts/company-analysis) 提炼的分析视角与边界清单（非公司事实出处）；单股研究启动时冻结数据库内已生效的盲研纠错方法，并默认并入仓内 `method-cards/` 的稳定卡（可用 `METHOD_CARDS_DIR` 覆写，覆写内容可在冻结材料的 `method_catalog` 中溯源）。方法卡日常微调按[分级验证](../AGENTS.md#分级验证与发布)处理；仅当判断语义有实质变化时递增 `JUDGMENT_CONTRACT` 标签供离线记分分组。[`research.py`](../a_share_research/research.py) 维护含范围外反例的固定评估集，[评估产物](../a_share_research/eval_report.py)逐股记录状态、阶段调用、耗时与 token 变化；评估通过率按纳入范围另算，范围外反例单独验收。
+[`method-cards/`](../method-cards/) 提供经 [共享 Wiki](https://github.com/on195594/wiki/tree/main/concepts/company-analysis) 提炼的分析视角与边界清单（非公司事实出处）；单股研究启动时冻结数据库内已生效的盲研纠错方法，并默认并入仓内 `method-cards/` 的稳定卡（可用 `METHOD_CARDS_DIR` 覆写，覆写内容可在材料记录的 `method_catalog` 中溯源）。方法卡日常微调按[分级验证](../AGENTS.md#分级验证与发布)处理；仅当判断语义有实质变化时递增 `JUDGMENT_CONTRACT` 标签供离线记分分组。[`research.py`](../a_share_research/research.py) 维护含范围外反例的固定评估集，[评估产物](../a_share_research/eval_report.py)逐股记录状态、阶段调用、耗时与 token 变化；评估通过率按纳入范围另算，范围外反例单独验收。

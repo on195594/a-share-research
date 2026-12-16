@@ -92,6 +92,9 @@ def test_loading_retains_unknown_historical_metadata():
 @pytest.mark.parametrize(('field', 'value'), [
     ('relative', {'call': '跑输', 'confidence': 65}),
     ('producer', {'kind': 'external', 'key_id': 1, 'submission_id': 1, 'account_aware': False}),
+    ('material_sha256', 'a' * 64),
+    ('review_binding', {'draft_sha256': 'b' * 64, 'material_sha256': 'a' * 64,
+                        'completed': True, 'pending_issue_ids': []}),
 ])
 def test_historical_fields_are_readable_but_rejected_in_current_reports(field, value):
     current = {'schema_version': 2, 'code': '600519.SH', 'name': '贵州茅台', 'period': '2025-12-31',

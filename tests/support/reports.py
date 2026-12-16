@@ -1,7 +1,6 @@
 """Real 贵州茅台2025年报 excerpts and a report builder for citation checks."""
 from copy import deepcopy
 
-from a_share_research.evidence import material_hash
 from a_share_research.material import Material, ResearchError
 from a_share_research.sources import Document
 
@@ -11,8 +10,6 @@ def load_material(snapshot: dict) -> Material:
     if snapshot.get("version") not in (1, 2):
         raise ResearchError("不支持的材料快照版本")
     data = snapshot["data"]
-    if material_hash(data) != snapshot["sha256"]:
-        raise ResearchError("材料快照哈希不匹配")
     return Material(
         code=data["code"], name=data["name"], doc=Document(**data["doc"]),
         pages={int(n): text for n, text in data["pages"].items()},

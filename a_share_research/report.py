@@ -368,7 +368,6 @@ class ReportFields(TypedDict, total=False):
     market_date: str  # Program: frozen market date.
     calls: int  # Program: model call count.
     review_audit: dict  # Program: independently checked review ledger.
-    review_binding: ReviewBinding  # Optional legacy review-to-evidence digest binding; omitted on new reports.
     stop_reasons: list[StopReason]  # Program: acquisition stop records.
     question: str  # Program: frozen user research question.
     gaps: list  # Model and program: unresolved evidence gaps; item types are checking's job, so a
@@ -377,7 +376,6 @@ class ReportFields(TypedDict, total=False):
     announcement_searches: list[dict]  # Program: announcement search coverage.
     methods_used: list[dict]  # Program: retrieved research methods.
     replay_of: int | None  # Optional legacy replay source task; omitted on new reports.
-    material_sha256: str  # Optional legacy material digest; omitted on new reports.
     verdict: str  # Model: checked conclusion.
     summary: str  # Model: checked summary.
     business: list[Item]  # Model: business analysis entries.
@@ -413,6 +411,8 @@ class _HistoricalFields(TypedDict, total=False):
     judgment: SavedJudgment  # Program: frozen judgment contract and configured model identities.
     relative: dict  # Retired in 2026-11. Preserve the original display.
     producer: Producer
+    review_binding: ReviewBinding  # Legacy review-to-evidence digest binding; omitted on new reports.
+    material_sha256: str  # Legacy material digest; omitted on new reports.
 
 
 @with_config(extra="allow", allow_inf_nan=False, hide_input_in_errors=True)

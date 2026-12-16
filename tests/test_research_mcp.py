@@ -190,7 +190,7 @@ async def test_revise_draft_errors_preserve_raw_draft_and_fix_mechanical_rejecti
     bad = deepcopy(good)
     bad["summary"] = good["summary"].replace("1720.54", "9120.54")
     expected_val = valuation.program_summary(good["valuation"], run.material.table, run.material.market_date)
-    before_sha = run.material.snapshot()["sha256"]
+    before_snapshot = deepcopy(run.material.snapshot())
     assert expected_val and "hurdle_price" in expected_val
 
     async with connected(run) as client:
@@ -266,21 +266,22 @@ async def test_revise_draft_errors_preserve_raw_draft_and_fix_mechanical_rejecti
         assert not fixed.is_error
         assert fixed.structured_content["status"] == "review"
         assert run.stage == "review" and run.draft == good and run._raw_draft == good
-        assert digest(good) in fixed.structured_content["prompt"]
-        assert run.material.snapshot()["sha256"] == before_sha
+        assert digest(good) not in fixed.structured_content["prompt"]
+        assert "draft_sha256" not in fixed.structured_content["prompt"]
+        assert "material_sha256" not in fixed.structured_content["prompt"]
+        assert run.material.snapshot() == before_snapshot and "sha256" not in before_snapshot
 
 
-@pytest.mark.parametrize("defect", ["draft_hash", "issue_location"])
+@pytest.mark.parametrize("defect", ["extra_hash", "issue_location"])
 async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db, defect):
     run = bind(scan_db)
     good = draft()
-    mat_sha = run.material.snapshot()["sha256"]
+    before_snapshot = deepcopy(run.material.snapshot())
     prices_text = program_valuation(good, run.material)
     prices_summary = valuation.program_summary(good["valuation"], run.material.table, run.material.market_date)
     assert "hurdle_price" in prices_text and prices_summary
 
-    decision = {"version": 1, "draft_sha256": digest(good), "material_sha256": mat_sha,
-                "issues": [], "resolutions": [], "risk_resolutions": []}
+    decision = {"version": 1, "issues": [], "resolutions": [], "risk_resolutions": []}
     question = {"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
                 "importance": "关系到现金转化判断。", "evidence": []}
 
@@ -300,7 +301,8 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
         review = submitted.structured_content
         assert review.keys() == {"status", "system_prompt", "prompt"} and review["status"] == "review"
         assert PROTOCOL in review["system_prompt"] and prices_text in review["prompt"]
-        assert digest(good) in review["prompt"] and mat_sha in review["prompt"]
+        assert digest(good) not in review["prompt"]
+        assert "draft_sha256" not in review["prompt"] and "material_sha256" not in review["prompt"]
         assert run.stage == "review"
 
         # 3) Malformed review_decide responses are rejected without mutating the ledger.
@@ -310,8 +312,8 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
             invalid = await client.call_tool("review_decide", broken)
             assert invalid.is_error and not run.ledger.rounds and run.draft == good and run.stage == "review"
 
-        if defect == "draft_hash":
-            invalid = decision | {"draft_sha256": "0" * 64}
+        if defect == "extra_hash":
+            invalid = decision | {"draft_sha256": digest(good), "material_sha256": "0" * 64}
         else:
             invalid = decision | {"issues": [{"type": "question", "where": "risks[0] / risks[1]",
                                                "problem": "现金流是否持续下降？", "importance": "影响结论", "evidence": []}]}
@@ -323,8 +325,11 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
         # 4) Review rejects with a question; session returns to author and protects original risks.
         reviewed = await client.call_tool("review_decide", decision | {"issues": [question]})
         assert not reviewed.is_error
+        assert "draft_sha256" not in json.dumps(reviewed.structured_content)
         assert reviewed.structured_content == {
-            "status": "rejected", "stage": "review", "problems": run.problems, "program_valuation": prices_summary,
+            "status": "rejected", "stage": "review",
+            "problems": [{k: v for k, v in p.items() if k != "draft_sha256"} for p in run.problems],
+            "program_valuation": prices_summary,
         }
         assert run.stage == "author"
         assert scan_db.execute("SELECT step FROM runs WHERE id=?", (run.run_id,)).fetchone()[0] == "author"
@@ -375,7 +380,6 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
         assert "repair_rebuttals" not in run._raw_draft and run._raw_draft == updated_draft
         risk_id, = run.ledger.risk_changes(run.draft)
         round2 = await client.call_tool("review_decide", decision | {
-            "draft_sha256": digest(run.draft),
             "resolutions": [{"id": issue_id, "status": "unresolved", "reason": question["problem"]}],
             "risk_resolutions": [{"id": risk_id, "status": "retained", "targets": ["risks[0]"],
                                   "evidence": risk["cites"], "reason": revised["text"]}],
@@ -388,18 +392,18 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
         assert not resubmitted2.is_error and resubmitted2.structured_content["status"] == "review"
         assert "repair_rebuttals" not in run.draft
         accepted = await client.call_tool("review_decide", decision | {
-            "draft_sha256": digest(run.draft),
             "resolutions": [rebuttal | {"status": "dismissed"}],
             "risk_resolutions": [{"id": risk_id, "status": "retained", "targets": ["risks[0]"],
                                   "evidence": risk["cites"], "reason": revised["text"]}],
         })
         assert not accepted.is_error and accepted.structured_content["status"] == "complete"
 
-    final, problems, final_binding = run.finish()
-    assert final == updated_draft and not problems
-    assert final_binding == {"draft_sha256": digest(updated_draft), "material_sha256": mat_sha,
-                             "completed": True, "pending_issue_ids": []}
-    assert saved_material(scan_db, run.run_id).snapshot()["sha256"] == mat_sha
+    final, problems, reviewed_ok = run.finish()
+    assert final == updated_draft and not problems and reviewed_ok is True
+    audit = run.ledger.snapshot()
+    assert all("material_sha256" not in i and "reviewed_material_sha256" not in i and "reviewed_draft_sha256" not in i
+               for i in audit["issues"])
+    assert saved_material(scan_db, run.run_id).snapshot() == before_snapshot
 
 
 async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db):
@@ -434,21 +438,29 @@ async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db)
             assert run.draft is None and run._raw_draft is None and run.stage == "author"
 
 
-async def test_delivery_rechecks_reviewed_material_after_eof(scan_db):
-    run = bind(scan_db)
+async def test_submitting_new_draft_after_approved_review_invalidates_reviewed_state(scan_db):
     good = draft()
-    async with connected(run) as client:
-        submission = await client.call_tool("submit_draft", {"draft": good})
-        assert submission.structured_content["status"] == "review"
-        accepted = await client.call_tool("review_decide", {
-            "version": 1, "draft_sha256": digest(good), "material_sha256": run.material.snapshot()["sha256"],
-            "issues": [], "resolutions": [], "risk_resolutions": [],
-        })
-        assert accepted.structured_content["status"] == "complete"
-    del run.material.pages[9]
+    ok_decision = {"version": 1, "issues": [], "resolutions": [], "risk_resolutions": []}
+
+    # 1) A new passing draft submitted after an approved review cannot inherit the earlier approval.
+    run1 = bind(scan_db)
+    async with connected(run1) as client:
+        assert (await client.call_tool("submit_draft", {"draft": good})).structured_content["status"] == "review"
+        assert (await client.call_tool("review_decide", ok_decision)).structured_content["status"] == "complete"
+        assert (await client.call_tool("submit_draft", {"draft": good | {"gaps": ["补证"]}})).structured_content["status"] == "review"
     with pytest.raises(ValueError, match="独立复核"):
-        run.finish()
-    assert 9 in saved_material(scan_db, run.run_id).pages
+        run1.finish()
+
+    # 2) A new mechanically failing draft submitted after an approved review is delivered as unreviewed.
+    run2 = bind(scan_db)
+    bad = good | {"summary": good["summary"].replace("1720.54", "9120.54")}
+    async with connected(run2) as client:
+        assert (await client.call_tool("submit_draft", {"draft": good})).structured_content["status"] == "review"
+        assert (await client.call_tool("review_decide", ok_decision)).structured_content["status"] == "complete"
+        rejected = await client.call_tool("submit_draft", {"draft": bad})
+        assert rejected.structured_content["status"] == "rejected" and rejected.structured_content["stage"] == "check"
+    final, problems, reviewed = run2.finish()
+    assert final["summary"] == bad["summary"] and problems and reviewed is False
 
 
 async def test_rejects_bad_arguments_before_download_and_caches_fetches(scan_db, monkeypatch):
@@ -570,8 +582,8 @@ async def test_mechanical_source_conflict_returns_failed_report(scan_db):
     async with connected(run) as client:
         result = await client.call_tool("submit_draft", {"draft": draft()})
         assert not result.is_error and result.structured_content["status"] == "failed"
-    _, problems, binding = run.finish()
-    assert not binding["completed"] and problems[0]["type"] == "source_input"
+    _, problems, reviewed = run.finish()
+    assert not reviewed and problems[0]["type"] == "source_input"
 
 
 async def test_runner_audit_round_trip_including_failed_completion(scan_db):
@@ -670,7 +682,7 @@ async def test_same_session_author_compacts_call_chain_and_review_dedups_materia
         })).structured_content["call_id"]
 
         rev_reject = (await client.call_tool("review_decide", {
-            "version": 1, "draft_sha256": digest(draft()), "material_sha256": run.material.snapshot()["sha256"],
+            "version": 1,
             "issues": [{"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
                         "importance": "关系到现金转化判断。", "evidence": []}],
             "resolutions": [], "risk_resolutions": [],

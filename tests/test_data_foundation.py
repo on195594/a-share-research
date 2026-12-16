@@ -133,7 +133,7 @@ def test_two_starts_at_once_migrate_once_and_both_open(tmp_path):
 def test_integrity_reports_dangling_and_cross_company_relations(tmp_path):
     conn, parent_run = research_db(tmp_path)
     insert_captured_report(conn, parent_run, MATERIAL.code, MATERIAL.name, MATERIAL.doc.period, True, None,
-                   {"table": MATERIAL.table, "material_sha256": MATERIAL.snapshot()["sha256"]})
+                           {"table": MATERIAL.table})
     parent = conn.execute("SELECT id FROM reports").fetchone()[0]
     other = db.create_run(conn, "000333.SZ")
     conn.execute("UPDATE runs SET request = ? WHERE id = ?", (json.dumps({"parent_report_id": 999}), other))

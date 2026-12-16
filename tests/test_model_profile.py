@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from a_share_research.gate import digest
 from a_share_research import capital_decide, capital_recommendations, db, model_profile, research, runner_process
 from a_share_research.model_profile import PROFILE, PROFILE_PATH, PROFILE_SHA256
 from support.reports import MATERIAL, report
@@ -100,13 +99,15 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
         assert session.active_profile == active
         session.draft = draft
         session.problems = []
-        session.reviewed_binding = (digest(draft), session.material.snapshot()["sha256"])
+        session.draft_seq = session.reviewed_seq = 1
 
     monkeypatch.setattr(research.runner_process, "run_research", reviewed)
     research.execute(conn, run_id)
     frozen = json.loads(conn.execute("SELECT identity FROM runs WHERE id=?", (run_id,)).fetchone()[0])
     body = json.loads(conn.execute("SELECT body FROM reports WHERE run_id=?", (run_id,)).fetchone()[0])
     assert frozen["profile_sha256"] == active.sha256
+    assert "material_sha256" not in frozen
+    assert "material_sha256" not in body and "review_binding" not in body
     assert frozen["author"]["reasoning"] == "high"
     assert body["judgment"]["profile_sha256"] == active.sha256
     assert body["judgment"]["author"]["reasoning"] == "high"

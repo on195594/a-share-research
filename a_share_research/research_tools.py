@@ -862,13 +862,12 @@ class EvidenceSession:
                             "stage": stage, "seconds": round(time.monotonic() - started, 3)})
         self._dirty = True
 
-    def flush(self) -> str | None:
-        """Return a digest only when we took a fresh snapshot at this boundary."""
+    def flush(self) -> None:
+        """Persist the latest material snapshot when evidence changed since the last flush."""
         if not self._dirty:
-            return None
-        sha = db.save_material(self.conn, self.run_id, self.material.snapshot())
+            return
+        db.save_material(self.conn, self.run_id, self.material.snapshot())
         self._dirty = False
-        return sha
 
     def call(self, name: str, args: dict, stage: str) -> tuple[dict, bool]:
         started = time.monotonic()

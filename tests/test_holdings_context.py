@@ -268,7 +268,7 @@ def test_weight_needs_a_stored_close_and_a_verified_total():
     assert overview._weight(position, close, asset | {'portfolio_value': '0'})['reason'] == '已核实总资产不为正'
 
 
-def test_snapshot_renders_for_research_without_account_identity_and_hashes_snapshot(conn):
+def test_snapshot_renders_for_research_without_account_identity_and_saves_snapshot(conn):
     from support.reports import MATERIAL, load_material
     from copy import deepcopy
 
@@ -289,13 +289,13 @@ def test_snapshot_renders_for_research_without_account_identity_and_hashes_snaps
     assert '海缆订单' in block and '受理时在仓' in block and '不能推定企业价值' in block
     assert 'frozen_at' not in block
     assert 'secret-account' not in block and 'revision_version' not in block
-    assert aware.snapshot()['sha256'] != blind.snapshot()['sha256']
+    assert aware.snapshot() != blind.snapshot() and 'sha256' not in aware.snapshot()
 
     run_id = db.create_run(conn, aware.code, status='failed')
     db.save_material(conn, run_id, aware.snapshot())
     saved = json.loads(conn.execute('SELECT material FROM runs WHERE id=?', (run_id,)).fetchone()[0])
     restored = load_material(saved)
-    assert saved['sha256'] == aware.snapshot()['sha256']
+    assert saved == json.loads(json.dumps(aware.snapshot()))
     assert restored.extra['holdings_snapshot'] == held and restored.prompt_block() == block
 
 

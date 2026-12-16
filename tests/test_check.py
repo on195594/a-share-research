@@ -63,14 +63,14 @@ def test_reference_ids_in_text_are_flagged():
 
 def test_snapshot_preserves_prompt_and_checks():
     snapshot = json.loads(json.dumps(MATERIAL.snapshot(), ensure_ascii=False))
+    assert set(snapshot) == {"version", "data"}
     restored = load_material(snapshot)
     assert restored.prompt_block() == MATERIAL.prompt_block()
     assert restored.raw_pages == MATERIAL.raw_pages
     # Check unit conversion and wrapped quotes on both original and restored material.
     assert check(report(), restored) == check(report(), MATERIAL) == []
-    snapshot["data"]["table"].pop()
-    with pytest.raises(ResearchError, match="哈希"):
-        load_material(snapshot)
+    with pytest.raises(ResearchError, match="版本"):
+        load_material(snapshot | {"version": 99})
 
 
 @pytest.mark.parametrize("include_supplements", [False, True])
@@ -96,7 +96,7 @@ def test_material_prompt_preserves_captured_base_disclosure_identity(include_sup
             assert json.dumps(value["document"], ensure_ascii=False) in prompt
     assert material.snapshot() == before
     restored = load_material(json.loads(json.dumps(before)))
-    assert restored.prompt_block() == prompt and restored.snapshot()["sha256"] == before["sha256"]
+    assert restored.prompt_block() == prompt and restored.snapshot() == before and "sha256" not in before
 
 
 def test_material_prompt_keeps_unknown_url_and_actual_read_pages():

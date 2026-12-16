@@ -21,7 +21,6 @@ from a_share_research.industry import industry_cache_path
 from support.batches import groups as tracked_groups
 from a_share_research.core.providers.sina_quotes import PriceQuote
 from a_share_research.policy.portfolio_scenario import Leg, adjudicate
-from a_share_research.evidence import material_hash
 from support.policy import initialize_open_baselines, scoped_parameters
 
 
@@ -1197,7 +1196,7 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
 
 def _publish_blind_fixture(conn, code: str, *, close: float, support: float, horizon: float,
                            created_at: datetime, paired: bool = True, annual_return: float = 0.18) -> None:
-    """Publish a single or paired blind report carrying full valuation.at inputs and canonical material_sha256."""
+    """Publish a single or paired blind report carrying full valuation.at inputs."""
     probs = {'保守': 0.25, '中性': 0.5, '乐观': 0.25}
     cap = close * 10
     target = 0.04 if code == '600991' else annual_return
@@ -1226,9 +1225,8 @@ def _publish_blind_fixture(conn, code: str, *, close: float, support: float, hor
         data = dict(market_date=created_at.date().isoformat(), capture=f'{code}-{idx}-{req_at}', extra={'context': []})
         db.update_run(conn, run_id, created_at=req_at, finished_at=fin_at,
                       identity=json.dumps({'contract': contract.JUDGMENT_CONTRACT}))
-        sha = db.save_material(conn, run_id, dict(version=1, data=data, sha256=material_hash(data)))
-        insert_captured_report(conn, run_id, code, f'样本{code}', '2026-09-30', True,
-                               body['verdict'], body | dict(material_sha256=sha))
+        db.save_material(conn, run_id, dict(version=1, data=data))
+        insert_captured_report(conn, run_id, code, f'样本{code}', '2026-09-30', True, body['verdict'], body)
 
 
 def test_model_compacts_held_switches_without_losing_sizes_or_caveats(account, monkeypatch):
@@ -1551,7 +1549,7 @@ def test_none_threshold_slot_scan_coverage_cutoff_and_single_adjudication(accoun
         data = dict(market_date=created_at.date().isoformat(), capture=f'{code}-{req_at}', extra={'context': []})
         db.update_run(conn, run_id, created_at=req_at, finished_at=fin_at,
                       identity=json.dumps({'contract': contract.JUDGMENT_CONTRACT}))
-        sha = db.save_material(conn, run_id, dict(version=1, data=data, sha256=material_hash(data)))
+        db.save_material(conn, run_id, dict(version=1, data=data))
         v2 = dict(
             rule='v2', probabilities={'保守': 0.25, '中性': 0.5, '乐观': 0.25},
             annual_return=0.18, zone='测算支持区', support_below=support_below,
@@ -1565,8 +1563,7 @@ def test_none_threshold_slot_scan_coverage_cutoff_and_single_adjudication(accoun
             ),
             risks=[dict(text='成本波动')], gaps=['核实下期订单'],
         )
-        return insert_captured_report(conn, run_id, code, f'样本{code}', '2026-09-30', True,
-                                      body['verdict'], body | dict(material_sha256=sha))
+        return insert_captured_report(conn, run_id, code, f'样本{code}', '2026-09-30', True, body['verdict'], body)
 
     # On day_prior, both cards of 600996 have numeric thresholds (11.0, 11.5); on day_today, older card's wait price expires with no support_below -> [11.0, None]!
     monkeypatch.setattr(db, 'now', lambda: day_prior.isoformat())

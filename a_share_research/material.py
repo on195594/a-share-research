@@ -12,7 +12,6 @@ from a_share_research.disclosure_checks import IDENTITY_CONFLICT_REASON
 from a_share_research.prompts import render_prompt
 from a_share_research.report import RunIntent
 from a_share_research.sources import Document
-from a_share_research.evidence import material_hash
 
 # (id, label, unit, statement, column, divisor)
 METRICS = [
@@ -88,7 +87,7 @@ class Material:
     table: list[dict]
     market_date: str
     extra: dict = field(default_factory=dict)
-    intent: RunIntent | None = None  # Run metadata, independent of the frozen material hash.
+    intent: RunIntent | None = None  # Run metadata, outside the stored material snapshot.
 
     def snapshot(self) -> dict:
         data = {
@@ -99,7 +98,7 @@ class Material:
         }
         if self.extra:
             data["extra"] = self.extra
-        return {"version": 2 if self.extra else 1, "sha256": material_hash(data), "data": data}
+        return {"version": 2 if self.extra else 1, "data": data}
 
     def source_registry(self) -> dict:
         return evidence.source_registry(self.doc.info(), self.pages, self.raw_pages,

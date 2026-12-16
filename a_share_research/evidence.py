@@ -1,6 +1,4 @@
 """Pure source projections over saved evidence; no fetching and no snapshot mutation."""
-import hashlib
-import json
 import re
 from dataclasses import dataclass
 from decimal import Decimal
@@ -368,12 +366,6 @@ def report_source_view(body, material=None):
         return {"sources": report_sources(body, material), "error": None}
     except EvidenceError:
         return {"sources": {}, "error": "已存来源身份或页码存在冲突，暂不提供原文链接；需核对原始材料记录。"}
-
-
-def material_hash(data: dict) -> str:
-    # Preserve input order too: page/row ordering affects the model prompt.
-    return hashlib.sha256(json.dumps(data, ensure_ascii=False, separators=(",", ":"),
-                                    allow_nan=False).encode()).hexdigest()
 
 
 NUMBER = re.compile(r"[-−－+]?\d[\d,]*(?:\.\d+)?(?![\d.])(?!\s*[年月日])")

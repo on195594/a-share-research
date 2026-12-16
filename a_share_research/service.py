@@ -3,9 +3,10 @@
 import json
 import re
 import sqlite3
+from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import date, datetime
-from typing import get_args
+from typing import Any, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -426,7 +427,7 @@ def run_budget(conn, run_id: int) -> dict:
             "note": "调用上限不是金额预算；无法据调用次数推算账单。失败后不自动创建新任务。"}
 
 
-def diagnostics(status: str, body: report_body.ReportFields, *, gaps: list | None = None,
+def diagnostics(status: str, body: Mapping[str, Any], *, gaps: list | None = None,
                 announcement_searches: list | None = None, report_available: bool = True) -> dict:
     audit = audit_view(body.get("review_audit"))
     if "problems" in body:
@@ -493,8 +494,8 @@ def run_view(conn, *, run_id: int) -> dict:
     if row is None:
         raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
     _ensure_active_run_kind(row["kind"], row["intent"])
-    body: report_body.ReportFields = (
-        report_body.load_report_body(row["report_body"])["stored"].copy() if row["report_body"] else {}
+    body: dict[str, Any] = (
+        dict(report_body.load_report_body(row["report_body"])["stored"]) if row["report_body"] else {}
     )
     material = (json.loads(row["material"]) or {}) if row["material"] else {}
     extra = material.get("data", {}).get("extra", {})

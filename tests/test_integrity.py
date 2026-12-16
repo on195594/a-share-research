@@ -15,7 +15,6 @@ import pytest
 
 from a_share_research import api_keys, db, integrity, sources
 from a_share_research.account import cycle_store
-from a_share_research.evidence import material_hash
 from a_share_research.model_profile import judgment_identity
 from a_share_research.research import publish
 from support.backup import PDF, SHA, research_db
@@ -163,10 +162,9 @@ def test_integrity_ignores_legacy_research_material_prompt_blocks_and_replay_dri
     conn.execute("INSERT INTO prompt_blocks(sha256, text) VALUES (?, ?)", ("a" * 64, "mismatched"))
     call_id = db.log_call(conn, run_id, "explore", "{}", response="ok", seconds=0.1)
     conn.execute("UPDATE calls SET prompt_base = ? WHERE id = ?", (call_id, call_id))
-    publish(conn, run_id, MATERIAL, "2025-12-31", False, None,
-            {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period,
-             "material_sha256": "f" * 64},
-            judgment=judgment_identity())
+    insert_captured_report(conn, run_id, MATERIAL.code, MATERIAL.name, "2025-12-31", False, None,
+                           {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period,
+                            "material_sha256": "f" * 64})
     # 2) New run with runs.material = NULL and no material_sha256.
     new_run = db.create_run(conn, MATERIAL.code, status="running")
     publish(conn, new_run, MATERIAL, "2025-12-31", False, None,
@@ -257,30 +255,21 @@ def test_wrongly_typed_json_is_listed_and_the_check_carries_on(tmp_path):
     assert counts["reports"] == 2 and counts["pdfs"] == 1
 
 
-def test_material_save_deduplicates_full_snapshot_but_repairs_identity_and_keeps_diagnostics(tmp_path):
+def test_material_save_persists_snapshot_without_mutating_identity(tmp_path):
     from copy import deepcopy
     conn, run_id = research_db(tmp_path)
     snapshot = deepcopy(MATERIAL.snapshot())
-    before = conn.total_changes
-    assert db.save_material(conn, run_id, snapshot) == snapshot['sha256']
-    assert conn.total_changes == before
-    # A matching body cannot hide stale run identity; preserve unrelated metadata while repairing it.
-    db.update_run(conn, run_id, identity=json.dumps({'material_sha256': None, 'replay_of': 12}))
-    before = conn.total_changes
-    db.save_material(conn, run_id, snapshot)
-    assert conn.total_changes == before + 2
+    assert set(snapshot) == {'version', 'data'}
+    db.update_run(conn, run_id, identity=json.dumps({'replay_of': 12}))
+    assert db.save_material(conn, run_id, snapshot) is None
     identity = json.loads(conn.execute('SELECT identity FROM runs WHERE id=?', (run_id,)).fetchone()[0])
-    assert identity == {'material_sha256': snapshot['sha256'], 'replay_of': 12}
+    assert identity == {'replay_of': 12}
     # Diagnostic changes are part of the full snapshot even when financial evidence is unchanged.
     snapshot['data']['extra'] = {'stop_reasons': [{'stage': 'repair', 'reason': 'tool_limit'}]}
-    snapshot['sha256'] = material_hash(snapshot['data'])
-    before = conn.total_changes
-    db.save_material(conn, run_id, snapshot)
-    assert conn.total_changes == before + 2
+    assert db.save_material(conn, run_id, snapshot) is None
     stored = json.loads(conn.execute('SELECT material FROM runs WHERE id=?', (run_id,)).fetchone()[0])
     assert stored == json.loads(json.dumps(snapshot))
-    db.save_material(conn, run_id, snapshot)
-    assert conn.total_changes == before + 2
+    assert json.loads(conn.execute('SELECT identity FROM runs WHERE id=?', (run_id,)).fetchone()[0]) == {'replay_of': 12}
     conn.close()
 
 
@@ -530,7 +519,7 @@ def test_evidence_directory_and_incomplete_backup_fail_closed(backup_source, tmp
 
 @pytest.mark.parametrize('change', ['page', 'raw_page', 'table_value', 'table_order',
                                    'mapping_order', 'document', 'extra', 'remove_extra'])
-def test_snapshot_hash_tracks_nested_edits_and_order(change):
+def test_snapshot_tracks_nested_edits_without_sha256(change):
     material = deepcopy(MATERIAL)
     material.extra = {'prior': deepcopy(BODY[39]['prior'])}
     before = deepcopy(material.snapshot())
@@ -552,8 +541,8 @@ def test_snapshot_hash_tracks_nested_edits_and_order(change):
     else:
         material.extra.clear()
     after = material.snapshot()
-    assert before['sha256'] == material_hash(before['data'])
-    assert after['sha256'] == material_hash(after['data']) != before['sha256']
+    assert set(before) == {'version', 'data'} and set(after) == {'version', 'data'}
+    assert json.dumps(after) != json.dumps(before)
     assert after['version'] == (2 if material.extra else 1)
     assert material.snapshot() == after
 
