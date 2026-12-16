@@ -23,7 +23,7 @@ class Holding:
     sellable_shares: int
     stop_loss_20: Decimal | None  # None only for the benchmark sleeve
     framework: str | None
-    suspended: bool = field(default=False, kw_only=True)
+    suspended: bool | None = field(default=False, kw_only=True)  # None: valuation only, tradability unconfirmed.
 
 
 @dataclass(frozen=True)
@@ -144,11 +144,14 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
         code = leg.code
         if not risk.valid_shares(leg.shares):
             return 0, "invalid_shares", f"{code} 股数须为正整数，请按 {boards.LOT} 股整手提交。", None
+        if code in holdings and holdings[code].suspended is not False:
+            if holdings[code].suspended is None:
+                return 0, "tradability_unknown", f"{code} 交易状态未确认，价格仅供估值。", None
+            reason = "insufficient_sellable" if leg.side == "sell" else "suspended"
+            return 0, reason, f"{code} 停牌，价格仅供估值，不可买卖。", None
         if leg.side == "sell" and leg.shares > (available := sellable.get(code, 0)):
             return 0, "insufficient_sellable", f"{code} 申请卖出 {leg.shares} 股，T+1 剩余可卖 {available} 股。", None
         if leg.side == "buy":
-            if code in holdings and holdings[code].suspended:
-                return 0, "suspended", f"{code} 停牌，估值价格不能用于买入。", None
             if not boards.advisable(code, risk_policy.get("untradable_boards")):
                 return 0, "untradable_board", f"{code} 属于{boards.LABELS[boards.board(code)]}，账户无买入权限，请更换标的。", None
             if risk.drawdown_halted(pool_drawdown, risk_policy):

@@ -45,15 +45,22 @@ def test_intraday_capture_parses_price_timestamp_and_previous_close(monkeypatch)
 
 
 def test_malformed_fields_of_a_captured_line():
+    def parse(line):
+        code, values = sina_quotes.sina_fields(line, {"600036"})
+        assert code == "600036"
+        return sina_quotes.quote_from_fields(values)
+
     fields = _line(INTRADAY, "600036").split(",")
     for previous_close, expected in (("bad", None), ("", None)):
         variant = ",".join([*fields[:2], previous_close, *fields[3:]])
-        assert sina_quotes.parse_sina_quote_line(variant, {"600036"})[4] == expected
+        assert parse(variant).previous_close == expected
     for bad_price in ("bad", "-1", "nan", "inf"):
-        assert sina_quotes.parse_sina_quote_line(",".join([*fields[:3], bad_price, *fields[4:]]), {"600036"}) is None
+        assert parse(",".join([*fields[:3], bad_price, *fields[4:]])) is None
     # Truncated before the date/time columns: the price survives, the timestamp does not.
     truncated = ",".join(fields[:6]) + '";'
-    assert sina_quotes.parse_sina_quote_line(truncated, {"600036"}) == ("600036", 43.33, None, None, 43.12)
+    quote = parse(truncated)
+    assert (quote.price, quote.quote_date, quote.quote_time, quote.previous_close, quote.suspended) == (
+        43.33, None, None, 43.12, None)
 
 
 def test_missing_symbol_and_network_failure_leave_no_quote(monkeypatch):
@@ -70,12 +77,12 @@ def test_batches_split_at_the_size_limit_and_fail_independently(monkeypatch):
     # The monitor's holdings plus industry members exceed one request (899 symbols on 2026-11-20).
     monkeypatch.setattr(sina_quotes, "SINA_BATCH_SIZE", 3)
     request = _serve(monkeypatch, INTRADAY)
-    quotes = sina_quotes.fetch_sina_batch_quotes(CODES)
+    quotes = sina_quotes.fetch_current_price_quotes(CODES)
     assert [call.args[0].split("list=")[1] for call in request.call_args_list] == [
         "sh600036,sz000001,bj920189", "sh600900"]
     assert all(quotes[code] is not None for code in CODES)
     request.side_effect = [_reply(INTRADAY), httpx.ConnectError("network down"), httpx.ConnectError("network down")]
-    quotes = sina_quotes.fetch_sina_batch_quotes(CODES)
+    quotes = sina_quotes.fetch_current_price_quotes(CODES)
     assert quotes["600036"] is not None and quotes["600900"] is None
 
 

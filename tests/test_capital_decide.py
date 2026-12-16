@@ -81,7 +81,7 @@ def account(tmp_path, bind_account, monkeypatch):
             run = db.create_run(conn, code, status='done')
             insert_captured_report(conn, run, code, '候选', '2026-06-30', True, '值得继续研究', dict(summary='核对回款'))
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date()})
-        quote = PriceQuote(10, '2026-11-27', '15:00:00', 'fixture')
+        quote = PriceQuote(10, '2026-11-27', '15:00:00', 'fixture', suspended=False)
         # Real Tushare stock_basic label of 300750, a confirmed (F科技) industry.
         industries = MarketDataResult({code: '电气设备' for code in ('600991', '600993', '000994')}, 'ok',
                                       'tushare.stock_basic', CLOSE.isoformat())
@@ -100,7 +100,7 @@ def ready_account(account, monkeypatch):
         quotes, industries = fetch(codes, industry_cache)
         for report in SAMPLES[:2]:
             quotes[report['code'][:6]] = PriceQuote(report['body']['valuation_calc']['close'], CLOSE.date().isoformat(),
-                                                    '15:00:00', 'captured report close')
+                                                    '15:00:00', 'captured report close', suspended=False)
         return quotes, replace(industries, value=industries.value | {'601899': '铜', '002946': '食品'})
 
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', prices)
@@ -1094,8 +1094,8 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
-        quotes = {'600990': PriceQuote(22.6, '2026-11-27', '15:00:00', 'fixture'),
-                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture')}
+        quotes = {'600990': PriceQuote(22.6, '2026-11-27', '15:00:00', 'fixture', suspended=False),
+                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture', suspended=False)}
         industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
                             lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
@@ -1175,8 +1175,8 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
-        quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture'),
-                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture')}
+        quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture', suspended=False),
+                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture', suspended=False)}
         industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
                             lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
@@ -1326,10 +1326,10 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
-        quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture'),
-                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture'),
-                  '600992': PriceQuote(12, '2026-11-27', '15:00:00', 'fixture')}
-        quotes['002946'] = PriceQuote(SAMPLES[1]['body']['valuation_calc']['close'], CLOSE.date().isoformat(), '15:00:00', 'captured report close')
+        quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture', suspended=False),
+                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture', suspended=False),
+                  '600992': PriceQuote(12, '2026-11-27', '15:00:00', 'fixture', suspended=False)}
+        quotes['002946'] = PriceQuote(SAMPLES[1]['body']['valuation_calc']['close'], CLOSE.date().isoformat(), '15:00:00', 'captured report close', suspended=False)
         industries = MarketDataResult({'601899': '铜', '002946': '食品'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
                             lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))

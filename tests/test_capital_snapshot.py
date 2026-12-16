@@ -90,7 +90,7 @@ def account(tmp_path, bind_account, monkeypatch):
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {
             day: Decimal(price) for day, price in zip(DAYS, history[code]) if price is not None})
-        quotes = {code: PriceQuote(price, '2026-12-01', '15:00:00', 'fixture')
+        quotes = {code: PriceQuote(price, '2026-12-01', '15:00:00', 'fixture', suspended=False)
                   for code, price in [('600991', 10), ('600993', 8.5), ('600994', 6), ('600995', 7),
                                       ('600996', 12), ('600997', 10), ('600998', 10)]}
         quotes['600992'] = None
@@ -113,7 +113,7 @@ def test_quotes_read_the_industry_cache_beside_the_database(tmp_path, monkeypatc
     # The container HOME ('/') is not writable, so a HOME-relative cache was never found in production.
     TushareFundamentalsProvider(cache_path=tmp_path / '.cache/a_stock_lib/tushare_industry_map.json')._write_cache(
         {'600991': '铜'})
-    monkeypatch.setattr(market, 'fetch_sina_batch_quotes', lambda codes: {})
+    monkeypatch.setattr(market, 'fetch_current_price_quotes', lambda codes: {})
     _, industry = market.fetch_monitor_price_quotes(['600991'], industry_cache_path(tmp_path))
     assert (industry.status, industry.value) == ('ok', {'600991': '铜'})
 
@@ -143,20 +143,23 @@ def test_breadth_uses_same_day_traded_a_shares_or_reports_unknown(monkeypatch):
 
     monkeypatch.setenv('TUSHARE_CACHE', '0')
     monkeypatch.setattr(market, 'client', Replay)
-    assert capital_snapshot.market_breadth(day) == dict(up=1, flat=1, down=1, median_pct=0.0,
+    def breadth():
+        return capital_snapshot.market_breadth(day, market.session_halts('20261214'))
+
+    assert breadth() == dict(up=1, flat=1, down=1, median_pct=0.0,
                                                        turnover_yi=103.18, up_turnover_pct=57.46)
     halt['trade_date'] = '20261211'
-    assert capital_snapshot.market_breadth(day) is None
+    assert breadth() is None
     del halt['trade_date']
-    assert capital_snapshot.market_breadth(day) is None
+    assert breadth() is None
     halt['trade_date'] = '20261214'
     rows[0][1] = '20261211'
-    assert capital_snapshot.market_breadth(day) is None
+    assert breadth() is None
     rows[0][1] = '20261214'
     rows[0][3] = 0
-    assert capital_snapshot.market_breadth(day) is None
+    assert breadth() is None
     rows.pop(0)
-    assert capital_snapshot.market_breadth(day) is None
+    assert breadth() is None
 
 
 def test_market_context_uses_exact_sessions_not_last_available_bar(monkeypatch):
@@ -358,7 +361,7 @@ def test_adds_to_a_holding_need_its_blind_card_buy_threshold(account, monkeypatc
 
     def quotes(codes, industry_cache, quote_day=None, **options):
         found, industry = fetch(codes, industry_cache)
-        return found | ({'600991': PriceQuote(close, '2026-12-01', '15:00:00', 'fixture')} if '600991' in found else {}), industry
+        return found | ({'600991': PriceQuote(close, '2026-12-01', '15:00:00', 'fixture', suspended=False)} if '600991' in found else {}), industry
 
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', quotes)
     monkeypatch.setattr(db, 'now', lambda: '2026-12-02T08:00:00+08:00')
@@ -540,7 +543,7 @@ def test_returns_roll_to_frozen_closes_and_stay_empty_without_one_or_under_revie
     conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES (? ,?,'20261201','{}',?)",
                  ('frozen', AS_OF.isoformat(), json.dumps(tracked_groups([{'code': '600996.SH', 'name': '有价'}, {'code': '600999.SH', 'name': '缺价'}]))))
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None, **options: (
-        {code: PriceQuote(price, '2026-12-01', '15:00:00', 'fixture') if price else None
+        {code: PriceQuote(price, '2026-12-01', '15:00:00', 'fixture', suspended=False) if price else None
          for code, price in (dict.fromkeys(codes) | {'600991': 10, '600993': 8.5, '600994': 6, '600996': 31.5}).items()}, None))
 
     _, _, material = capital_material.prepare(conn)
@@ -690,8 +693,8 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
         monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
-        quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture'),
-                  '600995': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
+        quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture', suspended=False),
+                  '600995': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture', suspended=False)}
         industries_result = MarketDataResult({'600995': '电气设备'}, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
         monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
                             lambda codes, industry_cache, quote_day=None, **options: ({c: quotes[c] for c in codes}, industries_result))
@@ -752,7 +755,7 @@ def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind
         monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
-        quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture')}
+        quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture', suspended=False)}
         monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
                             lambda codes, industry_cache, quote_day=None, **options: ({c: quotes[c] for c in codes}, None))
         monkeypatch.setattr(market, 'quote_session', lambda now: AS_OF.date().isoformat())
@@ -794,7 +797,7 @@ def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
                           cash=5310, total_assets=21920))
     assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
     fetch, closes = market.fetch_monitor_price_quotes, market.CloseHistory.closes
-    sleeve_quote = PriceQuote(1.106, '2026-12-01', '15:00:00', 'fixture')
+    sleeve_quote = PriceQuote(1.106, '2026-12-01', '15:00:00', 'fixture', suspended=False)
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', lambda codes, industry_cache, quote_day=None, **options: (
         fetch([c for c in codes if c != '515800'], industry_cache)[0] | {'515800': sleeve_quote}, None))
     monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: (
@@ -1034,7 +1037,7 @@ def test_material_preserves_frozen_add_trigger_and_reference_without_changing_ha
     fetch = market.fetch_monitor_price_quotes
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
                         lambda codes, cache, quote_day=None: (
-                            fetch(codes, cache)[0] | ({'600991': PriceQuote(Decimal('13.00'), '2026-12-01', '15:00:00', 'fixture')}
+                            fetch(codes, cache)[0] | ({'600991': PriceQuote(Decimal('13.00'), '2026-12-01', '15:00:00', 'fixture', suspended=False)}
                                                       if '600991' in codes else {}),
                             fetch(codes, cache)[1],
                         ))
@@ -1284,7 +1287,7 @@ def test_previous_change_same_plan_horizon_folding_and_evidence_changes(account,
 
     def mock_quotes(codes, industry_cache, quote_day=None, **options):
         qday = quote_day or '2026-12-01'
-        out = {c: (None if c == '600992' else PriceQuote(quote_prices[c], qday, '15:00:00', 'fixture'))
+        out = {c: (None if c == '600992' else PriceQuote(quote_prices[c], qday, '15:00:00', 'fixture', suspended=False))
                for c in codes}
         return out, industries_map
 
@@ -1449,7 +1452,7 @@ def test_previous_change_mixed_valid_until_disqualified_and_funding_failure(acco
             if c == '600992' or (c == '600991' and suspended_600991):
                 out[c] = None
             else:
-                out[c] = PriceQuote(quote_prices[c], qday, '15:00:00', 'fixture')
+                out[c] = PriceQuote(quote_prices[c], qday, '15:00:00', 'fixture', suspended=False)
         return out, industries_map
 
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', mock_quotes)
@@ -1583,7 +1586,7 @@ def test_none_threshold_slot_scan_coverage_cutoff_and_single_adjudication(accoun
 
     def mock_quotes(codes, industry_cache, quote_day=None, **options):
         qday = quote_day or '2026-12-01'
-        return ({c: (None if c == '600992' else PriceQuote(quote_prices[c], qday, '15:00:00', 'fixture'))
+        return ({c: (None if c == '600992' else PriceQuote(quote_prices[c], qday, '15:00:00', 'fixture', suspended=False))
                  for c in codes}, industries_map)
 
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', mock_quotes)
@@ -1650,7 +1653,7 @@ def test_none_threshold_slot_scan_coverage_cutoff_and_single_adjudication(accoun
             "VALUES (1,'600996','doc-1','重大合同','2026-12-01','https://example.com','major_risk',1,?,'covered')",
             ((later - timedelta(seconds=10)).isoformat(),),
         )
-        return ({c: (None if c == '600992' else PriceQuote(quote_prices[c], quote_day or '2026-12-01', '15:00:00', 'fixture'))
+        return ({c: (None if c == '600992' else PriceQuote(quote_prices[c], quote_day or '2026-12-01', '15:00:00', 'fixture', suspended=False))
                  for c in codes}, industries_map)
 
     monkeypatch.setattr(db, 'now', lambda: clock_now[0].isoformat())

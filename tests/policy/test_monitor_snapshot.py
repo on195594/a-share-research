@@ -96,7 +96,7 @@ def test_monitor_industry_unavailable_stays_within_bounded_requests(
     def fetch(codes):
         calls.append(codes)
         return {
-            code: (
+            code: market.PriceQuote(
                 100.0,
                 "2000-01-01"
                 if case == "stale_member" and code == "600000"
@@ -104,13 +104,14 @@ def test_monitor_industry_unavailable_stays_within_bounded_requests(
                 "invalid"
                 if case == "invalid_time" and code == "600000"
                 else "10:00:00",
-                None if case == "missing_close" and code == "600000" else 100.0,
+                source="sina", suspended=False,
+                previous_close=None if case == "missing_close" and code == "600000" else 100.0,
             )
             for code in codes
         }
 
     monkeypatch.setattr(
-        market, "fetch_sina_batch_quotes", fetch
+        market, "fetch_current_price_quotes", fetch
     )
     codes = ["600036", "600000"] if case == "holdings_cap" else ["600036"]
     quotes, industry_result = market.fetch_monitor_price_quotes(codes, INDUSTRY_CACHE)
@@ -143,7 +144,7 @@ def test_failed_cached_industry_states_never_network_or_write(tmp_path, monkeypa
             pytest.fail("cache-only consumer must not use network API")
 
     monkeypatch.setattr(tushare_fundamentals, "TushareFundamentalsProvider", FakeProvider)
-    monkeypatch.setattr(market, "fetch_sina_batch_quotes", dict.fromkeys)
+    monkeypatch.setattr(market, "fetch_current_price_quotes", dict.fromkeys)
 
     _, result = market.fetch_monitor_price_quotes(["600036"], INDUSTRY_CACHE)
 
@@ -229,9 +230,9 @@ def test_prior_session_industry_mean_counts_only_closes(monkeypatch) -> None:
 
     monkeypatch.setattr(tushare_fundamentals, "TushareFundamentalsProvider", FakeProvider)
     # 600000 stopped trading at 14:30 on Friday; its +10% is no close and must not enter the mean.
-    monkeypatch.setattr(market, "fetch_sina_batch_quotes", lambda codes: {
-        "600036": (100.0, FRIDAY, "15:00:03", 100.0),
-        "600000": (110.0, FRIDAY, "14:30:00", 100.0),
+    monkeypatch.setattr(market, "fetch_current_price_quotes", lambda codes: {
+        "600036": market.PriceQuote(100.0, FRIDAY, "15:00:03", "sina", suspended=False, previous_close=100.0),
+        "600000": market.PriceQuote(110.0, FRIDAY, "14:30:00", "sina", suspended=False, previous_close=100.0),
     })
     quotes, _ = market.fetch_monitor_price_quotes(["600036"], INDUSTRY_CACHE, quote_day=FRIDAY)
     assert quotes["600036"].industry_change_pct is None

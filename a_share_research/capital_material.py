@@ -552,7 +552,7 @@ def _add_threshold(card: dict[str, Any], day: date) -> float | None:
 
 def _benchmark_sale_terms(snapshot: Snapshot, slippage: Decimal) -> tuple[int, Decimal]:
     sleeve = snapshot.holdings.get(BENCHMARK)
-    if sleeve is None or sleeve.suspended:
+    if sleeve is None or sleeve.suspended is not False:
         return 0, Decimal(0)
     return boards.whole_lots(BENCHMARK, sleeve.sellable_shares), trading_costs.fill_price('sell', sleeve.close, slippage)
 
@@ -643,7 +643,7 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
             targets[code] = TargetSpec(snapshot.candidate_closes[code], opening['framework'], card['expected_return'], 'reason' in c)
     for code, holding in snapshot.holdings.items():
         card = held_cards.get(code)
-        if (not holding.suspended and holding.framework is not None and boards.advisable(code, untradable)
+        if (holding.suspended is False and holding.framework is not None and boards.advisable(code, untradable)
                 and card and card['add_ready']
                 and card.get('expected_return') is not None and card.get('horizon_years')):
             targets[code] = TargetSpec(holding.close, holding.framework, card['expected_return'], False)

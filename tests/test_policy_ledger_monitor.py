@@ -206,7 +206,7 @@ def test_suspended_holding_uses_last_daily_close_in_denominator(ledger_monitor, 
     def collect(inputs, action, database):
         inputs.now, inputs.quote_day = NOW, NOW.date()
         inputs.quotes = {'600001': None}
-        prior = market.holding_quote('600001', None, NOW)
+        prior = market.holding_quote('600001', None, NOW, halted_today=True)
         inputs.valuation_quotes = {'600001': PriceQuote.model_validate(prior, from_attributes=True)}
         return inputs
     monkeypatch.setattr(service, '_collect', collect)
@@ -217,13 +217,24 @@ def test_suspended_holding_uses_last_daily_close_in_denominator(ledger_monitor, 
     assert bars.windows == [('600001', '2025-10-06', '2026-11-10')]
 
 
+def test_missing_quote_requires_evidence_to_carry_a_prior_close(monkeypatch):
+    frame = pd.DataFrame({'date': ['2026-11-10'], 'close': [10.0]})
+    bar = MarketDataResult(frame, 'ok', 'tushare.daily', NOW.isoformat(), source_as_of='2026-11-10')
+    monkeypatch.setattr(market, 'market_data_provider', lambda: Bars(bar))
+    assert market.holding_quote('600001', None, NOW) is None
+    prior = market.holding_quote('600001', None, NOW, halted_today=True)
+    assert prior.price == 10 and prior.suspended is True
+    same_day = market.holding_quote('600001', None, NOW, quote_day='2026-11-10')
+    assert same_day.price == 10 and same_day.suspended is None
+
+
 def test_last_close_falls_back_to_full_history_only_for_an_empty_window(monkeypatch):
     frame = pd.DataFrame({'date': ['2024-01-05'], 'close': [7.5]})
     empty = MarketDataResult(None, 'failed', 'tushare.daily', NOW.isoformat(), error_code=EMPTY_RESPONSE)
     bars = Bars(empty, MarketDataResult(frame, 'ok', 'tushare.daily', NOW.isoformat(), source_as_of='2024-01-05'))
     monkeypatch.setattr(market, 'market_data_provider', lambda: bars)
     quote = market.last_close('600001', NOW)
-    assert (quote.price, quote.quote_as_of, quote.suspended) == (7.5, '2024-01-05T15:00:00', True)
+    assert (quote.price, quote.quote_as_of, quote.suspended) == (7.5, '2024-01-05T15:00:00', None)
     assert [start for _, start, _ in bars.windows] == ['2025-10-06', '1990-12-01']
 
     failed = Bars(MarketDataResult(None, 'failed', 'tushare.daily', NOW.isoformat(), error_code='TIMEOUT'))
@@ -361,7 +372,7 @@ def test_expired_policy_invalidates_monitor_across_reads_derived_and_freeze(ledg
     clock[0] = now.isoformat()
     monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 11)})
     monkeypatch.setattr(capital_snapshot, 'benchmark_returns', lambda history, days: {})
-    monkeypatch.setattr(capital_snapshot, 'market_breadth', lambda close_day: {})
+    monkeypatch.setattr(capital_snapshot, 'market_breadth', lambda close_day, halted: {})
     monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 11): Decimal('10')})
 
     def expire_during_quotes(codes, industry_cache, quote_day=None):

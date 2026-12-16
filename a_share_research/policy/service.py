@@ -150,8 +150,12 @@ def _collect(capture: Capture, action: str, database: Path) -> Capture:
                 all_codes, industry_cache_path(database.parent), quote_day=capture.quote_day.isoformat(),
                 refresh_industry=True)
             capture.valuation_quotes = {}
+            halted = market.session_halts(capture.quote_day.strftime('%Y%m%d')) or set()
             for code in all_codes:
-                valued = market.holding_quote(code, quotes[code], capture.now, capture.quote_day.isoformat())
+                valued = market.holding_quote(code, quotes[code], capture.now, capture.quote_day.isoformat(),
+                                              halted_today=code in halted)
+                if code in halted and quotes[code] is not None and valued is not None:
+                    quotes[code] = valued
                 capture.valuation_quotes[code] = (domain.PriceQuote.model_validate(valued, from_attributes=True)
                                                   if valued is not None else None)
             if industries is not None:

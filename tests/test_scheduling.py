@@ -625,7 +625,7 @@ def test_ledger_daily_capture_keeps_events_and_provider_failure(tmp_path, monkey
         now = datetime.fromisoformat('2026-11-02T15:35:00+08:00')
         monkeypatch.setattr(market, 'quote_session', lambda *_: '2026-11-02')
         monkeypatch.setattr(market, 'fetch_monitor_price_quotes', lambda codes, *a, **kw: ({c: None for c in codes}, None))
-        monkeypatch.setattr(market, 'holding_quote', lambda *args: None)
+        monkeypatch.setattr(market, 'last_close', lambda *args: None)
         def unavailable(code):
             return DividendHistory(rows=None, source='tushare.dividend', status='failed', fetched_at=now,
                                    error_code='AUTH_MISSING')

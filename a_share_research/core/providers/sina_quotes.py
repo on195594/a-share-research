@@ -70,25 +70,24 @@ def positive_field(fields: list[str], index: int) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
-RawQuote = tuple[float, str | None, str | None, float | None]
+def sina_suspended(fields: list[str]) -> bool | None:
+    # Field 32, verified against suspend_d: a Shanghai halt can quote a positive previous close.
+    return {"00": False, "03": True}.get(fields[32]) if len(fields) > 32 else None
 
 
-def parse_sina_quote_line(line: str, codes: set[str]) -> tuple[str, *RawQuote] | None:
-    """Parse one Sina quote line into code, price and quote timestamp."""
-    parsed = sina_fields(line, codes)
-    if parsed is None:
-        return None
-    code, fields = parsed
-    # Sina reports zero before the first trade and for halted symbols.
+def quote_from_fields(fields: list[str], *, halted_today: bool = False) -> PriceQuote | None:
+    suspended = True if halted_today else sina_suspended(fields)
+    previous = positive_field(fields, 2)
     price = positive_field(fields, 3)
     if price is None:
-        return None
-    try:
-        previous_close = float(fields[2]) if fields[2] else None
-    except ValueError:
-        previous_close = None
+        # A Shenzhen halt can quote zero. A pre-open zero is not a trade or a halt.
+        if not suspended or previous is None:
+            return None
+        price = previous
     day, clock = fields[30:32] if len(fields) >= 32 else (None, None)
-    return code, price, day or None, clock or None, previous_close
+    return PriceQuote(price, day or None, clock or None, source="sina", previous_close=previous,
+                      suspended=suspended, trading_status=None if suspended is None else
+                      ("suspended" if suspended else "trading"))
 
 
 SINA_BATCH_SIZE = 800  # symbols per hq.sinajs.cn request
@@ -122,19 +121,11 @@ def fetch_sina_lines(codes: list[str], workers: int = 1) -> dict[str, str]:
     return lines
 
 
-def fetch_sina_batch_quotes(codes: list[str]) -> dict[str, RawQuote | None]:
-    """Fetch quotes in batches; failed symbols map to None."""
-    result: dict[str, RawQuote | None] = dict.fromkeys(codes)
-    for code, line in fetch_sina_lines(codes).items():
-        parsed = parse_sina_quote_line(line, {code})
-        if parsed is not None:
-            result[code] = parsed[1:]
-    return result
-
-
 def fetch_current_price_quotes(codes: list[str]) -> dict[str, PriceQuote | None]:
-    """Fetch a batch of quotes with source timestamps and previous closes."""
-    quotes = {}
-    for code, raw in fetch_sina_batch_quotes(codes).items():
-        quotes[code] = PriceQuote(*raw[:3], source="sina", previous_close=raw[3]) if raw else None
-    return quotes
+    """Keep the status and timestamp with the price, including for industry and capital consumers."""
+    result: dict[str, PriceQuote | None] = dict.fromkeys(codes)
+    for code, line in fetch_sina_lines(codes).items():
+        parsed = sina_fields(line, {code})
+        if parsed is not None:
+            result[code] = quote_from_fields(parsed[1])
+    return result

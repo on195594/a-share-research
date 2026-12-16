@@ -25,18 +25,18 @@ class FrozenSnapshot(Snapshot):
     market_breadth: dict[str, float] | None
 
 
-def market_breadth(day: date) -> dict[str, float] | None:
-    """Use the same A-share universe and full-day halt exclusion as the stop review."""
+def market_breadth(day: date, halted: set[str] | None) -> dict[str, float] | None:
+    """Use the exact same suspension evidence as the held and candidate quotes."""
+    if halted is None:
+        return None
     stamp = day.strftime('%Y%m%d')
     try:
         pro = market.client()
         limits = market.full_table(pro, 'stk_limit', trade_date=stamp, fields='ts_code,trade_date,down_limit')
-        suspensions = market.retrying_query(pro, 'suspend_d', trade_date=stamp, suspend_type='S',
-                                            fields='ts_code,trade_date,suspend_type,suspend_timing')
         bars = market.full_table(pro, 'daily', trade_date=stamp, fields='ts_code,trade_date,close,pre_close,amount')
-        if any(not frame.empty and not frame['trade_date'].isin([stamp]).all() for frame in (limits, suspensions, bars)):
+        if any(not frame.empty and not frame['trade_date'].isin([stamp]).all() for frame in (limits, bars)):
             return None
-        codes = market._a_share_floors(limits).keys() - market.full_day_halts(suspensions)
+        codes = market._a_share_floors(limits).keys() - halted
         if not codes:
             return None
         traded = bars.reindex([to_tushare_stock_code(code) for code in sorted(codes)])
@@ -119,6 +119,8 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         quotes, industry = market.fetch_monitor_price_quotes(codes, industry_cache_path(Path(database).parent),
                                                               quote_day=close_day.isoformat())
         industries = industry.value if industry is not None and industry.status == 'ok' and industry.value else {}
+        halted = market.session_halts(close_day.strftime('%Y%m%d'))
+        confirmed = halted or set()
         holdings = {}
         holding_names = {}
         for facts in cycles:
@@ -127,7 +129,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
                 continue
             code = cycle.code
             holding_names[code] = cycle.name
-            quote = market.holding_quote(code, quotes[code], close_time)
+            quote = market.holding_quote(code, quotes[code], close_time, halted_today=code in confirmed)
             if quote is None:
                 raise ValueError(f'{code} 缺少有效收盘价，无法冻结资金快照')
             shares = book.positions[code]
@@ -136,20 +138,22 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             stop = monitor_engine.cycle_risk_basis(facts).stop_loss_20
             if not benchmark and (baseline is None or stop is None):
                 raise ValueError(f'{code} 的持仓投影缺少框架或第二档参考止损线')
-            holdings[code] = PricedHolding(shares=shares, sellable_shares=0 if quote.suspended else shares,
-                                           suspended=bool(quote.suspended), close=Decimal(str(quote.price)),
+            holdings[code] = PricedHolding(shares=shares, sellable_shares=shares if quote.suspended is False else 0,
+                                           suspended=quote.suspended, close=Decimal(str(quote.price)),
                                            framework=None if benchmark else baseline.framework,
                                            stop_loss_20=None if benchmark else stop)
         candidates = {}
         for code in sorted(set(candidate_codes) - holdings.keys()):
-            quote = quotes[code]
-            if quote is not None and not quote.suspended and market.holding_quote(code, quote, close_time):
+            if quotes[code] is None:  # No historical price lookup for a prospective buy.
+                continue
+            quote = market.holding_quote(code, quotes[code], close_time, halted_today=code in confirmed)
+            if quote is not None and quote.suspended is False:
                 candidates[code] = Decimal(str(quote.price))
         candidate_industries = {code: industries[code] for code in candidates if code in industries}
         assets = book.cash + sum(h.shares * h.close for h in holdings.values())
         high = nav.pool_high_water(*book_snapshot, trading_days=days, total_assets=assets, history=history)
         trend = benchmark_returns(history, days)
-        breadth = market_breadth(close_day)
+        breadth = market_breadth(close_day, halted)
 
         with db.transaction(conn, immediate=False):
             current, _ = service._active(conn)

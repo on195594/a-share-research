@@ -230,7 +230,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 SINA_CLOSE = (FIXTURES / "sina" / "20261204-close-review.txt").read_text(encoding="utf-8")
 
 
-def serve_day(monkeypatch, day, sina_text=""):
+def serve_day(monkeypatch, day, sina_text="", *, partial_halt=None):
     from a_share_research import market
 
     tables = {
@@ -238,6 +238,8 @@ def serve_day(monkeypatch, day, sina_text=""):
         for api in ("stk_limit", "daily")
     }
     halts = pd.read_csv(FIXTURES / "tushare" / f"{day}-suspend_d.csv", dtype=str)
+    if partial_halt:
+        halts.loc[halts.ts_code == partial_halt, 'suspend_timing'] = '13:00-13:30'
     monkeypatch.setattr(market, "client", lambda: object())
 
     def full_table(pro, api, *, trade_date, fields):
@@ -284,6 +286,68 @@ def test_sina_close_lines_establish_tradability(monkeypatch):
         "600036": (42.18, False, False, "trading"),
         "603213": (14.75, True, False, "suspended"),
     }
+
+
+@pytest.mark.parametrize('state,full_day,expected', [
+    ('03', True, True),    # Actual Shanghai halt: previous close is still a positive price.
+    ('03', False, True),   # Sina alone confirms a halt.
+    ('00', True, True),    # The full-day record wins a conflict.
+    ('00', False, False),  # A partial halt does not block a resumed close.
+    ('99', False, None),   # A price without a known status is valuation only.
+])
+def test_same_close_drives_stop_review_and_capital_ruling(tmp_path, monkeypatch, state, full_day, expected):
+    from a_share_research import api_keys, capital_material, capital_recommendations, capital_snapshot, db
+    from a_share_research.account import evidence, ledger
+    from a_share_research.account.reconciliation import Opening
+    from a_share_research.policy import registry
+    from a_share_research.policy.portfolio_scenario import Leg
+    from support.policy import scoped_parameters, seed_baseline
+    from support.positions import initialize, seed
+
+    code = '603213'
+    now = datetime(2026, 12, 4, 16, tzinfo=CST)
+    lines = SINA_CLOSE.replace('15:35:33,03,', f'15:35:33,{state},')
+    lines = lines.replace('15:35:15,00,', '15:35:15,99,')  # Unknown status on a priced candidate.
+    serve_day(monkeypatch, '20261204', lines, partial_halt=None if full_day else '603213.SH')
+    monkeypatch.setattr(db, 'now', lambda: now.isoformat())
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda *args: {now.date()})
+    # Breadth is unrelated to this sample; the real halt and price readers must still run.
+    monkeypatch.setattr(capital_snapshot, 'market_breadth', lambda *args: None)
+    quotes = sina_quotes.fetch_current_price_quotes([code])
+    reviewed, _ = market.fetch_stop_review([code], quotes, now)
+    assert reviewed[code].suspended is expected
+
+    conn = db.migrate_database(tmp_path / 'app.db')
+    try:
+        principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural-cost'))
+        directory = tmp_path / 'account-evidence'
+        sha = evidence.store(directory, b'fictional opening')
+        book = conn, principal, directory, sha
+        ledger.initialize(conn, principal, 'a', Opening(positions={code: 100}, cash='10000'),
+                          now.replace(hour=9), directory, sha, tolerance=0)
+        initialize(book, seeds=[seed(code=code)])
+        ledger.bind_account(conn, 'a')
+        seed_baseline(book)
+        params = scoped_parameters(drawdown_halt_amount=15000, slippage_bps=10)
+        manifest = registry.register(conn, params)
+        registry.activate(conn, manifest['identity'], expected_id=0, request_id='fixture-policy', reason='test')
+        snap = capital_snapshot.freeze(conn, candidate_codes=('002717', '600036', '000530'))
+        codec = capital_recommendations.SNAPSHOT
+        frozen = codec.validate_json(codec.dump_json(snap))
+        holding = frozen.holdings[code]
+        assert holding.close == 14.75 and holding.suspended is expected
+        assert holding.sellable_shares == (100 if expected is False else 0)
+        assert set(snap.candidate_closes) == {'600036'}
+        sale = capital_material.rule(frozen, params, [Leg('sell', code, 100)])['legs'][0]
+        assert sale['executed_shares'] == holding.sellable_shares
+        if expected is not False:
+            assert sale['reason_code'] == ('insufficient_sellable' if expected else 'tradability_unknown')
+            assert ('停牌' if expected else '交易状态未确认') in sale['detail']
+            buy = capital_material.rule(frozen, params, [Leg('buy', code, 100)])['legs'][0]
+            assert buy['executed_shares'] == 0
+            assert buy['reason_code'] == ('suspended' if expected else 'tradability_unknown')
+    finally:
+        conn.close()
 
 
 def test_live_count_uses_fresh_trading_lines_only():

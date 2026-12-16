@@ -12,6 +12,7 @@ import threading
 from collections.abc import Callable, Mapping
 from typing import Any
 from datetime import date, datetime, time as day_time, timedelta
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -21,8 +22,8 @@ from a_share_research.core.market_data import (
     MarketDataError, MarketDataResult,
 )
 from a_share_research.core.providers.sina_quotes import (
-    PriceQuote, SINA_BATCH_SIZE, fetch_current_price_quotes as fetch_current_price_quotes,
-    fetch_sina_batch_quotes, fetch_sina_lines, positive_field, sina_fields,
+    PriceQuote, SINA_BATCH_SIZE, fetch_current_price_quotes, fetch_sina_lines, positive_field,
+    quote_from_fields, sina_fields, sina_suspended,
 )
 from a_share_research.core.providers.http_common import redact_credentials
 from a_share_research.core.providers.tushare_common import (
@@ -469,25 +470,33 @@ def last_close(code: str, current: datetime, quote_day: str | None = None) -> Pr
         bars = provider.fetch_daily_bars(code, start.isoformat(), end.isoformat())
         if bars.value is not None and not bars.value.empty:
             return PriceQuote(float(bars.value.iloc[-1]['close']), bars.source_as_of, '15:00:00',
-                              source=bars.source, suspended=True)
+                              source=bars.source)
         if bars.error_code != EMPTY_RESPONSE:
             return None
     return None
 
 
 def holding_quote(code: str, quote: PriceQuote | None, current: datetime,
-                  quote_day: str | None = None) -> PriceQuote | None:
+                  quote_day: str | None = None, *, halted_today: bool = False) -> PriceQuote | None:
+    """A positive price or a missing line alone says nothing about tradability."""
+    fallback = quote is None
     if quote is None:
-        return last_close(code, current, quote_day)
+        quote = last_close(code, current, quote_day)
+        if quote is None:
+            return None
     today = current.date().isoformat()
     target_day = quote_day or today
-    # A prior-session quote values the account only as that session's completed close.
+    if halted_today and quote.suspended is not True:
+        quote = replace(quote, suspended=True, trading_status="suspended")
+    # Only a confirmed halt can explain a previous session's daily bar.
+    prior_halt = (fallback and quote.suspended is True and quote.quote_date is not None
+                  and quote.quote_date < target_day and quote.quote_time == "15:00:00")
     intraday = target_day == today and current.hour < 15
     try:
         stamp = datetime.fromisoformat(quote.quote_as_of) if quote.quote_as_of else None
     except ValueError:
         return None
-    if (stamp and quote.quote_date == target_day and math.isfinite(quote.price) and quote.price > 0
+    if (stamp and (quote.quote_date == target_day or prior_halt) and math.isfinite(quote.price) and quote.price > 0
             and isinstance(quote.source, str) and quote.source.strip() and not quote.conflicted
             and (intraday or quote.quote_time >= '15:00:00')):
         return quote
@@ -522,7 +531,7 @@ def fetch_monitor_price_quotes(codes: list[str], industry_cache: Path, *, quote_
     if len(expanded_codes) > _MONITOR_SYMBOL_LIMIT:
         members = {}
         expanded_codes = codes
-    raw = fetch_sina_batch_quotes(expanded_codes)
+    raw = fetch_current_price_quotes(expanded_codes)
 
     target_day = quote_day or datetime.now(SHANGHAI).date().isoformat()
     # A prior session's industry mean, like its holding quotes, counts only completed closes.
@@ -530,9 +539,10 @@ def fetch_monitor_price_quotes(codes: list[str], industry_cache: Path, *, quote_
     observations = {industry: [] for industry in requested_industries}
     for code, industry in sorted(members.items()):
         value = raw.get(code)
-        if value is None:
+        if value is None or value.suspended is not False:
             continue
-        price, quote_date, quote_time, previous_close = value
+        price, previous_close = value.price, value.previous_close
+        quote_date, quote_time = value.quote_date, value.quote_time
         if (quote_date != target_day or not quote_time or quote_time < earliest_time or not math.isfinite(price)
                 or previous_close is None or not math.isfinite(previous_close) or price <= 0 or previous_close <= 0):
             continue
@@ -556,20 +566,14 @@ def fetch_monitor_price_quotes(codes: list[str], industry_cache: Path, *, quote_
         value = raw.get(code)
         if value is None:
             continue
-        price, quote_date, quote_time, previous_close = value
         industry_quote = industry_quotes.get(industry_map.get(code, ""))
-        result[code] = PriceQuote(
-            price=price, quote_date=quote_date, quote_time=quote_time, source="sina", previous_close=previous_close,
-            industry_change_pct=industry_quote[0] if industry_quote else None,
-            industry_source="sina.industry_mean" if industry_quote else None,
-            industry_as_of=industry_quote[1] if industry_quote else None,
-        )
+        if industry_quote:
+            value = replace(value, industry_change_pct=industry_quote[0],
+                            industry_source="sina.industry_mean", industry_as_of=industry_quote[1])
+        result[code] = value
     return result, industry_result
 
 
-# Sina field 32 trading state, verified against suspend_d on 2026-12-04: 00 trading, 03
-# halted (a halted Shenzhen line quotes 0.000, a Shanghai line its previous close).
-_SINA_TRADING, _SINA_HALTED = "00", "03"
 # Eight concurrent requests fetched the whole A-share market in 1.4 seconds (2026-12-05).
 _MARKET_WORKERS = 8
 _LIVE_SOURCES = ("tushare.stk_limit", "sina.hq")
@@ -604,12 +608,12 @@ def live_prices(lines: Mapping[str, str], as_of: datetime) -> tuple[dict[str, fl
     for code, line in lines.items():
         parsed = sina_fields(line, {code})
         fields = parsed[1] if parsed else []
-        status = fields[32] if len(fields) > 32 else None
+        suspended = sina_suspended(fields)
         stamped = _sina_time(fields)
-        if status == _SINA_HALTED and stamped is not None and stamped.date() == as_of.date():
+        if suspended is True and stamped is not None and stamped.date() == as_of.date():
             halted.add(code)
         elif (
-            status == _SINA_TRADING
+            suspended is False
             and (price := positive_field(fields, 3)) is not None
             and stamped is not None
             and abs((as_of - stamped).total_seconds()) <= 120
@@ -626,25 +630,22 @@ def review_quote(
     if parsed is None:
         return None
     fields = parsed[1]
-    status = fields[32] if len(fields) > 32 else None
-    if len(fields) < 32 or fields[30] != today or status not in {_SINA_TRADING, _SINA_HALTED}:
+    if len(fields) < 32 or fields[30] != today:
         return None
-    price, previous_close = positive_field(fields, 3), positive_field(fields, 2)
-    base = dict(quote_date=fields[30], quote_time=fields[31] or None, source="sina", previous_close=previous_close)
-    if halted_today or status == _SINA_HALTED:
-        reference = price or previous_close
-        if reference is None:
-            return None
-        return PriceQuote(reference, suspended=True, limit_down_locked=False, trading_status="suspended", **base)
+    quote = quote_from_fields(fields, halted_today=halted_today)
+    if quote is None or quote.suspended is None:
+        return None
+    if quote.suspended:
+        return replace(quote, limit_down_locked=False)
     try:
         bid1_volume = float(fields[10])
     except ValueError:
         return None
-    if price is None or floor is None or not math.isfinite(bid1_volume):
+    if floor is None or not math.isfinite(bid1_volume):
         return None
     # Locked: trading at the limit-down price with no bid left in the book.
-    locked = _at_or_below(price, floor) and bid1_volume == 0
-    return PriceQuote(price, suspended=False, limit_down_locked=locked, trading_status="trading", **base)
+    locked = _at_or_below(quote.price, floor) and bid1_volume == 0
+    return replace(quote, limit_down_locked=locked)
 
 
 def _a_share_floors(frame) -> dict[str, float]:
@@ -668,6 +669,17 @@ def full_day_halts(frame) -> set[str]:
     return {str(ts_code)[:6] for ts_code in selected["ts_code"]}
 
 
+def session_halts(day: str) -> set[str] | None:
+    """Whole-day halts only. An unavailable list is not a published empty list."""
+    try:
+        rows = retrying_query(client(), "suspend_d", trade_date=day, suspend_type="S")
+        if not rows.empty and not rows["trade_date"].eq(day).all():
+            return None
+        return full_day_halts(rows)
+    except (SourceError, ScreenError, KeyError, ValueError):
+        return None
+
+
 def fetch_stop_review(
     codes: list[str], quotes: Mapping[str, PriceQuote | None], now: datetime
 ) -> tuple[dict[str, PriceQuote | None], dict | None]:
@@ -680,8 +692,10 @@ def fetch_stop_review(
         floors = _a_share_floors(full_table(pro, "stk_limit", trade_date=day, fields="ts_code,down_limit"))
         if not floors:
             return dict(quotes), None
-        suspensions = retrying_query(pro, "suspend_d", trade_date=day, suspend_type="S")
-        halted = full_day_halts(suspensions) & floors.keys()
+        halts = session_halts(day)
+        if halts is None:
+            return dict(quotes), None
+        halted = halts & floors.keys()
         closes = None
         if now.time() >= day_time(15):
             closes = full_table(pro, "daily", trade_date=day, fields="ts_code,close")["close"]
