@@ -184,4 +184,3 @@ def consume_refresh(conn: sqlite3.Connection, token: str) -> int | None:
         AND revoked_at IS NULL AND expires_at>? AND grant_id IN (SELECT id FROM ({_ACTIVE_GRANTS}))
         RETURNING grant_id""", (db.now(), token_hash(token), time.time())).fetchone()
     return row[0] if row else None
-
