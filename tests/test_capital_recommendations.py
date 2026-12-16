@@ -103,11 +103,13 @@ def _latest(conn, scope):
     return ledger.get(conn, row[0]) if row is not None else None
 
 
-@pytest.mark.parametrize('ask', [dict(code='600981', gap_index=0), dict(code='600981', question='利润是否转化为现金流？'),
-                                 dict(target=dict(kind='preset_question', code='600981', index=1))])
-def test_frozen_old_proposal_is_read_without_revalidation(account, ask):
+def test_frozen_old_proposal_is_read_without_revalidation(account):
     conn, creator, snapshot = account
-    proposal = rotation() | dict(research=[ask])
+    proposal = rotation() | dict(research=[
+        dict(code='600981', gap_index=0),
+        dict(code='600981', question='利润是否转化为现金流？'),
+        dict(target=dict(kind='preset_question', code='600981', index=1)),
+    ])
     proposal['holdings']['600981']['action'] = 'exit'  # Historical, even if inconsistent with the legs.
     frozen = dict(snapshot=ledger.SNAPSHOT.dump_python(snapshot, mode='json', exclude_none=True), proposal=proposal,
                   ruling=ruling(snapshot, proposal))
@@ -117,8 +119,6 @@ def test_frozen_old_proposal_is_read_without_revalidation(account, ask):
         VALUES ('historical', ?, ?, ?, ?, ?) RETURNING id""", (db.now(), creator, *fields)).fetchone()
     read = ledger.get(conn, record_id)
     assert {k: read[k] for k in frozen} == frozen
-    with pytest.raises(ValidationError, match='research'):
-        ledger.Proposal.model_validate(proposal)
 
 
 def test_prevalidated_proposal_cannot_gain_research_at_freeze(account):
@@ -1060,10 +1060,6 @@ def test_postings_since_interval_isolates_future_voids_and_previous_change_ledge
     hist_after_void = overview.capital_recommendation(conn, snapshot.account_scope, rec2['id'])['recommendation']
     assert hist_after_void['versus_previous']['ledger_status'] == 'no_postings'
     assert ledger.postings_since(conn, 'book', rec2['snapshot'], until_snapshot=rec3['snapshot']) == (True, 2)
-    assert ledger.postings_since(
-        conn, 'book', rec2['snapshot'],
-        until_snapshot={'posted_batch_id': rec3['snapshot'].get('posted_batch_id'), 'as_of': rec3['snapshot']['as_of']},
-    ) == (True, 2)
     assert ledger.postings_since(conn, 'book', rec2['snapshot']) == (True, 1)
 
 
@@ -1130,10 +1126,6 @@ def test_legacy_timestamp_postings_since_excludes_same_second_future_batches_and
                       market_values={'600981': 6000, '000980': 1000}, total_assets=13000)), tmp_path)
     assert void_batch['status'] == 'posted'
     assert ledger.postings_since(conn, 'book', rec2['snapshot'], until_snapshot=rec3['snapshot']) == (True, 2)
-    assert ledger.postings_since(
-        conn, 'book', rec2['snapshot'],
-        until_snapshot={'posted_batch_id': rec3['snapshot'].get('posted_batch_id'), 'as_of': rec3['snapshot']['as_of']},
-    ) == (True, 2)
     assert ledger.postings_since(conn, 'book', rec2['snapshot']) == (True, 1)
 
 

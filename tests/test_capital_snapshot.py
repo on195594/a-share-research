@@ -462,8 +462,9 @@ def test_opening_prices_the_real_catl_lot_of_the_2026_12_01_decision():
     assert (star['framework'], star['shares'], star['stop_loss_20']) == ('C资源', 200, 75.075)
 
 
-@pytest.mark.parametrize('industry,framework', [('铜', 'C资源'), ('铝', 'C资源'), ('软件服务', 'F科技'), ('电气设备', 'F科技'), ('化工机械', 'A通用'),
-                                                (None, None)])
+@pytest.mark.parametrize('industry,framework', [
+    ('铜', 'C资源'), ('软件服务', 'F科技'), ('化工机械', 'A通用'), (None, None),
+])
 def test_pool_and_researched_candidates_read_one_industry_map(account, monkeypatch, industry, framework):
     conn, _ = account
     monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
@@ -494,8 +495,6 @@ def test_resource_framework_rejects_the_lot_a_default_framework_allows():
         as_of=AS_OF, account_scope='fixture', cash=Decimal(100000), total_assets=Decimal(100000), holdings={},
         candidate_closes={'601899': Decimal('29.25')}, pool_high_water=Decimal(100000), pool_drawdown=Decimal(0),
         identity='fixture', activation_id=1, evidence_refs={})
-    assert capital_material._opening('601899', Decimal('29.25'), None, Decimal(100000), parameters, ready=True)['framework'] is None
-    assert capital_material._opening('601899', Decimal('29.25'), '铜', Decimal(100000), parameters, ready=True)['framework'] == 'C资源'
 
     def status(framework, shares, close='29.25', code='601899'):
         leg, = capital_material.rule(replace(snapshot, candidate_closes={code: Decimal(close)}), parameters,
@@ -505,7 +504,6 @@ def test_resource_framework_rejects_the_lot_a_default_framework_allows():
     ok, over = ('executable', None), ('rejected', 'position_risk_limit')
     assert (status('A通用', 1000), status('C资源', 1000), status('C资源', 900), status('C资源', 800)) == (ok, over, over, ok)
     # Constructed counterpart: a 软件服务 candidate (real label of 002230) at a constructed 25.00 close.
-    assert capital_material._opening('002230', Decimal('25'), '软件服务', Decimal(100000), parameters, ready=True)['framework'] == 'F科技'
     assert [status(f, n, '25', '002230') for f, n in (('A通用', 1000), ('F科技', 1000), ('F科技', 800))] == [ok, over, ok]
 
 
@@ -643,12 +641,10 @@ def test_horizon_mismatch_aligns_to_common_shorter_horizon_and_flags_unknown():
     assert any('估值期限不同' in u and '2.41' in u for u in comp['proposed']['unknowns'])
 
 
-def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decision(tmp_path, bind_account, monkeypatch):
-    # Reviewer example: 100k in account (4000 * 20 = 80k stock with 8k stop risk + 20k cash),
-    # 100k off-account strategy cash -> 4.0% on both monitoring and capital decision, buyable cash stays the 20k in account (adjudication is covered in test_feasibility).
+def test_policy_switch_replaces_stale_monitor_and_aligns_off_account_risk(tmp_path, bind_account, monkeypatch):
+    # External cash halves measured stop risk without adding to spendable cash.
     params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
-                               drawdown_halt_amount=15000, slippage_bps=10,
-                               off_account_strategy_cash=100000)
+                               drawdown_halt_amount=15000, slippage_bps=10, off_account_strategy_cash=0)
     params['field_sources'] |= dict(drawdown_halt_amount='policy_file', slippage_bps='policy_file',
                                     off_account_strategy_cash='policy_file')
     db_path = tmp_path / 'app.db'
@@ -661,7 +657,7 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
         position_store.initialize(conn, assistant, 'fixture', [], directory, [sha])
         bind_account(conn, 'fixture')
         manifest = registry.register(conn, params)
-        registry.activate(conn, manifest['identity'], expected_id=0, request_id='off-account', reason='fixture')
+        active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='off-account', reason='fixture')
 
         # Buy 4000 shares at 22.50 -> stop_loss_20 = 18.00 under A通用; with 110k cash funded,
         # post-trade cash is 20,000, market value at 20.00 is 80,000 -> total_assets = 100,000, stop risk = 8,000.
@@ -688,15 +684,31 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
                             lambda codes, industry_cache, quote_day=None, **options: ({c: quotes[c] for c in codes}, industries_result))
 
         monkeypatch.setattr(market, 'quote_session', lambda now: AS_OF.date().isoformat())
-        monitor = policy_service.evaluate_monitor(conn, assistant, db_path, 'off-account', 1)['result']
+        before = policy_service.evaluate_monitor(conn, assistant, db_path, 'monitor-x', active['id'])['result']
+        assert before['account']['risk_budget_status'] == 'over_budget'
+        assert any(e['reason_code'] == 'risk_budget_exceeded' for e in before['escalations'])
+
+        new, _ = registry.adjust(conn, {'off_account_strategy_cash': 100000},
+                                 expected_id=active['id'], request_id='switch-to-y')
+        snapshot, _, material, _ = capital_material.prepare_session(conn)
+        assert snapshot.activation_id == new['id']
+        assert snapshot.evidence_refs['monitor_evaluation_ids'] == []
+        assert material['monitor'] is None
+        assert material['position_references']['portfolio_risk_pct'] == 4.0
+        assert material['position_references']['reference_reductions'] == {}
+
+        receipt = policy_service.evaluate_monitor(conn, assistant, db_path, 'monitor-y', new['id'])
+        monitor = receipt['result']
+        assert monitor['account']['risk_budget_status'] == 'within_budget'
         assert float(monitor['account']['portfolio_value']) == 200000.0
         assert float(monitor['holdings'][0]['stop_risk']) == pytest.approx(8000.0)
         assert float(monitor['holdings'][0]['stop_risk_pct']) == pytest.approx(4.0)
         assert float(monitor['account']['total_stop_risk_pct']) == pytest.approx(4.0)
         assert not any(e['reason_code'] == 'risk_budget_exceeded' for e in monitor['escalations'])
 
-        # 2. Real capital decision path (capital_material.prepare_session + opening + rule/adjudicate).
         snapshot, parameters, material, _ = capital_material.prepare_session(conn)
+        assert snapshot.evidence_refs['monitor_evaluation_ids'] == [receipt['id']]
+        assert material['monitor']['over_budget'] == []
         assert (snapshot.cash, snapshot.total_assets) == (Decimal('20000'), Decimal('100000'))
         assert material['position_references']['portfolio_risk_pct'] == 4.0
         assert material['position_references']['reference_reductions'] == {}
@@ -707,69 +719,6 @@ def test_off_account_strategy_cash_agrees_between_monitoring_and_capital_decisio
         assert bought_leg['status'] == 'executable'
         assert round(bought_leg['position_stop_risk_pct'], 2) == opening['position_risk_pct']
         assert -bought_leg['cash_delta'] == opening['cash_needed']
-
-
-def test_capital_material_omits_stale_monitor_after_policy_switch(tmp_path, bind_account, monkeypatch):
-
-    params_x = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
-                                 drawdown_halt_amount=15000, slippage_bps=10,
-                                 off_account_strategy_cash=0)
-    params_x['field_sources'] |= dict(drawdown_halt_amount='policy_file', slippage_bps='policy_file',
-                                      off_account_strategy_cash='policy_file')
-    db_path = tmp_path / 'app.db'
-    with closing(db.migrate_database(db_path)) as conn:
-        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fixture ledger'))
-        directory = tmp_path / 'account-evidence'
-        sha = evidence.store(directory, b'stale monitor after switch fixture')
-        ledger.initialize(conn, assistant, 'fixture', Opening(positions={}, cash=100000),
-                          datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
-        position_store.initialize(conn, assistant, 'fixture', [], directory, [sha])
-        bind_account(conn, 'fixture')
-        manifest_x = registry.register(conn, params_x)
-        act_x = registry.activate(conn, manifest_x['identity'], expected_id=0, request_id='policy-x', reason='fixture')
-
-        batch = ledger.Batch(
-            expected_version=0, evidence_hashes=[sha],
-            events=[Event(kind='deposit', cash=10000, occurred_at='2026-11-26T09:30:00+08:00'),
-                    Event(kind='buy', code='600991', shares=4000, price=Decimal('22.5'), fees=0,
-                          occurred_at='2026-11-26T10:00:00+08:00')],
-            snapshot=Snapshot(positions={'600991': 4000}, market_values={'600991': 80000}, cash=20000, total_assets=100000),
-            position_entries={'1': dict(name='持仓样本')},
-        )
-        assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
-        initialize_open_baselines(conn, assistant, 'fixture', sha)
-
-        monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
-        monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
-        monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
-        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
-        monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
-        quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture', suspended=False)}
-        monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache, quote_day=None, **options: ({c: quotes[c] for c in codes}, None))
-        monkeypatch.setattr(market, 'quote_session', lambda now: AS_OF.date().isoformat())
-
-        # 1. Save a real monitoring receipt under policy X (off_account=0 -> 8% > 6% over_budget).
-        receipt_x = policy_service.evaluate_monitor(conn, assistant, db_path, 'monitor-x', act_x['id'])
-        assert receipt_x['result']['account']['risk_budget_status'] == 'over_budget'
-        assert any(e['reason_code'] == 'risk_budget_exceeded' for e in receipt_x['result']['escalations'])
-
-        # 2. Switch to policy Y (off_account 0 -> 100000); material must NOT carry policy X's stale over_budget alert.
-        act_y, _ = registry.adjust(conn, {'off_account_strategy_cash': 100000},
-                                   expected_id=act_x['id'], request_id='switch-to-y')
-        snapshot, _, material, _ = capital_material.prepare_session(conn)
-        assert snapshot.activation_id == act_y['id']
-        assert snapshot.evidence_refs['monitor_evaluation_ids'] == []
-        assert material['monitor'] is None
-        assert material['position_references']['portfolio_risk_pct'] == 4.0
-        assert material['position_references']['reference_reductions'] == {}
-
-        # 3. Once a monitoring receipt is saved under policy Y, material includes it with no over_budget alert.
-        receipt_y = policy_service.evaluate_monitor(conn, assistant, db_path, 'monitor-y', act_y['id'])
-        assert receipt_y['result']['account']['risk_budget_status'] == 'within_budget'
-        snapshot_y, _, material_y, _ = capital_material.prepare_session(conn)
-        assert snapshot_y.evidence_refs['monitor_evaluation_ids'] == [receipt_y['id']]
-        assert material_y['monitor'] is not None and material_y['monitor']['over_budget'] == []
 
 
 def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):

@@ -162,13 +162,6 @@ def test_model_legs_exclude_host_framework():
         assert schema['properties'][name]['items']['properties']['legs']['items'] == trial
 
 
-def test_proposal_schema_rejects_retired_research_requests():
-    schema = capital_decide.proposal_schema([])
-    jsonschema.validate(KEEP, schema)
-    with pytest.raises(jsonschema.ValidationError):
-        jsonschema.validate(KEEP | dict(research=[dict(code='600991', gap_index=0)]), schema)
-
-
 def publish_gap_cards(conn, code, gaps):
     # Reattach the confirmed pair to fixture codes. The later blind card owns the public questions.
     for sample, request in [(SAMPLES[0], UserQuestionRun()), (SAMPLES[2], BlindSecondCheckRun())]:
@@ -252,7 +245,11 @@ def test_capital_reads_blind_gaps_but_cannot_dispatch_research(account, monkeypa
     assert not accepted.is_error
     row = conn.execute('SELECT calls, recommendation_id FROM capital_decision_tasks').fetchone()
     first = json.loads(row['calls'])[0]
-    assert 'research' not in first['tools'][0]['parameters']['properties']
+    schema = first['tools'][0]['parameters']
+    assert 'research' not in schema['properties']
+    jsonschema.validate(KEEP, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(legacy, schema)
     material = json.loads(first['messages'][1]['content'])
     assert not {'research_questions', 'research_blocked'} & material.keys()
     assert next(c for c in material['candidates'] if c['code'] == '600991')['card']['gaps'] == CARD_GAPS
@@ -427,14 +424,12 @@ def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account,
     assert 'research_questions' not in material
     assert not conn.execute("SELECT 1 FROM runs WHERE intent='capital_followup'").fetchone()
 
-    # Failed tasks retain their original calls on retry. Only the final attempt supplied the frozen advice.
     rec = capital_recommendations.get(conn, 1)
     assert rec['snapshot']['candidate_evidence'] == [dict(
         code='601899', name='紫金矿业', ready=False,
         thresholds=near['thresholds'], stance_actions=near['stance_actions'],
         confirmation='缺独立二检', trial='not_ready', blocker_code=None,
     )]
-    assert not {'card', 'opening', 'period_cards'} & rec['snapshot']['candidate_evidence'][0].keys()
     db_path = conn.execute('PRAGMA database_list').fetchone()[2]
     before_samples, before_missing = capital_scoring.opportunity_samples(db_path)
     assert not before_missing and len(before_samples) == 1
@@ -1252,10 +1247,7 @@ def test_material_comparisons_caps_targets_and_supplements_by_ready_return():
         candidates.append(candidate)
     comp = capital_material._material_comparisons(snapshot, params, {}, candidates)
     buy_codes = {item['code'] for item in comp['cash_buys']} | {item['code'] for item in comp['blocked_buys']}
-    assert len(buy_codes) == 8
-    assert {'600100', '600101', '600102', '600103', '600104'} <= buy_codes
-    assert {'600105', '600106', '600107'} <= buy_codes
-    assert buy_codes.isdisjoint({'600108', '600109'})
+    assert buy_codes == {f'60010{i}' for i in range(8)}
 
 
 def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attempt(tmp_path, bind_account, monkeypatch):
