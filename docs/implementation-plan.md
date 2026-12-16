@@ -49,10 +49,10 @@
 
 | 包 | 基线缺口 | 状态及验收依据 |
 |---|---|---|
-| I2c（v35 迁移） | `prompt_blocks`、`calls` 历史提示列与 `runs_replay_of_*` 触发器已无读写方 | 追加 `_migrate_v35`（`SCHEMA_VERSION = 35`，30 张业务表）：删 `prompt_blocks` 与两触发器，重建 `calls` 只留 8 列元数据，旧库升级提交后 `VACUUM` 一次；`replay_of` 列保留；研究启动时清理 30 天前的 `DATA_DIR/sessions/*.jsonl`。待发布 |
-| 开仓框架 | [宿主逐笔绑定](#开仓止损框架由宿主逐笔绑定) | 本地通过，未部署。`make check test research policy` 全量：Ruff、ty、Python 3401 项（含政策样本）、Pi 40 项通过。隔离反例首笔 400 股被拒后，300 股超限仍拒绝、100 股合规可执行，试算、主案、备选及模拟一致；只读对照 13 份历史建议哈希、27 条可执行腿及模拟初始状态无变化。 |
-| 资金与研究解耦 | [资金决定不再自动派发研究](#资金决定不再自动派发研究) | `make check test research`：Ruff、ty、Python 3399 项、Pi Runner 40 项通过；历史读取与隔离回放通过，未发布 |
-| 换仓材料压缩 | [保留预计算，精简模型展示](#持仓间换仓材料压缩) | 隔离验证通过，未发布 |
+| I2c（v35 迁移） | `prompt_blocks`、`calls` 历史提示列与 `runs_replay_of_*` 触发器已无读写方 | 追加 `_migrate_v35`（`SCHEMA_VERSION = 35`，30 张业务表）：删 `prompt_blocks` 与两触发器，重建 `calls` 只留 8 列元数据，旧库升级提交后 `VACUUM` 一次；`replay_of` 列保留；研究启动时清理 30 天前的 `DATA_DIR/sessions/*.jsonl`。生产副本预演 migrate 30.7s、integrity 无问题；`4822d01` 12-16 上线（生产库 499M→308M），回退 v34 须还原发布前备份 |
+| 开仓框架 | [宿主逐笔绑定](#开仓止损框架由宿主逐笔绑定) | 已上线（随 `4d3e896`）。`make check test research policy` 全量：Ruff、ty、Python 3401 项（含政策样本）、Pi 40 项通过。隔离反例首笔 400 股被拒后，300 股超限仍拒绝、100 股合规可执行，试算、主案、备选及模拟一致；只读对照 13 份历史建议哈希、27 条可执行腿及模拟初始状态无变化。 |
+| 资金与研究解耦 | [资金决定不再自动派发研究](#资金决定不再自动派发研究) | `make check test research`：Ruff、ty、Python 3399 项、Pi Runner 40 项通过；历史读取与隔离回放通过；已上线（随 `6f007ae`） |
+| 换仓材料压缩 | [保留预计算，精简模型展示](#持仓间换仓材料压缩) | 已上线（随 `6f007ae`） |
 | 资金材料实验 | [持仓间换仓按需试算](#持仓间换仓按需试算) | 已验证，未采纳；无运行时变更 |
 | M1 | `overview.current_attention` 核对账本水位，`capital_snapshot.freeze` 选回执时核对政策身份与激活编号，未比对回执的账户水位 | 已完成；`make test`（3356 passed, 4 skipped）、`make check`（ruff/ty/layering 5 passed）、`make policy`（含真实样本 497 passed）、prod 备份只读核验 3 条监控与 `registry.inspect` 0 异常 |
 | M2 | `overview._origin` 按单腿而非同标的累计卖出量分类 | 已完成；定向 5 组测试（187 passed）、`make test`（3363 passed, 4 skipped）、`make check`（ruff/ty/layering 5 passed）、prod 备份混读 11 条历史合计零漂移并验证新增拆单写入与 `integrity` 0 异常 |
