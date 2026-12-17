@@ -281,6 +281,9 @@ def _evaluate(conn, principal, database, request_id, expected_id, action, **fiel
             _active(conn, expected_id)
             if watermarks(conn) != source:
                 continue
+            if action == 'stop_alert' and result.status != 'alerts':
+                # Quiet five-minute checks carry nothing worth freezing; the scheduled run keeps their state.
+                return dict(id=None, result=result.model_dump(mode='json'))
             if isinstance(result, engine.DailyBriefResult):
                 for cycle_id, checked_day in result.dividends.checked_through.items():
                     cycle_store.advance_dividend_watermark(conn, source['account_id'], cycle_id, checked_day,

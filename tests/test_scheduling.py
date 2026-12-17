@@ -90,6 +90,7 @@ def test_stop_delivered_state_and_replay(context, stop_capture):
     assert ack(ctx, repeated) == saved == run(ctx, 'stop_alert', b)
     after = run(ctx, 'stop_alert', c)
     assert after['text'] == '' and stop_capture[-1] == repeated['state']
+    assert after['evaluation_id'] is None and after['state'] == repeated['state']
     assert run(ctx, 'stop_alert', a)['status'] == 'expired'  # A ready, undelivered stale alert.
     clock[0] = '2026-10-23T09:31:00+08:00'
     run(ctx, 'stop_alert', '2026-10-23T09:30')
@@ -208,14 +209,14 @@ def test_failed_evaluation_retries_on_new_activation(context, policy_setup, monk
     monkeypatch.setattr(policy_service, '_bounded_collect', capture)
     failed = run(ctx, 'stop_alert', DAY + 'T10:35')
     assert failed['status'] == 'failed' and failed['error_code'] == 'unavailable'
-    assert receipt(ctx, failed)['result']['status'] == 'unavailable'
+    assert failed['evaluation_id'] is None  # Only alerts freeze a stop receipt.
     if switch:
         active = registry.activate(conn, manifest['identity'], expected_id=active['id'],
                                    request_id='switch', reason='new activation before retry')
     ready = run(ctx, 'stop_alert', failed['slot'])
     saved = receipt(ctx, ready)
     assert ready['status'] == 'ready' and ready['attempts'] == 2 and ready['activation_id'] == active['id']
-    assert saved['request_id'] != receipt(ctx, failed)['request_id'] and len(calls) == 2
+    assert saved['request_id'].endswith(f":{active['id']}:2") and len(calls) == 2
     assert ready['text'] == saved['result']['text']
 
 
@@ -378,9 +379,18 @@ def test_daily_real_capture_over_mcp_then_next_day_lookup(context, monkeypatch, 
         assert call('schedule_ack', run_id=ready['run_id'])['status'] == 'acked'
 
 
-@pytest.mark.parametrize(('job', 'slot'), [('daily_brief', DAY), ('stop_alert', DAY + 'T10:35')])
-def test_saved_policy_evaluation_replays_empty_ledger_and_rejects_damaged_context(context, monkeypatch, job, slot):
+def test_quiet_stop_check_replays_without_receipt(context, monkeypatch):
     ctx, _ = context
+    monkeypatch.setattr(policy_service, '_bounded_collect', lambda inputs, *args: inputs)
+    row = run(ctx, 'stop_alert', DAY + 'T10:35')
+    assert (row['status'], row['evaluation_id'], row['text']) == ('ready', None, '')
+    assert run(ctx, 'stop_alert', DAY + 'T10:35') == row
+    assert not ctx.connection.execute('SELECT 1 FROM policy_evaluations').fetchone()
+
+
+def test_saved_policy_evaluation_replays_empty_ledger_and_rejects_damaged_context(context, monkeypatch):
+    ctx, _ = context
+    job, slot = 'daily_brief', DAY
     monkeypatch.setattr(policy_service, '_bounded_collect', lambda inputs, *args: inputs)
     row = run(ctx, job, slot)
     saved = receipt(ctx, row)
@@ -441,7 +451,8 @@ def test_late_acks_keep_highest_stop_level(context, monkeypatch, older_higher):
     ack(ctx, newer)
     ack(ctx, older)
     latest = run(ctx, 'stop_alert', DAY + 'T10:40')
-    assert receipt(ctx, latest)['input']['previous_state'] == high['state'] and latest['text'] == ''
+    # A stop2 quote raises no new alert only because the higher acked level was inherited.
+    assert latest['text'] == '' and latest['evaluation_id'] is None and latest['state'] == high['state']
 
 
 def test_stop_stales_while_capture_in_progress(context, stop_capture, monkeypatch):

@@ -17,7 +17,7 @@ from a_share_research import report
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-SCHEMA_VERSION = 39
+SCHEMA_VERSION = 40
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports",
     "batches", "scans", "scan_requests",
@@ -644,8 +644,20 @@ def _migrate_v39(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS account_evidence_uploads")
 
 
+def _migrate_v40(conn: sqlite3.Connection) -> None:
+    # Stop checks now freeze a receipt only when they alert; drop the quiet ones already stored.
+    quiet = ("SELECT id FROM policy_evaluations WHERE capture_context ->> '$.request.action' = 'policy.stop_alert'"
+             " AND result ->> '$.status' <> 'alerts'")
+    conn.execute(f"UPDATE scheduled_runs SET evaluation_id=NULL WHERE evaluation_id IN ({quiet})")
+    conn.execute("DROP TRIGGER policy_evaluations_no_delete")
+    conn.execute(f"DELETE FROM policy_evaluations WHERE id IN ({quiet})")
+    conn.execute("CREATE TRIGGER policy_evaluations_no_delete BEFORE DELETE ON policy_evaluations\n"
+                 "BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36, _migrate_v37, _migrate_v38, _migrate_v39,
+    _migrate_v40,
 )
 
 

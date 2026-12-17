@@ -470,6 +470,34 @@ def test_v36_preserves_frozen_documents_and_parent_links_without_digests(tmp_pat
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()
 
 
+def test_v40_keeps_only_alerting_stop_receipts(tmp_path):
+    path = tmp_path / 'legacy.db'
+    with closing(db.migrate_database(path)):
+        pass
+    with closing(sqlite3.connect(path)) as old:
+        old.execute('PRAGMA user_version = 39')
+        old.execute("INSERT INTO api_keys(id,name,token_hash,created_at,role) VALUES (1,'a','h','now','assistant')")
+        old.execute("INSERT INTO policy_versions VALUES ('policy:1','v0','now',1,'{}')")
+        old.execute("INSERT INTO policy_activations(id,policy,activated_at,activated_by,identity) "
+                    "VALUES (1,'v0','now','owner','policy:1')")
+        rows = [('quiet', 'policy.stop_alert', 'no_alerts'), ('closed', 'policy.stop_alert', 'outside_session'),
+                ('alert', 'policy.stop_alert', 'alerts'), ('monitor', 'policy.monitor', 'no_alerts')]
+        for request_id, action, status in rows:
+            old.execute("INSERT INTO policy_evaluations(identity,activation_id,created_at,created_by,request_id,input,"
+                        "result,capture_context) VALUES ('policy:1',1,'now',1,?,'{}',?,?)",
+                        (request_id, json.dumps(dict(status=status)), json.dumps(dict(request=dict(action=action)))))
+        old.executemany("INSERT INTO scheduled_runs(principal_key_id,job,slot,status,evaluation_id,created_at) "
+                        "VALUES (1,'stop_alert',?,'acked',?,'now')", [('s1', 1), ('s2', 3)])
+        old.commit()
+    with closing(db.migrate_database(path)) as conn:
+        assert [r[0] for r in conn.execute('SELECT request_id FROM policy_evaluations ORDER BY id')] == ['alert', 'monitor']
+        assert [tuple(r) for r in conn.execute('SELECT slot,evaluation_id FROM scheduled_runs ORDER BY slot')] == [
+            ('s1', None), ('s2', 3)]
+        with pytest.raises(sqlite3.IntegrityError, match='append-only'):
+            conn.execute('DELETE FROM policy_evaluations WHERE id=3')
+        assert not conn.execute('PRAGMA foreign_key_check').fetchall()
+
+
 def test_v35_rejects_broken_calls_run_id_foreign_key_and_rolls_back(tmp_path):
     path = tmp_path / "broken_v34.db"
     _seed_v34_database(path)
