@@ -184,7 +184,8 @@ def _advisor_inputs(ctx, row, result):
     scan = service.scheduled_scan(conn, ctx.principal, row)
     if scan is None:
         return False
-    result.update(scan=scan, held_codes=None, holding_note='', opportunities=[])
+    # The scan itself stays in the scans table; the run keeps only what delivery adds to it.
+    result.update(held_codes=None, holding_note='', opportunities=[])
     if scan['notify']:
         try:
             result['held_codes'] = account_view.current(conn, ctx.principal)['codes']
@@ -212,11 +213,12 @@ def _advisor_opportunities(ctx, row, result):
     return receipt['id'], {'seen': sorted(key for key, _ in current)}
 
 
-def _advisor_body(job, result):
+def _advisor_body(conn, run_id, job, result):
     if job == 'advisor_scan':
         url = urlsplit(os.environ.get('PUBLIC_BASE_URL', ''))
         origin = f'https://{url.netloc}' if url.scheme == 'https' and url.hostname and url.username is None else ''
-        body = advisor_text.scan_text(result, origin, date.fromisoformat(db.now()[:10]))
+        scan_id, = conn.execute('SELECT scan_id FROM scheduled_runs WHERE id=?', (run_id,)).fetchone()
+        body = advisor_text.scan_text(result, scans.view(conn, scan_id), origin, date.fromisoformat(db.now()[:10]))
     else:
         body = advisor_text.render_weekly(result['weekly'], result['opportunity_costs'])
         if monitor := result.get('monitor_text'):
@@ -238,7 +240,7 @@ def _complete(ctx, row, start):
             finally:
                 # Even a failed account lookup or monitor can leave disclosures or a weekly digest.
                 if result:
-                    text = _advisor_body(job, result)
+                    text = _advisor_body(conn, row['id'], job, result)
         elif job == 'annual_submit':
             result = service.annual_batch(conn, row['slot'][:4], submit=True, principal=ctx.principal)
         elif job == 'annual_status':
@@ -279,10 +281,10 @@ def _replay(conn, row):
     if data['job'] not in ('advisor_scan', 'advisor_weekly') or not result:
         return data
     if data['status'] == 'ready':
-        # v26 rows may predate server rendering. A scan can also cross midnight before delivery.
-        text = _advisor_body(data['job'], result)
+        # A scan can cross midnight before delivery.
+        text = _advisor_body(conn, data['run_id'], data['job'], result)
     elif data['status'] == 'expired' and data['error_code'] and 'has_body' not in result:
-        body = _advisor_body(data['job'], result)
+        body = _advisor_body(conn, data['run_id'], data['job'], result)
         result['has_body'] = bool(body)
         text = body + _scan_failure_text(data['slot'], data['error_code'], data['error'])
     else:

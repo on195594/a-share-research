@@ -558,6 +558,41 @@ def test_v42_drops_the_retired_cost_version_from_receipt_sources(tmp_path):
             conn.execute("UPDATE policy_evaluations SET result='{}'")
 
 
+def _v42_with_scan_deliveries(path, *, copied_id):
+    with closing(db.migrate_database(path)):
+        pass
+    with closing(sqlite3.connect(path)) as old:
+        old.execute('PRAGMA user_version = 42')
+        old.execute("INSERT INTO api_keys(id,name,token_hash,created_at,role,kind) VALUES (1,'h','x','now','owner','pat')")
+        old.execute("INSERT INTO scans(id,status,requested_at,summary) VALUES (7,'done','now','{\"notify\":[]}')")
+        rows = [(1, 'advisor_scan', '2026-12-16', 7, json.dumps(dict(scan=dict(id=copied_id, summary={}), held_codes=['600001'],
+                                                                      holding_note='', opportunities=[]))),
+                (2, 'advisor_weekly', '2026-W50', None, json.dumps(dict(weekly={}, opportunity_costs=[]))),
+                (3, 'monthly_status', '2026-12', None, '{}')]
+        old.executemany("INSERT INTO scheduled_runs(id,principal_key_id,job,slot,status,created_at,scan_id,result) "
+                        "VALUES (?,1,?,?,'acked','now',?,?)", rows)
+        old.commit()
+
+
+def test_v43_keeps_only_the_scan_reference_and_drops_retired_jobs(tmp_path):
+    path = tmp_path / 'legacy.db'
+    _v42_with_scan_deliveries(path, copied_id=7)
+    with closing(db.migrate_database(path)) as conn:
+        rows = {r[0]: (r[1], json.loads(r[2])) for r in conn.execute('SELECT job,scan_id,result FROM scheduled_runs')}
+        assert rows == {'advisor_scan': (7, dict(held_codes=['600001'], holding_note='', opportunities=[])),
+                        'advisor_weekly': (None, dict(weekly={}, opportunity_costs=[]))}
+
+
+def test_v43_refuses_a_copy_of_another_scan_and_rolls_back(tmp_path):
+    path = tmp_path / 'legacy.db'
+    _v42_with_scan_deliveries(path, copied_id=8)
+    with pytest.raises(RuntimeError, match='扫描推送记录与扫描编号不一致'):
+        db.migrate_database(path)
+    with closing(sqlite3.connect(path)) as after:
+        assert after.execute('PRAGMA user_version').fetchone()[0] == 42
+        assert after.execute('SELECT count(*) FROM scheduled_runs').fetchone()[0] == 3
+
+
 def test_v35_rejects_broken_calls_run_id_foreign_key_and_rolls_back(tmp_path):
     path = tmp_path / "broken_v34.db"
     _seed_v34_database(path)

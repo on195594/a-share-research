@@ -214,28 +214,6 @@ def _watch_opportunity_reason(close, thresholds, confirmation: str | None, actio
     return "＋".join(reasons) or "未就绪原因未记录"
 
 
-def opportunity_reason(item: dict, close, plans: dict) -> str | None:
-    """Attribute only obstacles recorded at decision time, never a later report or return."""
-    if item["ready"]:
-        code = item["code"]
-        if plans.get('buy_policy_status', {}).get('allowed') is False:
-            return '政策停买'
-        if 'opening' in item and item['opening']['framework'] is None:
-            return '开仓框架未确认'
-        if (any(p["code"] == code for p in plans.get("cash_buys", []))
-                or any(p["buy_code"] == code for p in plans.get("sell_then_buy", []))):
-            return "已就绪未选"
-        for block in plans.get("blocked_buys", []):
-            if block.get("code") == code:
-                reason = block["reason_code"]
-                return "现金方案不足一手" if reason == "insufficient_cash" else f"试算受限：{reason}"
-        return "无逐股试算记录"
-    actions = item.get("stance_actions") or [c["stance_action"] for c in item.get("period_cards", [])]
-    if not actions and item.get("card"):
-        actions = [item["card"].get("stance_action")]
-    return _watch_opportunity_reason(close, item["thresholds"], item.get("confirmation"), actions)
-
-
 def frozen_opportunity_reason(item: capital_recommendations.CandidateEvidence, close) -> str | None:
     """Attribute obstacles directly from validated structured candidate evidence."""
     if item.ready:
@@ -251,52 +229,20 @@ def frozen_opportunity_reason(item: capital_recommendations.CandidateEvidence, c
     return _watch_opportunity_reason(close, item.thresholds, item.confirmation, item.stance_actions)
 
 
-def _legacy_opportunity_records(
-    key: int, day: str, completed: datetime, snapshot: dict, bought: set[str], message: str | None,
-) -> list[tuple[tuple[str, str, str], dict]] | None:
-    # Pre-M3 compatibility: legacy decisions without frozen candidate_evidence read the final call message.
-    if not message or "ready_codes" not in snapshot:
-        return None
-    material = json.loads(message)
-    if material['close_day'] != day:
-        raise ValueError(f"资金建议 #{key} 材料收盘日不符")
-    records: list[tuple[tuple[str, str, str], dict]] = []
-    for item in material["candidates"]:
-        code = item["code"]
-        if code in bought or code in snapshot["holdings"]:
-            continue
-        close = snapshot["candidate_closes"].get(code)
-        if item["ready"] != (code in snapshot["ready_codes"]):
-            raise ValueError(f"资金建议 #{key} 候选与冻结记录不符")
-        reason = opportunity_reason(item, close, material.get("comparisons", {}))
-        if reason is not None:
-            records.append((
-                (code, day[:7], reason),
-                dict(id=key, code=to_tushare_stock_code(code), name=item["name"], close_day=day,
-                     completed=completed, source="未建议开仓", reason=reason,
-                     close=close, thresholds=item["thresholds"], confirmation=item.get("confirmation")),
-            ))
-    return records
-
-
 def opportunity_samples(database: str) -> tuple[list[dict], list[int]]:
     """Latest scope, last advice each close, first sighting per company/month/blocker combination."""
     uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
     first, missing = {}, []
     with closing(sqlite3.connect(uri, uri=True)) as conn:
-        for key, day, created, frozen, ruling, message in conn.execute("""
+        for key, day, created, frozen, ruling in conn.execute("""
             WITH daily AS (
                 SELECT max(id) AS id FROM capital_recommendations
                 WHERE snapshot ->> '$.account_scope' = (
                     SELECT snapshot ->> '$.account_scope' FROM capital_recommendations ORDER BY id DESC LIMIT 1)
                 GROUP BY close_day
             )
-            SELECT r.id, r.close_day, r.created_at, r.snapshot, r.ruling,
-                   CASE WHEN r.snapshot -> '$.candidate_evidence' IS NULL
-                        THEN coalesce(t.calls ->> '$[#-1].messages[1].content[0].text', t.calls ->> '$[#-1].messages[1].content')
-                   END
-            FROM daily JOIN capital_recommendations r USING(id)
-            LEFT JOIN capital_decision_tasks t ON t.recommendation_id = r.id ORDER BY r.close_day
+            SELECT r.id, r.close_day, r.created_at, r.snapshot, r.ruling
+            FROM daily JOIN capital_recommendations r USING(id) ORDER BY r.close_day
         """):
             snapshot, ruling = gate.loads_strict(frozen), gate.loads_strict(ruling)
             bought = {leg["code"] for leg in ruling["legs"] if leg["side"] == "buy" and leg["executed_shares"] > 0}
@@ -323,10 +269,6 @@ def opportunity_samples(database: str) -> tuple[list[dict], list[int]]:
                             completed=completed, source="未建议开仓", reason=reason,
                             close=close, thresholds=list(item.thresholds), confirmation=item.confirmation))
                 continue
-            records = _legacy_opportunity_records(key, day, completed, snapshot, bought, message)
-            if records is None:
-                missing.append(key)
-            else:
-                for dedup_key, sample in records:
-                    first.setdefault(dedup_key, sample)
+            # Decisions frozen before candidate evidence (before 12-15) have no samples.
+            missing.append(key)
     return list(first.values()), missing

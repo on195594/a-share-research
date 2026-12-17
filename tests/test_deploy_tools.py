@@ -333,7 +333,7 @@ def test_rollback_uses_restored_or_current_policy(operations, offline):
     if offline:
         state.running = dict.fromkeys(state.running, False)
         backup = json.loads((state.evidence / 'manifest.json').read_text())['backup']
-        shutil.copyfile(backup, local.database)
+        shutil.copyfile(Path(backup) / 'app.db', local.database)
         with pytest.raises(RuntimeError, match='wal'):
             db.open(local.database)
     rollback = state.evidence.parent / 'rollback'

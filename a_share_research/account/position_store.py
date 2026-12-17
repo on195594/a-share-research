@@ -86,10 +86,6 @@ def batch_context(account_id, batches, field):
 
 def inspect(conn, *, account_id: str | None = None):
     query = 'SELECT * FROM account_books WHERE cost_basis IS NOT NULL'
-    if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_position_books'").fetchone():
-        # Backups taken before v41 kept the cost book in its own table; a version drift leaves no projection to match.
-        query = ('SELECT b.*,p.basis AS cost_basis,CASE WHEN p.version=b.version THEN p.projection END AS cost_projection'
-                 ' FROM account_books b JOIN account_position_books p USING(account_id) WHERE 1')
     books = conn.execute(query) if account_id is None else conn.execute(query + ' AND account_id=?', (account_id,))
     problems = []
     for book in books:

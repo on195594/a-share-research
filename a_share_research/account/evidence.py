@@ -104,21 +104,14 @@ def inspect_files(directory: Path, hashes: Iterable[str]) -> list[str]:
 def referenced_hashes(conn: sqlite3.Connection) -> list[str]:
     """Every original the account tables commit to."""
     hashes = set()
-    sources = [('account_books', 'opening_evidence'), ('account_observations', 'evidence')]
-    # Backups taken before v39 recorded upload-only files too; keep them verifiable and restorable.
-    if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_evidence_uploads'").fetchone():
-        sources.append(('account_evidence_uploads', 'sha256'))
-    for table, column in sources:
+    for table, column in (('account_books', 'opening_evidence'), ('account_observations', 'evidence')):
         for (value,) in conn.execute(f'SELECT {column} FROM {table}'):
             try:
                 hashes.add(_name(value))
             except EvidenceError as exc:
                 raise EvidenceError(f'{table}.{column}: {exc}') from exc
-    # Backups taken before v41 kept the cost opening in its own table.
-    cost = (('account_position_books', 'evidence_hashes', '') if conn.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_position_books'").fetchone()
-        else ('account_books', 'cost_evidence', ' WHERE cost_evidence IS NOT NULL'))
-    for table, column, where in (cost, ('account_analysis_history', 'evidence_hashes', ''),
+    for table, column, where in (('account_books', 'cost_evidence', ' WHERE cost_evidence IS NOT NULL'),
+                                 ('account_analysis_history', 'evidence_hashes', ''),
                                  ('account_batches', 'request', " WHERE status='posted'")):
         for (value,) in conn.execute(f'SELECT {column} FROM {table}{where}'):
             try:

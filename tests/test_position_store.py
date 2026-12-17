@@ -197,19 +197,3 @@ def test_duplicate_business_event_cannot_carry_conflicting_distribution_metadata
     value['position_distributions']={'0':'0.2','1':'0.3'}
     with pytest.raises(ValueError,match='同一业务事件'):
         ledger.Batch.model_validate(value)
-
-
-def test_pre_v41_backup_layout_is_still_inspected(position_book):
-    # v40 backups keep the cost book in account_position_books; backup verify replays it with current code.
-    conn = position_book[0]
-    initialize(position_book)
-    submit(position_book, batch(position_book, [event()]))
-    conn.execute('CREATE TABLE account_position_books AS SELECT account_id,version,cost_opened_at AS created_at,'
-                 'cost_evidence AS evidence_hashes,cost_basis AS basis,cost_projection AS projection FROM account_books')
-    for trigger in ('account_cost_opening_immutable', 'account_cost_opening_no_delete'):
-        conn.execute(f'DROP TRIGGER {trigger}')
-    for column in ('cost_opened_at', 'cost_evidence', 'cost_basis', 'cost_projection'):
-        conn.execute(f'ALTER TABLE account_books DROP COLUMN {column}')
-    assert position_store.inspect(conn) == []
-    conn.execute('UPDATE account_position_books SET version=version+1')
-    assert position_store.inspect(conn) == ['账户成本 a：账户或版本不一致']

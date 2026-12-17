@@ -35,18 +35,16 @@ def test_idle_guard_on_captured_records(tmp_path):
         conn.close()
 
 
-def test_prune_backups_keeps_the_newest_three_with_their_sidecars(tmp_path):
-    names = [f"backup-pre-{code}-20261031-0{i}0000.db" for i, code in enumerate(("aaa", "bbb", "ccc", "ddd", "eee"))]
+def test_prune_backups_keeps_the_newest_three_bundles(tmp_path):
+    names = [f"backup-pre-{code}-20261031-0{i}0000.bundle" for i, code in enumerate(("aaa", "bbb", "ccc", "ddd", "eee"))]
     for i, name in enumerate(names):
-        for suffix in ("", "-shm", "-wal"):
-            path = tmp_path / (name + suffix)
-            path.write_bytes(b"")
-            os.utime(path, (1_000 + i, 1_000 + i))
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "app.db").write_bytes(b"")
+        os.utime(tmp_path / name, (1_000 + i, 1_000 + i))
     (tmp_path / "app.db").write_bytes(b"")
     (tmp_path / "app.db-wal").write_bytes(b"")
     assert deploy.prune_backups(tmp_path) == [names[1], names[0]]
-    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
-        ["app.db", "app.db-wal"] + [n + s for n in names[2:] for s in ("", "-shm", "-wal")])
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(["app.db", "app.db-wal", *names[2:]])
     assert deploy.prune_backups(tmp_path) == []
 
 
@@ -170,42 +168,27 @@ def test_ready_retries_until_the_endpoint_confirms_its_current_schema(monkeypatc
     assert list(replies) == []
 
 
-def test_release_backup_keeps_legacy_db_entry_and_verified_evidence_bundle(backup_source,tmp_path):
+def test_release_backup_is_one_verified_evidence_bundle(backup_source,tmp_path):
     source = backup_source
-    target=tmp_path/'backup-pre-structural-20261111-000000.db'
+    target=tmp_path/'backup-pre-structural-20261111-000000.bundle'
     result=deploy.create_release_backup(source[0]/'app.db',target)
-    bundle=target.with_suffix('.bundle')
-    assert result['bundle']==str(bundle) and result['account_evidence']==1
-    assert target.read_bytes()==(bundle/'app.db').read_bytes()
-    assert target.stat().st_ino!=(bundle/'app.db').stat().st_ino
-    assert database_rows(target)==database_rows(source[0]/'app.db')
-    assert backup.verify(bundle)['ok']
+    assert result['bundle']==str(target) and result['account_evidence']==1
+    assert sorted(p.name for p in tmp_path.iterdir())==sorted([target.name,'source'])
+    assert database_rows(target/'app.db')==database_rows(source[0]/'app.db')
+    assert backup.verify(target)['ok']
 
 
-def test_release_pruning_removes_only_matched_complete_old_pairs(backup_source,tmp_path):
+def test_release_pruning_removes_the_oldest_bundle(backup_source,tmp_path):
     source = backup_source
     targets=[]
     for index in range(4):
-        target=tmp_path/f'backup-pre-structural-20261111-00000{index}.db'
+        target=tmp_path/f'backup-pre-structural-20261111-00000{index}.bundle'
         deploy.create_release_backup(source[0]/'app.db',target)
         os.utime(target,(1000+index,1000+index))
         targets.append(target)
     assert deploy.prune_backups(tmp_path)==[targets[0].name]
-    assert not targets[0].exists() and not targets[0].with_suffix('.bundle').exists()
-    assert all(t.exists() and t.with_suffix('.bundle').exists() for t in targets[1:])
+    assert not targets[0].exists() and all(backup.verify(t)['ok'] for t in targets[1:])
     assert (source[0]/'app.db').exists()
-
-
-def test_unmatched_or_incomplete_bundle_is_preserved_during_pruning(backup_source,tmp_path):
-    source = backup_source
-    target=tmp_path/'backup-pre-structural-20261111-000000.db'
-    deploy.create_release_backup(source[0]/'app.db',target)
-    bundle=target.with_suffix('.bundle')
-    extra=bundle/'unrelated.txt'
-    extra.write_text('Must not delete unrelated bytes even inside a matching-name directory')
-    extra.chmod(0o600)
-    assert deploy.prune_backups(tmp_path,keep=0)==[]
-    assert extra.exists() and target.exists()
 
 
 def _worker(data=Path('/srv/data'), **environment):

@@ -17,7 +17,7 @@ from a_share_research import report
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-SCHEMA_VERSION = 42
+SCHEMA_VERSION = 43
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports",
     "batches", "scans", "scan_requests",
@@ -698,9 +698,19 @@ def _migrate_v42(conn: sqlite3.Connection) -> None:
                  "BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END")
 
 
+def _migrate_v43(conn: sqlite3.Connection) -> None:
+    # Scan deliveries copied the whole scan summary already kept in scans; keep only the reference.
+    copied = "job='advisor_scan' AND json_type(result, '$.scan') IS NOT NULL"
+    if conn.execute(f"SELECT 1 FROM scheduled_runs WHERE {copied} AND result ->> '$.scan.id' IS NOT scan_id").fetchone():
+        raise RuntimeError("扫描推送记录与扫描编号不一致")
+    conn.execute(f"UPDATE scheduled_runs SET result=json_remove(result, '$.scan') WHERE {copied}")
+    # Rows of retired jobs are no longer served or replayed.
+    conn.execute("DELETE FROM scheduled_runs WHERE job IN ('benchmark','judgment_scoring','monthly_status','monthly_submit')")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36, _migrate_v37, _migrate_v38, _migrate_v39,
-    _migrate_v40, _migrate_v41, _migrate_v42,
+    _migrate_v40, _migrate_v41, _migrate_v42, _migrate_v43,
 )
 
 

@@ -164,10 +164,10 @@ def test_pre_migration_release_steps_accept_the_previous_schema(local_policy, tm
 
     deploy.idle(local.database)
     assert deploy.verify_active_policy(local.database) == expected
-    target = tmp_path / f'backup-pre-v{previous_version}.db'
+    target = tmp_path / f'backup-pre-v{previous_version}.bundle'
     deploy.create_release_backup(local.database, target)
     with closing(db.migrate_database(local.database)) as conn:
         assert db.check_ready(conn) == db.SCHEMA_VERSION
         assert conn.execute("SELECT count(*) FROM runs WHERE kind='price'").fetchone()[0] == 1
-    with closing(sqlite3.connect(target)) as conn:
+    with closing(sqlite3.connect(target / 'app.db')) as conn:
         assert conn.execute('PRAGMA user_version').fetchone()[0] == previous_version

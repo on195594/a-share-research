@@ -53,13 +53,12 @@ def idle(database: Path, hold_frozen: bool = True) -> None:
     (step 'entry') and every other batch step still block."""
     waiting = "" if hold_frozen else " AND NOT (status = 'frozen' AND step IS NULL)"
     with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
-        version = db.check_migratable(conn)
+        db.check_migratable(conn)
         active = conn.execute("SELECT id FROM runs WHERE status IN ('queued','running')").fetchall()
         busy = conn.execute("SELECT id FROM batches WHERE status NOT IN ('failed','done','closed')"
                             " AND (status != 'tracking' OR step IS NOT NULL)" + waiting).fetchall()
         scans = conn.execute("SELECT id FROM scans WHERE status IN ('queued','running')").fetchall()
-        fast = conn.execute("SELECT kind,id FROM fast_task_activity" if version >= 37 else
-                            "SELECT 'capital',id FROM capital_decision_tasks WHERE status IN ('queued','running')").fetchall()
+        fast = conn.execute("SELECT kind,id FROM fast_task_activity").fetchall()
     if active or busy or scans or fast:
         raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans} 或快槽（含资金决定）{fast} 尚未空闲")
 
@@ -69,23 +68,11 @@ KEEP_BACKUPS = 3
 
 def prune_backups(data: Path, keep: int = KEEP_BACKUPS) -> list[str]:
     """Keep the newest release backups (owner's standing rule, 10-31); never touches app.db."""
-    backups = sorted(data.glob("backup-pre-*.db"), key=lambda path: path.stat().st_mtime, reverse=True)
-    removed = []
+    backups = sorted((p for p in data.glob("backup-pre-*.bundle") if p.is_dir() and not p.is_symlink()),
+                     key=lambda path: path.stat().st_mtime, reverse=True)
     for old in backups[keep:]:
-        bundle = old.with_suffix('.bundle')
-        if bundle.exists() or bundle.is_symlink():
-            try:
-                checked = recovery.verify(bundle)
-                if recovery._copy(old) != checked['manifest']['files']['app.db']:
-                    raise recovery.BackupError('独立数据库与备份包不匹配')
-            except (recovery.BackupError, OSError) as exc:
-                log.warning('保留无法核对归属的发布备份 %s：%s',old,exc)
-                continue
-            shutil.rmtree(bundle)
-        for path in (old, old.with_name(old.name + "-shm"), old.with_name(old.name + "-wal")):
-            path.unlink(missing_ok=True)
-        removed.append(old.name)
-    return removed
+        shutil.rmtree(old)
+    return [old.name for old in backups[keep:]]
 
 
 def create_release_backup(
@@ -95,17 +82,10 @@ def create_release_backup(
     staged_dir: Path | None = None,
     staged_files: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict:
-    """Keep the existing .db recovery entry alongside its verified raw-evidence bundle."""
-    if destination.exists() or destination.is_symlink():
-        raise FileExistsError(destination)
-    manifest = recovery.create(
-        database, destination.with_suffix('.bundle'), staged_dir=staged_dir, staged_files=staged_files
-    )
-    # A standalone copy preserves the documented .db entry and cannot mutate bundle bytes.
-    if recovery._copy(destination.with_suffix('.bundle') / 'app.db', destination) != manifest['files']['app.db']:
-        raise recovery.BackupError('发布备份数据库复制不一致')
+    """Capture the verified bundle of the database and raw evidence that a rollback restores."""
+    manifest = recovery.create(database, destination, staged_dir=staged_dir, staged_files=staged_files)
     fs_atomic.sync_directory(destination.parent)
-    return dict(bundle=str(destination.with_suffix('.bundle')), files=len(manifest['files']),
+    return dict(bundle=str(destination), files=len(manifest['files']),
                 pdfs=sum(name.startswith('pdf/') for name in manifest['files']),
                 account_evidence=sum(name.startswith('account-evidence/') for name in manifest['files']))
 
@@ -395,14 +375,13 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
             save('model-preflight.json', preflight | dict(at=db.now()))
             if not preflight['ok']:
                 raise RuntimeError(f"agent-runner 模型预检失败：{preflight.get('error')}；未切换服务")
-        backup = data / f"backup-pre-{code}-{datetime.now(db.SHANGHAI):%Y%m%d-%H%M%S}.db"
+        backup = data / f"backup-pre-{code}-{datetime.now(db.SHANGHAI):%Y%m%d-%H%M%S}.bundle"
         staging = data / f".backup-staging-{code}-{os.getpid()}"
         staged_files = None
         try:
             if (data / 'pdf').exists() or (data / 'account-evidence').exists():
                 staged_files = recovery.stage_originals(data, staging)
-            manifest = dict(code=revision, before=before, new=images, backup=str(backup),
-                            backup_bundle=str(backup.with_suffix('.bundle')))
+            manifest = dict(code=revision, before=before, new=images, backup=str(backup))
             save('manifest.json', manifest)
             save('release-state.json', state | dict(status='switching'))
             try:

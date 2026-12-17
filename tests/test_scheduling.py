@@ -261,7 +261,8 @@ def test_ack_ownership_and_running_conflict(context):
     ctx.connection.execute("UPDATE scans SET status='running' WHERE id=?", (scan['scan_id'],))
     scans.recover(ctx.connection)
     ready = run(ctx, 'advisor_scan', DAY)
-    assert ready['status'] == 'ready' and ready['result']['scan']['status'] == 'failed'
+    assert ready['status'] == 'ready' and 'scan' not in ready['result']
+    assert scans.view(ctx.connection, ready['scan_id'])['status'] == 'failed'
     with pytest.raises(ToolError) as exc:
         ack(other, ready)
     assert exc.value.code == 'not_found'
@@ -280,7 +281,7 @@ def test_today_replays_ready_backlog_until_ack(context, policy_setup):
     assert ctx.connection.execute('SELECT count(*) FROM scans').fetchone()[0] == 1
     scans.execute(ctx.connection, old['scan_id'], source=CapturedSources(), at=clock[0])
     late = run(ctx, 'advisor_scan', '2026-10-23')
-    assert (late['slot'], late['status'], late['result']['scan']['id']) == (DAY, 'ready', old['scan_id'])
+    assert (late['slot'], late['status'], late['scan_id']) == (DAY, 'ready', old['scan_id'])
     assert run(ctx, 'advisor_scan', '2026-10-23') == late
     assert ctx.connection.execute('SELECT count(*) FROM scheduled_runs').fetchone()[0] == 1
     ack(ctx, late)
@@ -308,7 +309,7 @@ def test_scan_polls_one_request_and_only_inherits_acked_current_keys(context, po
         scans.execute(ctx.connection, running['scan_id'], source=CapturedSources(), at=clock[0])
         ready = run(ctx, 'advisor_scan', day)
         assert ready['status'] == 'ready', ready
-        assert ready['result']['scan']['id'] == running['scan_id'] and len(captured) == before + 1
+        assert ready['scan_id'] == running['scan_id'] and len(captured) == before + 1
         assert run(ctx, 'advisor_scan', day) == ready and len(captured) == before + 1
         return ready
 
@@ -507,7 +508,7 @@ def test_late_disclosures_keep_seen_until_todays_monitor(context, policy_setup, 
         patch.setattr(policy_service, '_bounded_collect', unavailable)
         late = run(ctx, 'advisor_scan', '2026-11-06')
     assert late['status'] == 'ready' and late['evaluation_id'] is None
-    assert late['result']['scan']['id'] == old['scan_id'] and late['result']['opportunities'] == []
+    assert late['scan_id'] == old['scan_id'] and late['result']['opportunities'] == []
     assert ack(ctx, late)['state'] == seen
     today = run(ctx, 'advisor_scan', '2026-11-06')
     scans.execute(ctx.connection, today['scan_id'], source=CapturedSources(), at=clock[0])

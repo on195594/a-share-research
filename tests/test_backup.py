@@ -310,13 +310,6 @@ def test_empty_reference_tables(ref_conn):
     assert backup.required(ref_conn)=={'account_evidence': [], 'pdf': []}
 
 
-def test_pre_v39_backup_still_requires_upload_only_evidence(ref_conn):
-    # v38 manifests list upload-only originals; their bundles must stay verifiable for rollback.
-    ref_conn.execute('CREATE TABLE account_evidence_uploads (sha256 TEXT)')
-    ref_conn.execute('INSERT INTO account_evidence_uploads VALUES (?)', (SHA,))
-    assert backup.required(ref_conn)['account_evidence'] == [SHA]
-
-
 def test_backup_restores_observation_evidence_and_requires_its_reference(backup_source, tmp_path):
     source = backup_source
     directory, conn, principal, opening_sha, _ = source
@@ -345,13 +338,6 @@ def test_backup_restores_observation_evidence_and_requires_its_reference(backup_
     (bundle / 'manifest.json').write_text(json.dumps(manifest))
     with pytest.raises(backup.BackupError, match='缺少.*account_evidence'):
         backup.verify(bundle)
-
-
-def test_pre_v41_backup_reads_the_separate_cost_book(ref_conn):
-    # v40 bundles keep the cost opening evidence in account_position_books.
-    ref_conn.execute('CREATE TABLE account_position_books (evidence_hashes TEXT)')
-    _put_ref(ref_conn, 'account_position_books', 'evidence_hashes', [SHA])
-    assert backup.required(ref_conn)['account_evidence'] == [SHA]
 
 
 @pytest.mark.parametrize('row_factory', [None, sqlite3.Row], ids=['tuple', 'Row'])

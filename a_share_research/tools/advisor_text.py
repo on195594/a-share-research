@@ -208,9 +208,8 @@ def render_weekly(data: dict, opportunity_costs: list[dict] | None = None) -> st
     return "\n".join(lines)
 
 
-def scan_text(result, public_base, today):
+def scan_text(result, scan, public_base, today):
     codes = result['held_codes']
-    scan = result['scan']
     text = render_scan(scan, set(codes) if codes is not None else None, public_base)
     if text:
         requested = datetime.fromisoformat(scan['requested_at']).astimezone(SHANGHAI)
