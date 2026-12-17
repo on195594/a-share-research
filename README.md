@@ -34,7 +34,7 @@ uv run python -m a_share_research.db migrate
 uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 ```
 
-- Web 受理异步任务。另开进程沿用同组变量：`uv run python -m a_share_research.worker --lane slow`（研究）或 `--lane fast`（资金与[持仓分析](docs/portfolio-analysis.md)）。模型与披露取证另需 pi、Node 24、`pdftotext`、`poppler-data`。单股用 `uv run python -m a_share_research.research 600519`，省略代码会跑整个付费评估集。
+- Web 受理异步任务。另开进程沿用同组变量：`uv run python -m a_share_research.worker --lane slow`（研究）或 `--lane fast`（资金与[持仓分析](ARCHITECTURE.md#独立持仓分析)）。模型与披露取证另需 pi、Node 24、`pdftotext`、`poppler-data`。单股用 `uv run python -m a_share_research.research 600519`，省略代码会跑整个付费评估集。
 - 先查[资源](AGENTS.md#验证与交付)和 [pi 凭据隔离](docs/operations.md#模型配置)。行情令牌按需单独注入。实时行情或复制行情缓存避开盘中与 [Hermes 时段](docs/operations.md#hermes-定时任务)。非专测关闭卖方预测预算；`TUSHARE_CACHE=0` 不关闭预算或冷却。
 - 运行中生产库只用[在线备份](docs/operations.md#巡检与备份)，禁止直接复制。非归档报告留在会话目录。停机后只清本次副本，保留 `~/.local/share/a-share-research-evaluations/` 下的 `deploy-*`、`policy-samples/`、`eval-reports/` 与归档基线。
 

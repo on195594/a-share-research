@@ -58,7 +58,15 @@ docker compose exec -T worker python -m a_share_research.model_profile --file /d
 docker compose exec -T worker python -m a_share_research.runner_process --apply /data/candidate.json
 ```
 
-写锁内拒绝在途研究和运行中的[快槽任务](fast-executor.md#热插拔只控制接单)，备份旧覆写至 `models-backup-*.json`（0600），原子替换 `models.json`，下次生效。回切用备份走同一入口；与默认档相同则移除覆写。
+写锁内拒绝在途研究和运行中的快槽任务，备份旧覆写至 `models-backup-*.json`（0600），原子替换 `models.json`，下次生效。回切用备份走同一入口；与默认档相同则移除覆写。
+
+## 快槽接单开关
+
+```bash
+docker compose exec -T worker-fast python -m a_share_research.worker --pause portfolio   # 或 capital；--resume 恢复
+```
+
+只改已注册类型的受理开关并报告在途数，无需重启。不终止进程、不中断在途、不复活失败任务；停收且无在途即排空。换代码走[发布](#生产发布)。
 
 ## 巡检与备份
 
@@ -104,9 +112,7 @@ uv run python -m a_share_research.deploy "$code" \
 
 ### 只读验收
 
-生产 shell 指定生产 `DATA_DIR` 和站点 `PUBLIC_BASE_URL`，执行 `uv run python scripts/readonly_web_check.py`。不用回环或开发登录。手工验收同样只签发 ≤15 分钟只读会话，不输出状态或 cookie，异常也先吊销再清理；旧普通会话登出或等过期。
-
-仅 GET/HEAD，跳过[只读禁区](../a_share_research/web_auth.py)：`/account/evidence`、`/account/ledger/new`、`/auth/*`、`/oauth/*`、`/oauth_callback`、`/mcp`。
+生产 shell 指定生产 `DATA_DIR` 和站点 `PUBLIC_BASE_URL`，执行 `uv run python scripts/readonly_web_check.py`。不用回环或开发登录。手工验收同样只签发 ≤15 分钟只读会话，不输出状态或 cookie，异常也先吊销再清理；旧普通会话登出或等过期。仅 GET/HEAD，跳过[只读禁区](../a_share_research/web_auth.py)。
 
 ## 故障恢复
 
