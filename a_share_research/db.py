@@ -17,7 +17,7 @@ from a_share_research import report
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-SCHEMA_VERSION = 41
+SCHEMA_VERSION = 42
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports",
     "batches", "scans", "scan_requests",
@@ -681,9 +681,26 @@ def _migrate_v41(conn: sqlite3.Connection) -> None:
         BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END""")
 
 
+def _migrate_v42(conn: sqlite3.Connection) -> None:
+    # Receipts compare their frozen source with live watermarks. Since v41 the single account version covers
+    # costs too, and every stored cost version equals its account version, so dropping it loses nothing.
+    retired = "json_type(capture_context, '$.source.position_version') IS NOT NULL"
+    if conn.execute(f"SELECT 1 FROM policy_evaluations WHERE {retired}"
+                    " AND capture_context ->> '$.source.position_version' IS NOT capture_context ->> '$.source.account_version'"
+                    ).fetchone():
+        raise RuntimeError("评估回执的成本版本与账户版本不一致")
+    if not conn.execute(f"SELECT 1 FROM policy_evaluations WHERE {retired}").fetchone():
+        return
+    conn.execute("DROP TRIGGER policy_evaluations_no_update")
+    conn.execute(f"UPDATE policy_evaluations SET capture_context=json_remove(capture_context, '$.source.position_version')"
+                 f" WHERE {retired}")
+    conn.execute("CREATE TRIGGER policy_evaluations_no_update BEFORE UPDATE ON policy_evaluations\n"
+                 "BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36, _migrate_v37, _migrate_v38, _migrate_v39,
-    _migrate_v40, _migrate_v41,
+    _migrate_v40, _migrate_v41, _migrate_v42,
 )
 
 

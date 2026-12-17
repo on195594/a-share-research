@@ -535,6 +535,29 @@ def test_v41_refuses_a_cost_book_out_of_step_and_rolls_back(tmp_path):
         assert 'cost_basis' not in {r[1] for r in after.execute('PRAGMA table_info(account_books)')}
 
 
+def test_v42_drops_the_retired_cost_version_from_receipt_sources(tmp_path):
+    # Evaluation 1 is shaped like the monitor receipts frozen before v41; evaluation 2 has no source.
+    path = tmp_path / 'legacy.db'
+    with closing(db.migrate_database(path)):
+        pass
+    source = dict(account_id='a', account_scope='real', account_version=10, last_observation_id=3, analysis_versions={})
+    with closing(sqlite3.connect(path)) as old:
+        old.execute('PRAGMA user_version = 41')
+        old.execute("INSERT INTO policy_versions VALUES ('policy:1','v0','now',1,'{}')")
+        old.execute("INSERT INTO policy_activations(id,policy,activated_at,activated_by,identity) "
+                    "VALUES (1,'v0','now','owner','policy:1')")
+        old.executemany("INSERT INTO policy_evaluations(identity,activation_id,created_at,created_by,request_id,input,"
+                        "result,capture_context) VALUES ('policy:1',1,'now',1,?,'{}','{}',?)",
+                        [('r1', json.dumps(dict(source=source | dict(position_version=10), request={}))),
+                         ('r2', json.dumps(dict(request={})))])
+        old.commit()
+    with closing(db.migrate_database(path)) as conn:
+        contexts = [json.loads(r[0]) for r in conn.execute('SELECT capture_context FROM policy_evaluations ORDER BY id')]
+        assert contexts == [dict(source=source, request={}), dict(request={})]
+        with pytest.raises(sqlite3.IntegrityError, match='append-only'):
+            conn.execute("UPDATE policy_evaluations SET result='{}'")
+
+
 def test_v35_rejects_broken_calls_run_id_foreign_key_and_rolls_back(tmp_path):
     path = tmp_path / "broken_v34.db"
     _seed_v34_database(path)
