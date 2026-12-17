@@ -1,7 +1,7 @@
 """Typed monitoring results and owner-facing labels for the active policy."""
 from collections import Counter
 from collections.abc import Iterable
-from datetime import date as CalendarDate, datetime
+from datetime import date as CalendarDate, datetime, timedelta
 from decimal import Decimal
 import json
 from typing import Annotated, ClassVar, Literal
@@ -615,6 +615,38 @@ _REVIEW_STATUS = {'cleared': '复核已通过', 'review_required': '需要复核
 _URGENT = ('price_stop_2', 'price_stop_1', 'risk_budget_exceeded', 'daily_drop')
 
 
+L3_NOTICE_DAYS = 7
+
+
+def l3_notice_horizon(today: str) -> str:
+    return (CalendarDate.fromisoformat(today[:10]) + timedelta(days=L3_NOTICE_DAYS)).isoformat()
+
+
+def l3_quiet(status: str, next_review: str | None, horizon: str) -> bool:
+    """A watched or unverified L3 condition stays out of reminders until its review date nears."""
+    return status in ('watch', 'pending') and next_review is not None and next_review > horizon
+
+
+def _l3_unverified_quiet(escalation, holding: dict | None, horizon: str) -> bool:
+    # Only a versioned contract whose valid conditions all wait for a later review is quiet.
+    conditions = holding['l3']['conditions'] if holding else []
+    return (escalation.condition_id is None and escalation.contract == 'versioned' and bool(conditions)
+            and all(c['valid_for_action'] and c['status'] != 'triggered' for c in conditions)
+            and all(l3_quiet(c['status'], c['next_review'], horizon)
+                    for c in conditions if c['status'] == 'pending'))
+
+
+def _reminded(policy: 'MonitorSnapshot', escalations):
+    for e in escalations:
+        if e.reason_code == 'l3_watch' and l3_quiet('watch', e.next_review, l3_notice_horizon(policy.as_of)):
+            continue
+        if e.reason_code == 'l3_candidate':
+            holding = next((h.model_dump(mode='json') for h in policy.holdings if h.code == e.code), None)
+            if _l3_unverified_quiet(e, holding, l3_notice_horizon(policy.as_of)):
+                continue
+        yield e
+
+
 def receipt_status(status: str) -> str:
     return _RECEIPT_STATUS.get(status, status)
 
@@ -656,8 +688,9 @@ def monitor_lines(policy: MonitorSnapshot, own_code: str | None = None) -> list[
 def monitor_attention(policy: MonitorSnapshot) -> dict:
     names = monitor_names(policy.research, ((h.code, h.name) for h in policy.holdings))
 
-    urgent = sorted((e for e in policy.escalations if e.reason_code in _URGENT), key=lambda e: _URGENT.index(e.reason_code))
-    review = [e for e in policy.escalations if e.reason_code not in (*_URGENT, 'l3_watch')]
+    escalations = list(_reminded(policy, policy.escalations))
+    urgent = sorted((e for e in escalations if e.reason_code in _URGENT), key=lambda e: _URGENT.index(e.reason_code))
+    review = [e for e in escalations if e.reason_code not in (*_URGENT, 'l3_watch')]
     watch = []
     for item in policy.account.concentration:
         parts = []
@@ -667,8 +700,8 @@ def monitor_attention(policy: MonitorSnapshot) -> dict:
             parts.append(f'止损风险 {item.stop_risk_pct:.1f}% / 提示线 {_significant(item.stop_risk_limit_pct)}%')
         label = f'行业集中 {item.industry}'
         watch.append(('、'.join(names.get(c, c) for c in item.codes), f"{label}：{'，'.join(parts)}" if parts else label))
-    watch.extend(group_monitor_lines((e for e in policy.escalations if e.reason_code == 'l3_watch'), names))
+    watch.extend(group_monitor_lines((e for e in escalations if e.reason_code == 'l3_watch'), names))
     unverified = [] if policy.data_gaps else list(dict.fromkeys(
-        names.get(e.code, e.code) for e in policy.escalations if e.reason_code == 'l3_candidate'))
+        names.get(e.code, e.code) for e in escalations if e.reason_code == 'l3_candidate'))
     return dict(urgent=group_monitor_lines(urgent, names), review=group_monitor_lines([*review, *policy.data_gaps], names),
                 watch=watch, unverified=unverified)

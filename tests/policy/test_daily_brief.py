@@ -62,9 +62,12 @@ def test_non_trading_day_or_missing_quotes_is_silent():
 
 def test_brief_lists_stop_distance_triggers_due_l3_and_extras():
     l3 = [
-        {"id": 35, "status": "watch", "next_review": "2026-10-31"},
+        {"id": 35, "status": "watch", "next_review": "2026-10-29"},
         {"id": 34, "status": "not_triggered", "next_review": "2026-10-28"},
         {"id": 36, "status": "not_triggered", "next_review": "2027-04-30"},
+        # Watched or unverified conditions wait quietly until seven days before review.
+        {"id": 37, "status": "watch", "next_review": "2026-10-30"},
+        {"id": 38, "status": "pending", "next_review": "2027-03-31"},
     ]
     holding = _holding("000963", 26.21, l3=l3)
     holding["quote"]["daily_change_pct"] = -3.10
@@ -84,10 +87,11 @@ def test_brief_lists_stop_distance_triggers_due_l3_and_extras():
     # One line per holding, Chinese phrases only; the English detail stays in the snapshot.
     assert (
         "今日需处理 2 项：\n- fixture-000963：异常跌幅 -3.10%，待查归因；"
-        "L3 1 条观察中，冻结新增风险，2026-10-31 复核（#35）；"
+        "L3 1 条观察中，冻结新增风险，2026-10-29 复核（#35）；"
         "L3 1 条未触发，2026-10-28 例行复核（#34）\n- 000963 疑似漏记分红\n"
     ) in brief
-    assert "#36" not in brief and "denominator" not in brief and "daily change" not in brief
+    assert all(f"#{i}" not in brief for i in (36, 37, 38))
+    assert "denominator" not in brief and "daily change" not in brief
 
 
 def test_stop_breach_merges_signals_into_one_action_line_and_sorts_holdings():

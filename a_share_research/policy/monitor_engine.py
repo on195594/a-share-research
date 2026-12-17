@@ -836,7 +836,7 @@ def _brief_signals(snapshot: dict, today: str) -> dict[str | None, dict[str, lis
             elif alert["level"] == "red":
                 add(code, "watch", f"红色预警（{_BRIEF_ALERT_STATUS[alert['status']]}，复核日 {alert['review_due'] or '未设'}）：{reason_text}")
 
-    horizon = (date.fromisoformat(today) + timedelta(days=7)).isoformat()
+    horizon = models.l3_notice_horizon(today)
     for code, item in holdings.items():
         l3 = item["l3"]
         groups: dict[tuple[str, str], list[str]] = {}
@@ -851,6 +851,8 @@ def _brief_signals(snapshot: dict, today: str) -> dict[str | None, dict[str, lis
             elif due and due <= today:
                 label = {"watch": "到期复核（观察中，冻结新增风险）", "pending": "到期复核（待核实）"}
                 key = ("action", label.get(status, "到期复核"))
+            elif models.l3_quiet(status, due, horizon):
+                continue
             elif status in ("watch", "pending"):
                 label = "观察中，冻结新增风险" if status == "watch" else "待核实"
                 key = ("watch", label + (f"，{due} 复核" if due else "，未设复核日"))

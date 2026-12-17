@@ -34,6 +34,31 @@ def test_display_groups_holdings_by_rendered_line_and_suppresses_only_the_single
     assert models.monitor_lines(snapshot, own_code=zijin) == [urgent, tier, single]
 
 
+def _l3_holding(code, name, *conditions):
+    rows = [dict(id=i, status=status, next_review=due, valid_for_action=True) for i, status, due in conditions]
+    return models.MonitorHoldingRow.model_construct(code=code, name=name, l3=dict(contract='versioned', conditions=rows))
+
+
+def test_watched_and_unverified_l3_wait_until_seven_days_before_review():
+    # 2026-12-17 简报：东方电缆 #35 观察至 2027-04-30，紫金矿业 #46–#49 待核实至 2027-01/03，天天重复提醒。
+    def snapshot(watch_due, pending_due):
+        return models.MonitorSnapshot.model_construct(
+            as_of='2026-12-17T20:39:26+08:00', account=models.MonitorAccountSummary.model_construct(), data_gaps=[],
+            holdings=[_l3_holding('603606', '东方电缆', (35, 'watch', watch_due)),
+                      _l3_holding('601899', '紫金矿业', (46, 'pending', pending_due), (47, 'not_triggered', None))],
+            escalations=[models.L3Escalation(code='603606', condition_id=35, reason_code='l3_watch',
+                                             as_of='2026-10-30', next_review=watch_due),
+                         models.L3Escalation(code='601899', reason_code='l3_candidate', contract='versioned')])
+
+    quiet = models.monitor_attention(snapshot('2027-04-30', '2027-03-31'))
+    assert (quiet['review'], quiet['watch'], quiet['unverified']) == ([], [], [])
+    near = models.monitor_attention(snapshot('2026-12-24', '2026-12-24'))
+    assert near['watch'] == [('东方电缆', 'L3 条件 #35 观察中（资料截至 2026-10-30，下次复核 2026-12-24），无新增风险')]
+    assert near['review'] == [('紫金矿业', 'L3 持仓论点待核实：有条件尚待核实')] and near['unverified'] == ['紫金矿业']
+    # A pending condition without a review date would never come due, so it is never quiet.
+    assert models.monitor_attention(snapshot('2027-04-30', None))['unverified'] == ['紫金矿业']
+
+
 @pytest.mark.parametrize(('zone', 'expected'), [('测算支持区', True), ('中性区', False)])
 def test_missing_stance_uses_the_research_support_zone(zone, expected):
     # 真实艾力斯研究卡；移除冻结立场，并用中性区构造对照。
