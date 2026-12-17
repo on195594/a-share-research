@@ -4,7 +4,7 @@
 
 ## 服务与凭据
 
-`https://stock.keyi.win`：`/health` 查存活，`/ready` 查 schema、WAL 和旧凭据；Host/Origin 错误查 `PUBLIC_BASE_URL`。Nginx 对 `/mcp` 限 28 MiB（`/account/evidence` 页面已下线，Nginx 里的同名规则待清理）。
+`https://stock.keyi.win`：`/health` 查存活，`/ready` 查 schema、WAL 和旧凭据；Host/Origin 错误查 `PUBLIC_BASE_URL`。Nginx 对 `/mcp` 限 28 MiB。
 
 外部 MCP 只接受 `assistant`，每宿主独立 OAuth（所有者在 `/connections` 授权）或 PAT：
 
