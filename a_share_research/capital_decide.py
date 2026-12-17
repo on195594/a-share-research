@@ -4,15 +4,12 @@ import time
 from collections.abc import Iterable
 from dataclasses import replace
 
-import anyio
 from jsonschema import Draft202012Validator
 from mcp import types
-from mcp.server import Server
-from mcp.shared.exceptions import MCPError
 from pydantic import Field, ValidationError
 
 from a_share_research import (
-    capital_material, capital_recommendations, capital_scoring, db, gate, market, model_profile,
+    capital_material, capital_recommendations, capital_scoring, db, fast_mcp, gate, market, model_profile,
     runner_process,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
@@ -22,7 +19,6 @@ from a_share_research.research_mcp import RECORD_CALL_META_FIELDS, _receipt, _to
 
 log = logging.getLogger(__name__)
 STAGE = 'capital_decide'
-CONTEXT_URI = 'capital://task/context'
 MAX_EVALUATIONS = 12
 AUDIT = _tool('record_call', 'runner-only：记录一次实际模型请求；仅供 runner 使用。', {
     'step': {'enum': [STAGE]},
@@ -91,7 +87,8 @@ class CapitalSession:
         self.last_error_kind: str | None = None
 
     def _context(self):
-        return dict(task_id=self.task_id, max_attempts=self.limit, profile_sha256=self.active_profile.sha256,
+        return dict(task_id=self.task_id, step=STAGE, role=self.active_profile.profile.role_for[STAGE],
+                    budget='capital_decision_attempts', submit='submit_proposal', max_attempts=self.limit, profile_sha256=self.active_profile.sha256,
                     remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
                     system_prompt=render_capital_system_prompt(self.active_profile),
                     prompt=render_prompt('capital_decide.j2', material=gate.canonical(self.material)))
@@ -187,41 +184,10 @@ class CapitalSession:
         return _receipt({'status': 'frozen', 'recommendation_id': record['id']})
 
     async def serve(self, read_stream, write_stream):
-        resource = types.Resource(uri=CONTEXT_URI, name='task_context', mime_type='application/json')
-        schema = proposal_schema(self.snapshot.holdings)
-        tools = [EVALUATE_LEGS, types.Tool(name='submit_proposal', input_schema=schema), AUDIT]
-
-        async def list_resources(ctx, params):
-            return types.ListResourcesResult(resources=[resource])
-
-        async def read_resource(ctx, params):
-            if str(params.uri) != CONTEXT_URI:
-                raise MCPError(types.INVALID_PARAMS, '当前任务的上下文位于 ' + CONTEXT_URI)
-            return types.ReadResourceResult(contents=[types.TextResourceContents(
-                uri=resource.uri, mime_type=resource.mime_type, text=gate.canonical(self._context()))])
-
-        async def list_tools(ctx, params):
-            return types.ListToolsResult(tools=tools)
-
-        handlers = {'record_call': self._record, 'evaluate_legs': self._evaluate_legs, 'submit_proposal': self._submit}
-
-        async def call_tool(ctx, params):
-            try:
-                handler = handlers.get(params.name)
-                if handler is None:
-                    raise MCPError(types.INVALID_PARAMS, '未知资金决定工具')
-                return handler(params.arguments)
-            except Exception as exc:
-                self.failure = exc
-                scope.cancel()
-                await anyio.sleep_forever()
-
-        server = Server('a-share-capital', on_list_tools=list_tools, on_call_tool=call_tool,
-                        on_list_resources=list_resources, on_read_resource=read_resource)
-        with anyio.CancelScope() as scope:
-            await server.run(read_stream, write_stream, server.create_initialization_options())
-        if self.failure is not None:
-            raise self.failure
+        submit = types.Tool(name='submit_proposal', input_schema=proposal_schema(self.snapshot.holdings))
+        await fast_mcp.serve(self, read_stream, write_stream,
+                             visible=[(EVALUATE_LEGS, self._evaluate_legs), (submit, self._submit)],
+                             internal=[(AUDIT, self._record)])
 
 
 def recover(conn) -> None:
@@ -229,19 +195,18 @@ def recover(conn) -> None:
                  "WHERE status='running'")
 
 
-def _score(conn, **params):
+def score(conn, **params):
     try:
         capital_scoring.tick(conn, **params)
     except Exception:
         log.exception('Capital scoring tick failed')
 
 
-def tick(conn) -> bool:
+def run_one(conn) -> bool:
     task = conn.execute("""UPDATE capital_decision_tasks SET status='running' WHERE id=(
         SELECT id FROM capital_decision_tasks WHERE status='queued' ORDER BY id LIMIT 1)
         RETURNING id,request_id,scope,close_day,ledger_version,created_by""").fetchone()
     if task is None:
-        _score(conn, force=False)
         return False
     scope, resolved_close_day = task['scope'], task['close_day']
     try:
@@ -254,12 +219,12 @@ def tick(conn) -> bool:
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
         session = CapitalSession(conn, task, snapshot, parameters, material,
                                  active_profile=active_profile, previous_plan=previous_plan)
-        runner_process.run_capital(session)
+        runner_process.run_fast(session)
         if not session.finished:
             raise ValueError(session.problem)
     except Exception as exc:
         log.exception('Capital decision %s failed', task['id'])
         conn.execute("UPDATE capital_decision_tasks SET status='failed',error=? WHERE id=? AND status='running'",
                      (market.redact_error(exc), task['id']))
-    _score(conn, close_day=resolved_close_day, force=True)
+    score(conn, close_day=resolved_close_day, force=True)
     return True

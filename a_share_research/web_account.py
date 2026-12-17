@@ -40,12 +40,12 @@ def _require_principal(conn) -> api_keys.Principal:
 
 
 @contextmanager
-def _connection(request, name, *, request_id=None):
+def _connection(request, name, arguments=None, *, request_id=None):
     from a_share_research.tools.registry import TOOLS
 
     state = request.app.state
     tool = TOOLS[name]
-    writing = tool.access == 'write'
+    writing = tool.writes(arguments)
     try:
         with state.gate.acquire(limited=writing or tool.collects), state.connection('rw' if writing else 'ro') as conn:
             # Read the upload list and the Web grant and ledger binding from one snapshot.
@@ -64,7 +64,7 @@ def _connection(request, name, *, request_id=None):
 def _invoke(request, name, arguments, request_id):
     from a_share_research.tools import registry
 
-    with _connection(request, name, request_id=request_id) as conn:
+    with _connection(request, name, arguments, request_id=request_id) as conn:
         ctx = Context(conn, request.app.state.database, _require_principal(conn))
         return registry.invoke(ctx, name, arguments)['data']
 

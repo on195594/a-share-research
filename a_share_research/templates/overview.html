@@ -17,6 +17,8 @@
   <a class="btn secondary" href="/account/evidence">上传凭证</a>
   <a class="btn secondary" href="/account/nav">账户收益</a>
   <a class="btn secondary" href="/policy">投资政策</a></nav>
+{% if analysis_error %}<p class="flag">{{ analysis_error }}</p>{% endif %}
+{% if analysis_request %}{% include "_portfolio_analysis.html" %}{% endif %}
 
 {# Level 2: everything that waits on the owner, unposted receipts and account gaps first, then current monitor alerts. #}
 {% set receipt = account.latest_receipt if account else none %}

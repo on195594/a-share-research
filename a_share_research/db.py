@@ -17,7 +17,7 @@ from a_share_research import report
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 38
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports",
     "batches", "scans", "scan_requests",
@@ -26,7 +26,7 @@ REQUIRED_TABLES = frozenset({
     "oauth_clients", "oauth_codes", "oauth_tokens", "account_books",
     "account_batches", "account_journal", "account_voids", "account_observations",
     "account_evidence_uploads", "account_position_books", "account_analysis_history", "policy_versions",
-    "policy_activations", "policy_evaluations", "capital_decision_tasks", "capital_recommendations",
+    "policy_activations", "policy_evaluations", "fast_admission", "portfolio_analysis_tasks", "capital_decision_tasks", "capital_recommendations",
     "capital_simulations",
 })
 
@@ -609,8 +609,38 @@ def _migrate_v36(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _migrate_v37(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS fast_admission (
+        kind TEXT PRIMARY KEY NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)))""")
+    conn.execute("INSERT OR IGNORE INTO fast_admission VALUES ('capital',1)")
+    conn.execute("""CREATE VIEW IF NOT EXISTS fast_task_activity AS
+        SELECT 'capital' AS kind,id,status FROM capital_decision_tasks WHERE status IN ('queued','running')""")
+
+
+def _migrate_v38(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS portfolio_analysis_tasks (
+        id INTEGER PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES account_books(account_id),
+        ledger_version INTEGER NOT NULL,
+        created_by INTEGER NOT NULL REFERENCES api_keys(id),
+        request_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('queued','running','done','failed')),
+        calls TEXT NOT NULL DEFAULT '[]' CHECK(json_type(calls)='array'),
+        facts TEXT, body TEXT, error TEXT, completed_at TEXT,
+        UNIQUE(created_by,request_id),
+        CHECK((status='done') = (facts IS NOT NULL AND body IS NOT NULL AND completed_at IS NOT NULL))
+    )""")
+    conn.execute("INSERT OR IGNORE INTO fast_admission VALUES ('portfolio',1)")
+    conn.execute("DROP VIEW fast_task_activity")
+    conn.execute("""CREATE VIEW fast_task_activity AS
+        SELECT 'capital' AS kind,id,status FROM capital_decision_tasks WHERE status IN ('queued','running')
+        UNION ALL
+        SELECT 'portfolio',id,status FROM portfolio_analysis_tasks WHERE status IN ('queued','running')""")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
-    _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36,
+    _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36, _migrate_v37, _migrate_v38,
 )
 
 
@@ -699,6 +729,7 @@ def check_ready(conn: sqlite3.Connection) -> int:
                   "SELECT capture_context FROM policy_evaluations",
                   "SELECT role,kind,client,revoked_at,token_hash FROM api_keys",
                   "SELECT scope,close_day,ledger_version FROM capital_decision_tasks",
+                  "SELECT kind,id,status FROM fast_task_activity",
                   "SELECT close_day,ledger_version FROM capital_recommendations"):
         conn.execute(query + " LIMIT 1").fetchone()
     return version

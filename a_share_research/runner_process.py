@@ -289,9 +289,9 @@ def run_research(session: ResearchSession) -> None:
                    session, session.deadline, profile=active.profile, profile_bytes=active.raw)
 
 
-def run_capital(session) -> None:
+def run_fast(session) -> None:
     active = session.active_profile
-    _serve_process(["capital", "--task-id", str(session.task_id)], session, session.deadline,
+    _serve_process(["fast", "--task-id", str(session.task_id)], session, session.deadline,
                    profile=active.profile, profile_bytes=active.raw)
 
 

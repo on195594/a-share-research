@@ -14,7 +14,7 @@ os.environ["DATA_DIR"]  # Refuse to fall back to the local ./data dev database.
 import anyio
 from mcp.server.stdio import stdio_server
 
-from a_share_research import api_keys, db, model_profile
+from a_share_research import api_keys, db, model_profile, portfolio_analysis, portfolio_facts
 from a_share_research.capital_decide import CapitalSession
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
 from a_share_research.material import Material
@@ -41,6 +41,25 @@ async def main():
             run = db.create_run(conn, material.code, status="running", **UserQuestionRun().db_fields())
             session = ResearchSession(conn, run, material, ReviewLedger(),
                                       effective_model_call_limit=2, deadline=time.monotonic() + 60)
+        elif sys.argv[1] == "portfolio":
+            from a_share_research.account import ledger, position_store, evidence
+            from a_share_research.account.reconciliation import Opening
+
+            principal = api_keys.authenticate(conn, api_keys.create(conn, "stdio-test"))
+            directory = db.DATA / "account-evidence"
+            sha = evidence.store(directory, b"test opening")
+            ledger.initialize(conn, principal, "stdio-test", Opening(positions={}, cash="1000"),
+                              datetime(2026, 1, 1), directory, sha, tolerance=Decimal(0))
+            position_store.initialize(conn, principal, "stdio-test", [], directory, [sha])
+            ledger.bind_account(conn, "stdio-test")
+            portfolio_analysis.request(conn, principal, request_id="stdio-test")
+            task = conn.execute("UPDATE portfolio_analysis_tasks SET status='running' RETURNING *").fetchone()
+            line = portfolio_facts.Line(code="600519", shares=100, cost=1200, price=1400, value=140000,
+                                        floating=20000, contribution=None, quote_at=db.now(), source="test")
+            facts = portfolio_facts.Facts(posted_at=db.now(), captured_at=db.now(), session="test", lines=[line],
+                                          cash=100000, assets=240000, cash_pct=None, gain=None, account_income=None,
+                                          gaps=[], unposted=False)
+            session = portfolio_analysis.AnalysisSession(conn, task, facts, model_profile.load_active())
         else:
             principal = api_keys.authenticate(conn, api_keys.create(conn, "stdio-test"))
             task = conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
@@ -69,6 +88,11 @@ async def main():
             assert json.loads(row["usage"])["totalTokens"] == 10
             assert row["seconds"] == 0.42
             assert json.loads(row["identity"])["stop_reason"] == "toolUse"
+        elif isinstance(session, portfolio_analysis.AnalysisSession):
+            calls, body = conn.execute("SELECT calls,body FROM portfolio_analysis_tasks").fetchone()
+            assert session.text == "完整正文" and body is None
+            call, = json.loads(calls)
+            assert call["stop_reason"] == "stop" and "messages" not in call and "response" not in call
         else:
             calls = json.loads(conn.execute("SELECT calls FROM capital_decision_tasks").fetchone()[0])
             assert len(calls) == 1

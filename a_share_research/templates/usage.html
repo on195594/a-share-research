@@ -2,7 +2,7 @@
 {% block title %}模型用量{% endblock %}
 {% macro tokens(n) %}{{ '%.1f'|format(n / 1000000) }}M{% endmacro %}
 {% macro minutes(s) %}{{ (s / 60)|round|int }} 分{% endmacro %}
-{% set purposes = [('research', '研究'), ('screen', '初筛'), ('capital', '资金决定')] %}
+{% set purposes = [('research', '研究'), ('screen', '初筛'), ('capital', '资金决定'), ('portfolio', '持仓分析')] %}
 {% block main %}
 <section class="narrow">
   <h1>模型用量</h1>

@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from a_share_research import api_keys, capital_scoring, consensus_backfill, db, event_discovery, model_profile, research, scans, screening, service, worker
+from a_share_research import api_keys, capital_scoring, consensus_backfill, db, deploy, event_discovery, model_profile, research, scans, screening, service, worker
 from support.batches import groups
 from support.continuation import RECORDS
 from support.market_replay import DATA
@@ -276,6 +276,45 @@ def test_concurrent_claims_are_unique_and_skip_legacy_kinds(conn):
     claimed = row(conn, expected)
     assert claimed["status"] == "running" and claimed["started_at"]
     assert [row(conn, run)["status"] for run in legacy] == ["queued", "queued"]
+
+
+def test_release_guard_before_the_first_fast_migration(tmp_path):
+    path = tmp_path / "legacy.db"
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        conn.executescript(db.BASELINE_SCHEMA_V32)
+        conn.execute("PRAGMA user_version=32")
+        deploy.idle(path)
+        conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
+                        VALUES('task',1,'now','queued','[]')""")
+        with pytest.raises(RuntimeError, match="资金决定"):
+            deploy.idle(path)
+        conn.execute(f"PRAGMA user_version={db.SCHEMA_VERSION}")
+        with pytest.raises(sqlite3.OperationalError, match="fast_task_activity"):
+            deploy.idle(path)
+
+
+def test_second_task_precedes_idle_scoring(conn, monkeypatch):
+    plugin = Mock()
+    plugin.run_one.side_effect = [True, False]
+    monkeypatch.setitem(worker.FAST_TASKS, "demo", plugin)
+    scoring = Mock()
+    monkeypatch.setattr(capital_scoring, "tick", scoring)
+    assert worker.run_once(conn, "fast")
+    scoring.assert_not_called()
+    assert not worker.run_once(conn, "fast")
+    scoring.assert_called_once_with(conn, force=False)
+
+
+def test_paused_lane_recovers_and_resumes_without_replaying(conn):
+    capital_task(conn, "running")
+    worker.main(["--pause", "capital"])
+    worker.recover(conn, "fast")
+    assert conn.execute("SELECT status FROM capital_decision_tasks").fetchone()[0] == "failed"
+    with pytest.raises(service.RequestError, match="暂停"):
+        service.require_fast_admission(conn, "capital")
+    worker.main(["--resume", "capital"])
+    service.require_fast_admission(conn, "capital")
+    assert not conn.execute("SELECT 1 FROM fast_task_activity").fetchone()
 
 
 def test_fast_lane_scores_and_ignores_legacy_price_runs(conn, monkeypatch):

@@ -823,14 +823,16 @@ def model_usage(conn, months: int = 6) -> dict:
                    CASE WHEN r.intent IN ('batch_screen', 'discovery_screen') THEN 'screen' ELSE 'research' END AS purpose,
                    c.run_id, c.seconds, c.usage
             FROM calls c JOIN runs r ON r.id = c.run_id),
-        capital AS (
-            SELECT substr(t.created_at, 1, 7) AS month, 'capital' AS purpose, t.id AS run_id,
+        fast AS (
+            SELECT substr(t.created_at, 1, 7) AS month, t.purpose, t.id AS run_id,
                    call.value ->> '$.seconds' AS seconds, call.value -> '$.usage' AS usage
-            FROM capital_decision_tasks t, json_each(t.calls) AS call),
-        recent AS (SELECT DISTINCT month FROM (SELECT month FROM research UNION SELECT month FROM capital)
+            FROM (SELECT created_at,'capital' AS purpose,id,calls FROM capital_decision_tasks
+                  UNION ALL SELECT created_at,'portfolio',id,calls FROM portfolio_analysis_tasks) t,
+                 json_each(t.calls) AS call),
+        recent AS (SELECT DISTINCT month FROM (SELECT month FROM research UNION SELECT month FROM fast)
                    ORDER BY month DESC LIMIT ?)
         SELECT month, purpose, count(DISTINCT run_id) AS runs, {_USAGE_SUMS}
-        FROM (SELECT * FROM research UNION ALL SELECT * FROM capital)
+        FROM (SELECT * FROM research UNION ALL SELECT * FROM fast)
         WHERE month IN (SELECT month FROM recent)
         GROUP BY month, purpose ORDER BY month DESC, purpose
     """, (months,)).fetchall()

@@ -226,7 +226,7 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
 
         started = time.monotonic()
         try:
-            with context(_principal(request), name) as ctx:
+            with context(_principal(request), name, arguments) as ctx:
                 result = _result(invoke(ctx, name, arguments))
             audit(request, name, started, 'ok', result)
             return result

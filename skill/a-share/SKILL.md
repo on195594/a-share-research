@@ -1,6 +1,6 @@
 ---
 name: a-share
-description: 通过统一 A 股服务读取研究报告与论点卡、处理账户凭证与对账、计算区间净值，并按生效政策开展持仓监控与资金去向复核。
+description: 通过统一 A 股服务读取研究报告与论点卡、处理账户凭证与对账、计算区间净值、独立分析当前持仓，并按生效政策开展持仓监控与资金去向复核。
 ---
 
 # A 股服务入口
@@ -21,6 +21,7 @@ description: 通过统一 A 股服务读取研究报告与论点卡、处理账�
   - 披露扫描与年度初筛先查摘要状态，需明细时在 `research_scan_read`、`research_scan_weekly`、`research_batch`、`research_batch_annual_status` 中传 `compact=false`；批次列表与年度受理由 `research_batch_list`、`research_batch_annual_request`、`research_batch_request` 处理。
 - **资金决定、总览与政策监控**：
   - 收盘资金去向用 `capital_decision_request` 与 `capital_recommendation`（历史模拟记分查 `capital_scores`）；以宿主裁决可执行股数、有效期及账本变动提示为准，入账更新后可重调 `capital_decision_request` 追加重算。
+  - 用户要独立分析当前持仓时，直接调用 `account_portfolio_analysis`。为本次操作生成并保留唯一 `request_id`，收到任务号后只传 `task_id` 查回；等待时给出组合页链接。交付原报告和时点，不用已有判断二次改写。追问不自动重跑，明确重看才换号；有未入账交易先提示核账。
   - 组合与公司全景先读 `account_portfolio_overview`、`research_company_overview`。
   - 持仓监控先调 `policy_current` 确认生效身份，再用 `policy_guide` 按需加载对应监控指南，结合 `as_of`、`data_status` 与缺口解读快照。
 - **账户凭证、对账与净值**：

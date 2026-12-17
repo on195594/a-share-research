@@ -157,17 +157,23 @@ def identity(event: Event, account_id: str) -> str:
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
+def cash_change(event: Event) -> Decimal:
+    """Net ledger cash movement, also used to attribute a day's change to each security."""
+    if event.kind in ('buy', 'sell'):
+        sign = 1 if event.kind == 'buy' else -1
+        return -(sign * event.shares * event.price + event.fees + event.tax)
+    return event.cash if event.kind in ('deposit', 'dividend', 'cash_income') else -event.cash
+
+
 def project(opening: Opening, events: list[Event]) -> Projection:
     positions, cash = dict(opening.positions), opening.cash
     for event in sorted(events, key=lambda item: item.occurred_at):
         if event.kind in ('buy', 'sell'):
             sign = 1 if event.kind == 'buy' else -1
             positions[event.code] = positions.get(event.code, 0) + sign * event.shares
-            cash -= sign * event.shares * event.price + event.fees + event.tax
         elif event.kind == 'adjustment':
             positions[event.code] = positions.get(event.code, 0) + event.shares
-        else:
-            cash += event.cash if event.kind in ('deposit', 'dividend', 'cash_income') else -event.cash
+        cash += cash_change(event)
         if cash < 0 or any(n < 0 for n in positions.values()):
             raise ValueError('事件重放产生负现金或负持仓')
     return Projection(positions={k: v for k, v in positions.items() if v}, cash=cash)

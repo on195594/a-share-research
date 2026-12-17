@@ -95,6 +95,10 @@ def test_core_domain_isolation(graph):
                 assert target not in RESEARCH_MODELS, edge
             if path in (RESEARCH_CORE | RESEARCH_MODELS):
                 assert domain not in {"account", "policy"}, edge
+            if path in {"portfolio_analysis.py", "portfolio_evidence.py", "portfolio_facts.py"}:
+                # Shared plumbing may depend on research types; do not consume other judgments directly.
+                assert domain not in {"policy", "overview", "research", "report", "research_queries", "reading"}, edge
+                assert not domain.startswith("capital_"), edge
             if path in {"ready_set.py", "candidates.py", "event_discovery.py"}:
                 assert domain != "policy", edge
             if source_domain == "policy":

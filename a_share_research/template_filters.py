@@ -1,6 +1,7 @@
 """Display formats for owner-facing HTML."""
 import re
 from decimal import Decimal
+from markdown_it import MarkdownIt
 from markupsafe import Markup, escape
 from pydantic import TypeAdapter
 
@@ -103,7 +104,15 @@ def highlight_terms(text: str, query: str) -> Markup:
                            for index, part in enumerate(parts))
 
 
-FILTERS = dict(highlight_terms=highlight_terms, monitor_page=monitor_page, receipt_status=models.receipt_status,
+# Model prose is untrusted: no raw HTML, navigations, remote images or automatic links.
+_MARKDOWN = MarkdownIt('commonmark', {'html': False}).disable(['link', 'image', 'autolink']).enable('table')
+
+
+def analysis_markdown(body: str) -> Markup:
+    return Markup(_MARKDOWN.render(body))
+
+
+FILTERS = dict(analysis_markdown=analysis_markdown, highlight_terms=highlight_terms, monitor_page=monitor_page, receipt_status=models.receipt_status,
                receipt_changes=receipt_changes,
                shanghai_minute=shanghai_minute, decimal_format=decimal_format,
                monitor_lines=monitor_lines, without_verdict=reading.without_verdict)

@@ -13,7 +13,7 @@ from typing import Annotated, Callable, Literal, NotRequired, TypedDict, is_type
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, create_model, with_config
 
-from a_share_research import api_keys, batches, db, overview, reading, research_queries, scans, service
+from a_share_research import api_keys, batches, db, overview, portfolio_analysis, reading, research_queries, scans, service
 from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store
 from a_share_research.account.positions import Text
 from a_share_research.core.market_data import ProviderTransportError
@@ -147,6 +147,11 @@ class PolicyPortfolioScenario(PolicyMonitor):
 
 class Account(Arguments):
     account_id: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class PortfolioAnalysis(Arguments):
+    request_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = None
+    task_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
 class AccountSubmit(Account):
@@ -640,6 +645,12 @@ class Tool:
     destructive: bool = False
     idempotent: bool = True
 
+    def writes(self, arguments: dict | None) -> bool:
+        # Discovery must advertise write capability, but task polling is physically read-only.
+        if self.arguments is PortfolioAnalysis and arguments and arguments.get('task_id') is not None:
+            return False
+        return self.access == 'write'
+
     def describe(self) -> dict:
         return dict(name=self.name, version=1, description=self.description,
                     input_schema=self.arguments.model_json_schema(), output_schema=self.result.model_json_schema(),
@@ -883,6 +894,10 @@ _TOOLS = (
           ScheduleAck, Payload, partial(_schedule, scheduling.ack), access='write'),
     _tool('research_company_overview', '读取公司研究、公告复核、本次持仓周期与已保存的监控判断',
           Company, CompanyOverviewData, partial(_ledger_view, overview.company_overview)),
+    _tool('account_portfolio_analysis', '独立分析已核实持仓和当前行情，不继承研报或政策。首次生成唯一 request_id，重试沿用原号；'
+          '收到 task_id 后只传该编号查状态和原报告。二选一。主动重新分析才换请求号。',
+          PortfolioAnalysis, Payload, lambda c, a: Payload(data=portfolio_analysis.request(
+              c.connection, c.principal, request_id=a.request_id, task_id=a.task_id)), access='write'),
     _tool('account_portfolio_overview', '读取已核实持仓的研究、在仓论点、监控判断与待补资料',
           Arguments, PortfolioOverviewData, partial(_ledger_view, overview.portfolio_overview)),
     _tool('account_nav', '按绑定账本与收盘价逐日计算单位净值，对照 H00906 全收益给出开户以来、近1月、今年以来及可选区间的收益与超额',

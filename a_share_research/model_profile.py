@@ -26,7 +26,7 @@ Text = Annotated[str, Field(min_length=1)]
 
 
 class InFlightTaskError(ValueError):
-    """存在运行中或待恢复的研究/资金决定任务，拒绝热切换模型配置。"""
+    """存在运行中或待恢复的研究/快槽任务，拒绝热切换模型配置。"""
 
 
 class ProfileFields(BaseModel):
@@ -174,14 +174,15 @@ def publish_override_locked(conn: sqlite3.Connection, raw_bytes: bytes | None, *
             destination.parent.mkdir(parents=True, exist_ok=True)
             active = load_active(override=destination.parent / f".empty-{secrets.token_hex(6)}.json")
             publish_bytes = None
-        # Serialize the final check and replace with workers claiming queued runs or capital decisions.
+        # Serialize the final check and replace with workers claiming queued runs or fast tasks.
         with db.transaction(conn):
             if conn.execute(
                 "SELECT 1 FROM runs WHERE status='running' OR (status='queued' AND step='resumed') LIMIT 1"
             ).fetchone():
                 raise InFlightTaskError("存在 running 或待恢复的研究任务；未替换配置")
-            if conn.execute("SELECT 1 FROM capital_decision_tasks WHERE status='running' LIMIT 1").fetchone():
-                raise InFlightTaskError("存在 running 资金决定任务；未替换配置")
+            if row := conn.execute("SELECT kind FROM fast_task_activity WHERE status='running' LIMIT 1").fetchone():
+                kind = "资金决定" if row[0] == "capital" else row[0]
+                raise InFlightTaskError(f"存在 running {kind} 任务；未替换配置")
             existing = destination.read_bytes() if destination.exists() else None
             if existing == publish_bytes:
                 return active

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from a_share_research import capital_decide, capital_recommendations, db, model_profile, research, runner_process
+from a_share_research import capital_decide, capital_recommendations, db, model_profile, research, runner_process, worker
 from a_share_research.model_profile import PROFILE, PROFILE_PATH, PROFILE_SHA256
 from support.reports import MATERIAL, report
 
@@ -112,7 +112,7 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     assert body["judgment"]["profile_sha256"] == active.sha256
     assert body["judgment"]["author"]["reasoning"] == "high"
 
-    # Capital decision freezes the active model profile in tick() BEFORE fetching market data/material,
+    # Capital decision freezes the active model profile in run_one() BEFORE fetching market data/material,
     # while computing the run deadline AFTER prepare() returns.
     import inspect
     from types import SimpleNamespace
@@ -144,19 +144,19 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
         session.finished = True
 
     monkeypatch.setattr(capital_decide.capital_material, "prepare_session", prepare_mutating_models)
-    monkeypatch.setattr(capital_decide.runner_process, "run_capital", check_capital)
+    monkeypatch.setattr(capital_decide.runner_process, "run_fast", check_capital)
     monkeypatch.setattr(capital_decide.capital_scoring, "tick", lambda *a, **kw: None)
-    assert capital_decide.tick(conn) is True
+    assert worker.run_once(conn, 'fast') is True
     expected_deadline = clock[0] + active.profile.limits.run_seconds
     assert seen_capital == [(active, active.sha256, expected_deadline, active.profile.limits.run_seconds * 1000)]
 
-    # When models.json is already invalid before tick(), capital decision fails without calling prepare_session().
+    # When models.json is already invalid before run_one(), capital decision fails without calling prepare_session().
     conn.execute("""INSERT INTO capital_decision_tasks(request_id, scope, close_day, created_by, created_at, status, calls)
                     VALUES (?, 'scope', '2026-12-02', ?, ?, 'queued', '[]')""",
                  (capital_recommendations.task_key("scope", "2026-12-02"), owner_key.key_id, db.now()))
     monkeypatch.setattr(capital_decide.capital_material, "prepare_session",
                         lambda c: pytest.fail("prepare_session must not run when models.json is already invalid"))
-    assert capital_decide.tick(conn) is True
+    assert worker.run_once(conn, 'fast') is True
     cap_row = conn.execute("SELECT status, error FROM capital_decision_tasks ORDER BY id DESC LIMIT 1").fetchone()
     assert cap_row["status"] == "failed" and "模型配置无效" in cap_row["error"]
 

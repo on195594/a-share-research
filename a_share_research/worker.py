@@ -8,13 +8,14 @@ import signal
 import time
 
 from a_share_research import (api_keys, capital_decide, consensus_backfill, db, event_discovery, fs_atomic,
-                              runner_process, screening, scans)
+                              portfolio_analysis, runner_process, screening, scans)
 from a_share_research.db import claim_run
 from a_share_research.research import execute as execute_research
 
 log = logging.getLogger(__name__)
 
 LANES = ("fast", "slow")
+FAST_TASKS = {"capital": capital_decide, "portfolio": portfolio_analysis}
 stop_requested = False
 
 
@@ -34,7 +35,8 @@ def recover(conn, lane: str = "slow") -> None:
         raise ValueError(f"未知 worker 槽位 {lane}")
     with db.transaction(conn):
         if lane == "fast":
-            capital_decide.recover(conn)
+            for handler in FAST_TASKS.values():
+                handler.recover(conn)
         else:
             screening.recover(conn)
             scans.recover(conn)
@@ -53,7 +55,14 @@ def run_once(conn, lane: str) -> bool:
     if _stopping():
         return False
     if lane == "fast":
-        return bool(capital_decide.tick(conn))
+        for handler in FAST_TASKS.values():
+            if _stopping():
+                return False
+            if handler.run_one(conn):
+                return True
+        if not _stopping():
+            capital_decide.score(conn, force=False)
+        return False
     row = claim_run(conn, "research")
     if row is not None:
         execute_run(conn, row)
@@ -85,7 +94,18 @@ def main(argv: list[str] | None = None) -> None:
     global stop_requested
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lane", choices=LANES, default="slow")
-    lane = parser.parse_args(argv).lane
+    switches = parser.add_mutually_exclusive_group()
+    switches.add_argument("--pause", choices=FAST_TASKS, help="只暂停新任务及失败重试，不中断在途任务")
+    switches.add_argument("--resume", choices=FAST_TASKS, help="恢复接单")
+    args = parser.parse_args(argv)
+    if kind := args.pause or args.resume:
+        with closing(db.open()) as conn, db.transaction(conn):
+            if not conn.execute("UPDATE fast_admission SET enabled=? WHERE kind=?", (bool(args.resume), kind)).rowcount:
+                raise RuntimeError(f"缺失接单配置：{kind}")
+            pending, = conn.execute("SELECT count(*) FROM fast_task_activity WHERE kind=?", (kind,)).fetchone()
+            print(f"{kind}: {'启用' if args.resume else '停收'}，在途 {pending}")
+        return
+    lane = args.lane
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     stop_requested = False
     runner_process.clear_shutdown()

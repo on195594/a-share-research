@@ -17,7 +17,7 @@ from a_share_research.report import BlindSecondCheckRun, CapitalFollowupRun, Use
 from a_share_research import (
     api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
     capital_simulation, db, deploy, market, overview, reading, ready_set, report as report_body, research_queries,
-    service, stance,
+    service, stance, worker,
 )
 from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Opening
@@ -124,7 +124,7 @@ def scripted(monkeypatch, proposals):
                 assert '$defs' not in declared['evaluate_legs']
                 assert '$ref' not in json.dumps(declared['evaluate_legs'])
                 resource, = (await client.list_resources()).resources
-                assert str(resource.uri) == 'capital://task/context' and resource.mime_type == 'application/json'
+                assert str(resource.uri) == 'fast://task/context' and resource.mime_type == 'application/json'
                 task = json.loads((await client.read_resource(resource.uri)).contents[0].text)
                 assert (task['task_id'], task['max_attempts']) == (session.task_id, 4)
                 messages = [dict(role='system', content=task['system_prompt']), dict(role='user', content=task['prompt'])]
@@ -140,7 +140,7 @@ def scripted(monkeypatch, proposals):
                                      dict(role='toolResult', content=reply.structured_content)])
             await client_io[1].aclose()
 
-    monkeypatch.setattr(capital_decide.runner_process, 'run_capital', lambda session: anyio.run(compare, session))
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda session: anyio.run(compare, session))
     return feedback
 
 
@@ -193,7 +193,7 @@ def test_tick_reads_task_columns_directly(account, monkeypatch):
         (ctx.principal.key_id, db.now()),
     )
     replies = scripted(monkeypatch, [KEEP])
-    assert capital_decide.tick(conn) and not replies[0].is_error
+    assert worker.run_once(conn, 'fast') and not replies[0].is_error
     rec = capital_recommendations.get(conn, 1)
     assert (rec['request_id'], rec['account_scope'], rec['close_day'], rec['ledger_version']) == (
         'opaque-key', 'real', '2026-11-27', None
@@ -209,7 +209,7 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
     scheduled = invoke(ctx, 'schedule_run', dict(job='capital_decide', slot='2026-11-27'))['data']
     assert scheduled['status'] == 'ready' and scheduled['text'] == '' and scheduled['result'] == first
     replies = scripted(monkeypatch, [KEEP])
-    assert capital_decide.tick(ctx.connection) and not replies[0].is_error
+    assert worker.run_once(ctx.connection, 'fast') and not replies[0].is_error
     monkeypatch.setattr(db, 'now', lambda: (CLOSE + timedelta(days=1)).isoformat())
     replay = invoke(replace(ctx, principal=owner), 'capital_decision_request', {})['data']
     assert replay == first | dict(status='done', recommendation_id=1)
@@ -238,7 +238,7 @@ def test_capital_reads_blind_gaps_but_cannot_dispatch_research(account, monkeypa
     invoke(ctx, 'capital_decision_request', {})
     legacy = KEEP | dict(research=[dict(code='600991', gap_index=0)])
     replies = scripted(monkeypatch, [legacy, KEEP])
-    assert capital_decide.tick(conn)
+    assert worker.run_once(conn, 'fast')
     assert conn.execute('SELECT count(*) FROM runs').fetchone()[0] == count
     rejected, accepted = replies
     assert rejected.is_error and 'research' in rejected.structured_content['error']
@@ -274,7 +274,7 @@ def test_submission_correction_and_final_ruling(ready_account, monkeypatch, init
     first = invoke(ctx, 'capital_decision_request', {})['data']
     proposals = [initial, *([initial] * 2 if last_status == 'rejected' else []), corrected]
     replies = scripted(monkeypatch, proposals)
-    assert capital_decide.tick(ctx.connection)
+    assert worker.run_once(ctx.connection, 'fast')
     assert len(replies) == len(proposals) and replies[0].is_error and not replies[-1].is_error
     feedback = replies[0].structured_content
     if 'legs' in feedback:
@@ -327,8 +327,8 @@ def test_split_opening_uses_material_framework_even_after_rejection(ready_accoun
             reply = session._submit(proposal)
             assert reply.is_error == (attempt < session.limit - 1)
 
-    monkeypatch.setattr(capital_decide.runner_process, 'run_capital', exercise)
-    assert capital_decide.tick(conn)
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', exercise)
+    assert worker.run_once(conn, 'fast')
     assert [leg['reason_code'] for leg in trial['legs']] == ['position_risk_limit', 'position_risk_limit', None]
     record = capital_recommendations.get(conn, 1)
     assert record is not None
@@ -360,7 +360,7 @@ def test_near_miss_preserves_older_veto_despite_price_and_independent_check(acco
     publish_sample(ctx.connection, SAMPLES[2], request=BlindSecondCheckRun())
     invoke(ctx, 'capital_decision_request', {})
     replies = scripted(monkeypatch, [KEEP])
-    assert capital_decide.tick(ctx.connection) and not replies[-1].is_error
+    assert worker.run_once(ctx.connection, 'fast') and not replies[-1].is_error
     calls, = ctx.connection.execute('SELECT calls FROM capital_decision_tasks').fetchone()
     material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
     near, = material['candidates']
@@ -412,7 +412,7 @@ def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account,
     publish_sample(conn, SAMPLES[2])
     invoke(ctx, 'capital_decision_request', {})
     replies = scripted(monkeypatch, [KEEP])
-    assert capital_decide.tick(conn) and not replies[-1].is_error
+    assert worker.run_once(conn, 'fast') and not replies[-1].is_error
     calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
     material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
     near, = material['candidates']
@@ -469,7 +469,7 @@ def test_failed_retry_and_empty_candidate_evidence_isolation(ready_account, monk
     publish_sample(conn, SAMPLES[2])
     task_info = invoke(ctx, 'capital_decision_request', {})['data']
     scripted(monkeypatch, [buy(10000)])
-    assert capital_decide.tick(conn)
+    assert worker.run_once(conn, 'fast')
     assert conn.execute('SELECT status FROM capital_decision_tasks WHERE id=?', (task_info['task_id'],)).fetchone()[0] == 'failed'
     stale_calls, = conn.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (task_info['task_id'],)).fetchone()
     assert len(json.loads(stale_calls)) == 1
@@ -478,7 +478,7 @@ def test_failed_retry_and_empty_candidate_evidence_isolation(ready_account, monk
     price_override['601899'] = 200.0
     assert invoke(ctx, 'capital_decision_request', {})['data']['task_id'] == task_info['task_id']
     replies = scripted(monkeypatch, [KEEP])
-    assert capital_decide.tick(conn) and not replies[0].is_error
+    assert worker.run_once(conn, 'fast') and not replies[0].is_error
     frozen = capital_recommendations.get(conn, 1)
     assert frozen['snapshot']['candidate_evidence'] == []
     # New format empty list means zero visible candidates at decision time (NOT missing), ignoring attempt 1's calls!
@@ -496,7 +496,7 @@ def test_failed_retry_and_empty_candidate_evidence_isolation(ready_account, monk
         funding_source='账户现金', destination='买入新乳业', reason_vs_keep='独立二检且价格达门槛',
         invalidating_evidence='毛利率下滑', valid_until='2026-12-10')])
     replies = scripted(monkeypatch, [buy_milk])
-    assert capital_decide.tick(conn) and not replies[0].is_error
+    assert worker.run_once(conn, 'fast') and not replies[0].is_error
     bought_rec = capital_recommendations.get(conn, 2)
     assert bought_rec['snapshot']['candidate_evidence'] == [dict(
         code='002946', name='新乳业', ready=True,
@@ -538,7 +538,7 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
     alternative = KEEP | dict(alternatives=[dict(legs=[leg], verdict='门槛分歧')])
     invoke(ctx, 'capital_decision_request', {})
     replies = scripted(monkeypatch, [invalid, alternative, buy(100)])
-    assert capital_decide.tick(conn)
+    assert worker.run_once(conn, 'fast')
     for reply, path in zip(replies[:2], ('changes', 'alternatives'), strict=True):
         assert reply.is_error and f'{path}[0].legs[0].code' in reply.structured_content['error']
         assert 'ready=true' in reply.structured_content['error']
@@ -802,24 +802,42 @@ def test_failed_decision_requeues_only_on_request_and_keeps_calls(account, monke
     first = invoke(ctx, 'capital_decision_request', {})['data']
     conn.execute("""UPDATE capital_decision_tasks SET status='failed', error='服务重启',
                     calls='[{"step":"capital_decide"}]' WHERE id=?""", (first['task_id'],))
-    assert not capital_decide.tick(conn)
+    assert not worker.run_once(conn, 'fast')
+
+    # Another connection can pause while the calendar request is in flight.
+    def pause_during_calendar(*args):
+        with closing(db.open(ctx.database, timeout=0)) as other:
+            other.execute("UPDATE fast_admission SET enabled=0 WHERE kind='capital'")
+        return {CLOSE.date()}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(market.CloseHistory, 'trading_days', pause_during_calendar)
+        with pytest.raises(ToolError, match='暂停受理'):
+            invoke(ctx, 'capital_decision_request', {})
+    assert conn.execute('SELECT status FROM capital_decision_tasks').fetchone()[0] == 'failed'
+    conn.execute("UPDATE fast_admission SET enabled=1 WHERE kind='capital'")
     assert invoke(ctx, 'capital_decision_request', {})['data'] == first
     scripted(monkeypatch, [KEEP])
-    assert capital_decide.tick(conn)
+    assert worker.run_once(conn, 'fast')
     row, = conn.execute('SELECT status,calls FROM capital_decision_tasks')
     calls = json.loads(row['calls'])
     assert row['status'] == 'done' and len(calls) == 2 and calls[0] == {'step': 'capital_decide'}
 
 
-def test_pending_capital_task_blocks_release_on_v32(account, monkeypatch):
+def test_paused_capital_task_blocks_release_until_drained(account, monkeypatch):
     ctx, _ = account
     ctx.connection.execute("UPDATE batches SET status='failed'")
     db.check_ready(ctx.connection)
+    ctx.connection.execute("UPDATE fast_admission SET enabled=0 WHERE kind='capital'")
+    with pytest.raises(ToolError, match='暂停受理'):
+        invoke(ctx, 'capital_decision_request', {})
+    ctx.connection.execute("UPDATE fast_admission SET enabled=1 WHERE kind='capital'")
     invoke(ctx, 'capital_decision_request', {})
+    ctx.connection.execute("UPDATE fast_admission SET enabled=0 WHERE kind='capital'")
     with pytest.raises(RuntimeError, match='资金决定'):
         deploy.idle(ctx.database)
     scripted(monkeypatch, [KEEP])
-    capital_decide.tick(ctx.connection)
+    worker.run_once(ctx.connection, 'fast')
     deploy.idle(ctx.database)
 
 
@@ -829,7 +847,7 @@ def test_request_before_close_reports_conflict_without_queuing(account, monkeypa
     with pytest.raises(ToolError, match='收盘行情') as exc:
         invoke(ctx, 'capital_decision_request', {})
     assert exc.value.code == 'conflict'
-    assert not capital_decide.tick(ctx.connection)
+    assert not worker.run_once(ctx.connection, 'fast')
 
 
 @pytest.fixture
@@ -840,7 +858,7 @@ def pending_change(ready_account, monkeypatch):
     conn = ctx.connection
     invoke(ctx, 'capital_decision_request', {})
     scripted(monkeypatch, [buy(100)])
-    assert capital_decide.tick(conn)
+    assert worker.run_once(conn, 'fast')
 
     class Quotes:
         close = 11
@@ -880,7 +898,7 @@ def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(pe
     quotes.close = None
     invoke(ctx, 'capital_decision_request', {})
     scripted(monkeypatch, [KEEP])
-    assert capital_decide.tick(conn)
+    assert worker.run_once(conn, 'fast')
     assert [tuple(r) for r in conn.execute('SELECT status,recommendation_id FROM capital_decision_tasks ORDER BY id')] == [
         ('done', 1), ('done', 2)]
     last, error = conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()
@@ -920,7 +938,7 @@ def assert_idle_fast_path(conn, monkeypatch):
         patch.setattr(market.CloseHistory, 'trading_days', unexpected)
         patch.setattr(capital_scoring, 'advance_all', unexpected)
         for _ in range(3):
-            assert capital_decide.tick(conn) is False
+            assert worker.run_once(conn, 'fast') is False
 
 
 def test_idle_scoring_retries_missing_close_after_cooldown(pending_change, monkeypatch):
@@ -929,14 +947,14 @@ def test_idle_scoring_retries_missing_close_after_cooldown(pending_change, monke
     clock = 1000
     monkeypatch.setattr(capital_scoring, 'monotonic', lambda: clock)
     quotes.close = None
-    assert capital_decide.tick(conn) is False
+    assert worker.run_once(conn, 'fast') is False
     last, error = conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()
     assert last == '2026-11-27' and 'close' in error
     quotes.close = 11
     clock += 899
     assert_idle_fast_path(conn, monkeypatch)
     clock += 1
-    assert capital_decide.tick(conn) is False
+    assert worker.run_once(conn, 'fast') is False
     assert tuple(conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == ('2026-11-30', None)
     clock += 900
     assert_idle_fast_path(conn, monkeypatch)
@@ -948,12 +966,12 @@ def test_failed_score_cooldown_is_per_database(pending_change, monkeypatch, tmp_
     ctx, quotes = pending_change
     conn = ctx.connection
     quotes.close = None
-    assert capital_decide.tick(conn) is False
+    assert worker.run_once(conn, 'fast') is False
     assert 'close' in conn.execute('SELECT error FROM capital_simulations').fetchone()[0]
     quotes.close = 11
     with closing(db.migrate_database(tmp_path / 'copy.db')) as copy:
         conn.backup(copy)
-        assert capital_decide.tick(copy) is False
+        assert worker.run_once(copy, 'fast') is False
         assert tuple(copy.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == ('2026-11-30', None)
     with closing(db.migrate_database(ctx.database)) as reopened:
         assert_idle_fast_path(reopened, monkeypatch)
@@ -964,16 +982,16 @@ def test_runner_failure_still_forces_prior_score_through_close(pending_change, m
     ctx, quotes = pending_change
     conn = ctx.connection
     quotes.close = None
-    assert capital_decide.tick(conn) is False
+    assert worker.run_once(conn, 'fast') is False
     assert 'close' in conn.execute('SELECT error FROM capital_simulations').fetchone()[0]
 
     def fail(session):
         raise RuntimeError('模型不可用')
 
     quotes.close = 11
-    monkeypatch.setattr(capital_decide.runner_process, 'run_capital', fail)
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', fail)
     task = invoke(ctx, 'capital_decision_request', {})['data']
-    assert capital_decide.tick(conn) is True
+    assert worker.run_once(conn, 'fast') is True
     assert tuple(conn.execute('SELECT status,error FROM capital_decision_tasks WHERE id=?',
                               (task['task_id'],)).fetchone()) == ('failed', '模型不可用')
     assert tuple(conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == ('2026-11-30', None)
@@ -993,7 +1011,7 @@ def test_idle_scoring_cutoff_uses_yesterday_then_today(pending_change, monkeypat
 
     monkeypatch.setattr(market.CloseHistory, 'trading_days', trading_days)
     quotes.close = None
-    assert capital_decide.tick(conn) is False
+    assert worker.run_once(conn, 'fast') is False
     yesterday = now.date() - timedelta(days=1)
     assert ends == [yesterday]
     assert tuple(conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == ('2026-11-27', None)
@@ -1002,7 +1020,7 @@ def test_idle_scoring_cutoff_uses_yesterday_then_today(pending_change, monkeypat
 
     quotes.close = 11
     now = now.replace(minute=35, second=0)
-    assert capital_decide.tick(conn) is False
+    assert worker.run_once(conn, 'fast') is False
     assert ends == [yesterday, now.date()]
     expected = '2026-11-30' if now.date() == MONDAY.date() else '2026-11-27'
     assert tuple(conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == (expected, None)
@@ -1017,7 +1035,7 @@ def test_idle_scoring_replays_backdated_and_voided_transfer(pending_change, monk
     def score():
         if restart:
             capital_scoring.reset_cooldown()
-        assert capital_decide.tick(conn) is False
+        assert worker.run_once(conn, 'fast') is False
         state, error = conn.execute('SELECT state,error FROM capital_simulations').fetchone()
         assert error is None
         return json.loads(state)
@@ -1047,8 +1065,8 @@ def test_scoring_failure_preserves_decision_and_idle_return(account, monkeypatch
     monkeypatch.setattr(capital_scoring, 'tick', fail)
     invoke(ctx, 'capital_decision_request', {})
     scripted(monkeypatch, [KEEP])
-    assert capital_decide.tick(conn) is True
-    assert capital_decide.tick(conn) is False
+    assert worker.run_once(conn, 'fast') is True
+    assert worker.run_once(conn, 'fast') is False
     assert attempts == [('2026-11-27', True), (None, False)]
     assert tuple(conn.execute('SELECT status,error FROM capital_decision_tasks').fetchone()) == ('done', None)
     assert caplog.text.count('Capital scoring tick failed') == 2
@@ -1114,7 +1132,7 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
             keep_reason='资金池回落已触发停买线禁止新增买入；现有持仓继续观察，不因仓位超限强迫卖出',
         )
         replies = scripted(monkeypatch, [bad_buy, keep])
-        assert capital_decide.tick(conn)
+        assert worker.run_once(conn, 'fast')
         assert replies[0].is_error
         assert any(leg['reason_code'] == 'drawdown_halt' for leg in replies[0].structured_content['legs'])
         assert not replies[1].is_error
@@ -1191,7 +1209,7 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, 
             alternatives=[dict(legs=[dict(side='sell', code='600990', shares=500)], verdict='留现预期低于换仓')],
         )
         replies = scripted(monkeypatch, [proposal])
-        assert capital_decide.tick(conn)
+        assert worker.run_once(conn, 'fast')
         assert not replies[0].is_error
 
         calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
@@ -1303,7 +1321,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                 group.start_soon(session.serve, *server_io)
                 async with ClientSession(*client_io) as client:
                     await client.initialize()
-                    task = json.loads((await client.read_resource('capital://task/context')).contents[0].text)
+                    task = json.loads((await client.read_resource('fast://task/context')).contents[0].text)
                     assert task['max_attempts'] == 4
                     call_payload = dict(step='capital_decide', messages=[], tools=[], response={},
                                         error_kind=None, identity={}, usage=None, seconds=0, stop_reason='toolUse')
@@ -1371,8 +1389,8 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                     assert not frozen.is_error and frozen.structured_content['status'] == 'frozen' and session.finished
                 await client_io[1].aclose()
 
-        monkeypatch.setattr(capital_decide.runner_process, 'run_capital', lambda session: anyio.run(exercise, session))
-        assert capital_decide.tick(conn)
+        monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda session: anyio.run(exercise, session))
+        assert worker.run_once(conn, 'fast')
         rec_id = conn.execute('SELECT id FROM capital_recommendations WHERE account_scope=? ORDER BY id DESC LIMIT 1',
                               ('real',)).fetchone()[0]
         rec = capital_recommendations.get(conn, rec_id)
@@ -1413,7 +1431,7 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     conn = ctx.connection
     first = invoke(ctx, 'capital_decision_request', {})['data']
     scripted(monkeypatch, [buy(100)])
-    assert capital_decide.tick(conn)
+    assert worker.run_once(conn, 'fast')
     assert invoke(ctx, 'capital_decision_request', {})['data'] == first | dict(status='done', recommendation_id=1)
 
     # A book revision without a new posting cannot start a second decision.
@@ -1462,7 +1480,7 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
         keep_reason='新成交入账后重新核对，保持现有持仓与现金',
     )
     replies = scripted(monkeypatch, [second_proposal])
-    assert capital_decide.tick(conn) and not replies[0].is_error
+    assert worker.run_once(conn, 'fast') and not replies[0].is_error
     assert conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 2
     old_rec = capital_recommendations.get(conn, 1)
     new_rec = capital_recommendations.get(conn, 2)
@@ -1535,7 +1553,7 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
     # Day 1 (CLOSE = 2026-11-27): execute buy(100) for 601899.
     invoke(ctx, 'capital_decision_request', {})
     replies = scripted(monkeypatch, [buy(100)])
-    assert capital_decide.tick(conn) and not replies[0].is_error
+    assert worker.run_once(conn, 'fast') and not replies[0].is_error
 
     # Day 2 (MONDAY = 2026-11-30): same book -> evaluate_legs on identical legs gets vs_previous == 0.0,
     # and frozen ruling['comparison']['vs_previous'] records the same comparison for auditability (and renders on home).
@@ -1548,7 +1566,7 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
             group.start_soon(session.serve, *server_io)
             async with ClientSession(*client_io) as client:
                 await client.initialize()
-                context_payload = json.loads((await client.read_resource('capital://task/context')).contents[0].text)
+                context_payload = json.loads((await client.read_resource('fast://task/context')).contents[0].text)
                 system_prompt = context_payload['system_prompt']
                 assert 'ledger_status' in system_prompt and 'today_reevaluation' in system_prompt
                 assert '所有者尚未执行' not in system_prompt and '净股数' not in system_prompt
@@ -1599,8 +1617,8 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
             await client_io[1].aclose()
 
     assert not hasattr(capital_material, 'prior_plan_context')
-    monkeypatch.setattr(capital_decide.runner_process, 'run_capital', lambda session: anyio.run(exercise, session))
-    assert capital_decide.tick(conn)
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda session: anyio.run(exercise, session))
+    assert worker.run_once(conn, 'fast')
     latest_rec = capital_recommendations.get(conn, 2)
     frozen_vp = latest_rec['ruling']['comparison']['vs_previous']
     assert frozen_vp['comparable'] is True
@@ -1625,7 +1643,7 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                         lambda self, start, end: {d for d in (CLOSE.date(), MONDAY.date(), tuesday.date()) if start <= d <= end})
     invoke(ctx, 'capital_decision_request', {})
     keep_replies = scripted(monkeypatch, [KEEP])
-    assert capital_decide.tick(conn) and not keep_replies[0].is_error
+    assert worker.run_once(conn, 'fast') and not keep_replies[0].is_error
     keep_rec = capital_recommendations.get(conn, 3)
     assert 'origin' not in keep_rec['ruling']
     assert keep_rec['ruling']['comparison']['vs_previous']['adjudication_status'] == 'keep'

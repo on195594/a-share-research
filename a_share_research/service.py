@@ -96,6 +96,12 @@ def run_link(run_id: int) -> dict:
     return {"run_id": run_id, "path": f"/runs/{run_id}"}
 
 
+def require_fast_admission(conn: sqlite3.Connection, kind: str) -> None:
+    """Call inside the same write transaction as an insert or explicit requeue."""
+    if not conn.execute("SELECT 1 FROM fast_admission WHERE kind=? AND enabled=1", (kind,)).fetchone():
+        raise RequestError("该类任务已暂停受理，仍可查看已有结果", 503)
+
+
 def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Principal) -> dict:
     """Queue the bound pool once per exchange close, or append a rerun after newer ledger postings."""
     from a_share_research import capital_recommendations, capital_snapshot, market
@@ -115,6 +121,7 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
         task_version: int | None = None
         enqueue = latest is None
         if latest and latest['status'] == 'failed':
+            require_fast_admission(conn, 'capital')
             conn.execute("UPDATE capital_decision_tasks SET status='queued',error=NULL WHERE id=?", (latest['id'],))
         elif latest and latest['status'] not in ('queued', 'running'):
             saved = conn.execute("SELECT snapshot FROM capital_recommendations WHERE id=?",
@@ -128,6 +135,7 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
                     task_version = version
                     enqueue = True
         if enqueue:
+            require_fast_admission(conn, 'capital')
             conn.execute(
                 """INSERT INTO capital_decision_tasks
                    (request_id,scope,close_day,ledger_version,created_by,created_at,status,calls)

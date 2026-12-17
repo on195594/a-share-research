@@ -68,11 +68,11 @@ def latest_close_day(now: datetime) -> date:
     return local.date() if local.time() >= time(15) else local.date() - timedelta(days=1)
 
 
-def _counts_on(event, day: date, stamp: datetime) -> bool:
+def counts_at_close(event: Event, stamp: datetime) -> bool:
     # Ex-date closes already drop the payout, so a dividend or bonus booked later that day belongs
     # to that close rather than the next one.
     return event.occurred_at <= stamp or (event.kind in ('dividend', 'adjustment')
-                                          and event.occurred_at.astimezone(db.SHANGHAI).date() == day)
+                                          and event.occurred_at.astimezone(db.SHANGHAI).date() == stamp.date())
 
 
 def _close_on_or_before(closes: Closes, day: date):
@@ -109,7 +109,7 @@ def _closing_stamps(opened_at: datetime, trading_days: set[date]):
 def _closing_positions(stamps, opening, events):
     holdings, previous = [], None
     for day, stamp in stamps:
-        position = project(opening, [e for e in events if _counts_on(e, day, stamp)])
+        position = project(opening, [e for e in events if counts_at_close(e, stamp)])
         flows = [e for e in events if (previous is None or previous < e.occurred_at) and e.occurred_at <= stamp
                  and _flow(e)]
         holdings.append((day, position, sum((_flow(e) for e in flows), Decimal(0)),

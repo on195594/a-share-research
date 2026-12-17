@@ -58,7 +58,7 @@ docker compose exec -T worker python -m a_share_research.model_profile --file /d
 docker compose exec -T worker python -m a_share_research.runner_process --apply /data/candidate.json
 ```
 
-写锁内拒绝在途研究和资金决定，备份旧覆写至 `models-backup-*.json`（0600），原子替换 `models.json`，下次生效。回切用备份走同一入口；与默认档相同则移除覆写。
+写锁内拒绝在途研究和运行中的[快槽任务](fast-executor.md#热插拔只控制接单)，备份旧覆写至 `models-backup-*.json`（0600），原子替换 `models.json`，下次生效。回切用备份走同一入口；与默认档相同则移除覆写。
 
 ## 巡检与备份
 

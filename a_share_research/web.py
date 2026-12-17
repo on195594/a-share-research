@@ -14,7 +14,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from functools import cache, partial
 from pathlib import Path
-from typing import Self, get_args
+from typing import Annotated, Self, get_args
 from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, FastAPI, Form, Request, Query
@@ -268,8 +268,35 @@ def _overview():
 
 
 @pages.get("/portfolio/overview")
-def portfolio_overview(request: Request):
-    return _owner_read(request, "overview.html", _overview().portfolio_overview)
+def portfolio_overview(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None):
+    def report(conn, view):
+        from a_share_research import portfolio_analysis
+        from a_share_research.account import LedgerError
+
+        if not (actor := web_account.principal(conn)):
+            return {}
+        try:
+            task = (portfolio_analysis.request(conn, actor, task_id=analysis) if analysis is not None
+                    else portfolio_analysis.latest(conn, actor))
+        except LedgerError as exc:
+            return {"analysis_error": str(exc), "analysis_request": uuid.uuid4().hex if exc.status != 403 else None}
+        pending = task and task["status"] in ("queued", "running")
+        return dict(analysis=task, analysis_request=uuid.uuid4().hex,
+                    refresh=5 if pending else None, refresh_key=f"{task['task_id']}:{task['status']}" if task else "")
+
+    return _owner_read(request, "overview.html", _overview().portfolio_overview, extra=report)
+
+
+@pages.post("/portfolio/analysis")
+async def request_portfolio_analysis(request: Request, request_id: str = Form(""), csrf: str = Form("")):
+    session = current_session(request)
+    if error := owner_form_error(request, session, csrf):
+        return error
+    try:
+        result = await web_account.invoke(request, "account_portfolio_analysis", {"request_id": request_id})
+    except ToolError as exc:
+        return message(request, session, "无法提交持仓分析", str(exc), exc.status)
+    return RedirectResponse(result["path"], status_code=303)
 
 
 @pages.get("/usage")
@@ -803,13 +830,13 @@ def create_app(database: Path | None = None, *, gate: Gate | None = None,
     app.state.connection = connection
 
     @contextmanager
-    def context(principal: api_keys.Principal, name=None):
+    def context(principal: api_keys.Principal, name=None, arguments=None):
         from a_share_research.tools.registry import TOOLS, authorize_tool
 
         tool = TOOLS.get(name)
         try:
             with gate.acquire(limited=False):
-                write = tool is not None and tool.access == "write"
+                write = tool is not None and tool.writes(arguments)
                 with connection("rw" if write else "ro") as opened:
                     ctx = Context(opened, database, principal, nonblocking_schedule_lock=True)
                     if tool is not None:

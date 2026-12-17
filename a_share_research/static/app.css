@@ -483,6 +483,11 @@ details.attention-group { margin-top: 14px; }
 .portfolio-actions .btn { min-height: 44px; padding: 8px 14px; font-size: var(--text-sm); }
 @media (max-width: 540px) { .portfolio-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .overview-summary { margin: 12px 0 0; }
+#analysis .card-head { align-items: center; flex-wrap: wrap; }
+#analysis .card-head h2 { margin: 0; }
+#analysis article { line-height: 1.75; }
+#analysis article h1, #analysis article h2 { font-size: var(--text-heading); }
+#analysis article, #analysis pre { overflow-x: auto; }
 .overview-facts .block { display: block; margin-top: 4px; }
 .record-detail tbody th a { display: inline-block; padding: 6px 0; }
 .portfolio-todo time, .portfolio-todo .nowrap { white-space: nowrap; }

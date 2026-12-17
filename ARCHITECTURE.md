@@ -15,12 +15,14 @@
 
 ## 能力与状态归属
 
-[同一镜像](compose.yaml)：Web、慢槽（研究、扫描、初筛）、快槽（资金决定、模拟记分），共用 SQLite WAL。入口管身份、权限和输入；[工具契约](a_share_research/tools/registry.py)和[定时去重](a_share_research/tools/scheduling.py)由服务端持有。
+[同一镜像](compose.yaml)：Web、慢槽（研究、扫描、初筛）、[快槽](docs/fast-executor.md)（资金决定、独立持仓分析、空闲记分），共用 SQLite WAL。入口管身份、权限和输入；[工具契约](a_share_research/tools/registry.py)和[定时去重](a_share_research/tools/scheduling.py)由服务端持有。
 
 - **单向依赖**：[分层测试](tests/test_layering.py)约束无环和业务隔离。账本、盲研核心和候选发现不依赖政策，盲研核心不依赖账户；政策不反调资金或入口。快照不读展示层。
 - **边界校验**：请求、模型输出、存储读回时校验，内部复用已验证对象。缺失、合法空值、损坏分开处理，意外错误不得伪装成无数据。
 - **短事务**：行情、模型、[原件哈希](a_share_research/account/evidence.py)在写锁外；锁内复核权限、文件身份和版本。依赖变了就重取或拒绝。
 - **不存两份状态**：账本、政策回执和建议冻结原文，当前状态从事实推导。旧格式只在读取边界解释，不用今天的政策、行情或模型补写。
+
+[独立持仓分析](docs/portfolio-analysis.md)只从已核实的经济账本和公开资料取证，不读取研报、持仓论点、监控或历次建议，不写入决策回路。
 
 ## 资金决定回路
 

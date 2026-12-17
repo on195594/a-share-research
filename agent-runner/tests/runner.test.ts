@@ -15,7 +15,7 @@ import type * as Responses from "@earendil-works/pi-ai/api/openai-responses-shar
 import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
 import { attachSessionRecorder } from "../calls.ts";
-import { runCapital } from "../capital.ts";
+import { runFast } from "../fast.ts";
 import { runLabel } from "../label.ts";
 import { withWorker } from "../main.ts";
 import { readProfile, sha256 } from "../profile.ts";
@@ -568,8 +568,9 @@ test("audit rejection and provider errors end the process path before any tool s
   assert.doesNotMatch(JSON.stringify(provider.audits), /private vendor detail/);
 });
 
-const capitalContext = "capital://task/context";
-const task = { task_id: 1,
+const capitalContext = "fast://task/context";
+const task = { task_id: 1, step: "capital_decide", role: "author", budget: "capital_decision_attempts",
+  tools: ["evaluate_legs", "submit_proposal"], submit: "submit_proposal" as string | null,
   system_prompt: "capital instructions", prompt: "frozen materials", profile_sha256: profile.sha256,
   max_attempts: 4, remaining_ms: 60_000 };
 
@@ -580,7 +581,7 @@ function capitalWorker(turns: Turn[], {
   auditError = false,
 } = {}) {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
-  const tools = ["record_call", "evaluate_legs", "submit_proposal"];
+  const tools = ["record_call", "finish_text", "evaluate_legs", "submit_proposal"];
   let attempt = 0, submissions = 0, evaluations = 0;
   async function respond({ id, method, params }: RpcRequest) {
     if (id === undefined) return;
@@ -604,6 +605,9 @@ function capitalWorker(turns: Turn[], {
         audits.push(params.arguments);
         events.push("audit settled");
         data = auditError ? rejected : { attempt: ++attempt };
+      } else if (name === "finish_text") {
+        assert.deepEqual(params.arguments, { text: "answer" });
+        data = {};
       } else if (name === "evaluate_legs") {
         data = evaluateReply(++evaluations);
       } else {
@@ -614,7 +618,7 @@ function capitalWorker(turns: Turn[], {
     }
     return { jsonrpc: "2.0" as const, id, result };
   }
-  const work = (client: McpClient) => runCapital(client, pi, models, profile, fakeStream(turns, requests), 1);
+  const work = (client: McpClient) => runFast(client, pi, async () => models, profile, fakeStream(turns, requests), 1);
   return { events, requests, audits, run: () => overPipe(respond, work, events) };
 }
 
@@ -692,8 +696,37 @@ test("capital stops with a protocol error on audit rejection or an invalid task"
 
   for (const invalid of [{ system_prompt: "" }, { task_id: 2 }, { profile_sha256: "unexpected" }]) {
     const w = capitalWorker([], { context: { ...task, ...invalid } });
-    await assert.rejects(w.run, { code: 1, message: "Invalid capital task or frozen profile mismatch" });
+    await assert.rejects(w.run, { code: 1, message: "Invalid fast task or frozen profile mismatch" });
     assert.deepEqual(w.events, [capitalContext, "closed"]);
+  }
+});
+
+test("fast text tasks deliver only the last complete answer and keep internal tools private", async () => {
+  const text = { ...task, submit: null, tools: ["evaluate_legs"], budget: "model_calls", step: "portfolio" };
+  const direct = capitalWorker([{ text: "answer" }], { context: { ...text, tools: [] } });
+  await direct.run();
+  assert.deepEqual(direct.requests[0].tools, []);
+  assert.deepEqual(direct.events, [capitalContext, "record_call", "audit settled", "finish_text", "closed"]);
+  const read = capitalWorker([["evaluate_legs"], { text: "answer" }], { context: { ...text, max_attempts: 2 } });
+  await read.run();
+  assert.deepEqual(read.requests.map(r => r.tools), [["evaluate_legs"], ["evaluate_legs"]]);
+  assert.deepEqual(read.audits.map(a => a.step), ["portfolio", "portfolio"]);
+  assert.equal(read.events.at(-2), "finish_text");
+  const retry = capitalWorker([{ error: "Connection closed." }, { text: "answer" }],
+    { context: { ...text, max_attempts: 2 } });
+  await retry.run();
+  assert.deepEqual(retry.audits.map(a => a.error_kind), ["provider_error", null]);
+  assert.ok(retry.audits.every(a => !("response" in a || "messages" in a)));
+  assert.equal(retry.events.at(-2), "finish_text");
+  for (const bad of [
+    capitalWorker([{ truncated: "cut" }], { context: text }),
+    capitalWorker([{ error: "Connection closed." }], { context: { ...text, max_attempts: 1 } }),
+    capitalWorker([["evaluate_legs"]], { context: { ...text, max_attempts: 1 } }),
+    capitalWorker([{ text: "answer" }], { context: text, auditError: true }),
+    capitalWorker([], { context: { ...text, tools: ["finish_text"] } }),
+  ]) {
+    await assert.rejects(bad.run);
+    assert.ok(!bad.events.includes("finish_text"));
   }
 });
 
@@ -885,7 +918,7 @@ async function runCliWithMcp(args: string[], env: Record<string, string | undefi
   return { code, stderr };
 }
 
-test("capital mode resolves only author and ignores a broken reviewer; bad model or missing credentials name role and model", async (t) => {
+test("fast mode resolves only author and ignores a broken reviewer; bad model or missing credentials name role and model", async (t) => {
   const cliDir = await mkdtemp(join(tmpdir(), "pi-cli-"));
   t.after(() => rm(cliDir, { recursive: true, force: true }));
   const brokenReviewerPath = join(cliDir, "broken-reviewer.json");
@@ -907,7 +940,7 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
   };
 
   const capitalLimit = await runCliWithMcp(
-    ["capital", "--task-id", "1", "--profile", brokenReviewerPath],
+    ["fast", "--task-id", "1", "--profile", brokenReviewerPath],
     { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
     capitalResponder,
   );
@@ -932,7 +965,7 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
   assert.match(missingSessionDir.stderr, /--session-dir/);
 
   const capitalSessionDir = await runCliWithMcp(
-    ["capital", "--task-id", "1", "--session-dir", join(cliDir, "sessions"), "--profile", profilePath],
+    ["fast", "--task-id", "1", "--session-dir", join(cliDir, "sessions"), "--profile", profilePath],
     { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
     capitalResponder,
   );
@@ -940,7 +973,7 @@ test("capital mode resolves only author and ignores a broken reviewer; bad model
   assert.match(capitalSessionDir.stderr, /--session-dir/);
 
   const missingCreds = await runCliWithMcp(
-    ["capital", "--task-id", "1", "--profile", brokenReviewerPath],
+    ["fast", "--task-id", "1", "--profile", brokenReviewerPath],
     { PI_AGENT_DIR: cliDir },
     capitalResponder,
   );
@@ -1027,7 +1060,7 @@ test("check names the pi version and missing symbol when an internal build modul
   assert.match(loader.stderr, /Incompatible pi .*: loadExtensions .*dist\/core\/extensions\/loader\.js/);
 });
 
-for (const kind of ["research", "capital"] as const) {
+for (const kind of ["research", "capital", "portfolio"] as const) {
   test(`stateless MCP 2026-07-28 with the Python ${kind} session over stdio`, async () => {
     const workerDir = await mkdtemp(join(dir, kind));
     const child = spawn(".venv/bin/python", ["agent-runner/tests/stdio_worker.py", kind], {
@@ -1040,8 +1073,8 @@ for (const kind of ["research", "capital"] as const) {
     try {
       await withWorker(pi, child.stdout, child.stdin, async client => {
         assert.equal(client.protocolVersion, "2026-07-28");
-        assert.equal(client.serverInfo?.name, kind === "research" ? "a-share-research" : "a-share-capital");
-        const uri = kind === "research" ? "research://run/context" : "capital://task/context";
+        assert.equal(client.serverInfo?.name, kind === "research" ? "a-share-research" : "a-share-fast");
+        const uri = kind === "research" ? "research://run/context" : "fast://task/context";
         assert.deepEqual((await client.listResources()).map(r => r.uri), [uri]);
         const [resource] = (await client.readResource(uri)).contents;
         assert.ok("text" in resource);
@@ -1095,6 +1128,14 @@ for (const kind of ["research", "capital"] as const) {
           });
           assert.ok(!recorded.isError);
           await client.request("research/model_error", { kind: "incomplete:length" });
+        } else if (kind === "portfolio") {
+          const active = await readProfile("a_share_research/model_profile.json", pi.schema);
+          const requests: Request[] = [];
+          await runFast(client, pi, role => resolveModels(pi, runtime, active, { roles: [role] }), active,
+            fakeStream([{ text: "完整正文" }], requests), context.task_id);
+          assert.deepEqual(requests[0].tools, ["disclosure_page", "public_data"]);
+          assert.deepEqual(strictOf(pi.ai.getCurrentTools(requests[0].messages)),
+            { public_data: true, disclosure_page: true });
         } else {
           assert.deepEqual(names.sort(), ["evaluate_legs", "record_call", "submit_proposal"]);
           const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };
@@ -1103,7 +1144,7 @@ for (const kind of ["research", "capital"] as const) {
           const capitalProfile = await readProfile("a_share_research/model_profile.json", pi.schema);
           const capitalModels = await resolveModels(pi, runtime, capitalProfile, { roles: ["author"] });
           const requests: Request[] = [];
-          await assert.rejects(runCapital(client, pi, capitalModels, capitalProfile,
+          await assert.rejects(runFast(client, pi, async () => capitalModels, capitalProfile,
             fakeStream([{ truncated: "unfinished text" }], requests), context.task_id), incomplete);
           const tools = pi.ai.getCurrentTools(requests[0].messages);
           assert.deepEqual(strictOf(tools), { evaluate_legs: true, submit_proposal: true });
@@ -1155,7 +1196,7 @@ test("SIGTERM aborts in-flight streaming immediately and drains settleCredential
   const capitalAbort = new AbortController();
   const cRequests: Request[] = [];
   const cEvents: string[] = [];
-  const capitalTask = {
+  const capitalTask = { ...task,
     task_id: 1, profile_sha256: profile.sha256, max_attempts: 2, remaining_ms: 60_000,
     system_prompt: "capital", prompt: "decide",
   };
@@ -1166,7 +1207,7 @@ test("SIGTERM aborts in-flight streaming immediately and drains settleCredential
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: ["evaluate_legs", "submit_proposal", "record_call"]
       .map(name => ({ name, description: name, inputSchema: { type: "object", properties: {} } })) } };
     if (method === "tools/call") return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "{}" }], structuredContent: { attempt: 1 }, isError: false } };
-  }, client => runCapital(client, pi, models, profile, fakeStream([{ waitForAbort: true }], cRequests), 1, capitalAbort.signal), cEvents);
+  }, client => runFast(client, pi, async () => models, profile, fakeStream([{ waitForAbort: true }], cRequests), 1, capitalAbort.signal), cEvents);
   while (cRequests.length === 0) await setImmediate();
   capitalAbort.abort();
   await assert.rejects(capitalRun, { code: 143, message: "SIGTERM" });

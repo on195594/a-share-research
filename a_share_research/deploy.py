@@ -53,14 +53,15 @@ def idle(database: Path, hold_frozen: bool = True) -> None:
     (step 'entry') and every other batch step still block."""
     waiting = "" if hold_frozen else " AND NOT (status = 'frozen' AND step IS NULL)"
     with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
-        db.check_migratable(conn)
+        version = db.check_migratable(conn)
         active = conn.execute("SELECT id FROM runs WHERE status IN ('queued','running')").fetchall()
         busy = conn.execute("SELECT id FROM batches WHERE status NOT IN ('failed','done','closed')"
                             " AND (status != 'tracking' OR step IS NOT NULL)" + waiting).fetchall()
         scans = conn.execute("SELECT id FROM scans WHERE status IN ('queued','running')").fetchall()
-        capital = conn.execute("SELECT id FROM capital_decision_tasks WHERE status IN ('queued','running')").fetchall()
-    if active or busy or scans or capital:
-        raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans} 或资金决定 {capital} 尚未空闲")
+        fast = conn.execute("SELECT kind,id FROM fast_task_activity" if version >= 37 else
+                            "SELECT 'capital',id FROM capital_decision_tasks WHERE status IN ('queued','running')").fetchall()
+    if active or busy or scans or fast:
+        raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans} 或快槽（含资金决定）{fast} 尚未空闲")
 
 
 KEEP_BACKUPS = 3

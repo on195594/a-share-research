@@ -1,0 +1,43 @@
+{% macro number(value, spec=',.2f') -%}{{ value|decimal_format(spec) if value is not none else '—' }}{%- endmacro %}
+<section class="card" id="analysis" aria-labelledby="analysis-title">
+  <div class="card-head">
+    <h2 id="analysis-title">AI 持仓分析</h2>
+    {% if not refresh %}
+    <form action="/portfolio/analysis" method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="request_id" value="{{ analysis_request }}">
+      <button class="btn" type="submit">{{ '重新分析' if analysis or analysis_error else '分析当前持仓' }}</button>
+    </form>
+    {% endif %}
+  </div>
+  <p class="card-note">从已核实账本和行情独立分析，不沿用研报或政策判断。若有新成交，请先入账。</p>
+  {% if analysis %}
+    <p class="card-meta">#{{ analysis.task_id }} · {{ {'queued':'排队中','running':'分析中','done':'已完成','failed':'失败'}[analysis.status] }} · {{ (analysis.completed_at or analysis.created_at)|shanghai_minute }}{% if refresh %} · 自动刷新{% endif %}</p>
+    {% if analysis.error %}<p class="flag">{{ analysis.error }}</p>{% endif %}
+    {% if analysis.stale %}<p class="flag">账本已有变动，此次分析已过期。</p>{% endif %}
+    {% if analysis.facts %}
+    {% set f = analysis.facts %}
+    <p class="card-note">最近入账 {{ f.posted_at|shanghai_minute }} · {{ f.session }} · 有效报价 {{ f.quoted }}/{{ f.held }}
+      {% if f.first_quote %}{% set first, last = f.first_quote|shanghai_minute, f.last_quote|shanghai_minute %}
+        · {{ first }}{% if last != first %} 至 {{ last }}{% endif %}{% endif %}</p>
+    {% if f.unposted %}<p class="flag">本次分析时有未入账回执，未计入持仓与盈亏。</p>{% endif %}
+    {% for gap in f.gaps %}<p class="flag">{{ gap }}</p>{% endfor %}
+    <p>总资产 {{ number(f.assets) }} · 现金 {{ number(f.cash) }} · 当日盈亏 {{ number(f.gain) }}（含账户收支 {{ number(f.account_income) }}，扣除净入金）</p>
+    {% if f.lines %}
+    <div class="table-wrap" tabindex="0" role="region" aria-label="逐股估值及当日贡献">
+      <table class="stack-table">
+        <thead><tr><th>标的 / 行情</th>{% for title in ['股数','成本','现价','市值','仓位 %','浮盈亏','当日贡献'] %}<th class="num">{{ title }}</th>{% endfor %}</tr></thead>
+        <tbody>{% for line in f.lines %}
+          <tr><td data-label="标的 / 行情">{{ line.code }}<br><span class="small muted">{{ line.source }}{% if line.quote_at %} · {{ line.quote_at[:19]|replace('T',' ') }}{% endif %}</span></td>
+          <td data-label="股数" class="num">{{ line.shares }}</td><td data-label="成本" class="num">{{ number(line.cost, '.3f') }}</td>
+          <td data-label="现价" class="num">{{ number(line.price, '.3f') }}</td><td data-label="市值" class="num">{{ number(line.value) }}</td>
+          <td data-label="仓位 %" class="num">{{ number(line.weight_pct) }}</td><td data-label="浮盈亏" class="num">{{ number(line.floating) }}</td>
+          <td data-label="当日贡献" class="num">{{ number(line.contribution) }}</td></tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+    {% endif %}
+    <article>{{ analysis.body|analysis_markdown }}</article>
+    {% endif %}
+  {% endif %}
+</section>
