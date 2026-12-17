@@ -14,8 +14,7 @@ from pydantic import Field, StrictInt, model_serializer, model_validator
 
 from a_share_research import api_keys, db, gate, research_queries
 from a_share_research.core import stock_codes
-from a_share_research.account import LedgerError, account_key, audit, evidence, page_limit, positions, position_store
-from a_share_research.account.evidence import authorize
+from a_share_research.account import LedgerError, account_key, audit, authorize, evidence, page_limit, positions, position_store
 from a_share_research.account.reconciliation import Event, Money, Opening, Snapshot, Value, ValuationTime, identity, money, project, reconcile
 
 
@@ -106,32 +105,15 @@ def bind_account(conn: sqlite3.Connection, account_id: str, account_scope: str |
         return bound_account(conn)
 
 
-def verified_bound_account(conn: sqlite3.Connection, *, verify_evidence: bool = True) -> str:
-    """Replay both economic projections and check the bound book's committed evidence."""
+def verified_bound_account(conn: sqlite3.Connection) -> str:
+    """Replay both economic projections of the bound book."""
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
         account = bound_account(conn)['account_id']
-        cost = conn.execute('SELECT evidence_hashes FROM account_position_books WHERE account_id=?', (account,)).fetchone()
-        if cost is None:
+        if not conn.execute('SELECT 1 FROM account_position_books WHERE account_id=?', (account,)).fetchone():
             raise LedgerError('绑定账户尚未建立成本期初')
         problems = audit.inspect(conn, account_id=account) + position_store.inspect(conn, account_id=account)
         if problems:
             raise LedgerError('无法核对账本：' + problems[0])
-        try:
-            (opening,) = conn.execute('SELECT opening_evidence FROM account_books WHERE account_id=?', (account,)).fetchone()
-            hashes = {opening, *json.loads(cost[0])}
-            for row in conn.execute('SELECT evidence,observation FROM account_observations WHERE account_id=?', (account,)):
-                Observation.model_validate_json(row[1])
-                hashes.add(row[0])
-            for (refs,) in conn.execute(
-                """SELECT json_extract(request,'$.evidence_hashes') FROM account_batches
-                   WHERE account_id=? AND status='posted'
-                   UNION ALL SELECT evidence_hashes FROM account_analysis_history WHERE account_id=?""",
-                (account, account),
-            ):
-                hashes.update(json.loads(refs))
-            evidence.check_projection_files(evidence.directory_for(conn), hashes, verify_evidence=verify_evidence)
-        except (ValueError, TypeError, OSError) as exc:
-            raise LedgerError('无法核对账本凭证或资产观察') from exc
         return account
 
 
@@ -160,10 +142,9 @@ def initialize(conn: sqlite3.Connection, principal: api_keys.Principal, account_
     if opened_at.tzinfo is None:
         opened_at = opened_at.replace(tzinfo=db.SHANGHAI)
     stamp = opened_at.astimezone(db.SHANGHAI).isoformat()
-    checked = evidence.precheck_all(evidence_directory, [evidence_hash])
     with db.transaction(conn):
         authorize(conn, principal)
-        evidence.verify_checked(evidence_directory, evidence_hash, checked)
+        evidence.require(evidence_directory, [evidence_hash])
         text = gate.canonical(opening.model_dump(mode='json'))
         row = conn.execute('SELECT * FROM account_books WHERE account_id=?', (account_id,)).fetchone()
         if row:
@@ -261,7 +242,6 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
     """Persist all journal changes only after quantity, cash and total-assets reconciliation succeeds."""
     request = batch.model_dump(mode='json')
     request_hash = gate.digest(request)
-    checked = evidence.precheck_all(evidence_directory, batch.evidence_hashes)
     with db.transaction(conn):
         authorize(conn, principal)
         book = conn.execute('SELECT * FROM account_books WHERE account_id=?', (account_id,)).fetchone()
@@ -281,11 +261,8 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
             missing.append({'field': 'snapshot', 'expected': '完整期末持仓、现金、市值与总资产'})
         if not batch.evidence_hashes:
             missing.append({'field': 'evidence_hashes', 'expected': '已存储的成交及快照材料'})
-        for sha in batch.evidence_hashes:
-            try:
-                evidence.verify_checked(evidence_directory, sha, checked)
-            except evidence.EvidenceError as exc:
-                missing.append({'field': 'evidence_hashes', 'actual': sha, 'expected': str(exc)})
+        missing += [{'field': 'evidence_hashes', 'actual': sha, 'expected': reason}
+                    for sha, reason in evidence.problems(evidence_directory, batch.evidence_hashes).items()]
         if missing:
             return reject('missing_material', missing)
         if batch.expected_version != book['version']:
@@ -389,10 +366,9 @@ def observe(conn, principal, account_id: str, observation: Observation, evidence
         raise LedgerError('资产观察至少提供一项金额', 422)
     data = observation.model_dump(mode='json')
     request_hash = gate.digest({'observation': data, 'evidence_hash': evidence_hash})
-    checked = evidence.precheck_all(evidence_directory, [evidence_hash])
     with db.transaction(conn):
         authorize(conn, principal)
-        evidence.verify_checked(evidence_directory, evidence_hash, checked)
+        evidence.require(evidence_directory, [evidence_hash])
         now=datetime.now(db.SHANGHAI)
         if observation.portfolio_value_as_of is not None and observation.portfolio_value_as_of>now:
             raise LedgerError('资产估值时点不能晚于当前时间',422)

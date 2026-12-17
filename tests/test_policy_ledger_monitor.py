@@ -5,59 +5,14 @@ from datetime import timedelta
 import pandas as pd
 import pytest
 
-from a_share_research import api_keys, db, overview
-from a_share_research.account import evidence
+from a_share_research import db, overview
 from a_share_research.core.market_data import EMPTY_RESPONSE, MarketDataResult
 from a_share_research import market
 from a_share_research.account import cycle_store, ledger
 from a_share_research.policy import domain, monitor_engine, registry, service
 from support.account_analysis import open_alert, request
-from support.policy import NOW, bind_empty_ledger, observe, scoped_parameters
+from support.policy import NOW, observe, scoped_parameters
 from support.policy import run_monitor as run
-
-
-@pytest.mark.parametrize(('entry', 'extra'), [
-    (service.evaluate_monitor, ()), (service.evaluate_daily_brief, ()), (service.evaluate_stop_alert, ({},)),
-    (service.evaluate_holdings_check, ()),
-], ids=['monitor', 'daily_brief', 'stop_alert', 'holdings_check'])
-def test_hash_once_across_real_collector_then_detect_tamper_at_next_entry(tmp_path, monkeypatch, entry, extra):
-    path = tmp_path / 'app.db'
-    with closing(db.migrate_database(path)) as conn:
-        principal = api_keys.authenticate(conn, api_keys.create(conn, 'integrity-test'))
-        bind_empty_ledger(conn, principal, tmp_path)
-        manifest = registry.register(conn, scoped_parameters())
-        active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='activate', reason='test')
-        sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
-        original = tmp_path / 'account-evidence' / sha
-        metadata = original.stat()
-        hash_file = evidence._hash_file
-        hashed = []
-
-        def count(fd, digest):
-            hashed.append(digest)
-            return hash_file(fd, digest)
-
-        transport = service._bounded_collect
-
-        def mutate_then_collect(*args, **kwargs):
-            with original.open('r+b') as stream:
-                first = stream.read(1)
-                stream.seek(0)
-                stream.write(bytes([first[0] ^ 1]))
-            return transport(*args, **kwargs)
-
-        monkeypatch.setattr(evidence, '_hash_file', count)
-        monkeypatch.setattr(service, '_bounded_collect', mutate_then_collect)
-        receipt = entry(conn, principal, path, 'first', active['id'], *extra)
-        assert hashed == [sha]
-        assert original.stat().st_size == metadata.st_size and original.stat().st_mode == metadata.st_mode
-        if entry is service.evaluate_monitor:
-            # The optional card reader can degrade on a failed holdings verification.
-            assert receipt['input']['research_result']['cards'] == []
-        with pytest.raises((registry.PolicyError, ledger.LedgerError), match='凭证|证据') as error:
-            entry(conn, principal, path, 'second', active['id'], *extra)
-        assert error.value.status == 409 and hashed == [sha, sha]
-        assert conn.execute('SELECT COUNT(*) FROM policy_evaluations').fetchone()[0] == 1
 
 
 def test_ledger_collection_binds_economic_cycles_and_source(ledger_monitor):

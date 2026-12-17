@@ -391,9 +391,8 @@ TAMPER = {
     # SQLite evaluates the generated columns on write, so SQL can only store state of the wrong JSON shape.
     'simulation_state': ("UPDATE capital_simulations SET state = '[' || state || ']'",
                          '资金建议 {rec} 的模拟：state 不是 JSON 对象'),
-    'evidence_missing': (None, '账户凭证 {sha}：原件缺失'),
+    'evidence_missing': (None, '账户凭证 {sha}：凭证原件缺失或无法读取'),
     'evidence_altered': (None, '账户凭证 {sha}：凭证内容与哈希不符'),
-    'evidence_symlink': (None, '账户凭证 {sha}：原件不可安全打开（符号链接或非常规文件）'),
 }
 
 
@@ -411,14 +410,10 @@ def test_decision_tables_batches_and_account_evidence_are_checked_read_only(back
             conn.executescript(statement)
     elif damage == 'evidence_missing':
         original.unlink()
-    elif damage == 'evidence_altered':
+    else:
         content = bytearray(original.read_bytes())
         content[0] ^= 0x01
         original.write_bytes(bytes(content))
-    else:
-        moved = tmp_path / 'outside'
-        original.rename(moved)
-        original.symlink_to(moved)
     def files():  # a WAL reader may update the shared-memory index; that is not a write to data
         return {path: (path.read_bytes() if path.is_file() and not path.is_symlink() else None)
                 for path in directory.rglob('*') if path.name != 'app.db-shm'}
@@ -506,7 +501,7 @@ def test_evidence_directory_and_incomplete_backup_fail_closed(backup_source, tmp
     missing = tmp_path / 'no-evidence'
     code, report = run(missing)
     assert code == 1 and len(report['problems']) == 1
-    assert report['problems'][0].startswith(f'账户凭证目录 {missing}：')
+    assert report['problems'][0].endswith('：凭证原件缺失或无法读取')
     with sqlite3.connect(database) as conn:
         conn.execute("DROP TABLE scheduled_runs")
     code, report = run(directory / 'account-evidence')

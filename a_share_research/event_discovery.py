@@ -726,14 +726,14 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
     closes = bars.loc[bars["trade_date"].eq(compact), "close"].to_dict()
     if not closes:
         return False
-    def exclusions(*, verify_evidence):
+    def exclusions():
         untradable = research_queries.active_untradable_boards(conn)
-        account = ledger.verified_bound_account(conn, verify_evidence=verify_evidence)
+        account = ledger.verified_bound_account(conn)
         held = set(ledger.holding_codes(conn, account))
         return held | research_queries.active_research_codes(conn), untradable
 
     with db.transaction(conn, immediate=False):
-        blocked, untradable = exclusions(verify_evidence=True)
+        blocked, untradable = exclusions()
         history = research_queries.ScanHistory(conn)
         now = db.now()
         due = []
@@ -753,8 +753,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
         _, code, request_id, name, first_report = min(due)
     with db.transaction(conn):
         # Holdings, board permissions and exclusions may change while the scan ran outside the write lock.
-        # The evidence files were verified above; this recheck only reads the locked snapshot.
-        blocked, untradable = exclusions(verify_evidence=False)
+        blocked, untradable = exclusions()
         if (code in blocked or not boards.advisable(code, untradable)
                 or conn.execute("SELECT 1 FROM runs WHERE request_id=?", (request_id,)).fetchone()):
             return False

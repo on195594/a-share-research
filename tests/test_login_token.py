@@ -136,7 +136,7 @@ def test_readonly_cookie_cannot_write_or_upgrade_and_revoke_invalidates_copy(web
         csrf = web.csrf_token(token_hash(token))
         for path in ("/connections/models", "/auth/remember-device", "/auth/dev", "/oauth/authorize"):
             assert client.post(path, headers=headers, data={"csrf": csrf}).status_code == 403
-        for path in ("/auth/github", "/oauth/authorize", "/oauth_callback", "/account/evidence", "/account/ledger/new"):
+        for path in ("/auth/github", "/oauth/authorize", "/oauth_callback"):
             assert client.get(path).status_code == 403
         client.cookies.set("session", token.removeprefix(login_token.READONLY_PREFIX))
         assert client.get("/connections").status_code == 303

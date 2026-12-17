@@ -521,19 +521,8 @@ details.attention-group { margin-top: 14px; }
 .device-preferences form { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .device-preferences button { min-height: 44px; }
 
-.account-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
-.account-form input[type="file"] { width: 100%; }
 .field-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 12px; align-items: end; }
 .field-pair[hidden] { display: none; }
-.account-form fieldset:disabled, .account-form button:disabled { color: var(--muted); }
-.account-form :disabled .btn, .account-form .btn:disabled {
-  color: var(--muted);
-  background: var(--band);
-  border-color: var(--line);
-  cursor: default;
-}
-#ledger-form > fieldset { margin-block: 28px; }
-#ledger-form legend { padding: 0; font-size: var(--text-heading); font-weight: 700; color: var(--ink); }
 
 @media (max-width: 540px) {
   .policy-facts > div { grid-template-columns: minmax(0, 1fr); gap: 4px; }
@@ -1325,35 +1314,6 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
 .list.companies > li.hit-cont {
   border-top: 1px dashed var(--line);
   padding-top: 8px;
-}
-
-#ledger-form > fieldset {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sheet);
-  padding: 20px 22px;
-  margin-block: 20px;
-}
-#ledger-form > fieldset legend {
-  float: left;
-  width: 100%;
-  margin-bottom: 12px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-#ledger-form > fieldset legend + * { clear: both; }
-.step-num {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  background: var(--accent-tint);
-  color: var(--accent);
-  font-size: var(--text-sm);
-  font-weight: 700;
 }
 
 .theme-switcher {

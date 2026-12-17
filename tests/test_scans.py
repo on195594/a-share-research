@@ -966,9 +966,9 @@ def test_bound_holding_and_card_scan_sources_merge(bound_book):  # noqa: F811
 
 
 def test_unverifiable_holding_scope_keeps_scanning_blind_cards(bound_book):  # noqa: F811
-    _, conn, _, directory, sha = bound_book
-    # Remove one required evidence file from the temporary ledger fixture.
-    (directory / sha).unlink()
+    _, conn, *_ = bound_book
+    # A cost book that no longer matches its journal replay leaves the holding scope unverified.
+    conn.execute("UPDATE account_position_books SET version=version+1")
     load(conn, code='603606.SH')
     # Check the current scope before a scan can contribute any historical failures.
     weekly = scans.weekly(conn, at=AT)

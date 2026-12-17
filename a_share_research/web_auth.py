@@ -20,7 +20,6 @@ from a_share_research.core.market_data import ProviderTransportError
 
 STATE_COOKIE = "oauth_state"
 PENDING_COOKIE = "mcp_authorization"
-LEDGER_RETURN_COOKIE = "resume_ledger"
 SESSION_SECONDS = 8 * 3600
 DEVICE_COOKIE = "remember_device"
 DEVICE_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -89,7 +88,7 @@ class AuthRouter(APIRouter):
             return Response("Cross-origin request refused", status_code=403, media_type="text/plain")
         readonly = request.cookies.get(SESSION_COOKIE, "").startswith(READONLY_PREFIX)
         if readonly and (request.method not in ("GET", "HEAD") or path.startswith(("/auth/", "/oauth/"))
-                         or path in ("/oauth_callback", "/mcp", "/account/evidence", "/account/ledger/new")):
+                         or path in ("/oauth_callback", "/mcp")):
             return Response("Read-only browser session", status_code=403, media_type="text/plain")
         # Restore only safe page reads, never use a device cookie as API/write authorization.
         restored = None
@@ -164,7 +163,7 @@ class AuthRouter(APIRouter):
         return None
 
     def after_login(self, request: Request | None, state: str) -> RedirectResponse:
-        target = "/account/ledger/new" if request and request.cookies.get(LEDGER_RETURN_COOKIE) == "1" else "/"
+        target = "/"
         if request and (query := self.pending_query(request, state)):
             try:
                 auth = self.registered_authorization(query, request)
@@ -173,9 +172,8 @@ class AuthRouter(APIRouter):
             else:
                 target = auth.consent_url(self.page_settings(request).session_secret)
         response = RedirectResponse(target, status_code=303)
-        for cookie in (LEDGER_RETURN_COOKIE, PENDING_COOKIE):
-            if request and cookie in request.cookies:
-                response.delete_cookie(cookie, path="/")
+        if request and PENDING_COOKIE in request.cookies:
+            response.delete_cookie(PENDING_COOKIE, path="/")
         return response
 
     def start_session(self, request: Request | None = None, state: str = "") -> RedirectResponse:
@@ -271,7 +269,7 @@ class AuthRouter(APIRouter):
                 oauth_store.revoke_device(conn, device["token_hash"])
             oauth_store.delete_session(conn, session)
         response = RedirectResponse("/login", status_code=303)
-        for cookie in (SESSION_COOKIE, DEVICE_COOKIE, LEDGER_RETURN_COOKIE, PENDING_COOKIE, STATE_COOKIE):
+        for cookie in (SESSION_COOKIE, DEVICE_COOKIE, PENDING_COOKIE, STATE_COOKIE):
             response.delete_cookie(cookie, path="/")
         return response
 

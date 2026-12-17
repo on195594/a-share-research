@@ -13,9 +13,7 @@
 {% set figures = policy.figures if policy and policy.current and policy.figures is defined else none %}
 {{ stat_cards(figures) }}
 {% if policy %}<div class="small muted">{{ policy_link(policy) }}</div>{% endif %}
-<nav class="actions portfolio-actions" aria-label="账户操作"><a class="btn secondary" href="/account/ledger/new">记一笔成交</a>
-  <a class="btn secondary" href="/account/evidence">上传凭证</a>
-  <a class="btn secondary" href="/account/nav">账户收益</a>
+<nav class="actions portfolio-actions" aria-label="账户操作"><a class="btn secondary" href="/account/nav">账户收益</a>
   <a class="btn secondary" href="/policy">投资政策</a></nav>
 {% if analysis_error %}<p class="flag">{{ analysis_error }}</p>{% endif %}
 {% if analysis_request %}{% include "_portfolio_analysis.html" %}{% endif %}

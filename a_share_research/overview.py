@@ -595,7 +595,7 @@ def _overview(conn, code=None, *, history=None):
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
         # An unverified account is unknown, including when public company research exists.
         try:
-            current = account_view.verified_current(conn, verify_evidence=False)
+            current = account_view.verified_current(conn)
         except policies.PolicyError as exc:
             if exc.status != 409:
                 raise
@@ -755,7 +755,7 @@ def holdings_snapshot(conn: sqlite3.Connection, code: str, *, frozen_at: str) ->
     code = stock_codes.normalize_key(code)
     snapshot = {'code': code, 'frozen_at': frozen_at}
     try:
-        current = account_view.verified_current(conn, verify_evidence=False, gap_code=code)
+        current = account_view.verified_current(conn, gap_code=code)
     except policies.PolicyError as exc:
         return snapshot | {'status': 'unverified', 'reason': str(exc)}
     source = current['source']

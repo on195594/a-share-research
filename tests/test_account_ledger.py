@@ -108,37 +108,12 @@ def test_missing_evidence_can_be_supplied_and_same_payload_retried(book):
     assert submit(book,value)['status']=='posted'
 
 
-def test_journal_and_cost_writes_hash_evidence_before_transaction(book, monkeypatch):
-    conn, principal, directory, sha = book
-    hash_file = evidence._hash_file
-    reads = []
-
-    def track_hash(fd, digest):
-        reads.append((digest, conn.in_transaction))
-        return hash_file(fd, digest)
-
-    monkeypatch.setattr(evidence, '_hash_file', track_hash)
-    opened_at = datetime.fromisoformat('2026-10-01T00:00:00+08:00')
-    state = ledger.initialize(conn, principal, 'new', Opening(positions={}, cash='200000'),
-                              opened_at, directory, sha, tolerance=Decimal('0'))
-    assert state['version'] == 0
-    assert position_store.initialize(conn, principal, 'a', [], directory, [sha])['version'] == 0
-    observation = ledger.Observation(observed_at=opened_at, cash='200000')
-    assert ledger.observe(conn, principal, 'a', observation, directory, sha)['status'] == 'observed'
-    assert ledger.submit(conn, principal, 'new', batch(book), directory)['status'] == 'posted'
-    assert reads == [(sha, False)] * 4
-
-
-@pytest.mark.parametrize('corrupt', [False, True], ids=['missing', 'corrupt'])
-def test_unavailable_evidence_preserves_submit_receipt_priority(book, corrupt):
+def test_missing_evidence_preserves_submit_receipt_priority(book):
     conn, principal, directory, sha = book
     value = batch(book)
     posted = submit(book, value)
     assert posted['status'] == 'posted'
-    if corrupt:
-        (directory / sha).write_bytes(b'changed')
-    else:
-        (directory / sha).unlink()
+    (directory / sha).unlink()
 
     revoked = api_keys.authenticate(conn, api_keys.create(conn, 'revoked'))
     assert api_keys.revoke(conn, revoked.key_id)
@@ -165,25 +140,6 @@ def test_unavailable_evidence_preserves_submit_receipt_priority(book, corrupt):
     assert rejected['problems'][0]['actual'] == sha
     assert ledger.receipt(conn, principal, 'a', rejected['receipt_id']) == rejected
     assert ledger.state(conn, principal, 'a')['version'] == posted['version']
-
-
-def test_submit_records_tampering_between_precheck_and_write_lock(book, monkeypatch):
-    conn, principal, directory, sha = book
-    precheck_all = evidence.precheck_all
-
-    def tamper_after_precheck(directory, hashes):
-        checked = precheck_all(directory, hashes)
-        assert isinstance(checked[sha], evidence.FileIdentity) and not conn.in_transaction
-        (directory / sha).write_bytes(b'changed after precheck')
-        return checked
-
-    monkeypatch.setattr(evidence, 'precheck_all', tamper_after_precheck)
-    rejected = submit(book, batch(book))
-    assert rejected['status'] == 'missing_material'
-    assert rejected['problems'] == [{'field': 'evidence_hashes', 'actual': sha, 'expected': '凭证内容与哈希不符'}]
-    assert ledger.receipt(conn, principal, 'a', rejected['receipt_id']) == rejected
-    assert conn.execute('SELECT count(*) FROM account_journal').fetchone()[0] == 0
-    assert ledger.state(conn, principal, 'a')['version'] == 0
 
 
 def test_stale_version_rejected(book):

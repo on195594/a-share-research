@@ -84,11 +84,10 @@ def _check_version(expected, actual):
         raise LedgerError(f'分析状态版本冲突，当前版本 {actual}')
 
 
-def _checked_files(conn, hashes):
+def _require_files(conn, hashes):
     if not hashes:
         raise LedgerError('周期分析须有明确证据', 422)
-    directory = evidence.directory_for(conn)
-    return directory, evidence.precheck_all(directory, hashes)
+    evidence.require(evidence.directory_for(conn), hashes)
 
 
 def initialize_baseline(conn: sqlite3.Connection, account_id: str, cycle_id: str, baseline: CyclePolicyBaseline,
@@ -98,7 +97,7 @@ def initialize_baseline(conn: sqlite3.Connection, account_id: str, cycle_id: str
     baseline = CyclePolicyBaseline.model_validate(baseline)
     request = dict(baseline=baseline.model_dump(mode='json'), expected_account_version=expected_account_version,
                    expected_version=expected_version, evidence_hashes=evidence_hashes)
-    directory, checked = _checked_files(conn, evidence_hashes)
+    _require_files(conn, evidence_hashes)
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         if _saved(conn, account_id, cycle_id, request) is not None:
             return current(conn, account_id, cycle_id)
@@ -112,8 +111,6 @@ def initialize_baseline(conn: sqlite3.Connection, account_id: str, cycle_id: str
         previous = latest['version'] if latest else None
         if expected_version is not None:
             _check_version(expected_version, previous)
-        for sha in evidence_hashes:
-            evidence.verify_checked(directory, sha, checked)
         state.policy_baseline = baseline
         return _append(conn, account_id, cycle_id, code, previous + 1 if latest else 0, 'policy_baseline',
                        actor_key_id, request, evidence_hashes, state)
@@ -211,7 +208,7 @@ def update(conn: sqlite3.Connection, account_id: str, cycle_id: str, request: Cy
     account_id = account_key(account_id)
     request = CycleAnalysisUpdateRequest.model_validate(request)
     data = request.model_dump(mode='json')
-    directory, checked = _checked_files(conn, request.evidence_hashes)
+    _require_files(conn, request.evidence_hashes)
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         if (saved := _saved(conn, account_id, cycle_id, data)) is not None:
             return saved
@@ -219,8 +216,6 @@ def update(conn: sqlite3.Connection, account_id: str, cycle_id: str, request: Cy
         latest = current(conn, account_id, cycle_id)
         previous = latest['version'] if latest else 0
         _check_version(request.expected_version, previous)
-        for sha in request.evidence_hashes:
-            evidence.verify_checked(directory, sha, checked)
         state = _snapshot(latest)
         _apply(conn, state, code, request.changes)
         if latest is None:

@@ -534,15 +534,6 @@ def test_ready_rerun_checks_board_permissions_and_account_evidence(conn, tmp_pat
     assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
     activation, _ = registry.active_policy(conn)
     registry.adjust(conn, {"untradable_boards": ["BSE"]}, expected_id=activation["id"], request_id="star-permitted")
-    sha, = conn.execute("SELECT opening_evidence FROM account_books").fetchone()
-    evidence = tmp_path / "account-evidence" / sha
-    original = evidence.read_bytes()
-    # Same-size tampering distinguishes a full standalone read from the candidate page's metadata check.
-    evidence.write_bytes(bytes([original[0] ^ 1]) + original[1:])
-    with pytest.raises(ledger.LedgerError, match="无法核对账本凭证"):
-        event_discovery._queue_ready(conn, [code], day, Replay())
-    assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
-    evidence.write_bytes(original)
     assert event_discovery._queue_ready(conn, [code], day, Replay())
 
 
@@ -689,7 +680,7 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path, m
     resolve = ledger.verified_bound_account
 
     def spy(connection, **kwargs):
-        accounts_read.append((len(statements), kwargs.get("verify_evidence", True)))
+        accounts_read.append(len(statements))
         return resolve(connection, **kwargs)
 
     monkeypatch.setattr(ledger, "verified_bound_account", spy)
@@ -704,10 +695,9 @@ def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path, m
     immediate_idx = statements.index("BEGIN IMMEDIATE")
     insert_idx = next(i for i, sql in enumerate(statements) if sql.startswith("INSERT INTO runs"))
     assert deferred_idx < first_commit < immediate_idx < insert_idx
-    # Evidence files are read outside the write lock; the locked recheck only reads the database.
-    (scan_at, scan_verify), (lock_at, lock_verify) = accounts_read
-    assert deferred_idx < scan_at <= first_commit and scan_verify is True
-    assert immediate_idx < lock_at <= insert_idx and lock_verify is False
+    scan_at, lock_at = accounts_read
+    assert deferred_idx < scan_at <= first_commit
+    assert immediate_idx < lock_at <= insert_idx
 
 
 @pytest.mark.parametrize("change", ["held", "board", "second_card"])

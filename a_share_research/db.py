@@ -17,7 +17,7 @@ from a_share_research import report
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-SCHEMA_VERSION = 38
+SCHEMA_VERSION = 39
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports",
     "batches", "scans", "scan_requests",
@@ -25,7 +25,7 @@ REQUIRED_TABLES = frozenset({
     "sessions", "remembered_devices", "device_sessions", "api_keys",
     "oauth_clients", "oauth_codes", "oauth_tokens", "account_books",
     "account_batches", "account_journal", "account_voids", "account_observations",
-    "account_evidence_uploads", "account_position_books", "account_analysis_history", "policy_versions",
+    "account_position_books", "account_analysis_history", "policy_versions",
     "policy_activations", "policy_evaluations", "fast_admission", "portfolio_analysis_tasks", "capital_decision_tasks", "capital_recommendations",
     "capital_simulations",
 })
@@ -639,8 +639,13 @@ def _migrate_v38(conn: sqlite3.Connection) -> None:
         SELECT 'portfolio',id,status FROM portfolio_analysis_tasks WHERE status IN ('queued','running')""")
 
 
+def _migrate_v39(conn: sqlite3.Connection) -> None:
+    # Upload metadata only served the retired recent-upload listing; the files and their references stay.
+    conn.execute("DROP TABLE IF EXISTS account_evidence_uploads")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
-    _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36, _migrate_v37, _migrate_v38,
+    _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36, _migrate_v37, _migrate_v38, _migrate_v39,
 )
 
 

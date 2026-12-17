@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from functools import cache, partial
+from functools import cache
 from pathlib import Path
 from typing import Annotated, Self, get_args
 from urllib.parse import urlencode, urlsplit
@@ -28,7 +28,7 @@ from a_share_research import charts, db, batches, companies as company_data, ser
 from a_share_research import api_keys, oauth, oauth_store, template_filters
 from a_share_research.core import stock_codes
 from a_share_research import web_account, web_auth
-from a_share_research.web_auth import LEDGER_RETURN_COOKIE, login_required
+from a_share_research.web_auth import login_required
 from a_share_research.tools import Context, ToolError
 from a_share_research.tools.control import Gate
 from a_share_research.tools.remote_mcp import mcp_router
@@ -214,7 +214,6 @@ message = auth.message
 current_session = auth.current_session
 csrf_token = auth.csrf_token
 owner_form_error = auth.owner_form_error
-set_cookie = auth.set_cookie
 
 
 # ---------- pages ----------
@@ -312,33 +311,6 @@ def receipt_detail(request: Request, receipt_id: int):
     return _owner_read(request, "receipt_detail.html", overview.receipt_detail, receipt_id,
                        extra=lambda conn, view: {"names": overview.code_names(
                            conn, view["account_id"], view["before"]["positions"].keys() | view["after"]["positions"].keys())})
-
-
-async def _account_form(request: Request, page):
-    session = current_session(request)
-    if not session:
-        response = login_required()
-        if request.url.path == "/account/ledger/new":
-            set_cookie(response, LEDGER_RETURN_COOKIE, "1", 600, request)
-        return response
-    enabled = _holdings_actions(request)
-    if request.method == "POST":
-        async with request.form() as form:
-            if error := owner_form_error(request, session, str(form.get("csrf", ""))):
-                return error
-            return await page(request, session, enabled, render, form)
-    return await page(request, session, enabled, render)
-
-
-@pages.api_route("/account/evidence", methods=["GET", "POST"])
-async def account_evidence(request: Request):
-    return await _account_form(request, web_account.evidence_page)
-
-
-@pages.api_route("/account/ledger/new", methods=["GET", "POST"])
-async def ledger_new(request: Request):
-    conn = _page_conn(request)
-    return await _account_form(request, partial(web_account.ledger_page, connection=conn))
 
 
 @pages.get("/account/nav")

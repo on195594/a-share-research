@@ -4,7 +4,7 @@ from datetime import date
 from pathlib import Path
 
 from a_share_research import db, gate
-from a_share_research.account import LedgerError, account_key, evidence, positions
+from a_share_research.account import LedgerError, account_key, authorize, evidence, positions
 from a_share_research.account.reconciliation import Event, Opening, identity, money
 
 
@@ -16,11 +16,9 @@ def initialize(conn, principal, account_id: str, seeds: list[positions.PositionS
     if not evidence_hashes:
         raise LedgerError('成本期初须有明确证据', 422)
     basis = [s.model_dump(mode='json') for s in seeds]
-    checked = evidence.precheck_all(evidence_directory, evidence_hashes)
     with db.transaction(conn):
-        evidence.authorize(conn, principal)
-        for sha in evidence_hashes:
-            evidence.verify_checked(evidence_directory, sha, checked)
+        authorize(conn, principal)
+        evidence.require(evidence_directory, evidence_hashes)
         old = conn.execute('SELECT * FROM account_position_books WHERE account_id=?',(account_id,)).fetchone()
         if old:
             if json.loads(old['basis']) != basis or json.loads(old['evidence_hashes']) != evidence_hashes:
@@ -43,7 +41,7 @@ def initialize(conn, principal, account_id: str, seeds: list[positions.PositionS
 
 
 def state(conn, principal, account_id: str) -> dict:
-    evidence.authorize(conn, principal)
+    authorize(conn, principal)
     row = conn.execute('SELECT * FROM account_position_books WHERE account_id=?',(account_key(account_id),)).fetchone()
     if row is None:
         raise LedgerError('尚未提供明确成本期初，不能由股数和现金推导', 404)

@@ -190,8 +190,6 @@ def _populate_originals_dir(
                     files[rel] = dict(staged_meta)
                     continue
             dest.unlink(missing_ok=True)
-            if name == 'account-evidence':
-                evidence.verify(source_dir, sha)
             copied = _copy(path, dest)
             if copied['sha256'] != sha:
                 raise BackupError(f'{name} 文件与内容哈希不一致')

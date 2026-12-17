@@ -34,7 +34,7 @@ def library(conn: sqlite3.Connection) -> dict:
     visible, rest, gaps = [], [], []
     with db.transaction(conn, immediate=False):
         try:
-            account = ledger.verified_bound_account(conn, verify_evidence=False)
+            account = ledger.verified_bound_account(conn)
             held = set(ledger.holding_codes(conn, account))
         except (research_queries.RequestError, ledger.LedgerError) as exc:
             gaps.append(f'持仓范围未核实：{exc}')

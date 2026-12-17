@@ -4,7 +4,7 @@
 
 ## 服务与凭据
 
-`https://stock.keyi.win`：`/health` 查存活，`/ready` 查 schema、WAL 和旧凭据；Host/Origin 错误查 `PUBLIC_BASE_URL`。Nginx 对 `/mcp` 和 `/account/evidence` 限 28 MiB。
+`https://stock.keyi.win`：`/health` 查存活，`/ready` 查 schema、WAL 和旧凭据；Host/Origin 错误查 `PUBLIC_BASE_URL`。Nginx 对 `/mcp` 限 28 MiB（`/account/evidence` 页面已下线，Nginx 里的同名规则待清理）。
 
 外部 MCP 只接受 `assistant`，每宿主独立 OAuth（所有者在 `/connections` 授权）或 PAT：
 
@@ -36,7 +36,7 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 ## 账户与政策
 
-- **核账**：遵循 [Skill](../skill/a-share/SKILL.md) 和实时工具契约。原件 ≤20 MiB，重复上传也会新增上传记录，断连先查 `account_evidence_recent`。入账结果不明查 `account_receipt`，以 `posted` 为准，更正作废后重提。普通股新仓绑定周期基线，`515800` 豁免。
+- **核账**：遵循 [Skill](../skill/a-share/SKILL.md) 和实时工具契约。原件 ≤20 MiB，同一内容重复上传返回同一 SHA-256，断连直接重传。入账结果不明查 `account_receipt`，以 `posted` 为准，更正作废后重提。普通股新仓绑定周期基线，`515800` 豁免。
 - **监控**：取 `policy_current` 的 `activation.id` 作 `expected_activation_id`，新请求用新编号。派生试算指定 `monitor_evaluation_id`，历史查 `policy_evaluation`。
 - **激活**：发布不切换政策。线上仅所有者本人用 `/policy` 或 [registry](../a_share_research/policy/registry.py)。目标库须已迁移，参数文件归本人且仅本人可读。CLI 入口 `uv run python -m a_share_research.policy.registry`：`register --parameters` 取完整身份，`current` 核激活号（仅首次为空取 0），`activate` 须指定该身份、`--expected-id`、`--request-id` 和 `--reason`。
 

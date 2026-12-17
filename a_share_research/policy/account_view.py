@@ -49,18 +49,17 @@ def account_watermarks(conn: sqlite3.Connection) -> dict | None:
                 position_version=positions_version, last_observation_id=observed_id, analysis_versions=versions)
 
 
-def _verified_codes(conn, verify_evidence):
+def _verified_codes(conn):
     try:
-        account = ledger.verified_bound_account(conn, verify_evidence=verify_evidence)
+        account = ledger.verified_bound_account(conn)
         return account, ledger.holding_codes(conn, account)
     except ledger.LedgerError as exc:
         raise registry.PolicyError(str(exc), exc.status) from exc
 
 
-def verified_current(conn: sqlite3.Connection, *, verify_evidence: bool = True,
-                     gap_code: str | None = None) -> dict:
+def verified_current(conn: sqlite3.Connection, *, gap_code: str | None = None) -> dict:
     """Read economic positions even when an open stock cycle awaits its first policy baseline."""
-    account, codes = _verified_codes(conn, verify_evidence)
+    account, codes = _verified_codes(conn)
     source = account_watermarks(conn)
     gaps = []
     for raw, in conn.execute('''
@@ -76,11 +75,10 @@ def verified_current(conn: sqlite3.Connection, *, verify_evidence: bool = True,
     return dict(codes=codes, source=source, policy_gaps=gaps)
 
 
-def current_holding_codes(conn: sqlite3.Connection, *, allow_unconfigured: bool = False,
-                          verify_evidence: bool = True) -> list[str]:
+def current_holding_codes(conn: sqlite3.Connection, *, allow_unconfigured: bool = False) -> list[str]:
     if allow_unconfigured and not conn.execute('SELECT 1 FROM account_books WHERE is_bound=1').fetchone():
         return []
-    _, codes = _verified_codes(conn, verify_evidence)
+    _, codes = _verified_codes(conn)
     return codes
 
 

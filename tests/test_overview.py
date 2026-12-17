@@ -380,27 +380,15 @@ def test_benchmark_holding_is_exempt_from_missing_evaluation_gap_and_missing_car
     assert receipt['result']['research']['missing'] == ['600001']
 
 
-def test_overview_uses_ledger_projection_while_policy_capture_verifies_evidence(ledger_monitor):
-    configured = ledger_monitor
-    from a_share_research.account import LedgerError
-
-    (_, conn, _, directory, sha), _, _, _ = configured
+def test_overview_reads_the_ledger_projection_and_detects_a_stale_cost_book(ledger_monitor):
+    (_, conn, _, directory, sha), _, _, _ = ledger_monitor
     portfolio = overview.portfolio_overview(conn)
     holding, = portfolio['holdings']
     company = overview.company_overview(conn, holding['code'])
-    evidence = directory / sha
-    original = evidence.read_bytes()
-    evidence.write_bytes(b'altered evidence fixture')
-
+    # Evidence originals are checked by backups and the integrity check, not on every account read.
+    (directory / sha).unlink()
     assert overview.portfolio_overview(conn) == portfolio
     assert overview.company_overview(conn, holding['code']) == company
-    with pytest.raises(LedgerError, match='无法核对账本凭证'):
-        save_monitor(configured)
-
-    moved = evidence.rename(directory / 'missing-fixture')
-    assert overview.portfolio_overview(conn)['holdings'] is None
-    moved.rename(evidence)
-    evidence.write_bytes(original)
     conn.execute("UPDATE account_position_books SET version=version+1 WHERE account_id='a'")
     stale = overview.company_overview(conn, holding['code'])
     assert stale['held'] is None and stale['account_gaps']
@@ -425,7 +413,7 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     page = re.sub(r'\s+', ' ', unescape(render_template('overview.html', view=view, session=None)))
     # Levels in order: account actions, then what waits on the owner (stop lines first), then the holdings.
     todo = page.index('>待处理')
-    assert page.index('记一笔成交') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < page.index('持仓 2 家')
+    assert page.index('账户收益') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < page.index('持仓 2 家')
     assert re.search(r'待处理 <span[^>]*>2 项', page) and page.index('观察中：东方电缆') > page.index('紫金矿业 · ')
     # A ledger newer than the evaluation: current holdings no longer match it, so its alerts and stale metrics are hidden.
     ledger = {'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',

@@ -297,7 +297,7 @@ def ref_conn():
     # Exercise reference extraction independently of unrelated column and foreign-key validation.
     for table, fields in {
         'runs': 'material TEXT', 'reports': 'body TEXT', 'account_books': 'opening_evidence TEXT',
-        'account_observations': 'evidence TEXT', 'account_evidence_uploads': 'sha256 TEXT',
+        'account_observations': 'evidence TEXT',
         'account_batches': 'status TEXT, request TEXT', 'account_position_books': 'evidence_hashes TEXT',
         'account_analysis_history': 'evidence_hashes TEXT',
     }.items():
@@ -310,12 +310,13 @@ def test_empty_reference_tables(ref_conn):
     assert backup.required(ref_conn)=={'account_evidence': [], 'pdf': []}
 
 
-def test_backup_restores_uploaded_evidence_and_requires_its_reference_before_posting(backup_source, tmp_path):
+def test_backup_restores_observation_evidence_and_requires_its_reference(backup_source, tmp_path):
     source = backup_source
     directory, conn, principal, opening_sha, _ = source
     evidence_dir = directory / 'account-evidence'
     sha = evidence.store(evidence_dir, PDF.read_bytes())
-    evidence.record_upload(conn, sha, principal.key_id, PDF.name)
+    observation = ledger.Observation(observed_at='2026-11-02T15:00:00+08:00', cash='10000')
+    assert ledger.observe(conn, principal, 'structural', observation, evidence_dir, sha)['status'] == 'observed'
     bundle = tmp_path / 'bundle'
     manifest = backup.create(directory / 'app.db', bundle)
     (evidence_dir / sha).unlink()
@@ -347,16 +348,15 @@ def test_all_committed_account_reference_locations_and_failed_batch_exclusion(re
         ('account_observations','evidence',False),
         ('account_position_books','evidence_hashes',True),
         ('account_analysis_history','evidence_hashes',True),
-        ('account_evidence_uploads','sha256',False),
     ),start=1):
         sha=str(index)*64
         _put_ref(ref_conn,table,column,[sha,sha] if is_list else sha,raw=not is_list)
     ref_conn.executemany('INSERT INTO account_batches VALUES (?,?)',[
-        ('posted',json.dumps({'evidence_hashes':['6'*64,'1'*64]})),
+        ('posted',json.dumps({'evidence_hashes':['5'*64,'1'*64]})),
         ('rejected','{invalid JSON'),
         ('pending',json.dumps({'evidence_hashes':['../missing']})),
     ])
-    assert backup.required(ref_conn)=={'account_evidence':[str(i)*64 for i in range(1,7)],'pdf':[]}
+    assert backup.required(ref_conn)=={'account_evidence':[str(i)*64 for i in range(1,6)],'pdf':[]}
 
 
 def test_captured_material_and_report_without_pdf_hash_do_not_guess(ref_conn):
@@ -398,7 +398,7 @@ def test_nonempty_illegal_pdf_hash_fails_closed(ref_conn,value):
     ('account_books','opening_evidence','../outside'),
     ('account_position_books','evidence_hashes','{broken'),
     ('account_analysis_history','evidence_hashes','{}'),
-    ('account_evidence_uploads','sha256','not a hash'),
+    ('account_observations','evidence','not a hash'),
     ('reports','body','null'),
     ('reports','body','{"unused":NaN}'),
     ('reports','body','{"sources":{"D1":[]}}'),

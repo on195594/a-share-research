@@ -46,38 +46,6 @@ def _verify_pdf_file(pdf: Path, expected: Mapping[str, Any] | None) -> str | Non
     return None
 
 
-def _verify_evidence_files(
-    evidence_dir: Path, hashes: list[str], verified_files: Mapping[str, Mapping[str, Any]] | None
-) -> list[str]:
-    if not hashes:
-        return []
-    if verified_files is None:
-        return evidence.inspect_files(evidence_dir, hashes)
-    try:
-        dir_stat = os.lstat(evidence_dir)
-    except OSError:
-        return evidence.inspect_files(evidence_dir, hashes)
-    if not stat.S_ISDIR(dir_stat.st_mode) or stat.S_IMODE(dir_stat.st_mode) != 0o700:
-        return evidence.inspect_files(evidence_dir, hashes)
-    recheck: list[str] = []
-    problems: list[str] = []
-    for sha in sorted(set(hashes)):
-        expected = verified_files.get(f"account-evidence/{sha}")
-        if expected is not None and expected.get("sha256") == sha and isinstance(expected.get("size"), int):
-            try:
-                st = os.lstat(evidence_dir / sha)
-                if stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600:
-                    if st.st_size != expected["size"]:
-                        problems.append(f"账户凭证 {sha}：大小与已核验清单不符")
-                    continue
-            except OSError:
-                pass
-        recheck.append(sha)
-    if recheck:
-        problems.extend(evidence.inspect_files(evidence_dir, recheck))
-    return problems
-
-
 def check(
     database: Path,
     pdf_dir: Path,
@@ -89,7 +57,7 @@ def check(
 
     evidence_dir defaults to account-evidence beside the database, as in the data directory and backups.
     When verified_files is passed by an in-process caller that just streamed and hashed those bytes,
-    pdf and account-evidence files matching expected mode and size skip duplicate hashing.
+    PDF files matching expected size skip duplicate hashing.
     """
     if not database.is_file():
         return [f"数据库不存在：{database}"], {}
@@ -112,7 +80,7 @@ def check(
     finally:
         conn.close()
     evidence_path = Path(evidence_dir or database.parent / "account-evidence").absolute()
-    problems.extend(_verify_evidence_files(evidence_path, hashes, verified_files))
+    problems.extend(evidence.inspect_files(evidence_path, hashes))
     counts["account_evidence"] = len(hashes)
     pdfs = sorted(pdf_dir.glob("*.pdf")) if pdf_dir.is_dir() else []
     for sha in sorted(set(required_pdfs) - {path.stem for path in pdfs}):

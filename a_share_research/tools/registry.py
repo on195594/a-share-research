@@ -178,17 +178,8 @@ class CycleAnalysisHistory(CycleAnalysis):
     limit: int = Field(default=100, ge=1, le=1000)
 
 
-class EvidenceMetadata(Arguments):
-    filename: str | None = Field(default=None, min_length=1, max_length=200)
-    label: str | None = Field(default=None, min_length=1, max_length=80)
-
-
-class EvidenceUpload(EvidenceMetadata):
+class EvidenceUpload(Arguments):
     content_base64: str = Field(max_length=28 * 1024 * 1024)
-
-
-class RecentEvidence(Arguments):
-    limit: int = Field(default=10, ge=1, le=100)
 
 
 class Payload(BaseModel):
@@ -319,11 +310,6 @@ class AccountCurrentData(TypedDict):
     codes: list[str]
     source: dict | None
     policy_gaps: list[str]
-
-
-@with_config(_OPEN)
-class AccountEvidenceRecentData(TypedDict):
-    evidence: list[dict]
 
 
 @with_config(_OPEN)
@@ -786,17 +772,7 @@ def _store_evidence(ctx: Context, args: EvidenceUpload) -> Payload:
         content = base64.b64decode(args.content_base64, validate=True)
     except (ValueError, binascii.Error):
         raise ToolError('invalid_arguments', '凭证须为有效base64内容', 422) from None
-    sha = evidence.store(_evidence_directory(ctx), content)
-    evidence.record_upload(ctx.connection, sha, ctx.principal.key_id, args.filename, args.label)
-    return Payload(data={'sha256': sha})
-
-
-def _recent_evidence(ctx: Context, args: RecentEvidence) -> Payload:
-    try:
-        items = evidence.recent_uploads(ctx.connection, _evidence_directory(ctx), args.limit)
-    except evidence.EvidenceError as exc:
-        raise ToolError('unavailable', '账户证据暂不可用，请核对证据目录与文件权限', 503) from exc
-    return Payload(data={'evidence': items})
+    return Payload(data={'sha256': evidence.store(_evidence_directory(ctx), content)})
 
 
 def _research_coverage(ctx: Context, args: Arguments) -> TradeRows:
@@ -861,10 +837,8 @@ _TOOLS = (
           partial(_authorized_read, position_store.state)),
     _tool('account_current', '读取绑定账本的在仓公司代码与来源',
           Arguments, AccountCurrentData, partial(_authorized_read, account_view.current)),
-    _tool('account_evidence', '上传截图或交割单，可带文件名和标签；每次记录上传并返回内容 SHA-256',
-          EvidenceUpload, Payload, _store_evidence, access='write', idempotent=False),
-    _tool('account_evidence_recent', '按上传时间倒序列出凭证的 SHA-256、上传时间、文件名、标签、来源和字节数，同一哈希只列最近一次',
-          RecentEvidence, AccountEvidenceRecentData, _recent_evidence),
+    _tool('account_evidence', '上传截图或交割单原件，返回内容 SHA-256 供入账引用；同一内容重复上传返回同一哈希',
+          EvidenceUpload, Payload, _store_evidence, access='write'),
     _tool('account_state', '查询账户账本版本、股数与现金余额', Account, AccountStateData,
           partial(_authorized_read, ledger.state)),
     _tool('account_submit', '完整对账后追加账户流水与回执，支持作废并提交更正流水', AccountSubmit, Payload,

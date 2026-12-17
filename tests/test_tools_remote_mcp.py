@@ -121,10 +121,10 @@ def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(rem
             ref = actual['outputSchema']['properties']['data']['$ref'].removeprefix('#/$defs/')
             data_schema = actual['outputSchema']['$defs'][ref]
             assert data_schema['properties'] and data_schema['additionalProperties'] is True
-    assert 'account_evidence_recent' in catalog
+    assert 'account_evidence_recent' not in catalog
     assert catalog['account_submit']['annotations']['destructiveHint'] is True
     assert catalog['account_evidence']['annotations']['destructiveHint'] is False
-    assert catalog['account_evidence']['annotations']['idempotentHint'] is False
+    assert catalog['account_evidence']['annotations']['idempotentHint'] is True
     # NotRequired fields stay omitted when absent, extra fields survive, and a forged wrong-typed variant is rejected.
     guide_list = TOOLS['policy_guide'].result.model_validate({'data': {
         'identity': 'policy:test', 'code_commit': 'deadbeef', 'paths': ['SKILL.md'], 'extra_note': 'kept',

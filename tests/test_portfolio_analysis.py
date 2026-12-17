@@ -317,15 +317,13 @@ def test_pause_drain_recover_and_rebind(bound_book, quotes, monkeypatch, tmp_pat
             analysis.request(conn, principal, **key)
 
 
-@pytest.mark.parametrize('failure', ['revoked', 'changed', 'runner', 'during_capture', 'corrupt', 'empty_result', 'expired'])
+@pytest.mark.parametrize('failure', ['revoked', 'changed', 'runner', 'during_capture', 'empty_result', 'expired'])
 def test_stop_without_publishing_a_draft(bound_book, quotes, failure, monkeypatch):
     from a_share_research import api_keys, portfolio_analysis as analysis, runner_process
 
     _, conn, actor, directory, sha = bound_book
     task = analysis.request(conn, actor, request_id='stop')
     calls = []
-    if failure == 'corrupt':
-        (directory / sha).write_bytes(b'corrupt')
     if failure == 'during_capture':
         def prices(codes):
             assert not conn.in_transaction
@@ -347,7 +345,7 @@ def test_stop_without_publishing_a_draft(bound_book, quotes, failure, monkeypatc
             session.deadline = 0
     monkeypatch.setattr(runner_process, 'run_fast', respond)
     assert analysis.run_one(conn)
-    assert bool(calls) == (failure not in ('corrupt', 'during_capture'))
+    assert bool(calls) == (failure != 'during_capture')
     row = conn.execute('SELECT * FROM portfolio_analysis_tasks').fetchone()
     assert row['status'] == 'failed' and row['facts'] is row['body'] is row['completed_at'] is None
     assert 'sensitive' not in row['error'] and '独立观点' not in row['calls']
