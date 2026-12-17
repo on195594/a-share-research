@@ -154,7 +154,7 @@ def test_item_link_points_at_the_claim_or_the_stance():
 def test_library_results_link_the_full_company_code_the_stock_route_expects(conn):
     # /stock/{code} looks reports up by their stored code, suffix included; a bare six digits is a 404.
     hits = reading.library_results(conn, "现金流")["hits"]
-    html = _library_page(q="现金流", companies=[], hits=hits, history=False)
+    html = _library_page(q="现金流", companies=[], hits=hits)
     assert hits and all("." in hit["code"] and f'href="/stock/{hit["code"]}"' in html for hit in hits)
 
 
@@ -233,11 +233,9 @@ def _library_page(**context):
 
 
 def test_library_page_explains_a_scope():
-    html = _library_page(q="东方电缆 现金流", companies=[], hits=[], history=False, history_url="/h", all_url="/all",
-                         scope_company={"name": "东方电缆", "code": "603606.SH"})
-    assert "研究内容只搜了 东方电缆" in html and '<a href="/all#results">改搜全库</a>' in html
-    assert '<a href="/h#results">包括旧报告再查</a>' in html
-    assert "改搜全库" not in _library_page(q="现金流", companies=[], hits=[])
+    html = _library_page(q="东方电缆 现金流", companies=[], hits=[], scope_company={"name": "东方电缆", "code": "603606.SH"})
+    assert "只搜了 东方电缆 的研究" in html
+    assert "只搜了" not in _library_page(q="现金流", companies=[], hits=[])
 
 
 def test_search_requires_a_credential_and_returns_the_envelope(reading_server, mcp_tools):

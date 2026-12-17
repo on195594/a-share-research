@@ -584,13 +584,12 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, vari
         expected_status = '已独立二检' if confirmed else '缺独立二检'
         library = candidates.library(conn)
         assert not library['gaps'], library['gaps']
-        row, = (x for x in library['visible'] if x['code'] == code)
+        row, = (x for x in library['rows'] if x['code'] == code)
         snapshot, _, material, _ = capital_material.prepare_session(conn)
         item, = (x for x in material['candidates'] if x['code'] == code)
-        assert row['pair'] == item['period_cards']
         assert row['ready'] is item['ready'] is confirmed
         assert (code in snapshot.ready_codes) is confirmed
-        assert row['confirmation'] == item['confirmation'] == expected_status
+        assert item['confirmation'] == expected_status
         assert len(item['thresholds']) == 2 and min(item['thresholds']) >= close
         # Event discovery and company profile both read the same ready_set confirmation.
         latest_card = research_queries.card_or_none(conn, code)
@@ -598,7 +597,7 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, vari
         period_ev = ready_set.period_evidence(conn, latest_card, CLOSE.date())
         assert period_ev.status == expected_status
         assert period_ev.needs_check(close) is (not confirmed)
-        assert period_ev.cards == row['pair']
+        assert period_ev.cards == item['period_cards']
         stock_reports = reading.stock_reports(conn, code)
         head = next(r for r in stock_reports if r['input_mode'] == 'blind' and not r['replay_of'] and not r['feedback_text'])
         head_record = reading.report(conn, head['id'])
@@ -609,10 +608,10 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, vari
         if head['intent'] == 'blind_second_check':
             assert (change is not None) is confirmed
             if confirmed:
-                assert change['independent'] is True and change['id'] == row['pair'][1]['report_id']
+                assert change['independent'] is True and change['id'] == item['period_cards'][1]['report_id']
         else:
             assert change is None
-        return row['pair']
+        return item['period_cards']
 
     second, first = check(True)
     assert 'material_sha256' not in second and 'material_sha256' not in first
@@ -676,12 +675,11 @@ def test_material_event_missed_by_older_card_blocks_pair_until_rechecks_cover_it
 
     def check_state() -> tuple[str, bool, list[dict]]:
         library = candidates.library(conn)
-        row, = (x for x in library['visible'] if x['code'] == code)
+        row, = (x for x in library['rows'] if x['code'] == code)
         snapshot, _, material, _ = capital_material.prepare_session(conn)
         item, = (x for x in material['candidates'] if x['code'] == code)
-        assert row['confirmation'] == item['confirmation']
         assert row['ready'] is item['ready'] is (code in snapshot.ready_codes)
-        return row['confirmation'], row['ready'], row['pair']
+        return item['confirmation'], row['ready'], item['period_cards']
 
     confirmation, ready, (second, first) = check_state()
     assert (confirmation, ready) == ('已独立二检', True)

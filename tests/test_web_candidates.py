@@ -46,9 +46,9 @@ def test_stock_decision_delta_only_uses_a_linked_blind_baseline(reading_server, 
     assert not page().select('.decision-change')
 
 
-def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(reading_server, tmp_path, monkeypatch):
+def test_research_library_table_shows_holdings_and_closes_against_the_lower_threshold(reading_server, tmp_path, monkeypatch):
     conn, client, url, *_ = reading_server
-    assert client.get('/candidates', follow_redirects=False).headers['location'] == '/login'
+    assert client.get('/research-library', follow_redirects=False).headers['location'] == '/login'
     client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
     monkeypatch.setattr(db, 'now', lambda: '2026-11-05T16:00:00+08:00')
     owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner-library-test', role='owner'))
@@ -56,7 +56,7 @@ def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(
     policy = registry.register(conn, scoped_parameters(untradable_boards=['STAR']))
     activation = registry.activate(conn, policy['identity'], expected_id=0, request_id='board-policy', reason='fixture')
 
-    # A structural holding without a blind card is visible even without a stored quote.
+    # A structural holding without any research is still listed.
     sha = conn.execute('SELECT opening_evidence FROM account_books').fetchone()[0]
     book = conn, owner, tmp_path / 'account-evidence', sha
     event = accounts.buy(code='603606', price=20)
@@ -70,7 +70,6 @@ def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(
     legacy = milk | {'body': {key: value for key, value in milk['body'].items() if key != 'stance_calc'}}
     publish(conn, legacy, '20261103:002946', requester='event-discovery', run_request=DiscoveryScreenRun())
 
-    # Use the saved capital request shape with the STAR capture, which has no scan close in this ledger.
     star = json.loads((DATA.parent / 'policy/fixtures/monitor/research-card-stance.json').read_text())['card']
     snap = dict(identity=policy['identity'], activation_id=activation['id'], account_scope='real')
     rec = conn.execute("""INSERT INTO capital_recommendations
@@ -78,115 +77,59 @@ def test_candidate_library_shows_holdings_and_price_band_with_frozen_provenance(
         ('request', db.now(), owner.key_id, json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
     publish(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'])},
             f'{rec}:{star["code"]}', requester='capital-decision', intent='capital_followup')
-    price = zijin['body']['valuation_calc']['close']
-    scan = dict(closes={'601899': dict(last_close=price, last_close_date=zijin['body']['market_date'])})
-    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps(scan)))
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({'closes': {
+        '601899': dict(last_close=zijin['body']['valuation_calc']['close'], last_close_date=zijin['body']['market_date']),
+        '002946': dict(last_close=milk['body']['valuation_calc']['close'], last_close_date=milk['body']['market_date'])}})))
 
-    response = client.get('/candidates')
+    response = client.get('/research-library')
     assert response.status_code == 200
     page = BeautifulSoup(response.text, 'html.parser')
-    assert page.select_one('nav [aria-current="page"]')['href'] == '/candidates'
-    assert page.select_one('main a[href="/batches"]') and not page.select('main form')
-    assert client.post('/candidates', headers={'Origin': url}).status_code == 405
+    assert page.select_one('nav [aria-current="page"]')['href'] == '/research-library'
+    assert page.select_one('main a[href="/batches"]')
+    assert [a.text for a in page.select('nav a')].count('候选库') == 0
     baseline = BeautifulSoup(client.get('/batches').text, 'html.parser')
-    assert baseline.select_one('nav [aria-current="page"]').text == '候选库'
+    assert baseline.select_one('nav [aria-current="page"]').text == '研究库'
+    # Old bookmarks land on the merged page.
+    moved = client.get('/candidates?filter=below', follow_redirects=False)
+    assert moved.status_code == 301 and moved.headers['location'] == '/research-library'
 
     def row(code):
-        return page.select_one(f'main a[href="/stock/{code}/overview"]').find_parent('li')
+        return page.select_one(f'main tbody a[href="/stock/{code}/overview"]').find_parent('tr')
 
-    primary = row('601899')
-    assert not primary.find_parent('details') and primary.select_one(f'a[href="/reports/{report}"]')
-    for expected in ('来源 · 年度池', '缺独立二检', '未就绪', repeat['body']['summary'], repeat['body']['risks'][0]['text'],
-                     '30.30 元 / 29.79 元', '低于较低门槛 1.8%', '收盘 29.25 元', '2026-11-04', '盲研卡 2026-11-05'):
-        assert expected in primary.get_text(' ', strip=True)
-    assert '开仓就绪' not in primary.get_text()
-    assert len(page.select('main a[href="/stock/601899/overview"]')) == 1
-    assert '暂无盲研卡' in row('603606').text and not row('603606').find_parent('details')
-    for code, label in [('002946', '事件发现'), ('600519', '所有者'), ('688578', '资金补证')]:
-        assert label in row(code).text and not row(code).find_parent('details').has_attr('open')
-    assert '科创板不可交易' in row('688578').text and '未就绪' in row('688578').text
+    codes = [a['href'].split('/')[2] for a in page.select('main tbody th a')]
+    assert codes[0] == '603606' and len(codes) == len(set(codes))
+    assert '已持仓' in row('603606').text and '暂无研究' in row('603606').text
+    zijin_row = row('601899').get_text(' ', strip=True)
+    for expected in ('29.25', '29.79', '-1.8%', repeat['verdict']):
+        assert expected in zijin_row, expected
+    assert row('601899').select_one(f'a[href="/reports/{report}"]') and '开仓就绪' not in zijin_row
+    # Below-threshold companies follow the holding, nearest-to-deepest; unpriced research comes last.
+    assert codes[1:3] == ['002946', '601899'] and codes[-1] == '600519'
+    assert '17.74' in row('002946').text and '开仓就绪' not in row('002946').text
+    assert '科创板不可交易' in row('688578').text
 
-    # Move the newer stored scan quote just beyond the band of the lower threshold.
-    threshold = zijin['body']['valuation_calc']['v2']['support_below']
-    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({
-        'closes': {'601899': dict(last_close=round(threshold * 1.1 + 0.01, 2), last_close_date='2026-11-05')}})))
-    page = BeautifulSoup(client.get('/candidates').text, 'html.parser')
-    assert row('601899').find_parent('details') and '未就绪' in row('601899').text
-
-    # A pre-stance report still shows its frozen hurdle, but cannot confirm readiness.
-    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({
-        'closes': {'002946': dict(last_close=milk['body']['valuation_calc']['close'], last_close_date=milk['body']['market_date'])}})))
-    page = BeautifulSoup(client.get('/candidates').text, 'html.parser')
-    assert not row('002946').find_parent('details') and '17.74 元' in row('002946').text and '未就绪' in row('002946').text
-
-    # A failed announcement scan pauses the non-held card even with two successful blind reports.
+    # A failed announcement scan keeps the research listed but never ready.
     conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('failed',?,?)", (db.now(), json.dumps({
         'failures': [dict(code='601899', stage='announcements', reason='scan incomplete')]})))
-    page = BeautifulSoup(client.get('/candidates').text, 'html.parser')
-    assert not page.select('main a[href="/stock/601899/overview"]')
+    page = BeautifulSoup(client.get('/research-library').text, 'html.parser')
+    assert '开仓就绪' not in row('601899').text
 
 
-def test_candidate_library_collapses_price_deferred_untradable_and_pre_stance_newest(reading_server, tmp_path, monkeypatch):
+def test_research_library_never_marks_ready_from_older_cards_behind_a_pre_stance_report(reading_server, monkeypatch):
     from datetime import date
     from a_share_research import ready_set
 
     conn, client, url, *_ = reading_server
     client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
     monkeypatch.setattr(db, 'now', lambda: '2026-11-05T16:00:00+08:00')
-    owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner-library-edge-test', role='owner'))
-    bind_empty_ledger(conn, owner, tmp_path)
-    policy = registry.register(conn, scoped_parameters(untradable_boards=['STAR']))
-    activation = registry.activate(conn, policy['identity'], expected_id=0, request_id='board-policy', reason='fixture')
-
-    zijin, milk, repeat = json.loads((DATA / 'valuation-warning-reports-20261105.json').read_text())['reports'][:3]
-    # (c) Two older same-period stance reports followed by a newest pre-stance report yield ready=False / [].
+    zijin, _, repeat = json.loads((DATA / 'valuation-warning-reports-20261105.json').read_text())['reports'][:3]
     publish(conn, zijin, 'older-1:601899')
     publish(conn, repeat, 'older-2:601899')
-    legacy_601899 = repeat | {'body': {k: v for k, v in repeat['body'].items() if k != 'stance_calc'}}
-    latest_id = publish(conn, legacy_601899, 'newest-pre-stance:601899')
+    legacy = repeat | {'body': {k: v for k, v in repeat['body'].items() if k != 'stance_calc'}}
+    latest_id = publish(conn, legacy, 'newest-pre-stance:601899')
     assert ready_set.period_evidence(conn, {'code': '601899', 'report_id': latest_id}, date(2026, 11, 5)).cards == []
-
-    # (a) Non-held price-deferred card (待复核 without announcement failure) stays collapsed in 其余候选.
-    publish(conn, milk, 'milk:002946')
-    scan_id = conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({
-        'closes': {
-            '601899': dict(last_close=repeat['body']['valuation_calc']['close'], last_close_date=repeat['body']['market_date']),
-            '002946': dict(last_close=milk['body']['valuation_calc']['close'], last_close_date=milk['body']['market_date']),
-        }}))).lastrowid
-    conn.execute(
-        "INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) "
-        "VALUES (?,?,?,?,?,?,?,?,?,'deferred')",
-        (scan_id, '002946', 'milk-q3', '2026年三季度报告', '2026-11-05', 'https://example.invalid/milk.pdf', 'periodic', 2, db.now()),
-    )
-
-    # (b) Non-held untradable-board (688578) within 10% of threshold stays collapsed in 其余候选.
-    star = json.loads((DATA.parent / 'policy/fixtures/monitor/research-card-stance.json').read_text())['card']
-    snap = dict(identity=policy['identity'], activation_id=activation['id'], account_scope='real')
-    rec = conn.execute("""INSERT INTO capital_recommendations
-        (request_id,created_at,created_by,snapshot,proposal,ruling) VALUES (?,?,?,?,?,'{}')""",
-        ('request-star', db.now(), owner.key_id, json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
-    publish(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'],
-                                       valuation_calc=star['current']['valuation'])},
-            f'{rec}:{star["code"]}', requester='capital-decision', intent='capital_followup')
     conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({
-        'closes': {'688578': dict(last_close=star['current']['last_close'], last_close_date=star['current']['last_close_date'])}})))
-
-    page = BeautifulSoup(client.get('/candidates').text, 'html.parser')
-
-    def row(code):
-        return page.select_one(f'main a[href="/stock/{code}/overview"]').find_parent('li')
-
-    # (c) 601899 is not 开仓就绪 (newest pre-stance report blocks skipping back to older stance reports).
-    assert '未就绪' in row('601899').text and '开仓就绪' not in row('601899').text
-    # (a) 002946 stays collapsed in 其余候选 with 卡片待复核 & 未就绪.
-    assert row('002946').find_parent('details') and not row('002946').find_parent('details').has_attr('open')
-    assert '卡片待复核' in row('002946').text and '未就绪' in row('002946').text
-    # (b) 688578 stays collapsed in 其余候选 even with close within 10% of threshold.
-    assert row('688578').find_parent('details') and not row('688578').find_parent('details').has_attr('open')
-    assert '科创板不可交易' in row('688578').text and '未就绪' in row('688578').text
-
-    # Failed announcement scan still hides the non-held card.
-    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('failed',?,?)", (db.now(), json.dumps({
-        'failures': [dict(code='002946', stage='announcements', reason='scan incomplete')]})))
-    page = BeautifulSoup(client.get('/candidates').text, 'html.parser')
-    assert not page.select('main a[href="/stock/002946/overview"]')
+        'closes': {'601899': dict(last_close=repeat['body']['valuation_calc']['close'], last_close_date=repeat['body']['market_date'])}})))
+    page = BeautifulSoup(client.get('/research-library').text, 'html.parser')
+    row = page.select_one('main tbody a[href="/stock/601899/overview"]').find_parent('tr')
+    assert '开仓就绪' not in row.text and f'/reports/{latest_id}' in str(row)

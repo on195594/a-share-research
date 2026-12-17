@@ -372,13 +372,13 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
 
 @pytest.mark.parametrize('path,current', [('/account/nav', '/portfolio/overview'),
                                           ('/policy/evaluations/3', '/portfolio/overview'),
-                                          ('/policy', '/portfolio/overview'), ('/batches/7', '/candidates'),
+                                          ('/policy', '/portfolio/overview'), ('/batches/7', '/research-library'),
                                           ('/policy-history', None), ('/', None)])
 def test_menu_marks_the_section_a_page_belongs_to(web, path, current):
     from types import SimpleNamespace
     html = web.templates.env.get_template('base.html').render(
         request=SimpleNamespace(url=SimpleNamespace(path=path)), csrf='x', asset_version='1')
-    marked = [href for href in ('/portfolio/overview', '/candidates', '/research-library', '/policy', '/connections')
+    marked = [href for href in ('/portfolio/overview', '/research-library', '/policy', '/connections')
               if f'<a href="{href}" aria-current="page">' in html]
     assert marked == ([current] if current else [])
 

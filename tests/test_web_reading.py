@@ -349,14 +349,15 @@ def test_stock_page_renders_disclosure_checks_and_recovers(reading_server, monke
 
 def test_research_library_missing_verdict_keeps_clickable_report_text():
     from support.templates import render
-    html = render('research_library.html', q='', history=False, whole_library=False, page=1,
-                  companies=[{'id': 7, 'code': '600519.SH', 'name': '贵州茅台', 'passed': 1, 'verdict': None,
-                              'created_at': '2026-11-22T10:00:00+08:00', 'coverage': '2026-09-30',
-                              'own': 1, 'from_batch': 0}],
-                  hits=[], error='', scope_company=None, more=False,
-                  history_url='/research-library', all_url='/research-library',
-                  previous_url='/research-library', next_url='/research-library')
-    assert 'href="/reports/7"' in html and '>查看报告</a>' in html
+    report = {'id': 7, 'code': '600519.SH', 'name': '贵州茅台', 'passed': 1, 'verdict': None,
+              'created_at': '2026-11-22T10:00:00+08:00', 'coverage': '2026-09-30', 'own': 1, 'from_batch': 0}
+    found = render('research_library.html', q='茅台', page=1, companies=[report], hits=[], error='',
+                   scope_company=None, more=False, previous_url='/research-library', next_url='/research-library')
+    table = render('research_library.html', q='', page=1, gaps=[], rows=[dict(
+        code='600519', name='贵州茅台', held=False, report=report, close=None, close_date=None,
+        threshold=None, distance=None, blocked_board=None, ready=False)])
+    for html in (found, table):
+        assert 'href="/reports/7"' in html and '>查看报告</a>' in html
 
 
 def test_remember_device_control_is_on_connections(reading_server):

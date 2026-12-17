@@ -389,23 +389,18 @@ async def adjust_policy(request: Request):
 
 
 @pages.get("/research-library")
-def research_library(request: Request, q: str = "", history: bool = False, scope: str = "",
-                     page: int = Query(1, ge=1, le=10000)):
+def research_library(request: Request, q: str = "", page: int = Query(1, ge=1, le=10000)):
     conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
     q = q.strip()
-    whole_library = bool(q) and scope == "all"
-    history = bool(q) and history
-    results = reading.library_results(conn, q, history=history, whole_library=whole_library, page=page)
-    base = {"q": q} if q else {}
-    current = base | ({"history": "true"} if q and history else {}) | ({"scope": "all"} if q and whole_library else {})
-    toggled = {k: v for k, v in current.items() if k != "history"} | ({} if history else {"history": "true"})
-    return render(request, "research_library.html", session, q=q, history=history, whole_library=whole_library, page=page, **results,
-                  history_url="/research-library?" + urlencode(toggled),
-                  all_url="/research-library?" + urlencode(current | {"scope": "all"}),
-                  previous_url="/research-library?" + urlencode(current | {"page": page - 1}),
-                  next_url="/research-library?" + urlencode(current | {"page": page + 1}))
+    if not q:
+        from a_share_research import candidates
+        return render(request, "research_library.html", session, q=q, page=page, **candidates.library(conn))
+    results = reading.library_results(conn, q, page=page)
+    return render(request, "research_library.html", session, q=q, page=page, **results,
+                  previous_url="/research-library?" + urlencode({"q": q, "page": page - 1}),
+                  next_url="/research-library?" + urlencode({"q": q, "page": page + 1}))
 
 
 def home_page(request: Request, session: str, status: int = 200, **context) -> HTMLResponse:
@@ -649,33 +644,10 @@ def method_page(request: Request, slug: str):
 
 # ---------- candidate batches ----------
 
-def _filter_candidates(rows: list[dict], filt: str, sort: str) -> list[dict]:
-    if filt == "unheld":
-        rows = [r for r in rows if not r["held"]]
-    elif filt == "below":
-        rows = [r for r in rows if r["distance"] is not None and r["distance"] <= 0]
-    if sort == "distance":
-        rows = sorted(rows, key=lambda r: (r["distance"] is None, r["distance"] if r["distance"] is not None else 0, r["code"]))
-    return rows
-
-
 @pages.get("/candidates")
-def candidate_library(request: Request, filter: str = "all", sort: str = "default"):
-    if not (session := current_session(request)):
-        return login_required()
-    from a_share_research import candidates
-    filt = filter if filter in ("all", "unheld", "below") else "all"
-    sort_by = sort if sort in ("default", "distance") else "default"
-    data = candidates.library(_page_conn(request))
-    all_rows = data["visible"] + data["rest"]
-    counts = {
-        "all": len(all_rows),
-        "unheld": sum(1 for r in all_rows if not r["held"]),
-        "below": sum(1 for r in all_rows if r["distance"] is not None and r["distance"] <= 0),
-    }
-    for group in ("visible", "rest"):
-        data[group] = _filter_candidates(data[group], filt, sort_by)
-    return render(request, "candidates.html", session, **data, active_filter=filt, active_sort=sort_by, counts=counts)
+def candidate_library():
+    # The candidate list merged into the research library; keep old bookmarks working.
+    return RedirectResponse("/research-library", status_code=301)
 
 
 @pages.get("/batches")

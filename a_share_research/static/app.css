@@ -509,12 +509,12 @@ details.attention-group { margin-top: 14px; }
 .ledger-table td.flag small { color: var(--caution); }
 .asset-table tbody th, .asset-table tfoot th { min-width: auto; }
 .table-note { margin: 6px 0 0; }
-.overview h2 .small { font-weight: 400; margin-left: 4px; }
+h2 > .small { font-weight: 400; margin-left: 4px; }
 @media (max-width: 480px) {
   .portfolio-actions { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .holdings-table thead small { display: block; margin: 0; }
-  .holdings-table thead small::before { content: none; }
-  .holdings-table tbody th { min-width: 4.5em; }
+  .holdings-table thead small, .library-table thead small { display: block; margin: 0; }
+  .holdings-table thead small::before, .library-table thead small::before { content: none; }
+  .holdings-table tbody th, .library-table tbody th { min-width: 4.5em; }
 }
 .portfolio-actions .btn { min-height: 44px; padding: 8px 14px; font-size: var(--text-sm); }
 .overview-summary { margin: 12px 0 0; }
@@ -548,17 +548,6 @@ details.attention-group { margin-top: 14px; }
 .model-role select { margin-bottom: 0; }
 .overview-facts .block { display: block; margin-top: 4px; }
 .record-detail tbody th a { display: inline-block; padding: 6px 0; }
-.holdings { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
-.holding { padding: 14px 0; border-bottom: 1px solid var(--line); }
-.holding-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
-.holding-head h3 { margin: 0; font-size: var(--text-heading); line-height: 1.35; }
-.holding-head .code { font-size: var(--text-sm); font-weight: 400; color: var(--muted); margin-left: 4px; }
-.holding-facts { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 4px 0 0; font-size: var(--text-sm); color: var(--muted); }
-.holding-stance { margin: 6px 0 0; }
-.holding-stance span { white-space: nowrap; }
-.candidate-risk { margin: 6px 0 0; padding-left: 10px; border-left: 3px solid var(--caution); }
-.candidate-risk strong { color: var(--caution); font-size: var(--text-sm); }
-.holding .small { margin: 0; }
 .connections-list > li { display: flex; flex-wrap: wrap; gap: 0 16px; align-items: start; justify-content: space-between; }
 .connections-list > li > div { flex: 1 1 190px; min-width: 0; overflow-wrap: anywhere; }
 .model-summary { margin: 8px 0 4px; }
@@ -1264,10 +1253,8 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
   .topbar, nav[aria-label="报告章节"], #batch-sections, #company-sections { position: static; }
   .chart .hit { display: none; }
 }
-/* The library is a scan list; full reasoning stays one tap away on the card. */
-.candidate-library .holding-stance, .candidate-library .candidate-risk { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
 
-/* ---------- Plan Side-by-Side, Rail Summary, Filters, Ledger Steps, Grouped Hits ---------- */
+/* ---------- Plan Side-by-Side, Rail Summary, Ledger Steps, Grouped Hits ---------- */
 @media (min-width: 680px) {
   .plan-compare {
     display: grid;
@@ -1312,16 +1299,6 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
 .page-head h1 { margin: 0; }
 .btn-compact { min-height: 44px; padding: 8px 14px; font-size: var(--text-sm); }
 
-.filter-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
-  margin: 0 0 18px;
-  padding: 10px 0;
-  border-block: 1px solid var(--line);
-}
 .filter-group {
   display: inline-flex;
   flex-wrap: wrap;

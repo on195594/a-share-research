@@ -27,23 +27,6 @@ def test_highlight_terms_never_splits_html_entities():
     assert str(template_filters.highlight_terms("R&D 投入", "r&d")) == '<mark class="hit-mark">R&amp;D</mark> 投入'
 
 
-def test_filter_candidates_filters_and_sorts_deterministically(web):
-    rows = [
-        {"code": "600519", "held": True, "distance": Decimal("0.05")},
-        {"code": "000333", "held": False, "distance": Decimal("-0.04")},
-        {"code": "002050", "held": False, "distance": Decimal("0.02")},
-        {"code": "601899", "held": False, "distance": None},
-    ]
-    unheld = web._filter_candidates(rows, "unheld", "default")
-    assert [r["code"] for r in unheld] == ["000333", "002050", "601899"]
-
-    below = web._filter_candidates(rows, "below", "default")
-    assert [r["code"] for r in below] == ["000333"]
-
-    sorted_rows = web._filter_candidates(rows, "all", "distance")
-    assert [r["code"] for r in sorted_rows] == ["000333", "002050", "600519", "601899"]
-
-
 def test_base_template_keeps_meta_refresh_and_applies_theme_before_paint(web):
     html = web.templates.get_template("base.html").render(
         refresh=4, refresh_key="running|gather|0|", csrf="", asset_version="test"

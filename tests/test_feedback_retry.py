@@ -152,13 +152,3 @@ def test_historical_report_links_newer_formal_even_when_it_failed(web):
     web.conn.execute("UPDATE runs SET status='failed' WHERE id=(SELECT run_id FROM reports WHERE id=39)")
     web.conn.execute('UPDATE reports SET passed=0 WHERE id=39')
     assert '最新正式研究（复核未通过）' in web.report_page(request, 37).body.decode()
-
-
-def test_library_scope_survives_new_query_and_clears_explicitly(web):
-    request, _ = browser_request(web)
-    html = web.research_library(request, q='现金流', history=True, scope='all', page=2).body.decode()
-    assert 'name="history" value="true"' in html and 'name="scope" value="all"' in html
-    assert 'name="page"' not in html
-    assert 'history=true' in html and 'scope=all' in html
-    cleared = web.research_library(request, q='', history=True, scope='all', page=1).body.decode()
-    assert 'name="history"' not in cleared and 'name="scope"' not in cleared
