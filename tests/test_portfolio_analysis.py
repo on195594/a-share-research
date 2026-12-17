@@ -254,8 +254,7 @@ def test_shared_task_over_http_and_html(web, owner_request, bound_book, quotes, 
         page = client.get(task['path'])
         section = BeautifulSoup(page.text, 'html.parser').select_one('#analysis')
         assert section.strong.text == '独立观点' and '14:29:55' in section.text
-        assert not section.select('script, img, article a') and 'data-refresh=' not in page.text
-        assert [a['href'] for a in section.select('a')] == ['/connections#portfolio-model']
+        assert not section.select('script, img, a') and 'data-refresh=' not in page.text
         assert 'independent-test' in section.text and '+100.00' in section.text
         assert section.select_one('details[open] article') and not section.select_one('details[open] table')
         overview = BeautifulSoup(client.get('/portfolio/overview').text, 'html.parser')

@@ -485,8 +485,7 @@ details.attention-group { margin-top: 14px; }
 .overview-summary { margin: 12px 0 0; }
 #analysis { margin-top: 16px; padding-block: 16px; }
 #analysis .card-head { align-items: center; flex-wrap: wrap; }
-#analysis .card-head h2 { margin: 0 auto 0 0; }
-#analysis .card-head a { display: flex; align-items: center; min-height: 44px; }
+#analysis .card-head h2 { margin: 0; }
 #analysis .notice { margin: 12px 0 0; }
 #analysis .notice > :last-child { margin-bottom: 0; }
 #analysis .card-fold + .card-fold { margin-top: 0; }
@@ -512,7 +511,6 @@ details.attention-group { margin-top: 14px; }
 }
 .model-role legend { color: var(--accent); font-weight: 650; margin-bottom: 0; }
 .model-role select { margin-bottom: 0; }
-.model-role input { scroll-margin-top: 6rem; }
 .overview-facts .block { display: block; margin-top: 4px; }
 .record-detail tbody th a { display: inline-block; padding: 6px 0; }
 .portfolio-todo time, .portfolio-todo .nowrap { white-space: nowrap; }
