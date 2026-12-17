@@ -204,17 +204,13 @@ def test_invalid_exit_pe(value):
     assert any('exit_pe' in p for p in valuation.problems(draft, BODY['table']))
 
 
-def test_missing_contract_and_feedback_exemption():
+def test_missing_valuation_contract_is_rejected():
     draft = report()
     del draft['valuation']
     assert any(p['where'] == 'valuation' for p in checking.check(draft, MATERIAL))
-    mat = deepcopy(MATERIAL)
-    mat.extra['feedback'] = {'location': 'summary', 'text': '核查'}
-    assert not any(p['where'] == 'valuation' for p in checking.check(draft, mat))
     schema = prompts.output_schema(material())
     assert '"years": [2026, 2027, 2028]' in schema
     assert 'report_rc' not in schema
-    assert '"valuation"' not in prompts.output_schema(mat)
 
 
 def test_publish_and_review_target():

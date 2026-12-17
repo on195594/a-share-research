@@ -36,13 +36,6 @@ class ResearchRequest(BaseModel):
     )
 
 
-class FeedbackRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    request_id: str = Field(min_length=1, max_length=128)
-    location: str = Field(min_length=1, max_length=80)
-    text: str = Field(min_length=1, max_length=4000, description="纠错内容与公开证据，不写股数、成本等账户信息")
-
-
 def requester(conn: sqlite3.Connection, principal: api_keys.Principal) -> str:
     """The existing web/scan identity for a persistent credential."""
     if not api_keys.is_active(conn, principal.key_id):
@@ -190,32 +183,17 @@ def request_research(conn, requester: str, request_id: str, code: str, *, questi
     return run_link(run_id)
 
 
-def request_feedback(conn, requester: str, report_id: int, request_id: str, location: str, text: str) -> dict:
-    feedback = {"location": location, "text": text.strip()}
-    previous = _previous_request(conn, requester, request_id)
-    if previous:
-        saved = research_queries.request_intent(previous["request"])
-        if (previous["intent"] != "feedback"
-                or saved.get("parent_report_id") != report_id or saved.get("feedback") != feedback):
-            raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
-        run_id = previous["id"]
-    else:
-        run_id = submit(conn, "", request_id, requester=requester, parent_report_id=report_id, feedback=feedback)
-    return run_link(run_id)
-
-
 def submit(conn, code: str, request_id: str, *, name: str | None = None,
-           question: str = "", parent_report_id: int | None = None, feedback: dict | None = None,
+           question: str = "", parent_report_id: int | None = None,
            requester: str | None = None, company_query: str | None = None,
            holdings_context: bool | None = None, holdings_snapshot: dict | None = None,
            independent: bool = False) -> int:
-    """Queue one research run. holdings_context=None follows the parent for feedback and is blind otherwise;
-    a holdings-aware run freezes the target's position in the same write transaction unless a retry passes
+    """Queue one research run. holdings_context=None is blind; a holdings-aware run freezes the target's position in the same write transaction unless a retry passes
     the original snapshot."""
     code = research_queries.submission_code(code, request_id, question, parent_report_id=parent_report_id)
     question = question.strip()
     research_queries.validate_independent(independent, question=question, parent_report_id=parent_report_id,
-                                          feedback=feedback, holdings_context=holdings_context)
+                                          holdings_context=holdings_context)
     if independent:
         if holdings_snapshot is not None:
             raise RequestError("盲研究不能携带持仓快照")
@@ -224,18 +202,15 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
         shared = {"question": question, "parent_report_id": parent_report_id, "holdings_snapshot": holdings_snapshot}
         if holdings_context is not None:
             shared["holdings_context"] = holdings_context
-        if feedback is not None:
-            run_request = report_body.FeedbackRun.model_validate(shared | {"feedback": feedback})
-        else:
-            model = report_body.UserQuestionRun if question else report_body.ContinuationRun
-            run_request = model.model_validate(shared | {"company_query": company_query})
+        model = report_body.UserQuestionRun if question else report_body.ContinuationRun
+        run_request = model.model_validate(shared | {"company_query": company_query})
     key = request_key(requester, request_id) if requester is not None else request_id
     return _queue_submission(conn, code, key, name, run_request)
 
 
 def _queue_submission(conn: sqlite3.Connection, code: str, key: str, name: str | None,
                       run_request: report_body.RunRequest) -> int:
-    if not isinstance(run_request, (report_body.UserQuestionRun, report_body.ContinuationRun, report_body.FeedbackRun)):
+    if not isinstance(run_request, (report_body.UserQuestionRun, report_body.ContinuationRun)):
         return research_queries.insert_research_run(conn, code, key, name, db.now(), run_request)
     if run_request.parent_report_id is not None:
         parent = conn.execute(
@@ -247,32 +222,14 @@ def _queue_submission(conn: sqlite3.Connection, code: str, key: str, name: str |
         if not ready(parent["status"], parent["passed"]):
             raise RequestError("报告尚未就绪或状态不一致", 409)
         if parent["kind"] != "research":
-            raise RequestError("诊断结果不能作为正式研究的追问或纠错基础", 409)
+            raise RequestError("诊断结果不能作为正式研究的追问基础", 409)
         code = code or parent["company_key"]
         name = name or parent["name"]
         if parent["company_key"] != code:
             raise RequestError("原报告与研究公司不一致")
         parent_aware = parent["input_mode"] == "holdings_context"
-        if isinstance(run_request, report_body.FeedbackRun):
-            if "holdings_context" in run_request.model_fields_set and run_request.holdings_context != parent_aware:
-                raise RequestError("纠错沿用原报告的输入模式，不能切换 holdings_context", 409)
-            location, text = run_request.feedback.get("location", ""), run_request.feedback.get("text", "").strip()
-            body = report_body.load_report_body(parent["body"])
-            content = body if "summary" in body else body.get("facts", {})
-            match = re.fullmatch(r"(answer|risks|business|financial|methods|checkpoints|prior_status)\[(\d{1,4})\]", location)
-            valid = location == "summary" and bool(content.get("summary"))
-            if match:
-                valid = int(match[2]) < len(content.get(match[1], []))
-            if not valid or not 1 <= len(text) <= 4000:
-                raise RequestError("请指定报告中的有效段落位置，并提供 1–4000 字纠错说明")
-            run_request = run_request.model_copy(update={
-                "holdings_context": parent_aware, "feedback": {"location": location, "text": text},
-                "question": f"核查原报告 {location}：{text}。判断反馈是否成立，说明证据、根因与最小改进建议。",
-            })
-        elif parent_aware and not run_request.holdings_context:
+        if parent_aware and not run_request.holdings_context:
             raise RequestError("知仓报告不能作为盲研究的追问基础；请改用知仓模式或选择盲研究报告", 409)
-    elif isinstance(run_request, report_body.FeedbackRun):
-        raise RequestError("纠错必须关联原报告")
     if not run_request.holdings_context and run_request.holdings_snapshot is not None:
         raise RequestError("盲研究不能携带持仓快照")
     capture = run_request.holdings_context and run_request.holdings_snapshot is None
@@ -283,29 +240,6 @@ def _queue_submission(conn: sqlite3.Connection, code: str, key: str, name: str |
             snapshot = overview.holdings_snapshot(conn, code, frozen_at=created_at)
             run_request = run_request.model_copy(update={"holdings_snapshot": snapshot})
         return research_queries.insert_research_run(conn, code, key, name, created_at, run_request)
-
-
-def feedback_retry_payload(run) -> dict | None:
-    """Only an explicitly saved, failed feedback task can retry its original question."""
-    if run['kind'] != 'research' or run['status'] != 'failed' or run['replay_of'] is not None:
-        return None
-    request = json.loads(run['request'] or '{}') or {}
-    parent, feedback = request.get('parent_report_id'), request.get('feedback')
-    if type(parent) is not int or not isinstance(feedback, dict):
-        return None
-    if not all(isinstance(feedback.get(key), str) and feedback[key].strip() for key in ('location', 'text')):
-        return None
-    return {'parent_report_id': parent, 'feedback': feedback}
-
-
-def retry_feedback(conn, run_id: int) -> int:
-    """Retry a failed feedback check once; every entry point lands on the same new task."""
-    run = conn.execute('SELECT kind, company_key, status, request, replay_of FROM runs WHERE id=?', (run_id,)).fetchone()
-    if run is None:
-        raise RequestError('核查任务不存在', 404)
-    if feedback_retry_payload(run) is None:
-        raise RequestError('仅支持重试已失败且保留完整原反馈的核查任务', 409)
-    return retry_run(conn, run_id)
 
 
 RETIRED_RUN_MESSAGE = "该类任务已下线（历史价格参考与诊断任务不再支持查询或重试）"
@@ -330,6 +264,8 @@ def retry_run(conn, run_id: int) -> int:
     if run is None:
         raise RequestError('任务不存在', 404)
     _ensure_active_run_kind(run['kind'], run['intent'])
+    if run['intent'] == 'feedback':
+        raise RequestError('纠错核查已下线，历史核查只读', 410)
     if run['status'] != 'failed' or run['replay_of'] is not None:
         raise RequestError('仅支持重试已失败的研究任务', 409)
     key = f'web-retry:{run_id}'

@@ -96,14 +96,9 @@ class CapitalFollowupRun(_Run):
     question: str = ""
 
 
-class FeedbackRun(_QuestionWithHoldings):
-    intent: Literal["feedback"] = "feedback"
-    feedback: dict
-
-
 RunRequest = Annotated[
     UserQuestionRun | ContinuationRun | EventReviewRun | BatchScreenRun | DiscoveryScreenRun
-    | BlindSecondCheckRun | CapitalFollowupRun | FeedbackRun,
+    | BlindSecondCheckRun | CapitalFollowupRun,
     Field(discriminator="intent"),
 ]
 _RUN_ADAPTER = TypeAdapter(RunRequest)

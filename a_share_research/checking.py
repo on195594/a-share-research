@@ -332,7 +332,7 @@ def check(report: dict, material: Material) -> list[dict]:
     except evidence.EvidenceError as exc:
         return [{"where": "sources", "problem": str(exc), "type": "source_input"}]
     # An included disclosure needs a citation that will survive publication.
-    disposition_body = report if material.extra.get("feedback") else report | {"methods": None}
+    disposition_body = report | {"methods": None}
     problems = _disposition_problems(disposition_body, material.extra.get("events") or [], registry)
     summary = report.get("summary", "")
     if not summary.startswith(tuple(VERDICTS)):
@@ -344,11 +344,10 @@ def check(report: dict, material: Material) -> list[dict]:
     sections = [*SECTIONS]
     if material.extra.get("question") or report.get("answer"):
         sections.append("answer")
-    if material.extra.get("feedback") or "methods" in report:
+    if "methods" in report:
         sections.append("methods")
-    if not material.extra.get("feedback") or "checkpoints" in report:
-        sections.append("checkpoints")
-    if not material.extra.get("feedback") and (problem := forecasts.count_problem(report.get("checkpoints"))):
+    sections.append("checkpoints")
+    if problem := forecasts.count_problem(report.get("checkpoints")):
         problems.append({"where": "checkpoints", "problem": problem})
     item_sections = [(section, report.get(section)) for section in sections]
     prior_status = report.get("prior_status")
@@ -360,8 +359,7 @@ def check(report: dict, material: Material) -> list[dict]:
     elif "prior_status" in report:
         problems.append({"where": "prior_status", "problem": "本次没有旧议程（无 prior），不应输出 prior_status"})
     value = report.get("valuation")
-    val_problems = ([{"where": "valuation", "problem": p} for p in valuation.problems(value, material.table)]
-                    if not material.extra.get("feedback") or value is not None else [])
+    val_problems = [{"where": "valuation", "problem": p} for p in valuation.problems(value, material.table)]
     problems += val_problems
     if not val_problems:
         problems += _prior_valuation_drift(report, material)
@@ -371,9 +369,8 @@ def check(report: dict, material: Material) -> list[dict]:
         else:
             item_sections.append(("valuation.rationale", value.get("rationale")))
     stance = report.get("stance")
-    if not material.extra.get("feedback") or stance is not None:
-        problems += [{"where": "stance", "problem": p}
-                     for p in stances.problems(stance, material.table, None if val_problems else value, material.market_date)]
+    problems += [{"where": "stance", "problem": p}
+                 for p in stances.problems(stance, material.table, None if val_problems else value, material.market_date)]
     if isinstance(stance, dict):
         item_sections.append(("stance.text", [stance]))
     pricing = valuation.pricing_inputs(value)

@@ -36,13 +36,12 @@ def render_capital_system_prompt(active_profile: ActiveProfile) -> str:
 
 
 def schema_facts(material: PromptMaterial) -> dict:
-    facts = {key: bool(material.extra.get(key)) for key in ("question", "feedback", "prior", "events")}
+    facts = {key: bool(material.extra.get(key)) for key in ("question", "prior", "events")}
     anchor = (material.extra.get("prior") or {}).get("valuation_anchor") or {}
     facts["prior_anchored"] = bool(facts["prior"] and anchor.get("same_period_no_events") is True)
     facts["prior_pure"] = material.intent == "continuation"
-    if not facts["feedback"]:
-        base = forecasts.base_period(material.table)
-        facts.update(years=valuation.years(material.table), next_period=forecasts.next_period(base) if base else None)
+    base = forecasts.base_period(material.table)
+    facts.update(years=valuation.years(material.table), next_period=forecasts.next_period(base) if base else None)
     return facts
 
 

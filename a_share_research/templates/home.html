@@ -1,16 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros.html" import research_form %}
 {% from "_card.html" import summary_card %}
-{% macro review_items(rows) %}
-<ul class="list">
-{% for r in rows %}
-  <li><a href="/runs/{{ r.id }}">{{ r.name or r.code }} · {{ r.label }}</a>
-    <p class="small">原报告 <a href="/reports/{{ r.parent_id }}{{ r.anchor }}">{{ r.parent_id }} 对应内容</a></p>
-    <details><summary>核查问题</summary><p>{{ r.question }}</p></details>
-  </li>
-{% endfor %}
-</ul>
-{% endmacro %}
 {% macro plan_figures(p, shared) %}
 {% if p.comparable and p.horizon_years %}
 <dl class="card-keys plan-keys">
@@ -56,9 +46,6 @@
     {% if recommendation.trade_notice %}
     <div class="notice caution">
       <p>{{ recommendation.trade_notice }}</p>
-      {% if capital_actions and (not task or task.status == 'failed') %}
-      <div class="actions"><form method="post" action="/capital/decision" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn secondary" type="submit">按最新账本重算</button></form></div>
-      {% endif %}
     </div>
     {% endif %}
     {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
@@ -212,7 +199,7 @@
 </section>
 {% endif %}
 
-{% if active or pending or stale %}
+{% if active or stale %}
 <section aria-labelledby="attention">
   <h2 id="attention" tabindex="-1">待处理事项</h2>
 {% if active %}
@@ -226,11 +213,6 @@
   </ul>
 </div>
 {% endif %}
-  {% if pending %}
-    {{ review_items(pending[:3]) }}
-    {% if pending|length > 3 %}<details><summary>展开本页其余 {{ pending|length - 3 }} 项核查</summary>{{ review_items(pending[3:]) }}</details>{% endif %}
-    {% if pending_more %}<p class="hint">这里只显示最近 20 项，仍有更早事项。请从研究库进入公司档案查看历史核查。</p>{% endif %}
-  {% endif %}
 {% if stale %}
 {# One line for a calendar-wide state instead of the same flag on every company. #}
 <details class="attention-group">

@@ -1,9 +1,7 @@
 """Owner routes, original multipart evidence and the installed Skill over ASGI."""
 import asyncio
 import hashlib
-from io import BytesIO
 from pathlib import Path
-from zipfile import ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -127,18 +125,9 @@ def test_expired_ledger_session_returns_to_the_draft_after_login(web):
     assert resumed.headers["location"] == "/account/ledger/new"
 
 
-def test_skill_download_matches_the_mcp_version_and_repository_contents(web, owner_request, browser):
-    assert web.download_skill(page_request("/connections/skill.zip")).headers["location"] == "/login"
-    assert '/connections/skill.zip' in web.connections(owner_request("/connections")).body.decode()
-    reply = web.download_skill(owner_request("/connections/skill.zip"))
-    with ZipFile(BytesIO(reply.body)) as package:
-        files = {p.relative_to(skill_bundle.SKILL_DIR.parent).as_posix(): p.read_bytes()
-                 for p in skill_bundle.SKILL_DIR.rglob("*") if p.is_file()}
-        assert {name: package.read(name) for name in package.namelist()} == files
-        version = hashlib.sha256(package.read("a-share/SKILL.md")).hexdigest()[:12]
-    assert reply.media_type == "application/zip"
-    assert reply.headers["content-disposition"] == f'attachment; filename="a-share-{version}.zip"'
+def test_mcp_announces_the_repository_skill_version(web, browser):
     client, _ = browser
     token = api_keys.create(web.conn, 'structural-skill-reader')
+    version = hashlib.sha256((skill_bundle.SKILL_DIR / "SKILL.md").read_bytes()).hexdigest()[:12]
     instructions = rpc(client, token, "server/discover").json()["result"]["instructions"]
     assert f"a-share Skill 版本 {version}。" in instructions

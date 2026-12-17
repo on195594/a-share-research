@@ -64,19 +64,6 @@ def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tm
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before + 2
 
 
-def test_feedback_replays_original_run_and_rejects_changed_text(web, tmp_path, mcp_app):
-    token = api_keys.create(web.conn, 'feedback')
-    args = {'report_id': 39, 'request_id': 'check-claim', 'location': 'summary', 'text': '请核对原文依据。'}
-    before = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
-    with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
-        original = tool_data(tools, token, 'research_feedback', args)['data']
-        assert original['path'] == f"/runs/{original['run_id']}"
-        replay = tool_data(tools, token, 'research_feedback', args)['data']
-        assert (replay['run_id'], replay['path']) == (original['run_id'], original['path'])
-        assert tool_error(tools, token, 'research_feedback', args | {'text': '请核对期间。'})['code'] == 'conflict'
-    assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before + 1
-
-
 def test_owner_form_replays_the_accepted_short_name_during_directory_outage(web, monkeypatch):
     company = dict(web.conn.execute("SELECT company_key AS code, name AS zwjc FROM reports WHERE id=39").fetchone())
     monkeypatch.setattr(companies, 'stock_list', lambda: {company['code']: company})
@@ -109,12 +96,6 @@ def test_discovery_and_call_use_the_same_catalog(setup):
     with db.migrate_database(path) as conn:
         assert api_keys.revoke(conn, api_keys.authenticate(conn, token).key_id)
     assert rpc(client, token, 'tools/list').status_code == 401
-
-
-def test_method_search_refuses_blank_query(setup):
-    _, tokens, client = setup
-    invalid = tool_error(client, tokens['assistant'], 'research_methods', {'query': '  '})
-    assert invalid['code'] == 'invalid_arguments' and 'query' in invalid['message']
 
 
 def test_validation_errors_identify_field_and_reason(setup):
@@ -158,7 +139,7 @@ def test_upstream_failure_is_retryable(setup, monkeypatch, error):
     def unavailable(conn):
         raise error
 
-    monkeypatch.setattr(reading, 'pending_reviews', unavailable)
+    monkeypatch.setattr(reading, 'active_runs', unavailable)
     failure = tool_error(client, tokens['assistant'], 'research_queue')
     assert failure['code'] == 'unavailable' and '重试' in failure['message']
 
@@ -230,8 +211,6 @@ def test_retired_tools_routes_and_historical_runs_are_rejected_cleanly(web, tmp_
             for compact in (True, False):
                 err = tool_error(tools, token, 'research_status', {'run_id': run_id, 'compact': compact})
                 assert err['code'] == 'not_found' and '该类任务已下线' in err['message']
-        retry_err = tool_error(tools, token, 'research_retry', {'run_id': price_run})
-        assert retry_err['code'] == 'not_found' and '该类任务已下线' in retry_err['message']
 
     origin = {'Origin': web.settings.base_url}
     with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as browser:
@@ -243,7 +222,7 @@ def test_retired_tools_routes_and_historical_runs_are_rejected_cleanly(web, tmp_
         assert browser.post('/price', headers=origin, data={'code': '600519'}).status_code == 404
 
 
-def test_queue_retry_reports_batches_and_method_card_tools(web, tmp_path, mcp_app, monkeypatch):
+def test_queue_reports_and_batch_tools(web, tmp_path, mcp_app, monkeypatch):
     import json
     from pathlib import Path
 
@@ -254,11 +233,6 @@ def test_queue_retry_reports_batches_and_method_card_tools(web, tmp_path, mcp_ap
     with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
         queue = tool_data(tools, token, 'research_queue', {})['data']
         assert failed in [row['id'] for row in queue['active'] if row['status'] == 'failed']
-        retried = tool_data(tools, token, 'research_retry', {'run_id': failed})['data']
-        assert (retried['retry_of'], retried['kind'], retried['status']) == (failed, 'research', 'queued')
-        assert tool_data(tools, token, 'research_retry', {'run_id': failed})['data']['run_id'] == retried['run_id']
-        assert tool_error(tools, token, 'research_retry', {'run_id': retried['run_id']})['code'] == 'conflict'
-        assert failed not in [row['id'] for row in tool_data(tools, token, 'research_queue', {})['data']['active']]
 
         reports = tool_data(tools, token, 'research_reports', {'code': '600519'})['data']
         ids = [row['id'] for row in reports['reports']]
@@ -266,8 +240,7 @@ def test_queue_retry_reports_batches_and_method_card_tools(web, tmp_path, mcp_ap
         assert {row['input_mode'] for row in reports['reports']} == {'blind'}
         assert tool_data(tools, token, 'research_reports', {'code': '600519', 'page': 2})['data']['reports'] == []
         followups = tool_data(tools, token, 'research_report', {'report_id': 11})['data']['followups']
-        assert {(row['id'], row['status'], row['path']) for row in followups} >= {
-            (failed, 'failed', f'/runs/{failed}'), (retried['run_id'], 'queued', f"/runs/{retried['run_id']}")}
+        assert (failed, 'failed', f'/runs/{failed}') in {(row['id'], row['status'], row['path']) for row in followups}
 
         listed = tool_data(tools, token, 'research_batch_list', {})['data']['batches']
         assert next(row for row in listed if row['batch_id'] == batch)['status'] == 'queued'
@@ -290,13 +263,6 @@ def test_queue_retry_reports_batches_and_method_card_tools(web, tmp_path, mcp_ap
         assert 'batch' not in detail
         full = tool_data(tools, token, 'research_batch', {'batch_id': batch, 'compact': False})['data']['batch']
         assert full['groups']['Q20']['candidates'][0]['code'] == row['code'] and 'request_id' not in full
-
-        monkeypatch.setenv('METHOD_CARDS_DIR', str(tmp_path / 'unmounted'))
-        assert tool_data(tools, token, 'research_method', {'card': 'cyclical-earnings-normalization'})['data']['gaps']
-        monkeypatch.setenv('METHOD_CARDS_DIR', str(Path(__file__).parent / 'data/method-cards'))
-        card = tool_data(tools, token, 'research_method', {'card': 'cyclical-earnings-normalization'})['data']['card']
-        assert card['card'] == 'cyclical-earnings-normalization' and card['method']['text']
-        assert tool_error(tools, token, 'research_method', {'card': 'missing'})['code'] == 'not_found'
 
 
 def test_batch_request_replays_scoped_ids_and_owner_form_shares_the_admission(web, tmp_path, mcp_app, annual_clock):
@@ -429,8 +395,4 @@ def test_research_request_independent_flag_idempotency_and_exclusivity(web, tmp_
     with pytest.raises(service.RequestError) as exc_q:
         service.request_research(web.conn, 'direct', 'ind-q', '600519', question='自定义问题', independent=True)
     assert exc_q.value.status == 400
-    with pytest.raises(service.RequestError) as exc_fb:
-        service.submit(web.conn, '600519', 'ind-fb', parent_report_id=39,
-                       feedback={'location': 'summary', 'text': '核查'}, independent=True)
-    assert exc_fb.value.status == 400
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before + 1

@@ -97,7 +97,6 @@ def test_report_pages_render_for_reports_before_and_after_checkpoints(conn):
             str(escape(cite["quote"])) in html
             for risk in body["risks"] for cite in risk["cites"] if cite.get("quote")
         )
-        assert all(f'value="risks[{index}]"' in html for index in range(len(body["risks"])))
 
 
 def test_report_empty_risks_and_missing_summary_keep_unknown_explicit():

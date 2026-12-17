@@ -365,15 +365,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
 
     api_keys.enable_web_proxy(conn)
     proxy_panel = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent
-    rerun_form = proxy_panel.find('form', action='/capital/decision')
-    assert rerun_form is not None and rerun_form.find('button').get_text(strip=True) == '按最新账本重算'
-    conn.execute(
-        "INSERT INTO capital_decision_tasks(request_id,scope,close_day,ledger_version,created_by,created_at,status,calls) "
-        "VALUES (?,?,?,?,?,?,'queued','[]')",
-        (ledger.task_key(snapshot.account_scope, '2026-11-26', version=1), snapshot.account_scope, '2026-11-26', 1, creator, db.now()),
-    )
-    queued_panel = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent
-    assert queued_panel.find('form', action='/capital/decision') is None
+    assert proxy_panel.find('form', action='/capital/decision') is None
 
     later_snapshot = replace(snapshot, as_of=datetime.fromisoformat('2026-11-30T15:00:00+08:00'))
     later_keep = dict(decision='keep', changes=[], keep_reason='等待披露',

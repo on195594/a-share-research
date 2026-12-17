@@ -122,7 +122,6 @@ def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(rem
             data_schema = actual['outputSchema']['$defs'][ref]
             assert data_schema['properties'] and data_schema['additionalProperties'] is True
     assert 'account_evidence_recent' in catalog
-    assert catalog['research_retry']['annotations']['destructiveHint'] is True
     assert catalog['account_submit']['annotations']['destructiveHint'] is True
     assert catalog['account_evidence']['annotations']['destructiveHint'] is False
     assert catalog['account_evidence']['annotations']['idempotentHint'] is False
@@ -134,7 +133,7 @@ def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(rem
     with pytest.raises(ValidationError):
         # Synthetic malformed variant: queried_at must be str, not int.
         TOOLS['research_queue'].result.model_validate({
-            'data': {'active': [], 'pending_reviews': [], 'pending_more': False, 'queried_at': 1},
+            'data': {'active': [], 'queried_at': 1},
         })
 
 
@@ -195,15 +194,14 @@ def test_gate_preserves_reads_and_replays_original_write_when_capacity_returns(r
     gate = client.app.state.gate
     with closing(db.migrate_database(database[0])) as conn:
         load(conn)
-    args = dict(report_id=39, request_id='check-claim', location='summary', text='请核对原文依据。')
+    args = dict(request_id='gate-scan')
     with gate.slot():
         assert 'tools' in rpc(client, token, 'tools/list').json()['result']
         assert not call(client, token, 'research_queue').get('isError')
-        busy = call(client, token, 'research_feedback', args)
+        busy = call(client, token, 'research_scan_request', args)
         assert busy['isError'] and '重试' in busy['content'][0]['text']
-    receipt = call(client, token, 'research_feedback', args)['structuredContent']['data']
-    assert receipt['path'] == f"/runs/{receipt['run_id']}"
-    assert call(client, token, 'research_feedback', args)['structuredContent']['data']['run_id'] == receipt['run_id']
+    receipt = call(client, token, 'research_scan_request', args)['structuredContent']['data']
+    assert call(client, token, 'research_scan_request', args)['structuredContent']['data']['scan_id'] == receipt['scan_id']
 
 
 def test_chunked_json_over_limit_is_rejected_and_rest_transport_is_retired(remote, monkeypatch):
@@ -249,7 +247,7 @@ def test_tool_errors_keep_field_paths_and_hide_upstream_exceptions(remote, monke
     def upstream_unavailable(conn):
         raise ProviderTransportError('private upstream URL')
 
-    monkeypatch.setattr(reading, 'pending_reviews', upstream_unavailable)
+    monkeypatch.setattr(reading, 'active_runs', upstream_unavailable)
     failure = call(client, token, 'research_queue')
     assert failure['isError'] and '重试' in failure['content'][0]['text']
     assert 'private upstream URL' not in json.dumps(failure)

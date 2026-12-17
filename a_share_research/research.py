@@ -312,8 +312,7 @@ def _request_question(request: report_body.RunRequest, payload: dict) -> str:
             return render_prompt("discovery_question.j2", event=trigger, trap=trigger.get("windfall"),
                                  one_off=request.trigger.one_off).strip()
         return question or ""
-    if isinstance(request, (report_body.UserQuestionRun, report_body.ContinuationRun, report_body.FeedbackRun,
-                            report_body.CapitalFollowupRun)):
+    if isinstance(request, (report_body.UserQuestionRun, report_body.ContinuationRun, report_body.CapitalFollowupRun)):
         return request.question
     return ""
 
@@ -338,7 +337,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     except ValueError:
         raise runner_process.RunnerError("pipeline_error", "已存研究请求格式无效，请重新发起。") from None
     parent_id = holdings_snapshot = None
-    if isinstance(request, (report_body.UserQuestionRun, report_body.ContinuationRun, report_body.FeedbackRun)):
+    if isinstance(request, (report_body.UserQuestionRun, report_body.ContinuationRun)):
         parent_id, holdings_snapshot = request.parent_report_id, request.holdings_snapshot
         if request.holdings_context != (holdings_snapshot is not None):
             raise ResearchError("研究请求的输入模式与持仓快照不一致")
@@ -368,12 +367,10 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         material.extra["holdings_context"] = True
         material.extra["holdings_snapshot"] = holdings_snapshot
     material.extra["question"] = _request_question(request, payload)
-    material.extra["feedback"] = request.feedback if isinstance(request, report_body.FeedbackRun) else None
     independent = isinstance(request, report_body.BlindSecondCheckRun)
     material.extra["context"] = [] if independent else _research_context(
         conn, material.code, parent_id, holdings=holdings)
-    if not isinstance(request, report_body.FeedbackRun) and not (
-            isinstance(request, report_body.UserQuestionRun) and parent_id is not None):
+    if not (isinstance(request, report_body.UserQuestionRun) and parent_id is not None):
         if not independent and (prior := _prior_report(conn, material.code, run_id, holdings=holdings, parent_id=parent_id)):
             material.extra["prior"] = prior
             material.extra["prior_source_urls"] = _prior_source_urls(conn, prior["report_id"])
@@ -447,8 +444,6 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
     else:
         body |= published(report)
         body["answer"] = report.get("answer", [])
-        if material.extra.get("feedback"):
-            body["methods"] = report["methods"]
         if report.get("sources"):
             registry = material.source_registry()
             for source in report["sources"]:

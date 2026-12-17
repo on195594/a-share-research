@@ -121,15 +121,6 @@ def test_checkpoint_thresholds_must_come_from_cited_figures():
     assert [p["where"] for p in check(legacy, MATERIAL)] == ["checkpoints"]
 
 
-def test_feedback_reports_do_not_require_checkpoints():
-    material = deepcopy(MATERIAL)
-    material.extra = {"feedback": {"location": "risks[0]", "text": "核查现金流口径"}}
-    result = report(answer=[{"text": "经营现金流从924.64亿元降至615.22亿元。", "cites": [{"ref": "T.op_cash"}]}],
-                    methods=[])
-    del result["checkpoints"]
-    assert check(result, material) == []
-
-
 def test_question_thresholds_and_report_ids_are_terms_not_claims():
     material = deepcopy(MATERIAL)
     material.extra["question"] = "相对报告37，经营现金流是否仍高于600亿元？"

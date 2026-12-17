@@ -1508,32 +1508,6 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     assert overview.capital_scores(conn, 'real')['rows'] == []
 
 
-def test_web_capital_decision_rerun_route_csrf_and_before_close(ready_account, web_module, monkeypatch):
-    from bs4 import BeautifulSoup
-    from fastapi.testclient import TestClient
-
-    ctx, _ = ready_account
-    api_keys.enable_web_proxy(ctx.connection)
-    with TestClient(web_module.app, base_url=web_module.settings.base_url) as client:
-        assert client.post('/auth/dev', headers={'Origin': web_module.settings.base_url}, follow_redirects=False).status_code == 303
-        home = client.get('/')
-        assert home.status_code == 200
-        csrf = BeautifulSoup(home.text, 'html.parser').find('input', {'name': 'csrf'})['value']
-
-        origin = {'Origin': web_module.settings.base_url}
-        bad_csrf = client.post('/capital/decision', headers=origin, data={'csrf': 'invalid'}, follow_redirects=False)
-        assert bad_csrf.status_code == 403
-
-        ok = client.post('/capital/decision', headers=origin, data={'csrf': csrf}, follow_redirects=False)
-        assert ok.status_code == 303 and ok.headers['location'] == '/'
-        assert ctx.connection.execute("SELECT status FROM capital_decision_tasks").fetchone()[0] == 'queued'
-
-        # Before 15:00 on a trading day without a prior completed day triggers 409 error page.
-        monkeypatch.setattr(db, 'now', lambda: CLOSE.replace(hour=14).isoformat())
-        early = client.post('/capital/decision', headers=origin, data={'csrf': csrf}, follow_redirects=False)
-        assert early.status_code == 409 and '无法重新生成资金决定' in early.text
-
-
 def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_prompt_omits_manual_diffing(ready_account, web_module, monkeypatch):
     ctx, _ = ready_account
     conn = ctx.connection

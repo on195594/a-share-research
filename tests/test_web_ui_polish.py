@@ -58,7 +58,7 @@ def test_base_template_keeps_meta_refresh_and_applies_theme_before_paint(web):
 def test_home_rail_skips_figures_the_evaluation_could_not_value():
     alerts = {'urgent': [], 'review': [], 'watch': [], 'path': '/policy/evaluations/1', 'as_of': '2026-12-07T15:00:00+08:00',
               'figures': {'total_assets': None, 'cash': None, 'cash_pct': None, 'stop_risk_pct': None}}
-    base = dict(pending=[], pending_more=False, companies=[], active=[], batch=None)
+    base = dict(companies=[], active=[], batch=None)
     assert 'rail-portfolio-title' not in render('home.html', alerts=alerts, **base)
     alerts['figures'] |= {'total_assets': Decimal('1234567.8'), 'stop_risk_pct': Decimal('3.25')}
     html = render('home.html', alerts=alerts, **base)

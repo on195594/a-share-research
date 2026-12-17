@@ -111,7 +111,8 @@ def test_caller_can_use_a_request_id_already_owned_by_a_system_run(records, requ
     with pytest.raises(service.RequestError) as error:
         service.research_status(records, requester="web-owner", request_id=request_id)
     assert error.value.status == 404
-    run = service.request_feedback(records, "web-owner", 11, request_id, "summary", "请核对摘要依据。")["run_id"]
+    run = service.submit(records, row(records, 11)["code"], request_id, requester="web-owner",
+                         question="请核对摘要依据。", parent_report_id=11)
     assert run != system_run
     assert service.research_status(records, requester="web-owner", request_id=request_id)["id"] == run
 
@@ -215,26 +216,6 @@ def test_legacy_json_null_request_and_material_are_readable(records):
     assert service.report_view(records, 39)["question"] == ""
     assert service.report_view(records, 39, compact=True)["question"] == ""
     assert service.run_view(records, run_id=run)["diagnostics"]["gaps"]
-    assert records.total_changes == before
-
-
-def test_explicit_feedback_retry_and_read_only_recovery_coexist(records):
-    # Captured report 12/run 18 carries the original feedback; use the same failed
-    # lifecycle transition as the upstream retry tests, without running a worker.
-    records.execute("UPDATE reports SET passed = 0 WHERE id = 12")
-    records.execute("UPDATE runs SET status = 'failed' WHERE id = 18")
-    original = service.feedback_retry_payload(records.execute("SELECT * FROM runs WHERE id = 18").fetchone())
-    retried = service.retry_feedback(records, 18)
-    assert service.retry_feedback(records, 18) == retried
-    before = records.total_changes
-    view = service.research_status(records, run_id=retried, compact=False)
-    assert view["id"] == retried and view["status"] == "queued"
-    assert view["budget"]["automatic_paid_restart"] is False
-    assert records.total_changes == before
-    saved_request = json.loads(records.execute("SELECT request FROM runs WHERE id = ?", (retried,)).fetchone()[0])
-    assert saved_request["feedback"] == original["feedback"]
-    assert saved_request["parent_report_id"] == original["parent_report_id"]
-    assert service.report_view(records, 12, compact=True)["passed"] is False
     assert records.total_changes == before
 
 
@@ -368,9 +349,8 @@ def test_ordinary_submit_still_rejects_a_reused_request_id_with_different_conten
     conn.close()
 
 
-@pytest.mark.parametrize("extra", [{"parent_report_id": 11}, {"feedback": {"location": "summary", "text": "核查"}},
-                                   {"holdings_context": True}])
-def test_independent_submit_rejects_prior_feedback_or_holdings_inputs(tmp_path, extra):
+@pytest.mark.parametrize("extra", [{"parent_report_id": 11}, {"holdings_context": True}])
+def test_independent_submit_rejects_prior_or_holdings_inputs(tmp_path, extra):
     conn = db.migrate_database(tmp_path / "independent-guard.db")
     load(conn)
     with pytest.raises(service.RequestError, match="独立盲研不能同时指定") as error:

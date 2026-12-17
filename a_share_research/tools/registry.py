@@ -43,18 +43,6 @@ class CapitalRecommendation(Arguments):
     recommendation_id: int | None = Field(default=None, gt=0)
 
 
-class MethodQuery(Arguments):
-    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
-
-
-class MethodCard(Arguments):
-    card: str = Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
-
-
-class RunRetry(Arguments):
-    run_id: int = Field(gt=0)
-
-
 class ResearchSearch(Arguments):
     q: str = Field(max_length=100)
     code: str | None = Field(default=None, pattern=r'^[0-9]{6}$')
@@ -94,10 +82,6 @@ class ResearchStatus(Arguments):
     run_id: int | None = Field(default=None, gt=0, description='与 request_id 二选一')
     request_id: str | None = Field(default=None, min_length=1, max_length=128, description='与 run_id 二选一')
     compact: bool = True
-
-
-class ReportFeedback(service.FeedbackRequest):
-    report_id: int = Field(gt=0)
 
 
 class ScanRequest(Arguments):
@@ -475,19 +459,6 @@ class ResearchCardData(TypedDict):
 
 
 @with_config(_OPEN)
-class ResearchMethodsData(TypedDict):
-    cards: list[dict]
-    gaps: list[str]
-
-
-@with_config(_OPEN)
-class ResearchMethodData(TypedDict):
-    card: dict | None
-    path: str
-    gaps: list[str]
-
-
-@with_config(_OPEN)
 class ResearchReportData(TypedDict):
     version: str
     id: int
@@ -529,8 +500,6 @@ class CompanyLookupData(TypedDict):
 @with_config(_OPEN)
 class ResearchQueueData(TypedDict):
     active: list[dict]
-    pending_reviews: list[dict]
-    pending_more: bool
     queried_at: str
 
 
@@ -684,20 +653,9 @@ def _queue_run(submit, ctx: Context, args: BaseModel) -> Payload:
     return Payload(data=summary | receipt | {'request_id': args.request_id})
 
 
-def _retry(ctx: Context, args: RunRetry) -> Payload:
-    run_id = service.retry_run(ctx.connection, args.run_id)
-    return Payload(data=service.run_summary(ctx.connection, run_id) | service.run_link(run_id)
-                   | {'retry_of': args.run_id})
-
-
 def _research_queue(ctx: Context, args: Arguments) -> Payload:
-    pending, more = reading.pending_reviews(ctx.connection)
-    listed = {row['id'] for row in pending}
-    active = [dict(row) | service.run_link(row['id']) for row in reading.active_runs(ctx.connection)
-              if row['id'] not in listed]
-    reviews = [row | {'path': f"/reports/{row['parent_id']}{row['anchor']}", 'run_path': f"/runs/{row['id']}"}
-               for row in pending]
-    return Payload(data=dict(active=active, pending_reviews=reviews, pending_more=more, queried_at=db.now()))
+    active = [dict(row) | service.run_link(row['id']) for row in reading.active_runs(ctx.connection)]
+    return Payload(data=dict(active=active, queried_at=db.now()))
 
 
 REPORTS_PAGE = 50
@@ -849,33 +807,6 @@ def _research_coverage(ctx: Context, args: Arguments) -> TradeRows:
         return TradeRows(rows=ledger.research_available_at_trade(conn, account_id))
 
 
-def _method_catalog() -> tuple[list[dict], list[str]]:
-    from a_share_research.research_tools import method_cards, method_cards_dir
-
-    root = method_cards_dir()
-    if not root.is_dir():
-        return [], ['方法卡目录未挂载，请检查 METHOD_CARDS_DIR']
-    catalog = method_cards(root)
-    return catalog, [] if catalog else ['方法卡目录没有可用卡片，请检查已审核卡的 stable 状态']
-
-
-def _research_methods(ctx: Context, args: MethodQuery) -> Payload:
-    from a_share_research.research_tools import research_methods
-
-    catalog, gaps = _method_catalog()
-    if not catalog:
-        return Payload(data=dict(cards=[], gaps=gaps))
-    return Payload(data=dict(cards=research_methods(ctx.connection, args.query, catalog=catalog), gaps=[]))
-
-
-def _research_method(ctx: Context, args: MethodCard) -> Payload:
-    catalog, gaps = _method_catalog()
-    card = next((item for item in catalog if item['card'] == args.card), None)
-    if card is None and not gaps:
-        raise ToolError('not_found', '没有找到这张方法卡；可用 research_methods 按关键词检索', 404)
-    return Payload(data=dict(card=card, path=f'/methods/{args.card}', gaps=gaps))
-
-
 def _ledger_view(read, ctx: Context, args: Arguments) -> Payload:
     ledger.authorize(ctx.connection, ctx.principal)
     return Payload(data=read(ctx.connection, **dict(args)))
@@ -961,22 +892,15 @@ _TOOLS = (
           service.ResearchRequest, Payload, partial(_queue_run, service.request_research), access='write', collects=True),
     _tool('research_status', '按任务编号或原凭据的请求编号查询研究状态，compact=false 展开诊断与预算',
           ResearchStatus, ResearchStatusData, _research_status),
-    _tool('research_feedback', '按报告段落提交纠错，返回核查任务编号、状态和进度页',
-          ReportFeedback, Payload, partial(_queue_run, service.request_feedback), access='write'),
     _tool('research_card', '读取指定公司论点卡', Company, ResearchCardData,
           lambda c, a: Payload(data=service.company_card(c.connection, a.code))),
-    _tool('research_methods', '按空格分隔的关键词检索最多五张已审核方法卡，返回标题、含适用条件的正文与来源链接',
-          MethodQuery, ResearchMethodsData, _research_methods),
     _tool('research_report', '读取报告及证据', Report, ResearchReportData, _research_report),
     _tool('research_reports', '分页列出指定公司的研究报告编号、期间、复核结果与结论，新报告在前；默认只列盲研究',
           CompanyReports, CompanyReportsData, _company_reports),
     _tool('research_company_lookup', '按六位代码或简称片段在巨潮目录中查找公司，重名时返回候选',
           CompanyLookup, CompanyLookupData, _company_lookup, collects=True),
-    _tool('research_method', '按卡片编号读取一张已审核方法卡全文与来源', MethodCard, ResearchMethodData, _research_method),
-    _tool('research_queue', '读取排队、运行中与近期未重试的失败任务，以及未闭环的报告纠错核查',
+    _tool('research_queue', '读取排队、运行中与近期未重试的失败任务',
           Arguments, ResearchQueueData, _research_queue),
-    _tool('research_retry', '按原输入重试已失败的研究或纠错核查；同一失败任务重复调用返回同一新任务',
-          RunRetry, Payload, _retry, access='write', destructive=True),
     _tool('research_scan_request', '按原凭据与请求编号提交或找回扫描，采集由 worker 执行',
           ScanRequest, Payload, _request_scan, access='write'),
     _tool('research_scan_read', '读取扫描状态、事件数和缺口，compact=false 展开事件及通知',

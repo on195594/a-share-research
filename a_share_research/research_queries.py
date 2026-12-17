@@ -264,11 +264,11 @@ def request_intent(request: str | None) -> dict:
 
 
 def validate_independent(independent: bool, *, question: str = "", parent_report_id: int | None = None,
-                          feedback: dict | None = None, holdings_context: bool | None = None) -> None:
+                          holdings_context: bool | None = None) -> None:
     """Reject competing research intents on an independent blind request."""
     if independent and (bool(question.strip()) or parent_report_id is not None
-                        or feedback is not None or holdings_context is True):
-        raise RequestError("独立盲研不能同时指定自定义问题、前序报告、反馈核查或知仓上下文", 400)
+                        or holdings_context is True):
+        raise RequestError("独立盲研不能同时指定自定义问题、前序报告或知仓上下文", 400)
 
 
 def submission_code(code: str, request_id: str, question: str = "", *, parent_report_id: int | None = None) -> str:

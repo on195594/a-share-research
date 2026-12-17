@@ -6,7 +6,7 @@
 
 - **异动归因**：季报或重大事项期检索最新公告与减持进展。单日跌幅 ≥3% 或跑输同日行业指数 ≥2pts 时，结合公告与同日板块表现归类为**已公告利空**、**行业同步**或**暂无公开原因**（给出次日开盘前复核节点，缺板块对比时注明次日补查）；归因用于辅助复盘，快照已触发的规则照常执行。
 - **论点卡与报告时效**：直接复用 `policy_monitor` 快照中的 `research` 与 `review_prompts`。卡片标“待复核”（或触发 `research_thesis_review`）时，从 `pending_events` 列出待核事件并按 `report_id` 调 `research_report` 核对原报告证据，暂停引用该卡估值区间（独立止损 `trade_candidate` 照常保留）。先读 `compact=true` 摘要，核对原文页或财务表时切 `compact=false`：区分报告形成日边界（`valuation_calc.boundary`）与最新收盘滚动边界（`current.valuation.boundary`），以 `evidence.market_date`、`announcement_searches.until` 与财报期判断时效，续研报告核对 `continuation.baseline_status`（`previous_checkpoints`、`table_changes`），未通过报告读取 `diagnostics.problems`、`gaps` 与 `next_step`，完整保留 `open_questions`、报告 ID 及页码/期间出处。
-- **发起研究与纠错**：遇新披露、关键缺口或实质错误时，调用 `research_request`（接续传 `parent_report_id`）或 `research_feedback`（填段落或下标 `location`），仅传入公开研究问题与证据并返回 `run_id` 及进度链接，待复核通过后引用新报告。`stance_add_trigger` 作为首批建仓后的加仓参考检查点（定仓见 [组合风险指南](portfolio-risk.md)）。
+- **发起研究**：遇新披露、关键缺口或实质错误时，调用 `research_request`（接续或质疑原报告时传 `parent_report_id` 并在问题中写明疑点），仅传入公开研究问题与证据并返回 `run_id` 及进度链接，待复核通过后引用新报告。`stance_add_trigger` 作为首批建仓后的加仓参考检查点（定仓见 [组合风险指南](portfolio-risk.md)）。
 
 ## 二、C 框架止损前置检查
 

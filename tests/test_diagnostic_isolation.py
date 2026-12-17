@@ -143,7 +143,6 @@ def test_report_labels_diagnostics_and_offers_only_valid_actions(stored, kind):
                   comparison=reading.comparison(conn, saved), followups=[])
     assert ("历史已下线类型记录" in html) == (kind == "diagnostic")
     assert ('name="parent_report_id"' in html) == (kind == "research")
-    assert ('action="/reports/500/feedback"' in html) == (kind == "research")
 
 
 REAL = json.loads((Path(__file__).parent / "data/valuation-warning-reports-20261105.json").read_text())["reports"]

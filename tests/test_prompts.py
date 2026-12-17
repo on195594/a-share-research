@@ -59,7 +59,6 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
     mat = material()
     draft = BODY[39]
     mat.extra["catalog"] = {key: item["document"] for key, item in draft["sources"].items()}
-    feedback = json.loads((DATA / "research-methods.json").read_text())["reports"][1]["request"]["feedback"]
     events = [row["raw"] for row in json.loads((DATA / "periodic-announcements.json").read_text())["items"]
               if row["code"] == mat.code[:6]]
     cards = method_cards(DATA / "method-cards")
@@ -70,7 +69,7 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
                 review_prompt(case, draft, review_request))
 
     baseline = stages(mat)
-    for field, value in (("question", draft["question"]), ("feedback", feedback), ("prior", draft["prior"]),
+    for field, value in (("question", draft["question"]), ("prior", draft["prior"]),
                          ("events", events), ("method_catalog", cards)):
         case = deepcopy(mat)
         assert value

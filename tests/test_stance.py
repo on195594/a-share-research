@@ -38,13 +38,10 @@ def test_fixture_stance_passes_and_schema_names_next_period():
     assert '"stance"' in schema and '"period": "2026-09-30"' in schema and 'probability' in schema
 
 
-def test_missing_stance_required_except_feedback():
+def test_missing_stance_is_rejected():
     draft = report()
     del draft['stance']
     assert any(p['where'] == 'stance' for p in checking.check(draft, MATERIAL))
-    mat = deepcopy(MATERIAL)
-    mat.extra['feedback'] = {'location': 'summary', 'text': '核查'}
-    assert not any(p['where'] == 'stance' for p in checking.check(draft, mat))
 
 
 @pytest.mark.parametrize('change,needle', [

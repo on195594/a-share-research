@@ -59,7 +59,6 @@ def test_tool_research_uses_the_requested_holdings_context(conn, monkeypatch):
         'research_request': {'code': '603606', 'request_id': 'aware-1', 'holdings_context': True},
         'research_status': {'run_id': aware_run},
         'research_report': {'report_id': aware},
-        'research_feedback': {'report_id': aware, 'location': 'summary', 'text': '核对结论', 'request_id': 'fb-1'},
     }
     assert invoke(context, 'research_report', {'report_id': blind})['data']['input_mode'] == 'blind'
     assert invoke(context, 'research_report', {'report_id': aware})['data']['input_mode'] == 'holdings_context'
@@ -68,9 +67,6 @@ def test_tool_research_uses_the_requested_holdings_context(conn, monkeypatch):
     request = json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (queued['run_id'],)).fetchone()[0])
     # No ledger is bound in this database: the position is unknown, never presumed unheld.
     assert request['holdings_context'] is True and request['holdings_snapshot']['status'] == 'unverified'
-    checked = invoke(context, 'research_feedback', calls['research_feedback'])['data']
-    feedback = json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (checked['run_id'],)).fetchone()[0])
-    assert feedback['holdings_context'] is True and feedback['holdings_snapshot']['status'] == 'unverified'
 
 
 def test_mcp_status_reads_blind_and_holdings_runs(conn, tmp_path, monkeypatch, mcp_app):
@@ -102,22 +98,17 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
     blind = _latest_blind(web.conn, '603606')
     aware = _aware_copy(web.conn, blind, '2026-11-26T10:00:00+08:00')
     run = service.submit(web.conn, '603606', 'retry-aware', holdings_context=True)
-    feedback = service.request_feedback(web.conn, 'web-owner', aware, 'feedback', 'summary', '核对结论')['run_id']
-    for task in (run, feedback):
-        db.update_run(web.conn, task, status='failed')
+    db.update_run(web.conn, run, status='failed')
     proxy_id = api_keys.enable_web_proxy(conn)
     conn.execute("UPDATE account_books SET is_bound=0 WHERE is_bound=1")
     assert not web._holdings_actions()  # Proxy configured without a bound ledger.
     ledger.bind_account(conn, 'a')
     assert api_keys.revoke(conn, proxy_id)
     initial = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
-    for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, csrf),
-                     web.submit_feedback(request, aware, 'summary', '核对', 'new-feedback', csrf)):
-        assert response.status_code == 403
+    assert web.retry_run(request, run, csrf).status_code == 403
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == initial
     html = web.report_page(request, aware).body.decode()
-    assert 'name="parent_report_id"' not in html and f'action="/reports/{aware}/feedback"' not in html
-    assert "通过 MCP 发起" in html and "通过 MCP 提交知仓报告的核查" in html
+    assert 'name="parent_report_id"' not in html and "通过 MCP 发起" in html
     html = web.run_page(request, run).body.decode()
     assert '受理时冻结持仓快照（未持有）' in html
     assert '受理时冻结持仓快照' not in web.report_page(request, blind).body.decode()  # blind is the unstated default
@@ -126,18 +117,14 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
     assert not web._holdings_actions()  # A bound ledger alone cannot enable the proxy.
     assert api_keys.enable_web_proxy(conn) == proxy_id
     assert web._holdings_actions()
-    html = web.report_page(request, aware).body.decode()
-    assert 'name="parent_report_id"' not in html and f'action="/reports/{aware}/feedback"' in html
-    for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, csrf),
-                     web.submit_feedback(request, aware, 'summary', '核对', 'new-feedback', csrf)):
-        assert response.status_code == 303
-        assert service.run_input_mode(conn, int(response.headers['location'].split('/')[-1])) == 'holdings_context'
+    assert 'name="parent_report_id"' not in web.report_page(request, aware).body.decode()
+    response = web.retry_run(request, run, csrf)
+    assert response.status_code == 303
+    assert service.run_input_mode(conn, int(response.headers['location'].split('/')[-1])) == 'holdings_context'
 
     assert api_keys.revoke(conn, proxy_id)
     count = conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
-    for response in (web.retry_run(request, run, csrf), web.retry_feedback(request, feedback, csrf),
-                     web.submit_feedback(request, aware, 'summary', '核对', 'new-feedback', csrf)):
-        assert response.status_code == 403
+    assert web.retry_run(request, run, csrf).status_code == 403
     assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == count
 
 
@@ -341,15 +328,11 @@ def test_blind_inputs_and_readers_never_use_a_holdings_report(conn):
     assert service.report_view(conn, blind)['holdings_snapshot'] is None
 
 
-def test_feedback_follows_the_parent_mode_and_blind_never_descends_from_holdings(conn):
+def test_blind_never_descends_from_holdings(conn):
     blind = _latest_blind(conn, '603606')
     aware = _aware_copy(conn, blind, '2026-11-26T10:00:00+08:00')
     with pytest.raises(service.RequestError) as error:
         service.submit(conn, '603606', 'blind-child', parent_report_id=aware, question='追问')
-    assert error.value.status == 409
-    with pytest.raises(service.RequestError) as error:
-        service.submit(conn, '603606', 'switch', parent_report_id=blind, holdings_context=True,
-                       feedback={'location': 'summary', 'text': '核对'})
     assert error.value.status == 409
     # A holdings-aware follow-up may build on blind research; it projects only public request fields.
     child = service.submit(conn, '603606', 'aware-child', parent_report_id=blind, holdings_context=True, question='追问')

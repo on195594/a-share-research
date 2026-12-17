@@ -245,7 +245,7 @@ def test_home_cards_only_the_shortlist_and_states_stale_coverage_once(tmp_path):
     due = ('2026-09-30', '2026 年三季报')
     stale = [c for c in cards if c['coverage'] < due[0]]
     assert stale
-    html = render('home.html', companies=cards, stale=stale, due=due, pending=[], pending_more=False, active=[])
+    html = render('home.html', companies=cards, stale=stale, due=due, active=[])
     assert re.findall(r'id="card-([^"]+)"', html) == [cards[0]['code']]
     assert 'href="/research-library">在研究库查看全部公司与历史判断' in html
     assert html.count('未覆盖 2026 年三季报') == 1 and f'{len(stale)} 家公司的研究资料未覆盖' in html

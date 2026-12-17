@@ -11,73 +11,24 @@ from support.templates import render
 from support.web import browser_request
 
 
-def test_failed_feedback_form_submission_retry_failure_then_success_closes_group(web):
+def test_historical_feedback_stays_readable_but_never_retries(web):
     request, csrf = browser_request(web)
-    original = dict(web.conn.execute('SELECT * FROM reports WHERE id=12').fetchone())
-    original.pop('company_key')  # generated; cannot be written back
-    payload = json.loads(web.conn.execute('SELECT request FROM runs WHERE id=18').fetchone()[0])
+    html = web.report_page(request, 12).body.decode()
+    assert '核查原报告的' in html and '/feedback' not in html and '/retry' not in html
+    web.conn.execute("UPDATE runs SET status='failed' WHERE id=18")
     web.conn.execute('DELETE FROM reports WHERE id=12')
-    web.conn.execute("UPDATE runs SET status='failed' WHERE id=18")
-    before = web.conn.total_changes
-    assert web.retry_feedback(request, 18, csrf='invalid').status_code == 403
-    assert web.conn.total_changes == before
-    response = web.retry_feedback(request, 18, csrf=csrf)
-    assert response.status_code == 303
-    first = int(response.headers['location'].split('/')[-1])
-    assert json.loads(web.conn.execute('SELECT request FROM runs WHERE id=?', (first,)).fetchone()[0]) == payload
-    # Web and MCP retries of one failed check share the task keyed by the failed run.
-    assert service.retry_run(web.conn, 18) == first
-    assert web.retry_feedback(request, 18, csrf=csrf).headers['location'] == response.headers['location']
-    assert [r['id'] for r in reading.pending_reviews(web.conn)[0]] == [first]
-    # Local result stub: the first retry fails, without a worker or model.
-    web.conn.execute("UPDATE runs SET status='failed' WHERE id=?", (first,))
-    second = int(web.retry_feedback(request, first, csrf=csrf).headers['location'].split('/')[-1])
-    # A successful ordinary study cannot close the explicitly different request.
-    ordinary = service.submit(web.conn, '600519', 'ordinary-again')
-    web.conn.execute('UPDATE reports SET run_id=? WHERE id=5', (ordinary,))
-    web.conn.execute("UPDATE runs SET status='done' WHERE id=?", (ordinary,))
-    assert [r['id'] for r in reading.pending_reviews(web.conn)[0]] == [second]
-    # Return the actual captured successful response as the retry's isolated result.
-    original['run_id'] = second
-    web.conn.execute(f"INSERT INTO reports ({','.join(original)}) VALUES ({','.join('?' for _ in original)})", tuple(original.values()))
-    web.conn.execute("UPDATE runs SET status='done' WHERE id=?", (second,))
-    assert reading.pending_reviews(web.conn) == ([], False)
-    assert web.run_page(request, second).headers['location'] == '/reports/12'
-
-
-def test_failed_feedback_with_report_also_has_retry_and_revalidates_parent(web):
-    request, csrf = browser_request(web)
-    web.conn.execute("UPDATE runs SET status='failed' WHERE id=18")
-    body = json.loads(web.conn.execute('SELECT body FROM reports WHERE id=12').fetchone()[0])
-    body['facts'] = {}
-    web.conn.execute('UPDATE reports SET passed=0,body=? WHERE id=12', (json.dumps(body),))
-    assert web.run_page(request, 18).headers['location'] == '/reports/12'
-    assert 'action="/runs/18/retry-feedback"' in web.report_page(request, 12).body.decode()
     before = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
-    web.conn.execute('DELETE FROM reports WHERE id=11')
-    assert web.retry_feedback(request, 18, csrf=csrf).status_code == 404
+    with pytest.raises(service.RequestError) as refused:
+        service.retry_run(web.conn, 18)
+    assert refused.value.status == 410
+    assert web.retry_run(request, 18, csrf=csrf).status_code == 410
+    assert 'action="/runs/18/retry"' not in web.run_page(request, 18).body.decode()
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before
-
-
-def test_retry_rejects_ordinary_completed_replay_and_incomplete_records(web):
-    for run_id in (17, 18):  # ordinary and completed feedback
-        with pytest.raises(service.RequestError):
-            service.retry_feedback(web.conn, run_id)
-    web.conn.execute("UPDATE runs SET status='failed' WHERE id=17")
-    request, _ = browser_request(web)
-    web.conn.execute('DELETE FROM reports WHERE id=11')
-    html = web.run_page(request, 17).body.decode()
-    assert 'action="/runs/17/retry"' in html and '/retry-feedback' not in html
-    web.conn.execute("UPDATE runs SET status='failed',replay_of=18,identity=? WHERE id=18", (json.dumps({'replay_of': 18}),))
-    with pytest.raises(service.RequestError): service.retry_feedback(web.conn, 18)
-    web.conn.execute("UPDATE runs SET replay_of=NULL,identity=NULL,request=json_remove(request, '$.feedback') WHERE id=18")
-    with pytest.raises(service.RequestError): service.retry_feedback(web.conn, 18)
 
 
 def test_home_retains_typed_question_on_error():
     question = '现金流是否一致？'
-    html = render('home.html', pending=[{'id': 18, 'parent_id': 11}], pending_more=False, companies=[],
-                  active=[], batch=None, error='请重新选择', question=question)
+    html = render('home.html', companies=[], active=[], batch=None, error='请重新选择', question=question)
     assert question in html and '请重新选择' in html
 
 
@@ -146,13 +97,6 @@ def test_search_explains_fallback_and_null_legacy_request_renders(web):
 def test_failed_task_leaves_home_list_once_asked_again_or_stale(web, monkeypatch):
     ids = lambda: [r['id'] for r in reading.active_runs(web.conn)]
     fail = lambda run: web.conn.execute("UPDATE runs SET status='failed' WHERE id=?", (run,))
-    # A feedback retry takes a fresh form request id, so only its saved request identifies it.
-    feedback = service.submit(web.conn, '600519', 'feedback-failure', parent_report_id=11,
-                              feedback={'location': 'summary', 'text': '核查一下'})
-    fail(feedback)
-    assert feedback in ids()
-    fail(service.retry_feedback(web.conn, feedback))
-    assert feedback not in ids()
     # The same company can be requested by its short name and then by its code.
     company = dict(web.conn.execute('SELECT company_key AS code, name AS zwjc FROM reports WHERE id=11').fetchone())
     monkeypatch.setattr(companies, 'stock_list', lambda: {company['code']: company})

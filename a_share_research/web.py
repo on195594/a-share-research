@@ -18,14 +18,14 @@ from typing import Annotated, Self, get_args
 from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, FastAPI, Form, Request, Query
-from fastapi.responses import HTMLResponse, RedirectResponse, Response, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from a_share_research import report as report_body
 from a_share_research import charts, db, batches, companies as company_data, service, reading
-from a_share_research import api_keys, oauth, oauth_store, skill_bundle, template_filters
+from a_share_research import api_keys, oauth, oauth_store, template_filters
 from a_share_research.core import stock_codes
 from a_share_research import web_account, web_auth
 from a_share_research.web_auth import LEDGER_RETURN_COOKIE, login_required
@@ -175,14 +175,6 @@ def connections_page(request: Request, session: str, status: int = 200, **fields
 def connections(request: Request):
     session = current_session(request)
     return connections_page(request, session) if session else login_required()
-
-
-@pages.get("/connections/skill.zip")
-def download_skill(request: Request):
-    if not current_session(request):
-        return login_required()
-    return Response(skill_bundle.archive(), media_type="application/zip", headers={
-        "Content-Disposition": f'attachment; filename="a-share-{skill_bundle.version()}.zip"'})
 
 
 @pages.post("/connections/models")
@@ -455,34 +447,18 @@ def home_page(request: Request, session: str, status: int = 200, **context) -> H
         alerts = overview.portfolio_alerts(conn)
     latest = reading.latest_reports(conn)
     companies = [r for r in latest if r["own"]]
-    pending, pending_more = reading.pending_reviews(conn)
     cards = reading.report_cards(conn, companies)
-    listed = {r['id'] for r in pending}
     due = company_data.due_report(datetime.now(db.SHANGHAI).date())
     return render(request, "home.html", session, status, companies=cards, **capital, alerts=alerts,
                   capital_actions=_holdings_actions(request),
                   stale=[c for c in cards if c["coverage"] and c["coverage"] < due[0]], due=due,
-                  pending=pending, pending_more=pending_more,
-                  active=[r for r in reading.active_runs(conn) if r['id'] not in listed], **context)
+                  active=reading.active_runs(conn), **context)
 
 
 @pages.get("/")
 def home(request: Request):
     session = current_session(request)
     return home_page(request, session, request_id=uuid.uuid4().hex) if session else login_required()
-
-
-@pages.post("/capital/decision")
-async def request_capital_decision(request: Request):
-    form = await request.form()
-    session = current_session(request)
-    if error := owner_form_error(request, session, str(form.get("csrf", ""))):
-        return error
-    try:
-        await web_account.invoke(request, "capital_decision_request", {})
-    except ToolError as exc:
-        return message(request, session, "无法重新生成资金决定", str(exc), exc.status)
-    return RedirectResponse("/", status_code=303)
 
 
 @pages.post("/research")
@@ -540,7 +516,6 @@ def run_page(request: Request, run_id: int):
                   blocker_text=blocker_text, blocker_key=blocker_key,
                   diagnostics=service.run_view(conn, run_id=run_id)["diagnostics"]
                   if run["status"] == "failed" else None,
-                  feedback_retry=service.feedback_retry_payload(run) is not None,
                   retry=service.retry_view(run),
                   mode=service.mode_view(run["request"]), holdings_actions=_holdings_actions(request),
                   request_id=uuid.uuid4().hex)
@@ -563,11 +538,6 @@ def _retry_page(request: Request, run_id: int, csrf: str, retry, expired: str, t
 @pages.post('/runs/{run_id}/retry')
 def retry_run(request: Request, run_id: int, csrf: str = Form('')):
     return _retry_page(request, run_id, csrf, service.retry_run, '请返回任务页面重新提交。', '无法重试')
-
-
-@pages.post('/runs/{run_id}/retry-feedback')
-def retry_feedback(request: Request, run_id: int, csrf: str = Form('')):
-    return _retry_page(request, run_id, csrf, service.retry_feedback, '请返回核查任务重新提交。', '无法重试核查')
 
 
 def _elapsed(run) -> int | None:
@@ -609,7 +579,6 @@ def report_page(request: Request, report_id: int):
                   source_view=report_source_view(body, (json.loads(run["material"] or "{}") or {}).get("data")),
                   figures=charts.financial_charts(body, fin), vitals=charts.vitals(body["series"]),
                   peer_snapshots=reading.peer_snapshots(body) if row['passed'] else [],
-                  feedback_retry=service.feedback_retry_payload(run) is not None,
                   retry=service.retry_view(run),
                   feedback=feedback, feedback_label=feedback_label, comparison=comparison,
                   replay_of=body.get("replay_of") or run["replay_of"], mode=service.mode_view(run["request"]),
@@ -620,22 +589,6 @@ def report_page(request: Request, report_id: int):
                   prior_agenda=reading.prior_agenda(conn, body) if row['passed'] else [],
                   followups=reading.followups(conn, row['code'], report_id),
                   usage=reading.run_usage(conn, row["run_id"]))
-
-
-@pages.post("/reports/{report_id}/feedback")
-def submit_feedback(request: Request, report_id: int, location: str = Form(""), text: str = Form(""),
-                    request_id: str = Form(""), csrf: str = Form("")):
-    conn = _page_conn(request)
-    session = current_session(request)
-    if error := owner_form_error(request, session, csrf, "请返回报告重新提交。"):
-        return error
-    if refused := _holdings_refusal(request, session, service.report_input_mode(conn, report_id)):
-        return refused
-    try:
-        result = service.request_feedback(conn, "web-owner", report_id, request_id, location, text)
-    except service.RequestError as exc:
-        return message(request, session, "无法提交核查请求", str(exc), exc.status)
-    return RedirectResponse(result["path"], status_code=303)
 
 
 @pages.get('/scans/weekly')

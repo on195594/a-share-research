@@ -288,8 +288,6 @@ def test_output_schema_does_not_contain_relative():
     from a_share_research.prompts import output_schema
     schema = output_schema(MATERIAL)
     assert '"relative"' not in schema
-    feedback = MATERIAL.__class__(**{**MATERIAL.__dict__, "extra": {"feedback": {"location": "risks[0]", "text": "x"}}})
-    assert '"relative"' not in output_schema(feedback)
 
 
 def test_draft_submission_tools_reject_relative_call():

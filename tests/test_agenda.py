@@ -155,12 +155,6 @@ def test_status_entries_can_be_corrected_and_compact_readers_can_explain_them(tm
     view = service.report_view(conn, 39, compact=True)
     assert view["report"]["prior_status"] == body["prior_status"] and view["report"]["prior"]["report_id"] == 37
     assert view["continuation"]["previous_risks"] == BODY[37]["risks"]
-    queued = service.submit(conn, "603606", "agenda-feedback", parent_report_id=39,
-                            feedback={"location": "prior_status[0]", "text": "状态判断有误"})
-    assert queued
-    with pytest.raises(service.RequestError):
-        service.submit(conn, "603606", "agenda-feedback-2", parent_report_id=39,
-                       feedback={"location": "prior_status[1]", "text": "越界"})
     target = _research_context(conn, "603606.SH", 39)[0]
     assert target["claims_to_recheck"]["prior_status"] == body["prior_status"]
     # risks[0] names the prior report's item, which this report's own risks[0] is not.
@@ -196,6 +190,6 @@ def test_the_report_page_shows_old_wording_status_and_sources_and_older_reports_
     section = section[:section.index("</section>")]
     assert 'id="claim-prior_status-0"' in section and "仍存在" in section and "旧风险第 1 条" in section
     assert str(escape(BODY[37]["risks"][0]["text"])) in section and 'class="source"' in section
-    assert 'href="#prior-status"' in html and 'value="prior_status[0]"' in html
+    assert 'href="#prior-status"' in html
     assert 'id="prior-status"' not in page(BODY[39], [])
     conn.close()

@@ -7,13 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import api_keys, db, service
+from a_share_research import db, service
 from a_share_research.checking import check
 from a_share_research.research import _research_context
 from a_share_research.research_tools import (
     ResearchTools, method_cards, method_catalog, research_methods, run_method_catalog,
 )
-from a_share_research.tools.registry import Context, invoke, visible_tools
 from support.reports import MATERIAL, report
 
 CARDS = Path(__file__).parent / "data/method-cards"  # real card copied from the shared wiki, 2026-11-14
@@ -53,9 +52,6 @@ def test_only_completed_revision_replaces_the_target_method(tmp_path):
     assert material.extra["methods_used"] == retrieved
     assert method_catalog(conn) != frozen
     assert method_catalog(conn, before=CAPTURED[0]["created_at"]) == frozen
-    feedback_id = service.submit(conn, "600519", "method-review", parent_report_id=12,
-                                 feedback={"location": "methods[0]", "text": CAPTURED[1]["request"]["feedback"]["text"]})
-    assert feedback_id > 18
     conn.close()
 
 
@@ -67,7 +63,7 @@ def test_method_claims_must_have_evidence_in_this_material():
     assert check(report(methods=[]), MATERIAL) == []
 
 
-def test_only_feedback_publishes_methods_from_a_reviewed_draft(tmp_path, monkeypatch):
+def test_research_never_publishes_methods_from_a_reviewed_draft(tmp_path, monkeypatch):
     from a_share_research import research
     from support.reports import SALES
 
@@ -83,15 +79,9 @@ def test_only_feedback_publishes_methods_from_a_reviewed_draft(tmp_path, monkeyp
     with closing(db.migrate_database(tmp_path / "methods.db")) as conn:
         run = service.submit(conn, "600519", "question", question="销售费用变化的原因是什么？")
         research.execute(conn, run)
-        parent, body = conn.execute("SELECT id, body FROM reports WHERE run_id=? AND passed=1", (run,)).fetchone()
-        assert "methods" not in json.loads(body)
-
-        run = service.submit(conn, "600519", "feedback", parent_report_id=parent,
-                             feedback={"location": "summary", "text": "请核对费用变动原因。"})
-        research.execute(conn, run)
         body, = conn.execute("SELECT body FROM reports WHERE run_id=? AND passed=1", (run,)).fetchone()
-        assert json.loads(body)["methods"] == [method]
-        assert [entry["method"] for entry in method_catalog(conn)] == [method]
+        assert "methods" not in json.loads(body)
+        assert method_catalog(conn) == []
 
 
 def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_identity(tmp_path, caplog):
@@ -126,33 +116,6 @@ def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_iden
     (tmp_path / "plain.md").write_text("# no frontmatter")
     assert method_cards(tmp_path) == []
     assert "draft.md" in caplog.text and "plain.md" in caplog.text
-
-
-def test_registry_method_search_returns_the_catalog_or_directory_gap(tmp_path, monkeypatch):
-    path = tmp_path / "app.db"
-    with closing(db.migrate_database(path)) as conn:
-        token = api_keys.create(conn, "method-reader")
-        conn.execute("PRAGMA query_only=ON")
-        ctx = Context(conn, path, api_keys.authenticate(conn, token))
-        assert next(tool.describe() for tool in visible_tools() if tool.name == "research_methods")["access"] == "read"
-
-        def search(query):
-            return invoke(ctx, "research_methods", {"query": query})["data"]
-
-        monkeypatch.setenv("METHOD_CARDS_DIR", str(CARDS))
-        catalog = method_cards(CARDS)
-        found = search("低PE")
-        assert found == {"cards": catalog, "gaps": []}
-        assert "不因行业标签就认定周期性" in found["cards"][0]["method"]["text"]
-        assert search("应收保理") == {"cards": [], "gaps": []}
-
-        empty = tmp_path / "method-cards"
-        empty.mkdir()
-        for root, reason in ((empty / "missing", "目录未挂载"), (empty, "没有可用卡片")):
-            monkeypatch.setenv("METHOD_CARDS_DIR", str(root))
-            result = search("低PE")
-            assert result["cards"] == [] and "catalog_sha256" not in result
-            assert reason in result["gaps"][0]
 
 
 @pytest.mark.parametrize("query", [None, 42, [], "", "  \t", "x" * 81])
@@ -192,7 +155,7 @@ def test_retrieved_methods_page_label_is_not_adoption():
     assert cards[0]["source_urls"][0] in html
 
 
-def test_release_method_cards_parse_multiline_sources_via_mcp(tmp_path, monkeypatch):
+def test_release_method_cards_parse_multiline_sources_and_search():
     root_cards = Path(__file__).resolve().parents[1] / "method-cards"
     cards = method_cards(root_cards)
     assert len(cards) == 7 and all(card["source_urls"] for card in cards)
@@ -201,31 +164,19 @@ def test_release_method_cards_parse_multiline_sources_via_mcp(tmp_path, monkeypa
     assert solvency["source_urls"][0].endswith("/NewDistress.pdf")
     assert solvency["source_urls"][-1].endswith("/disclosure-of-supplier-finance-program-obligations")
 
-    path = tmp_path / "app.db"
-    with closing(db.migrate_database(path)) as conn:
-        token = api_keys.create(conn, "release-card-reader")
-        conn.execute("PRAGMA query_only=ON")
-        ctx = Context(conn, path, api_keys.authenticate(conn, token))
-        monkeypatch.setenv("METHOD_CARDS_DIR", str(root_cards))
-        for query in (
-            "债务到期墙",
-            "永续经营假设",
-            "资产负债表、偿债能力与财务困境风险",
-        ):
-            found = invoke(ctx, "research_methods", {"query": query})["data"]["cards"]
-            assert [card["card"] for card in found] == ["balance-sheet-solvency-and-distress-risk"]
-            assert found[0]["source_urls"] == solvency["source_urls"]
+    def search(query):
+        return research_methods(None, query, catalog=cards)
 
-        for query in ("MICAP", "战略包", "竞争优势持续期与资本配置"):
-            found = invoke(ctx, "research_methods", {"query": query})["data"]["cards"]
-            assert [card["card"] for card in found] == [
-                "competitive-advantage-period-and-capital-allocation"
-            ]
-
-        for query in ("集采", "关税", "汇兑损益"):
-            found = invoke(ctx, "research_methods", {"query": query})["data"]["cards"]
-            assert [card["card"] for card in found] == ["china-policy-and-external-exposure"]
-            assert len(found[0]["source_urls"]) == 5
+    for query in ("债务到期墙", "永续经营假设", "资产负债表、偿债能力与财务困境风险"):
+        found = search(query)
+        assert [card["card"] for card in found] == ["balance-sheet-solvency-and-distress-risk"]
+        assert found[0]["source_urls"] == solvency["source_urls"]
+    for query in ("MICAP", "战略包", "竞争优势持续期与资本配置"):
+        assert [card["card"] for card in search(query)] == ["competitive-advantage-period-and-capital-allocation"]
+    for query in ("集采", "关税", "汇兑损益"):
+        found = search(query)
+        assert [card["card"] for card in found] == ["china-policy-and-external-exposure"]
+        assert len(found[0]["source_urls"]) == 5
 
 
 def test_research_execute_loads_repo_method_cards_by_default(tmp_path, monkeypatch):

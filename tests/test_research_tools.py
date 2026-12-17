@@ -203,8 +203,7 @@ def test_idempotency_and_feedback_reference_real_report(tmp_path):
     with pytest.raises(service.RequestError, match="尚未就绪"):
         service.report_view(conn, report_id)
     with pytest.raises(service.RequestError, match="尚未就绪"):
-        service.submit(conn, "", "unready-parent", parent_report_id=report_id,
-                       feedback={"location": "risks[0]", "text": "核查现金流"})
+        service.submit(conn, "", "unready-parent", parent_report_id=report_id, question="核查现金流")
     db.update_run(conn, run_id, status="done", material=json.dumps(MATERIAL.snapshot()))
     before = conn.total_changes
     view = service.report_view(conn, report_id)
@@ -213,18 +212,15 @@ def test_idempotency_and_feedback_reference_real_report(tmp_path):
     assert view["coverage"]["missing"] == gaps
     assert view["evidence"]["table"] == body["table"]
     assert conn.total_changes == before
-    with pytest.raises(service.RequestError, match="有效段落"):
-        service.submit(conn, MATERIAL.code, "bad-location", parent_report_id=report_id,
-                       feedback={"location": "financial[50]", "text": "核查现金流口径"})
     with pytest.raises(service.RequestError, match="公司不一致"):
         service.submit(conn, "600900", "wrong-company", parent_report_id=report_id)
-    feedback_id = service.submit(conn, "", "feedback", parent_report_id=report_id,
-                                 feedback={"location": "risks[0]", "text": "现金流是否受到财务公司成员存款影响？"})
-    assert feedback_id != run_id
+    followup = service.submit(conn, "", "followup", parent_report_id=report_id,
+                              question="现金流是否受到财务公司成员存款影响？")
+    assert followup != run_id
     conn.close()
 
 
-def test_failed_report_feedback_uses_the_visible_fact_positions(tmp_path):
+def test_failed_report_context_uses_the_visible_fact_positions(tmp_path):
     captured = json.loads((Path(__file__).parent / "data/603606-review.json").read_text())
     facts = _verified_facts(captured["report"], captured["problems"], reviewed=True)
     conn = db.migrate_database(tmp_path / "app.db")
@@ -233,8 +229,6 @@ def test_failed_report_feedback_uses_the_visible_fact_positions(tmp_path):
                    {"facts": facts, "facts_reviewed": True, "problems": captured["problems"]})
     report_id = conn.execute("SELECT id FROM reports").fetchone()[0]
     assert service.report_view(conn, report_id)["report"]["facts_reviewed"] is True
-    service.submit(conn, "603606", "failed-feedback", parent_report_id=report_id,
-                   feedback={"location": "risks[1]", "text": "负债率上升能否全部解释为银行借款增加？"})
     context = _research_context(conn, "603606.SH", report_id)
     assert context[0]["basis"] == "facts"
     assert context[0]["claims_to_recheck"]["risks"][1] == facts["risks"][1]

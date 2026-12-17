@@ -197,31 +197,6 @@ def peer_snapshots(body: report_body.Report) -> list[dict]:
     return snapshots
 
 
-def pending_reviews(conn, limit: int = PAGE_SIZE) -> tuple[list, bool]:
-    """The latest retry supersedes earlier requests for exactly the same parent, location and question."""
-    rows = conn.execute("""
-        WITH requests AS (
-            SELECT u.id, u.status, p.id AS parent_id, p.code, p.name, json_extract(u.request, '$.feedback.text') AS question,
-                   json_extract(u.request, '$.feedback.location') AS location, f.id AS result_id, f.passed,
-                   ROW_NUMBER() OVER (PARTITION BY p.id, json_extract(u.request, '$.feedback.location'),
-                                      json_extract(u.request, '$.feedback.text') ORDER BY u.id DESC) AS attempt
-            FROM runs u JOIN reports p ON p.id = u.parent_report_id JOIN runs original ON original.id = p.run_id
-            LEFT JOIN reports f ON f.run_id = u.id AND f.company_key = p.company_key
-            WHERE u.kind = 'research' AND u.company_key = p.company_key AND u.replay_of IS NULL
-              AND json_type(u.request, '$.feedback') = 'object' AND length(trim(question)) > 0 AND length(trim(location)) > 0
-              AND ((original.status = 'done' AND p.passed = 1) OR (original.status = 'failed' AND p.passed = 0)))
-        SELECT * FROM requests WHERE attempt = 1 AND NOT (status = 'done' AND COALESCE(passed, 0) = 1)
-        ORDER BY id DESC LIMIT ?
-    """, (limit + 1,)).fetchall()
-    labels = {'queued': '核查排队中', 'running': '核查进行中', 'failed': '核查未完成'}
-    anchors = {'risks': '#risks', 'answer': '#answer', 'business': '#business',
-               'financial': '#financial', 'checkpoints': '#checkpoints', 'prior_status': '#prior-status'}
-    return [dict(r) | {'label': ('核查未通过' if r['status'] == 'failed' and r['passed'] == 0
-                               else labels.get(r['status'], '核查结果未就绪')),
-                      'anchor': anchors.get(r['location'].split('[')[0], '')}
-            for r in rows[:limit]], len(rows) > limit
-
-
 def evidence_context(body: report_body.Report, coverage: str | None) -> dict:
     """Keep report dates separate. A partial source set is never an evidence cutoff."""
     documents = [body.get('document')] + [s['document'] for s in body['sources'].values()]
