@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 import json
+from time import sleep
 
 from pydantic import BaseModel, ConfigDict
 
@@ -84,20 +85,55 @@ class Facts(BaseModel):
                     }) | {'held': bool(line.shares)} for line in self.lines])
 
 
-def _intraday(code, quote, captured):
-    if quote is None or quote.suspended is True or not market.holding_quote(code, quote, captured):
-        return None
-    # Sina fields 30/31 are the source timestamp, not the HTTP receipt time or proof of a trade.
-    stamp = datetime.fromisoformat(quote.quote_as_of).replace(tzinfo=db.SHANGHAI)
+def _quote_batch(codes, halts):
+    """Wait at most once for a small clock lead; never advance the valuation clock ourselves."""
+    raw = market.fetch_current_price_quotes(codes) if codes else {}
+    received = datetime.fromisoformat(db.now()).astimezone(db.SHANGHAI)
+    quotes, gaps = {}, {}
+    wait = 0
+    for code in codes:
+        if halts is not None and code in halts:
+            continue
+        q = raw.get(code)
+        if q is None:
+            gaps[code] = '未收到有效报价'
+        elif q.suspended or (halts is None and q.suspended is not False):
+            gaps[code] = '停牌或无法确认交易状态'
+        elif not (as_of := q.quote_as_of) or not market.holding_quote(code, q, received):
+            gaps[code] = '报价冲突、日期或价格无效'
+        else:
+            # Sina fields 30/31 are the source timestamp, not proof of a trade.
+            stamp = datetime.fromisoformat(as_of).replace(tzinfo=db.SHANGHAI)
+            quotes[code] = (q, stamp)
+            lead = (stamp - received).total_seconds()
+            if 0 < lead <= 8:
+                wait = max(wait, lead)
+    captured = received
+    if wait:
+        sleep(wait)
+        captured = datetime.fromisoformat(db.now()).astimezone(db.SHANGHAI)
+    valid = {}
+    for code, (q, stamp) in quotes.items():
+        if reason := _time_gap(stamp, captured):
+            gaps[code] = reason
+        else:
+            valid[code] = q
+    return captured, valid, gaps
+
+
+def _time_gap(stamp, captured):
+    if stamp > captured:
+        return f'报价比采价时间超前 {(stamp - captured).total_seconds():g} 秒，请核对服务器时钟'
     morning = captured.time() < time(13)
-    start = time(9, 30) if morning else time(13)
-    if stamp > captured or stamp.time() < start:
-        return None
-    # Allow five seconds for the morning closing tick, never an arbitrary lunch-time quote.
-    if morning and captured.time() >= time(11, 30):
-        end = captured.replace(hour=11, minute=30, second=0, microsecond=0)
-        return quote if -5 <= (end - stamp).total_seconds() <= 120 else None
-    return quote if (captured - stamp).total_seconds() <= 120 else None
+    if stamp.time() < (time(9, 30) if morning else time(13)):
+        return '报价不在当前交易时段'
+    if time(11, 30) <= captured.time() < time(13):
+        captured = captured.replace(hour=11, minute=30, second=0, microsecond=0)
+        if (stamp - captured).total_seconds() > 5:
+            return '报价晚于上午收盘容差'
+    if (captured - stamp).total_seconds() > 120:
+        return '报价已过期（超过 120 秒）'
+    return None
 
 
 def _closing_day(history, code, closes, day, actions):
@@ -154,8 +190,7 @@ def capture(book: Book) -> Facts:
 
     held = book.current.positions
     halts = market.session_halts(day.strftime('%Y%m%d')) if held else set()
-    quotes = market.fetch_current_price_quotes(sorted(held)) if held and intraday else {}
-    captured = datetime.fromisoformat(db.now()).astimezone(db.SHANGHAI)
+    captured, quotes, quote_gaps = _quote_batch(sorted(held) if intraday else [], halts)
     if captured.date() != today or any(now.time() < t <= captured.time() for t in (time(9, 30), time(13), time(15))):
         raise ledger.LedgerError('采价跨越交易时段，请重新分析')
     if book.opened_at > captured or any(e.occurred_at > captured for e in book.events):
@@ -193,10 +228,8 @@ def capture(book: Book) -> Facts:
                         source = 'TuShare 收盘' if on == day else '全天停牌，沿用前收'
             except MarketDataError:
                 gaps.append(f'{code} 收盘或停牌资料缺失')
-        if not halted and shares and intraday:
-            q = _intraday(code, quotes.get(code), captured)
-            if q and (halts is not None or q.suspended is False):
-                price, stamp, source = Decimal(str(q.price)), q.quote_as_of + '+08:00', q.source
+        if q := quotes.get(code):
+            price, stamp, source = Decimal(str(q.price)), q.quote_as_of + '+08:00', q.source
         value = price * shares if price is not None else (None if shares else ZERO)
         prior_value = old_price * old_shares if old_price is not None else (None if old_shares else ZERO)
         if prior_value is None:
@@ -206,7 +239,7 @@ def capture(book: Book) -> Facts:
             prior_assets += prior_value
         if value is None:
             assets = None
-            gaps.append(f'{code} 报价缺失、冲突或不在有效时段')
+            gaps.append(f"{code} {quote_gaps.get(code, '缺少可用收盘价')}")
         elif assets is not None:
             assets += value
         contribution = (value - prior_value + movements[code]

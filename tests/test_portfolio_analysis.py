@@ -20,6 +20,7 @@ def quotes(monkeypatch):
     data = {'time': '14:30:00', 'day': DAY, 'halts': set(), 'today': Decimal(11), 'prior': Decimal(10),
             'quotes': {'600001': market.PriceQuote(11, str(DAY), '14:29:55', 'fixture', suspended=False)}}
     monkeypatch.setattr(db, 'now', lambda: f"{data['day']}T{data['time']}+08:00")
+    monkeypatch.setattr(facts, 'sleep', lambda seconds: None)
     monkeypatch.setattr(market, 'session_halts', lambda day: data['halts'])
     monkeypatch.setattr(market, 'fetch_current_price_quotes', lambda codes: data['quotes'])
     monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda *a: {date(2026, 11, 9), PRIOR, DAY})
@@ -52,6 +53,43 @@ def test_source_stamp_not_just_quote_date(bound_book, quotes, clock, stamp, ok):
         assert '11100' not in model and '10000' not in model and 'shares' not in model
     else:
         assert line.price is f.assets is f.cash_pct is line.weight_pct is f.gain is None and f.gaps
+
+
+def test_clock_skew_rechecks_whole_batch_once(quotes, monkeypatch):
+    # Same relative times as the 14:35 production snapshot; a bad outlier must not block the others.
+    quotes['time'] = '14:35:29'
+    quotes['quotes'] = {code: market.PriceQuote(11, str(DAY), stamp, 'sina', suspended=False)
+                        for code, stamp in [('600001', '14:35:31'), ('600002', '14:35:33'),
+                                            ('600003', '14:33:30'), ('600004', '14:36:00')]}
+    opening = Opening(cash=100, positions=dict.fromkeys(quotes['quotes'], 100))
+    book = facts.Book(datetime.fromisoformat(f'{PRIOR}T09:00:00+08:00'), opening, [], opening,
+                      dict.fromkeys(opening.positions, Decimal(10)), f'{PRIOR}T09:00:00+08:00', False)
+    waits = []
+
+    def advance(seconds):
+        waits.append(seconds)
+        quotes['time'] = f'14:35:{29 + int(sum(waits)):02d}'
+
+    monkeypatch.setattr(facts, 'sleep', advance)
+    f = facts.capture(book)
+    assert [line.price for line in f.lines] == [11, 11, None, None]
+    assert waits == [4] and f.captured_at.endswith('14:35:33+08:00')
+    assert f.lines[0].quote_at.endswith('14:35:31+08:00')
+    assert f.assets is None and '过期' in str(f.gaps) and '超前' in str(f.gaps)
+
+
+def test_clock_skew_cannot_cross_close_or_force_a_future_price(bound_book, quotes, monkeypatch):
+    quotes['quotes']['600001'] = market.PriceQuote(11, str(DAY), '14:30:06', 'sina', suspended=False)
+    frozen = snapshot(bound_book)
+    assert frozen.assets is None and '超前 6 秒' in str(frozen.gaps)
+    monkeypatch.setattr(facts, 'sleep', lambda seconds: pytest.fail('outside the wait budget'))
+    quotes['time'] = '14:29:57'
+    assert snapshot(bound_book).assets is None
+    quotes['time'] = '14:59:57'
+    quotes['quotes']['600001'] = market.PriceQuote(11, str(DAY), '15:00:00', 'sina', suspended=False)
+    monkeypatch.setattr(facts, 'sleep', lambda seconds: quotes.update(time='15:00:00'))
+    with pytest.raises(ledger.LedgerError, match='跨越交易时段'):
+        snapshot(bound_book)
 
 
 def test_off_session_and_full_day_halt(bound_book, quotes, monkeypatch):
@@ -174,6 +212,11 @@ def test_shared_task_over_http_and_html(web, owner_request, bound_book, quotes, 
     _, conn, _, _, _ = bound_book
     api_keys.enable_web_proxy(conn)
     token = api_keys.create(conn, 'client')
+    quotes['time'] = '14:29:49'  # Source timestamp leads the host by six seconds.
+    def advance(seconds):
+        assert not conn.in_transaction
+        quotes['time'] = f'14:29:{49 + int(seconds):02d}'
+    monkeypatch.setattr(facts, 'sleep', advance)
     monkeypatch.setattr(runner_process, 'run_fast', complete)
     with TestClient(web.app, base_url=web.settings.base_url, headers={'Origin': web.settings.base_url},
                     follow_redirects=False) as client:
