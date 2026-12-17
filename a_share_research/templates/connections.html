@@ -14,7 +14,7 @@
         {% if diffs %}<span class="small muted">（默认 <bdi>{{ diffs | join('，') }}</bdi>）</span>{% endif %}</dd></div>
     {% endfor %}
   </dl>
-  <p class="small muted">{% if override %}已改用自定义模型{% else %}使用内置默认模型{% endif %}，下一个任务起生效。</p>
+  <p class="small muted">{% if override %}已改用自定义模型{% else %}使用内置默认模型{% endif %}，下一个任务起生效。<a href="/usage">每月模型用量</a></p>
   {% if model_error %}<p class="notice caution" role="alert">{{ model_error }}</p>{% endif %}
   <details class="block"{% if model_error %} open{% endif %}>
   <summary>修改模型</summary>

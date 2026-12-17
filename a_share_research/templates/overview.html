@@ -1,71 +1,108 @@
 {% extends "base.html" %}
-{% from "_overview.html" import company_body, holding_row, policy_link, stat_cards %}
+{% from "_overview.html" import company_body, policy_link %}
 {% set portfolio = view.holdings is defined %}
 {% block title %}{{ '我的组合' if portfolio else (view.name or view.code) ~ ' · 公司总览' }}{% endblock %}
 {% block body_attrs %}{% if portfolio %} class="page-medium"{% endif %}{% endblock %}
+{% macro fmt(value, spec, suffix='') %}{{ value|decimal_format(spec) ~ suffix if value is defined and value is not none else '—' }}{% endmacro %}
 {% block main %}
 <div class="overview">
 {% if portfolio %}
-<h1>我的组合</h1>
 {% set policy = view.policy %}
 {% set account = view.account %}
-{# Level 1: what the account is worth and how much of it is at risk, as the latest evaluation valued it. #}
 {% set figures = policy.figures if policy and policy.current and policy.figures is defined else none %}
-{{ stat_cards(figures) }}
-{% if policy %}<div class="small muted">{{ policy_link(policy) }}</div>{% endif %}
-<nav class="actions portfolio-actions" aria-label="账户操作"><a class="btn secondary" href="/account/nav">账户收益</a>
-  <a class="btn secondary" href="/policy">投资政策</a></nav>
-{% if analysis_request %}{% include "_portfolio_analysis.html" %}
-{% elif analysis_error %}<p class="flag">{{ analysis_error }}</p>{% endif %}
+<header class="portfolio-head">
+  <div><h1>我的组合</h1>
+    {% if policy %}<div class="small muted">{{ policy_link(policy) }}</div>{% endif %}</div>
+  <nav class="actions portfolio-actions" aria-label="账户操作"><a class="btn secondary" href="/account/nav">账户收益</a>
+    <a class="btn secondary" href="/policy">投资政策</a></nav>
+</header>
 
-{# Level 2: everything that waits on the owner, unposted receipts and account gaps first, then current monitor alerts. #}
+{# Everything that waits on the owner comes first: unposted receipts, account gaps, monitor alerts, then per-holding gaps and unreviewed announcements. #}
 {% set receipt = account.latest_receipt if account else none %}
 {% set unposted = receipt if receipt and receipt.status != 'posted' else none %}
 {# attention is None once the ledger is newer than the evaluation; the policy link above carries that warning. #}
 {% set alerts = view.attention %}
-{% set urgent_count = alerts.urgent|length if alerts else 0 %}
-{% set review_count = alerts.review|length if alerts else 0 %}
-{% set todo_count = (1 if unposted else 0) + view.gaps|length + urgent_count + review_count %}
-<section class="portfolio-todo" aria-labelledby="portfolio-todo">
-<h2 id="portfolio-todo">待处理{% if todo_count %} <span class="small muted">{{ todo_count }} 项</span>{% endif %}</h2>
+{% set urgent = alerts.urgent if alerts else [] %}
+{% set review = alerts.review if alerts else [] %}
+{% set ns = namespace(held=0) %}
+{% for company in view.holdings or [] %}{% set ns.held = ns.held + company.gaps|length + company.announcements|selectattr('unresolved')|list|length %}{% endfor %}
+{% set todo_count = (1 if unposted else 0) + view.gaps|length + urgent|length + review|length + ns.held %}
+<section class="portfolio-todo{% if urgent or unposted %} urgent{% elif todo_count %} open{% endif %}" aria-labelledby="portfolio-todo">
+<h2 id="portfolio-todo">待处理{% if todo_count %} <span class="count">{{ todo_count }}</span>{% endif %}</h2>
 {% if view.holdings is none %}<p class="flag">持仓范围尚未核实</p>{% endif %}
-{% if unposted or view.gaps or urgent_count or review_count %}
-<ul class="facts">
-  {% if unposted %}<li><a href="{{ unposted.path }}">对账回执 #{{ unposted.id }}</a> <span class="nowrap">{{ unposted.status|receipt_status }}，未入账</span>
+{% if todo_count %}
+<ul class="todo-list">
+  {% if unposted %}<li class="todo-urgent"><a href="{{ unposted.path }}">对账回执 #{{ unposted.id }}</a> <span class="nowrap">{{ unposted.status|receipt_status }}，未入账</span>
     <time class="small muted">{{ unposted.created_at|shanghai_minute }}</time></li>{% endif %}
+  {% for item in urgent %}<li class="todo-urgent">{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
   {% for gap in view.gaps %}<li>{{ gap }}</li>{% endfor %}
-  {% if alerts %}
-    {% for item in alerts.urgent %}<li><strong class="flag">{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</strong></li>{% endfor %}
-    {% for item in alerts.review %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
-  {% endif %}
+  {% for item in review %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
+  {% for company in view.holdings or [] %}{% set who = company.name or company.code %}
+    {% for gap in company.gaps %}<li><a href="/stock/{{ company.code }}/overview">{{ who }}</a> · {{ gap }}</li>{% endfor %}
+    {% for event in company.announcements if event.unresolved %}<li><a href="/stock/{{ company.code }}/overview">{{ who }}</a> · 公告待复核：{% if event.source_url %}<a href="{{ event.source_url }}" rel="noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}</li>{% endfor %}
+  {% endfor %}
 </ul>
 {% elif view.holdings is not none %}<p class="muted">暂无待处理事项</p>
 {% endif %}
 {% if alerts and alerts.watch %}<p class="small muted">观察中：{% for item in alerts.watch %}{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}{{ '；' if not loop.last }}{% endfor %}</p>{% endif %}
 </section>
 
-{# Level 3: one row per holding, largest first; thesis and settled announcements live on the company overview. #}
-{% if view.holdings %}
-<section aria-labelledby="portfolio-holdings">
-<h2 id="portfolio-holdings">持仓 {{ view.holdings|length }} 家</h2>
-<ul class="holdings" id="holdings">
-{% for company in view.holdings %}
-{{ holding_row(company) }}
-{% endfor %}
-</ul>
+{# Assets as the latest current evaluation valued them. #}
+{% if figures and figures.total_assets is not none %}
+<section aria-labelledby="portfolio-assets">
+<h2 id="portfolio-assets">资产 {% if figures.priced_at %}<span class="small muted">按 {{ figures.priced_at|shanghai_minute }} 行情</span>{% endif %}</h2>
+<div class="table-wrap"><table class="ledger-table asset-table">
+  <thead><tr><th scope="col">项目</th><th scope="col" class="num">金额（元）</th><th scope="col" class="num">占总资产</th></tr></thead>
+  <tbody>
+    {% if figures.stock_value is defined and figures.stock_value is not none %}<tr><th scope="row">股票市值</th><td class="num">{{ fmt(figures.stock_value, ',.0f') }}</td>
+      <td class="num">{{ fmt(figures.stock_pct, '.1f', '%') }}</td></tr>{% endif %}
+    <tr><th scope="row">现金</th><td class="num">{{ fmt(figures.cash, ',.0f') }}</td>
+      <td class="num">{{ fmt(figures.cash_pct, '.1f', '%') }}</td></tr>
+  </tbody>
+  <tfoot>
+    <tr class="total"><th scope="row">总资产</th><td class="num">{{ figures.total_assets|decimal_format(',.0f') }}</td><td class="num">100%</td></tr>
+    <tr><th scope="row">组合止损风险{% if figures.stop_risk_limit_pct is not none %} <span class="small muted">上限 {{ figures.stop_risk_limit_pct }}%</span>{% endif %}</th>
+      <td class="num">{{ fmt(figures.stop_risk, ',.0f') }}</td>
+      <td class="num">{% if figures.stop_risk_pct is not none %}<span class="{{ 'flag' if figures.stop_risk_limit_pct is not none and figures.stop_risk_pct|float > figures.stop_risk_limit_pct|float }}">{{ figures.stop_risk_pct|decimal_format('.1f') }}%</span>{% else %}未测算{% endif %}</td></tr>
+  </tfoot>
+</table></div>
 </section>
 {% endif %}
 
-{# Level 4: where the account figures come from. #}
-<div class="overview-account">
-{% if account %}
-<p>账户来源 <a href="{{ account.path }}">绑定账本</a> · 最近账本记录 {{ account.source_updated_at|shanghai_minute }}</p>
-{% if account.last_receipt %}<p>最近入账 <a href="{{ account.last_receipt.path }}">回执 #{{ account.last_receipt.id }}</a> · {{ account.last_receipt.created_at|shanghai_minute }}</p>
-{% else %}<p>暂无入账回执</p>{% endif %}
-{% else %}<p><a href="/policy#policy-source">核对账户来源</a></p>
+{# One row per holding, largest first; research, thesis and announcements live on the company overview. #}
+{% if view.holdings %}
+<section aria-labelledby="portfolio-holdings">
+<h2 id="portfolio-holdings">持仓 <span class="small muted">{{ view.holdings|length }} 家</span></h2>
+<div class="table-wrap"><table class="ledger-table holdings-table" id="holdings">
+  <thead><tr><th scope="col">证券</th><th scope="col" class="num">现价<small>成本</small></th><th scope="col" class="num">市值<small>仓位</small></th>
+    <th scope="col" class="num">浮动盈亏<small>较成本</small></th><th scope="col" class="num">止损风险<small>占总资产</small></th></tr></thead>
+  <tbody>
+  {% for company in view.holdings %}
+    {% set p = company.policy if company.policy and company.policy.current else none %}
+    {% set position = company.position %}
+    <tr><th scope="row"><a href="/stock/{{ company.code }}/overview">{{ company.name or company.code }}</a>
+      <small>{{ company.code }}{% if position %} · {{ position.shares }} 股{% endif %}</small></th>
+      <td class="num">{{ fmt(p.price, '.2f') }}
+        <small>{{ fmt(position.cost_price, '.2f') }}</small></td>
+      <td class="num">{{ fmt(p.market_value, ',.0f') }}
+        <small>{{ fmt(p.weight_pct, '.1f', '%') }}</small></td>
+      {% set tone = '' if not p or p.gain is not defined or p.gain is none or p.gain|float == 0 else ('pos' if p.gain|float > 0 else 'flag') %}
+      {% set sign = '+' if tone == 'pos' else '' %}
+      <td class="num {{ tone }}">{{ fmt(p.gain, sign ~ ',.0f') }}
+        <small>{{ fmt(p.gain_pct, sign ~ '.1f', '%') }}</small></td>
+      <td class="num">{{ fmt(p.stop_risk_pct, '.2f', '%') }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% if account %}<p class="small muted table-note">账本最近记录 {{ account.source_updated_at|shanghai_minute }}
+  {%- if account.last_receipt %} · 最近入账 <a href="{{ account.last_receipt.path }}">回执 #{{ account.last_receipt.id }}</a>{% endif %}
+  · 成本为账本移动平均，浮动盈亏未扣卖出费用</p>
+{% else %}<p class="small"><a href="/policy#policy-source">核对账户来源</a></p>{% endif %}
+</section>
 {% endif %}
-<p><a href="/usage">模型用量</a> · 每月研究、资金决定与持仓分析的调用、耗时和 token</p>
-</div>
+
+{% if analysis_request %}{% include "_portfolio_analysis.html" %}
+{% elif analysis_error %}<p class="flag">{{ analysis_error }}</p>{% endif %}
 {% else %}
 <h1>{{ view.name or view.code }} · 公司总览</h1>
 <p>{% if view.name %}<span class="code">{{ view.code }}</span> · {% endif %}

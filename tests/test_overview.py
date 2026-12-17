@@ -413,8 +413,9 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     page = re.sub(r'\s+', ' ', unescape(render_template('overview.html', view=view, session=None)))
     # Levels in order: account actions, then what waits on the owner (stop lines first), then the holdings.
     todo = page.index('>待处理')
-    assert page.index('账户收益') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < page.index('持仓 2 家')
-    assert re.search(r'待处理 <span[^>]*>2 项', page) and page.index('观察中：东方电缆') > page.index('紫金矿业 · ')
+    holdings = page.index('>持仓 <span class="small muted">2 家')
+    assert page.index('账户收益') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < holdings
+    assert '待处理 <span class="count">2</span>' in page and holdings > page.index('观察中：东方电缆') > page.index('紫金矿业 · ')
     # A ledger newer than the evaluation: current holdings no longer match it, so its alerts and stale metrics are hidden.
     ledger = {'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
               'latest_receipt': None, 'last_receipt': None}
@@ -474,14 +475,14 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     unposted = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', render_template('overview.html', session=None, view=view | {
         'account': ledger | {'version': 5, 'latest_receipt': refused,
                              'last_receipt': {'id': 8, 'created_at': '2026-12-01T11:48:40+08:00', 'path': '/account/receipts/8'}}})))
-    assert unposted.index('待处理 3 项') < unposted.index('对账回执 #9 缺少材料，未入账') < unposted.index('华东医药 · ')
+    assert unposted.index('待处理 3 ') < unposted.index('对账回执 #9 缺少材料，未入账') < unposted.index('华东医药 · ')
     view['policy'] = policy | {'figures': {'total_assets': 98424.53, 'cash': 12665.53, 'cash_pct': 12.868,
                                            'stop_risk_pct': 14.0898, 'stop_risk_limit_pct': 18, 'priced_at': None}}
     view['attention'] = {'urgent': [], 'review': [], 'watch': []}
     view['holdings'] = view['holdings'][:1]
     calm = re.sub(r'\s+', ' ', render_template('overview.html', view=view, session=None))
     assert '暂无待处理事项' in calm
-    assert '98,425' in calm and '占 12.9%' in calm and '14.1%' in calm and '上限 18%' in calm
+    assert '98,425' in calm and '12.9%' in calm and '14.1%' in calm and '上限 18%' in calm
 
 
 def test_capital_scores_weighted_mean_and_owner_activity(bound_book):

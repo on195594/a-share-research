@@ -92,36 +92,3 @@
 {% endif %}
 </div>
 {% endmacro %}
-
-{% macro holding_row(company) %}
-{% set r = company.research %}
-{% set p = company.policy if company.policy and company.policy.current else none %}
-{% set lines = p | monitor_lines(company.code) if p else [] %}
-{% set pending = company.announcements | selectattr('unresolved') | list %}
-<li class="holding" id="evidence-{{ company.code }}">
-  <div class="holding-head">
-    <h3><a href="/stock/{{ company.code }}/overview">{{ company.name or company.code }}</a>{% if company.name %} <span class="code">{{ company.code }}</span>{% endif %}</h3>
-    {% if r and r.verdict %}{{ badge(r.verdict) }}{% endif %}
-  </div>
-  <p class="holding-facts">
-    {%- if company.position %}<span>{{ company.position.shares }} 股</span>{% endif %}
-    {%- if p and p.weight_pct is defined and p.weight_pct is not none %}<span>占 <span class="num">{{ p.weight_pct|decimal_format('.1f') }}%</span></span>{% endif %}
-    {%- if p and p.gain_pct is defined and p.gain_pct is not none %}<span>较成本 <span class="num">{{ p.gain_pct|decimal_format('+.1f') }}%</span></span>{% endif %}
-    {%- if p and p.stop_risk_pct is defined and p.stop_risk_pct is not none %}<span>止损风险 <span class="num">{{ p.stop_risk_pct|decimal_format('.2f') }}%</span></span>{% endif %}
-  </p>
-  {% if r %}
-  <p class="holding-stance">{% if r.stance %}<strong>{{ r.stance.action }}</strong>{% else %}立场未记录{% endif %}
-    {%- if r.current.last_close is not none %} · <span>{% if r.current.last_close_date %}{{ r.current.last_close_date[5:10] }} {% endif %}收盘 <span class="num">{{ '%.2f'|format(r.current.last_close) }}</span></span>{% endif %}
-    {%- if r.stance and r.stance.hurdle is not none %} · <span>门槛 <span class="num">{{ r.stance.hurdle }}</span></span>{% endif %}
-    {%- if r.current.current_zone %} · <span>{{ r.current.current_zone }}</span>{% endif %}
-    {%- if r.status != '有效' %} · <strong class="flag">研究{{ r.status }}</strong>{% endif %}</p>
-  {% endif %}
-  {% if company.gaps or lines or pending %}
-  <ul class="facts holding-open">
-    {% for gap in company.gaps %}<li>{{ gap }}</li>{% endfor %}
-    {% for who, text in lines %}<li>{% if who %}{{ who }} · {% endif %}{{ text }}</li>{% endfor %}
-    {% for event in pending %}<li>{% if event.source_url %}<a href="{{ event.source_url }}" rel="noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %} · {{ event.review.label if event.review else ('缺少研究卡' if event.action == 'no_card' else '暂无复核记录') }}</li>{% endfor %}
-  </ul>
-  {% endif %}
-</li>
-{% endmacro %}

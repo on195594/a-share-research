@@ -501,11 +501,16 @@ def _policy(saved, holding=None, *, current=False, stale_reason=None):
         return None
     if not current:
         return reference | {'stop_risk_pct': None, 'weight_pct': None, 'gain_pct': None,
+                            'market_value': None, 'price': None, 'gain': None,
                             'escalations': [], 'data_gaps': []}
     value, shares, cost = captured['market_value'], captured['shares'], captured['cost_price']
+    basis = shares * Decimal(str(cost)) if None not in (shares, cost) and cost else None
     return reference | {'stop_risk_pct': captured['stop_risk_pct'],
                         'weight_pct': captured['portfolio_weight_pct'],
-                        'gain_pct': _pct(value, shares * Decimal(str(cost))) - 100 if None not in (value, shares, cost) and cost else None,
+                        'market_value': value,
+                        'price': Decimal(str(value)) / shares if value is not None and shares else None,
+                        'gain': Decimal(str(value)) - basis if value is not None and basis is not None else None,
+                        'gain_pct': _pct(value, basis) - 100 if value is not None and basis is not None else None,
                         **issues(captured['code'])}
 
 
@@ -519,7 +524,8 @@ def account_figures(account):
     total, cash = account['portfolio_value'], account.get('ledger_cash')
     return {'total_assets': total, 'cash': cash,
             'cash_pct': _pct(cash, total) if None not in (total, cash) and Decimal(str(total)) > 0 else None,
-            'stop_risk_pct': account['total_stop_risk_pct'],
+            'stock_value': account.get('stock_market_value'), 'stock_pct': account.get('stock_weight_pct'),
+            'stop_risk': account.get('total_stop_risk'), 'stop_risk_pct': account['total_stop_risk_pct'],
             'stop_risk_limit_pct': (account.get('risk_policy') or {}).get('max_portfolio_risk_pct'),
             'priced_at': account['portfolio_value_as_of']}
 
