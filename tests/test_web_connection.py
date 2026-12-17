@@ -90,23 +90,28 @@ def test_factory_uses_its_database_and_origin_for_browser_oauth_and_mcp(web, tmp
     assert web.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
 
 
-def test_owner_switches_and_resets_research_models_on_settings_page(server, tmp_path):
+def test_owner_switches_and_resets_models_on_settings_page(server, tmp_path):
     import json
     import re
 
     conn, client, url, *_ = server
     client.post(url + "/auth/dev", headers={"Origin": url})
     page = client.get(url + "/connections")
-    assert "研究模型" in page.text and "使用内置默认模型" in page.text and "逐项以该错误失败" in page.text
+    assert "模型设置" in page.text and "使用内置默认模型" in page.text and "网页不会预检" in page.text
+    assert "AI 持仓分析" in page.text and 'id="portfolio-model"' in page.text
     csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', page.text)[1]
     form = {"csrf": csrf, "author_provider": "openai-codex", "author_model": "candidate-model", "author_reasoning": "high",
             "author_max_tokens": "32000", "reviewer_provider": "openai-codex", "reviewer_model": "gpt-6.1-sol",
-            "reviewer_reasoning": "high", "reviewer_max_tokens": "48000"}
+            "reviewer_reasoning": "high", "reviewer_max_tokens": "48000",
+            "portfolio_provider": "openai", "portfolio_model": "independent-model",
+            "portfolio_reasoning": "low", "portfolio_max_tokens": "16000"}
     assert client.post(url + "/connections/models", data=form, headers={"Origin": url}, follow_redirects=False).status_code == 303
     saved = json.loads((tmp_path / "models.json").read_text())
     assert saved["author"] == {"provider": "openai-codex", "model": "candidate-model", "reasoning": "high", "max_tokens": 32000}
-    assert "已改用自定义模型" in client.get(url + "/connections").text
-    for bad in ({"author_reasoning": "turbo"},):
+    assert saved["portfolio"] == {"provider": "openai", "model": "independent-model", "reasoning": "low", "max_tokens": 16000}
+    loaded = client.get(url + "/connections").text
+    assert "已改用自定义模型" in loaded and 'value="independent-model"' in loaded
+    for bad in ({"author_reasoning": "turbo"}, {"portfolio_model": " "}, {"portfolio_max_tokens": "0"}):
         response = client.post(url + "/connections/models", data=form | bad, headers={"Origin": url})
         assert response.status_code == 400 and "模型配置无效" in response.text
         assert json.loads((tmp_path / "models.json").read_text()) == saved
@@ -146,6 +151,8 @@ def test_factory_models_path_symmetry_409_echo_and_private_backups(web, tmp_path
                     "author_reasoning": "high", "author_max_tokens": "32000",
                     "reviewer_provider": "openai-codex", "reviewer_model": "isolated-reviewer-v1",
                     "reviewer_reasoning": "medium", "reviewer_max_tokens": "24000",
+                    "portfolio_provider": "openai", "portfolio_model": "isolated-portfolio-v1",
+                    "portfolio_reasoning": "low", "portfolio_max_tokens": "12000",
                 }
                 res = client.post("/connections/models", data=form1, headers=origin)
                 assert res.status_code == 303

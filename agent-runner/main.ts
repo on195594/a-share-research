@@ -43,7 +43,7 @@ export async function withWorker(pi: Pi, input: Readable, output: Writable, work
 async function check(pi: Pi, profile: Profile) {
   const runtime = await createRuntime(pi);
   try {
-    const models = await resolveModels(pi, runtime, profile, { roles: ["author", "reviewer"], checkAuth: true });
+    const models = await resolveModels(pi, runtime, profile, { checkAuth: true });
     const roles = Object.fromEntries(Object.entries(models).map(([role, { config, model_source, extension }]) =>
       [role, { provider: config.provider, model: config.model, reasoning: config.reasoning, model_source, extension }]));
     process.stdout.write(JSON.stringify({ pi_version: pi.version, profile_sha256: profile.sha256, roles }) + "\n");

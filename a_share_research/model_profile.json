@@ -1,12 +1,14 @@
 {
   "roles": {
     "author": {"provider": "openai-codex", "model": "gpt-6.2-sol", "reasoning": "medium", "max_tokens": 48000},
-    "reviewer": {"provider": "openai-codex", "model": "gpt-6.1-sol", "reasoning": "high", "max_tokens": 48000}
+    "reviewer": {"provider": "openai-codex", "model": "gpt-6.1-sol", "reasoning": "high", "max_tokens": 48000},
+    "portfolio": {"provider": "openai-codex", "model": "gpt-6.2-sol", "reasoning": "medium", "max_tokens": 48000}
   },
   "role_for": {
     "author": "author",
     "review": "reviewer",
     "capital_decide": "author",
+    "portfolio": "portfolio",
     "announcement_label": "author"
   },
   "limits": {

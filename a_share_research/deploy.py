@@ -239,7 +239,7 @@ def preflight_process(args: list[str], env: dict[str, str]) -> subprocess.Comple
 
 
 def model_preflight(image: str, data: Path) -> dict:
-    """Resolve both roles with credentials in the target image against the host pi, as the next run would."""
+    """Resolve all roles with credentials in the target image against the host pi, as the next run would."""
     worker = json.loads(compose('config', '--format', 'json'))['services']['worker']
     args, env = model_preflight_command(worker, data, image)
     try:

@@ -247,7 +247,7 @@ def test_model_preflight_script_checks_the_effective_profile_without_writing_the
     data.mkdir()
     source.mkdir()
     model = model_profile.PROFILE.roles['author'].model_dump() | {'provider': 'openai', 'model': 'gpt-4o'}
-    (data / 'models.json').write_text(json.dumps({'author': model, 'reviewer': model}))
+    (data / 'models.json').write_text(json.dumps(dict.fromkeys(model_profile.PROFILE.roles, model)))
     (source / 'auth.json').write_text('{}')
     source.chmod(0o500)  # Stands in for the read-only host mount: a lock or write here fails the check.
     try:

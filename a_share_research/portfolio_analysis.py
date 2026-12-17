@@ -1,4 +1,5 @@
 """A bound-book report shared by the portfolio page and the public account tool."""
+import json
 import logging
 import time
 from functools import partial
@@ -12,7 +13,8 @@ from a_share_research.research_mcp import _receipt, _tool, record_call_tool
 
 log = logging.getLogger(__name__)
 PAGE = '/portfolio/overview'
-AUDIT = record_call_tool(['author'])
+STAGE = 'portfolio'
+AUDIT = record_call_tool([STAGE])
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
 FINISH = _tool('finish_text', 'runner-only：交付本轮完整正文', {'text': {'type': 'string', 'minLength': 1}})
 SYSTEM = '''你是独立的 A 股组合分析师。用中文 Markdown 直接给持有人一份简明、可核查的分析。
@@ -25,13 +27,17 @@ weight_pct 为占总资产百分比；contribution_pp 为较上一交易日收�
 def _view(row, account, version):
     if row is None or row['account_id'] != account:
         raise ledger.LedgerError('没有找到该账户的持仓分析', 404)
-    facts = None
+    facts = model = None
     if row['status'] == 'done':
         try:
             facts = portfolio_facts.Facts.model_validate_json(row['facts']).report()
         except ValidationError:
             raise ledger.LedgerError('持仓分析事实表无法核验，请重新分析') from None
-    return dict(task_id=row['id'], status=row['status'], path=f"{PAGE}?analysis={row['id']}#analysis",
+        # Only the final call can identify the published answer; never infer it from today's settings.
+        match json.loads(row['calls']):
+            case [*_, {'identity': {'actual': {'model': str(name)}}}]:
+                model = name
+    return dict(task_id=row['id'], status=row['status'], model=model, path=f"{PAGE}?analysis={row['id']}#analysis",
                 created_at=row['created_at'], completed_at=row['completed_at'], stale=row['ledger_version'] != version,
                 error=row['error'], facts=facts, body=row['body'] if facts else None)
 
@@ -93,7 +99,8 @@ class AnalysisSession:
 
     def _context(self):
         _check(self.conn, self.task)
-        return dict(task_id=self.task_id, role='author', step='author', budget='model_calls', submit=None,
+        return dict(task_id=self.task_id, role=self.active_profile.profile.role_for[STAGE], step=STAGE,
+                    budget='model_calls', submit=None,
                     profile_sha256=self.active_profile.sha256, max_attempts=self.limit,
                     remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
                     system_prompt=SYSTEM, prompt=self.prompt)
@@ -172,7 +179,12 @@ def run_one(conn) -> bool:
                             WHERE id=?""", (facts.model_dump_json(), body, db.now(), task['id']))
     except Exception as exc:
         log.warning('Portfolio analysis %s failed: %s', task['id'], type(exc).__name__)
-        problem = str(exc) if isinstance(exc, ledger.LedgerError) else '未取得完整分析，请稍后重新发起'
+        if isinstance(exc, ledger.LedgerError):
+            problem = str(exc)
+        elif isinstance(exc, runner_process.RunnerError) and exc.category == 'model_error':
+            problem = '持仓分析模型调用失败，请核对模型设置和凭据后重试。'
+        else:
+            problem = '未取得完整分析，请稍后重新发起'
         conn.execute("UPDATE portfolio_analysis_tasks SET status='failed',error=? WHERE id=? AND status='running'",
                      (problem, task['id']))
     return True

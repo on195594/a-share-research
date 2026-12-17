@@ -1,7 +1,7 @@
 import type { AgentTool, StreamFn } from "@earendil-works/pi-agent-core";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import { auditedStream, sessionId } from "./calls.ts";
-import { RunnerError, safeInt } from "./profile.ts";
+import { roles, RunnerError, safeInt } from "./profile.ts";
 import type { Profile, Role } from "./profile.ts";
 import type { Models, Pi } from "./runtime.ts";
 
@@ -15,7 +15,7 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) =
   const name = s.str({ minLength: 1 });
   const context = s.obj({
     task_id: s.lit(taskId), profile_sha256: s.lit(profile.sha256), max_attempts: safeInt(s, 1),
-    step: name, role: s.oneOf(["author", "reviewer"]), budget: s.oneOf(["capital_decision_attempts", "model_calls"]),
+    step: name, role: s.oneOf(roles), budget: s.oneOf(["capital_decision_attempts", "model_calls"]),
     tools: s.arr(name), submit: s.nullable(name), remaining_ms: s.num(), system_prompt: name, prompt: name,
   });
   const validated = s.compile(context).validate(JSON.parse(contents.text));

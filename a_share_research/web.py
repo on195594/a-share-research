@@ -159,7 +159,7 @@ def connections_page(request: Request, session: str, status: int = 200, **fields
         roles, override = active.profile.roles, active.override_used
     except (OSError, ValueError) as exc:
         roles, override = defaults, True
-        fields.setdefault("model_error", f"当前 models.json 无效，研究任务会失败：{exc}")
+        fields.setdefault("model_error", f"当前 models.json 无效，模型任务会失败：{exc}")
     display_roles = fields.pop("model_roles", None) or roles
     candidates = {role: sorted({defaults[role].model, display_roles[role].model, *(m.model for m in defaults.values())})
                   for role in defaults}
@@ -191,17 +191,14 @@ async def save_models(request: Request):
         raw_bytes = None
     else:
         submitted = {role: {key: str(form.get(f"{role}_{key}", "")).strip() for key in ("provider", "model", "reasoning", "max_tokens")}
-                     for role in ("author", "reviewer")}
+                     for role in model_profile.PROFILE.roles}
         try:
             roles = {role: model_profile.Model(**values | {"max_tokens": int(values["max_tokens"] or 0)})
                      for role, values in submitted.items()}
         except ValueError as exc:
             return connections_page(request, session, 400, model_error=f"模型配置无效：{exc}")
-        if roles == model_profile.PROFILE.roles:
-            raw_bytes = None
-        else:
-            raw_bytes = (json.dumps({role: model.model_dump() for role, model in roles.items()},
-                                    ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        changes = {role: model.model_dump() for role, model in roles.items() if model != model_profile.PROFILE.roles[role]}
+        raw_bytes = (json.dumps(changes, ensure_ascii=False, indent=2) + "\n").encode("utf-8") if changes else None
     try:
         model_profile.publish_override_locked(conn, raw_bytes, target=path)
     except model_profile.InFlightTaskError as exc:
@@ -272,7 +269,7 @@ def portfolio_overview(request: Request, analysis: Annotated[int | None, Query(g
         except LedgerError as exc:
             return {"analysis_error": str(exc), "analysis_request": uuid.uuid4().hex if exc.status != 403 else None}
         pending = task and task["status"] in ("queued", "running")
-        return dict(analysis=task, analysis_request=uuid.uuid4().hex,
+        return dict(analysis=task, analysis_open=analysis is not None, analysis_request=uuid.uuid4().hex,
                     refresh=5 if pending else None, refresh_key=f"{task['task_id']}:{task['status']}" if task else "")
 
     return _owner_read(request, "overview.html", _overview().portfolio_overview, extra=report)

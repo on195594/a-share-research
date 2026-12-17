@@ -49,8 +49,15 @@ def test_override_follows_db_data_merges_validates_and_preserves_default_hash(tm
     assert active.override_used is True
     assert active.profile.roles["author"].reasoning == "high"
     assert active.profile.roles["reviewer"] == PROFILE.roles["reviewer"]
+    assert active.profile.roles["portfolio"] == PROFILE.roles["portfolio"]
     assert active.sha256 != PROFILE_SHA256
     assert active.sha256 == hashlib.sha256(active.raw).hexdigest()
+
+    # A portfolio-only override leaves research, review and capital decisions on their own models.
+    override.write_text(json.dumps({"portfolio": new_author}))
+    isolated = model_profile.load_active()
+    assert isolated.profile.roles == PROFILE.roles | {"portfolio": model_profile.Model(**new_author)}
+    assert isolated.sha256 not in (PROFILE_SHA256, active.sha256)
 
     # Invalid overrides are rejected at the boundary.
     for bad in ({}, {"author": new_author, "extra": 1}, {"author": new_author | {"reasoning": "extreme"}}):
@@ -199,6 +206,7 @@ def test_cli_inspect_and_candidate_file_validation(tmp_path, capsys):
     assert cand_summary["override_active"] is True
     assert cand_summary["source"] == str(cand_file)
     assert cand_summary["author"]["reasoning"] == "high"
+    assert cand_summary["portfolio"] == PROFILE.roles["portfolio"].model_dump()
     assert cand_summary["profile_sha256"] != PROFILE_SHA256
 
 

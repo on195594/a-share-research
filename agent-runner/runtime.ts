@@ -7,7 +7,7 @@ import type * as Ai from "@earendil-works/pi-ai";
 import type * as Mcp from "@earendil-works/pi-mcp";
 import type * as CodingAgent from "@earendil-works/pi-coding-agent";
 import type * as Schema from "@earendil-works/pi-schema";
-import { RunnerError } from "./profile.ts";
+import { roles as allRoles, RunnerError } from "./profile.ts";
 import type { ModelConfig, Profile, Role } from "./profile.ts";
 
 const load = (path: string) => import(pathToFileURL(path).href);
@@ -99,7 +99,7 @@ export async function resolveModels(
   pi: Pi,
   runtime: CodingAgent.ModelRuntime,
   profile: Profile,
-  { roles = ["author", "reviewer"] as readonly Role[], checkAuth = false }: {
+  { roles = allRoles, checkAuth = false }: {
     roles?: readonly Role[];
     checkAuth?: boolean;
   } = {},

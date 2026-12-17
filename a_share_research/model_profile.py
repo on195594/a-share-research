@@ -19,8 +19,8 @@ from a_share_research import core, db
 from a_share_research.contract import JUDGMENT_CONTRACT
 
 PROFILE_PATH = Path(__file__).with_name("model_profile.json")
-Role = Literal["author", "reviewer"]
-Stage = Literal["author", "review", "capital_decide", "announcement_label"]
+Role = Literal["author", "reviewer", "portfolio"]
+Stage = Literal["author", "review", "capital_decide", "portfolio", "announcement_label"]
 Reasoning = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 Text = Annotated[str, Field(min_length=1)]
 
@@ -43,11 +43,12 @@ class Model(ProfileFields):
 class RolesOverride(ProfileFields):
     author: Model | None = None
     reviewer: Model | None = None
+    portfolio: Model | None = None
 
     @model_validator(mode="after")
     def check_non_empty(self):
-        if self.author is None and self.reviewer is None:
-            raise ValueError("models.json must specify at least one of author or reviewer")
+        if not any(dict(self).values()):
+            raise ValueError("models.json must specify at least one model role")
         return self
 
 
@@ -96,11 +97,7 @@ def load_active(*, override: Path | None = None) -> ActiveProfile:
     except FileNotFoundError:
         return ActiveProfile(base, base_sha, raw, False)
     patch = RolesOverride.model_validate_json(override_raw)
-    roles = dict(base.roles)
-    if patch.author is not None:
-        roles["author"] = patch.author
-    if patch.reviewer is not None:
-        roles["reviewer"] = patch.reviewer
+    roles = base.roles | {role: model for role, model in patch if model is not None}
     if roles == base.roles:
         return ActiveProfile(base, base_sha, raw, False)
     merged = base.model_copy(update={"roles": roles})
@@ -221,8 +218,7 @@ def profile_summary(active: ActiveProfile, target: Path) -> dict:
         "source": str(target) if active.override_used else str(PROFILE_PATH),
         "override_active": active.override_used,
         "profile_sha256": active.sha256,
-        "author": active.profile.roles["author"].model_dump(),
-        "reviewer": active.profile.roles["reviewer"].model_dump(),
+        **{role: model.model_dump() for role, model in active.profile.roles.items()},
     }
 
 

@@ -483,11 +483,36 @@ details.attention-group { margin-top: 14px; }
 .portfolio-actions .btn { min-height: 44px; padding: 8px 14px; font-size: var(--text-sm); }
 @media (max-width: 540px) { .portfolio-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .overview-summary { margin: 12px 0 0; }
+#analysis { margin-top: 16px; padding-block: 16px; }
 #analysis .card-head { align-items: center; flex-wrap: wrap; }
-#analysis .card-head h2 { margin: 0; }
-#analysis article { line-height: 1.75; }
-#analysis article h1, #analysis article h2 { font-size: var(--text-heading); }
-#analysis article, #analysis pre { overflow-x: auto; }
+#analysis .card-head h2 { margin: 0 auto 0 0; }
+#analysis .card-head a { display: flex; align-items: center; min-height: 44px; }
+#analysis .notice { margin: 12px 0 0; }
+#analysis .notice > :last-child { margin-bottom: 0; }
+#analysis .card-fold + .card-fold { margin-top: 0; }
+#analysis summary { width: 100%; font-weight: 650; }
+#analysis summary .muted { margin-left: auto; text-align: right; font-weight: 400; }
+#analysis article { line-height: 1.8; padding: 12px 0; }
+#analysis article > :first-child { margin-top: 0; }
+#analysis article :is(h1, h2, h3, h4, h5, h6) { color: var(--accent); font-size: var(--text-body); margin: 22px 0 8px; }
+#analysis article :is(h1, h2) { font-size: var(--text-heading); }
+#analysis article :is(ul, ol) { padding-left: 1.5em; margin-block: 8px; }
+#analysis article li + li { margin-top: 6px; }
+#analysis article blockquote { margin-inline: 0; border-left: 3px solid var(--accent); padding-left: 14px; }
+#analysis article table, #analysis pre { display: block; overflow-x: auto; margin-block: 14px; }
+#analysis article :is(th, td) { white-space: normal; min-width: 6em; vertical-align: top; }
+#analysis .card-keys { margin: 0; }
+#analysis .table-wrap { margin-top: 12px; }
+@media (max-width: 540px) {
+  #analysis { padding: 12px 14px; }
+  #analysis .btn { padding-inline: 12px; }
+  #analysis .card-keys { grid-auto-flow: row; gap: 4px; }
+  #analysis .card-keys div { display: flex; justify-content: space-between; align-items: baseline; border: 0; padding: 0; }
+  .model-role .field-pair { grid-template-columns: minmax(0, 1fr); }
+}
+.model-role legend { color: var(--accent); font-weight: 650; margin-bottom: 0; }
+.model-role select { margin-bottom: 0; }
+.model-role input { scroll-margin-top: 6rem; }
 .overview-facts .block { display: block; margin-top: 4px; }
 .record-detail tbody th a { display: inline-block; padding: 6px 0; }
 .portfolio-todo time, .portfolio-todo .nowrap { white-space: nowrap; }

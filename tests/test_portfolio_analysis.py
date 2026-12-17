@@ -203,14 +203,16 @@ ANSWER = '## 仓位复核\n\n**独立观点** <script>alert(1)</script> ![x](htt
 
 def complete(session):
     assert not session.conn.in_transaction
-    session._record(dict(step='author', identity={}, usage={'input': 27}, seconds=2, error_kind=None, stop_reason='stop'))
+    model = session.active_profile.profile.roles[session._context()['role']]
+    session._record(dict(step='portfolio', identity={'actual': {'model': model.model, 'provider': model.provider}},
+                         usage={'input': 27}, seconds=2, error_kind=None, stop_reason='stop'))
     session._finish({'text': ANSWER})
 
 
 def test_shared_task_over_http_and_html(web, owner_request, bound_book, quotes, monkeypatch):
     from bs4 import BeautifulSoup
     from fastapi.testclient import TestClient
-    from a_share_research import api_keys, reading, runner_process, worker
+    from a_share_research import api_keys, model_profile, reading, runner_process, worker
     from support.mcp import tool_data, tool_error
 
     _, conn, _, _, _ = bound_book
@@ -233,7 +235,15 @@ def test_shared_task_over_http_and_html(web, owner_request, bound_book, quotes, 
         for url in ('/portfolio/overview', task['path']):
             page = client.get(url)
             assert page.status_code == 200 and '排队中' in page.text and 'data-refresh=' in page.text
+        # Save only the portfolio role via the real form, then change it again after the worker finishes.
+        form = BeautifulSoup(client.get('/connections').text, 'html.parser').select_one('form[action="/connections/models"]')
+        config = {e['name']: e['value'] for e in form.select('input[name]')}
+        config.update({e['name']: e.select_one('option[selected]')['value'] for e in form.select('select')})
+        config['portfolio_model'] = 'independent-test'
+        assert client.post('/connections/models', data=config).status_code == 303
+        assert model_profile.load_active().profile.roles['author'] == model_profile.PROFILE.roles['author']
         assert worker.run_once(conn, 'fast')
+        assert client.post('/connections/models', data={'csrf': config['csrf'], 'action': 'reset'}).status_code == 303
         with client.app.state.gate.slot(), client.app.state.gate.slot():
             report = tool_data(client, token, TOOL, {'task_id': task['task_id']})['data']
             assert tool_error(client, token, TOOL, {'request_id': 'busy'})['code'] == 'busy'
@@ -244,7 +254,13 @@ def test_shared_task_over_http_and_html(web, owner_request, bound_book, quotes, 
         page = client.get(task['path'])
         section = BeautifulSoup(page.text, 'html.parser').select_one('#analysis')
         assert section.strong.text == '独立观点' and '14:29:55' in section.text
-        assert not section.select('script, img, a') and 'data-refresh=' not in page.text
+        assert not section.select('script, img, article a') and 'data-refresh=' not in page.text
+        assert [a['href'] for a in section.select('a')] == ['/connections#portfolio-model']
+        assert 'independent-test' in section.text and '+100.00' in section.text
+        assert section.select_one('details[open] article') and not section.select_one('details[open] table')
+        overview = BeautifulSoup(client.get('/portfolio/overview').text, 'html.parser')
+        assert overview.select_one('#analysis details:not([open]) article')
+        assert overview.select_one('#analysis details:not([open]) table')
         fields = {el['name']: el['value'] for el in section.select('input')}
         assert client.post('/portfolio/analysis', data=fields | {'csrf': ''}).status_code == 403
         assert conn.execute('SELECT count(*) FROM portfolio_analysis_tasks').fetchone()[0] == 1
@@ -317,7 +333,7 @@ def test_pause_drain_recover_and_rebind(bound_book, quotes, monkeypatch, tmp_pat
             analysis.request(conn, principal, **key)
 
 
-@pytest.mark.parametrize('failure', ['revoked', 'changed', 'runner', 'during_capture', 'empty_result', 'expired'])
+@pytest.mark.parametrize('failure', ['revoked', 'changed', 'runner', 'model_error', 'during_capture', 'empty_result', 'expired'])
 def test_stop_without_publishing_a_draft(bound_book, quotes, failure, monkeypatch):
     from a_share_research import api_keys, portfolio_analysis as analysis, runner_process
 
@@ -341,6 +357,8 @@ def test_stop_without_publishing_a_draft(bound_book, quotes, failure, monkeypatc
             conn.execute('UPDATE account_books SET version=version+1')
         if failure == 'runner':
             raise RuntimeError('sensitive upstream data')
+        if failure == 'model_error':
+            raise runner_process.RunnerError('model_error', 'sensitive provider detail')
         if failure == 'expired':
             session.deadline = 0
     monkeypatch.setattr(runner_process, 'run_fast', respond)
@@ -349,13 +367,16 @@ def test_stop_without_publishing_a_draft(bound_book, quotes, failure, monkeypatc
     row = conn.execute('SELECT * FROM portfolio_analysis_tasks').fetchone()
     assert row['status'] == 'failed' and row['facts'] is row['body'] is row['completed_at'] is None
     assert 'sensitive' not in row['error'] and '独立观点' not in row['calls']
+    if failure == 'model_error':
+        assert '模型设置' in row['error']
     if failure == 'revoked':
         with pytest.raises(ledger.LedgerError, match='撤销'):
             analysis.request(conn, actor, task_id=task['task_id'])
 
 
-def test_no_model_for_missing_quotes_and_stale_after_post(bound_book, quotes, monkeypatch):
-    from a_share_research import portfolio_analysis as analysis, runner_process
+def test_no_model_for_missing_quotes_and_stale_after_post(web, owner_request, bound_book, quotes, monkeypatch):
+    from bs4 import BeautifulSoup
+    from a_share_research import api_keys, portfolio_analysis as analysis, runner_process
     _, conn, actor, directory, sha = bound_book
     monkeypatch.setattr(runner_process, 'run_fast', lambda s: pytest.fail('unexpected paid call'))
     quotes['quotes'].clear()
@@ -366,6 +387,13 @@ def test_no_model_for_missing_quotes_and_stale_after_post(bound_book, quotes, mo
     request = batch((conn, actor, directory, sha), [event('sell', price=11)], shares=0, cash='11100')
     assert ledger.submit(conn, actor, 'a', request, directory)['status'] == 'posted'
     assert analysis.request(conn, actor, request_id='missing')['stale']
+    api_keys.enable_web_proxy(conn)
+    page = web.portfolio_overview(owner_request('/portfolio/overview'))
+    section = BeautifulSoup(page.body, 'html.parser').select_one('#analysis')
+    alert = section.select_one('[role=alert]')
+    assert '已过期' in alert.text and result['facts']['gaps'][0] in alert.text and not alert.find_parent('details')
+    assert '本次模型' not in section.text and '未调用模型' in section.select_one('details[open]').text
+    assert '当日盈亏 未计算' in section.text
     analysis.request(conn, actor, request_id='empty')
     assert analysis.run_one(conn)
     assert '空仓' in analysis.latest(conn, actor)['body']
@@ -392,9 +420,9 @@ def test_private_evidence_roundtrip_independent_of_judgments(ledger_monitor, quo
                 resource, = (await client.list_resources()).resources
                 task = json.loads((await client.read_resource(resource.uri)).contents[0].text)
                 assert task['tools'] == ['public_data', 'disclosure_page']
-                assert task['submit'] is None and task['role'] == 'author'
+                assert task['submit'] is None and task['role'] == task['step'] == 'portfolio'
                 assert all(w not in task['prompt'] for w in ('仅供旧判断', 'account_id', 'cycle_id', 'shares', 'legacy'))
-                call = dict(step='author', seconds=1, identity={}, usage=None, error_kind=None, stop_reason='toolUse')
+                call = dict(step='portfolio', seconds=1, identity={}, usage=None, error_kind=None, stop_reason='toolUse')
                 assert not (await client.call_tool('record_call', call)).is_error
                 for args in (dict(code='600002', topic='announcements'), dict(code='600001', topic='research'),
                              dict(code='600001', topic='prices', path='/tmp')):

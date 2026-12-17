@@ -15,8 +15,8 @@
 {% if policy %}<div class="small muted">{{ policy_link(policy) }}</div>{% endif %}
 <nav class="actions portfolio-actions" aria-label="账户操作"><a class="btn secondary" href="/account/nav">账户收益</a>
   <a class="btn secondary" href="/policy">投资政策</a></nav>
-{% if analysis_error %}<p class="flag">{{ analysis_error }}</p>{% endif %}
-{% if analysis_request %}{% include "_portfolio_analysis.html" %}{% endif %}
+{% if analysis_request %}{% include "_portfolio_analysis.html" %}
+{% elif analysis_error %}<p class="flag">{{ analysis_error }}</p>{% endif %}
 
 {# Level 2: everything that waits on the owner, unposted receipts and account gaps first, then current monitor alerts. #}
 {% set receipt = account.latest_receipt if account else none %}
@@ -64,7 +64,7 @@
 {% else %}<p>暂无入账回执</p>{% endif %}
 {% else %}<p><a href="/policy#policy-source">核对账户来源</a></p>
 {% endif %}
-<p><a href="/usage">模型用量</a> · 每月研究与资金决定的调用、耗时和 token</p>
+<p><a href="/usage">模型用量</a> · 每月研究、资金决定与持仓分析的调用、耗时和 token</p>
 </div>
 {% else %}
 <h1>{{ view.name or view.code }} · 公司总览</h1>

@@ -2,9 +2,9 @@
 {% block title %}设置 · 个股研究{% endblock %}
 {% block main %}
 <h1>设置</h1>
-{% set role_labels = [('author', '研究与资金决定'), ('reviewer', '复核')] %}
+{% set role_labels = [('author', '研究与资金决定'), ('reviewer', '复核'), ('portfolio', 'AI 持仓分析')] %}
 <section aria-labelledby="models-heading">
-  <h2 id="models-heading">研究模型</h2>
+  <h2 id="models-heading">模型设置</h2>
   <dl class="model-summary">
     {% for role, label in role_labels %}{% set current = roles[role] %}
     <div><dt>{{ label }}</dt>
@@ -20,7 +20,7 @@
   <summary>修改模型</summary>
   <form method="post" action="/connections/models" class="search narrow">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <p class="hint">保存后从下一个研究或资金决定任务起生效；模型填错或缺少凭据时，排队中的任务会逐项以该错误失败，直到修复或恢复默认配置。</p>
+    <p class="hint">三个用途可独立配置。保存前请核对模型和凭据，网页不会预检；配置有误时，对应任务会失败。</p>
     {% for role, label in role_labels %}
     {% set current = roles[role] %}
     <fieldset class="model-role">
@@ -42,7 +42,7 @@
     {% endfor %}
     <datalist id="model-providers">{% for name in providers %}<option value="{{ name }}">{% endfor %}</datalist>
     <div class="actions"><button class="btn" type="submit">保存模型</button>
-      {% if override %}<button class="link" type="submit" name="action" value="reset" formnovalidate>恢复默认</button>{% endif %}</div>
+      {% if override %}<button class="link" type="submit" name="action" value="reset" formnovalidate>全部恢复默认</button>{% endif %}</div>
   </form>
   </details>
 </section>

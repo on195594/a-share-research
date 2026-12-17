@@ -46,6 +46,8 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 离线预检用 [check_profile](../a_share_research/runner_process.py) 的私有副本、`PI_OFFLINE=1` 与配置哈希。切换 HEAD 和 CLI 热覆写自动执行；Web 设置未挂载 pi，不做凭据预检。
 
+在「设置 → 模型设置」中，AI 持仓分析可独立于研究与资金决定、复核配置。Web 和对话端共用 `portfolio` 角色。旧覆写未指定此角色时，使用其[内置默认值](../a_share_research/model_profile.json)，不跟随 `author` 覆写。CLI 候选文件会替换整个覆写，需保留的其他角色也要一并带上。
+
 候选 JSON 私放在 worker 可读的非生效路径，**先预览**：
 
 ```bash

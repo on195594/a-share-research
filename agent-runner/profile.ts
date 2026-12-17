@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type * as Schema from "@earendil-works/pi-schema";
 
-export type Stage = "author" | "review" | "capital_decide" | "announcement_label";
-export type Role = "author" | "reviewer";
-const steps = ["author", "review", "capital_decide", "announcement_label"] as const;
+export const roles = ["author", "reviewer", "portfolio"] as const;
+const steps = ["author", "review", "capital_decide", "portfolio", "announcement_label"] as const;
+export type Stage = (typeof steps)[number];
+export type Role = (typeof roles)[number];
 const allLimits = ["model_calls", "run_seconds", "model_call_seconds", "capital_decision_attempts"] as const;
 
 export const safeInt = (s: typeof Schema, minimum = Number.MIN_SAFE_INTEGER) =>
@@ -18,8 +19,8 @@ function profileSchema(s: typeof Schema) {
     reasoning: s.oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]), max_tokens: safeInt(s, 1),
   });
   return s.obj({
-    roles: s.obj({ author: role, reviewer: role }),
-    role_for: s.obj(fields(steps, s.oneOf(["author", "reviewer"]))),
+    roles: s.obj(fields(roles, role)),
+    role_for: s.obj(fields(steps, s.oneOf(roles))),
     limits: s.obj(fields(allLimits, safeInt(s, 1))),
     rationale: s.obj(fields(allLimits, s.str({ minLength: 1 }))),
   });

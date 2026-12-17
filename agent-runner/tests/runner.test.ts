@@ -31,8 +31,9 @@ const profilePath = join(dir, "profile.json");
 const config = { provider: "openai", model: "gpt-4o", reasoning: "medium", max_tokens: 4000 };
 const limits = { model_calls: 30, run_seconds: 600, model_call_seconds: 10, capital_decision_attempts: 4 };
 await writeFile(profilePath, JSON.stringify({
-  roles: { author: config, reviewer: { ...config, model: "gpt-4o-mini" } },
-  role_for: { author: "author", review: "reviewer", capital_decide: "author", announcement_label: "author" },
+  roles: { author: config, reviewer: { ...config, model: "gpt-4o-mini" },
+    portfolio: { ...config, model: "gpt-4.1-mini", reasoning: "low", max_tokens: 1600 } },
+  role_for: { author: "author", review: "reviewer", capital_decide: "author", portfolio: "portfolio", announcement_label: "author" },
   limits, rationale: Object.fromEntries(Object.keys(limits).map(key => [key, "test limit"])),
 }));
 const profile = await readProfile(profilePath, pi.schema);
@@ -195,7 +196,7 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
   assert.ok(shipped.rationale.model_calls);
   assert.deepEqual(Object.keys(shipped.limits).sort(),
     ["capital_decision_attempts", "model_call_seconds", "model_calls", "run_seconds"]);
-  assert.deepEqual(Object.keys(shipped.role_for).sort(), ["announcement_label", "author", "capital_decide", "review"]);
+  assert.deepEqual(Object.keys(shipped.role_for).sort(), ["announcement_label", "author", "capital_decide", "portfolio", "review"]);
   const base = JSON.parse(await readFile(profilePath, "utf8"));
   const variant = join(dir, "variant.json");
   const read = async (edit: (p: any) => void) => {
@@ -214,6 +215,7 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
     (p: any) => { p.limits.fetch_calls = 10; },
     (p: any) => { p.roles.author.max_tokens = 1.5; },
     (p: any) => { p.roles.reviewer.reasoning = "extreme"; },
+    (p: any) => { delete p.roles.portfolio; },
     (p: any) => { p.role_for.review = "owner"; },
     (p: any) => { p.role_for.explore = "author"; },
     (p: any) => { p.rationale = { ...p.rationale, model_calls: "" }; },
@@ -702,9 +704,13 @@ test("capital stops with a protocol error on audit rejection or an invalid task"
 });
 
 test("fast text tasks deliver only the last complete answer and keep internal tools private", async () => {
-  const text = { ...task, submit: null, tools: ["evaluate_legs"], budget: "model_calls", step: "portfolio" };
+  const text = { ...task, submit: null, tools: ["evaluate_legs"], budget: "model_calls", step: "portfolio", role: "portfolio" };
   const direct = capitalWorker([{ text: "answer" }], { context: { ...text, tools: [] } });
   await direct.run();
+  assert.equal(direct.requests[0].model, "gpt-4.1-mini");
+  const params = (direct.audits[0].identity as JsonObject).request_parameters as JsonObject;
+  assert.equal(params.reasoning, "low");
+  assert.equal(params.max_tokens, 1600);
   assert.deepEqual(direct.requests[0].tools, []);
   assert.deepEqual(direct.events, [capitalContext, "record_call", "audit settled", "finish_text", "closed"]);
   const read = capitalWorker([["evaluate_legs"], { text: "answer" }], { context: { ...text, max_attempts: 2 } });
@@ -918,7 +924,7 @@ async function runCliWithMcp(args: string[], env: Record<string, string | undefi
   return { code, stderr };
 }
 
-test("fast mode resolves only author and ignores a broken reviewer; bad model or missing credentials name role and model", async (t) => {
+test("capital fast mode resolves only author and ignores a broken reviewer; bad model or missing credentials name role and model", async (t) => {
   const cliDir = await mkdtemp(join(tmpdir(), "pi-cli-"));
   t.after(() => rm(cliDir, { recursive: true, force: true }));
   const brokenReviewerPath = join(cliDir, "broken-reviewer.json");
@@ -1008,7 +1014,7 @@ async function runCheck(profileArg: string, env: Record<string, string | undefin
   return { code, stdout, stderr };
 }
 
-test("check resolves both roles with credentials and reports pi version and profile identity", async (t) => {
+test("check resolves all roles with credentials and reports pi version and profile identity", async (t) => {
   const checkDir = await mkdtemp(join(tmpdir(), "pi-check-"));
   t.after(() => rm(checkDir, { recursive: true, force: true }));
   const ok = await runCheck(profilePath, { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" });
@@ -1018,6 +1024,7 @@ test("check resolves both roles with credentials and reports pi version and prof
     roles: {
       author: { provider: "openai", model: "gpt-4o", reasoning: "medium", model_source: "catalog", extension: null },
       reviewer: { provider: "openai", model: "gpt-4o-mini", reasoning: "medium", model_source: "catalog", extension: null },
+      portfolio: { provider: "openai", model: "gpt-4.1-mini", reasoning: "low", model_source: "catalog", extension: null },
     },
   });
 
@@ -1129,6 +1136,8 @@ for (const kind of ["research", "capital", "portfolio"] as const) {
           assert.ok(!recorded.isError);
           await client.request("research/model_error", { kind: "incomplete:length" });
         } else if (kind === "portfolio") {
+          assert.equal(context.role, "portfolio");
+          assert.equal(context.step, "portfolio");
           const active = await readProfile("a_share_research/model_profile.json", pi.schema);
           const requests: Request[] = [];
           await runFast(client, pi, role => resolveModels(pi, runtime, active, { roles: [role] }), active,
