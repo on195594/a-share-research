@@ -1,12 +1,15 @@
 {% extends "base.html" %}
-{% from "_charts.html" import verdict_pips %}
+{% from "_macros.html" import research_form %}
 {% block title %}研究库 · 个股研究{% endblock %}
 {% block body_attrs %} class="page-medium"{% endblock %}
 {% macro verdict(r) %}{% if not r %}<span class="muted">暂无研究</span>{% elif not r.passed %}<a href="/reports/{{ r.id }}" class="flag">复核未通过</a>{% else %}<a href="/reports/{{ r.id }}">{{ r.verdict or '查看报告' }}</a>{% endif %}{% endmacro %}
 {% block main %}
 <div class="page-head">
   <h1>研究库</h1>
-  <a class="btn secondary btn-compact" href="/batches">年度基线</a>
+  <div class="actions">
+    <a class="btn secondary btn-compact" href="/batches">年度基线</a>
+    <a class="btn btn-compact" href="/#q">新研究</a>
+  </div>
 </div>
 <form method="get" action="/research-library#results" class="search" role="search" autocomplete="off" data-library-search>
   <label for="search-query">搜公司或研究内容</label>
@@ -26,7 +29,18 @@
 {% endfor %}
 </ul>
 {% endif %}
+{% if unresearched %}
+<h3>还没研究过</h3>
+<ul class="list companies">
+{% for c in unresearched %}
+<li><div class="library-head">
+  <span class="company"><strong>{{ c.name }}</strong> <span class="code">{{ c.code }}</span></span>
+  {% if c.financial %}<span class="small muted">金融类暂不支持</span>{% else %}{{ research_form(c.code, csrf, request_id, "研究这家", again=False, cls="btn btn-compact") }}{% endif %}</div></li>
+{% endfor %}
+</ul>
+{% endif %}
 {% if hits %}
+{% if unresearched %}<h3>其他研究里提到</h3>{% endif %}
 <ul class="list companies">
 {% for hit in hits %}
 {% set same_company = loop.previtem is defined and loop.previtem.code == hit.code %}
@@ -41,7 +55,7 @@
 {% endfor %}
 </ul>
 {% endif %}
-{% if not companies and not hits and not error %}
+{% if not companies and not hits and not unresearched and not error %}
 <p role="status" class="notice">{% if page > 1 %}这一页没有记录。{% else %}没有找到匹配的已有研究，可换公司简称、六位代码或其他说法。{% endif %}</p>
 {% endif %}
 <nav class="actions" aria-label="搜索结果分页">

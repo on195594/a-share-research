@@ -1297,6 +1297,7 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
   margin-bottom: 12px;
 }
 .page-head h1 { margin: 0; }
+.page-head .actions { margin-top: 0; gap: 8px; }
 .btn-compact { min-height: 44px; padding: 8px 14px; font-size: var(--text-sm); }
 
 .filter-group {

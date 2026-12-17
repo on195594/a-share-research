@@ -3,9 +3,11 @@ import json
 from datetime import datetime, timedelta
 
 import pytest
+from bs4 import BeautifulSoup
 from starlette.requests import Request
 
 from a_share_research import companies, db, reading, service
+from a_share_research.core.market_data import ProviderTransportError
 from support.continuation import RECORDS
 from support.templates import render
 from support.web import browser_request
@@ -92,6 +94,28 @@ def test_search_explains_fallback_and_null_legacy_request_renders(web):
     assert 'id="search-query"' in html  # The current library uses one unified search box.
     # Captured old rows have JSON null, not SQL NULL, in request.
     assert web.report_page(request, 37).status_code == 200
+
+
+def test_library_search_offers_research_for_unresearched_companies(web, monkeypatch):
+    request, _ = browser_request(web)
+    # Synthetic directory: one unresearched match, one financial, and one already researched.
+    known = dict(web.conn.execute('SELECT company_key AS code, name AS zwjc FROM reports WHERE id=11').fetchone())
+    directory = {'688001': {'code': '688001', 'zwjc': '示例新材'}, '688002': {'code': '688002', 'zwjc': '示例证券'},
+                 known['code']: known}
+    monkeypatch.setattr(companies, 'stock_list', lambda: directory)
+    soup = BeautifulSoup(web.research_library(request, q='示例', page=1).body.decode(), 'html.parser')
+    forms = soup.select('form[action="/research"]')
+    assert [f.select_one('input[name="q"]')['value'] for f in forms] == ['688001']
+    assert '金融类暂不支持' in soup.get_text()
+    # A company already in the library lists its research, not a new-research button.
+    html = web.research_library(request, q=known['code'], page=1).body.decode()
+    assert 'action="/research"' not in html
+    assert soup.select_one('.page-head a[href="/#q"]')
+
+    def offline():
+        raise ProviderTransportError('down')
+    monkeypatch.setattr(companies, 'stock_list', offline)
+    assert web.research_library(request, q='示例', page=1).status_code == 200
 
 
 def test_failed_task_leaves_home_list_once_asked_again_or_stale(web, monkeypatch):

@@ -27,6 +27,7 @@ from a_share_research import report as report_body
 from a_share_research import charts, db, batches, companies as company_data, service, reading
 from a_share_research import api_keys, oauth, oauth_store, template_filters
 from a_share_research.core import stock_codes
+from a_share_research.core.market_data import ProviderTransportError
 from a_share_research import web_account, web_auth
 from a_share_research.web_auth import login_required
 from a_share_research.tools import Context, ToolError
@@ -398,9 +399,25 @@ def research_library(request: Request, q: str = "", page: int = Query(1, ge=1, l
         from a_share_research import candidates
         return render(request, "research_library.html", session, q=q, page=page, **candidates.library(conn))
     results = reading.library_results(conn, q, page=page)
+    unresearched = _unresearched(q) if page == 1 and not results["companies"] else []
     return render(request, "research_library.html", session, q=q, page=page, **results,
+                  unresearched=unresearched, request_id=uuid.uuid4().hex,
                   previous_url="/research-library?" + urlencode({"q": q, "page": page - 1}),
                   next_url="/research-library?" + urlencode({"q": q, "page": page + 1}))
+
+
+def _unresearched(q: str) -> list[dict]:
+    """Listed companies the query names that have no research yet, so the library can start one."""
+    query = service._form_query(q)
+    if not query or " " in q.strip():
+        return []
+    try:
+        company, choices = company_data.resolve(query)
+    except ProviderTransportError:
+        logging.getLogger(__name__).warning("Company directory unavailable for library search", exc_info=True)
+        return []
+    return [c | {"name": c["zwjc"].replace(" ", ""), "financial": bool(company_data.FINANCIAL_NAME.search(c["zwjc"]))}
+            for c in ([company] if company else choices)]
 
 
 def home_page(request: Request, session: str, status: int = 200, **context) -> HTMLResponse:
