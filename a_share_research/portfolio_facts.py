@@ -124,6 +124,8 @@ def _quote_batch(codes, halts):
 def _time_gap(stamp, captured):
     if stamp > captured:
         return f'报价比采价时间超前 {(stamp - captured).total_seconds():g} 秒，请核对服务器时钟'
+    if stamp.time() >= time(15):
+        return None  # A same-day closing quote does not age during the evening.
     morning = captured.time() < time(13)
     if stamp.time() < (time(9, 30) if morning else time(13)):
         return '报价不在当前交易时段'
@@ -165,7 +167,8 @@ def capture(book: Book) -> Facts:
     if len(days) < 2:
         raise ledger.LedgerError('交易日历不完整，无法确认估值时段', 503)
     previous, day = days[-2:]
-    intraday = day == today and now.time() < time(15)
+    live = day == today
+    intraday = live and now.time() < time(15)
     close = datetime.combine(day, time(15), db.SHANGHAI)
     # The latest holdings and cost projection are inseparable. Never rewind just the prices.
     if not intraday and (book.opened_at > close or any(not nav.counts_at_close(e, close) for e in book.events)):
@@ -190,7 +193,7 @@ def capture(book: Book) -> Facts:
 
     held = book.current.positions
     halts = market.session_halts(day.strftime('%Y%m%d')) if held else set()
-    captured, quotes, quote_gaps = _quote_batch(sorted(held) if intraday else [], halts)
+    captured, quotes, quote_gaps = _quote_batch(sorted(held) if live else [], halts)
     if captured.date() != today or any(now.time() < t <= captured.time() for t in (time(9, 30), time(13), time(15))):
         raise ledger.LedgerError('采价跨越交易时段，请重新分析')
     if book.opened_at > captured or any(e.occurred_at > captured for e in book.events):
@@ -198,8 +201,8 @@ def capture(book: Book) -> Facts:
     label = '午休' if time(11, 30) <= captured.time() < time(13) else '盘中'
     session = f"{day} {label if intraday else '收盘'}"
     gaps = [] if base else ['缺上一交易日收盘账本，无法计算当日盈亏']
-    if intraday and halts is None:
-        gaps.append('全天停牌清单不可用，仅采用行情源明确标为正常的盘中报价')
+    if live and halts is None:
+        gaps.append('全天停牌清单不可用，仅采用行情源明确标为正常的当日报价')
     prior_assets = base.cash if base else None
     assets = book.current.cash
     lines = []
@@ -211,14 +214,15 @@ def capture(book: Book) -> Facts:
         source = '已清仓' if not shares else '缺价'
         old_price = None
         halted = halts is not None and code in halts
-        if old_shares or (shares and (not intraday or halted)):
+        use_close = shares and (not live or halted)
+        if old_shares or use_close:
             try:
-                closes = history.closes(code, previous - nav.PRICE_LOOKBACK, previous if intraday or halted else day)
+                closes = history.closes(code, previous - nav.PRICE_LOOKBACK, previous if live or halted else day)
                 actions = corporate_actions[code]
                 prior_on = _closing_day(history, code, closes, previous, actions) if old_shares or halted else None
                 if prior_on:
                     old_price = closes[prior_on]
-                if shares and (not intraday or halted):
+                if use_close:
                     on = prior_on if halted else _closing_day(history, code, closes, day, actions)
                     if halted and any(d > previous for d in actions):
                         gaps.append(f'{code} 分红送转后不能沿用此前收盘价')

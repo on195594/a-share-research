@@ -41,6 +41,7 @@ def snapshot(book):
     ('14:30:00', '09:31:00', False), ('14:30:00', '14:30:01', False), ('14:30:00', '14:28:00', True),
     ('12:00:00', '11:29:50', True), ('12:00:00', '11:27:59', False), ('13:00:05', '11:30:00', False),
     ('12:00:00', '11:30:03', True), ('11:30:01', '11:30:03', False), ('12:00:00', '11:30:06', False),
+    ('15:00:00', '14:59:59', False), ('15:18:00', '15:18:09', False), ('20:00:00', '15:00:00', True),
 ])
 def test_source_stamp_not_just_quote_date(bound_book, quotes, clock, stamp, ok):
     quotes['time'] = clock
@@ -143,14 +144,17 @@ def test_suspension_cannot_carry_a_pre_split_bar_into_either_valuation(quotes, m
 
 
 def test_close_uses_nav_event_cutoff(quotes):
-    quotes.update(time='16:00:00')
+    quotes.update(time='16:00:00', today=None)
+    quotes['quotes']['600001'] = market.PriceQuote(11, str(DAY), '15:18:00', 'sina', suspended=False)
     opened = datetime.fromisoformat(f'{PRIOR}T09:00:00+08:00')
     opening = Opening(cash=100, positions={'600001': 100})
     at = f'{DAY}T15:10:00+08:00'
     def capture(event):
         return facts.capture(facts.Book(opened, opening, [event], project(opening, [event]),
                                         {'600001': Decimal(10)}, at, False))
-    assert capture(Event(kind='dividend', code='600001', cash=12, occurred_at=at)).gain == 112
+    f = capture(Event(kind='dividend', code='600001', cash=12, occurred_at=at))
+    assert f.gain == 112 and f.session == f'{DAY} 收盘'
+    assert (f.lines[0].source, f.lines[0].quote_at) == ('sina', f'{DAY}T15:18:00+08:00')
     with pytest.raises(ledger.LedgerError, match='收盘'):
         capture(Event(kind='fee', cash=2, occurred_at=at))
 
@@ -459,7 +463,7 @@ def test_public_sources_respect_financial_company_and_etf(monkeypatch):
 
 
 def test_published_close_independent_of_prior_halt_query_failure(bound_book, quotes, monkeypatch):
-    quotes.update(time='15:30:00', prior=None)
+    quotes.update(day=date(2026, 11, 14), time='15:30:00', prior=None)
     def unavailable(*args):
         raise MarketDataError('停牌记录缺失')
     monkeypatch.setattr(market.CloseHistory, 'suspended', unavailable)
