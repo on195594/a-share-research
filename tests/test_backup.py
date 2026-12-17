@@ -310,6 +310,13 @@ def test_empty_reference_tables(ref_conn):
     assert backup.required(ref_conn)=={'account_evidence': [], 'pdf': []}
 
 
+def test_pre_v39_backup_still_requires_upload_only_evidence(ref_conn):
+    # v38 manifests list upload-only originals; their bundles must stay verifiable for rollback.
+    ref_conn.execute('CREATE TABLE account_evidence_uploads (sha256 TEXT)')
+    ref_conn.execute('INSERT INTO account_evidence_uploads VALUES (?)', (SHA,))
+    assert backup.required(ref_conn)['account_evidence'] == [SHA]
+
+
 def test_backup_restores_observation_evidence_and_requires_its_reference(backup_source, tmp_path):
     source = backup_source
     directory, conn, principal, opening_sha, _ = source

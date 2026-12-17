@@ -104,7 +104,11 @@ def inspect_files(directory: Path, hashes: Iterable[str]) -> list[str]:
 def referenced_hashes(conn: sqlite3.Connection) -> list[str]:
     """Every original the account tables commit to."""
     hashes = set()
-    for table, column in (('account_books', 'opening_evidence'), ('account_observations', 'evidence')):
+    sources = [('account_books', 'opening_evidence'), ('account_observations', 'evidence')]
+    # Backups taken before v39 recorded upload-only files too; keep them verifiable and restorable.
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_evidence_uploads'").fetchone():
+        sources.append(('account_evidence_uploads', 'sha256'))
+    for table, column in sources:
         for (value,) in conn.execute(f'SELECT {column} FROM {table}'):
             try:
                 hashes.add(_name(value))
