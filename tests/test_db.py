@@ -110,7 +110,7 @@ def test_baseline_inventory_and_idempotence(tmp_path):
     path = tmp_path / 'app.db'
     with closing(db.migrate_database(path)) as conn:
         assert db.check_ready(conn) == db.SCHEMA_VERSION
-        assert len(db.REQUIRED_TABLES) == 31
+        assert len(db.REQUIRED_TABLES) == 30
         load(conn)
         before = list(conn.iterdump())
     with closing(db.migrate_database(path)) as conn:
@@ -496,6 +496,43 @@ def test_v40_keeps_only_alerting_stop_receipts(tmp_path):
         with pytest.raises(sqlite3.IntegrityError, match='append-only'):
             conn.execute('DELETE FROM policy_evaluations WHERE id=3')
         assert not conn.execute('PRAGMA foreign_key_check').fetchall()
+
+
+def _v40_with_cost_book(path, *, cost_version=3):
+    with closing(sqlite3.connect(path)) as old:
+        old.executescript(db.BASELINE_SCHEMA_V32)
+        for upgrade in db.POST_BASELINE_MIGRATIONS[:8]:
+            upgrade(old)
+        old.execute('PRAGMA user_version = 40')
+        old.execute("INSERT INTO account_books(account_id,version,opened_at,created_at,opening_evidence,tolerance,opening,"
+                    "projection) VALUES ('a',3,'2026-11-01','now','e','0','{}','{\"cash\":\"1\"}')")
+        old.execute("INSERT INTO account_position_books VALUES ('a',?,'cost-at','[\"h\"]','[{\"code\":\"600001\"}]',"
+                    "'{\"cycles\":[]}')", (cost_version,))
+        old.commit()
+
+
+def test_v41_moves_the_cost_book_onto_the_account_row(tmp_path):
+    path = tmp_path / 'legacy.db'
+    _v40_with_cost_book(path)
+    with closing(db.migrate_database(path)) as conn:
+        row = conn.execute('SELECT version,projection,cost_opened_at,cost_evidence,cost_basis,cost_projection '
+                           'FROM account_books').fetchone()
+        assert tuple(row) == (3, '{"cash":"1"}', 'cost-at', '["h"]', '[{"code":"600001"}]', '{"cycles":[]}')
+        for sql in ("UPDATE account_books SET cost_basis='[]'", 'DELETE FROM account_books'):
+            with pytest.raises(sqlite3.IntegrityError, match='immutable'):
+                conn.execute(sql)
+        conn.execute("UPDATE account_books SET version=4, cost_projection='{\"cycles\":[1]}'")
+
+
+def test_v41_refuses_a_cost_book_out_of_step_and_rolls_back(tmp_path):
+    path = tmp_path / 'legacy.db'
+    _v40_with_cost_book(path, cost_version=2)
+    with pytest.raises(RuntimeError, match='成本账本与账户版本不一致'):
+        db.migrate_database(path)
+    with closing(sqlite3.connect(path)) as after:
+        assert after.execute('PRAGMA user_version').fetchone()[0] == 40
+        assert after.execute('SELECT version FROM account_position_books').fetchone()[0] == 2
+        assert 'cost_basis' not in {r[1] for r in after.execute('PRAGMA table_info(account_books)')}
 
 
 def test_v35_rejects_broken_calls_run_id_foreign_key_and_rolls_back(tmp_path):

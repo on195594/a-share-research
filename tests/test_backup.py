@@ -296,9 +296,9 @@ def ref_conn():
     conn = sqlite3.connect(':memory:')
     # Exercise reference extraction independently of unrelated column and foreign-key validation.
     for table, fields in {
-        'runs': 'material TEXT', 'reports': 'body TEXT', 'account_books': 'opening_evidence TEXT',
+        'runs': 'material TEXT', 'reports': 'body TEXT', 'account_books': 'opening_evidence TEXT, cost_evidence TEXT',
         'account_observations': 'evidence TEXT',
-        'account_batches': 'status TEXT, request TEXT', 'account_position_books': 'evidence_hashes TEXT',
+        'account_batches': 'status TEXT, request TEXT',
         'account_analysis_history': 'evidence_hashes TEXT',
     }.items():
         conn.execute(f'CREATE TABLE {table} ({fields})')
@@ -347,17 +347,24 @@ def test_backup_restores_observation_evidence_and_requires_its_reference(backup_
         backup.verify(bundle)
 
 
+def test_pre_v41_backup_reads_the_separate_cost_book(ref_conn):
+    # v40 bundles keep the cost opening evidence in account_position_books.
+    ref_conn.execute('CREATE TABLE account_position_books (evidence_hashes TEXT)')
+    _put_ref(ref_conn, 'account_position_books', 'evidence_hashes', [SHA])
+    assert backup.required(ref_conn)['account_evidence'] == [SHA]
+
+
 @pytest.mark.parametrize('row_factory', [None, sqlite3.Row], ids=['tuple', 'Row'])
 def test_all_committed_account_reference_locations_and_failed_batch_exclusion(ref_conn, row_factory):
     ref_conn.row_factory = row_factory
     for index,(table,column,is_list) in enumerate((
         ('account_books','opening_evidence',False),
         ('account_observations','evidence',False),
-        ('account_position_books','evidence_hashes',True),
         ('account_analysis_history','evidence_hashes',True),
     ),start=1):
         sha=str(index)*64
         _put_ref(ref_conn,table,column,[sha,sha] if is_list else sha,raw=not is_list)
+    ref_conn.execute('UPDATE account_books SET cost_evidence=?',(json.dumps(['4'*64]),))
     ref_conn.executemany('INSERT INTO account_batches VALUES (?,?)',[
         ('posted',json.dumps({'evidence_hashes':['5'*64,'1'*64]})),
         ('rejected','{invalid JSON'),
@@ -403,7 +410,6 @@ def test_nonempty_illegal_pdf_hash_fails_closed(ref_conn,value):
 
 @pytest.mark.parametrize('table,column,value',[
     ('account_books','opening_evidence','../outside'),
-    ('account_position_books','evidence_hashes','{broken'),
     ('account_analysis_history','evidence_hashes','{}'),
     ('account_observations','evidence','not a hash'),
     ('reports','body','null'),
@@ -414,6 +420,12 @@ def test_nonempty_illegal_pdf_hash_fails_closed(ref_conn,value):
 def test_corrupt_committed_references_are_rejected(ref_conn,table,column,value):
     _put_ref(ref_conn,table,column,value,raw=True)
     with pytest.raises(ValueError):
+        backup.required(ref_conn)
+
+
+def test_corrupt_cost_opening_evidence_is_rejected(ref_conn):
+    ref_conn.execute('INSERT INTO account_books VALUES (?,?)', (SHA, '{broken'))
+    with pytest.raises(ValueError, match='account_books.cost_evidence'):
         backup.required(ref_conn)
 
 

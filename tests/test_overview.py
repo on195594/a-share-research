@@ -389,7 +389,7 @@ def test_overview_reads_the_ledger_projection_and_detects_a_stale_cost_book(ledg
     (directory / sha).unlink()
     assert overview.portfolio_overview(conn) == portfolio
     assert overview.company_overview(conn, holding['code']) == company
-    conn.execute("UPDATE account_position_books SET version=version+1 WHERE account_id='a'")
+    conn.execute("UPDATE account_books SET cost_projection=json_set(cost_projection,'$.cycles[0].cost_price','999') WHERE account_id='a'")
     stale = overview.company_overview(conn, holding['code'])
     assert stale['held'] is None and stale['account_gaps']
 

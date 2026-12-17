@@ -17,7 +17,7 @@ from a_share_research import report
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-SCHEMA_VERSION = 40
+SCHEMA_VERSION = 41
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports",
     "batches", "scans", "scan_requests",
@@ -25,7 +25,7 @@ REQUIRED_TABLES = frozenset({
     "sessions", "remembered_devices", "device_sessions", "api_keys",
     "oauth_clients", "oauth_codes", "oauth_tokens", "account_books",
     "account_batches", "account_journal", "account_voids", "account_observations",
-    "account_position_books", "account_analysis_history", "policy_versions",
+    "account_analysis_history", "policy_versions",
     "policy_activations", "policy_evaluations", "fast_admission", "portfolio_analysis_tasks", "capital_decision_tasks", "capital_recommendations",
     "capital_simulations",
 })
@@ -632,6 +632,9 @@ def _migrate_v38(conn: sqlite3.Connection) -> None:
         CHECK((status='done') = (facts IS NOT NULL AND body IS NOT NULL AND completed_at IS NOT NULL))
     )""")
     conn.execute("INSERT OR IGNORE INTO fast_admission VALUES ('portfolio',1)")
+    view, = conn.execute("SELECT sql FROM sqlite_schema WHERE name='fast_task_activity'").fetchone()
+    if 'portfolio_analysis_tasks' in view:
+        return  # Recreating the view would move it behind later schema objects.
     conn.execute("DROP VIEW fast_task_activity")
     conn.execute("""CREATE VIEW fast_task_activity AS
         SELECT 'capital' AS kind,id,status FROM capital_decision_tasks WHERE status IN ('queued','running')
@@ -648,6 +651,8 @@ def _migrate_v40(conn: sqlite3.Connection) -> None:
     # Stop checks now freeze a receipt only when they alert; drop the quiet ones already stored.
     quiet = ("SELECT id FROM policy_evaluations WHERE capture_context ->> '$.request.action' = 'policy.stop_alert'"
              " AND result ->> '$.status' <> 'alerts'")
+    if not conn.execute(quiet).fetchone():
+        return
     conn.execute(f"UPDATE scheduled_runs SET evaluation_id=NULL WHERE evaluation_id IN ({quiet})")
     conn.execute("DROP TRIGGER policy_evaluations_no_delete")
     conn.execute(f"DELETE FROM policy_evaluations WHERE id IN ({quiet})")
@@ -655,9 +660,30 @@ def _migrate_v40(conn: sqlite3.Connection) -> None:
                  "BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END")
 
 
+def _migrate_v41(conn: sqlite3.Connection) -> None:
+    # The cost book always moved in step with the account book; keep both projections on one row and version.
+    if not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_position_books'").fetchone():
+        return
+    for column in ("cost_opened_at", "cost_evidence", "cost_basis", "cost_projection"):
+        conn.execute(f"ALTER TABLE account_books ADD COLUMN {column} TEXT")
+    if conn.execute("SELECT 1 FROM account_books b JOIN account_position_books p USING(account_id)"
+                    " WHERE b.version != p.version").fetchone():
+        raise RuntimeError("成本账本与账户版本不一致，不能合并")
+    conn.execute("""UPDATE account_books SET cost_opened_at=p.created_at, cost_evidence=p.evidence_hashes,
+                        cost_basis=p.basis, cost_projection=p.projection
+                    FROM account_position_books p WHERE p.account_id=account_books.account_id""")
+    conn.execute("DROP TABLE account_position_books")
+    conn.execute("""CREATE TRIGGER account_cost_opening_immutable
+        BEFORE UPDATE OF cost_opened_at,cost_evidence,cost_basis ON account_books WHEN OLD.cost_basis IS NOT NULL
+        BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END""")
+    conn.execute("""CREATE TRIGGER account_cost_opening_no_delete
+        BEFORE DELETE ON account_books WHEN OLD.cost_basis IS NOT NULL
+        BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END""")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36, _migrate_v37, _migrate_v38, _migrate_v39,
-    _migrate_v40,
+    _migrate_v40, _migrate_v41,
 )
 
 
@@ -741,7 +767,7 @@ def check_ready(conn: sqlite3.Connection) -> int:
     for query in ("SELECT intent FROM runs",
                   "SELECT id,run_id,step,usage,seconds,error,created_at,identity FROM calls",
                   "SELECT groups,h1_meta FROM batches",
-                  "SELECT is_bound,account_scope FROM account_books",
+                  "SELECT is_bound,account_scope,cost_basis,cost_projection FROM account_books",
                   "SELECT account_id,cycle_id,version,snapshot FROM account_analysis_history",
                   "SELECT capture_context FROM policy_evaluations",
                   "SELECT role,kind,client,revoked_at,token_hash FROM api_keys",

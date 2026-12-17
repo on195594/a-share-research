@@ -53,7 +53,7 @@ def test_ready_checks_schema_without_writing_or_migrating(database, revoked_lega
     'missing', 'version', 'journal-mode', 'active-research-key',
     'api_keys', 'scan_requests', 'oauth_tokens', 'scheduled_runs',
     'account_books', 'account_batches', 'account_journal', 'account_voids', 'account_observations',
-    'account_analysis_history', 'account_position_books', 'batches.groups', 'batches.h1_meta',
+    'account_analysis_history', 'account_books.cost_projection', 'batches.groups', 'batches.h1_meta',
     'runs.intent', 'account_books.account_scope', 'policy_versions', 'policy_activations',
     'policy_evaluations', 'capital_recommendations', 'capital_decision_tasks', 'capital_simulations',
     'account_analysis_history.account_id', 'account_analysis_history.cycle_id',

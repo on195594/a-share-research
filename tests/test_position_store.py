@@ -21,7 +21,7 @@ def test_explicit_seed_is_idempotent_immutable_and_not_lifetime_cashflow(positio
     assert cycle['realized_pnl_since_opening'] == cycle['dividends_since_opening'] == '0'
     with pytest.raises(ledger.LedgerError,match='不能覆盖'):
         initialize(book,[seed(cost_price='11')])
-    for sql in ('UPDATE account_position_books SET basis=basis','DELETE FROM account_position_books'):
+    for sql in ('UPDATE account_books SET cost_basis=cost_basis','DELETE FROM account_books'):
         with pytest.raises(sqlite3.IntegrityError,match='immutable'):
             book[0].execute(sql)
 
@@ -31,7 +31,7 @@ def test_seed_quantity_and_date_must_match_account_opening(position_book,seeds,m
     book = position_book
     with pytest.raises(ledger.LedgerError,match=match):
         initialize(book,seeds)
-    assert book[0].execute('SELECT count(*) FROM account_position_books').fetchone()[0] == 0
+    assert book[0].execute('SELECT count(cost_basis) FROM account_books').fetchone()[0] == 0
 
 
 def test_missing_evidence_or_late_initialization_is_rejected(position_book):
@@ -99,7 +99,7 @@ def test_void_replace_replays_cost_and_retains_original_receipt(position_book):
 def test_projection_sql_failure_rolls_back_financial_events_and_records_failure(position_book):
     book = position_book
     before=initialize(book)
-    book[0].execute("CREATE TRIGGER reject_position BEFORE UPDATE OF projection ON account_position_books BEGIN SELECT RAISE(ABORT,'structural projection failure'); END")
+    book[0].execute("CREATE TRIGGER reject_position BEFORE UPDATE OF cost_projection ON account_books BEGIN SELECT RAISE(ABORT,'structural projection failure'); END")
     value=batch(book,[event()])
     failed=submit(book,value)
     assert failed['status']=='service_failure' and state(book)==before
@@ -130,7 +130,7 @@ def test_integrity_detects_modified_cost_projection(position_book):
     assert position_store.inspect(book[0])==[]
     corrupted=state(book)['projection']
     corrupted['cycles'][0]['cost_price']='999'
-    book[0].execute('UPDATE account_position_books SET projection=?',(gate.canonical(corrupted),))
+    book[0].execute('UPDATE account_books SET cost_projection=?',(gate.canonical(corrupted),))
     assert any('重放不一致' in problem for problem in position_store.inspect(book[0]))
 
 
@@ -165,15 +165,6 @@ def test_paid_dividend_can_bind_closed_cycle_after_reopening(position_book):
     assert position_store.inspect(book[0])==[]
 
 
-def test_cost_version_drift_is_not_silently_repaired(position_book):
-    book = position_book
-    initialize(book)
-    book[0].execute('UPDATE account_position_books SET version=9')
-    result=submit(book,batch(book,[event()]))
-    assert result['status']=='conflict' and result['problems'][0]['field']=='cost_version'
-    assert book[0].execute('SELECT count(*) FROM account_journal').fetchone()[0]==0
-
-
 def test_named_entry_payload_keeps_its_original_hash(position_book):
     book = position_book
     value=batch(book,[event()],entries={'0':{'name':'Structural'}})
@@ -206,3 +197,19 @@ def test_duplicate_business_event_cannot_carry_conflicting_distribution_metadata
     value['position_distributions']={'0':'0.2','1':'0.3'}
     with pytest.raises(ValueError,match='同一业务事件'):
         ledger.Batch.model_validate(value)
+
+
+def test_pre_v41_backup_layout_is_still_inspected(position_book):
+    # v40 backups keep the cost book in account_position_books; backup verify replays it with current code.
+    conn = position_book[0]
+    initialize(position_book)
+    submit(position_book, batch(position_book, [event()]))
+    conn.execute('CREATE TABLE account_position_books AS SELECT account_id,version,cost_opened_at AS created_at,'
+                 'cost_evidence AS evidence_hashes,cost_basis AS basis,cost_projection AS projection FROM account_books')
+    for trigger in ('account_cost_opening_immutable', 'account_cost_opening_no_delete'):
+        conn.execute(f'DROP TRIGGER {trigger}')
+    for column in ('cost_opened_at', 'cost_evidence', 'cost_basis', 'cost_projection'):
+        conn.execute(f'ALTER TABLE account_books DROP COLUMN {column}')
+    assert position_store.inspect(conn) == []
+    conn.execute('UPDATE account_position_books SET version=version+1')
+    assert position_store.inspect(conn) == ['账户成本 a：账户或版本不一致']

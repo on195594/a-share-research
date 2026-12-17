@@ -74,9 +74,9 @@ def latest(conn, principal):
 
 def _check(conn, task):
     if (_bound(conn, task['created_by']) != (task['account_id'], task['ledger_version']) or not conn.execute("""
-        SELECT 1 FROM portfolio_analysis_tasks t JOIN account_position_books p USING(account_id)
-        WHERE t.id=? AND t.status='running' AND p.version=t.ledger_version""", (task['id'],)).fetchone()):
-        raise ledger.LedgerError('绑定账本、成本版本或任务状态已变化，请核对后重新分析')
+        SELECT 1 FROM portfolio_analysis_tasks t JOIN account_books b USING(account_id)
+        WHERE t.id=? AND t.status='running' AND b.version=t.ledger_version""", (task['id'],)).fetchone()):
+        raise ledger.LedgerError('绑定账本版本或任务状态已变化，请核对后重新分析')
 
 
 class AnalysisSession:

@@ -23,7 +23,7 @@ def bound_scope(conn: sqlite3.Connection) -> str | None:
 def holding_names(conn: sqlite3.Connection, account_id: str) -> dict:
     return dict(conn.execute("""
         SELECT c.value ->> '$.code', c.value ->> '$.name'
-        FROM account_position_books p, json_each(p.projection, '$.cycles') c
+        FROM account_books p, json_each(p.cost_projection, '$.cycles') c
         WHERE p.account_id=? AND c.value ->> '$.name' != ''
     """, (account_id,)))
 
@@ -405,7 +405,8 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
 
 def _positions(conn, source, code: str | None = None):
     account_id = source['account_id']
-    row = conn.execute('SELECT projection FROM account_position_books WHERE account_id=?', (account_id,)).fetchone()
+    row = conn.execute('SELECT cost_projection AS projection FROM account_books WHERE account_id=?',
+                       (account_id,)).fetchone()
     revisions = cycle_store.current_all(conn, account_id)
     positions = {}
     for cycle in json.loads(row['projection'])['cycles']:

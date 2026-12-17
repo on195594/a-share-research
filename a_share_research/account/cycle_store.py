@@ -50,13 +50,10 @@ def history(conn: sqlite3.Connection, account_id: str, cycle_id: str, *, after_v
 
 
 def _open_cycle(conn, account_id, cycle_id):
-    row = conn.execute('SELECT b.version,p.version,p.projection FROM account_books b JOIN account_position_books p '
-                       'USING(account_id) WHERE b.account_id=?', (account_id,)).fetchone()
-    if row is None:
+    row = conn.execute('SELECT version,cost_projection FROM account_books WHERE account_id=?', (account_id,)).fetchone()
+    if row is None or row[1] is None:
         raise LedgerError('账户或成本期初不存在', 404)
-    if row[0] != row[1]:
-        raise LedgerError('账户与成本版本不一致')
-    cycle = next((c for c in json.loads(row[2])['cycles'] if c['cycle_id'] == cycle_id), None)
+    cycle = next((c for c in json.loads(row[1])['cycles'] if c['cycle_id'] == cycle_id), None)
     if cycle is None:
         raise LedgerError('账户持仓周期不存在，分析历史保留只读', 404)
     if cycle['exit_date'] is not None:

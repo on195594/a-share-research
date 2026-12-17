@@ -12,20 +12,20 @@ from support.account_analysis import append, request, start_cycle
 
 def test_cycle_import_retains_missing_legacy_fields(branch):
     conn, principal, *_ = branch
-    before = list(conn.execute('SELECT * FROM account_position_books'))
+    before = list(conn.execute('SELECT * FROM account_books'))
     result = start_cycle(branch)
     assert result['source'] == 'cycle_open' and result['version'] == 0
     assert result['evidence_hashes'] == [branch[3]]
     l3 = result['snapshot']['l3_conditions'][0]
     assert l3['evidence'] is None and l3['thesis_version_id'] is None
     assert l3['condition_scope'] == 'legacy_unclassified'
-    assert list(conn.execute('SELECT * FROM account_position_books')) == before
+    assert list(conn.execute('SELECT * FROM account_books')) == before
 
 
 def test_append_is_atomic_idempotent_and_keeps_original_and_legacy(branch):
     conn, principal, *_ = branch
     base = start_cycle(branch)
-    before = list(conn.execute('SELECT * FROM account_position_books'))
+    before = list(conn.execute('SELECT * FROM account_books'))
     value = request(branch,[dict(kind='l3',id=1,status='watch',as_of='2026-11-11',
         evidence='Structural evidence',evidence_cadence='quarterly'),
         dict(kind='alert',id=1,status='pending',evidence='Structural pending explanation'),
@@ -41,7 +41,7 @@ def test_append_is_atomic_idempotent_and_keeps_original_and_legacy(branch):
     assert result['snapshot']['tier']['tier2_status'] == 'completed'
     original = conn.execute('SELECT snapshot FROM account_analysis_history WHERE account_id=? AND cycle_id=? AND version=?',('a','legacy:1',base['version'])).fetchone()[0]
     assert json.loads(original) == base['snapshot']
-    assert list(conn.execute('SELECT * FROM account_position_books')) == before
+    assert list(conn.execute('SELECT * FROM account_books')) == before
     with pytest.raises(ledger.LedgerError,match='版本冲突'):
         append(branch,request(branch,reason='Different request at old version'))
     assert conn.execute("SELECT count(*) FROM account_analysis_history WHERE account_id='a'").fetchone()[0] == 2

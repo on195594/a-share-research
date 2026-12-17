@@ -35,18 +35,17 @@ def bound_account_id(conn: sqlite3.Connection) -> str:
 def account_watermarks(conn: sqlite3.Connection) -> dict | None:
     """Track ledger and analysis edits, excluding daily dividend-check progress."""
     row = conn.execute('''
-        SELECT b.account_id,b.account_scope,b.version,p.version,
+        SELECT b.account_id,b.account_scope,b.version,
                (SELECT COALESCE(MAX(id),0) FROM account_observations WHERE account_id=b.account_id)
-        FROM account_books b LEFT JOIN account_position_books p USING(account_id)
-        WHERE b.is_bound=1
+        FROM account_books b WHERE b.is_bound=1
     ''').fetchone()
     if row is None:
         return None
-    account, scope, version, positions_version, observed_id = row
+    account, scope, version, observed_id = row
     versions = dict(conn.execute("SELECT cycle_id, MAX(version) FROM account_analysis_history "
                                  "WHERE account_id=? AND source != 'dividend_watermark' GROUP BY cycle_id", (account,)))
     return dict(account_id=account, account_scope=scope, account_version=version,
-                position_version=positions_version, last_observation_id=observed_id, analysis_versions=versions)
+                last_observation_id=observed_id, analysis_versions=versions)
 
 
 def _verified_codes(conn):
@@ -63,7 +62,7 @@ def verified_current(conn: sqlite3.Connection, *, gap_code: str | None = None) -
     source = account_watermarks(conn)
     gaps = []
     for raw, in conn.execute('''
-        SELECT c.value FROM account_position_books b,json_each(b.projection,'$.cycles') c
+        SELECT c.value FROM account_books b,json_each(b.cost_projection,'$.cycles') c
         WHERE b.account_id=? AND c.value ->> '$.exit_date' IS NULL AND c.value ->> '$.code' != ?
           AND (? IS NULL OR c.value ->> '$.code'=?)
           AND (SELECT h.snapshot ->> '$.policy_baseline' FROM account_analysis_history h

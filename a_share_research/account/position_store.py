@@ -19,14 +19,13 @@ def initialize(conn, principal, account_id: str, seeds: list[positions.PositionS
     with db.transaction(conn):
         authorize(conn, principal)
         evidence.require(evidence_directory, evidence_hashes)
-        old = conn.execute('SELECT * FROM account_position_books WHERE account_id=?',(account_id,)).fetchone()
-        if old:
-            if json.loads(old['basis']) != basis or json.loads(old['evidence_hashes']) != evidence_hashes:
+        book = conn.execute('SELECT * FROM account_books WHERE account_id=?',(account_id,)).fetchone()
+        if book is None:
+            raise LedgerError('须先建立账户股数现金期初', 404)
+        if book['cost_basis'] is not None:
+            if json.loads(book['cost_basis']) != basis or json.loads(book['cost_evidence']) != evidence_hashes:
                 raise LedgerError('成本期初已存在且不同，不能覆盖')
         else:
-            book = conn.execute('SELECT * FROM account_books WHERE account_id=?',(account_id,)).fetchone()
-            if book is None:
-                raise LedgerError('须先建立账户股数现金期初', 404)
             if book['version'] or conn.execute('SELECT 1 FROM account_journal WHERE account_id=?',(account_id,)).fetchone():
                 raise LedgerError('须在首笔入账前建立成本期初')
             opening = Opening.model_validate_json(book['opening'])
@@ -35,18 +34,19 @@ def initialize(conn, principal, account_id: str, seeds: list[positions.PositionS
                 raise LedgerError('成本期初股数与账户期初不一致')
             if any(s.buy_date > date.fromisoformat(book['opened_at'][:10]) for s in seeds):
                 raise LedgerError('持仓建仓日期晚于账户期初')
-            conn.execute('INSERT INTO account_position_books VALUES (?,?,?,?,?,?)',
-                         (account_id,0,db.now(),gate.canonical(evidence_hashes),gate.canonical(basis),gate.canonical(projection)))
+            conn.execute('UPDATE account_books SET cost_opened_at=?,cost_evidence=?,cost_basis=?,cost_projection=?'
+                         ' WHERE account_id=?', (db.now(),gate.canonical(evidence_hashes),gate.canonical(basis),
+                                                 gate.canonical(projection),account_id))
     return state(conn, principal, account_id)
 
 
 def state(conn, principal, account_id: str) -> dict:
     authorize(conn, principal)
-    row = conn.execute('SELECT * FROM account_position_books WHERE account_id=?',(account_key(account_id),)).fetchone()
-    if row is None:
+    row = conn.execute('SELECT * FROM account_books WHERE account_id=?',(account_key(account_id),)).fetchone()
+    if row is None or row['cost_projection'] is None:
         raise LedgerError('尚未提供明确成本期初，不能由股数和现金推导', 404)
     return dict(account_id=row['account_id'],version=row['version'],
-                cash_flow_scope='since_opening',projection=json.loads(row['projection']))
+                cash_flow_scope='since_opening',projection=json.loads(row['cost_projection']))
 
 
 def active_journal(conn, account_id: str):
@@ -85,16 +85,19 @@ def batch_context(account_id, batches, field):
 
 
 def inspect(conn, *, account_id: str | None = None):
-    query = 'SELECT * FROM account_position_books'
-    costs = conn.execute(query) if account_id is None else conn.execute(query + ' WHERE account_id=?', (account_id,))
+    query = 'SELECT * FROM account_books WHERE cost_basis IS NOT NULL'
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_position_books'").fetchone():
+        # Backups taken before v41 kept the cost book in its own table; a version drift leaves no projection to match.
+        query = ('SELECT b.*,p.basis AS cost_basis,CASE WHEN p.version=b.version THEN p.projection END AS cost_projection'
+                 ' FROM account_books b JOIN account_position_books p USING(account_id) WHERE 1')
+    books = conn.execute(query) if account_id is None else conn.execute(query + ' AND account_id=?', (account_id,))
     problems = []
-    for cost in costs:
-        account = cost['account_id']
+    for book in books:
+        account = book['account_id']
         try:
-            book = conn.execute('SELECT * FROM account_books WHERE account_id=?',(account,)).fetchone()
-            if book is None or cost['version'] != book['version']:
+            if book['cost_projection'] is None:
                 raise ValueError('账户或版本不一致')
-            seeds = [positions.PositionSeed.model_validate(s) for s in json.loads(cost['basis'])]
+            seeds = [positions.PositionSeed.model_validate(s) for s in json.loads(book['cost_basis'])]
             opening = Opening.model_validate_json(book['opening'])
             if positions.replay(seeds,[],{})['positions'] != {k:v for k,v in opening.positions.items() if v}:
                 raise ValueError('期初股数不一致')
@@ -103,7 +106,7 @@ def inspect(conn, *, account_id: str | None = None):
             replayed = positions.replay(seeds,[(r['business_id'],Event.model_validate_json(r['event'])) for r in rows],
                                         batch_context(account, batches, 'position_entries'),
                                         dividend_cycles=batch_context(account, batches, 'position_dividends'))
-            if replayed != json.loads(cost['projection']) or replayed['positions'] != json.loads(book['projection'])['positions']:
+            if replayed != json.loads(book['cost_projection']) or replayed['positions'] != json.loads(book['projection'])['positions']:
                 raise ValueError('成本或股数重放不一致')
         except (ValueError, TypeError, KeyError, IndexError) as exc:
             problems.append(f'账户成本 {account}：{exc}')

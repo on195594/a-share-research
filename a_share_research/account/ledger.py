@@ -109,7 +109,8 @@ def verified_bound_account(conn: sqlite3.Connection) -> str:
     """Replay both economic projections of the bound book."""
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
         account = bound_account(conn)['account_id']
-        if not conn.execute('SELECT 1 FROM account_position_books WHERE account_id=?', (account,)).fetchone():
+        if not conn.execute('SELECT 1 FROM account_books WHERE account_id=? AND cost_basis IS NOT NULL',
+                            (account,)).fetchone():
             raise LedgerError('绑定账户尚未建立成本期初')
         problems = audit.inspect(conn, account_id=account) + position_store.inspect(conn, account_id=account)
         if problems:
@@ -165,7 +166,7 @@ def state(conn, principal, account_id: str) -> dict:
         raise LedgerError('尚未建立账本期初', 404)
     return dict(account_id=row['account_id'], version=row['version'], account_scope=row['account_scope'], is_bound=bool(row['is_bound']),
                 projection=json.loads(row['projection']), tolerance=row['tolerance'],
-                cost_basis_configured=bool(conn.execute('SELECT 1 FROM account_position_books WHERE account_id=?', (row['account_id'],)).fetchone()))
+                cost_basis_configured=row['cost_basis'] is not None)
 
 
 def _save_receipt(conn, account_id, key_id, request_hash, result, request):
@@ -306,13 +307,10 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
         problems = reconcile(projected, batch.snapshot, Decimal(book['tolerance']))
         if problems:
             return reject('conflict', problems)
-        cost_book = conn.execute('SELECT * FROM account_position_books WHERE account_id=?',(account_id,)).fetchone()
         cost_projection = None
-        if (batch.position_entries or batch.position_dividends or batch.position_distributions) and cost_book is None:
+        if (batch.position_entries or batch.position_dividends or batch.position_distributions) and book['cost_basis'] is None:
             return reject('missing_material', [{'field':'cost_basis','expected':'首笔入账前建立明确成本期初'}])
-        if cost_book is not None:
-            if cost_book['version'] != book['version']:
-                return reject('conflict', [{'field':'cost_version','expected':book['version'],'actual':cost_book['version']}])
+        if book['cost_basis'] is not None:
             batches = list(position_store.active_batch_requests(conn, retained))
             retained_ids = {r['business_id'] for r in retained}
             contexts = {}
@@ -327,7 +325,7 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
                     context[key] = value
                 contexts[field] = context
             try:
-                seeds = [positions.PositionSeed.model_validate(s) for s in json.loads(cost_book['basis'])]
+                seeds = [positions.PositionSeed.model_validate(s) for s in json.loads(book['cost_basis'])]
                 records = [(r['business_id'], Event.model_validate_json(r['event'])) for r in retained] + new
                 cost_projection = positions.replay(seeds, records, contexts['position_entries'],
                                                    dividend_cycles=contexts['position_dividends'])
@@ -337,7 +335,7 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
                 return reject('missing_material', [{'field':'position_context','expected':str(exc)}])
             except ValueError as exc:
                 return reject('conflict', [{'field':'positions','expected':str(exc)}])
-            result |= {'position_before':json.loads(cost_book['projection']), 'position_after':cost_projection}
+            result |= {'position_before':json.loads(book['cost_projection']), 'position_after':cost_projection}
         version = book['version'] + int(bool(new or voids))
         result = _save_receipt(conn, account_id, principal.key_id, request_hash, result | dict(status='posted', version=version,
                               added=len(new), duplicates=duplicates, voided=len(voids),
@@ -349,11 +347,9 @@ def _submit_atomic(conn: sqlite3.Connection, principal, account_id: str, batch: 
             conn.execute('INSERT INTO account_journal(account_id,batch_id,business_id,company_key,occurred_at,event)'
                          ' VALUES (?,?,?,?,?,?)', (account_id, result['receipt_id'], business_id, event.code,
                          event.occurred_at.isoformat(), gate.canonical(event.model_dump(mode='json'))))
-        conn.execute('UPDATE account_books SET version=?,projection=? WHERE account_id=?',
-                     (version, gate.canonical(projected.model_dump(mode='json')), account_id))
-        if cost_projection is not None:
-            conn.execute('UPDATE account_position_books SET version=?,projection=? WHERE account_id=?',
-                         (version,gate.canonical(cost_projection),account_id))
+        conn.execute('UPDATE account_books SET version=?,projection=?,cost_projection=? WHERE account_id=?',
+                     (version, gate.canonical(projected.model_dump(mode='json')),
+                      book['cost_projection'] if cost_projection is None else gate.canonical(cost_projection), account_id))
         return result
 
 

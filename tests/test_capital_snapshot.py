@@ -1070,7 +1070,7 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
 
     # Dividend check watermark advance ONLY must NOT invalidate monitor.
     cycle_id, = conn.execute(
-        "SELECT c.value ->> '$.cycle_id' FROM account_position_books b, json_each(b.projection, '$.cycles') c "
+        "SELECT c.value ->> '$.cycle_id' FROM account_books b, json_each(b.cost_projection, '$.cycles') c "
         "WHERE b.account_id='fixture' AND c.value ->> '$.code'='600991' AND c.value ->> '$.exit_date' IS NULL"
     ).fetchone()
     cycle_store.advance_dividend_watermark(conn, 'fixture', cycle_id, '2026-12-01',

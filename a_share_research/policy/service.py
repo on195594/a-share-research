@@ -55,8 +55,8 @@ def initialize_cycle_baseline(conn, principal, account_id: str, cycle_id: str,
                                        framework_confident=request.framework_confident,
                                        stop_loss_pct=domain.get_stop_loss_pct(framework),
                                        main_entry_ratio=money(parameters.get('main_entry_ratio') or '0.5'))
-        code, = conn.execute("SELECT c.value ->> '$.code' FROM account_position_books b,"
-                             " json_each(b.projection, '$.cycles') c WHERE b.account_id=?"
+        code, = conn.execute("SELECT c.value ->> '$.code' FROM account_books b,"
+                             " json_each(b.cost_projection, '$.cycles') c WHERE b.account_id=?"
                              " AND c.value ->> '$.cycle_id'=?", (account_id, cycle_id)).fetchone() or (None,)
         if code == domain.BENCHMARK:
             raise registry.PolicyError('基准仓无需股票周期政策框架', 422)
@@ -67,8 +67,8 @@ def initialize_cycle_baseline(conn, principal, account_id: str, cycle_id: str,
 
 def cycle_facts(conn, account_id: str, *, seed_reference_cost: Money | None = None) -> list[engine.CycleFacts]:
     """Join each replay step to its active financial event and optional per-share distribution."""
-    row = conn.execute('SELECT projection FROM account_position_books WHERE account_id=?', (account_id,)).fetchone()
-    if row is None:
+    row = conn.execute('SELECT cost_projection FROM account_books WHERE account_id=?', (account_id,)).fetchone()
+    if row is None or row[0] is None:
         raise registry.PolicyError('尚未建立账户成本期初')
     projection = json.loads(row[0])
     active = position_store.active_journal(conn, account_id)
@@ -267,8 +267,8 @@ def _evaluate(conn, principal, database, request_id, expected_id, action, **fiel
                 return saved
             _, manifest = _active(conn, expected_id)
             source = watermarks(conn)
-            if source is None or source['account_version'] != source['position_version']:
-                raise registry.PolicyError('当前账本尚未绑定或成本期初与账本版本不一致')
+            if source is None:
+                raise registry.PolicyError('当前账本尚未绑定')
             capture = _read_capture(conn, source, manifest['parameters'], action, request)
         capture = _bounded_collect(capture, action, Path(database), deadline)
         result = _calculate(action, capture)

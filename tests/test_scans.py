@@ -968,7 +968,7 @@ def test_bound_holding_and_card_scan_sources_merge(bound_book):  # noqa: F811
 def test_unverifiable_holding_scope_keeps_scanning_blind_cards(bound_book):  # noqa: F811
     _, conn, *_ = bound_book
     # A cost book that no longer matches its journal replay leaves the holding scope unverified.
-    conn.execute("UPDATE account_position_books SET version=version+1")
+    conn.execute("UPDATE account_books SET cost_projection=json_set(cost_projection,'$.cycles[0].cost_price','999')")
     load(conn, code='603606.SH')
     # Check the current scope before a scan can contribute any historical failures.
     weekly = scans.weekly(conn, at=AT)

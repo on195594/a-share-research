@@ -114,9 +114,12 @@ def referenced_hashes(conn: sqlite3.Connection) -> list[str]:
                 hashes.add(_name(value))
             except EvidenceError as exc:
                 raise EvidenceError(f'{table}.{column}: {exc}') from exc
-    for table, column in (('account_position_books', 'evidence_hashes'),
-                          ('account_analysis_history', 'evidence_hashes'), ('account_batches', 'request')):
-        where = " WHERE status='posted'" if table == 'account_batches' else ''
+    # Backups taken before v41 kept the cost opening in its own table.
+    cost = (('account_position_books', 'evidence_hashes', '') if conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_position_books'").fetchone()
+        else ('account_books', 'cost_evidence', ' WHERE cost_evidence IS NOT NULL'))
+    for table, column, where in (cost, ('account_analysis_history', 'evidence_hashes', ''),
+                                 ('account_batches', 'request', " WHERE status='posted'")):
         for (value,) in conn.execute(f'SELECT {column} FROM {table}{where}'):
             try:
                 items = gate.loads_strict(value)

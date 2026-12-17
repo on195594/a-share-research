@@ -32,11 +32,11 @@ def read_book(conn, account: str) -> Book:
     """Read in the same snapshot as verified_bound_account, before doing network I/O."""
     opened, opening, events = nav._book(conn, account)
     current, cost, posted, unposted = conn.execute("""
-        SELECT b.projection,p.projection,
+        SELECT b.projection,b.cost_projection,
                coalesce((SELECT created_at FROM account_batches WHERE account_id=b.account_id AND status='posted'
                          ORDER BY id DESC LIMIT 1),b.created_at),
                (SELECT status!='posted' FROM account_batches WHERE account_id=b.account_id ORDER BY id DESC LIMIT 1)
-        FROM account_books b JOIN account_position_books p USING(account_id) WHERE b.account_id=?
+        FROM account_books b WHERE b.account_id=?
     """, (account,)).fetchone()
     costs = {c['code']: Decimal(c['cost_price']) for c in json.loads(cost)['cycles'] if c['shares']}
     return Book(opened, opening, events, Opening.model_validate_json(current), costs, posted, bool(unposted))
