@@ -133,13 +133,14 @@ def test_library_search_offers_research_for_unresearched_companies(web, monkeypa
                  known['code']: known}
     monkeypatch.setattr(companies, 'stock_list', lambda: directory)
     soup = BeautifulSoup(web.research_library(request, q='示例', page=1).body.decode(), 'html.parser')
+    assert soup.select_one('nav a[href="/research"]').text == '新研究'
+    assert not soup.select('main a[href="/research"]')
     forms = soup.select('form[action="/research"]')
     assert [f.select_one('input[name="q"]')['value'] for f in forms] == ['688001']
     assert '金融类暂不支持' in soup.get_text()
     # A company already in the library lists its research, not a new-research button.
     html = web.research_library(request, q=known['code'], page=1).body.decode()
     assert 'action="/research"' not in html
-    assert soup.select_one('.page-head a[href="/research"]')
 
     def offline():
         raise ProviderTransportError('down')
