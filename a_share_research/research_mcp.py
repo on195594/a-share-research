@@ -153,9 +153,9 @@ class ReviewInput(Input):
 
 CLASSIFIER = {"provider": "openai", "model": "gpt-6-luna"}
 # Support probabilities from the classifier (5.8): below REJECT_BELOW a direct fact goes back to the author,
-# from PASS_AT it passes, anything between (or any comparison/derived sentence) goes to the reviewer as a doubt.
+# from PASS_AT it passes, anything between (or any comparison, derivation or judgment) goes to the reviewer.
 REJECT_BELOW, PASS_AT = 0.1, 0.7
-NEEDS_CITE_AT = MAJOR_AT = 0.5
+DIRECT_AT = 0.5
 CLASSIFY_BATCH = 16
 # Review rejections the author may answer; the next blocking review ends the run as failed.
 MAX_REVIEW_REJECTIONS = 2
@@ -212,7 +212,7 @@ def _receipt(value, *, error=False):
 
 def _prompts(stage: str, **facts) -> dict[str, str]:
     """Separate cacheable stage instructions from run-specific user inputs."""
-    return {"system_prompt": render_prompt(f"{stage}_system.j2", max_lines=memo.MAX_LINES),
+    return {"system_prompt": render_prompt(f"{stage}_system.j2"),
             "prompt": render_prompt(f"{stage}.j2", **facts)}
 
 
@@ -234,7 +234,7 @@ def review_prompt(material: Material, submission: Submission, *, valuation: str,
                   previous: list[dict] | None = None, responses: list[dict] | None = None) -> dict[str, str]:
     """The first round gives the whole frozen memo; later rounds in the same session add the prior issues."""
     stage = "review" if previous is None else "review_followup"
-    return {"system_prompt": render_prompt("review_system.j2", max_lines=memo.MAX_LINES),
+    return {"system_prompt": render_prompt("review_system.j2"),
             "prompt": render_prompt(f"{stage}.j2", memo=submission.memo, decision=submission.decision,
                                     program_valuation=valuation, doubts=doubts, previous=previous or [],
                                     responses=responses or [],
@@ -255,9 +255,13 @@ def _support_questions(entries: dict[str, memo.Entry], uncited: dict[str, memo.E
         f"判断报告句子 claims.{k} 是否被 evidence.{k} 完全支持：指标、主体、期间（本报告期/单季与年初至报告期末累计要区分）、"
         "数值、单位与变动方向都必须一致；括号表示负数；单位换算（元与亿元等）与四舍五入不算不一致；句中的比较或简单推算若可由所给数字直接得出也算支持。"),
         "criteria": {"true": "所给证据完全支持该句", "false": "证据不支持、只部分支持或与之矛盾"}} for k in entries}
-    # Only a stated fact goes back to the author on low support; a cited judgment goes to the reviewer.
-    questions |= {f"{k}_fact": _fact_question(f"statements.{k}_fact") for k in entries}
-    questions |= {k: _fact_question(f"sentences.{k}") for k in uncited}
+    # Only a direct reading goes back to the author on low support; anything else goes to the reviewer.
+    questions |= {f"{k}_fact": {"type": "bool", "instructions": (
+        f"判断报告句子 statements.{k}_fact 是否只是直接陈述原文或表格里的事实，而不含比较、推算、条件、预测或观点。"),
+        "criteria": {"true": "只直接陈述已发生的事实", "false": "含比较、推算、条件、预测或观点"}} for k in entries}
+    questions |= {k: {"type": "bool", "instructions": (
+        f"判断报告句子 sentences.{k} 是否陈述了需要出处的具体事实（已发生的经营、财务、公告或行业事实），而不是推断、观点、计划表述或常识。"),
+        "criteria": {"true": "是需要出处的具体事实断言", "false": "是推断、观点或无需出处的表述"}} for k in uncited}
     return _batches(questions, {
         "claims": {k: e.text for k, e in entries.items()},
         "evidence": {k: memo.evidence_text(e.cites, material) for k, e in entries.items()},
@@ -265,19 +269,14 @@ def _support_questions(entries: dict[str, memo.Entry], uncited: dict[str, memo.E
         "sentences": {k: e.text for k, e in uncited.items()}})
 
 
-def support_route(entry: memo.Entry, support: float, fact: float) -> str:
-    """pass, doubt (to the reviewer) or reject (back to the author): only an unsupported stated fact goes back."""
+def support_route(entry: memo.Entry, support: float, direct: float) -> str:
+    """pass, doubt (to the reviewer) or reject (back to the author): only an unsupported direct reading goes back.
+    A sentence citing a calculation is derived by definition, whatever the classifier says."""
     if support >= PASS_AT:
         return "pass"
-    if support < REJECT_BELOW and memo.is_direct(entry) and fact >= NEEDS_CITE_AT:
+    if support < REJECT_BELOW and direct >= DIRECT_AT and not any(c.get("ref", "").startswith("C.") for c in entry.cites):
         return "reject"
     return "doubt"
-
-
-def _fact_question(path: str) -> dict:
-    return {"type": "bool", "instructions": (
-        f"判断报告句子 {path} 是否陈述了需要出处的具体事实（已发生的经营、财务、公告或行业事实），而不是推断、观点、计划表述或常识。"),
-        "criteria": {"true": "是需要出处的具体事实断言", "false": "是推断、观点或无需出处的表述"}}
 
 
 def _issue_questions(issues: list[dict], memo_text: str) -> list[dict]:
@@ -285,9 +284,6 @@ def _issue_questions(issues: list[dict], memo_text: str) -> list[dict]:
     for i, _ in enumerate(issues):
         questions[f"i{i}_category"] = {"type": "choice", "criteria": ISSUE_CATEGORIES, "instructions": (
             f"复核员对研究报告提出了问题 issues.i{i}（含其证据）。按问题实质归入一类。")}
-        questions[f"i{i}_major"] = {"type": "bool", "instructions": (
-            f"若问题 issues.i{i} 成立，它是否足以改变报告的投资立场、三情景估值或检查点预测（而不只是补充说明）？"),
-            "criteria": {"true": "足以改变立场、估值或预测", "false": "不改变这些决定"}}
     # Each request carries the whole memo: the category depends on what the report actually says.
     return [{"model": CLASSIFIER, "context": {"state": {"report": memo_text, "issues": {
         k.rsplit("_", 1)[0]: issues[int(k[1:].rsplit("_", 1)[0])] for k in chunk}},
@@ -424,9 +420,9 @@ class ResearchSession:
             else:
                 doubts.append({"where": entry.where, "sentence": entry.text, "support": round(p, 2),
                                "evidence": memo.evidence_text(entry.cites, self.material),
-                               "reason": f"{'判断、比较、推算或假设句，' if p < REJECT_BELOW else ''}决策模型给出的引文支持概率 {p:.2f}"})
+                               "reason": f"{'判断、比较或推算句，' if p < REJECT_BELOW else ''}决策模型给出的引文支持概率 {p:.2f}"})
         doubts += [{"where": e.where, "sentence": e.text, "reason": "未注出处的事实句", "evidence": ""}
-                   for key, e in uncited.items() if answers[key]["probability"] >= NEEDS_CITE_AT]
+                   for key, e in uncited.items() if answers[key]["probability"] >= DIRECT_AT]
         if rejected:
             self.problems = rejected
             return {"status": "rejected", "stage": "support", "problems": _public(rejected)}
@@ -448,7 +444,7 @@ class ResearchSession:
             raise ReviewFormatError("请先提交一份通过机械核查、等待复核的报告")
         issues = []
         for i, issue in enumerate(args["issues"]):
-            _, cites, _, errors = memo.parse_marks(issue["evidence"], self.material)
+            _, cites, errors = memo.parse_marks(issue["evidence"], self.material)
             if errors:
                 raise ReviewFormatError(f"issues[{i}].evidence：" + "；".join(errors))
             issues.append({"id": f"R{len(self.review_rounds) + 1}.{i + 1}", "text": issue["text"],
@@ -470,9 +466,7 @@ class ResearchSession:
                 issue["blocking"] = True
                 continue
             category = answers[f"i{i}_category"]["choice"]
-            major = answers[f"i{i}_major"]["probability"]
-            issue |= {"category": category, "major": round(major, 2),
-                      "blocking": category in BLOCKING_CATEGORIES or (category != "judgment" and major >= MAJOR_AT)}
+            issue |= {"category": category, "blocking": category in BLOCKING_CATEGORIES}
         return self._settle_review(issues)
 
     def _settle_review(self, issues: list[dict]) -> dict:

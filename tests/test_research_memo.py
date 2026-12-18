@@ -108,16 +108,17 @@ def test_memo_needs_the_required_headings_and_forecast_targets():
     assert any("第 3 条检查点" in p["problem"] for p in problems)
 
 
-def test_assumption_marker_requires_a_stated_condition():
-    text = memo_text().replace("## 经营\n", "## 经营\n若提速降费延续，利润承压。[假设]\n明年利润承压。[假设]\n假设明年降价 5.5%。[假设]\n")
-    result, problems = parsed(text)
-    assert [(p["excerpt"][:5], "条件" in p["problem"]) for p in problems] == [("明年利润承", True), ("假设明年降", False)]
-    assert not any("提速降费" in e.text for e in result.entries + result.uncited)
-    # Restating the host-validated forecast bounds is allowed; any other figure still needs a calculation.
-    text = memo_text().replace("## 经营\n", "## 经营\n假设全年营业总收入落在 5000–5200 亿元，置信 75%。[假设]\n")
+def test_decision_values_may_be_restated_only_in_decision_sections():
+    """Valuation, stance and checkpoint prose may repeat the host-validated decision values without a source;
+    any other figure, or the same figure in another section, still needs one."""
+    bounds = "预计全年营业总收入落在 5000–5200 亿元，置信 75%。"
+    checkpoint = "- 观察年报营业总收入，低于上年的 5235.69 亿元则下调判断。[T.revenue 2025-12-31]"
+    text = memo_text().replace(checkpoint, checkpoint + bounds)
     assert parsed(text)[1] == []
     _, problems = parsed(text.replace("5200", "5300"))
-    assert [p["excerpt"][:6] for p in problems] == ["假设全年营业"]
+    assert [p["where"] for p in problems] == ["checkpoints[0]"]
+    _, problems = parsed(memo_text().replace("## 经营\n", "## 经营\n" + bounds + "\n"))
+    assert problems and {p["where"] for p in problems} == {"body[1]"} and problems[0]["problem"] == "没有出处"
     # One citation at the end of a semicolon-joined sentence covers both clauses.
     text = memo_text().replace("同比下降 18.89%。", "；同比下降 18.89%。")
     result, problems = parsed(text)
@@ -125,7 +126,8 @@ def test_assumption_marker_requires_a_stated_condition():
     # Decimal bounds written with a trailing zero are the same machine value.
     decimal = deepcopy(DECISION)
     decimal["forecasts"][0] |= {"low": 4999.9, "high": 5200.1}
-    assert parsed(text.replace("5000–5200", "4999.90–5200.10"), decimal)[1] == []
+    text = memo_text().replace(checkpoint, checkpoint + bounds.replace("5000–5200", "4999.90–5200.10"))
+    assert parsed(text, decimal)[1] == []
 
 
 @pytest.fixture
@@ -149,6 +151,17 @@ def answers(probability: float, request: dict, fact: float = 0.9) -> dict:
             "stop_reason": "stop", "usage": {"input": 1}, "seconds": 0.1, "identity": {"model": "gpt-6-luna"}}
 
 
+def routed(request: dict, support: float, derived: str) -> dict:
+    """Every support question gets `support`; the is-it-a-direct-reading question says no for sentences
+    containing `derived`, the way the classifier marks a comparison or a condition."""
+    result = answers(support, request)
+    statements = request["context"]["state"].get("statements", {})
+    for key, text in statements.items():
+        if derived in text:
+            result["answers"][key]["probability"] = 0.1
+    return result
+
+
 def failed_classifier() -> dict:
     return {"answers": None, "stop_reason": "error", "error": "down", "usage": None, "seconds": 0.1, "identity": {}}
 
@@ -168,12 +181,17 @@ def test_classifier_failure_turns_every_cited_sentence_into_a_doubt(session, con
 
 def test_classifier_routes_unsupported_direct_facts_back_and_comparisons_to_review(session):
     receipt = submit(session, memo_text().replace("## 经营\n", "## 经营\n前三季度营业收入低于上年同期的 3942.39 亿元。[T.revenue]\n"))
-    results = [answers(0.05, request) for request in receipt["requests"]]
+    results = [routed(request, 0.05, "低于上年同期") for request in receipt["requests"]]
     receipt = session._classify_result({"results": results})
     assert receipt["status"] == "rejected" and receipt["stage"] == "support"
     rejected = {p["where"] for p in receipt["problems"]}
     comparison = next(e.where for e in session.parsed.entries if "低于" in e.text)
     assert comparison not in rejected and rejected
+
+    # A sentence citing a calculation is derived whatever the classifier says about it.
+    calc, row = (memo.Entry("body[0]", "t", "t", [{"ref": ref}]) for ref in ("C.1", "T.revenue"))
+    assert research_mcp.support_route(calc, 0.05, 0.9) == "doubt"
+    assert research_mcp.support_route(row, 0.05, 0.9) == "reject"
 
     receipt = submit(session, memo_text())
     receipt = session._classify_result({"results": [answers(0.4, r) for r in receipt["requests"]]})
@@ -198,7 +216,7 @@ def test_items_are_classified_sentence_by_sentence(session):
     """A checkpoint's fact and its forecast are separate claims; a conditional risk is never a direct fact."""
     text = memo_text().replace(
         "- 观察年报营业总收入，低于上年的 5235.69 亿元则下调判断。[T.revenue 2025-12-31]",
-        "- 上半年营业总收入 3800.99 亿元。[T.revenue 2026-09-30] 预计全年收入继续下降，若跌破区间下沿则下调判断。[假设]",
+        "- 上半年营业总收入 3800.99 亿元。[T.revenue 2026-09-30] 预计全年收入继续下降，若跌破区间下沿则下调判断。",
     ).replace("- 前三季度归母净利润 262.07 亿元，同比下降 14.84%。",
               "- 若利润降幅不收窄，派息与估值都要下修。")
     receipt = submit(session, text)
@@ -206,10 +224,7 @@ def test_items_are_classified_sentence_by_sentence(session):
     checkpoint = [e for e in claims if e.where == "checkpoints[0]"]
     assert [e.text for e in checkpoint] == ["上半年营业总收入 3800.99 亿元。"]
     assert session.draft["checkpoints"][0]["forecast"]["metric"] == "T.revenue"
-    risk = next(e for e in claims if e.where == "risks[0]")
-    assert not memo.is_direct(risk)
-
-    receipt = session._classify_result({"results": [answers(0.05, r) for r in receipt["requests"]]})
+    receipt = session._classify_result({"results": [routed(r, 0.05, "若") for r in receipt["requests"]]})
     assert receipt["status"] == "rejected"
     rejected = {p["where"] for p in receipt["problems"]}
     assert "checkpoints[0]" in rejected and "risks[0]" not in rejected
@@ -226,8 +241,7 @@ def test_frozen_submission_and_review_binding(session):
     receipt = session._review({"agree": False, "critique": "扣非口径有误", "issues": [
         {"text": "扣非利润数字取错期间", "evidence": f"[{CORE_PROFIT_LINES}]"}]})
     assert receipt["status"] == "classify"
-    choice = {"i0_category": {"type": "choice", "choice": "fact", "probabilities": {"fact": 0.9}, "confidence": 0.9},
-              "i0_major": {"type": "bool", "probability": 0.2}}
+    choice = {"i0_category": {"type": "choice", "choice": "fact", "probabilities": {"fact": 0.9}, "confidence": 0.9}}
     receipt = session._classify_result({"results": [
         {"answers": choice, "stop_reason": "stop", "usage": None, "seconds": 0.1, "identity": {}}]})
     assert receipt["status"] == "rejected" and receipt["stage"] == "review"
@@ -248,7 +262,6 @@ def test_review_issue_classification_decides_blocking(session):
         {"text": "中性情景利润可能偏乐观", "evidence": ""}, {"text": "可补充分红政策", "evidence": ""}]})
     picks = {"i0_category": "judgment", "i1_category": "gap"}
     answers_ = {k: {"type": "choice", "choice": v, "probabilities": {v: 0.8}, "confidence": 0.8} for k, v in picks.items()}
-    answers_ |= {"i0_major": {"type": "bool", "probability": 0.9}, "i1_major": {"type": "bool", "probability": 0.1}}
     receipt = session._classify_result({"results": [
         {"answers": answers_, "stop_reason": "stop", "usage": None, "seconds": 0.1, "identity": {}}]})
     assert receipt["status"] == "complete"

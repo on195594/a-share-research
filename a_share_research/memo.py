@@ -2,14 +2,13 @@
 
 The memo is free prose with five required level-2 headings. Citations are short markers the host resolves
 against the frozen material: [D1 p3 L5-7] becomes a quote of exactly those stored lines, [T.revenue 2026-09-30]
-and [C.4] become table citations, and [假设] marks a stated assumption. The resulting entries go through
-checking.check unchanged, so numbers must sit in the cited lines, rows or calculations.
+and [C.4] become table citations. The resulting entries go through checking.check unchanged, so numbers must sit in the cited
+lines, rows or calculations, or restate the report's own decision values.
 """
 import re
 from dataclasses import dataclass, field
 
 from a_share_research import evidence
-from a_share_research.checking import ASSUMPTION_MARK
 from a_share_research.material import Material
 from a_share_research.workspace import cited_lines, page_text
 
@@ -18,12 +17,9 @@ ANSWER = "回答"
 BRACKET = re.compile(r"\[([^\[\]\n]{1,300})\]")
 LINE_CITE = re.compile(r"(D\d+)\s*p(\d+)\s*L(\d+)(?:\s*[-–~]\s*L?(\d+))?")
 REF_CITE = re.compile(r"((?:[TMCX]|P\d{6})\.[^\s;；,，]+)(?:\s+([^\s;；,，]+))?")
-ASSUMED = "假设"
 HEADING = re.compile(r"^##\s+(.+?)\s*$", re.M)
 LIST_ITEM = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.、)])\s+")
 SENTENCE = re.compile(r"[^。！？!?\n]+[。！？!?]*")
-# A comparison or derived figure is not a direct reading of one line; the classifier is unreliable there.
-COMPARISON = re.compile(r"高于|低于|超过|超出|不及|快于|慢于|大于|小于|多于|少于|领先|落后|优于|弱于|强于|相当于|占比|倍于|降幅小|降幅大|增幅小|增幅大")
 MAX_LINES = 20
 
 
@@ -33,7 +29,6 @@ class Entry:
     text: str  # markers removed
     raw: str
     cites: list[dict]
-    assumed: bool = False
 
 
 @dataclass
@@ -44,19 +39,16 @@ class Parsed:
     problems: list[dict] = field(default_factory=list)
 
 
-def parse_marks(raw: str, material: Material) -> tuple[str, list[dict], bool, list[str]]:
-    """(text without markers, resolved citations, has [假设], errors)."""
-    cites, errors, assumed = [], [], False
+def parse_marks(raw: str, material: Material) -> tuple[str, list[dict], list[str]]:
+    """(text without markers, resolved citations, errors)."""
+    cites, errors = [], []
 
     def replace(match: re.Match) -> str:
-        nonlocal assumed
         parts = [p.strip() for p in re.split(r"[;；]", match[1]) if p.strip()]
         if not parts or not _is_marker(parts[0]):
             return match[0]
         for part in parts:
-            if part == ASSUMED:
-                assumed = True
-            elif m := LINE_CITE.fullmatch(part):
+            if m := LINE_CITE.fullmatch(part):
                 cite, error = _line_cite(m, material)
                 if error:
                     errors.append(error)
@@ -65,15 +57,15 @@ def parse_marks(raw: str, material: Material) -> tuple[str, list[dict], bool, li
             elif m := REF_CITE.fullmatch(part):
                 cites.append({"ref": m[1]} | ({"period": m[2]} if m[2] else {}))
             else:
-                errors.append(f"引用标记「[{match[1]}]」中的「{part}」格式无效；用 [D1 p3 L5-7]、[T.revenue 2026-09-30]、[C.4] 或 [假设]")
+                errors.append(f"引用标记「[{match[1]}]」中的「{part}」格式无效；用 [D1 p3 L5-7]、[T.revenue 2026-09-30] 或 [C.4]")
         return ""
 
     text = BRACKET.sub(replace, raw)
-    return re.sub(r"[ \t]{2,}", " ", text).strip(), cites, assumed, errors
+    return re.sub(r"[ \t]{2,}", " ", text).strip(), cites, errors
 
 
 def _is_marker(part: str) -> bool:
-    return part == ASSUMED or bool(LINE_CITE.fullmatch(part) or REF_CITE.fullmatch(part))
+    return bool(LINE_CITE.fullmatch(part) or REF_CITE.fullmatch(part))
 
 
 def _line_cite(m: re.Match, material: Material) -> tuple[dict | None, str | None]:
@@ -150,27 +142,17 @@ def _sentences(body: str) -> list[str]:
 
 
 class MemoParser:
-    def __init__(self, material: Material, decision: dict):
+    def __init__(self, material: Material):
         self.material = material
-        self.machine_values = _machine_values(decision)
         self.entries: list[Entry] = []
         self.uncited: list[Entry] = []
         self.problems: list[dict] = []
 
     def entry(self, where: str, raw: str) -> Entry | None:
         """A checked sentence; prose with neither a marker nor a figure only goes to the needs-a-source question."""
-        text, cites, assumed, errors = parse_marks(raw, self.material)
+        text, cites, errors = parse_marks(raw, self.material)
         self.problems += [{"where": where, "problem": e, "excerpt": raw[:120]} for e in errors]
-        item = Entry(where, text, raw, cites, assumed)
-        if assumed and not cites:
-            # A stated assumption carries no evidence; figures in it come from calculate's assumption inputs.
-            if not ASSUMPTION_MARK.search(text):
-                self.problems.append({"where": where, "excerpt": raw[:120],
-                                      "problem": "标 [假设] 的句子须在句中写明假设或测算条件（如“假设……”“若……”）"})
-            elif any(evidence.figure_support(f, self.machine_values) is None for f in evidence.checked_numbers(text)):
-                self.problems.append({"where": where, "excerpt": raw[:120], "problem": (
-                    "假设句中不在 decision.json 里的数字须用 calculate 的 assumption 输入测算后引用其 C.n（可与 [假设] 并列）")})
-            return None
+        item = Entry(where, text, raw, cites)
         if not cites and not evidence.checked_numbers(text):
             self.uncited.append(item)
             return None
@@ -182,8 +164,8 @@ class MemoParser:
         a fact and the forecast or condition after it in the same item are judged separately."""
         for sentence in _sentences(raw):
             self.entry(where, sentence)
-        text, cites, assumed, _ = parse_marks(raw, self.material)
-        return Entry(where, text, raw, cites, assumed)
+        text, cites, _ = parse_marks(raw, self.material)
+        return Entry(where, text, raw, cites)
 
     def claims(self, section: str, raws: list[str], *, items: bool = False) -> list[dict]:
         """Checked entries of one section; `where` is the entry's index in the published list."""
@@ -195,22 +177,9 @@ class MemoParser:
         return out
 
 
-def _machine_values(decision: dict) -> list[evidence.SupportCandidate]:
-    """Figures the host already validates in decision.json; prose may restate them as assumptions."""
-    valuation = decision.get("valuation") or {}
-    values = [valuation.get("payout_pct")]
-    for scenario in (valuation.get("scenarios") or {}).values():
-        values += [*scenario.get("profit", []), scenario.get("exit_pe"), scenario.get("probability")]
-    for forecast in decision.get("forecasts") or []:
-        values += [forecast.get("low"), forecast.get("high"), forecast.get("confidence")]
-    values.append(((decision.get("stance") or {}).get("add_trigger") or {}).get("value"))
-    return [evidence.SupportCandidate(float(v)) for v in values
-            if isinstance(v, (int, float)) and not isinstance(v, bool)]
-
-
 def parse(memo: str, decision: dict, material: Material) -> Parsed:
     """Canonical report for checking.check, plus the entries to classify. Structural gaps are problems."""
-    parser = MemoParser(material, decision)
+    parser = MemoParser(material)
     question = bool(material.extra.get("question"))
     names = REQUIRED + ((ANSWER,) if question else ())
     head, sections = _sections(memo)
@@ -258,7 +227,7 @@ def parse(memo: str, decision: dict, material: Material) -> Parsed:
     if "prior_status" in decision:
         draft["prior_status"] = []
         for i, item in enumerate(decision["prior_status"]):
-            text, cites, _, errors = parse_marks(item["text"], material)
+            text, cites, errors = parse_marks(item["text"], material)
             parser.problems += [{"where": f"prior_status[{i}]", "problem": e} for e in errors]
             status = {"ref": item["ref"], "status": item["status"], "text": text}
             if cites:
@@ -270,12 +239,6 @@ def parse(memo: str, decision: dict, material: Material) -> Parsed:
         draft["sources"] = [{"id": s["id"], "url": (registry.get(s["id"]) or {}).get("document", {}).get("url", ""),
                              "disposition": s["disposition"]} for s in decision["sources"]]
     return Parsed(draft, parser.entries, parser.uncited, parser.problems)
-
-
-def is_direct(entry: Entry) -> bool:
-    """A single-reading fact: no calculation, assumption, condition or comparison involved."""
-    return not entry.assumed and not ASSUMPTION_MARK.search(entry.text) and not COMPARISON.search(entry.text) and not any(
-        str(c.get("ref", "")).startswith("C.") for c in entry.cites)
 
 
 def evidence_text(cites: list[dict], material: Material) -> str:

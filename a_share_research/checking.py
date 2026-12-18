@@ -98,15 +98,23 @@ def _row_values(row: dict, period: str | None = None) -> list[SupportCandidate]:
             if not period or period == key or row["id"].startswith("C.")]
 
 
-def _own_pricing(pricing: dict | None) -> list[SupportCandidate]:
-    if not pricing:
-        return []
+def _own_values(report: dict) -> list[SupportCandidate]:
+    """The report's own structured decision values (scenarios, payout, forecast bounds, add trigger), which
+    their own validators check. Valuation, stance and checkpoint prose may restate them without another source;
+    elsewhere a bare 30 or 25 would match too many unrelated figures."""
+    pricing = valuation.pricing_inputs(report.get("valuation")) or {}
     numbers = [(pricing.get("payout_pct"), None)]
     for scenario in (pricing.get("scenarios") or {}).values():
         if isinstance(scenario, dict):
-            profits = scenario.get("profit") if isinstance(scenario.get("profit"), list) else []
-            numbers += [(p, "亿元") for p in profits]
+            numbers += [(p, "亿元") for p in scenario.get("profit") or [] if isinstance(scenario.get("profit"), list)]
             numbers += [(scenario.get(k), None) for k in ("exit_pe", "probability")]
+    for item in report.get("checkpoints") or []:
+        forecast = item.get("forecast") if isinstance(item, dict) else None
+        if isinstance(forecast, dict):
+            numbers += [(forecast.get(k), None) for k in ("low", "high", "confidence")]
+    trigger = (report.get("stance") or {}).get("add_trigger") if isinstance(report.get("stance"), dict) else None
+    if isinstance(trigger, dict):
+        numbers.append((trigger.get("value"), None))
     return [SupportCandidate(float(n), unit and normalize_currency_unit(unit), False) for n, unit in numbers
             if isinstance(n, (int, float)) and not isinstance(n, bool)]
 
@@ -390,7 +398,9 @@ def check(report: dict, material: Material) -> list[dict]:
     if isinstance(stance, dict):
         item_sections.append(("stance.text", [stance]))
     pricing = valuation.pricing_inputs(value)
+    own_values = _own_values(report)
     for section, items in item_sections:
+        own = own_values if section.split(".")[0] in ("valuation", "stance", "checkpoints") else []
         whole = section.split(".")[0] if section in ("valuation.not_priced", "stance.text") else None  # one-object fields
         if items is None or (not items and section not in ("methods", "body")):
             problems.append({"where": whole or section, "problem": f"{section} 该段缺失或为空"})
@@ -404,7 +414,10 @@ def check(report: dict, material: Material) -> list[dict]:
             if REF_IN_TEXT.search(item["text"]):
                 problems.append({"where": where, "problem": "text 中不要写出处编号"})
             status = item.get("status")
-            if not cites and not (section == "prior_status" and isinstance(status, str) and status in agenda.NO_EVIDENCE):
+            figures = evidence.checked_numbers(item["text"])
+            restates_own = bool(figures) and all(evidence.figure_support(f, own) for f in figures)
+            if not cites and not restates_own and not (
+                    section == "prior_status" and isinstance(status, str) and status in agenda.NO_EVIDENCE):
                 problems.append({"where": where, "problem": "没有出处"})
             if section == "checkpoints" and "forecast" in item:
                 problems += [{"where": where, "problem": p} for p in forecasts.problems(item["forecast"], material.table)]
@@ -417,10 +430,7 @@ def check(report: dict, material: Material) -> list[dict]:
                                  f"{'、'.join(stale)} 按另一组估值情景测算，与本稿 valuation 的 basis/years/scenarios/payout_pct 不一致；"
                                  "请按最终 valuation 重新调用 valuation 工具并引用新行"})
                 continue
-            candidates = _candidate_entries(cites, linked, registry)
-            if section == "valuation.rationale":
-                # The rationale may restate its own validated scenario parameters without a source.
-                candidates += _own_pricing(pricing)
+            candidates = _candidate_entries(cites, linked, registry) + own
             scrubbed = _scrub_text(item["text"], material, linked)
             problems += _figure_problems(scrubbed, candidates, where, checkpoint=section == "checkpoints")
             summary_rows.update(linked)
