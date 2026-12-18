@@ -15,7 +15,8 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) =
   const name = s.str({ minLength: 1 });
   const context = s.obj({
     task_id: s.lit(taskId), profile_sha256: s.lit(profile.sha256), max_attempts: safeInt(s, 1),
-    step: name, role: s.oneOf(roles), budget: s.oneOf(["capital_decision_attempts", "model_calls"]),
+    step: name, role: s.oneOf(roles),
+    budget: s.oneOf(["capital_decision_attempts", "portfolio_analysis_calls", "model_calls"]),
     tools: s.arr(name), submit: s.nullable(name), remaining_ms: s.num(), system_prompt: name, prompt: name,
   });
   const validated = s.compile(context).validate(JSON.parse(contents.text));
@@ -34,6 +35,7 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) =
   }
   // Each attempt is exactly one provider request, so the worker's attempt limit counts requests.
   let callsLeft = task.max_attempts;
+  let reminded = false;
   let sealed = false;
   let fatal: RunnerError | undefined;
 
@@ -87,6 +89,13 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) =
         const prefix = callsLeft === 1 ? "下一次为最后一次调用。" : "";
         const action = submit ? `请直接调用 ${submit} 提交本轮结果。` : "请直接给出最终正文，不再调用工具。";
         agent.steer({ role: "user", content: prefix + action, timestamp: Date.now() });
+      } else if (!submit && !reminded && callsLeft === 2) {
+        reminded = true;
+        agent.steer({
+          role: "user",
+          content: "剩余模型调用仅 2 次（含异常重试）。如主要证据已齐备请直接给出最终正文；若仍需补齐关键缺口，最多再做一轮取证。",
+          timestamp: Date.now(),
+        });
       }
       if (submit) return { action: "continue" };
     },

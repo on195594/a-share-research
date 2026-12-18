@@ -11,7 +11,7 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Annotated, Callable, Literal, NotRequired, TypedDict, is_typeddict
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, create_model, with_config
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, create_model, model_validator, with_config
 
 from a_share_research import api_keys, batches, db, overview, portfolio_analysis, reading, research_queries, scans, service
 from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store
@@ -136,6 +136,13 @@ class Account(Arguments):
 class PortfolioAnalysis(Arguments):
     request_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = None
     task_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    latest: bool = Field(default=False, description='true 时只读当前绑定账户最近一次持仓分析，不新建任务')
+
+    @model_validator(mode='after')
+    def _one_selector(self):
+        if (self.request_id is not None) + (self.task_id is not None) + self.latest != 1:
+            raise ValueError('请只提供 request_id、task_id 或 latest=true 其中一个')
+        return self
 
 
 class AccountSubmit(Account):
@@ -214,6 +221,54 @@ class CompanyOverviewItem(TypedDict):
 class CompanyOverviewData(CompanyOverviewItem):
     account: dict | None
     account_gaps: list[str]
+
+
+@with_config(_OPEN)
+class PortfolioAnalysisLineData(TypedDict):
+    code: str
+    shares: int
+    cost: str | None
+    price: str | None
+    quote_at: str | None
+    source: str
+    value: str | None
+    floating: str | None
+    contribution: str | None
+    weight_pct: str | None
+    contribution_pp: str | None
+
+
+@with_config(_OPEN)
+class PortfolioAnalysisFactsData(TypedDict):
+    posted_at: str
+    unposted: bool
+    captured_at: str
+    session: str
+    lines: list[PortfolioAnalysisLineData]
+    cash: str
+    assets: str | None
+    cash_pct: str | None
+    gain: str | None
+    account_income: str | None
+    gaps: list[str]
+    quoted: int
+    held: int
+    first_quote: str | None
+    last_quote: str | None
+
+
+@with_config(_OPEN)
+class PortfolioAnalysisData(TypedDict):
+    task_id: int
+    status: str
+    model: str | None
+    path: str
+    created_at: str
+    completed_at: str | None
+    stale: bool
+    error: str | None
+    facts: PortfolioAnalysisFactsData | None
+    body: str | None
 
 
 @with_config(_OPEN)
@@ -601,9 +656,10 @@ class Tool:
     idempotent: bool = True
 
     def writes(self, arguments: dict | None) -> bool:
-        # Discovery must advertise write capability, but task polling is physically read-only.
-        if self.arguments is PortfolioAnalysis and arguments and arguments.get('task_id') is not None:
-            return False
+        # Discovery must advertise write capability, but task/latest reads are physically read-only.
+        if self.arguments is PortfolioAnalysis:
+            return bool(arguments and arguments.get('request_id') is not None
+                        and arguments.get('task_id') is None and not arguments.get('latest'))
         return self.access == 'write'
 
     def describe(self) -> dict:
@@ -802,9 +858,12 @@ _TOOLS = (
     _tool('research_company_overview', '读取公司研究、公告复核、本次持仓周期与已保存的监控判断',
           Company, CompanyOverviewData, partial(_ledger_view, overview.company_overview)),
     _tool('account_portfolio_analysis', '独立分析已核实持仓和当前行情，不继承研报或政策。首次生成唯一 request_id，重试沿用原号；'
-          '收到 task_id 后只传该编号查状态和原报告。二选一。主动重新分析才换请求号。',
-          PortfolioAnalysis, Payload, lambda c, a: Payload(data=portfolio_analysis.request(
-              c.connection, c.principal, request_id=a.request_id, task_id=a.task_id)), access='write'),
+          '收到 task_id 后只传该编号查状态和原报告；仅查最近一次结果可传 latest=true。三选一。主动重新分析才换请求号。',
+          PortfolioAnalysis, PortfolioAnalysisData, lambda c, a: Payload(
+              data=(portfolio_analysis.latest_required(c.connection, c.principal) if a.latest
+                    else portfolio_analysis.request(c.connection, c.principal,
+                                                    request_id=a.request_id, task_id=a.task_id))),
+          access='write'),
     _tool('account_portfolio_overview', '读取已核实持仓的研究、在仓论点、监控判断与待补资料',
           Arguments, PortfolioOverviewData, partial(_ledger_view, overview.portfolio_overview)),
     _tool('account_nav', '按绑定账本与收盘价逐日计算单位净值，对照 H00906 全收益给出开户以来、近1月、今年以来及可选区间的收益与超额',

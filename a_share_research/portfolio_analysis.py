@@ -2,18 +2,20 @@
 import json
 import logging
 import time
+from contextlib import nullcontext
 from functools import partial
 
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
-from a_share_research import api_keys, db, fast_mcp, gate, model_profile, portfolio_evidence, portfolio_facts, runner_process, service
+from a_share_research import api_keys, db, fast_mcp, gate, market, model_profile, portfolio_evidence, portfolio_facts, runner_process, service
 from a_share_research.account import ledger
 from a_share_research.research_mcp import _receipt, _tool, record_call_tool
 
 log = logging.getLogger(__name__)
 PAGE = '/portfolio/overview'
 STAGE = 'portfolio'
+MAX_EVIDENCE_READS = 12
 AUDIT = record_call_tool([STAGE])
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
 FINISH = _tool('finish_text', 'runner-only：交付本轮完整正文', {'text': {'type': 'string', 'minLength': 1}})
@@ -54,7 +56,9 @@ def _bound(conn, key_id):
 def request(conn, principal, *, request_id=None, task_id=None):
     if (request_id is None) == (task_id is None):
         raise ledger.LedgerError('请只提供 request_id 或 task_id 其中一个', 422)
-    with db.transaction(conn, immediate=request_id is not None):
+    tx = (nullcontext() if (conn.in_transaction and request_id is None)
+          else db.transaction(conn, immediate=request_id is not None))
+    with tx:
         account, version = _bound(conn, principal.key_id)
         if task_id is not None:
             row = conn.execute('SELECT * FROM portfolio_analysis_tasks WHERE id=?', (task_id,)).fetchone()
@@ -71,17 +75,24 @@ def request(conn, principal, *, request_id=None, task_id=None):
 
 
 def latest(conn, principal):
-    with db.transaction(conn, immediate=False):
+    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
         account, version = _bound(conn, principal.key_id)
         row = conn.execute('SELECT * FROM portfolio_analysis_tasks WHERE account_id=? ORDER BY id DESC LIMIT 1',
                            (account,)).fetchone()
         return _view(row, account, version) if row else None
 
 
+def latest_required(conn, principal):
+    view = latest(conn, principal)
+    if view is None:
+        raise ledger.LedgerError('没有找到该账户的持仓分析', 404)
+    return view
+
+
 def _check(conn, task):
-    if (_bound(conn, task['created_by']) != (task['account_id'], task['ledger_version']) or not conn.execute("""
-        SELECT 1 FROM portfolio_analysis_tasks t JOIN account_books b USING(account_id)
-        WHERE t.id=? AND t.status='running' AND b.version=t.ledger_version""", (task['id'],)).fetchone()):
+    if (_bound(conn, task['created_by']) != (task['account_id'], task['ledger_version'])
+            or not conn.execute("SELECT 1 FROM portfolio_analysis_tasks WHERE id=? AND status='running'",
+                                (task['id'],)).fetchone()):
         raise ledger.LedgerError('绑定账本版本或任务状态已变化，请核对后重新分析')
 
 
@@ -92,15 +103,15 @@ class AnalysisSession:
         self.prompt = gate.canonical(facts.model_input())
         self.evidence = portfolio_evidence.Evidence(facts)
         self.reads = 0
-        self.deadline = time.monotonic() + active.profile.limits.run_seconds
-        self.limit = min(6, active.profile.limits.model_calls)
+        self.deadline = time.monotonic() + active.profile.limits.portfolio_run_seconds
+        self.limit = active.profile.limits.portfolio_analysis_calls
         self.attempt = 0
         self.failure = self.last_error_kind = self.stop_reason = self.text = None
 
     def _context(self):
         _check(self.conn, self.task)
         return dict(task_id=self.task_id, role=self.active_profile.profile.role_for[STAGE], step=STAGE,
-                    budget='model_calls', submit=None,
+                    budget='portfolio_analysis_calls', submit=None,
                     profile_sha256=self.active_profile.sha256, max_attempts=self.limit,
                     remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
                     system_prompt=SYSTEM, prompt=self.prompt)
@@ -120,8 +131,8 @@ class AnalysisSession:
     def _read(self, name, args):
         if self.stop_reason not in ('toolUse', 'length') or self.text is not None or self.last_error_kind:
             raise ValueError('未在有效模型调用内')
-        if self.attempt == self.limit or self.reads >= 12:
-            return _receipt({'error': '本轮取证预算已用完，请依据现有事实作答'}, error=True)
+        if self.reads >= MAX_EVIDENCE_READS:
+            return _receipt({'error': '本轮取证次数已达上限，请依据现有事实作答'}, error=True)
         _check(self.conn, self.task)
         self.reads += 1
         result = self.evidence.read(name, args)
@@ -178,12 +189,17 @@ def run_one(conn) -> bool:
             conn.execute("""UPDATE portfolio_analysis_tasks SET status='done',facts=?,body=?,completed_at=?
                             WHERE id=?""", (facts.model_dump_json(), body, db.now(), task['id']))
     except Exception as exc:
-        log.warning('Portfolio analysis %s failed: %s', task['id'], type(exc).__name__)
         if isinstance(exc, ledger.LedgerError):
+            log.info('Portfolio analysis %s stopped: %s', task['id'], market.redact_error(exc))
             problem = str(exc)
-        elif isinstance(exc, runner_process.RunnerError) and exc.category == 'model_error':
-            problem = '持仓分析模型调用失败，请核对模型设置和凭据后重试。'
+        elif isinstance(exc, runner_process.RunnerError):
+            log.warning('Portfolio analysis %s failed (%s/%s): %s', task['id'], exc.category, exc.kind,
+                        market.redact_error(exc))
+            problem = ('持仓分析模型调用失败，请核对模型设置和凭据后重试。'
+                       if exc.category == 'model_error' else '未取得完整分析，请稍后重新发起')
         else:
+            log.warning('Portfolio analysis %s failed (%s): %s', task['id'], type(exc).__name__,
+                        market.redact_error(exc))
             problem = '未取得完整分析，请稍后重新发起'
         conn.execute("UPDATE portfolio_analysis_tasks SET status='failed',error=? WHERE id=? AND status='running'",
                      (problem, task['id']))

@@ -708,6 +708,17 @@ def mdna_pages(doc: Document) -> dict[int, str]:
     return {n: evidence.normalize_page(doc.pages[n - 1]) for n in range(start, end + 1)}
 
 
+def pe_quantile_rows(valuation_history: pd.DataFrame, code: str, market_date: str,
+                     *, retrieved_at: str | None = None) -> list[dict]:
+    """Build 5-year PE TTM 30/50/70 percentile rows matching financial_table format."""
+    reference = sources.pe_quantiles(valuation_history, code, market_date)
+    source = {**reference["source"], **({"retrieved_at": retrieved_at} if retrieved_at is not None else {})}
+    return [
+        _table_row(f"M.pe_ttm_5y_p{p}", f"近 5 年 PE TTM {p}% 分位", "倍", {market_date: reference[f"p{p}"]}) | {"source": source}
+        for p in (30, 50, 70)
+    ]
+
+
 def gather(code: str) -> Material:
     fin = sources.financials(code)
     retrieved_at = db.now()
@@ -735,11 +746,7 @@ def gather(code: str) -> Material:
     gaps |= {f"{p}：{reason}" for row in table for p, reason in row.get("unavailable", {}).items()}
     market_date = str(market["trade_date"])
     try:
-        reference = sources.pe_quantiles(valuation_history, code, market_date)
-        for p in (30, 50, 70):
-            value = reference[f"p{p}"]
-            row = _table_row(f"M.pe_ttm_5y_p{p}", f"近 5 年 PE TTM {p}% 分位", "倍", {market_date: value})
-            table.append(row | {"source": {**reference["source"], "retrieved_at": retrieved_at}})
+        table.extend(pe_quantile_rows(valuation_history, code, market_date, retrieved_at=retrieved_at))
     except sources.SourceError as exc:
         gaps.add(str(exc))
     try:

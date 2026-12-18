@@ -232,19 +232,23 @@ def _prefers_json(request: Request) -> bool:
     return weights.get("application/json", 0) > weights.get("text/html", 0)
 
 
-def _owner_read(request, template, read, *args, extra=None):
+def _owner_read(request, template, read, *args, extra=None, json_extra=None):
     conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
     as_json = template is None or _prefers_json(request)
     try:
-        view = read(conn, *args)
+        with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
+            view = read(conn, *args)
+            extras = ((json_extra(conn, view) if json_extra else {}) if as_json
+                      else (extra(conn, view) if extra else {}))
     except service.RequestError as exc:
         response = (JSONResponse({"detail": str(exc)}, status_code=exc.status) if as_json else
                     message(request, session, "无法读取记录", str(exc), exc.status))
     else:
-        response = JSONResponse(jsonable_encoder(view, custom_encoder={Decimal: str})) if as_json else render(request, template, session, view=view,
-                                                             **(extra(conn, view) if extra else {}))
+        payload = view | extras if (as_json and extras) else view
+        response = (JSONResponse(jsonable_encoder(payload, custom_encoder={Decimal: str})) if as_json
+                    else render(request, template, session, view=view, **extras))
     if template is not None:
         response.headers["Vary"] = "Accept"
     return response
@@ -273,7 +277,13 @@ def portfolio_overview(request: Request, analysis: Annotated[int | None, Query(g
         return dict(analysis=task, analysis_open=analysis is not None, analysis_request=uuid.uuid4().hex,
                     refresh=5 if pending else None, refresh_key=f"{task['task_id']}:{task['status']}" if task else "")
 
-    return _owner_read(request, "overview.html", _overview().portfolio_overview, extra=report)
+    def json_report(conn, view):
+        if analysis is None:
+            return {}
+        data = report(conn, view)
+        return {key: data[key] for key in ("analysis", "analysis_error") if key in data}
+
+    return _owner_read(request, "overview.html", _overview().portfolio_overview, extra=report, json_extra=json_report)
 
 
 @pages.post("/portfolio/analysis")

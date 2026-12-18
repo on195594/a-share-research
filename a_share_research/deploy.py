@@ -61,7 +61,7 @@ def idle(database: Path, hold_frozen: bool = True) -> None:
         fast = conn.execute("SELECT kind,id FROM fast_task_activity" if version >= 37 else
                             "SELECT 'capital',id FROM capital_decision_tasks WHERE status IN ('queued','running')").fetchall()
     if active or busy or scans or fast:
-        raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans} 或快槽（含资金决定）{fast} 尚未空闲")
+        raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans} 或快槽任务（资金决定/持仓分析）{fast} 尚未空闲")
 
 
 KEEP_BACKUPS = 3

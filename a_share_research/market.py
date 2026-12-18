@@ -9,7 +9,7 @@ import os
 import sqlite3
 import time
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 from datetime import date, datetime, time as day_time, timedelta
 from dataclasses import replace
@@ -261,6 +261,13 @@ class CloseHistory:
     def closes(self, code: str, start: date, end: date) -> Closes:
         return self._closes(self.provider.fetch_daily_bars(code, start.isoformat(), end.isoformat()), code)
 
+    def closes_through(self, code: str, end: date, *, lookback: timedelta = timedelta(days=400)) -> Closes:
+        """Fetch unadjusted daily closes through `end`, falling back to full history when recent bars are empty."""
+        for start in (end - lookback, date(1990, 12, 1)):
+            if closes := self.closes(code, start, end):
+                return closes
+        return {}
+
     def trading_days(self, start: date, end: date) -> set[date]:
         result = self.provider.fetch_trading_calendar(start.isoformat(), end.isoformat())
         if result.status != 'ok' or result.value is None:
@@ -459,6 +466,36 @@ def quote_session(current: datetime) -> str:
     return today.isoformat()
 
 
+def _as_date(value: date | str) -> date:
+    return value if isinstance(value, date) and not isinstance(value, datetime) else date.fromisoformat(str(value)[:10])
+
+
+def can_carry_close(close_day: date | str, target_day: date | str,
+                    corporate_actions: Iterable[date | str] = ()) -> bool:
+    """Only an earlier session with no intervening dividend/split/adjustment may be carried forward."""
+    on = _as_date(close_day)
+    target = _as_date(target_day)
+    return on < target and not any(on < _as_date(action) <= target for action in corporate_actions)
+
+
+def quote_time_gap(stamp: datetime, captured: datetime) -> str | None:
+    """Validate a live Sina quote timestamp against the capture clock."""
+    if stamp > captured:
+        return f"报价比采价时间超前 {(stamp - captured).total_seconds():g} 秒，请核对服务器时钟"
+    if stamp.time() >= day_time(15):
+        return None  # A same-day closing quote does not age during the evening.
+    morning = captured.time() < day_time(13)
+    if stamp.time() < (day_time(9, 30) if morning else day_time(13)):
+        return "报价不在当前交易时段"
+    if day_time(11, 30) <= captured.time() < day_time(13):
+        captured = captured.replace(hour=11, minute=30, second=0, microsecond=0)
+        if (stamp - captured).total_seconds() > 5:
+            return "报价晚于上午收盘容差"
+    if (captured - stamp).total_seconds() > 120:
+        return "报价已过期（超过 120 秒）"
+    return None
+
+
 def last_close(code: str, current: datetime, quote_day: str | None = None) -> PriceQuote | None:
     """Use cached unadjusted daily bars through the latest completed session, including long suspensions."""
     provider = market_data_provider()
@@ -476,22 +513,16 @@ def last_close(code: str, current: datetime, quote_day: str | None = None) -> Pr
     return None
 
 
-def holding_quote(code: str, quote: PriceQuote | None, current: datetime,
-                  quote_day: str | None = None, *, halted_today: bool = False) -> PriceQuote | None:
-    """A positive price or a missing line alone says nothing about tradability."""
-    fallback = quote is None
+def _valid_holding_quote(quote: PriceQuote | None, *, target_day: str, intraday: bool, fallback: bool,
+                         halted_today: bool, corporate_actions: Iterable[date | str]) -> PriceQuote | None:
     if quote is None:
-        quote = last_close(code, current, quote_day)
-        if quote is None:
-            return None
-    today = current.date().isoformat()
-    target_day = quote_day or today
+        return None
     if halted_today and quote.suspended is not True:
         quote = replace(quote, suspended=True, trading_status="suspended")
-    # Only a confirmed halt can explain a previous session's daily bar.
+    # Only a confirmed halt can explain a previous session's daily bar, and never across corporate actions.
     prior_halt = (fallback and quote.suspended is True and quote.quote_date is not None
-                  and quote.quote_date < target_day and quote.quote_time == "15:00:00")
-    intraday = target_day == today and current.hour < 15
+                  and quote.quote_time == "15:00:00"
+                  and can_carry_close(quote.quote_date, target_day, corporate_actions))
     try:
         stamp = datetime.fromisoformat(quote.quote_as_of) if quote.quote_as_of else None
     except ValueError:
@@ -501,6 +532,23 @@ def holding_quote(code: str, quote: PriceQuote | None, current: datetime,
             and (intraday or quote.quote_time >= '15:00:00')):
         return quote
     return None
+
+
+def holding_quote(code: str, quote: PriceQuote | None, current: datetime,
+                  quote_day: str | None = None, *, halted_today: bool = False,
+                  corporate_actions: Iterable[date | str] = (),
+                  allow_fallback: bool = True) -> PriceQuote | None:
+    """A positive price or a missing line alone says nothing about tradability."""
+    today = current.date().isoformat()
+    target_day = quote_day or today
+    intraday = target_day == today and current.hour < 15
+    if valid := _valid_holding_quote(quote, target_day=target_day, intraday=intraday, fallback=False,
+                                     halted_today=halted_today, corporate_actions=corporate_actions):
+        return valid
+    if not allow_fallback or (intraday and not halted_today):
+        return None
+    return _valid_holding_quote(last_close(code, current, quote_day), target_day=target_day, intraday=intraday,
+                                fallback=True, halted_today=halted_today, corporate_actions=corporate_actions)
 
 
 # Holdings plus same-industry members; at most three Sina requests.

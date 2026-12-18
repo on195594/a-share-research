@@ -93,10 +93,11 @@ def industry_peers(code: str, level: str = "l3") -> dict:
     return peer_members(subject, members, level)
 
 
-def _query_announcements(code: str, days: int, query: str, category: str, max_pages: int) -> tuple[list[dict], dict]:
+def _query_announcements(code: str, days: int, query: str, category: str, max_pages: int,
+                         *, end: date | None = None) -> tuple[list[dict], dict]:
     org = company(code)
-    end = datetime.now(SHANGHAI).date()
-    since, until = str(end - timedelta(days=days)), str(end)
+    anchor = end or datetime.now(SHANGHAI).date()
+    since, until = str(anchor - timedelta(days=days)), str(anchor)
     try:
         rows, truncated = cninfo_disclosures.query_announcements(
             since=since, until=until, stock=f"{stock_codes.normalize_key(code)},{org['orgId']}",
@@ -107,9 +108,9 @@ def _query_announcements(code: str, days: int, query: str, category: str, max_pa
     return rows, {"since": since, "until": until, "query": query, "truncated": truncated, "scanned": len(rows)}
 
 
-def reports(code: str, days: int = 550) -> list[Document]:
+def reports(code: str, days: int = 550, *, end: date | None = None) -> list[Document]:
     """Periodic reports announced in the last `days`, newest period first, one version per period."""
-    rows, _ = _query_announcements(code, days, "", PERIODIC_CATEGORY, 5)
+    rows, _ = _query_announcements(code, days, "", PERIODIC_CATEGORY, 5, **({"end": end} if end is not None else {}))
     by_period: dict[str, list[Document]] = {}
     for raw in rows:
         doc = announcement_document(raw, code)
@@ -150,9 +151,10 @@ def announcement_document(raw: dict, code: str) -> Document | None:
     )
 
 
-def announcements(code: str, query: str = "", days: int = 180) -> tuple[list[Document], dict]:
+def announcements(code: str, query: str = "", days: int = 180, *, end: date | None = None) -> tuple[list[Document], dict]:
     """Search recent official announcements, including forecasts, flash reports and events."""
-    rows, coverage = _query_announcements(code, days, query, "", ANNOUNCEMENT_MAX_PAGES)
+    rows, coverage = _query_announcements(code, days, query, "", ANNOUNCEMENT_MAX_PAGES,
+                                          **({"end": end} if end is not None else {}))
     docs = [doc for raw in rows if (doc := announcement_document(raw, code)) is not None]
     return sorted(docs, key=lambda d: d.announced, reverse=True), coverage
 
@@ -251,9 +253,10 @@ def _frame(provider, fetch, *args, **kwargs) -> pd.DataFrame:
     return result.value
 
 
-def financials(code: str, years: int = 7) -> dict[str, pd.DataFrame]:
+def financials(code: str, years: int = 7, *, end: date | None = None) -> dict[str, pd.DataFrame]:
     """Three statements and indicators for recent periods (TuShare)."""
-    start = date(datetime.now(SHANGHAI).year - years, 1, 1).isoformat()
+    anchor = end or datetime.now(SHANGHAI).date()
+    start = date(anchor.year - years, 1, 1).isoformat()
     provider = TushareFinancialProvider()
     indicator = _frame(provider, provider.fetch_indicator_history, code, start_date=start)
     if "profit_dedt" not in indicator.columns:
@@ -326,17 +329,17 @@ def _valuation_history(code: str, end: date, days: int) -> pd.DataFrame:
                   start_date=str(end - timedelta(days=days)), end_date=str(end))
 
 
-def valuation(code: str) -> dict:
+def valuation(code: str, *, end: date | None = None) -> dict:
     """Latest daily_basic row: close, PE(TTM), PB, dividend yield, market cap."""
-    frame = _valuation_history(code, datetime.now(SHANGHAI).date(), 14)
+    frame = _valuation_history(code, end or datetime.now(SHANGHAI).date(), 14)
     return frame.sort_values("trade_date").iloc[-1].to_dict()
 
 
-def valuation_with_history(code: str) -> tuple[dict, pd.DataFrame]:
+def valuation_with_history(code: str, *, end: date | None = None) -> tuple[dict, pd.DataFrame]:
     """Fetch once for the latest valuation and the five-year PE reference, including recent market closures."""
-    end = datetime.now(SHANGHAI).date()
-    frame = _valuation_history(code, end, 5 * 366 + 14)
-    recent = frame.loc[pd.to_datetime(frame["trade_date"]).dt.date >= end - timedelta(days=14)]
+    anchor = end or datetime.now(SHANGHAI).date()
+    frame = _valuation_history(code, anchor, 5 * 366 + 14)
+    recent = frame.loc[pd.to_datetime(frame["trade_date"]).dt.date >= anchor - timedelta(days=14)]
     if recent.empty:
         raise SourceError(f"no valuation rows for {code}")
     return recent.sort_values("trade_date").iloc[-1].to_dict(), frame

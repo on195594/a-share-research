@@ -6,7 +6,10 @@ export const roles = ["author", "reviewer", "portfolio"] as const;
 const steps = ["author", "review", "capital_decide", "portfolio", "announcement_label"] as const;
 export type Stage = (typeof steps)[number];
 export type Role = (typeof roles)[number];
-const allLimits = ["model_calls", "run_seconds", "model_call_seconds", "capital_decision_attempts"] as const;
+const allLimits = [
+  "model_calls", "run_seconds", "model_call_seconds", "capital_decision_attempts",
+  "portfolio_analysis_calls", "portfolio_run_seconds",
+] as const;
 
 export const safeInt = (s: typeof Schema, minimum = Number.MIN_SAFE_INTEGER) =>
   s.int({ minimum, maximum: Number.MAX_SAFE_INTEGER });

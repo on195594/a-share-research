@@ -173,14 +173,28 @@ def test_suspended_holding_uses_last_daily_close_in_denominator(ledger_monitor, 
 
 
 def test_missing_quote_requires_evidence_to_carry_a_prior_close(monkeypatch):
+    from datetime import date
+    from a_share_research.core.providers.sina_quotes import PriceQuote
+
     frame = pd.DataFrame({'date': ['2026-11-10'], 'close': [10.0]})
     bar = MarketDataResult(frame, 'ok', 'tushare.daily', NOW.isoformat(), source_as_of='2026-11-10')
     monkeypatch.setattr(market, 'market_data_provider', lambda: Bars(bar))
     assert market.holding_quote('600001', None, NOW) is None
     prior = market.holding_quote('600001', None, NOW, halted_today=True)
     assert prior.price == 10 and prior.suspended is True
+    stale_sina = PriceQuote(9.8, '2026-11-10', '15:00:00', 'sina', suspended=True)
+    assert market.holding_quote('600001', stale_sina, NOW, halted_today=True).price == 10
+    assert market.holding_quote('600001', None, NOW, halted_today=True, corporate_actions=[date(2026, 11, 11)]) is None
     same_day = market.holding_quote('600001', None, NOW, quote_day='2026-11-10')
     assert same_day.price == 10 and same_day.suspended is None
+
+    after_close = NOW.replace(hour=15, minute=30)
+    today_frame = pd.DataFrame({'date': ['2026-11-11'], 'close': [11.0]})
+    today_bar = MarketDataResult(today_frame, 'ok', 'tushare.daily', after_close.isoformat(), source_as_of='2026-11-11')
+    monkeypatch.setattr(market, 'market_data_provider', lambda: Bars(today_bar))
+    preclose_tick = PriceQuote(10.5, '2026-11-11', '14:59:58', 'sina', suspended=False)
+    assert market.holding_quote('600001', preclose_tick, after_close, allow_fallback=False) is None
+    assert market.holding_quote('600001', preclose_tick, after_close).price == 11
 
 
 def test_last_close_falls_back_to_full_history_only_for_an_empty_window(monkeypatch):

@@ -99,7 +99,7 @@ def _quote_batch(codes, halts):
             gaps[code] = '未收到有效报价'
         elif q.suspended or (halts is None and q.suspended is not False):
             gaps[code] = '停牌或无法确认交易状态'
-        elif not (as_of := q.quote_as_of) or not market.holding_quote(code, q, received):
+        elif not (as_of := q.quote_as_of) or not market.holding_quote(code, q, received, allow_fallback=False):
             gaps[code] = '报价冲突、日期或价格无效'
         else:
             # Sina fields 30/31 are the source timestamp, not proof of a trade.
@@ -114,28 +114,11 @@ def _quote_batch(codes, halts):
         captured = datetime.fromisoformat(db.now()).astimezone(db.SHANGHAI)
     valid = {}
     for code, (q, stamp) in quotes.items():
-        if reason := _time_gap(stamp, captured):
+        if reason := market.quote_time_gap(stamp, captured):
             gaps[code] = reason
         else:
             valid[code] = q
     return captured, valid, gaps
-
-
-def _time_gap(stamp, captured):
-    if stamp > captured:
-        return f'报价比采价时间超前 {(stamp - captured).total_seconds():g} 秒，请核对服务器时钟'
-    if stamp.time() >= time(15):
-        return None  # A same-day closing quote does not age during the evening.
-    morning = captured.time() < time(13)
-    if stamp.time() < (time(9, 30) if morning else time(13)):
-        return '报价不在当前交易时段'
-    if time(11, 30) <= captured.time() < time(13):
-        captured = captured.replace(hour=11, minute=30, second=0, microsecond=0)
-        if (stamp - captured).total_seconds() > 5:
-            return '报价晚于上午收盘容差'
-    if (captured - stamp).total_seconds() > 120:
-        return '报价已过期（超过 120 秒）'
-    return None
 
 
 def _closing_day(history, code, closes, day, actions):
@@ -143,7 +126,7 @@ def _closing_day(history, code, closes, day, actions):
         return day
     # Only a confirmed halt can carry an older bar, and not across a dividend or split.
     on = max((d for d in closes if d < day), default=None)
-    if not on or any(on < d <= day for d in actions):
+    if not on or not market.can_carry_close(on, day, actions):
         return None
     try:
         return on if day in history.suspended(code, day, day) else None
@@ -214,10 +197,10 @@ def capture(book: Book) -> Facts:
         source = '已清仓' if not shares else '缺价'
         old_price = None
         halted = halts is not None and code in halts
-        use_close = shares and (not live or halted)
+        use_close = bool(shares and (not live or halted or (not intraday and code not in quotes)))
         if old_shares or use_close:
             try:
-                closes = history.closes(code, previous - nav.PRICE_LOOKBACK, previous if live or halted else day)
+                closes = history.closes_through(code, day if use_close and not halted else previous)
                 actions = corporate_actions[code]
                 prior_on = _closing_day(history, code, closes, previous, actions) if old_shares or halted else None
                 if prior_on:

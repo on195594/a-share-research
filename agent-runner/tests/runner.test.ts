@@ -29,7 +29,10 @@ const dir = await mkdtemp(join(tmpdir(), "agent-runner-"));
 after(() => rm(dir, { recursive: true, force: true }));
 const profilePath = join(dir, "profile.json");
 const config = { provider: "openai", model: "gpt-4o", reasoning: "medium", max_tokens: 4000 };
-const limits = { model_calls: 30, run_seconds: 600, model_call_seconds: 10, capital_decision_attempts: 4 };
+const limits = {
+  model_calls: 30, run_seconds: 600, model_call_seconds: 10,
+  capital_decision_attempts: 4, portfolio_analysis_calls: 6, portfolio_run_seconds: 300,
+};
 await writeFile(profilePath, JSON.stringify({
   roles: { author: config, reviewer: { ...config, model: "gpt-4o-mini" },
     portfolio: { ...config, model: "gpt-4.1-mini", reasoning: "low", max_tokens: 1600 } },
@@ -195,7 +198,8 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
   const shipped = await readProfile("a_share_research/model_profile.json", pi.schema);
   assert.ok(shipped.rationale.model_calls);
   assert.deepEqual(Object.keys(shipped.limits).sort(),
-    ["capital_decision_attempts", "model_call_seconds", "model_calls", "run_seconds"]);
+    ["capital_decision_attempts", "model_call_seconds", "model_calls",
+      "portfolio_analysis_calls", "portfolio_run_seconds", "run_seconds"]);
   assert.deepEqual(Object.keys(shipped.role_for).sort(), ["announcement_label", "author", "capital_decide", "portfolio", "review"]);
   const base = JSON.parse(await readFile(profilePath, "utf8"));
   const variant = join(dir, "variant.json");
@@ -708,7 +712,10 @@ test("capital stops with a protocol error on audit rejection or an invalid task"
 });
 
 test("fast text tasks deliver only the last complete answer and keep internal tools private", async () => {
-  const text = { ...task, submit: null, tools: ["evaluate_legs"], budget: "model_calls", step: "portfolio", role: "portfolio" };
+  const text = {
+    ...task, submit: null, tools: ["evaluate_legs"], budget: "portfolio_analysis_calls",
+    step: "portfolio", role: "portfolio",
+  };
   const direct = capitalWorker([{ text: "answer" }], { context: { ...text, tools: [] } });
   await direct.run();
   assert.equal(direct.requests[0].model, "gpt-4.1-mini");
@@ -728,6 +735,13 @@ test("fast text tasks deliver only the last complete answer and keep internal to
   assert.deepEqual(retry.audits.map(a => a.error_kind), ["provider_error", null]);
   assert.ok(retry.audits.every(a => !("response" in a || "messages" in a)));
   assert.equal(retry.events.at(-2), "finish_text");
+  const lowBudgetRetry = capitalWorker(
+    [["evaluate_legs"], { error: "Connection closed." }, { text: "answer" }],
+    { context: { ...text, max_attempts: 3 } },
+  );
+  await lowBudgetRetry.run();
+  assert.match(String(lowBudgetRetry.requests[1].messages.at(-1)?.content), /剩余模型调用仅 2 次/);
+  assert.equal(lowBudgetRetry.events.at(-2), "finish_text");
   for (const bad of [
     capitalWorker([{ truncated: "cut" }], { context: text }),
     capitalWorker([{ error: "Connection closed." }], { context: { ...text, max_attempts: 1 } }),

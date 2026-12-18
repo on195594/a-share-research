@@ -1,4 +1,5 @@
 """Freeze the bound account for the host's after-close capital decision."""
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -121,6 +122,10 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         industries = industry.value if industry is not None and industry.status == 'ok' and industry.value else {}
         halted = market.session_halts(close_day.strftime('%Y%m%d'))
         confirmed = halted or set()
+        corporate_actions: dict[str, list[date]] = defaultdict(list)
+        for event in book_snapshot[2]:
+            if event.kind in ('adjustment', 'dividend') and event.code:
+                corporate_actions[event.code].append(event.occurred_at.astimezone(db.SHANGHAI).date())
         holdings = {}
         holding_names = {}
         for facts in cycles:
@@ -129,7 +134,9 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
                 continue
             code = cycle.code
             holding_names[code] = cycle.name
-            quote = market.holding_quote(code, quotes[code], close_time, halted_today=code in confirmed)
+            quote = market.holding_quote(code, quotes[code], close_time, close_day.isoformat(),
+                                         halted_today=code in confirmed,
+                                         corporate_actions=corporate_actions[code])
             if quote is None:
                 raise ValueError(f'{code} 缺少有效收盘价，无法冻结资金快照')
             shares = book.positions[code]
@@ -146,7 +153,8 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
         for code in sorted(set(candidate_codes) - holdings.keys()):
             if quotes[code] is None:  # No historical price lookup for a prospective buy.
                 continue
-            quote = market.holding_quote(code, quotes[code], close_time, halted_today=code in confirmed)
+            quote = market.holding_quote(code, quotes[code], close_time, close_day.isoformat(),
+                                         halted_today=code in confirmed, allow_fallback=False)
             if quote is not None and quote.suspended is False:
                 candidates[code] = Decimal(str(quote.price))
         candidate_industries = {code: industries[code] for code in candidates if code in industries}

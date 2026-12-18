@@ -184,7 +184,7 @@ def validate_rows(rows, table):
                 raise ValueError('行业数值、成员或期间与原始输入复算不符')
 
 
-def industry_trend(code, level='l2'):
+def industry_trend(code, level='l2', *, end: date | None = None):
     if level not in sources.SW_LEVELS:
         raise ValueError('level 可用 l1/l2/l3，默认 l2')
     code = stock_codes.to_tushare_stock_code(code)
@@ -213,7 +213,7 @@ def industry_trend(code, level='l2'):
     data['membership'] = fetch('index_member_all', **{f'{level}_code': subject[f'{level}_code']}, is_new='Y')
     sources.peer_members(pd.DataFrame(data['subject']['rows']), pd.DataFrame(data['membership']['rows']), level)
     members = {r['ts_code'] for r in data['membership']['rows']}
-    end = datetime.now(db.SHANGHAI).date() - timedelta(days=1)
+    end = end or (datetime.now(db.SHANGHAI).date() - timedelta(days=1))
     data['calendar'] = fetch('trade_cal', exchange='SSE', start_date=(end-timedelta(days=1900)).strftime('%Y%m%d'), end_date=end.strftime('%Y%m%d'), is_open='1')
     days = days_from_calendar(data['calendar'])
     current, ends, _, dates = _observation_dates(days)

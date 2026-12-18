@@ -57,6 +57,8 @@ class Limits(ProfileFields):
     run_seconds: PositiveInt
     model_call_seconds: PositiveInt
     capital_decision_attempts: PositiveInt
+    portfolio_analysis_calls: PositiveInt
+    portfolio_run_seconds: PositiveInt
 
 
 class ModelProfile(ProfileFields):
@@ -178,7 +180,7 @@ def publish_override_locked(conn: sqlite3.Connection, raw_bytes: bytes | None, *
             ).fetchone():
                 raise InFlightTaskError("存在 running 或待恢复的研究任务；未替换配置")
             if row := conn.execute("SELECT kind FROM fast_task_activity WHERE status='running' LIMIT 1").fetchone():
-                kind = "资金决定" if row[0] == "capital" else row[0]
+                kind = {"capital": "资金决定", "portfolio": "持仓分析"}.get(row[0], row[0])
                 raise InFlightTaskError(f"存在 running {kind} 任务；未替换配置")
             existing = destination.read_bytes() if destination.exists() else None
             if existing == publish_bytes:
