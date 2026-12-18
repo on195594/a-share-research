@@ -423,14 +423,18 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
         '本建议', '仅卖留现 （同样卖出，不买入）', '卖出 甲公司 100 股', '卖出 乙公司 100 股']
     folded = panel.find('details', class_='decision-alternatives')
     assert not folded.has_attr('open') and folded.summary.get_text(strip=True) == '比较过而未采纳的方案 · 2 个'
-    assert caveat in folded.find_all('div', class_='plan')[1].get_text() and caveat not in panel.find('section', class_='decision-plans').get_text()
+    plans = panel.find('details', class_='decision-plans')
+    assert not plans.has_attr('open') and '方案对照' in plans.summary.get_text()
+    assert caveat in folded.find_all('div', class_='plan')[1].get_text() and caveat not in plans.get_text()
     assert '未采纳 · 留现预期少于持有' in folded.get_text(' ', strip=True)
     proposed = ruled['comparison']['proposed']
-    plans = panel.find('section', class_='decision-plans')
     assert plans.find('dl').find('dd').get_text(strip=True) == f"{proposed['expected_net_diff_yuan']:+,.2f}元"
     assert '组合止损风险' in text and '组合止损风险参考' not in text
     assert '仓位/风控参考' not in text
-    assert panel.find('details').summary.get_text(strip=True) == '比较过而未采纳的方案 · 2 个'
+    for detail in panel.find_all('details'):
+        detail.decompose()
+    visible = panel.get_text(' ', strip=True)
+    assert '裁决后现金' in visible and '组合止损风险' in visible and '推翻证据' in visible
     assert '维持 1 只' in text and '测算口径与未知项' in text
 
     halted_snapshot = replace(snapshot, pool_high_water=snapshot.total_assets + Decimal('15000'),

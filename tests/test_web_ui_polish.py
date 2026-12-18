@@ -38,13 +38,19 @@ def test_base_template_keeps_meta_refresh_and_applies_theme_before_paint(web):
     assert theme in html and html.index(theme) < html.index('<script src="/static/app.js?v=test" defer>')
 
 
-def test_home_rail_skips_figures_the_evaluation_could_not_value():
+def test_home_separates_missing_monitor_from_unvalued_portfolio():
     alerts = {'urgent': [], 'review': [], 'watch': [], 'path': '/policy/evaluations/1', 'as_of': '2026-12-07T15:00:00+08:00',
               'figures': {'total_assets': None, 'cash': None, 'cash_pct': None, 'stop_risk_pct': None}}
     base = dict(companies=[], active=[], batch=None)
-    assert 'rail-portfolio-title' not in render('home.html', alerts=alerts, **base)
+    assert '暂无适用于当前组合的监控评估' in render('home.html', alerts=None, **base)
+    html = render('home.html', alerts=alerts, **base)
+    assert '缺少总资产估值' in html and '现金占比' not in html
+    alerts.update(urgent=[dict(who='华东医药', text='跌破止损线')], review=[dict(who='新乳业', text='需要复核')],
+                  watch=[dict(who='观察公司', text='持续观察')])
     alerts['figures'] |= {'total_assets': Decimal('1234567.8'), 'stop_risk_pct': Decimal('3.25')}
     html = render('home.html', alerts=alerts, **base)
+    assert html.index('总资产') < html.index('跌破止损线') < html.index('需要复核') < html.index('资金决定')
+    assert '持续观察' not in html and html.count('评估于') == 1
     assert '1,234,568<small>元</small>' in html and '3.2<small>%</small>' in html and '评估于 2026-12-07 15:00' in html
 
 
