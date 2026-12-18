@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, with_config
 from a_share_research import gate
 from a_share_research.core import stock_codes
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 VERDICTS = ("值得继续研究", "需要谨慎", "暂不值得")  # best first; a report takes exactly one
 
 
@@ -139,12 +139,14 @@ class SourceDoc(BaseModel):
 class Source(TypedDict):
     document: Document
     pages: list[int]
+    read_pages: list[int]
     disposition: NotRequired[Disposition]
 
 
 class SavedSource(TypedDict):
     document: Document
     pages: NotRequired[list[int]]
+    read_pages: NotRequired[list[int]]
     disposition: NotRequired[Disposition]
 
 
@@ -323,6 +325,15 @@ class Item(TypedDict):
     forecast: NotRequired[dict]
 
 
+class MemoParagraph(TypedDict):
+    section: str
+    heading: NotRequired[str]
+    ordinal: NotRequired[int]
+    text: str
+    cites: list[dict]
+    question_ids: NotRequired[list[str]]
+
+
 class PriorStatus(Item):
     ref: str
     status: str
@@ -362,7 +373,7 @@ class ReportFields(TypedDict, total=False):
     pages: list[int]  # Program: pages acquired from the primary disclosure.
     market_date: str  # Program: frozen market date.
     calls: int  # Program: model call count.
-    review_audit: dict  # Program: independently checked review ledger.
+    review_audit: dict  # Program: review rounds bound to the submitted files.
     stop_reasons: list[StopReason]  # Program: acquisition stop records.
     question: str  # Program: frozen user research question.
     gaps: list  # Model and program: unresolved evidence gaps; item types are checking's job, so a
@@ -373,11 +384,10 @@ class ReportFields(TypedDict, total=False):
     replay_of: int | None  # Optional legacy replay source task; omitted on new reports.
     verdict: str  # Model: checked conclusion.
     summary: str  # Model: checked summary.
-    business: list[Item]  # Model: business analysis entries.
-    financial: list[Item]  # Model: financial analysis entries.
+    memo: str  # Model: the frozen research memo the checked entries were parsed from.
+    evidence_index: list[MemoParagraph]  # Paragraph order defines memo[n]; source IDs join to sources.
     valuation: Valuation  # Model: valuation assumptions or reason for not pricing.
     answer: list[Item]  # Model: response to the user's question.
-    methods: list[dict]  # Model: correction-derived method entries.
     events: list[dict]  # Program: frozen scan announcements and, once published, how each was read and cited.
     failure: Failure  # Program: failed report stage and category.
     facts: dict  # Program: verified model facts retained after failure.
@@ -399,6 +409,9 @@ class _StoredFields(ReportFields, total=False):
 
 
 class _HistoricalFields(TypedDict, total=False):
+    business: list[Item]
+    financial: list[Item]
+    methods: list[dict]
     schema_version: Required[int]
     code: str  # Program: company code.
     name: str  # Program: company name.
@@ -435,7 +448,7 @@ class Report(ReportFields, _HistoricalFields):
 
 @with_config(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
 class CurrentReport(_StoredFields):
-    schema_version: Literal[2]
+    schema_version: Literal[3]
     code: str
     name: str
     period: str
@@ -444,13 +457,10 @@ class CurrentReport(_StoredFields):
     sources: NotRequired[dict[str, Source]]
 
 
-PUBLISHED_REQUIRED_FIELDS = ('verdict', 'summary', 'risks', 'business', 'financial')
-PUBLISHED_FIELDS = (
-    *PUBLISHED_REQUIRED_FIELDS,
-    'checkpoints', 'valuation', 'stance', 'prior_status',
-)
+PUBLISHED_REQUIRED_FIELDS = ('verdict', 'summary', 'memo', 'evidence_index', 'risks', 'checkpoints', 'valuation', 'stance')
+PUBLISHED_FIELDS = (*PUBLISHED_REQUIRED_FIELDS, 'answer', 'prior_status')
 COMPACT_FIELDS = (
-    'verdict', 'summary', 'valuation', 'valuation_calc', 'stance', 'stance_calc',
+    'schema_version', 'verdict', 'summary', 'valuation', 'valuation_calc', 'stance', 'stance_calc',
     'answer', 'open_questions', 'prior', 'prior_status', 'risks', 'business', 'financial',
     'methods', 'checkpoints', 'judgment',
 )
@@ -506,17 +516,15 @@ def load_report_body(text: str, *, fields: tuple[str, ...] = (), only: tuple[str
     Read stored to distinguish missing fields from defaults.
     """
     raw = gate.loads_strict(text)
-    if len(fields) == 1:
-        raw = {fields[0]: raw}
-    elif fields:
+    if fields:
         # json_extract with multiple paths returns null for absent fields.
         if not isinstance(raw, list):
             raise ValueError("Expected a JSON array from json_extract")
-        raw = {k: v for k, v in zip(fields, raw, strict=True) if v is not None}
+        raw = {k: v for k, v in zip(("schema_version", *fields), raw, strict=True) if v is not None}
     if isinstance(raw, dict):
         if only:
             # Backup scans verify the complete JSON but only interpret document references.
-            raw = {k: raw[k] for k in only if k in raw}
+            raw = {k: raw[k] for k in ("schema_version", *only) if k in raw}
         raw.setdefault("schema_version", 1)
         if raw["schema_version"] == 1:
             # A null manifest in a pre-schema excerpt means the identity was unrecorded.
@@ -578,6 +586,9 @@ def event_context(event: dict) -> dict:
 
 def citing_items(body: dict, keys: set[str], *, explicit: bool) -> list[tuple[str, dict]]:
     """Locate report items whose quote citations reference the selected documents."""
+    if "evidence_index" in body:
+        return [(f"memo[{i}]", item) for i, item in enumerate(body["evidence_index"])
+                if any(c.get("source") in keys and c.get("quote") for c in item["cites"])]
     sections = {name: body.get(name) for name in CITED_SECTIONS}
     singles = {}
     if explicit:
@@ -600,7 +611,7 @@ def _settled(body: dict, refs: list[tuple[str, dict]], *, included: bool = False
     """Classify citations using review locations and the structured prior-agenda status."""
     # Review questions point at an item (`risks[2]`) or a whole section (`risks`).
     open_where = {q.get('where') for q in body.get('open_questions') or [] if isinstance(q, dict)}
-    unsettled = {ref for ref, _ in refs if ref in open_where or ref.split('[')[0] in open_where
+    unsettled = {ref for ref, item in refs if item.get('question_ids') or ref in open_where or ref.split('[')[0] in open_where
                  or ref.split('.')[0] in open_where}
     if included:
         return 'open' if unsettled else 'included'
@@ -625,14 +636,16 @@ def event_evidence(body: dict, event: dict) -> dict:
     keys = {key for key, doc in documents.items() if doc.get('url') == event['url']}
     disposition = next((d for key in keys if (d := (sources.get(key) or {}).get('disposition'))), None)
     refs = citing_items(body, keys, explicit=disposition is not None)
+    read = (any(sources[k].get('read_pages') for k in keys if k in sources) if 'evidence_index' in body
+            else any((sources.get(k) or {}).get('pages') for k in keys))
     if disposition == 'immaterial':
-        state = 'immaterial' if any((sources.get(k) or {}).get('pages') for k in keys) else 'not_read'
+        state = 'immaterial' if read else 'not_read'
     elif disposition == 'unable':
         state = 'unable'
     elif refs:
         state = _settled(body, refs, included=disposition == 'included')
     else:
-        state = 'read_uncited' if keys else 'not_read'
+        state = 'read_uncited' if read or (keys and 'evidence_index' not in body) else 'not_read'
     issuer = _issuer(event.get('code'))
     if (disposition is None and state not in RESOLVED and event['kind'] == 'forecast' and issuer is not None
             and (period := period_of(event['title']))):

@@ -13,7 +13,6 @@ from a_share_research.evidence import CheckedFigure, SupportCandidate, normalize
 from a_share_research.material import Material
 from a_share_research.report import SourceDoc, VERDICTS, citing_items
 
-SECTIONS = {"risks": "主要风险与反证", "business": "业务", "financial": "财务"}
 REF_IN_TEXT = re.compile(r"(?<![A-Za-z])(?:[TM]\.[a-z_]+|C\.\d+|P\d{6}\.[TM]\.[a-z_]+|X\.(?:forecast|express)\.\d{6})")
 
 
@@ -96,6 +95,28 @@ def _row_values(row: dict, period: str | None = None) -> list[SupportCandidate]:
     return [SupportCandidate(float(value), unit, assumed)
             for field in ("values", "exact_values") for key, value in row.get(field, {}).items()
             if not period or period == key or row["id"].startswith("C.")]
+
+
+def _own_values(report: dict) -> dict[str, list[SupportCandidate]]:
+    """The report's own structured decision values (scenarios, payout, forecast bounds, add trigger), which
+    their own validators check. Valuation, stance and checkpoint prose may restate them without another source;
+    elsewhere a bare 30 or 25 would match too many unrelated figures."""
+    pricing = valuation.pricing_inputs(report.get("valuation")) or {}
+    numbers = [(pricing.get("payout_pct"), None)]
+    for scenario in (pricing.get("scenarios") or {}).values():
+        if isinstance(scenario, dict):
+            numbers += [(p, "亿元") for p in scenario.get("profit") or [] if isinstance(scenario.get("profit"), list)]
+            numbers += [(scenario.get(k), None) for k in ("exit_pe", "probability")]
+    for item in report.get("checkpoints") or []:
+        forecast = item.get("forecast") if isinstance(item, dict) else None
+        if isinstance(forecast, dict):
+            numbers += [(forecast.get(k), None) for k in ("low", "high", "confidence")]
+    trigger = (report.get("stance") or {}).get("add_trigger") if isinstance(report.get("stance"), dict) else None
+    if isinstance(trigger, dict):
+        numbers.append((trigger.get("value"), None))
+    values = [SupportCandidate(float(n), unit and normalize_currency_unit(unit), False) for n, unit in numbers
+              if isinstance(n, (int, float)) and not isinstance(n, bool)]
+    return dict.fromkeys(("valuation", "stance", "checkpoints"), values)
 
 
 def _candidate_entries(cites: list[dict], rows: dict[str, dict], registry: dict) -> list[SupportCandidate]:
@@ -293,7 +314,7 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
 _SOURCE_DOCS = TypeAdapter(list[SourceDoc])
 
 
-def _disposition_problems(report: dict, events: list[dict], registry: dict) -> list[dict]:
+def _disposition_problems(report: dict, events: list[dict], registry: dict, reads: dict) -> list[dict]:
     try:
         sources = _SOURCE_DOCS.validate_python(report.get("sources", []), strict=True)
     except ValidationError as exc:
@@ -318,7 +339,7 @@ def _disposition_problems(report: dict, events: list[dict], registry: dict) -> l
                 problems.append({"where": where, "problem": f"待核公告 {source.id} 必须填写 disposition"})
         if source.disposition == "included" and not citing_items(report, {source.id}, explicit=True):
             problems.append({"where": where, "problem": f"included 必须在正文引用公告 {source.id} 的原文"})
-        if source.disposition == "immaterial" and not registry[source.id]["read_pages"]:
+        if source.disposition == "immaterial" and not reads.get(source.id):
             problems.append({"where": where, "problem": f"immaterial 必须先读取公告 {source.id} 的原文页"})
     for url in required:
         problems.append({"where": "sources", "problem": f"缺少待核公告 {url} 的来源及 disposition"})
@@ -331,9 +352,8 @@ def check(report: dict, material: Material) -> list[dict]:
         registry = material.source_registry()
     except evidence.EvidenceError as exc:
         return [{"where": "sources", "problem": str(exc), "type": "source_input"}]
-    # An included disclosure needs a citation that will survive publication.
-    disposition_body = report | {"methods": None}
-    problems = _disposition_problems(disposition_body, material.extra.get("events") or [], registry)
+    problems = _disposition_problems(report, material.extra.get("events", []), registry,
+                                     material.extra.get("read_pages", {}))
     summary = report.get("summary", "")
     if not summary.startswith(tuple(VERDICTS)):
         problems.append({"where": "summary", "problem": "summary 必须以结论词开头"})
@@ -341,15 +361,12 @@ def check(report: dict, material: Material) -> list[dict]:
         problems.append({"where": "summary", "problem": "summary 中不要写出处编号"})
     summary_rows = {}
     summary_candidates = []
-    sections = [*SECTIONS]
+    sections = ["risks", "checkpoints", "body"]
     if material.extra.get("question") or report.get("answer"):
         sections.append("answer")
-    if "methods" in report:
-        sections.append("methods")
-    sections.append("checkpoints")
     if problem := forecasts.count_problem(report.get("checkpoints")):
         problems.append({"where": "checkpoints", "problem": problem})
-    item_sections = [(section, report.get(section)) for section in sections]
+    item_sections = [(section, report.get(section, [])) for section in sections]
     prior_status = report.get("prior_status")
     if prior := material.extra.get("prior"):
         problems += agenda.problems(prior_status, prior)
@@ -367,16 +384,18 @@ def check(report: dict, material: Material) -> list[dict]:
         if "not_priced" in value:
             item_sections.append(("valuation.not_priced", [value["not_priced"]]))
         else:
-            item_sections.append(("valuation.rationale", value.get("rationale")))
+            item_sections.append(("valuation.rationale", value.get("rationale") or []))
     stance = report.get("stance")
     problems += [{"where": "stance", "problem": p}
                  for p in stances.problems(stance, material.table, None if val_problems else value, material.market_date)]
     if isinstance(stance, dict):
         item_sections.append(("stance.text", [stance]))
     pricing = valuation.pricing_inputs(value)
+    own_values = _own_values(report)
     for section, items in item_sections:
-        whole = section.split(".")[0] if "." in section else None  # one-object fields: valuation, stance
-        if items is None or (not items and section != "methods"):
+        own = own_values.get(section.partition(".")[0], [])
+        whole = section.split(".")[0] if section in ("valuation.not_priced", "stance.text") else None  # one-object fields
+        if not items and section != "body":
             problems.append({"where": whole or section, "problem": f"{section} 该段缺失或为空"})
             continue
         for i, item in enumerate(items):
@@ -388,7 +407,10 @@ def check(report: dict, material: Material) -> list[dict]:
             if REF_IN_TEXT.search(item["text"]):
                 problems.append({"where": where, "problem": "text 中不要写出处编号"})
             status = item.get("status")
-            if not cites and not (section == "prior_status" and isinstance(status, str) and status in agenda.NO_EVIDENCE):
+            figures = evidence.checked_numbers(item["text"])
+            restates_own = bool(figures) and all(evidence.figure_support(f, own) for f in figures)
+            if not cites and not restates_own and not (
+                    section == "prior_status" and isinstance(status, str) and status in agenda.NO_EVIDENCE):
                 problems.append({"where": where, "problem": "没有出处"})
             if section == "checkpoints" and "forecast" in item:
                 problems += [{"where": where, "problem": p} for p in forecasts.problems(item["forecast"], material.table)]
@@ -401,44 +423,18 @@ def check(report: dict, material: Material) -> list[dict]:
                                  f"{'、'.join(stale)} 按另一组估值情景测算，与本稿 valuation 的 basis/years/scenarios/payout_pct 不一致；"
                                  "请按最终 valuation 重新调用 valuation 工具并引用新行"})
                 continue
-            candidates = _candidate_entries(cites, linked, registry)
+            candidates = _candidate_entries(cites, linked, registry) + own
             scrubbed = _scrub_text(item["text"], material, linked)
-            problems += _figure_problems(scrubbed, candidates, where, checkpoint=section == "checkpoints")
+            problems += _figure_problems(scrubbed, candidates, where)
             summary_rows.update(linked)
             summary_candidates += candidates
-    # A full rewrite is raw model output, so the key may be echoed back in any shape.
-    for i, note in enumerate(report.get("repair_rebuttals") or []):
-        errors = evidence.citation_errors(note.get("evidence") if isinstance(note, dict) else None,
-                                          registry, material.table)
-        problems += [{"where": f"repair_rebuttals[{i}]", "problem": error, "type": "citation_calculation"}
-                     for error in errors]
     for row in material.table:
         summary_candidates += _row_values(row)
     problems += _figure_problems(_scrub_text(summary, material, summary_rows), summary_candidates, "summary")
     return problems
 
 
-ASSUMPTION_MARK = re.compile(r"假设|假定|测算|情景|压力|若|如果|倘若")
-
-
-def _figure_problems(text: str, candidates: list[SupportCandidate], where: str, *, checkpoint: bool = False) -> list[dict]:
+def _figure_problems(text: str, candidates: list[SupportCandidate], where: str) -> list[dict]:
     missing = "报告出处与表" if where == "summary" else "所引出处"
-    problems, assumed = [], []
-    for figure in evidence.checked_numbers(text):
-        support = evidence.figure_support(figure, candidates)
-        if support is None:
-            problems.append({"where": where, "problem": f"数字 {_format_figure(figure)} 在{missing}中找不到"})
-        elif support.assumed and not checkpoint:
-            assumed.append(figure)
-    # Report missing numbers first. Checkpoint thresholds need support but not conditional wording.
-    if not assumed:
-        return problems
-    for sentence in re.finditer(r"[^。；;！？!?\n]+[。；;！？!?\n]?", text):
-        if ASSUMPTION_MARK.search(sentence[0]):
-            continue
-        for figure in assumed:
-            if sentence.start() <= figure.start < sentence.end():
-                problems.append({"where": where, "problem":
-                                 f"数字 {_format_figure(figure)} 只来自显式假设的测算；请在同一句写明假设或测算条件（如“假设……测算为”），"
-                                 "不要写成已披露事实"})
-    return problems
+    return [{"where": where, "problem": f"数字 {_format_figure(figure)} 在{missing}中找不到"}
+            for figure in evidence.checked_numbers(text) if evidence.figure_support(figure, candidates) is None]

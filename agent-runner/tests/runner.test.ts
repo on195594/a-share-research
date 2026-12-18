@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdirSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -21,7 +22,9 @@ import { withWorker } from "../main.ts";
 import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";
 import { researchSampling, runResearch } from "../research.ts";
+import type { Classifier } from "../research.ts";
 import { createRuntime, loadPi, resolveModels } from "../runtime.ts";
+import { Confinement } from "../workspace.ts";
 
 const pi = await loadPi();
 const mcpTesting: typeof McpTesting = await import(pathToFileURL(join(dirname(pi.base), "pi-mcp/dist/testing/index.js")).href);
@@ -45,13 +48,27 @@ const models = await resolveModels(pi, runtime, profile);
 after(() => runtime.settleCredentialWrites());
 const usage = { input: 7, output: 3, totalTokens: 10, cacheRead: 0, cacheWrite: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-const controls = ["submit_draft", "revise_draft", "review_decide", "record_call"];
+const controls = ["submit", "review_submit", "classify_result", "record_call", "record_read"];
 const evidence = ["calculate", "macro", "peers"];
+const fileTools = ["edit", "grep", "read", "write"];
+const authorWritable = ["notes/", "report.md", "decision.json"];
+function workspaceDirs(name: string) {
+  const root = join(dir, name);
+  for (const role of ["author", "review"]) mkdirSync(join(root, role), { recursive: true, mode: 0o700 });
+  return { author: join(root, "author"), review: join(root, "review"), author_writable: authorWritable };
+}
 const researchTools = {
   stage_tools: {
-    author: { evidence, submit: "submit_draft", revise: "revise_draft" },
-    review: { evidence: [], submit: "review_decide" },
+    author: { evidence, submit: "submit" },
+    review: { evidence: [], submit: "review_submit" },
   },
+  workspace: workspaceDirs("workspace-shared"),
+};
+const fullAuthor = [...evidence, ...fileTools, "submit"].sort();
+const fullReview = ["grep", "read", "review_submit"];
+const unusedClassifier: Classifier = {
+  getModelOfType: () => undefined,
+  classify: async () => { throw Error("Unexpected classifier request"); },
 };
 const review = { status: "review",
   system_prompt: "reviewer instructions", prompt: "review material program value" };
@@ -70,7 +87,8 @@ const fatalFailed = { status: "failed", problems: [{ where: "sources", type: "so
 const rejected = { error: "field rejected" };
 
 interface Request { model: string; messages: Message[]; tools: string[] }
-type Turn = string[] | { text: string } | { truncated: string[] | string; model?: string }
+type Call = string | { name: string; args: JsonObject };
+type Turn = Call[] | { text: string } | { truncated: string[] | string; model?: string }
   | { error: string } | { waitForAbort: true };
 
 function fakeStream(turns: Turn[], requests: Request[]): StreamFn {
@@ -83,7 +101,9 @@ function fakeStream(turns: Turn[], requests: Request[]): StreamFn {
     const stopReason = "truncated" in turn ? "length" : Array.isArray(turn) ? "toolUse" : error === undefined ? "stop" : "error";
     const content = "truncated" in turn ? turn.truncated : Array.isArray(turn) ? turn : "text" in turn ? turn.text : [];
     const message: AssistantMessage = { ...pi.ai.fauxAssistantMessage(Array.isArray(content)
-      ? content.map((name, i) => pi.ai.fauxToolCall(name, {}, { id: `c${requests.length}-${i}` }))
+      ? content.map((call, i) => typeof call === "string"
+        ? pi.ai.fauxToolCall(call, {}, { id: `c${requests.length}-${i}` })
+        : pi.ai.fauxToolCall(call.name, call.args, { id: `c${requests.length}-${i}` }))
       : content, { stopReason, errorMessage: error }),
       api: model.api, provider: model.provider, model: ("truncated" in turn && turn.model) || model.id, usage };
     const events = pi.ai.createAssistantMessageEventStream();
@@ -101,7 +121,7 @@ function fakeStream(turns: Turn[], requests: Request[]): StreamFn {
 
 type WorkerOptions = {
   auditError?: boolean; budget?: number; remainingMs?: number; memory?: boolean; context?: JsonObject;
-  profile?: Profile; toolNames?: string[];
+  profile?: Profile; toolNames?: string[]; classifier?: Classifier;
 };
 
 type RpcRequest = { id?: number; method: string; params?: any };
@@ -128,10 +148,12 @@ async function overPipe<T>(respond: (request: RpcRequest) => Promise<object | un
 
 let sessionSeq = 0;
 
-function worker(turns: Turn[], reply: (name: string) => object | Promise<object>, options: WorkerOptions = {}) {
+function worker(turns: Turn[], reply: (name: string, args: JsonObject) => object | Promise<object>,
+                options: WorkerOptions = {}) {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
   const modelErrors: JsonObject[] = [];
   const sessionDir = join(dir, `sessions-${++sessionSeq}`);
+  const workspace = workspaceDirs(`workspace-${sessionSeq}`);
   async function respond({ id, method, params }: RpcRequest) {
     if (id === undefined) return;
     let result;
@@ -142,7 +164,7 @@ function worker(turns: Turn[], reply: (name: string) => object | Promise<object>
       result = { contents: [{ uri: params.uri, text: JSON.stringify({ run_id: 1, question: "initial question",
         system_prompt: "author instructions", prompt: "initial question initial material",
         remaining_ms: options.remainingMs ?? 600_000, effective_model_call_limit: options.budget ?? 30,
-        profile_sha256: (options.profile ?? profile).sha256, ...researchTools, ...options.context }) }] };
+        profile_sha256: (options.profile ?? profile).sha256, ...researchTools, workspace, ...options.context }) }] };
     } else if (method === "tools/list") {
       result = { tools: (options.toolNames ?? [...controls, ...evidence]).map(name =>
         ({ name, description: name, inputSchema: { type: "object", properties: {} } })) };
@@ -161,14 +183,14 @@ function worker(turns: Turn[], reply: (name: string) => object | Promise<object>
         events.push("audit settled");
         data = options.auditError ? rejected : { call_id: audits.length };
       } else {
-        data = await reply(name);
+        data = await reply(name, params.arguments);
       }
       result = { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: "error" in data };
     }
     return { jsonrpc: "2.0" as const, id, result };
   }
   const research = (client: McpClient) => runResearch(client, pi, models, options.profile ?? profile,
-    fakeStream(turns, requests), 1, sessionDir);
+    fakeStream(turns, requests), options.classifier ?? unusedClassifier, 1, sessionDir);
   async function inMemory() {
     const pair = mcpTesting.createInMemoryTransportPair();
     let closed = false;
@@ -191,7 +213,7 @@ function worker(turns: Turn[], reply: (name: string) => object | Promise<object>
       await queue;
     }
   }
-  return { events, requests, audits, modelErrors, sessionDir, run: options.memory ? inMemory : () => overPipe(respond, research, events) };
+  return { events, requests, audits, modelErrors, sessionDir, workspace, run: options.memory ? inMemory : () => overPipe(respond, research, events) };
 }
 
 test("the profile schema accepts the shipped profile and rejects unsafe or undeclared values", async () => {
@@ -230,30 +252,28 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
   ]) await assert.rejects(read(edit), { code: 2, message: /^Invalid profile \// });
 });
 
-test("single author session handles submit_draft, revise_draft, mechanical rejection, continued review rejection, and final approval", async () => {
+test("single author session handles submit, mechanical rejection, continued review rejection, and final approval", async () => {
   let reviews = 0;
-  let revisions = 0;
+  let submits = 0;
   const w = worker([
-    ["peers", "revise_draft"],         // author turn 1: evidence + revise_draft with no prior draft (tool error)
-    ["submit_draft", "macro"],         // author turn 2: mechanical rejection (trailing macro blocked)
-    ["revise_draft", "macro"],         // author turn 3: patch -> review #1 (trailing macro blocked by triedSubmission)
-    ["review_decide"],                 // reviewer #1: rejects
-    ["calculate", "revise_draft"],     // author turn 4: patches in same session -> review #2
-    ["review_decide"],                 // reviewer #2 turn 1: format error (self-corrects)
-    ["review_decide"],                 // reviewer #2 turn 2: approves
+    ["peers", "submit"],               // author turn 1: evidence + submit with an invalid argument (tool error)
+    ["submit", "macro"],               // author turn 2: mechanical rejection (trailing macro blocked)
+    ["submit", "macro"],               // author turn 3: passes -> review #1 (trailing macro blocked by triedSubmission)
+    ["review_submit"],                 // reviewer #1: rejects
+    ["calculate", "submit"],           // author turn 4: resubmits in same session -> review #2
+    ["review_submit"],                 // reviewer #2 turn 1: format error (self-corrects)
+    ["review_submit"],                 // reviewer #2 turn 2: approves
   ], name => {
-    if (name === "submit_draft") return checkRejected;
-    if (name === "revise_draft") return revisions++ === 0 ? rejected : review;
-    if (name === "review_decide") return [reviewRejected, rejected, done][reviews++];
+    if (name === "submit") return [rejected, checkRejected, review, review][submits++];
+    if (name === "review_submit") return [reviewRejected, rejected, done][reviews++];
     return { result: "author-only tool output" };
   }, { memory: true });
 
   const outcome = await w.run();
   assert.deepEqual(outcome, { status: "complete" });
 
-  const fullAuthor = [...evidence, "revise_draft", "submit_draft"].sort();
   assert.deepEqual(w.requests.map(r => r.tools), [
-    fullAuthor, fullAuthor, fullAuthor, ["review_decide"], fullAuthor, ["review_decide"], ["review_decide"],
+    fullAuthor, fullAuthor, fullAuthor, fullReview, fullAuthor, fullReview, fullReview,
   ]);
   assert.deepEqual(w.audits.map(a => a.step), ["author", "author", "author", "review", "author", "review", "review"]);
   assert.deepEqual(w.requests.map(r => r.model), w.audits.map(a => a.step === "review" ? "gpt-4o-mini" : "gpt-4o"));
@@ -263,7 +283,7 @@ test("single author session handles submit_draft, revise_draft, mechanical rejec
   assert.deepEqual(w.requests[2].messages.slice(0, w.requests[1].messages.length), w.requests[1].messages);
   assert.deepEqual(w.requests[4].messages.slice(0, w.requests[2].messages.length), w.requests[2].messages);
 
-  // Author turn 3 saw the mechanical rejection AND blocked trailing macro; turn 4 saw reviewer rejection AND blocked trailing macro after revise_draft.
+  // Author turn 3 saw the mechanical rejection AND blocked trailing macro; turn 4 saw reviewer rejection AND blocked trailing macro.
   assert.match(JSON.stringify(w.requests[2].messages.at(-2)), /数字找不到/);
   assert.match(JSON.stringify(w.requests[2].messages.at(-1)), /该次提交已处理/);
   assert.match(JSON.stringify(w.requests[4].messages.at(-2)), /resolve this issue/);
@@ -281,43 +301,186 @@ test("single author session handles submit_draft, revise_draft, mechanical rejec
   assert.deepEqual(second.at(-1)!.content, [{ type: "text", text: review.prompt }]);
   assert.doesNotMatch(JSON.stringify(second), /author-only tool output|initial material|author instructions/);
   assert.equal(auditedSessionId(w.audits[3]), auditedSessionId(w.audits[5]));
-  // Reviewer turn 2 (index 6) self-corrected within the second reviewer session.
+  // Reviewer turn 2 (index 6) saw its own format error and corrected it within the second reviewer session.
   const reviewCorrection = w.requests[6].messages.slice(w.requests[5].messages.length + 1);
-  assert.deepEqual(reviewCorrection.map(m => [m.role, m.content]), [
-    ["toolResult", w.requests[6].messages.at(-2)!.content],
-    ["user", "请用 review_decide 提交完整、有效的本轮决议。"],
-  ]);
+  assert.deepEqual(reviewCorrection.map(m => m.role), ["toolResult"]);
+  assert.match(JSON.stringify(reviewCorrection[0].content), /field rejected/);
 
   assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)), [
-    "peers", "revise_draft", "submit_draft", "revise_draft",
-    "review_decide", "calculate", "revise_draft", "review_decide", "review_decide", "closed",
+    "peers", "submit", "submit", "submit",
+    "review_submit", "calculate", "submit", "review_submit", "review_submit", "closed",
   ]);
 });
 
+test("file tools stay inside each role's workspace and a batch closes after submit", async () => {
+  const write = (path: string, content: string): Call => ({ name: "write", args: { path, content } });
+  const read = (path: string): Call => ({ name: "read", args: { path } });
+  const w = worker([
+    [write("notes/plan.md", "先查三季报"), write("report.md", "v1"), read("../review/submission/report.md"),
+      write("company.md", "改证据"), "submit", write("report.md", "late"), "peers",
+      { name: "edit", args: { path: "report.md", edits: [{ oldText: "v1", newText: "late" }] } }, "submit"],
+    ["submit"],
+    [read("../author/notes/plan.md"), read("company.md"), "review_submit"],
+    ["review_submit"],
+  ], name => name === "submit" ? (w.events.filter(e => e === "submit").length === 1 ? checkRejected : review)
+    : name === "review_submit" && w.events.filter(e => e === "review_submit").length === 1 ? rejected : done,
+  { memory: true });
+  await writeFile(join(w.workspace.author, "company.md"), "公司概况");
+  await writeFile(join(w.workspace.review, "company.md"), "公司概况");
+  assert.deepEqual(await w.run(), { status: "complete" });
+
+  assert.equal(await readFile(join(w.workspace.author, "notes/plan.md"), "utf8"), "先查三季报");
+  assert.equal((await stat(join(w.workspace.author, "notes/plan.md"))).mode & 0o777, 0o600);
+  assert.equal(await readFile(join(w.workspace.author, "report.md"), "utf8"), "v1");
+  assert.equal(await readFile(join(w.workspace.author, "company.md"), "utf8"), "公司概况");
+  const results = (request: Request) => request.messages.slice(request.messages.findLastIndex(m => m.role === "assistant") + 1)
+    .map(m => m.role === "toolResult" ? [m.toolName, m.isError, JSON.stringify(m.content)] : null);
+  const author = results(w.requests[1]);
+  assert.deepEqual(author.map(r => r && r.slice(0, 2)), [
+    ["write", false], ["write", false], ["read", true], ["write", true], ["submit", false], ["write", true], ["peers", true],
+    ["edit", true], ["submit", true]]);
+  assert.match(author[2]![2] as string, /不在工作区内/);
+  assert.match(author[3]![2] as string, /只能写/);
+  assert.match(author[5]![2] as string, /该次提交已处理/);
+  const reviewer = results(w.requests[3]);
+  assert.deepEqual(reviewer.map(r => r && r.slice(0, 2)), [["read", true], ["read", false], ["review_submit", true]]);
+  assert.match(reviewer[0]![2] as string, /不在工作区内/);
+  assert.match(reviewer[1]![2] as string, /公司概况/);
+  // The reviewer has no write tool and cannot read the author's notes.
+  assert.deepEqual(w.requests[2].tools, fullReview);
+  assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)),
+    ["submit", "submit", "review_submit", "review_submit", "closed"]);
+});
+
+test("only opening a disclosure as author records a page, and final rejection ends the run", async () => {
+  const read = { name: "read", args: { path: "disclosures/D2/p003.txt" } };
+  const reads: JsonObject[] = [];
+  const w = worker([[read, "submit"], [read, "review_submit", "review_submit"]], (name, args) => {
+    if (name === "record_read") {
+      reads.push(args);
+      return { ok: true };
+    }
+    return name === "submit" ? review : { status: "failed", problems: [{ category: "basis" }] };
+  }, { memory: true });
+  for (const base of [w.workspace.author, w.workspace.review]) {
+    await mkdir(join(base, "disclosures/D2"), { recursive: true });
+    await writeFile(join(base, read.args.path), "L1: fact");
+  }
+  assert.deepEqual(await w.run(), { status: "failed" });
+  assert.deepEqual(reads, [{ source: "D2", page: 3 }]);
+  assert.equal(w.events.filter(e => e === "review_submit").length, 1);
+});
+
+test("workspace confinement refuses escapes, links and writes outside the writable list", async () => {
+  const root = join(dir, "confine");
+  await mkdir(join(root, "author/notes"), { recursive: true });
+  await mkdir(join(root, "review"), { recursive: true });
+  await writeFile(join(root, "author/company.md"), "x");
+  await writeFile(join(root, "review/secret.md"), "x");
+  await symlink(join(root, "review"), join(root, "author/notes/link"));
+  const author = new Confinement(join(root, "author"), authorWritable);
+  const refused = (tool: string, args: JsonObject) => author.check(tool, args);
+  assert.equal(refused("read", { path: "company.md" }), undefined);
+  assert.equal(refused("read", { path: join(root, "author/company.md") }), undefined);
+  assert.equal(refused("write", { path: "notes/new/deep.md" }), undefined);
+  assert.equal(refused("edit", { path: "report.md" }), undefined);
+  assert.equal(refused("grep", {}), undefined);
+  for (const [tool, args, reason] of [
+    ["read", { path: "../review/secret.md" }, /不在工作区内/],
+    ["read", { path: join(root, "review/secret.md") }, /不在工作区内/],
+    ["read", { path: "/etc/passwd" }, /不在工作区内/],
+    ["read", { path: "~/.ssh/id_ed25519" }, /不在工作区内/],
+    ["read", { path: "notes/link/secret.md" }, /不在工作区内/],
+    ["grep", { path: ".." }, /不在工作区内/],
+    ["grep", { path: "notes/link" }, /不在工作区内/],
+    ["write", { path: "company.md" }, /只能写/],
+    ["write", { path: "notes" }, /只能写/],
+    ["write", { path: "notes/../company.md" }, /只能写/],
+    ["write", { path: "evidence/new/x.md" }, /只能写/],
+    ["write", { path: "../outside/new/x.md" }, /不在工作区内/],
+    ["write", { path: "notes/link/x.md" }, /不在工作区内/],
+    ["edit", { path: "../review/secret.md" }, /不在工作区内/],
+    ["write", {}, /path 必填/],
+  ] as const) assert.match(refused(tool, args as JsonObject) ?? "", reason, `${tool} ${JSON.stringify(args)}`);
+  // The I/O operations check again, so a path that skipped the early check cannot land outside either.
+  assert.throws(() => author.writableFile("notes/link/x.md"), /不在工作区内/);
+  assert.throws(() => author.readable("../review/secret.md"), /不在工作区内/);
+  const reviewer = new Confinement(join(root, "review"));
+  assert.match(reviewer.check("write", { path: "secret.md" }) ?? "", /只能写/);
+});
+
+test("classify receipts go to the classifier and answers or failures go back to classify_result", async () => {
+  const request = { model: { provider: "openai", model: "luna" },
+    context: { state: { sentence: "s" }, questions: { c0: { type: "bool", question: "supported?" } } } };
+  const receipt = { status: "classify", requests: [request] };
+  const seen: JsonObject[] = [];
+  let classified = 0;
+  const classifier: Classifier = {
+    getModelOfType: (type, provider, id) => (type === "classifier" && provider === "openai" && id === "luna"
+      ? { id } : undefined) as never,
+    classify: async (_model, context) => {
+      seen.push(context as unknown as JsonObject);
+      if (++classified > 1) throw Error("vendor detail");
+      return { stopReason: "stop", answers: { c0: { type: "bool", probability: 0.9 } }, usage: { input: 3 } } as never;
+    },
+  };
+  const back: JsonObject[] = [];
+  let submits = 0, reviews = 0;
+  const w = worker([["submit"], ["review_submit"]], (name, args) => {
+    if (name === "classify_result") {
+      back.push(args);
+      return back.length === 1 ? review : done;
+    }
+    if (name === "submit") return submits++ ? review : receipt;
+    return reviews++ ? done : receipt;
+  }, { classifier, memory: true });
+  assert.deepEqual(await w.run(), { status: "complete" });
+  assert.deepEqual(seen, [request.context, request.context]);
+  const [ok, failed] = back.map(b => (b.results as JsonObject[])[0]);
+  assert.deepEqual([ok.answers, ok.stop_reason, ok.usage, ok.identity],
+    [{ c0: { type: "bool", probability: 0.9 } }, "stop", { input: 3 }, { provider: "openai", model: "luna" }]);
+  assert.deepEqual([failed.answers, failed.stop_reason, failed.error], [null, "error", "classifier request failed"]);
+  assert.doesNotMatch(JSON.stringify(back), /vendor detail/);
+  // Classifier calls are not model turns: two audited calls for two turns.
+  assert.deepEqual(w.audits.map(a => a.step), ["author", "review"]);
+  assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)),
+    ["submit", "classify_result", "review_submit", "classify_result", "closed"]);
+
+  const missing = worker([["submit"], ["review_submit"]], (name, args) => {
+    if (name === "classify_result") {
+      back.push(args);
+      return review;
+    }
+    return name === "submit" ? receipt : done;
+  }, { memory: true });
+  await missing.run();
+  assert.equal((back.at(-1)!.results as JsonObject[])[0].error, "classifier model not in catalog");
+});
+
 test("source_input failure terminates immediately without waking review", async () => {
-  const w = worker([["submit_draft", "macro"]], () => fatalFailed, { memory: true });
+  const w = worker([["submit", "macro"]], () => fatalFailed, { memory: true });
   const outcome = await w.run();
   assert.deepEqual(outcome, { status: "failed" });
   assert.equal(w.requests.length, 1);
-  assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)), ["submit_draft", "closed"]);
+  assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)), ["submit", "closed"]);
 });
 
 test("budget exhaustion ends with budget_exhausted and never fires another model request", async () => {
   // 1. Review rejection leaves 0 calls left -> returns budget_exhausted cleanly without a 3rd model call.
-  const afterReview = worker([["submit_draft"], ["review_decide"]], name =>
-    name === "submit_draft" ? review : reviewRejected, { budget: 2, memory: true });
+  const afterReview = worker([["submit"], ["review_submit"]], name =>
+    name === "submit" ? review : reviewRejected, { budget: 2, memory: true });
   assert.deepEqual(await afterReview.run(), { status: "budget_exhausted" });
   assert.equal(afterReview.requests.length, 2);
   assert.deepEqual(afterReview.audits.map(a => a.step), ["author", "review"]);
 
   // 2. Mechanical rejection leaves 0 calls left -> returns budget_exhausted cleanly without a 2nd model call.
-  const afterCheck = worker([["submit_draft"]], () => checkRejected, { budget: 1, memory: true });
+  const afterCheck = worker([["submit"]], () => checkRejected, { budget: 1, memory: true });
   assert.deepEqual(await afterCheck.run(), { status: "budget_exhausted" });
   assert.equal(afterCheck.requests.length, 1);
 
   // 3. Exhausting calls on evidence tools after a prior rejection ends cleanly in finishTurn with zero extra calls.
-  const afterEvidence = worker([["submit_draft"], ["macro"]], name =>
-    name === "submit_draft" ? checkRejected : { result: "ok" }, { budget: 2, memory: true });
+  const afterEvidence = worker([["submit"], ["macro"]], name =>
+    name === "submit" ? checkRejected : { result: "ok" }, { budget: 2, memory: true });
   assert.deepEqual(await afterEvidence.run(), { status: "budget_exhausted" });
   assert.equal(afterEvidence.requests.length, 2);
 
@@ -327,7 +490,7 @@ test("budget exhaustion ends with budget_exhausted and never fires another model
   assert.equal(noDraft.requests.length, 2);
 
   // 5. Draft passing mechanical check with no budget for required review raises RunnerError(4, "budget_exhausted").
-  const noReviewBudget = worker([["submit_draft"]], () => review, { budget: 1, memory: true });
+  const noReviewBudget = worker([["submit"]], () => review, { budget: 1, memory: true });
   await assert.rejects(noReviewBudget.run, { code: 4, message: "budget_exhausted" });
   assert.equal(noReviewBudget.requests.length, 1);
 });
@@ -342,7 +505,7 @@ test("timeout abort stops immediately and does not enter the next turn", async (
   assert.deepEqual(midStream.events, ["record_call", "audit settled", "closed"]);
 
   // 2. Deadline firing during a slow evidence tool never enters turn 2 (even when another turn exists).
-  const duringTool = worker([["peers"], ["submit_draft"]], async () => {
+  const duringTool = worker([["peers"], ["submit"]], async () => {
     await new Promise(resolve => setTimeout(resolve, 120));
     return { result: "slow" };
   }, { remainingMs: 40, memory: true });
@@ -351,8 +514,8 @@ test("timeout abort stops immediately and does not enter the next turn", async (
 
   // 3. Deadline firing during a slow evidence tool after an earlier rejection returns budget_exhausted with no turn 3.
   let slowCall = 0;
-  const afterRejectSlow = worker([["submit_draft"], ["peers"], ["submit_draft"]], async name => {
-    if (name === "submit_draft") return checkRejected;
+  const afterRejectSlow = worker([["submit"], ["peers"], ["submit"]], async name => {
+    if (name === "submit") return checkRejected;
     slowCall++;
     await new Promise(resolve => setTimeout(resolve, 120));
     return { result: "slow" };
@@ -363,19 +526,17 @@ test("timeout abort stops immediately and does not enter the next turn", async (
 });
 
 test("wrap-up reminder injects plain text at <=4 calls or <=180s without stripping tools", async () => {
-  const fullAuthor = [...evidence, "revise_draft", "submit_draft"].sort();
-
   // Plenty of budget (budget=10, remainingMs=600_000): no wrap-up reminder injected.
-  const ample = worker([["peers"], ["submit_draft"], ["review_decide"]], name =>
-    name === "submit_draft" ? review : name === "review_decide" ? done : { result: "ok" },
+  const ample = worker([["peers"], ["submit"], ["review_submit"]], name =>
+    name === "submit" ? review : name === "review_submit" ? done : { result: "ok" },
     { budget: 10, remainingMs: 600_000, memory: true });
   assert.deepEqual(await ample.run(), { status: "complete" });
   assert.doesNotMatch(JSON.stringify(ample.requests[1].messages), /预算提醒/);
   assert.deepEqual(ample.requests[1].tools, fullAuthor);
 
   // Low calls (budget=5 -> after turn 1, callsLeft=4 <= 4): reminder injected, all tools retained.
-  const lowCalls = worker([["peers"], ["submit_draft"], ["review_decide"]], name =>
-    name === "submit_draft" ? review : name === "review_decide" ? done : { result: "ok" },
+  const lowCalls = worker([["peers"], ["submit"], ["review_submit"]], name =>
+    name === "submit" ? review : name === "review_submit" ? done : { result: "ok" },
     { budget: 5, remainingMs: 600_000, memory: true });
   assert.deepEqual(await lowCalls.run(), { status: "complete" });
   const reminderMsg = lowCalls.requests[1].messages.at(-1)!;
@@ -384,8 +545,8 @@ test("wrap-up reminder injects plain text at <=4 calls or <=180s without strippi
   assert.deepEqual(lowCalls.requests[1].tools, fullAuthor);
 
   // Low remaining time (remainingMs=120_000 <= 180_000, high callsLeft): reminder injected, all tools retained.
-  const lowTime = worker([["peers"], ["submit_draft"], ["review_decide"]], name =>
-    name === "submit_draft" ? review : name === "review_decide" ? done : { result: "ok" },
+  const lowTime = worker([["peers"], ["submit"], ["review_submit"]], name =>
+    name === "submit" ? review : name === "review_submit" ? done : { result: "ok" },
     { budget: 20, remainingMs: 120_000, memory: true });
   assert.deepEqual(await lowTime.run(), { status: "complete" });
   assert.match(String(lowTime.requests[1].messages.at(-1)!.content), /预算提醒：剩余模型调用 19 次/);
@@ -394,39 +555,37 @@ test("wrap-up reminder injects plain text at <=4 calls or <=180s without strippi
 
 test("reviewer self-corrects multiple format errors within total budget and stops cleanly when exhausted", async () => {
   let decisions = 0;
-  const recovered = worker([["submit_draft"], ["review_decide"], ["review_decide"], ["review_decide"]], name =>
-    name === "submit_draft" ? review : [rejected, rejected, done][decisions++], { budget: 6, memory: true });
+  const recovered = worker([["submit"], ["review_submit"], ["review_submit"], ["review_submit"]], name =>
+    name === "submit" ? review : [rejected, rejected, done][decisions++], { budget: 6, memory: true });
   assert.deepEqual(await recovered.run(), { status: "complete" });
   assert.deepEqual(recovered.audits.map(a => a.step), ["author", "review", "review", "review"]);
 
-  const exhausted = worker([["submit_draft"], ["review_decide"], ["review_decide"]], name =>
-    name === "submit_draft" ? review : rejected, { budget: 3, memory: true });
+  const exhausted = worker([["submit"], ["review_submit"], ["review_submit"]], name =>
+    name === "submit" ? review : rejected, { budget: 3, memory: true });
   assert.deepEqual(await exhausted.run(), { status: "budget_exhausted" });
   assert.equal(exhausted.requests.length, 3);
   assert.deepEqual(exhausted.audits.map(a => a.step), ["author", "review", "review"]);
 });
 
 test("worker-advertised tool names drive author and review tools and malformed context is rejected", async () => {
-  const toolNames = ["fetch_fact", "compute_fact", "patch_draft", "send_draft", "decide", "record_call"];
+  const toolNames = ["fetch_fact", "compute_fact", "send_draft", "decide", "record_call", "classify_result"];
   const stage_tools = {
-    author: { evidence: ["fetch_fact", "compute_fact"], submit: "send_draft", revise: "patch_draft" },
-    review: { evidence: [], submit: "decide" },
+    author: { evidence: ["fetch_fact", "compute_fact"], submit: "send_draft" },
+    review: { evidence: ["compute_fact"], submit: "decide" },
   };
-  const w = worker([["fetch_fact", "send_draft"], ["compute_fact", "patch_draft"], ["decide"]], name => {
-    if (name === "send_draft") return checkRejected;
-    if (name === "patch_draft") return review;
+  let sent = 0;
+  const w = worker([["fetch_fact", "send_draft"], ["compute_fact", "send_draft"], ["compute_fact", "decide"]], name => {
+    if (name === "send_draft") return sent++ ? review : checkRejected;
     if (name === "decide") return done;
     return { result: "ok" };
   }, { toolNames, context: { stage_tools }, memory: true });
   assert.deepEqual(await w.run(), { status: "complete" });
-  assert.deepEqual(w.requests.map(r => r.tools), [
-    ["compute_fact", "fetch_fact", "patch_draft", "send_draft"],
-    ["compute_fact", "fetch_fact", "patch_draft", "send_draft"],
-    ["decide"],
-  ]);
+  const author = ["compute_fact", "fetch_fact", "send_draft", ...fileTools].sort();
+  assert.deepEqual(w.requests.map(r => r.tools), [author, author, ["compute_fact", "decide", "grep", "read"]]);
 
   const invalid: JsonObject[] = [
-    { stage_tools: { ...researchTools.stage_tools, author: { evidence: [], submit: "submit_draft", revise: 42 } } },
+    { stage_tools: { ...researchTools.stage_tools, author: { evidence: [], submit: 42 } } },
+    { workspace: { ...researchTools.workspace, author_writable: "report.md" } },
     { system_prompt: "" },
     { run_id: 2 },
     { profile_sha256: "unexpected" },
@@ -436,26 +595,26 @@ test("worker-advertised tool names drive author and review tools and malformed c
     await assert.rejects(bad.run, { code: 2 });
     assert.equal(bad.requests.length, 0);
   }
-  const badReceipt = worker([["submit_draft"]], () => ({ ...review, system_prompt: undefined }), { memory: true });
+  const badReceipt = worker([["submit"]], () => ({ ...review, system_prompt: undefined }), { memory: true });
   await assert.rejects(badReceipt.run, { code: 1 });
-  assert.deepEqual(badReceipt.events, ["record_call", "audit settled", "submit_draft", "closed"]);
+  assert.deepEqual(badReceipt.events, ["record_call", "audit settled", "submit", "closed"]);
 });
 
 test("the in-memory MCP transport carries the same worker protocol as the stdio pipe", async () => {
   const runs = [];
   for (const memory of [false, true]) {
-    const w = worker([["submit_draft"], ["review_decide"]], name => name === "submit_draft" ? review : done, { memory });
+    const w = worker([["submit"], ["review_submit"]], name => name === "submit" ? review : done, { memory });
     await w.run();
     runs.push({ events: w.events, steps: w.audits.map(a => a.step), tools: w.requests.map(r => r.tools) });
   }
   assert.deepEqual(runs[1], runs[0]);
-  assert.deepEqual(runs[0].events, ["record_call", "audit settled", "submit_draft", "record_call", "audit settled",
-    "review_decide", "closed"]);
+  assert.deepEqual(runs[0].events, ["record_call", "audit settled", "submit", "record_call", "audit settled",
+    "review_submit", "closed"]);
 });
 
 test("each provider attempt is charged to the call budget and audited before a transient error retries", async () => {
-  const turns = (): Turn[] => [{ error: "Connection closed." }, ["submit_draft"], ["review_decide"]];
-  const reply = (name: string) => name === "submit_draft" ? review : done;
+  const turns = (): Turn[] => [{ error: "Connection closed." }, ["submit"], ["review_submit"]];
+  const reply = (name: string) => name === "submit" ? review : done;
   const attempts = (w: ReturnType<typeof worker>) =>
     w.audits.map(a => [a.step, a.error_kind, ((a.identity as JsonObject).parameters as JsonObject).attempt]);
   const transient = worker(turns(), reply, { budget: 3, memory: true });
@@ -475,7 +634,7 @@ test("each provider attempt is charged to the call budget and audited before a t
   await assert.rejects(unpaid.run, { code: 3, message: "provider_error" });
   assert.equal(unpaid.requests.length, 1);
   assert.deepEqual(attempts(unpaid), [["author", "provider_error", 1]]);
-  const fatal = worker([{ error: "private vendor detail" }, ["submit_draft"]], () => done, { memory: true });
+  const fatal = worker([{ error: "private vendor detail" }, ["submit"]], () => done, { memory: true });
   await assert.rejects(fatal.run, { code: 3, message: "provider_error" });
   assert.equal(fatal.requests.length, 1);
   assert.deepEqual(attempts(fatal), [["author", "provider_error", 1]]);
@@ -497,17 +656,17 @@ const incomplete = { code: 3, message: "incomplete:length" };
 test("pi native truncation recovery retries truncated tool batches within budget and rejects text-only or wrong-model cuts", async () => {
   // Multiple truncated tool calls recover natively in the same session without a hardcoded 1-retry cap.
   const w = worker([
-    { truncated: ["macro", "submit_draft"] }, { truncated: ["submit_draft"] }, ["submit_draft"],
-    { truncated: ["review_decide"] }, ["review_decide"],
-  ], name => name === "submit_draft" ? review : done, { budget: 10, memory: true });
+    { truncated: ["macro", "submit"] }, { truncated: ["submit"] }, ["submit"],
+    { truncated: ["review_submit"] }, ["review_submit"],
+  ], name => name === "submit" ? review : done, { budget: 10, memory: true });
   assert.deepEqual(await w.run(), { status: "complete" });
   assert.deepEqual(w.audits.map(a => [a.step, a.stop_reason, a.error_kind]), [
     ["author", "length", null], ["author", "length", null], ["author", "toolUse", null],
     ["review", "length", null], ["review", "toolUse", null],
   ]);
-  assertTruncationRetry(w.requests[1], ["macro", "submit_draft"]);
-  assertTruncationRetry(w.requests[2], ["submit_draft"]);
-  assertTruncationRetry(w.requests[4], ["review_decide"]);
+  assertTruncationRetry(w.requests[1], ["macro", "submit"]);
+  assertTruncationRetry(w.requests[2], ["submit"]);
+  assertTruncationRetry(w.requests[4], ["review_submit"]);
   assert.deepEqual(w.modelErrors, []);
 
   // Text-only truncation (no tool calls) remains terminal incomplete:length.
@@ -519,12 +678,12 @@ test("pi native truncation recovery retries truncated tool batches within budget
   assert.equal("response" in textOnly.audits[0], false);
 
   // Truncated tool call on the last available call stops via budget_exhausted with zero extra requests.
-  const lastCallCut = worker([{ truncated: ["submit_draft"] }], () => done, { budget: 1, memory: true });
+  const lastCallCut = worker([{ truncated: ["submit"] }], () => done, { budget: 1, memory: true });
   await assert.rejects(lastCallCut.run, { code: 4, message: "budget_exhausted" });
   assert.equal(lastCallCut.requests.length, 1);
 
   // Truncated response from an unexpected model is rejected before recovery.
-  const wrongModel = worker([{ truncated: ["submit_draft"], model: "unexpected-model" }], () => done, { memory: true });
+  const wrongModel = worker([{ truncated: ["submit"], model: "unexpected-model" }], () => done, { memory: true });
   await assert.rejects(wrongModel.run, { code: 3, message: "invalid_output" });
   assert.equal(wrongModel.requests.length, 1);
   assert.deepEqual([wrongModel.audits[0].stop_reason, wrongModel.audits[0].error_kind],
@@ -553,7 +712,7 @@ test("research session identity follows the initial system instructions and tool
     [4, "author instructions", "first user question"],
     [30, "different author instructions", "first user question"],
   ] as const) {
-    const w = worker([["submit_draft"], ["review_decide"]], name => name === "submit_draft" ? review : done,
+    const w = worker([["submit"], ["review_submit"]], name => name === "submit" ? review : done,
       { budget, context: { system_prompt, prompt }, memory: true });
     await w.run();
     ids.push(auditedSessionId(w.audits[0]));
@@ -566,7 +725,7 @@ test("research session identity follows the initial system instructions and tool
 });
 
 test("audit rejection and provider errors end the process path before any tool side effect", async () => {
-  const audit = worker([["submit_draft"]], () => done, { auditError: true });
+  const audit = worker([["submit"]], () => done, { auditError: true });
   await assert.rejects(audit.run, { code: 1 });
   assert.deepEqual(audit.events, ["record_call", "audit settled", "closed"]);
   const provider = worker([{ error: "private vendor detail" }], () => done);
@@ -912,11 +1071,11 @@ test("model resolution ignores agentDir/extensions and audits the explicitly loa
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: tools.map(name => ({ name, description: name, inputSchema: { type: "object", properties: {}, additionalProperties: false } })) } };
     if (method === "tools/call") {
       const data = params.name === "record_call" ? (audits.push(params.arguments), { call_id: audits.length })
-        : params.name === "submit_draft" ? review : done;
+        : params.name === "submit" ? review : done;
       return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: false } };
     }
-  }, client => runResearch(client, pi, resolved, extProfile, fakeStream([["submit_draft"], ["review_decide"]], requests),
-    1, join(extDir, "sessions")), events);
+  }, client => runResearch(client, pi, resolved, extProfile, fakeStream([["submit"], ["review_submit"]], requests),
+    unusedClassifier, 1, join(extDir, "sessions")), events);
   const reviewAudit = audits.find(a => a.step === "review") as { identity: { model_source: string; extension: { path: string } } };
   assert.equal(reviewAudit.identity.model_source, "extension");
   assert.deepEqual(reviewAudit.identity.extension, { path: extension });
@@ -1119,16 +1278,19 @@ for (const kind of ["research", "capital", "portfolio"] as const) {
           const { author, review: reviewStage } = context.stage_tools;
           assert.deepEqual(Object.keys(context.stage_tools).sort(), ["author", "review"]);
           assert.deepEqual(author.evidence, names.filter(name => !controls.includes(name)).sort());
-          assert.equal(author.submit, "submit_draft");
-          assert.equal(author.revise, "revise_draft");
-          assert.deepEqual(reviewStage, { evidence: [], submit: "review_decide" });
-          const plain = ["submit_draft", "revise_draft", "review_decide", "valuation"];
-          const strict = strictOf(declared.filter(tool => tool.name !== "record_call").map(tool => ({
+          assert.deepEqual(author, { evidence: names.filter(name => !controls.includes(name)).sort(), submit: "submit" });
+          assert.deepEqual(reviewStage, { evidence: ["calculate"], submit: "review_submit" });
+          assert.deepEqual(context.workspace.author_writable, authorWritable);
+          assert.ok((await stat(join(context.workspace.author, "company.md"))).isFile());
+          assert.ok((await stat(join(context.workspace.review, "company.md"))).isFile());
+          const plain = ["valuation"];
+          // record_call and classify_result are runner plumbing; the model never sees them.
+          const modelTools = declared.filter(tool => !["record_call", "classify_result", "record_read"].includes(tool.name));
+          const strict = strictOf(modelTools.map(tool => ({
             name: tool.name, description: tool.description ?? "", parameters: tool.inputSchema,
             ...researchSampling(tool.inputSchema),
           })));
-          assert.deepEqual(strict, Object.fromEntries(names.filter(name => name !== "record_call")
-            .map(name => [name, !plain.includes(name)])));
+          assert.deepEqual(strict, Object.fromEntries(modelTools.map(tool => [tool.name, !plain.includes(tool.name)])));
           const result = await client.callTool("calculate", {
             label: "经营现金流差额", operation: "difference",
             left: { ref: "T.op_cash", period: "2025-12-31" }, right: { ref: "T.op_cash", period: "2024-12-31" },
@@ -1137,13 +1299,12 @@ for (const kind of ["research", "capital", "portfolio"] as const) {
           const [content] = result.content;
           assert.ok(content.type === "text");
           assert.equal(JSON.parse(content.text).result.values.result, "-309.42");
-          // revise_draft before any submit_draft returns a self-correctable error without mutating session state.
-          const noPrior = await client.callTool("revise_draft", {
-            edits: [{ op: "replace", path: "/summary", value: "新摘要" }],
-          });
-          assert.ok(noPrior.isError);
-          const noPriorData = noPrior.structuredContent as { error: string };
-          assert.match(noPriorData.error, /submit_draft/);
+          // Submitting before report.md and decision.json exist is a mechanical rejection the author can fix.
+          const empty = await client.callTool("submit", {});
+          assert.ok(!empty.isError);
+          const emptyData = empty.structuredContent as { status: string; problems: { where: string }[] };
+          assert.equal(emptyData.status, "rejected");
+          assert.ok(emptyData.problems.some(p => p.where === "decision.json"));
           const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };
           assert.deepEqual(Object.keys(recordSchema.properties).sort(),
             ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
@@ -1215,7 +1376,7 @@ test("SIGTERM aborts in-flight streaming immediately and drains settleCredential
     if (method === "tools/call") return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "{}" }], structuredContent: { call_id: 1 }, isError: false } };
     return { jsonrpc: "2.0", id, result: {} };
   }, client => runResearch(client, pi, models, profile, fakeStream([{ waitForAbort: true }], rRequests),
-    1, join(dir, "sessions-sigterm-mem"), researchAbort.signal), rEvents);
+    unusedClassifier, 1, join(dir, "sessions-sigterm-mem"), researchAbort.signal), rEvents);
   while (rRequests.length === 0) await setImmediate();
   researchAbort.abort();
   await assert.rejects(researchRun, { code: 143, message: "SIGTERM" });
@@ -1339,13 +1500,13 @@ test("research run writes 0600 author and review SessionManager JSONL while keep
   const w = worker([
     { error: "Connection closed." },
     ["macro"],
-    ["submit_draft"],
-    ["review_decide"],
-    ["revise_draft"],
-    ["review_decide"],
+    ["submit"],
+    ["review_submit"],
+    ["submit"],
+    ["review_submit"],
   ], name => {
     if (name === "macro") return { series: "US10Y", value: 4.1 };
-    if (name === "submit_draft" || name === "revise_draft") return review;
+    if (name === "submit") return review;
     return ++reviews === 1 ? reviewRejected : done;
   }, { budget: 10, memory: true });
 

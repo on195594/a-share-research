@@ -311,12 +311,18 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
     extra = data.get("extra", {})
     diagnostic = diagnostics(row["status"], stored, gaps=extra.get("gaps"),
                              announcement_searches=extra.get("announcement_searches"))
+    content: dict[str, Any]
     if not row["passed"]:
         content = {key: stored.get(key, default) for key, default in zip(report_body.FAILED_FIELDS, ({}, None, []))}
     elif compact:
         content = {key: stored[key] for key in report_body.COMPACT_FIELDS if key in stored}
+        audit = diagnostic["review_audit"]
+        if audit and audit["version"] == "memo" and audit["rounds"]:
+            content["review"] = {k: audit["rounds"][-1][k] for k in ("agree", "critique") if k in audit["rounds"][-1]}
     else:
-        content = stored | {"review_audit": diagnostic["review_audit"]} if "review_audit" in stored else stored
+        content = dict(stored)
+        if "review_audit" in stored:
+            content["review_audit"] = diagnostic["review_audit"]
 
     result = {"version": VERSION, "id": row["id"], "run_id": row["run_id"], "code": row["code"],
               "name": row["name"], "created_at": row["created_at"], "status": row["status"],
@@ -330,8 +336,7 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
     if compact:
         result["evidence"] = {
             **snapshot, "source_error": source_view["error"],
-            "sources": {key: {"document": src["document"], "pages_available": src["read_pages"], "state": src["state"]}
-                        for key, src in sources.items()},
+            "sources": projection(sources, compact=True),
         }
     else:
         result["evidence"] = {"table": body["table"], **snapshot, "methods_used": methods_used,
@@ -374,8 +379,14 @@ def run_budget(conn, run_id: int) -> dict:
 def diagnostics(status: str, body: Mapping[str, Any], *, gaps: list | None = None,
                 announcement_searches: list | None = None, report_available: bool = True) -> dict:
     audit = audit_view(body.get("review_audit"))
+    binding = binding_view(body.get("review_binding"))
+    if audit and audit["version"] == "memo":
+        binding = audit["binding"]
     if "problems" in body:
         problems = [issue_view(i) for i in body["problems"] if isinstance(i, dict)]
+    elif audit and audit["version"] == "memo":
+        problems = [{"id": i.get("id"), "where": i.get("where"), "problem": i["text"]}
+                    for i in audit["issues"] if i.get("text")]
     else:
         problems = [i for i in audit["issues"] if i.get("status") == "unresolved"] if audit else []
     missing = body.get("gaps", gaps or [])
@@ -389,7 +400,7 @@ def diagnostics(status: str, body: Mapping[str, Any], *, gaps: list | None = Non
     return {"status": "passed" if status == "done" else "review_failed" if status == "failed" and problems else status,
             "problems": problems,
             "failure": body.get("failure"), "review_audit": audit,
-            "review_binding": binding_view(body.get("review_binding")),
+            "review_binding": binding,
             "stop_reasons": body.get("stop_reasons", []), "gaps": missing, "gaps_basis": gaps_basis, "next_step": next_step,
             "announcement_searches": body.get("announcement_searches", announcement_searches or []),
             "limits": "缺口与预算提示仅反映本次运行状态。"}

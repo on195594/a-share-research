@@ -52,8 +52,8 @@
       </table>
     </div>
     <p class="muted small">假设派息率 {{ number(v.payout_pct, '%') }}；年化回报按退出市值与退出前累计分红计算。</p>
-    <h3>假设依据</h3>
-    {{ items(v.rationale, rows, '假设依据', documents) }}
+    {% if not body.evidence_index %}<h3>假设依据</h3>
+    {{ items(v.rationale, rows, '假设依据', documents) }}{% endif %}
 
     <h3>隐含盈利要求</h3>
     <p>在中性退出倍数与分红假设下，要达到年化 {{ percent(calc.r) }} 的门槛，{{ calc.years[-1] }} 年利润须为 <span class="num">{{ number(calc.implied.profit, ' 亿元') }}</span>；相对 {{ calc.base_year }} 年基期利润 <span class="num">{{ number(calc.base_profit, ' 亿元') }}</span>，年化增速为 <span class="num">{{ percent(calc.implied.cagr) }}</span>{% if calc.base_profit <= 0 %}（基期利润非正，不计算增速）{% endif %}。</p>

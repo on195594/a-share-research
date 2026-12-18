@@ -16,7 +16,8 @@ from support.continuation import insert_captured_report
 from a_share_research import db, industry, service
 from a_share_research.material import Material, financial_table
 from a_share_research.checking import check
-from a_share_research.research import _research_context, _verified_facts
+from a_share_research.research import _research_context
+from support import memos
 from a_share_research.research_tools import calculate
 from a_share_research.sources import Document
 from support.reports import MATERIAL, load_material, report
@@ -68,7 +69,7 @@ def test_same_period_growth_and_calculation_inputs_are_preserved():
         calculate(table, "缺失", "ratio", left, {"ref": "T.nope", "period": "2025-12-31"})
 
     # Direct calculations on verified PDF disclosure figures (exact quote token + unit conversion).
-    pdf_2025 = {"source": "D0", "page": 9, "quote": "销售费用 7,253,499,600.68 5,639,300,059.49 28.62",
+    pdf_2025 = {"source": "D0", "page": 9, "line": 1,
                 "value": "7,253,499,600.68", "unit": "元", "period": "2025-12-31", "label": "销售费用"}
     pdf_2024 = pdf_2025 | {"value": "5,639,300,059.49", "period": "2024-12-31"}
     # The shared excerpt starts at the row itself: with page 8 unread its unit is unknown.
@@ -79,6 +80,7 @@ def test_same_period_growth_and_calculation_inputs_are_preserved():
     headed = deepcopy(MATERIAL)
     headed.pages[9] = ("1、 利润表及现金流量表相关科目变动分析表\n单位：元 币种：人民币\n"
                        "科目 本期数 上年同期数 变动比例（%）\n" + headed.pages[9])
+    pdf_2025["line"] = pdf_2024["line"] = 4
     share = calculate(headed.table, "销售费用占营收比", "ratio_pct",
                       pdf_2025, {"ref": "T.revenue", "period": "2025-12-31"}, material=headed)
     assert share["values"] == {"result": "4.22"}
@@ -144,7 +146,12 @@ def test_real_pdf_ratio_does_not_promote_the_requested_metric_name():
     doc = Document(**captured["document"])
     material = Material(doc.code, doc.name, doc, {}, {}, [], "2026-10-29",
                         {"sources": {"D1": {k: captured[k] for k in ("document", "pages", "raw_pages")}}})
-    row = calculate(material.table, **captured["request"], material=material)
+    request = captured["request"]
+    quotes = [request[key].pop("quote") for key in ("left", "right")]
+    request["left"]["line"], request["right"]["line"] = 46, 43
+    row = calculate(material.table, **request, material=material)
+    for quote, side in zip(quotes, row["calculation"]["inputs"], strict=True):
+        assert quote in side["quote"]
     assert row["values"]["result"] == "11.13"
     assert row["label"] == "比值（百分比）"
     assert row["calculation"]["requested_label"] == "三季度营业利润率"
@@ -168,15 +175,16 @@ def test_multisource_and_calculation_snapshot_keeps_real_evidence():
     restored = load_material(serialized)
     assert json.loads(json.dumps(restored.snapshot())) == serialized and "sha256" not in serialized
     result = report()
-    result["business"][0]["cites"][0]["source"] = "D1"
-    result["financial"] = [{"text": "经营现金流减少309.42亿元。", "cites": [{"ref": calc["id"], "period": "result"}]}]
+    result["body"] = result.pop("business")
+    result["body"][0]["cites"][0]["source"] = "D1"
+    result["body"] += [{"text": "经营现金流减少309.42亿元。", "cites": [{"ref": calc["id"], "period": "result"}]}]
     assert check(result, restored) == []
     # Optional answers are exported to API consumers even without an explicit question.
     result["answer"] = [{"text": "经营现金流减少309.42亿元。", "cites": []}]
     assert any(p["where"] == "answer[0]" for p in check(result, restored))
     result.pop("answer")
-    result["business"][0]["cites"][0]["source"] = "D99"
-    assert any(p["where"] == "business[0]" for p in check(result, restored))
+    result["body"][0]["cites"][0]["source"] = "D99"
+    assert any(p["where"] == "body[0]" for p in check(result, restored))
 
 
 def test_idempotency_and_feedback_reference_real_report(tmp_path):
@@ -222,7 +230,7 @@ def test_idempotency_and_feedback_reference_real_report(tmp_path):
 
 def test_failed_report_context_uses_the_visible_fact_positions(tmp_path):
     captured = json.loads((Path(__file__).parent / "data/603606-review.json").read_text())
-    facts = _verified_facts(captured["report"], captured["problems"], reviewed=True)
+    facts = {"risks": captured["report"]["risks"][:2]}
     conn = db.migrate_database(tmp_path / "app.db")
     run_id = db.create_run(conn, "603606.SH", status="failed")
     insert_captured_report(conn, run_id, "603606.SH", "东方电缆", "2026-06-30", False, None,
@@ -234,17 +242,6 @@ def test_failed_report_context_uses_the_visible_fact_positions(tmp_path):
     assert context[0]["claims_to_recheck"]["risks"][1] == facts["risks"][1]
     assert context[0]["claims_to_recheck"]["risks"] == captured["report"]["risks"][:2]
     conn.close()
-
-
-def test_failed_review_does_not_endorse_unreviewed_claims():
-    captured = json.loads((Path(__file__).parent / "data/603606-review.json").read_text())
-    issues = captured["problems"]
-    # A completed semantic review preserves the two unflagged captured claims.
-    assert _verified_facts(captured["report"], issues, reviewed=True)["risks"] == captured["report"]["risks"][:2]
-    # Mechanical failure skips review, and a repaired report cannot inherit prior endorsement.
-    assert _verified_facts(captured["report"], issues) == {}
-    # Review-wide failure cannot endorse any claims even when reviewed=True.
-    assert _verified_facts(captured["report"], [{"where": "review", "problem": "复核输出无法解析"}], reviewed=True) == {}
 
 
 def test_failed_report_api_preserves_review_status_without_inference(tmp_path):
@@ -261,30 +258,12 @@ def test_failed_report_api_preserves_review_status_without_inference(tmp_path):
     conn.close()
 
 
-@pytest.mark.parametrize("where", [
-    "report", "global", "unknown", "summary", "missing", "risks[3]", "business[0]",
-    "risks[2] / global", "risks[2] / summary", "risks[2] / risks[3]", "risks[-1]", "risks[2] trailing text",
-])
-def test_unlocatable_review_findings_preserve_no_claims(where):
-    # Structural boundary cases, not captured model findings or synthetic financial evidence.
-    captured = json.loads((Path(__file__).parent / "data/603606-review.json").read_text())
-    issue = captured["problems"][0] | {"where": where}
-    assert _verified_facts(captured["report"], [issue], reviewed=True) == {}
-
-
-def test_review_targets_are_canonical_and_empty_facts_are_not_endorsed():
+def test_failed_review_does_not_endorse_empty_facts():
     from support.continuation import RECORDS
     from support.templates import render
 
-    captured = json.loads((Path(__file__).parent / "data/603606-review.json").read_text())
-    # Structural variations of the captured location, using its unchanged real claims.
-    issue = captured["problems"][0] | {"where": "risks[02] / missing"}
-    assert _verified_facts(captured["report"], [issue], reviewed=True)["risks"] == captured["report"]["risks"][:2]
-    issue = issue | {"where": "risks"}
-    facts = _verified_facts(captured["report"], [issue], reviewed=True)
-    assert facts == {}
     record = next(r["report"] for r in RECORDS if r["report"]["id"] == 39)
-    html = render("report.html", report=record | {"passed": False}, body={"facts": facts, "facts_reviewed": True},
+    html = render("report.html", report=record | {"passed": False}, body={"facts": {}, "facts_reviewed": True},
                   rows={}, comparison=None, retry={"label": "重新运行这次研究"})
     assert "也未保留可单独展示的事实条目" in html
     assert "仅保留本次" not in html
@@ -344,30 +323,31 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
     from contextlib import closing
     from a_share_research import research_mcp
     from a_share_research.drafts import program_valuation
-    from a_share_research.reviewing import ReviewLedger
 
     material = deepcopy(MATERIAL)
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         run_id = db.create_run(conn, material.code)
-        session = research_mcp.ResearchSession(conn, run_id, material, ReviewLedger())
+        session = research_mcp.ResearchSession(conn, run_id, material)
         initial = session._context()
         limits = session.active_profile.profile.limits
         prompt_fields = ('system_prompt', 'prompt')
         assert {k: initial[k] for k in prompt_fields} == research_mcp.author_prompt(
-            material, material_block=material.prompt_block(),
+            material,
             model_calls=limits.model_calls, run_seconds=limits.run_seconds)
+        assert not (session.workspace.author / 'tables/calculations.jsonl').exists()
         session._call('calculate', {'label': '经营现金流差额', 'operation': 'difference',
                                    'left': {'ref': 'T.op_cash', 'period': '2025-12-31'},
                                    'right': {'ref': 'T.op_cash', 'period': '2024-12-31'}})
-        assert session._context()['material_block'] == material.prompt_block() != initial['material_block']
+        for role in (session.workspace.author, session.workspace.review):
+            assert json.loads((role / "tables/calculations.jsonl").read_text()) == material.table[-1]
+        assert session._context() == initial
         material.extra['methods_used'] = [{'card': 'earnings-quality-and-cash-conversion', 'title': '盈利质量'}]
-        assert 'methods_used' not in material.prompt_block(include_methods=False)
-        draft = report()
-        receipt = session._call('submit_draft', {'draft': draft}).structured_content
-        request = session.ledger.request(draft)
-        assert receipt == {'status': 'review', **research_mcp.review_prompt(
-            material, draft, request, material_block=material.prompt_block(include_methods=False),
-            valuation=program_valuation(draft, material))}
+        memos.write(session)
+        receipt = session._call('submit', {}).structured_content
+        result = session._call("classify_result", memos.classified(receipt)).structured_content
+        assert result == {'status': 'review', **research_mcp.review_prompt(
+            material, session.submission, doubts=[], valuation=program_valuation(session.draft, material))}
+        assert '盈利质量' not in result["prompt"]
         # Submitting moved to a new stage, which persisted the tool evidence.
         saved_snap = json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run_id,)).fetchone()[0])
         saved = load_material(saved_snap)

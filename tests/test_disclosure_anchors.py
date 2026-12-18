@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from a_share_research.workspace import evidence_files
 from a_share_research import checking, db, disclosure_checks, market, research
 from a_share_research.material import Material, dividend_status, dividend_ttm, financial_table
 from a_share_research.research_tools import calculate
@@ -78,9 +79,9 @@ def test_forecast_bounds_become_citable_rows(tmp_path, monkeypatch):
                                                             for r in (high, low)))
     assert Decimal(width["exact_values"]["result"]) == Decimal("0.0650")
     cites = [{"ref": r["id"], "period": "2025-12-31"} for r in (low, high)]
-    draft = {"financial": [{"text": "预告2,691万元至3,341万元。", "cites": cites}]}
-    assert not [p for p in checking.check(draft, held) if p["where"] == "financial[0]" or p.get("type") == "source_input"]
-    assert low["note"] in held.prompt_block()
+    draft = {"body": [{"text": "预告2,691万元至3,341万元。", "cites": cites}]}
+    assert not [p for p in checking.check(draft, held) if p["where"] == "body[0]" or p.get("type") == "source_input"]
+    assert low["note"] in "\n".join(evidence_files(held).values())
     # The year has no income query without an express row, and no scan judgment travels.
     assert [api for api, _ in client.calls] == ["forecast", "express"]
     assert not {"deviated", "missed", "inside"} & set(json.dumps(held.snapshot()).split('"'))
@@ -211,14 +212,14 @@ def test_market_ratio_rows_state_their_basis_and_stay_citable():
     assert "M.dps_ttm" not in rows
     held = material("600519.SH")
     held.table = table
-    block = held.prompt_block()
+    block = "\n".join(evidence_files(held).values())
     assert "近四期 M.close ÷ T.bps 与 M.total_mv ÷ T.equity_parent 均不能复算该值" in block
     assert "不等于单个年报期的静态股息率" in block and "分红记录未取得" in block
     for key in ("M.pb", "M.dv_ttm"):  # Quoting the market fact alone stays valid.
         cites = [{"ref": key, "period": day}]
         value = rows[key]["values"][day]
-        draft = {"financial": [{"text": f"当前为{value}。", "cites": cites}]}
-        assert not [p for p in checking.check(draft, held) if p["where"] == "financial[0]" or p.get("type") == "source_input"]
+        draft = {"body": [{"text": f"当前为{value}。", "cites": cites}]}
+        assert not [p for p in checking.check(draft, held) if p["where"] == "body[0]" or p.get("type") == "source_input"]
 
 
 @pytest.mark.parametrize("ratio", ["M.pb", "M.dv_ttm"])
@@ -245,7 +246,7 @@ def dividend_frame(code, extra=()):
 def basis_block(table):
     held = material("603606.SH")
     held.table = table
-    return held.prompt_block()
+    return "\n".join(evidence_files(held).values())
 
 
 def test_pb_basis_names_the_source_period_and_share_base():

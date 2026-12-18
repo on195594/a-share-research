@@ -98,6 +98,19 @@ def source_registry(document=None, pages=None, raw_pages=None, sources=None, cat
     return result
 
 
+def cited_pages(index):
+    """Direct disclosure citations only. A table reference cannot settle a disclosure."""
+    pages = {}
+    for item in index:
+        for cite in item["cites"]:
+            if "source" in cite:
+                if not (isinstance(cite["source"], str) and type(cite.get("page")) is int and cite["page"] > 0
+                        and isinstance(cite.get("quote"), str) and cite["quote"].strip()):
+                    raise EvidenceError("正文引文缺少来源、页码或原文")
+                pages.setdefault(cite["source"], set()).add(cite["page"])
+    return {key: sorted(numbers) for key, numbers in pages.items()}
+
+
 def report_sources(body, material=None):
     """Read both old report-only manifests and full exported material without inventing page text."""
     data = material or {}
@@ -133,14 +146,39 @@ def report_sources(body, material=None):
         if current_source["read_pages"]:
             current_source["state"] = "read"
         current_source["href"] = safe_url(current_source["document"]["url"])
+    if body.get("schema_version") == 3:
+        cited = cited_pages(body.get("evidence_index", []))
+        if not cited.keys() <= registry.keys():
+            raise EvidenceError("报告引文缺少来源")
+        for key, src in registry.items():
+            available = src["read_pages"]
+            read = body.get("sources", {}).get(key, {}).get("read_pages", [])
+            used = cited.get(key, [])
+            if not set(read + used).issubset(available):
+                raise EvidenceError("已读或引用的页码不在来源中")
+            src.update(pages_available=available, read_pages=read, cited_pages=used)
+            if available:
+                src["state"] = "cited" if used else "read" if read else "downloaded"
     return registry
 
 
-def projection(registry, *, raw=False):
-    return {key: {"document": source["document"], "pages": source["pages"],
-                  "read_pages": source["read_pages"], "state": source["state"]}
-                 | ({"raw_pages": source["raw_pages"]} if raw else {})
-            for key, source in registry.items()}
+def projection(registry, *, raw=False, compact=False):
+    """Share disclosure coverage across full and compact views. Old manifests only recorded reads."""
+    result = {}
+    for key, source in registry.items():
+        view = {"document": source["document"], "state": source["state"]}
+        if compact:
+            view["pages_available"] = source.get("pages_available", source["read_pages"])
+        else:
+            view["pages"] = source["pages"]
+            if raw:
+                view["raw_pages"] = source["raw_pages"]
+        if "cited_pages" in source:
+            view.update({k: source[k] for k in ("read_pages", "pages_available", "cited_pages")})
+        elif not compact:
+            view["read_pages"] = source["read_pages"]
+        result[key] = view
+    return result
 
 
 ELISION = re.compile(r"…+|\.{3,}")
@@ -175,13 +213,38 @@ def _find(window, quote):
     return position, found
 
 
+def _numbered_lines(text, first, last):
+    lines = text.split("\n")
+    if type(first) is int and type(last) is int and 1 <= first <= last <= len(lines):
+        return "\n".join(lines[first - 1:last]), len(_compact_page("\n".join(lines[:first - 1])))
+    return None, 0
+
+
+def cited_lines(text: str, first: int, last: int) -> str | None:
+    """The exact 1-based inclusive range used for both prose and calculation operands."""
+    return _numbered_lines(text, first, last)[0]
+
+
 def _locate(cite, registry):
     """(text layer, matching pages, page spans, excerpts) in the non-space character window around the page."""
     quote = str(cite.get("quote", ""))
     page = cite.get("page")
     source_id = cite.get("source", "D0")
     source = registry.get(source_id) if isinstance(source_id, str) else None
-    if len(ELISION.sub("", WHITESPACE.sub("", quote))) < MIN_QUOTE or type(page) is not int or page < 1 or not source:
+    if type(page) is not int or page < 1 or not source:
+        return None
+    if "first" in cite or "line" in cite:
+        # A host-extracted whole line has an exact location, even when a wrapped amount is short.
+        # Searching for its text could pick the same number in another table or on a neighboring page.
+        first = cite.get("first", cite.get("line"))
+        last = cite.get("last", cite.get("end_line", first))
+        layer = "pages" if source["pages"].get(page) else "raw_pages"
+        text = source[layer].get(page, "")
+        value, offset = _numbered_lines(text, first, last)
+        if not quote.strip() or value != quote:
+            return None
+        return layer, [page], [(page, 0, len(_compact_page(text)))], [(quote, offset)]
+    if len(ELISION.sub("", WHITESPACE.sub("", quote))) < MIN_QUOTE:
         return None
     for field in ("pages", "raw_pages"):
         parts, spans, offset = [], [], 0

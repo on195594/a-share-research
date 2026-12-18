@@ -6,10 +6,11 @@ import json
 
 import pytest
 
-from a_share_research import checking, drafts, prompts, research, reviewing, stance, valuation
+from a_share_research import checking, drafts, memo, research_mcp, research, stance, valuation
 from a_share_research.material import Material
 from a_share_research.research_tools import ResearchTools
 from a_share_research.sources import Document
+from support import memos
 from support.reports import MATERIAL, report
 from support.valuation import BODY, ROWS, STORED, assumptions, with_probabilities
 from support.valuation import material
@@ -171,12 +172,17 @@ def test_comparison_does_not_change_valuation_inputs():
 def test_contract_reuses_citation_and_number_checks_and_requires_years():
     draft = report(valuation=assumptions())
     mat = material()
-    assert not [p for p in checking.check(draft, mat) if p['where'] == 'valuation']
+    assert not [p for p in checking.check(draft, mat) if p['where'].startswith('valuation')]
+    # The rationale may restate its own scenario parameters; any other figure still needs a source.
+    neutral = draft['valuation']['scenarios']['中性']
+    own = f"中性情景2028年利润{neutral['profit'][2]:.2f}亿元、退出{neutral['exit_pe']:g}倍、概率{neutral['probability']}%。"
+    draft['valuation']['rationale'][0]['text'] = own
+    assert not [p for p in checking.check(draft, mat) if p['where'].startswith('valuation')]
     draft['valuation']['rationale'][0]['text'] = '基期归母净利润为9999.99亿元。'
     errors = checking.check(draft, mat)
-    assert any(p['where'] == 'valuation' and '9999.99' in p['problem'] for p in errors)
+    assert any(p['where'] == 'valuation.rationale[0]' and '9999.99' in p['problem'] for p in errors)
     draft['valuation']['rationale'][0]['cites'][0]['period'] = '2022-12-31'
-    assert any(p['type'] == 'citation_calculation' for p in checking.check(draft, mat) if p['where'] == 'valuation')
+    assert any(p['type'] == 'citation_calculation' for p in checking.check(draft, mat) if p['where'].startswith('valuation'))
     wrong = assumptions()
     wrong['years'] = [2025, 2026, 2027]
     assert any('[2026, 2027, 2028]' in p for p in valuation.problems(wrong, mat.table))
@@ -186,7 +192,7 @@ def test_contract_reuses_citation_and_number_checks_and_requires_years():
     assert valuation.problems(assumptions(), mat.table) == []  # exit_pe need not be monotone
     draft = report(valuation=assumptions())
     draft['valuation']['rationale'] = []
-    assert {p['where'] for p in checking.check(draft, MATERIAL)} == {'valuation'}
+    assert {p['where'] for p in checking.check(draft, MATERIAL)} == {'valuation', 'valuation.rationale'}
 
 
 @pytest.mark.parametrize('field,value', [('payout_pct', -1), ('payout_pct', 101), ('payout_pct', True),
@@ -208,16 +214,22 @@ def test_missing_valuation_contract_is_rejected():
     draft = report()
     del draft['valuation']
     assert any(p['where'] == 'valuation' for p in checking.check(draft, MATERIAL))
-    schema = prompts.output_schema(material())
+    schema = research_mcp.author_prompt(material())["prompt"]
     assert '"years": [2026, 2027, 2028]' in schema
     assert 'report_rc' not in schema
 
 
 def test_publish_and_review_target():
-    draft = report(valuation=assumptions())
-    assert drafts.published(draft)['valuation'] == assumptions()
-    assert reviewing.target_exists('valuation', draft)
-    assert not reviewing.target_exists('valuation', {'summary': '旧报告'})
+    mat = material()
+    value = assumptions()
+    value.pop("rationale")
+    decision = memos.decision(mat) | {"valuation": value}
+    result = drafts.published(memo.parse(memos.TEXT, decision, mat).draft)
+    assert {key: result["valuation"][key] for key in value} == value
+    paragraph, = [item for item in result["evidence_index"] if item["section"] == "valuation"]
+    assert result["valuation"]["rationale"] == [{k: paragraph[k] for k in ("text", "cites")}]
+    with pytest.raises(KeyError):
+        drafts.published({"summary": "旧报告"})
 
 
 def test_not_priced_and_error_degrade_without_fetching(caplog, monkeypatch):

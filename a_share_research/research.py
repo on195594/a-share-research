@@ -17,12 +17,11 @@ from a_share_research import (
 from a_share_research.core import stock_codes
 from a_share_research.core.providers.tushare_common import TushareHTTPError
 from a_share_research.prompts import render_prompt
-from a_share_research.research_mcp import ResearchSession
-from a_share_research.reviewing import ReviewLedger
+from a_share_research import workspace
+from a_share_research.research_mcp import MAX_REVIEW_REJECTIONS, ResearchSession
 from a_share_research.material import Material, ResearchError, ScopeError, estimate_rows, estimate_source, gather
-from a_share_research.drafts import _verified_facts, open_questions, published
-from a_share_research.checking import SECTIONS
-from a_share_research.research_tools import method_cards_dir, run_method_catalog
+from a_share_research.drafts import open_questions, published
+from a_share_research.research_tools import method_cards_dir, run_method_catalog, workspace_digest
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +46,7 @@ def _research_context(conn, code: str, parent_id: int | None, *, holdings: bool 
     for parent in parents:
         body = report_body.load_report_body(parent["body"])
         content = body["stored"] if parent["passed"] else body.get("facts", {})
-        claims = {k: content.get(k) for k in ("summary", "answer", "methods", "checkpoints", "prior_status", *SECTIONS)}
+        claims = {k: content.get(k) for k in ("summary", "answer", "methods", "checkpoints", "prior_status", "risks", "business", "financial", "memo")}
         # Retired methods must not return through automatic same-company context.
         if parent["id"] != parent_id:
             claims["methods"] = None
@@ -124,6 +123,10 @@ def _prior_source_urls(conn, report_id: int) -> list[str]:
     if row is None:
         return []
     body = report_body.load_report_body(row["body"])
+    if "evidence_index" in body:
+        cited = evidence.cited_pages(body["evidence_index"])
+        return sorted({s["document"]["url"] for key, s in body["sources"].items()
+                       if s["document"].get("url") and (s.get("read_pages") or key in cited)})
     docs = [body.get("document")] + [
         item["document"] for item in body["sources"].values() if item.get("pages") or not item.get("disposition")
     ]
@@ -247,6 +250,7 @@ def publish(conn, run_id: int, material: Material, period: str, passed: bool,
     body["schema_version"] = report_body.SCHEMA_VERSION
     body["judgment"] = judgment
     with db.transaction(conn):
+        db.save_material(conn, run_id, material.snapshot())
         db.save_report(conn, run_id, material.code, material.name, period, passed, verdict, body)
         db.update_run(conn, run_id, status="done" if passed else "failed", step=None, finished_at=db.now(),
                       error=None if passed else "研究核查未通过，不展示结论")
@@ -352,8 +356,25 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     deadline = time.monotonic() + active.profile.limits.run_seconds
     attempt.identity = model_profile.run_identity(
         active.profile.limits.model_calls, profile=active.profile, profile_sha256=active.sha256) | {
-        "replay_of": None}
+        "replay_of": attempt.identity.get("replay_of")}
     started_at = run["started_at"] or db.now()
+    recorded = conn.execute("SELECT count(*) FROM calls WHERE run_id=? AND step != 'classify'", (run_id,)).fetchone()[0]
+    remaining = active.profile.limits.model_calls - recorded
+    row = conn.execute("SELECT material FROM runs WHERE id=? AND step='resumed'", (run_id,)).fetchone()
+    snapshot = json.loads(row[0]) if row and row[0] else {}
+    if "workspace" in snapshot:
+        resume = snapshot["workspace"]
+        digest = resume.pop("digest", None) if isinstance(resume, dict) else None
+        if (not digest or digest != workspace_digest(conn, run_id, snapshot)
+                or resume.get("version") != "memo" or json.loads(run["identity"]) != attempt.identity):
+            raise ResearchError("恢复时研究身份或工作区材料不一致，请重新发起研究")
+        deadline = min(deadline, time.monotonic() + resume["expires"] - time.time())
+        if remaining <= 0 or deadline <= time.monotonic() or resume["rejections"] > MAX_REVIEW_REJECTIONS:
+            raise runner_process.RunnerError("run_limit", "研究剩余时间、调用或修订次数已用尽")
+        attempt.material = material = Material.from_snapshot(snapshot)
+        material.intent = request.intent
+        return ResearchSession(conn, run_id, material, deadline=deadline, effective_model_call_limit=remaining,
+                               active_profile=active, resume=resume), parent_id
     db.update_run(conn, run_id, status="running", step="gather", started_at=started_at,
                   identity=json.dumps(attempt.identity))
     with runner_process.time_left(deadline):
@@ -387,11 +408,13 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         if (prior := material.extra.get("prior")) and (anchor := prior.get("valuation_anchor")):
             anchor["same_period_no_events"] = _coverage_period(material) == prior["period"] and not events
     material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=method_cards_dir())
+    with runner_process.time_left(deadline):
+        workspace.preload(material)
     db.update_run(conn, run_id, code=material.code, name=material.name)
     db.save_material(conn, run_id, material.snapshot())
-    recorded = conn.execute("SELECT count(*) FROM calls WHERE run_id=?", (run_id,)).fetchone()[0]
-    session = ResearchSession(conn, run_id, material, ReviewLedger(), deadline=deadline,
-                              effective_model_call_limit=max(0, active.profile.limits.model_calls - recorded),
+    # Classifier calls route checks; they do not spend the research model budget.
+    session = ResearchSession(conn, run_id, material, deadline=deadline,
+                              effective_model_call_limit=max(0, remaining),
                               active_profile=active)
     return session, parent_id
 
@@ -403,21 +426,27 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
         raise runner_process.RunnerError("pipeline_error", "研究会话缺少整体时限")
     report, problems, reviewed = session.finish()
     period = _coverage_period(material)
+    source_error = any(p.get("type") == "source_input" for p in problems)
+    registry = {} if source_error else material.source_registry()
+    dispositions = {s["id"]: s["disposition"] for s in report.get("sources", [])} if not problems or reviewed else {}
+    reads = material.extra.get("read_pages", {})
     body: dict = {
         "code": material.code, "name": material.name, "period": period,
-        "document": material.doc.info(),
-        "pages": sorted(material.pages), "table": material.table, "market_date": material.market_date,
+        "table": material.table, "market_date": material.market_date,
         "calls": conn.execute("SELECT count(*) FROM calls WHERE run_id=?", (run_id,)).fetchone()[0],
-        "review_audit": session.ledger.snapshot(),
+        "review_audit": session.review_audit(),
         "question": material.extra.get("question", ""), "parent_report_id": parent_id,
-        "sources": {k: {"document": v["document"], "pages": sorted(map(int, v["pages"]))}
-                    for k, v in material.extra.get("sources", {}).items()},
+        "sources": {k: {"document": v["document"], "pages": v["read_pages"], "read_pages": reads.get(k, []),
+                        **({"disposition": dispositions[k]} if k in dispositions else {})}
+                    for k, v in registry.items() if k == "D0" or v["read_pages"] or k in dispositions},
         "gaps": material.extra.get("gaps", []) + (report.get("gaps", []) if isinstance(report.get("gaps"), list) else []),
         "tool_calls": len(material.extra.get("tools", [])),
         "announcement_searches": material.extra.get("announcement_searches", []),
         "methods_used": material.extra.get("methods_used", []),
         "replay_of": identity["replay_of"],
     }
+    if registry:
+        body.update(document=registry["D0"]["document"], pages=registry["D0"]["read_pages"])
     if "series" in material.extra:
         body["series"] = material.extra["series"]
     if prior := material.extra.get("prior"):
@@ -427,7 +456,6 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
     if events := material.extra.get("events"):
         body["events"] = events
     if (unanswered := open_questions(problems, reviewed)) is not None:
-        # Shipped with the incomplete parts named; the ledger keeps them unresolved for audit.
         body["open_questions"] = [{"id": p["id"], "type": p["type"], "where": p["where"], "problem": p["problem"]}
                                   for p in unanswered]
         body["gaps"] = body["gaps"] + [f"{'复核指出遗漏' if p['type'] == 'omission' else '复核认为尚未完成'}：{p['problem']}"
@@ -437,23 +465,12 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
         review_format = any(p.get("type") == "review_format" for p in problems)
         body["failure"] = {"stage": "review" if reviewed or review_format else "check",
                            "category": "review_format" if review_format
-                           else "source_input" if any(p.get("type") == "source_input" for p in problems)
+                           else "source_input" if source_error
                            else "substantive_review" if reviewed else "citation_calculation"}
-        body |= {"facts": _verified_facts(report, problems, reviewed=reviewed),
-                 "facts_reviewed": reviewed, "problems": problems}
+        # A review issue need not identify every affected claim. Never endorse a subset of a failed memo.
+        body |= {"facts": {}, "facts_reviewed": reviewed, "problems": problems}
     else:
         body |= published(report)
-        body["answer"] = report.get("answer", [])
-        if report.get("sources"):
-            registry = material.source_registry()
-            for source in report["sources"]:
-                if disposition := source.get("disposition"):
-                    key = source["id"]
-                    if key == "D0":
-                        body["sources"][key] = {"document": body["document"], "pages": body["pages"]}
-                    elif key not in body["sources"]:
-                        body["sources"][key] = {"document": registry[key]["document"], "pages": registry[key]["read_pages"]}
-                    body["sources"][key]["disposition"] = disposition
         if events:
             # The per-event outcome and the sources actually read, judged from the final body.
             body["events"] = [e | {"evidence": report_body.event_evidence(body, e)} for e in events]
@@ -505,7 +522,7 @@ def _record_failure(conn, run_id: int, attempt: _Attempt, exc: Exception) -> Non
         failure = session.failure
     identity["failure"] = failure
     if session is not None:
-        identity["review_audit"] = session.ledger.snapshot()
+        identity["review_audit"] = session.review_audit()
     with db.transaction(conn):
         db.update_run(conn, run_id, status="failed", finished_at=db.now(), error=failure["message"],
                       identity=json.dumps(identity, ensure_ascii=False))

@@ -7,7 +7,7 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader
 import pytest
 
-from a_share_research import checking, valuation
+from a_share_research import checking, evidence, valuation
 from a_share_research.material import Material
 from a_share_research.research_tools import calculate
 from a_share_research.sources import Document
@@ -76,7 +76,12 @@ def test_unattributed_literal_and_mismatched_units_are_still_rejected():
 @pytest.mark.parametrize("case", DATA["601728"]["requests"])
 def test_real_telecom_parenthesized_lease_outflow_keeps_its_negative_sign(case):
     m = material("601728")
+    case = deepcopy(case)
+    right = case["right"]
+    expected_quote = right.pop("quote")
+    right["line"] = {"D0": 23, "D2": 29}[right["source"]]
     row = calculate(m.table, **case, material=m)
+    assert expected_quote in row["calculation"]["inputs"][1]["quote"]
     assert Decimal(row["calculation"]["inputs"][1]["value"]) < 0
     assert "assumptions" not in row["calculation"]
     for mutation in ({"value": str(abs(Decimal(str(case["right"]["value"]))))},
@@ -161,15 +166,17 @@ def stress_problems(m, text, row):
     return [p["problem"] for p in checking.check(report, m) if p["where"] == "answer[0]"]
 
 
-def test_assumption_only_figure_must_be_stated_as_conditional():
+def test_assumption_only_figure_keeps_provenance_without_conditional_marker():
     m, row = stress()
     base = next(r for r in m.table if r["id"] == "T.net_profit")["values"]["2025-12-31"]
     result = row["values"]["result"]
     assert stress_problems(m, f"假设利润保留八成，归母净利润测算为{result}亿元。", row) == []
     assert stress_problems(m, f"2025年归母净利润{base}亿元。", row) == []  # factual operand stays a fact
-    # Mutations: the same assumed figures written as facts, and a fabricated one, are still caught.
+    # Marker-free prose is allowed. The evidence retains its provenance and still rejects invented figures.
     for text in (f"归母净利润为{result}亿元。", "利润保留系数为0.8。"):
-        assert any("显式假设" in p for p in stress_problems(m, text, row)), text
+        assert stress_problems(m, text, row) == []
+        candidates = checking._candidate_entries([{"ref": row["id"]}], {row["id"]: row}, {})
+        assert evidence.figure_support(evidence.checked_numbers(text)[0], candidates).assumed
     assert any("找不到" in p for p in stress_problems(m, "假设下降后归母净利润为123.45亿元。", row))
 
 
@@ -183,12 +190,16 @@ def test_factual_support_wins_over_identical_assumption_only_where_available():
     m.table.append(flat)
     text = f"归母净利润为{amount}亿元。"
     cites = [{"ref": flat["id"]}]
-    draft = {"summary": "需要谨慎：" + text, "financial": [{"text": text, "cites": cites}]}
-    # Summary can use the whole table, but the item initially cites only the scenario.
-    problems = [p for p in checking.check(draft, m) if p["where"] in {"summary", "financial[0]"}]
-    assert len(problems) == 1 and problems[0]["where"] == "financial[0]" and "显式假设" in problems[0]["problem"]
+    draft = {"summary": "需要谨慎：" + text, "body": [{"text": text, "cites": cites}]}
+    def assumed():
+        errors, rows = evidence.check_citations(cites, m.source_registry(), m.table)
+        assert not errors
+        candidates = checking._candidate_entries(cites, rows, m.source_registry())
+        return evidence.figure_support(evidence.checked_numbers(text)[0], candidates).assumed
+    assert assumed()
     cites.append({"ref": "T.net_profit", "period": "2025-12-31"})
-    assert not [p for p in checking.check(draft, m) if p["where"] in {"summary", "financial[0]"}]
+    assert not assumed()
+    assert not [p for p in checking.check(draft, m) if p["where"] in {"summary", "body[0]"}]
 
 
 def test_checkpoint_threshold_from_assumption_needs_no_conditional_wording():
@@ -232,16 +243,17 @@ def test_split_calculation_survives_storage_citations_and_chaining():
     from support.split_numbers import CITE, material
     from support.reports import report
     m = material()
-    operands = [CITE | {'value': value, 'unit': '元'} for value in ('2682208991.65', '2740768580.00')]
+    operands = [{'source': 'D2', 'page': 171, 'line': 21, 'end_line': 23, 'value': value, 'unit': '元'} for value in ('2682208991.65', '2740768580.00')]
     row = calculate(m.table, '资产组差额', 'difference', *operands, material=m)
     m.table.append(row)
     restored = load_material(json.loads(json.dumps(m.snapshot())))
     stored = restored.table[-1]
     for actual, expected in zip(stored['calculation']['inputs'], operands):
-        assert all(actual[key] == expected[key] for key in ('source', 'page', 'quote', 'value'))
+        assert all(actual[key] == expected[key] for key in ('source', 'page', 'line', 'end_line', 'value'))
+        assert CITE['quote'] in actual['quote']
     assert citation_errors([{'ref': row['id']}], restored.source_registry(), restored.table) == []
     assert citation_errors(stored['calculation']['inputs'], restored.source_registry(), restored.table) == []
-    assert checking.check(report(financial=[{'text': '账面价值2,682,208,991.65元，可收回金额2,740,768,580.00元。',
+    assert checking.check(report(body=[{'text': '账面价值2,682,208,991.65元，可收回金额2,740,768,580.00元。',
                                             'cites': [{'ref': row['id']}]}]), restored) == []
     chained = calculate(restored.table, '复算差额', 'difference', {'ref': row['id']}, {'ref': row['id']}, material=restored)
     assert Decimal(chained['exact_values']['result']) == 0
@@ -257,20 +269,25 @@ def test_calculate_all_captured_split_shapes():
     m = material()
     # The page-111 sample continues an equity statement whose 元 is declared on page 110 of the same report.
     m.extra["sources"]["D3"]["pages"] = m.extra["sources"]["D3"]["pages"] | captured_pages("zhuye_annual")
-    for sample in DATA['samples']:
-        operand = {'source': 'D3', 'page': sample['page'], 'quote': sample['head'] + '\n' + sample['tail'],
+    ranges = [(21, 23), (21, 23), (24, 26), (32, 33), (16, 17), (16, 18)]
+    for sample, (first, last) in zip(DATA['samples'], ranges, strict=True):
+        operand = {'source': 'D3', 'page': sample['page'], 'line': first, 'end_line': last,
                    'value': (sample['head'] + sample['tail']).replace(',', ''), 'unit': '元'}
         row = calculate(m.table, '原数复算', 'difference', operand, operand, material=m)
         assert Decimal(row['exact_values']['result']) == 0
 
 
 def test_calculate_split_mutations_are_rejected():
-    from support.split_numbers import CITE, mutations, material
+    from support.split_numbers import material
     m = material()
-    valid = CITE | {'value': '2682208991.65', 'unit': '元'}
-    for cite, value in mutations():
+    valid = {'source': 'D2', 'page': 171, 'line': 21, 'end_line': 23, 'value': '2682208991.65', 'unit': '元'}
+    # Forged digit, wrong column, partial line, wrong page, missing tail, reversed or oversized range.
+    for change in ({'value': '2682208991.66'}, {'value': '2682208990.00'}, {'value': '2740768581.65'},
+                   {'end_line': 21}, {'line': 23}, {'source': 'D3', 'page': 7},
+                   {'source': 'D3', 'page': 7, 'line': 24, 'end_line': 24, 'value': '1331014793.79'},
+                   {'end_line': 20}, {'end_line': 41}):
         with pytest.raises(ValueError):
-            calculate(m.table, '错误原数', 'difference', cite | {'value': value, 'unit': '元'}, valid, material=m)
+            calculate(m.table, '错误原数', 'difference', valid | change, valid, material=m)
 
 
 def test_calculate_keeps_the_sign_of_a_split_amount():
@@ -280,8 +297,8 @@ def test_calculate_keeps_the_sign_of_a_split_amount():
     assert pages["112"] == DATA["pages"]["layout"]["112"]
     m = material("000651")
     m.extra["sources"]["D3"] = {"pages": pages, "raw_pages": {"112": DATA["pages"]["raw"]["112"]}}
-    for sample in DATA['negative']:
-        operand = {'source': 'D3', 'page': sample['page'], 'quote': sample['head'] + '\n' + sample['tail'], 'unit': '元'}
+    for sample, first in zip(DATA['negative'], (10, 18), strict=True):
+        operand = {'source': 'D3', 'page': sample['page'], 'line': first, 'end_line': first + 2, 'unit': '元'}
         row = calculate(m.table, '原数复算', 'difference', operand | {'value': sample['value']},
                         operand | {'value': sample['value']}, material=m)
         assert Decimal(row['exact_values']['result']) == 0

@@ -12,7 +12,7 @@
     "announcement_label": "author"
   },
   "limits": {
-    "model_calls": 30,
+    "model_calls": 40,
     "run_seconds": 1800,
     "model_call_seconds": 600,
     "capital_decision_attempts": 4,
@@ -20,7 +20,7 @@
     "portfolio_run_seconds": 300
   },
   "rationale": {
-    "model_calls": "The research loop allows 30 total model calls across author and review turns as a runaway guard.",
+    "model_calls": "The research loop allows 40 total model calls across author and review turns as a runaway guard.",
     "run_seconds": "The research deadline starts before gather and bounds the whole author and review lifecycle.",
     "model_call_seconds": "A single model request may take up to 600 seconds.",
     "capital_decision_attempts": "Allow evaluate_legs turns and corrections for field errors or infeasible legs within four model calls before freezing the final validated proposal with its ruling.",

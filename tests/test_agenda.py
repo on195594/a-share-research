@@ -7,10 +7,11 @@ from bs4 import BeautifulSoup
 
 from a_share_research import db, reading, service
 from a_share_research.checking import check
-from a_share_research.prompts import output_schema
-from a_share_research.drafts import _verified_facts, open_questions, published
+from a_share_research.research_mcp import author_prompt
+from a_share_research.drafts import open_questions, published
 from a_share_research.research import _research_context
-from a_share_research.reviewing import target_exists
+from a_share_research import memo
+from support import memos
 from support.continuation import read_body, BODY, load
 from support.reports import MATERIAL, report
 from support.templates import render
@@ -94,8 +95,8 @@ def test_a_blank_reason_is_rejected_even_when_no_source_is_needed():
 
 
 def test_prompt_states_the_schema_only_for_continuations():
-    assert "prior_status" in output_schema(material())
-    assert "prior_status" not in output_schema(material(prior=None))
+    assert "prior_status" in author_prompt(material())["prompt"]
+    assert "prior_status" not in author_prompt(material(prior=None))["prompt"]
 
 
 def test_malformed_or_empty_status_entries_are_caught_by_check():
@@ -107,24 +108,19 @@ def test_malformed_or_empty_status_entries_are_caught_by_check():
     assert where(check(report(prior_status=[]), material()))
 
 
-def test_published_keeps_the_ledger_and_review_can_target_it():
-    assert published(report(prior_status=statuses()))["prior_status"] == statuses()
-    draft = report(prior_status=statuses())
-    assert target_exists("prior_status[2]", draft) and not target_exists("prior_status[3]", draft)
+def test_published_keeps_prior_status_and_verified_source():
+    mat = material()
+    draft = memo.parse(memos.TEXT, memos.decision(mat), mat).draft
+    draft["prior_status"] = statuses()
+    assert published(draft)["prior_status"] == statuses()
 
 
 def test_a_true_gap_ships_named_but_a_disputed_status_blocks():
-    gap = [{"id": "I1", "type": "question", "where": "prior_status[1]", "problem": "缺下一期销售费用"}]
+    gap = [{"id": "I1", "blocking": False, "type": "question", "where": "prior_status[1]", "problem": "缺下一期销售费用"}]
     assert open_questions(gap, reviewed=True) == gap
-    assert open_questions([{**gap[0], "type": "claim"}], reviewed=True) is None
+    assert open_questions([{**gap[0], "type": "claim", "blocking": True}], reviewed=True) is None
     omitted = [{**gap[0], "type": "omission"}]  # Contract 20: an omission ships named, it is not a dispute.
     assert open_questions(omitted, reviewed=True) == omitted
-
-
-def test_a_flagged_status_does_not_erase_verified_facts():
-    draft = report(prior_status=statuses())
-    facts = _verified_facts(draft, [{"where": "prior_status[0]", "problem": "状态不被支持", "type": "claim"}], reviewed=True)
-    assert facts["risks"] == draft["risks"] and "prior_status" not in facts
 
 
 # ---------- real reports ----------

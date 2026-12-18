@@ -285,19 +285,19 @@ def test_report_item_shows_forecast_with_row_label_and_unit():
 # ---------- V2: single-stock relative call removed from write path; historical display kept ----------
 
 def test_output_schema_does_not_contain_relative():
-    from a_share_research.prompts import output_schema
-    schema = output_schema(MATERIAL)
-    assert '"relative"' not in schema
+    from a_share_research.research_mcp import author_prompt
+    assert '"relative"' not in author_prompt(MATERIAL)["prompt"]
 
 
 def test_draft_submission_tools_reject_relative_call():
-    from a_share_research.research_mcp import VALIDATORS
-    from jsonschema import ValidationError
+    from a_share_research.research_mcp import Decision
+    from pydantic import ValidationError
+    from support import memos
 
-    draft = report(gaps=[], relative={"call": "跑赢", "confidence": 55})
+    draft = memos.decision(MATERIAL) | {"relative": {"call": "跑赢", "confidence": 55}}
     with pytest.raises(ValidationError, match="relative") as rejected:
-        VALIDATORS["submit_draft"].validate({"draft": draft})
-    assert rejected.value.json_path == "$.draft"
+        Decision.model_validate(draft)
+    assert [e["loc"] for e in rejected.value.errors()] == [("relative",)]
 
 
 def test_report_header_shows_relative_call():
@@ -312,13 +312,19 @@ def test_report_header_shows_relative_call():
 
 def test_passed_report_saves_checkpoints_and_strips_extra_relative():
     from a_share_research.drafts import published
-    draft = report(relative={"call": "跑输", "confidence": 60})
+    from a_share_research import memo
+    from support import memos
+    from support.continuation import read_body
+    draft = memo.parse(memos.TEXT, memos.decision(MATERIAL), MATERIAL).draft
+    draft["relative"] = {"call": "跑输", "confidence": 60}
     assert check(draft, MATERIAL) == []
     saved = published(draft)
     assert "relative" not in saved and saved["checkpoints"][0]["forecast"]
     legacy = report()
     del legacy["checkpoints"]
-    assert "checkpoints" not in published(legacy)
+    assert "checkpoints" not in read_body(legacy)["stored"]
+    with pytest.raises(KeyError):
+        published(legacy)
 
 
 

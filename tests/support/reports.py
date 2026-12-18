@@ -1,21 +1,14 @@
 """Real 贵州茅台2025年报 excerpts and a report builder for citation checks."""
 from copy import deepcopy
 
-from a_share_research.material import Material, ResearchError
+from a_share_research.material import Material
 from a_share_research.sources import Document
 
 
 def load_material(snapshot: dict) -> Material:
-    """Test-only helper to restore a captured Material fixture from a frozen snapshot dict."""
-    if snapshot.get("version") not in (1, 2):
-        raise ResearchError("不支持的材料快照版本")
-    data = snapshot["data"]
-    return Material(
-        code=data["code"], name=data["name"], doc=Document(**data["doc"]),
-        pages={int(n): text for n, text in data["pages"].items()},
-        raw_pages={int(n): text for n, text in data["raw_pages"].items()},
-        table=data["table"], market_date=data["market_date"], extra=deepcopy(data.get("extra", {})),
-    )
+    """Restore a captured snapshot without changing shared fixtures."""
+    return Material.from_snapshot(deepcopy(snapshot))
+
 
 MATERIAL = Material(
     code="600519.SH", name="贵州茅台",

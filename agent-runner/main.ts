@@ -91,7 +91,7 @@ async function main() {
           const roles = [...new Set(stages.map(stage => profile.role_for[stage]))];
           const models = await resolveModels(pi, runtime, profile, { roles, checkAuth: true });
           if (mode === "run") {
-            await runResearch(client, pi, models, profile, stream, Number(values["run-id"]), values["session-dir"]!, shutdown.signal);
+            await runResearch(client, pi, models, profile, stream, runtime, Number(values["run-id"]), values["session-dir"]!, shutdown.signal);
           } else {
             await runLabel(client, pi, models, profile, stream, Number(values["scan-id"]), shutdown.signal);
           }

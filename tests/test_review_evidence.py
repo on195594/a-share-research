@@ -10,15 +10,15 @@ from a_share_research.evidence import (EvidenceError, source_registry, projectio
                                       citation_link, citation_errors, report_source_view)
 from a_share_research.material import ResearchError
 from a_share_research.checking import check
-from a_share_research.drafts import _verified_facts
-from a_share_research.prompts import render_prompt
-from a_share_research.reviewing import ReviewLedger, ReviewFormatError, canonical_target
+from a_share_research.workspace import evidence_files
+from a_share_research.research_mcp import VALIDATORS
+from support import memos
 from a_share_research import service, db, evidence
 from support.reports import MATERIAL, SALES, load_material, report
 from support.templates import ENV
 from support.continuation import load
 
-PROTOCOL = render_prompt("protocol.j2")
+PROTOCOL = "synthetic-private-debug-content"
 
 DATA = Path(__file__).parent / "data"
 RECORDS = json.loads((DATA / "continuation-records.json").read_text())["records"]
@@ -61,7 +61,7 @@ def test_catalog_identity_never_grants_unread_quote_and_projection_does_not_muta
     registry = material.source_registry()
     assert projection(registry)["D1"]["state"] == "listed"
     assert quote_match(SALES | {"source": "D1"}, registry) is None
-    material.prompt_block()
+    assert "D1" in evidence_files(material)["disclosures/index.md"]
     assert material.snapshot() == before
     assert check(report(), material) == []  # Unknown base URL doesn't invent one or require prose duplication.
 
@@ -125,10 +125,6 @@ def test_legacy_manifest_links_pdf_without_fabricated_page_verification():
     assert "匹配第 21 页" in full and "#page=21" in full
 
 
-def payload(ledger, draft, **changes):
-    return {"version": 1, "issues": [], "resolutions": [], "risk_resolutions": []} | changes
-
-
 def issue():
     # Actual 10/23 criticism, with a real captured same-year inventory row. NOT task60 or a semantic endorsement.
     return REVIEW["problems"][0] | {"where": "missing", "type": "omission",
@@ -137,14 +133,8 @@ def issue():
                                     "evidence": [{"ref": "T.inventory", "period": "2025-12-31"}]}
 
 
-def accept(ledger, response, draft=REVIEW["report"]):
-    return ledger.accept(response, draft, captured_registry(), BODY["table"])
-
-
-def pending_ledger():
-    ledger = ReviewLedger()
-    accept(ledger, payload(ledger, REVIEW["report"], issues=[issue()]))
-    return ledger
+def historical_issues():
+    return [issue() | {"id": "I1", "status": "unresolved"}]
 
 
 @pytest.mark.parametrize("broken", [
@@ -153,68 +143,15 @@ def pending_ledger():
      "issues": [], "resolutions": [], "risk_resolutions": []},
 ])
 def test_invalid_or_empty_review_is_not_legal_empty_issues(broken):
-    from a_share_research.research_mcp import VALIDATORS
-    ledger = ReviewLedger()
-    assert not VALIDATORS["review_decide"].is_valid(broken)
-    assert ledger.rounds == []
-    for bad_version in (1.0, 2):
-        with pytest.raises(ReviewFormatError):
-            accept(ledger, payload(ledger, REVIEW["report"], version=bad_version))
-    assert accept(ledger, payload(ledger, REVIEW["report"])) == []
-
-
-@pytest.mark.parametrize("mutation", ["missing", "unknown", "duplicate", "no_evidence", "bad_target"])
-def test_pending_issue_cannot_disappear_or_be_closed_by_invalid_resolution(mutation):
-    ledger = pending_ledger()
-    before = ledger.snapshot()
-    decision = {"id": ledger.pending()[0]["id"], "status": "resolved", "reason": issue()["problem"],
-                "targets": ["risks[2]"], "evidence": issue()["evidence"]}
-    resolutions = [decision]
-    if mutation == "missing": resolutions = []
-    if mutation == "unknown": decision["id"] = "unknown"
-    if mutation == "duplicate": resolutions *= 2
-    if mutation == "no_evidence": decision["evidence"] = []
-    if mutation == "bad_target": decision["targets"] = ["risks[99]"]
-    with pytest.raises(ReviewFormatError):
-        accept(ledger, payload(ledger, REVIEW["report"], resolutions=resolutions))
-    assert ledger.snapshot() == before
-
-
-def test_old_issue_can_be_refuted_with_evidence_without_hash_echo():
-    ledger = pending_ledger()
-    changed = deepcopy(REVIEW["report"])
-    changed["risks"].reverse()
-    valid = payload(ledger, changed, resolutions=[{"id": ledger.pending()[0]["id"], "status": "dismissed",
-                     "reason": issue()["problem"], "evidence": issue()["evidence"]}])
-    assert accept(ledger, valid, changed) == []
-    saved = ledger.snapshot()["issues"][0]
-    assert saved["status"] == "dismissed"
-    assert not ({"material_sha256", "reviewed_draft_sha256", "reviewed_material_sha256"} & saved.keys())
-
-
-def test_repair_self_report_does_not_close_issue_and_unresolved_review_keeps_id():
-    ledger = pending_ledger()
-    draft = deepcopy(REVIEW["report"]) | {"resolutions": [{"status": "resolved"}]}
-    issue_id = ledger.pending()[0]["id"]
-    with pytest.raises(ReviewFormatError):
-        accept(ledger, payload(ledger, draft), draft)
-    result = accept(ledger, payload(ledger, draft, resolutions=[{"id": issue_id, "status": "unresolved",
-                                    "reason": issue()["problem"]}]), draft)
-    assert result[0]["id"] == issue_id and result[0]["status"] == "unresolved"
+    validator = VALIDATORS["review_submit"]
+    assert not validator.is_valid(broken)
+    assert not validator.is_valid(memos.APPROVE | {"agree": 1})
+    assert not validator.is_valid(memos.APPROVE | {"issues": [{}]})
+    assert validator.is_valid(memos.APPROVE)
 
 
 def test_resolution_omits_legacy_hashes_while_historical_audit_stays_readable():
-    ledger = pending_ledger()
-    decision = {"id": ledger.pending()[0]["id"], "status": "resolved", "reason": issue()["problem"],
-                "targets": ["risks[2]"], "evidence": issue()["evidence"]}
-    response = payload(ledger, REVIEW["report"], resolutions=[decision])
-    assert accept(ledger, response) == []
-    snap = ledger.snapshot()
-    assert snap["issues"][0]["status"] == "resolved"
-    assert not ({"material_sha256", "reviewed_draft_sha256", "reviewed_material_sha256"} & snap["issues"][0].keys())
-    assert all("draft_sha256" not in r and "material_sha256" not in r for r in snap["rounds"])
-    # Historical review_audit records with legacy hash fields remain readable through diagnostics.
-    historical = deepcopy(snap)
+    historical = {"issues": [issue() | {"status": "resolved"}], "rounds": [{}]}
     historical["issues"][0] |= {"material_sha256": "a" * 64, "reviewed_draft_sha256": "b" * 64,
                                 "reviewed_material_sha256": "c" * 64}
     historical["rounds"][0] |= {"draft_sha256": "b" * 64, "material_sha256": "a" * 64}
@@ -227,33 +164,7 @@ def test_malformed_citation_fields_are_blocked_without_crashing_or_becoming_fact
     for cite in ({"ref": []}, {"source": [], "page": 9, "quote": SALES["quote"]},
                  {"ref": "T.op_cash", "period": []}, {"ref": "T.op_cash", "quote": SALES["quote"]}):
         assert citation_errors([cite], MATERIAL.source_registry(), MATERIAL.table)
-        assert check(report(business=[{"text": SALES["quote"], "cites": [cite]}]), MATERIAL)
-
-
-def test_risk_merge_requires_reviewed_destination_not_original_count_or_wording():
-    ledger = ReviewLedger()
-    original = deepcopy(REVIEW["report"])
-    ledger.protect_risks(original)
-    changed = {"risks": [{"text": "；".join(i["text"] for i in original["risks"]),
-                           "cites": [c for i in original["risks"] for c in i["cites"]]}]}
-    changes = ledger.risk_changes(changed)
-    assert len(changes) == 3
-    with pytest.raises(ReviewFormatError):
-        accept(ledger, payload(ledger, changed), changed)
-    decisions = [{"id": key, "status": "merged", "reason": risk["text"], "targets": ["risks[0]"],
-                  "evidence": [c for c in risk["cites"] if "quote" in c]} for key, risk in changes.items()]
-    assert accept(ledger, payload(ledger, changed, risk_resolutions=decisions), changed) == []
-    assert not ledger.risk_changes(original)  # Reordering identical items requires no invented explanation.
-
-
-def test_new_omission_needs_actual_evidence_and_relevance():
-    ledger = ReviewLedger()
-    for key, bad in (("evidence", []), ("evidence", [{"ref": "no-such-row"}]), ("importance", " ")):
-        with pytest.raises(ReviewFormatError):
-            accept(ledger, payload(ledger, REVIEW["report"], issues=[issue() | {key: bad}]))
-        assert not ledger.rounds
-    with pytest.raises(ReviewFormatError):
-        accept(ledger, payload(ledger, REVIEW["report"], issues=[issue(), issue()]))
+        assert check(report(body=[{"text": SALES["quote"], "cites": [cite]}]), MATERIAL)
 
 
 def test_old_actual_43_opinions_remain_unresolved_unknown_not_silent_pass():
@@ -264,10 +175,10 @@ def test_old_actual_43_opinions_remain_unresolved_unknown_not_silent_pass():
 
 
 def test_interrupted_repair_keeps_unresolved_opinion_and_safe_stage_in_api_and_page():
-    ledger = pending_ledger()
+    pending = historical_issues()
     failure = {"stage": "repair", "category": "model_error", "message": "研究阶段未能完成"}
-    diagnostics = service.diagnostics("failed", {"failure": failure, "review_audit": ledger.snapshot()}, report_available=False)
-    assert diagnostics["failure"] == failure and diagnostics["problems"] == ledger.pending()
+    diagnostics = service.diagnostics("failed", {"failure": failure, "review_audit": {"issues": pending}}, report_available=False)
+    assert diagnostics["failure"] == failure and diagnostics["problems"] == pending
     html = ENV.get_template("run.html").render(run={"status": "failed", "code": BODY["code"], "error": failure["message"]},
                 diagnostics=diagnostics, steps={"repair": "按复核意见修改"}, csrf="", request_id="local",
                 retry={"label": "重新运行这次研究", "note": None})
@@ -294,17 +205,17 @@ def test_run_progress_bar_uses_three_steps_and_maps_historical_steps(web, step, 
 
 
 def test_interrupted_task_metadata_does_not_rehash_or_modify_evidence(tmp_path):
-    ledger = pending_ledger()
+    pending = historical_issues()
     conn = db.migrate_database(tmp_path / "isolated.db")
     run = db.create_run(conn, BODY["code"], status="failed")
     material = MATERIAL.snapshot()
     # Lifecycle-only field mutation over captured material, not a real model failure or a report43 replay.
     db.save_material(conn, run, material)
     db.update_run(conn, run, identity=json.dumps({"failure": {"stage": "repair", "category": "model_error"},
-                                                 "review_audit": ledger.snapshot()}))
+                                                 "review_audit": {"issues": pending}}))
     view = service.run_view(conn, run_id=run)
     assert view["diagnostics"]["failure"] == {"stage": "repair", "category": "model_error"}
-    assert view["diagnostics"]["problems"] == ledger.pending()
+    assert view["diagnostics"]["problems"] == pending
     saved = json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run,)).fetchone()[0])
     assert saved == json.loads(json.dumps(material))
     assert load_material(saved).snapshot() == material and "sha256" not in material
@@ -322,21 +233,6 @@ def test_report_and_material_source_id_conflict_is_visible_not_silently_overridd
     # A deliberately mismatched pair of two actual captured companies must never borrow a source URL.
     view = report_source_view(BODY, MATERIAL.snapshot()["data"])
     assert view["error"] and view["sources"] == {}
-
-
-def test_carried_issue_cannot_endorse_reordered_disputed_claim_as_fact():
-    ledger = ReviewLedger()
-    original = REVIEW["report"]
-    finding = issue() | {"where": "risks[2]"}
-    accept(ledger, payload(ledger, original, issues=[finding]), original)
-    initial_facts = _verified_facts(original, ledger.pending(), reviewed=True)
-    assert original["risks"][2] not in initial_facts["risks"]
-    changed = deepcopy(original)
-    changed["risks"].reverse()
-    pending = accept(ledger, payload(ledger, changed, resolutions=[{
-        "id": ledger.pending()[0]["id"], "status": "unresolved", "reason": finding["problem"]}]), changed)
-    assert pending[0]["where"] == "risks[2]"  # Origin is retained for audit, not used as the new location.
-    assert _verified_facts(changed, pending, reviewed=True) == {}
 
 
 @pytest.mark.parametrize("snapshot_sources", [{}, {"D1": {"document": {}, "pages": {}}}])
@@ -372,19 +268,17 @@ def test_manifest_merge_still_rejects_source_identity_and_page_conflicts():
 
 
 def test_unknown_reviewer_fields_never_enter_stored_or_public_audit():
-    ledger = ReviewLedger()
-    original = REVIEW["report"]
-    finding = issue() | {"prompt": PROTOCOL, "debug": {"internal_prompt": PROTOCOL}}
-    finding["evidence"] = [finding["evidence"][0] | {"prompt": PROTOCOL}]
-    accept(ledger, payload(ledger, original, issues=[finding], prompt=PROTOCOL))
-    assert PROTOCOL not in json.dumps(ledger.snapshot(), ensure_ascii=False)
-    resolution = {"id": ledger.pending()[0]["id"], "status": "dismissed", "reason": issue()["problem"],
-                  "evidence": issue()["evidence"], "prompt": PROTOCOL}
-    accept(ledger, payload(ledger, original, resolutions=[resolution], prompt=PROTOCOL))
-    snapshot = ledger.snapshot()
-    assert PROTOCOL not in json.dumps(snapshot, ensure_ascii=False)
-    # Independent public boundary also filters a previously saved/untrusted payload without rewriting it.
-    legacy = deepcopy(snapshot)
+    finding = {"text": "问题", "evidence": "[T.inventory]"}
+    for payload in (memos.APPROVE | {"prompt": PROTOCOL}, memos.APPROVE | {"issues": [finding | {"debug": PROTOCOL}]}):
+        assert not VALIDATORS["review_submit"].is_valid(payload)
+    audit = {"version": "memo", "binding": {"prompt": PROTOCOL, "draft_seq": 1, "completed": True},
+             "rounds": [{"agree": False, "critique": "有争议", "debug": PROTOCOL, "issues": [
+                 finding | {"prompt": PROTOCOL, "cites": [{"ref": "T.inventory", "debug": PROTOCOL}]}]}]}
+    public = service.diagnostics("done", {"review_audit": audit})
+    assert PROTOCOL not in json.dumps(public, ensure_ascii=False)
+    assert public["review_audit"]["issues"][0] == finding | {"cites": [{"ref": "T.inventory"}]}
+    assert public["review_binding"] == {"draft_seq": 1, "completed": True}
+    legacy = {"issues": [issue() | {"status": "dismissed", "resolution": {"status": "dismissed"}}], "rounds": [{}]}
     legacy["prompt"] = PROTOCOL
     legacy["rounds"][0]["prompt"] = PROTOCOL
     legacy["issues"][0]["resolution"]["debug"] = PROTOCOL
@@ -420,46 +314,6 @@ def test_full_api_keeps_report_sources_when_old_material_has_no_supplements(tmp_
     assert conn.execute("SELECT body FROM reports WHERE id=37").fetchone()[0] == row["body"]
     assert conn.total_changes == changes
     conn.close()
-
-
-def test_issue_on_a_deleted_item_closes_with_empty_targets_but_an_omission_cannot():
-    ledger = ReviewLedger()
-    draft = REVIEW["report"]
-    flagged = issue() | {"type": "claim", "where": "risks[2]"}
-    accept(ledger, payload(ledger, draft, issues=[flagged, issue()]))
-    claim_id, omission_id = (i["id"] for i in ledger.pending())
-    ledger.protect_risks(draft)
-    repaired = deepcopy(draft)
-    del repaired["risks"][2]  # Structural deletion of the captured flagged claim, not a model repair.
-    risks = [{"id": key, "status": "dismissed", "reason": issue()["problem"], "evidence": issue()["evidence"]}
-             for key in ledger.risk_changes(repaired)]
-    removed = {"status": "resolved", "reason": issue()["problem"], "targets": [], "evidence": issue()["evidence"]}
-    # Mutation: "[]" means the criticised item was deleted, which can never satisfy a missing-content finding.
-    with pytest.raises(ReviewFormatError, match=omission_id):
-        accept(ledger, payload(ledger, repaired, resolutions=[removed | {"id": claim_id}, removed | {"id": omission_id}],
-                               risk_resolutions=risks), repaired)
-    keep = {"id": omission_id, "status": "unresolved", "reason": issue()["problem"]}
-    pending = accept(ledger, payload(ledger, repaired, resolutions=[removed | {"id": claim_id}, keep],
-                                     risk_resolutions=risks), repaired)
-    assert [i["id"] for i in pending] == [omission_id]
-
-
-@pytest.mark.parametrize("where", ["missing", "risks[0]", "risks[1]"])
-def test_omission_needs_a_new_target_regardless_of_its_original_location(where):
-    ledger = ReviewLedger()
-    draft = REVIEW["report"]
-    accept(ledger, payload(ledger, draft, issues=[issue() | {"where": where}]))
-    before = ledger.snapshot()
-    decision = {"id": ledger.pending()[0]["id"], "status": "resolved", "reason": issue()["problem"],
-                "targets": [], "evidence": issue()["evidence"]}
-    with pytest.raises(ReviewFormatError, match=decision["id"]):
-        accept(ledger, payload(ledger, draft, resolutions=[decision]))
-    assert ledger.snapshot() == before  # Rejection cannot consume or close the pending omission.
-    # A bound reviewer can still give a real target, or refute the finding with stored evidence.
-    # These are structural protocol mutations, not claims that the captured criticism was resolved.
-    for valid in (decision | {"targets": ["risks[0]"]}, decision | {"status": "dismissed"}):
-        candidate = deepcopy(ledger)
-        assert accept(candidate, payload(candidate, draft, resolutions=[valid])) == []
 
 
 def test_own_failure_reason_reaches_the_run_instead_of_a_generic_notice(tmp_path, monkeypatch):
@@ -526,16 +380,6 @@ def test_unmatched_citation_errors_say_what_to_fix():
     assert "整数 page" in errors[0] and "D9 未读取" in errors[1]
 
 
-def test_gap_positions_are_valid_targets_and_invalid_ones_are_named():
-    ledger = pending_ledger()
-    draft = REVIEW["report"] | {"gaps": ["尚未取得三季报附注"]}
-    decision = {"id": ledger.pending()[0]["id"], "status": "resolved", "reason": issue()["problem"],
-                "targets": ["gaps[0]"], "evidence": issue()["evidence"]}
-    with pytest.raises(ReviewFormatError, match=r"gaps\[3\]"):
-        accept(ledger, payload(ledger, draft, resolutions=[decision | {"targets": ["risks[0]", "gaps[3]"]}]), draft)
-    assert accept(ledger, payload(ledger, draft, resolutions=[decision]), draft) == []
-
-
 # TuShare's gateway body as captured from api.waditu.com on 2026-11-18 during its outage.
 TUSHARE_502 = ("<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n"
                "<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>nginx/1.26.1</center>\r\n</body>\r\n</html>\r\n")
@@ -583,76 +427,3 @@ def test_checked_tushare_client_keeps_sdk_decoding(monkeypatch):
     monkeypatch.setattr(httpx.Client, "post", lambda *a, **k: _tushare_response(200, rate_limited))
     with pytest.raises(Exception, match="每分钟最多访问"):
         pro.fina_indicator(ts_code="601600.SH")
-
-
-def test_risk_replacement_or_delete_plus_add_cannot_bypass_old_risk_decisions():
-    ledger = ReviewLedger()
-    ledger.accept(payload(ledger, BODY, issues=[issue()]), BODY, {}, BODY["table"])
-    ledger.protect_risks(BODY)
-    before = ledger.snapshot()
-    replaced = deepcopy(BODY)
-    replaced["risks"][0] = deepcopy(BODY["risks"][1])
-    deleted_and_added = deepcopy(BODY)
-    deleted_and_added["risks"] = [*BODY["risks"][1:], deepcopy(BODY["risks"][1])]
-    for draft in (replaced, deleted_and_added):
-        changes = ledger.risk_changes(draft)
-        assert list(changes.values()) == [BODY["risks"][0]]
-        keep = {"id": ledger.pending()[0]["id"], "status": "unresolved", "reason": issue()["problem"]}
-        with pytest.raises(ReviewFormatError, match="复核决定 ID"):
-            ledger.accept(payload(ledger, draft, resolutions=[keep]), draft, {}, BODY["table"])
-        assert ledger.snapshot() == before
-        # A purported independent decision still needs valid evidence and a new target.
-        risk_id = next(iter(changes))
-        decision = {"id": risk_id, "status": "retained", "reason": BODY["risks"][0]["text"],
-                    "targets": ["risks[999]"], "evidence": issue()["evidence"]}
-        with pytest.raises(ReviewFormatError, match="新版条目去向"):
-            ledger.accept(payload(ledger, draft, resolutions=[keep], risk_resolutions=[decision]),
-                          draft, {}, BODY["table"])
-        assert ledger.snapshot() == before
-
-
-def test_rebuttal_carries_reason_and_id_but_only_independent_review_can_dismiss():
-    ledger = ReviewLedger()
-    ledger.accept(payload(ledger, BODY, issues=[issue()]), BODY, {}, BODY["table"])
-    before = ledger.snapshot()
-    note = {"id": ledger.pending()[0]["id"], "reason": issue()["problem"], "evidence": issue()["evidence"]}
-    draft = BODY | {"repair_rebuttals": [note]}
-    assert ledger.snapshot() == before
-    req = ledger.request(draft)
-    assert "draft_sha256" not in json.dumps(req) and "material_sha256" not in json.dumps(req)
-    assert [i["id"] for i in req["unresolved_issues"]] == [i["id"] for i in ledger.pending()]
-    with pytest.raises(ReviewFormatError, match="复核决定 ID"):
-        ledger.accept(payload(ledger, draft), draft, {}, BODY["table"])
-    keep = {"id": note["id"], "status": "unresolved", "reason": note["reason"]}
-    pending = ledger.accept(payload(ledger, draft, resolutions=[keep]), draft, {}, BODY["table"])
-    assert pending[0]["id"] == note["id"]
-    # Exercise the protocol's evidence-backed dismissal, without endorsing this captured criticism.
-    response = payload(ledger, draft, resolutions=[note | {"status": "dismissed"}])
-    assert ledger.accept(response, draft, {}, BODY["table"]) == []
-
-
-def test_positions_inside_items_or_whole_lists_are_read_as_tracked_positions():
-    report = {"summary": "s", "valuation": {"rationale": [{}, {}]}, "risks": [{}, {}], "answer": [{}, {}],
-              "sources": [{}], "gaps": [], "methods": []}
-    for named, tracked in (("valuation.rationale[1]", "valuation"), ("risks[1].cites[0]", "risks[1]"),
-                           ("sources[0]", "sources[0]"), ("answer", "answer"), ("gaps", "gaps"), ("summary", "summary")):
-        assert canonical_target(named, report) == tracked
-    for absent in ("risks[2]", "risks[0] / risks[1]", "methods", "sources[1]", "stance", "foo"):
-        assert canonical_target(absent, report) is None
-
-
-def test_only_claims_and_first_round_conclusion_changes_send_the_draft_back():
-    ledger = ReviewLedger()
-    draft = REVIEW["report"]
-    accept(ledger, payload(ledger, draft, issues=[issue() | {"changes_conclusion": False, "where": "risks[0].cites[0]"}]))
-    (first,) = ledger.pending()
-    assert first["where"] == "risks[0]" and first["blocking"] is False and not ledger.blocking()
-    with pytest.raises(ReviewFormatError):
-        accept(ledger, payload(ledger, draft, issues=[issue() | {"changes_conclusion": None}]))
-
-    keep = {"id": first["id"], "status": "unresolved", "reason": "仍缺存货跌价拆分。"}
-    later = [issue() | {"problem": "后期才提的遗漏"}, issue() | {"type": "claim", "changes_conclusion": False, "problem": "写错了"}]
-    accept(ledger, payload(ledger, draft, issues=later, resolutions=[keep]))
-    assert [(i["problem"], i["blocking"]) for i in ledger.pending()] == [
-        (first["problem"], False), ("后期才提的遗漏", False), ("写错了", True)]
-    assert [i["type"] for i in ledger.blocking()] == ["claim"]

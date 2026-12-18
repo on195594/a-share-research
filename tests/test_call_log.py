@@ -87,6 +87,17 @@ def test_sessions_dir_prunes_transcripts_older_than_retention(tmp_path, monkeypa
     os.utime(old, (stale, stale))
     os.utime(other, (stale, stale))
 
+    from a_share_research.workspace import Workspace
+    expired, active = Workspace(1), Workspace(2)
+    for ws in (expired, active):
+        ws.author.mkdir(parents=True)
+        (ws.author / "report.md").write_text("memo")
+    unrelated = active.root.parent / "run-3"
+    unrelated.symlink_to(tmp_path, target_is_directory=True)
+    os.utime(tmp_path, (stale, stale))
+    os.utime(expired.root, (stale, stale))
     assert runner_process._sessions_dir() == sessions.resolve()
+    assert unrelated.is_symlink()
+    assert not expired.root.exists() and (active.author / "report.md").read_text() == "memo"
     assert not old.exists() and fresh.exists() and other.exists()
     assert sessions.stat().st_mode & 0o777 == 0o700

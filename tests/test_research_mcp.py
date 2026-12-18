@@ -4,7 +4,6 @@ import asyncio
 import gzip
 import json
 from contextlib import asynccontextmanager
-from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -13,18 +12,13 @@ from mcp import ClientSession, types
 from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
 
-from a_share_research import db, research_mcp, valuation
-from a_share_research.core.json_schema import strict_tool_schema
-from a_share_research.drafts import open_questions, program_valuation
+from a_share_research import db, research_mcp
+from pydantic import ValidationError
 from a_share_research.evidence import EvidenceError
-from a_share_research.gate import digest
-from a_share_research.prompts import render_prompt
 from a_share_research.research_mcp import ModelError, ResearchSession
-from a_share_research.reviewing import ReviewLedger
-from support.reports import load_material, report
-from support.valuation import STORED, material as company_material, with_probabilities
-
-PROTOCOL = render_prompt("protocol.j2")
+from support import memos
+from support.reports import load_material
+from support.valuation import material as company_material
 
 pytestmark = pytest.mark.anyio
 
@@ -35,7 +29,7 @@ EVIDENCE_TOOLS = {
     "industry_trend", "macro", "commodities", "commodity", "research_methods", "announcements",
     "peers", "disclosures", "read_disclosure", "financials", "valuation", "calculate",
 }
-CONTROL_TOOLS = {"revise_draft", "submit_draft", "review_decide", "record_call"}
+CONTROL_TOOLS = {"submit", "review_submit", "classify_result", "record_call", "record_read"}
 
 
 @pytest.fixture
@@ -48,7 +42,7 @@ def bind(conn):
     material = load_material(snapshot)
     run_id = db.create_run(conn, material.code, status="running")
     db.save_material(conn, run_id, snapshot)
-    return ResearchSession(conn, run_id, material, ReviewLedger())
+    return ResearchSession(conn, run_id, material)
 
 
 def saved_material(conn, run_id):
@@ -69,46 +63,29 @@ async def connected(session):
             await server
 
 
-def draft():
-    data = report(gaps=[])
-    # The captured annual-report excerpts belong to the primary document.
-    for section in ("risks", "business", "financial"):
-        for item in data[section]:
-            for cite in item["cites"]:
-                if "quote" in cite:
-                    cite["source"] = "D0"
-    data["valuation"] = with_probabilities(next(r["valuation"] for r in STORED if r["code"] == "600519.SH"))
-    data["valuation"]["rationale"] = data["financial"]
-    # This snapshot already contains the interim filing, so its next period is Q3.
-    data["checkpoints"][0]["forecast"]["period"] = data["stance"]["add_trigger"]["period"] = "2026-09-30"
-    return data
-
-
 def test_control_schemas_validate_and_keep_optional_fields_non_nullable():
     for tool in research_mcp.CONTROL_TOOLS:
         Draft202012Validator.check_schema(tool.input_schema)
-        if tool.name != "record_call":
+        if tool.name not in ("record_call", "classify_result"):  # runner plumbing, never shown to the model
             assert '"null"' not in json.dumps(tool.input_schema)
 
 
 def test_source_dispositions_in_strict_draft_schemas():
-    schema = research_mcp.VALIDATORS["submit_draft"].schema["properties"]["draft"]
-    assert schema == strict_tool_schema(research_mcp.DraftInput, omit_optional_nulls=True)
-    validator = Draft202012Validator(schema["properties"]["sources"])
-    doc = {"id": "D0", "url": json.loads(gzip.decompress(SNAPSHOT.read_bytes()))["data"]["doc"]["url"]}
-    for source in (doc, *(doc | {"disposition": d} for d in ("included", "immaterial", "unable"))):
-        assert validator.is_valid([source])
-    for invalid in ({"disposition": None}, {"disposition": "complete"}, {"private": "x"}):
-        assert not validator.is_valid([doc | invalid])
+    doc = {"id": "D0"}
+    for disposition in ("included", "immaterial", "unable"):
+        assert research_mcp.Disposition.model_validate(doc | {"disposition": disposition}).id == "D0"
+    for invalid in ({}, {"disposition": None}, {"disposition": "complete"},
+                    {"disposition": "included", "url": "untrusted"}):
+        with pytest.raises(ValidationError):
+            research_mcp.Disposition.model_validate(doc | invalid)
 
 
-def test_unpriced_draft_and_prior_status_accept_uncited_open_items():
-    good = draft()
+def test_unpriced_draft_and_prior_status_accept_uncited_open_items(scan_db):
+    good = memos.decision(bind(scan_db).material)
     prior = [{"ref": "risks[0]", "status": "无法判断", "text": "尚缺财务公司存款变动的拆解。"},
-             {"ref": "checkpoints[0]", "status": "未到期", "text": "等待下一期经营现金流披露。", "cites": []}]
-    research_mcp.VALIDATORS["submit_draft"].validate({
-        "draft": good | {"valuation": report()["valuation"], "prior_status": prior},
-    })
+             {"ref": "checkpoints[0]", "status": "未到期", "text": "等待下一期经营现金流披露。"}]
+    parsed = research_mcp.Decision.model_validate(good | {"prior_status": prior})
+    assert parsed.valuation.not_priced and [i.model_dump() for i in parsed.prior_status] == prior
 
 
 async def test_author_system_and_tool_declarations_match_across_captured_companies(scan_db):
@@ -117,13 +94,13 @@ async def test_author_system_and_tool_declarations_match_across_captured_compani
     assert other.code != moutai.material.code
     run_id = db.create_run(scan_db, other.code, status="running")
     prefixes = []
-    for run in (moutai, ResearchSession(scan_db, run_id, other, ReviewLedger())):
+    for run in (moutai, ResearchSession(scan_db, run_id, other)):
         async with connected(run) as client:
             resource = await client.read_resource("research://run/context")
             ctx = json.loads(resource.contents[0].text)
             stage = ctx["stage_tools"]["author"]
             tools = [t.model_dump_json(by_alias=True, exclude_none=True) for t in (await client.list_tools()).tools
-                     if t.name in [stage["submit"], stage["revise"], *stage["evidence"]]]
+                     if t.name in [stage["submit"], *stage["evidence"]]]
             prefixes.append((ctx["system_prompt"], tools))
     assert prefixes[0] == prefixes[1]
 
@@ -153,16 +130,16 @@ async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
         resources = (await client.list_resources()).resources
         assert [str(resource.uri) for resource in resources] == ["research://run/context"]
         context = json.loads((await client.read_resource(resources[0].uri)).contents[0].text)
-        assert context["run_id"] == run.run_id and context["material_block"] == run.material.prompt_block()
+        assert context["run_id"] == run.run_id and context["workspace"]["author"] == str(run.workspace.author)
         assert "compute_tools" not in context
         assert context["stage_tools"] == {
-            "author": {"evidence": sorted(EVIDENCE_TOOLS), "submit": "submit_draft", "revise": "revise_draft"},
-            "review": {"evidence": [], "submit": "review_decide"},
+            "author": {"evidence": sorted(EVIDENCE_TOOLS), "submit": "submit"},
+            "review": {"evidence": ["calculate"], "submit": "review_submit"},
         }
         listing = {tool.name: tool for tool in (await client.list_tools()).tools}
         assert listing.keys() == EVIDENCE_TOOLS | CONTROL_TOOLS
         assert "runner-only" in listing["record_call"].description.lower()
-        assert PROTOCOL not in listing["review_decide"].description
+        assert "record_read" not in context["stage_tools"]["author"]["evidence"]
         malformed = await client.call_tool("read_disclosure", {"source": "D0", "page": "9"})
         assert malformed.is_error and "$.page" in malformed.structured_content["result"]["error"]
         first = await client.call_tool("calculate", args)
@@ -184,283 +161,82 @@ async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
     assert "failure" not in saved.extra and run.failure is None
 
 
-async def test_revise_draft_errors_preserve_raw_draft_and_fix_mechanical_rejection(scan_db):
+async def settle(client, receipt, *categories):
+    assert receipt["status"] == "classify", receipt
+    return (await client.call_tool("classify_result", memos.classified(receipt, *categories))).structured_content
+
+
+async def submit(client, run, text=memos.TEXT, **fields):
+    memos.write(run, text, **fields)
+    return await settle(client, (await client.call_tool("submit", {})).structured_content)
+
+
+async def test_whole_memo_repairs_a_mechanical_rejection(scan_db):
     run = bind(scan_db)
-    good = draft()
-    bad = deepcopy(good)
-    bad["summary"] = good["summary"].replace("1720.54", "9120.54")
-    expected_val = valuation.program_summary(good["valuation"], run.material.table, run.material.market_date)
-    before_snapshot = deepcopy(run.material.snapshot())
-    assert expected_val and "hurdle_price" in expected_val
-
     async with connected(run) as client:
-        # 1) Calling revise_draft before any submit_draft returns a self-correctable error without mutating state.
-        no_prior = await client.call_tool("revise_draft", {
-            "edits": [{"op": "replace", "path": "/summary", "value": good["summary"]}],
-        })
-        assert no_prior.is_error and "submit_draft" in no_prior.structured_content["error"]
-        assert run.draft is None and run._raw_draft is None and run.problems == []
-        assert run.stage == "author" and not run.ledger.rounds
-
-        # 2) Mechanical rejection saves the raw draft so revise_draft can patch it.
-        submitted_bad = await client.call_tool("submit_draft", {"draft": bad})
-        assert not submitted_bad.is_error
-        rejected = submitted_bad.structured_content
-        assert rejected["status"] == "rejected" and rejected["stage"] == "check"
-        assert rejected["pending_issues"] == [] and rejected["program_valuation"] == expected_val
-        assert any(p["where"] == "summary" and "9120.54" in p["problem"] for p in rejected["problems"])
-        assert run.stage == "author" and not run.ledger.rounds
-        saved_problems = list(run.problems)
-        saved_draft = deepcopy(run.draft)
-        assert run._raw_draft == bad
-
-        # 3) Disallowed op, invalid path, and post-patch schema errors all report the failing edits index
-        #    and leave the saved draft and problems untouched.
-        for edits, fragments in [
-            ([{"op": "replace", "path": "/summary", "value": good["summary"]},
-              {"op": "move", "from": "/summary", "path": "/verdict"}],
-             ("edits[1]",)),
-            ([{"op": "replace", "path": "/summary", "value": good["summary"]},
-              {"op": "test", "path": "/verdict", "value": good["verdict"]}],
-             ("edits[1]", "op")),
-            ([{"op": "replace", "path": "/summary", "value": good["summary"]},
-              {"op": "replace", "path": "/risks/9/text", "value": "越界"}],
-             ("edits[1]", "/risks/9/text")),
-            ([{"op": "replace", "path": "/missing_parent/x", "value": 1}],
-             ("edits[0]", "/missing_parent/x")),
-            ([{"op": "remove", "path": "/nonexistent"}],
-             ("edits[0]", "/nonexistent")),
-            ([{"op": "replace", "path": "summary", "value": good["summary"]}],
-             ("edits[0]", "summary")),
-            ([{"op": "add", "path": "/summary"}],
-             ("edits[0]",)),
-            ([{"op": "remove", "path": "/gaps"}],
-             ("$.draft", "'gaps'")),
-            ([{"op": "replace", "path": "/summary", "value": good["summary"]},
-              {"op": "replace", "path": "/verdict", "value": ""}],
-             ("$.draft.verdict",)),
-            ([{"op": "remove", "path": "/verdict"}],
-             ("$.draft", "'verdict'")),
-            ([{"op": "add", "path": "/risks/-",
-               "value": {"text": "新增风险", "cites": [{"source": "D0", "page": "9", "quote": "摘录"}]}}],
-             ("$.draft.risks[1].cites[0].page", "integer")),
-            ([{"op": "remove", "path": "/valuation/payout_pct"}],
-             ("$.draft.valuation", "'payout_pct'")),
-        ]:
-            err = await client.call_tool("revise_draft", {"edits": edits})
-            assert err.is_error, edits
-            msg = err.structured_content["error"]
-            assert all(fragment in msg for fragment in fragments), (edits, msg)
-            assert repr(good["valuation"]["rationale"]) not in msg
-            assert run.draft == saved_draft and run._raw_draft == bad
-            assert run.problems == saved_problems and run.stage == "author" and not run.ledger.rounds
-
-        # 4) Patching the bad summary and appending/removing via JSON Pointer fixes the mechanical error and enters review.
-        fixed = await client.call_tool("revise_draft", {
-            "edits": [
-                {"op": "replace", "path": "/summary", "value": good["summary"]},
-                {"op": "add", "path": "/gaps/-", "value": "临时缺口"},
-                {"op": "remove", "path": "/gaps/0"},
-            ],
-        })
-        assert not fixed.is_error
-        assert fixed.structured_content["status"] == "review"
-        assert run.stage == "review" and run.draft == good and run._raw_draft == good
-        assert digest(good) not in fixed.structured_content["prompt"]
-        assert "draft_sha256" not in fixed.structured_content["prompt"]
-        assert "material_sha256" not in fixed.structured_content["prompt"]
-        assert run.material.snapshot() == before_snapshot and "sha256" not in before_snapshot
+        bad = memos.TEXT.replace("现金流波动", "现金流为9120.54亿元")
+        memos.write(run, bad)
+        receipt = (await client.call_tool("submit", {})).structured_content
+        assert receipt["stage"] == "check" and "9120.54" in receipt["problems"][0]["problem"]
+        assert (run.workspace.review / "submission/report.md").read_text() == bad
+        assert (await client.call_tool("submit", {"edits": []})).is_error
+        assert run.submission.memo == bad and run.draft_seq == 1
+        assert (await submit(client, run))["status"] == "review"
+        assert run.submission.memo == memos.TEXT and run.draft_seq == 2
 
 
 @pytest.mark.parametrize("defect", ["extra_hash", "issue_location"])
 async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db, defect):
     run = bind(scan_db)
-    good = draft()
-    before_snapshot = deepcopy(run.material.snapshot())
-    prices_text = program_valuation(good, run.material)
-    prices_summary = valuation.program_summary(good["valuation"], run.material.table, run.material.market_date)
-    assert "hurdle_price" in prices_text and prices_summary
-
-    decision = {"version": 1, "issues": [], "resolutions": [], "risk_resolutions": []}
-    question = {"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
-                "importance": "关系到现金转化判断。", "changes_conclusion": True, "evidence": []}
-
+    issue = {"text": "口径混淆", "evidence": "[T.op_cash]"}
     async with connected(run) as client:
-        # 1) Mechanical problem returns rejected in author stage without waking review.
-        bad = good | {"summary": good["summary"].replace("1720.54", "9120.54")}
-        submission = await client.call_tool("submit_draft", {"draft": bad})
-        assert not submission.is_error and submission.structured_content["status"] == "rejected"
-        assert submission.structured_content["stage"] == "check"
-        assert any(p["where"] == "summary" and "9120.54" in p["problem"] for p in run.problems)
-        assert run.stage == "author" and not run.ledger.rounds
-
-        # 2) Patching the bad summary via revise_draft enters isolated review.
-        submitted = await client.call_tool("revise_draft", {
-            "edits": [{"op": "replace", "path": "/summary", "value": good["summary"]}],
-        })
-        review = submitted.structured_content
-        assert review.keys() == {"status", "system_prompt", "prompt"} and review["status"] == "review"
-        assert PROTOCOL in review["system_prompt"] and prices_text in review["prompt"]
-        assert digest(good) not in review["prompt"]
-        assert "draft_sha256" not in review["prompt"] and "material_sha256" not in review["prompt"]
-        assert run.stage == "review"
-
-        # 3) Malformed review_decide responses are rejected without mutating the ledger.
-        for broken in ({}, {"version": 1}, {"issues": []}, decision | {"version": 1.0},
-                       decision | {"resolutions": [{"id": "issue-1", "status": "done", "reason": "理由"}]},
-                       decision | {"issues": [question | {"id": "issue-1"}]}):
-            invalid = await client.call_tool("review_decide", broken)
-            assert invalid.is_error and not run.ledger.rounds and run.draft == good and run.stage == "review"
-
-        if defect == "extra_hash":
-            invalid = decision | {"draft_sha256": digest(good), "material_sha256": "0" * 64}
-        else:
-            invalid = decision | {"issues": [{"type": "question", "where": "risks[0] / risks[1]",
-                                               "problem": "现金流是否持续下降？", "importance": "影响结论", "changes_conclusion": True, "evidence": []}]}
-        rejected_rev = await client.call_tool("review_decide", invalid)
-        assert rejected_rev.is_error and not run.ledger.rounds
-        if defect == "issue_location":
-            assert "issues[0]" in rejected_rev.content[0].text
-
-        # 4) Review rejects with a question; session returns to author and protects original risks.
-        reviewed = await client.call_tool("review_decide", decision | {"issues": [question]})
-        assert not reviewed.is_error
-        assert "draft_sha256" not in json.dumps(reviewed.structured_content)
-        assert reviewed.structured_content == {
-            "status": "rejected", "stage": "review",
-            "problems": [{k: v for k, v in p.items() if k != "draft_sha256"} for p in run.problems],
-            "program_valuation": prices_summary,
-        }
-        assert run.stage == "author"
-        assert scan_db.execute("SELECT step FROM runs WHERE id=?", (run.run_id,)).fetchone()[0] == "author"
-
-        # 5) Malformed rebuttals (schema and semantic) are rejected by both submit_draft and revise_draft.
-        issue_id = run.ledger.pending()[0]["id"]
-        risk = good["risks"][0]
-        revised = risk | {"text": risk["text"] + "是否持续仍需下一期披露。"}
-        rebuttal = {"id": issue_id, "reason": "原稿已列出观察现金流恢复的检查点。", "evidence": risk["cites"]}
-        binding = run.ledger.snapshot()
-        for tool, base_args in (("submit_draft", {"draft": good}), ("revise_draft", {"edits": []})):
-            for bad_rebuttals, path in [
-                (rebuttal, "$.rebuttals"),
-                ([rebuttal | {"status": "resolved"}], "$.rebuttals[0]"),
-                ([rebuttal | {"evidence": []}], "$.rebuttals[0].evidence"),
-                ([rebuttal | {"evidence": [risk["text"]]}], "$.rebuttals[0].evidence[0]"),
-            ]:
-                err = await client.call_tool(tool, base_args | {"rebuttals": bad_rebuttals})
-                assert err.is_error and path in err.structured_content["error"]
-                assert run.draft == good and run._raw_draft == good and run.stage == "author"
-                assert run.ledger.snapshot() == binding
-
-        for mutation in ("unknown", "duplicate", "empty_reason"):
-            note = deepcopy(rebuttal)
-            notes = [note]
-            if mutation == "unknown":
-                note["id"] = "unknown"
-            elif mutation == "duplicate":
-                notes = [note, deepcopy(note)]
-            else:
-                note["reason"] = "   "
-            for tool, base_args in (("submit_draft", {"draft": good}), ("revise_draft", {"edits": []})):
-                sub = await client.call_tool(tool, base_args | {"rebuttals": notes})
-                assert not sub.is_error and sub.structured_content["status"] == "rejected"
-                assert sub.structured_content["stage"] == "check"
-                assert any(p["type"] == "rebuttal" for p in sub.structured_content["problems"])
-                assert run.stage == "author"
-
-        # 6) Valid revise_draft patch with modified risk and rebuttal goes back to review; raw draft excludes repair_rebuttals.
-        updated_draft = deepcopy(good)
-        updated_draft["risks"] = [revised]
-        resubmitted = await client.call_tool("revise_draft", {
-            "edits": [{"op": "replace", "path": "/risks/0/text", "value": revised["text"]}],
-            "rebuttals": [rebuttal],
-        })
-        assert not resubmitted.is_error and resubmitted.structured_content["status"] == "review"
-        assert run.draft["repair_rebuttals"] == [rebuttal]
-        assert "repair_rebuttals" not in run._raw_draft and run._raw_draft == updated_draft
-        risk_id, = run.ledger.risk_changes(run.draft)
-        round2 = await client.call_tool("review_decide", decision | {
-            "resolutions": [{"id": issue_id, "status": "unresolved", "reason": question["problem"]}],
-            "risk_resolutions": [{"id": risk_id, "status": "retained", "targets": ["risks[0]"],
-                                  "evidence": risk["cites"], "reason": revised["text"]}],
-        })
-        assert not round2.is_error and round2.structured_content["status"] == "rejected"
-        assert [p["id"] for p in run.ledger.pending()] == [issue_id]
-
-        # 7) Next revise_draft without rebuttals drops previous repair_rebuttals; review dismisses and completes.
-        resubmitted2 = await client.call_tool("revise_draft", {"edits": []})
-        assert not resubmitted2.is_error and resubmitted2.structured_content["status"] == "review"
-        assert "repair_rebuttals" not in run.draft
-        accepted = await client.call_tool("review_decide", decision | {
-            "resolutions": [rebuttal | {"status": "dismissed"}],
-            "risk_resolutions": [{"id": risk_id, "status": "retained", "targets": ["risks[0]"],
-                                  "evidence": risk["cites"], "reason": revised["text"]}],
-        })
-        assert not accepted.is_error and accepted.structured_content["status"] == "complete"
-
-    final, problems, reviewed_ok = run.finish()
-    assert final == updated_draft and not problems and reviewed_ok is True
-    audit = run.ledger.snapshot()
-    assert all("material_sha256" not in i and "reviewed_material_sha256" not in i and "reviewed_draft_sha256" not in i
-               for i in audit["issues"])
-    assert saved_material(scan_db, run.run_id).snapshot() == before_snapshot
+        assert (await submit(client, run))["status"] == "review"
+        invalid = ({"draft_sha256": "bad"} if defect == "extra_hash" else {"issues": [issue | {"where": "invented"}]})
+        assert (await client.call_tool("review_submit", memos.APPROVE | invalid)).is_error
+        for mark in ("[D0 p999 L1]", "[T.missing]", "[T.op_cash 1800-01-01]", "伪造"):
+            assert (await client.call_tool("review_submit", memos.APPROVE | {"issues": [issue | {"evidence": mark}]})).is_error
+        assert not run.review_rounds and not run.reviewed_seq
+        receipt = await client.call_tool("review_submit", memos.APPROVE | {"issues": [issue]})
+        blocked = await settle(client, receipt.structured_content, "basis")
+        assert blocked["status"] == "rejected" and blocked["problems"][0]["id"] == "R1.1"
+        assert (await client.call_tool("submit", {"responses": [{"issue": "R1.1"}]})).is_error
+        memos.write(run, memos.TEXT.replace("波动", "较上期波动"))
+        receipt = await client.call_tool("submit", {"responses": [{"issue": "R1.1", "reply": "核对了合并口径"}]})
+        review = await settle(client, receipt.structured_content)
+        assert "R1.1" in review["prompt"] and "核对了合并口径" in review["prompt"]
+        with pytest.raises(ValueError, match="缺少独立复核"):
+            run.finish()
+        assert (await client.call_tool("review_submit", memos.APPROVE)).structured_content["status"] == "complete"
+    report, problems, reviewed = run.finish()
+    assert reviewed and not problems and "较上期波动" in report["memo"] and "responses" not in report
 
 
 async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db):
     run = bind(scan_db)
-    good = draft()
-    business = good["business"][0]
-    cite = business["cites"][0]
-    val = good["valuation"]
-    scenarios = val["scenarios"]
-    low_probability = scenarios | {"保守": scenarios["保守"] | {"probability": 3}}
-    unpriced = report()["valuation"]
     async with connected(run) as client:
-        for change, expected in [
-            ({"verdict": ""}, ("$.draft.verdict",)),
-            ({"business": [business | {"cites": [cite | {"ref": "T.op_cash"}]}]},
-             ("$.draft.business[0].cites[0]", "source、page、quote", "ref", "不可混用")),
-            ({"business": [business | {"cites": [cite | {"page": "9"}]}]},
-             ("$.draft.business[0].cites[0].page", "integer", "source、page、quote")),
-            ({"valuation": val | {"scenarios": low_probability}},
-             ("$.draft.valuation.scenarios['保守'].probability", "minimum of 5")),
-            ({"valuation": {k: v for k, v in val.items() if k != "payout_pct"}},
-             ("$.draft.valuation", "'payout_pct' is a required property", "三情景", "not_priced")),
-            ({"valuation": {"not_priced": unpriced["not_priced"]}},
-             ("$.draft.valuation", "'next_evidence' is a required property", "not_priced")),
-            ({"valuation": val | unpriced}, ("$.draft.valuation", "三情景", "not_priced", "不可混用")),
-        ]:
-            reply = await client.call_tool("submit_draft", {"draft": good | change})
-            assert reply.is_error
-            message = reply.structured_content["error"]
-            assert all(fragment in message for fragment in expected), message
-            assert repr(val["rationale"]) not in message
-            assert run.draft is None and run._raw_draft is None and run.stage == "author"
+        for change, key in [({"verdict": "bad"}, "verdict"), ({"valuation": {"not_priced": True}}, "valuation"),
+                            ({"stance": {"action": "回避", "text": "bad"}}, "stance"),
+                            ({"sources": [{"id": "D0"}]}, "sources"), ({"business": []}, "business"),
+                            ({"forecasts": [{"low": True}]}, "forecasts")]:
+            memos.write(run, **change)
+            result = (await client.call_tool("submit", {})).structured_content
+            assert result["status"] == "rejected" and result["problems"][0]["where"] == "decision.json"
+            assert key in result["problems"][0]["problem"] and run.parsed is None
 
 
 async def test_submitting_new_draft_after_approved_review_invalidates_reviewed_state(scan_db):
-    good = draft()
-    ok_decision = {"version": 1, "issues": [], "resolutions": [], "risk_resolutions": []}
-
-    # 1) A new passing draft submitted after an approved review cannot inherit the earlier approval.
-    run1 = bind(scan_db)
-    async with connected(run1) as client:
-        assert (await client.call_tool("submit_draft", {"draft": good})).structured_content["status"] == "review"
-        assert (await client.call_tool("review_decide", ok_decision)).structured_content["status"] == "complete"
-        assert (await client.call_tool("submit_draft", {"draft": good | {"gaps": ["补证"]}})).structured_content["status"] == "review"
-    with pytest.raises(ValueError, match="独立复核"):
-        run1.finish()
-
-    # 2) A new mechanically failing draft submitted after an approved review is delivered as unreviewed.
-    run2 = bind(scan_db)
-    bad = good | {"summary": good["summary"].replace("1720.54", "9120.54")}
-    async with connected(run2) as client:
-        assert (await client.call_tool("submit_draft", {"draft": good})).structured_content["status"] == "review"
-        assert (await client.call_tool("review_decide", ok_decision)).structured_content["status"] == "complete"
-        rejected = await client.call_tool("submit_draft", {"draft": bad})
-        assert rejected.structured_content["status"] == "rejected" and rejected.structured_content["stage"] == "check"
-    final, problems, reviewed = run2.finish()
-    assert final["summary"] == bad["summary"] and problems and reviewed is False
+    run = bind(scan_db)
+    async with connected(run) as client:
+        assert (await submit(client, run))["status"] == "review"
+        await client.call_tool("review_submit", memos.APPROVE)
+        assert run.finish()[2]
+        assert (await submit(client, run, gaps=["补证"]))["status"] == "review"
+        with pytest.raises(ValueError, match="缺少独立复核"):
+            run.finish()
+        await client.call_tool("review_submit", memos.APPROVE)
+        memos.write(run, "## 结论")
+        assert (await client.call_tool("submit", {})).structured_content["status"] == "rejected"
+        assert run.finish()[1] and not run.finish()[2]
 
 
 async def test_rejects_bad_arguments_before_download_and_caches_fetches(scan_db, monkeypatch):
@@ -580,7 +356,8 @@ async def test_mechanical_source_conflict_returns_failed_report(scan_db):
     # A misbound catalog entry is discovered by the mechanical check itself.
     run.material.extra["catalog"]["D0"]["period"] = "2024-12-31"
     async with connected(run) as client:
-        result = await client.call_tool("submit_draft", {"draft": draft()})
+        memos.write(run)
+        result = await client.call_tool("submit", {})
         assert not result.is_error and result.structured_content["status"] == "failed"
     _, problems, reviewed = run.finish()
     assert not reviewed and problems[0]["type"] == "source_input"
@@ -658,9 +435,7 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
     run.material.extra["methods_used"] = [{"card": "cyclical-earnings-normalization", "title": "周期利润正常化"}]
     async with connected(run) as client:
         await client.read_resource("research://run/context")
-        block = run.material.prompt_block()
-        review_block = run.material.prompt_block(include_methods=False)
-        assert block != review_block and "methods_used" not in review_block
+        assert "周期利润正常化" not in (run.workspace.review / "company.md").read_text()
         identity = {"requested": {"provider": "openai-codex", "model": "gpt-6.2-sol"},
                     "actual": {"provider": "openai-codex", "model": "gpt-6.2-sol"}}
         c1 = (await client.call_tool("record_call", {
@@ -668,8 +443,8 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
             "stop_reason": "toolUse", "error_kind": None,
         })).structured_content["call_id"]
 
-        bad = draft() | {"summary": draft()["summary"].replace("1720.54", "9120.54")}
-        mech_reject = (await client.call_tool("submit_draft", {"draft": bad})).structured_content
+        memos.write(run, memos.TEXT.replace("现金转化", "9120.54亿元现金转化"))
+        mech_reject = (await client.call_tool("submit", {})).structured_content
         assert mech_reject["status"] == "rejected" and mech_reject["stage"] == "check"
 
         c2 = (await client.call_tool("record_call", {
@@ -677,19 +452,16 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
             "seconds": 0.1, "stop_reason": "toolUse", "error_kind": None,
         })).structured_content["call_id"]
 
-        rev_receipt = (await client.call_tool("submit_draft", {"draft": draft()})).structured_content
-        assert rev_receipt["status"] == "review" and f"# 资料\n{review_block}" in rev_receipt["prompt"]
+        rev_receipt = await submit(client, run)
+        assert rev_receipt["status"] == "review" and memos.TEXT in rev_receipt["prompt"]
         c3 = (await client.call_tool("record_call", {
             "step": "review", "identity": identity, "usage": {"input": 80, "output": 5}, "seconds": 0.1,
             "stop_reason": "toolUse", "error_kind": None,
         })).structured_content["call_id"]
 
-        rev_reject = (await client.call_tool("review_decide", {
-            "version": 1,
-            "issues": [{"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
-                        "importance": "关系到现金转化判断。", "changes_conclusion": True, "evidence": []}],
-            "resolutions": [], "risk_resolutions": [],
-        })).structured_content
+        receipt = await client.call_tool("review_submit", memos.APPROVE | {
+            "issues": [{"text": "现金流期间有误", "evidence": "[T.op_cash]"}]})
+        rev_reject = await settle(client, receipt.structured_content, "fact")
         assert rev_reject["status"] == "rejected" and rev_reject["stage"] == "review"
 
         c4 = (await client.call_tool("record_call", {
@@ -698,7 +470,8 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
         })).structured_content["call_id"]
 
     rows = {r["id"]: r for r in scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,))}
-    assert set(rows) == {c1, c2, c3, c4}
+    assert {k for k, row in rows.items() if row["step"] != "classify"} == {c1, c2, c3, c4}
+    assert [row["step"] for row in rows.values()].count("classify") == 2
     for row in rows.values():
         assert tuple(row.keys()) == ("id", "run_id", "step", "usage", "seconds", "error", "created_at", "identity")
     assert [rows[cid]["step"] for cid in (c1, c2, c3, c4)] == ["author", "author", "review", "author"]
@@ -706,75 +479,39 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
     scan_db.commit()
     db_file = scan_db.execute("PRAGMA database_list").fetchone()[2]
     problems, counts = integrity.check(Path(db_file), tmp_path / "pdf")
-    assert counts["calls"] == 4 and [p for p in problems if not p.startswith("PDF ")] == []
+    assert counts["calls"] == 6 and [p for p in problems if not p.startswith("PDF ")] == []
 
 
 async def test_finish_review_format_tracks_current_round_review_calls(scan_db):
-    meta = {"step": "review", "identity": {}, "usage": {"input": 10, "output": 2},
-            "seconds": 0.1, "stop_reason": "stop", "error_kind": None}
-
-    # EOF in review stage before any review call raises missing-review ValueError.
-    no_call = bind(scan_db)
-    async with connected(no_call) as client:
-        assert (await client.call_tool("submit_draft", {"draft": draft()})).structured_content["status"] == "review"
-    with pytest.raises(ValueError, match="缺少独立复核"):
-        no_call.finish()
-
-    # EOF after a review call without review_decide yields review_format failure.
-    with_call = bind(scan_db)
-    async with connected(with_call) as client:
-        assert (await client.call_tool("submit_draft", {"draft": draft()})).structured_content["status"] == "review"
-        assert not (await client.call_tool("record_call", meta)).is_error
-    _, problems, reviewed = with_call.finish()
-    assert not reviewed and problems[-1]["type"] == "review_format"
-
-    # A round-1 review call must not carry over after a round-2 submit_draft resets the counter.
-    reset_round = bind(scan_db)
-    async with connected(reset_round) as client:
-        assert (await client.call_tool("submit_draft", {"draft": draft()})).structured_content["status"] == "review"
-        assert not (await client.call_tool("record_call", meta)).is_error
-        rejected = (await client.call_tool("review_decide", {
-            "version": 1, "issues": [{"type": "question", "where": "missing", "problem": "下一期现金流待观察？",
-                        "importance": "影响现金转化判断。", "changes_conclusion": True, "evidence": []}],
-            "resolutions": [], "risk_resolutions": [],
-        })).structured_content
-        assert rejected["status"] == "rejected"
-        assert (await client.call_tool("submit_draft", {"draft": draft()})).structured_content["status"] == "review"
-    with pytest.raises(ValueError, match="缺少独立复核"):
-        reset_round.finish()
-
-
-async def test_later_review_round_sends_only_new_material_and_lets_late_findings_ship(scan_db):
     run = bind(scan_db)
-    good = draft()
-    question = {"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
-                "importance": "影响结论", "changes_conclusion": True, "evidence": []}
-    empty = {"version": 1, "issues": [], "resolutions": [], "risk_resolutions": []}
     async with connected(run) as client:
-        first = (await client.call_tool("submit_draft", {"draft": good})).structured_content
-        seen_page = next(line.strip() for text in run.material.pages.values() for line in text.splitlines()
-                         if len(line.strip()) > 20 and '"' not in line and "\\" not in line)
-        assert "# 资料" in first["prompt"]
-        rejected = (await client.call_tool("review_decide", empty | {"issues": [question]})).structured_content
-        assert rejected["status"] == "rejected" and [i["blocking"] for i in rejected["problems"]] == [True]
+        assert (await submit(client, run))["status"] == "review"
+        with pytest.raises(ValueError, match="缺少独立复核"):
+            run.finish()
+        await client.call_tool("record_call", {"step": "review", "usage": {}, "seconds": 0.1,
+                                               "error_kind": None, "identity": {}, "stop_reason": "stop"})
+        assert run.finish()[1][0]["type"] == "review_format"
+        receipt = await client.call_tool("review_submit", memos.APPROVE | {
+            "issues": [{"text": "重算", "evidence": ""}]})
+        assert (await settle(client, receipt.structured_content, "calculation"))["status"] == "rejected"
+        assert (await submit(client, run))["status"] == "review"
+        with pytest.raises(ValueError, match="缺少独立复核"):
+            run.finish()
 
-        # Between rounds the author reads one more page and computes one more value.
-        run.material.pages[999] = "上一轮之后新读的一页正文"
-        run.material.table.append({"id": "C.99", "label": "新算的差额", "unit": "亿元",
-                                   "values": {"result": "1.00"}, "exact_values": {"result": "1"}})
-        second = (await client.call_tool("submit_draft", {"draft": good})).structured_content
-        assert second["status"] == "review" and second["system_prompt"] == first["system_prompt"]
-        prompt = second["prompt"]
-        assert "# 资料" not in prompt and "上一轮之后新读的一页正文" in prompt and "C.99" in prompt
-        assert seen_page in first["prompt"] and seen_page not in prompt and "[T.revenue]" not in prompt
 
-        # A late finding, even one that would change the conclusion, ships as a named gap instead of another round.
-        issue_id = run.ledger.pending()[0]["id"]
-        dismissal = {"id": issue_id, "status": "dismissed", "reason": "检查点已覆盖下一期现金流。",
-                     "evidence": good["risks"][0]["cites"]}
-        late = question | {"problem": "复核后期才想到的疑问", "where": "risks[0].cites[0]"}
-        done = (await client.call_tool("review_decide", empty | {"issues": [late], "resolutions": [dismissal]}))
-        assert not done.is_error and done.structured_content["status"] == "complete"
-    report, problems, reviewed = run.finish()
-    assert reviewed and [(p["where"], p["blocking"]) for p in problems] == [("risks[0]", False)]
-    assert open_questions(problems, reviewed) == problems
+async def test_later_review_keeps_prior_objection_and_ships_judgment(scan_db):
+    run = bind(scan_db)
+    async with connected(run) as client:
+        first = await submit(client, run)
+        issues = [{"text": "前一轮数字有误", "evidence": "[T.op_cash]"}]
+        receipt = await client.call_tool("review_submit", memos.APPROVE | {"issues": issues})
+        assert (await settle(client, receipt.structured_content, "fact"))["status"] == "rejected"
+        second = await submit(client, run)
+        assert "前一轮数字有误" not in first["prompt"] and "前一轮数字有误" in second["prompt"]
+        issues = [{"text": "利润预测乐观", "evidence": "[T.revenue]"}]
+        receipt = await client.call_tool("review_submit", memos.APPROVE | {"issues": issues})
+        assert (await settle(client, receipt.structured_content, "judgment"))["status"] == "complete"
+        report, problems, reviewed = run.finish()
+        assert reviewed and [p["id"] for p in problems] == ["R2.1"]
+        assert not problems[0]["blocking"] and problems[0]["where"] == "memo[2]"
+        assert report["evidence_index"][2]["question_ids"] == ["R2.1"]
