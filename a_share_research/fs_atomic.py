@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 import fcntl
 import os
@@ -46,7 +46,7 @@ def write_bytes_atomic(path: Path, payload: bytes, *, mode: int = 0o600) -> None
 
 
 @contextmanager
-def file_lock(path: Path, *, blocking: bool = True, mode: int = 0o600) -> Iterator[None]:
+def file_lock(path: Path, *, blocking: bool = True, mode: int = 0o600) -> Generator[None]:
     """Acquire an exclusive advisory flock without following a symlink at the lock path."""
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)

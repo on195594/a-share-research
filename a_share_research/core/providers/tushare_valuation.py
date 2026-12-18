@@ -27,6 +27,7 @@ class TushareValuationProvider(TushareProviderBase):
 
 
 def _normalize_valuation(result: FrameResult) -> FrameResult:
+    assert result.value is not None
     try:
         frame = normalize_columns(result.value, ("trade_date",), VALUATION_NUMERIC_COLUMNS)
         frame = frame.sort_values(["trade_date", "ts_code"], ignore_index=True)

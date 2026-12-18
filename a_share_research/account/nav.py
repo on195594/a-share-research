@@ -5,7 +5,7 @@ already reconciles positions and cash against broker snapshots when a batch is p
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -30,7 +30,7 @@ PRICE_LOOKBACK = timedelta(days=30)
 
 
 @contextmanager
-def ledger_market_errors() -> Iterator[None]:
+def ledger_market_errors() -> Generator[None]:
     """Present missing market inputs as a retryable account error."""
     try:
         yield

@@ -38,6 +38,7 @@ def problems(value, prior: dict) -> list[dict]:
             seen.add(ref)
         allowed = STATUSES.get(match[1]) if match else None
         if allowed and status not in allowed:
+            assert match is not None
             found.append({"where": where, "problem": f"{match[1]} 的状态不能是 {status!r}；可用：{'、'.join(allowed)}"})
         if isinstance(item.get("text"), str) and not item["text"].strip():
             found.append({"where": where, "problem": "text 须说明本期状态；无法判断时写明缺什么"})

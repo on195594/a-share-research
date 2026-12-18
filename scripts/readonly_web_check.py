@@ -33,7 +33,7 @@ async function main() {
     { name: 'desktop', width: 1440, height: 900 },
     { name: 'mobile', width: 390, height: 844 },
   ];
-  const basePaths = ['/', '/research-library', '/batches', '/policy', '/connections'];
+  const basePaths = ['/', '/research', '/research-library', '/batches', '/policy', '/connections', '/account/nav', '/usage'];
   const results = [];
   let extraBatchPath = null;
   let extraReportPath = null;

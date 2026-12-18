@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 # Boards an account can lack permission for; the main boards (including ChiNext) are not modelled.
 RESTRICTABLE = ("STAR", "BSE")
 LABELS = {"STAR": "科创板", "BSE": "北交所", "MAIN": "主板/创业板"}
@@ -35,6 +37,6 @@ def whole_lots(code: str, shares: int) -> int:
     return rounded if rounded >= minimum(code) else 0
 
 
-def advisable(code: str, untradable: object) -> bool:
+def advisable(code: str, untradable: Iterable[str] | None) -> bool:
     """Whether buy/add advice may name `code` under a policy's `untradable_boards` (None/absent = all)."""
     return board(code) not in (untradable or ())

@@ -38,10 +38,10 @@ def loads_strict(raw: str | bytes):
     return json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_finite_float, parse_float=_finite_float)
 
 
-def canonical(value: dict) -> str:
+def canonical(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
 
-def digest(value: dict) -> str:
+def digest(value: object) -> str:
     return hashlib.sha256(canonical(value).encode()).hexdigest()
 

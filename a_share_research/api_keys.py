@@ -75,8 +75,10 @@ def enable_web_proxy(conn: sqlite3.Connection) -> int:
                     strip_token(conn, key_id)
             conn.execute("UPDATE api_keys SET revoked_at=NULL,token_hash=NULL WHERE id=?", (primary,))
             return primary
-        return conn.execute("INSERT INTO api_keys(name,created_at,role) VALUES (?,?,'assistant')",
-                            (WEB_PROXY_NAME, db.now())).lastrowid
+        rowid = conn.execute("INSERT INTO api_keys(name,created_at,role) VALUES (?,?,'assistant')",
+                             (WEB_PROXY_NAME, db.now())).lastrowid
+        assert rowid is not None
+        return rowid
 
 
 def _validate_create(name: str, role: Role) -> str:
