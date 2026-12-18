@@ -44,9 +44,11 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 在线 OAuth 用宿主 `PI_AGENT_DIR`（默认 `~/.pi/agent`）和 pi 文件锁。**禁止复制 `auth.json` 后在线运行**，刷新一次性令牌会令宿主失效。独立静态 key 可用空 0700 目录，仅软链 `install`。
 
-每次运行均设 `PI_OFFLINE=1`；离线预检用 [check_profile](../a_share_research/runner_process.py) 在隔离私有临时副本中校验配置哈希而不发起模型调用。切换 HEAD 和 CLI 热覆写自动执行；Web 设置未挂载 pi，不做凭据预检。
+[worker](../a_share_research/runner_process.py) 每次启动 runner 时解析 Pi：显式 `PI_RUNTIME` 优先，否则跟随宿主 `install/current-version`。回退业务镜像或模型覆写不会回退宿主 Pi。升级前后分别核对运行时版本；定位问题时区分 Pi、业务代码和模型档的变化。
 
-在「设置 → 模型设置」中，AI 持仓分析（`portfolio`）可独立于 `author`（研究、资金决定与披露标题标注）及 `reviewer`（复核）配置。Web 和对话端共用 `portfolio` 角色。旧覆写未指定此角色时，使用其[内置默认值](../a_share_research/model_profile.json)，不跟随 `author` 覆写。CLI 候选文件会替换整个覆写，需保留的其他角色也要一并带上。
+每次运行均设 `PI_OFFLINE=1`。切换 HEAD 和 CLI 热覆写自动用 [check_profile](../a_share_research/runner_process.py) 在隔离私有临时副本中预检角色模型、凭据配置与模型档摘要，不发起推理，不能证明模型效果或全部任务兼容。Web 未挂载 Pi，不做凭据预检。
+
+「设置 → 模型设置」和 CLI 当前按[角色](../a_share_research/model_profile.json)覆写。**改 `author` 会同时改变研究作者、资金决定和公告标题标注**；`reviewer` 负责复核，`portfolio` 负责 Web 和对话端的独立持仓分析。旧覆写未指定 `portfolio` 时用其内置默认值，不跟随 `author`。研究中的[引文分类与复核问题分类](research.md#什么能发布)由代码指定，不随角色覆写。CLI 候选文件替换整个覆写，需保留的其他角色也要一并带上。
 
 候选 JSON 私放在 worker 可读的非生效路径，**先预览**：
 
@@ -60,7 +62,7 @@ docker compose exec -T worker python -m a_share_research.model_profile --file /d
 docker compose exec -T worker python -m a_share_research.runner_process --apply /data/candidate.json
 ```
 
-写锁内拒绝在途研究和运行中的快槽任务，备份旧覆写至 `models-backup-*.json`（0600），原子替换 `models.json`，下次生效。回切用备份走同一入口；与默认档相同则移除覆写。
+写锁内若有运行中或待恢复的研究、运行中的快槽任务则拒绝切换。否则备份已有覆写至 `models-backup-*.json`（0600），原子替换 `models.json`；普通排队任务在执行时读取新档。回切用备份走同一入口；与默认档相同则移除覆写。
 
 ## 快槽接单开关
 
