@@ -360,3 +360,14 @@ def test_ownership_line_is_shown_only_when_recorded():
     assert '实际控制人：福建省上杭县财政局，企业性质：地方国企' in block and '实际控制人' not in plain
     assert block.replace(block.splitlines()[1] + '\n', '', 1) == plain
     assert load_material(mat.snapshot()).prompt_block() == block
+
+
+def test_single_quarter_rows_match_the_reading_series_and_skip_unavailable_inputs():
+    table = {row["id"]: row for row in financial_table(frames(CAPTURES["000858"]), {})}
+    single = table["T.op_cash_q"]
+    assert single["unit"] == "亿元" and "单季" in single["label"]
+    assert single["values"]["2026-09-30"] == cell(build(), "quarterly", "op_cash", "2026-09-30")["display"] == "22.00"
+    assert single["values"]["2026-03-31"] == table["T.op_cash"]["values"]["2026-03-31"]
+    # 2025-09-30 itself and the 2025-03-31 it would subtract are unavailable, so neither Q2 nor Q3 is derived.
+    assert not {"2025-06-30", "2025-09-30"} & single["values"].keys()
+    assert {"T.revenue_q", "T.net_profit_q", "T.core_profit_q"} <= table.keys()

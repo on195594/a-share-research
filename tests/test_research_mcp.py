@@ -15,7 +15,7 @@ from mcp.shared.memory import create_client_server_memory_streams
 
 from a_share_research import db, research_mcp, valuation
 from a_share_research.core.json_schema import strict_tool_schema
-from a_share_research.drafts import program_valuation
+from a_share_research.drafts import open_questions, program_valuation
 from a_share_research.evidence import EvidenceError
 from a_share_research.gate import digest
 from a_share_research.prompts import render_prompt
@@ -283,7 +283,7 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
 
     decision = {"version": 1, "issues": [], "resolutions": [], "risk_resolutions": []}
     question = {"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
-                "importance": "关系到现金转化判断。", "evidence": []}
+                "importance": "关系到现金转化判断。", "changes_conclusion": True, "evidence": []}
 
     async with connected(run) as client:
         # 1) Mechanical problem returns rejected in author stage without waking review.
@@ -316,7 +316,7 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
             invalid = decision | {"draft_sha256": digest(good), "material_sha256": "0" * 64}
         else:
             invalid = decision | {"issues": [{"type": "question", "where": "risks[0] / risks[1]",
-                                               "problem": "现金流是否持续下降？", "importance": "影响结论", "evidence": []}]}
+                                               "problem": "现金流是否持续下降？", "importance": "影响结论", "changes_conclusion": True, "evidence": []}]}
         rejected_rev = await client.call_tool("review_decide", invalid)
         assert rejected_rev.is_error and not run.ledger.rounds
         if defect == "issue_location":
@@ -687,7 +687,7 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
         rev_reject = (await client.call_tool("review_decide", {
             "version": 1,
             "issues": [{"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
-                        "importance": "关系到现金转化判断。", "evidence": []}],
+                        "importance": "关系到现金转化判断。", "changes_conclusion": True, "evidence": []}],
             "resolutions": [], "risk_resolutions": [],
         })).structured_content
         assert rev_reject["status"] == "rejected" and rev_reject["stage"] == "review"
@@ -735,10 +735,46 @@ async def test_finish_review_format_tracks_current_round_review_calls(scan_db):
         assert not (await client.call_tool("record_call", meta)).is_error
         rejected = (await client.call_tool("review_decide", {
             "version": 1, "issues": [{"type": "question", "where": "missing", "problem": "下一期现金流待观察？",
-                        "importance": "影响现金转化判断。", "evidence": []}],
+                        "importance": "影响现金转化判断。", "changes_conclusion": True, "evidence": []}],
             "resolutions": [], "risk_resolutions": [],
         })).structured_content
         assert rejected["status"] == "rejected"
         assert (await client.call_tool("submit_draft", {"draft": draft()})).structured_content["status"] == "review"
     with pytest.raises(ValueError, match="缺少独立复核"):
         reset_round.finish()
+
+
+async def test_later_review_round_sends_only_new_material_and_lets_late_findings_ship(scan_db):
+    run = bind(scan_db)
+    good = draft()
+    question = {"type": "question", "where": "missing", "problem": "下一期经营现金流能否恢复？",
+                "importance": "影响结论", "changes_conclusion": True, "evidence": []}
+    empty = {"version": 1, "issues": [], "resolutions": [], "risk_resolutions": []}
+    async with connected(run) as client:
+        first = (await client.call_tool("submit_draft", {"draft": good})).structured_content
+        seen_page = next(line.strip() for text in run.material.pages.values() for line in text.splitlines()
+                         if len(line.strip()) > 20 and '"' not in line and "\\" not in line)
+        assert "# 资料" in first["prompt"]
+        rejected = (await client.call_tool("review_decide", empty | {"issues": [question]})).structured_content
+        assert rejected["status"] == "rejected" and [i["blocking"] for i in rejected["problems"]] == [True]
+
+        # Between rounds the author reads one more page and computes one more value.
+        run.material.pages[999] = "上一轮之后新读的一页正文"
+        run.material.table.append({"id": "C.99", "label": "新算的差额", "unit": "亿元",
+                                   "values": {"result": "1.00"}, "exact_values": {"result": "1"}})
+        second = (await client.call_tool("submit_draft", {"draft": good})).structured_content
+        assert second["status"] == "review" and second["system_prompt"] == first["system_prompt"]
+        prompt = second["prompt"]
+        assert "# 资料" not in prompt and "上一轮之后新读的一页正文" in prompt and "C.99" in prompt
+        assert seen_page in first["prompt"] and seen_page not in prompt and "[T.revenue]" not in prompt
+
+        # A late finding, even one that would change the conclusion, ships as a named gap instead of another round.
+        issue_id = run.ledger.pending()[0]["id"]
+        dismissal = {"id": issue_id, "status": "dismissed", "reason": "检查点已覆盖下一期现金流。",
+                     "evidence": good["risks"][0]["cites"]}
+        late = question | {"problem": "复核后期才想到的疑问", "where": "risks[0].cites[0]"}
+        done = (await client.call_tool("review_decide", empty | {"issues": [late], "resolutions": [dismissal]}))
+        assert not done.is_error and done.structured_content["status"] == "complete"
+    report, problems, reviewed = run.finish()
+    assert reviewed and [(p["where"], p["blocking"]) for p in problems] == [("risks[0]", False)]
+    assert open_questions(problems, reviewed) == problems

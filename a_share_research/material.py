@@ -319,6 +319,7 @@ def financial_table(fin: dict[str, pd.DataFrame], market: dict, dividends: pd.Da
                 del row["values"][p], row["exact_values"][p]
                 row.setdefault("unavailable", {})[p] = "期末总股本与归母权益 ÷ 每股净资产相差一倍以上，数据源版本有误；须核对定期报告股本。"
         table.append(row)
+    table.extend(quarter_rows(table))
     table.extend(capital_return_rows(statements, periods, annual))
     ttm = dividend_ttm(dividends, str(market["trade_date"])) if market and dividends is not None else None
     for key, label, unit, divisor in MARKET:
@@ -333,6 +334,32 @@ def financial_table(fin: dict[str, pd.DataFrame], market: dict, dividends: pd.Da
     if ttm and "value" in ttm:
         table.append(dividend_row(ttm, str(market["trade_date"])))
     return table
+
+
+QUARTERLY = ("revenue", "net_profit", "core_profit", "op_cash")
+
+
+def quarter_rows(table: list[dict]) -> list[dict]:
+    """Single-quarter flows (cumulative minus the previous quarter's cumulative) for the main flow rows.
+
+    Reviewers kept asking for these differences; computing them here spares a calculate call each and
+    lets the gate check them like any table value."""
+    quarters = ("03-31", "06-30", "09-30", "12-31")
+    rows = []
+    for row in table:
+        key = row["id"].removeprefix("T.")
+        if key not in QUARTERLY:
+            continue
+        exact = {p: Decimal(v) for p, v in row["exact_values"].items()}
+        values = {}
+        for p, value in exact.items():
+            index = quarters.index(p[5:])
+            if index == 0:
+                values[p] = value
+            elif (previous := f"{p[:4]}-{quarters[index - 1]}") in exact:
+                values[p] = value - exact[previous]
+        rows.append(_table_row(f"T.{key}_q", f"{row['label']}（单季，本期累计减上季累计）", row["unit"], values))
+    return rows
 
 
 def capital_return_rows(statements: dict[str, pd.DataFrame], periods: list[str], annual: list[str]) -> list[dict]:

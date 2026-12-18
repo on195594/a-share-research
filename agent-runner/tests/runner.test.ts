@@ -226,7 +226,7 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
   ]) await assert.rejects(read(edit), { code: 2, message: /^Invalid profile \// });
 });
 
-test("single author session handles submit_draft, revise_draft, mechanical rejection, isolated review rejection, and final approval", async () => {
+test("single author session handles submit_draft, revise_draft, mechanical rejection, continued review rejection, and final approval", async () => {
   let reviews = 0;
   let revisions = 0;
   const w = worker([
@@ -265,14 +265,18 @@ test("single author session handles submit_draft, revise_draft, mechanical rejec
   assert.match(JSON.stringify(w.requests[4].messages.at(-2)), /resolve this issue/);
   assert.match(JSON.stringify(w.requests[4].messages.at(-1)), /该次提交已处理/);
 
-  // Both review rounds run in fresh isolated sessions on the reviewer role with zero author history.
-  for (const idx of [3, 5]) {
-    const messages = w.requests[idx].messages;
-    assert.deepEqual(messages.map(m => m.role), ["system", "user"]);
-    assert.equal(messages[0].role === "system" && messages[0].content, review.system_prompt);
-    assert.deepEqual(messages[1].content, [{ type: "text", text: review.prompt }]);
-    assert.doesNotMatch(JSON.stringify(messages), /author-only tool output|initial material|author instructions/);
-  }
+  // The first round starts the reviewer session with zero author history; the second continues it,
+  // so the reviewer keeps its own decision and the material prefix.
+  const first = w.requests[3].messages;
+  assert.deepEqual(first.map(m => m.role), ["system", "user"]);
+  assert.equal(first[0].role === "system" && first[0].content, review.system_prompt);
+  assert.deepEqual(first[1].content, [{ type: "text", text: review.prompt }]);
+  const second = w.requests[5].messages;
+  assert.deepEqual(second.slice(0, first.length), first);
+  assert.deepEqual(second.slice(first.length).map(m => m.role), ["assistant", "toolResult", "user"]);
+  assert.deepEqual(second.at(-1)!.content, [{ type: "text", text: review.prompt }]);
+  assert.doesNotMatch(JSON.stringify(second), /author-only tool output|initial material|author instructions/);
+  assert.equal(auditedSessionId(w.audits[3]), auditedSessionId(w.audits[5]));
   // Reviewer turn 2 (index 6) self-corrected within the second reviewer session.
   const reviewCorrection = w.requests[6].messages.slice(w.requests[5].messages.length + 1);
   assert.deepEqual(reviewCorrection.map(m => [m.role, m.content]), [
@@ -1335,9 +1339,8 @@ test("research run writes 0600 author and review SessionManager JSONL while keep
   assert.equal((await stat(w.sessionDir)).mode & 0o777, 0o700);
 
   const authorPath = join(w.sessionDir, "run-1-author.jsonl");
-  const review1Path = join(w.sessionDir, "run-1-review-1.jsonl");
-  const review2Path = join(w.sessionDir, "run-1-review-2.jsonl");
-  for (const path of [authorPath, review1Path, review2Path]) {
+  const reviewPath = join(w.sessionDir, "run-1-review.jsonl");
+  for (const path of [authorPath, reviewPath]) {
     assert.equal((await stat(path)).mode & 0o777, 0o600);
   }
 
@@ -1358,18 +1361,16 @@ test("research run writes 0600 author and review SessionManager JSONL while keep
   assert.ok(authorMessages.some(m => m.role === "assistant"));
   assert.ok(authorMessages.some(m => m.role === "toolResult"));
 
-  for (const [round, path] of [[1, review1Path], [2, review2Path]] as const) {
-    const sm = pi.SessionManager.open(path, w.sessionDir);
-    assert.equal(sm.getHeader()?.version, 3);
-    const meta = sm.getEntries().find(e => e.type === "custom" && e.customType === "run_meta");
-    assert.ok(meta?.type === "custom");
-    assert.equal((meta.data as { review_round: number }).review_round, round);
-    const messages = sm.buildSessionContext().messages;
-    assert.equal(messages[0]?.role, "system");
-    assert.ok(messages.some(m => m.role === "user"));
-    assert.ok(messages.some(m => m.role === "assistant"));
-    assert.ok(messages.some(m => m.role === "toolResult"));
-  }
+  // Both rounds run in one reviewer session: the second prompt follows the first round's decision.
+  const reviewSm = pi.SessionManager.open(reviewPath, w.sessionDir);
+  assert.equal(reviewSm.getHeader()?.version, 3);
+  const reviewMeta = reviewSm.getEntries().filter(e => e.type === "custom" && e.customType === "run_meta");
+  assert.equal(reviewMeta.length, 1);
+  const reviewMessages = reviewSm.buildSessionContext().messages;
+  assert.equal(reviewMessages[0]?.role, "system");
+  assert.deepEqual(reviewMessages.slice(1).map(m => m.role),
+    ["user", "assistant", "toolResult", "user", "assistant", "toolResult"]);
+  assert.equal(new Set(w.audits.filter(a => a.step === "review").map(auditedSessionId)).size, 1);
 });
 
 test("failed provider calls never leak raw errorMessage into SessionManager JSONL", async () => {

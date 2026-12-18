@@ -151,7 +151,6 @@ export interface SessionRecorderOptions {
   role: ResolvedRole;
   runId: number;
   profileSha256: string;
-  reviewRound?: number;
 }
 
 export interface SessionRecorder {
@@ -163,7 +162,7 @@ export interface SessionRecorder {
 // Persist one Agent's full transcript via pi's SessionManager without AgentSession/compaction,
 // enforcing 0700/0600 permissions and redacting raw provider errorMessage to our ErrorKind enum.
 export function attachSessionRecorder(pi: Pi, agent: Agent, options: SessionRecorderOptions): SessionRecorder {
-  const { sessionDir, filename, step, role, runId, profileSha256, reviewRound } = options;
+  const { sessionDir, filename, step, role, runId, profileSha256 } = options;
   mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
   chmodSync(sessionDir, 0o700);
   const filePath = join(sessionDir, filename);
@@ -178,7 +177,7 @@ export function attachSessionRecorder(pi: Pi, agent: Agent, options: SessionReco
   sm.appendModelChange(role.config.provider, role.config.model);
   sm.appendThinkingLevelChange(role.config.reasoning);
   sm.appendCustomEntry("run_meta", {
-    run_id: runId, step, ...(reviewRound !== undefined ? { review_round: reviewRound } : {}),
+    run_id: runId, step,
     profile_sha256: profileSha256, cache_session_id: agent.sessionId ?? null,
   });
 

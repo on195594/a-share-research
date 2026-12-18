@@ -48,6 +48,7 @@ def _decision_view(value):
 def issue_view(value: dict):
     clean = _strings(value, ("id", "type", "where", "problem", "importance", "status", "draft_sha256",
                              "material_sha256", "reviewed_draft_sha256", "reviewed_material_sha256"))
+    clean |= {k: value[k] for k in ("changes_conclusion", "blocking") if type(value.get(k)) is bool}
     if "evidence" in value:
         clean["evidence"] = _cites_view(value["evidence"])
     if "resolution" in value:
@@ -94,15 +95,31 @@ def binding_view(value):
     return clean
 
 
+WHOLE = ("summary", "verdict", "gaps", "valuation", "stance")
+LISTS = ("risks", "business", "financial", "answer", "checkpoints", "methods", "gaps", "prior_status", "sources")
+
+
+def canonical_target(target, report):
+    """The report position a reviewer named, at the granularity issues are tracked; None when absent.
+
+    Reviewers point inside items (valuation.rationale[1], risks[0].cites[2]) or at a whole list (answer);
+    both name a real position, so they are read as the enclosing item or section instead of refused."""
+    match = re.fullmatch(r"(\w+)(?:\[(\d+)\])?(?:\.[\w.\[\]]+)?", target or "")
+    if not match or match[1] not in WHOLE + LISTS:
+        return None
+    section, index = match[1], match[2]
+    value = report.get(section)
+    if index is None or not isinstance(value, list):
+        return section if section in report and (section in WHOLE or value) else None
+    return f"{section}[{index}]" if int(index) < len(value) else None
+
+
 def target_exists(target, report):
-    if target in ("summary", "verdict", "gaps", "valuation", "stance"):
-        return target in report
-    match = re.fullmatch(r"(risks|business|financial|answer|checkpoints|methods|gaps|prior_status)\[(\d+)\]", target or "")
-    return bool(match and int(match[2]) < len(report.get(match[1], [])))
+    return canonical_target(target, report) == target
 
 
 class ReviewLedger:
-    """A missing decision never closes an issue. Only a complete fresh review may close it."""
+    """A missing decision never closes an issue. Only a complete review decision may close it."""
 
     def __init__(self):
         self.issues = {}
@@ -120,6 +137,9 @@ class ReviewLedger:
     def pending(self):
         return [deepcopy(i) for i in self.issues.values() if i["status"] == "unresolved"]
 
+    def blocking(self):
+        return [i for i in self.pending() if i.get("blocking")]
+
     def risk_changes(self, report):
         return {key: risk for key, risk in self.risks.items() if risk not in report.get("risks", [])}
 
@@ -130,6 +150,14 @@ class ReviewLedger:
     def accept(self, payload, report, registry, table):
         """Validate atomically; malformed or incomplete output leaves all pending issues intact."""
         draft = gate.digest(report)
+        first = not self.rounds
+        payload = deepcopy(payload)
+        for item in (*_objects(payload.get("resolutions")), *_objects(payload.get("risk_resolutions"))):
+            if isinstance(item.get("targets"), list):
+                item["targets"] = [canonical_target(t, report) or t for t in item["targets"]]
+        for issue in _objects(payload.get("issues")):
+            if issue.get("where") != "missing":
+                issue["where"] = canonical_target(issue.get("where"), report) or issue.get("where")
         # JSON Schema const 1 also accepts 1.0; the protocol requires an integer.
         if type(payload.get("version")) is not int or payload["version"] != 1:
             raise ReviewFormatError("复核格式无效，未接受解决声明")
@@ -185,7 +213,12 @@ class ReviewLedger:
             if (errors := citation_errors(cites, registry, table)) or issue["type"] != "question" and not cites:
                 raise ReviewFormatError(f"issues[{index}]：omission/claim 必须指向有效的已存证据"
                                         + ("：" + "；".join(errors) if errors else ""))
-            clean_issue = _strings(issue, ("type", "where", "problem", "importance")) | {"evidence": _cites_view(cites)}
+            if type(issue.get("changes_conclusion")) is not bool:
+                raise ReviewFormatError(f"issues[{index}]：changes_conclusion 须为 true 或 false")
+            # Later rounds settle the first round's findings; only a factual error they find still sends the draft back.
+            clean_issue = _strings(issue, ("type", "where", "problem", "importance")) | {
+                "evidence": _cites_view(cites), "changes_conclusion": issue["changes_conclusion"],
+                "blocking": issue["type"] == "claim" or issue["changes_conclusion"] and first}
             key = gate.digest(clean_issue)
             if key in seen:
                 raise ReviewFormatError("新增复核问题重复")

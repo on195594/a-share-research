@@ -12,7 +12,7 @@ from a_share_research.material import ResearchError
 from a_share_research.checking import check
 from a_share_research.drafts import _verified_facts
 from a_share_research.prompts import render_prompt
-from a_share_research.reviewing import ReviewLedger, ReviewFormatError
+from a_share_research.reviewing import ReviewLedger, ReviewFormatError, canonical_target
 from a_share_research import service, db, evidence
 from support.reports import MATERIAL, SALES, load_material, report
 from support.templates import ENV
@@ -133,6 +133,7 @@ def issue():
     # Actual 10/23 criticism, with a real captured same-year inventory row. NOT task60 or a semantic endorsement.
     return REVIEW["problems"][0] | {"where": "missing", "type": "omission",
                                     "importance": REVIEW["problems"][0]["problem"],
+                                    "changes_conclusion": True,
                                     "evidence": [{"ref": "T.inventory", "period": "2025-12-31"}]}
 
 
@@ -628,3 +629,30 @@ def test_rebuttal_carries_reason_and_id_but_only_independent_review_can_dismiss(
     # Exercise the protocol's evidence-backed dismissal, without endorsing this captured criticism.
     response = payload(ledger, draft, resolutions=[note | {"status": "dismissed"}])
     assert ledger.accept(response, draft, {}, BODY["table"]) == []
+
+
+def test_positions_inside_items_or_whole_lists_are_read_as_tracked_positions():
+    report = {"summary": "s", "valuation": {"rationale": [{}, {}]}, "risks": [{}, {}], "answer": [{}, {}],
+              "sources": [{}], "gaps": [], "methods": []}
+    for named, tracked in (("valuation.rationale[1]", "valuation"), ("risks[1].cites[0]", "risks[1]"),
+                           ("sources[0]", "sources[0]"), ("answer", "answer"), ("gaps", "gaps"), ("summary", "summary")):
+        assert canonical_target(named, report) == tracked
+    for absent in ("risks[2]", "risks[0] / risks[1]", "methods", "sources[1]", "stance", "foo"):
+        assert canonical_target(absent, report) is None
+
+
+def test_only_claims_and_first_round_conclusion_changes_send_the_draft_back():
+    ledger = ReviewLedger()
+    draft = REVIEW["report"]
+    accept(ledger, payload(ledger, draft, issues=[issue() | {"changes_conclusion": False, "where": "risks[0].cites[0]"}]))
+    (first,) = ledger.pending()
+    assert first["where"] == "risks[0]" and first["blocking"] is False and not ledger.blocking()
+    with pytest.raises(ReviewFormatError):
+        accept(ledger, payload(ledger, draft, issues=[issue() | {"changes_conclusion": None}]))
+
+    keep = {"id": first["id"], "status": "unresolved", "reason": "仍缺存货跌价拆分。"}
+    later = [issue() | {"problem": "后期才提的遗漏"}, issue() | {"type": "claim", "changes_conclusion": False, "problem": "写错了"}]
+    accept(ledger, payload(ledger, draft, issues=later, resolutions=[keep]))
+    assert [(i["problem"], i["blocking"]) for i in ledger.pending()] == [
+        (first["problem"], False), ("后期才提的遗漏", False), ("写错了", True)]
+    assert [i["type"] for i in ledger.blocking()] == ["claim"]

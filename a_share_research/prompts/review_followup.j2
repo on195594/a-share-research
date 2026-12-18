@@ -1,0 +1,25 @@
+作者已按上一轮决议修改草稿。本轮复核只做两件事：逐项裁决下方旧问题与风险；核对修改处有无新的失实、夸大或假设矛盾。不再通读全文寻找新的遗漏或疑问；确需记录的，可照常列入 issues，它们随报告作为具名缺口交付，不再退回作者。
+{%- if sources or rows or searches %}
+
+# 上一轮之后新增的资料（此前资料仍以本会话前文为准）
+{%- if sources %}
+原文（只列新读的页）：{{ sources }}
+{%- endif %}
+{%- if rows %}
+新增或变动的表格与计算：{{ rows }}
+{%- endif %}
+{%- if searches %}
+新增公告目录检索：
+{% for s in searches %}- {{ s.code }}：{{ s.since }} 至 {{ s.until }}，{{ "标题关键词「" ~ s.query ~ "」" if s.query else "全部标题" }}，扫描目录 {{ s.scanned }} 条，{{ "超出扫描上限，结果被截断" if s.truncated else "未截断" }}
+{% endfor %}
+{%- endif %}
+{%- endif %}
+
+# 必须逐项决定的旧问题与风险
+{{ review_request }}
+
+# 修改后的报告
+{{ report }}
+{{ program_valuation }}
+
+请调用 review_decide 提交本轮完整决议。

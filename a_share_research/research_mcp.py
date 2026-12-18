@@ -22,7 +22,7 @@ from a_share_research import agenda, db, forecasts, report, stance, valuation
 from a_share_research.checking import check
 from a_share_research.core.json_schema import strict_tool_schema
 from a_share_research.drafts import program_valuation
-from a_share_research.evidence import EvidenceError
+from a_share_research.evidence import EvidenceError, projection
 from a_share_research.material import Material
 from a_share_research.model_profile import ActiveProfile, load_active
 from a_share_research.prompts import render_prompt, schema_facts
@@ -194,6 +194,7 @@ class ReviewIssue(Input):
     where: Text
     problem: Text
     importance: Text
+    changes_conclusion: bool
     evidence: list[Cite]
 
 
@@ -315,6 +316,37 @@ def review_prompt(material: Material, report: dict, review_request: dict, *,
                     searches=material.extra.get("announcement_searches") or [])
 
 
+def review_followup_prompt(report: dict, review_request: dict, *, valuation: str, sources: dict,
+                           rows: list[dict], searches: list[dict]) -> dict[str, str]:
+    """A later round in the same reviewer session: only what changed since the reviewer last saw the material."""
+    return {"system_prompt": render_prompt("review_system.j2"),
+            "prompt": render_prompt("review_followup.j2", review_request=json.dumps(review_request, ensure_ascii=False),
+                                    report=json.dumps(report, ensure_ascii=False, indent=1),
+                                    program_valuation=valuation, searches=searches,
+                                    sources=json.dumps(sources, ensure_ascii=False) if sources else "",
+                                    rows=json.dumps(rows, ensure_ascii=False) if rows else "")}
+
+
+def _review_basis(material: Material) -> dict:
+    return {"sources": projection(material.source_registry()),
+            "rows": {r["id"]: json.dumps(r, ensure_ascii=False, sort_keys=True) for r in material.table},
+            "searches": len(material.extra.get("announcement_searches") or [])}
+
+
+def _material_delta(before: dict, after: dict, searches: list[dict]) -> dict:
+    """Sources with newly read pages (only those pages), new or changed table rows, and new searches."""
+    sources = {}
+    for key, source in after["sources"].items():
+        old = before["sources"].get(key)
+        if old == source:
+            continue
+        if old:
+            source = source | {"pages": {p: text for p, text in source["pages"].items() if old["pages"].get(p) != text}}
+        sources[key] = source
+    rows = [json.loads(row) for key, row in after["rows"].items() if before["rows"].get(key) != row]
+    return {"sources": sources, "rows": rows, "searches": searches[before["searches"]:]}
+
+
 def _valuation_summary(draft: dict, material: Material) -> dict | None:
     summary = valuation.program_summary(draft.get("valuation"), material.table, material.market_date)
     return None if not summary or "error" in summary else summary
@@ -342,6 +374,7 @@ class ResearchSession:
         self.last_error_kind: str | None = None
         self._review_calls = 0
         self._material_blocks: dict[bool, str] = {}
+        self._reviewed_material: dict | None = None
         self._server = self._build_server()
 
     def material_block(self, *, include_methods: bool = True):
@@ -405,9 +438,15 @@ class ResearchSession:
         self._stage("review")
         self._review_calls = 0
         request = self.ledger.request(candidate)
-        return {"status": "review", **review_prompt(
-            self.material, candidate, request, material_block=self.material_block(include_methods=False),
-            valuation=program_valuation(candidate, self.material))}
+        valuation_text = program_valuation(candidate, self.material)
+        before, self._reviewed_material = self._reviewed_material, _review_basis(self.material)
+        if before is None:
+            prompts = review_prompt(self.material, candidate, request, valuation=valuation_text,
+                                    material_block=self.material_block(include_methods=False))
+        else:
+            prompts = review_followup_prompt(candidate, request, valuation=valuation_text, **_material_delta(
+                before, self._reviewed_material, self.material.extra.get("announcement_searches") or []))
+        return {"status": "review", **prompts}
 
     def _revise(self, args: dict) -> types.CallToolResult:
         if self._raw_draft is None:
@@ -431,7 +470,8 @@ class ResearchSession:
             raise ReviewFormatError("请先提交一份通过机械核查、等待复核的报告")
         self.problems = self.ledger.accept(args, self.draft, self.material.source_registry(), self.material.table)
         self.reviewed_seq = self.draft_seq
-        if self.problems:
+        # Non-blocking issues ship as named gaps (drafts.open_questions) instead of costing another round.
+        if self.ledger.blocking():
             self.ledger.protect_risks(self.draft)
             self._stage("author")
             return {"status": "rejected", "stage": "review", "problems": public_issues(self.problems),

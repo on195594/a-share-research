@@ -66,14 +66,15 @@ OPEN_QUESTION_WHERE = re.compile(r"answer\[\d+\]|prior_status\[\d+\]|valuation|m
 def open_questions(problems: list[dict], reviewed: bool) -> list[dict] | None:
     """Unresolved review issues that may ship as named gaps, or None when any of them must block.
 
-    Only a completed review of the final draft qualifies. An `omission` ships wherever it points: the
-    published content is incomplete, not wrong, and withholding the whole report cost more than reading
-    it with the omission named. A `question` ships only about the answer, a prior item's status, the
-    scenario valuation, or evidence still missing. A disputed claim or a question about a published
-    fact, verdict or stance still blocks."""
+    Only a completed review of the final draft qualifies. An issue the reviewer did not mark as blocking
+    (reviewing.ReviewLedger.accept) ships wherever it points; issues recorded before that flag existed count as blocking. When the budget ends with blocking issues
+    open, an `omission` still ships: the published content is incomplete, not wrong, and withholding the
+    whole report cost more than reading it with the omission named. A blocking `question` ships only about
+    the answer, a prior item's status, the scenario valuation, or evidence still missing. A disputed claim
+    or a blocking question about a published fact, verdict or stance still blocks."""
     if not problems or not reviewed:
         return None
-    if all(p.get("id") and (p.get("type") == "omission"
+    if all(p.get("id") and (not p.get("blocking", True) or p.get("type") == "omission"
                             or p.get("type") == "question" and OPEN_QUESTION_WHERE.fullmatch(str(p.get("where"))))
            for p in problems):
         return problems

@@ -86,7 +86,6 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
   runAbort.addEventListener("abort", forwardAbort);
 
   let callsLeft = Math.min(start.effective_model_call_limit, limits.model_calls);
-  let reviewRound = 0;
   let canReturnDraft = false;
   let remindedWrapUp = false;
 
@@ -161,23 +160,24 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       }, async kind => { await client.request("research/model_error", { kind }); });
     }
 
-    // Fresh isolated reviewer Agent session: only review_decide is exposed, sharing the run's budget and AbortSignal.
-    async function runReview(systemPrompt: string, prompt: string): Promise<ReviewOutcome> {
-      if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
-      if (budgetOut()) throw new RunnerError(4, "budget_exhausted");
+    // One reviewer Agent per run, exposing only review_decide and sharing the run's budget and AbortSignal.
+    // Later rounds append to its transcript: the reviewer keeps its own findings and the material prefix stays cached.
+    let reviewAgent: InstanceType<Pi["core"]["Agent"]> | undefined;
+    let reviewRecorder: SessionRecorder | undefined;
+    let reviewSealed = false;
+    let reviewTried = false;
+    let reviewOutcome: ReviewOutcome | undefined;
+    let reviewFatal: RunnerError | undefined;
 
-      let reviewSealed = false;
-      let reviewTried = false;
-      let reviewOutcome: ReviewOutcome | undefined;
-      let reviewFatal: RunnerError | undefined;
+    const failReview = (error: unknown) => {
+      if (!(error instanceof RunnerError) && !shutdownSignal?.aborted) console.error(error);
+      reviewFatal = error instanceof RunnerError ? error : new RunnerError(1, "Research MCP or agent failed");
+      reviewSealed = true;
+      reviewAgent?.abort();
+    };
 
-      const failReview = (error: unknown) => {
-        if (!(error instanceof RunnerError) && !shutdownSignal?.aborted) console.error(error);
-        reviewFatal = error instanceof RunnerError ? error : new RunnerError(1, "Research MCP or agent failed");
-        reviewSealed = true;
-        reviewAgent.abort();
-      };
-
+    function reviewer(systemPrompt: string): InstanceType<Pi["core"]["Agent"]> {
+      if (reviewAgent) return reviewAgent;
       const reviewTools = [makeTool(review.submit, "review", async (args, signal) => {
         try {
           const { reply, data, result } = await callWorker(review.submit, args, signal);
@@ -195,10 +195,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           return handleToolError(error, failReview, () => { reviewSealed = true; });
         }
       })];
-
-      const round = ++reviewRound;
-      let reviewRecorder!: SessionRecorder;
-      const reviewAgent = new pi.core.Agent({
+      const agent = new pi.core.Agent({
         initialState: {
           systemPrompt, model: reviewRole.model, thinkingLevel: reviewRole.config.reasoning, tools: reviewTools,
         },
@@ -219,33 +216,44 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           // An audited review turn with no valid decision lets the worker classify review_format.
           canReturnDraft = true;
           if (budgetOut()) return { action: "end" };
-          reviewAgent.steer({
+          agent.steer({
             role: "user", content: `请用 ${review.submit} 提交完整、有效的本轮决议。`, timestamp: Date.now(),
           });
           return { action: "continue" };
         },
         streamFn(_model, context, options) {
-          return streamCall("review", reviewRole, reviewAgent, reviewRecorder, context, options, failReview);
+          return streamCall("review", reviewRole, agent, reviewRecorder!, context, options, failReview);
         },
       });
-      reviewRecorder = attachSessionRecorder(pi, reviewAgent, {
-        sessionDir, filename: `run-${runId}-review-${round}.jsonl`,
-        step: "review", role: reviewRole, runId, profileSha256: profile.sha256, reviewRound: round,
+      reviewRecorder = attachSessionRecorder(pi, agent, {
+        sessionDir, filename: `run-${runId}-review.jsonl`,
+        step: "review", role: reviewRole, runId, profileSha256: profile.sha256,
       });
+      reviewAgent = agent;
+      return agent;
+    }
+
+    async function runReview(systemPrompt: string, prompt: string): Promise<ReviewOutcome> {
+      if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
+      if (budgetOut()) throw new RunnerError(4, "budget_exhausted");
+      reviewSealed = false;
+      reviewTried = false;
+      reviewOutcome = undefined;
+      reviewFatal = undefined;
+      const agent = reviewer(systemPrompt);
 
       const previousAgent = activeAgent;
-      activeAgent = reviewAgent;
+      activeAgent = agent;
       try {
-        await reviewAgent.prompt(prompt);
+        await agent.prompt(prompt);
       } finally {
-        reviewRecorder.unsubscribe();
         activeAgent = previousAgent;
       }
       if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
       if (reviewFatal) throw reviewFatal;
       if (reviewOutcome) return reviewOutcome;
       if (canReturnDraft) return { status: runAbort.aborted || callsLeft <= 0 ? "budget_exhausted" : "failed" };
-      const last = reviewAgent.state.messages.findLast(m => m.role === "assistant");
+      const last = agent.state.messages.findLast(m => m.role === "assistant");
       if (!last || last.stopReason === "error" || last.stopReason === "aborted") throw new RunnerError(3, "pi_runtime");
       throw new RunnerError(1, "Missing review decision");
     }
@@ -366,6 +374,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       await authorAgent.prompt(start.prompt);
     } finally {
       authorRecorder.unsubscribe();
+      reviewRecorder?.unsubscribe();
     }
     if (shutdownSignal?.aborted) throw new RunnerError(143, "SIGTERM");
     if (fatal) throw fatal;
