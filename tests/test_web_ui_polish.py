@@ -1,9 +1,19 @@
 """Deterministic checks for P0-P2 web UI/UX polish."""
 from decimal import Decimal
+from bs4 import BeautifulSoup
 from markupsafe import Markup
 
 from a_share_research import template_filters
 from tests.support.templates import render
+
+
+def test_analysis_tables_keep_column_alignment_without_inline_styles():
+    body = "| 指标 | 方向 | 数值 |\n| :--- | :---: | ---: |\n| 营收 | **增长** | 12 |"
+    table = BeautifulSoup(template_filters.analysis_markdown(body), "html.parser").table
+    assert not table.select("[style]")
+    assert table.strong.text == "增长"
+    for row in table.select("tr"):
+        assert [cell["data-align"] for cell in row.select("th, td")] == ["left", "center", "right"]
 
 
 def test_highlight_terms_escapes_html_and_marks_matches():

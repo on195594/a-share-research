@@ -104,8 +104,18 @@ def highlight_terms(text: str, query: str) -> Markup:
                            for index, part in enumerate(parts))
 
 
+def _table_cell(renderer, tokens, index, options, env):
+    # Markdown-it emits inline alignment styles, which the site's CSP blocks.
+    attrs = tokens[index].attrs
+    if style := attrs.pop('style', None):
+        attrs['data-align'] = style.removeprefix('text-align:')
+    return renderer.renderToken(tokens, index, options, env)
+
+
 # Model prose is untrusted: no raw HTML, navigations, remote images or automatic links.
 _MARKDOWN = MarkdownIt('commonmark', {'html': False}).disable(['link', 'image', 'autolink']).enable('table')
+_MARKDOWN.add_render_rule('th_open', _table_cell)
+_MARKDOWN.add_render_rule('td_open', _table_cell)
 
 
 def analysis_markdown(body: str) -> Markup:

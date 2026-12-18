@@ -878,7 +878,8 @@ nav[aria-label="报告章节"], #batch-sections, #company-sections {
 table { border-collapse: collapse; width: 100%; font-size: var(--text-sm); }
 th, td { padding: 9px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
 tbody tr:hover { background: color-mix(in srgb, var(--accent) 4%, transparent); }
-td.num, th.num { text-align: right; }
+:is(th, td)[data-align="center"] { text-align: center; }
+td.num, th.num, :is(th, td)[data-align="right"] { text-align: right; }
 /* Wide ledgers become one block per row on phones; each cell names its column. */
 @media (max-width: 600px) {
   .stack-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
