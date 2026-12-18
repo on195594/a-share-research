@@ -412,7 +412,7 @@ def program_rows(priced: dict, table: list[dict], market_date: str) -> list[dict
     if implied["vs_peak"] is not None:
         ratio = Decimal(str(implied["vs_peak"])) * 100
         result.append({"id": f"C.{n + len(result) + 1}", "unit": "%",
-                       "label": f"现价隐含{implied['year']}年利润 ÷ 表内最高年利润（{implied['history_peak_year']}年）",
+                       "label": f"现价隐含{implied['year']}年利润 ÷ 历史最高年度利润（{implied['history_peak_year']}年）",
                        "values": {"result": str(ratio.quantize(Decimal("0.01")))}, "exact_values": {"result": str(ratio)},
                        "calculation": common | {"metric": "implied_vs_peak",
                                                 "formula": f"隐含利润 ÷ T.{calc['basis']}[{implied['history_peak_year']}-12-31] × 100"}})

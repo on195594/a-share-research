@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from a_share_research import db, memo, research, research_mcp, research_queries, workspace
+from a_share_research.contract import JUDGMENT_CONTRACT
 from a_share_research.drafts import open_questions
 from a_share_research.material import Material
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
@@ -172,22 +173,18 @@ def submit(session, text: str, decision: dict = DECISION):
     return session._submit({})
 
 
-def answers(probability: float, request: dict, fact: float = 0.9) -> dict:
-    """Support questions get `probability`; is-it-a-fact questions get `fact`."""
-    return {"answers": {k: {"type": "bool", "probability": fact if k.endswith("_fact") else probability}
-                        for k in request["context"]["questions"]},
+def answers(request: dict, contradicted: float = 0.02, absent: float = 0.02, uncited: float = 0.1, only: str = "") -> dict:
+    """The given verdict for cited sentences containing `only`, consistent for the others."""
+    claims = request["context"]["state"].get("claims", {})
+
+    def answer(key: str, question: dict) -> dict:
+        if question["type"] == "bool":
+            return {"type": "bool", "probability": uncited}
+        c, a = (contradicted, absent) if only in claims[key] else (0.02, 0.02)
+        return {"type": "choice", "choice": "consistent", "confidence": 0.5,
+                "probabilities": {"consistent": 1 - c - a, "contradicted": c, "absent": a}}
+    return {"answers": {k: answer(k, q) for k, q in request["context"]["questions"].items()},
             "stop_reason": "stop", "usage": {"input": 1}, "seconds": 0.1, "identity": {"model": "gpt-6-luna"}}
-
-
-def routed(request: dict, support: float, derived: str) -> dict:
-    """Every support question gets `support`; the is-it-a-direct-reading question says no for sentences
-    containing `derived`, the way the classifier marks a comparison or a condition."""
-    result = answers(support, request)
-    statements = request["context"]["state"].get("statements", {})
-    for key, text in statements.items():
-        if derived in text:
-            result["answers"][key]["probability"] = 0.1
-    return result
 
 
 def failed_classifier() -> dict:
@@ -207,41 +204,29 @@ def test_classifier_failure_turns_every_cited_sentence_into_a_doubt(session, con
     assert errors and all(e[0] for e in errors)
 
 
-def test_classifier_routes_unsupported_direct_facts_back_and_comparisons_to_review(session):
-    receipt = submit(session, memo_text().replace("## 经营\n", "## 经营\n前三季度营业收入低于上年同期的 3942.39 亿元。[T.revenue]\n"))
-    results = [routed(request, 0.05, "低于上年同期") for request in receipt["requests"]]
-    receipt = session._classify_result({"results": results})
-    assert receipt["status"] == "rejected" and receipt["stage"] == "support"
-    rejected = {p["where"] for p in receipt["problems"]}
-    comparison = next(e.where for e in session.parsed.entries if "低于" in e.text)
-    assert comparison not in rejected and rejected
-
-    # A sentence citing a calculation is derived whatever the classifier says about it.
-    calc, row = (memo.Entry("body[0]", "t", "t", [{"ref": ref}]) for ref in ("C.1", "T.revenue"))
-    assert research_mcp.support_route(calc, 0.05, 0.9) == "doubt"
-    assert research_mcp.support_route(row, 0.05, 0.9) == "reject"
-
-    receipt = submit(session, memo_text())
-    receipt = session._classify_result({"results": [answers(0.4, r) for r in receipt["requests"]]})
-    assert receipt["status"] == "review" and len(session.doubts) == len([e for e in session.parsed.entries if e.cites])
+@pytest.mark.parametrize("contradicted,absent,reason", [
+    (0.98, 0.01, "可能与所引内容冲突"), (0.4, 0.1, "可能与所引内容冲突"), (0.1, 0.5, "所引内容里可能没有这项事实"), (0.39, 0.49, None)])
+def test_classifier_only_points_the_reviewer_at_a_sentence(session, contradicted, absent, reason):
+    wrong = "前三季度营业收入低于上年同期的 3942.39 亿元。"
+    receipt = submit(session, memo_text().replace("## 经营\n", f"## 经营\n{wrong}[T.revenue]\n"))
+    receipt = session._classify_result({"results": [answers(r, contradicted, absent, only=wrong) for r in receipt["requests"]]})
+    assert receipt["status"] == "review"  # however sure, it never sends the draft back itself
+    assert [(d["sentence"], d["reason"]) for d in session.doubts] == ([(wrong, reason)] if reason else [])
 
 
-def test_low_support_judgments_go_to_review_with_their_evidence(session):
+def test_doubts_go_to_review_with_their_evidence(session):
     receipt = submit(session, memo_text().replace("## 经营\n", "## 经营\n公司已完成核心网改造。\n"))
-    results = [answers(0.05, r, fact=0.2) | {"answers": answers(0.05, r, fact=0.2)["answers"] | {
-        k: {"type": "bool", "probability": 0.9} for k in r["context"]["questions"] if k.startswith("u")}}
-        for r in receipt["requests"]]
-    receipt = session._classify_result({"results": results})
+    receipt = session._classify_result({"results": [answers(r, 0.1, 0.6, uncited=0.9) for r in receipt["requests"]]})
     assert receipt["status"] == "review"
     reasons = [d["reason"] for d in session.doubts]
-    assert reasons.count("未注出处的事实句") == 1
-    assert all(r.startswith("判断、比较") for r in reasons if r != "未注出处的事实句")
-    # The reviewer reads what each doubt cites without opening the files.
+    assert reasons.count("未注出处的事实句") == 1 and len(reasons) == 1 + len([e for e in session.parsed.entries if e.cites])
+    # The reviewer reads what each doubt cites, and from which document, without opening the files.
     assert "23,277,230,794.55" in receipt["prompt"] and "所引内容" in receipt["prompt"]
+    assert "季度报告》第" in receipt["prompt"]
 
 
 def test_items_are_classified_sentence_by_sentence(session):
-    """A checkpoint's fact and its forecast are separate claims; a conditional risk is never a direct fact."""
+    """A checkpoint's fact and its forecast are separate claims."""
     text = memo_text().replace(
         "- 观察年报营业总收入，低于上年的 5235.69 亿元则下调判断。[T.revenue 2025-12-31]",
         "- 上半年营业总收入 3800.99 亿元。[T.revenue 2026-09-30] 预计全年收入继续下降，若跌破区间下沿则下调判断。",
@@ -252,15 +237,14 @@ def test_items_are_classified_sentence_by_sentence(session):
     checkpoint = [e for e in claims if e.where == "checkpoints[0]"]
     assert [e.text for e in checkpoint] == ["上半年营业总收入 3800.99 亿元。"]
     assert session.draft["checkpoints"][0]["forecast"]["metric"] == "T.revenue"
-    receipt = session._classify_result({"results": [routed(r, 0.05, "若") for r in receipt["requests"]]})
-    assert receipt["status"] == "rejected"
-    rejected = {p["where"] for p in receipt["problems"]}
-    assert "checkpoints[0]" in rejected and "risks[0]" not in rejected
+    receipt = session._classify_result({"results": [answers(r, 0.9, only="上半年") for r in receipt["requests"]]})
+    assert receipt["status"] == "review"
+    assert {d["where"] for d in session.doubts} == {"checkpoints[0]"}
 
 
 def test_frozen_submission_and_review_binding(session):
     receipt = submit(session, memo_text())
-    session._classify_result({"results": [answers(0.95, r) for r in receipt["requests"]]})
+    session._classify_result({"results": [answers(r) for r in receipt["requests"]]})
     frozen = (session.workspace.review / "submission" / "report.md").read_text(encoding="utf-8")
     # Editing the workspace after submit changes neither the reviewed copy nor what would publish.
     (session.workspace.author / "report.md").write_text("改过", encoding="utf-8")
@@ -285,7 +269,7 @@ def test_frozen_submission_and_review_binding(session):
 
 def test_review_issue_classification_decides_blocking(session):
     receipt = submit(session, memo_text())
-    session._classify_result({"results": [answers(0.95, r) for r in receipt["requests"]]})
+    session._classify_result({"results": [answers(r) for r in receipt["requests"]]})
     receipt = session._review({"agree": True, "critique": "基本同意", "issues": [
         {"text": "中性情景利润可能偏乐观", "evidence": ""}, {"text": "可补充分红政策", "evidence": ""}]})
     picks = {"i0_category": "judgment", "i1_category": "gap"}
@@ -445,7 +429,7 @@ def test_memo_publication_and_links_through_tools_and_web(server, monkeypatch, t
     assert body["valuation_calc"] == {"not_priced": True, "close": 8.5, "as_of": m.market_date, "rule": "valuation-v1"}
     assert body["open_questions"][0]["where"] == "memo[0]"
     assert [i for i, p in enumerate(body["evidence_index"]) if p.get("question_ids")] == [0, 6]
-    assert body["judgment"]["contract"] == 29 and not {"business", "financial", "body"} & body.keys()
+    assert body["judgment"]["contract"] == JUDGMENT_CONTRACT and not {"business", "financial", "body"} & body.keys()
     assert research_queries.referenced_pdfs(conn) == [ANNUAL.sha256, Q3.sha256]
     principal = api_keys.authenticate(conn, api_keys.create(conn, "memo-tools"))
     ctx = Context(conn, tmp_path, principal)

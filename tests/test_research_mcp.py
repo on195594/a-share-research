@@ -454,7 +454,7 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
 
     rows = {r["id"]: r for r in scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,))}
     assert {k for k, row in rows.items() if row["step"] != "classify"} == {c1, c2, c3, c4}
-    assert [row["step"] for row in rows.values()].count("classify") == 2
+    assert {json.loads(row["identity"])["purpose"] for row in rows.values() if row["step"] == "classify"} == {"support", "issues"}
     for row in rows.values():
         assert tuple(row.keys()) == ("id", "run_id", "step", "usage", "seconds", "error", "created_at", "identity")
     assert [rows[cid]["step"] for cid in (c1, c2, c3, c4)] == ["author", "author", "review", "author"]
@@ -462,7 +462,7 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
     scan_db.commit()
     db_file = scan_db.execute("PRAGMA database_list").fetchone()[2]
     problems, counts = integrity.check(Path(db_file), tmp_path / "pdf")
-    assert counts["calls"] == 6 and [p for p in problems if not p.startswith("PDF ")] == []
+    assert counts["calls"] == len(rows) and [p for p in problems if not p.startswith("PDF ")] == []
 
 
 async def test_finish_review_format_tracks_current_round_review_calls(scan_db):

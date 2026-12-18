@@ -152,11 +152,16 @@ class ReviewInput(Input):
 
 
 CLASSIFIER = {"provider": "openai", "model": "gpt-6-luna"}
-# Support probabilities from the classifier (5.8): below REJECT_BELOW a direct fact goes back to the author,
-# from PASS_AT it passes, anything between (or any comparison, derivation or judgment) goes to the reviewer.
-REJECT_BELOW, PASS_AT = 0.1, 0.7
-DIRECT_AT = 0.5
-CLASSIFY_BATCH = 16
+# The classifier only points the reviewer at sentences to check. It has no authority to return a draft: on fresh reports
+# (2026-12-18) all six sentences it was most sure about were correct. Batches of 16 blur the per-sentence answer.
+DOUBT_AT, ABSENT_AT = 0.4, 0.5
+UNCITED_AT = 0.5
+SUPPORT_VERDICTS = {
+    "consistent": "援引的事实都与证据一致，或句中只有作者的假设、预测、条件与评价",
+    "contradicted": "至少一项援引的事实与证据冲突：数值、指标、主体、期间、单位或变动方向不同",
+    "absent": "没有冲突，但至少一项援引的具体事实在证据里找不到",
+}
+CLASSIFY_BATCH = 4
 # Review rejections the author may answer; the next blocking review ends the run as failed.
 MAX_REVIEW_REJECTIONS = 2
 ISSUE_CATEGORIES = {
@@ -183,11 +188,11 @@ CLASSIFY_RESULT_SCHEMA = {
 
 CONTROL_TOOLS = [
     types.Tool(name="submit", input_schema=SUBMIT_SCHEMA, description=(
-        "冻结工作区中的 report.md 与 decision.json 并提交：程序解析引用、执行机械核查与引文支持核验，通过后交独立复核。"
-        "被复核退回后修订再提交时，可用 responses 按问题编号逐条回应（采纳或附出处反驳）。")),
+        "冻结并提交工作区中的 report.md 与 decision.json。返回退回的问题，或复核结果。"
+        "responses 只用于复核退回后的再次提交：按问题编号写一句已怎样改正，或附引用标记反驳。")),
     types.Tool(name="review_submit", input_schema=REVIEW_SCHEMA, description=(
-        "提交本轮复核：agree 表示是否同意稿件的主要判断，critique 写复核意见（markdown），"
-        "issues 只列会改变行动、估值、预测或事实准确性的问题，每项 text 写问题，evidence 写支撑批评的引用标记（无则留空）。")),
+        "提交本轮复核：agree 是否同意主要判断，critique 复核意见（markdown），"
+        "issues 有证据表明会改变读者决定的错误，没有就给空列表；每项 text 写问题与正确内容，evidence 写引用标记或留空。")),
     types.Tool(name="classify_result", input_schema=CLASSIFY_RESULT_SCHEMA,
                description="runner-only：交回决策模型结果；仅供 runner 使用。"),
     _tool("record_read", "runner-only：记录作者已打开的披露页。", {
@@ -250,32 +255,29 @@ def _batches(questions: dict[str, dict], state: dict[str, dict]) -> list[dict]:
 
 
 def _support_questions(entries: dict[str, memo.Entry], uncited: dict[str, memo.Entry], material: Material) -> list[dict]:
-    questions = {k: {"type": "bool", "instructions": (
-        f"判断报告句子 claims.{k} 是否被 evidence.{k} 完全支持：指标、主体、期间（本报告期/单季与年初至报告期末累计要区分）、"
-        "数值、单位与变动方向都必须一致；括号表示负数；单位换算（元与亿元等）与四舍五入不算不一致；句中的比较或简单推算若可由所给数字直接得出也算支持。"),
-        "criteria": {"true": "所给证据完全支持该句", "false": "证据不支持、只部分支持或与之矛盾"}} for k in entries}
-    # Only a direct reading goes back to the author on low support; anything else goes to the reviewer.
-    questions |= {f"{k}_fact": {"type": "bool", "instructions": (
-        f"判断报告句子 statements.{k}_fact 是否只是直接陈述原文或表格里的事实，而不含比较、推算、条件、预测或观点。"),
-        "criteria": {"true": "只直接陈述已发生的事实", "false": "含比较、推算、条件、预测或观点"}} for k in entries}
+    questions = {k: {"type": "choice", "criteria": SUPPORT_VERDICTS, "instructions": (
+        f"逐项核对报告句子 claims.{k} 援引的事实与 evidence.{k}。援引的事实指已经发生的数值、变动、事件，以及公司披露的内容。"
+        "期间按证据标注核对：表格日期是期末日，单季行的 03-31、06-30、09-30、12-31 依次为第一至第四季度，累计行为年初至该日。"
+        "括号表示负数；单位换算与四舍五入不算冲突；可由所给数字直接算出的比较或推算算一致。"
+        "作者自己的情景假设（含情景表里的利润、倍数、概率）、预测、条件、评价和提醒不是援引的事实，不参与核对。")} for k in entries}
     questions |= {k: {"type": "bool", "instructions": (
-        f"判断报告句子 sentences.{k} 是否陈述了需要出处的具体事实（已发生的经营、财务、公告或行业事实），而不是推断、观点、计划表述或常识。"),
-        "criteria": {"true": "是需要出处的具体事实断言", "false": "是推断、观点或无需出处的表述"}} for k in uncited}
+        f"判断报告句子 sentences.{k} 是否断言了一件具体的、已经发生的事，读者要查公告或报表才能确认它（如某项交易完成、某人任职、某指标上升）。"
+        "小标题、引导句、对研究过程的说明、对公司业务的概括、作者的归纳与评价、假设、预测和条件句都选 false。"),
+        "criteria": {"true": "断言了一件需要出处才能确认的具体往事", "false": "标题、概括、说明、评价、假设、预测或条件"}} for k in uncited}
     return _batches(questions, {
         "claims": {k: e.text for k, e in entries.items()},
         "evidence": {k: memo.evidence_text(e.cites, material) for k, e in entries.items()},
-        "statements": {f"{k}_fact": e.text for k, e in entries.items()},
         "sentences": {k: e.text for k, e in uncited.items()}})
 
 
-def support_route(entry: memo.Entry, support: float, direct: float) -> str:
-    """pass, doubt (to the reviewer) or reject (back to the author): only an unsupported direct reading goes back.
-    A sentence citing a calculation is derived by definition, whatever the classifier says."""
-    if support >= PASS_AT:
-        return "pass"
-    if support < REJECT_BELOW and direct >= DIRECT_AT and not any(c.get("ref", "").startswith("C.") for c in entry.cites):
-        return "reject"
-    return "doubt"
+def _probability(value) -> bool:
+    return type(value) in (int, float) and 0 <= value <= 1
+
+
+def _support_answered(answers: dict, cited: dict, uncited: dict) -> bool:
+    return all(isinstance(a := answers.get(k), dict) and isinstance(p := a.get("probabilities"), dict)
+               and all(_probability(p.get(v)) for v in SUPPORT_VERDICTS) for k in cited) and all(
+        isinstance(a := answers.get(k), dict) and _probability(a.get("probability")) for k in uncited)
 
 
 def _issue_questions(issues: list[dict], memo_text: str) -> list[dict]:
@@ -424,34 +426,22 @@ class ResearchSession:
         return {"status": "classify", "requests": _support_questions(cited, uncited, self.material)}
 
     def _support_result(self, cited: dict[str, memo.Entry], uncited: dict[str, memo.Entry], answers) -> dict:
-        keys = {*cited, *uncited, *(f"{k}_fact" for k in cited)}
-        if answers is None or not all(
-                isinstance(a := answers.get(k), dict) and type(a.get("probability")) in (int, float)
-                and 0 <= a["probability"] <= 1 for k in keys):
+        if answers is None or not _support_answered(answers, cited, uncited):
             # No sentence may disappear when classification fails or returns partial answers.
             self.classify_paths.append("support:error_all_doubtful")
             return self._start_review([{"where": e.where, "sentence": e.text, "reason": "决策模型不可用，未核验引文支持",
                                         "evidence": memo.evidence_text(e.cites, self.material)} for e in (*self.parsed.entries, *uncited.values())])
         self.classify_paths.append("support:classified")
-        rejected, doubts = [], []
+        doubts = []
         for key, entry in cited.items():
-            p = answers[key]["probability"]
-            routed = support_route(entry, p, answers[f"{key}_fact"]["probability"])
-            if routed == "pass":
+            p = answers[key]["probabilities"]
+            if p["contradicted"] < DOUBT_AT and p["absent"] < ABSENT_AT:
                 continue
-            if routed == "reject":
-                rejected.append({"where": entry.where, "excerpt": entry.raw[:160], "problem": (
-                    f"决策模型判断所引内容不支持这句话（支持概率 {p:.2f}）：核对指标、主体、期间、数值与方向是否与所引行一致，"
-                    "改引正确的行或改写这句话")})
-            else:
-                doubts.append({"where": entry.where, "sentence": entry.text, "support": round(p, 2),
-                               "evidence": memo.evidence_text(entry.cites, self.material),
-                               "reason": f"{'判断、比较或推算句，' if p < REJECT_BELOW else ''}决策模型给出的引文支持概率 {p:.2f}"})
+            doubts.append({"where": entry.where, "sentence": entry.text, "support": round(p["consistent"], 2),
+                           "evidence": memo.evidence_text(entry.cites, self.material),
+                           "reason": "可能与所引内容冲突" if p["contradicted"] >= DOUBT_AT else "所引内容里可能没有这项事实"})
         doubts += [{"where": e.where, "sentence": e.text, "reason": "未注出处的事实句", "evidence": ""}
-                   for key, e in uncited.items() if answers[key]["probability"] >= DIRECT_AT]
-        if rejected:
-            self.problems = rejected
-            return {"status": "rejected", "stage": "support", "problems": _public(rejected)}
+                   for key, e in uncited.items() if answers[key]["probability"] >= UNCITED_AT]
         return self._start_review(doubts)
 
     def _start_review(self, doubts: list[dict]) -> dict:

@@ -1,0 +1,10 @@
+{%- if doubts %}
+
+# 疑点句（核对线索）
+{% for d in doubts %}- {{ d.where }}：{{ d.sentence }}（{{ d.reason }}）
+{%- if d.evidence %}
+  所引内容：
+{{ d.evidence | indent(4, true) }}
+{%- endif %}
+{% endfor %}
+{%- endif %}

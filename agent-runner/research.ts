@@ -276,7 +276,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           return {
             messages: [{
               role: "user",
-              content: `预算提醒：剩余模型调用 ${callsLeft} 次、剩余时长约 ${Math.ceil(leftMs / 1000)} 秒，请尽快收口并用 ${author.submit} 提交 report.md 与 decision.json。`,
+              content: `预算提醒：剩余模型调用 ${callsLeft} 次、剩余时长约 ${Math.ceil(leftMs / 1000)} 秒，停止取材，按已有证据定稿并用 ${author.submit} 提交 report.md 与 decision.json。`,
               timestamp: Date.now(),
             }],
           };

@@ -1,4 +1,4 @@
-作者已修订稿件。本轮核对上一轮阻断问题是否解决或被有据反驳，以及修改处和与之关联的结论有无新的错误；可以提出新问题。
+作者已修订。逐条看上一轮退回的错误：改对了，或反驳有据，就算解决。再看改动过的句子和跟着变的数字有没有新错误。两处都没有问题就交空 issues；仍有问题，只写没解决的、改出来的，以及上一轮漏掉的事实、口径或计算错误。critique 按修订后的稿件重写。
 
 # 上一轮阻断问题
 {% for p in previous %}- {{ p.id }}：{{ p.text }}{% if p.evidence %}（证据：{{ p.evidence }}）{% endif %}
@@ -16,15 +16,6 @@
 {{ decision }}
 
 {{ program_valuation }}
-{%- if doubts %}
-
-# 程序列出的疑点句
-{% for d in doubts %}- {{ d.where }}：{{ d.sentence }}（{{ d.reason }}）
-{%- if d.evidence %}
-  所引内容：
-{{ d.evidence | indent(4, true) }}
-{%- endif %}
-{% endfor %}
-{%- endif %}
+{%- include "review_doubts.j2" %}
 
 请调用 review_submit 提交本轮复核。

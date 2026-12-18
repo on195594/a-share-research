@@ -274,7 +274,7 @@ def test_snapshot_renders_for_research_without_account_identity_and_saves_snapsh
     block = evidence_files(aware)['company.md']
     assert block.startswith(evidence_files(blind)['company.md'])
     assert '知仓研究' not in evidence_files(blind)['company.md'] and '知仓研究' in block
-    assert '海缆订单' in block and '受理时在仓' in block and '不能推定企业价值' in block
+    assert '海缆订单' in block and '受理时在仓' in block and '与持仓成本、买入日期、持有天数和仓位无关' in block
     assert 'frozen_at' not in block
     assert 'secret-account' not in block and 'revision_version' not in block
     assert aware.snapshot() != blind.snapshot() and 'sha256' not in aware.snapshot()

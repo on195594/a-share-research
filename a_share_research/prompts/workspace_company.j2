@@ -1,23 +1,23 @@
 # {{ name }}（{{ code }}）
-{% if ownership %}实际控制人：{{ ownership.controller or "未登记名称" }}，企业性质：{{ ownership.type }}（TuShare stock_basic 取数日登记的当前属性，不代表历史各期，不可引证）
+{% if ownership %}实际控制人：{{ ownership.controller or "未登记名称" }}，企业性质：{{ ownership.type }}（TuShare stock_basic 取数日登记的当前属性，仅作背景）
 {% endif %}行情日：{{ market_date }}（财务与行情表在 tables/，原文在 disclosures/，计算结果在 tables/calculations.jsonl）
 {% if question %}
 ## 本次问题
 {{ question }}
 {% endif %}{% if context %}
-## 待核查上下文（不是事实来源）
+## 背景线索（事实另引原文）
 {{ context | tojson }}
 {% endif %}{% if events %}
-## 待核查公告事件（标题命中只说明需要调查；source 为原文编号）
+## 待核查公告事件（按标题命中，内容以原文为准；source 为原文编号）
 {% for event in events %}- {{ event | tojson }}
 {% endfor %}{% endif %}{% if gaps %}
 ## 取数缺口
 {% for gap in gaps %}- {{ gap }}
 {% endfor %}{% endif %}{% if region_mix %}
-## 主营构成（按地区，TuShare fina_mainbz 原表，不可引证；正式引用请核对定期报告原文）
+## 主营构成（按地区，TuShare fina_mainbz 原表，仅作背景；引用时取定期报告原文）
 {% for entry in region_mix.periods %}{{ entry.period }}：{% for row in entry.rows %}{{ row.item }}（{% if row.sales is not none %}收入 {{ "%.2f"|format(row.sales|float) }} 亿元{% endif %}{% if row.cost is not none %}{{ "，" if row.sales is not none }}成本 {{ "%.2f"|format(row.cost|float) }} 亿元{% endif %}{% if row.profit is not none %}{{ "，" if row.sales is not none or row.cost is not none }}毛利 {{ "%.2f"|format(row.profit|float) }} 亿元{% endif %}，{{ row.currency }}）{{ "；" if not loop.last }}{% endfor %}
 {% endfor %}{% endif %}{% if holdings_snapshot %}
-## 知仓研究：受理时冻结的本公司持仓快照（所有者账户记录，不是企业事实来源，不可引证）
+## 知仓研究：受理时冻结的本公司持仓快照（所有者账户记录，仅作背景）
 {{ holdings_snapshot.facts }}
-{% if holdings_snapshot.status == "held" %}受理时在仓。在仓论点只作寻找反证的起点：逐条检验其前提是否已被证据削弱或证伪，不为维持论点而取证。{% elif holdings_snapshot.status == "unheld" %}受理时未持有本公司。{% else %}受理时持仓状态未能核实，不要假定在仓或空仓。{% endif %}持仓成本、买入日期、持有天数与仓位权重不能推定企业价值、目标价或等待价。
+{% if holdings_snapshot.status == "held" %}受理时在仓。逐条检验在仓论点的前提今天是否仍成立，证据削弱或证伪了哪条就直说。{% elif holdings_snapshot.status == "unheld" %}受理时未持有本公司。{% else %}受理时持仓状态未能核实，按未知处理。{% endif %}企业价值与等待价只由公司基本面和估值得出，与持仓成本、买入日期、持有天数和仓位无关。
 {% endif %}

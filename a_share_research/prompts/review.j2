@@ -5,19 +5,10 @@
 {{ decision }}
 
 {{ program_valuation }}
-{%- if doubts %}
-
-# 程序列出的疑点句
-{% for d in doubts %}- {{ d.where }}：{{ d.sentence }}（{{ d.reason }}）
-{%- if d.evidence %}
-  所引内容：
-{{ d.evidence | indent(4, true) }}
-{%- endif %}
-{% endfor %}
-{%- endif %}
+{%- include "review_doubts.j2" %}
 {%- if searches %}
 
 # 本次公告目录检索记录（程序记录的查询范围，不是事实来源，不可引证）
 {% for s in searches %}- {{ s.code }}：{{ s.since }} 至 {{ s.until }}，{{ "标题关键词「" ~ s.query ~ "」" if s.query else "全部标题" }}，扫描目录 {{ s.scanned }} 条，{{ "超出扫描上限，结果被截断" if s.truncated else "未截断" }}
-{% endfor %}未截断且范围覆盖所述的记录可证明查过该范围，不证明没有披露。
+{% endfor %}这些记录说明作者查过哪些范围。
 {%- endif %}

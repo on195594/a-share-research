@@ -37,12 +37,15 @@ def write(session, text=TEXT, **fields):
 
 
 def classified(receipt, *choices):
-    results = []
-    for request in receipt["requests"]:
-        answers = {key: ({"choice": choices[int(key[1:].split("_")[0])]} if q["type"] == "choice"
-                         else {"probability": 0.95}) for key, q in request["context"]["questions"].items()}
-        results.append({"answers": answers, "stop_reason": "stop", "usage": {}, "seconds": 0.1, "identity": {}})
-    return {"results": results}
+    """Every cited sentence consistent; `choices` are the categories of the review issues."""
+    def answer(key, question):
+        if question["type"] == "bool":
+            return {"probability": 0.95}
+        if key.endswith("_category"):
+            return {"choice": choices[int(key[1:].split("_")[0])]}
+        return {"choice": "consistent", "probabilities": {"consistent": 0.96, "contradicted": 0.02, "absent": 0.02}}
+    return {"results": [{"answers": {k: answer(k, q) for k, q in request["context"]["questions"].items()},
+                         "stop_reason": "stop", "usage": {}, "seconds": 0.1, "identity": {}} for request in receipt["requests"]]}
 
 
 def reviewed(session, text=TEXT, **fields):

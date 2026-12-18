@@ -69,7 +69,7 @@ def test_continuation_window_preserves_scoped_search_dates_for_the_subject(conn)
         assert [(s["query"], s["until"], s["truncated"]) for s in baseline["announcement_searches"]] == [
             ("", "2026-10-27", False), ("中标", "2026-10-27", True)]
         question = prior_question(baseline)
-        assert "财报期为 2026-06-30" in question and "公告检索最晚至 2026-10-27" in question
+        assert "2026-06-30 财报" in question and "公告检索至 2026-10-27" in question
 
 
 def test_home_lists_own_research_and_counts_batch_only_companies(conn):

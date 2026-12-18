@@ -259,10 +259,12 @@ def issue_locations(index: list[dict], cites: list[dict]) -> list[int]:
 def evidence_text(cites: list[dict], material: Material) -> str:
     """What the classifier reads as support: cited lines, the cited table periods, calculation results."""
     rows = {r["id"]: r for r in material.table}
+    sources = material.source_registry()
     parts = []
     for cite in cites:
         if "quote" in cite:
-            parts.append(f"{cite['source']}第{cite['page']}页原文：{cite['quote']}")
+            title = sources.get(cite["source"], {}).get("document", {}).get("title", "")
+            parts.append(f"{cite['source']}《{title}》第{cite['page']}页原文：{cite['quote']}")
             continue
         row = rows.get(cite["ref"])
         if row is None:
