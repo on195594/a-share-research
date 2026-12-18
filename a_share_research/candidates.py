@@ -8,7 +8,7 @@ from a_share_research.account import ledger
 from a_share_research.core import boards, stock_codes
 
 
-def library(conn: sqlite3.Connection) -> dict:
+def library(conn: sqlite3.Connection, *, recent: bool = False) -> dict:
     rows, gaps = [], []
     with db.transaction(conn, immediate=False):
         try:
@@ -48,7 +48,10 @@ def library(conn: sqlite3.Connection) -> dict:
                 distance=Decimal(str(close)) / Decimal(str(limit)) - 1 if close and limit else None,
                 blocked_board=boards.LABELS[boards.board(code)] if untradable else None,
                 ready=usable and not gaps and code not in held and not untradable and evidence.is_ready(close)))
-    # Holdings first, then the companies nearest their threshold, then the rest by newest research.
-    rows.sort(key=lambda r: (not r['held'], r['distance'] is None, r['distance'] or 0,
-                             -(r['report']['id'] if r['report'] else 0)))
+    if recent:
+        rows.sort(key=lambda r: (r['report']['created_at'], r['report']['id']) if r['report'] else ('', 0), reverse=True)
+    else:
+        # Within each group use signed distance, with missing comparisons last.
+        rows.sort(key=lambda r: (not r['held'], r['distance'] is None, r['distance'] or 0,
+                                 -(r['report']['id'] if r['report'] else 0)))
     return dict(rows=rows, gaps=gaps)

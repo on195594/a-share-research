@@ -115,7 +115,7 @@ templates.env.filters.update(template_filters.FILTERS)
 ASSET_VERSION = hashlib.sha256(b"".join(path.read_bytes() for path in sorted((HERE / "static").iterdir())
                                         if path.suffix in (".js", ".css"))).hexdigest()[:12]
 templates.env.globals.update(asset_version=ASSET_VERSION, funnel_chart=charts.funnel, citation_link=citation_link,
-                             report_source_view=report_source_view, stance_decision=reading.stance_decision,
+                             report_source_view=report_source_view,
                              batch_status_labels=batches.STATUS_LABELS)
 conn = ThreadLocalConnectionProxy()
 
@@ -409,14 +409,15 @@ async def adjust_policy(request: Request):
 
 
 @pages.get("/research-library")
-def research_library(request: Request, q: str = "", page: int = Query(1, ge=1, le=10000)):
+def research_library(request: Request, q: str = "", page: int = Query(1, ge=1, le=10000), recent: bool = False):
     conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
     q = q.strip()
     if not q:
         from a_share_research import candidates
-        return render(request, "research_library.html", session, q=q, page=page, **candidates.library(conn))
+        return render(request, "research_library.html", session, q=q, recent=recent,
+                      **candidates.library(conn, recent=recent))
     results = reading.library_results(conn, q, page=page)
     unresearched = _unresearched(q) if page == 1 and not results["companies"] else []
     return render(request, "research_library.html", session, q=q, page=page, **results,
@@ -553,6 +554,9 @@ def report_page(request: Request, report_id: int):
         return message(request, session, "报告尚未就绪", "报告尚未就绪或状态不一致", 409)
     latest = reading.latest_reports(conn, codes=[row['code']]) if run['kind'] == 'research' else []
     newer_report = latest[0] if latest and latest[0]['id'] > report_id else None
+    last_passed = None
+    if not row['passed'] and latest and latest[0]['id'] == report_id:
+        last_passed = reading.last_passed_report(conn, row['code'])
     body = report_body.load_report_body(row["body"])
     feedback = json.loads(run["request"])["feedback"] if run["intent"] == "feedback" else None
     feedback_label = ""
@@ -565,16 +569,22 @@ def report_page(request: Request, report_id: int):
             feedback_label += f"第 {int(index[:-1]) + 1} 条"
     evidence = reading.evidence_context(body, row['coverage'])
     comparison = reading.compare_with_parent(conn, row, body, run)
+    mode = service.mode_view(run["request"])
+    replay_of = body.get("replay_of") or run["replay_of"]
+    judgment = reading.report_judgment(row, body)
+    if run["kind"] == "research" and mode["input_mode"] == "blind":
+        head = dict(row) | {"intent": run["intent"], "replay_of": replay_of}
+        judgment["decision_change"] = reading.decision_change(conn, head, judgment, comparison)
     rows = {r["id"]: r for r in body["table"]}
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
     return render(request, "report.html", session, report=row, body=body["stored"], evidence=evidence, run=run,
-                  newer_report=newer_report,
+                  judgment=judgment, newer_report=newer_report, last_passed=last_passed,
                   source_view=report_source_view(body, (json.loads(run["material"] or "{}") or {}).get("data")),
                   figures=charts.financial_charts(body, fin), vitals=charts.vitals(body["series"]),
                   peer_snapshots=reading.peer_snapshots(body) if row['passed'] else [],
                   retry=service.retry_view(run),
                   feedback=feedback, feedback_label=feedback_label, comparison=comparison,
-                  replay_of=body.get("replay_of") or run["replay_of"], mode=service.mode_view(run["request"]),
+                  replay_of=replay_of, mode=mode,
                   holdings_actions=_holdings_actions(request),
                   rows=rows, request_id=uuid.uuid4().hex,
                   market=[r for r in body["table"] if r["id"].startswith("M.")],

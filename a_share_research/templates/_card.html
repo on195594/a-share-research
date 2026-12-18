@@ -14,6 +14,13 @@
 <span class="badge-verdict">{{ verdict_pips(verdict) }}{{ verdict }}</span>
 {%- endmacro %}
 
+{% macro decision_change(change) -%}
+<p class="decision-change">
+  <a href="/reports/{{ change.id }}">{{ '独立二检对照首卡' if change.independent else '对照前报' }} #{{ change.id }}</a>
+  {% for item in change.changes %}<span>{{ item }}</span>{% else %}<span>覆盖期、判断、立场与门槛未变</span>{% endfor %}
+</p>
+{%- endmacro %}
+
 {% macro dates(c, due, from_batch=false) %}
 {% set created_day = c.created_at[:10] if c.created_at else '' %}
 <p class="card-meta">{% if created_day %}<span class="date">研究于 <time datetime="{{ created_day }}">{{ created_day }}</time></span>{% endif %}<span class="date">资料至 {{ c.coverage or '未记录' }}</span>{% if from_batch %}<span>来自初筛</span>{% endif %}</p>
@@ -95,10 +102,7 @@
   {{ coverage_note(c.consensus) }}
   {% if c.verdict %}{{ verdict_scale(c.verdict) }}{% endif %}
   <p class="card-thesis">{% if not c.verdict %}研究判断：{% endif %}{{ c.summary or '本报告未记录一句话结论，请阅读正文与反证。' }}</p>
-  {% if c.decision_change is defined and c.decision_change %}
-  {% set change = c.decision_change %}
-  <p class="decision-change"><a href="/reports/{{ change.id }}">{{ '独立二检对照首卡' if change.independent else '对照前报' }} #{{ change.id }}</a><br>{{ change.changes|join('；') or '覆盖期、判断、立场与门槛未变' }}</p>
-  {% endif %}
+  {% if c.decision_change %}{{ decision_change(c.decision_change) }}{% endif %}
   {{ cautions(c) }}
   {% if c.stance %}<section class="card-section" aria-label="报告时点研究立场">
     <p><strong>报告时点研究立场：{{ c.stance.action }}</strong></p>

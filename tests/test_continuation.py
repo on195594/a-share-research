@@ -3,13 +3,13 @@
 Records come from the production database and the isolated K2 validation copies (see the data file).
 """
 
-import re
 import json
 import sys
 from contextlib import closing
 from pathlib import Path
 
 import pytest
+from bs4 import BeautifulSoup
 from markupsafe import escape
 
 from a_share_research import db, reading
@@ -215,16 +215,22 @@ def test_continuation_answer_is_never_folded_and_company_card_links_to_it(conn):
 
 
 def test_report_header_compares_with_the_parent_and_links_it_only_when_finished(web, owner_request):
+    def header(report_id):
+        response = web.report_page(owner_request(f"/reports/{report_id}"), report_id)
+        return BeautifulSoup(response.body, "html.parser").select_one("#summary")
+
     for report_id in (9, 11, 39):
         report = web.conn.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone()
         old = reading.comparison(web.conn, report)["old"]
-        page = web.report_page(owner_request(f"/reports/{report_id}"), report_id).body.decode()
-        assert f'对照 <a href="/reports/{old["id"]}">' in page and '<a href="#comparison">前后变化</a>' in page
+        page = header(report_id)
+        assert page.select_one(f'.decision-change a[href="/reports/{old["id"]}"]')
+        assert "未变" in page.select_one(".decision-change").get_text()
+        assert "前后变化" in page.select_one("details#comparison > summary").get_text()
     # Marked variant: the parent's run still running, so its page would answer 409.
     web.conn.execute("UPDATE runs SET status='running' WHERE id=(SELECT run_id FROM reports WHERE id=?)", (old["id"],))
-    page = web.report_page(owner_request("/reports/39"), 39).body.decode()
-    line = re.search(r'<p class="small prior-line">.*?</p>', page, re.S).group(0)
-    assert '尚未就绪 → 本次' in line and '/reports/' not in line
+    page = header(39)
+    assert '尚未就绪' in page.get_text() and not page.select_one('.decision-change')
+    assert not page.select_one(f'a[href="/reports/{old["id"]}"]')
 
 
 def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(conn):

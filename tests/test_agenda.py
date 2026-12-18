@@ -3,7 +3,7 @@ import json
 from copy import deepcopy
 
 import pytest
-from markupsafe import escape
+from bs4 import BeautifulSoup
 
 from a_share_research import db, reading, service
 from a_share_research.checking import check
@@ -186,10 +186,10 @@ def test_the_report_page_shows_old_wording_status_and_sources_and_older_reports_
                                         market=[], fin=[])
     body = continuation_body([{"ref": "risks[0]", "status": "仍存在", "text": "风险条件还在，结果尚未体现。", "cites": BODY[39]["risks"][0]["cites"]}])
     html = page(body, reading.prior_agenda(conn, body))
-    section = html[html.index('<section id="prior-status"'):]
-    section = section[:section.index("</section>")]
-    assert 'id="claim-prior_status-0"' in section and "仍存在" in section and "旧风险第 1 条" in section
-    assert str(escape(BODY[37]["risks"][0]["text"])) in section and 'class="source"' in section
+    section = BeautifulSoup(html, "html.parser").select_one("details#prior-status")
+    assert section.select_one("#claim-prior_status-0 details.source")
+    assert "仍存在" in section.text and "旧风险第 1 条" in section.text
+    assert BODY[37]["risks"][0]["text"] in section.text
     assert 'href="#prior-status"' in html
     assert 'id="prior-status"' not in page(BODY[39], [])
     conn.close()

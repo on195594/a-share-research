@@ -105,6 +105,27 @@ document.addEventListener("pointerout", (event) => {
   if (figure && event.pointerType === "mouse" && !figure.contains(event.relatedTarget)) readout(figure, null);
 });
 
+// A library link may open in a new tab. Preserve the referring search or ordering without
+// storing search terms in the report URL, and only ever link back to the local library.
+const libraryBack = document.querySelector(".library-back");
+if (libraryBack && document.referrer) {
+  const from = new URL(document.referrer);
+  if (from.origin === location.origin && from.pathname === libraryBack.pathname) {
+    libraryBack.search = from.search;
+    if (from.searchParams.has("q")) {
+      libraryBack.querySelector("span").textContent = "返回搜索结果";
+      libraryBack.setAttribute("aria-label", "返回搜索结果");
+      libraryBack.hash = "results";
+    }
+  }
+}
+
+// The query flags open these disclosures on the server without JS. Stay on this
+// document when possible so checking a source never discards a follow-up draft.
+for (const link of document.querySelectorAll('.report a[href^="?scope=1#"], .report a[href^="?evidence=1#"]')) {
+  link.setAttribute("href", link.hash);
+}
+
 // A link to a claim or data block inside a folded <details> opens every fold around it.
 function reveal() {
   let id;
@@ -168,35 +189,37 @@ const tocLinks = [...document.querySelectorAll(".toc a[href^='#']")];
 if (tocLinks.length) {
   const byId = new Map(tocLinks.map((a) => [a.getAttribute("href").slice(1), a]));
   const targets = [...byId.keys()].map((id) => document.getElementById(id)).filter(Boolean);
-  const stickyNav = tocLinks[0].closest("nav");
   let lockedUntil = 0;
   let rafId = 0;
+  let active;
   const activate = (id) => {
-    if (!id) return;
-    tocLinks.forEach((a) => {
-      const on = a.getAttribute("href") === `#${id}`;
-      a.classList.toggle("active", on);
-      const toc = a.closest(".toc");
-      if (on && toc && toc.scrollWidth > toc.clientWidth) {
-        const left = a.offsetLeft - toc.offsetLeft;
-        const fade = left + a.offsetWidth < toc.scrollWidth - 2 ? 32 : 0;
-        if (left < toc.scrollLeft) {
-          toc.scrollLeft = Math.max(0, left - 20);
-        } else if (left + a.offsetWidth > toc.scrollLeft + toc.clientWidth - fade) {
-          toc.scrollLeft = Math.min(toc.scrollWidth - toc.clientWidth, left + a.offsetWidth - toc.clientWidth + fade + 12);
-        }
-        markTocOverflow(toc);
-      }
-    });
+    const a = byId.get(id);
+    if (!a) return;
+    if (active !== a) {
+      active?.removeAttribute("aria-current");
+      a.setAttribute("aria-current", "location");
+      active = a;
+    }
+    const toc = a.closest(".toc");
+    if (toc.scrollWidth <= toc.clientWidth) return;
+    const left = a.offsetLeft - toc.offsetLeft;
+    const fade = left + a.offsetWidth < toc.scrollWidth - 2 ? 32 : 0;
+    if (left < toc.scrollLeft) {
+      toc.scrollLeft = Math.max(0, left - 20);
+    } else if (left + a.offsetWidth > toc.scrollLeft + toc.clientWidth - fade) {
+      toc.scrollLeft = Math.min(toc.scrollWidth - toc.clientWidth, left + a.offsetWidth - toc.clientWidth + fade + 12);
+    }
+    markTocOverflow(toc);
   };
   const syncActive = () => {
     rafId = 0;
     if (!targets.length || performance.now() < lockedUntil) return;
     // A short final chapter never reaches the offset line, so the page bottom selects it.
-    if (window.innerHeight + Math.ceil(window.scrollY) >= document.documentElement.scrollHeight - 24) {
+    if (window.scrollY > 0 && window.innerHeight + Math.ceil(window.scrollY) >= document.documentElement.scrollHeight - 24) {
       return activate(targets[targets.length - 1].id);
     }
-    const offset = (stickyNav?.offsetHeight || 48) + 28;
+    // The report index moves to the side on wide screens. Follow the same inset as native anchors.
+    const offset = parseFloat(getComputedStyle(targets[0]).scrollMarginTop) + 12;
     let current = targets[0].id;
     for (const el of targets) {
       if (el.getBoundingClientRect().top <= offset) current = el.id;
@@ -207,12 +230,14 @@ if (tocLinks.length) {
   tocLinks.forEach((a) => {
     a.addEventListener("click", () => {
       lockedUntil = performance.now() + 350;
-      activate(a.getAttribute("href").slice(1));
+      if (a.hash === location.hash) reveal();
+      activate(a.hash.slice(1));
     });
   });
   window.addEventListener("scroll", () => {
     if (!rafId) rafId = requestAnimationFrame(syncActive);
   }, { passive: true });
+  window.addEventListener("resize", syncActive);
   syncActive();
 }
 

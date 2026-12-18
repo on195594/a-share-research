@@ -273,6 +273,9 @@ def test_unlocatable_review_findings_preserve_no_claims(where):
 
 
 def test_review_targets_are_canonical_and_empty_facts_are_not_endorsed():
+    from support.continuation import RECORDS
+    from support.templates import render
+
     captured = json.loads((Path(__file__).parent / "data/603606-review.json").read_text())
     # Structural variations of the captured location, using its unchanged real claims.
     issue = captured["problems"][0] | {"where": "risks[02] / missing"}
@@ -280,11 +283,9 @@ def test_review_targets_are_canonical_and_empty_facts_are_not_endorsed():
     issue = issue | {"where": "risks"}
     facts = _verified_facts(captured["report"], [issue], reviewed=True)
     assert facts == {}
-    # Render the actual failure-notice fragment without inventing report metadata.
-    template = (Path(__file__).parents[1] / "a_share_research/templates/report.html").read_text()
-    notice = template[template.index("{% if report.passed %}"):template.index('{% if body.question %}<p class="small">研究问题')]
-    html = Environment(autoescape=True).from_string(notice).render(
-        report={"passed": False}, body={"facts": facts, "facts_reviewed": True})
+    record = next(r["report"] for r in RECORDS if r["report"]["id"] == 39)
+    html = render("report.html", report=record | {"passed": False}, body={"facts": facts, "facts_reviewed": True},
+                  rows={}, comparison=None, retry={"label": "重新运行这次研究"})
     assert "也未保留可单独展示的事实条目" in html
     assert "仅保留本次" not in html
 

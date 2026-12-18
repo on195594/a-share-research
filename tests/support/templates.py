@@ -16,13 +16,15 @@ ENV.globals["asset_version"] = "test"
 # web.py renders through TemplateResponse, which always supplies request to base.html.
 ENV.globals["request"] = Request({"type": "http", "path": "/", "query_string": b"", "headers": []})
 ENV.globals.update(report_source_view=report_source_view, citation_link=citation_link,
-                   stance_decision=reading.stance_decision, batch_status_labels=batches.STATUS_LABELS)
+                   batch_status_labels=batches.STATUS_LABELS)
 
 
 def render(name: str, **context) -> str:
     if name == 'report.html':
         context.setdefault('run', {'intent': 'user_question'})
-        context['evidence'] = reading.evidence_context(read_body(context['body']), context['report'].get('period'))
+        body = read_body(context['body'])
+        context['evidence'] = reading.evidence_context(body, context['report'].get('period'))
+        context['judgment'] = reading.report_judgment(context['report'], body)
         context.setdefault('mode', {'input_mode': 'blind', 'holdings_snapshot': None})
     return ENV.get_template(name).render(csrf="", steps={}, request_id="r", **context)
 

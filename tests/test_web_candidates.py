@@ -30,24 +30,31 @@ def test_stock_decision_delta_only_uses_a_linked_blind_baseline(reading_server, 
     monkeypatch.setattr(db, 'now', lambda: '2026-11-05T16:00:00+08:00')
     _, first, _, follow = json.loads((DATA / 'valuation-warning-reports-20261105.json').read_text())['reports'][:4]
     original = publish(conn, first, 'first')
-    publish(conn, follow, 'unrelated')
+    unrelated = publish(conn, follow, 'unrelated')
     def page():
         return BeautifulSoup(client.get('/stock/002946').text, 'html.parser')
+    def detail(report_id):
+        return BeautifulSoup(client.get(f'/reports/{report_id}').text, 'html.parser')
     assert not page().select('.decision-change')
+    assert not detail(unrelated).select('.decision-change, #comparison')
     linked = follow | {'body': follow['body'] | {'parent_report_id': original}}
-    publish(conn, linked, 'linked')
+    report_id = publish(conn, linked, 'linked')
     saved = page()
     change = saved.select_one('.decision-change')
     assert change and change.a['href'] == f'/reports/{original}' and '门槛' in change.get_text()
+    summary = detail(report_id).select_one('#summary')
+    assert summary.select_one('.decision-change') == change
+    assert summary.select_one('.conclusion').text == saved.select_one('.card-thesis').text
     assert saved.select_one('details#records:not([open]) a[href="/reports/%s"]' % original)
     assert saved.select_one('.card-thesis') and saved.select_one('.card-section strong')
     secret = publish(conn, first, 'aware', run_request=UserQuestionRun(holdings_context=True))
-    publish(conn, follow | {'body': follow['body'] | {'parent_report_id': secret}}, 'mixed')
+    mixed = publish(conn, follow | {'body': follow['body'] | {'parent_report_id': secret}}, 'mixed')
     assert not page().select('.decision-change')
+    assert not detail(mixed).select('.decision-change')
 
 
 def test_research_library_table_shows_holdings_and_closes_against_the_lower_threshold(reading_server, tmp_path, monkeypatch):
-    conn, client, url, *_ = reading_server
+    conn, client, url, first_id = reading_server
     assert client.get('/research-library', follow_redirects=False).headers['location'] == '/login'
     client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
     monkeypatch.setattr(db, 'now', lambda: '2026-11-05T16:00:00+08:00')
@@ -103,10 +110,23 @@ def test_research_library_table_shows_holdings_and_closes_against_the_lower_thre
     for expected in ('29.25', '29.79', '-1.8%', repeat['verdict']):
         assert expected in zijin_row, expected
     assert row('601899').select_one(f'a[href="/reports/{report}"]') and '开仓就绪' not in zijin_row
-    # Below-threshold companies follow the holding, nearest-to-deepest; unpriced research comes last.
+    # Signed distances sort from low to high after the holding. Unpriced research comes last.
     assert codes[1:3] == ['002946', '601899'] and codes[-1] == '600519'
     assert '17.74' in row('002946').text and '开仓就绪' not in row('002946').text
     assert '科创板不可交易' in row('688578').text
+    assert row('601899').select_one('time')['datetime'] == '2026-11-05'
+    assert zijin['body']['market_date'] in row('601899').select_one('.close').text
+
+    # Research time wins over insertion order. Equal timestamps use the newest record first.
+    conn.execute("UPDATE reports SET created_at='2026-11-05T16:01:00+08:00' WHERE id=?", (first_id,))
+    recent = BeautifulSoup(client.get('/research-library?recent=1').text, 'html.parser')
+    assert recent.select_one('.library-sort [aria-current]')['href'] == '/research-library?recent=1'
+    assert [a['href'].split('/')[2] for a in recent.select('main tbody th a')] == [
+        '600519', '688578', '002946', '601899', '603606']
+    # The name and a risk paragraph both match. Keep the paragraph under one report link.
+    matches = BeautifulSoup(client.get('/research-library', params={'q': '紫金'}).text, 'html.parser')
+    assert len(matches.select(f'a[href="/reports/{report}"]')) == 1
+    assert matches.select_one(f'a[href^="/reports/{report}?claim=risks:"] mark').text == '紫金'
 
     # A failed announcement scan keeps the research listed but never ready.
     conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('failed',?,?)", (db.now(), json.dumps({

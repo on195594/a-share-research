@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from a_share_research.oauth_store import token_hash
 from support.batches import LARGE_RULE, groups
-from support.delivery import FAILURE
+from support.delivery import FAILURE, saved
 from support.templates import ENV, TEMPLATES
 from support.web import page_request
 from bs4 import BeautifulSoup
@@ -339,6 +339,36 @@ def test_stock_page_renders_disclosure_checks_and_recovers(reading_server, monke
     assert '同一披露版本内容冲突' in page.text and '观测值 无可判数值' in page.text
 
 
+def test_library_groups_matches_and_keeps_a_failed_review_separate(web, owner_request):
+    from urllib.parse import urlsplit
+
+    # This archived failure predates the optional facts block.
+    run, failed = saved(web.conn, passed=False)
+    before = web.conn.total_changes
+    response = web.research_library(owner_request('/research-library'), q='东方电缆 现金流', page=1)
+    listing = BeautifulSoup(response.body, 'html.parser')
+    assert len(listing.select('main a[href="/stock/603606/overview"]')) == 1
+    assert len(listing.select('main a[href="/reports/39"]')) == 1
+    assert len(listing.select(f'main a[href="/reports/{failed}"]')) == 1
+    matches = listing.select('a.hit-excerpt')
+    assert len(matches) == 4 and all('现金流' in link.mark.text for link in matches)
+    target = urlsplit(matches[0]['href'])
+    assert target.path == '/reports/39'
+    report = web.report_page(owner_request(target.path, query=target.query), 39)
+    page = BeautifulSoup(report.body, 'html.parser')
+    assert page.select_one(f'#{target.fragment} details.source[open]')
+    assert page.select_one(f'#summary a[href="/reports/{failed}"]')
+
+    response = web.report_page(owner_request(f'/reports/{failed}'), failed)
+    assert response.status_code == 200
+    failure = BeautifulSoup(response.body, 'html.parser')
+    assert '上次通过复核' in failure.select_one('#summary a[href="/reports/39"]').text
+    assert not failure.select('.conclusion, .decision-change, #stance, #valuation, #business, #risks')
+    assert FAILURE['problems'][0]['problem'] in failure.select_one('#research-scope').text
+    assert failure.select_one(f'form[action="/runs/{run}/retry"]')
+    assert web.conn.total_changes == before
+
+
 def test_research_library_missing_verdict_keeps_clickable_report_text():
     from support.templates import render
     report = {'id': 7, 'code': '600519.SH', 'name': '贵州茅台', 'passed': 1, 'verdict': None,
@@ -349,7 +379,8 @@ def test_research_library_missing_verdict_keeps_clickable_report_text():
         code='600519', name='贵州茅台', held=False, report=report, close=None, close_date=None,
         threshold=None, distance=None, blocked_board=None, ready=False)])
     for html in (found, table):
-        assert 'href="/reports/7"' in html and '>查看报告</a>' in html
+        link = BeautifulSoup(html, 'html.parser').select_one('a[href="/reports/7"]')
+        assert link and link.get_text(' ', strip=True) == '查看报告 2026-11-22'
 
 
 def test_remember_device_control_is_on_connections(reading_server):
@@ -476,25 +507,26 @@ def test_method_page_requires_login_and_serves_reviewed_cards(reading_server, mo
     assert client.get('/methods/unknown-slug').status_code == 404
 
 
-def test_report_stance_wait_line_escapes_without_safe():
-    template_text = (ROOT / 'a_share_research/templates/report.html').read_text(encoding='utf-8')
-    assert '| safe' not in template_text
-    snippet = template_text[template_text.index('{% set show_wait_price ='):template_text.index('{% if sd and sd.has_prices %}')]
-    tpl = ENV.from_string(snippet)
-    html_both = tpl.render(
-        body={'stance': {'action': '等价格'}},
-        sc={'price': 123.45, 'valid_until': '2026-12-31<script>x</script>'},
-        sd=None, rows={},
-    )
-    assert '期望回报门槛价 <span class="num">123.45</span> 元，有效至 2026-12-31&lt;script&gt;x&lt;/script&gt;' in html_both
-    assert '<script>' not in html_both
-    html_until_only = tpl.render(
-        body={'stance': {'action': '等价格'}},
-        sc={'price': 123.45, 'valid_until': '2026-12-31'},
-        sd={'has_prices': True}, rows={},
-    )
-    assert '（有效至 2026-12-31）' in html_until_only
-    assert '门槛价' not in html_until_only
+def test_report_wait_price_is_shown_once_and_validity_is_escaped():
+    from support.templates import render
+    from support.valuation import RECORD
+
+    body = dict(stance=dict(action='等价格', text='', cites=[]),
+                stance_calc=dict(action='等价格', price=123.45, valid_until='2026-12-31<script>x</script>'))
+
+    def header():
+        html = render('report.html', report=RECORD | {'passed': True}, body=body, rows={}, comparison=None)
+        return BeautifulSoup(html, 'html.parser').select_one('#summary')
+
+    single = header()
+    assert not single.select('script') and '&lt;script&gt;x&lt;/script&gt;' in str(single)
+    assert '期望回报门槛价 123.45 元，有效至 2026-12-31<script>x</script>' in single.get_text()
+    body['stance_calc']['valid_until'] = '2026-12-31'
+    body['valuation_calc'] = dict(rule='valuation-v1', close=125)
+    paired = header()
+    assert '（有效至 2026-12-31）' in paired.get_text()
+    assert '门槛价' not in paired.select_one('.stance-action').get_text()
+    assert paired.get_text().count('123.45') == 1 and '123.45' in paired.select_one('dl').get_text()
 
 
 def test_report_and_usage_pages_total_model_requests_by_month(web, owner_request):

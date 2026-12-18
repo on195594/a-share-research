@@ -440,7 +440,7 @@ def compare_with_parent(conn, report, body: report_body.Report, run) -> dict:
         return {'parent_report_id': None, 'baseline_status': 'not_linked',
                 'reason': '未记录明确关联的原报告，不能按研究时间自动配对。'}
     old = conn.execute('SELECT r.id, r.run_id, r.code, r.name, r.period, r.passed, r.verdict, r.created_at,'
-                       ' r.coverage, r.body, u.request, u.status'
+                       f' r.coverage, r.body, u.request, u.status, ({research_queries.BLIND_FORMAL_REPORT}) AS blind_formal'
                        ' FROM reports r JOIN runs u ON u.id = r.run_id'
                        ' WHERE r.id = ?', (parent,)).fetchone()
     if old is None or old['code'] != report['code']:
@@ -519,12 +519,20 @@ def without_verdict(summary: str, verdict: str | None) -> str:
     return summary
 
 
+def report_judgment(report, body: report_body.Report) -> dict:
+    """Use the same frozen judgment in the report and its company card."""
+    passed = bool(report['passed'])
+    verdict = report['verdict'] if passed and report['verdict'] in report_body.VERDICTS else None
+    return dict(passed=passed, verdict=verdict,
+                summary=without_verdict(body.get('summary') or '', verdict) if passed else '',
+                stance=stance_decision(body['stance'], body['stance_calc'], body['valuation_calc']) if passed else None)
+
+
 def card(report, body: report_body.Report, last_passed=None, *, checks: list[dict] | None = None) -> dict:
     """Project the saved investment card. A failed review hides conclusions and figures and dates any prior pass separately."""
     report = dict(report)  # sqlite3.Row has no .get
-    passed = bool(report['passed'])
-    verdict = report['verdict'] if passed and report['verdict'] in report_body.VERDICTS else None
-    summary = without_verdict(body.get('summary') or '', verdict) if passed else ''
+    judgment = report_judgment(report, body)
+    passed = judgment['passed']
 
     def texts(key):
         return [i['text'] for i in body[key] if i['text'].strip()] if passed else []
@@ -560,21 +568,19 @@ def card(report, body: report_body.Report, last_passed=None, *, checks: list[dic
             for label, group in CARD_DIMENSIONS]
     dims.append({'label': '估值', 'metrics': [metrics[k] for k, _ in CARD_MARKET if k in metrics]})
     dims = [d for d in dims if any(m['value'] is not None or m['unavailable'] for m in d['metrics'])]
-    bucket = verdict or '复核未通过'
+    bucket = judgment['verdict'] or '复核未通过'
     created_at = report.get('created_at') or ''
     coverage = report.get('coverage') or (latest or report.get('period'))
     calc = body['valuation_calc'] if passed else None
     period_label = (f"{latest[2:4]}年{charts.CUMULATIVE.get(latest[5:], latest[5:])}"
                     if latest and len(latest) >= 7 and latest[:4].isdigit() else (latest or None))
-    return {'id': report['id'], 'code': report['code'], 'name': report['name'], 'passed': passed,
-            'verdict': verdict, 'bucket': bucket, 'summary': summary,
+    return {'id': report['id'], 'code': report['code'], 'name': report['name'], **judgment, 'bucket': bucket,
             'consensus': calc.get('consensus') if calc else None,
             'risks': texts('risks'), 'checkpoints': texts('checkpoints'), 'dims': dims,
             'checks': check_views,
             'open_questions': body['open_questions'] if passed else [],
             'boundary': stances.on_boundary(calc) if passed else None,
             'flip_distance': stances.flip_distance(calc) if passed else None,
-            'stance': stance_decision(body['stance'], body['stance_calc'], calc) if passed else None,
             'stance_market_date': day if passed else None,
             'figures': [metrics[k] for k in CARD_KEYS if k in metrics],
             'period': period_label, 'created_at': created_at, 'coverage': coverage,
@@ -597,20 +603,22 @@ def decision_change(conn, head, card, comparison) -> dict | None:
         if evidence.status != '已独立二检':
             return None
         baseline = evidence.cards[1]['report_id']
-    elif comparison and comparison.get('old_ready') and comparison.get('new_ready'):
-        baseline = comparison['parent_report_id']
+        fields = ('stance', 'stance_calc', 'valuation_calc')
+        old = conn.execute(f"""SELECT r.id,r.verdict,r.coverage,r.period,{research_queries.report_fields_sql(fields)} AS fields
+            FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.id=? AND r.company_key=? AND {research_queries.BLIND_FORMAL_REPORT}""",
+            (baseline, stock_codes.normalize_key(head['code']))).fetchone()
+        if not old:
+            return None
+        body = report_body.load_report_body(old['fields'], fields=fields)
+    elif comparison and comparison.get('new_ready') and comparison['old']['blind_formal']:
+        old = comparison['old']
+        body = old['body']
     else:
         return None
-    old = conn.execute(f"""SELECT r.id,r.verdict,r.coverage,r.period,{research_queries.report_fields_sql(('stance', 'stance_calc', 'valuation_calc'))} AS fields
-        FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.id=? AND r.company_key=? AND {research_queries.BLIND_FORMAL_REPORT}""",
-        (baseline, stock_codes.normalize_key(head['code']))).fetchone()
-    if not old:
-        return None
-    body = report_body.load_report_body(old['fields'], fields=('stance', 'stance_calc', 'valuation_calc'))
     previous = stance_decision(body['stance'], body['stance_calc'], body['valuation_calc']) or {}
     current = card['stance'] or {}
     changes = []
-    for label, before, after in [('覆盖期', old['coverage'] or old['period'], card['coverage'] or head['period']),
+    for label, before, after in [('覆盖期', old['coverage'] or old['period'], head['coverage'] or head['period']),
                                  ('判断', old['verdict'], card['verdict']),
                                  ('立场', previous.get('action'), current.get('action')),
                                  ('门槛', previous.get('hurdle'), current.get('hurdle'))]:
@@ -619,7 +627,7 @@ def decision_change(conn, head, card, comparison) -> dict | None:
         if label == '门槛':
             before, after = (f'{v:.2f} 元' if v is not None else '未记录' for v in (before, after))
         changes.append(f"{label} {before or '未记录'} → {after or '未记录'}")
-    return dict(id=baseline, independent=independent, changes=changes)
+    return dict(id=old['id'], independent=independent, changes=changes)
 
 
 VALUATION = ("M.pe_ttm", "M.pb", "M.dv_ttm")
@@ -697,6 +705,11 @@ def queue_blockers(conn, kind: str = "research") -> dict[str, int]:
 def report(conn, report_id: int):
     return conn.execute("SELECT id, run_id, code, name, period, passed, verdict, created_at,"
                         " coverage, body FROM reports WHERE id = ?", (report_id,)).fetchone()
+
+
+def last_passed_report(conn, code: str):
+    return conn.execute(f"SELECT id, created_at FROM reports WHERE id = ({research_queries.LATEST_FORMAL_REPORT_ID})",
+                        (stock_codes.normalize_key(code),)).fetchone()
 
 
 def report_run(conn, run_id: int):
