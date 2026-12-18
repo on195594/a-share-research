@@ -70,7 +70,7 @@ def test_owner_form_replays_the_accepted_short_name_during_directory_outage(web,
     origin = {'Origin': web.settings.base_url}
     with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as browser:
         assert browser.post('/auth/dev', headers=origin).status_code == 303
-        form = browser.get('/').context
+        form = browser.get('/research').context
         args = {'csrf': form['csrf'], 'request_id': form['request_id'], 'q': company['zwjc'][:2], 'again': '1'}
         accepted = browser.post('/research', headers=origin, data=args)
         assert accepted.status_code == 303

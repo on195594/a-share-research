@@ -28,10 +28,39 @@ def test_historical_feedback_stays_readable_but_never_retries(web):
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before
 
 
-def test_home_retains_typed_question_on_error():
-    question = '现金流是否一致？'
-    html = render('home.html', companies=[], active=[], batch=None, error='请重新选择', question=question)
-    assert question in html and '请重新选择' in html
+def test_new_research_tab_keeps_choices_recent_report_and_retry_off_home(server, monkeypatch):
+    conn, client, url = server
+    origin = {'Origin': url}
+    assert client.get('/research').headers['location'] == '/login'
+    assert client.post('/auth/dev', headers=origin).status_code == 303
+    home = BeautifulSoup(client.get('/').text, 'html.parser')
+    assert home.select_one('nav a[href="/research"]').text == '新研究'
+    assert not home.select_one('form[action="/research"]')
+    page = BeautifulSoup(client.get('/research').text, 'html.parser')
+    assert page.select_one('nav [aria-current="page"]')['href'] == '/research'
+    form = page.select_one('form[action="/research"]')
+    args = {field['name']: field['value'] for field in form.select('input[type="hidden"]')}
+    directory = {code: dict(code=code, zwjc=name) for code, name in [('688001', '示例新材'), ('688002', '示例科技')]}
+    monkeypatch.setattr(companies, 'stock_list', lambda: directory)
+    query = args | dict(q='示例', question='现金流是否一致？')
+    choices = BeautifulSoup(client.post('/research', headers=origin, data=query).text, 'html.parser')
+    assert not choices.select_one('#decision-title')
+    assert [field['value'] for field in choices.select('.choices input[name="q"]')] == list(directory)
+    assert all(field['value'] == query['question'] for field in choices.select('.choices input[name="question"]'))
+
+    monkeypatch.setattr(reading, 'recent_report', lambda conn, code: dict(id=39, name='示例新材', code=code))
+    recent = client.post('/research', headers=origin, data=args | dict(q='688001'))
+    assert 'href="/reports/39"' in recent.text and '仍要重新研究' in recent.text
+
+    def offline():
+        raise ProviderTransportError('down')
+    monkeypatch.setattr(companies, 'stock_list', offline)
+    failed = client.post('/research', headers=origin, data=query)
+    assert failed.status_code == 503 and '暂时无法连接' in failed.text
+    retry = BeautifulSoup(failed.text, 'html.parser')
+    assert retry.select_one('#q')['value'] == query['q'] and retry.select_one('#question').text == query['question']
+    assert retry.select_one('input[name="request_id"]')['value'] == args['request_id']
+    assert conn.execute('SELECT count(*) FROM runs').fetchone()[0] == 0
 
 
 def test_gap_disclosure_and_native_source_navigation():
@@ -110,7 +139,7 @@ def test_library_search_offers_research_for_unresearched_companies(web, monkeypa
     # A company already in the library lists its research, not a new-research button.
     html = web.research_library(request, q=known['code'], page=1).body.decode()
     assert 'action="/research"' not in html
-    assert soup.select_one('.page-head a[href="/#q"]')
+    assert soup.select_one('.page-head a[href="/research"]')
 
     def offline():
         raise ProviderTransportError('down')

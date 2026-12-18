@@ -1,5 +1,4 @@
 {% extends "base.html" %}
-{% from "_macros.html" import research_form %}
 {% from "_card.html" import summary_card %}
 {% macro plan_figures(p, shared) %}
 {% if p.comparable and p.horizon_years %}
@@ -21,52 +20,9 @@
 {% macro plan_cash(p) %}现金变动 <span class="num">{{ p.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元（零息基准）{% endmacro %}
 {% macro net_trade(shares) %}{% if shares > 0 %}买入 <span class="num">{{ shares }}</span> 股{% elif shares < 0 %}卖出 <span class="num">{{ -shares }}</span> 股{% else %}不动{% endif %}{% endmacro %}
 {% macro plan_basis() %}相对不动，按冻结收盘价扣费测算，非收益承诺{% endmacro %}
-{% macro start_research() %}
-<section class="start" aria-labelledby="start-title">
-  <h2 id="start-title">
-    <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg>
-    <label for="q">研究一家公司</label>
-  </h2>
-  {% if not companies and not active %}<p class="small muted">还没有研究过公司。输入股票代码或简称，生成第一份研究报告。</p>{% endif %}
-  <form method="post" action="/research" class="search">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <input type="hidden" name="request_id" value="{{ request_id }}">
-    <div class="row">
-      <input id="q" name="q" value="{{ q or '' }}" placeholder="股票代码或简称" autocomplete="off" enterkeyhint="go" required>
-      <button class="btn" type="submit">开始研究</button>
-    </div>
-    <details class="question"{% if question %} open{% endif %}>
-      <summary>补充研究问题（选填）</summary>
-      <label for="question" class="visually-hidden">想弄清什么？</label>
-      <textarea id="question" name="question" rows="3" maxlength="4000" placeholder="例如：最新财报改变了什么，利润与现金流是否一致？">{{ question or '' }}</textarea>
-    </details>
-  </form>
-
-  {% if error %}<p class="notice caution" role="alert">{{ error }}</p>{% endif %}
-  {% if choices %}
-  <ul class="choices">
-    {% for c in choices %}<li>{{ research_form(c.code, csrf, request_id, c.zwjc ~ " · " ~ c.code, again=False, cls="btn secondary", question=question or '') }}</li>{% endfor %}
-  </ul>
-  {% endif %}
-  {% if recent %}
-  <div class="notice" role="status">
-    <p>今天已经研究过 {{ recent.name }}。</p>
-    <div class="actions">
-      <a class="btn" href="/reports/{{ recent.id }}">阅读报告</a>
-      {{ research_form(recent.code[:6], csrf, request_id, "仍要重新研究") }}
-    </div>
-  </div>
-  {% endif %}
-</section>
-{% endmacro %}
 {% block title %}首页 · 个股研究{% endblock %}
 {% block body_attrs %} class="page-wide"{% endblock %}
 {% block main %}
-{# Keep form responses and the first useful action above the fold. #}
-{% set research_first = error or choices or recent or not (recommendation or task or alerts) %}
-{% set show_rail = not research_first or active or stale %}
-{% if research_first %}{{ start_research() }}{% endif %}
-
 {% if alerts %}
 {% set f = alerts.figures %}
 <section class="home-portfolio" aria-labelledby="portfolio-title">
@@ -97,9 +53,8 @@
 </section>
 {% endif %}
 
-<div class="home-top{% if not show_rail %} single{% endif %}">
+<div class="home-top{% if not (active or stale) %} single{% endif %}">
 <section class="decision-sheet" aria-labelledby="decision-title">
-  {% if not research_first %}<a href="#q" class="jump-research small">发起研究 ↓</a>{% endif %}
   <h1 id="decision-title">资金决定</h1>
   {% if recommendation %}
   <p class="card-meta"><span class="date">{% if task %}上次建议 · {% endif %}{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
@@ -221,11 +176,8 @@
   <p class="muted">收盘建议尚未生成。</p>
   {% endif %}
 </section>
-{% if show_rail %}
-<div class="home-rail">
-{% if not research_first %}{{ start_research() }}{% endif %}
 {% if active or stale %}
-<section aria-labelledby="attention">
+<section class="home-rail" aria-labelledby="attention">
   <h2 id="attention" tabindex="-1">待处理事项</h2>
 {% if active %}
 <div class="active-runs">
@@ -245,8 +197,6 @@
 </details>
 {% endif %}
 </section>
-{% endif %}
-</div>
 {% endif %}
 </div>
 

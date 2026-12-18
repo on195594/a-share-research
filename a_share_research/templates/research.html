@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% from "_macros.html" import research_form %}
+{% block title %}新研究 · 个股研究{% endblock %}
+{% block main %}
+<section class="research-sheet" aria-labelledby="research-title">
+  <h1 id="research-title">研究一家公司</h1>
+  <form method="post" action="/research" class="search">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="request_id" value="{{ request_id }}">
+    <label for="q">股票代码或简称</label>
+    <input id="q" name="q" value="{{ q or '' }}" placeholder="例如 600519 或 贵州茅台" autocomplete="off" required>
+    <label for="question">研究问题（选填）</label>
+    <textarea id="question" name="question" rows="4" maxlength="4000" placeholder="例如，最新财报中利润和经营现金流的变化是否一致？">{{ question or '' }}</textarea>
+    <button class="btn" type="submit">开始研究</button>
+  </form>
+  {% if error %}<p class="notice caution" role="alert">{{ error }}</p>{% endif %}
+  {% if choices %}
+  <ul class="choices">
+    {% for c in choices %}<li>{{ research_form(c.code, csrf, request_id, c.zwjc ~ " · " ~ c.code, again=False, cls="btn secondary", question=question or '') }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  {% if recent %}
+  <div class="notice" role="status">
+    <p>今天已经研究过 {{ recent.name }}。</p>
+    <div class="actions">
+      <a class="btn" href="/reports/{{ recent.id }}">阅读报告</a>
+      {{ research_form(recent.code[:6], csrf, request_id, "仍要重新研究") }}
+    </div>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

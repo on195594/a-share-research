@@ -430,7 +430,7 @@ def _unresearched(q: str) -> list[dict]:
             for c in ([company] if company else choices)]
 
 
-def home_page(request: Request, session: str, status: int = 200, **context) -> HTMLResponse:
+def home_page(request: Request, session: str) -> HTMLResponse:
     conn = _page_conn(request)
     overview = _overview()
     with db.transaction(conn, immediate=False):
@@ -440,16 +440,21 @@ def home_page(request: Request, session: str, status: int = 200, **context) -> H
     companies = [r for r in latest if r["own"]]
     cards = reading.report_cards(conn, companies)
     due = company_data.due_report(datetime.now(db.SHANGHAI).date())
-    return render(request, "home.html", session, status, companies=cards, **capital, alerts=alerts,
-                  capital_actions=_holdings_actions(request),
+    return render(request, "home.html", session, companies=cards, **capital, alerts=alerts,
                   stale=[c for c in cards if c["coverage"] and c["coverage"] < due[0]], due=due,
-                  active=reading.active_runs(conn), **context)
+                  active=reading.active_runs(conn))
 
 
 @pages.get("/")
 def home(request: Request):
     session = current_session(request)
-    return home_page(request, session, request_id=uuid.uuid4().hex) if session else login_required()
+    return home_page(request, session) if session else login_required()
+
+
+@pages.get("/research")
+def new_research(request: Request):
+    session = current_session(request)
+    return render(request, "research.html", session, request_id=uuid.uuid4().hex) if session else login_required()
 
 
 @pages.post("/research")
@@ -457,18 +462,19 @@ def start_research(request: Request, q: str = Form(""), request_id: str = Form("
                    again: str = Form(""), question: str = Form(""), parent_report_id: int | None = Form(None)):
     conn = _page_conn(request)
     session = current_session(request)
-    if error := owner_form_error(request, session, csrf, "请返回首页重新提交。"):
+    if error := owner_form_error(request, session, csrf, "请打开“新研究”重新提交。"):
         return error
     try:
         result = service.request_research(conn, "web-owner", request_id, q, question=question,
                                           parent_report_id=parent_report_id, form=True, again=bool(again))
     except service.RequestError as exc:
         if exc.status == 503:
-            return home_page(request, session, 503, request_id=request_id, q=q, question=question, error=str(exc))
+            return render(request, "research.html", session, 503, request_id=request_id,
+                          q=q, question=question, error=str(exc))
         return message(request, session, "无法提交研究", str(exc), exc.status)
     if "run_id" in result:
         return RedirectResponse(result["path"], status_code=303)
-    return home_page(request, session, request_id=request_id, question=question, **result)
+    return render(request, "research.html", session, request_id=request_id, question=question, **result)
 
 
 def _holdings_actions(request: Request | None = None) -> bool:
