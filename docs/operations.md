@@ -36,7 +36,7 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 ## 账户与政策
 
-- **核账**：遵循 [Skill](../skill/a-share/SKILL.md) 和实时工具契约。原件 ≤20 MiB，同一内容重复上传返回同一 SHA-256，断连直接重传。入账结果不明查 `account_receipt`，以 `posted` 为准，更正作废后重提。普通股新仓绑定周期基线，`515800` 豁免。
+- **核账**：遵循 [Skill](../skill/a-share/SKILL.md)、[政策规则](../a_share_research/policy/RULES.md)和实时工具契约。原件 ≤20 MiB，同一内容重复上传返回同一 SHA-256，断连直接重传；入账以 `posted` 为准，更正作废后重提。
 - **监控**：取 `policy_current` 的 `activation.id` 作 `expected_activation_id`，新请求用新编号。派生试算指定 `monitor_evaluation_id`，历史查 `policy_evaluation`。
 - **激活**：发布不切换政策。线上仅所有者本人用 `/policy` 或 [registry](../a_share_research/policy/registry.py)。目标库须已迁移，参数文件归本人且仅本人可读。CLI 入口 `uv run python -m a_share_research.policy.registry`：`register --parameters` 取完整身份，`current` 核激活号（仅首次为空取 0），`activate` 须指定该身份、`--expected-id`、`--request-id` 和 `--reason`。
 
@@ -44,9 +44,9 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 在线 OAuth 用宿主 `PI_AGENT_DIR`（默认 `~/.pi/agent`）和 pi 文件锁。**禁止复制 `auth.json` 后在线运行**，刷新一次性令牌会令宿主失效。独立静态 key 可用空 0700 目录，仅软链 `install`。
 
-离线预检用 [check_profile](../a_share_research/runner_process.py) 的私有副本、`PI_OFFLINE=1` 与配置哈希。切换 HEAD 和 CLI 热覆写自动执行；Web 设置未挂载 pi，不做凭据预检。
+每次运行均设 `PI_OFFLINE=1`；离线预检用 [check_profile](../a_share_research/runner_process.py) 在隔离私有临时副本中校验配置哈希而不发起模型调用。切换 HEAD 和 CLI 热覆写自动执行；Web 设置未挂载 pi，不做凭据预检。
 
-在「设置 → 模型设置」中，AI 持仓分析可独立于研究与资金决定、复核配置。Web 和对话端共用 `portfolio` 角色。旧覆写未指定此角色时，使用其[内置默认值](../a_share_research/model_profile.json)，不跟随 `author` 覆写。CLI 候选文件会替换整个覆写，需保留的其他角色也要一并带上。
+在「设置 → 模型设置」中，AI 持仓分析（`portfolio`）可独立于 `author`（研究、资金决定与披露标题标注）及 `reviewer`（复核）配置。Web 和对话端共用 `portfolio` 角色。旧覆写未指定此角色时，使用其[内置默认值](../a_share_research/model_profile.json)，不跟随 `author` 覆写。CLI 候选文件会替换整个覆写，需保留的其他角色也要一并带上。
 
 候选 JSON 私放在 worker 可读的非生效路径，**先预览**：
 
@@ -140,7 +140,7 @@ uv run python -m a_share_research.deploy "$code" \
    "${old[@]}" a_share_research.integrity --db /data/app.db --pdf-dir /data/pdf
    ```
 
-2. **排空**：在线时 `docker compose stop -t 65 web` 停接单，现库通过 `deploy.idle` 后 `docker compose stop -t 30 worker worker-fast`，全停再查 `idle`。记录现库所有活跃自增表（`runs`、`reports`、`api_keys`、`policy_activations`、`policy_evaluations`、`capital_recommendations`）的 `sqlite_sequence.seq`。确认恢复库包含保留账本引用的报告，新增引用先请所有者确认回退边界。
+2. **排空**：在线时 `docker compose stop -t 65 web` 停接单，现库通过 `deploy.idle` 后 `docker compose stop -t 30 worker worker-fast`，全停再查 `idle`。通过 `SELECT name, seq FROM sqlite_sequence`（或备份 `manifest.json` 的 `sqlite_sequences`）记录现库所有活跃自增表的 `seq` 高水位。确认恢复库包含保留账本引用的报告，新增引用先请所有者确认回退边界。
 3. **防编号复用**：恢复库同一事务内对仍存在的各表绑定 `:name` 与现库 `:high_water`（未分配取 0）。核实每表恰一行且不低于原水位才提交，否则回滚。
 
    ```sql

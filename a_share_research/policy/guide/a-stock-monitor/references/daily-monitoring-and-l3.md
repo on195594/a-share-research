@@ -5,7 +5,7 @@
 ## 一、日常异动与 Research 协作
 
 - **异动归因**：季报或重大事项期检索最新公告与减持进展。单日跌幅 ≥3% 或跑输同日行业指数 ≥2pts 时，结合公告与同日板块表现归类为**已公告利空**、**行业同步**或**暂无公开原因**（给出次日开盘前复核节点，缺板块对比时注明次日补查）；归因用于辅助复盘，快照已触发的规则照常执行。
-- **论点卡与报告时效**：直接复用 `policy_monitor` 快照中的 `research` 与 `review_prompts`。卡片标“待复核”（或触发 `research_thesis_review`）时，从 `pending_events` 列出待核事件并按 `report_id` 调 `research_report` 核对原报告证据，暂停引用该卡估值区间（独立止损 `trade_candidate` 照常保留）。先读 `compact=true` 摘要，核对原文页或财务表时切 `compact=false`：区分报告形成日边界（`valuation_calc.boundary`）与最新收盘滚动边界（`current.valuation.boundary`），以 `evidence.market_date`、`announcement_searches.until` 与财报期判断时效，续研报告核对 `continuation.baseline_status`（`previous_checkpoints`、`table_changes`），未通过报告读取 `diagnostics.problems`、`gaps` 与 `next_step`，完整保留 `open_questions`、报告 ID 及页码/期间出处。
+- **论点卡与报告时效**：直接复用 `policy_monitor` 快照中的 `research` 与 `review_prompts`。卡片标“待复核”（或触发 `research_thesis_review`）时，从 `pending_events` 列出待核事件并按 `report_id` 调 `research_report` 核对原报告证据，暂停引用该卡估值区间（独立止损 `trade_candidate` 照常保留）。先读 `compact=true` 摘要，核对原文页或财务表时切 `compact=false`：区分报告形成日边界（卡片 `research.valuation_boundary` / `research_card` 的 `valuation_calc.boundary`）与最新收盘滚动边界（`current.valuation.boundary`），以 `evidence.market_date`、`coverage.announcement_searches` 与财报期判断时效，续研摘要（`compact=true`）可核对 `continuation.baseline_status`、`previous_checkpoints` 与 `table_changes`，未通过报告读取 `diagnostics.problems`、`gaps` 与 `next_step`，完整保留 `open_questions`、报告 ID 及页码/期间出处。
 - **发起研究**：遇新披露、关键缺口或实质错误时，调用 `research_request`（接续或质疑原报告时传 `parent_report_id` 并在问题中写明疑点），仅传入公开研究问题与证据并返回 `run_id` 及进度链接，待复核通过后引用新报告。`stance_add_trigger` 作为首批建仓后的加仓参考检查点（定仓见 [组合风险指南](portfolio-risk.md)）。
 
 ## 二、C 框架止损前置检查
@@ -33,7 +33,7 @@
 
 ### 2. P3 流动性休克门（仅第二档 `stop_loss_20`）
 
-系统按交易所跌停价（TuShare `stk_limit`，收盘后用收盘价、盘中用 120 秒内新浪实时价）统计全市场有效跌停数严格 >500 家时，沿用原预警延迟一次，24 小时内暂缓给出卖出股数；待核实股票足以影响 >500 判定时记 `incomplete`。未解除的延迟预警缺少有效 `defer_started_at`（至少精确到分钟且不晚于评估时点）时，也记 `incomplete`，先核实原始证据，不按新触发放行或重启 24 小时。到期按原 `stop_loss_20` 与可交易性复核：停牌或买一封死跌停记 `untradeable`；可交易且股价回到原线上方解除减仓候选，仍在原线及以下则形成减仓候选。组合监控的 D04 以 `p3_gate.action_eligible` 为准；`clear` 也可能表示已回升、不执行。
+`policy_holdings_check` 按交易所跌停价（TuShare `stk_limit`，收盘后用收盘价、盘中用 120 秒内新浪实时价）统计全市场有效跌停数严格 >500 家时，沿用原预警延迟一次，24 小时内暂缓给出卖出股数；待核实股票足以影响 >500 判定时记 `incomplete`。未解除的延迟预警缺少有效 `defer_started_at`（至少精确到分钟且不晚于评估时点）时，也记 `incomplete`，先核实原始证据，不按新触发放行或重启 24 小时。`policy_monitor` 在首次跌破或价格已回升时保持 `complete_p3_review` 为 `not_applicable`；到期后按 `policy_holdings_check` 复核原 `stop_loss_20` 与可交易性：停牌或买一封死跌停记 `untradeable`；可交易且股价回到原线上方解除减仓候选，仍在原线及以下则形成减仓候选。组合监控的 D04 以 `p3_gate.action_eligible` 为准；`clear` 也可能表示已回升、不执行。
 
 ### 3. 基本面与价格止损
 

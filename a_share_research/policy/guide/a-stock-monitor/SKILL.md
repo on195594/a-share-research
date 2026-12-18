@@ -12,7 +12,7 @@ license: Proprietary
 
 - **持仓速查**：调用 `account_positions`、`account_state` 或 `account_portfolio_overview`，如实列出数据缺口。
 - **静态卖出测算**：用户指定代码、卖出股数与费用时，基于本轮完整监控快照调用 `policy_portfolio_scenario`（见 `references/portfolio-risk.md`）；意图待明确时先确认属假设计算还是减仓复核。
-- **常规监控**：先调 `policy_current` 获取 `activation.id` 作为 `expected_activation_id`，再调 `policy_monitor` 采集本轮结构化监控快照（历史总览仅作查阅）。持仓报价、止损线、风险预算与动作状态统一以本轮快照为准；`review_prompts` 仅作复核线索，保持快照原有 `action_status` 与 `escalations`，仓位与卖出情景统一调用专用工具试算。
+- **常规监控**：先调 `policy_current` 获取 `activation.id` 作为 `expected_activation_id`，再调 `policy_monitor` 采集本轮常规结构化监控快照（历史总览仅作查阅）；涉及 P3 流动性休克核查（`complete_p3_review`）或单点止损/跌停复核时加调 `policy_holdings_check` 采集全市场跌停统计与可交易性。持仓报价、止损线、风险预算与动作状态统一以本轮快照为准；`review_prompts` 仅作复核线索，保持快照原有 `action_status` 与 `escalations`，仓位与卖出情景统一调用专用工具试算。
 
 围绕快照结构化字段依次推进：
 1. **核对账实一致**：持仓股数、清仓状态或账户范围与用户最新说明存在差异时，按 `references/portfolio-risk.md` 对账入账。非基准仓缺少框架时，先确认周期与框架，再经 `account_cycle_analysis_initialize` 建立周期政策基线。
@@ -26,7 +26,7 @@ license: Proprietary
 
 | 场景 / 升级原因 | 参考资料 |
 |---|---|
-| `research_thesis_review`、日常异动、公告、止损、活动预警、L3 或 Research 报告协作 | `references/daily-monitoring-and-l3.md` |
+| `research_thesis_review`、日常异动、公告、止损（含 `policy_holdings_check` 与 P3 `complete_p3_review`）、活动预警、L3 或 Research 报告协作 | `references/daily-monitoring-and-l3.md` |
 | `review_prompts`、估值/技术复查、C/D 试探加仓、A/E/F Tier 分批止盈补仓或 12 个月复查 | `references/valuation-and-annual-review.md` |
 | `risk_budget_exceeded`、`account.concentration`、组合复盘/换仓、定仓、卖出情景、账户对账或状态写入 | `references/portfolio-risk.md` |
 

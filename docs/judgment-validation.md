@@ -48,7 +48,7 @@ v1.6 对三年扣非复合增速 ≥50% 且 PE <10 的公司保留在 U、跳过
 
 ## 判断记分与稳定性
 
-[离线记分](../scripts/judgment_scoring_offline.py)只读，盲研与知仓分列。判断语义实质改变才递增 `JUDGMENT_CONTRACT`，与提交、模型档一起用于分组，不按当前版本淘汰历史。[稳定性](../scripts/stability.py)看同公司同财报期的立场翻转和门槛极差，按需[复盘](../README.md#本地复盘)，不作发布门禁。
+[离线记分](../scripts/judgment_scoring_offline.py)只读，盲研与知仓分列。判断语义实质改变才递增 `JUDGMENT_CONTRACT`，与模型档及记分模式一起用于分组，不按当前版本淘汰历史。[稳定性](../scripts/stability.py)看同公司同财报期的立场翻转和门槛极差，按需[复盘](../README.md#本地复盘)，不作发布门禁。
 
 | 诊断 | 冻结口径与判据 |
 |---|---|

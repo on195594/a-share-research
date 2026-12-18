@@ -1,4 +1,4 @@
-"""A bound-book report shared by the portfolio page and the public account tool."""
+"""A bound-book report shared by the home page and the public account tool."""
 import json
 import logging
 import time
